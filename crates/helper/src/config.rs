@@ -65,7 +65,12 @@ impl HelperConfig {
 
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|e| format!("helper config: {e}"))
+        let cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
+        let r = cfg.planner.restore_after_ms;
+        if r != 0 && r < RESTORE_AFTER_MIN_MS {
+            return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
+        }
+        Ok(cfg)
     }
 }
 
@@ -183,6 +188,11 @@ impl Default for UploadConfig {
         }
     }
 }
+
+/// The shortest `restore_after_ms` but 0: its quarter, the renewal age a
+/// keep-alive may rely on, is above the registration's renewal period
+/// (a third of its 10 s lease) plus an etcd round trip.
+pub const RESTORE_AFTER_MIN_MS: u64 = 20_000;
 
 /// Placement planner: leader balancing, hot-vshard moves and dedicated
 /// groups (`planner.rs`). One runs per DC, chosen by a lock in etcd.
@@ -347,6 +357,19 @@ mod tests {
         for bad in ["0", "2", "4", "5", "-1"] {
             let e = with(bad).unwrap_err();
             assert!(e.contains("1 or 3 voters") || bad == "-1", "voters = {bad}: {e}");
+        }
+    }
+
+    /// `restore_after_ms` is 0 (off) or long enough for the self-fence.
+    #[test]
+    fn restore_after_is_off_or_long_enough_for_the_fence() {
+        let with = |n: u64| HelperConfig::parse(&format!("{HELPER}\n[planner]\nrestore_after_ms = {n}\n"));
+        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.restore_after_ms, 30_000);
+        for ok in [0, RESTORE_AFTER_MIN_MS, 60_000] {
+            assert_eq!(with(ok).unwrap().planner.restore_after_ms, ok);
+        }
+        for bad in [1, RESTORE_AFTER_MIN_MS - 1] {
+            assert!(with(bad).unwrap_err().contains("at least 20000"), "{bad}");
         }
     }
 

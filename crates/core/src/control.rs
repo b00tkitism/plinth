@@ -95,6 +95,15 @@ pub enum ToEngine {
         /// Process.
         node: NodeId,
     },
+    /// The helper is up and its etcd registration was renewed lately: sent
+    /// about every second. A 1-voter engine whose helper sent nothing for
+    /// more than `silence_ms` fences itself: it serves nothing, proposes
+    /// nothing and uploads nothing until a fresh `Map` of its DC, sent on
+    /// a new connection (`docs/DESIGN.md`, "Self-fence"). 0: never.
+    KeepAlive {
+        /// The silence after which the engine fences itself.
+        silence_ms: u64,
+    },
 }
 
 // CONTRACT: added (typed outcome of `FromEngine::AdminDone`).

@@ -93,18 +93,24 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
     let index = match rec.index {
         Some(i) => i,
         None => {
-            let i = mover.cluster.restore_base_on(rec.node, from, rec.to).await?;
+            let i = mover.cluster.restore_base_on(rec.node, from, rec.to, rec.replaces).await?;
             rec.index = Some(i);
             put_record(mover, from, &rec).await?;
             i
         }
     };
+    if let Some(g) = rec.replaces {
+        release(mover, g).await?;
+    }
     // The decision: from here on the old member is dropped wherever it
     // returns, and the new group's engine stays.
     let gone = GroupMembers { voters: vec![], learners: vec![], restored: Some(rec.to) };
     cas_group(mover, from, |m| m.is_some_and(|m| m.voters == [voter] && m.restored.is_none()), &gone, |m| *m == gone).await?;
     let new = GroupMembers { voters: vec![rec.node], learners: vec![], restored: None };
     cas_group(mover, rec.to, |m| m == Some(&RESERVED), &new, |m| *m == new).await?;
+    if !view.helpers.contains_key(&rec.node) {
+        return Err(stuck(from, &rec));
+    }
     let start = Admin::RestoreGroup { group: rec.to, from, index };
     cluster::step_each(&mover.cluster, &[rec.node], &start, deadline).await?;
     let unserved = take_vshards(mover, from, &rec, deadline).await?;
@@ -144,31 +150,46 @@ const CLAIM_TRIES: usize = 64;
 async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, voter: NodeId, now_ms: u64) -> Result<RestoreRecord, String> {
     let key = mover.keys.restore_key(from);
     let now = mover.map.get(&mover.keys.group_key(from)).await.map_err(|e| e.to_string())?.and_then(|t| parse_group_value(&t));
-    if let Some(mut rec) = read_record(mover, from).await? {
-        if rec.done || now.as_ref().is_some_and(|m| m.restored == Some(rec.to)) {
-            return Ok(rec);
-        }
-        if rec.index.is_none() {
-            rec.at_ms = now_ms;
-            if !view.helpers.contains_key(&rec.node) {
-                rec.node = place(view)?;
-            }
-            put_record(mover, from, &rec).await?;
-            return Ok(rec);
-        }
-        if !mover.map.delete_if(&key, &restore_value(&rec)).await.map_err(|e| e.to_string())? {
-            return Err(format!("the restore record of group {} changed meanwhile", from.0));
-        }
+    let old = read_record(mover, from).await?;
+    if let Some(rec) = old.as_ref().filter(|r| r.done || now.as_ref().is_some_and(|m| m.restored == Some(r.to))) {
+        return Ok(rec.clone());
     }
     if !now.is_some_and(|m| m.voters == [voter] && m.learners.is_empty() && m.restored.is_none()) {
         return Err(format!("group {} is no longer voter {}'s alone: not restored", from.0, voter.0));
     }
+    if let Some(mut rec) = old.clone().filter(|r| r.index.is_none()) {
+        rec.at_ms = now_ms;
+        rec.voter = voter;
+        if !view.helpers.contains_key(&rec.node) {
+            rec.node = place(view)?;
+        }
+        put_record(mover, from, &rec).await?;
+        return Ok(rec);
+    }
+    // A new claim, replacing `old` if that stored a base. A release the
+    // replaced claim did not finish is finished first.
+    if let Some(g) = old.as_ref().and_then(|r| r.replaces) {
+        release(mover, g).await?;
+    }
     let node = place(view)?;
     let first = view.groups.keys().next_back().map_or(1, |g| g.0).checked_add(1).ok_or("group ids exhausted")?;
     for id in (first..=u32::MAX).take(CLAIM_TRIES) {
-        let rec = RestoreRecord { to: GroupId(id), node, voter, at_ms: now_ms, index: None, done: false };
-        let both = [(mover.keys.group_key(rec.to), group_value(&RESERVED)), (key.clone(), restore_value(&rec))];
-        if mover.map.create_all(&both).await.map_err(|e| e.to_string())? {
+        let rec = RestoreRecord { to: GroupId(id), node, voter, at_ms: now_ms, index: None, done: false, replaces: old.as_ref().map(|r| r.to) };
+        let reserved = (mover.keys.group_key(rec.to), group_value(&RESERVED));
+        let claimed = match &old {
+            None => mover.map.create_all(&[reserved, (key.clone(), restore_value(&rec))]).await.map_err(|e| e.to_string())?,
+            Some(o) => {
+                if !mover.map.cas(&reserved.0, None, &reserved.1).await.map_err(|e| e.to_string())? {
+                    continue;
+                }
+                if !mover.map.cas(&key, Some(&restore_value(o)), &restore_value(&rec)).await.map_err(|e| e.to_string())? {
+                    release(mover, rec.to).await?;
+                    return Err(format!("the restore record of group {} changed meanwhile", from.0));
+                }
+                true
+            }
+        };
+        if claimed {
             return Ok(rec);
         }
         if read_record(mover, from).await?.is_some() {
@@ -176,6 +197,23 @@ async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, fr
         }
     }
     Err(format!("no free group id for group {}'s restore in {CLAIM_TRIES} tries", from.0))
+}
+
+/// Release the id of a replaced claim's new group: its reserved record goes
+/// (its S3 objects went with the replacing claim's base).
+async fn release<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId) -> Result<(), String> {
+    mover.map.delete_if(&mover.keys.group_key(g), &group_value(&RESERVED)).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The alarm of a restore past its fence whose new group's engine is gone:
+/// it waits for that engine (two engines must never start the new group),
+/// and an operator decides (`docs/DESIGN.md`, "Restore").
+fn stuck(from: GroupId, rec: &RestoreRecord) -> String {
+    format!(
+        "ALARM: restore of group {} as group {} is stuck: engine {} has its base and is gone since the fence; \
+         bring engine {} back, or move the restore to another engine (docs/DESIGN.md, \"Restore\")",
+        from.0, rec.to.0, rec.node.0, rec.node.0
+    )
 }
 
 /// The engine with a helper and the fewest voter slots.
@@ -274,8 +312,11 @@ const NOT_HELD: &str = "needs a frozen or active unit";
 /// a base of `to` already stored fixes S (`from`'s chain up to it gives
 /// the same bytes). A group with no snapshot is refused: there is nothing
 /// to restore from.
-pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: DcId, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
+pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: DcId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
     let home = stores.first().ok_or("no store")?;
+    if let Some(old) = replaces {
+        drop_group_objects(stores, dc, old).await?;
+    }
     let index = match newest(home.as_ref(), dc, to, &[Kind::Base]).await? {
         Some(i) => i,
         None => newest(home.as_ref(), dc, from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?,
@@ -302,6 +343,19 @@ pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: D
         let _ = tokio::fs::remove_file(tmp).await;
     }
     result
+}
+
+/// Delete every base and side part of `group` (a replaced claim's new
+/// group, which never ran: nothing else of it is in S3) from every store.
+async fn drop_group_objects<S: ObjectStore>(stores: &[Arc<S>], dc: DcId, group: GroupId) -> Result<(), String> {
+    for store in stores {
+        for kind in [Kind::Base, Kind::Sec] {
+            for key in list_all(store.as_ref(), &object_prefix(dc, group, kind), None).await? {
+                store.delete(&key).await.map_err(|e| format!("delete {key}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The newest index of `group`'s objects of these kinds under `dc`.
@@ -368,6 +422,28 @@ mod tests {
         assert!(d.due(&all, 32_000, 30_000).is_empty());
         assert!(d.due(&gone, 33_000, 30_000).is_empty());
         assert_eq!(d.due(&gone, 63_000, 30_000), vec![(GroupId(1), NodeId(1))]);
+    }
+
+    /// No group is due before its old engine is fenced. The last keep-alive
+    /// goes at most `fresh_ms` after the last renewal began (time 0 here),
+    /// the engine fences `silence_ms` and one engine tick (well under the
+    /// keep-alive period) later; the lease, and so the helper's entry in
+    /// etcd, lives until 0 at least, so the detector sees it missing from 0
+    /// at the earliest and makes the group due `restore_after_ms` later.
+    #[test]
+    fn no_group_is_due_before_its_old_engine_is_fenced() {
+        use crate::link::{Fence, KEEPALIVE_MS};
+        for r in [crate::config::RESTORE_AFTER_MIN_MS, 30_000, 120_000] {
+            let fence = Fence::for_restores(r, tokio::sync::watch::channel(None).1);
+            let fenced_by = fence.fresh_ms + fence.silence_ms + KEEPALIVE_MS;
+            assert!(fenced_by + r / 8 <= r, "R = {r}: fenced by {fenced_by}");
+            let mut d = Detector::default();
+            let gone = view(&[(1, &[1])], &[2]);
+            for t in (0..r).step_by(250) {
+                assert!(d.due(&gone, t, r).is_empty(), "R = {r}: due at {t}");
+            }
+            assert_eq!(d.due(&gone, r, r), vec![(GroupId(1), NodeId(1))]);
+        }
     }
 
     #[test]
@@ -445,7 +521,7 @@ mod tests {
         let (m, v) = cluster().await;
         let line = restore(&m, &v, G1, NodeId(1), 99).await.unwrap();
         assert!(line.starts_with("ALARM: group 1 (voter 1 gone) restored as group 3 on engine 3 from its snapshot at 40"), "{line}");
-        let rec = RestoreRecord { to: G3, node: NodeId(3), voter: NodeId(1), at_ms: 99, index: Some(LogIndex(40)), done: true };
+        let rec = RestoreRecord { to: G3, node: NodeId(3), voter: NodeId(1), at_ms: 99, index: Some(LogIndex(40)), done: true, replaces: None };
         assert_eq!(record(&m, G1).await, Some(rec));
         assert_eq!(members(&m, G1).await, Some(GroupMembers { voters: vec![], learners: vec![], restored: Some(G3) }));
         assert_eq!(members(&m, G3).await, Some(GroupMembers { voters: vec![NodeId(3)], learners: vec![], restored: None }));
@@ -582,7 +658,7 @@ mod tests {
         home.insert(&key(G1, Kind::Base, 4), base4.clone());
         home.insert(&key(G1, Kind::Snap, 5), delta5.clone());
         home.insert(&side_key(DcId(1), G1, LogIndex(5), plinth_core::LogTime(77)), b"side".to_vec());
-        assert_eq!(store_base(&stores, &data, DcId(1), G1, G3).await, Ok(LogIndex(5)));
+        assert_eq!(store_base(&stores, &data, DcId(1), G1, G3, None).await, Ok(LogIndex(5)));
         let mut merged = Vec::new();
         plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut merged).unwrap();
         let mut want = Vec::new();
@@ -592,12 +668,41 @@ mod tests {
             assert_eq!(s.get(&side_key(DcId(1), G3, LogIndex(5), plinth_core::LogTime(77))), Some(b"side".to_vec()));
         }
         home.insert(&key(G1, Kind::Snap, 6), whole(&mut st));
-        assert_eq!(store_base(&stores, &data, DcId(1), G1, G3).await, Ok(LogIndex(5)), "the stored base fixes the index");
+        assert_eq!(store_base(&stores, &data, DcId(1), G1, G3, None).await, Ok(LogIndex(5)), "the stored base fixes the index");
         backup.insert(&key(GroupId(4), Kind::Base, 6), b"other".to_vec());
-        assert!(store_base(&stores, &data, DcId(1), G1, GroupId(4)).await.unwrap_err().contains("ALARM"));
-        assert!(store_base(&stores, &data, DcId(1), GroupId(9), GroupId(10)).await.unwrap_err().contains("nothing to restore from"));
+        assert!(store_base(&stores, &data, DcId(1), G1, GroupId(4), None).await.unwrap_err().contains("ALARM"));
+        assert!(store_base(&stores, &data, DcId(1), GroupId(9), GroupId(10), None).await.unwrap_err().contains("nothing to restore from"));
+        // A claim replacing group 3's deletes its base and side part first.
+        assert_eq!(store_base(&stores, &data, DcId(1), G1, GroupId(6), Some(G3)).await, Ok(LogIndex(6)));
+        for s in [&home, &backup] {
+            assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(DcId(1), G3, Kind::Base)) && !k.starts_with(&object_prefix(DcId(1), G3, Kind::Sec))), "{:?}", s.keys());
+            assert!(s.get(&key(GroupId(6), Kind::Base, 6)).is_some());
+        }
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A restore past its fence whose new group's engine is gone waits for
+    /// it with a clear alarm, and goes on once it is back.
+    #[tokio::test]
+    async fn a_restore_whose_new_engine_died_after_the_fence_raises_an_alarm() {
+        let (m, mut v) = cluster().await;
+        let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(40) };
+        lock(&m.cluster.refuse).push(start.clone());
+        assert!(restore(&m, &v, G1, NodeId(1), 99).await.is_err());
+        assert_eq!(members(&m, G1).await.and_then(|g| g.restored), Some(G3), "fenced");
+        lock(&m.cluster.refuse).clear();
+        v.helpers.remove(&NodeId(3));
+        let e = restore(&m, &v, G1, NodeId(1), 100).await.unwrap_err();
+        assert_eq!(
+            e,
+            "ALARM: restore of group 1 as group 3 is stuck: engine 3 has its base and is gone since the fence; \
+             bring engine 3 back, or move the restore to another engine (docs/DESIGN.md, \"Restore\")"
+        );
+        assert!(m.cluster.steps().is_empty(), "nothing asked of the gone engine");
+        assert_eq!(record(&m, G1).await.map(|r| r.node), Some(NodeId(3)), "never moved by itself");
+        v.helpers.insert(NodeId(3), "h3:1".into());
+        assert!(restore(&m, &v, G1, NodeId(1), 101).await.unwrap().starts_with("ALARM: group 1"));
     }
 
     /// Two groups of the same gone voter restored in one round get two new
@@ -629,25 +734,31 @@ mod tests {
 
     /// A claim that stored a base but stopped before its fence (the voter
     /// came back) is not resumed from that old base when the group is due
-    /// again later: a new claim takes the newest snapshot, and the old new
-    /// group's id stays reserved. One that stored nothing is renewed.
+    /// again later: a new claim takes the newest snapshot, the old base is
+    /// deleted from S3 and the old new group's id released. One that stored
+    /// nothing is renewed.
     #[tokio::test]
     async fn a_claim_stopped_before_its_fence_is_redone_from_the_newest_snapshot() {
         let (m, v) = cluster().await;
-        let old = RestoreRecord { to: G3, node: NodeId(3), voter: NodeId(1), at_ms: 5, index: Some(LogIndex(30)), done: false };
+        let old = RestoreRecord { to: G3, node: NodeId(3), voter: NodeId(1), at_ms: 5, index: Some(LogIndex(30)), done: false, replaces: None };
         m.map.put(&m.keys.restore_key(G1), &restore_value(&old)).await.unwrap();
         m.map.put(&m.keys.group_key(G3), &group_value(&RESERVED)).await.unwrap();
         lock(&m.cluster.leader).insert(GroupId(4), NodeId(3));
         assert!(restore(&m, &v, G1, NodeId(1), 99).await.unwrap().contains("as group 4 on engine 3 from its snapshot at 40"));
         assert_eq!(lock(&m.cluster.bases).clone(), vec![(NodeId(3), G1, GroupId(4))]);
-        assert_eq!(members(&m, G3).await, Some(RESERVED));
-        assert_eq!(record(&m, G1).await.map(|r| r.at_ms), Some(99));
+        assert_eq!(lock(&m.cluster.replaced).clone(), vec![G3], "the old base is deleted from S3");
+        assert_eq!(members(&m, G3).await, None, "and its id released");
+        assert_eq!(record(&m, G1).await.map(|r| (r.at_ms, r.replaces)), Some((99, Some(G3))));
         // Nothing stored yet: the same claim, renewed.
         let (mut m, v) = cluster().await;
         m.cluster.snapshots.clear();
         assert!(restore(&m, &v, G1, NodeId(1), 99).await.is_err());
         m.cluster.snapshots.insert(G1, LogIndex(40));
+        // Its voter field is renewed too (the record may predate a change).
+        let mut rec = record(&m, G1).await.unwrap();
+        rec.voter = NodeId(9);
+        m.map.put(&m.keys.restore_key(G1), &restore_value(&rec)).await.unwrap();
         assert!(restore(&m, &v, G1, NodeId(1), 200).await.is_ok());
-        assert_eq!(record(&m, G1).await.map(|r| (r.to, r.at_ms)), Some((G3, 200)));
+        assert_eq!(record(&m, G1).await.map(|r| (r.to, r.at_ms, r.voter)), Some((G3, 200, NodeId(1))));
     }
 }

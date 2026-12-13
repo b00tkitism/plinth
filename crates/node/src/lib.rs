@@ -87,7 +87,7 @@ use plinth_wire::{from_bytes, ClientFrame, Wire};
 use prost::Message as _;
 use raft::eraftpb::{ConfState, Message as RaftMessage, MessageType};
 use raft::StateRole;
-use slog::{error, warn, Logger};
+use slog::{error, info, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 
 /// Rounds of "step groups, route their output" per settle. Loopback traffic
@@ -202,6 +202,12 @@ pub struct Node<E: NodeEngine> {
     /// settle round ends (reused).
     woken: Vec<GroupId>,
     next_status: Mono,
+    /// Self-fence (1-voter engines): when the helper last sent anything,
+    /// the silence it allows (`ToEngine::KeepAlive`; 0 = no fence), and
+    /// whether the engine is fenced now.
+    helper_heard: Mono,
+    helper_silence_ms: u64,
+    fenced: bool,
     /// Peer messages received per sending node (trace counter).
     peer_rx: FastMap<NodeId, u64>,
     /// Counters since the last `take_stats`.
@@ -275,6 +281,9 @@ impl<E: NodeEngine> Node<E> {
             wake_all: false,
             woken: Vec::new(),
             next_status: Mono(0),
+            helper_heard: Mono(0),
+            helper_silence_ms: 0,
+            fenced: false,
             peer_rx: FastMap::default(),
             stats: NodeStats::default(),
             load: load_cfg.map(|cfg| Box::new(load::LoadGen::new(cfg, me, dc))),
@@ -438,6 +447,7 @@ impl<E: NodeEngine> Node<E> {
             disk: &mut self.disk,
             subs: &mut self.subs,
             sync_wanted: &mut self.sync_wanted,
+            fenced: self.fenced,
         };
         (env, &mut self.groups)
     }
@@ -537,9 +547,12 @@ impl<E: NodeEngine> Node<E> {
                 self.disk.fds.forget_all(&mut sink.out);
                 self.send_helper(FromEngine::Hello { node: self.cfg.node }, sink);
                 // The helper forgets queued work when its link breaks:
-                // announce unverified files and ask pending fetches again.
-                for m in self.uploads.resend() {
-                    self.send_helper(m, sink);
+                // announce unverified files and ask pending fetches again
+                // (a fenced engine does once its fence ends).
+                if !self.fenced {
+                    for m in self.uploads.resend() {
+                        self.send_helper(m, sink);
+                    }
                 }
                 while let Some(m) = self.helper_pending.pop_front() {
                     self.send_helper(m, sink);
@@ -794,6 +807,7 @@ impl<E: NodeEngine> Node<E> {
 
     fn periodic(&mut self, sink: &mut Sink<E>) {
         self.peers.tick(sink);
+        self.fence_if_silent(sink);
         if let Some(started) = self.load.as_ref().map(|l| l.started()) {
             let ready = started || self.load_ready();
             let serving: Vec<VShardId> = self.debug_active().into_iter().map(|(_, v)| v).collect();
@@ -928,7 +942,7 @@ impl<E: NodeEngine> Node<E> {
             Route::Invalid(why) => return Err(CoreError::Invalid(why.into())),
             // Nothing is served before the helper's first map: it first
             // drops the groups restored elsewhere (`Admin::DropGroup`).
-            _ if !self.routing.known() => return Err(CoreError::NotReady),
+            _ if !self.routing.known() || self.fenced => return Err(CoreError::NotReady),
             Route::Key(key) => key,
             Route::Group(group) => return if self.groups.contains_key(&group) { Ok(group) } else { Err(moved()) },
         };
@@ -992,6 +1006,11 @@ impl<E: NodeEngine> Node<E> {
     fn peer_msg(&mut self, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
         match msg {
             PeerMsg::Hello { .. } => {}
+            // Fenced: no delivery is taken (the source sends it again), and
+            // no stream or drain message is acted on.
+            PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
+            PeerMsg::Ack { .. } | PeerMsg::NotHere { .. } | PeerMsg::Resume { .. } | PeerMsg::Paused { .. } | PeerMsg::DrainQuery { .. } | PeerMsg::Drained { .. }
+                if self.fenced => {}
             PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => {
                 // Streams go group to group: the destination
@@ -1057,6 +1076,7 @@ impl<E: NodeEngine> Node<E> {
 
     fn control_frame(&mut self, frame: &[u8], sink: &mut Sink<E>) -> bool {
         let Ok(msg) = from_bytes::<ToEngine>(frame) else { return false };
+        self.helper_heard = sink.now;
         self.control(msg, sink);
         true
     }
@@ -1090,7 +1110,11 @@ impl<E: NodeEngine> Node<E> {
                     return;
                 }
                 self.map_changed(dc, epoch);
+                if dc == self.cfg.dc && self.fenced {
+                    self.end_fence(sink);
+                }
             }
+            ToEngine::KeepAlive { silence_ms } => self.helper_silence_ms = silence_ms,
             ToEngine::MapChanges { dc, epoch, entries } => {
                 if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
                     warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
@@ -1176,6 +1200,36 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
+    /// The self-fence of a 1-voter engine: its helper sent nothing for more
+    /// than the silence its keep-alives allow. Then the helper may be gone
+    /// from etcd and this engine's groups restored elsewhere (the planner
+    /// waits at least twice that long, see `docs/DESIGN.md`): it serves,
+    /// proposes and uploads nothing, and closes the helper's connection, so
+    /// only a new one (which drops restored groups before its map) ends
+    /// the fence. Engines of 3-voter groups never fence.
+    fn fence_if_silent(&mut self, sink: &mut Sink<E>) {
+        let silent_ms = sink.now.since(self.helper_heard) / 1_000_000;
+        if self.cfg.voters != Voters::ONE || self.fenced || self.helper_silence_ms == 0 || silent_ms <= self.helper_silence_ms {
+            return;
+        }
+        warn!(self.log, "helper silent: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
+        self.fenced = true;
+        if let Some(conn) = self.conns.control() {
+            self.close(conn, sink);
+        }
+    }
+
+    /// A fresh map of this DC ended the fence: serve again, and announce
+    /// the files held back.
+    fn end_fence(&mut self, sink: &mut Sink<E>) {
+        info!(self.log, "fence ended by a new map");
+        self.fenced = false;
+        self.dirty.insert_all();
+        for m in self.uploads.resend() {
+            self.send_helper(m, sink);
+        }
+    }
+
     /// A create or restore of group `id`, which is here already: done, or
     /// run again on a 1-voter member whose first write never landed
     /// (`Group::awaits_start`). False if the group is not here.
@@ -1235,6 +1289,10 @@ impl<E: NodeEngine> Node<E> {
     }
 
     fn send_helper(&mut self, msg: FromEngine, sink: &mut Sink<E>) {
+        // Fenced: uploads stay tracked, sent when the fence ends.
+        if self.fenced && matches!(msg, FromEngine::Upload { .. }) {
+            return;
+        }
         match self.conns.control() {
             Some(conn) => sink.send_with(conn, |out| {
                 framing::frame_value(&msg, out);
@@ -2368,6 +2426,22 @@ mod tests {
     // ----- periodic syncfs --------------------------
 
     /// A started periodic-mode engine; `nop` is an input that steps it.
+    /// Only 1-voter engines fence themselves, and only past the silence
+    /// their helper's keep-alive allows.
+    #[test]
+    fn only_lone_voter_engines_fence_themselves_past_the_bound() {
+        for voters in [Voters::THREE, Voters::ONE] {
+            let mut n = Node::new(EngineConfig { voters, ..config(1) }, 1);
+            run(&mut n, Input::Start);
+            n.control(ToEngine::KeepAlive { silence_ms: 1_000 }, &mut sink());
+            let at = |ms| Sink::new(Mono(0).plus_ms(ms), 0, 1_000_000);
+            n.fence_if_silent(&mut at(1_000));
+            assert!(!n.fenced, "{voters:?}: at the bound");
+            n.fence_if_silent(&mut at(1_001));
+            assert_eq!(n.fenced, voters == Voters::ONE, "{voters:?}: past it");
+        }
+    }
+
     fn periodic_node() -> Node {
         let mut n = Node::new(EngineConfig { sync_on_commit: false, ..config(1) }, 1);
         run(&mut n, Input::Start);

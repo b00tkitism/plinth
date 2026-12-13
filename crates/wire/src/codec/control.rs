@@ -58,6 +58,10 @@ impl Wire for ToEngine {
                 put_tag(out, 8);
                 node.encode(out);
             }
+            ToEngine::KeepAlive { silence_ms } => {
+                put_tag(out, 9);
+                silence_ms.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -92,6 +96,7 @@ impl Wire for ToEngine {
                 entries: r.vec("ToEngine.entries", MAP_ENTRIES_MAX)?,
             }),
             8 => Ok(ToEngine::PeerGone { node: NodeId::decode(r)? }),
+            9 => Ok(ToEngine::KeepAlive { silence_ms: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -485,5 +490,7 @@ mod tests {
             assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
             assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
         }
+        let keep = ToEngine::KeepAlive { silence_ms: 15_000 };
+        assert_eq!(from_bytes::<ToEngine>(&to_bytes(&keep)), Ok(keep));
     }
 }

@@ -650,7 +650,9 @@ impl<E: NodeEngine> Group<E> {
                 sink.wake = true;
             }
         }
-        self.drive_leader(env, sink);
+        if !env.fenced {
+            self.drive_leader(env, sink);
+        }
         // Async fetches raft started inside `&self` storage calls are only
         // issued by the next `&mut` log call with an output vector.
         let now = sink.now;
@@ -950,7 +952,7 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         hand_over_if_removed(raw);
-        if let Some(leader) = self.leader.as_mut() {
+        if let Some(leader) = self.leader.as_mut().filter(|_| !env.fenced) {
             leader.tick(raw, trim_due, env, sink);
         }
     }

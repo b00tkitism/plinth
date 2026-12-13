@@ -92,8 +92,10 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     }
     let keys = EtcdKeys::new(F::ETCD_ROOT);
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
+    let began = tokio::time::Instant::now();
     let lease = register(&etcd, &keys, &cfg).await.map_err(|e| e.to_string())?;
-    tokio::spawn(keep_registered(etcd.clone(), node_key(keys.helpers_prefix(), cfg.node), cfg.admin_addr.clone(), lease));
+    let (renewed_tx, renewed) = watch::channel(Some(began));
+    tokio::spawn(keep_registered(etcd.clone(), node_key(keys.helpers_prefix(), cfg.node), cfg.admin_addr.clone(), lease, renewed_tx));
     // This DC's view plus a read-only view of every other DC.
     let mut views = vec![(cfg.dc, plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1)))];
     for other in cfg.other_dcs.iter().filter(|o| o.id != cfg.dc) {
@@ -103,7 +105,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
 
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
-    tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone()));
+    let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed);
+    tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone(), fence));
 
     let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
     tokio::spawn(proto::serve(listener, events_tx.clone()));
@@ -160,35 +163,42 @@ async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Re
 }
 
 /// Keep the helper's entry `key` registered: renew its lease three times
-/// per lease life, forever.
-async fn keep_registered<K: Coord>(etcd: K, key: String, value: String, lease: i64) {
+/// per lease life, forever. `renewed` gets the start of each renewal that
+/// succeeded (the lease lives at least until then: `link::Fence`).
+async fn keep_registered<K: Coord>(etcd: K, key: String, value: String, lease: i64, renewed: watch::Sender<Option<tokio::time::Instant>>) {
     let mut lease = Some(lease);
     loop {
         tokio::time::sleep(Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3)).await;
-        lease = renew(&etcd, &key, &value, lease).await;
+        let began = tokio::time::Instant::now();
+        let (next, ok) = renew(&etcd, &key, &value, lease).await;
+        lease = next;
+        if ok {
+            renewed.send_replace(Some(began));
+        }
     }
 }
 
 /// One renewal of the registration; returns the lease to renew next time
-/// (`None`: register again next time). A lease that expired anyway (etcd
-/// unreachable too long) is granted again with the entry written again.
-async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -> Option<i64> {
+/// (`None`: register again next time) and whether the lease is known to
+/// live. A lease that expired anyway (etcd unreachable too long) is granted
+/// again with the entry written again.
+async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -> (Option<i64>, bool) {
     if let Some(id) = lease {
         match etcd.keep_alive(id).await {
-            Ok(true) => return Some(id),
+            Ok(true) => return (Some(id), true),
             Ok(false) => eprintln!("plinth-helper: registration lease expired; registering again"),
             // Not known to be gone: renewed next time.
             Err(e) => {
                 eprintln!("plinth-helper: renewing the registration: {e}");
-                return Some(id);
+                return (Some(id), false);
             }
         }
     }
     match etcd.put_leased(key, value, HELPER_LEASE_SECS).await {
-        Ok(id) => Some(id),
+        Ok(id) => (Some(id), true),
         Err(e) => {
             eprintln!("plinth-helper: registering: {e}");
-            None
+            (None, false)
         }
     }
 }
@@ -327,10 +337,10 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::MergeDone { group, result }).await;
                 });
             }
-            Action::RestoreBase { from, to } => {
+            Action::RestoreBase { from, to, replaces } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 tokio::spawn(async move {
-                    let result = restore::store_base(&stores, &cfg.data_dir, cfg.dc, from, to).await;
+                    let result = restore::store_base(&stores, &cfg.data_dir, cfg.dc, from, to, replaces).await;
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
@@ -462,17 +472,22 @@ mod tests {
     async fn a_lost_registration_is_written_again() {
         let c = MemCoord::new();
         let key = "/plinth/helpers/4";
-        let lease = renew(&c, key, "a:1", None).await.expect("registered");
-        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, Some(lease), "renewed");
-        // Unreachable: the same lease is tried again later.
+        let (lease, ok) = renew(&c, key, "a:1", None).await;
+        let lease = lease.expect("registered");
+        assert!(ok);
+        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, (Some(lease), true), "renewed");
+        // Unreachable: the same lease is tried again later, not known alive
+        // (no keep-alive to the engine counts on it).
         c.set_down(true);
-        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, Some(lease));
-        assert_eq!(renew(&c, key, "a:1", None).await, None);
+        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, (Some(lease), false));
+        assert_eq!(renew(&c, key, "a:1", None).await, (None, false));
         c.set_down(false);
         // Expired meanwhile: the entry is gone and is written again.
         c.expire_leases();
         assert_eq!(c.get(key).await.unwrap(), None);
-        let again = renew(&c, key, "a:1", Some(lease)).await.expect("registered again");
+        let (again, ok) = renew(&c, key, "a:1", Some(lease)).await;
+        let again = again.expect("registered again");
+        assert!(ok);
         assert_ne!(again, lease);
         assert_eq!(c.get(key).await.unwrap().as_deref(), Some("a:1"));
     }

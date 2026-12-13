@@ -587,3 +587,57 @@ fn a_drop_crashed_after_its_marker_is_done_on_the_next_start() {
     assert_eq!(c.step(0, Admin::DropGroup { group: G1 }), Ok(()));
     assert!(!c.w.nodes[0].should_exit());
 }
+
+/// A request on node `at`, run without answering the helpers: they stay
+/// silent.
+fn ask_silent(c: &mut Lone, at: usize, id: u64, request: Request) -> KvReply {
+    let client = c.w.connect_test(at, Listener::Client);
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id, request }));
+    let mut got = None;
+    let answered = c.w.run_until(10_000, |w| {
+        got = client_replies(w, client).into_iter().find(|(i, _)| *i == id).map(|(_, r)| r).or(got.take());
+        got.is_some()
+    });
+    assert!(answered, "no reply to {id}: {}", c.w.describe());
+    got.unwrap_or(KvReply::Err(CoreError::NotReady))
+}
+
+/// The self-fence: a lone voter whose helper sent nothing for longer than
+/// its keep-alive allows serves nothing and proposes nothing, not before
+/// that bound. A new helper connection's map ends the fence; one whose
+/// view has the group restored drops it first, so it never serves again.
+#[test]
+fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
+    let k = key(42);
+    let mut c = Lone::new(1, |cfg| EngineConfig { voters: Voters::ONE, ..cfg });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    let silent = |c: &mut Lone| {
+        c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        c.w.run_until(1_900, |_| false);
+        assert!(matches!(ask_silent(c, 0, 1, send(k, 1)), KvReply::Done { .. }), "fenced before the bound");
+        c.w.run_until(600, |_| false);
+        assert_eq!(ask_silent(c, 0, 2, send(k, 2)), KvReply::Err(CoreError::NotReady), "not fenced past the bound");
+    };
+    silent(&mut c);
+    let applied = c.status(0, G1).applied;
+    c.w.run_until(3_000, |_| false);
+    assert_eq!(c.status(0, G1).applied, applied, "a fenced engine proposes nothing");
+    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, from: LogIndex(1), max_bytes: 1 << 20 });
+    assert_eq!(ask_silent(&mut c, 0, 3, read_log), KvReply::Err(CoreError::NotReady));
+    // A new helper: its map ends the fence.
+    c.helpers[0] = c.connect_helper(0);
+    assert!(matches!(c.ask(0, 4, send(k, 3)), KvReply::Done { .. }));
+    // Fenced again, and restored elsewhere meanwhile: the new helper drops
+    // the group before its map.
+    silent(&mut c);
+    let h = c.w.connect_test(0, Listener::Control);
+    c.helpers[0] = h;
+    c.done.clear();
+    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
+    assert!(dropped, "{}", c.w.describe());
+    assert!(c.w.nodes[0].groups.get(&G1).is_none(), "never served again");
+}

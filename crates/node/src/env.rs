@@ -31,4 +31,7 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     /// Periodic mode: a log write completed that no syncfs issued since
     /// covers (`Node::start_syncfs`).
     pub sync_wanted: &'a mut bool,
+    /// The engine fenced itself (its helper went silent): leaders propose
+    /// nothing of their own.
+    pub fenced: bool,
 }

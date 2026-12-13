@@ -52,6 +52,9 @@ pub enum AdminRequest {
         from: GroupId,
         /// The new group.
         to: GroupId,
+        /// The new group of a claim this one replaces: its S3 objects are
+        /// deleted first.
+        replaces: Option<GroupId>,
     },
 }
 
@@ -107,10 +110,11 @@ impl Wire for AdminRequest {
                 key.encode(out);
                 base.encode(out);
             }
-            AdminRequest::RestoreBase { from, to } => {
+            AdminRequest::RestoreBase { from, to, replaces } => {
                 out.push(4);
                 from.encode(out);
                 to.encode(out);
+                replaces.encode(out);
             }
         }
     }
@@ -126,7 +130,7 @@ impl Wire for AdminRequest {
                 key: String::decode(r)?,
                 base: Option::<ObjectRef>::decode(r)?,
             }),
-            4 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)? }),
+            4 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -291,7 +295,8 @@ mod tests {
         round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3b".into(), base: None });
         let base = Some(ObjectRef { key: "move/v2/3b".into(), len: 9, crc: 7 });
         round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3d".into(), base });
-        round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5) });
+        round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
+        round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9) }));
         round(AdminRequest::Engine(Admin::DropGroup { group: GroupId(1) }));
     }

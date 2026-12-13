@@ -286,6 +286,10 @@ pub struct RestoreRecord {
     pub index: Option<LogIndex>,
     /// Every vshard is served by the new group.
     pub done: bool,
+    /// The new group of a claim this one replaced (it stored a base, then
+    /// stopped before its fence): its S3 objects are deleted and its id
+    /// released with this claim's base.
+    pub replaces: Option<GroupId>,
 }
 
 /// Value of a restore record: `to=5;node=4;voter=1;at=1700000000000[;index=42][;done=1]`.
@@ -297,13 +301,16 @@ pub fn restore_value(r: &RestoreRecord) -> String {
     if r.done {
         s.push_str(";done=1");
     }
+    if let Some(g) = r.replaces {
+        s.push_str(&format!(";replaces={}", g.0));
+    }
     s
 }
 
 /// Parse a restore record; unknown or missing fields refuse it.
 pub fn parse_restore_value(value: &str) -> Option<RestoreRecord> {
     let (mut to, mut node, mut voter, mut at_ms) = (None, None, None, None);
-    let (mut index, mut done) = (None, false);
+    let (mut index, mut done, mut replaces) = (None, false, None);
     for part in value.split(';') {
         let (name, v) = part.split_once('=')?;
         match name {
@@ -313,10 +320,11 @@ pub fn parse_restore_value(value: &str) -> Option<RestoreRecord> {
             "at" => at_ms = Some(v.parse().ok()?),
             "index" => index = Some(LogIndex(v.parse().ok()?)),
             "done" if v == "1" => done = true,
+            "replaces" => replaces = Some(GroupId(v.parse().ok()?)),
             _ => return None,
         }
     }
-    Some(RestoreRecord { to: to?, node: node?, voter: voter?, at_ms: at_ms?, index, done })
+    Some(RestoreRecord { to: to?, node: node?, voter: voter?, at_ms: at_ms?, index, done, replaces })
 }
 
 /// A move in progress, written before the first step so a new mover can
@@ -435,7 +443,7 @@ mod tests {
         assert_eq!(group_value(&gone), "voters=;learners=;restored=5");
         assert_eq!(parse_group_value(&group_value(&gone)), Some(gone));
         assert_eq!(parse_group_value("voters=;restored=x"), None);
-        let mut r = RestoreRecord { to: GroupId(5), node: NodeId(4), voter: NodeId(1), at_ms: 9, index: None, done: false };
+        let mut r = RestoreRecord { to: GroupId(5), node: NodeId(4), voter: NodeId(1), at_ms: 9, index: None, done: false, replaces: None };
         assert_eq!(restore_value(&r), "to=5;node=4;voter=1;at=9");
         assert_eq!(parse_restore_value(&restore_value(&r)), Some(r.clone()));
         r.index = Some(LogIndex(42));

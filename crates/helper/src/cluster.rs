@@ -32,9 +32,10 @@ pub trait Cluster: Send + Sync {
     ) -> impl Future<Output = Result<ObjectRef, String>> + Send;
     // CONTRACT: added (restore of 1-voter groups).
     /// On one node's helper: store the base of group `to` restored from
-    /// group `from`'s newest snapshot in S3, and return its index
+    /// group `from`'s newest snapshot in S3, after deleting the objects of
+    /// the new group `replaces` of a replaced claim, and return its index
     /// (`restore::store_base`).
-    fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId) -> impl Future<Output = Result<LogIndex, String>> + Send;
+    fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> impl Future<Output = Result<LogIndex, String>> + Send;
     /// One node's group status.
     fn status_of(&self, node: NodeId) -> impl Future<Output = Result<Vec<GroupStatus>, String>> + Send;
     /// Voters of a group per the DC's etcd.
@@ -89,8 +90,8 @@ impl Cluster for HelperCluster {
         }
     }
 
-    async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
-        match proto::call(&self.addr(node)?, &AdminRequest::RestoreBase { from, to }, self.timeout).await? {
+    async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
+        match proto::call(&self.addr(node)?, &AdminRequest::RestoreBase { from, to, replaces }, self.timeout).await? {
             AdminReply::Restored(r) => r,
             AdminReply::Done(Err(e)) => Err(e),
             other => Err(format!("unexpected reply {other:?}")),
@@ -234,6 +235,8 @@ pub(crate) mod fake {
         pub bases: Mutex<Vec<(NodeId, GroupId, GroupId)>>,
         /// Engines asked for their status, in order.
         pub asked: Mutex<Vec<NodeId>>,
+        /// The replaced claims' new groups whose S3 objects were deleted.
+        pub replaced: Mutex<Vec<GroupId>>,
     }
 
     impl FakeCluster {
@@ -298,8 +301,9 @@ pub(crate) mod fake {
             Ok(export_object(&key))
         }
 
-        async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
+        async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
             let index = *self.snapshots.get(&from).ok_or("no snapshot")?;
+            lock(&self.replaced).extend(replaces);
             lock(&self.bases).push((node, from, to));
             Ok(index)
         }

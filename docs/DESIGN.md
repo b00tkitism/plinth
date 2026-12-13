@@ -240,9 +240,20 @@ count in the planner):
    (G's files stay, for an operator) and exits to close G's files, and
    later starts never start G. The helper also passes on no upload of G.
    A voter seen again before the fence ends the restore. When G is due
-   again, a claim that stored nothing is renewed (a gone engine replaced);
-   one with a base is replaced by a new claim, so the base is G's newest
-   snapshot (the old G2 id stays reserved).
+   again, a claim that stored nothing is renewed (its time and voter, and
+   a gone engine replaced); one with a base is replaced by a new claim, so
+   the base is G's newest snapshot. The new claim names the old one's G2:
+   with its own base it deletes that G2's base and side part from S3 and
+   releases its id (removes its member-less record).
+   After the fence the new group's engine stays the record's: if it is
+   gone, the restore stops with the alarm `restore of group G as group G2
+   is stuck` each round (two engines must never start G2). The operator
+   brings that engine back, and the restore goes on. If it is lost for
+   good: check that it never started G2 (no `RestoreGroup` answered in its
+   log, or its disk is gone), then set the engine in both records with
+   etcdctl, `restores/<G>` (`node=M`) and G2's group record (`voters=M`),
+   M an engine with a helper. The next round starts G2 on M from its base
+   in S3.
 4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
    snapshot marker at S and a commit there, as a learner's log holds
    after the leader sent it a snapshot. The leader then fetches G2's base
@@ -253,6 +264,25 @@ count in the planner):
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
    alarm.
+
+**Self-fence.** The detector sees a helper's registration missing, not
+its engine: a live engine whose helper died, hung or lost etcd would keep
+serving G on its old map while G2 is restored. So a 1-voter engine fences
+itself. Its helper's link sends `KeepAlive { silence_ms }` every second,
+but only while its registration was renewed within `restore_after_ms` / 4
+(R/4); `silence_ms` is R/2. An engine that heard nothing from its helper
+for more than `silence_ms` (checked every engine tick) serves nothing
+(`NotReady`, for every request), proposes nothing (no leader timers, no
+deliveries taken), uploads nothing (kept for later) and closes the
+helper's connection. Only a new connection's map ends the fence, and that
+connection drops restored groups first. The bound: the registration lease
+lives at least until its last renewal began (time c), so the detector
+sees it missing from c at the earliest and restores from c + R. The last
+keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
+tick. R/4 is left for clock drift between the machines, the keep-alive
+period and local delays. The helper refuses `restore_after_ms` below
+20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
+3-voter groups never fence.
 
 Units' warm and cold references name the group that wrote the file
 (`WarmRef::group`, `FileId::group`), so G2 reads G's segments and block

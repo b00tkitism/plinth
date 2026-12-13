@@ -158,9 +158,10 @@ pub async fn run(
     mut views: watch::Receiver<Arc<Views>>,
     mut outgoing: mpsc::Receiver<ToEngine>,
     events: mpsc::Sender<CoreEvent>,
+    fence: Fence,
 ) {
     loop {
-        let r = session(&addr, node, &mut views, &mut outgoing, &events).await;
+        let r = session(&addr, node, &mut views, &mut outgoing, &events, &fence).await;
         if events.send(CoreEvent::EngineDown).await.is_err() {
             return;
         }
@@ -168,6 +169,40 @@ pub async fn run(
             eprintln!("plinth-helper: engine link: {e}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// How often the link sends `ToEngine::KeepAlive`.
+pub const KEEPALIVE_MS: u64 = 1_000;
+
+/// The self-fence of 1-voter engines (`ToEngine::KeepAlive`). The planner
+/// restores a group once its voter's helper has been missing from etcd for
+/// `restore_after_ms` (R). The link sends keep-alives only while its
+/// registration was renewed within `fresh_ms` = R/4, and the engine fences
+/// itself after `silence_ms` = R/2 without one. The registration lease
+/// cannot expire before its last renewal began, so the engine is fenced
+/// at most 3R/4 after it, before any restore starts; R/4 is left for
+/// clock drift, the 1 s keep-alive period, its tick and local delays.
+#[derive(Clone, Debug)]
+pub struct Fence {
+    /// The silence the engine allows (0: keep-alives are not sent).
+    pub silence_ms: u64,
+    /// The newest renewal a keep-alive needs.
+    pub fresh_ms: u64,
+    /// When the last successful renewal of the registration began.
+    pub renewed: watch::Receiver<Option<tokio::time::Instant>>,
+}
+
+impl Fence {
+    /// The bounds for `restore_after_ms` (0: restores off, no fence).
+    pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>) -> Self {
+        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed }
+    }
+
+    /// The keep-alive to send now, if any.
+    fn keep_alive(&self) -> Option<ToEngine> {
+        let fresh = (*self.renewed.borrow()).is_some_and(|at| at.elapsed() < Duration::from_millis(self.fresh_ms));
+        (self.silence_ms > 0 && fresh).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
     }
 }
 
@@ -197,6 +232,7 @@ async fn session(
     views: &mut watch::Receiver<Arc<Views>>,
     outgoing: &mut mpsc::Receiver<ToEngine>,
     events: &mpsc::Sender<CoreEvent>,
+    fence: &Fence,
 ) -> Result<(), String> {
     let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = s.set_nodelay(true);
@@ -223,8 +259,14 @@ async fn session(
     for m in &sent.diff(&current) {
         write(&mut s, m).await?;
     }
+    let mut keep = tokio::time::interval(Duration::from_millis(KEEPALIVE_MS));
     loop {
         tokio::select! {
+            _ = keep.tick() => {
+                if let Some(m) = fence.keep_alive() {
+                    write(&mut s, &m).await?;
+                }
+            }
             r = read(&mut s, &mut frames, &mut buf) => match r? {
                 Some(msg) if !passed_on(&msg, &current) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
                 Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
@@ -385,6 +427,22 @@ mod tests {
         s.write_all(&out).await.unwrap();
     }
 
+    /// Keep-alives go only while the registration was renewed within
+    /// `fresh_ms`, and never with restores off.
+    #[tokio::test]
+    async fn keep_alives_need_a_fresh_renewal() {
+        let (tx, rx) = watch::channel(None);
+        let fence = Fence::for_restores(30_000, rx);
+        assert_eq!((fence.silence_ms, fence.fresh_ms), (15_000, 7_500));
+        assert_eq!(fence.keep_alive(), None, "never renewed");
+        tx.send_replace(Some(tokio::time::Instant::now()));
+        assert_eq!(fence.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
+        tx.send_replace(tokio::time::Instant::now().checked_sub(Duration::from_millis(7_500)));
+        assert_eq!(fence.keep_alive(), None, "renewed too long ago");
+        let off = Fence::for_restores(0, watch::channel(Some(tokio::time::Instant::now())).1);
+        assert_eq!(off.keep_alive(), None, "restores off");
+    }
+
     #[tokio::test]
     async fn link_sends_state_forwards_and_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -393,7 +451,7 @@ mod tests {
         let (view_tx, view_rx) = watch::channel(Arc::new(Views::new()));
         let (out_tx, out_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx));
+        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1)));
 
         // A wrong node id is refused.
         let (mut s, _) = listener.accept().await.unwrap();

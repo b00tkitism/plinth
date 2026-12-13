@@ -187,6 +187,9 @@ pub enum Action {
         from: GroupId,
         /// The new group.
         to: GroupId,
+        /// The new group of a claim this one replaces: its S3 objects are
+        /// deleted first.
+        replaces: Option<GroupId>,
     },
     /// Delete the side parts of `group` in store `store` that the part
     /// at `index` (log time `time`), just verified there, makes old
@@ -654,14 +657,14 @@ impl Core {
             AdminRequest::Export { group, unit, key } => self.export(Admin::Export { group, unit }, key, reply),
             AdminRequest::ExportLive { group, unit, key, base } => self.export(Admin::ExportLive { group, unit, base }, key, reply),
             // One job per restore; a repeat while it runs waits for it.
-            AdminRequest::RestoreBase { from, to } => {
+            AdminRequest::RestoreBase { from, to, replaces } => {
                 let running = self.restore_waiters.iter().any(|(job, _)| *job == (from, to));
                 self.restore_waiters.retain(|(_, r)| !r.is_closed());
                 self.restore_waiters.push(((from, to), reply));
                 if running {
                     vec![]
                 } else {
-                    vec![Action::RestoreBase { from, to }]
+                    vec![Action::RestoreBase { from, to, replaces }]
                 }
             }
         }
@@ -837,12 +840,12 @@ mod tests {
     #[test]
     fn restore_base_runs_one_job_and_answers_every_caller() {
         let mut c = core();
-        let req = AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(3) };
+        let req = AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(3), replaces: None };
         let (a, mut first) = call(&mut c, req.clone());
-        assert_eq!(a, vec![Action::RestoreBase { from: GroupId(1), to: GroupId(3) }]);
+        assert_eq!(a, vec![Action::RestoreBase { from: GroupId(1), to: GroupId(3), replaces: None }]);
         let (a, mut second) = call(&mut c, req);
         assert!(a.is_empty(), "the running job serves the repeat");
-        let (a, mut other) = call(&mut c, AdminRequest::RestoreBase { from: GroupId(2), to: GroupId(4) });
+        let (a, mut other) = call(&mut c, AdminRequest::RestoreBase { from: GroupId(2), to: GroupId(4), replaces: None });
         assert_eq!(a.len(), 1);
         c.handle(CoreEvent::RestoreBaseDone { from: GroupId(1), to: GroupId(3), result: Ok(LogIndex(40)) });
         assert_eq!(first.try_recv(), Ok(AdminReply::Restored(Ok(LogIndex(40)))));
