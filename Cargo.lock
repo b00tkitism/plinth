@@ -1994,7 +1994,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plinth-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32c",
  "foldhash",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-directory"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "arc-swap",
  "etcd-client",
@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-helper"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-kvtest"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "plinth-core",
  "plinth-state",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-log"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32c",
  "plinth-core",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-node"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32c",
  "hdrhistogram",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-runtime"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "io-uring",
  "libc",
@@ -2086,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-sim"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32c",
  "plinth-core",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-simrun"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "plinth-kvtest",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-state"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32c",
  "plinth-core",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-wire"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32c",
  "plinth-core",
