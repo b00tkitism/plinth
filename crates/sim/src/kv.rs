@@ -459,6 +459,30 @@ mod tests {
         }
     }
 
+    /// Both levels of the RAM cache with one voter per group, in both sync
+    /// modes, with moves and faults, every clean unit dropped after each
+    /// event: the same checkers pass (a lone voter's power loss may take
+    /// only its sync window) and every step found its unit in RAM.
+    #[test]
+    fn kv_with_units_out_of_ram_runs_clean_with_one_voter() {
+        fn run<E: plinth_node::NodeEngine>(seed: u64, sync: bool) {
+            let voters = plinth_core::config::Voters::ONE;
+            let cfg = SimConfig { seed, moves: true, faults: true, evict_stress: true, sync_on_commit: Some(sync), voters, ..SimConfig::default() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<E>::new);
+            let mode = <E::Unit as plinth_state::store::Unit>::EVICT;
+            assert!(r.violations.is_empty(), "seed {seed} sync {sync} {mode:?}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
+            let (loads, violations) = r.cache;
+            assert_eq!(violations, 0, "seed {seed} sync {sync} {mode:?}: a step met a unit out of RAM");
+            assert!(loads > 0, "seed {seed} sync {sync} {mode:?}: no unit was read back");
+        }
+        for seed in 1..=6 {
+            for sync in [true, false] {
+                run::<plinth_kvtest::KvCache>(seed, sync);
+                run::<plinth_kvtest::KvIndexed>(seed, sync);
+            }
+        }
+    }
+
     /// A run of kvtest in probe mode (`PATHS`), every clean unit dropped
     /// after each event: no step of those paths met a unit out of RAM.
     fn probe_run<const PER_KEY: bool, const PATHS: u8>(seed: u64) {
