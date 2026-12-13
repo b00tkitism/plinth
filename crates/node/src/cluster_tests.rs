@@ -835,34 +835,133 @@ fn a_partial_segment_left_by_a_crash_is_removed_before_serving() {
 /// `queue`; reads still run.
 #[test]
 fn a_standing_write_queue_refuses_a_share_of_writes_but_not_reads() {
-    // A lone write waits the whole 400 ms batch close; one that joins an
-    // open batch late waits less. The budget lets a 400 ms batch through.
-    let tune = Tune { batch_close_us: 400_000, admission_target_ms: 1, admission_interval_ms: 10_000, admission_budget_ms: 1_000, ..Tune::default() };
+    // A lone write on an idle leader goes at once; one decoded behind a
+    // batch in flight waits the whole 400 ms batch close. The budget lets
+    // a 400 ms batch through.
+    let tune = Tune { batch_close_us: CLOSE_US, admission_target_ms: 1, admission_interval_ms: 10_000, admission_budget_ms: 1_000, ..Tune::default() };
     let (mut w, helpers, l) = serving_cluster_with(tune);
     let key = key(42);
     activate(&mut w, helpers[l], key);
     let client = w.connect_test(l, Listener::Client);
-    // The first write opens a 10 s interval and a batch; the second joins
-    // that batch at least 150 ms later and waits at most 250 ms: the base.
-    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: send(key, 1) }));
-    w.run_until(150, |_| false);
-    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
-    // In the next interval a lone write waits 400 ms, 150 ms over the base.
+    // The first write opens a 10 s interval and waits no batch close: the
+    // base.
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    // In the next interval the only client write is decoded right behind a
+    // batch in flight (an activation, not a client write) and waits 400 ms,
+    // 400 ms over the base.
     w.run_until(10_500, |_| false);
-    assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }));
+    let other = (1..).map(plinth_kvtest::key).find(|k| k.vshard() != key.vshard()).expect("a key of another vshard");
+    let unit = MoveUnit::VShard(other.vshard());
+    w.control(helpers[l], &ToEngine::Admin(Admin::Activate { group: GROUP, unit, epoch: 1 }));
+    let start = w.now;
+    write_together(&mut w, client, key, &[2]);
+    let waits = waits_ms(&mut w, client, start, &[2]);
+    assert!(waits[0] >= CLOSE_US / 1_000, "the write behind the activation waited only {} ms", waits[0]);
     // Past that interval's end, within the next one (timers fire at least
     // every second here): the share is 1/16.
     w.run_until(10_500, |_| false);
-    for n in 4..19 {
+    for n in 3..18 {
         assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "write {}", n);
     }
     // The hint is the interval, at most 1 s.
-    assert_eq!(ask(&mut w, client, 19, send(key, 19)), KvReply::Err(CoreError::RetryLater { ms: 1_000 }));
+    assert_eq!(ask(&mut w, client, 18, send(key, 18)), KvReply::Err(CoreError::RetryLater { ms: 1_000 }));
     let read = history(key);
-    assert_eq!(history_len(&ask(&mut w, client, 20, read)), 18, "the refused send never ran");
+    assert_eq!(history_len(&ask(&mut w, client, 19, read)), 17, "the refused send never ran");
     let lines = w.nodes[l].take_stats();
     assert!(lines.iter().any(|line| line.contains("queue=1")), "{:?}", lines);
     assert!(lines[0].contains("gate share 1/16"), "{:?}", lines[0]);
+}
+
+/// The close time of the group commit tests: far above anything else a
+/// write waits for here (the network and disks are instant).
+const CLOSE_US: u64 = 400_000;
+
+/// A serving cluster with a 400 ms batch close and `close_bytes`, a key
+/// written once (no write in flight after it) and a client on the leader.
+fn idle_writer(close_bytes: usize) -> (World, u64, Key) {
+    let tune = Tune { batch_close_us: CLOSE_US, batch_close_bytes: close_bytes, admission_budget_ms: 10_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    (w, client, key)
+}
+
+/// Writes `ids` of `key` in one input (one read of the socket), so the
+/// leader decodes them in one step.
+fn write_together(w: &mut World, client: u64, key: Key, ids: &[u64]) {
+    let conn = node_conn(w, client);
+    let i = w.links.keys().find(|(_, c)| *c == conn.0).map(|(i, _)| *i).expect("the client's node");
+    let mut data = Vec::new();
+    for &id in ids {
+        frame_into(&to_bytes(&ClientFrame::Request { id, request: send(key, id) }), &mut data);
+    }
+    w.queue.push_back((i, Input::Received { conn, data }));
+}
+
+/// Runs until every one of `ids` is answered `Done`; each one's wait in
+/// ms from `start`, in the order of `ids`.
+fn waits_ms(w: &mut World, client: u64, start: Mono, ids: &[u64]) -> Vec<u64> {
+    let mut at: BTreeMap<u64, u64> = BTreeMap::new();
+    let done = w.run_until(5_000, |w| {
+        for (id, r) in client_replies(w, client) {
+            assert!(matches!(r, KvReply::Done { .. }), "write {}: {:?}", id, r);
+            at.insert(id, w.now.since(start) / 1_000_000);
+        }
+        ids.iter().all(|id| at.contains_key(id))
+    });
+    assert!(done, "writes {:?} unanswered, answered {:?}: {}", ids, at, w.describe());
+    ids.iter().map(|id| at[id]).collect()
+}
+
+/// An idle leader (no batch of its own proposed and not yet applied)
+/// closes the batch a lone write opens at once: the write does not wait
+/// the close time for company.
+#[test]
+fn an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer() {
+    let (mut w, client, key) = idle_writer(1 << 20);
+    let start = w.now;
+    write_together(&mut w, client, key, &[2]);
+    let waits = waits_ms(&mut w, client, start, &[2]);
+    assert!(waits[0] < 100, "a lone write on an idle leader waited {} ms", waits[0]);
+}
+
+/// While the first write's batch is in flight, the writes behind it batch
+/// as before: one decoded after it waits for the close timer, and one
+/// that fills the open batch closes it at once by size.
+#[test]
+fn while_a_batch_is_in_flight_new_writes_batch_and_close_by_timer_or_size() {
+    // By timer: write 2 goes at once, write 3 opens the next batch and
+    // waits for its close time.
+    let (mut w, client, key) = idle_writer(1 << 20);
+    let start = w.now;
+    write_together(&mut w, client, key, &[2, 3]);
+    let waits = waits_ms(&mut w, client, start, &[2, 3]);
+    assert!(waits[0] < 100, "the first write waited {} ms", waits[0]);
+    assert!(waits[1] >= CLOSE_US / 1_000, "the write behind it waited only {} ms", waits[1]);
+    // By size: two commands fill a batch. Write 2 goes at once, 3 opens
+    // the next batch and 4 fills it.
+    let (mut w, client, key) = idle_writer(2 * std::mem::size_of::<plinth_kvtest::KvCmd>());
+    let start = w.now;
+    write_together(&mut w, client, key, &[2, 3, 4]);
+    let waits = waits_ms(&mut w, client, start, &[2, 3, 4]);
+    assert!(waits.iter().all(|&ms| ms < 100), "waits {:?} ms: a full batch waited for its timer", waits);
+}
+
+/// Once the batch in flight has applied, the group is idle again: the
+/// next lone write goes at once, as the first one did.
+#[test]
+fn after_the_batch_in_flight_applies_the_next_lone_write_goes_at_once() {
+    let (mut w, client, key) = idle_writer(1 << 20);
+    let start = w.now;
+    write_together(&mut w, client, key, &[2, 3]);
+    let waits = waits_ms(&mut w, client, start, &[2, 3]);
+    assert!(waits[1] >= CLOSE_US / 1_000, "the write behind the first waited only {} ms", waits[1]);
+    let start = w.now;
+    write_together(&mut w, client, key, &[4]);
+    let waits = waits_ms(&mut w, client, start, &[4]);
+    assert!(waits[0] < 100, "a lone write after the batch applied waited {} ms", waits[0]);
 }
 
 /// Item 30 bench (10 s snapshots, -17 %): uploads that lagged one interval

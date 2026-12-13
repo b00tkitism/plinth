@@ -1,6 +1,7 @@
 //! Group commit on the leader: commands are collected into one
 //! batch that closes after `batch_close_us` or `batch_close_bytes`, then the
-//! whole batch is one Raft entry.
+//! whole batch is one Raft entry. The leader closes a batch at once when it
+//! opens on an idle group (nothing of its own in flight).
 
 use crate::sink::Waiter;
 use plinth_core::cmd::Batch;
@@ -14,7 +15,8 @@ pub(crate) const BATCH_CMDS_MAX: usize = 16_384;
 /// What `push` did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Push {
-    /// First command of a new batch: arm the close timer.
+    /// First command of a new batch: the leader closes it at once if its
+    /// group is idle, else arms the close timer.
     Opened,
     /// Added to the open batch.
     Added,

@@ -236,6 +236,11 @@ impl<T> Proposed<T> {
         }
     }
 
+    /// True if none is held: every entry we proposed has applied.
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     /// The oldest one.
     fn oldest(&self) -> Option<&T> {
         self.queue.front().map(|(_, t)| t)
@@ -1270,9 +1275,14 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Add one command to the open batch.
+    /// Add one command to the open batch. A batch opened while the group
+    /// is idle (no batch of ours proposed and not yet applied) closes at
+    /// once: nothing is in flight for it to wait behind, so a lone write
+    /// does not wait `batch_close_us` for company. While one is in flight
+    /// the batch collects behind it and closes by its timer or its size.
     fn propose(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match self.batcher.push(cmd, waiter) {
+            Push::Opened if self.pending.is_empty() => self.close_batch(raw, env, sink),
             Push::Opened => {
                 let token = sink.token(tag::TIMER, self.group);
                 self.batcher.set_timer(token.seq);
@@ -1673,9 +1683,10 @@ impl<E: NodeEngine> Leader<E> {
     /// and its entries would wait for ever). An older one changes nothing
     /// here: the source resends after its timeout, in our epoch once the
     /// start applied. A start still due opens a batch now, so an idle
-    /// leader does not wait for client traffic to start it (`close_batch`
-    /// still puts one in front; the second start of an epoch changes
-    /// nothing, and `epoch_due` stays until a batch is taken by raft).
+    /// leader does not wait for client traffic to start it (an idle group
+    /// proposes that batch at once; `close_batch` still puts one in front,
+    /// the second start of an epoch changes nothing, and `epoch_due` stays
+    /// until a batch is taken by raft).
     fn source_epoch(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> u64 {
         if let Some(epoch) = self.epoch_due.filter(|_| self.batcher.is_empty()) {
             let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch }));

@@ -89,7 +89,10 @@ zeroed and synced before new appends; a bad record anywhere earlier is fatal.
 
 A log entry is one batch of commands. The leader closes a batch after
 `batch_close_us` (200 µs) or `batch_close_bytes` (1 MiB), whichever comes
-first. All file work of a log goes through one sequential queue, and records
+first. A batch that opens while the group is idle, with no batch of the
+leader's proposed and not yet applied, closes at once: a lone write at light
+load does not wait for company. Under load a batch is always in flight, so new
+commands collect behind it and close by time or size as before. All file work of a log goes through one sequential queue, and records
 that become ready while a step runs are written together and share one sync:
 group commit falls out of that.
 

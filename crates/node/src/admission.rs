@@ -117,7 +117,8 @@ const BASE_INTERVALS: usize = 100;
 /// Engine-wide standing-queue control for client writes,
 /// CoDel-style: per interval it keeps the least decoded->applied time of
 /// the client writes that completed in it. A write waits at least the
-/// service time (batch close, fsync, quorum round) even with no queue, so
+/// service time (fsync, quorum round, and the batch close when it lands
+/// behind a batch in flight) even with no queue, so
 /// the gate subtracts the base, the least wait of the last
 /// `BASE_INTERVALS` intervals. If even the fastest write of the
 /// interval waited more than the target above the base, the queue is

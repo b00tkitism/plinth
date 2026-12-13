@@ -128,9 +128,13 @@ fn default_periodic_sync_ms() -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tune {
-    /// Batch closes after this many microseconds...
+    /// A batch closes after this many microseconds, or at
+    /// `batch_close_bytes`. A batch that opens while the leader has none of
+    /// its own in flight (proposed and not yet applied) closes at once and
+    /// does not wait this long; one that opens behind a batch in flight
+    /// waits for this time or the size.
     pub batch_close_us: u64,
-    /// ...or this many bytes.
+    /// A batch closes at this many bytes, or after `batch_close_us`.
     pub batch_close_bytes: usize,
     /// Log segment file size.
     pub log_segment_bytes: u64,
