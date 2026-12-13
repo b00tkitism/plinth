@@ -30,9 +30,7 @@ impl<M: KvMode> C<M> {
     fn new() -> Self {
         let mut c = C { s: StateOf::<M>::new(G, DC, &Tune::default()), index: 0, disk: BTreeMap::new(), whole: Vec::new() };
         c.s.sh.units.set_cache_budget(1);
-        let mut vs: Vec<VShardId> = (1..=KEYS).map(|i| key(i).vshard()).collect();
-        vs.sort();
-        vs.dedup();
+        let vs = vshards();
         let cmds: Vec<KvCmd> = vs.iter().map(|v| KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(*v), epoch: 1 }))).collect();
         c.apply(cmds);
         c.s.set_map(MapEpoch(1), &vs);
@@ -87,7 +85,8 @@ impl<M: KvMode> C<M> {
         self.s.snapshot_begin().unwrap();
         let file = SnapFileId { index: self.s.applied(), base: false };
         let mut f = Vec::new();
-        loop {
+        for turn in 0.. {
+            assert!(turn < 1_000_000, "{:?}: the snapshot never ends", M::EVICT);
             if let Some(r) = self.s.snapshot_read() {
                 let bytes = self.read(&r);
                 self.s.snapshot_feed(&r, &bytes).unwrap();
@@ -111,7 +110,9 @@ impl<M: KvMode> C<M> {
     /// cache, oldest first otherwise.
     fn restore(&self) -> Self {
         let start = *self.whole.last().unwrap();
-        let mut chain: Vec<SnapFileId> = self.disk.keys().copied().filter(|f| f.index >= start.index).collect();
+        // A cache reads newest first and stops at the chain's whole start:
+        // older files fed after it must change nothing.
+        let mut chain: Vec<SnapFileId> = self.disk.keys().copied().filter(|f| M::EVICT != Evict::Off || f.index >= start.index).collect();
         let mut s = StateOf::<M>::new(G, DC, &Tune::default());
         s.sh.units.set_cache_budget(1);
         if M::EVICT != Evict::Off {
@@ -127,9 +128,18 @@ impl<M: KvMode> C<M> {
         }
         let newest = self.disk.keys().next_back().unwrap().index;
         s.restore_finish(newest).unwrap();
+        s.set_map(MapEpoch(1), &vshards());
         s.sh.units.evict_all_clean();
         C { s, index: newest.0, disk: self.disk.clone(), whole: self.whole.clone() }
     }
+}
+
+/// The vshards of the test's keys.
+fn vshards() -> Vec<VShardId> {
+    let mut vs: Vec<VShardId> = (1..=KEYS).map(|i| key(i).vshard()).collect();
+    vs.sort();
+    vs.dedup();
+    vs
 }
 
 /// Key and tombstone records of a snapshot file.
@@ -160,6 +170,16 @@ impl Rng {
     }
 }
 
+/// Freeze and release key `id` (its unit is removed: a tombstone in the
+/// next snapshot) at move epoch `epoch`.
+fn release(id: u64, epoch: u64) -> Vec<KvCmd> {
+    let unit = MoveUnit::Key(key(id));
+    vec![
+        KvCmd::Core(CoreCmd::Move(MoveCmd::Freeze { unit, epoch })),
+        KvCmd::Core(CoreCmd::Move(MoveCmd::Release { unit, home: DcId(2), epoch })),
+    ]
+}
+
 fn random_batch(rng: &mut Rng) -> Vec<KvCmd> {
     (0..1 + rng.next() % 4)
         .map(|_| {
@@ -177,9 +197,12 @@ fn differential<M: KvMode>(seed: u64) {
     let mut rng = Rng(seed);
     let mut off = C::<Ram>::new();
     let mut c = C::<M>::new();
+    let mut released = 0;
     for step in 0..600 {
-        let cmds = random_batch(&mut rng);
-        assert_eq!(off.apply(cmds.clone()), c.apply(cmds), "seed {seed} step {step} {:?}", M::EVICT);
+        let cmds = if step % 97 == 50 { release(1 + rng.next() % KEYS, 1 + step) } else { random_batch(&mut rng) };
+        let replies = off.apply(cmds.clone());
+        released += usize::from(replies.len() == 2 && replies.iter().all(|r| matches!(r, KvReply::Done { .. })));
+        assert_eq!(replies, c.apply(cmds), "seed {seed} step {step} {:?}", M::EVICT);
         if step % 40 == 39 {
             let whole = step % 200 == 199;
             off.snapshot(whole);
@@ -196,9 +219,14 @@ fn differential<M: KvMode>(seed: u64) {
     let last = |c: &BTreeMap<SnapFileId, Vec<u8>>| records(c.values().next_back().unwrap());
     assert_eq!(last(&off.disk), last(&c.disk), "seed {seed}: whole snapshots differ");
     // A new leader restored from the files (a whole one and a delta
-    // after it) reads the same.
+    // after it, with a tombstone of a key in the whole one) reads the same.
     let cmds = random_batch(&mut rng);
     assert_eq!(off.apply(cmds.clone()), c.apply(cmds));
+    let gone = (1..=KEYS).find(|id| matches!(off.get(*id), KvReply::Value { version, .. } if version > 0)).unwrap();
+    let cmds = release(gone, 10_000);
+    let replies = off.apply(cmds.clone());
+    assert!(replies.iter().all(|r| matches!(r, KvReply::Done { .. })), "{replies:?}");
+    assert_eq!(replies, c.apply(cmds));
     off.snapshot(false);
     c.snapshot(false);
     let mut off2 = off.restore();
@@ -210,6 +238,7 @@ fn differential<M: KvMode>(seed: u64) {
     }
     assert_eq!(c2.s.sh.units.cache_violations(), 0);
     assert!(c.s.sh.units.cache_counts().0 > 0, "units were read back");
+    assert!(released > 0, "seed {seed}: some key was released");
 }
 
 #[test]

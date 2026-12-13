@@ -51,7 +51,8 @@ fn snapshot<U: Unit>(s: &mut Units<U>, disk: &mut Disk, index: u64, whole: bool)
     }
     let mut f = Vec::new();
     put_record(&mut f, b"header and global");
-    loop {
+    for turn in 0.. {
+        assert!(turn < 1_000_000, "the snapshot never ends");
         let next = if s.whole_active() {
             match s.whole_take().unwrap() {
                 WholeStep::Record(k, p) => Some((k, p)),
@@ -331,5 +332,35 @@ fn random_changes_with_eviction_match_the_map_without_it() {
     for seed in 1..=20 {
         run::<1>(seed);
         run::<2>(seed);
+    }
+}
+
+#[test]
+fn the_clock_hand_passes_a_unit_used_since_its_last_turn() {
+    fn run<const M: u8>(spared: u64) {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=4 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        // One byte short: the hand's first lap clears every bit, then one goes.
+        s.set_cache_budget(s.cache_bytes() - 1);
+        s.evict(64);
+        let left: Vec<u64> = (1..=4).filter(|id| s.map.contains_key(&bk(*id).1)).collect();
+        assert_eq!(left.len(), 3, "mode {M}");
+        // Every unit but `spared`'s pick is used again; room for two now.
+        let idle = left[spared as usize];
+        for id in left.iter().filter(|id| **id != idle) {
+            assert_eq!(s.locate(bk(*id)), Locate::Ram);
+        }
+        s.set_cache_budget(s.cache_bytes() - 1);
+        s.evict(64);
+        assert!(!s.map.contains_key(&bk(idle).1), "mode {M}: the unit not used since goes first");
+        assert_eq!(s.map.len(), 2);
+    }
+    for spared in 0..3 {
+        run::<1>(spared);
+        run::<2>(spared);
     }
 }
