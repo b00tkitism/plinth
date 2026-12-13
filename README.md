@@ -1,0 +1,252 @@
+# plinth
+
+plinth is a Rust core for building replicated storage engines. You write the
+part that knows your data: what a key holds, which commands change it, how it
+is laid out on disk. plinth runs everything underneath that: the event loop,
+replication, the log, snapshots, moving data between machines, and getting
+messages from one shard to another without losing or duplicating them.
+
+It came out of a messaging backend, where one engine stores chat history for
+millions of users. That engine still runs on plinth and is the main thing it is
+tested against. The core itself knows nothing about messages.
+
+plinth is not a general database. There is no query language, no secondary
+index across keys and no transaction that spans keys. Every operation touches
+one key, and the engine decides what that operation does. That restriction is
+the reason it can be fast.
+
+## Features
+
+- One single-threaded loop per CPU core, built on io_uring for network and disk.
+  Nothing is shared between cores, so there are no locks on the request path.
+- Data is split into 16,384 virtual shards. Each shard belongs to a raft group of
+  three replicas, and a write is committed when two of them have it.
+- Two durability modes, chosen per engine: sync to disk before every
+  acknowledgement, or acknowledge from RAM on two replicas and sync every 10 ms.
+- Snapshots are written as a base plus deltas and uploaded to S3 compatible
+  storage. New or rebuilt replicas restore from them.
+- Live shard moves between groups, coordinated through etcd, with one etcd key
+  per shard.
+- An outbox for messages between groups: each stream is ordered, deduplicated
+  and acknowledged, and survives crashes, failover and moves.
+- A warm tier on local disk and a cold tier of sealed, LZ4 compressed page files
+  on S3, with garbage collection of files nothing refers to any more. The page
+  layout belongs to the engine.
+- Admission control that refuses work early when a node is overloaded instead
+  of letting queues grow.
+- A deterministic simulator that runs whole clusters in one process, with fake
+  disks that can lose power, crash points at every durable step, network faults
+  and shard moves. Any failing run can be replayed from its seed.
+- Fuzz targets for every decoder that reads bytes from disk or the network.
+
+## Architecture
+
+A deployment is a set of machines, each running one engine process per core.
+Every process owns a slice of the raft groups. For each group it holds, it is
+either the leader, which takes writes and serves reads, or one of two
+followers, which keep a copy of the log.
+
+```
+ client ──► leader (engine process, one core)
+              │  admission
+              │  engine.prepare(request)  -> command
+              │  batch commands, append to raft log
+              ├──────► follower  (log append)
+              └──────► follower  (log append)
+              │  commit at 2 of 3
+              │  engine.apply(command)    -> state change, replies, outbox items
+              ▼
+            reply
+```
+
+The code is split into crates along the same lines.
+
+| Crate | What it does |
+|---|---|
+| `plinth-core` | Shared types: keys, shards, groups, log times, the `Engine` and `EngineFiles` traits |
+| `plinth-wire` | Framing and codecs for client and peer traffic |
+| `plinth-runtime` | The io_uring loop, timers, the periodic sync thread, stats |
+| `plinth-log` | The raft log: segment files, the in-memory tail, recovery |
+| `plinth-state` | The shell around an engine's state: the key map, snapshots, streams, moves, inbound delivery bookkeeping |
+| `plinth-node` | Raft groups, leaders, the outbox, the read cache budget, admission |
+| `plinth-helper` | A separate process for cold-tier work: building page files, S3 uploads, fetches and GC |
+| `plinth-sim` | The deterministic simulator and its harness |
+| `kvtest` | A small key-value engine used to test the core without the message engine |
+
+An engine is a type that implements the `Engine` trait and a few related ones.
+They are generic, not trait objects, so the compiler produces one copy of the
+core specialised for your engine. There is no dynamic dispatch on the request
+path and the hooks are expected not to allocate.
+
+The core keeps every key's state in RAM. Whatever the engine keeps inside its
+per-key unit stays there. Whatever it writes out through warm slices and cold
+pages leaves RAM and is read back on demand. The messages engine, for example,
+keeps box headers, dialogs and indexes in RAM and pushes message bodies out to
+disk. An engine whose keys are all small can keep everything in memory and use
+only the log and snapshots.
+
+## Quick start
+
+You need a recent Linux kernel with io_uring enabled, a recent stable Rust
+toolchain, and for a local cluster, etcd and an S3 compatible store
+(SeaweedFS works).
+
+```sh
+git clone https://github.com/b00tkitism/plinth
+cd plinth
+cargo build --release
+cargo test --workspace --release
+```
+
+The simulator is a good first thing to run. It needs nothing installed:
+
+```sh
+cargo build --release -p plinth-sim
+./target/release/plinth-sim --seed 1 --count 100
+```
+
+Each line is one seed. A failure prints the seed, so the same run can be
+replayed exactly with `--seed N --count 1`.
+
+## Usage
+
+Writing an engine means deciding four things: what a key holds, what a request
+turns into, what applying a command does, and what the engine stores outside
+RAM, if anything.
+
+Below is the shape of it, shortened. The full traits are in
+`crates/core/src/engine.rs` and `crates/state/src/hooks.rs`, and `kvtest` is a
+complete engine, tests included, that you can read in one sitting.
+
+```rust
+impl Engine for Counters {
+    const NAME: &'static str = "counters";
+    const MAP_PREFIX: &'static str = "counters";
+
+    type Request = CounterRequest; // Get, Add
+    type Reply = CounterReply;
+    type Cmd = CounterCmd;         // what goes into the raft log
+    type Item = CounterItem;       // what one group sends another
+    // ...
+
+    fn route(req: &Self::Request) -> Route {
+        Route::Key(req.key())      // which key, and so which shard
+    }
+
+    fn cost(req: &Self::Request) -> Cost {
+        Cost { write: req.is_write(), weight: 1 }
+    }
+}
+```
+
+On the leader, `prepare` turns a request into a command, an early reply, or a
+list of disk reads to do first. After the command commits on two replicas,
+`apply` runs on every replica in log order and records its effects: the reply,
+changes for the read cache, and outbox items for other groups. Apply must be
+deterministic. It gets the log time from the core and must not read the clock,
+use randomness or do I/O.
+
+A few rules matter more than the rest. A unit can exist for a key that was
+never written (a move or a freeze can create a blank one), so check the version
+rather than presence. Delivery bookkeeping (applied marks, blocking behind a
+bounce, pruning) is done by the shell; the engine only answers whether it took
+an item or bounced it. Snapshot side files are framed and checked by the shell;
+the engine only decodes its own records.
+
+Each engine runs as its own process with its own config file, so the warm
+window, sync mode, snapshot interval and memory budget can differ per engine.
+Engines never call each other. If one engine needs another's data, the
+application above them does the coordination.
+
+## Durability and consistency guarantees
+
+Writes to one key are linearizable. Every key belongs to one shard and every
+shard to one raft group, whose leader orders all writes to it. Reads are served
+by the leader after its state includes everything acknowledged so far, so a
+client never reads older data than it was told was written. Followers do not
+serve reads.
+
+There are no transactions across keys. When an operation needs two keys, such
+as claiming a unique name, it is done with the outbox: the first key sends a
+claim to the second, which accepts or refuses, and the answer comes back. Each
+stream is delivered in order and applied once, even across crashes, leader
+changes and shard moves, because every item carries its stream and sequence
+number and the receiver drops anything it has already applied.
+
+How durable an acknowledged write is depends on the mode.
+
+With `sync_on_commit = true`, a write is acknowledged only after it is in the
+raft log on disk on two of three replicas. It survives any failure that leaves
+one of those two disks intact. Use this on disks with power-loss protection,
+where a sync costs about a millisecond.
+
+With `sync_on_commit = false`, a write is acknowledged once two replicas have it
+in memory, and each engine syncs all its files with one `syncfs` call every
+10 ms. A crash of the process loses nothing, since the data is in the page
+cache. What can be lost is the newest few milliseconds of writes if two of the
+three replicas lose power within the same sync window. On a slow disk the
+window is about two sync durations rather than 10 ms. To keep that from
+becoming silent loss, a replica that restarts after a power cut does not help
+elect a leader until a member with the full log tail has caught it up. If that
+member does not come back within 10 minutes (configurable), the group goes on
+without it and the `tail_unguarded` metric records that the newest writes may
+be gone. Place the three replicas of a group on separate power feeds and this
+case needs a whole-site outage.
+
+Snapshots and cold pages are uploaded to S3 and only referenced once the upload
+has finished. Files are deleted only when nothing refers to them.
+
+## Performance
+
+All numbers below are for the message engine on test machines, which are
+virtual machines or desktop hardware with consumer SSDs. Treat them as relative,
+not as capacity figures for production hardware.
+
+On one 128-core machine with 48 engine processes and data on a RAM disk, the
+message engine handled about 1.4 million operations per second in a realistic
+messaging mix (sends, edits, deletes, read marks, history and dialog reads),
+which is about 205,000 messages and about 1 million per-recipient writes per
+second, with a p99 latency of around 25 ms and no errors.
+
+On a single consumer NVMe drive with 12 engines in the periodic sync mode:
+
+| Raft groups on the disk | Writes per second | Write p99 |
+|---|---|---|
+| 24 | about 52,600 | 26 ms |
+| 96 | about 51,500 | 15 to 20 ms |
+| 192 | about 38,600 | 15 ms |
+
+Before engines synced with one `syncfs` call instead of one `fdatasync` per log
+file, 192 groups on that disk managed 3,700 writes per second. Many small syncs
+on a drive without power-loss protection turn into many cache flushes, and each
+one stalls every other write.
+
+Splitting the core away from the message engine cost nothing measurable. Over
+eight interleaved runs against the build before the split, write and read p99
+moved by less than 2% in both durability modes and throughput by less than
+0.5%, and the engine binary got about 3% smaller.
+
+Every change that touches a hot path is measured the same way before it is
+merged: old and new builds run alternately on the same machine, and the new one
+may not be more than 2% slower in throughput or p99.
+
+## Project status and roadmap
+
+The core and the message engine are at version 1.0. Each release candidate
+passes the full test suite (about 1,700 tests), 1,600 simulator seeds with
+faults, a crash-point sweep over all durable steps with process crash and power
+loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
+live shard move, push delivery, killing a leader, cutting the network between
+datacenters, and a two-hour soak under mixed load.
+
+Planned, in rough order:
+
+- Raft entries that share their bytes instead of copying them. Today an entry's
+  payload is copied several times between the log, the send path and the
+  follower, which is a large part of the remaining allocations.
+- A mode for engines whose keys do not all fit in RAM. Today every unit is in
+  memory and only what the engine pushes out lives on disk.
+
+The `Engine` interface was designed against the message engine and the test
+engine. Expect small additions to it while the next engines are written; each
+one goes through the same speed check.
