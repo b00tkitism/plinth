@@ -206,6 +206,9 @@ enum Start {
     Create(ConfState, Admin),
     /// `Admin::JoinGroup`: start empty and wait for the leader.
     Join(Admin),
+    /// `Admin::RestoreGroup`: start with this configuration from the
+    /// snapshot at this index (its state is the helper's base there).
+    Restore(ConfState, LogIndex, Admin),
 }
 
 enum Store {
@@ -237,6 +240,10 @@ pub(crate) struct Group<E: NodeEngine> {
     log: Logger,
     store: Store,
     start: Option<Start>,
+    /// A 1-voter member whose log was empty at its restart: its create or
+    /// restore crashed before its first write landed. It waits, raft not
+    /// started, for that step again (`start_again`).
+    awaits_start: bool,
     trim_tag: Option<u8>,
     /// Readies whose messages wait for their persist, by Ready number
     /// (raft numbers Readies in increasing order: oldest first).
@@ -300,6 +307,7 @@ impl<E: NodeEngine> Group<E> {
             log,
             store: Store::Recovering(raft_log),
             start: Some(start),
+            awaits_start: false,
             trim_tag: trim_tag::<E::Cmd>(),
             waiting: VecDeque::new(),
             meta_waiting: 0,
@@ -333,6 +341,30 @@ impl<E: NodeEngine> Group<E> {
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`].
     pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
+    }
+
+    /// `Admin::RestoreGroup` on an empty member: this engine is the lone
+    /// voter, and the log starts after a snapshot marker at `index`.
+    pub fn restore(id: GroupId, index: LogIndex, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        let conf = conf_state(&[env.cfg.node], &[]);
+        Self::new(id, env, seed, log, Start::Restore(conf, index, admin), sink)
+    }
+
+    /// True while this member waits for its create or restore step again
+    /// (see `awaits_start`).
+    pub fn awaits_start(&self) -> bool {
+        self.awaits_start
+    }
+
+    /// `Admin::CreateGroup` (with no `index`) or `Admin::RestoreGroup`
+    /// again, on a member that [`Self::awaits_start`].
+    pub fn start_again(&mut self, conf: ConfState, index: Option<LogIndex>, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.awaits_start = false;
+        self.start = Some(match index {
+            Some(index) => Start::Restore(conf, index, admin),
+            None => Start::Create(conf, admin),
+        });
+        self.recovered(env, sink);
     }
 
     /// `Admin::JoinGroup` on an empty member.
@@ -480,15 +512,31 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         match start {
+            // No other member can bring a 1-voter log to life.
+            Start::Restart if !initialized && env.cfg.voters == Voters::ONE => self.awaits_start = true,
             Start::Restart => self.start_raft(env, sink),
             Start::Join(admin) => {
                 self.start_raft(env, sink);
                 sink.admin_done(admin, Ok(()));
             }
-            Start::Create(_, admin) if initialized => {
+            Start::Create(_, admin) | Start::Restore(_, _, admin) if initialized => {
                 // Idempotent: the group already exists here.
                 self.start_raft(env, sink);
                 sink.admin_done(admin, Ok(()));
+            }
+            Start::Restore(conf, index, admin) => {
+                // What a learner's log holds after the leader sent it a
+                // snapshot: a marker at `index` and everything up to it
+                // committed. The leader loads the state there from S3.
+                let Store::Recovering(mut log) = std::mem::replace(&mut self.store, Store::Gone) else { return };
+                let mut marker = raft::eraftpb::Snapshot::default();
+                let meta = marker.mut_metadata();
+                meta.index = index.0;
+                meta.term = 1;
+                meta.set_conf_state(conf);
+                let hard = HardState { term: 1, vote: 0, commit: index.0 };
+                log.persist(0, Some(marker), Vec::new(), Some(hard), &mut sink.out);
+                self.store = Store::Bootstrapping(log, admin);
             }
             Start::Create(conf, admin) => {
                 let Store::Recovering(mut log) = std::mem::replace(&mut self.store, Store::Gone) else { return };

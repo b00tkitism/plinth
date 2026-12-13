@@ -98,6 +98,16 @@ pub enum CoreEvent {
     },
     /// An orphaned job file of this group is removed (`Action::RemoveOrphan`).
     OrphanRemoved(GroupId),
+    /// A restored base was stored (`Action::RestoreBase`): its index, or
+    /// why not.
+    RestoreBaseDone {
+        /// The group whose voter is gone.
+        from: GroupId,
+        /// The new group.
+        to: GroupId,
+        /// Result.
+        result: Result<LogIndex, String>,
+    },
     /// Background jobs created, replaced or removed these files under the
     /// engine's data directory (relative paths): the engine drops cached
     /// read handles of them.
@@ -170,6 +180,14 @@ pub enum Action {
     Fetch(FetchJob),
     /// Merge the group's snapshot deltas if enough have piled up.
     Merge(GroupId),
+    /// Store the base of group `to` restored from group `from`'s chain
+    /// (`restore::store_base`), then report `CoreEvent::RestoreBaseDone`.
+    RestoreBase {
+        /// The group whose voter is gone.
+        from: GroupId,
+        /// The new group.
+        to: GroupId,
+    },
     /// Delete the side parts of `group` in store `store` that the part
     /// at `index` (log time `time`), just verified there, makes old
     /// (`jobs::prune_sides`).
@@ -288,6 +306,8 @@ pub struct Core {
     base_verified: BTreeMap<(GroupId, LogIndex), usize>,
     /// Groups with a reindex job running or waiting for the engine.
     reindexing: BTreeSet<GroupId>,
+    /// Restored bases being stored, (from, to), with who waits for each.
+    restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
 }
 
 /// Tell the engine a file under its data directory was created, replaced
@@ -320,6 +340,7 @@ impl Core {
             merging: BTreeMap::new(),
             base_verified: BTreeMap::new(),
             reindexing: BTreeSet::new(),
+            restore_waiters: Vec::new(),
         }
     }
 
@@ -346,6 +367,14 @@ impl Core {
             CoreEvent::FilesChanged(paths) => paths.into_iter().map(file_changed).collect(),
             CoreEvent::OrphanRemoved(group) => {
                 self.reindexing.remove(&group);
+                vec![]
+            }
+            CoreEvent::RestoreBaseDone { from, to, result } => {
+                let (done, waiting) = std::mem::take(&mut self.restore_waiters).into_iter().partition(|(job, _)| *job == (from, to));
+                self.restore_waiters = waiting;
+                for (_, reply) in done {
+                    let _ = reply.send(AdminReply::Restored(result.clone()));
+                }
                 vec![]
             }
             CoreEvent::Tick => {
@@ -624,6 +653,17 @@ impl Core {
             }
             AdminRequest::Export { group, unit, key } => self.export(Admin::Export { group, unit }, key, reply),
             AdminRequest::ExportLive { group, unit, key, base } => self.export(Admin::ExportLive { group, unit, base }, key, reply),
+            // One job per restore; a repeat while it runs waits for it.
+            AdminRequest::RestoreBase { from, to } => {
+                let running = self.restore_waiters.iter().any(|(job, _)| *job == (from, to));
+                self.restore_waiters.retain(|(_, r)| !r.is_closed());
+                self.restore_waiters.push(((from, to), reply));
+                if running {
+                    vec![]
+                } else {
+                    vec![Action::RestoreBase { from, to }]
+                }
+            }
         }
     }
 

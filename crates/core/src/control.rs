@@ -251,6 +251,33 @@ pub enum Admin {
         /// its head region's place in the file.
         keys: Vec<KeyMerge>,
     },
+    // CONTRACT: added (restore of 1-voter groups; wire tag 14).
+    /// Restore step, on the engine the helper picked (`voters = 1` only):
+    /// start `group`, a new group with this engine as its lone voter, from
+    /// the snapshot at `index` of group `from`, whose voter is gone. The
+    /// helper stored that state in S3 as `group`'s base at `index`
+    /// (`snapfile::regroup`). The engine persists a raft snapshot marker
+    /// at `index` and a commit there; the leader then fetches that base,
+    /// as after any trim. Done at once on an engine that has `group`.
+    RestoreGroup {
+        /// The new group.
+        group: GroupId,
+        /// The group it is restored from.
+        from: GroupId,
+        /// The snapshot index restored.
+        index: LogIndex,
+    },
+    // CONTRACT: added (restore of 1-voter groups; wire tag 15).
+    /// Drop this engine's member of `group`, a 1-voter group restored
+    /// elsewhere: it stops at once, its log directory is renamed
+    /// `log/<group>.dropped` (never started again, kept for an operator)
+    /// and the engine then exits to close the group's files; its
+    /// supervisor starts it again without the group. Done at once on an
+    /// engine without `group`.
+    DropGroup {
+        /// Group.
+        group: GroupId,
+    },
 }
 
 /// A file the engine wrote and the helper uploads.

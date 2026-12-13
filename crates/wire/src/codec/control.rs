@@ -182,6 +182,16 @@ impl Wire for Admin {
                 object.encode(out);
                 epoch.encode(out);
             }
+            Admin::RestoreGroup { group, from, index } => {
+                put_tag(out, 14);
+                group.encode(out);
+                from.encode(out);
+                index.encode(out);
+            }
+            Admin::DropGroup { group } => {
+                put_tag(out, 15);
+                group.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -239,6 +249,8 @@ impl Wire for Admin {
                 object: ObjectRef::decode(r)?,
                 epoch: r.u64()?,
             }),
+            14 => Ok(Admin::RestoreGroup { group: GroupId::decode(r)?, from: GroupId::decode(r)?, index: LogIndex::decode(r)? }),
+            15 => Ok(Admin::DropGroup { group: GroupId::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "Admin", tag }),
         }
     }

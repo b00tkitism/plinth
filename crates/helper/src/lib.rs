@@ -327,6 +327,13 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::MergeDone { group, result }).await;
                 });
             }
+            Action::RestoreBase { from, to } => {
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                tokio::spawn(async move {
+                    let result = restore::store_base(&stores, &cfg.data_dir, cfg.dc, from, to).await;
+                    let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
+                });
+            }
             Action::PruneSides { group, store, index, time } => {
                 let Some(s) = self.stores.get(store).cloned() else { return };
                 let dc = self.cfg.dc;

@@ -5,7 +5,7 @@ use crate::proto::{self, AdminReply, AdminRequest};
 use plinth_directory::ClusterView;
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
-use plinth_core::{GroupId, MoveUnit, NodeId};
+use plinth_core::{GroupId, LogIndex, MoveUnit, NodeId};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +30,11 @@ pub trait Cluster: Send + Sync {
         key: String,
         base: Option<ObjectRef>,
     ) -> impl Future<Output = Result<ObjectRef, String>> + Send;
+    // CONTRACT: added (restore of 1-voter groups).
+    /// On one node's helper: store the base of group `to` restored from
+    /// group `from`'s newest snapshot in S3, and return its index
+    /// (`restore::store_base`).
+    fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId) -> impl Future<Output = Result<LogIndex, String>> + Send;
     /// One node's group status.
     fn status_of(&self, node: NodeId) -> impl Future<Output = Result<Vec<GroupStatus>, String>> + Send;
     /// Voters of a group per the DC's etcd.
@@ -84,6 +89,14 @@ impl Cluster for HelperCluster {
         }
     }
 
+    async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
+        match proto::call(&self.addr(node)?, &AdminRequest::RestoreBase { from, to }, self.timeout).await? {
+            AdminReply::Restored(r) => r,
+            AdminReply::Done(Err(e)) => Err(e),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
     async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {
         match proto::call(&self.addr(node)?, &AdminRequest::Status, self.timeout).await? {
             AdminReply::Status(s) => Ok(s),
@@ -101,7 +114,7 @@ impl Cluster for HelperCluster {
 }
 
 /// Pause between rounds over a group's voters.
-const ROUND_PAUSE: Duration = Duration::from_millis(200);
+pub(crate) const ROUND_PAUSE: Duration = Duration::from_millis(200);
 
 /// Run a log step on whichever voter of `group` is leader, retrying over
 /// all voters until one accepts or `deadline` passes. Steps must be
@@ -215,6 +228,10 @@ pub(crate) mod fake {
         pub refuse: Mutex<Vec<Admin>>,
         pub statuses: BTreeMap<NodeId, Vec<GroupStatus>>,
         pub exports: Mutex<u32>,
+        /// The newest snapshot index of each group in the fake S3, and the
+        /// restored bases stored: (node, from, to).
+        pub snapshots: BTreeMap<GroupId, LogIndex>,
+        pub bases: Mutex<Vec<(NodeId, GroupId, GroupId)>>,
     }
 
     impl FakeCluster {
@@ -237,7 +254,9 @@ pub(crate) mod fake {
                 | Admin::DropImport { group, .. }
                 | Admin::ExportLive { group, .. }
                 | Admin::ImportDelta { group, .. }
-                | Admin::IndexMerge { group, .. } => *group,
+                | Admin::IndexMerge { group, .. }
+                | Admin::RestoreGroup { group, .. }
+                | Admin::DropGroup { group } => *group,
             }
         }
     }
@@ -247,7 +266,7 @@ pub(crate) mod fake {
             if lock(&self.refuse).contains(&admin) {
                 return Err("refused".into());
             }
-            let per_node = matches!(admin, Admin::CreateGroup { .. } | Admin::JoinGroup { .. });
+            let per_node = matches!(admin, Admin::CreateGroup { .. } | Admin::JoinGroup { .. } | Admin::RestoreGroup { .. } | Admin::DropGroup { .. });
             let g = Self::group_of(&admin);
             if !per_node && lock(&self.leader).get(&g) != Some(&node) {
                 return Err("not leader".into());
@@ -275,6 +294,12 @@ pub(crate) mod fake {
             }
             lock(&self.log).push(admin);
             Ok(export_object(&key))
+        }
+
+        async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
+            let index = *self.snapshots.get(&from).ok_or("no snapshot")?;
+            lock(&self.bases).push((node, from, to));
+            Ok(index)
         }
 
         async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {

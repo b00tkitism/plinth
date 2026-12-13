@@ -150,11 +150,16 @@ pub enum Point {
     KeyDropImport,
     /// The home mover's commit: the directory compare-and-swap.
     KeySwap,
+    /// A 1-voter group was started from a snapshot on its new engine
+    /// (`Admin::RestoreGroup`).
+    RestoreGroup,
+    /// A restored group's old member was dropped (`Admin::DropGroup`).
+    DropGroup,
 }
 
 impl Point {
     /// Every point, in declaration order.
-    pub const ALL: [Point; 59] = {
+    pub const ALL: [Point; 61] = {
         use Point::*;
         [
             LogCreate, LogAppend, LogSync, LogDirSync, LogSyncFs, LogSyncFsInFlight, LogTrim,
@@ -167,6 +172,7 @@ impl Point {
             VShardFreeze, VShardExportLive, VShardExport, VShardImport, VShardImportDelta, VShardActivate,
             VShardRelease, VShardUnfreeze, VShardDropImport, MoveSwap,
             KeyFreeze, KeyExport, KeyImport, KeyActivate, KeyRelease, KeyUnfreeze, KeyDropImport, KeySwap,
+            RestoreGroup, DropGroup,
         ]
     };
 
@@ -190,6 +196,8 @@ impl Point {
             Admin::Release { unit, .. } => pick(unit, Point::VShardRelease, Point::KeyRelease),
             Admin::Unfreeze { unit, .. } => pick(unit, Point::VShardUnfreeze, Point::KeyUnfreeze),
             Admin::DropImport { unit, .. } => pick(unit, Point::VShardDropImport, Point::KeyDropImport),
+            Admin::RestoreGroup { .. } => Point::RestoreGroup,
+            Admin::DropGroup { .. } => Point::DropGroup,
         }
     }
 

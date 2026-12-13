@@ -17,7 +17,7 @@
 //! every DC.
 
 use plinth_core::cmd::ObjectRef;
-use plinth_core::{DcId, GroupId, Key, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
+use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
 
 pub use plinth_core::DEFAULT_ETCD_ROOT as DEFAULT_ROOT;
 
@@ -35,6 +35,7 @@ pub struct EtcdKeys {
     helpers: String,
     groups: String,
     moves: String,
+    restores: String,
     planner_lock: String,
 }
 
@@ -57,6 +58,7 @@ impl EtcdKeys {
             helpers: under("helpers/"),
             groups: under("groups/"),
             moves: under("moves/"),
+            restores: under("restores/"),
             planner_lock: under("planner"),
         }
     }
@@ -96,6 +98,21 @@ impl EtcdKeys {
     /// In-flight move intents.
     pub fn moves_prefix(&self) -> &str {
         &self.moves
+    }
+
+    /// Restores of 1-voter groups, claimed or done (one key per old group).
+    pub fn restores_prefix(&self) -> &str {
+        &self.restores
+    }
+
+    /// Key of the restore of `group` (the group whose voter is gone).
+    pub fn restore_key(&self, group: GroupId) -> String {
+        format!("{}{}", self.restores, group.0)
+    }
+
+    /// The group of a restore key.
+    pub fn parse_restore_key(&self, key: &str) -> Option<GroupId> {
+        key.strip_prefix(self.restores.as_str())?.parse().ok().map(GroupId)
     }
 
     /// The placement planner's lock.
@@ -178,11 +195,18 @@ pub struct GroupMembers {
     pub voters: Vec<NodeId>,
     /// Learners in the backup DC.
     pub learners: Vec<NodeId>,
+    /// A 1-voter group restored as this group on another engine: it has
+    /// no members any more, and its old voter drops it.
+    pub restored: Option<GroupId>,
 }
 
-/// Value of a membership entry.
+/// Value of a membership entry (`;restored=<group>` once restored).
 pub fn group_value(m: &GroupMembers) -> String {
-    format!("voters={};learners={}", join_nodes(&m.voters), join_nodes(&m.learners))
+    let mut s = format!("voters={};learners={}", join_nodes(&m.voters), join_nodes(&m.learners));
+    if let Some(g) = m.restored {
+        s.push_str(&format!(";restored={}", g.0));
+    }
+    s
 }
 
 fn join_nodes(nodes: &[NodeId]) -> String {
@@ -195,10 +219,10 @@ pub fn parse_group_value(value: &str) -> Option<GroupMembers> {
     let mut m = GroupMembers::default();
     for part in value.split(';').filter(|p| !p.is_empty()) {
         let (name, list) = part.split_once('=')?;
-        let nodes = parse_nodes(list)?;
         match name {
-            "voters" => m.voters = nodes,
-            "learners" => m.learners = nodes,
+            "voters" => m.voters = parse_nodes(list)?,
+            "learners" => m.learners = parse_nodes(list)?,
+            "restored" => m.restored = Some(GroupId(list.parse().ok()?)),
             _ => return None,
         }
     }
@@ -243,6 +267,56 @@ pub fn parse_unit_name(s: &str) -> Option<MoveUnit> {
         }
         _ => None,
     }
+}
+
+/// The restore of a 1-voter group whose voter is gone, under
+/// [`EtcdKeys::restore_key`]: created by the planner that claims it, kept
+/// once done (the alarm record).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreRecord {
+    /// The new group.
+    pub to: GroupId,
+    /// Its engine.
+    pub node: NodeId,
+    /// The old group's voter, gone.
+    pub voter: NodeId,
+    /// Unix ms of the claim.
+    pub at_ms: u64,
+    /// The snapshot index restored, once its base is stored.
+    pub index: Option<LogIndex>,
+    /// Every vshard is served by the new group.
+    pub done: bool,
+}
+
+/// Value of a restore record: `to=5;node=4;voter=1;at=1700000000000[;index=42][;done=1]`.
+pub fn restore_value(r: &RestoreRecord) -> String {
+    let mut s = format!("to={};node={};voter={};at={}", r.to.0, r.node.0, r.voter.0, r.at_ms);
+    if let Some(i) = r.index {
+        s.push_str(&format!(";index={}", i.0));
+    }
+    if r.done {
+        s.push_str(";done=1");
+    }
+    s
+}
+
+/// Parse a restore record; unknown or missing fields refuse it.
+pub fn parse_restore_value(value: &str) -> Option<RestoreRecord> {
+    let (mut to, mut node, mut voter, mut at_ms) = (None, None, None, None);
+    let (mut index, mut done) = (None, false);
+    for part in value.split(';') {
+        let (name, v) = part.split_once('=')?;
+        match name {
+            "to" => to = Some(GroupId(v.parse().ok()?)),
+            "node" => node = Some(NodeId(v.parse().ok()?)),
+            "voter" => voter = Some(NodeId(v.parse().ok()?)),
+            "at" => at_ms = Some(v.parse().ok()?),
+            "index" => index = Some(LogIndex(v.parse().ok()?)),
+            "done" if v == "1" => done = true,
+            _ => return None,
+        }
+    }
+    Some(RestoreRecord { to: to?, node: node?, voter: voter?, at_ms: at_ms?, index, done })
 }
 
 /// A move in progress, written before the first step so a new mover can
@@ -342,17 +416,37 @@ mod tests {
 
     #[test]
     fn group_value_round_trip_and_errors() {
-        let m = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![NodeId(7)] };
+        let m = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![NodeId(7)], restored: None };
         let v = group_value(&m);
         assert_eq!(v, "voters=1,2,3;learners=7");
         assert_eq!(parse_group_value(&v), Some(m));
-        let empty = GroupMembers { voters: vec![NodeId(1)], learners: vec![] };
+        let empty = GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None };
         assert_eq!(parse_group_value(&group_value(&empty)), Some(empty));
         assert_eq!(parse_group_value("voters=1;bogus=2"), None);
         assert_eq!(parse_group_value("voters=1,x"), None);
         assert_eq!(parse_group_value("voters"), None);
         assert_eq!(keys().parse_group_key(&keys().group_key(GroupId(4))), Some(GroupId(4)));
         assert_eq!(keys().parse_group_key("/plinth/groups/"), None);
+    }
+
+    #[test]
+    fn a_restored_group_and_its_restore_record_round_trip() {
+        let gone = GroupMembers { voters: vec![], learners: vec![], restored: Some(GroupId(5)) };
+        assert_eq!(group_value(&gone), "voters=;learners=;restored=5");
+        assert_eq!(parse_group_value(&group_value(&gone)), Some(gone));
+        assert_eq!(parse_group_value("voters=;restored=x"), None);
+        let mut r = RestoreRecord { to: GroupId(5), node: NodeId(4), voter: NodeId(1), at_ms: 9, index: None, done: false };
+        assert_eq!(restore_value(&r), "to=5;node=4;voter=1;at=9");
+        assert_eq!(parse_restore_value(&restore_value(&r)), Some(r.clone()));
+        r.index = Some(LogIndex(42));
+        r.done = true;
+        assert_eq!(restore_value(&r), "to=5;node=4;voter=1;at=9;index=42;done=1");
+        assert_eq!(parse_restore_value(&restore_value(&r)), Some(r));
+        assert_eq!(parse_restore_value("to=5;node=4;voter=1"), None, "no claim time");
+        assert_eq!(parse_restore_value("to=5;node=4;voter=1;at=9;done=2"), None);
+        assert_eq!(parse_restore_value("to=5;node=4;voter=1;at=9;bogus=1"), None);
+        assert_eq!(keys().parse_restore_key(&keys().restore_key(GroupId(3))), Some(GroupId(3)));
+        assert_eq!(keys().parse_restore_key(&keys().group_key(GroupId(3))), None);
     }
 
     #[test]

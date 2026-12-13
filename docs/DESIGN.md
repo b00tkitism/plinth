@@ -191,7 +191,8 @@ voter is its own quorum:
   power loss, and raft cannot take back entries a member has committed.
 - The planner gives each new group one voter, the engine with the fewest
   voter slots.
-- While its engine is down, the group serves nothing.
+- While its engine is down, the group serves nothing, until it is
+  restored on another engine (below).
 
 What can be lost, and to what:
 
@@ -199,7 +200,7 @@ What can be lost, and to what:
 |---|---|---|
 | Process crash | nothing | nothing (it is in the page cache) |
 | Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk), and on each outbox stream the next items, below; counted in `tail_unguarded` |
-| Lost disk or machine | the whole group | the whole group |
+| Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) | the same |
 
 A lost sync window loses whatever its entries did, core commands included.
 Outbox items they sent may already be applied at their destinations. The
@@ -208,8 +209,70 @@ ends, and each destination takes as many of them as duplicates
 (acknowledged, never applied) as it had applied past that point: items of
 writes acknowledged after the reboot can be lost that way too.
 
-S3 holds the group's verified snapshots and warm segments, but no admin step
-restores a group from them, so a lost disk loses the group.
+### Restore
+
+A 1-voter group whose engine is gone is restored on another engine as a
+new group, from its newest snapshot in S3. The planner's detector finds it
+due once its voter's helper has been missing from etcd for `[planner]
+restore_after_ms` (30 s; 0 turns restores off) and the map gives it a
+vshard. The restore of G runs these steps, each repeatable from its record
+`restores/<G>` (the claim, and once done the alarm with a log line and a
+count in the planner):
+
+1. **Claim.** Create the record: the new group G2 (the next free id), its
+   engine (the fewest voter slots) and G's voter. G2 is recorded in etcd
+   with that engine as its voter.
+2. **Base.** That engine's helper merges G's chain in S3 up to its newest
+   snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
+   the same records under a header naming G2 and G) and copies G's side
+   part at S under G2. The restored base's header names G so G2 accepts
+   that side part; G2's own later files name only G2. With no snapshot in
+   S3 the restore stops here and G is untouched.
+3. **Fence.** G's etcd record loses its members and names G2. Engines stop
+   routing deliveries to G. If G's old voter returns, its helper sends
+   `DropGroup` for G before anything else, and an engine serves no
+   request before its helper's first map. So the old member never serves
+   again. Its engine then stops G, writes the marker `log/<G>.dropped`
+   (G's files stay, for an operator) and exits to close G's files, and
+   later starts never start G. The helper also passes on no upload of G.
+   Before the fence a gone engine for G2 is replaced. A voter seen again
+   ends the restore: the claim waits until G is due again.
+4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
+   snapshot marker at S and a commit there, as a learner's log holds
+   after the leader sent it a snapshot. The leader then fetches G2's base
+   at S. A crash before that write landed leaves an empty log. A 1-voter
+   member with an empty log waits for its create or restore step again.
+5. **Map.** Each vshard of G goes from `(G, e)` to `(G2, e+1)` by
+   compare-and-swap, the commit point a move uses. G2 then serves it from
+   `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
+   after S is not in the snapshot: it is left unserved and named in the
+   alarm.
+
+Units' warm and cold references name the group that wrote the file
+(`WarmRef::group`, `FileId::group`), so G2 reads G's segments and block
+files from S3, as a moved key reads its old group's. S3 keeps them: only a
+group's own helper deletes its objects, and uploads never replace one.
+
+What is lost: G's writes after S, and its outbox items sequenced after S.
+Outbox streams are not handed over yet. Items other groups queued for G
+wait in their queues: G's record has no members. G2 resends the restored
+queues of G's streams (source G), and the acknowledgements go to G, which
+has no members, so those queues never drain. This is the next step,
+planned below. New streams to and from G2 work as usual.
+
+**Planned: the stream handover.** It builds on a source-stream generation
+in every stream key and delivery (the `fix/outbox-lost-tail` work): a
+destination keeps one applied mark per source and generation, and a new
+generation starts at sequence 1.
+- G2 proposes a rename of each restored stream of source G to source G2
+  at the next generation, its kept entries renumbered from 1 in order. No
+  destination takes them as duplicates of what G sent after S.
+- A sender whose queue for G is not empty re-targets it once the map names
+  G2: it becomes its stream to G2 at the next generation, and every entry G
+  did not acknowledge is resent and applied once by G2. Entries G
+  acknowledged after S are lost with G's writes.
+- The record gains a step before done: every rename proposed and every
+  queue for G re-targeted.
 
 ## The units map and snapshots
 
@@ -237,7 +300,8 @@ whole each time. The unit records are the units changed since the previous
 snapshot. The header names the index the file covers and the index its changes
 start after (0 for a full base). A chain restores only if it starts with a base
 and each file follows the one before; restore and merge refuse any other
-chain, since a missing delta would silently drop units.
+chain, since a missing delta would silently drop units. A restored base
+(see [Restore](#restore)) also names the group it was made from.
 
 The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
 the open warm segment, so a snapshot point is always a segment boundary. The
@@ -484,6 +548,10 @@ nth time a point is reached, right after its effect lands and before anyone
 learns of it. A durable disk operation that no point names fails the registry
 test. The engine has no hook for this, so a crash point costs nothing outside
 the simulator.
+The restore's own steps are tested at their crash points in the engine
+tests: a `RestoreGroup` crashed before or after its log's first write, and a
+`DropGroup` crashed after its marker, each finish when started and asked
+again.
 
 **Fuzzing.** Every decoder that reads bytes from disk or the network has a
 cargo-fuzz target: log records and file names, client and peer framing,

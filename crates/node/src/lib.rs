@@ -74,7 +74,7 @@ use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
-use plinth_core::config::{EngineConfig, MEMORY_MIB_MIN};
+use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
 use plinth_core::control::{Admin, FromEngine, ToEngine};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
@@ -82,10 +82,10 @@ use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, To
 use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
 use plinth_core::peer::PeerMsg;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
-use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
+use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
 use plinth_wire::{from_bytes, ClientFrame, Wire};
 use prost::Message as _;
-use raft::eraftpb::{Message as RaftMessage, MessageType};
+use raft::eraftpb::{ConfState, Message as RaftMessage, MessageType};
 use raft::StateRole;
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
@@ -173,6 +173,8 @@ pub struct Node<E: NodeEngine> {
     loopback: VecDeque<PeerFrame<E>>,
     list_seq: Option<u64>,
     tick_seq: Option<u64>,
+    /// Dropped groups' log renames and syncs in flight, by token sequence.
+    drops: FastMap<u64, (Admin, DropStep)>,
     /// Periodic sync (`sync_on_commit = false`): some log wrote since the
     /// last syncfs was issued (`LogEvent::SyncWanted`). When `sync_seq`,
     /// the engine's one sync timer, fires, one syncfs covers every log.
@@ -260,6 +262,7 @@ impl<E: NodeEngine> Node<E> {
             helper_pending: VecDeque::new(),
             loopback: VecDeque::new(),
             list_seq: None,
+            drops: FastMap::default(),
             tick_seq: None,
             sync_wanted: false,
             sync_seq: None,
@@ -499,7 +502,11 @@ impl<E: NodeEngine> Node<E> {
                 return;
             }
         };
-        for name in names {
+        let dropped: BTreeSet<&str> = names.iter().filter_map(|n| n.strip_suffix(DROPPED)).collect();
+        for name in &names {
+            if dropped.contains(name.as_str()) || name.ends_with(DROPPED) {
+                continue;
+            }
             let Ok(id) = name.parse::<u32>() else {
                 warn!(self.log, "ignoring unexpected entry in log/"; "name" => name);
                 continue;
@@ -644,6 +651,13 @@ impl<E: NodeEngine> Node<E> {
                 if let Input::Listed { result, .. } = input {
                     self.listed_groups(result, sink);
                 }
+            } else if self.drops.contains_key(&token.seq) {
+                let result = match input {
+                    Input::Opened { result, .. } => result.map(|(file, _)| sink.out.push(Output::CloseFile { file })),
+                    Input::Done { result, .. } => result,
+                    _ => return,
+                };
+                self.drop_step_done(token.seq, result, sink);
             } else if let Some(file) = orphan {
                 sink.out.push(Output::CloseFile { file });
             }
@@ -911,13 +925,13 @@ impl<E: NodeEngine> Node<E> {
     fn route(&self, req: &E::Request) -> Result<GroupId, CoreError> {
         let moved = || CoreError::Moved { epoch: self.routing.epoch() };
         let key = match E::route(req) {
+            Route::Invalid(why) => return Err(CoreError::Invalid(why.into())),
+            // Nothing is served before the helper's first map: it first
+            // drops the groups restored elsewhere (`Admin::DropGroup`).
+            _ if !self.routing.known() => return Err(CoreError::NotReady),
             Route::Key(key) => key,
             Route::Group(group) => return if self.groups.contains_key(&group) { Ok(group) } else { Err(moved()) },
-            Route::Invalid(why) => return Err(CoreError::Invalid(why.into())),
         };
-        if !self.routing.known() {
-            return Err(CoreError::NotReady);
-        }
         // A key whose home moved away is refused by its group (`WrongDc`).
         match self.routing.group_of(key.vshard()) {
             Some(g) if self.groups.contains_key(&g) => Ok(g),
@@ -1118,11 +1132,10 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                if self.groups.contains_key(group) {
-                    sink.admin_done(admin.clone(), Ok(()));
+                let (id, conf) = (*group, conf_state(voters, learners));
+                if self.start_again(id, &conf, None, &admin, sink) {
                     return;
                 }
-                let (id, conf) = (*group, conf_state(voters, learners));
                 let (env, groups) = self.env();
                 let g = Group::create(id, conf, admin, &env, seed, log, sink);
                 groups.insert(id, g);
@@ -1137,6 +1150,20 @@ impl<E: NodeEngine> Node<E> {
                 let g = Group::join(id, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
+            Admin::RestoreGroup { group, index, .. } => {
+                if self.cfg.voters != Voters::ONE {
+                    sink.admin_done(admin.clone(), Err("only a 1-voter group is restored (voters = 1)".into()));
+                    return;
+                }
+                let (id, index, conf) = (*group, *index, conf_state(&[self.cfg.node], &[]));
+                if self.start_again(id, &conf, Some(index), &admin, sink) {
+                    return;
+                }
+                let (env, groups) = self.env();
+                let g = Group::restore(id, index, admin, &env, seed, log, sink);
+                groups.insert(id, g);
+            }
+            Admin::DropGroup { group } => self.drop_group(*group, admin.clone(), sink),
             other => {
                 let id = admin_group(other);
                 self.dirty.insert(id);
@@ -1145,6 +1172,64 @@ impl<E: NodeEngine> Node<E> {
                     Some(g) => g.admin(admin, &mut env, sink),
                     None => sink.admin_done(admin, Err(format!("group {} is not on this node", id.0))),
                 }
+            }
+        }
+    }
+
+    /// A create or restore of group `id`, which is here already: done, or
+    /// run again on a 1-voter member whose first write never landed
+    /// (`Group::awaits_start`). False if the group is not here.
+    fn start_again(&mut self, id: GroupId, conf: &ConfState, index: Option<LogIndex>, admin: &Admin, sink: &mut Sink<E>) -> bool {
+        match self.groups.get(&id).map(Group::awaits_start) {
+            None => false,
+            Some(false) => {
+                sink.admin_done(admin.clone(), Ok(()));
+                true
+            }
+            Some(true) => {
+                self.dirty.insert(id);
+                let (mut env, groups) = self.env();
+                if let Some(g) = groups.get_mut(&id) {
+                    g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
+                }
+                true
+            }
+        }
+    }
+
+    /// `Admin::DropGroup`: stop the member at once, then create the
+    /// marker `log/<group>.dropped`, which keeps every later start from
+    /// starting the group (its files stay, for an operator), and sync it
+    /// into the directory. Once durable the step is done and the process
+    /// exits, which closes the group's files; its supervisor starts it
+    /// again without the group.
+    fn drop_group(&mut self, group: GroupId, admin: Admin, sink: &mut Sink<E>) {
+        if self.groups.remove(&group).is_none() {
+            sink.admin_done(admin, Ok(()));
+            return;
+        }
+        warn!(self.log, "group restored on another engine: dropped here"; "group" => group.0);
+        let token = sink.token(tag::META, GroupId(0));
+        sink.out.push(Output::Open { token, path: dropped_marker(group), create: true });
+        self.drops.insert(token.seq, (admin, DropStep::Creating));
+    }
+
+    /// A step of a dropped group's marker finished.
+    fn drop_step_done(&mut self, seq: u64, result: Result<(), IoError>, sink: &mut Sink<E>) {
+        let Some((admin, step)) = self.drops.remove(&seq) else { return };
+        if let Err(e) = result {
+            sink.fail(format!("marking a restored group dropped: {e:?}"));
+            return;
+        }
+        match step {
+            DropStep::Creating => {
+                let token = sink.token(tag::META, GroupId(0));
+                sink.out.push(Output::SyncDir { token, path: "log".into() });
+                self.drops.insert(token.seq, (admin, DropStep::Syncing));
+            }
+            DropStep::Syncing => {
+                sink.admin_done(admin, Ok(()));
+                sink.fail("a group restored on another engine was dropped: restarting to close its files".into());
             }
         }
     }
@@ -1479,11 +1564,29 @@ impl<E: NodeEngine> Machine for Node<E> {
     }
 }
 
+/// Where an `Admin::DropGroup` is.
+enum DropStep {
+    /// Its marker is being created.
+    Creating,
+    /// The log directory is being synced.
+    Syncing,
+}
+
+/// The marker of a group dropped from this engine: `log/<group>.dropped`.
+fn dropped_marker(group: GroupId) -> String {
+    format!("log/{}{DROPPED}", group.0)
+}
+
+/// The suffix of a dropped group's marker in `log/`.
+const DROPPED: &str = ".dropped";
+
 /// The group an admin step is about.
 fn admin_group(admin: &Admin) -> GroupId {
     match admin {
         Admin::CreateGroup { group, .. }
         | Admin::JoinGroup { group }
+        | Admin::RestoreGroup { group, .. }
+        | Admin::DropGroup { group }
         | Admin::ChangeMembers { group, .. }
         | Admin::TransferLeader { group, .. }
         | Admin::Freeze { group, .. }

@@ -24,7 +24,8 @@ use crate::cluster::{self, Cluster};
 use crate::config::PlannerConfig;
 use crate::coord::Coord;
 use crate::mover::{Mover, Outcome};
-use plinth_directory::keys::{group_value, GroupMembers};
+use crate::restore::{self, Detector};
+use plinth_directory::keys::{group_value, parse_restore_value, GroupMembers};
 use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Role};
@@ -587,7 +588,7 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         add_pairs(&mut pairs, &chosen);
         let g = GroupId(next);
         next = next.checked_add(1).ok_or("group ids exhausted")?;
-        let m = GroupMembers { voters: chosen, learners: vec![] };
+        let m = GroupMembers { voters: chosen, learners: vec![], restored: None };
         if !mover.map.cas(&mover.keys.group_key(g), None, &group_value(&m)).await.map_err(|e| e.to_string())? {
             return Err(format!("group {} was created meanwhile; try again", g.0));
         }
@@ -684,8 +685,12 @@ pub struct Driver<C, K> {
     /// Unix ms when the lock is renewed during a round ([`now_ms`]; tests
     /// fix it).
     pub clock: fn() -> u64,
+    /// 1-voter groups restored by this driver (each also leaves an etcd
+    /// record and an alarm line).
+    pub restored: u64,
     cfg: PlannerConfig,
     planner: Planner,
+    detector: Detector,
     held: bool,
 }
 
@@ -693,7 +698,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: now_ms, cfg, planner, held: false }
+        Self { mover, view, me, wait_on_takeover: true, clock: now_ms, restored: 0, cfg, planner, detector: Detector::default(), held: false }
     }
 
     /// Take or renew the planner lock until `now_ms` plus its TTL. False if
@@ -727,6 +732,10 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
         }
         let view = self.view.borrow().clone();
+        if self.restore_due(&view, now_ms, &mut log).await? {
+            // The view is stale now: plan from the next one.
+            return Ok(log);
+        }
         let mut statuses = Vec::new();
         for node in self.mover.cluster.nodes() {
             // An engine that does not answer is left out of this round.
@@ -754,6 +763,39 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
         }
         Ok(log)
+    }
+
+    /// Restore the 1-voter groups whose voter is gone (`restore`): those
+    /// the detector finds due and those a restore record claims but does
+    /// not mark done (a planner stopped in the middle). True if any ran.
+    async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
+        if self.cfg.voters != Voters::ONE || self.cfg.restore_after_ms == 0 {
+            return Ok(false);
+        }
+        let mut due: BTreeMap<GroupId, NodeId> = self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().collect();
+        for (key, value) in self.mover.map.get_prefix(self.mover.keys.restores_prefix()).await.map_err(|e| e.to_string())? {
+            // A stopped restore past its fence is finished; one before it
+            // waits until its group is due again.
+            if let (Some(g), Some(rec)) = (self.mover.keys.parse_restore_key(&key), parse_restore_value(&value)) {
+                if !rec.done && restore::fenced(view, g, &rec) {
+                    due.insert(g, rec.voter);
+                }
+            }
+        }
+        for (&g, &voter) in &due {
+            if !matches!(self.hold_lock((self.clock)()).await, Ok(true)) {
+                log.push("planner lock not renewed; restores stopped".into());
+                break;
+            }
+            match restore::restore(&self.mover, view, g, voter, now_ms).await {
+                Ok(line) => {
+                    self.restored += 1;
+                    log.push(line);
+                }
+                Err(e) => log.push(format!("restore of group {} failed (retried next round): {e}", g.0)),
+            }
+        }
+        Ok(!due.is_empty())
     }
 
     async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
@@ -929,8 +971,8 @@ mod tests {
         assert!(pairs.values().all(|n| *n <= 2), "{pairs:?}");
         // `pairs_of` counts the view's groups the same way.
         let mut view = ClusterView::default();
-        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(3), NodeId(1), NodeId(2)], learners: vec![] });
-        view.groups.insert(GroupId(2), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![] });
+        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(3), NodeId(1), NodeId(2)], learners: vec![], restored: None });
+        view.groups.insert(GroupId(2), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None });
         let p = pairs_of(&view);
         assert_eq!(p.get(&(NodeId(1), NodeId(2))), Some(&2));
         assert_eq!(p.get(&(NodeId(1), NodeId(3))), Some(&1));
@@ -940,7 +982,7 @@ mod tests {
     #[test]
     fn snapshot_reads_leaders_members_and_vshards() {
         let mut view = ClusterView::default();
-        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] });
+        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![], restored: None });
         for v in 0..3u16 {
             view.map.insert(VShardId(v), (GroupId(1), MapEpoch(1)));
         }
@@ -1232,7 +1274,7 @@ mod tests {
     fn view_for(c: &FakeCluster) -> ClusterView {
         let mut view = ClusterView::default();
         for (g, voters) in &c.voters {
-            view.groups.insert(*g, GroupMembers { voters: voters.clone(), learners: vec![] });
+            view.groups.insert(*g, GroupMembers { voters: voters.clone(), learners: vec![], restored: None });
         }
         for n in 1..=4 {
             view.peers.insert(NodeId(n), format!("h{n}:1"));
@@ -1315,7 +1357,7 @@ mod tests {
         c.voters.insert(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        let members = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![] };
+        let members = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None };
         m.map.set_down(true);
         let e = change_members(&m, GroupId(1), &members, deadline).await.unwrap_err();
         assert!(e.starts_with("ALARM") && e.contains("run the same change again"), "{e}");
@@ -1374,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn one_voter_groups_place_one_voter_each_evenly() {
         let mut view = ClusterView::default();
-        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![] });
+        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         for n in 1..=2 {
             view.peers.insert(NodeId(n), format!("devbox:{n}"));
             view.helpers.insert(NodeId(n), format!("devbox:{}", 100 + n));
@@ -1405,7 +1447,7 @@ mod tests {
         let e = create_groups(&m, &three, 1, Voters::ONE, deadline).await.unwrap_err();
         assert!(e.contains("group 1 has 3 voters but [planner] voters = 1"), "{e}");
         let mut one = three.clone();
-        one.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![] });
+        one.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         let e = create_groups(&m, &one, 1, Voters::THREE, deadline).await.unwrap_err();
         assert!(e.contains("group 1 has 1 voters but [planner] voters = 3"), "{e}");
         assert_eq!(m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap(), None, "no group recorded");

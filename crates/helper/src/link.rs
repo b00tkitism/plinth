@@ -5,10 +5,15 @@
 //! members of every DC and every peer address, then keeps them current,
 //! and forwards whatever the core wants to send. The other DCs' maps let
 //! the engine's outbox deliver to keys homed there.
+//!
+//! A 1-voter group restored on another engine (its etcd record names the
+//! new group) is dropped here before anything else is sent: the engine
+//! serves nothing before its first map, so its old member never serves
+//! again. Its uploads are not passed on.
 
 use crate::core::CoreEvent;
 use plinth_directory::ClusterView;
-use plinth_core::control::{FromEngine, ToEngine};
+use plinth_core::control::{Admin, FromEngine, ToEngine};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{DcId, GroupId, MapEpoch, NodeId, VShardId};
 use plinth_wire::{frame_into, FrameReader};
@@ -52,6 +57,8 @@ pub struct Sent {
     peers: BTreeMap<NodeId, String>,
     /// Group ids found in two DCs' views (a broken deployment), alarmed once.
     clashes: BTreeSet<GroupId>,
+    /// Restored groups told to drop.
+    dropped: BTreeSet<GroupId>,
 }
 
 impl Sent {
@@ -62,7 +69,12 @@ impl Sent {
     /// entries go. A group gone from every view is sent with no
     /// voters, which the engine reads as removed.
     pub fn diff(&mut self, views: &Views) -> Vec<ToEngine> {
-        let mut out = Vec::new();
+        // Drops go first: before the map that would let a dropped group
+        // serve.
+        let mut out: Vec<ToEngine> = restored(views)
+            .filter(|g| self.dropped.insert(*g))
+            .map(|group| ToEngine::Admin(Admin::DropGroup { group }))
+            .collect();
         // The DC each group id is in; a second DC with the same id is a
         // deployment error: its members are not sent (they would replace
         // the first DC's, and every delivery to that group would go to the
@@ -116,6 +128,20 @@ impl Sent {
             out.push(ToEngine::PeerGone { node });
         }
         out
+    }
+}
+
+/// Groups of `views` restored on another engine.
+fn restored(views: &Views) -> impl Iterator<Item = GroupId> + '_ {
+    views.values().flat_map(|v| v.groups.iter().filter(|(_, m)| m.restored.is_some()).map(|(g, _)| *g))
+}
+
+/// Whether the core gets `msg`: an upload of a restored group is dropped,
+/// so a returning old member never writes to S3.
+fn passed_on(msg: &FromEngine, views: &Views) -> bool {
+    match msg {
+        FromEngine::Upload { group, .. } => !restored(views).any(|g| g == *group),
+        _ => true,
     }
 }
 
@@ -181,20 +207,21 @@ async fn session(
     while outgoing.try_recv().is_ok() {}
     events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
     let mut sent = Sent::default();
-    let v = views.borrow_and_update().clone();
-    for m in &sent.diff(&v) {
+    let mut current = views.borrow_and_update().clone();
+    for m in &sent.diff(&current) {
         write(&mut s, m).await?;
     }
     loop {
         tokio::select! {
             r = read(&mut s, &mut frames, &mut buf) => match r? {
+                Some(msg) if !passed_on(&msg, &current) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
                 Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
                 None => return Err("engine closed the connection".into()),
             },
             r = views.changed() => {
                 r.map_err(|_| "views gone")?;
-                let v = views.borrow_and_update().clone();
-                for m in sent.diff(&v) {
+                current = views.borrow_and_update().clone();
+                for m in sent.diff(&current) {
                     write(&mut s, &m).await?;
                 }
             }
@@ -214,7 +241,7 @@ mod tests {
     fn view(epoch: u64, group: u32, node: u64) -> ClusterView {
         let mut v = ClusterView::default();
         v.map.insert(VShardId(1), (GroupId(group), MapEpoch(epoch)));
-        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![] });
+        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![], restored: None });
         v.peers.insert(NodeId(node), format!("n{node}:1"));
         v
     }
@@ -236,12 +263,31 @@ mod tests {
         let mut v = views(2);
         let mut d2 = view(1, 9, 5);
         d2.peers.insert(NodeId(5), "moved:2".into());
-        d2.groups.insert(GroupId(9), plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![] });
+        d2.groups.insert(GroupId(9), plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![], restored: None });
         v.insert(DcId(2), Arc::new(d2));
         let changes = s.diff(&v);
         assert_eq!(changes.len(), 2);
         assert!(changes.contains(&ToEngine::PeerAddr { node: NodeId(5), addr: "moved:2".into() }));
         assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(5), NodeId(6)] }));
+    }
+
+    /// A restored group is dropped first, once per connection, before the
+    /// map; its uploads stop at the link, other messages pass.
+    #[test]
+    fn a_restored_group_is_dropped_before_the_map_and_uploads_nothing() {
+        let mut v = view(1, 2, 1);
+        v.groups.insert(GroupId(3), plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(GroupId(2)) });
+        let views: Views = [(DcId(1), Arc::new(v))].into();
+        let mut s = Sent::default();
+        let first = s.diff(&views);
+        assert_eq!(first.first(), Some(&ToEngine::Admin(Admin::DropGroup { group: GroupId(3) })), "{first:?}");
+        assert!(matches!(first.get(1), Some(ToEngine::Map { .. })));
+        assert!(s.diff(&views).is_empty(), "dropped once");
+        assert_eq!(Sent::default().diff(&views).first(), first.first(), "again on a new connection");
+        let upload = |group| FromEngine::Upload { group: GroupId(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
+        assert!(!passed_on(&upload(3), &views));
+        assert!(passed_on(&upload(2), &views));
+        assert!(passed_on(&FromEngine::Hello { node: NodeId(1) }, &views));
     }
 
     #[test]

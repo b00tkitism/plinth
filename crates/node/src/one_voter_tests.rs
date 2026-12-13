@@ -4,11 +4,12 @@
 //! snapshot, a reboot in periodic-sync mode does not hold it back, vshards
 //! move between 1-voter groups, and groups of another size are refused.
 
-use crate::cluster_tests::{history, history_len, send, serve_move, ClientFrame, Request, World};
+use crate::cluster_tests::{history, history_len, send, ClientFrame, Request, World};
 use crate::testkit::{client_replies, config};
 use plinth_core::cmd::ObjectRef;
 use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, GroupStatus, Role, ToEngine};
+use plinth_core::engine::CoreError;
 use plinth_core::io::{Listener, Machine as _};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvReply};
@@ -72,11 +73,16 @@ impl Lone {
     fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut World, &[Done]) -> bool) -> bool {
         let Lone { w, helpers, s3, done, exports, .. } = self;
         w.run_until(ms, |w| {
-            let f = serve_move(w, helpers, s3);
+            let f = serve_lone(w, helpers, s3);
             done.extend(f.done);
             exports.extend(f.exports.into_iter().map(|(_, o)| o));
             cond(w, done)
         })
+    }
+
+    /// The newest snapshot index of group `g` in S3.
+    fn newest_snapshot(&self, g: GroupId) -> Option<u64> {
+        chain(&self.s3, g).keys().next_back().copied()
     }
 
     /// Run `admin` on node `at` and wait for its answer.
@@ -115,6 +121,79 @@ impl Lone {
         let serving = self.run_until(ms, |w, _| serves(w, i, g));
         assert!(serving, "node {} never served group {}: {}", i + 1, g.0, self.w.describe());
     }
+}
+
+/// The helper stand-ins of `Lone`: as `serve_move` (admin answers, every
+/// upload verified, exports kept in S3), and S3 also keeps each group's
+/// snapshots, side parts and warm segments, and serves them: a snapshot
+/// fetch gets the group's chain merged up to the first snapshot at or
+/// after the index asked for, as the helper's `fetch_base` does.
+fn serve_lone(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> crate::cluster_tests::MoveFrames {
+    use plinth_core::control::{FromEngine, Uploaded};
+    let mut out = crate::cluster_tests::MoveFrames::default();
+    for (i, h) in helpers.iter().enumerate() {
+        for f in w.take_frames(*h) {
+            match plinth_wire::from_bytes::<FromEngine>(&f) {
+                Ok(FromEngine::AdminDone { admin, result }) => out.done.push((i, admin, result)),
+                Ok(FromEngine::Upload { group, object, path, len, crc }) => {
+                    let bytes = w.disks[i].files.get(&path).cloned().unwrap_or_default();
+                    let key = match &object {
+                        Uploaded::Export { .. } => format!("exp-{crc:08x}"),
+                        other => s3_key(group, other),
+                    };
+                    if let Uploaded::Export { .. } = object {
+                        out.exports.push((i, ObjectRef { key: key.clone(), len, crc }));
+                    }
+                    s3.insert(key, bytes);
+                    w.control(*h, &ToEngine::Verified { group, object, dc: DcId(1) });
+                }
+                Ok(FromEngine::Fetch { request, group, object, key }) => {
+                    let (bytes, covers) = match (key, &object) {
+                        (Some(o), _) => (s3.get(&o.key).cloned(), None),
+                        (None, Uploaded::Snapshot { index }) => {
+                            let snaps = chain(s3, group);
+                            match snaps.range(index.0..).next().map(|(at, _)| *at) {
+                                Some(at) => (crate::testkit::merged_base(&snaps, at), Some(LogIndex(at))),
+                                None => (None, None),
+                            }
+                        }
+                        // An empty part when S3 has none, as the helper answers.
+                        (None, Uploaded::Side { .. }) => (Some(s3.get(&s3_key(group, &object)).cloned().unwrap_or_default()), None),
+                        (None, other) => (s3.get(&s3_key(group, other)).cloned(), None),
+                    };
+                    let result = match bytes {
+                        Some(b) => {
+                            let path = format!("fetch/{request}");
+                            w.disks[i].make_parents(&path);
+                            w.disks[i].files.insert(path.clone(), b);
+                            Ok(path)
+                        }
+                        None => Err("not in S3".to_string()),
+                    };
+                    w.control(*h, &ToEngine::Fetched { request, result, covers });
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The S3 key `Lone` keeps an object of group `g` under (exports aside).
+fn s3_key(g: GroupId, object: &plinth_core::control::Uploaded) -> String {
+    use plinth_core::control::Uploaded;
+    match object {
+        Uploaded::Snapshot { index } => format!("snap/{}/{:020}", g.0, index.0),
+        Uploaded::Side { index, .. } => format!("side/{}/{:020}", g.0, index.0),
+        Uploaded::Warm { index } => format!("warm/{}/{:020}", g.0, index.0),
+        Uploaded::Export { unit } => format!("exp/{unit:?}"),
+    }
+}
+
+/// Group `g`'s snapshot files in S3, by index.
+fn chain(s3: &BTreeMap<String, Vec<u8>>, g: GroupId) -> BTreeMap<u64, Vec<u8>> {
+    let prefix = format!("snap/{}/", g.0);
+    s3.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).filter_map(|(k, b)| Some((k[prefix.len()..].parse().ok()?, b.clone()))).collect()
 }
 
 /// Node `i` leads group `g` and serves.
@@ -192,7 +271,7 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
     assert!(matches!(c.ask(0, 6, send(k, 6)), KvReply::Done { .. }), "a write after the trim");
 
     // A new process: only its own files.
-    c.restart(0, with_tune(EngineConfig { voters: Voters::ONE, ..config(1) }));
+    c.restart(0, restore_tune(config(1)));
     c.wait_serving(0, G1, 10_000);
     assert!(c.status(0, G1).first_index > LogIndex(1), "the log starts after the trim: the state came from the snapshot");
     assert_eq!(history_len(&c.ask(0, 7, history(k))), 6, "{}", c.w.describe());
@@ -300,4 +379,171 @@ fn three_voter_engines_refuse_other_group_sizes() {
     assert!(refused(&change(vec![me]), "voters = 3: a group keeps at least 2 voters"), "down to one");
     assert_eq!(change(vec![me, other]), Ok(()), "down to two");
     assert!(refused(&change(vec![me]), "at least 2 voters"), "from two to one");
+}
+
+/// What the planner and the new engine's helper do for a restore of `from`
+/// as `to` at `index`: S3 gets `to`'s base there (`from`'s chain merged,
+/// under `to`'s name) and `from`'s side part there.
+fn store_restored_base(s3: &mut BTreeMap<String, Vec<u8>>, from: GroupId, to: GroupId, index: u64) {
+    use plinth_core::control::Uploaded;
+    let merged = crate::testkit::merged_base(&chain(s3, from), index).expect("a chain up to the index");
+    let mut base = Vec::new();
+    plinth_state::snapfile::regroup(&mut &merged[..], to, &mut base).expect("a whole state");
+    s3.insert(s3_key(to, &Uploaded::Snapshot { index: LogIndex(index) }), base);
+    let side = |g| s3_key(g, &Uploaded::Side { index: LogIndex(index), time: plinth_core::LogTime(0) });
+    if let Some(part) = s3.get(&side(from)).cloned() {
+        s3.insert(side(to), part);
+    }
+}
+
+/// Fast slices and snapshots, `voters = 1`.
+fn restore_tune(cfg: EngineConfig) -> EngineConfig {
+    EngineConfig { voters: Voters::ONE, tune: Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() }, ..cfg }
+}
+
+/// Two engines; group 1 on the first serves `keys` (one vshard each),
+/// each written 3 times, and S3 holds a snapshot covering every write:
+/// its index.
+fn lone_with_snapshot(keys: &[Key]) -> (Lone, u64) {
+    let mut c = Lone::new(2, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    for k in keys {
+        assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+        for n in 1..=3 {
+            assert!(matches!(c.ask(0, n, send(*k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+        }
+    }
+    let written = c.status(0, G1).applied.0;
+    for _ in 0..30 {
+        if c.newest_snapshot(G1).is_some_and(|s| s >= written) {
+            break;
+        }
+        c.run_until(1_000, |_, _| false);
+    }
+    let s = c.newest_snapshot(G1).filter(|s| *s >= written).expect("a snapshot covering every write in S3");
+    (c, s)
+}
+
+/// The new group of the restore tests.
+const G3: GroupId = GroupId(3);
+
+/// Give `keys`' vshards to group 3 at epoch 2 in the map node `i`'s
+/// helper sends, wait until group 3 serves there and serve them
+/// (`Unfreeze`), as the planner does after the swap.
+fn serve_restored(c: &mut Lone, i: usize, keys: &[Key]) {
+    c.epoch = MapEpoch(2);
+    for e in c.map.iter_mut().filter(|e| keys.iter().any(|k| k.vshard() == e.0)) {
+        e.1 = G3;
+        e.2 = MapEpoch(2);
+    }
+    c.w.control(c.helpers[i], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    c.wait_serving(i, G3, 10_000);
+    for k in keys {
+        assert_eq!(c.step(i, Admin::Unfreeze { group: G3, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+    }
+}
+
+/// The owner's restore test. The lone voter's machine dies; its group comes
+/// back as a new group on another engine, from its newest snapshot S in
+/// S3: the map gives the new group its vshards at the next epoch, and it
+/// serves reads and writes of every key it had up to S. Starting it again
+/// is done at once. When the old machine returns, its engine serves
+/// nothing before its helper's first map, its helper drops the old group
+/// before sending that map, and the engine, started again, owns nothing.
+#[test]
+fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_nothing() {
+    let keys = [key(42), key(7)];
+    assert_ne!(keys[0].vshard(), keys[1].vshard());
+    let (mut c, s) = lone_with_snapshot(&keys);
+    // The machine is gone: nothing reaches its engine any more.
+    c.w.frozen = Some(0);
+    store_restored_base(&mut c.s3, G1, G3, s);
+    let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) };
+    assert_eq!(c.step(1, start.clone()), Ok(()));
+    serve_restored(&mut c, 1, &keys);
+    assert_eq!(c.status(1, G3).first_index, LogIndex(s + 1), "the log starts after the snapshot");
+    for (i, k) in keys.into_iter().enumerate() {
+        let id = 10 * (i as u64 + 1);
+        assert_eq!(history_len(&c.ask(1, id, history(k))), 3, "every write up to S: {}", c.w.describe());
+        assert!(matches!(c.ask(1, id + 1, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
+        assert_eq!(history_len(&c.ask(1, id + 2, history(k))), 4);
+    }
+    assert_eq!(c.step(1, start), Ok(()), "done at once on its engine");
+    assert!(c.status(1, G3).role == Role::Leader);
+
+    // The old machine returns: a reboot with its disk, before its helper.
+    c.w.frozen = None;
+    c.w.held.clear();
+    c.w.restart(0, restore_tune(config(1)));
+    c.run_until(2_000, |_, _| false);
+    assert!(c.w.nodes[0].groups.get(&G1).is_some(), "it starts its old group from its log");
+    assert_eq!(c.ask(0, 50, send(keys[0], 9)), KvReply::Err(CoreError::NotReady), "no map yet");
+    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, from: LogIndex(1), max_bytes: 1 << 20 });
+    assert_eq!(c.ask(0, 51, read_log), KvReply::Err(CoreError::NotReady), "nothing at all before the map");
+    // Its helper drops the restored group before it sends the map.
+    let h = c.w.connect_test(0, Listener::Control);
+    c.helpers[0] = h;
+    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(i, a, r)| *i == 0 && matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
+    assert!(dropped, "not dropped: {}", c.w.describe());
+    assert!(c.w.nodes[0].groups.get(&G1).is_none());
+    assert!(c.w.disks[0].files.contains_key("log/1.dropped"));
+    // Its supervisor starts it again: it owns nothing.
+    c.restart(0, restore_tune(config(1)));
+    c.run_until(2_000, |_, _| false);
+    assert!(c.w.nodes[0].groups.get(&G1).is_none(), "the dropped group stays dropped");
+    assert!(matches!(c.ask(0, 52, send(keys[0], 9)), KvReply::Err(CoreError::Moved { .. })));
+    assert_eq!(c.step(0, Admin::DropGroup { group: G1 }), Ok(()), "done at once without the group");
+    assert!(!c.w.nodes[0].should_exit());
+    assert_eq!(history_len(&c.ask(1, 60, history(keys[0]))), 4, "the restored group serves on");
+}
+
+/// Crash points of `Admin::RestoreGroup`: the new group's engine crashes
+/// right after its log's first file is created (nothing in it), and in
+/// another run right after the marker and commit are written, before it
+/// answers. Started again from its own disk and asked again, it comes up
+/// from the snapshot and serves every write up to it.
+#[test]
+fn a_restore_crashed_before_or_after_its_first_write_starts_again() {
+    let keys = [key(42)];
+    for written in [false, true] {
+        let (mut c, s) = lone_with_snapshot(&keys);
+        c.w.frozen = Some(0);
+        store_restored_base(&mut c.s3, G1, G3, s);
+        let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) };
+        c.done.clear();
+        c.w.control(c.helpers[1], &ToEngine::Admin(start.clone()));
+        let landed = |w: &mut World, done: &[Done]| {
+            let mut files = w.disks[1].files.iter().filter(|(p, _)| p.starts_with("log/3/"));
+            let hit = if written { files.any(|(_, b)| !b.is_empty()) } else { files.next().is_some() };
+            hit && done.is_empty()
+        };
+        assert!(c.run_until(5_000, landed), "written {written}: never landed unanswered: {}", c.w.describe());
+        c.restart(1, restore_tune(config(2)));
+        c.run_until(1_000, |_, _| false);
+        assert_eq!(c.w.nodes[1].groups.get(&G3).is_some_and(|g| g.awaits_start()), !written, "written {written}");
+        assert_eq!(c.step(1, start.clone()), Ok(()), "written {written}");
+        serve_restored(&mut c, 1, &keys);
+        assert_eq!(history_len(&c.ask(1, 10, history(keys[0]))), 3, "written {written}: {}", c.w.describe());
+        assert!(matches!(c.ask(1, 11, send(keys[0], 4)), KvReply::Done { .. }));
+    }
+}
+
+/// A crash point of `Admin::DropGroup`: the old engine crashes right after
+/// the drop marker is created, before it answers. Started again it does not
+/// start the group, and the repeated drop is done at once.
+#[test]
+fn a_drop_crashed_after_its_marker_is_done_on_the_next_start() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    c.done.clear();
+    c.w.control(c.helpers[0], &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    let marked = c.run_until(5_000, |w, done| w.disks[0].files.contains_key("log/1.dropped") && done.is_empty());
+    assert!(marked, "no marker: {}", c.w.describe());
+    c.restart(0, restore_tune(config(1)));
+    c.run_until(1_000, |_, _| false);
+    assert!(c.w.nodes[0].groups.get(&G1).is_none(), "started a dropped group");
+    assert_eq!(c.step(0, Admin::DropGroup { group: G1 }), Ok(()));
+    assert!(!c.w.nodes[0].should_exit());
 }
