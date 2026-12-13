@@ -1,4 +1,8 @@
-# plinth
+<p align="center">
+  <img width="256" height="256" alt="image" src="https://github.com/user-attachments/assets/52269bd2-e8de-48d9-9107-87484d116a58" />
+</p>
+
+---
 
 plinth is a Rust core for building replicated storage engines. You write the
 part that knows your data: what a key holds, which commands change it, how it
