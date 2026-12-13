@@ -60,6 +60,10 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     fn count_load(&mut self, sh: &mut Shell<Self>, cmd: &Self::Cmd);
     /// Apply one engine command (one that is not `LogCmd::core`).
     fn apply_cmd(&mut self, sh: &mut Shell<Self>, ctx: Ctx, cmd: &Self::Cmd, fx: &mut Effects<Self>) -> Self::Reply;
+    /// The keys `cmd` reads or changes when applied (`Unit::EVICT` on:
+    /// each is put back in RAM before it applies). An engine with eviction
+    /// on must name every key its apply touches; with it off this is unused.
+    fn cmd_touches(_cmd: &Self::Cmd, _f: impl FnMut(Key)) {}
 
     // ----- slices ----------------------------------------------------------
 
@@ -89,6 +93,11 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     fn side_drop(&mut self);
     /// Rebuild what the engine derives from the units (a restore ended).
     fn restored(&mut self, sh: &mut Shell<Self>);
+    /// A restore placed unit `k` (`Unit::EVICT` on: called once per unit,
+    /// before it may leave RAM, so the engine builds what it derives from
+    /// every unit here rather than from `restored`, which sees only those
+    /// still in RAM).
+    fn unit_restored(&mut self, _k: BKey, _unit: &Self::Unit) {}
 
     // ----- moves -----------------------------------------------------------
 

@@ -1,0 +1,335 @@
+//! The RAM cache of the units map, at both levels, against the map that
+//! keeps everything in RAM.
+
+use std::collections::BTreeMap;
+
+use plinth_core::{GroupId, Key, LogIndex};
+
+use super::*;
+use crate::cache::{Locate, SnapFileId};
+use crate::codec::put_record;
+use crate::tiny::{TinyMarks, TinyOf};
+
+const HOME: GroupId = GroupId(1);
+
+/// The leader's local snapshot files.
+#[derive(Default)]
+struct Disk(BTreeMap<SnapFileId, Vec<u8>>);
+
+impl Disk {
+    fn read(&self, r: &SpanRead) -> &[u8] {
+        let f = &self.0[&r.file];
+        &f[r.offset as usize..(r.offset + u64::from(r.len)) as usize]
+    }
+}
+
+fn units<const M: u8>() -> Units<TinyOf<M>> {
+    let mut u = Units::new(HOME, TinyMarks::default());
+    u.set_cache_budget(1);
+    u
+}
+
+fn bk(id: u64) -> BKey {
+    bkey(Key::new(0, id))
+}
+
+/// Write a snapshot at `index` as the state crate does (`whole`: every
+/// key, merged with the base), reading what a whole one needs from `disk`.
+fn snapshot<U: Unit>(s: &mut Units<U>, disk: &mut Disk, index: u64, whole: bool) {
+    if whole {
+        s.mark_all_dirty();
+    }
+    let since = s.snapshot_since();
+    s.snapshot_start(LogIndex(index));
+    let file = SnapFileId { index: LogIndex(index), base: false };
+    let merging = U::EVICT != Evict::Off && since == LogIndex(0);
+    if U::EVICT != Evict::Off {
+        s.file_writing(file, since == LogIndex(0));
+        if merging {
+            s.whole_begin();
+        }
+    }
+    let mut f = Vec::new();
+    put_record(&mut f, b"header and global");
+    loop {
+        let next = if s.whole_active() {
+            match s.whole_take().unwrap() {
+                WholeStep::Record(k, p) => Some((k, p)),
+                WholeStep::Done => None,
+                WholeStep::Read => {
+                    let r = s.whole_wants().unwrap();
+                    let bytes = disk.read(&r).to_vec();
+                    s.whole_feed(&r, &bytes).unwrap();
+                    continue;
+                }
+            }
+        } else {
+            s.snapshot_take_keyed()
+        };
+        match next {
+            Some((k, p)) => {
+                if U::EVICT != Evict::Off {
+                    s.file_note(k, f.len() as u64);
+                }
+                put_record(&mut f, &p);
+            }
+            None => break,
+        }
+    }
+    if U::EVICT != Evict::Off {
+        s.file_note_end(f.len() as u64);
+    }
+    put_record(&mut f, b"end");
+    disk.0.insert(file, f);
+    s.snapshot_done(LogIndex(index));
+}
+
+/// Make unit `k` ready for a step: read it back if it is out of RAM.
+fn ready<U: Unit>(s: &mut Units<U>, disk: &Disk, k: BKey) {
+    for _ in 0..3 {
+        match s.locate(k) {
+            Locate::Ram | Locate::Absent => return,
+            Locate::Read(r) => match s.load(k, &r, disk.read(&r)).unwrap() {
+                Loaded::Found | Loaded::Absent => return,
+                Loaded::Stale => {}
+            },
+        }
+    }
+    panic!("unit {k:?} never settled");
+}
+
+/// The key records of a file, by key.
+fn records(file: &[u8]) -> BTreeMap<BKey, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for p in span_records(file) {
+        let p = p.unwrap();
+        if p.first() == Some(&REC_KEY) || p.first() == Some(&REC_TOMB) {
+            let k = get_bkey(&mut Dec::new(&p[1..])).unwrap();
+            out.insert(k, p.to_vec());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_clean_unit_leaves_ram_and_comes_back_unchanged() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let k = bk(7);
+        s.edit(k, |u| u.n = 5);
+        let marks_before = s.marks().ram;
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict(64);
+        assert!(!s.map.contains_key(&k.1), "evicted (mode {M})");
+        assert_eq!(s.cache_bytes(), 0);
+        assert_eq!(s.marks().ram, marks_before, "the engine's sets still count it");
+        assert!(matches!(s.locate(k), Locate::Read(_)));
+        ready(&mut s, &disk, k);
+        assert_eq!(s.get(&k).map(|u| u.n), Some(5));
+        assert_eq!(s.marks().ram, marks_before);
+        assert_eq!(s.snap.dirty.len(), 0, "a load is no change");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_dirty_or_unwritten_unit_stays_in_ram() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let (a, b) = (bk(1), bk(2));
+        s.edit(a, |u| u.n = 1);
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1), "never written to a file");
+        snapshot(&mut s, &mut disk, 10, false);
+        s.edit(a, |u| u.n = 2);
+        s.edit(b, |u| u.n = 3);
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1) && s.map.contains_key(&b.1), "dirty");
+        // Written but its file not complete: stays.
+        s.snapshot_start(LogIndex(20));
+        s.file_writing(SnapFileId { index: LogIndex(20), base: false }, false);
+        while s.snapshot_take_keyed().is_some() {}
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1), "its file is not complete");
+        // Aborted: dirty again, so still in RAM.
+        s.snapshot_abort();
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1) && s.map.contains_key(&b.1));
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_unit_changed_while_its_snapshot_runs_is_not_evicted_against_it() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let k = bk(3);
+        s.edit(k, |u| u.n = 1);
+        snapshot(&mut s, &mut disk, 10, false);
+        s.edit(k, |u| u.n = 2);
+        s.snapshot_start(LogIndex(20));
+        s.file_writing(SnapFileId { index: LogIndex(20), base: false }, false);
+        s.edit(k, |u| u.n = 3); // copied on write: the file gets 2
+        let mut f = Vec::new();
+        while let Some((key, p)) = s.snapshot_take_keyed() {
+            s.file_note(key, f.len() as u64);
+            put_record(&mut f, &p);
+        }
+        s.file_note_end(f.len() as u64);
+        disk.0.insert(SnapFileId { index: LogIndex(20), base: false }, f);
+        s.snapshot_done(LogIndex(20));
+        s.evict(64);
+        assert_eq!(s.get(&k).map(|u| u.n), Some(3), "dirty since: kept");
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_step_on_a_unit_out_of_ram_is_counted_never_made_blank() {
+    let mut s = units::<1>();
+    let mut disk = Disk::default();
+    let k = bk(4);
+    s.edit(k, |u| u.n = 9);
+    snapshot(&mut s, &mut disk, 10, false);
+    s.evict(64);
+    s.edit(k, |u| u.n += 1);
+    assert_eq!(s.cache_violations(), 1);
+}
+
+#[test]
+fn index_only_keeps_nothing_for_a_unit_of_the_base() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    for id in 0..100 {
+        s.edit(bk(id), |u| u.n = id as u32 + 1);
+    }
+    // The first snapshot of a map holds every key: it is the base.
+    snapshot(&mut s, &mut disk, 10, false);
+    s.evict(1_000);
+    assert_eq!(s.map.len(), 0);
+    assert_eq!(s.cache.out.len(), 0, "no entry per key");
+    // A changed one, written to a delta, has one.
+    ready(&mut s, &disk, bk(5));
+    s.edit(bk(5), |u| u.n = 500);
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict(1_000);
+    assert_eq!(s.cache.out.len(), 1);
+    // A removed one too (its tombstone is newer than the base).
+    ready(&mut s, &disk, bk(6));
+    s.remove(bk(6));
+    snapshot(&mut s, &mut disk, 30, false);
+    assert_eq!(s.locate(bk(6)), Locate::Absent, "no read for a removed key");
+    for id in 0..100 {
+        ready(&mut s, &disk, bk(id));
+        let want = match id {
+            5 => Some(500),
+            6 => None,
+            _ => Some(id as u32 + 1),
+        };
+        assert_eq!(s.get(&bk(id)).map(|u| u.n), want, "key {id}");
+    }
+    // A key that never existed costs a read only on a filter false positive.
+    let absent = (1_000..1_200).filter(|id| matches!(s.locate(bk(*id)), Locate::Read(_))).count();
+    assert!(absent < 20, "{absent} of 200 absent keys needed a read");
+}
+
+#[test]
+fn a_whole_snapshot_of_a_cache_equals_the_one_with_every_unit_in_ram() {
+    fn run<const M: u8>() {
+        let mut off = units::<0>();
+        let mut s = units::<M>();
+        let (mut disk_off, mut disk) = (Disk::default(), Disk::default());
+        for id in 0..300 {
+            off.edit(bk(id), |u| u.n = id as u32);
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut off, &mut disk_off, 10, false);
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict(10_000);
+        for id in (0..300).step_by(7) {
+            off.edit(bk(id), |u| u.n += 1000);
+            ready(&mut s, &disk, bk(id));
+            s.edit(bk(id), |u| u.n += 1000);
+        }
+        snapshot(&mut off, &mut disk_off, 20, false);
+        snapshot(&mut s, &mut disk, 20, false);
+        s.evict(10_000);
+        for id in (0..300).step_by(11) {
+            off.remove(bk(id));
+            ready(&mut s, &disk, bk(id));
+            s.remove(bk(id));
+        }
+        snapshot(&mut off, &mut disk_off, 30, true);
+        snapshot(&mut s, &mut disk, 30, true);
+        let a = records(&disk_off.0[&SnapFileId { index: LogIndex(30), base: false }]);
+        let b = records(&disk.0[&SnapFileId { index: LogIndex(30), base: false }]);
+        let a: BTreeMap<_, _> = a.into_iter().filter(|(_, p)| p[0] == REC_KEY).collect();
+        let b: BTreeMap<_, _> = b.into_iter().filter(|(_, p)| p[0] == REC_KEY).collect();
+        assert_eq!(a, b, "mode {M}");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// The differential test: a random sequence of changes and snapshots,
+/// with every clean unit evicted after each step, reads back exactly what
+/// the map that keeps everything in RAM holds.
+#[test]
+fn random_changes_with_eviction_match_the_map_without_it() {
+    fn run<const M: u8>(seed: u64) {
+        let mut rng = seed;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut off = units::<0>();
+        let mut s = units::<M>();
+        let (mut disk_off, mut disk) = (Disk::default(), Disk::default());
+        let mut index = 0;
+        for step in 0..2_000 {
+            let k = bk(next() % 64);
+            ready(&mut s, &disk, k);
+            match next() % 10 {
+                0 => {
+                    off.remove(k);
+                    s.remove(k);
+                }
+                1..=6 => {
+                    let n = (next() % 1000) as u32;
+                    off.edit(k, |u| u.n = n);
+                    s.edit(k, |u| u.n = n);
+                }
+                _ => {
+                    assert_eq!(off.get(&k).map(|u| u.n), s.get(&k).map(|u| u.n), "seed {seed} step {step}");
+                }
+            }
+            if step % 50 == 49 {
+                index += 10;
+                let whole = step % 500 == 499;
+                snapshot(&mut off, &mut disk_off, index, whole);
+                snapshot(&mut s, &mut disk, index, whole);
+            }
+            s.evict_all_clean();
+        }
+        for id in 0..64 {
+            ready(&mut s, &disk, bk(id));
+            assert_eq!(off.get(&bk(id)).map(|u| u.n), s.get(&bk(id)).map(|u| u.n), "seed {seed} key {id}");
+        }
+        assert_eq!(off.marks().ram, s.marks().ram);
+        assert_eq!(s.cache_violations(), 0);
+    }
+    for seed in 1..=20 {
+        run::<1>(seed);
+        run::<2>(seed);
+    }
+}

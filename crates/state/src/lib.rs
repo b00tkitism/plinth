@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod cache;
 pub mod codec;
 pub mod core_apply;
 pub mod gc;
@@ -50,7 +51,7 @@ pub mod fuzz;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use plinth_core::cmd::{CoreCmd, HeldKey, Requeue, RunRef};
+use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::{
@@ -60,7 +61,7 @@ use plinth_core::{
 
 use crate::hooks::{ColdJobs, Due, LeaderEngine, ShellEngine};
 use crate::store::UnitStatus;
-use crate::store::Units;
+use crate::store::{BKey, Units};
 use crate::streams::VShard;
 
 /// One read of a local file.
@@ -403,6 +404,25 @@ impl<E: ShellEngine> State<E> {
         self.apply_batch(index, time, cmds, fx);
     }
 
+    /// Every key the commands read or change when applied (`Unit::EVICT`
+    /// on: the node puts each back in RAM first, so apply never meets a
+    /// unit that left it). Keys may repeat.
+    pub fn touches(&self, cmds: &[E::Cmd], mut f: impl FnMut(BKey)) {
+        for cmd in cmds {
+            match cmd.core() {
+                Some(CoreCmdRef::Move(m)) => self.move_touches(m, &mut f),
+                Some(_) => {}
+                None => E::cmd_touches(cmd, |k| f(store::bkey(k))),
+            }
+        }
+    }
+
+    /// The next file of a restore read newest first (`Unit::EVICT` on):
+    /// its chunks follow through `restore_chunk`.
+    pub fn restore_open(&mut self, file: cache::SnapFileId) {
+        self.restore_open_impl(file);
+    }
+
     /// Last applied index.
     pub fn applied(&self) -> LogIndex {
         self.sh.applied
@@ -737,6 +757,23 @@ impl<E: ShellEngine> State<E> {
     /// The next chunk (about `max_bytes`), or `None` when done.
     pub fn snapshot_next(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
         self.snapshot_next_impl(max_bytes)
+    }
+
+    /// `Unit::EVICT` on: the read a whole snapshot waits for before
+    /// `snapshot_next` can go on (it merges units out of RAM from files).
+    pub fn snapshot_read(&self) -> Option<cache::SpanRead> {
+        self.sh.units.whole_wants()
+    }
+
+    /// The bytes of the read `snapshot_read` named.
+    pub fn snapshot_feed(&mut self, read: &cache::SpanRead, bytes: &[u8]) -> Result<(), plinth_wire::DecodeError> {
+        self.sh.units.whole_feed(read, bytes)
+    }
+
+    /// Why the running snapshot cannot go on (a file it merges is bad):
+    /// abort it (`snapshot_abort`).
+    pub fn snapshot_failed(&self) -> Option<&str> {
+        self.sh.snap.as_ref().and_then(|r| r.failed.as_deref())
     }
 
     /// The file of the snapshot begun at `index` is written and synced: it

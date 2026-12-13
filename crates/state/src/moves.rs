@@ -639,6 +639,33 @@ impl<E: ShellEngine> State<E> {
         }
     }
 
+    /// The units a move step reads or changes (`State::touches`).
+    pub(crate) fn move_touches(&self, m: &MoveCmd, f: &mut impl FnMut(BKey)) {
+        let unit = match m {
+            MoveCmd::Freeze { unit, .. }
+            | MoveCmd::Import { unit, .. }
+            | MoveCmd::Activate { unit, .. }
+            | MoveCmd::Release { unit, .. }
+            | MoveCmd::Unfreeze { unit, .. }
+            | MoveCmd::DropImport { unit, .. }
+            | MoveCmd::ImportDelta { unit, .. } => *unit,
+        };
+        match unit {
+            MoveUnit::Key(k) => f(bkey(k)),
+            MoveUnit::VShard(v) => match m {
+                // An import's keys replace whatever this group holds.
+                MoveCmd::Import { .. } | MoveCmd::ImportDelta { .. } => {
+                    if let Some(st) = self.sh.staged.as_ref().filter(|st| st.unit == unit) {
+                        st.keys.iter().for_each(|(k, _)| f(*k));
+                        st.tombs.iter().for_each(|k| f(*k));
+                    }
+                }
+                MoveCmd::Release { .. } | MoveCmd::DropImport { .. } => self.sh.units.keys_of_vshard(v).into_iter().for_each(f),
+                _ => {}
+            },
+        }
+    }
+
     // ----- export --------------------------------------------------------------
 
     pub(crate) fn export_begin_impl(&mut self, unit: MoveUnit) -> Result<(), String> {

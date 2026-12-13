@@ -11,11 +11,11 @@ use plinth_core::engine::{BlockDone, EngineFiles, UnitFiles};
 use plinth_core::{GroupId, LogIndex, LogTime, MoveUnit};
 use plinth_state::codec::{read_record_io, Dec};
 
-use crate::{Kv, REC_SIDE_END, REC_SIDE_HEADER};
+use crate::{KvMode, KvOf, REC_SIDE_END, REC_SIDE_HEADER};
 
 const NO_FILES: &str = "kvtest is RAM only: no block files";
 
-impl EngineFiles for Kv {
+impl<M: KvMode> EngineFiles for KvOf<M> {
     type Old<'a> = ();
     type Input<'a> = ();
     type Need = ();

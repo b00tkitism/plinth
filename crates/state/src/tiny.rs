@@ -6,6 +6,7 @@ use plinth_core::engine::Item;
 use plinth_core::{Key, GroupId};
 use plinth_wire::DecodeError;
 
+use crate::cache::Evict;
 use crate::codec::{put_u32, Dec, ItemCodec};
 use crate::store::{BKey, Unit, UnitStatus};
 
@@ -38,8 +39,9 @@ impl ItemCodec for Notes {
 
 /// A tiny unit: a counter, the cold-file bytes it refers to, its move
 /// status (`None`: served) and move epoch, and whether a slice waits.
+/// `M` picks its `Unit::EVICT`: 0 off, 1 per key, 2 index only.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Tiny {
+pub(crate) struct TinyOf<const M: u8> {
     pub(crate) n: u32,
     pub(crate) files: Vec<(FileId, u64)>,
     pub(crate) status: Option<UnitStatus>,
@@ -47,24 +49,32 @@ pub(crate) struct Tiny {
     pub(crate) pending: bool,
 }
 
+/// A tiny unit that stays in RAM.
+pub(crate) type Tiny = TinyOf<0>;
+
 /// Its marks: the RAM of every unit.
 #[derive(Debug, Default)]
 pub(crate) struct TinyMarks {
     pub(crate) ram: usize,
 }
 
-impl Unit for Tiny {
+impl<const M: u8> Unit for TinyOf<M> {
+    const EVICT: Evict = match M {
+        0 => Evict::Off,
+        1 => Evict::PerKey,
+        _ => Evict::IndexOnly,
+    };
     type Facts = usize;
     type Marks = TinyMarks;
     fn created() -> Self {
-        Tiny::default()
+        Self::default()
     }
     fn tidy(&mut self) {}
     fn encode(&self, out: &mut Vec<u8>) {
         put_u32(out, self.n);
     }
     fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
-        Ok(Tiny { n: d.u32()?, ..Tiny::default() })
+        Ok(Self { n: d.u32()?, ..Self::default() })
     }
     fn ram(&self) -> usize {
         16 + self.n as usize
