@@ -35,7 +35,9 @@ disk and network. Slow or CPU-heavy work (S3 transfers, snapshot merges, cold
 page builds) runs in the helper process, never in the loop.
 
 An engine binary calls the runtime's `main` with its engine type. The runtime
-reads the TOML config, pins the thread and runs the node. A fatal error exits
+reads the TOML config, takes an exclusive `flock` on `LOCK` in the data folder
+(it holds the PID; a second process on the folder refuses to start, naming
+it; the kernel drops the lock at exit), pins the thread and runs the node. A fatal error exits
 with status 1; a supervisor restarts the process and it recovers from its own
 files.
 

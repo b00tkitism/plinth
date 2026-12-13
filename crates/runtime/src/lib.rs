@@ -2,15 +2,16 @@
 //! with its engine type.
 //!
 //! Usage: `<engine binary> --config <file.toml>`. Reads the TOML
-//! `EngineConfig`, creates the data directory, pins the thread to the
+//! `EngineConfig`, creates the data directory and locks it (`lock`), pins the thread to the
 //! configured core, raises the open file limit, and runs the node on the
 //! io_uring executor until it exits. A fatal engine error exits with status 1: the process is meant to
 //! be restarted by its supervisor and recovers from its files.
 
 #![deny(missing_docs)]
-// Only `uring` and `syncfs` may use unsafe code (they allow it locally).
+// Only `uring`, `syncfs` and `lock` may use unsafe code (they allow it locally).
 #![deny(unsafe_code)]
 
+mod lock;
 mod slab;
 mod stats;
 mod syncfs;
@@ -72,6 +73,8 @@ fn run<E: NodeEngine>() -> Result<(), String> {
     cfg.boot_id = boot_id()?;
     let dir = Path::new(&cfg.data_dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {}", cfg.data_dir, e))?;
+    // Held until the process exits: one engine per data folder.
+    let _lock = lock::lock_data_dir(dir)?;
     if let Some(core) = cfg.core {
         uring::pin_to_core(core).map_err(|e| format!("pinning to core {}: {}", core, e))?;
     }

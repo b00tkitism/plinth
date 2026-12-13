@@ -168,6 +168,9 @@ the engine only decodes its own records.
 
 Each engine runs as its own process with its own config file, so the warm
 window, sync mode, snapshot interval and memory budget can differ per engine.
+Each process locks its data folder (`LOCK`, holding its PID) at start, so a
+second process given the same folder refuses to start and names the one that
+holds it; the lock goes away when the process exits.
 Engines never call each other. If one engine needs another's data, the
 application above them does the coordination.
 
