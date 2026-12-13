@@ -167,7 +167,8 @@ groups it creates. Any other value is refused when the config loads. It is
 one value per cluster: an engine refuses to create a group of another size,
 refuses a member change that would leave its size (a 3-voter group may pass
 through 2 or 4 voters, never 1), and stops with the reason if its log holds a
-group written under the other value.
+group written under the other value. A planner whose setting differs from
+the groups recorded in etcd creates none.
 
 With 1, a group is one voter and no learners: no replication, for dev boxes,
 small installs and data that can be rebuilt. raft runs unchanged, as a single
@@ -181,7 +182,8 @@ voter is its own quorum:
   elected, as there is none.
 - After a reboot in the periodic mode the lost-tail guard is armed as usual,
   but the voter is every voter, so its own vote wins its first election. It
-  leads at once and counts that in `GroupStatus::tail_unguarded`.
+  leads at once and counts that in `GroupStatus::tail_unguarded`, at every
+  such reboot, whether or not anything was lost.
 - The voter cannot be replaced by a member change (it leads and must stay a
   voter). To take data off an engine, move its vshards to a group on another
   one; moves between 1-voter groups work as with three.
@@ -191,23 +193,23 @@ voter is its own quorum:
   voter slots.
 - While its engine is down, the group serves nothing.
 
-What an acknowledged write can be lost to:
+What can be lost, and to what:
 
 | | `sync_on_commit = true` | `sync_on_commit = false` |
 |---|---|---|
 | Process crash | nothing | nothing (it is in the page cache) |
-| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk); counted in `tail_unguarded` |
+| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk), and on each outbox stream the next items, below; counted in `tail_unguarded` |
 | Lost disk or machine | the whole group | the whole group |
 
-S3 holds the group's verified snapshots and warm segments, but plinth has no
-step that rebuilds a group from them, so a lost disk loses the group.
-
-A lost sync window loses whatever those entries did, core commands included.
-Outbox items they sent may already be applied at their destinations; the
+A lost sync window loses whatever its entries did, core commands included.
+Outbox items they sent may already be applied at their destinations. The
 group then numbers its next items on those streams again from where its log
-ends, and each destination takes as many of them as duplicates (acknowledged,
-never applied) as it had applied past that point. The same holds for three
-voters when two members lose power together.
+ends, and each destination takes as many of them as duplicates
+(acknowledged, never applied) as it had applied past that point: items of
+writes acknowledged after the reboot can be lost that way too.
+
+S3 holds the group's verified snapshots and warm segments, but no admin step
+restores a group from them, so a lost disk loses the group.
 
 ## The units map and snapshots
 

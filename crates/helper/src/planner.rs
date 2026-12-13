@@ -572,6 +572,9 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     voters: Voters,
     deadline: Instant,
 ) -> Result<Vec<GroupId>, String> {
+    if let Some((g, m)) = view.groups.iter().find(|(_, m)| !fits_voters(m, voters)) {
+        return Err(format!("group {} has {} voters but [planner] voters = {}: one value per cluster", g.0, m.voters.len(), voters.get()));
+    }
     let peers: BTreeMap<NodeId, String> = view.peers.iter().filter(|(n, _)| view.helpers.contains_key(n)).map(|(n, a)| (*n, a.clone())).collect();
     let servers = servers_of(&peers);
     let mut slots = slots_of(view);
@@ -595,6 +598,13 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         made.push(g);
     }
     Ok(made)
+}
+
+/// Whether a recorded group can be one of a cluster of `voters`-voter
+/// groups: one voter with 1, any other count with 3 (a member change passes
+/// through 2 or 4). A record with no voters says nothing.
+fn fits_voters(m: &GroupMembers, voters: Voters) -> bool {
+    m.voters.is_empty() || (m.voters.len() == 1) == (voters == Voters::ONE)
 }
 
 /// Start a recorded group on its voters (repeatable).
@@ -1383,6 +1393,23 @@ mod tests {
         let creates: Vec<Admin> = m.cluster.steps().into_iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).collect();
         assert!(creates.iter().all(|a| matches!(a, Admin::CreateGroup { voters, learners, .. } if voters.len() == 1 && learners.is_empty())), "{creates:?}");
         assert_eq!(creates.len(), 3, "each group started on its one voter");
+    }
+
+    /// A planner whose `voters` differs from the cluster's groups creates
+    /// nothing (the engines would refuse every group it records).
+    #[tokio::test]
+    async fn a_planner_with_the_other_voters_creates_no_group() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let three = view_for(&fake());
+        let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let e = create_groups(&m, &three, 1, Voters::ONE, deadline).await.unwrap_err();
+        assert!(e.contains("group 1 has 3 voters but [planner] voters = 1"), "{e}");
+        let mut one = three.clone();
+        one.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![] });
+        let e = create_groups(&m, &one, 1, Voters::THREE, deadline).await.unwrap_err();
+        assert!(e.contains("group 1 has 1 voters but [planner] voters = 3"), "{e}");
+        assert_eq!(m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap(), None, "no group recorded");
+        assert!(m.cluster.steps().is_empty(), "no group started");
     }
 
     #[tokio::test]

@@ -419,4 +419,22 @@ mod tests {
         }
         assert!(moved > 0, "no vshard moved between 1-voter groups");
     }
+
+    /// Under a heavier workload a lone voter's power loss in periodic-sync
+    /// mode does lose its last sync window (seeds 5 and 7, found in a
+    /// 150-seed sweep: 30 such seeds, none unallowed), and the run passes
+    /// only through the lone-voter rule. The same seeds with sync on commit
+    /// lose nothing.
+    #[test]
+    fn a_lone_voters_power_loss_loses_only_its_sync_window() {
+        for seed in [5, 7] {
+            for sync in [false, true] {
+                let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
+                let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+                assert!(r.violations.is_empty(), "seed {seed} sync {sync}: {:?}", r.violations);
+                assert!(r.history.lost_commits.is_empty(), "seed {seed} sync {sync}: {:?}", r.history.lost_commits);
+                assert_eq!(r.history.allowed_losses.is_empty(), sync, "seed {seed} sync {sync}: {:?}", r.history.allowed_losses);
+            }
+        }
+    }
 }

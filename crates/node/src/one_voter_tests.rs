@@ -256,8 +256,8 @@ fn a_lone_voter_rebooted_in_periodic_sync_leads_again_at_once_and_counts_it() {
 }
 
 /// An engine refuses to start a group whose log was written under the
-/// other `voters`: a 3-voter group's member on a `voters = 1` engine (and
-/// the other way round) stops the engine with the reason.
+/// other `voters`, and stops with the reason: a 1-voter group on a
+/// `voters = 3` engine, and a 3-voter group's member on a `voters = 1` one.
 #[test]
 fn a_group_written_under_the_other_voters_stops_the_engine() {
     let mut c = Lone::new(1, |cfg| cfg);
@@ -266,4 +266,38 @@ fn a_group_written_under_the_other_voters_stops_the_engine() {
     c.restart(0, EngineConfig { voters: Voters::THREE, ..config(1) });
     assert!(c.run_until(5_000, |w, _| w.nodes[0].should_exit()), "a 1-voter group started under voters = 3: {}", c.w.describe());
     assert!(!serves(&c.w, 0, G1), "it serves the group");
+
+    let (mut w, _helpers, l) = crate::testkit::serving_cluster::<plinth_kvtest::Kv>();
+    let f = (l + 1) % 3;
+    w.restart(f, EngineConfig { voters: Voters::ONE, ..config(f as u64 + 1) });
+    assert!(w.run_until(5_000, |w| w.nodes[f].should_exit()), "a 3-voter group started under voters = 1: {}", w.describe());
+    assert!(!w.nodes[l].should_exit(), "the other engines run on");
+}
+
+/// A `voters = 3` engine creates only 3-voter groups and lets no member
+/// change take a group down to one voter (passing through two is fine).
+#[test]
+fn three_voter_engines_refuse_other_group_sizes() {
+    let mut c = Lone::new(1, |cfg| EngineConfig { voters: Voters::THREE, ..cfg });
+    for voters in [&[1][..], &[1, 2], &[1, 2, 3, 4]] {
+        assert!(refused(&c.step(0, create(G1, voters, &[])), "voters = 3: a new group has 3 voters"), "{voters:?}");
+    }
+    assert!(c.w.nodes[0].groups.get(&G1).is_none(), "a refused create made nothing");
+
+    let (mut w, helpers, l) = crate::testkit::serving_cluster::<plinth_kvtest::Kv>();
+    let me = NodeId(l as u64 + 1);
+    let other = NodeId(((l + 1) % 3) as u64 + 1);
+    let mut change = |voters: Vec<NodeId>| {
+        let admin = Admin::ChangeMembers { group: crate::testkit::GROUP, voters, learners: vec![] };
+        w.control(helpers[l], &ToEngine::Admin(admin.clone()));
+        let mut r = None;
+        assert!(w.run_until(5_000, |w| {
+            r = crate::testkit::admin_results(w, helpers[l]).into_iter().find(|(a, _)| *a == admin).map(|(_, x)| x).or(r.take());
+            r.is_some()
+        }), "change not answered: {}", w.describe());
+        r.unwrap_or(Err(AdminError::Unknown("none".into())))
+    };
+    assert!(refused(&change(vec![me]), "voters = 3: a group keeps at least 2 voters"), "down to one");
+    assert_eq!(change(vec![me, other]), Ok(()), "down to two");
+    assert!(refused(&change(vec![me]), "at least 2 voters"), "from two to one");
 }
