@@ -767,7 +767,8 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
 
     /// Restore the 1-voter groups whose voter is gone (`restore`): those
     /// the detector finds due and those a restore record claims but does
-    /// not mark done (a planner stopped in the middle). True if any ran.
+    /// not mark done (a planner stopped in the middle). True if any
+    /// finished.
     async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
         if self.cfg.voters != Voters::ONE || self.cfg.restore_after_ms == 0 {
             return Ok(false);
@@ -782,20 +783,31 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 }
             }
         }
+        // Each claim's new group goes into the view the next one places by,
+        // so the restores of one round spread over the engines.
+        let mut placing = view.clone();
+        let mut any = false;
         for (&g, &voter) in &due {
             if !matches!(self.hold_lock((self.clock)()).await, Ok(true)) {
                 log.push("planner lock not renewed; restores stopped".into());
                 break;
             }
-            match restore::restore(&self.mover, view, g, voter, now_ms).await {
+            match restore::restore(&self.mover, &placing, g, voter, now_ms).await {
                 Ok(line) => {
                     self.restored += 1;
+                    any = true;
                     log.push(line);
                 }
                 Err(e) => log.push(format!("restore of group {} failed (retried next round): {e}", g.0)),
             }
+            let key = self.mover.keys.restore_key(g);
+            if let Some(rec) = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| parse_restore_value(&t)) {
+                placing.groups.insert(rec.to, GroupMembers { voters: vec![rec.node], learners: vec![], restored: None });
+            }
         }
-        Ok(!due.is_empty())
+        // A restore that fails (no snapshot yet, say) does not hold up the
+        // rest of the round; one that succeeded made the view stale.
+        Ok(any)
     }
 
     async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {

@@ -222,7 +222,8 @@ count in the planner):
 1. **Claim.** Create the record (the new group G2, its engine with the
    fewest voter slots, G's voter) and G2's etcd record with no members, in
    one transaction: the id is G2's alone, at the first one free, and
-   nothing else uses G2 yet.
+   nothing else uses G2 yet. Restores of one round each count the groups
+   placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
    snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
    the same records under a header naming G2 and G) and copies G's side
@@ -230,10 +231,11 @@ count in the planner):
    that side part; G2's own later files name only G2. With no snapshot in
    S3 the restore stops here and G is untouched.
 3. **Fence.** G's etcd record loses its members and names G2, and G2's
-   gets its engine as voter. Engines stop
-   routing deliveries to G. If G's old voter returns, its helper sends
-   `DropGroup` for G before anything else, and an engine serves no
-   request before its helper's first map. So the old member never serves
+   gets its engine as voter. Engines stop routing deliveries to G. If G's
+   old voter returns, its helper sends `DropGroup` for G before anything
+   else, and an engine serves no request before its helper's first map,
+   which the helper sends only once its view is loaded from etcd (the view
+   names the helper's own registration). So the old member never serves
    again. Its engine then stops G, writes the marker `log/<G>.dropped`
    (G's files stay, for an operator) and exits to close G's files, and
    later starts never start G. The helper also passes on no upload of G.

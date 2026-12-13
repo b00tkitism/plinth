@@ -513,8 +513,8 @@ enum RestoreCrash {
     Written,
     /// Answered; the base is not fetched yet.
     Answered,
-    /// The fetched base installed: the group's first snapshot is on disk.
-    Installed,
+    /// The fetched base is kept on disk (`.base`, written as it installs).
+    BaseKept,
 }
 
 /// Crash points of `Admin::RestoreGroup` and of the install of its base:
@@ -525,7 +525,7 @@ enum RestoreCrash {
 fn a_restore_crashed_at_each_step_starts_again() {
     use RestoreCrash::*;
     let keys = [key(42)];
-    for at in [Created, Written, Answered, Installed] {
+    for at in [Created, Written, Answered, BaseKept] {
         let (mut c, s) = lone_with_snapshot(&keys);
         c.w.frozen = Some(0);
         store_restored_base(&mut c.s3, G1, G3, s);
@@ -538,7 +538,7 @@ fn a_restore_crashed_at_each_step_starts_again() {
                 Created => !in_log(w).is_empty() && done.is_empty(),
                 Written => in_log(w).iter().any(|n| *n > 0) && done.is_empty(),
                 Answered => !done.is_empty(),
-                Installed => w.disks[1].files.keys().any(|p| p.starts_with("snap/3/") && !p.ends_with(".tmp")),
+                BaseKept => w.disks[1].files.keys().any(|p| p.starts_with("snap/3/") && p.ends_with(".base")),
             }
         };
         assert!(c.run_until(10_000, reached), "{at:?} never reached: {}", c.w.describe());

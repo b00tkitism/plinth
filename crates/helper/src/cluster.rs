@@ -232,6 +232,8 @@ pub(crate) mod fake {
         /// restored bases stored: (node, from, to).
         pub snapshots: BTreeMap<GroupId, LogIndex>,
         pub bases: Mutex<Vec<(NodeId, GroupId, GroupId)>>,
+        /// Engines asked for their status, in order.
+        pub asked: Mutex<Vec<NodeId>>,
     }
 
     impl FakeCluster {
@@ -303,6 +305,7 @@ pub(crate) mod fake {
         }
 
         async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {
+            lock(&self.asked).push(node);
             self.statuses.get(&node).cloned().ok_or_else(|| "down".into())
         }
 

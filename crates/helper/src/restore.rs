@@ -509,10 +509,51 @@ mod tests {
         d.clock = || 0;
         d.wait_on_takeover = false;
         assert!(!d.round(1_000).await.unwrap().iter().any(|l| l.contains("ALARM")), "missing since now");
+        lock(&d.mover.cluster.asked).clear();
         let lines = d.round(1_010).await.unwrap();
         assert!(lines.iter().any(|l| l.starts_with("ALARM: group 1")), "{lines:?}");
         assert_eq!(d.restored, 1);
         assert_eq!(map_of(&d.mover, 1).await.0, G3);
+        assert!(lock(&d.mover.cluster.asked).is_empty(), "the restoring round plans nothing more");
+        // The next view: group 1 restored, group 3 serving its vshards. A
+        // round finds nothing to restore and plans as usual.
+        let mut next = (**d.view.borrow()).clone();
+        for (k, val) in d.mover.map.get_prefix("").await.unwrap() {
+            if let Some(vs) = d.mover.keys.parse_map_key(&k) {
+                next.map.insert(vs, parse_map_value(&val).unwrap());
+            } else if let Some(g) = d.mover.keys.parse_group_key(&k) {
+                next.groups.insert(g, parse_group_value(&val).unwrap());
+            }
+        }
+        assert_eq!(next.groups.get(&G1).map(|m| m.restored), Some(Some(G3)));
+        _tx.send_replace(Arc::new(next));
+        let steps = d.mover.cluster.steps().len();
+        let lines = d.round(1_020).await.unwrap();
+        assert!(!lines.iter().any(|l| l.contains("restore")), "{lines:?}");
+        assert_eq!(d.mover.cluster.steps().len(), steps);
+        assert!(!lock(&d.mover.cluster.asked).is_empty(), "it planned");
+    }
+
+    /// A group that cannot be restored yet (no snapshot in S3) is tried
+    /// every round, and the round goes on to plan the rest.
+    #[tokio::test]
+    async fn a_restore_that_fails_does_not_hold_up_the_round() {
+        let (mut m, v) = cluster().await;
+        m.cluster.snapshots.clear();
+        let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
+        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
+        d.clock = || 0;
+        d.wait_on_takeover = false;
+        d.round(1_000).await.unwrap();
+        lock(&d.mover.cluster.asked).clear();
+        for now in [1_010, 1_020] {
+            let lines = d.round(now).await.unwrap();
+            assert!(lines.iter().any(|l| l.starts_with("restore of group 1 failed")), "{lines:?}");
+            assert!(!lock(&d.mover.cluster.asked).is_empty(), "the round went on to plan");
+            lock(&d.mover.cluster.asked).clear();
+        }
+        assert_eq!(d.restored, 0);
     }
 
     /// The new engine's helper's part: group 1's chain merged up to its
@@ -560,8 +601,8 @@ mod tests {
     }
 
     /// Two groups of the same gone voter restored in one round get two new
-    /// groups, each with its own base, though the view both start from is
-    /// the same.
+    /// groups, each with its own base, on two engines, though the view both
+    /// start from is the same.
     #[tokio::test]
     async fn groups_restored_in_one_round_get_their_own_new_groups() {
         let (mut m, mut v) = cluster().await;
@@ -571,9 +612,8 @@ mod tests {
         v.groups.insert(GroupId(5), g5);
         v.map.insert(VShardId(4), (GroupId(5), MapEpoch(1)));
         m.cluster.snapshots.insert(GroupId(5), LogIndex(60));
-        for g in [6, 7] {
-            lock(&m.cluster.leader).insert(GroupId(g), NodeId(3));
-        }
+        lock(&m.cluster.leader).insert(GroupId(6), NodeId(3));
+        lock(&m.cluster.leader).insert(GroupId(7), NodeId(2));
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
         let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
@@ -582,7 +622,7 @@ mod tests {
         d.round(1_000).await.unwrap();
         let lines = d.round(1_010).await.unwrap();
         assert_eq!(lines.iter().filter(|l| l.starts_with("ALARM")).count(), 2, "{lines:?}");
-        assert_eq!(lock(&d.mover.cluster.bases).clone(), vec![(NodeId(3), G1, GroupId(6)), (NodeId(3), GroupId(5), GroupId(7))]);
+        assert_eq!(lock(&d.mover.cluster.bases).clone(), vec![(NodeId(3), G1, GroupId(6)), (NodeId(2), GroupId(5), GroupId(7))]);
         assert_eq!((map_of(&d.mover, 1).await.0, map_of(&d.mover, 4).await.0), (GroupId(6), GroupId(7)));
         assert_eq!(record(&d.mover, GroupId(5)).await.map(|r| (r.to, r.index)), Some((GroupId(7), Some(LogIndex(60)))));
     }

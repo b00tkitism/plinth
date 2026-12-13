@@ -131,6 +131,12 @@ impl Sent {
     }
 }
 
+/// Whether `views` was read from etcd: this helper registers itself there
+/// before its link starts, so a loaded view of its DC names it.
+fn loaded(views: &Views, node: NodeId) -> bool {
+    views.values().any(|v| v.helpers.contains_key(&node))
+}
+
 /// Groups of `views` restored on another engine.
 fn restored(views: &Views) -> impl Iterator<Item = GroupId> + '_ {
     views.values().flat_map(|v| v.groups.iter().filter(|(_, m)| m.restored.is_some()).map(|(g, _)| *g))
@@ -208,6 +214,12 @@ async fn session(
     events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
     let mut sent = Sent::default();
     let mut current = views.borrow_and_update().clone();
+    // Nothing goes before the view is loaded from etcd: an empty first map
+    // would let the engine serve a restored group before its drop.
+    while !loaded(&current, node) {
+        views.changed().await.map_err(|_| "views gone")?;
+        current = views.borrow_and_update().clone();
+    }
     for m in &sent.diff(&current) {
         write(&mut s, m).await?;
     }
@@ -377,8 +389,8 @@ mod tests {
     async fn link_sends_state_forwards_and_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let one: Views = [(DcId(1), Arc::new(view(1, 2, 1)))].into();
-        let (view_tx, view_rx) = watch::channel(Arc::new(one));
+        // Not loaded yet: the view does not name this helper.
+        let (view_tx, view_rx) = watch::channel(Arc::new(Views::new()));
         let (out_tx, out_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
         tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx));
@@ -393,11 +405,16 @@ mod tests {
         let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
         engine_write(&mut s, &FromEngine::Hello { node: NodeId(7) }).await;
         assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineUp)));
+        let early = tokio::time::timeout(Duration::from_millis(200), engine_read(&mut s, &mut frames)).await;
+        assert!(early.is_err(), "sent before the view was loaded: {early:?}");
+        let mut one = view(1, 2, 1);
+        one.helpers.insert(NodeId(7), "h7:1".into());
+        view_tx.send_replace(Arc::new([(DcId(1), Arc::new(one.clone()))].into()));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Members { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::PeerAddr { .. }));
 
-        let two: Views = [(DcId(1), Arc::new(view(2, 2, 1)))].into();
+        let two: Views = [(DcId(1), Arc::new(ClusterView { map: view(2, 2, 1).map, ..one }))].into();
         view_tx.send_replace(Arc::new(two));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::MapChanges { epoch: MapEpoch(2), .. }));
 
