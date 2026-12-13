@@ -19,8 +19,9 @@ crc32c.workspace = true
 hdrhistogram.workspace = true
 
 [features]
-# Internals for the tests of engine crates (not a stable API).
-testkit = []
+# Internals for the tests of engine crates (not a stable API). They reach
+# into the state's own test hooks.
+testkit = ["plinth-state/testkit"]
 
 [dev-dependencies]
 # The key-value test engine (crates/kvtest): core behaviour with a small engine.
