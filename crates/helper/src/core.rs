@@ -832,6 +832,26 @@ mod tests {
 
     const V: MoveUnit = MoveUnit::VShard(VShardId(4));
 
+    /// A restored base is stored by one job: a repeat while it runs waits for
+    /// it, and every caller gets its result; another restore runs its own.
+    #[test]
+    fn restore_base_runs_one_job_and_answers_every_caller() {
+        let mut c = core();
+        let req = AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(3) };
+        let (a, mut first) = call(&mut c, req.clone());
+        assert_eq!(a, vec![Action::RestoreBase { from: GroupId(1), to: GroupId(3) }]);
+        let (a, mut second) = call(&mut c, req);
+        assert!(a.is_empty(), "the running job serves the repeat");
+        let (a, mut other) = call(&mut c, AdminRequest::RestoreBase { from: GroupId(2), to: GroupId(4) });
+        assert_eq!(a.len(), 1);
+        c.handle(CoreEvent::RestoreBaseDone { from: GroupId(1), to: GroupId(3), result: Ok(LogIndex(40)) });
+        assert_eq!(first.try_recv(), Ok(AdminReply::Restored(Ok(LogIndex(40)))));
+        assert_eq!(second.try_recv(), Ok(AdminReply::Restored(Ok(LogIndex(40)))));
+        assert!(other.try_recv().is_err(), "still running");
+        c.handle(CoreEvent::RestoreBaseDone { from: GroupId(2), to: GroupId(4), result: Err("no snapshot".into()) });
+        assert_eq!(other.try_recv(), Ok(AdminReply::Restored(Err("no snapshot".into()))));
+    }
+
     #[test]
     fn upload_makes_one_job_per_store_and_verifies_per_dc() {
         let mut c = core();

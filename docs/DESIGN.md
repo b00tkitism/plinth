@@ -219,24 +219,28 @@ vshard. The restore of G runs these steps, each repeatable from its record
 `restores/<G>` (the claim, and once done the alarm with a log line and a
 count in the planner):
 
-1. **Claim.** Create the record: the new group G2 (the next free id), its
-   engine (the fewest voter slots) and G's voter. G2 is recorded in etcd
-   with that engine as its voter.
+1. **Claim.** Create the record (the new group G2, its engine with the
+   fewest voter slots, G's voter) and G2's etcd record with no members, in
+   one transaction: the id is G2's alone, at the first one free, and
+   nothing else uses G2 yet.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
    snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
    the same records under a header naming G2 and G) and copies G's side
    part at S under G2. The restored base's header names G so G2 accepts
    that side part; G2's own later files name only G2. With no snapshot in
    S3 the restore stops here and G is untouched.
-3. **Fence.** G's etcd record loses its members and names G2. Engines stop
+3. **Fence.** G's etcd record loses its members and names G2, and G2's
+   gets its engine as voter. Engines stop
    routing deliveries to G. If G's old voter returns, its helper sends
    `DropGroup` for G before anything else, and an engine serves no
    request before its helper's first map. So the old member never serves
    again. Its engine then stops G, writes the marker `log/<G>.dropped`
    (G's files stay, for an operator) and exits to close G's files, and
    later starts never start G. The helper also passes on no upload of G.
-   Before the fence a gone engine for G2 is replaced. A voter seen again
-   ends the restore: the claim waits until G is due again.
+   A voter seen again before the fence ends the restore. When G is due
+   again, a claim that stored nothing is renewed (a gone engine replaced);
+   one with a base is replaced by a new claim, so the base is G's newest
+   snapshot (the old G2 id stays reserved).
 4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
    snapshot marker at S and a commit there, as a learner's log holds
    after the leader sent it a snapshot. The leader then fetches G2's base
@@ -260,19 +264,19 @@ queues of G's streams (source G), and the acknowledgements go to G, which
 has no members, so those queues never drain. This is the next step,
 planned below. New streams to and from G2 work as usual.
 
-**Planned: the stream handover.** It builds on a source-stream generation
-in every stream key and delivery (the `fix/outbox-lost-tail` work): a
-destination keeps one applied mark per source and generation, and a new
-generation starts at sequence 1.
-- G2 proposes a rename of each restored stream of source G to source G2
-  at the next generation, its kept entries renumbered from 1 in order. No
-  destination takes them as duplicates of what G sent after S.
+**Planned: the stream handover.** It builds on the stream epochs of the
+outbox fix (`fix/outbox-lost-tail`: `StreamEpoch` Start and Rebase, frames
+with an epoch and the unacknowledged bases, acks and resumes with the epoch).
+- G2's restored streams of source G become G2's at a new epoch
+  (`StreamEpoch::Start`, its base the last sequence kept at S). Destinations
+  rebase into it as after a lost sync window: entries G sent after S and
+  they applied stay applied, and the kept ones apply once.
 - A sender whose queue for G is not empty re-targets it once the map names
-  G2: it becomes its stream to G2 at the next generation, and every entry G
-  did not acknowledge is resent and applied once by G2. Entries G
+  G2, as a stream to G2 at a new epoch: every entry G did not acknowledge is
+  resent, and G2 (whose mark starts at 0) applies each once. Entries G
   acknowledged after S are lost with G's writes.
-- The record gains a step before done: every rename proposed and every
-  queue for G re-targeted.
+- The record gains a step before done: every restored stream started at its
+  epoch and every queue for G re-targeted.
 
 ## The units map and snapshots
 

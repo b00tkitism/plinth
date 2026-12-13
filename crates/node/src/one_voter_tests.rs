@@ -362,6 +362,9 @@ fn three_voter_engines_refuse_other_group_sizes() {
         assert!(refused(&c.step(0, create(G1, voters, &[])), "voters = 3: a new group has 3 voters"), "{voters:?}");
     }
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "a refused create made nothing");
+    let restore = Admin::RestoreGroup { group: G1, from: GroupId(2), index: LogIndex(5) };
+    assert!(refused(&c.step(0, restore), "only a 1-voter group is restored"));
+    assert!(c.w.nodes[0].groups.get(&G1).is_none(), "a refused restore made nothing");
 
     let (mut w, helpers, l) = crate::testkit::serving_cluster::<plinth_kvtest::Kv>();
     let me = NodeId(l as u64 + 1);
@@ -485,10 +488,11 @@ fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_noth
     let h = c.w.connect_test(0, Listener::Control);
     c.helpers[0] = h;
     c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    let stopped = c.run_until(1_000, |w, _| w.nodes[0].groups.get(&G1).is_none());
+    assert!(stopped && !c.w.nodes[0].should_exit(), "stopped as the drop arrives, before its marker lands");
     c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
     let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(i, a, r)| *i == 0 && matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
     assert!(dropped, "not dropped: {}", c.w.describe());
-    assert!(c.w.nodes[0].groups.get(&G1).is_none());
     assert!(c.w.disks[0].files.contains_key("log/1.dropped"));
     // Its supervisor starts it again: it owns nothing.
     c.restart(0, restore_tune(config(1)));
@@ -500,35 +504,71 @@ fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_noth
     assert_eq!(history_len(&c.ask(1, 60, history(keys[0]))), 4, "the restored group serves on");
 }
 
-/// Crash points of `Admin::RestoreGroup`: the new group's engine crashes
-/// right after its log's first file is created (nothing in it), and in
-/// another run right after the marker and commit are written, before it
-/// answers. Started again from its own disk and asked again, it comes up
-/// from the snapshot and serves every write up to it.
+/// Where a restore's engine crashes in [`a_restore_crashed_at_each_step_starts_again`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RestoreCrash {
+    /// The log's first file exists, nothing in it.
+    Created,
+    /// The snapshot marker and commit are written, not answered.
+    Written,
+    /// Answered; the base is not fetched yet.
+    Answered,
+    /// The fetched base installed: the group's first snapshot is on disk.
+    Installed,
+}
+
+/// Crash points of `Admin::RestoreGroup` and of the install of its base:
+/// the new group's engine crashes at each `RestoreCrash` step. Started again
+/// from its own disk and asked again, it comes up from the snapshot and
+/// serves every write up to it.
 #[test]
-fn a_restore_crashed_before_or_after_its_first_write_starts_again() {
+fn a_restore_crashed_at_each_step_starts_again() {
+    use RestoreCrash::*;
     let keys = [key(42)];
-    for written in [false, true] {
+    for at in [Created, Written, Answered, Installed] {
         let (mut c, s) = lone_with_snapshot(&keys);
         c.w.frozen = Some(0);
         store_restored_base(&mut c.s3, G1, G3, s);
         let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) };
         c.done.clear();
         c.w.control(c.helpers[1], &ToEngine::Admin(start.clone()));
-        let landed = |w: &mut World, done: &[Done]| {
-            let mut files = w.disks[1].files.iter().filter(|(p, _)| p.starts_with("log/3/"));
-            let hit = if written { files.any(|(_, b)| !b.is_empty()) } else { files.next().is_some() };
-            hit && done.is_empty()
+        let reached = |w: &mut World, done: &[Done]| {
+            let in_log = |w: &World| w.disks[1].files.iter().filter(|(p, _)| p.starts_with("log/3/")).map(|(_, b)| b.len()).collect::<Vec<_>>();
+            match at {
+                Created => !in_log(w).is_empty() && done.is_empty(),
+                Written => in_log(w).iter().any(|n| *n > 0) && done.is_empty(),
+                Answered => !done.is_empty(),
+                Installed => w.disks[1].files.keys().any(|p| p.starts_with("snap/3/") && !p.ends_with(".tmp")),
+            }
         };
-        assert!(c.run_until(5_000, landed), "written {written}: never landed unanswered: {}", c.w.describe());
+        assert!(c.run_until(10_000, reached), "{at:?} never reached: {}", c.w.describe());
         c.restart(1, restore_tune(config(2)));
         c.run_until(1_000, |_, _| false);
-        assert_eq!(c.w.nodes[1].groups.get(&G3).is_some_and(|g| g.awaits_start()), !written, "written {written}");
-        assert_eq!(c.step(1, start.clone()), Ok(()), "written {written}");
+        assert_eq!(c.w.nodes[1].groups.get(&G3).is_some_and(|g| g.awaits_start()), at == Created, "{at:?}");
+        assert_eq!(c.step(1, start.clone()), Ok(()), "{at:?}");
         serve_restored(&mut c, 1, &keys);
-        assert_eq!(history_len(&c.ask(1, 10, history(keys[0]))), 3, "written {written}: {}", c.w.describe());
-        assert!(matches!(c.ask(1, 11, send(keys[0], 4)), KvReply::Done { .. }));
+        assert_eq!(c.status(1, G3).first_index, LogIndex(s + 1), "{at:?}");
+        assert_eq!(history_len(&c.ask(1, 10, history(keys[0]))), 3, "{at:?}: {}", c.w.describe());
+        assert!(matches!(c.ask(1, 11, send(keys[0], 4)), KvReply::Done { .. }), "{at:?}");
     }
+}
+
+/// A 1-voter `CreateGroup` crashed after its log's first file is created,
+/// before anything is in it: started again the member waits, and the same
+/// step creates the group.
+#[test]
+fn a_lone_create_crashed_before_its_first_write_is_created_again() {
+    let mut c = Lone::new(1, restore_tune);
+    c.w.control(c.helpers[0], &ToEngine::Admin(create(G1, &[1], &[])));
+    let created = c.run_until(5_000, |w, done| w.disks[0].files.keys().any(|p| p.starts_with("log/1/")) && done.is_empty());
+    assert!(created, "{}", c.w.describe());
+    c.restart(0, restore_tune(config(1)));
+    c.run_until(1_000, |_, _| false);
+    assert!(c.w.nodes[0].groups.get(&G1).is_some_and(|g| g.awaits_start()));
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(key(42).vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(key(42), 1)), KvReply::Done { .. }));
 }
 
 /// A crash point of `Admin::DropGroup`: the old engine crashes right after

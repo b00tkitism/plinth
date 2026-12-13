@@ -473,3 +473,17 @@ impl Wire for BlockLimits {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{from_bytes, to_bytes};
+
+    #[test]
+    fn the_restore_admin_steps_round_trip() {
+        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40) }, Admin::DropGroup { group: GroupId(3) }] {
+            assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
+            assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
+        }
+    }
+}
