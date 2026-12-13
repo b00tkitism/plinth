@@ -1,0 +1,598 @@
+//! Moving one key's home DC: the vshard move's steps for a single key,
+//! with the directory entry as the commit point.
+//!
+//! 1. intent in the source DC's etcd, directory `moving`, `Freeze(key)`;
+//! 2. export from the source group to its DC's S3, copied to the target DC's S3
+//!    with the files its key reads (live block files, warm segments);
+//! 3. `Import` in the target group;
+//! 4. directory CAS `(dc1, e) -> (dc2, e+1)` (abort: `(dc1, e) -> (dc1, e+1)`);
+//! 5. target: `Activate`; source: `Release` (its log records the new home:
+//!    deliveries that still reach the source bounce back naming it, and
+//!    requests get `WrongDc`, on every voter and after restarts).
+//!
+//! The invoker (the application or an operator) keeps the key quiet
+//! around this.
+
+use crate::cluster::{self, Cluster};
+use crate::coord::Coord;
+use crate::files::{closed_segment, export_key, object_key, tmp_path, Kind};
+use crate::mover::forget_intent;
+use crate::store::{verifies, ObjectStore};
+use plinth_directory::keys::{intent_value, EtcdKeys, MoveIntent};
+use plinth_directory::Directory;
+use plinth_core::cmd::ObjectRef;
+use plinth_core::control::Admin;
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, MoveUnit};
+use plinth_core::cold::FileId;
+use plinth_core::engine::{EngineFiles, UnitFiles};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How a home move ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The key is homed in the target DC at this epoch.
+    Moved(DirEpoch),
+    /// The move was aborted; the key stays at this epoch.
+    Aborted(DirEpoch),
+}
+
+/// Reads which files the keys of an export read: the engine's
+/// `EngineFiles::export_files` (a parameter so tests can move keys
+/// without real state files).
+#[derive(Clone, Copy)]
+pub struct BlockReader {
+    /// The files each key of a whole export file of a unit reads.
+    pub files: fn(MoveUnit, &[u8]) -> Result<Vec<UnitFiles>, String>,
+}
+
+impl BlockReader {
+    /// The reader of engine `F`.
+    pub fn of<F: EngineFiles>() -> Self {
+        Self { files: F::export_files }
+    }
+}
+
+/// The S3 object of a block file, as its name states it.
+fn object_of(id: &FileId) -> ObjectRef {
+    ObjectRef { key: id.key(), len: id.len, crc: id.crc }
+}
+
+/// Moves key homes between two DCs.
+pub struct HomeMover<C, K, D, S> {
+    /// Source DC's engines.
+    pub src: C,
+    /// Target DC's engines.
+    pub dst: C,
+    /// Source DC id.
+    pub src_dc: DcId,
+    /// Target DC id.
+    pub dst_dc: DcId,
+    /// Source DC's etcd (holds the intent).
+    pub intents: K,
+    /// Its keys.
+    pub keys: EtcdKeys,
+    /// The directory.
+    pub dir: D,
+    /// Source DC's S3.
+    pub src_store: Arc<S>,
+    /// Target DC's S3.
+    pub dst_store: Arc<S>,
+    /// Local directory for copying exports between stores.
+    pub scratch: String,
+    /// Reads the export's blocks.
+    pub reader: BlockReader,
+    /// Longest wait for one step.
+    pub step_timeout: Duration,
+}
+
+impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.step_timeout
+    }
+
+    /// Move `key` from group `from` (source DC) to group `to` (target DC).
+    pub async fn move_key(&self, key: Key, from: GroupId, to: GroupId) -> Result<Outcome, String> {
+        let home = self.dir.home(key).await.map_err(|e| e.to_string())?;
+        if home.dc != self.src_dc {
+            return Err(format!("key is homed in DC {}, not {}", home.dc.0, self.src_dc.0));
+        }
+        let unit = MoveUnit::Key(key);
+        let mut intent = MoveIntent { unit, from, to, epoch: home.epoch.0, dcs: Some((self.src_dc, self.dst_dc)), object: None };
+        let created = self.intents.cas(&self.keys.move_key(unit), None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
+        if !created {
+            return Err("a move of this key is already recorded; run recover first".into());
+        }
+        match self.prepare(&mut intent, key).await {
+            Ok(()) => {
+                let e = home.epoch;
+                match self.dir.cas_home(key, (self.src_dc, e), (self.dst_dc, DirEpoch(e.0 + 1))).await {
+                    Ok(_) => self.resolve(&intent).await,
+                    Err(err) => Err(format!("directory swap has an unknown result ({err}); run recover")),
+                }
+            }
+            Err(why) => {
+                eprintln!("admin: home move failed before commit ({why}); aborting");
+                self.resolve(&intent).await
+            }
+        }
+    }
+
+    async fn prepare(&self, intent: &mut MoveIntent, key: Key) -> Result<(), String> {
+        let unit = intent.unit;
+        self.dir.set_moving(key, true).await.map_err(|e| e.to_string())?;
+        // Every step of this move carries its epoch.
+        let freeze = Admin::Freeze { group: intent.from, unit, epoch: intent.epoch + 1 };
+        cluster::step(&self.src, intent.from, &freeze, self.deadline()).await?;
+        let okey = export_key(unit, intent.epoch + 1);
+        let object = cluster::export(&self.src, intent.from, unit, &okey, self.deadline()).await?;
+        self.copy(&object, false).await?;
+        self.copy_blocks(unit, &object).await?;
+        let before = intent_value(intent);
+        intent.object = Some(object.clone());
+        let _ = self.intents.cas(&self.keys.move_key(unit), Some(before.as_str()), &intent_value(intent)).await;
+        cluster::step(&self.dst, intent.to, &Admin::Import { group: intent.to, unit, object }, self.deadline()).await
+    }
+
+    /// Make sure the target DC's S3 holds a verified copy of `o` (the
+    /// export, which a retried move replaces; block files create-only).
+    async fn copy(&self, o: &ObjectRef, create_only: bool) -> Result<(), String> {
+        if self.on_target(o).await? {
+            return Ok(());
+        }
+        let tmp = self.download(self.src_store.as_ref(), o).await?;
+        let result = self.upload(o, &tmp, create_only).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        result
+    }
+
+    /// Copy every file the export's keys read to the target DC's S3,
+    /// create-only and verified: their live block
+    /// files, exactly those the keys' runs name (never the head's
+    /// file table, which keeps files GC removed), and the warm segments of
+    /// their slice runs. The target reads them until it reindexes
+    /// the keys into its own group.
+    async fn copy_blocks(&self, unit: MoveUnit, export: &ObjectRef) -> Result<(), String> {
+        // The target holds a verified copy of the export by now.
+        let tmp = self.download(self.dst_store.as_ref(), export).await?;
+        let bytes = tokio::fs::read(&tmp).await.map_err(|e| format!("read {}: {e}", export.key));
+        let _ = tokio::fs::remove_file(&tmp).await;
+        let keys = (self.reader.files)(unit, &bytes?).map_err(|e| format!("export {}: {e}", export.key))?;
+        let blocks: BTreeSet<FileId> = keys.iter().flat_map(|b| b.blocks.iter().copied()).collect();
+        let segments: BTreeSet<(GroupId, LogIndex)> = keys.iter().flat_map(|b| b.segments.iter().copied()).collect();
+        for id in &blocks {
+            self.copy(&object_of(id), true).await?;
+        }
+        for &(group, seg) in &segments {
+            self.copy_segment(group, seg).await?;
+        }
+        Ok(())
+    }
+
+    /// Copy the closed warm segment `seg` of `group` to the target DC's S3
+    /// under its key in the source DC's S3 (a segment is stored under the
+    /// DC of the helper that uploaded it: the source DC, or the target DC
+    /// when that DC's helper wrote it before an earlier move). A segment the
+    /// source S3 lacks is fine only if the target already holds it.
+    async fn copy_segment(&self, group: GroupId, seg: LogIndex) -> Result<(), String> {
+        let keys = [self.src_dc, self.dst_dc].map(|dc| object_key(dc, group, Kind::Warm, seg));
+        for key in &keys {
+            let Some(meta) = self.src_store.head(key).await.map_err(|e| e.to_string())? else { continue };
+            let crc = meta.crc.ok_or_else(|| format!("{key} in S3 has no CRC"))?;
+            let o = ObjectRef { key: key.clone(), len: meta.len, crc };
+            if self.on_target(&o).await? {
+                return Ok(());
+            }
+            let tmp = self.download(self.src_store.as_ref(), &o).await?;
+            let result = match closed_segment(&tmp).await {
+                Ok(Some(_)) => self.upload(&o, &tmp, true).await,
+                Ok(None) => Err(format!("{key} in S3 is not a closed segment")),
+                Err(e) => Err(format!("read {key}: {e}")),
+            };
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return result;
+        }
+        for key in &keys {
+            if self.dst_store.head(key).await.map_err(|e| e.to_string())?.is_some_and(|m| m.crc.is_some()) {
+                return Ok(());
+            }
+        }
+        Err(format!("warm segment {} of group {} is missing in S3", seg.0, group.0))
+    }
+
+    /// True if the target DC's S3 holds a verified copy of `o`.
+    async fn on_target(&self, o: &ObjectRef) -> Result<bool, String> {
+        Ok(verifies(self.dst_store.head(&o.key).await.map_err(|e| e.to_string())?, o.len, o.crc))
+    }
+
+    /// Download `o` from `store` to a temp file, checked against its
+    /// length and CRC. The caller removes the file.
+    async fn download(&self, store: &S, o: &ObjectRef) -> Result<PathBuf, String> {
+        let tmp = tmp_path(&self.scratch, &o.key);
+        if let Some(parent) = tmp.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        }
+        let result = match store.get_to_file(&o.key, &tmp).await {
+            Ok(Some(d)) if (d.len, d.crc) == (o.len, o.crc) => return Ok(tmp),
+            Ok(Some(_)) => format!("{} in S3 does not match its CRC", o.key),
+            Ok(None) => format!("{} is missing in S3", o.key),
+            Err(e) => e.to_string(),
+        };
+        let _ = tokio::fs::remove_file(&tmp).await;
+        Err(result)
+    }
+
+    /// Put the downloaded `tmp` into the target DC's S3 as `o` and verify it.
+    async fn upload(&self, o: &ObjectRef, tmp: &Path, create_only: bool) -> Result<(), String> {
+        self.dst_store.put_file(&o.key, tmp, o.len, o.crc, create_only).await.map_err(|e| e.to_string())?;
+        if self.on_target(o).await? {
+            Ok(())
+        } else {
+            Err(format!("copy of {} did not verify", o.key))
+        }
+    }
+
+    /// Finish or abort a recorded home move according to the directory.
+    pub async fn resolve(&self, intent: &MoveIntent) -> Result<Outcome, String> {
+        let MoveUnit::Key(key) = intent.unit else { return Err("not a key move".into()) };
+        let unit = intent.unit;
+        let (from, to) = (intent.from, intent.to);
+        let (e, next) = (DirEpoch(intent.epoch), DirEpoch(intent.epoch + 1));
+        let mut home = self.dir.home(key).await.map_err(|e| e.to_string())?;
+        if (home.dc, home.epoch) == (self.src_dc, e) {
+            self.dir.cas_home(key, (self.src_dc, e), (self.src_dc, next)).await.map_err(|err| format!("abort swap: {err}"))?;
+            home = self.dir.home(key).await.map_err(|e| e.to_string())?;
+        }
+        let outcome = if (home.dc, home.epoch) == (self.dst_dc, next) {
+            cluster::step(&self.dst, to, &Admin::Activate { group: to, unit, epoch: next.0 }, self.deadline()).await?;
+            cluster::step(&self.src, from, &Admin::Release { group: from, unit, home: self.dst_dc, epoch: next.0 }, self.deadline()).await?;
+            Outcome::Moved(next)
+        } else if (home.dc, home.epoch) == (self.src_dc, next) {
+            cluster::step(&self.src, from, &Admin::Unfreeze { group: from, unit, epoch: next.0 }, self.deadline()).await?;
+            cluster::step(&self.dst, to, &Admin::DropImport { group: to, unit, epoch: next.0 }, self.deadline()).await?;
+            self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
+            Outcome::Aborted(next)
+        } else {
+            let _ = forget_intent(&self.intents, &self.keys, unit, e.0).await;
+            return Err(format!("intent (epoch {}) is stale, directory is DC {} epoch {}; removed", e.0, home.dc.0, home.epoch.0));
+        };
+        forget_intent(&self.intents, &self.keys, unit, e.0).await.map_err(|e| e.to_string())?;
+        Ok(outcome)
+    }
+
+    /// Resolve every recorded home move from this source DC to this target DC.
+    pub async fn recover(&self) -> Vec<(MoveUnit, Result<Outcome, String>)> {
+        let entries = match self.intents.get_prefix(self.keys.moves_prefix()).await {
+            Ok(e) => e,
+            Err(e) => return vec![(MoveUnit::VShard(plinth_core::VShardId(0)), Err(e.to_string()))],
+        };
+        let mut out = Vec::new();
+        for (k, v) in entries {
+            if let Some(i) = self.keys.parse_intent(&k, &v) {
+                if i.dcs == Some((self.src_dc, self.dst_dc)) {
+                    let r = self.resolve(&i).await;
+                    out.push((i.unit, r));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::fake::{export_object, FakeCluster, EXPORT_BYTES};
+    use crate::coord::MemCoord;
+    use crate::store::{lock, MemStore};
+    use plinth_directory::{Home, MemDirectory};
+    use plinth_core::NodeId;
+
+    const KEY: Key = Key::new(0, 42);
+    const U: MoveUnit = MoveUnit::Key(KEY);
+    const A: GroupId = GroupId(1);
+    const B: GroupId = GroupId(9);
+
+    fn fake(g: GroupId, n: u64) -> FakeCluster {
+        let mut c = FakeCluster::default();
+        c.voters.insert(g, vec![NodeId(n)]);
+        lock(&c.leader).insert(g, NodeId(n));
+        c
+    }
+
+    fn mover(name: &str) -> HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore> {
+        let scratch = std::env::temp_dir().join(format!("plinth-home-{name}-{}", std::process::id()));
+        let m = HomeMover {
+            src: fake(A, 1),
+            dst: fake(B, 2),
+            src_dc: DcId(1),
+            dst_dc: DcId(2),
+            intents: MemCoord::new(),
+            keys: EtcdKeys::default(),
+            dir: MemDirectory::new(DcId(1)),
+            src_store: Arc::new(MemStore::new(DcId(1))),
+            dst_store: Arc::new(MemStore::new(DcId(2))),
+            scratch: scratch.to_string_lossy().to_string(),
+            reader: FAKE,
+            step_timeout: Duration::ZERO,
+        };
+        m.dir.set(KEY, Home { dc: DcId(1), epoch: DirEpoch(3), moving: false });
+        m
+    }
+
+    /// A stand-in for the state's reader. `bad` is not an export; any other
+    /// export is a list of words: a block file key (`runs/...`) or
+    /// `seg<n>` (group A's warm segment n) are files of one key, other
+    /// words are ignored; a `runs/` word that is not a block file name is
+    /// an error (as in a real export).
+    const FAKE: BlockReader = BlockReader { files: fake_files };
+
+    fn fake_files(_: MoveUnit, export: &[u8]) -> Result<Vec<UnitFiles>, String> {
+        if export == b"bad" {
+            return Err("not an export".into());
+        }
+        let (mut blocks, mut segments) = (Vec::new(), Vec::new());
+        for word in std::str::from_utf8(export).unwrap().split(' ') {
+            if word.starts_with("runs/") {
+                blocks.push(FileId::parse(word).ok_or("not a block file name")?);
+            } else if let Some(n) = word.strip_prefix("seg").and_then(|n| n.parse().ok()) {
+                segments.push((A, LogIndex(n)));
+            }
+        }
+        if blocks.is_empty() && segments.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(vec![UnitFiles { key: KEY, blocks, segments }])
+    }
+
+    fn page_file() -> FileId {
+        FileId::of(A, LogIndex(3), b"page file")
+    }
+
+    /// Group A's warm segment `n` as the source DC's helper stored it.
+    fn seg_key(n: u64) -> String {
+        object_key(DcId(1), A, Kind::Warm, LogIndex(n))
+    }
+
+    /// A block file of group A in the source S3; its key.
+    fn put_block(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, gen: u64, bytes: &[u8]) -> String {
+        let key = FileId::of(A, LogIndex(gen), bytes).key();
+        m.src_store.insert(&key, bytes.to_vec());
+        key
+    }
+
+    fn scratch_files(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>) -> usize {
+        std::fs::read_dir(Path::new(&m.scratch).join(crate::files::TMP_DIR)).map_or(0, |d| d.count())
+    }
+
+    fn put_export(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, bytes: &[u8]) -> ObjectRef {
+        let o = ObjectRef { key: export_key(U, 4), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) };
+        m.src_store.insert(&o.key, bytes.to_vec());
+        o
+    }
+
+    #[tokio::test]
+    async fn copy_moves_verified_objects_only() {
+        let m = mover("copy");
+        let o = put_export(&m, b"exported");
+        m.copy(&o, false).await.unwrap();
+        assert_eq!(m.dst_store.get(&o.key).unwrap(), b"exported");
+        // Already there: no second transfer needed.
+        m.copy(&o, false).await.unwrap();
+        let bad = ObjectRef { key: o.key.clone(), len: o.len, crc: o.crc ^ 1 };
+        let m2 = mover("copybad");
+        m2.src_store.insert(&bad.key, b"exported".to_vec());
+        assert!(m2.copy(&bad, false).await.is_err());
+        let missing = ObjectRef { key: "move/u42/99".into(), len: 1, crc: 1 };
+        assert!(m2.copy(&missing, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wrong_source_dc_and_duplicate_intent_are_refused() {
+        let m = mover("refuse");
+        m.dir.set(KEY, Home { dc: DcId(2), epoch: DirEpoch(3), moving: false });
+        assert!(m.move_key(KEY, A, B).await.is_err());
+        m.dir.set(KEY, Home { dc: DcId(1), epoch: DirEpoch(3), moving: false });
+        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").await.unwrap();
+        assert!(m.move_key(KEY, A, B).await.unwrap_err().contains("recover"));
+        assert!(m.src.steps().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_copy_aborts() {
+        // The (empty) source store does not hold FakeCluster's export: the
+        // copy fails and the move aborts.
+        let m = mover("abort");
+        assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
+        let h = m.dir.home(KEY).await.unwrap();
+        assert_eq!((h.dc, h.epoch, h.moving), (DcId(1), DirEpoch(4), false));
+        assert_eq!(m.src.steps(), vec![Admin::Freeze { group: A, unit: U, epoch: 4 }, Admin::Unfreeze { group: A, unit: U, epoch: 4 }]);
+        assert_eq!(m.dst.steps(), vec![Admin::DropImport { group: B, unit: U, epoch: 4 }]);
+    }
+
+    #[tokio::test]
+    async fn successful_move_with_object_already_in_target() {
+        let m = mover("ok");
+        // The backup DC's S3 already got it from the source helper (its key
+        // has no block).
+        let o = export_object(&export_key(U, 4));
+        m.dst_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Moved(DirEpoch(4))));
+        let h = m.dir.home(KEY).await.unwrap();
+        assert_eq!((h.dc, h.epoch), (DcId(2), DirEpoch(4)));
+        assert_eq!(m.dst.steps(), vec![Admin::Import { group: B, unit: U, object: o }, Admin::Activate { group: B, unit: U, epoch: 4 }]);
+        assert_eq!(
+            m.src.steps(),
+            vec![Admin::Freeze { group: A, unit: U, epoch: 4 }, Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 }]
+        );
+        assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    async fn crashed(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, dc: u16, epoch: u64) {
+        m.dir.set(KEY, Home { dc: DcId(dc), epoch: DirEpoch(epoch), moving: true });
+        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recover_each_crash_point() {
+        let m = mover("rec1");
+        crashed(&m, 1, 3).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(4))))]);
+
+        let m = mover("rec2");
+        crashed(&m, 2, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+
+        let m = mover("rec3");
+        crashed(&m, 1, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(4))))]);
+        assert_eq!(m.dir.home(KEY).await.unwrap().epoch, DirEpoch(4), "no second swap");
+
+        let m = mover("rec4");
+        crashed(&m, 2, 9).await;
+        assert!(m.recover().await[0].1.is_err());
+        assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    /// A late resolve of a finished home move keeps the intent of
+    /// the newer move that started from its result.
+    #[tokio::test]
+    async fn a_late_resolve_keeps_a_newer_moves_intent() {
+        let m = mover("late");
+        crashed(&m, 2, 4).await;
+        let late = m.keys.parse_intent(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").expect("intent");
+        let newer = "from=9;to=1;epoch=4;fromdc=2;todc=1";
+        m.intents.put(&m.keys.move_key(U), newer).await.unwrap();
+        assert_eq!(m.resolve(&late).await, Ok(Outcome::Moved(DirEpoch(4))));
+        assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap().as_deref(), Some(newer));
+    }
+
+    #[tokio::test]
+    async fn recover_skips_other_dc_pairs_and_vshard_moves() {
+        let m = mover("skip");
+        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=2;todc=1").await.unwrap();
+        m.intents.put("/plinth/moves/v3", "from=1;to=2;epoch=3").await.unwrap();
+        assert!(m.recover().await.is_empty());
+    }
+
+    /// `bytes` as the export, already copied to the target S3.
+    fn export_in_target(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, bytes: &[u8]) -> ObjectRef {
+        let o = ObjectRef { key: export_key(U, 4), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) };
+        m.dst_store.insert(&o.key, bytes.to_vec());
+        o
+    }
+
+    #[tokio::test]
+    async fn moved_keys_take_exactly_their_live_files_along() {
+        let m = mover("blocks");
+        let head = put_block(&m, 7, b"..HEAD..");
+        let page = put_block(&m, 3, b"page file");
+        // A file GC removed from the key's blocks: never listed, never copied.
+        let dead = put_block(&m, 5, b"dead");
+        let seg = crate::files::sealed(b"slice");
+        m.src_store.insert(&seg_key(4), seg.clone());
+        let export = export_in_target(&m, format!("{head} {page} seg4").as_bytes());
+        m.copy_blocks(U, &export).await.unwrap();
+        assert_eq!(m.dst_store.get(&head).unwrap(), b"..HEAD..");
+        assert_eq!(m.dst_store.get(&page).unwrap(), b"page file");
+        assert_eq!(m.dst_store.get(&seg_key(4)).unwrap(), seg, "the slice run's segment");
+        assert_eq!(m.dst_store.get(&dead), None);
+        // Again (a retried move): already there, nothing to do.
+        m.copy_blocks(U, &export).await.unwrap();
+        assert_eq!(scratch_files(&m), 0, "temp files removed");
+        // A key with no files.
+        m.copy_blocks(U, &export_in_target(&m, b"no files")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_segment_already_in_the_target_is_not_needed_in_the_source() {
+        // Stored under the target DC's prefix (its helper wrote it before an
+        // earlier move), or the target DC's store was the source's backup.
+        let m = mover("segthere");
+        let seg = crate::files::sealed(b"slice");
+        m.dst_store.insert(&object_key(DcId(2), A, Kind::Warm, LogIndex(4)), seg.clone());
+        m.copy_blocks(U, &export_in_target(&m, b"seg4")).await.unwrap();
+        // Found in the source under the target DC's prefix: copied as is.
+        m.src_store.insert(&object_key(DcId(2), A, Kind::Warm, LogIndex(5)), seg.clone());
+        m.copy_blocks(U, &export_in_target(&m, b"seg5")).await.unwrap();
+        assert_eq!(m.dst_store.get(&object_key(DcId(2), A, Kind::Warm, LogIndex(5))).unwrap(), seg);
+    }
+
+    #[tokio::test]
+    async fn block_files_that_cannot_be_copied_stop_the_move() {
+        let m = mover("blockerr");
+        let fails = |bytes: &[u8]| export_in_target(&m, bytes);
+        // Not an export, a name that is not a block file, a block file
+        // missing in the source S3.
+        for bad in [&b"bad"[..], &b"runs/1/a-1.run"[..], &b"runs/1/00000000000000000009-00000001-8.blk"[..]] {
+            assert!(m.copy_blocks(U, &fails(bad)).await.is_err(), "{bad:?}");
+        }
+        // A block file that is not what its name states.
+        let liar = FileId { group: A, gen: LogIndex(5), crc: 1, len: 8 }.key();
+        m.src_store.insert(&liar, b"..HEAD..".to_vec());
+        assert!(m.copy_blocks(U, &fails(liar.as_bytes())).await.unwrap_err().contains("does not match"));
+        // The target holds other bytes under the page file's name: never replaced.
+        let page = page_file().key();
+        m.src_store.insert(&page, b"page file".to_vec());
+        m.dst_store.insert(&page, b"other".to_vec());
+        assert!(m.copy_blocks(U, &fails(page.as_bytes())).await.unwrap_err().contains("did not verify"));
+        assert_eq!(m.dst_store.get(&page).unwrap(), b"other");
+        // A segment missing everywhere, or not closed.
+        assert!(m.copy_blocks(U, &fails(b"seg8")).await.unwrap_err().contains("missing"));
+        m.src_store.insert(&seg_key(9), b"open".to_vec());
+        assert!(m.copy_blocks(U, &fails(b"seg9")).await.unwrap_err().contains("not a closed segment"));
+        assert_eq!(m.dst_store.get(&seg_key(9)), None);
+        // The export itself missing in the target S3.
+        let gone = ObjectRef { key: "move/u42/77".into(), len: 1, crc: 1 };
+        assert!(m.copy_blocks(U, &gone).await.is_err());
+        assert_eq!(scratch_files(&m), 0);
+    }
+
+    #[test]
+    fn an_engines_reader_is_its_export_files() {
+        type Kv = plinth_kvtest::Kv;
+        let reader = BlockReader::of::<Kv>();
+        let unit = MoveUnit::Key(KEY);
+        assert_eq!((reader.files)(unit, b"any export"), Kv::export_files(unit, b"any export"));
+        // The test engine's units read no files.
+        assert_eq!((reader.files)(unit, b"any export"), Ok(Vec::new()));
+    }
+
+    /// Every export has one key, reading `head_file()`, `page_file()` and
+    /// segment 4.
+    fn one_key(_: MoveUnit, _: &[u8]) -> Result<Vec<UnitFiles>, String> {
+        Ok(vec![UnitFiles { key: KEY, blocks: vec![head_file(), page_file()], segments: vec![(A, LogIndex(4))] }])
+    }
+
+    fn head_file() -> FileId {
+        FileId::of(A, LogIndex(7), b"..HEAD..")
+    }
+
+    #[tokio::test]
+    async fn a_move_copies_the_boxs_files_before_the_import() {
+        let mut m = mover("moveblocks");
+        m.reader = BlockReader { files: one_key };
+        let o = export_object(&export_key(U, 4));
+        m.src_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        m.src_store.insert(&head_file().key(), b"..HEAD..".to_vec());
+        m.src_store.insert(&page_file().key(), b"page file".to_vec());
+        // The segment is missing: the move aborts before the import.
+        assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
+        assert_eq!(m.dst.steps(), vec![Admin::DropImport { group: B, unit: U, epoch: 4 }]);
+        // With it, the target holds every file when it imports.
+        let mut m2 = mover("moveblocks2");
+        m2.reader = m.reader;
+        m2.src_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        m2.src_store.insert(&head_file().key(), b"..HEAD..".to_vec());
+        m2.src_store.insert(&page_file().key(), b"page file".to_vec());
+        m2.src_store.insert(&seg_key(4), crate::files::sealed(b"slice"));
+        assert_eq!(m2.move_key(KEY, A, B).await, Ok(Outcome::Moved(DirEpoch(4))));
+        assert_eq!(m2.dst_store.get(&head_file().key()).unwrap(), b"..HEAD..");
+        assert_eq!(m2.dst_store.get(&page_file().key()).unwrap(), b"page file");
+        assert!(m2.dst_store.get(&seg_key(4)).is_some());
+        assert_eq!(m2.dst.steps()[0], Admin::Import { group: B, unit: U, object: o });
+    }
+}

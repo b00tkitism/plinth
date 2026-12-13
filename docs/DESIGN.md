@@ -1,0 +1,400 @@
+# plinth: design
+
+This document describes the core: what runs underneath an engine, and what it
+guarantees. How to write the engine itself is in [ENGINES.md](ENGINES.md).
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| key | `Key { kind: u8, id: u64 }`. The core treats `kind` as opaque; the engine validates it. `KeyAt` is a key plus its home DC. |
+| unit | The engine's state for one key, stored by the core in the group's units map. |
+| vshard | A fixed partition of keys. There are 16,384 of them and the number never changes. |
+| group | A raft group of three members on three machines. It owns a set of vshards. |
+| leader, follower | The leader takes writes, serves reads and applies the log. The two followers store the log. |
+| item | What one unit sends another through the outbox. |
+| stream | The ordered, numbered flow of items from one group to another. |
+| helper | A separate process next to each engine process that talks to etcd and S3. |
+
+## Processes and threads
+
+A machine runs one engine process per core, pinned to it. The process runs one
+event loop on io_uring that handles everything: accepting connections, network
+receive and send, log appends and syncs, file reads and timers. Inside the loop
+there are no locks and no shared state. Data is plain owned values, so the
+request path never waits on another thread.
+
+Besides the loop there is one `syncfs` thread in the periodic sync mode
+(io_uring has no opcode for it) and the kernel's io-wq workers for file work
+io_uring cannot finish inline, capped by `iowq_bounded_workers` (32).
+
+Most components are sans-IO: the raft log, for example, emits disk operations
+as outputs and receives their completions as inputs. The runtime turns those
+into io_uring submissions, and the simulator drives the same code with a fake
+disk and network. Slow or CPU-heavy work (S3 transfers, snapshot merges, cold
+page builds) runs in the helper process, never in the loop.
+
+An engine binary calls the runtime's `main` with its engine type. The runtime
+reads the TOML config, pins the thread and runs the node. A fatal error exits
+with status 1; a supervisor restarts the process and it recovers from its own
+files.
+
+## Keys, vshards and groups
+
+A key's vshard is a splitmix64 finaliser over `(kind, id)`, modulo 16,384. The
+function is frozen: every stored key was placed by it. Adding capacity means
+creating groups and moving whole vshards to them, so nothing is ever re-split.
+
+Each group runs raft through `raft-rs` 0.7 (its sans-IO `RawNode`, vendored
+with a few patches, one of which is the lost-tail guard below). Pre-vote and
+check-quorum are on. The heartbeat is 50 ms and the election timeout 300 ms,
+randomised up to twice that. A batch is committed once two of the three
+members hold it.
+
+**Followers do not apply.** They store log entries and act only on
+configuration changes and trim records, reading just the tag byte of other
+entries. They hold no unit state in RAM, so a group costs RAM on one member
+only. The helper keeps local copies of the group's newest snapshot files and
+closed warm segments on each follower's disk, so a takeover reads local files
+rather than S3.
+
+A new leader loads the latest snapshot and replays the log since it, answering
+`NotReady` until done; `snapshot_interval_ms` bounds the replay.
+
+**Reads** are served by the leader only, once its state includes everything
+acknowledged. A leader holds a read lease resting on check-quorum (followers
+ignore votes while they hear from a leader), at most half the election
+timeout. A read the lease cannot cover confirms leadership with a ReadIndex
+round.
+
+Settings `apply` reads (the outbox caps, for one) come from the group's last
+`SetGroupTune` command, never from a node's config, so replicas agree.
+
+## The raft log
+
+Each member keeps one log per group, as segment files
+`log/<group>/<first index>.log` of `log_segment_bytes` (256 MiB). A segment is
+a sequence of records:
+
+```
+[u32 len][u32 crc32c(type + payload)][u8 type][payload]
+```
+
+Record types include `ENTRIES` (a later record starting at index i replaces
+every earlier entry from i, which is how a divergent tail is cut), `HARD_STATE`
+and `BEGIN`, which starts every segment together with the hard state and
+configuration history, so removing older segments loses nothing. On recovery a
+bad record in the last segment is a torn write and the rest of that segment is
+zeroed and synced before new appends; a bad record anywhere earlier is fatal.
+
+A log entry is one batch of commands. The leader closes a batch after
+`batch_close_us` (200 µs) or `batch_close_bytes` (1 MiB), whichever comes
+first. All file work of a log goes through one sequential queue, and records
+that become ready while a step runs are written together and share one sync:
+group commit falls out of that.
+
+The newest entries stay in RAM within `log_ram_bytes`. Raft snapshots between
+members carry only a marker; the state itself is a set of files the helpers
+move through S3. A log prefix is trimmed only below a snapshot that is
+verified in S3, with every warm segment up to it verified too, and only as far
+as learners and change-stream cursors allow.
+
+## Durability modes
+
+`sync_on_commit` is a top-level setting in each engine's config.
+
+| | `sync_on_commit = true` (default) | `sync_on_commit = false` |
+|---|---|---|
+| Leader | `fdatasync` once per batch, before it counts as persisted | reports entries persisted once written |
+| Followers | sync before they answer the append | the same, without a sync |
+| Acknowledged once | on disk on 2 of 3 members | in RAM (page cache) on 2 of 3 members |
+| Syncing | per log | one `syncfs` per engine, `periodic_sync_ms` (10 ms) after a log write |
+
+In both modes a term or vote change is synced before raft acts on it.
+
+**Periodic sync.** The loop asks the sync thread through an eventfd and gets
+the answer as an ordinary io_uring completion on a second one, so it never
+blocks. One `syncfs` of the data directory's filesystem runs at a time and
+makes every log write completed before it durable, however many groups wrote.
+An error stops the engine, as a failed `fdatasync` would. Engines sharing a
+filesystem flush each other's data too; an idle engine issues no syncs.
+
+A process crash loses nothing in this mode, because the data is in the page
+cache. A power loss can. To stop that from turning into silent loss or
+diverging replicas, each log records the machine boot it was opened in. A
+member whose log was last opened in another boot may lack entries it
+acknowledged. Until it has caught up with a leader:
+
+- its votes are weak: a candidate wins only if the other members' votes make a
+  quorum on their own, or if every voter granted;
+- it commits only entries that an append of the current term verified, and
+  asks the leader to probe it again from its commit.
+
+The guard clears once the member's commit reaches the leader's through
+verified entries. If it cannot catch up (no quorum of intact members, and not
+every member reachable), its vote counts in full again after
+`lost_tail_grace_ms` (10 s) when another member that also lost its tail
+answered it, or after `lost_tail_alone_ms` (10 min) when none did. The members
+holding what it lost may only be away, so in that case it waits much longer.
+Each such step is logged and counted in `GroupStatus::tail_unguarded`, which is
+the operator's alarm.
+
+So a power loss of one member never loses an acknowledged write, and neither
+do two at different moments while the third member is reachable. What can be
+lost is the last sync window of writes when two members lose power together,
+or what only unreachable members held once a guard gave up, and that always
+shows in `tail_unguarded`. The log is never corrupt and the group never gets
+stuck.
+
+Use the periodic mode only on log disks without power-loss protection, with a
+group's members on separate power feeds.
+
+## The units map and snapshots
+
+The core keeps every unit of a group in one hash map. Nothing written or
+replicated follows hash order: slices, snapshots and exports sort the keys
+they write, vshard first.
+
+Every change goes through a few entry points on the map (`edit`,
+`slot(...).edit`, `insert`, `remove`). They do the **copy-on-write** for a
+running snapshot (a unit the snapshot has not written yet is saved as it was
+before its first change), the **dirty marking** for the next delta, the
+engine's **derived sets** (`Unit::Marks`, updated from the unit's facts before
+and after, with no walk over other units) and the **cold-file liveness**
+counts.
+
+A snapshot file is a sequence of records:
+
+```
+header, global, (unit | tombstone)..., end
+```
+
+`global` holds everything outside the units (vshards with their streams and
+outbox, cursors, the newest batch time, the group settings) and is written
+whole each time. The unit records are the units changed since the previous
+snapshot. The header names the index the file covers and the index its changes
+start after (0 for a full base). A chain restores only if it starts with a base
+and each file follows the one before; restore and merge refuse any other
+chain, since a missing delta would silently drop units.
+
+The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
+the open warm segment, so a snapshot point is always a segment boundary. The
+snapshot is written in slices between batches, and copy-on-write makes it
+exactly the state at the moment it began. An engine may add a side part to
+each snapshot; the core frames it and checks its place in the chain.
+
+The helper uploads and verifies each file. A snapshot's upload waits until
+every warm segment at or below its index is verified, so no loadable snapshot
+points at a segment that lived only on a dead leader's disk. The helper merges
+a base and its deltas into a new base, streaming, after 60 deltas or once the
+deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`).
+
+## Warm and cold tiers
+
+The core keeps every unit in RAM. What an engine wants out of RAM it writes
+through the warm and cold tiers, and the bytes it writes there are its own
+format.
+
+**Slices.** Every `slice_ms` (1 s), or sooner once `slice_bytes` (4 MiB) wait,
+the leader proposes a `Slice` (also for outbox spill and before snapshots). Applying it
+gives the engine a segment writer, and the engine appends its records for each
+unit with something waiting, in key order, to the group's open warm segment
+`warm/<group>/<index>.seg`. The shell then appends outbox records (see the
+outbox spill below). Applying a slice is deterministic, so a new leader that
+replays the log writes the same bytes at the same offsets and overwrites a
+partial segment of an earlier leader rather than trusting it.
+
+A segment closes after a `Slice` with `close` set (before each snapshot), at a
+move's `Freeze`, or past 256 MiB, by appending a trailer with its length,
+record count and CRC32C. Closed segments are immutable; a file without a valid
+trailer is never uploaded or served as closed.
+
+**Cold pages.** Over time an engine folds a unit's warm records into page
+files. The leader asks the engine which units are due (`cold_jobs_due`) and
+hands the jobs to the helper. The helper runs the engine's file code
+(`EngineFiles::build`) to write the new pages into one block file per job,
+uploads it, and proposes an `IndexMerge`. Its apply swaps each listed unit's
+references to the new block, and skips a unit whose references changed in
+the meantime. Page layout, sealing and any compression are the engine's
+choice.
+
+**GC.** Each unit reports which block files it refers to and how many bytes
+(`Unit::cold_refs`), and the map keeps a per-file count from that on every
+change. A file nothing refers to is dead and is listed for deletion
+`gc_grace_ms` (10 min) later, so reads in flight can finish. A file less than
+half live is draining: the next job of each unit still in it rewrites those
+pages into its new file. The count is rebuilt on restore, and the dead list
+travels in the snapshot.
+
+Local warm segments are removed once they are verified in S3 and either
+nothing live refers to them (below the engine's `warm_floor`) or they are
+older than `warm_window_ms` (7 days). Segments that still hold spilled outbox
+entries stay. This GC removes local files; a member that needs one again
+fetches it from S3.
+
+## The vshard map and live moves
+
+The map lives in etcd, one key per vshard, whose value is `<group>:<epoch>`.
+Helpers read all keys with one prefix range at start, then watch. A move
+changes one small key, so each watcher receives just that key. A request that
+arrives with a stale map is answered `Moved`.
+
+A group serves a vshard only while its own log says it is `Active`. A move of
+vshard `v` from group A to group B is live, so the bulk copy happens while A
+still serves `v`:
+
+1. **Base.** A's leader exports `v` while serving it. This is a fuzzy copy:
+   each unit as of some index at or after the base began, leaving out units
+   with data still waiting for a slice. Until the delta, A's leader starts no
+   snapshot, since one would drop the dirty marks the delta needs.
+2. B commits `Import(v, base)` and holds it as inactive.
+3. A commits `Freeze(v, e)`, refused unless `e` is newer than `v`'s epoch.
+   From then on A answers `Moved` for `v` and items to it bounce. `Freeze`
+   closes the open segment.
+4. **Delta.** A's leader exports every unit of `v` changed after the base
+   index, as unit records or tombstones, plus the vshard record. If the
+   dirty marks are gone or A's leader changed, the export is refused and the
+   move aborts.
+5. B commits `ImportDelta`, refused unless its import is the one this move's
+   base made.
+6. The mover does an etcd compare-and-swap of `v`'s key from `(A, e)` to
+   `(B, e+1)`. **This is the commit point.** The compare is on that key alone,
+   so moves of other vshards never conflict.
+7. B commits `Activate(v, e+1)` and serves. A commits `Release` and drops `v`.
+
+An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A. Every step
+carries its epoch and is refused once the unit holds that epoch, so a stale
+mover changes nothing. A new mover resolves a crashed one from its intent key
+and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
+means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
+is never active in two groups.
+
+A vshard is first assigned by creating its key as `(G, 1)` only if absent,
+then `Activate(v, 1)` on G with no import, which only works for a vshard its
+log has never seen. If etcd is unavailable, serving continues on the current
+map and moves wait.
+
+## The outbox
+
+When an operation needs a change at a second key, `apply` enqueues an item for
+it, in the same log entry as the change at the first.
+
+**Streams.** A stream runs from (source DC, source group) to (destination DC,
+destination group) and numbers its entries. The leader fills in each
+destination's group from the map when it proposes (`dest_keys`), so apply
+stays deterministic. The source keeps one queue per destination group and the
+destination one applied mark per source group. This is group state; it does
+not move with a vshard, and it grows with the number of groups, not keys.
+
+**Delivery.** The source leader sends entries in order with a bounded window
+and resends until they are acknowledged. The destination takes an entry only
+if its sequence is the applied mark plus one. A lower one is a duplicate and
+is acknowledged again; a higher one is a gap and waits. The destination
+acknowledges with its applied mark, the source records the mark in its own
+log (`DeliveryAck`) and drops entries up to it. A new source leader resends
+every pending stream from its oldest kept entry, and a destination that sees
+a gap asks the source to resume from its mark. Each stream is therefore
+delivered in order and applied once across crashes, leader changes and moves.
+
+**Bounces.** A destination consumes a sequence without applying it when the
+key is not served there, its unit is frozen, or the entry was prepared while
+the key was not served. Bounced sequences go back in every acknowledgement
+until the source has moved past them, so a lost ack loses nothing. The key is
+then blocked on that stream: every later entry for it bounces too, until one
+marked `unblocks` arrives. No entry overtakes one that bounced.
+
+**Held entries.** The source holds bounced entries, in order, under their key
+or vshard, with later entries for that key behind them. Every second, and at
+once on a map change, the leader proposes `Requeue` for held keys whose group
+now serves them; the first per key goes out marked `unblocks`. In a move,
+entries already sequenced stay on the old group's stream, and the new group
+holds the unit's new entries until the old group answers `Drained`.
+
+**Spill and limits.** Past `outbox_cap_per_dst` (100,000) entries in RAM for
+one destination, the next `Slice` moves older ones into the warm segment, read
+back in order as the stream drains. Past `outbox_disk_cap_per_dst` (10
+million in all), writes that would send there get `RetryLater`. An overloaded
+destination answers `Paused` and the source resends later; a slow one holds
+back only its own streams. Marks of a group absent from every map for 7 days
+are dropped with `ForgetStreams`.
+
+## Admission
+
+Every queue is bounded: requests in flight per connection, unapplied bytes and
+waiting prepares per group, reads per group. The node refuses work early with
+`RetryLater { ms }` rather than letting queues grow, and never exits on
+overload. Admission's retry hints are between 5 ms and 1 s.
+
+Two checks gate client writes:
+
+- **Per group.** The predicted wait of a new write is the age of the leader's
+  oldest proposed, unapplied batch plus the batch close time. Above
+  `admission_budget_ms` (50 ms), or with the group's unapplied bytes or
+  prepares at their caps, the write is refused. The age resets as batches
+  complete, so a burst does not latch the gate shut.
+- **Per engine, standing queue.** For each `admission_interval_ms` (100 ms)
+  the engine keeps the shortest decode-to-applied time of the client writes
+  completed in it. If even the fastest one waited more than
+  `admission_target_ms` (10 ms), there is a standing queue rather than a
+  burst, and the engine refuses one more sixteenth of new client writes, up
+  to 15/16, so some writes always pass and give fresh samples. Each interval
+  that ends at or under the target lowers the share by one sixteenth. Refused
+  writes are every k-th check, spread evenly by a counter, with no
+  randomness. A target of 0 turns this off.
+
+**Memory.** Each process has a budget, `memory_mib` (at least 1,024). From 85 %
+of it the read cache shrinks; at the budget writes are refused. With a full
+pipeline or memory at the budget a leader also holds back inbound deliveries,
+unacknowledged, so each source's window fills and it waits by itself.
+
+## The helper
+
+Each engine process has a helper process on the same machine, linked over a
+loopback control connection. The engine never talks to etcd or S3; the helper
+does, and tells the engine what it learned. It keeps the engine's view of the
+map, group members and peer addresses current, uploads and verifies snapshot
+files, warm segments and move exports, fetches objects, merges snapshot
+deltas, builds cold page files, keeps followers' local copies, removes local
+files no longer needed and runs vshard moves.
+
+The engine keeps every upload pending until it is verified and resends it
+after a helper reconnect; the helper deduplicates. The helper's decisions are
+IO-free code, with etcd and S3 behind traits (`Coord`, `ObjectStore`), which
+is what lets the simulator run a fake helper against a simulated S3.
+
+## Testing
+
+**Deterministic simulator.** A whole cluster runs in one thread: engine
+processes in one or more DCs against a simulated clock, disk and network,
+with a fake helper per node that plays the helper's side (the map, group
+members, a simulated S3, moves). Simulated clients run the engine's workload
+with retries while vshards move and members leave and rejoin.
+Faults include process crashes and power losses of one or two nodes at once,
+cut-off nodes, broken links, slow nodes, full disks and crashed movers.
+`sync_on_commit` is drawn per seed. Every random choice comes from one seed,
+so a failing run replays exactly.
+
+The fake disk is strict on purpose. A power loss keeps a random prefix of the
+unsynced writes and may tear the last one; a process crash keeps everything.
+File creates, renames and removals are durable only after a directory sync,
+and operations land when they complete, in any order, as io_uring may run
+them.
+
+After a run, checkers judge the recorded history: the harness's own (no
+committed write lost, no vshard active in two groups) and the engine's
+(`SimEngine::check`).
+
+**Crash points.** Every durable step has a name: log creates, appends, syncs,
+directory syncs and trims; snapshot and side-part writes, syncs and installs;
+warm segment appends, closes and removals; move exports; the helper's S3
+actions and removals; and each admin step once the group applied it. A run
+armed with crash points crashes the node, by process crash or power loss, the
+nth time a point is reached, right after its effect lands and before anyone
+learns of it. A durable disk operation that no point names fails the registry
+test. The engine has no hook for this, so a crash point costs nothing outside
+the simulator.
+
+**Fuzzing.** Every decoder that reads bytes from disk or the network has a
+cargo-fuzz target: log records and file names, client and peer framing,
+admin frames, the S3 objects and etcd values the helper reads, and the
+config. Snapshot and warm segment decoders are fuzzed through an engine.

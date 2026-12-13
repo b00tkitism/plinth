@@ -1,0 +1,32 @@
+[package]
+name = "plinth-node"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The engine process as a sans-IO state machine: groups, raft, routing, outbox, control."
+
+[dependencies]
+plinth-core.workspace = true
+plinth-wire.workspace = true
+plinth-log.workspace = true
+plinth-state.workspace = true
+raft.workspace = true
+raft-proto.workspace = true
+prost.workspace = true
+slog.workspace = true
+crc32c.workspace = true
+hdrhistogram.workspace = true
+
+[features]
+# Internals for the tests of engine crates (not a stable API).
+testkit = []
+
+[dev-dependencies]
+# The key-value test engine (crates/kvtest): core behaviour with a small engine.
+plinth-kvtest.workspace = true
+proptest.workspace = true
+
+[lints.rust]
+# `cargo fuzz` builds with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

@@ -1,0 +1,724 @@
+//! A simulated disk for one node.
+//!
+//! Model (strict on purpose, so the engine must do what a real disk needs):
+//! - File data written but not yet synced (`Sync`) may be lost on a power loss.
+//!   A power loss keeps a random prefix of the unsynced writes, in order, and may
+//!   tear the last kept write (only a prefix of its bytes survives).
+//! - `SyncFs` (periodic mode's syncfs) makes every write that completed
+//!   before it was issued durable, in every file, when it completes; a
+//!   power loss before then may lose them. Writes completing while it runs
+//!   are not covered. It makes no name durable.
+//! - Creating, renaming and removing files is durable only after `SyncDir`.
+//!   Namespace changes form one ordered journal: `SyncDir(d)` makes every
+//!   change up to the last one touching `d` durable; a power loss keeps a
+//!   random prefix of the rest. The helper's own installs and removals
+//!   (`put_durable`, `remove_durable`) are durable at once but make no
+//!   engine change durable (they used to drain the journal and
+//!   hid a missing `SyncDir`).
+//! - The world applies an engine operation's effect when it completes, not
+//!   when it is submitted, so operations in flight together land in any
+//!   order (as io_uring may run them). File operations act on the inode the
+//!   file id named at submission (`inode_of`): the kernel keeps an open file
+//!   alive for an operation in flight even if the id is closed meanwhile.
+//! - Two kinds of crash: a process crash (`process_crash`) closes the files
+//!   and keeps everything written (it is in the page cache, still unsynced);
+//!   a power loss (`power_loss`) loses what was not synced.
+
+use plinth_core::io::{FileId, IoError};
+use rand::Rng;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// errno for a bad file descriptor.
+const EBADF: i32 = 9;
+/// `EOPNOTSUPP`, what `fallocate` returns where it is not supported.
+pub(crate) const EOPNOTSUPP: i32 = 95;
+/// errno for an invalid argument (bad path).
+const EINVAL: i32 = 22;
+
+#[derive(Clone, Debug, Default)]
+struct Inode {
+    /// What reads see.
+    data: Vec<u8>,
+    /// What survives a crash for sure.
+    durable: Vec<u8>,
+    /// Writes since the last sync, in order: (disk write number, offset,
+    /// bytes).
+    unsynced: Vec<(u64, u64, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NsOp {
+    Create { path: String, inode: u64 },
+    Remove { path: String },
+    Rename { from: String, to: String },
+}
+
+impl NsOp {
+    fn touches(&self, dir: &str) -> bool {
+        match self {
+            NsOp::Create { path, .. } | NsOp::Remove { path } => parent(path) == dir,
+            NsOp::Rename { from, to } => parent(from) == dir || parent(to) == dir,
+        }
+    }
+
+    fn apply(&self, names: &mut BTreeMap<String, u64>) {
+        match self {
+            NsOp::Create { path, inode } => {
+                names.insert(path.clone(), *inode);
+            }
+            NsOp::Remove { path } => {
+                names.remove(path);
+            }
+            NsOp::Rename { from, to } => {
+                if let Some(i) = names.remove(from) {
+                    names.insert(to.clone(), i);
+                }
+            }
+        }
+    }
+}
+
+/// The directory part of a relative path ("" for top-level files).
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn valid_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && path.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// One node's disk.
+#[derive(Clone, Debug, Default)]
+pub struct SimDisk {
+    names: BTreeMap<String, u64>,
+    /// Names as of the last journal entry folded in.
+    durable_names: BTreeMap<String, u64>,
+    /// Namespace changes not folded into `durable_names` yet, in order,
+    /// each with "durable" (it survives a power loss for sure).
+    journal: Vec<(NsOp, bool)>,
+    inodes: BTreeMap<u64, Inode>,
+    open: BTreeMap<u64, u64>,
+    next_inode: u64,
+    next_file: u64,
+    /// Open file ids of block files (`runs/.../*.blk`), to count reads.
+    open_blocks: BTreeSet<u64>,
+    /// The path each open file id was opened by (crash points name a
+    /// write or sync by it).
+    open_paths: BTreeMap<u64, String>,
+    /// When set, writes fail with `NoSpace` (fault injection).
+    pub full: bool,
+    /// Writes made so far: each unsynced write's number (`syncfs_mark`).
+    writes: u64,
+}
+
+impl SimDisk {
+    /// An empty disk.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open (and maybe create) a file; returns its id and length.
+    pub fn open(&mut self, path: &str, create: bool) -> Result<(FileId, u64), IoError> {
+        if !valid_path(path) {
+            return Err(IoError::Os(EINVAL));
+        }
+        let inode = match self.names.get(path) {
+            Some(i) => *i,
+            None if create => {
+                self.next_inode += 1;
+                let i = self.next_inode;
+                self.inodes.insert(i, Inode::default());
+                self.names.insert(path.to_string(), i);
+                self.journal.push((NsOp::Create { path: path.to_string(), inode: i }, false));
+                i
+            }
+            None => return Err(IoError::NotFound),
+        };
+        self.next_file += 1;
+        self.open.insert(self.next_file, inode);
+        self.open_paths.insert(self.next_file, path.to_string());
+        if plinth_core::cold::FileId::parse(path).is_some() {
+            self.open_blocks.insert(self.next_file);
+        }
+        let len = self.inodes.get(&inode).map(|n| n.data.len() as u64).unwrap_or(0);
+        Ok((FileId(self.next_file), len))
+    }
+
+    /// The inode an open file id names (what an operation submitted now
+    /// acts on, even if the id is closed before it completes).
+    pub fn inode_of(&self, file: FileId) -> Result<u64, IoError> {
+        self.open.get(&file.0).copied().ok_or(IoError::Os(EBADF))
+    }
+
+    fn node_mut(&mut self, inode: u64) -> Result<&mut Inode, IoError> {
+        self.inodes.get_mut(&inode).ok_or(IoError::Os(EBADF))
+    }
+
+    /// Write at an offset (zero-filling any gap).
+    pub fn write(&mut self, file: FileId, offset: u64, data: &[u8]) -> Result<(), IoError> {
+        if self.full {
+            return Err(IoError::NoSpace);
+        }
+        let inode = self.inode_of(file)?;
+        self.write_inode(inode, offset, data)
+    }
+
+    /// `write` on an inode resolved earlier (`inode_of`).
+    pub fn write_inode(&mut self, inode: u64, offset: u64, data: &[u8]) -> Result<(), IoError> {
+        if self.full {
+            return Err(IoError::NoSpace);
+        }
+        self.writes += 1;
+        let n = self.writes;
+        let node = self.node_mut(inode)?;
+        write_at(&mut node.data, offset, data);
+        node.unsynced.push((n, offset, data.to_vec()));
+        Ok(())
+    }
+
+    /// Reserve space for `[0, len)` (`fallocate` with `KEEP_SIZE`): only a
+    /// hint, so it never changes size or contents. Fails like the real call
+    /// on a closed file (`EBADF`) or a full disk (`ENOSPC`).
+    pub fn allocate(&mut self, file: FileId, _len: u64) -> Result<(), IoError> {
+        let inode = self.inode_of(file)?;
+        self.allocate_inode(inode)
+    }
+
+    /// `allocate` on an inode resolved earlier.
+    pub fn allocate_inode(&mut self, inode: u64) -> Result<(), IoError> {
+        self.node_mut(inode)?;
+        if self.full {
+            return Err(IoError::NoSpace);
+        }
+        Ok(())
+    }
+
+    /// Make the file's data durable.
+    pub fn sync(&mut self, file: FileId) -> Result<(), IoError> {
+        let inode = self.inode_of(file)?;
+        self.sync_inode(inode)
+    }
+
+    /// `sync` on an inode resolved earlier: what was written to it by now
+    /// becomes durable (a write still in flight is not covered).
+    pub fn sync_inode(&mut self, inode: u64) -> Result<(), IoError> {
+        let node = self.node_mut(inode)?;
+        node.durable = node.data.clone();
+        node.unsynced.clear();
+        Ok(())
+    }
+
+    /// Issue a syncfs: the mark of the writes completed by now, which
+    /// `syncfs` makes durable.
+    pub fn syncfs_mark(&self) -> u64 {
+        self.writes
+    }
+
+    /// A syncfs issued at `mark` completes: every write up to it, in any
+    /// file, becomes durable (a file synced meanwhile has none left).
+    pub fn syncfs(&mut self, mark: u64) {
+        for node in self.inodes.values_mut() {
+            let covered = node.unsynced.iter().take_while(|(n, _, _)| *n <= mark).count();
+            for (_, offset, bytes) in node.unsynced.drain(..covered) {
+                write_at(&mut node.durable, offset, &bytes);
+            }
+        }
+    }
+
+    /// Read up to `len` bytes at `offset` (fewer at end of file).
+    pub fn read(&mut self, file: FileId, offset: u64, len: u32) -> Result<Vec<u8>, IoError> {
+        let inode = self.inode_of(file)?;
+        self.read_inode(inode, offset, len)
+    }
+
+    /// `read` on an inode resolved earlier.
+    pub fn read_inode(&self, inode: u64, offset: u64, len: u32) -> Result<Vec<u8>, IoError> {
+        let node = self.inodes.get(&inode).ok_or(IoError::Os(EBADF))?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(node.data.len());
+        let end = start.saturating_add(len as usize).min(node.data.len());
+        Ok(node.data[start..end].to_vec())
+    }
+
+    /// Close a file id.
+    pub fn close(&mut self, file: FileId) {
+        self.open.remove(&file.0);
+        self.open_paths.remove(&file.0);
+        self.open_blocks.remove(&file.0);
+    }
+
+    /// The path open file id `file` was opened by.
+    pub fn path_of(&self, file: FileId) -> Option<String> {
+        self.open_paths.get(&file.0).cloned()
+    }
+
+    /// True if `file` is an open block file.
+    pub fn is_block(&self, file: FileId) -> bool {
+        self.open_blocks.contains(&file.0)
+    }
+
+    /// Names directly inside `dir` ("" = top), files and subdirectories, sorted.
+    pub fn list(&self, dir: &str) -> Result<Vec<String>, IoError> {
+        if !dir.is_empty() && !valid_path(dir) {
+            return Err(IoError::Os(EINVAL));
+        }
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let mut out = BTreeSet::new();
+        for path in self.names.keys().filter(|p| p.starts_with(&prefix)) {
+            if let Some(first) = path[prefix.len()..].split('/').next() {
+                out.insert(first.to_string());
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Remove a file.
+    pub fn remove(&mut self, path: &str) -> Result<(), IoError> {
+        if self.names.remove(path).is_none() {
+            return Err(IoError::NotFound);
+        }
+        self.journal.push((NsOp::Remove { path: path.to_string() }, false));
+        Ok(())
+    }
+
+    /// Rename a file, replacing any file at `to`.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), IoError> {
+        if !valid_path(to) {
+            return Err(IoError::Os(EINVAL));
+        }
+        let i = self.names.remove(from).ok_or(IoError::NotFound)?;
+        self.names.insert(to.to_string(), i);
+        self.journal.push((NsOp::Rename { from: from.to_string(), to: to.to_string() }, false));
+        Ok(())
+    }
+
+    /// Make namespace changes in `dir` (and every earlier change) durable.
+    pub fn sync_dir(&mut self, dir: &str) -> Result<(), IoError> {
+        if let Some(last) = self.journal.iter().rposition(|(op, _)| op.touches(dir)) {
+            for entry in &mut self.journal[..=last] {
+                entry.1 = true;
+            }
+        }
+        self.fold();
+        Ok(())
+    }
+
+    /// Fold the journal's leading durable entries into `durable_names`.
+    fn fold(&mut self) {
+        let n = self.journal.iter().take_while(|(_, durable)| *durable).count();
+        for (op, _) in self.journal.drain(..n) {
+            op.apply(&mut self.durable_names);
+        }
+    }
+
+    /// Every file's path, in path order.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.names.keys().map(String::as_str)
+    }
+
+    /// Current content of a file by path (the fake helper reads uploads).
+    pub fn read_path(&self, path: &str) -> Option<Vec<u8>> {
+        let i = self.names.get(path)?;
+        self.inodes.get(i).map(|n| n.data.clone())
+    }
+
+    /// Write a whole file durably, name included (the fake helper's
+    /// downloads: the real helper writes, fsyncs and renames). Only this
+    /// name becomes durable: the engine's pending changes stay pending (the
+    /// helper's own fsyncs are its business), and an older pending change
+    /// of the same name never undoes it at a power loss (it is replayed
+    /// first).
+    pub fn put_durable(&mut self, path: &str, bytes: Vec<u8>) {
+        if !valid_path(path) {
+            return;
+        }
+        self.next_inode += 1;
+        let i = self.next_inode;
+        self.inodes.insert(i, Inode { data: bytes.clone(), durable: bytes, unsynced: Vec::new() });
+        self.names.insert(path.to_string(), i);
+        self.journal.push((NsOp::Create { path: path.to_string(), inode: i }, true));
+        self.fold();
+    }
+
+    /// Remove a file durably (the fake helper's removals: the real helper
+    /// unlinks and fsyncs the directory). As `put_durable`, it makes no
+    /// other pending change durable. False if there was no such file.
+    pub fn remove_durable(&mut self, path: &str) -> bool {
+        if self.names.remove(path).is_none() {
+            return false;
+        }
+        self.journal.push((NsOp::Remove { path: path.to_string() }, true));
+        self.fold();
+        true
+    }
+
+    /// The engine process dies (killed, or exits after a fatal error): its
+    /// files close; everything written stays, synced or not (the page
+    /// cache keeps it), and so do pending namespace changes.
+    pub fn process_crash(&mut self) {
+        self.open.clear();
+        self.open_blocks.clear();
+        self.open_paths.clear();
+        self.full = false;
+    }
+
+    /// Lose power. Unsynced data and namespace changes survive only in part
+    /// (see the module doc); `tear` allows torn last writes. Open files close.
+    pub fn power_loss<R: Rng>(&mut self, rng: &mut R, tear: bool) {
+        let pending = self.journal.iter().filter(|(_, durable)| !durable).count();
+        let keep_ns = rng.gen_range(0..=pending);
+        let mut names = self.durable_names.clone();
+        let mut kept = 0;
+        for (op, durable) in &self.journal {
+            // Durable entries always survive; of the others, a prefix.
+            if !durable {
+                if kept == keep_ns {
+                    continue;
+                }
+                kept += 1;
+            }
+            op.apply(&mut names);
+        }
+        for node in self.inodes.values_mut() {
+            let keep = rng.gen_range(0..=node.unsynced.len());
+            let mut data = node.durable.clone();
+            for (k, (_, offset, bytes)) in node.unsynced.iter().take(keep).enumerate() {
+                let torn = tear && k + 1 == keep && rng.gen_bool(0.5);
+                let n = if torn { rng.gen_range(0..bytes.len().max(1)) } else { bytes.len() };
+                write_at(&mut data, *offset, &bytes[..n.min(bytes.len())]);
+            }
+            node.data = data.clone();
+            node.durable = data;
+            node.unsynced.clear();
+        }
+        self.names = names.clone();
+        self.durable_names = names;
+        self.journal.clear();
+        self.open.clear();
+        self.open_blocks.clear();
+        self.open_paths.clear();
+        self.full = false;
+        // Drop inodes no name refers to any more.
+        let live: BTreeSet<u64> = self.names.values().copied().collect();
+        self.inodes.retain(|i, _| live.contains(i));
+    }
+}
+
+fn write_at(buf: &mut Vec<u8>, offset: u64, data: &[u8]) {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let end = start.saturating_add(data.len());
+    if buf.len() < end {
+        buf.resize(end, 0);
+    }
+    buf[start..end].copy_from_slice(data);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    fn rng() -> ChaCha8Rng {
+        ChaCha8Rng::seed_from_u64(1)
+    }
+
+    #[test]
+    fn open_write_read_sync() {
+        let mut d = SimDisk::new();
+        assert_eq!(d.open("a/b", false), Err(IoError::NotFound));
+        let (f, len) = d.open("a/b", true).unwrap();
+        assert_eq!(len, 0);
+        d.write(f, 0, b"hello").unwrap();
+        d.write(f, 7, b"x").unwrap();
+        assert_eq!(d.read(f, 0, 100).unwrap(), b"hello\0\0x");
+        assert_eq!(d.read(f, 100, 4).unwrap(), b"");
+        d.sync(f).unwrap();
+        let (g, len) = d.open("a/b", false).unwrap();
+        assert_eq!(len, 8);
+        d.close(g);
+        assert_eq!(d.read(g, 0, 1), Err(IoError::Os(EBADF)));
+    }
+
+    #[test]
+    fn allocate_changes_nothing_and_fails_like_fallocate() {
+        let mut d = SimDisk::new();
+        let (f, _) = d.open("log/a", true).unwrap();
+        d.write(f, 0, b"abc").unwrap();
+        assert_eq!(d.allocate(f, 1 << 20), Ok(()));
+        assert_eq!(d.read(f, 0, 100).unwrap(), b"abc", "size and contents unchanged");
+        d.full = true;
+        assert_eq!(d.allocate(f, 1 << 20), Err(IoError::NoSpace));
+        d.full = false;
+        d.close(f);
+        assert_eq!(d.allocate(f, 1), Err(IoError::Os(EBADF)), "closed file");
+        assert_eq!(d.allocate(FileId(999), 1), Err(IoError::Os(EBADF)), "unknown file");
+        let (g, len) = d.open("log/a", false).unwrap();
+        assert_eq!(len, 3);
+        d.close(g);
+    }
+
+    #[test]
+    fn reads_of_block_files_are_told_apart() {
+        let mut d = SimDisk::new();
+        let blk = plinth_core::cold::FileId { group: plinth_core::GroupId(1), gen: plinth_core::LogIndex(2), crc: 3, len: 4 }.key();
+        let (b, _) = d.open(&blk, true).unwrap();
+        let (w, _) = d.open("warm/1/00000000000000000001.seg", true).unwrap();
+        assert!(d.is_block(b) && !d.is_block(w));
+        d.close(b);
+        assert!(!d.is_block(b), "closed");
+        let (b, _) = d.open(&blk, false).unwrap();
+        d.power_loss(&mut rng(), false);
+        assert!(!d.is_block(b), "a crash closes every file");
+    }
+
+    #[test]
+    fn bad_paths_are_refused() {
+        let mut d = SimDisk::new();
+        for p in ["", "/abs", "a/../b", "a//b", "./a"] {
+            assert_eq!(d.open(p, true), Err(IoError::Os(EINVAL)), "{p}");
+        }
+        assert_eq!(d.list("../x"), Err(IoError::Os(EINVAL)));
+    }
+
+    #[test]
+    fn list_shows_files_and_subdirs() {
+        let mut d = SimDisk::new();
+        d.open("log/1/a.log", true).unwrap();
+        d.open("log/2/b.log", true).unwrap();
+        d.open("top", true).unwrap();
+        assert_eq!(d.list("").unwrap(), vec!["log", "top"]);
+        assert_eq!(d.list("log").unwrap(), vec!["1", "2"]);
+        assert_eq!(d.list("log/1").unwrap(), vec!["a.log"]);
+        assert!(d.list("none").unwrap().is_empty());
+    }
+
+    #[test]
+    fn synced_data_and_names_survive_a_crash() {
+        let mut d = SimDisk::new();
+        let (f, _) = d.open("x/f", true).unwrap();
+        d.write(f, 0, b"abc").unwrap();
+        d.sync(f).unwrap();
+        d.sync_dir("x").unwrap();
+        d.power_loss(&mut rng(), true);
+        let (f, len) = d.open("x/f", false).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(d.read(f, 0, 3).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn unsynced_creation_may_vanish_and_unsynced_data_is_a_prefix() {
+        // Over many seeds both outcomes occur, and data is never invented.
+        let (mut vanished, mut kept) = (0, 0);
+        for seed in 0..64 {
+            let mut d = SimDisk::new();
+            let (f, _) = d.open("f", true).unwrap();
+            d.write(f, 0, b"1234").unwrap();
+            d.write(f, 4, b"5678").unwrap();
+            d.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), true);
+            match d.open("f", false) {
+                Err(IoError::NotFound) => vanished += 1,
+                Ok((g, len)) => {
+                    kept += 1;
+                    let got = d.read(g, 0, 16).unwrap();
+                    assert!(b"12345678".starts_with(&got), "{got:?}");
+                    assert_eq!(got.len() as u64, len);
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(vanished > 0 && kept > 0);
+    }
+
+    #[test]
+    fn rename_and_remove_need_sync_dir() {
+        let mut d = SimDisk::new();
+        let (f, _) = d.open("d/tmp", true).unwrap();
+        d.write(f, 0, b"z").unwrap();
+        d.sync(f).unwrap();
+        d.sync_dir("d").unwrap();
+        d.rename("d/tmp", "d/final").unwrap();
+        assert_eq!(d.rename("d/none", "d/x"), Err(IoError::NotFound));
+        d.sync_dir("d").unwrap();
+        d.remove("d/final").unwrap();
+        assert_eq!(d.remove("d/final"), Err(IoError::NotFound));
+        // The remove was never synced: after many crashes the file is either
+        // back (remove lost) or gone, never under the old name.
+        let mut back = false;
+        for seed in 0..32 {
+            let mut c = d.clone();
+            c.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+            assert!(c.read_path("d/tmp").is_none());
+            back |= c.read_path("d/final").is_some();
+        }
+        assert!(back);
+    }
+
+    #[test]
+    fn full_disk_refuses_writes_until_crash() {
+        let mut d = SimDisk::new();
+        let (f, _) = d.open("f", true).unwrap();
+        d.full = true;
+        assert_eq!(d.write(f, 0, b"a"), Err(IoError::NoSpace));
+        d.power_loss(&mut rng(), false);
+        assert!(!d.full);
+    }
+
+    /// A helper install used to drain the whole journal, so an
+    /// engine create that was never `SyncDir`ed survived every power loss.
+    #[test]
+    fn put_durable_makes_no_engine_change_durable() {
+        let mut lost = 0;
+        for seed in 0..64 {
+            let mut d = SimDisk::new();
+            d.open("log/1/new.log", true).unwrap();
+            d.put_durable("warm/1/x.seg", vec![7]);
+            d.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+            assert_eq!(d.read_path("warm/1/x.seg"), Some(vec![7]), "the install itself is durable");
+            lost += usize::from(d.read_path("log/1/new.log").is_none());
+        }
+        assert!(lost > 0, "an unsynced engine create must be lost sometimes");
+    }
+
+    #[test]
+    fn an_older_pending_change_never_undoes_an_install() {
+        for seed in 0..64 {
+            let mut d = SimDisk::new();
+            let (f, _) = d.open("warm/1/s.seg", true).unwrap();
+            d.write(f, 0, b"engine").unwrap();
+            d.rename("warm/1/s.seg", "warm/1/t.seg").unwrap();
+            d.put_durable("warm/1/t.seg", b"helper".to_vec());
+            d.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), true);
+            assert_eq!(d.read_path("warm/1/t.seg"), Some(b"helper".to_vec()), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn remove_durable_removes_only_its_file_for_good() {
+        let (mut back, mut gone) = (0, 0);
+        for seed in 0..64 {
+            let mut d = SimDisk::new();
+            d.put_durable("blk/a", vec![1]);
+            d.open("blk/b", true).unwrap();
+            assert!(d.remove_durable("blk/a"));
+            assert!(!d.remove_durable("blk/a"), "already gone");
+            d.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+            assert!(d.read_path("blk/a").is_none(), "seed {seed}: a durable remove stays");
+            match d.read_path("blk/b") {
+                Some(_) => back += 1,
+                None => gone += 1,
+            }
+        }
+        assert!(back > 0 && gone > 0, "the unsynced create is not made durable by the remove");
+    }
+
+    #[test]
+    fn a_process_crash_keeps_unsynced_data_until_a_power_loss() {
+        let (mut kept, mut lost) = (0, 0);
+        for seed in 0..64 {
+            let mut d = SimDisk::new();
+            let (f, _) = d.open("d/f", true).unwrap();
+            d.sync(f).unwrap();
+            d.sync_dir("d").unwrap();
+            d.write(f, 0, b"unsynced").unwrap();
+            d.full = true;
+            d.process_crash();
+            assert!(!d.full);
+            assert_eq!(d.read(f, 0, 8), Err(IoError::Os(EBADF)), "files close");
+            assert_eq!(d.read_path("d/f"), Some(b"unsynced".to_vec()), "the page cache keeps it");
+            d.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+            match d.read_path("d/f").as_deref() {
+                Some(b"unsynced") => kept += 1,
+                Some(b"") => lost += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(kept > 0 && lost > 0);
+    }
+
+    #[test]
+    fn inode_operations_outlive_a_closed_id() {
+        let mut d = SimDisk::new();
+        let (f, _) = d.open("x", true).unwrap();
+        d.sync_dir("").unwrap();
+        let inode = d.inode_of(f).unwrap();
+        d.close(f);
+        assert_eq!(d.inode_of(f), Err(IoError::Os(EBADF)));
+        d.write_inode(inode, 0, b"late").unwrap();
+        assert_eq!(d.read_inode(inode, 0, 9).unwrap(), b"late");
+        d.allocate_inode(inode).unwrap();
+        d.sync_inode(inode).unwrap();
+        d.power_loss(&mut rng(), true);
+        assert_eq!(d.read_path("x"), Some(b"late".to_vec()), "written and synced through the inode");
+    }
+
+    #[test]
+    fn put_durable_survives_crash() {
+        let mut d = SimDisk::new();
+        d.put_durable("snap/1/x.snap", vec![1, 2]);
+        d.power_loss(&mut rng(), true);
+        assert_eq!(d.read_path("snap/1/x.snap"), Some(vec![1, 2]));
+        d.put_durable("../bad", vec![]);
+        assert!(d.read_path("../bad").is_none());
+    }
+
+    /// syncfs: the writes of every file completed before it was issued are
+    /// durable once it completes; later writes are not; names are not.
+    #[test]
+    fn syncfs_covers_every_file_written_before_it_was_issued() {
+        let mut late_lost = 0;
+        for seed in 0..50 {
+            let mut r = ChaCha8Rng::seed_from_u64(seed);
+            let mut d = SimDisk::new();
+            let (a, _) = d.open("log/1/a", true).unwrap();
+            let (b, _) = d.open("log/2/b", true).unwrap();
+            d.sync_dir("log/1").unwrap();
+            d.sync_dir("log/2").unwrap();
+            d.write(a, 0, b"aa").unwrap();
+            d.write(b, 0, b"bb").unwrap();
+            let mark = d.syncfs_mark();
+            // Completes while the syncfs runs: not covered.
+            d.write(a, 2, b"AA").unwrap();
+            d.syncfs(mark);
+            d.power_loss(&mut r, true);
+            let got_a = d.read_path("log/1/a").unwrap();
+            assert!(got_a.starts_with(b"aa"), "seed {seed}: {got_a:?}");
+            late_lost += usize::from(got_a != b"aaAA");
+            assert_eq!(d.read_path("log/2/b"), Some(b"bb".to_vec()), "seed {seed}");
+        }
+        assert!(late_lost > 0, "a write completed during the syncfs was made durable by it");
+    }
+
+    /// A file synced on its own between the syncfs's issue and its end
+    /// keeps what that sync made durable; syncfs adds nothing stale.
+    #[test]
+    fn syncfs_after_a_file_sync_keeps_the_newer_data() {
+        let mut d = SimDisk::new();
+        let (a, _) = d.open("log/1/a", true).unwrap();
+        d.sync_dir("log/1").unwrap();
+        d.write(a, 0, b"old").unwrap();
+        let mark = d.syncfs_mark();
+        d.write(a, 0, b"new").unwrap();
+        d.sync(a).unwrap();
+        d.syncfs(mark);
+        d.power_loss(&mut rng(), true);
+        assert_eq!(d.read_path("log/1/a"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn syncfs_makes_no_name_durable() {
+        let mut lost = 0;
+        for seed in 0..50 {
+            let mut r = ChaCha8Rng::seed_from_u64(seed);
+            let mut d = SimDisk::new();
+            let (a, _) = d.open("log/1/a", true).unwrap();
+            d.write(a, 0, b"aa").unwrap();
+            let mark = d.syncfs_mark();
+            d.syncfs(mark);
+            d.power_loss(&mut r, false);
+            if d.read_path("log/1/a").is_none() {
+                lost += 1;
+            }
+        }
+        assert!(lost > 0, "syncfs made a create durable");
+    }
+}

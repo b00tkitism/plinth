@@ -31,11 +31,10 @@ the reason it can be fast.
   storage. New or rebuilt replicas restore from them.
 - Live shard moves between groups, coordinated through etcd, with one etcd key
   per shard.
-- An outbox for messages between groups: each stream is ordered, deduplicated
+- An outbox for items sent between groups: each stream is ordered, deduplicated
   and acknowledged, and survives crashes, failover and moves.
-- A warm tier on local disk and a cold tier of sealed, LZ4 compressed page files
-  on S3, with garbage collection of files nothing refers to any more. The page
-  layout belongs to the engine.
+- A warm tier on local disk and a cold tier of sealed page files on S3, with garbage collection of files nothing refers to any more. The page
+  layout, and any compression, belongs to the engine.
 - Admission control that refuses work early when a node is overloaded instead
   of letting queues grow.
 - A deterministic simulator that runs whole clusters in one process, with fake
@@ -73,9 +72,9 @@ The code is split into crates along the same lines.
 | `plinth-log` | The raft log: segment files, the in-memory tail, recovery |
 | `plinth-state` | The shell around an engine's state: the key map, snapshots, streams, moves, inbound delivery bookkeeping |
 | `plinth-node` | Raft groups, leaders, the outbox, the read cache budget, admission |
-| `plinth-helper` | A separate process for cold-tier work: building page files, S3 uploads, fetches and GC |
+| `plinth-helper` | A separate process, one per engine process, that does all etcd and S3 work: maps, moves, snapshot and page uploads, fetches, merges, GC |
 | `plinth-sim` | The deterministic simulator and its harness |
-| `kvtest` | A small key-value engine used to test the core without the message engine |
+| `kvtest` | A small key-value engine: the worked example, and the engine the core tests run on |
 
 An engine is a type that implements the `Engine` trait and a few related ones.
 They are generic, not trait objects, so the compiler produces one copy of the
@@ -84,9 +83,8 @@ path and the hooks are expected not to allocate.
 
 The core keeps every key's state in RAM. Whatever the engine keeps inside its
 per-key unit stays there. Whatever it writes out through warm slices and cold
-pages leaves RAM and is read back on demand. The messages engine, for example,
-keeps box headers, dialogs and indexes in RAM and pushes message bodies out to
-disk. An engine whose keys are all small can keep everything in memory and use
+pages leaves RAM and is read back on demand. A typical engine keeps small headers and
+indexes in RAM and pushes large values out to disk. An engine whose keys are all small can keep everything in memory and use
 only the log and snapshots.
 
 ## Quick start
@@ -105,12 +103,11 @@ cargo test --workspace --release
 The simulator is a good first thing to run. It needs nothing installed:
 
 ```sh
-cargo build --release -p plinth-sim
-./target/release/plinth-sim --seed 1 --count 100
+cargo test --release -p plinth-sim
 ```
 
-Each line is one seed. A failure prints the seed, so the same run can be
-replayed exactly with `--seed N --count 1`.
+The simulator tests run many seeds with faults. Runs are deterministic, so
+the same seed always replays the exact same run.
 
 ## Usage
 
@@ -138,17 +135,19 @@ impl Engine for Counters {
     }
 
     fn cost(req: &Self::Request) -> Cost {
-        Cost { write: req.is_write(), weight: 1 }
+        Cost { write: req.is_write() }
     }
 }
 ```
 
 On the leader, `prepare` turns a request into a command, an early reply, or a
 list of disk reads to do first. After the command commits on two replicas,
-`apply` runs on every replica in log order and records its effects: the reply,
+`apply` runs on the leader in log order and records its effects: the reply,
 changes for the read cache, and outbox items for other groups. Apply must be
 deterministic. It gets the log time from the core and must not read the clock,
-use randomness or do I/O.
+use randomness or do I/O. Followers keep only the log; a new leader rebuilds
+its state from the latest snapshot plus the log, so apply must give the same
+result when it is replayed.
 
 A few rules matter more than the rest. A unit can exist for a key that was
 never written (a move or a freeze can create a blank one), so check the version
@@ -202,15 +201,14 @@ has finished. Files are deleted only when nothing refers to them.
 
 ## Performance
 
-All numbers below are for the message engine on test machines, which are
+All numbers below are for an engine built on plinth, measured on test machines, which are
 virtual machines or desktop hardware with consumer SSDs. Treat them as relative,
 not as capacity figures for production hardware.
 
 On one 128-core machine with 48 engine processes and data on a RAM disk, the
-message engine handled about 1.4 million operations per second in a realistic
-messaging mix (sends, edits, deletes, read marks, history and dialog reads),
-which is about 205,000 messages and about 1 million per-recipient writes per
-second, with a p99 latency of around 25 ms and no errors.
+engine handled about 1.4 million operations per second in a mixed workload of
+writes (each fanned out to several keys), edits, deletes, marks and range
+reads, which is about 1 million per-key writes per second, with a p99 latency of around 25 ms and no errors.
 
 On a single consumer NVMe drive with 12 engines in the periodic sync mode:
 
@@ -225,7 +223,7 @@ file, 192 groups on that disk managed 3,700 writes per second. Many small syncs
 on a drive without power-loss protection turn into many cache flushes, and each
 one stalls every other write.
 
-Splitting the core away from the message engine cost nothing measurable. Over
+Splitting the core away from that engine cost nothing measurable. Over
 eight interleaved runs against the build before the split, write and read p99
 moved by less than 2% in both durability modes and throughput by less than
 0.5%, and the engine binary got about 3% smaller.
@@ -236,7 +234,7 @@ may not be more than 2% slower in throughput or p99.
 
 ## Project status and roadmap
 
-The core and the message engine are at version 1.0. Each release candidate
+The core is at version 1.0. Each release candidate
 passes the full test suite (about 1,700 tests), 1,600 simulator seeds with
 faults, a crash-point sweep over all durable steps with process crash and power
 loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
@@ -251,6 +249,6 @@ Planned, in rough order:
 - A mode for engines whose keys do not all fit in RAM. Today every unit is in
   memory and only what the engine pushes out lives on disk.
 
-The `Engine` interface was designed against the message engine and the test
-engine. Expect small additions to it while the next engines are written; each
+The `Engine` interface was designed against two engines: that one and the
+test engine. Expect small additions to it while the next engines are written; each
 one goes through the same speed check.

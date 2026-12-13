@@ -1,0 +1,2543 @@
+//! File IO of a group leader, as small state machines over `Output`s:
+//! - [`Reads`]: the disk reads a state step asked for (`NeedRead`), with a
+//!   fallback to the helper for warm segments no longer on local disk;
+//! - [`Writer`]: snapshot, warm and export files, one at a time, each written
+//!   as `<path>.tmp`, synced, renamed and its directory synced, so a crash
+//!   never leaves a partial file under the final name;
+//! - [`FileFeed`]: reads whole files in slices (snapshot restore, import
+//!   staging).
+
+use crate::fds::{DiskReads, Lane, READ_QUEUE_WAIT_MS};
+use crate::sink::IoSink;
+use crate::NodeEngine;
+use plinth_core::cmd::ObjectRef;
+use plinth_core::control::{Admin, Uploaded};
+use plinth_core::io::{tag, FileId, IoError, Output};
+use plinth_core::{FastMap, GroupId, LogIndex, LogTime, Mono, MoveUnit};
+use plinth_core::engine::Engine;
+use plinth_state::{FileRead, FileWrite};
+use std::collections::VecDeque;
+
+/// Bytes per read of a whole-file job.
+pub(crate) const CHUNK_BYTES: usize = 1 << 20;
+
+/// Bytes per write of a snapshot or export (fewer, larger writes;
+/// the writer's append lane is not behind them).
+pub(crate) const FILE_CHUNK_BYTES: usize = 4 << 20;
+
+/// `snap/<group>`.
+pub(crate) fn snap_dir(group: GroupId) -> String {
+    format!("snap/{}", group.0)
+}
+
+/// `snap/<group>/<index:020>.snap`.
+pub(crate) fn snap_path(group: GroupId, index: LogIndex) -> String {
+    format!("snap/{}/{:020}.snap", group.0, index.0)
+}
+
+/// `snap/<group>/<index:020>.sec`: the side part of the snapshot at
+/// `index` (device key queues).
+pub(crate) fn side_path(group: GroupId, index: LogIndex) -> String {
+    format!("snap/{}/{:020}.sec", group.0, index.0)
+}
+
+/// `snap/<group>/<index:020>.base`: a whole state fetched from S3, kept
+/// so the node's later deltas chain onto it after a restart.
+pub(crate) fn base_path(group: GroupId, index: LogIndex) -> String {
+    format!("snap/{}/{:020}.base", group.0, index.0)
+}
+
+/// `move/<unit>.exp`.
+pub(crate) fn export_path<E: Engine>(unit: MoveUnit) -> String {
+    format!("move/{}.exp", unit_name::<E>(unit))
+}
+
+/// A file-name-safe name of a move unit: its key kind's word
+/// (`Engine::kind_name`), or `kind<n>`.
+pub(crate) fn unit_name<E: Engine>(unit: MoveUnit) -> String {
+    match unit {
+        MoveUnit::VShard(v) => format!("vshard-{}", v.0),
+        MoveUnit::Key(b) => match E::kind_name(b.kind) {
+            Some(word) => format!("{word}-{}", b.id),
+            None => format!("kind{}-{}", b.kind, b.id),
+        },
+    }
+}
+
+/// The parent directory of a relative path ("" for the data directory).
+pub(crate) fn parent_dir(path: &str) -> String {
+    path.rsplit_once('/').map_or(String::new(), |(dir, _)| dir.to_string())
+}
+
+/// The group and log index in a `warm/<group>/<index:020>.seg` path.
+pub(crate) fn warm_location(path: &str) -> Option<(GroupId, LogIndex)> {
+    let rest = path.strip_prefix("warm/")?;
+    let (group, name) = rest.split_once('/')?;
+    let group = group.parse().ok().map(GroupId)?;
+    let digits = name.strip_suffix(".seg")?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((group, digits.parse().ok().map(LogIndex)?))
+}
+
+/// True for a block file path (`runs/<group>/<gen>-<crc>-<len>.blk`;
+/// counted in the read stats). The state accepts only
+/// exact `plinth_core::cold::FileId::key` names, so no other file is under `runs/`.
+pub(crate) fn is_block_path(path: &str) -> bool {
+    path.starts_with("runs/") && path.ends_with(".blk")
+}
+
+/// A snapshot file name in `snap/<group>/`: `(index, is_base)`.
+pub(crate) fn parse_snap_name(name: &str) -> Option<(LogIndex, bool)> {
+    let (digits, base) = if let Some(d) = name.strip_suffix(".base") {
+        (d, true)
+    } else {
+        (name.strip_suffix(".snap")?, false)
+    };
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().map(|i| (LogIndex(i), base))
+}
+
+/// The files to restore, oldest first, from a directory listing: the newest
+/// base and every delta after it (or every delta if there is no base).
+/// Returns the paths and the index the last one covers.
+pub(crate) fn restore_chain(group: GroupId, names: &[String]) -> (Vec<String>, LogIndex) {
+    let mut bases = Vec::new();
+    let mut deltas = Vec::new();
+    for name in names {
+        match parse_snap_name(name) {
+            Some((i, true)) => bases.push((i, name.clone())),
+            Some((i, false)) => deltas.push((i, name.clone())),
+            None => {}
+        }
+    }
+    bases.sort();
+    deltas.sort();
+    let dir = snap_dir(group);
+    let mut chain = Vec::new();
+    let mut index = LogIndex(0);
+    if let Some((i, name)) = bases.last() {
+        chain.push(format!("{}/{}", dir, name));
+        index = *i;
+    }
+    for (i, name) in deltas {
+        if i > index {
+            chain.push(format!("{}/{}", dir, name));
+            index = i;
+        }
+    }
+    (chain, index)
+}
+
+/// The local side part of the snapshot at `index`, if listed in `names`.
+pub(crate) fn local_side(group: GroupId, names: &[String], index: LogIndex) -> Option<String> {
+    let name = format!("{:020}.sec", index.0);
+    names.contains(&name).then(|| side_path(group, index))
+}
+
+fn io_text(e: &IoError) -> String {
+    match e {
+        IoError::NotFound => "not found".into(),
+        IoError::NoSpace => "no space".into(),
+        IoError::Os(n) => format!("os error {}", n),
+    }
+}
+
+// ----- reads ------------------------------------------------------------
+
+/// `EMFILE`: this process has no descriptor left.
+const EMFILE: i32 = 24;
+/// `ENFILE`: the system has no file left.
+const ENFILE: i32 = 23;
+/// Ticks a job's opens are retried after `EMFILE`/`ENFILE` before the job
+/// is answered `Busy` (one retry per leader tick).
+const FD_RETRIES_MAX: u32 = 40;
+
+/// True for `EMFILE`/`ENFILE`.
+fn out_of_fds(e: &IoError) -> bool {
+    matches!(e, IoError::Os(n) if *n == EMFILE || *n == ENFILE)
+}
+
+/// After an open failed for want of descriptors: close some idle cached
+/// handles (once per failed open, whatever the reads waiting on it).
+fn shed_if_out_of_fds(e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) {
+    if out_of_fds(e) {
+        disk.fds.shed(&mut sink.out);
+    }
+}
+
+/// Why a read job has no bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFail {
+    /// The engine's read queue is full, or no descriptor was free for a
+    /// while: a load refusal (retry later), not a disk fault.
+    Busy,
+    /// The disk or the helper failed.
+    Io(String),
+    /// A new request's job waited `READ_QUEUE_WAIT_MS` for disk reads:
+    /// dropped unread (a load refusal, retry later).
+    Expired,
+}
+
+/// Which round of a read request a job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Round {
+    /// The first: the request is new.
+    First,
+    /// A later one: the request was admitted (its first round read). It
+    /// goes ahead of new requests and is never dropped for waiting; the
+    /// state bounds its rounds.
+    Later,
+}
+
+/// A finished read job.
+pub(crate) struct ReadDone<P, C> {
+    /// What the reads were for.
+    pub purpose: P,
+    /// The state's continuation.
+    pub cont: C,
+    /// The bytes, in the order of the requested reads, or why there are none.
+    pub result: Result<Vec<Vec<u8>>, ReadFail>,
+}
+
+struct ReadJob<P, C> {
+    purpose: P,
+    cont: C,
+    /// The paths as the state named them (also the handle cache keys).
+    reads: Vec<FileRead>,
+    data: Vec<Vec<u8>>,
+    left: usize,
+    error: Option<ReadFail>,
+    /// Holds its reads in `ReadSlots` (false while queued).
+    started: bool,
+    /// Reads it counts in `ReadSlots`.
+    units: usize,
+    /// When a new request's job was queued (`None` once started, and for
+    /// later rounds): it is dropped unread after `READ_QUEUE_WAIT_MS`.
+    queued_at: Option<Mono>,
+    /// Opens retried after `EMFILE`/`ENFILE`.
+    fd_retries: u32,
+}
+
+enum Step {
+    /// An open of a read's own path, for every read waiting in `opening`.
+    Open { path: String },
+    /// An open of the fetched copy `at` of one read's path.
+    OpenFetched { job: u64, idx: usize, at: String },
+    /// A read on a pinned handle.
+    Read { job: u64, idx: usize, file: FileId, fetched: bool },
+}
+
+/// An open to send again at the next tick (descriptor limit reached).
+struct Retry {
+    job: u64,
+    idx: usize,
+    /// The fetched copy, for a fetched read.
+    at: Option<String>,
+}
+
+/// Read jobs of one leader (one lane of it). Handles come from the
+/// engine's `FdCache` and stay open there; a job counts its reads in the
+/// engine's `ReadSlots` while it runs, or waits until they fit. Every
+/// request ends: a new one waits at most `READ_QUEUE_WAIT_MS` (then it is
+/// answered "retry later", unread), and an admitted one's later rounds go
+/// first, their number bounded by the state.
+pub(crate) struct Reads<P, C> {
+    group: GroupId,
+    lane: Lane,
+    jobs: FastMap<u64, ReadJob<P, C>>,
+    steps: FastMap<u64, Step>,
+    fetches: FastMap<u64, (u64, usize)>,
+    /// Reads waiting for an open of their path already in flight: one
+    /// open per path, whatever the number of reads.
+    opening: FastMap<String, Vec<(u64, usize)>>,
+    /// Reads of a file our writer has queued or is writing: path ->
+    /// `(job, idx)`. They open once the write finishes (a `Slice` moves
+    /// data out of RAM before it is in its segment on disk).
+    parked: FastMap<String, Vec<(u64, usize)>>,
+    /// New requests' jobs waiting for their reads to fit, oldest first.
+    waiting: VecDeque<u64>,
+    /// Later rounds waiting, oldest first (started before `waiting`).
+    waiting_later: VecDeque<u64>,
+    /// Opens to send again at the next tick.
+    retry: Vec<Retry>,
+}
+
+impl<P, C> Reads<P, C> {
+    /// No jobs.
+    pub fn new(group: GroupId, lane: Lane) -> Self {
+        Self {
+            group,
+            lane,
+            jobs: FastMap::default(),
+            steps: FastMap::default(),
+            fetches: FastMap::default(),
+            opening: FastMap::default(),
+            parked: FastMap::default(),
+            waiting: VecDeque::new(),
+            waiting_later: VecDeque::new(),
+            retry: Vec::new(),
+        }
+    }
+
+    /// Jobs running or waiting for a slot.
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Bytes held by jobs: buffers already read, kept until the job ends.
+    pub fn ram_bytes(&self) -> usize {
+        self.jobs.values().map(|j| j.data.iter().map(Vec::capacity).sum::<usize>()).sum()
+    }
+
+    /// True if the token is one of ours.
+    pub fn owns(&self, seq: u64) -> bool {
+        self.steps.contains_key(&seq)
+    }
+
+    /// Paths with reads waiting for our writer, sorted (for traces).
+    pub fn parked_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.parked.keys().cloned().collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    /// True if the fetch request is one of ours.
+    pub fn owns_fetch(&self, request: u64) -> bool {
+        self.fetches.contains_key(&request)
+    }
+
+    /// Start reading, or queue until the reads fit. Returns the result at
+    /// once if there is nothing to read, or `Busy` if the engine's read
+    /// queue is full (or, for a new request, past capacity). A later round
+    /// goes ahead of new requests. A file `writer` has queued or is writing
+    /// is opened after that write ([`Reads::on_file_written`],
+    /// [`Reads::on_file_failed`]).
+    // The arguments are the job (reads, continuation, purpose, round) and
+    // the leader's and engine's parts it uses; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        &mut self,
+        reads: Vec<FileRead>,
+        cont: C,
+        purpose: P,
+        round: Round,
+        writer: &Writer,
+        disk: &mut DiskReads,
+        sink: &mut IoSink,
+    ) -> Option<ReadDone<P, C>> {
+        if reads.is_empty() {
+            return Some(ReadDone { purpose, cont, result: Ok(Vec::new()) });
+        }
+        // Index reads the index cache keeps are answered from it;
+        // only the others go to the disk and count in the slots.
+        let mut data = vec![Vec::new(); reads.len()];
+        let mut units = reads.len();
+        for (r, d) in reads.iter().zip(data.iter_mut()) {
+            if let Some(kept) = r.keep.then(|| disk.index.get(&r.path, r.offset, r.len)).flatten() {
+                *d = kept;
+                units -= 1;
+            }
+        }
+        if units == 0 {
+            return Some(ReadDone { purpose, cont, result: Ok(data) });
+        }
+        let later = round == Round::Later;
+        let started = if later { disk.slots.take_later(units) } else { disk.slots.take(units) };
+        if !started {
+            let queued = if later {
+                disk.slots.enqueue_later(self.group, self.lane, units, sink.now)
+            } else {
+                disk.slots.enqueue(self.group, self.lane, units, sink.now)
+            };
+            if !queued {
+                return Some(ReadDone { purpose, cont, result: Err(ReadFail::Busy) });
+            }
+        }
+        let from_disk = |(r, d): (&FileRead, &Vec<u8>)| d.is_empty() && is_block_path(&r.path);
+        disk.slots.note_reads(units, reads.iter().zip(&data).filter(|x| from_disk(*x)).count());
+        let job = sink.next_id();
+        let queued_at = (!started && !later).then_some(sink.now);
+        let j = ReadJob { purpose, cont, reads, data, left: units, error: None, started, units, queued_at, fd_retries: 0 };
+        self.jobs.insert(job, j);
+        if started {
+            self.begin(job, writer, disk, sink);
+        } else if later {
+            self.waiting_later.push_back(job);
+        } else {
+            self.waiting.push_back(job);
+        }
+        None
+    }
+
+    /// Reads came free for this lane: start its next waiting job (later
+    /// rounds first), or, if it is a new request's job that waited
+    /// `READ_QUEUE_WAIT_MS`, drop it unread and return it (`Expired`) to be
+    /// answered. Nothing if none waits (its entry was left by a cancel).
+    pub fn start_next(&mut self, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+        while let Some(job) = self.waiting_later.pop_front().or_else(|| self.waiting.pop_front()) {
+            let Some(j) = self.jobs.get_mut(&job) else { continue };
+            if j.queued_at.is_some_and(|at| sink.now >= at.plus_ms(READ_QUEUE_WAIT_MS)) {
+                disk.slots.expired();
+                let j = self.jobs.remove(&job)?;
+                return Some(ReadDone { purpose: j.purpose, cont: j.cont, result: Err(ReadFail::Expired) });
+            }
+            j.started = true;
+            j.queued_at = None;
+            disk.slots.dequeued(j.units);
+            self.begin(job, writer, disk, sink);
+            return None;
+        }
+        None
+    }
+
+    fn begin(&mut self, job: u64, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) {
+        let reads = self.jobs.get(&job).map_or(0, |j| j.reads.len());
+        for idx in 0..reads {
+            // Answered by the index cache already (`start`).
+            if self.jobs.get(&job).is_some_and(|j| !j.data[idx].is_empty()) {
+                continue;
+            }
+            let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { return };
+            if writer.writing(path) {
+                self.parked.entry(path.clone()).or_default().push((job, idx));
+            } else {
+                self.open(job, idx, disk, sink);
+            }
+        }
+    }
+
+    /// Our writer finished `path`: open the reads waiting for it.
+    pub fn on_file_written(&mut self, path: &str, disk: &mut DiskReads, sink: &mut IoSink) {
+        for (job, idx) in self.parked.remove(path).unwrap_or_default() {
+            // A job gone meanwhile is skipped by `open`.
+            self.open(job, idx, disk, sink);
+        }
+    }
+
+    /// Our writer failed to write `path`: fail the reads waiting for it.
+    /// Returns the jobs that finished.
+    pub fn on_file_failed(&mut self, path: &str, why: &str, disk: &mut DiskReads) -> Vec<ReadDone<P, C>> {
+        let mut done = Vec::new();
+        for (job, _) in self.parked.remove(path).unwrap_or_default() {
+            if let Some(d) = self.fail(job, ReadFail::Io(format!("writing {} failed: {}", path, why)), disk) {
+                done.push(d);
+            }
+        }
+        done
+    }
+
+    /// Read the path of read `idx` of `job`: on a cached handle at once,
+    /// else after the one open of that path in flight (sent now if there is
+    /// none). The path is copied only for a new open.
+    fn open(&mut self, job: u64, idx: usize, disk: &mut DiskReads, sink: &mut IoSink) {
+        let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { return };
+        if let Some(file) = disk.fds.get(path) {
+            self.read(job, idx, file, false, sink);
+            return;
+        }
+        if let Some(w) = self.opening.get_mut(path) {
+            w.push((job, idx));
+            return;
+        }
+        disk.fds.begin_open(path);
+        let path = path.clone();
+        let token = sink.token(tag::QUERY, self.group);
+        self.steps.insert(token.seq, Step::Open { path: path.clone() });
+        self.opening.insert(path.clone(), vec![(job, idx)]);
+        sink.out.push(Output::Open { token, path, create: false });
+    }
+
+    /// Open the fetched copy `at` of one read's path; its handle is cached
+    /// under that path (the same closed file), so later reads of it need
+    /// neither a fetch nor an open.
+    fn open_fetched(&mut self, job: u64, idx: usize, at: String, disk: &mut DiskReads, sink: &mut IoSink) {
+        let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) else { return };
+        disk.fds.begin_open(&path);
+        let token = sink.token(tag::QUERY, self.group);
+        self.steps.insert(token.seq, Step::OpenFetched { job, idx, at: at.clone() });
+        sink.out.push(Output::Open { token, path: at, create: false });
+    }
+
+    /// Send the read of `idx` on a handle pinned for it.
+    fn read(&mut self, job: u64, idx: usize, file: FileId, fetched: bool, sink: &mut IoSink) {
+        let Some(r) = self.jobs.get(&job).map(|j| &j.reads[idx]) else { return };
+        let (offset, len) = (r.offset, r.len);
+        let token = sink.token(tag::QUERY, self.group);
+        sink.out.push(Output::Read { token, file, offset, len });
+        self.steps.insert(token.seq, Step::Read { job, idx, file, fetched });
+    }
+
+    /// `Opened` for one of our tokens. Returns the jobs that finished.
+    pub fn on_opened(&mut self, seq: u64, result: Result<(FileId, u64), IoError>, disk: &mut DiskReads, sink: &mut IoSink) -> Vec<ReadDone<P, C>> {
+        let mut done = Vec::new();
+        match self.steps.remove(&seq) {
+            Some(Step::Open { path }) => {
+                let waiters = self.opening.remove(&path).unwrap_or_default();
+                match result {
+                    Ok((file, _)) => {
+                        // Pinned once by `opened`, once more per further read.
+                        let file = disk.fds.opened(&path, file, false, &mut sink.out);
+                        if waiters.is_empty() {
+                            disk.fds.unpin(file, &mut sink.out);
+                        }
+                        for (n, (job, idx)) in waiters.into_iter().enumerate() {
+                            if n > 0 {
+                                disk.fds.pin(file);
+                            }
+                            self.read(job, idx, file, false, sink);
+                        }
+                    }
+                    Err(e) => {
+                        disk.fds.open_ended(&path);
+                        shed_if_out_of_fds(&e, disk, sink);
+                        for (job, idx) in waiters {
+                            done.extend(self.open_failed(job, idx, None, &e, disk, sink));
+                        }
+                    }
+                }
+            }
+            Some(Step::OpenFetched { job, idx, at }) => {
+                let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) else {
+                    // Its job is gone (cannot happen: a job ends only after
+                    // every read): never leak the file.
+                    if let Ok((file, _)) = result {
+                        sink.out.push(Output::CloseFile { file });
+                    }
+                    return done;
+                };
+                match result {
+                    Ok((file, _)) => {
+                        let file = disk.fds.opened(&path, file, true, &mut sink.out);
+                        self.read(job, idx, file, true, sink);
+                    }
+                    Err(e) => {
+                        disk.fds.open_ended(&path);
+                        shed_if_out_of_fds(&e, disk, sink);
+                        done.extend(self.open_failed(job, idx, Some(at), &e, disk, sink));
+                    }
+                }
+            }
+            Some(step) => {
+                // Not an open: keep it for its own input.
+                self.steps.insert(seq, step);
+            }
+            None => {}
+        }
+        done
+    }
+
+    /// An open for one read failed. `EMFILE`/`ENFILE` is a shortage, not a
+    /// fault: the open is sent again at the next tick
+    /// ([`Reads::retry_opens`]; idle handles were shed once per failed
+    /// open). A missing local file is fetched from S3.
+    fn open_failed(&mut self, job: u64, idx: usize, at: Option<String>, e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+        match e {
+            e if out_of_fds(e) => {
+                let j = self.jobs.get_mut(&job)?;
+                j.fd_retries += 1;
+                if j.fd_retries > FD_RETRIES_MAX {
+                    return self.fail(job, ReadFail::Busy, disk);
+                }
+                self.retry.push(Retry { job, idx, at });
+                None
+            }
+            IoError::NotFound if at.is_none() => self.fetch_instead(job, idx, disk, sink),
+            e => self.fail(job, ReadFail::Io(io_text(e)), disk),
+        }
+    }
+
+    /// Send again the opens that found no descriptor (every tick). Bounded
+    /// by the reads in flight.
+    pub fn retry_opens(&mut self, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) {
+        for Retry { job, idx, at } in std::mem::take(&mut self.retry) {
+            let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { continue };
+            match at {
+                Some(at) => self.open_fetched(job, idx, at, disk, sink),
+                None if writer.writing(path) => self.parked.entry(path.clone()).or_default().push((job, idx)),
+                None => self.open(job, idx, disk, sink),
+            }
+        }
+    }
+
+    /// The local file is missing (or a short warm segment): ask the helper
+    /// for it from S3.
+    fn fetch_instead(&mut self, job: u64, idx: usize, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+        let path = &self.jobs.get(&job)?.reads[idx].path;
+        let request = if let Some((group, index)) = warm_location(path) {
+            // Cold: the warm window passed and the file was removed locally
+            //, or it belongs to the source group of an imported
+            // key. The helper fetches it from S3 under the group named in the
+            // path, not necessarily ours.
+            Some(sink.fetch_for(self.group, group, Uploaded::Warm { index }))
+        } else if let Some(id) = plinth_core::cold::FileId::parse(path) {
+            // A block file (gone locally: a keeper that has not mirrored it
+            // yet, or a copy GC removed after a read started): its path is
+            // its S3 key, and its name carries the length and crc the helper
+            // checks the download against. With a named key the helper
+            // fetches exactly that object and ignores `object` (no contract
+            // variant for blocks).
+            let key = ObjectRef { key: path.clone(), len: id.len, crc: id.crc };
+            Some(sink.fetch(self.group, Uploaded::Warm { index: LogIndex(0) }, Some(key)))
+        } else {
+            None
+        };
+        match request {
+            Some(request) => {
+                self.fetches.insert(request, (job, idx));
+                None
+            }
+            None => self.fail(job, ReadFail::Io("not found".into()), disk),
+        }
+    }
+
+    /// `Read` for one of our tokens.
+    pub fn on_read(&mut self, seq: u64, result: Result<Vec<u8>, IoError>, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+        let Some(Step::Read { job, idx, file, fetched }) = self.steps.remove(&seq) else { return None };
+        disk.fds.unpin(file, &mut sink.out);
+        match result {
+            // A local warm segment shorter than the record: a partial file a
+            // crashed or replaced leadership left (the sweep removes those
+            // of led groups; others, e.g. a source group's file read for
+            // imported keys, may still be here). Never served: its handle
+            // is dropped and the closed segment fetched instead.
+            Ok(bytes)
+                if !fetched
+                    && (bytes.len() as u64) < u64::from(self.jobs.get(&job)?.reads[idx].len)
+                    && warm_location(&self.jobs.get(&job)?.reads[idx].path).is_some() =>
+            {
+                if let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) {
+                    disk.invalidate(&path, &mut sink.out);
+                }
+                plinth_core::buf::recycle(bytes);
+                self.fetch_instead(job, idx, disk, sink)
+            }
+            Ok(bytes) => {
+                let j = self.jobs.get_mut(&job)?;
+                let r = &j.reads[idx];
+                if r.keep {
+                    disk.index.put(&r.path, r.offset, r.len, &bytes);
+                }
+                j.data[idx] = bytes;
+                j.left -= 1;
+                self.finish_if_done(job, disk)
+            }
+            Err(e) => self.fail(job, ReadFail::Io(io_text(&e)), disk),
+        }
+    }
+
+    /// `Fetched` for one of our requests.
+    pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+        let (job, idx) = self.fetches.remove(&request)?;
+        if !self.jobs.contains_key(&job) {
+            return None;
+        }
+        match result {
+            Ok(at) => {
+                self.open_fetched(job, idx, at, disk, sink);
+                None
+            }
+            Err(e) => self.fail(job, ReadFail::Io(e), disk),
+        }
+    }
+
+    fn fail(&mut self, job: u64, why: ReadFail, disk: &mut DiskReads) -> Option<ReadDone<P, C>> {
+        let j = self.jobs.get_mut(&job)?;
+        j.error.get_or_insert(why);
+        j.left -= 1;
+        self.finish_if_done(job, disk)
+    }
+
+    fn finish_if_done(&mut self, job: u64, disk: &mut DiskReads) -> Option<ReadDone<P, C>> {
+        if self.jobs.get(&job)?.left > 0 {
+            return None;
+        }
+        let j = self.jobs.remove(&job)?;
+        if j.started {
+            disk.slots.release(j.units);
+        }
+        let result = match j.error {
+            Some(e) => {
+                for b in j.data {
+                    plinth_core::buf::recycle(b);
+                }
+                Err(e)
+            }
+            None => Ok(j.data),
+        };
+        Some(ReadDone { purpose: j.purpose, cont: j.cont, result })
+    }
+
+    /// Drop every job (leadership lost): release their slots, queue places
+    /// and handles (cached handles stay cached). Late completions are not
+    /// ours any more. Returns the purposes, oldest job first, so their
+    /// waiters can be failed. Walks steps and jobs in token order, so the
+    /// outputs and answers do not depend on hash order.
+    pub fn cancel_all(&mut self, disk: &mut DiskReads, sink: &mut IoSink) -> Vec<P> {
+        let jobs = std::mem::take(&mut self.jobs);
+        let mut steps: Vec<(u64, Step)> = self.steps.drain().collect();
+        steps.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, step) in steps {
+            match step {
+                Step::Open { path } => disk.fds.open_ended(&path),
+                Step::OpenFetched { job, idx, .. } => {
+                    if let Some(j) = jobs.get(&job) {
+                        disk.fds.open_ended(&j.reads[idx].path);
+                    }
+                }
+                Step::Read { file, .. } => disk.fds.unpin(file, &mut sink.out),
+            }
+        }
+        let waiting = jobs.values().filter(|j| !j.started).count();
+        for j in jobs.values().filter(|j| j.started) {
+            disk.slots.release(j.units);
+        }
+        disk.slots.unqueued(waiting);
+        self.fetches.clear();
+        self.opening.clear();
+        self.parked.clear();
+        self.waiting.clear();
+        self.waiting_later.clear();
+        self.retry.clear();
+        let mut jobs: Vec<(u64, ReadJob<P, C>)> = jobs.into_iter().collect();
+        jobs.sort_unstable_by_key(|(id, _)| *id);
+        jobs.into_iter()
+            .map(|(_, j)| {
+                for b in j.data {
+                    plinth_core::buf::recycle(b);
+                }
+                j.purpose
+            })
+            .collect()
+    }
+}
+
+// ----- file writes ------------------------------------------------------
+
+/// What a file is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WriteKind {
+    /// A snapshot as of the index given when it was queued.
+    Snapshot,
+    /// The side part of the snapshot at the index given (written before
+    /// it), of this log time.
+    Side(LogTime),
+    /// An append to the warm segment whose first slice is at this index.
+    Warm(LogIndex),
+    /// A move export, answered to `admin` when done.
+    Export {
+        /// Unit.
+        unit: MoveUnit,
+        /// The admin step to answer.
+        admin: Admin,
+    },
+}
+
+/// Where whole-file content comes from.
+pub(crate) trait ChunkSource {
+    /// Next snapshot chunk (of the snapshot begun before it was queued).
+    fn next_snapshot_chunk(&mut self, max: usize) -> Option<Vec<u8>>;
+    /// Next export chunk.
+    fn next_export_chunk(&mut self, max: usize) -> Option<Vec<u8>>;
+    /// Next chunk of the snapshot's side part.
+    fn next_side_chunk(&mut self, max: usize) -> Option<Vec<u8>>;
+}
+
+impl<E: NodeEngine> ChunkSource for plinth_state::State<E> {
+    fn next_snapshot_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
+        self.snapshot_next(max)
+    }
+    fn next_export_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
+        self.export_next(max)
+    }
+    fn next_side_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
+        self.side_next(max)
+    }
+}
+
+/// A write that finished: a whole file (complete and durable), or an
+/// append to a warm segment (durable and complete only when `closed`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// What it is.
+    pub kind: WriteKind,
+    /// Snapshot or warm index (0 for exports).
+    pub index: LogIndex,
+    /// Final relative path.
+    pub path: String,
+    /// Length (of the whole file so far).
+    pub len: u64,
+    /// CRC32C of the whole file so far.
+    pub crc: u32,
+    /// The file is complete and synced: upload it.
+    pub closed: bool,
+}
+
+/// A file write that failed; the job is dropped.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WriteFailed {
+    /// What it was.
+    pub kind: WriteKind,
+    /// Final relative path it was written to.
+    pub path: String,
+    /// Why.
+    pub why: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    RemoveTmp(u64),
+    Open(u64),
+    Write(u64),
+    Sync(u64),
+    Rename(u64),
+    SyncDir(u64),
+}
+
+struct Job {
+    kind: WriteKind,
+    index: LogIndex,
+    path: String,
+    bytes: Option<Vec<u8>>,
+    file: Option<FileId>,
+    offset: u64,
+    /// Bytes of the file known written (`offset` runs ahead while a write
+    /// is in flight).
+    done: u64,
+    crc: u32,
+    stage: Stage,
+    /// A warm segment append (written in place, no temporary file).
+    append: Option<Append>,
+    /// Opens of this job that found no descriptor, each retried.
+    fd_retries: u32,
+    /// Its open found no descriptor: open again at the next tick.
+    reopen: bool,
+}
+
+/// How a warm segment append ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Append {
+    /// Sync, close and upload the segment after the write.
+    close: bool,
+    /// Length of the file found when the segment was opened at offset 0
+    /// (a copy from an earlier leadership or a keeper download).
+    found: u64,
+}
+
+/// The warm segment open for appends: written up to `len`.
+struct OpenSeg {
+    /// Its index (`warm/<group>/<index>.seg`).
+    index: LogIndex,
+    path: String,
+    file: FileId,
+    len: u64,
+    found: u64,
+}
+
+/// A queued whole-file write; its content is pulled from the state while
+/// writing.
+enum Queued {
+    /// At this index; whole (not a delta).
+    Snapshot(LogIndex, bool),
+    Side(LogIndex, LogTime),
+    Export { unit: MoveUnit, admin: Admin, path: String },
+}
+
+/// Which of the writer's two jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteLane {
+    /// Warm segment appends.
+    Append,
+    /// Snapshots and exports.
+    File,
+}
+
+/// File writes of one leader, in two lanes that run at once: warm
+/// segment appends, in order (written in place; `close` syncs the
+/// segment), and whole files (snapshots, exports: a temporary file renamed
+/// when complete), in order. A slice's append is not held up while a big
+/// snapshot streams. A whole file starts only once every append queued
+/// before it is done, so a snapshot is never on disk before the segments
+/// it refers to. The lanes never write the same path.
+///
+/// The queues are bounded by construction: at most one snapshot and one
+/// export are queued (checked by the callers), and the leader proposes one
+/// `Slice` at a time, so appends arrive one or two (with a `Freeze`) per
+/// commit round.
+pub(crate) struct Writer {
+    group: GroupId,
+    appends: VecDeque<FileWrite>,
+    /// Whole files, each with the count of appends queued before it.
+    files: VecDeque<(Queued, u64)>,
+    /// The append being written.
+    append: Option<Job>,
+    /// The snapshot or export being written.
+    active: Option<Job>,
+    seg: Option<OpenSeg>,
+    /// Appends queued so far, and ended so far (written or failed).
+    appends_queued: u64,
+    appends_ended: u64,
+    /// The snapshot being written is whole (else a delta): for `DiskBytes`.
+    snapshot_whole: bool,
+}
+
+impl Writer {
+    /// Idle.
+    pub fn new(group: GroupId) -> Self {
+        Self {
+            group,
+            appends: VecDeque::new(),
+            files: VecDeque::new(),
+            append: None,
+            active: None,
+            seg: None,
+            appends_queued: 0,
+            appends_ended: 0,
+            snapshot_whole: false,
+        }
+    }
+
+    /// Queue a warm segment write (`FileWrite`: offset 0 starts the file
+    /// anew, `close` ends it).
+    pub fn push_append(&mut self, write: FileWrite) {
+        self.appends.push_back(write);
+        self.appends_queued += 1;
+    }
+
+    /// Queue a snapshot begun at `index` (`State::snapshot_begin`); it is
+    /// written when earlier whole files and appends are done.
+    pub fn push_snapshot(&mut self, index: LogIndex, whole: bool) {
+        self.files.push_back((Queued::Snapshot(index, whole), self.appends_queued));
+    }
+
+    /// Queue the side part of the snapshot about to be queued
+    /// (`State::side_begin`): written first, so a snapshot file
+    /// never exists without its part.
+    pub fn push_side(&mut self, index: LogIndex, time: LogTime) {
+        self.files.push_back((Queued::Side(index, time), self.appends_queued));
+    }
+
+    /// A side part failed: drop its snapshot (queued after it; one
+    /// snapshot at a time) too. True if one was queued.
+    pub fn drop_queued_snapshot(&mut self) -> bool {
+        let before = self.files.len();
+        self.files.retain(|(q, _)| !matches!(q, Queued::Snapshot(..)));
+        self.files.len() != before
+    }
+
+    /// Queue an export whose `export_begin` already succeeded.
+    pub fn push_export(&mut self, unit: MoveUnit, admin: Admin, path: String) {
+        self.files.push_back((Queued::Export { unit, admin, path }, self.appends_queued));
+    }
+
+    /// True if a snapshot is queued or being written.
+    pub fn has_snapshot(&self) -> bool {
+        let active = self.active.as_ref().is_some_and(|j| matches!(j.kind, WriteKind::Snapshot | WriteKind::Side(_)));
+        active || self.files.iter().any(|(q, _)| matches!(q, Queued::Snapshot(..) | Queued::Side(..)))
+    }
+
+    /// The unit of the export queued or being written, if any.
+    pub fn export_unit(&self) -> Option<MoveUnit> {
+        if let Some(WriteKind::Export { unit, .. }) = self.active.as_ref().map(|j| &j.kind) {
+            return Some(*unit);
+        }
+        self.files.iter().find_map(|(q, _)| match q {
+            Queued::Export { unit, .. } => Some(*unit),
+            Queued::Snapshot(..) | Queued::Side(..) => None,
+        })
+    }
+
+    /// The admin step of the export queued or being written, if any.
+    pub fn export_admin(&self) -> Option<&Admin> {
+        if let Some(WriteKind::Export { admin, .. }) = self.active.as_ref().map(|j| &j.kind) {
+            return Some(admin);
+        }
+        self.files.iter().find_map(|(q, _)| match q {
+            Queued::Export { admin, .. } => Some(admin),
+            Queued::Snapshot(..) | Queued::Side(..) => None,
+        })
+    }
+
+    /// True if an export is queued or being written.
+    pub fn has_export(&self) -> bool {
+        self.export_unit().is_some()
+    }
+
+    /// True if `path` is being written, or has a queued write (a read of
+    /// it waits: it may want bytes not written yet).
+    pub fn writing(&self, path: &str) -> bool {
+        self.append.iter().chain(&self.active).any(|j| j.path == path) || self.appends.iter().any(|w| w.path == path)
+    }
+
+    /// Bytes of warm segment `seg` already written, if this writer still
+    /// writes it (being written, open, or with an append queued); `None` if
+    /// not (a segment it does not hold is complete on disk).
+    pub fn warm_written(&self, seg: LogIndex) -> Option<u64> {
+        if let Some(j) = self.append.as_ref().filter(|j| j.kind == WriteKind::Warm(seg)) {
+            return Some(j.done);
+        }
+        if let Some(s) = self.seg.as_ref().filter(|s| s.index == seg) {
+            return Some(s.len);
+        }
+        let queued = self.appends.iter().any(|w| warm_location(&w.path).is_some_and(|(_, i)| i == seg));
+        queued.then_some(0)
+    }
+
+    /// True if `path` is written now, queued, or the open segment.
+    pub fn holds(&self, path: &str) -> bool {
+        self.writing(path) || self.seg.as_ref().is_some_and(|s| s.path == path)
+    }
+
+    /// Bytes queued for writing (capacities), for the RAM report.
+    pub fn queued_bytes(&self) -> usize {
+        let queued: usize = self.appends.iter().map(|w| w.bytes.capacity()).sum();
+        let jobs: usize = self.append.iter().chain(&self.active).filter_map(|j| j.bytes.as_ref()).map(Vec::capacity).sum();
+        queued + jobs
+    }
+
+    /// Path of a job being written, if any (for traces): the append first.
+    pub fn active_path(&self) -> Option<&str> {
+        self.append.as_ref().or(self.active.as_ref()).map(|j| j.path.as_str())
+    }
+
+    /// The lane whose job is waiting for token `seq`.
+    fn lane_of(&self, seq: u64) -> Option<WriteLane> {
+        let waits = |j: &Option<Job>| {
+            j.as_ref().is_some_and(|j| {
+                matches!(j.stage, Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) if s == seq)
+            })
+        };
+        if waits(&self.append) {
+            Some(WriteLane::Append)
+        } else if waits(&self.active) {
+            Some(WriteLane::File)
+        } else {
+            None
+        }
+    }
+
+    /// True if the token belongs to a job being written.
+    pub fn owns(&self, seq: u64) -> bool {
+        self.lane_of(seq).is_some()
+    }
+
+    fn job(&self, lane: WriteLane) -> Option<&Job> {
+        match lane {
+            WriteLane::Append => self.append.as_ref(),
+            WriteLane::File => self.active.as_ref(),
+        }
+    }
+
+    fn slot(&mut self, lane: WriteLane) -> &mut Option<Job> {
+        match lane {
+            WriteLane::Append => &mut self.append,
+            WriteLane::File => &mut self.active,
+        }
+    }
+
+    /// A step of `lane` returned `res`: an append that ended is counted
+    /// (whole files queued after it may start).
+    fn ended(&mut self, lane: WriteLane, res: Option<Result<Written, WriteFailed>>) -> Option<Result<Written, WriteFailed>> {
+        if lane == WriteLane::Append && res.is_some() {
+            self.appends_ended += 1;
+        }
+        res
+    }
+
+    /// Start the next job of each idle lane. Returns the result of an
+    /// append that ended at once (failed, or wrote nothing and stays
+    /// open); call again until `None`.
+    pub fn kick(&mut self, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        if self.append.is_none() {
+            if let Some(w) = self.appends.pop_front() {
+                let res = self.start_append(w, src, sink);
+                if res.is_some() {
+                    return self.ended(WriteLane::Append, res);
+                }
+            }
+        }
+        let ready = self.active.is_none() && self.files.front().is_some_and(|(_, before)| self.appends_ended >= *before);
+        if !ready {
+            return None;
+        }
+        let (next, _) = self.files.pop_front()?;
+        let (kind, index, path) = match next {
+            Queued::Snapshot(index, whole) => {
+                self.snapshot_whole = whole;
+                (WriteKind::Snapshot, index, snap_path(self.group, index))
+            }
+            Queued::Side(index, time) => (WriteKind::Side(time), index, side_path(self.group, index)),
+            Queued::Export { unit, admin, path } => (WriteKind::Export { unit, admin }, LogIndex(0), path),
+        };
+        let token = sink.token(Self::token_tag(&kind), self.group);
+        sink.out.push(Output::Remove { token, path: tmp_path(&path) });
+        self.active = Some(Job { kind, index, path, bytes: None, file: None, offset: 0, done: 0, crc: 0, stage: Stage::RemoveTmp(token.seq), append: None, fd_retries: 0, reopen: false });
+        None
+    }
+
+    /// Start a warm segment write: offset 0 opens the file, creating it if
+    /// missing; a later offset continues the open segment, which must end
+    /// exactly there.
+    ///
+    /// An existing file is overwritten in place, never removed first: it
+    /// may be the complete copy a keeper download or an earlier leadership
+    /// left, and readers on this node (this group after a restart, a group
+    /// that imported keys referring to it) use it. Segment bytes depend
+    /// only on the log, so rewriting gives the same bytes; removing it
+    /// would leave a truncated file for good if this leadership ended before
+    /// the close. A file still longer than the segment at its close is
+    /// refused (`found`), so stale bytes are never uploaded.
+    fn start_append(&mut self, w: FileWrite, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let index = warm_location(&w.path).map_or(LogIndex(0), |(_, i)| i);
+        let kind = WriteKind::Warm(index);
+        let append = Some(Append { close: w.close, found: 0 });
+        let token = sink.token(tag::WARM, self.group);
+        if w.offset == 0 {
+            if let Some(old) = self.seg.take() {
+                // Left open by an earlier segment that never closed.
+                sink.out.push(Output::CloseFile { file: old.file });
+            }
+            sink.out.push(Output::Open { token, path: w.path.clone(), create: true });
+            let stage = Stage::Open(token.seq);
+            // The file's CRC comes from the state: not computed here.
+            self.append = Some(Job { kind, index, path: w.path, bytes: Some(w.bytes), file: None, offset: 0, done: 0, crc: w.crc, stage, append, fd_retries: 0, reopen: false });
+            return None;
+        }
+        let Some(seg) = self.seg.take_if(|s| s.path == w.path && s.len == w.offset) else {
+            let had = self.seg.as_ref().map(|s| (s.path.clone(), s.len));
+            let why = format!("append at {} to {} does not continue the open segment {:?}", w.offset, w.path, had);
+            return Some(Err(WriteFailed { kind, path: w.path, why }));
+        };
+        self.append = Some(Job {
+            kind,
+            index,
+            path: seg.path,
+            bytes: Some(w.bytes),
+            file: Some(seg.file),
+            offset: seg.len,
+            done: seg.len,
+            crc: w.crc,
+            stage: Stage::Open(token.seq),
+            append: append.map(|a| Append { found: seg.found, ..a }),
+            fd_retries: 0,
+            reopen: false,
+        });
+        self.write_next(WriteLane::Append, src, sink)
+    }
+
+    fn token_tag(kind: &WriteKind) -> u16 {
+        match kind {
+            WriteKind::Snapshot | WriteKind::Side(_) => tag::SNAPSHOT,
+            WriteKind::Warm(_) => tag::WARM,
+            WriteKind::Export { .. } => tag::MOVE,
+        }
+    }
+
+    /// The open of token `seq` (a job being written) failed with `e`. For
+    /// want of descriptors it closes some idle cached read handles and
+    /// opens again at the next tick ([`Writer::retry_opens`]), up to
+    /// `FD_RETRIES_MAX` times, and returns true; before, a warm segment's
+    /// open failing so stopped the process. Otherwise false: the caller
+    /// fails the job (`on_opened`).
+    pub fn retry_open(&mut self, seq: u64, e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) -> bool {
+        let Some(lane) = self.lane_of(seq) else { return false };
+        let Some(job) = self.slot(lane).as_mut() else { return false };
+        if !out_of_fds(e) || !matches!(job.stage, Stage::Open(_)) || job.fd_retries >= FD_RETRIES_MAX {
+            return false;
+        }
+        job.fd_retries += 1;
+        job.reopen = true;
+        disk.fds.shed(&mut sink.out);
+        true
+    }
+
+    /// Send again the opens that found no descriptor (every tick), so the
+    /// `FD_RETRIES_MAX` retries span that many ticks, like the reads' and
+    /// the log's, instead of running back to back.
+    pub fn retry_opens(&mut self, sink: &mut IoSink) {
+        let group = self.group;
+        for lane in [WriteLane::Append, WriteLane::File] {
+            let Some(job) = self.slot(lane).as_mut().filter(|j| j.reopen) else { continue };
+            job.reopen = false;
+            let token = sink.token(Self::token_tag(&job.kind), group);
+            // A segment is written in place, other files under a temporary name.
+            let path = if job.append.is_some() { job.path.clone() } else { tmp_path(&job.path) };
+            sink.out.push(Output::Open { token, path, create: true });
+            job.stage = Stage::Open(token.seq);
+        }
+    }
+
+    /// `Opened` for token `seq` of a job being written.
+    pub fn on_opened(&mut self, seq: u64, result: Result<(FileId, u64), IoError>, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let lane = self.lane_of(seq)?;
+        let res = match result {
+            Ok((file, len)) => {
+                let job = self.slot(lane).as_mut()?;
+                job.file = Some(file);
+                if let Some(a) = job.append.as_mut() {
+                    a.found = len;
+                }
+                self.write_next(lane, src, sink)
+            }
+            Err(e) => self.fail(lane, io_text(&e), sink),
+        };
+        self.ended(lane, res)
+    }
+
+    /// `Written` for token `seq` of a job being written.
+    pub fn on_written(&mut self, seq: u64, result: Result<(), IoError>, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let lane = self.lane_of(seq)?;
+        let res = match result {
+            Ok(()) => {
+                if let Some(j) = self.slot(lane).as_mut() {
+                    j.done = j.offset;
+                }
+                self.write_next(lane, src, sink)
+            }
+            Err(e) => self.fail(lane, io_text(&e), sink),
+        };
+        self.ended(lane, res)
+    }
+
+    /// The append is written: keep the segment open for the next.
+    fn append_done(&mut self) -> Option<Result<Written, WriteFailed>> {
+        let job = self.append.take()?;
+        let file = job.file?;
+        let found = job.append.map_or(0, |a| a.found);
+        self.seg = Some(OpenSeg { index: job.index, path: job.path.clone(), file, len: job.offset, found });
+        Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: false }))
+    }
+
+    /// `Synced` for token `seq` of a job being written.
+    pub fn on_synced(&mut self, seq: u64, result: Result<(), IoError>, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let lane = self.lane_of(seq)?;
+        if let Err(e) = result {
+            let res = self.fail(lane, io_text(&e), sink);
+            return self.ended(lane, res);
+        }
+        let tag = Self::token_tag(&self.job(lane)?.kind);
+        let token = sink.token(tag, self.group);
+        let job = self.slot(lane).as_mut()?;
+        if let Some(file) = job.file.take() {
+            sink.out.push(Output::CloseFile { file });
+        }
+        if job.append.is_some() {
+            // Written in place: make its directory entry durable.
+            sink.out.push(Output::SyncDir { token, path: parent_dir(&job.path) });
+            job.stage = Stage::SyncDir(token.seq);
+            return None;
+        }
+        sink.out.push(Output::Rename { token, from: tmp_path(&job.path), to: job.path.clone() });
+        job.stage = Stage::Rename(token.seq);
+        None
+    }
+
+    /// `Done` (remove, rename or directory sync) for token `seq` of a job
+    /// being written.
+    pub fn on_done(&mut self, seq: u64, result: Result<(), IoError>, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let lane = self.lane_of(seq)?;
+        let stage = self.job(lane)?.stage;
+        let tag = Self::token_tag(&self.job(lane)?.kind);
+        let res = match (stage, result) {
+            // A missing tmp file is the normal case.
+            (Stage::RemoveTmp(_), Ok(()) | Err(IoError::NotFound)) => {
+                let token = sink.token(tag, self.group);
+                let job = self.slot(lane).as_mut()?;
+                // A segment is written in place, other files under a temporary name.
+                let path = if job.append.is_some() { job.path.clone() } else { tmp_path(&job.path) };
+                sink.out.push(Output::Open { token, path, create: true });
+                job.stage = Stage::Open(token.seq);
+                None
+            }
+            (Stage::Rename(_), Ok(())) => {
+                let token = sink.token(tag, self.group);
+                let job = self.slot(lane).as_mut()?;
+                sink.out.push(Output::SyncDir { token, path: parent_dir(&job.path) });
+                job.stage = Stage::SyncDir(token.seq);
+                None
+            }
+            (Stage::SyncDir(_), Ok(())) => {
+                let job = self.slot(lane).take()?;
+                Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: true }))
+            }
+            (_, Err(e)) => self.fail(lane, io_text(&e), sink),
+            (_, Ok(())) => None,
+        };
+        self.ended(lane, res)
+    }
+
+    /// Issue the next write of `lane`'s job, or its sync when all is
+    /// written. An append that leaves the segment open is done instead.
+    fn write_next(&mut self, lane: WriteLane, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let tag = Self::token_tag(&self.job(lane)?.kind);
+        let token = sink.token(tag, self.group);
+        let whole = self.snapshot_whole;
+        let job = self.slot(lane).as_mut()?;
+        let file = job.file?;
+        let chunk = loop {
+            let next = match &job.kind {
+                // One write of the whole append (an empty close writes nothing).
+                WriteKind::Warm(_) => job.bytes.take().filter(|b| !b.is_empty()),
+                WriteKind::Snapshot => src.next_snapshot_chunk(FILE_CHUNK_BYTES),
+                WriteKind::Side(_) => src.next_side_chunk(FILE_CHUNK_BYTES),
+                WriteKind::Export { .. } => src.next_export_chunk(FILE_CHUNK_BYTES),
+            };
+            match next {
+                Some(c) if c.is_empty() => continue,
+                other => break other,
+            }
+        };
+        match chunk {
+            Some(data) => {
+                // A warm append's CRC came with it (one write per append);
+                // whole files are CRC'd here as they are written.
+                if !matches!(job.kind, WriteKind::Warm(_)) {
+                    job.crc = crc32c::crc32c_append(job.crc, &data);
+                }
+                let offset = job.offset;
+                let len = data.len() as u64;
+                job.offset += len;
+                let stage = match job.kind {
+                    WriteKind::Warm(_) => &mut sink.disk.warm,
+                    WriteKind::Snapshot if whole => &mut sink.disk.snapshot_full,
+                    WriteKind::Snapshot => &mut sink.disk.snapshot_delta,
+                    WriteKind::Side(_) => &mut sink.disk.snapshot_sec,
+                    WriteKind::Export { .. } => &mut sink.disk.export,
+                };
+                *stage += len;
+                sink.out.push(Output::Write { token, file, offset, data });
+                job.stage = Stage::Write(token.seq);
+                None
+            }
+            None if job.append.is_some_and(|a| !a.close) => self.append_done(),
+            None if job.append.is_some_and(|a| a.found > job.offset) => {
+                let found = job.append.map_or(0, |a| a.found);
+                let why = format!("segment closes at {} bytes but its file held {} before: stale bytes", job.offset, found);
+                self.fail(lane, why, sink)
+            }
+            None => {
+                sink.out.push(Output::Sync { token, file });
+                job.stage = Stage::Sync(token.seq);
+                None
+            }
+        }
+    }
+
+    fn fail(&mut self, lane: WriteLane, why: String, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let job = self.slot(lane).take()?;
+        if let Some(file) = job.file {
+            sink.out.push(Output::CloseFile { file });
+        }
+        Some(Err(WriteFailed { kind: job.kind, path: job.path, why }))
+    }
+
+    /// The token the only job being written waits for (tests drive one
+    /// job at a time).
+    #[cfg(test)]
+    fn seq(&self) -> u64 {
+        let seq = |j: &Job| match j.stage {
+            Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) => s,
+        };
+        match (&self.append, &self.active) {
+            (Some(j), None) | (None, Some(j)) => seq(j),
+            other => panic!("not exactly one job: {:?}", (other.0.is_some(), other.1.is_some())),
+        }
+    }
+
+    /// Drop everything (leadership lost). Returns the admin steps that were
+    /// waiting for exports.
+    pub fn cancel_all(&mut self, sink: &mut IoSink) -> Vec<Admin> {
+        let mut admins = Vec::new();
+        if let Some(seg) = self.seg.take() {
+            sink.out.push(Output::CloseFile { file: seg.file });
+        }
+        for job in [self.append.take(), self.active.take()].into_iter().flatten() {
+            if let Some(file) = job.file {
+                sink.out.push(Output::CloseFile { file });
+            }
+            if let WriteKind::Export { admin, .. } = job.kind {
+                admins.push(admin);
+            }
+        }
+        for (queued, _) in self.files.drain(..) {
+            if let Queued::Export { admin, .. } = queued {
+                admins.push(admin);
+            }
+        }
+        self.appends.clear();
+        self.appends_ended = self.appends_queued;
+        admins
+    }
+}
+
+fn tmp_path(path: &str) -> String {
+    format!("{}.tmp", path)
+}
+
+// ----- whole-file reads ------------------------------------------------
+
+/// What a feed produced.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FeedEvent {
+    /// The next slice; call `advance` after consuming it.
+    Chunk(Vec<u8>),
+    /// Every file was read.
+    Done,
+    /// A file could not be opened or read.
+    Failed(String),
+}
+
+/// Reads files one after another in `CHUNK_BYTES` slices, one IO at a
+/// time. The next slice of a file is read ahead: its read is issued when
+/// the previous slice arrives, before the caller decodes that one, so the
+/// disk works while the loop decodes (item 30: a takeover's restore runs at
+/// decode speed, not decode plus read latency).
+pub(crate) struct FileFeed {
+    group: GroupId,
+    files: VecDeque<String>,
+    current: Option<(FileId, u64, u64)>,
+    waiting: Option<u64>,
+}
+
+impl FileFeed {
+    /// A feed over `files`, in order. Nothing happens until `advance`.
+    pub fn new(group: GroupId, files: Vec<String>) -> Self {
+        Self { group, files: files.into(), current: None, waiting: None }
+    }
+
+    /// True if the token is the feed's IO in flight.
+    pub fn owns(&self, seq: u64) -> bool {
+        self.waiting == Some(seq)
+    }
+
+    /// Issue the next IO, or report `Done`. Nothing to do while a read
+    /// ahead is in flight: its slice comes with its completion.
+    pub fn advance(&mut self, sink: &mut IoSink) -> Option<FeedEvent> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        if let Some((file, len, offset)) = self.current {
+            if offset < len {
+                self.read(file, len, offset, sink);
+                return None;
+            }
+            sink.out.push(Output::CloseFile { file });
+            self.current = None;
+        }
+        match self.files.pop_front() {
+            Some(path) => {
+                let token = sink.token(tag::SNAPSHOT, self.group);
+                sink.out.push(Output::Open { token, path, create: false });
+                self.waiting = Some(token.seq);
+                None
+            }
+            None => Some(FeedEvent::Done),
+        }
+    }
+
+    /// `Opened` for the feed.
+    pub fn on_opened(&mut self, result: Result<(FileId, u64), IoError>, sink: &mut IoSink) -> Option<FeedEvent> {
+        self.waiting = None;
+        match result {
+            Ok((file, len)) => {
+                self.current = Some((file, len, 0));
+                self.advance(sink)
+            }
+            Err(e) => Some(FeedEvent::Failed(io_text(&e))),
+        }
+    }
+
+    /// The slice of `file` at `offset` (of `len` bytes in all).
+    fn read(&mut self, file: FileId, len: u64, offset: u64, sink: &mut IoSink) {
+        let token = sink.token(tag::SNAPSHOT, self.group);
+        let want = (len - offset).min(CHUNK_BYTES as u64);
+        // `want` is at most CHUNK_BYTES, which fits in u32.
+        sink.out.push(Output::Read { token, file, offset, len: want as u32 });
+        self.waiting = Some(token.seq);
+    }
+
+    /// `Read` for the feed: the slice, with the file's next slice already
+    /// asked for (read ahead).
+    pub fn on_read(&mut self, result: Result<Vec<u8>, IoError>, sink: &mut IoSink) -> Option<FeedEvent> {
+        self.waiting = None;
+        let (file, len, offset) = self.current?;
+        match result {
+            Ok(bytes) if bytes.is_empty() => Some(FeedEvent::Failed(format!("file shorter than {} bytes", len))),
+            Ok(bytes) => {
+                let offset = offset + bytes.len() as u64;
+                self.current = Some((file, len, offset));
+                if offset < len {
+                    self.read(file, len, offset, sink);
+                }
+                Some(FeedEvent::Chunk(bytes))
+            }
+            Err(e) => Some(FeedEvent::Failed(io_text(&e))),
+        }
+    }
+
+    /// Close the open file (the feed is dropped).
+    pub fn close(&mut self, sink: &mut IoSink) {
+        if let Some((file, _, _)) = self.current.take() {
+            sink.out.push(Output::CloseFile { file });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_kvtest::{key, Kv};
+
+    #[test]
+    fn unit_names_keep_the_engines_kind_words_and_name_any_other() {
+        let name = |key| unit_name::<Kv>(MoveUnit::Key(key));
+        assert_eq!(name(key(1)), "kv-1");
+        assert_eq!(name(Key { kind: 9, id: 4 }), "kind9-4");
+        assert_eq!(unit_name::<Kv>(MoveUnit::VShard(plinth_core::VShardId(5))), "vshard-5");
+    }
+    use crate::fds::ReadSlots;
+    use plinth_core::control::FromEngine;
+    use plinth_core::{Key, Mono, VShardId};
+
+    fn sink() -> IoSink {
+        IoSink::new(Mono(0), 0, 0)
+    }
+
+    /// A writer with nothing to write.
+    fn idle() -> Writer {
+        Writer::new(GroupId(1))
+    }
+
+    const SEG: &str = "warm/1/00000000000000000003.seg";
+
+    /// A writer with `SEG` queued and a read of it parked behind it.
+    fn parked_read(r: &mut Reads<u8, ()>, d: &mut DiskReads, s: &mut IoSink) -> Writer {
+        let mut w = Writer::new(GroupId(1));
+        w.push_append(append(0, b"segment", true));
+        assert!(w.writing(SEG));
+        assert!(r.start(vec![read(SEG)], (), 7, Round::First, &w, d, s).is_none());
+        assert!(!s.out.iter().any(|o| matches!(o, Output::Open { .. })), "no open before the write");
+        w
+    }
+
+    /// An append with its whole file's CRC, as the state sends it. A file
+    /// continued at offset 2 starts with "ab" in these tests; other
+    /// offsets only test refusals (the CRC is then unused).
+    fn append(offset: u64, bytes: &[u8], close: bool) -> FileWrite {
+        let before: &[u8] = if offset == 2 { b"ab" } else { b"" };
+        let crc = crc32c::crc32c_append(crc32c::crc32c(before), bytes);
+        FileWrite { path: SEG.into(), offset, bytes: bytes.to_vec(), close, crc }
+    }
+
+    fn last_token(s: &IoSink) -> u64 {
+        match s.out.last().expect("output") {
+            Output::Open { token, .. }
+            | Output::Read { token, .. }
+            | Output::Write { token, .. }
+            | Output::Sync { token, .. }
+            | Output::Remove { token, .. }
+            | Output::Rename { token, .. }
+            | Output::SyncDir { token, .. } => token.seq,
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(snap_path(GroupId(3), LogIndex(42)), "snap/3/00000000000000000042.snap");
+        assert_eq!(base_path(GroupId(3), LogIndex(42)), "snap/3/00000000000000000042.base");
+        assert_eq!(parse_snap_name("00000000000000000042.base"), Some((LogIndex(42), true)));
+        assert_eq!(export_path::<Kv>(MoveUnit::VShard(VShardId(9))), "move/vshard-9.exp");
+        assert_eq!(export_path::<Kv>(MoveUnit::Key(key(5))), "move/kv-5.exp");
+        assert_eq!(parent_dir("a/b/c"), "a/b");
+        assert_eq!(parent_dir("c"), "");
+        assert_eq!(warm_location("warm/1/00000000000000000007.seg"), Some((GroupId(1), LogIndex(7))));
+        assert_eq!(warm_location("warm/9/00000000000000000007.seg"), Some((GroupId(9), LogIndex(7))));
+        assert_eq!(warm_location("warm/x/00000000000000000007.seg"), None);
+        assert_eq!(warm_location("warm/1/7.seg"), None);
+        assert_eq!(warm_location("snap/1/00000000000000000007.snap"), None);
+        assert!(is_block_path("runs/3/00000000000000000009-0000abcd-12.blk"));
+        assert!(!is_block_path("runs/3/u5-0000abcd-12.run") && !is_block_path("warm/3/x.blk"));
+        assert_eq!(parse_snap_name("00000000000000000005.base"), Some((LogIndex(5), true)));
+        assert_eq!(parse_snap_name("00000000000000000005.snap.tmp"), None);
+    }
+
+    #[test]
+    fn chain_is_newest_base_plus_later_deltas() {
+        let names: Vec<String> = [
+            "00000000000000000010.snap",
+            "00000000000000000020.base",
+            "00000000000000000030.snap",
+            "00000000000000000025.snap",
+            "junk",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (chain, index) = restore_chain(GroupId(1), &names);
+        assert_eq!(
+            chain,
+            vec![
+                "snap/1/00000000000000000020.base".to_string(),
+                "snap/1/00000000000000000025.snap".to_string(),
+                "snap/1/00000000000000000030.snap".to_string(),
+            ]
+        );
+        assert_eq!(index, LogIndex(30));
+        assert_eq!(restore_chain(GroupId(1), &[]), (vec![], LogIndex(0)));
+    }
+
+    fn read(path: &str) -> FileRead {
+        FileRead { path: path.into(), offset: 4, len: 8, keep: false }
+    }
+
+    fn reads() -> (Reads<u8, ()>, DiskReads) {
+        (Reads::new(GroupId(1), Lane::Prepares), DiskReads::new())
+    }
+
+    fn opens(s: &IoSink) -> Vec<u64> {
+        s.out.iter().filter_map(|o| match o { Output::Open { token, .. } => Some(token.seq), _ => None }).collect()
+    }
+
+    fn closes(s: &IoSink) -> Vec<FileId> {
+        s.out.iter().filter_map(|o| match o { Output::CloseFile { file } => Some(*file), _ => None }).collect()
+    }
+
+    #[test]
+    fn kept_index_reads_are_answered_from_the_index_cache() {
+        // The same run head used to be read from disk by every lookup.
+        let (mut r, mut d) = reads();
+        d.index = crate::cache::IndexCache::new(1 << 20);
+        let mut s = sink();
+        let kept = |path: &str| FileRead { len: 3, keep: true, ..read(path) };
+        assert!(r.start(vec![kept("a"), read("b")], (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
+        let opens = opens(&s);
+        s.out.clear();
+        r.on_opened(opens[0], Ok((FileId(1), 100)), &mut d, &mut s);
+        let read_a = last_token(&s);
+        r.on_opened(opens[1], Ok((FileId(2), 100)), &mut d, &mut s);
+        let read_b = last_token(&s);
+        assert!(r.on_read(read_a, Ok(b"AAA".to_vec()), &mut d, &mut s).is_none());
+        assert!(r.on_read(read_b, Ok(b"BBBBBBBB".to_vec()), &mut d, &mut s).is_some());
+        // Again: the kept read comes from RAM, only the other is read.
+        s.out.clear();
+        assert!(r.start(vec![kept("a"), read("b")], (), 2, Round::First, &idle(), &mut d, &mut s).is_none());
+        assert_eq!(d.slots.in_flight(), 1, "one disk read");
+        let read_b = last_token(&s);
+        let done = r.on_read(read_b, Ok(b"BBBBBBBB".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"AAA".to_vec(), b"BBBBBBBB".to_vec()]));
+        // Every read kept: answered at once, no slot taken, nothing sent.
+        s.out.clear();
+        let done = r.start(vec![kept("a")], (), 3, Round::First, &idle(), &mut d, &mut s).expect("from RAM");
+        assert_eq!(done.result, Ok(vec![b"AAA".to_vec()]));
+        assert!(s.out.is_empty() && d.slots.in_flight() == 0);
+        assert_eq!((d.index.hits, d.index.misses), (2, 1));
+    }
+
+    #[test]
+    fn reads_complete_in_request_order() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        assert!(r.start(vec![read("a"), read("b")], (), 9, Round::First, &idle(), &mut d, &mut s).is_none());
+        let opens = opens(&s);
+        s.out.clear();
+        assert!(r.on_opened(opens[1], Ok((FileId(2), 100)), &mut d, &mut s).is_empty());
+        let read_b = last_token(&s);
+        assert!(r.on_opened(opens[0], Ok((FileId(1), 100)), &mut d, &mut s).is_empty());
+        let read_a = last_token(&s);
+        assert!(r.on_read(read_b, Ok(b"B".to_vec()), &mut d, &mut s).is_none());
+        let done = r.on_read(read_a, Ok(b"A".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.purpose, 9);
+        assert_eq!(done.result, Ok(vec![b"A".to_vec(), b"B".to_vec()]));
+        assert_eq!(r.len(), 0);
+        assert!(closes(&s).is_empty(), "handles stay cached");
+        assert_eq!((d.fds.open_fds(), d.fds.pinned(), d.slots.in_flight()), (2, 0, 0));
+    }
+
+    #[test]
+    fn empty_read_list_finishes_at_once() {
+        let (mut r, mut d) = reads();
+        let done = r.start(vec![], (), 1, Round::First, &idle(), &mut d, &mut sink()).expect("done");
+        assert_eq!(done.result, Ok(vec![]));
+        assert_eq!(d.slots.in_flight(), 0);
+    }
+
+    /// A second read of a file uses the cached handle: one `Read`, no
+    /// `Open` and no `CloseFile`.
+    #[test]
+    fn a_read_of_a_file_read_before_is_one_read() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Ok((FileId(1), 100)), &mut d, &mut s);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        s.out.clear();
+        r.start(vec![read("a")], (), 2, Round::First, &idle(), &mut d, &mut s);
+        assert!(matches!(s.out.as_slice(), [Output::Read { file: FileId(1), offset: 4, len: 8, .. }]), "{:?}", s.out);
+        let done = r.on_read(last_token(&s), Ok(b"abcdefgh".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"abcdefgh".to_vec()]));
+        assert!(closes(&s).is_empty());
+        let n = d.fds.take_counts();
+        assert_eq!((n.hits, n.misses), (1, 1));
+    }
+
+    /// Reads of one path while its open is in flight share that open.
+    #[test]
+    fn concurrent_reads_of_a_path_share_one_open() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.start(vec![read("a")], (), 2, Round::First, &idle(), &mut d, &mut s);
+        let opens = opens(&s);
+        assert_eq!(opens.len(), 1);
+        s.out.clear();
+        assert!(r.on_opened(opens[0], Ok((FileId(1), 100)), &mut d, &mut s).is_empty());
+        let reads: Vec<u64> = s.out.iter().filter_map(|o| match o { Output::Read { token, file: FileId(1), .. } => Some(token.seq), _ => None }).collect();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(d.fds.pinned(), 1);
+        r.on_read(reads[0], Ok(b"12345678".to_vec()), &mut d, &mut s).expect("first");
+        r.on_read(reads[1], Ok(b"12345678".to_vec()), &mut d, &mut s).expect("second");
+        assert_eq!((d.fds.open_fds(), d.fds.pinned()), (1, 0));
+    }
+
+    /// A short local warm segment (a partial file a crashed or replaced
+    /// leadership left) is never served: its handle is dropped and the
+    /// closed segment fetched; the fetched copy then serves later reads of
+    /// that path with no fetch and no open.
+    #[test]
+    fn a_short_local_segment_is_fetched_not_served() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let seg = "warm/2/00000000000000000007.seg";
+        r.start(vec![read(seg)], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Ok((FileId(1), 6)), &mut d, &mut s);
+        // 3 of the 8 bytes asked for.
+        assert!(r.on_read(last_token(&s), Ok(b"abc".to_vec()), &mut d, &mut s).is_none(), "not answered short");
+        assert_eq!(closes(&s), vec![FileId(1)], "the partial file's handle is dropped");
+        let Some(FromEngine::Fetch { request, group, object, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
+        assert_eq!((group, object), (GroupId(2), Uploaded::Warm { index: LogIndex(7) }));
+        r.on_fetched(request, Ok("fetch/9".into()), &mut d, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/9"));
+        r.on_opened(last_token(&s), Ok((FileId(2), 100)), &mut d, &mut s);
+        let done = r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"12345678".to_vec()]));
+        s.out.clear();
+        s.helper.clear();
+        r.start(vec![read(seg)], (), 2, Round::First, &idle(), &mut d, &mut s);
+        assert!(matches!(s.out.as_slice(), [Output::Read { file: FileId(2), .. }]), "{:?}", s.out);
+        assert!(s.helper.is_empty(), "no second fetch");
+        // A short read of another file is passed on as read: the state refuses it.
+        let (mut r, mut d) = reads();
+        r.start(vec![read("x")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Ok((FileId(3), 2)), &mut d, &mut s);
+        assert!(r.on_read(last_token(&s), Ok(b"ab".to_vec()), &mut d, &mut s).is_some(), "not a warm segment: as read");
+    }
+
+    #[test]
+    fn missing_warm_file_is_fetched() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("warm/1/00000000000000000007.seg")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        let open = last_token(&s);
+        assert!(r.on_opened(open, Err(IoError::NotFound), &mut d, &mut s).is_empty());
+        let Some(FromEngine::Fetch { request, object, key, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
+        assert_eq!(object, Uploaded::Warm { index: LogIndex(7) });
+        assert_eq!(key, None);
+        assert!(r.owns_fetch(request));
+        assert!(r.on_fetched(request, Ok("fetch/77".into()), &mut d, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/77"));
+        let open2 = last_token(&s);
+        // A second NotFound is final.
+        let done = r.on_opened(open2, Err(IoError::NotFound), &mut d, &mut s).pop().expect("done");
+        assert!(matches!(done.result, Err(ReadFail::Io(_))));
+        assert_eq!(d.slots.in_flight(), 0);
+    }
+
+    #[test]
+    fn missing_block_file_is_fetched_by_its_key() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let path = "runs/1/00000000000000000009-0000abcd-12.blk";
+        r.start(vec![read(path)], (), 1, Round::First, &idle(), &mut d, &mut s);
+        let open = last_token(&s);
+        assert!(r.on_opened(open, Err(IoError::NotFound), &mut d, &mut s).is_empty());
+        let Some(FromEngine::Fetch { request, key, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
+        assert_eq!(key, Some(ObjectRef { key: path.to_string(), len: 12, crc: 0xabcd }));
+        assert!(r.on_fetched(request, Ok("fetch/blk".into()), &mut d, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/blk"));
+        // A fetch that fails ends the read with an error (the leader
+        // answers it RetryLater); nothing is held.
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read(path)], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Err(IoError::NotFound), &mut d, &mut s);
+        let Some(FromEngine::Fetch { request, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
+        let done = r.on_fetched(request, Err("no such object".into()), &mut d, &mut s).expect("done");
+        assert!(matches!(done.result, Err(ReadFail::Io(_))));
+        assert_eq!((d.slots.in_flight(), d.fds.pinned()), (0, 0));
+        // A name that is not a block's (not from the state) is not fetched.
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("runs/1/x.blk")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        let done = r.on_opened(last_token(&s), Err(IoError::NotFound), &mut d, &mut s).pop().expect("done");
+        assert!(matches!(done.result, Err(ReadFail::Io(_))));
+        assert!(s.helper.is_empty());
+    }
+
+    #[test]
+    fn read_during_queued_write_waits_then_succeeds() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let mut w = parked_read(&mut r, &mut d, &mut s);
+        // Drive the write to its end; the read stays parked until then.
+        let mut src = Chunks { snap: vec![] };
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(1), 0)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        w.on_synced(w.seq(), Ok(()), &mut s);
+        assert!(w.writing(SEG), "still syncing the directory");
+        let written = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert!(written.closed);
+        assert!(!w.writing(SEG));
+        assert!(!s.out.iter().any(|o| matches!(o, Output::Open { path, create: false, .. } if path == SEG)), "the read opened nothing yet");
+        r.on_file_written(&written.path, &mut d, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Open { path, create: false, .. }) if path == SEG));
+        let open = last_token(&s);
+        assert!(r.on_opened(open, Ok((FileId(2), 100)), &mut d, &mut s).is_empty());
+        // The full 8 bytes asked for (a shorter answer means a partial file).
+        let done = r.on_read(last_token(&s), Ok(b"datadata".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.purpose, 7);
+        assert_eq!(done.result, Ok(vec![b"datadata".to_vec()]));
+        assert!(s.helper.is_empty(), "no S3 fetch");
+    }
+
+    #[test]
+    fn failed_write_fails_the_waiting_read() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let mut w = parked_read(&mut r, &mut d, &mut s);
+        let mut src = Chunks { snap: vec![] };
+        w.kick(&mut src, &mut s);
+        let failed = w.on_opened(w.seq(), Err(IoError::NoSpace), &mut src, &mut s).expect("failed").expect_err("err");
+        assert_eq!(failed.path, SEG);
+        let done = r.on_file_failed(&failed.path, &failed.why, &mut d);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].purpose, 7);
+        assert!(done[0].result.is_err());
+        assert_eq!(r.len(), 0);
+        assert_eq!(d.slots.in_flight(), 0);
+    }
+
+    #[test]
+    fn cancel_drops_the_parked_read() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let _w = parked_read(&mut r, &mut d, &mut s);
+        assert_eq!(r.cancel_all(&mut d, &mut s), vec![7]);
+        assert!(r.parked.is_empty(), "waiter dropped");
+        assert_eq!(d.slots.in_flight(), 0, "slot released");
+        s.out.clear();
+        r.on_file_written(SEG, &mut d, &mut s);
+        assert!(s.out.is_empty(), "nothing opened for a cancelled read");
+        assert!(r.on_file_failed(SEG, "x", &mut d).is_empty());
+        assert_eq!(r.len(), 0);
+    }
+
+    #[test]
+    fn missing_other_file_fails() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("x")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        let open = last_token(&s);
+        let done = r.on_opened(open, Err(IoError::NotFound), &mut d, &mut s).pop().expect("done");
+        assert!(done.result.is_err());
+    }
+
+    #[test]
+    fn cancel_returns_purposes_oldest_job_first() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let purposes = [9, 3, 7, 1, 8, 2, 6, 4, 5, 0];
+        for (i, p) in purposes.iter().enumerate() {
+            r.start(vec![read(&format!("f{}", i))], (), *p, Round::First, &idle(), &mut d, &mut s);
+        }
+        assert_eq!(r.cancel_all(&mut d, &mut s), purposes.to_vec());
+    }
+
+    /// Leadership lost: handles in use are released (still cached, not
+    /// closed), slots freed, and late completions are no longer ours (the
+    /// node closes an orphan open).
+    #[test]
+    fn cancel_releases_handles_and_slots_and_drops_late_completions() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("a"), read("b")], (), 5, Round::First, &idle(), &mut d, &mut s);
+        let opens = opens(&s);
+        r.on_opened(opens[0], Ok((FileId(1), 10)), &mut d, &mut s);
+        s.out.clear();
+        assert_eq!(r.cancel_all(&mut d, &mut s), vec![5]);
+        assert!(s.out.is_empty(), "the handle stays cached");
+        assert_eq!((d.fds.open_fds(), d.fds.pinned(), d.slots.in_flight()), (1, 0, 0));
+        assert!(!r.owns(opens[1]));
+        assert!(r.on_opened(opens[1], Ok((FileId(2), 10)), &mut d, &mut s).is_empty());
+        // The cache no longer expects "b": a later open of it is cached normally.
+        assert_eq!(d.fds.get("b"), None);
+    }
+
+    /// The engine runs a bounded number of read jobs; the next ones wait
+    /// in order for a slot, and once the queue is full a job is refused
+    /// with `Busy` at once.
+    #[test]
+    fn read_jobs_wait_for_a_slot_and_a_full_queue_refuses() {
+        let (mut r, mut d) = reads();
+        d.slots = ReadSlots::new(1, 1);
+        let mut s = sink();
+        assert!(r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
+        let first = last_token(&s);
+        assert!(r.start(vec![read("b")], (), 2, Round::First, &idle(), &mut d, &mut s).is_none());
+        assert_eq!(opens(&s).len(), 1, "the second job waits");
+        assert_eq!((d.slots.in_flight(), d.slots.queued()), (1, 1));
+        let refused = r.start(vec![read("c")], (), 3, Round::First, &idle(), &mut d, &mut s).expect("refused");
+        assert_eq!((refused.purpose, refused.result), (3, Err(ReadFail::Busy)));
+        r.on_opened(first, Ok((FileId(1), 100)), &mut d, &mut s);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(d.slots.next_waiter(), Some((GroupId(1), Lane::Prepares)));
+        assert!(r.start_next(&idle(), &mut d, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "b"));
+        assert_eq!((d.slots.in_flight(), d.slots.queued()), (1, 0));
+        let outputs = s.out.len();
+        assert!(r.start_next(&idle(), &mut d, &mut s).is_none(), "nothing else waits");
+        assert_eq!(s.out.len(), outputs);
+        assert_eq!(r.cancel_all(&mut d, &mut s), vec![2]);
+        assert_eq!(d.slots.in_flight(), 0);
+    }
+
+    /// The leader-kill bench: 1,024 jobs of ~90 reads each kept ~95,000
+    /// reads in flight (0.5 s per round), each later round queued behind
+    /// every new request, and requests whose clients had given up were
+    /// still read. Now a later round goes first, and a new request that
+    /// waited `READ_QUEUE_WAIT_MS` is dropped unread, so every request ends
+    /// in bounded time.
+    #[test]
+    fn a_later_round_goes_ahead_of_new_requests() {
+        let (mut r, mut d) = reads();
+        d.slots = ReadSlots::new(1, 8);
+        let mut s = sink();
+        assert!(r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
+        let first = last_token(&s);
+        assert!(r.start(vec![read("b")], (), 2, Round::First, &idle(), &mut d, &mut s).is_none(), "waits");
+        r.on_opened(first, Ok((FileId(1), 100)), &mut d, &mut s);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        // Request 1's next round, in the same call: it takes the free slot
+        // although request 2 waits for one.
+        assert!(r.start(vec![read("c")], (), 1, Round::Later, &idle(), &mut d, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "c"), "{:?}", s.out.last());
+        assert_eq!((d.slots.in_flight(), d.slots.queued()), (1, 1));
+        assert_eq!(d.slots.next_waiter(), None, "request 2 still waits");
+        // A later round that must wait goes before request 2.
+        assert!(r.start(vec![read("d")], (), 3, Round::Later, &idle(), &mut d, &mut s).is_none());
+        d.slots.release(1);
+        assert_eq!(d.slots.next_waiter(), Some((GroupId(1), Lane::Prepares)));
+        assert!(r.start_next(&idle(), &mut d, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "d"), "{:?}", s.out.last());
+    }
+
+    #[test]
+    fn a_new_request_waiting_past_the_bound_is_dropped_unread() {
+        let (mut r, mut d) = reads();
+        d.slots = ReadSlots::new(1, 8);
+        let mut s = sink();
+        assert!(r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
+        let first = last_token(&s);
+        assert!(r.start(vec![read("b")], (), 2, Round::First, &idle(), &mut d, &mut s).is_none(), "waits");
+        // Request 1 is slow; request 2 waits the whole bound.
+        s.now = Mono(0).plus_ms(READ_QUEUE_WAIT_MS);
+        r.on_opened(first, Ok((FileId(1), 100)), &mut d, &mut s);
+        let done = r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"12345678".to_vec()]), "a round already reading finishes");
+        // The waiting request is dropped unread when its turn comes.
+        let outputs = s.out.len();
+        assert_eq!(d.slots.next_waiter(), Some((GroupId(1), Lane::Prepares)));
+        let dropped = r.start_next(&idle(), &mut d, &mut s).expect("expired");
+        assert_eq!((dropped.purpose, dropped.result), (2, Err(ReadFail::Expired)));
+        assert_eq!(s.out.len(), outputs, "nothing read for it");
+        assert_eq!((d.slots.in_flight(), d.slots.queued(), r.len()), (0, 0, 0));
+        assert_eq!(d.slots.take_counts().expired, 1);
+    }
+
+    /// An admitted request is never dropped for waiting: a job that started
+    /// just inside the bound, and whose next round must wait, still runs.
+    #[test]
+    fn an_admitted_request_is_never_dropped_for_waiting() {
+        let (mut r, mut d) = reads();
+        d.slots = ReadSlots::new(1, 8);
+        let mut s = sink();
+        assert!(r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
+        let first = last_token(&s);
+        assert!(r.start(vec![read("b")], (), 2, Round::First, &idle(), &mut d, &mut s).is_none(), "waits");
+        r.on_opened(first, Ok((FileId(1), 100)), &mut d, &mut s);
+        s.now = Mono(0).plus_ms(READ_QUEUE_WAIT_MS - 1);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        // Request 2 starts 1 ms inside the bound.
+        assert_eq!(d.slots.next_waiter(), Some((GroupId(1), Lane::Prepares)));
+        assert!(r.start_next(&idle(), &mut d, &mut s).is_none());
+        let second = last_token(&s);
+        // Its next round must wait for request 3's read, well past the bound.
+        s.now = Mono(0).plus_ms(READ_QUEUE_WAIT_MS + 50);
+        r.on_opened(second, Ok((FileId(2), 100)), &mut d, &mut s);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        assert!(r.start(vec![read("x")], (), 3, Round::First, &idle(), &mut d, &mut s).is_none(), "takes the free read");
+        let third = last_token(&s);
+        assert!(r.start(vec![read("c")], (), 2, Round::Later, &idle(), &mut d, &mut s).is_none(), "waits");
+        s.now = Mono(0).plus_ms(10 * READ_QUEUE_WAIT_MS);
+        r.on_opened(third, Ok((FileId(3), 100)), &mut d, &mut s);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(d.slots.next_waiter(), Some((GroupId(1), Lane::Prepares)));
+        assert!(r.start_next(&idle(), &mut d, &mut s).is_none(), "started, not dropped");
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "c"), "{:?}", s.out.last());
+        assert_eq!(d.slots.take_counts().expired, 0);
+    }
+
+    /// `EMFILE` is a shortage, not a failed read: idle handles are closed
+    /// and the open is sent again at the next tick; only after many ticks
+    /// is the job answered `Busy`.
+    #[test]
+    fn an_open_out_of_descriptors_is_retried() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        // An idle cached handle to shed.
+        r.start(vec![read("old")], (), 0, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Ok((FileId(9), 100)), &mut d, &mut s);
+        r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        s.out.clear();
+        assert!(r.on_opened(last_token_of_open(&r), Err(IoError::Os(EMFILE)), &mut d, &mut s).is_empty(), "not failed");
+        assert_eq!(closes(&s), vec![FileId(9)], "an idle handle closed");
+        assert_eq!(d.fds.take_counts().fd_limit, 1);
+        s.out.clear();
+        r.retry_opens(&idle(), &mut d, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "a"));
+        let done = r.on_opened(last_token(&s), Ok((FileId(1), 100)), &mut d, &mut s);
+        assert!(done.is_empty());
+        let done = r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"12345678".to_vec()]));
+        // ENFILE on every try: Busy after the retry bound, slot freed.
+        r.start(vec![read("b")], (), 2, Round::First, &idle(), &mut d, &mut s);
+        let mut result = None;
+        for _ in 0..=FD_RETRIES_MAX {
+            let mut done = r.on_opened(last_token(&s), Err(IoError::Os(ENFILE)), &mut d, &mut s);
+            if let Some(x) = done.pop() {
+                result = Some(x.result);
+                break;
+            }
+            r.retry_opens(&idle(), &mut d, &mut s);
+        }
+        assert_eq!(result, Some(Err(ReadFail::Busy)));
+        assert_eq!(d.slots.in_flight(), 0);
+    }
+
+    /// A file replaced underneath a cached handle (the helper's install,
+    /// whose notice invalidates the path): the next read opens the path
+    /// again and gets the new file's bytes, never the old handle's.
+    #[test]
+    fn a_read_after_an_install_notice_opens_the_new_file() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        r.start(vec![read("warm/1/00000000000000000005.seg")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Ok((FileId(1), 100)), &mut d, &mut s);
+        let done = r.on_read(last_token(&s), Ok(b"oldbytes".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"oldbytes".to_vec()]));
+        s.out.clear();
+        // What the node does on `ToEngine::FileChanged`.
+        d.fds.invalidate("warm/1/00000000000000000005.seg", &mut s.out);
+        assert_eq!(closes(&s), vec![FileId(1)]);
+        s.out.clear();
+        r.start(vec![read("warm/1/00000000000000000005.seg")], (), 2, Round::First, &idle(), &mut d, &mut s);
+        assert!(matches!(s.out.as_slice(), [Output::Open { create: false, .. }]), "opened again, not read on the old handle: {:?}", s.out);
+        r.on_opened(last_token(&s), Ok((FileId(2), 100)), &mut d, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Read { file: FileId(2), .. })));
+        let done = r.on_read(last_token(&s), Ok(b"newbytes".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"newbytes".to_vec()]));
+    }
+
+    /// The token of the one open step in flight.
+    fn last_token_of_open(r: &Reads<u8, ()>) -> u64 {
+        let mut it = r.steps.iter().filter(|(_, st)| matches!(st, Step::Open { .. }));
+        let (seq, _) = it.next().expect("an open");
+        assert!(it.next().is_none());
+        *seq
+    }
+
+    struct Chunks {
+        snap: Vec<Vec<u8>>,
+    }
+    impl ChunkSource for Chunks {
+        fn next_snapshot_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
+            if self.snap.is_empty() { None } else { Some(self.snap.remove(0)) }
+        }
+        fn next_export_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
+            if self.snap.is_empty() { None } else { Some(self.snap.remove(0)) }
+        }
+        fn next_side_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
+            if self.snap.is_empty() { None } else { Some(self.snap.remove(0)) }
+        }
+    }
+
+    #[test]
+    fn snapshot_write_goes_tmp_sync_rename_syncdir() {
+        let mut w = Writer::new(GroupId(4));
+        let mut src = Chunks { snap: vec![b"ab".to_vec(), vec![], b"cd".to_vec()] };
+        let mut s = sink();
+        w.push_snapshot(LogIndex(12), true);
+        assert!(w.has_snapshot());
+        w.kick(&mut src, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Remove { path, .. }) if path == "snap/4/00000000000000000012.snap.tmp"));
+        let t = last_token(&s);
+        assert!(w.owns(t));
+        assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { create: true, .. })));
+        assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Write { offset: 0, .. })));
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Write { offset: 2, .. })), "empty chunk skipped");
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Sync { .. })));
+        assert!(w.on_synced(w.seq(), Ok(()), &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Rename { to, .. }) if to == "snap/4/00000000000000000012.snap"));
+        assert!(w.on_done(w.seq(), Ok(()), &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::SyncDir { path, .. }) if path == "snap/4"));
+        let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert_eq!(done.index, LogIndex(12));
+        assert_eq!(done.len, 4);
+        assert_eq!(done.crc, crc32c::crc32c(b"abcd"));
+        assert!(!w.has_snapshot());
+    }
+
+    /// Write the active whole-file job to its end (every step succeeds).
+    fn finish_file(w: &mut Writer, src: &mut Chunks, s: &mut IoSink) -> Written {
+        w.kick(src, s);
+        assert!(w.on_done(w.seq(), Err(IoError::NotFound), s).is_none());
+        let mut step = w.on_opened(w.seq(), Ok((FileId(8), 0)), src, s);
+        while step.is_none() && matches!(s.out.last(), Some(Output::Write { .. })) {
+            step = w.on_written(w.seq(), Ok(()), src, s);
+        }
+        assert!(step.is_none());
+        assert!(w.on_synced(w.seq(), Ok(()), s).is_none());
+        assert!(w.on_done(w.seq(), Ok(()), s).is_none());
+        w.on_done(w.seq(), Ok(()), s).expect("done").expect("ok")
+    }
+
+    #[test]
+    fn disk_bytes_are_counted_by_stage() {
+        let mut w = Writer::new(GroupId(4));
+        let mut src = Chunks { snap: vec![b"sec".to_vec()] };
+        let mut s = sink();
+        w.push_side(LogIndex(12), LogTime(7));
+        w.push_snapshot(LogIndex(12), true);
+        finish_file(&mut w, &mut src, &mut s);
+        src.snap.push(b"full".to_vec());
+        finish_file(&mut w, &mut src, &mut s);
+        w.push_snapshot(LogIndex(20), false);
+        src.snap.push(b"de".to_vec());
+        finish_file(&mut w, &mut src, &mut s);
+        let unit = MoveUnit::VShard(VShardId(1));
+        w.push_export(unit, Admin::Export { group: GroupId(4), unit }, export_path::<Kv>(unit));
+        src.snap.push(b"export".to_vec());
+        finish_file(&mut w, &mut src, &mut s);
+        w.push_append(append(0, b"xy", false));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        let want = crate::stats::DiskBytes { log: 0, warm: 2, snapshot_full: 4, snapshot_delta: 2, snapshot_sec: 3, export: 6 };
+        assert_eq!(s.disk, want);
+    }
+
+    #[test]
+    fn the_side_part_is_written_before_its_snapshot() {
+        let mut w = Writer::new(GroupId(4));
+        let mut src = Chunks { snap: vec![b"sec".to_vec()] };
+        let mut s = sink();
+        w.push_side(LogIndex(12), LogTime(7));
+        w.push_snapshot(LogIndex(12), true);
+        assert!(w.has_snapshot());
+        let part = finish_file(&mut w, &mut src, &mut s);
+        assert_eq!((part.kind, part.index, part.path.as_str()), (WriteKind::Side(LogTime(7)), LogIndex(12), "snap/4/00000000000000000012.sec"));
+        assert!(w.has_snapshot(), "the snapshot is still queued");
+        src.snap.push(b"snap".to_vec());
+        let snap = finish_file(&mut w, &mut src, &mut s);
+        assert_eq!((snap.kind, snap.path.as_str()), (WriteKind::Snapshot, "snap/4/00000000000000000012.snap"));
+        assert!(!w.has_snapshot());
+        // A failed part drops its snapshot.
+        w.push_side(LogIndex(20), LogTime(9));
+        w.push_snapshot(LogIndex(20), true);
+        assert!(w.drop_queued_snapshot());
+        assert!(!w.drop_queued_snapshot());
+    }
+
+    #[test]
+    fn write_error_fails_job_and_closes_file() {
+        let mut w = Writer::new(GroupId(4));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"x", false));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(1), 0)), &mut src, &mut s);
+        s.out.clear();
+        let failed = w.on_written(w.seq(), Err(IoError::NoSpace), &mut src, &mut s).expect("failed").expect_err("err");
+        assert_eq!(failed.kind, WriteKind::Warm(LogIndex(3)));
+        assert_eq!(s.out, vec![Output::CloseFile { file: FileId(1) }]);
+    }
+
+    /// A warm segment's open that found no descriptor failed the
+    /// write, and a failed warm write stops the process.
+    #[test]
+    fn an_open_without_descriptors_sheds_and_opens_again() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        let mut d = DiskReads::new();
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        let mut open = last_token(&s);
+        let emfile = IoError::Os(EMFILE);
+        assert!(!w.retry_open(open, &IoError::NoSpace, &mut d, &mut s), "a disk fault is not retried");
+        for _ in 0..FD_RETRIES_MAX {
+            s.out.clear();
+            assert!(w.retry_open(open, &emfile, &mut d, &mut s));
+            // Not opened again at once: at the next tick, once.
+            assert!(!s.out.iter().any(|o| matches!(o, Output::Open { .. })), "spaced by a tick");
+            w.retry_opens(&mut s);
+            assert!(matches!(s.out.last(), Some(Output::Open { path, create: true, .. }) if path == SEG));
+            let opens = s.out.len();
+            w.retry_opens(&mut s);
+            assert_eq!(s.out.len(), opens, "one open per failure");
+            open = last_token(&s);
+            assert!(w.owns(open));
+        }
+        assert!(!w.retry_open(open, &emfile, &mut d, &mut s), "bounded");
+        let failed = w.on_opened(open, Err(emfile.clone()), &mut src, &mut s).expect("failed").expect_err("err");
+        assert_eq!(failed.path, SEG);
+        // A new job starts with its own retries; one that opened goes on.
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        assert!(w.retry_open(last_token(&s), &IoError::Os(ENFILE), &mut d, &mut s));
+        w.retry_opens(&mut s);
+        let open = last_token(&s);
+        assert!(w.on_opened(open, Ok((FileId(3), 0)), &mut src, &mut s).is_none());
+        assert!(!w.retry_open(open, &emfile, &mut d, &mut s), "not opening any more");
+    }
+
+    #[test]
+    fn segment_appends_in_place_then_closes_with_sync() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        // Offset 0 opens (creates) the file itself: no temporary file.
+        // `warm_written` says how much of it is on disk at each step.
+        let seg = LogIndex(3);
+        assert_eq!(w.warm_written(seg), None, "not held");
+        w.push_append(append(0, b"ab", false));
+        assert_eq!(w.warm_written(seg), Some(0), "queued");
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.as_slice(), [Output::Open { path, create: true, .. }] if path == SEG));
+        assert!(w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Write { offset: 0, file: FileId(3), .. })));
+        assert_eq!(w.warm_written(seg), Some(0), "write in flight");
+        // Written, not synced: the segment stays open.
+        let first = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
+        assert_eq!((first.len, first.closed, first.index), (2, false, LogIndex(3)));
+        assert!(!w.writing(SEG));
+        assert_eq!(w.warm_written(seg), Some(2), "open");
+        assert_eq!(w.warm_written(LogIndex(9)), None, "another segment");
+        // The next slice continues at the end; a close syncs, then the
+        // directory, and the segment is complete.
+        w.push_append(append(2, b"cd", true));
+        s.out.clear();
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.as_slice(), [Output::Write { offset: 2, file: FileId(3), .. }]));
+        assert_eq!(w.warm_written(seg), Some(2), "the second write in flight");
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+        assert_eq!(w.warm_written(seg), Some(4), "written, syncing");
+        assert!(matches!(s.out.last(), Some(Output::Sync { file: FileId(3), .. })));
+        assert!(w.on_synced(w.seq(), Ok(()), &mut s).is_none());
+        assert!(s.out.contains(&Output::CloseFile { file: FileId(3) }));
+        assert!(matches!(s.out.last(), Some(Output::SyncDir { path, .. }) if path == "warm/1"));
+        let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert_eq!(w.warm_written(seg), None, "closed: complete on disk");
+        assert_eq!((done.len, done.crc, done.closed), (4, crc32c::crc32c(b"abcd"), true));
+        assert!(!s.out.iter().any(|o| matches!(o, Output::Rename { .. })), "no temporary file");
+    }
+
+    #[test]
+    fn a_segment_append_reports_the_crc_the_state_gave() {
+        // The state computed the file's CRC once; the writer passes it
+        // on instead of a second pass over the bytes.
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(FileWrite { crc: 7, ..append(0, b"ab", false) });
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s).is_none());
+        let first = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
+        assert_eq!((first.len, first.crc), (2, 7));
+        w.push_append(FileWrite { crc: 9, ..append(2, b"cd", false) });
+        assert!(w.kick(&mut src, &mut s).is_none());
+        let second = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
+        assert_eq!((second.len, second.crc), (4, 9));
+    }
+
+    #[test]
+    fn an_empty_close_only_syncs() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        w.push_append(append(2, b"", true));
+        s.out.clear();
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.as_slice(), [Output::Sync { file: FileId(3), .. }]));
+    }
+
+    #[test]
+    fn an_append_that_does_not_continue_the_segment_fails() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        // Nothing open (a new leader starts every segment at offset 0).
+        w.push_append(append(5, b"x", false));
+        let failed = w.kick(&mut src, &mut s).expect("result").expect_err("refused");
+        assert_eq!(failed.path, SEG);
+        // A wrong offset.
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        w.push_append(append(9, b"x", false));
+        assert!(w.kick(&mut src, &mut s).expect("result").is_err());
+    }
+
+    #[test]
+    fn a_segment_started_again_reopens_and_cancel_closes_it() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        // Offset 0 again (the state started the file anew): the old handle
+        // closes and the file is opened again.
+        w.push_append(append(0, b"z", false));
+        s.out.clear();
+        w.kick(&mut src, &mut s);
+        assert_eq!(s.out.first(), Some(&Output::CloseFile { file: FileId(3) }));
+        assert!(matches!(s.out.last(), Some(Output::Open { path, create: true, .. }) if path == SEG));
+        w.on_opened(w.seq(), Ok((FileId(4), 2)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        s.out.clear();
+        w.cancel_all(&mut s);
+        assert_eq!(s.out, vec![Output::CloseFile { file: FileId(4) }]);
+    }
+
+    /// Seed 2302166 (sim, faults and moves): a new leader replaying from a
+    /// snapshot starts again at offset 0 a segment an earlier leadership
+    /// already closed, uploaded and had downloaded here. The file must not
+    /// be removed: if this leadership ends before the close, a removed and
+    /// partly rewritten file stays truncated for good, and every reader on
+    /// this node (the group, or a group that imported keys into it) finds
+    /// a short local file instead of fetching the whole one.
+    #[test]
+    fn a_segment_written_again_overwrites_a_complete_copy_in_place() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        assert!(!s.out.iter().any(|o| matches!(o, Output::Remove { .. })), "never removed: {:?}", s.out);
+        // The complete copy (4 bytes) is there; the same bytes go over it.
+        w.on_opened(w.seq(), Ok((FileId(3), 4)), &mut src, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Write { offset: 0, file: FileId(3), .. })));
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").is_ok());
+        // Closed at the same length: complete, uploaded as usual.
+        w.push_append(append(2, b"cd", true));
+        w.kick(&mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        w.on_synced(w.seq(), Ok(()), &mut s);
+        let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert_eq!((done.len, done.closed), (4, true));
+    }
+
+    #[test]
+    fn a_segment_closing_short_of_its_old_file_is_refused() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", true));
+        w.kick(&mut src, &mut s);
+        // 9 bytes were there: 7 would stay past the segment's end.
+        w.on_opened(w.seq(), Ok((FileId(3), 9)), &mut src, &mut s);
+        s.out.clear();
+        let failed = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("result").expect_err("stale bytes");
+        assert!(failed.why.contains("stale"), "{}", failed.why);
+        assert_eq!(s.out, vec![Output::CloseFile { file: FileId(3) }], "not synced or uploaded");
+    }
+
+    #[test]
+    fn a_read_waits_for_every_queued_append_of_its_file() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", false));
+        w.push_append(append(2, b"cd", false));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        let first = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
+        assert!(w.writing(&first.path), "the second append is queued: reads stay parked");
+        w.kick(&mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
+        assert!(!w.writing(SEG));
+    }
+
+    #[test]
+    fn a_slice_append_is_written_while_a_snapshot_streams() {
+        // An append queued behind a snapshot waited for all of it.
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![b"ab".to_vec(), b"cd".to_vec()] };
+        let mut s = sink();
+        w.push_snapshot(LogIndex(12), true);
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(w.on_done(last_token(&s), Err(IoError::NotFound), &mut s).is_none());
+        assert!(w.on_opened(last_token(&s), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+        let snap = last_token(&s);
+        // A slice comes: its append starts at once.
+        w.push_append(append(0, b"xy", false));
+        s.out.clear();
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.as_slice(), [Output::Open { path, create: true, .. }] if path == SEG));
+        let seg = last_token(&s);
+        assert!(w.owns(seg) && w.owns(snap));
+        assert_eq!(w.active_path(), Some(SEG));
+        assert!(w.on_opened(seg, Ok((FileId(3), 0)), &mut src, &mut s).is_none());
+        let done = w.on_written(last_token(&s), Ok(()), &mut src, &mut s).expect("append done").expect("ok");
+        assert_eq!((done.kind, done.len, done.closed), (WriteKind::Warm(LogIndex(3)), 2, false));
+        // The snapshot goes on where it was.
+        assert!(w.has_snapshot() && !w.owns(seg));
+        assert!(w.on_written(snap, Ok(()), &mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Write { offset: 2, file: FileId(8), .. })));
+        assert!(w.queued_bytes() == 0 && w.writing("snap/1/00000000000000000012.snap"));
+    }
+
+    #[test]
+    fn a_snapshot_waits_for_the_appends_queued_before_it() {
+        // A snapshot is never on disk before the segments it refers to.
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![b"ab".to_vec()] };
+        let mut s = sink();
+        w.push_append(append(0, b"xy", true));
+        w.push_snapshot(LogIndex(12), true);
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.as_slice(), [Output::Open { path, .. }] if path == SEG), "only the append starts: {:?}", s.out);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        w.on_synced(w.seq(), Ok(()), &mut s);
+        s.out.clear();
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(s.out.is_empty(), "the segment's directory is still syncing");
+        let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert!(done.closed);
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Remove { path, .. }) if path == "snap/1/00000000000000000012.snap.tmp"));
+    }
+
+    #[test]
+    fn a_failed_append_or_a_cancel_lets_later_snapshots_start() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        // Fails at once (nothing open): it ended, the snapshot may start.
+        w.push_append(append(5, b"x", false));
+        w.push_snapshot(LogIndex(12), true);
+        assert!(w.kick(&mut src, &mut s).expect("result").is_err());
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Remove { .. })));
+        // Cancelled with an append queued and a snapshot behind it: the
+        // next snapshot does not wait for appends that will never end.
+        w.push_append(append(0, b"x", false));
+        w.push_snapshot(LogIndex(13), true);
+        w.cancel_all(&mut s);
+        assert!(!w.has_snapshot() && !w.holds(SEG));
+        w.push_snapshot(LogIndex(14), true);
+        s.out.clear();
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(matches!(s.out.as_slice(), [Output::Remove { path, .. }] if path == "snap/1/00000000000000000014.snap.tmp"));
+    }
+
+    #[test]
+    fn cancel_returns_export_admins() {
+        let mut w = Writer::new(GroupId(4));
+        let admin = Admin::Export { group: GroupId(4), unit: MoveUnit::VShard(VShardId(1)) };
+        w.push_export(MoveUnit::VShard(VShardId(1)), admin.clone(), export_path::<Kv>(MoveUnit::VShard(VShardId(1))));
+        assert!(w.has_export());
+        assert_eq!(w.cancel_all(&mut sink()), vec![admin]);
+    }
+
+    #[test]
+    fn feed_reads_files_in_slices() {
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into(), "b".into()]);
+        let mut s = sink();
+        assert!(f.advance(&mut s).is_none());
+        assert!(f.owns(last_token(&s)));
+        assert!(f.on_opened(Ok((FileId(1), 3)), &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Read { len: 3, .. })));
+        assert_eq!(f.on_read(Ok(b"abc".to_vec()), &mut s), Some(FeedEvent::Chunk(b"abc".to_vec())));
+        assert!(f.advance(&mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "b"));
+        // An empty file is skipped.
+        assert_eq!(f.on_opened(Ok((FileId(2), 0)), &mut s), Some(FeedEvent::Done));
+    }
+
+    #[test]
+    fn feed_reports_short_file() {
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()]);
+        let mut s = sink();
+        f.advance(&mut s);
+        f.on_opened(Ok((FileId(1), 10)), &mut s);
+        assert!(matches!(f.on_read(Ok(vec![]), &mut s), Some(FeedEvent::Failed(_))));
+    }
+
+    /// Item 30: the next slice is asked for when a slice arrives, before
+    /// the caller decodes it; `advance` then issues nothing (one read in
+    /// flight), and the file's last slice reads nothing more.
+    #[test]
+    fn feed_reads_the_next_slice_ahead() {
+        let chunk = CHUNK_BYTES as u64;
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()]);
+        let mut s = sink();
+        f.advance(&mut s);
+        f.on_opened(Ok((FileId(1), chunk + 5)), &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Read { offset: 0, .. })));
+        let reads = |s: &IoSink| s.out.iter().filter(|o| matches!(o, Output::Read { .. })).count();
+        assert_eq!(f.on_read(Ok(vec![7; CHUNK_BYTES]), &mut s), Some(FeedEvent::Chunk(vec![7; CHUNK_BYTES])));
+        assert!(matches!(s.out.last(), Some(Output::Read { offset, len: 5, .. }) if *offset == chunk), "read ahead");
+        assert!(f.owns(last_token(&s)));
+        assert!(f.advance(&mut s).is_none());
+        assert_eq!(reads(&s), 2, "advance issues nothing while the read ahead is in flight");
+        assert_eq!(f.on_read(Ok(vec![8; 5]), &mut s), Some(FeedEvent::Chunk(vec![8; 5])));
+        assert_eq!(reads(&s), 2, "nothing past the end");
+        assert_eq!(f.advance(&mut s), Some(FeedEvent::Done));
+        assert!(matches!(s.out.last(), Some(Output::CloseFile { file: FileId(1) })));
+    }
+
+    #[test]
+    fn feed_reports_open_error() {
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()]);
+        let mut s = sink();
+        f.advance(&mut s);
+        assert!(matches!(f.on_opened(Err(IoError::NotFound), &mut s), Some(FeedEvent::Failed(_))));
+    }
+}

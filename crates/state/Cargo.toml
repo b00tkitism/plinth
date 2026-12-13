@@ -1,0 +1,23 @@
+[package]
+name = "plinth-state"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic state machine shell of one group, generic over the engine. No IO."
+
+[features]
+# Test samples and checks that engines' own tests use.
+testkit = []
+
+[dependencies]
+plinth-core.workspace = true
+plinth-wire.workspace = true
+crc32c.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints.rust]
+# `cargo fuzz` builds with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

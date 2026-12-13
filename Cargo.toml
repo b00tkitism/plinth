@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/wire",
+    "crates/log",
+    "crates/runtime",
+    "crates/state",
+    "crates/node",
+    "crates/helper",
+    "crates/sim",
+    "crates/kvtest",
+    "crates/directory",
+]
+# The fuzz workspace is its own; vendored raft is a dependency, not a member.
+exclude = ["fuzz", "vendor/raft"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+plinth-core = { path = "crates/core", version = "1.0.0" }
+plinth-wire = { path = "crates/wire", version = "1.0.0" }
+plinth-log = { path = "crates/log", version = "1.0.0" }
+plinth-runtime = { path = "crates/runtime", version = "1.0.0" }
+plinth-state = { path = "crates/state", version = "1.0.0" }
+plinth-node = { path = "crates/node", version = "1.0.0" }
+plinth-helper = { path = "crates/helper", version = "1.0.0" }
+plinth-sim = { path = "crates/sim", version = "1.0.0" }
+plinth-kvtest = { path = "crates/kvtest", version = "1.0.0" }
+plinth-directory = { path = "crates/directory", version = "1.0.0" }
+
+# Engine process: no async runtime, no threads.
+# Vendored with seeded election timeouts and other fixes (vendor/raft-*.md).
+raft = { path = "vendor/raft", version = "0.7", default-features = false, features = ["prost-codec"] }
+raft-proto = { version = "0.7", default-features = false, features = ["prost-codec"] }
+prost = "0.11"
+slog = "2"
+io-uring = "0.7"
+libc = "0.2"
+crc32c = "0.6"
+# Packed (compressed) sealed block pages. Without the
+# default features: the fast decoder, still checked against bad input.
+# Decoding reads stored, untrusted pages: the safe, bounds-checked decoder.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
+# Fixed-seed hasher for the engine's hash maps (same order on every run).
+foldhash = { version = "0.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Helper process, tools, client, bench (async allowed there).
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "fs", "signal"] }
+etcd-client = "0.14"
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1"
+hdrhistogram = "7"
+clap = { version = "4", features = ["derive"] }
+
+# Tests and simulation.
+rand = "0.8"
+rand_chacha = "0.3"
+proptest = "1"
+# Compression ratio comparison only (tests).
+zstd = "0.13"
+
+[profile.release]
+debug = 1
+panic = "abort"
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

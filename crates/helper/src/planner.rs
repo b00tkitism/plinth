@@ -1,0 +1,1407 @@
+//! Placement planner: even leaders over engines and servers (B1), even
+//! voters for new groups (B2), the hottest vshard moved out of a group that
+//! stays hot (B3), a group of its own for a very hot vshard (B5), and
+//! groups kept under `max_group_state_mib` of state (a crashed
+//! leader's group loads in about a second). New groups' voters
+//! also spread over engine pairs, so a crashed engine's groups get new
+//! leaders on many survivors, which load them in parallel.
+//!
+//! The decisions are pure functions of a [`Snapshot`] ([`Planner::round`],
+//! [`place_voters`], [`servers_of`], [`snapshot`]). [`Driver`] reads the
+//! cluster and carries them out with the existing steps: `TransferLeader`
+//! and the vshard [`Mover`].
+//!
+//! One planner runs per DC: helpers with `[planner] enabled` compete for a
+//! lock in etcd (`<root>planner`) holding the holder and an expiry, renewed
+//! every round and before each action of a round (`Coord` has no leases).
+//! Two planners for a while are harmless: moves and group records are
+//! CAS-guarded, and a transfer only hands leadership to a caught-up voter.
+//!
+//! A server is the host part of an engine's peer address. With fewer than
+//! three hosts (a one-key bench) every engine counts as its own server.
+
+use crate::cluster::{self, Cluster};
+use crate::config::PlannerConfig;
+use crate::coord::Coord;
+use crate::mover::{Mover, Outcome};
+use plinth_directory::keys::{group_value, GroupMembers};
+use plinth_directory::ClusterView;
+use plinth_core::control::{Admin, GroupStatus, Role};
+use plinth_core::{GroupId, LogIndex, NodeId, VShardId};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// etcd key of the planner lock: `<node> <expiry unix ms>`.
+/// Voters of a group the planner creates.
+pub const VOTERS: usize = 3;
+
+/// One group of this DC as the planner sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupView {
+    /// Voters per etcd.
+    pub voters: Vec<NodeId>,
+    /// The voter reporting itself leader in the highest term.
+    pub leader: Option<NodeId>,
+    /// Commit index and loading flag of each voter that answered.
+    pub members: BTreeMap<NodeId, (LogIndex, bool)>,
+    /// Leader's commands applied in the last status interval.
+    pub load: u32,
+    /// Leader's hottest vshards, most first.
+    pub hot: Vec<(VShardId, u32)>,
+    /// Vshards the map gives this group.
+    pub vshards: usize,
+    /// Leader's state bytes (`GroupStatus::state_bytes`).
+    pub state_bytes: u64,
+    /// The lowest vshards the map gives this group (at most
+    /// `OWNED_LISTED`): candidates for a size split.
+    pub owned: Vec<VShardId>,
+}
+
+/// Vshards of a group a snapshot lists (`GroupView::owned`).
+const OWNED_LISTED: usize = 16;
+
+/// The cluster for one planning round.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Every engine with a helper, and its server.
+    pub servers: BTreeMap<NodeId, String>,
+    /// Every group of this DC.
+    pub groups: BTreeMap<GroupId, GroupView>,
+    /// Groups named by a recorded move (never touched while it lasts).
+    pub moving: BTreeSet<GroupId>,
+}
+
+/// What the planner wants done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Hand the group's leadership to a caught-up voter.
+    Transfer {
+        /// Group.
+        group: GroupId,
+        /// New leader.
+        to: NodeId,
+    },
+    /// Move a hot group's hottest vshard to the least-loaded group.
+    Move {
+        /// Vshard.
+        vshard: VShardId,
+        /// Its group now.
+        from: GroupId,
+        /// Target group.
+        to: GroupId,
+    },
+    /// Give the vshard a group of its own.
+    Dedicate {
+        /// Vshard.
+        vshard: VShardId,
+        /// Its group now.
+        from: GroupId,
+    },
+    /// The group is over its state limit and no group has room: move the
+    /// vshard to a new (or empty) group, which takes more later.
+    Split {
+        /// Vshard.
+        vshard: VShardId,
+        /// Its group now.
+        from: GroupId,
+    },
+}
+
+/// Server of each engine: the host of its peer address, or the engine
+/// itself when fewer than [`VOTERS`] hosts exist.
+pub fn servers_of(peers: &BTreeMap<NodeId, String>) -> BTreeMap<NodeId, String> {
+    let host = |addr: &str| addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string();
+    let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host(a))).collect();
+    if hosts.values().collect::<BTreeSet<_>>().len() >= VOTERS {
+        return hosts;
+    }
+    peers.keys().map(|n| (*n, format!("node{}", n.0))).collect()
+}
+
+/// Voter slots per engine (every group of the view).
+pub fn slots_of(view: &ClusterView) -> BTreeMap<NodeId, usize> {
+    let mut slots = BTreeMap::new();
+    for m in view.groups.values() {
+        for v in &m.voters {
+            *slots.entry(*v).or_insert(0) += 1;
+        }
+    }
+    slots
+}
+
+/// Groups each pair of engines shares as voters (pair `(a, b)` with
+/// `a < b`). O(groups × voters²); the planner's, never per request.
+pub fn pairs_of(view: &ClusterView) -> BTreeMap<(NodeId, NodeId), usize> {
+    let mut pairs = BTreeMap::new();
+    for m in view.groups.values() {
+        add_pairs(&mut pairs, &m.voters);
+    }
+    pairs
+}
+
+fn add_pairs(pairs: &mut BTreeMap<(NodeId, NodeId), usize>, voters: &[NodeId]) {
+    for (i, a) in voters.iter().enumerate() {
+        for b in &voters[i + 1..] {
+            *pairs.entry((*a.min(b), *a.max(b))).or_insert(0) += 1;
+        }
+    }
+}
+
+/// `n` voters for a new group: the engines with the fewest voter slots
+/// (then the emptiest servers), each on a different server while servers
+/// last. Among those, each next voter is the one sharing the fewest
+/// groups with the voters already chosen: groups spread over engine pairs,
+/// so when an engine dies its groups' new leaders (one of their other
+/// voters each) are many different engines, loading in parallel. `None`
+/// with fewer than `n` engines.
+pub fn place_voters(
+    servers: &BTreeMap<NodeId, String>,
+    slots: &BTreeMap<NodeId, usize>,
+    pairs: &BTreeMap<(NodeId, NodeId), usize>,
+    n: usize,
+) -> Option<Vec<NodeId>> {
+    if servers.len() < n {
+        return None;
+    }
+    let slot = |e: &NodeId| slots.get(e).copied().unwrap_or(0);
+    let mut per_server: BTreeMap<&str, usize> = BTreeMap::new();
+    for (e, s) in servers {
+        *per_server.entry(s.as_str()).or_insert(0) += slot(e);
+    }
+    let shared = |e: NodeId, chosen: &[NodeId]| -> usize {
+        chosen.iter().map(|c| pairs.get(&(e.min(*c), e.max(*c))).copied().unwrap_or(0)).sum()
+    };
+    let mut chosen: Vec<NodeId> = Vec::with_capacity(n);
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    // On a new server while servers last, then any engine left.
+    for new_server_only in [true, false] {
+        while chosen.len() < n {
+            let next = servers
+                .iter()
+                .filter(|(e, s)| !chosen.contains(e) && (!new_server_only || !used.contains(s.as_str())))
+                .min_by_key(|(e, s)| (slot(e), shared(**e, &chosen), per_server.get(s.as_str()).copied().unwrap_or(0), **e));
+            let Some((e, s)) = next else { break };
+            used.insert(s.as_str());
+            chosen.push(*e);
+        }
+    }
+    Some(chosen)
+}
+
+/// Build a round's snapshot from the DC's etcd view, the statuses of the
+/// engines that answered, and the groups in recorded moves.
+pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], moving: BTreeSet<GroupId>) -> Snapshot {
+    let mut vshards: BTreeMap<GroupId, usize> = BTreeMap::new();
+    for (g, _) in view.map.values() {
+        *vshards.entry(*g).or_insert(0) += 1;
+    }
+    let mut groups: BTreeMap<GroupId, GroupView> = view
+        .groups
+        .iter()
+        .map(|(g, m)| (*g, GroupView { voters: m.voters.clone(), vshards: vshards.get(g).copied().unwrap_or(0), ..GroupView::default() }))
+        .collect();
+    for (v, (g, _)) in &view.map {
+        if let Some(gv) = groups.get_mut(g).filter(|gv| gv.owned.len() < OWNED_LISTED) {
+            gv.owned.push(*v);
+        }
+    }
+    let mut terms: BTreeMap<GroupId, u64> = BTreeMap::new();
+    for (node, list) in statuses {
+        for s in list {
+            // Learner copies of other DCs' groups are not ours to plan.
+            let Some(g) = groups.get_mut(&s.group) else { continue };
+            if !g.voters.contains(node) {
+                continue;
+            }
+            g.members.insert(*node, (s.commit, s.loading));
+            // An old leader may still answer after a new one was elected.
+            if s.role == Role::Leader && terms.get(&s.group).is_none_or(|t| s.term > *t) {
+                terms.insert(s.group, s.term);
+                g.leader = Some(*node);
+                g.load = s.load;
+                g.hot = s.hot.clone();
+                g.state_bytes = s.state_bytes;
+            }
+        }
+    }
+    let peers: BTreeMap<NodeId, String> = view.peers.iter().filter(|(n, _)| view.helpers.contains_key(n)).map(|(n, a)| (*n, a.clone())).collect();
+    Snapshot { servers: servers_of(&peers), groups, moving }
+}
+
+/// The lock value to write if `me` may hold the planner lock at `now_ms`:
+/// the lock is free, expired, unreadable or already ours.
+pub fn take_lock(current: Option<&str>, me: NodeId, now_ms: u64, ttl_ms: u64) -> Option<String> {
+    let holder = current.and_then(|v| {
+        let (node, until) = v.split_once(' ')?;
+        Some((NodeId(node.parse().ok()?), until.parse::<u64>().ok()?))
+    });
+    match holder {
+        Some((node, until)) if node != me && now_ms < until => None,
+        _ => Some(format!("{} {}", me.0, now_ms.saturating_add(ttl_ms))),
+    }
+}
+
+/// Count rounds in a row that `hot` held; reset when it does not.
+fn bump(streaks: &mut BTreeMap<GroupId, u32>, g: GroupId, hot: bool) {
+    if hot {
+        let c = streaks.entry(g).or_insert(0);
+        *c = c.saturating_add(1);
+    } else {
+        streaks.remove(&g);
+    }
+}
+
+/// The planner's decisions and the little history they need: last
+/// transfer per group, hot streaks and cooldowns. The history is lost when
+/// another helper takes over, so a new planner first waits out one
+/// cooldown and one transfer gap.
+pub struct Planner {
+    cfg: PlannerConfig,
+    started_ms: u64,
+    last_transfer: BTreeMap<GroupId, u64>,
+    hot_streak: BTreeMap<GroupId, u32>,
+    alone_streak: BTreeMap<GroupId, u32>,
+    cooldown_until: BTreeMap<GroupId, u64>,
+}
+
+impl Planner {
+    /// A planner taking over at `now_ms`.
+    pub fn new(cfg: PlannerConfig, now_ms: u64) -> Self {
+        Self {
+            cfg,
+            started_ms: now_ms,
+            last_transfer: BTreeMap::new(),
+            hot_streak: BTreeMap::new(),
+            alone_streak: BTreeMap::new(),
+            cooldown_until: BTreeMap::new(),
+        }
+    }
+
+    /// One round: at most one move (B5, then the state limit, then B3),
+    /// then leadership transfers, never for a group in a move.
+    pub fn round(&mut self, s: &Snapshot, now_ms: u64) -> Vec<Decision> {
+        self.last_transfer.retain(|g, _| s.groups.contains_key(g));
+        self.hot_streak.retain(|g, _| s.groups.contains_key(g));
+        self.alone_streak.retain(|g, _| s.groups.contains_key(g));
+        self.cooldown_until.retain(|g, until| s.groups.contains_key(g) && now_ms < *until);
+
+        let mut out = Vec::new();
+        let mut busy = s.moving.clone();
+        if let Some(d) = self.hot_move(s, now_ms) {
+            match &d {
+                Decision::Move { from, to, .. } => busy.extend([*from, *to]),
+                Decision::Dedicate { from, .. } | Decision::Split { from, .. } => {
+                    busy.insert(*from);
+                }
+                Decision::Transfer { .. } => {}
+            }
+            out.push(d);
+        }
+        out.extend(self.balance_leaders(s, now_ms, &busy));
+        out
+    }
+
+    fn cooling(&self, g: GroupId, now: u64) -> bool {
+        now < self.started_ms.saturating_add(self.cfg.cooldown_ms) || self.cooldown_until.get(&g).is_some_and(|t| now < *t)
+    }
+
+    /// Both groups rest after a move; their streaks start again.
+    fn settle(&mut self, groups: &[GroupId], now: u64) {
+        for g in groups {
+            self.cooldown_until.insert(*g, now.saturating_add(self.cfg.cooldown_ms));
+            self.hot_streak.remove(g);
+            self.alone_streak.remove(g);
+        }
+    }
+
+    /// B5, then B3. Hot means: for `hot_rounds` rounds in a row, a group's
+    /// load above `hot_pct` of the average (B3) or its hottest vshard at
+    /// `dedicate_load` or more (B5).
+    fn hot_move(&mut self, s: &Snapshot, now: u64) -> Option<Decision> {
+        let led: Vec<(GroupId, &GroupView)> = s.groups.iter().filter(|(_, g)| g.leader.is_some() && g.vshards > 0).map(|(id, g)| (*id, g)).collect();
+        let (count, sum) = (led.len() as u128, led.iter().map(|(_, g)| u128::from(g.load)).sum::<u128>());
+        for (id, g) in &led {
+            let above = sum > 0 && u128::from(g.load) * 100 * count > u128::from(self.cfg.hot_pct) * sum;
+            bump(&mut self.hot_streak, *id, above);
+            let top = g.hot.first().map_or(0, |h| h.1);
+            bump(&mut self.alone_streak, *id, self.cfg.dedicate_load > 0 && top >= self.cfg.dedicate_load && g.vshards >= 2);
+        }
+        let rounds = self.cfg.hot_rounds.max(1);
+        let free: BTreeSet<GroupId> = led.iter().map(|(id, _)| *id).filter(|id| !s.moving.contains(id) && !self.cooling(*id, now)).collect();
+        let ready = |streaks: &BTreeMap<GroupId, u32>, id: &GroupId| free.contains(id) && streaks.get(id).is_some_and(|c| *c >= rounds);
+
+        // B5 first: moving a vshard that carries the load would only move
+        // the hot spot to another group.
+        let dedicate = led
+            .iter()
+            .filter(|(id, _)| ready(&self.alone_streak, id))
+            .filter_map(|(id, g)| g.hot.first().map(|&(v, load)| (Reverse(load), *id, v)))
+            .min();
+        if let Some((_, from, vshard)) = dedicate {
+            self.settle(&[from], now);
+            return Some(Decision::Dedicate { vshard, from });
+        }
+        // No cooldown after a size move: an oversized group gives one
+        // vshard per round until it fits (statuses show each move's effect
+        // by the next round), and a move never makes a group oversized.
+        if let Some(d) = self.size_move(s, &led, &free) {
+            return Some(d);
+        }
+
+        let mut hot: Vec<(GroupId, &GroupView)> = led.iter().filter(|(id, g)| g.vshards >= 2 && ready(&self.hot_streak, id)).copied().collect();
+        hot.sort_by_key(|(id, g)| (Reverse(g.load), *id));
+        for (from, g) in hot {
+            let Some(&(vshard, v_load)) = g.hot.first().filter(|(_, l)| *l > 0) else { continue };
+            // A group with one vshard is dedicated (or left empty for a
+            // dedicated vshard): never a target.
+            // Never past the state limit (it would only move back).
+            let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
+            let share = g.state_bytes / g.vshards as u64;
+            let room = |tg: &GroupView| limit == 0 || tg.state_bytes.saturating_add(share) <= limit;
+            let target = led.iter().filter(|(t, tg)| *t != from && tg.vshards >= 2 && free.contains(t) && room(tg)).min_by_key(|(t, tg)| (tg.load, *t));
+            let Some(&(to, tg)) = target else { continue };
+            // Only if the target stays below what the source keeps, or the
+            // vshard would come back next time.
+            if u64::from(tg.load) + u64::from(v_load) >= u64::from(g.load).saturating_sub(u64::from(v_load)) {
+                continue;
+            }
+            self.settle(&[from, to], now);
+            return Some(Decision::Move { vshard, from, to });
+        }
+        None
+    }
+
+    /// The state limit: the largest group over
+    /// `max_group_state_mib` gives one vshard (its lowest that is not among
+    /// its hottest, so the move's delta stays small) to the group with the
+    /// least state that stays under the limit with it; with none, to a new
+    /// group (`Split`). Groups dedicated to a hot vshard (B5) take none, and
+    /// a group with one vshard cannot split (a vshard over the limit stays).
+    fn size_move(&self, s: &Snapshot, led: &[(GroupId, &GroupView)], free: &BTreeSet<GroupId>) -> Option<Decision> {
+        let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
+        if limit == 0 {
+            return None;
+        }
+        let dedicated = |g: &GroupView| self.cfg.dedicate_load > 0 && g.hot.first().is_some_and(|h| h.1 >= self.cfg.dedicate_load);
+        let (from, g) = led
+            .iter()
+            .filter(|(id, g)| free.contains(id) && g.state_bytes > limit && g.vshards >= 2)
+            .max_by_key(|(id, g)| (g.state_bytes, Reverse(*id)))?;
+        let hot: BTreeSet<VShardId> = g.hot.iter().map(|h| h.0).collect();
+        let vshard = g.owned.iter().find(|v| !hot.contains(v)).or(g.owned.first()).copied()?;
+        let share = g.state_bytes / g.vshards as u64;
+        let target = led
+            .iter()
+            .filter(|(t, tg)| t != from && free.contains(t) && !dedicated(tg) && !s.moving.contains(t))
+            .filter(|(_, tg)| tg.state_bytes.saturating_add(share) <= limit)
+            .min_by_key(|(t, tg)| (tg.state_bytes, *t));
+        Some(match target {
+            Some((to, _)) => Decision::Move { vshard, from: *from, to: *to },
+            None => Decision::Split { vshard, from: *from },
+        })
+    }
+
+    /// B1: hand leadership from crowded engines to caught-up voters on
+    /// emptier ones. Each transfer lowers the sum of squared leader counts
+    /// per engine plus per server, so rounds settle instead of swinging.
+    /// When no single transfer lowers it, two chained transfers may (the
+    /// second takes a leadership off the engine or server the first loaded):
+    /// a pair is made only when both fit in the round and together lower it.
+    fn balance_leaders(&mut self, s: &Snapshot, now: u64, busy: &BTreeSet<GroupId>) -> Vec<Decision> {
+        let gap = self.cfg.transfer_gap_ms;
+        if now < self.started_ms.saturating_add(gap) {
+            return vec![];
+        }
+        let mut loads = Loads::of(s);
+        let mut out = Vec::new();
+        let mut done: BTreeSet<GroupId> = BTreeSet::new();
+        while out.len() < self.cfg.transfers_per_round {
+            let moves = self.candidates(s, now, busy, &done);
+            let single = moves.iter().map(|m| (loads.delta(m), m)).filter(|(d, _)| *d < 0).min_by_key(|(d, m)| (*d, m.group, m.to));
+            let chosen = match single {
+                Some((_, m)) => vec![*m],
+                None if out.len() + 2 <= self.cfg.transfers_per_round => match best_pair(&moves, &mut loads, PAIR_TRIES_MAX) {
+                    Some((a, b)) => vec![a, b],
+                    None => break,
+                },
+                None => break,
+            };
+            for m in chosen {
+                loads.apply(&m);
+                done.insert(m.group);
+                self.last_transfer.insert(m.group, now);
+                out.push(Decision::Transfer { group: m.group, to: m.to });
+            }
+        }
+        out
+    }
+
+    /// Every transfer allowed now: a group not busy, not moved this round
+    /// or within the gap, from its leader to a caught-up, loaded voter.
+    fn candidates<'s>(&self, s: &'s Snapshot, now: u64, busy: &BTreeSet<GroupId>, done: &BTreeSet<GroupId>) -> Vec<Move<'s>> {
+        let gap = self.cfg.transfer_gap_ms;
+        let mut out = Vec::new();
+        for (id, g) in &s.groups {
+            let Some(l) = g.leader else { continue };
+            if busy.contains(id) || done.contains(id) || self.last_transfer.get(id).is_some_and(|t| now < t.saturating_add(gap)) {
+                continue;
+            }
+            let (Some(&(lead_commit, _)), Some(sl)) = (g.members.get(&l), s.servers.get(&l)) else { continue };
+            for t in g.voters.iter().copied().filter(|t| *t != l) {
+                let (Some(&(commit, loading)), Some(st)) = (g.members.get(&t), s.servers.get(&t)) else { continue };
+                if loading || commit.0.saturating_add(self.cfg.lag_max) < lead_commit.0 {
+                    continue;
+                }
+                out.push(Move { group: *id, from: l, to: t, from_server: sl.as_str(), to_server: st.as_str() });
+            }
+        }
+        out
+    }
+}
+
+/// Most second steps [`best_pair`] looks at in one search: a round stays
+/// cheap however many groups there are.
+const PAIR_TRIES_MAX: usize = 1 << 16;
+
+/// One leadership transfer the planner may make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Move<'a> {
+    group: GroupId,
+    from: NodeId,
+    to: NodeId,
+    from_server: &'a str,
+    to_server: &'a str,
+}
+
+/// Leaders per engine and per server while a round plans.
+struct Loads<'a> {
+    engine: BTreeMap<NodeId, i64>,
+    server: BTreeMap<&'a str, i64>,
+}
+
+impl<'a> Loads<'a> {
+    fn of(s: &'a Snapshot) -> Self {
+        let mut engine: BTreeMap<NodeId, i64> = s.servers.keys().map(|n| (*n, 0)).collect();
+        let mut server: BTreeMap<&str, i64> = s.servers.values().map(|v| (v.as_str(), 0)).collect();
+        for g in s.groups.values() {
+            if let Some(l) = g.leader {
+                *engine.entry(l).or_insert(0) += 1;
+                if let Some(srv) = s.servers.get(&l) {
+                    *server.entry(srv.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        Self { engine, server }
+    }
+
+    /// How a transfer changes the sum of squared leader counts per engine
+    /// plus per server.
+    fn delta(&self, m: &Move<'_>) -> i64 {
+        let e = |n: NodeId| self.engine.get(&n).copied().unwrap_or(0);
+        let sv = |x: &str| self.server.get(x).copied().unwrap_or(0);
+        let mut delta = 2 * (e(m.to) - e(m.from) + 1);
+        if m.from_server != m.to_server {
+            delta += 2 * (sv(m.to_server) - sv(m.from_server) + 1);
+        }
+        delta
+    }
+
+    fn apply(&mut self, m: &Move<'a>) {
+        self.shift(m.from, m.to, m.from_server, m.to_server);
+    }
+
+    fn undo(&mut self, m: &Move<'a>) {
+        self.shift(m.to, m.from, m.to_server, m.from_server);
+    }
+
+    fn shift(&mut self, from: NodeId, to: NodeId, from_server: &'a str, to_server: &'a str) {
+        *self.engine.entry(from).or_insert(0) -= 1;
+        *self.engine.entry(to).or_insert(0) += 1;
+        *self.server.entry(from_server).or_insert(0) -= 1;
+        *self.server.entry(to_server).or_insert(0) += 1;
+    }
+}
+
+/// The two chained transfers (of two groups) that together lower the
+/// leader spread most, if any pair lowers it: the second moves a leadership
+/// off the engine or server the first one loaded. At most `max_tries` second
+/// steps are looked at; `loads` is left as it was.
+fn best_pair<'a>(moves: &[Move<'a>], loads: &mut Loads<'a>, max_tries: usize) -> Option<(Move<'a>, Move<'a>)> {
+    let mut best: Option<(i64, Move<'a>, Move<'a>)> = None;
+    let mut tries = 0;
+    for a in moves {
+        let first = loads.delta(a);
+        loads.apply(a);
+        for b in moves.iter().filter(|b| b.group != a.group && (b.from == a.to || b.from_server == a.to_server)) {
+            tries += 1;
+            if tries > max_tries {
+                break;
+            }
+            let total = first + loads.delta(b);
+            if total < 0 && best.as_ref().is_none_or(|(d, x, y)| pair_key(total, a, b) < pair_key(*d, x, y)) {
+                best = Some((total, *a, *b));
+            }
+        }
+        loads.undo(a);
+        if tries > max_tries {
+            break;
+        }
+    }
+    best.map(|(_, a, b)| (a, b))
+}
+
+/// Order of pairs: the lowest total, then by group and target (a round's
+/// choice never depends on map order).
+fn pair_key(total: i64, a: &Move<'_>, b: &Move<'_>) -> (i64, GroupId, NodeId, GroupId, NodeId) {
+    (total, a.group, a.to, b.group, b.to)
+}
+
+/// Create `count` groups with evenly placed voters (B2) and no learners;
+/// returns their ids. Group ids continue after the highest in the view.
+pub async fn create_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, count: usize, deadline: Instant) -> Result<Vec<GroupId>, String> {
+    let peers: BTreeMap<NodeId, String> = view.peers.iter().filter(|(n, _)| view.helpers.contains_key(n)).map(|(n, a)| (*n, a.clone())).collect();
+    let servers = servers_of(&peers);
+    let mut slots = slots_of(view);
+    let mut pairs = pairs_of(view);
+    let mut next = view.groups.keys().next_back().map_or(1, |g| g.0.saturating_add(1));
+    let mut made = Vec::with_capacity(count);
+    for _ in 0..count {
+        let voters = place_voters(&servers, &slots, &pairs, VOTERS).ok_or_else(|| format!("fewer than {VOTERS} engines with helpers"))?;
+        add_pairs(&mut pairs, &voters);
+        let g = GroupId(next);
+        next = next.checked_add(1).ok_or("group ids exhausted")?;
+        let m = GroupMembers { voters, learners: vec![] };
+        if !mover.map.cas(&mover.keys.group_key(g), None, &group_value(&m)).await.map_err(|e| e.to_string())? {
+            return Err(format!("group {} was created meanwhile; try again", g.0));
+        }
+        start_group(mover, g, &m, deadline).await?;
+        for v in &m.voters {
+            *slots.entry(*v).or_insert(0) += 1;
+        }
+        made.push(g);
+    }
+    Ok(made)
+}
+
+/// Start a recorded group on its voters (repeatable).
+async fn start_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
+    let create = Admin::CreateGroup { group: g, voters: m.voters.clone(), learners: m.learners.clone() };
+    cluster::step_each(&mover.cluster, &m.voters, &create, deadline).await
+}
+
+/// Change a group's members: join the added voters, commit the change in
+/// Raft, then record it in etcd. Raft decides; etcd only follows. A failure
+/// between the two leaves them different (an operator case): the
+/// error says so and to run the same change again, which is idempotent
+/// (joins and a change already in effect answer done).
+pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
+    let old = mover.cluster.voters(g);
+    let added: Vec<NodeId> = m.voters.iter().copied().filter(|n| !old.contains(n)).collect();
+    cluster::step_each(&mover.cluster, &added, &Admin::JoinGroup { group: g }, deadline).await?;
+    let change = Admin::ChangeMembers { group: g, voters: m.voters.clone(), learners: m.learners.clone() };
+    cluster::step(&mover.cluster, g, &change, deadline).await?;
+    mover.map.put(&mover.keys.group_key(g), &group_value(m)).await.map_err(|e| {
+        format!(
+            "ALARM: group {}'s members changed in Raft but etcd was not updated ({e}); routing uses the old members until you run the same change again",
+            g.0
+        )
+    })
+}
+
+/// B5: move `v` into a group of its own. A group of the view that owns no
+/// vshard (left by an earlier attempt) is started again and reused if every
+/// voter's helper is registered and the start works; otherwise a new group
+/// is created on the emptiest engines. An empty group that cannot start (a
+/// voter is gone) is skipped, so it never blocks B5. Group ids are
+/// recorded before their start (`create_groups`) so an id is never given
+/// twice: an engine answers `CreateGroup` of a group it has as done.
+pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, deadline: Instant) -> Result<GroupId, String> {
+    let from = view.group_of(v).ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
+    let mut owned: BTreeMap<GroupId, usize> = BTreeMap::new();
+    for (g, _) in view.map.values() {
+        *owned.entry(*g).or_insert(0) += 1;
+    }
+    if owned.get(&from).copied().unwrap_or(0) < 2 {
+        return Err(format!("vshard {} is already alone in group {}", v.0, from.0));
+    }
+    let live = |m: &GroupMembers| !m.voters.is_empty() && m.voters.iter().all(|n| view.helpers.contains_key(n));
+    let mut to = None;
+    for (g, m) in view.groups.iter().filter(|(g, m)| !owned.contains_key(*g) && live(m)) {
+        match start_group(mover, *g, m, deadline).await {
+            Ok(()) => {
+                to = Some(*g);
+                break;
+            }
+            Err(e) => eprintln!("planner: empty group {} does not start ({e}); skipped", g.0),
+        }
+    }
+    let to = match to {
+        Some(g) => g,
+        None => create_groups(mover, view, 1, deadline).await?.first().copied().ok_or("no group created")?,
+    };
+    match mover.move_vshard(v, to).await? {
+        Outcome::Moved(_) => Ok(to),
+        Outcome::Aborted(_) => Err(format!("move of vshard {} to group {} aborted; the empty group is reused next time", v.0, to.0)),
+    }
+}
+
+/// Reads the cluster, plans and acts; one per DC holds the lock.
+pub struct Driver<C, K> {
+    /// The DC's engines and etcd.
+    pub mover: Mover<C, K>,
+    /// The DC's etcd view (map, groups, addresses).
+    pub view: watch::Receiver<Arc<ClusterView>>,
+    /// This lock holder's id (the helper's node; the admin tool uses 0).
+    pub me: NodeId,
+    /// Wait out one cooldown and one transfer gap after taking the lock
+    /// (the previous holder's history is unknown). `balance --once` turns
+    /// it off: an operator asked for this round.
+    pub wait_on_takeover: bool,
+    /// Unix ms when the lock is renewed during a round ([`now_ms`]; tests
+    /// fix it).
+    pub clock: fn() -> u64,
+    cfg: PlannerConfig,
+    planner: Planner,
+    held: bool,
+}
+
+impl<C: Cluster, K: Coord> Driver<C, K> {
+    /// A driver that has not taken the lock yet.
+    pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
+        let planner = Planner::new(cfg.clone(), 0);
+        Self { mover, view, me, wait_on_takeover: true, clock: now_ms, cfg, planner, held: false }
+    }
+
+    /// Take or renew the planner lock until `now_ms` plus its TTL. False if
+    /// another planner holds it; then this one no longer does.
+    async fn hold_lock(&mut self, now_ms: u64) -> Result<bool, String> {
+        let current = self.mover.map.get(self.mover.keys.planner_lock()).await.map_err(|e| e.to_string())?;
+        let won = match take_lock(current.as_deref(), self.me, now_ms, self.cfg.lock_ttl_ms) {
+            Some(v) => self.mover.map.cas(self.mover.keys.planner_lock(), current.as_deref(), &v).await.map_err(|e| e.to_string())?,
+            None => false,
+        };
+        if !won {
+            self.held = false;
+        }
+        Ok(won)
+    }
+
+    /// One round at `now_ms` (unix ms). Returns a line per action taken;
+    /// nothing when another planner holds the lock.
+    pub async fn round(&mut self, now_ms: u64) -> Result<Vec<String>, String> {
+        let mut log = Vec::new();
+        if !self.hold_lock(now_ms).await? {
+            return Ok(log);
+        }
+        if !self.held {
+            // Taking over: finish or abort what a previous planner left
+            // (safe even if it still runs: one map swap wins).
+            self.held = true;
+            self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
+            for (unit, r) in self.mover.recover().await {
+                log.push(format!("recovered {unit:?}: {r:?}"));
+            }
+        }
+        let view = self.view.borrow().clone();
+        let mut statuses = Vec::new();
+        for node in self.mover.cluster.nodes() {
+            // An engine that does not answer is left out of this round.
+            if let Ok(list) = self.mover.cluster.status_of(node).await {
+                statuses.push((node, list));
+            }
+        }
+        let snap = snapshot(&view, &statuses, self.moving().await?);
+        let (transfers, moves): (Vec<Decision>, Vec<Decision>) =
+            self.planner.round(&snap, now_ms).into_iter().partition(|d| matches!(d, Decision::Transfer { .. }));
+        // Transfers first: quick, and none touches a group of the move.
+        for d in transfers.into_iter().chain(moves) {
+            // Renewed before each action: a round of long moves never
+            // outlasts the lock, so no second planner takes over and
+            // resolves a move while this one still runs it.
+            match self.hold_lock((self.clock)()).await {
+                Ok(true) => {}
+                other => {
+                    self.held = false;
+                    log.push(format!("planner lock not renewed ({other:?}); round stopped"));
+                    break;
+                }
+            }
+            let r = self.execute(&d, &view).await;
+            log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
+        }
+        Ok(log)
+    }
+
+    async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
+        let deadline = Instant::now() + self.mover.step_timeout;
+        match d {
+            Decision::Transfer { group, to } => {
+                cluster::step(&self.mover.cluster, *group, &Admin::TransferLeader { group: *group, to: *to }, deadline).await.map(|()| "done".into())
+            }
+            Decision::Move { vshard, to, .. } => self.mover.move_vshard(*vshard, *to).await.map(|o| format!("{o:?}")),
+            Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("now alone in group {}", g.0)),
+            // An empty group, or a new one, as for B5; it then has room.
+            Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("moved to group {}", g.0)),
+        }
+    }
+
+    /// Groups named by a recorded move (either side).
+    async fn moving(&self) -> Result<BTreeSet<GroupId>, String> {
+        let intents = self.mover.map.get_prefix(self.mover.keys.moves_prefix()).await.map_err(|e| e.to_string())?;
+        Ok(intents.iter().filter_map(|(k, v)| self.mover.keys.parse_intent(k, v)).flat_map(|i| [i.from, i.to]).collect())
+    }
+}
+
+/// Unix time in ms.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Run rounds forever, every `interval_ms`, logging what was done.
+pub async fn run<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
+    let every = Duration::from_millis(driver.cfg.interval_ms.max(1_000));
+    loop {
+        match driver.round(now_ms()).await {
+            Ok(lines) => {
+                for l in lines {
+                    eprintln!("planner: {l}");
+                }
+            }
+            Err(e) => eprintln!("planner: round failed: {e}"),
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::fake::FakeCluster;
+    use crate::coord::MemCoord;
+    use crate::store::lock;
+    use plinth_directory::keys::{map_value, parse_group_value, EtcdKeys};
+    use plinth_core::{DcId, MapEpoch};
+
+    fn cfg() -> PlannerConfig {
+        PlannerConfig { hot_rounds: 2, cooldown_ms: 1_000, transfer_gap_ms: 100, dedicate_load: 0, ..PlannerConfig::default() }
+    }
+
+    /// Engines 1..=n on `hosts` hosts (engine e on host (e-1) % hosts).
+    fn servers(n: u64, hosts: u64) -> BTreeMap<NodeId, String> {
+        let peers: BTreeMap<NodeId, String> = (1..=n).map(|e| (NodeId(e), format!("127.0.0.{}:{}", (e - 1) % hosts, 8000 + e))).collect();
+        servers_of(&peers)
+    }
+
+    fn status(g: u32, role: Role, term: u64, commit: u64) -> GroupStatus {
+        GroupStatus {
+            group: GroupId(g),
+            role,
+            term,
+            commit: LogIndex(commit),
+            applied: LogIndex(commit),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        }
+    }
+
+    /// A group led by `leader`, all voters caught up at commit 5000.
+    fn group(voters: &[u64], leader: u64, load: u32, hot: &[(u16, u32)], vshards: usize) -> GroupView {
+        GroupView {
+            voters: voters.iter().map(|v| NodeId(*v)).collect(),
+            leader: Some(NodeId(leader)),
+            members: voters.iter().map(|v| (NodeId(*v), (LogIndex(5_000), false))).collect(),
+            load,
+            hot: hot.iter().map(|(v, l)| (VShardId(*v), *l)).collect(),
+            vshards,
+            state_bytes: 0,
+            owned: (0..vshards.min(OWNED_LISTED) as u16).map(VShardId).collect(),
+        }
+    }
+
+    /// `group` holding `mib` MiB of state.
+    fn sized(voters: &[u64], leader: u64, hot: &[(u16, u32)], vshards: usize, mib: u64) -> GroupView {
+        GroupView { state_bytes: mib << 20, ..group(voters, leader, 10, hot, vshards) }
+    }
+
+    fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
+        let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
+        Snapshot { servers: servers(n, hosts), groups: groups.into_iter().enumerate().map(|(i, g)| (GroupId(i as u32 + 1), g)).collect(), moving: BTreeSet::new() }
+    }
+
+    fn transfers(d: &[Decision]) -> Vec<(u32, u64)> {
+        d.iter().filter_map(|d| if let Decision::Transfer { group, to } = d { Some((group.0, to.0)) } else { None }).collect()
+    }
+
+    #[test]
+    fn servers_are_hosts_unless_too_few() {
+        let s = servers(6, 3);
+        assert_eq!(s[&NodeId(1)], "127.0.0.0");
+        assert_eq!(s[&NodeId(4)], "127.0.0.0");
+        assert_eq!(s[&NodeId(6)], "127.0.0.2");
+        let one_key = servers(4, 1);
+        assert_eq!(one_key[&NodeId(2)], "node2", "every engine its own server");
+        let v6 = servers_of(&BTreeMap::from([(NodeId(1), "[::1]:1".to_string()), (NodeId(2), "[::2]:1".into()), (NodeId(3), "h3".into())]));
+        assert_eq!(v6[&NodeId(1)], "[::1]");
+        assert_eq!(v6[&NodeId(3)], "h3");
+    }
+
+    #[test]
+    fn voters_are_even_per_engine_and_on_distinct_servers() {
+        // B2: 4 groups per engine on 3 servers x 8 engines.
+        let s = servers(24, 3);
+        let mut slots = BTreeMap::new();
+        let mut pairs = BTreeMap::new();
+        for _ in 0..96 {
+            let v = place_voters(&s, &slots, &pairs, VOTERS).unwrap();
+            add_pairs(&mut pairs, &v);
+            let hosts: BTreeSet<&String> = v.iter().map(|e| &s[e]).collect();
+            assert_eq!(hosts.len(), 3, "{v:?}");
+            for e in v {
+                *slots.entry(e).or_insert(0) += 1;
+            }
+        }
+        assert!(s.keys().all(|e| slots.get(e) == Some(&12)), "{slots:?}");
+        // One key: distinct engines; too few engines: none.
+        let one = servers(4, 1);
+        let v = place_voters(&one, &BTreeMap::from([(NodeId(1), 5)]), &BTreeMap::new(), 3).unwrap();
+        assert_eq!(v, vec![NodeId(2), NodeId(3), NodeId(4)]);
+        assert_eq!(place_voters(&servers(2, 1), &BTreeMap::new(), &BTreeMap::new(), 3), None);
+        // Fewer servers than voters: reuse a server, still distinct engines.
+        let two: BTreeMap<NodeId, String> = (1..=4).map(|e| (NodeId(e), format!("h{}", e % 2))).collect();
+        let v = place_voters(&two, &BTreeMap::new(), &BTreeMap::new(), 3).unwrap();
+        assert_eq!(v.iter().collect::<BTreeSet<_>>().len(), 3);
+    }
+
+    /// new groups spread over engine pairs, so a
+    /// dead engine's groups fail over to many survivors (which load them in
+    /// parallel), not to the same two. Slot order alone gave 9 engines the
+    /// groups {1,2,3}, {4,5,6}, {7,8,9} over and over: two survivors each.
+    #[test]
+    fn voters_spread_over_engine_pairs() {
+        let s = servers(9, 9);
+        let (mut slots, mut pairs) = (BTreeMap::new(), BTreeMap::new());
+        for _ in 0..12 {
+            let v = place_voters(&s, &slots, &pairs, VOTERS).unwrap();
+            add_pairs(&mut pairs, &v);
+            for e in v {
+                *slots.entry(e).or_insert(0) += 1;
+            }
+        }
+        assert!(s.keys().all(|e| slots.get(e) == Some(&4)), "still even: {slots:?}");
+        for e in s.keys() {
+            let partners = pairs.keys().filter(|(a, b)| a == e || b == e).count();
+            assert!(partners >= 6, "engine {e:?} shares groups with only {partners} others: {pairs:?}");
+        }
+        assert!(pairs.values().all(|n| *n <= 2), "{pairs:?}");
+        // `pairs_of` counts the view's groups the same way.
+        let mut view = ClusterView::default();
+        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(3), NodeId(1), NodeId(2)], learners: vec![] });
+        view.groups.insert(GroupId(2), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![] });
+        let p = pairs_of(&view);
+        assert_eq!(p.get(&(NodeId(1), NodeId(2))), Some(&2));
+        assert_eq!(p.get(&(NodeId(1), NodeId(3))), Some(&1));
+        assert_eq!(p.len(), 5);
+    }
+
+    #[test]
+    fn snapshot_reads_leaders_members_and_vshards() {
+        let mut view = ClusterView::default();
+        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] });
+        for v in 0..3u16 {
+            view.map.insert(VShardId(v), (GroupId(1), MapEpoch(1)));
+        }
+        for n in 1..=3 {
+            view.peers.insert(NodeId(n), format!("h{n}:1"));
+            view.helpers.insert(NodeId(n), format!("h{n}:2"));
+        }
+        view.peers.insert(NodeId(9), "h9:1".into()); // no helper: not an engine we can use
+        let mut stale = status(1, Role::Leader, 3, 50);
+        stale.load = 1;
+        let mut fresh = status(1, Role::Leader, 4, 90);
+        fresh.load = 7;
+        fresh.hot = vec![(VShardId(2), 5)];
+        fresh.state_bytes = 99;
+        let statuses = vec![
+            (NodeId(1), vec![stale, status(8, Role::Learner, 1, 1)]),
+            (NodeId(2), vec![fresh]),
+            (NodeId(3), vec![GroupStatus { loading: true, ..status(1, Role::Keeper, 4, 80) }]),
+        ];
+        let s = snapshot(&view, &statuses, BTreeSet::from([GroupId(5)]));
+        let g = &s.groups[&GroupId(1)];
+        assert_eq!(g.leader, Some(NodeId(2)), "highest term wins");
+        assert_eq!((g.load, g.vshards), (7, 3));
+        assert_eq!(g.hot, vec![(VShardId(2), 5)]);
+        assert_eq!((g.state_bytes, g.owned.clone()), (99, vec![VShardId(0), VShardId(1), VShardId(2)]));
+        assert_eq!(g.members[&NodeId(3)], (LogIndex(80), true));
+        assert_eq!(s.groups.len(), 1, "other DCs' groups are ignored");
+        assert_eq!(s.servers.len(), 3);
+        assert!(s.moving.contains(&GroupId(5)));
+    }
+
+    #[test]
+    fn lock_is_taken_when_free_expired_or_ours() {
+        let me = NodeId(2);
+        assert_eq!(take_lock(None, me, 10, 5), Some("2 15".into()));
+        assert_eq!(take_lock(Some("3 20"), me, 10, 5), None, "held by another");
+        assert_eq!(take_lock(Some("3 20"), me, 20, 5), Some("2 25".into()), "expired");
+        assert_eq!(take_lock(Some("2 20"), me, 10, 5), Some("2 15".into()), "renewal");
+        assert_eq!(take_lock(Some("junk"), me, 10, 5), Some("2 15".into()));
+    }
+
+    #[test]
+    fn leaders_spread_over_engines_and_servers() {
+        // Three groups, all led by engine 1; voters 1,2,3 on 3 hosts.
+        let g = |l| group(&[1, 2, 3], l, 0, &[], 2);
+        let s = snap(vec![g(1), g(1), g(1)], 3);
+        let mut p = Planner::new(cfg(), 0);
+        assert!(p.round(&s, 50).is_empty(), "a new planner waits one transfer gap");
+        let d = p.round(&s, 100);
+        assert_eq!(transfers(&d), vec![(1, 2), (2, 3)]);
+        // Balanced: nothing more, and no swinging back.
+        let s = snap(vec![g(2), g(3), g(1)], 3);
+        assert!(p.round(&s, 1_000).is_empty());
+        // Spread of 1 (two leaders on 1 engine, one empty voter engine): no move.
+        let s = snap(vec![g(1), g(1), g(2), g(2), g(3)], 3);
+        assert!(p.round(&s, 2_000).is_empty());
+    }
+
+    #[test]
+    fn transfers_respect_rate_moves_lag_and_round_limit() {
+        let g = |l| group(&[1, 2, 3], l, 0, &[], 2);
+        let mut p = Planner::new(PlannerConfig { transfers_per_round: 1, ..cfg() }, 0);
+        let mut s = snap(vec![g(1), g(1), g(1)], 3);
+        assert_eq!(transfers(&p.round(&s, 100)), vec![(1, 2)], "one per round");
+        // Group 1 again within the gap: no; group 2 is free.
+        s.groups.get_mut(&GroupId(1)).unwrap().leader = Some(NodeId(1));
+        assert_eq!(transfers(&p.round(&s, 150)), vec![(2, 2)]);
+        // A group in a move is never touched; lagging or loading voters never lead.
+        let mut p = Planner::new(cfg(), 0);
+        let mut s = snap(vec![g(1), g(1), g(1)], 3);
+        s.moving.insert(GroupId(1));
+        for gr in [GroupId(2), GroupId(3)] {
+            let gv = s.groups.get_mut(&gr).unwrap();
+            gv.members.insert(NodeId(2), (LogIndex(5_000 - 1_001), false));
+            gv.members.insert(NodeId(3), (LogIndex(5_000), true));
+        }
+        assert!(transfers(&p.round(&s, 100)).is_empty(), "{:?}", s);
+        // Exactly lag_max behind is still caught up.
+        s.groups.get_mut(&GroupId(2)).unwrap().members.insert(NodeId(2), (LogIndex(5_000 - 1_000), false));
+        assert_eq!(transfers(&p.round(&s, 200)), vec![(2, 2)]);
+    }
+
+    /// Leaders per engine after `d`'s transfers are applied to `s`.
+    fn leaders_after(s: &Snapshot, d: &[Decision]) -> BTreeMap<NodeId, usize> {
+        let mut leader: BTreeMap<GroupId, NodeId> = s.groups.iter().filter_map(|(id, g)| g.leader.map(|l| (*id, l))).collect();
+        for (g, to) in transfers(d) {
+            leader.insert(GroupId(g), NodeId(to));
+        }
+        let mut per: BTreeMap<NodeId, usize> = s.servers.keys().map(|n| (*n, 0)).collect();
+        for l in leader.values() {
+            *per.entry(*l).or_insert(0) += 1;
+        }
+        per
+    }
+
+    /// Example 1: every single transfer raises the spread; engine 1
+    /// leads two groups and engine 4 none.
+    fn engine_plateau() -> Snapshot {
+        let g = |voters: &[u64], l| group(voters, l, 0, &[], 2);
+        snap(vec![g(&[1, 2, 3], 1), g(&[1, 2, 3], 1), g(&[2, 4, 6], 2), g(&[3, 5, 4], 3), g(&[6, 4, 2], 6), g(&[5, 1, 3], 5)], 3)
+    }
+
+    #[test]
+    fn two_chained_transfers_leave_an_engine_plateau() {
+        let s = engine_plateau();
+        let mut p = Planner::new(cfg(), 0);
+        let d = p.round(&s, 100);
+        assert_eq!(transfers(&d), vec![(1, 2), (3, 4)], "1->2, then 2's other leadership to the idle 4");
+        assert!(leaders_after(&s, &d).values().all(|n| *n == 1), "{:?}", leaders_after(&s, &d));
+        // No room for both steps in the round: no half of a pair.
+        let mut one = Planner::new(PlannerConfig { transfers_per_round: 1, ..cfg() }, 0);
+        assert!(one.round(&s, 100).is_empty());
+    }
+
+    #[test]
+    fn a_pair_whose_second_step_did_not_happen_is_finished_not_undone() {
+        let s = engine_plateau();
+        let mut p = Planner::new(cfg(), 0);
+        assert_eq!(transfers(&p.round(&s, 100)), vec![(1, 2), (3, 4)]);
+        // Only the first transfer took effect.
+        let mut half = s.clone();
+        half.groups.get_mut(&GroupId(1)).unwrap().leader = Some(NodeId(2));
+        // After the gap the second step is the best single transfer; handing
+        // group 1 back (also lower than now) is not chosen.
+        assert_eq!(transfers(&p.round(&half, 200)), vec![(3, 4)]);
+    }
+
+    #[test]
+    fn two_chained_transfers_leave_a_server_plateau() {
+        // Example 2: server 0 (engines 1, 4, 7, 10) leads 4 of 9 groups,
+        // server 2 (3, 6, 9) only 2; every single transfer keeps the spread.
+        let g = |voters: &[u64], l| group(voters, l, 0, &[], 2);
+        let s = snap(
+            vec![
+                g(&[1, 2, 3], 1),
+                g(&[4, 8, 6], 4),
+                g(&[7, 11, 3], 7),
+                g(&[10, 5, 3], 10),
+                g(&[2, 1, 6], 2),
+                g(&[8, 4, 9], 8),
+                g(&[11, 1, 6], 11),
+                g(&[3, 1, 2], 3),
+                g(&[6, 4, 11], 6),
+            ],
+            3,
+        );
+        let mut p = Planner::new(cfg(), 0);
+        let d = p.round(&s, 100);
+        assert_eq!(d.len(), 2, "{d:?}");
+        let per_engine = leaders_after(&s, &d);
+        assert!(per_engine.values().all(|n| *n <= 1), "{per_engine:?}");
+        let mut per_server: BTreeMap<&String, usize> = BTreeMap::new();
+        for (e, n) in &per_engine {
+            *per_server.entry(&s.servers[e]).or_insert(0) += n;
+        }
+        assert!(per_server.values().all(|n| *n == 3), "{per_server:?}");
+    }
+
+    #[test]
+    fn the_pair_search_is_bounded() {
+        let s = engine_plateau();
+        let p = Planner::new(cfg(), 0);
+        let moves = p.candidates(&s, 100, &BTreeSet::new(), &BTreeSet::new());
+        let mut loads = Loads::of(&s);
+        let before = (loads.engine.clone(), loads.server.clone());
+        assert!(best_pair(&moves, &mut loads, PAIR_TRIES_MAX).is_some());
+        assert_eq!((loads.engine.clone(), loads.server.clone()), before, "loads left as they were");
+        assert_eq!(best_pair(&moves, &mut loads, 0), None, "no tries left: no pair");
+        assert_eq!((loads.engine, loads.server), before);
+    }
+
+    #[test]
+    fn hot_group_moves_its_hottest_vshard_after_n_rounds_once() {
+        // Group 1 at 900, groups 2 and 3 at 100 and 50: average 350, hot at 700.
+        let s = snap(
+            vec![group(&[1, 2, 3], 1, 900, &[(7, 300), (8, 200)], 4), group(&[1, 2, 3], 2, 100, &[], 4), group(&[1, 2, 3], 3, 50, &[], 4)],
+            3,
+        );
+        let mut p = Planner::new(PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() }, 0);
+        assert!(p.round(&s, 500).is_empty(), "takeover cooldown (hot round 1)");
+        assert_eq!(p.round(&s, 1_000), vec![Decision::Move { vshard: VShardId(7), from: GroupId(1), to: GroupId(3) }]);
+        // The streak starts again after a move.
+        assert!(p.round(&s, 2_000).is_empty(), "hot round 1 again");
+        assert_eq!(p.round(&s, 2_100).len(), 1);
+        // Hot in every round: the cooldown alone holds the next move back.
+        let mut p = Planner::new(PlannerConfig { transfer_gap_ms: u64::MAX, hot_rounds: 1, ..cfg() }, 0);
+        assert_eq!(p.round(&s, 1_000).len(), 1);
+        assert!(p.round(&s, 1_500).is_empty(), "cooldown");
+        assert_eq!(p.round(&s, 2_000).len(), 1);
+        // A recorded move blocks the source.
+        let mut p = Planner::new(PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() }, 0);
+        let mut busy = s.clone();
+        busy.moving.insert(GroupId(1));
+        for t in [1_000, 1_100, 1_200] {
+            assert!(p.round(&busy, t).is_empty());
+        }
+    }
+
+    #[test]
+    fn hot_moves_skip_dedicated_targets_and_ping_pong() {
+        let no_transfers = PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() };
+        // The only cold group owns one vshard (dedicated): no target.
+        let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 300)], 4), group(&[1, 2, 3], 2, 10, &[], 1), group(&[1, 2, 3], 3, 400, &[], 2)], 3);
+        let mut p = Planner::new(no_transfers.clone(), 0);
+        let rounds: Vec<_> = [1_000, 1_100].iter().map(|t| p.round(&s, *t)).collect();
+        assert!(rounds[1].is_empty(), "900-300 = 600 kept, target 400+300 = 700: would come back");
+        // The vshard is the whole load: moving it changes nothing.
+        let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 800)], 4), group(&[1, 2, 3], 2, 10, &[], 3), group(&[1, 2, 3], 3, 10, &[], 3)], 3);
+        let mut p = Planner::new(no_transfers, 0);
+        p.round(&s, 1_000);
+        assert!(p.round(&s, 1_100).is_empty());
+    }
+
+    /// the largest group over the state limit
+    /// gives its lowest vshard that is not hot to the group with the least
+    /// state that stays under the limit; every round until it fits (no
+    /// cooldown). Not to a dedicated group, nor past the limit.
+    #[test]
+    fn an_oversized_group_gives_a_vshard_to_a_group_with_room() {
+        let c = PlannerConfig { dedicate_load: 500, transfer_gap_ms: u64::MAX, max_group_state_mib: 512, ..cfg() };
+        // Group 1: 800 MiB over 4 vshards (200 each), vshard 0 hot.
+        // Group 2: 400 (400 + 200 > 512, no room); group 3: 100 (room);
+        // group 4: 50 but dedicated to a hot vshard.
+        let s = snap(
+            vec![
+                sized(&[1, 2, 3], 1, &[(0, 50)], 4, 800),
+                sized(&[1, 2, 3], 2, &[], 4, 400),
+                sized(&[1, 2, 3], 3, &[], 4, 100),
+                sized(&[1, 2, 3], 1, &[(9, 600)], 1, 50),
+            ],
+            3,
+        );
+        let mut p = Planner::new(c.clone(), 0);
+        let want = vec![Decision::Move { vshard: VShardId(1), from: GroupId(1), to: GroupId(3) }];
+        assert_eq!(p.round(&s, 1_000), want);
+        assert_eq!(p.round(&s, 1_100), want, "no cooldown: again until it fits");
+        // At the limit: nothing. Off: nothing. One vshard: cannot split.
+        let fits = snap(vec![sized(&[1, 2, 3], 1, &[], 4, 512), sized(&[1, 2, 3], 2, &[], 4, 0)], 3);
+        assert!(Planner::new(c.clone(), 0).round(&fits, 1_000).is_empty());
+        let off = PlannerConfig { max_group_state_mib: 0, ..c.clone() };
+        assert!(Planner::new(off, 0).round(&s, 1_000).is_empty());
+        let single = snap(vec![sized(&[1, 2, 3], 1, &[], 1, 900), sized(&[1, 2, 3], 2, &[], 4, 0)], 3);
+        assert!(Planner::new(c.clone(), 0).round(&single, 1_000).is_empty());
+        // A group in a move is neither source nor target.
+        let mut busy = s.clone();
+        busy.moving.insert(GroupId(3));
+        assert_eq!(Planner::new(c, 0).round(&busy, 1_000), vec![Decision::Split { vshard: VShardId(1), from: GroupId(1) }]);
+    }
+
+    /// With no group that has room, the vshard goes to a new group.
+    #[test]
+    fn an_oversized_group_splits_when_no_group_has_room() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, ..cfg() };
+        let s = snap(vec![sized(&[1, 2, 3], 1, &[], 2, 600), sized(&[1, 2, 3], 2, &[], 4, 500)], 3);
+        assert_eq!(Planner::new(c, 0).round(&s, 1_000), vec![Decision::Split { vshard: VShardId(0), from: GroupId(1) }]);
+    }
+
+    /// B3 never moves a hot vshard into a group it would push past the
+    /// state limit (the size rule would only move it back).
+    #[test]
+    fn hot_moves_respect_the_state_limit() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, hot_pct: 150, ..cfg() };
+        let s = snap(vec![sized(&[1, 2, 3], 1, &[(7, 300)], 4, 400), sized(&[1, 2, 3], 2, &[], 4, 450)], 3);
+        let s = Snapshot { groups: s.groups.into_iter().map(|(id, g)| (id, GroupView { load: if id.0 == 1 { 900 } else { 10 }, ..g })).collect(), ..s };
+        let mut p = Planner::new(c.clone(), 0);
+        p.round(&s, 1_000);
+        assert!(p.round(&s, 1_100).is_empty(), "450 + 100 > 512");
+        let roomy = Snapshot { groups: s.groups.iter().map(|(id, g)| (*id, GroupView { state_bytes: if id.0 == 2 { 0 } else { g.state_bytes }, ..g.clone() })).collect(), ..s.clone() };
+        let mut p = Planner::new(c, 0);
+        p.round(&roomy, 1_000);
+        assert_eq!(p.round(&roomy, 1_100), vec![Decision::Move { vshard: VShardId(7), from: GroupId(1), to: GroupId(2) }]);
+    }
+
+    #[test]
+    fn very_hot_vshard_gets_its_own_group_first() {
+        let c = PlannerConfig { dedicate_load: 500, transfer_gap_ms: u64::MAX, ..cfg() };
+        let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 600), (8, 200)], 4), group(&[1, 2, 3], 2, 100, &[], 4), group(&[1, 2, 3], 3, 50, &[], 4)], 3);
+        let mut p = Planner::new(c.clone(), 0);
+        assert!(p.round(&s, 1_000).is_empty());
+        assert_eq!(p.round(&s, 1_100), vec![Decision::Dedicate { vshard: VShardId(7), from: GroupId(1) }]);
+        // Already alone in its group: nothing to do.
+        let alone = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 900)], 1), group(&[1, 2, 3], 2, 10, &[], 4)], 3);
+        let mut p = Planner::new(c, 0);
+        for t in [1_000, 1_100, 1_200] {
+            assert!(p.round(&alone, t).is_empty());
+        }
+    }
+
+    fn view_for(c: &FakeCluster) -> ClusterView {
+        let mut view = ClusterView::default();
+        for (g, voters) in &c.voters {
+            view.groups.insert(*g, GroupMembers { voters: voters.clone(), learners: vec![] });
+        }
+        for n in 1..=4 {
+            view.peers.insert(NodeId(n), format!("h{n}:1"));
+            view.helpers.insert(NodeId(n), format!("h{n}:2"));
+        }
+        view.map.insert(VShardId(1), (GroupId(1), MapEpoch(1)));
+        view.map.insert(VShardId(2), (GroupId(1), MapEpoch(1)));
+        view
+    }
+
+    fn fake() -> FakeCluster {
+        let mut c = FakeCluster::default();
+        c.voters.insert(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(GroupId(1), NodeId(1));
+        c
+    }
+
+    /// The map holding these `(vshard, group, epoch)` entries.
+    async fn put_map<C: Cluster>(m: &Mover<C, MemCoord>, entries: &[(u16, u32, u64)]) {
+        for (v, g, e) in entries {
+            m.map.put(&m.keys.map_key(VShardId(*v)), &map_value(GroupId(*g), MapEpoch(*e))).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dedicate_creates_a_group_then_moves() {
+        let mut c = fake();
+        // The new group 2 elects node 2 (the fake needs to know its voters).
+        c.voters.insert(GroupId(2), vec![NodeId(4), NodeId(1), NodeId(2)]);
+        lock(&c.leader).insert(GroupId(2), NodeId(2));
+        let view = view_for(&fake());
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        put_map(&m, &[(1, 1, 1)]).await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(dedicate(&m, &view, VShardId(1), deadline).await, Ok(GroupId(2)));
+        let rec = m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap().unwrap();
+        let members = parse_group_value(&rec).unwrap();
+        assert!(members.voters.contains(&NodeId(4)), "the emptiest engine: {members:?}");
+        assert_eq!(m.read_table().await.unwrap().get(&VShardId(1)).copied(), Some((GroupId(2), MapEpoch(2))));
+        let creates = m.cluster.steps().iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).count();
+        assert_eq!(creates, 3);
+        // A vshard alone in its group, or unassigned: refused.
+        let mut alone = view.clone();
+        alone.map.remove(&VShardId(2));
+        assert!(dedicate(&m, &alone, VShardId(1), deadline).await.unwrap_err().contains("alone"));
+        assert!(dedicate(&m, &view, VShardId(9), deadline).await.is_err());
+    }
+
+    /// A `Split` runs as B5 does: a new group, then the move.
+    #[tokio::test]
+    async fn a_split_moves_the_vshard_to_a_new_group() {
+        let mut c = fake();
+        c.voters.insert(GroupId(2), vec![NodeId(4), NodeId(1), NodeId(2)]);
+        lock(&c.leader).insert(GroupId(2), NodeId(2));
+        let view = view_for(&fake());
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
+        let (_tx, rx) = watch::channel(Arc::new(view.clone()));
+        let d = Driver::new(m, rx, NodeId(7), cfg());
+        let r = d.execute(&Decision::Split { vshard: VShardId(1), from: GroupId(1) }, &view).await;
+        assert_eq!(r, Ok("moved to group 2".to_string()));
+        assert_eq!(d.mover.read_table().await.unwrap().get(&VShardId(1)).copied(), Some((GroupId(2), MapEpoch(2))));
+    }
+
+    #[tokio::test]
+    async fn dedicate_reuses_an_empty_group() {
+        let mut c = fake();
+        c.voters.insert(GroupId(5), vec![NodeId(2), NodeId(3), NodeId(4)]);
+        lock(&c.leader).insert(GroupId(5), NodeId(3));
+        let view = view_for(&c);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        put_map(&m, &[(2, 1, 1)]).await;
+        assert_eq!(dedicate(&m, &view, VShardId(2), Instant::now() + Duration::from_secs(1)).await, Ok(GroupId(5)));
+        assert_eq!(m.map.get(&m.keys.group_key(GroupId(6))).await.unwrap(), None, "no new group");
+    }
+
+    #[tokio::test]
+    async fn change_members_raft_first_then_etcd_and_says_when_they_differ() {
+        let mut c = fake();
+        c.voters.insert(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let members = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![] };
+        m.map.set_down(true);
+        let e = change_members(&m, GroupId(1), &members, deadline).await.unwrap_err();
+        assert!(e.starts_with("ALARM") && e.contains("run the same change again"), "{e}");
+        let change = Admin::ChangeMembers { group: GroupId(1), voters: members.voters.clone(), learners: vec![] };
+        assert_eq!(m.cluster.steps(), vec![Admin::JoinGroup { group: GroupId(1) }, change.clone()], "only node 4 joins");
+        // Run again: done, and etcd follows.
+        m.map.set_down(false);
+        change_members(&m, GroupId(1), &members, deadline).await.unwrap();
+        assert_eq!(m.map.get(&m.keys.group_key(GroupId(1))).await.unwrap(), Some(group_value(&members)));
+    }
+
+    #[tokio::test]
+    async fn dedicate_skips_an_empty_group_that_cannot_start() {
+        // An empty group left with a dead voter must not block B5.
+        let mut c = fake();
+        c.voters.insert(GroupId(5), vec![NodeId(2), NodeId(3), NodeId(9)]);
+        c.voters.insert(GroupId(6), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        let view = view_for(&c);
+        // The new group 7 (the fake finds its leader among these).
+        c.voters.insert(GroupId(7), vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+        lock(&c.leader).insert(GroupId(7), NodeId(1));
+        // Group 5's node 9 has no helper; group 6's start is refused.
+        lock(&c.refuse).push(Admin::CreateGroup { group: GroupId(6), voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] });
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        assert_eq!(dedicate(&m, &view, VShardId(2), deadline).await, Ok(GroupId(7)), "a new group");
+        let steps = m.cluster.steps();
+        assert!(!steps.iter().any(|a| matches!(a, Admin::CreateGroup { group: GroupId(5), .. })), "group 5 never tried");
+    }
+
+    #[tokio::test]
+    async fn create_groups_places_evenly_and_refuses_taken_ids() {
+        let mut c = fake();
+        for g in 2..=3 {
+            c.voters.insert(GroupId(g), vec![]);
+        }
+        let view = view_for(&fake());
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(create_groups(&m, &view, 2, deadline).await, Ok(vec![GroupId(2), GroupId(3)]));
+        let g2 = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap().unwrap()).unwrap();
+        let g3 = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(3))).await.unwrap().unwrap()).unwrap();
+        assert_eq!(g2.voters[0], NodeId(4), "engine 4 had no voter");
+        assert_ne!(g2.voters, g3.voters, "slots counted between groups");
+        // Ids recorded meanwhile are refused, not overwritten.
+        assert!(create_groups(&m, &view, 1, deadline).await.unwrap_err().contains("meanwhile"));
+        let mut small = view.clone();
+        small.helpers.retain(|n, _| n.0 <= 2);
+        assert!(create_groups(&m, &small, 1, deadline).await.is_err(), "fewer than 3 engines");
+    }
+
+    #[tokio::test]
+    async fn driver_takes_the_lock_and_transfers() {
+        let mut c = fake();
+        for g in 2..=3 {
+            c.voters.insert(GroupId(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(GroupId(g), NodeId(1));
+        }
+        // Node 1 leads all three groups.
+        for n in 1..=3 {
+            let role = if n == 1 { Role::Leader } else { Role::Keeper };
+            c.statuses.insert(NodeId(n), (1..=3).map(|g| status(g, role, 1, 100)).collect());
+        }
+        let view = view_for(&c);
+        let (_tx, rx) = plinth_directory::static_view(view);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let mut d = Driver::new(m, rx.clone(), NodeId(7), cfg());
+        assert_eq!(d.round(1_000).await, Ok(vec![]), "takeover: waits one transfer gap");
+        let mut d = Driver { wait_on_takeover: false, clock: || 1_000, ..d };
+        d.held = false;
+        let log = d.round(1_000).await.unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        let steps = d.mover.cluster.steps();
+        assert!(steps.contains(&Admin::TransferLeader { group: GroupId(1), to: NodeId(2) }), "{steps:?}");
+        assert_eq!(d.mover.map.get(d.mover.keys.planner_lock()).await.unwrap(), Some(format!("7 {}", 1_000 + cfg().lock_ttl_ms)));
+        // Another planner waits while the lock is held.
+        let other = Mover { cluster: fake(), map: d.mover.map, keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let mut d2 = Driver::new(other, rx, NodeId(8), cfg());
+        assert_eq!(d2.round(2_000).await, Ok(vec![]));
+        assert!(d2.mover.cluster.steps().is_empty());
+    }
+
+    /// The lock is renewed before each action; a round whose renewal
+    /// fails stops before its next action and no longer holds the lock.
+    #[tokio::test]
+    async fn a_round_stops_when_the_lock_is_not_renewed() {
+        let mut c = fake();
+        for g in 2..=3 {
+            c.voters.insert(GroupId(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(GroupId(g), NodeId(1));
+        }
+        for n in 1..=3 {
+            let role = if n == 1 { Role::Leader } else { Role::Keeper };
+            c.statuses.insert(NodeId(n), (1..=3).map(|g| status(g, role, 1, 100)).collect());
+        }
+        let (_tx, rx) = plinth_directory::static_view(view_for(&c));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let mut d = Driver { wait_on_takeover: false, clock: || 5_000, ..Driver::new(m, rx, NodeId(7), cfg()) };
+        // The round's own take and the renewal before the first action pass.
+        d.mover.map.fail_cas_after(2);
+        let log = d.round(1_000).await.unwrap();
+        assert_eq!(log.len(), 2, "one action, then the stop: {log:?}");
+        assert!(log[1].contains("round stopped"), "{log:?}");
+        assert_eq!(d.mover.cluster.steps().len(), 1);
+        assert!(!d.held);
+        assert_eq!(d.mover.map.get(d.mover.keys.planner_lock()).await.unwrap(), Some(format!("7 {}", 5_000 + cfg().lock_ttl_ms)), "renewed at the clock's time");
+    }
+}

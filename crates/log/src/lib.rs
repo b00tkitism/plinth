@@ -1,0 +1,671 @@
+//! Raft log storage for one member of one group.
+//!
+//! Sans-IO: every disk operation is an `Output` with a `tag::LOG` token for
+//! this group, and completes through [`RaftLog::on_input`].
+//!
+//! Layout under the data directory: `log/<group>/<first_index:020>.log`,
+//! segment files of `tune.log_segment_bytes`. A segment is a sequence of
+//! records `[u32 len][u32 crc32c(type+payload)][u8 type][payload]`:
+//! - `ENTRIES`: consecutive raft entries starting at some index; a later
+//!   record that starts at index i replaces every earlier entry >= i
+//!   (divergent tail truncation, written by Raft on followers);
+//! - `HARD_STATE`: term, vote, commit;
+//! - `SNAPSHOT`: the snapshot marker (metadata + marker bytes, see below);
+//! - `COMPACT`: entries below this index are no longer needed.
+//!
+//! Recovery reads every segment in order, stops at the first record with a
+//! bad length or CRC in the LAST segment (torn write: the tail is cut off
+//! with a truncating rewrite before new appends), and treats a bad record in
+//! any earlier segment as fatal corruption (`LogEvent::Fatal`).
+//!
+//! Snapshot marker: Raft snapshots between members carry only
+//! [`SnapshotMarker`] bytes; the actual state is a file set the helpers move
+//! through S3.
+//!
+//! RAM: the newest entries stay in RAM, within `Tune::log_ram_bytes` together
+//! with the cache of entries fetched from disk. Entries raft may still read
+//! synchronously (above `min(applied, commit)`) are never evicted. Older
+//! reads go to disk asynchronously via raft's `LogTemporarilyUnavailable` +
+//! `on_entries_fetched` path, or `read_committed`.
+//!
+//! Implementation notes:
+//! - More record types: `CONF` (conf history), `MARKER`, `BEGIN` (first
+//!   record of each segment), `APPLIED` (the RAM floor). Every new segment
+//!   starts with `BEGIN`, the hard state, the applied floor, the marker and
+//!   the conf history, so removing older segments loses nothing.
+//! - The "truncating rewrite" of a torn tail overwrites the rest of the last
+//!   segment with zeros (and syncs) before anything is appended; zero bytes
+//!   up to the end of a segment read as a clean end.
+//! - All file IO is one sequential queue of steps. Group commit falls out of
+//!   it: records persisted while a step runs are written together and share
+//!   one fdatasync. With `sync_on_commit`, one write of the open segment may
+//!   run beside its sync (see `writer.rs`).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod reads;
+mod record;
+mod recovery;
+mod ram;
+mod state;
+mod storage;
+mod writer;
+
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(fuzzing, allow(dead_code))]
+mod testkit;
+#[cfg(test)]
+mod tests;
+
+// Readers of stored bytes, for `cargo fuzz` and tests.
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
+
+use plinth_core::config::Tune;
+use plinth_core::io::{tag, Input, Output, Token};
+use plinth_core::{GroupId, LogIndex, Mono};
+use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
+use raft::GetEntriesContext;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+
+use ram::{FetchCache, RamTail};
+use reads::{ReadJob, Stash};
+use record::Record;
+use recovery::Recovery;
+use state::{Location, LogState};
+use writer::{InFlight, Segment, Step};
+
+/// Part of the budget the fetch cache may use: `budget / FETCH_SHARE`. The
+/// tail gets the rest, and at least `budget - budget / FETCH_SHARE`.
+const FETCH_SHARE: usize = 4;
+
+/// What a Raft snapshot message carries between members.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotMarker {
+    /// Log index the state snapshot covers.
+    pub index: LogIndex,
+    /// Term at that index.
+    pub term: u64,
+}
+// The configuration at `index` is kept by `RaftLog` (see `set_conf_state`)
+// and put into the raft `SnapshotMetadata`, not into the marker bytes.
+
+/// Something the node must act on.
+#[derive(Debug)]
+pub enum LogEvent {
+    /// Recovery finished; `RaftLog` now answers `raft::Storage` calls.
+    Recovered,
+    /// Everything passed to `persist` with this `number` (and all lower
+    /// numbers) is durable (synced, or written in periodic mode).
+    Persisted(u64),
+    /// Entries asked for through `raft::Storage::entries` are now in RAM;
+    /// call `RawNode::on_entries_fetched(ctx)`.
+    Fetched(GetEntriesContext),
+    /// Periodic mode: a write completed that no sync covers yet. Within
+    /// `periodic_sync_ms` the engine issues one syncfs that covers it (and
+    /// every other log's). Sent for each completed write: the engine only
+    /// sets a flag.
+    SyncWanted,
+    /// A `read_committed` finished. `entries` is empty if `from` was compacted.
+    ReadDone {
+        /// From the call.
+        request: u64,
+        /// The entries.
+        entries: Vec<Entry>,
+    },
+    /// The open of a new segment failed for want of file descriptors
+    ///: the caller closes idle cached handles; the open is tried
+    /// again at the next `tick`.
+    FdShortage,
+    /// Unrecoverable (corruption, write or sync error). The process exits.
+    Fatal(String),
+}
+
+/// Where the log is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// `start` not called yet.
+    New,
+    /// Reading segments.
+    Recovering,
+    /// Serving.
+    Ready,
+    /// A fatal error was reported; nothing more happens.
+    Failed,
+}
+
+/// One group member's log.
+pub struct RaftLog {
+    group: GroupId,
+    /// `log/<group>`.
+    dir: String,
+    /// Roll to a new segment once the open one reaches this size.
+    segment_bytes: u64,
+    /// Sync before reporting `Persisted` (false = periodic mode).
+    sync_on_commit: bool,
+    /// RAM budget for the tail and the fetch cache together
+    /// (`Tune::log_ram_bytes`). Entries above `min(applied, commit)` are kept
+    /// even past it (raft reads them synchronously); the node bounds those
+    /// with `max_uncommitted_size` and its unapplied-bytes admission limit.
+    ram_budget: usize,
+    phase: Phase,
+    /// True once `Recovered` was reported.
+    recovered: bool,
+    /// Latest monotonic time seen (for calls without a `now`).
+    now: Mono,
+    /// Next token sequence.
+    seq: u64,
+
+    /// Logical state: indexes, terms, disk index, hard state, confs, marker.
+    state: LogState,
+    /// Entries in RAM: the tail of the log.
+    ram: RamTail,
+    /// Entries fetched from disk for raft's async path.
+    fetched: FetchCache,
+    /// Segment files, ascending by name; the last one is open for appends.
+    segments: Vec<Segment>,
+
+    /// Recovery progress while `phase == Recovering`.
+    recovery: Option<Box<Recovery>>,
+
+    /// File steps not started yet, in order.
+    steps: VecDeque<Step>,
+    /// The step running now.
+    in_flight: Option<InFlight>,
+    /// The open of a new segment failed for want of descriptors: no step
+    /// starts before the next `tick`.
+    open_wait: bool,
+    /// Such failures in a row (the open is fatal past
+    /// `writer::OPEN_FD_RETRIES_MAX`).
+    open_retries: u32,
+    /// Safe mode: a write of the open segment running beside an in-flight
+    /// sync of it. At most one.
+    behind: Option<InFlight>,
+    /// A torn-tail zero-fill was written and no sync has completed since:
+    /// nothing is written beside a sync until the repair is durable.
+    repair_unsynced: bool,
+    /// Encoded records for the open segment, not yet turned into a step.
+    buffer: Vec<u8>,
+    /// File offset where `buffer` will be written.
+    buffer_offset: u64,
+    /// When the first record of `buffer` was added.
+    buffered_at: Mono,
+    /// Highest `persist`/`bootstrap` number whose records are buffered.
+    pending_number: Option<u64>,
+    /// A write step was queued after the last queued sync.
+    queued_unsynced: bool,
+    /// The next flush must sync (bootstrap, compaction, snapshot reset).
+    need_sync: bool,
+    /// This machine boot (`EngineConfig::boot_id`; `set_boot`).
+    boot: u64,
+    /// Recovery found the log last opened in another boot (`rebooted`).
+    rebooted: bool,
+    /// `Allocate` calls that failed (space not reserved; harmless).
+    allocate_failures: u64,
+
+    /// Disk reads in flight by token sequence.
+    reads: BTreeMap<u64, ReadJob>,
+    /// Disk reads waiting for a slot.
+    waiting_reads: VecDeque<ReadJob>,
+    /// Async fetches asked for by `raft::Storage::entries` (`&self`), issued
+    /// by the next call that has an output vector.
+    stash: RefCell<Vec<Stash>>,
+    /// Count of divergent tail overwrites and snapshot resets. A fetch that
+    /// took entries before the latest one is not cached.
+    truncations: u64,
+
+    /// Events not yet returned.
+    events: Vec<LogEvent>,
+    /// Pending immediate timer that delivers `events` (see `finish`).
+    wake: Option<u64>,
+}
+
+impl RaftLog {
+    /// A log for `group` under `log/<group>/`. Nothing happens until `start`.
+    /// With `sync_on_commit == false` (periodic mode) written data is
+    /// reported persisted at once; the log asks for a sync
+    /// (`LogEvent::SyncWanted`) and the engine syncs the filesystem.
+    pub fn new(group: GroupId, tune: &Tune, sync_on_commit: bool) -> Self {
+        Self {
+            group,
+            dir: format!("log/{}", group.0),
+            segment_bytes: tune.log_segment_bytes.max(1),
+            sync_on_commit,
+            // CONTRACT: `Tune.log_ram_bytes`.
+            ram_budget: tune.log_ram_bytes,
+            phase: Phase::New,
+            recovered: false,
+            now: Mono(0),
+            seq: 0,
+            state: LogState::default(),
+            ram: RamTail::default(),
+            fetched: FetchCache::default(),
+            segments: Vec::new(),
+            recovery: None,
+            steps: VecDeque::new(),
+            in_flight: None,
+            open_wait: false,
+            open_retries: 0,
+            behind: None,
+            repair_unsynced: false,
+            buffer: Vec::new(),
+            buffer_offset: 0,
+            buffered_at: Mono(0),
+            pending_number: None,
+            queued_unsynced: false,
+            need_sync: false,
+            boot: 0,
+            rebooted: false,
+            allocate_failures: 0,
+            reads: BTreeMap::new(),
+            waiting_reads: VecDeque::new(),
+            stash: RefCell::new(Vec::new()),
+            truncations: 0,
+            events: Vec::new(),
+            wake: None,
+        }
+    }
+
+    /// Begin recovery (list, open, read segments). `LogEvent::Recovered` follows.
+    /// An empty directory recovers to an empty log.
+    pub fn start(&mut self, now: Mono, out: &mut Vec<Output>) {
+        self.now = now;
+        if self.phase != Phase::New {
+            return;
+        }
+        self.phase = Phase::Recovering;
+        self.begin_recovery(out);
+    }
+
+    /// True if `token` belongs to this log.
+    pub fn owns(&self, token: &Token) -> bool {
+        token.tag == tag::LOG && token.group == self.group.0
+    }
+
+    /// Feed a completion whose token this log owns; returns the events.
+    /// Hot callers use [`RaftLog::on_input_into`] with a vector they reuse.
+    pub fn on_input(&mut self, now: Mono, input: Input, out: &mut Vec<Output>) -> Vec<LogEvent> {
+        let mut events = Vec::new();
+        self.on_input_into(now, input, out, &mut events);
+        events
+    }
+
+    // CONTRACT: new; node/src/group.rs `on_log_input` moves to it.
+    /// Feed a completion whose token this log owns; the events are appended
+    /// to `events` (no allocation once both vectors have room).
+    pub fn on_input_into(&mut self, now: Mono, input: Input, out: &mut Vec<Output>, events: &mut Vec<LogEvent>) {
+        self.now = now;
+        match input {
+            Input::Timer { token } if self.owns(&token) => self.on_timer(token.seq),
+            Input::Listed { token, result } if self.owns(&token) => self.recovery_listed(token.seq, result, out),
+            Input::Opened { token, result } if self.owns(&token) => {
+                if self.is_recovery_token(token.seq) {
+                    self.recovery_opened(token.seq, result, out);
+                } else {
+                    self.step_opened(token.seq, result, out);
+                }
+            }
+            Input::Read { token, result } if self.owns(&token) => {
+                if self.is_recovery_token(token.seq) {
+                    self.recovery_read(token.seq, result, out);
+                } else {
+                    self.read_done(token.seq, result, out);
+                }
+            }
+            Input::Written { token, result } if self.owns(&token) => self.step_written(token.seq, result),
+            Input::Allocated { token, result } if self.owns(&token) => self.allocated(token.seq, result),
+            Input::Synced { token, result } if self.owns(&token) => self.step_done(token.seq, result),
+            Input::Done { token, result } if self.owns(&token) => self.step_done(token.seq, result),
+            // Not ours, or not a completion: nothing to do.
+            _ => {}
+        }
+        self.pump(out);
+        events.append(&mut self.events);
+    }
+
+    /// True after `LogEvent::Recovered`.
+    pub fn is_recovered(&self) -> bool {
+        self.recovered
+    }
+
+    /// The machine boot this process runs in (`EngineConfig::boot_id`).
+    /// Call before `start`; the log records it, and recovery compares it
+    /// with the boot the log was last opened in (`rebooted`).
+    pub fn set_boot(&mut self, boot: u64) {
+        self.boot = boot;
+    }
+
+    /// After `LogEvent::Recovered`: the log was last opened in another
+    /// machine boot (or never recorded one), so a power loss may have taken
+    /// writes this member reported persisted but never synced (periodic
+    /// mode). A process crash keeps them: same boot.
+    /// Stays true across restarts in this boot until `boot_whole`.
+    pub fn rebooted(&self) -> bool {
+        self.rebooted
+    }
+
+    /// The log holds every write this member acknowledged (it caught up
+    /// with a leader, or nothing was at risk): record this boot, so a
+    /// later restart in the same boot is not `rebooted`. Needs no sync: a
+    /// process crash keeps the record, a power loss changes the boot.
+    /// A log without segments gets it in its first segment's header.
+    pub fn boot_whole(&mut self, out: &mut Vec<Output>) {
+        if !self.rebooted || !self.usable("boot_whole") {
+            return;
+        }
+        self.rebooted = false;
+        self.state.boot = self.boot;
+        if !self.segments.is_empty() {
+            self.append(&Record::Boot(self.boot));
+        }
+        self.finish(out);
+    }
+
+    /// Persist one Raft `Ready`: the snapshot marker (if any) first, then
+    /// entries (which may overwrite a divergent tail), then the hard state.
+    /// Becomes visible to `raft::Storage` immediately (raft-rs requires
+    /// that); `LogEvent::Persisted(number)` follows once durable.
+    /// Writes are grouped: several calls before a sync share one fdatasync.
+    pub fn persist(
+        &mut self,
+        number: u64,
+        snapshot: Option<Snapshot>,
+        entries: Vec<Entry>,
+        hard_state: Option<HardState>,
+        out: &mut Vec<Output>,
+    ) {
+        if self.usable("persist") {
+            if let Some(snapshot) = snapshot {
+                self.write_snapshot(snapshot);
+            }
+            if !entries.is_empty() {
+                self.write_entries(entries);
+            }
+            if let Some(hs) = hard_state {
+                self.write_hard_state(hs);
+            }
+            // A later number covers every earlier one, so only the newest
+            // waiting number needs a `Persisted`.
+            self.pending_number = Some(number);
+            self.evict();
+        }
+        self.finish(out);
+    }
+
+    /// Bootstrap an empty log with an initial configuration (group creation
+    /// or forced learner promotion). Durable before return of
+    /// `LogEvent::Persisted(number)`.
+    pub fn bootstrap(&mut self, number: u64, conf: ConfState, out: &mut Vec<Output>) {
+        if self.usable("bootstrap") {
+            // On an empty log this is index 0; after a forced promotion the
+            // configuration replaces the one in effect at the commit index.
+            let index = self.state.hard.commit;
+            self.append(&Record::Conf { index, conf: conf.clone() });
+            self.state.apply_conf(index, conf);
+            self.pending_number = Some(number);
+            self.need_sync = true;
+        }
+        self.finish(out);
+    }
+
+    /// Record the configuration that takes effect at `index` (after the node
+    /// called `RawNode::apply_conf_change`). Kept with its index so snapshot
+    /// metadata can report the configuration at any snapshot index.
+    ///
+    /// Durable with the next `LogEvent::Persisted` (or any later sync, such
+    /// as a compaction's); a crash before that may lose it. Records reach
+    /// disk in call order and recovery keeps only a prefix, so whatever
+    /// survives is consistent.
+    pub fn set_conf_state(&mut self, index: LogIndex, conf: ConfState, out: &mut Vec<Output>) {
+        if self.usable("set_conf_state") {
+            self.append(&Record::Conf { index: index.0, conf: conf.clone() });
+            self.state.apply_conf(index.0, conf);
+        }
+        self.finish(out);
+    }
+
+    /// Persist only a new commit index (from `LightReady`). A lost commit
+    /// index is safe: raft learns it again from the leader.
+    ///
+    /// Durable with the next `LogEvent::Persisted` (or any later sync, such
+    /// as a compaction's); a crash before that may lose it. Records reach
+    /// disk in call order and recovery keeps only a prefix, so whatever
+    /// survives is consistent.
+    pub fn set_commit(&mut self, commit: u64, out: &mut Vec<Output>) {
+        if self.usable("set_commit") && commit > self.state.hard.commit {
+            let mut hs = self.state.hard.clone();
+            hs.commit = commit;
+            self.write_hard_state(hs);
+            self.evict();
+        }
+        self.finish(out);
+    }
+
+    /// Set the marker `raft::Storage::snapshot` returns from now on
+    /// (the latest snapshot verified in S3).
+    ///
+    /// Durable with the next `LogEvent::Persisted` (or any later sync, such
+    /// as a compaction's); a crash before that may lose it. Records reach
+    /// disk in call order and recovery keeps only a prefix, so whatever
+    /// survives is consistent.
+    pub fn set_snapshot_marker(&mut self, marker: SnapshotMarker) {
+        // No output vector here: the record is buffered and written by the
+        // next call that has one (`compact` follows it for a `Trim`).
+        if self.usable("set_snapshot_marker") {
+            self.append(&Record::Marker(marker.clone()));
+            self.state.set_marker(marker);
+        }
+    }
+
+    // The node calls it after every `RawNode::advance_apply*` with raft's
+    // applied index.
+    /// Raft's applied index. Entries above it are never evicted from RAM,
+    /// because raft reads `(applied, committed]` synchronously and panics if
+    /// they are missing. Written to disk so recovery restores the floor.
+    ///
+    /// Durable with the next `LogEvent::Persisted` (or any later sync, such
+    /// as a compaction's); a crash before that may lose it. Records reach
+    /// disk in call order and recovery keeps only a prefix, so whatever
+    /// survives is consistent.
+    pub fn set_applied(&mut self, index: LogIndex) {
+        if self.usable("set_applied") && index.0 > self.state.applied {
+            self.state.applied = index.0;
+            self.append(&Record::Applied(index.0));
+            self.evict();
+        }
+    }
+
+    /// The applied floor recovered from disk: build `RawNode` with
+    /// `Config.applied` set to this, so every committed but unapplied entry
+    /// (conf changes included) is handed to the node again.
+    pub fn applied(&self) -> LogIndex {
+        LogIndex(self.state.applied)
+    }
+
+    /// Drop entries below `index` (only called once the entries are in a verified snapshot).
+    /// Whole segment files below it are removed.
+    pub fn compact(&mut self, index: LogIndex, out: &mut Vec<Output>) {
+        if self.usable("compact") {
+            self.compact_to(index.0);
+        }
+        self.finish(out);
+    }
+
+    /// Committed entries in `[from, to)`, up to `max_bytes` (at least one
+    /// entry), if they are all in RAM. Used for apply and `ReadLog`.
+    pub fn committed_in_ram(&self, from: LogIndex, to: LogIndex, max_bytes: usize) -> Option<Vec<Entry>> {
+        if self.phase != Phase::Ready || from.0 < self.state.first {
+            return None;
+        }
+        let to = self.committed_end(to.0);
+        if from.0 >= to {
+            return Some(Vec::new());
+        }
+        self.ram.slice(from.0, to, Some(u64::try_from(max_bytes).unwrap_or(u64::MAX)))
+    }
+
+    /// Start a disk read of committed entries in `[from, to)`, up to
+    /// `max_bytes`. `LogEvent::ReadDone { request, .. }` follows.
+    pub fn read_committed(&mut self, request: u64, from: LogIndex, to: LogIndex, max_bytes: usize, out: &mut Vec<Output>) {
+        if self.usable("read_committed") {
+            let to = self.committed_end(to.0);
+            let job = ReadJob::committed(request, from.0, to, max_bytes);
+            // A RAM-only or empty job completes as soon as it is issued.
+            self.waiting_reads.push_back(job);
+        }
+        self.finish(out);
+    }
+
+    /// Timer and housekeeping (RAM trimming,
+    /// writing records without a persist number once they waited long enough).
+    pub fn tick(&mut self, now: Mono, out: &mut Vec<Output>) {
+        self.now = now;
+        // A segment open that ran out of descriptors is tried again.
+        self.open_wait = false;
+        if self.phase == Phase::Ready {
+            self.evict();
+        }
+        self.finish(out);
+    }
+
+    /// Bytes of entries held in RAM.
+    pub fn ram_bytes(&self) -> usize {
+        self.ram.bytes() + self.fetched.bytes()
+    }
+
+    // ----- shared internals ---------------------------------------------
+
+    /// `to` clamped to what is committed and present.
+    fn committed_end(&self, to: u64) -> u64 {
+        to.min(self.state.hard.commit.saturating_add(1)).min(self.state.last.saturating_add(1))
+    }
+
+    /// First index held in RAM (`last + 1` if none).
+    fn ram_first(&self) -> u64 {
+        self.ram.first_index().unwrap_or(self.state.last.saturating_add(1))
+    }
+
+    /// True if writes are allowed now. Calling a write method before
+    /// recovery finished is a bug in the caller: it is reported as fatal
+    /// rather than silently dropped.
+    fn usable(&mut self, what: &str) -> bool {
+        match self.phase {
+            Phase::Ready => true,
+            Phase::Failed => false,
+            Phase::New | Phase::Recovering => {
+                self.fail(format!("{what} called before recovery finished"));
+                false
+            }
+        }
+    }
+
+    /// Report a fatal error once and stop all further work.
+    fn fail(&mut self, reason: String) {
+        if self.phase != Phase::Failed {
+            self.phase = Phase::Failed;
+            self.events.push(LogEvent::Fatal(format!("log {}: {reason}", self.group.0)));
+        }
+    }
+
+    fn next_token(&mut self) -> Token {
+        self.seq += 1;
+        Token { tag: tag::LOG, group: self.group.0, seq: self.seq }
+    }
+
+    /// End of every public call with an output vector: start whatever IO
+    /// can start, and make sure events produced outside `on_input` reach
+    /// the node through an immediate LOG timer.
+    fn finish(&mut self, out: &mut Vec<Output>) {
+        self.pump(out);
+        if !self.events.is_empty() && self.wake.is_none() {
+            let token = self.next_token();
+            self.wake = Some(token.seq);
+            out.push(Output::SetTimer { token, at: Mono(0) });
+        }
+    }
+
+    fn on_timer(&mut self, seq: u64) {
+        if self.wake == Some(seq) {
+            // The events go out with this `on_input`'s return value.
+            self.wake = None;
+        }
+    }
+
+    /// Evict the oldest tail entries until the tail and the fetch cache fit
+    /// the budget together. Never above the applied floor (raft may still
+    /// read those synchronously) or the commit index; the newest entries
+    /// stay, since replication reads them.
+    fn evict(&mut self) {
+        let floor = self.state.applied.min(self.state.hard.commit);
+        self.ram.evict(self.ram_budget.saturating_sub(self.fetched.bytes()), floor);
+    }
+
+    /// Most bytes the fetch cache may hold.
+    fn fetch_limit(&self) -> usize {
+        self.ram_budget / FETCH_SHARE
+    }
+
+    /// Apply an `ENTRIES` record (live or recovered) to state and RAM: its
+    /// entries are the next `count` of `entries`, moved into RAM (consumed
+    /// unless this fails).
+    fn on_entries(
+        &mut self,
+        start: u64,
+        entries: &mut std::vec::IntoIter<Entry>,
+        count: usize,
+        loc: Location,
+    ) -> Result<(), String> {
+        let record = entries.as_slice().get(..count).ok_or_else(|| format!("record of {count} entries is short"))?;
+        let appended = self.state.apply_entries(start, record, loc)?;
+        if let Some(from) = appended.truncated_from {
+            self.ram.truncate_from(from);
+            self.fetched.truncate_from(from);
+            self.truncations += 1;
+        }
+        for e in entries.by_ref().take(count).skip(appended.skip) {
+            self.ram.push(e);
+        }
+        Ok(())
+    }
+
+    /// Apply a received snapshot (live or recovered).
+    fn on_snapshot(&mut self, index: u64, term: u64, conf: ConfState) {
+        let marker = SnapshotMarker { index: LogIndex(index), term };
+        self.state.apply_snapshot(index, term, conf, marker);
+        self.ram.clear();
+        self.fetched.clear();
+        self.truncations += 1;
+    }
+
+    /// Apply a compaction (live or recovered).
+    fn on_compact(&mut self, index: u64, term: u64) {
+        if self.state.apply_compact(index, term) {
+            self.ram.drop_below(self.state.first);
+            self.fetched.drop_below(self.state.first);
+        }
+    }
+}
+
+/// Encode a marker for `Snapshot.data`: version byte, index, term.
+pub fn encode_marker(marker: &SnapshotMarker) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.push(plinth_wire::VERSION);
+    out.extend_from_slice(&marker.index.0.to_le_bytes());
+    out.extend_from_slice(&marker.term.to_le_bytes());
+    out
+}
+
+/// Decode `Snapshot.data`.
+pub fn decode_marker(data: &[u8]) -> Result<SnapshotMarker, plinth_wire::DecodeError> {
+    let mut r = plinth_wire::Reader::new(data);
+    let version = r.u8()?;
+    if version != plinth_wire::VERSION {
+        return Err(plinth_wire::DecodeError::Version(version));
+    }
+    let marker = SnapshotMarker { index: LogIndex(r.u64()?), term: r.u64()? };
+    r.finish()?;
+    Ok(marker)
+}

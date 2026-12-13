@@ -1,0 +1,119 @@
+//! The destination side of a delivery stream: the shell
+//! keeps each stream's applied mark, the keys blocked behind a bounce
+//! and the bounced entries until the source has them. The engine only
+//! says, per delivery, whether it took it or it bounces.
+
+use plinth_core::engine::{Engine, StreamEntry};
+use plinth_core::{Key, StreamKey, StreamSeq};
+
+use crate::hooks::ShellEngine;
+use crate::{Effects, Shell};
+
+/// One delivery of a command, as the stream bookkeeping sees it.
+pub trait Inbound<I>: Copy {
+    /// Its destination key.
+    fn key(self) -> Key;
+    /// `StreamEntry::unblocks`: the requeued entry a bounce blocked its key for.
+    fn unblocks(self) -> bool;
+    /// Its item, kept in the bounced list when it bounces.
+    fn item(self) -> I;
+}
+
+impl<I: Clone> Inbound<I> for &StreamEntry<I> {
+    #[inline]
+    fn key(self) -> Key {
+        self.key
+    }
+
+    #[inline]
+    fn unblocks(self) -> bool {
+        self.unblocks
+    }
+
+    #[inline]
+    fn item(self) -> I {
+        self.item.clone()
+    }
+}
+
+impl<E: ShellEngine> Shell<E> {
+    /// Deliveries of `stream` with sequences `first`, `first + 1`, ... in
+    /// one pass. Those at or below the applied mark are skipped (proposed
+    /// twice); the first one above it must be the next sequence, else
+    /// nothing is consumed (`Err`: why). Every other one is consumed:
+    /// `deliver` takes it (`Some(reply)`), or it bounces (`None`) and
+    /// stays in the stream's bounced list until the source's `acked` mark
+    /// covers it. A bounce blocks its key: every later entry for it
+    /// bounces too, without `deliver`, until the requeued one
+    /// (`unblocks`) arrives, so none overtakes it. `Ok`: the last taken
+    /// delivery's reply, `None` if none was.
+    #[inline]
+    pub fn apply_inbound<T: Inbound<<E as Engine>::Item>>(
+        &mut self,
+        stream: StreamKey,
+        first: StreamSeq,
+        acked: StreamSeq,
+        items: impl Iterator<Item = T>,
+        fx: &mut Effects<E>,
+        mut deliver: impl FnMut(&mut Self, T, &mut Effects<E>) -> Option<E::Reply>,
+    ) -> Result<Option<E::Reply>, &'static str> {
+        if stream.dst_dc != self.dc || stream.dst_group != self.group {
+            return Err("stream into another group");
+        }
+        let applied = self.outbox.streams.inbound.get(&stream).map_or(0, |s| s.applied.0);
+        if first.0 > applied.saturating_add(1) {
+            return Err("delivery out of order");
+        }
+        let mut last = applied;
+        let mut result = None;
+        let mut bounced = Vec::new();
+        // Looked up once: most streams block nothing.
+        let mut any_blocked = self.outbox.streams.inbound.get(&stream).is_some_and(|s| !s.blocked.is_empty());
+        for (i, item) in items.enumerate() {
+            let seq = first.0.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+            if seq <= applied {
+                // Proposed twice: the first one already consumed it.
+                continue;
+            }
+            let key = item.key();
+            let blocked = any_blocked && self.outbox.streams.is_blocked(&stream, key);
+            if blocked && item.unblocks() {
+                self.outbox.streams.unblock(stream, key);
+            }
+            let outcome = if blocked && !item.unblocks() { None } else { deliver(self, item, fx) };
+            match outcome {
+                Some(r) => result = Some(r),
+                None => {
+                    // A key that moved to another DC is not blocked: every
+                    // entry for it bounces while it is away, and its source
+                    // sends the unblocking entry to its new home, not here.
+                    if self.moved_to(key).is_none() {
+                        self.outbox.streams.block(stream, key);
+                        any_blocked = true;
+                    }
+                    bounced.push(StreamEntry { seq: StreamSeq(seq), key, item: item.item(), unblocks: false });
+                }
+            }
+            last = seq;
+        }
+        if let Some(s) = self.outbox.streams.inbound.get_mut(&stream) {
+            // The source recorded every bounce up to its `acked` mark.
+            if s.bounced.first().is_some_and(|e| e.seq <= acked) {
+                s.bounced.retain(|e| e.seq > acked);
+                if s.bounced.is_empty() {
+                    s.bounced = Vec::new();
+                }
+            }
+        }
+        if last > applied {
+            let s = self.outbox.streams.inbound.entry(stream).or_default();
+            s.applied = StreamSeq(last);
+            s.bounced.extend(bounced);
+            match fx.applied.iter_mut().find(|(s, _)| *s == stream) {
+                Some(slot) => slot.1 = StreamSeq(last),
+                None => fx.applied.push((stream, StreamSeq(last))),
+            }
+        }
+        Ok(result)
+    }
+}

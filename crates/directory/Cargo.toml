@@ -1,0 +1,13 @@
+[package]
+name = "plinth-directory"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cluster directory formats and views: etcd keys and values, the vshard map view, the key-home directory."
+
+[dependencies]
+plinth-core.workspace = true
+tokio.workspace = true
+etcd-client.workspace = true
+arc-swap = "1.9"

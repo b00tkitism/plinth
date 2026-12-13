@@ -1,0 +1,238 @@
+//! The watched cluster view of one DC: vshard map, group members and the
+//! addresses of engines and helpers, kept in sync with the DC's etcd.
+
+use crate::keys::{self, EtcdKeys, GroupMembers};
+use plinth_core::{GroupId, MapEpoch, NodeId, VShardId};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// Everything a router needs to know about one DC.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterView {
+    /// vshard -> (group, entry epoch).
+    pub map: BTreeMap<VShardId, (GroupId, MapEpoch)>,
+    /// group -> members.
+    pub groups: BTreeMap<GroupId, GroupMembers>,
+    /// node -> engine peer address.
+    pub peers: BTreeMap<NodeId, String>,
+    /// node -> engine client address.
+    pub clients: BTreeMap<NodeId, String>,
+    /// node -> helper admin address.
+    pub helpers: BTreeMap<NodeId, String>,
+}
+
+impl ClusterView {
+    /// Map version: the highest entry epoch.
+    pub fn epoch(&self) -> MapEpoch {
+        self.map.values().map(|(_, e)| *e).max().unwrap_or_default()
+    }
+
+    /// The group that owns a vshard.
+    pub fn group_of(&self, v: VShardId) -> Option<GroupId> {
+        self.map.get(&v).map(|(g, _)| *g)
+    }
+
+    /// Voters of a group (empty if unknown).
+    pub fn voters(&self, g: GroupId) -> &[NodeId] {
+        self.groups.get(&g).map(|m| m.voters.as_slice()).unwrap_or(&[])
+    }
+
+    /// Map entries sorted by vshard, as `ToEngine::Map` wants them.
+    pub fn map_entries(&self) -> Vec<(VShardId, GroupId, MapEpoch)> {
+        self.map.iter().map(|(v, (g, e))| (*v, *g, *e)).collect()
+    }
+
+    /// Apply one etcd key change (`None` = deleted). Returns true if the
+    /// view changed. A map key changes only its own vshard's entry (one
+    /// tree insert or remove), without decoding the rest of the map. Keys and values
+    /// that do not parse are ignored (a bad map value keeps the old entry):
+    /// a bad entry written by hand must not take routing down.
+    pub fn apply(&mut self, keys: &EtcdKeys, key: &str, value: Option<&str>) -> bool {
+        if let Some(v) = keys.parse_map_key(key) {
+            return match value {
+                None => self.map.remove(&v).is_some(),
+                Some(text) => match keys::parse_map_value(text) {
+                    Some(entry) => self.map.insert(v, entry) != Some(entry),
+                    None => false,
+                },
+            };
+        }
+        if let Some(g) = keys.parse_group_key(key) {
+            return set(&mut self.groups, g, value.and_then(keys::parse_group_value));
+        }
+        for (prefix, table) in [
+            (keys.peers_prefix(), &mut self.peers),
+            (keys.clients_prefix(), &mut self.clients),
+            (keys.helpers_prefix(), &mut self.helpers),
+        ] {
+            if let Some(n) = keys::parse_node_key(prefix, key) {
+                return set(table, n, value.map(str::to_string));
+            }
+        }
+        false
+    }
+}
+
+fn set<K: Ord, V: PartialEq>(table: &mut BTreeMap<K, V>, key: K, value: Option<V>) -> bool {
+    match value {
+        Some(v) => {
+            if table.get(&key) == Some(&v) {
+                false
+            } else {
+                table.insert(key, v);
+                true
+            }
+        }
+        None => table.remove(&key).is_some(),
+    }
+}
+
+/// A view that never changes (tests, simulation, benchmarks against a
+/// fixed cluster). Keep the sender to publish updates by hand.
+pub fn static_view(view: ClusterView) -> (watch::Sender<Arc<ClusterView>>, watch::Receiver<Arc<ClusterView>>) {
+    watch::channel(Arc::new(view))
+}
+
+/// Start a background task that keeps a view in sync with a DC's etcd.
+/// The receiver starts empty and is updated on every change; on any etcd
+/// error the task reconnects after `retry` and re-reads everything.
+pub fn spawn_etcd_view(endpoints: Vec<String>, keys: EtcdKeys, retry: Duration) -> watch::Receiver<Arc<ClusterView>> {
+    let (tx, rx) = watch::channel(Arc::new(ClusterView::default()));
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = sync_view(&endpoints, &keys, &tx).await {
+                eprintln!("etcd view: {e}; reconnecting");
+            }
+            if tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(retry).await;
+        }
+    });
+    rx
+}
+
+/// Read everything under the keys' root, publish it, then follow changes
+/// until the watch ends or fails.
+/// The error is boxed: `etcd_client::Error` is large and this result is
+/// only logged.
+async fn sync_view(endpoints: &[String], keys: &EtcdKeys, tx: &watch::Sender<Arc<ClusterView>>) -> Result<(), Box<etcd_client::Error>> {
+    use etcd_client::{GetOptions, WatchOptions};
+    let mut client = etcd_client::Client::connect(endpoints, None).await?;
+    let resp = client.get(keys.root(), Some(GetOptions::new().with_prefix())).await?;
+    let revision = resp.header().map(|h| h.revision()).unwrap_or(0);
+    let mut view = ClusterView::default();
+    for kv in resp.kvs() {
+        if let (Ok(k), Ok(v)) = (kv.key_str(), kv.value_str()) {
+            view.apply(keys, k, Some(v));
+        }
+    }
+    tx.send_replace(Arc::new(view.clone()));
+    let options = WatchOptions::new().with_prefix().with_start_revision(revision + 1);
+    // `_watcher` must stay alive: dropping it ends the watch.
+    let (_watcher, mut stream) = client.watch(keys.root(), Some(options)).await?;
+    while let Some(resp) = stream.message().await? {
+        if resp.canceled() {
+            // Compacted past our revision or cancelled by the server: resync.
+            return Ok(());
+        }
+        let mut changed = false;
+        for event in resp.events() {
+            let Some(kv) = event.kv() else { continue };
+            let Ok(key) = kv.key_str() else { continue };
+            // A delete event carries a tombstone with version 0; a put always
+            // has version >= 1. Reading the version avoids `event_type()`,
+            // which panics on an unknown event type.
+            let deleted = kv.version() == 0;
+            if deleted {
+                changed |= view.apply(keys, key, None);
+            } else if let Ok(value) = kv.value_str() {
+                changed |= view.apply(keys, key, Some(value));
+            }
+        }
+        if changed {
+            tx.send_replace(Arc::new(view.clone()));
+        }
+        if tx.is_closed() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::LazyLock;
+
+    static K: LazyLock<EtcdKeys> = LazyLock::new(EtcdKeys::default);
+
+    fn put_entry(v: &mut ClusterView, vshard: u16, g: u32, e: u64) -> bool {
+        v.apply(&K, &K.map_key(VShardId(vshard)), Some(&keys::map_value(GroupId(g), MapEpoch(e))))
+    }
+
+    #[test]
+    fn apply_map_groups_and_addresses() {
+        let mut v = ClusterView::default();
+        assert!(put_entry(&mut v, 3, 1, 4));
+        assert!(!put_entry(&mut v, 3, 1, 4), "same value is no change");
+        assert_eq!(v.group_of(VShardId(3)), Some(GroupId(1)));
+        assert_eq!(v.epoch(), MapEpoch(4));
+        assert!(v.apply(&K, "/plinth/groups/1", Some("voters=1,2,3;learners=")));
+        assert_eq!(v.voters(GroupId(1)), &[NodeId(1), NodeId(2), NodeId(3)]);
+        assert!(v.voters(GroupId(9)).is_empty());
+        assert!(v.apply(&K, "/plinth/clients/2", Some("127.0.0.2:7000")));
+        assert!(v.apply(&K, "/plinth/peers/2", Some("127.0.0.2:7001")));
+        assert!(v.apply(&K, "/plinth/helpers/2", Some("127.0.0.1:7100")));
+        assert_eq!(v.clients.get(&NodeId(2)).map(String::as_str), Some("127.0.0.2:7000"));
+        assert_eq!(v.map_entries(), vec![(VShardId(3), GroupId(1), MapEpoch(4))]);
+        assert!(v.apply(&K, &K.map_key(VShardId(3)), None));
+        assert!(!v.apply(&K, &K.map_key(VShardId(3)), None));
+        assert_eq!(v.group_of(VShardId(3)), None);
+        assert_eq!(v.epoch(), MapEpoch(0));
+    }
+
+    #[test]
+    fn a_map_key_changes_only_its_own_vshard() {
+        let mut v = ClusterView::default();
+        for vshard in 0..100 {
+            put_entry(&mut v, vshard, 1, 1);
+        }
+        assert!(put_entry(&mut v, 50, 2, 2), "the move of vshard 50");
+        assert_eq!(v.group_of(VShardId(50)), Some(GroupId(2)));
+        assert_eq!(v.map.len(), 100);
+        assert!(v.map.iter().filter(|(k, _)| k.0 != 50).all(|(_, e)| *e == (GroupId(1), MapEpoch(1))));
+        assert_eq!(v.epoch(), MapEpoch(2));
+        // Deleting one key drops only that entry.
+        assert!(v.apply(&K, &K.map_key(VShardId(7)), None));
+        assert_eq!(v.map.len(), 99);
+    }
+
+    #[test]
+    fn apply_ignores_garbage() {
+        let mut v = ClusterView::default();
+        assert!(!v.apply(&K, &K.map_key(VShardId(3)), Some("junk")));
+        assert!(!v.apply(&K, "/plinth/map", Some("1:4")), "the old single-value key is not a map key");
+        assert!(!v.apply(&K, "/plinth/map/3", Some("1:4")), "not the 5-digit form");
+        assert!(!v.apply(&K, "/plinth/map/16384", Some("1:4")), "out of range");
+        assert!(!v.apply(&K, "/plinth/other/1", Some("x")));
+        assert!(!v.apply(&K, "/plinth/groups/1", Some("nope")));
+        assert_eq!(v, ClusterView::default());
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_entry_until_the_next_good_one() {
+        // A corrupted write must not drop routing for the vshard. Stale
+        // entries are corrected by `Moved` and the next write.
+        let mut v = ClusterView::default();
+        put_entry(&mut v, 1, 2, 2);
+        for bad in ["garbage", "3:0", "03:3", ""] {
+            assert!(!v.apply(&K, &K.map_key(VShardId(1)), Some(bad)), "{bad}");
+            assert_eq!(v.group_of(VShardId(1)), Some(GroupId(2)), "{bad}");
+        }
+        assert!(put_entry(&mut v, 1, 3, 3));
+        assert_eq!(v.group_of(VShardId(1)), Some(GroupId(3)));
+    }
+}

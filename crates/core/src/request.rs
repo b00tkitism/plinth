@@ -1,0 +1,74 @@
+//! The client requests every engine shares: the node answers them itself,
+//! without the engine. An engine's request type carries
+//! them as its own arms, with these tags.
+
+use crate::{GroupId, LogIndex};
+
+/// A client request the node answers itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreRequest {
+    /// Change stream: committed log entries of a group from `from`
+    ///. Served by any voter of the group.
+    ReadLog {
+        /// Group.
+        group: GroupId,
+        /// First index wanted.
+        from: LogIndex,
+        /// Reply size cap (capped by `limits::CLIENT_FRAME_MAX`).
+        max_bytes: u32,
+    },
+    /// Push to this connection what is applied in `groups` while this
+    /// engine leads them. Connection state, not routed to a group.
+    Subscribe {
+        /// Groups, at most `limits::SUBSCRIBE_GROUPS_MAX`.
+        groups: Vec<GroupId>,
+        /// True: these become the connection's whole set; false: added to it.
+        replace: bool,
+    },
+    /// Stop pushing these groups to this connection.
+    Unsubscribe {
+        /// Groups, at most `limits::SUBSCRIBE_GROUPS_MAX`.
+        groups: Vec<GroupId>,
+    },
+}
+
+impl CoreRequest {
+    /// Tag of `ReadLog` in every engine's request encoding.
+    pub const READ_LOG: u8 = 13;
+    /// Tag of `Subscribe`.
+    pub const SUBSCRIBE: u8 = 26;
+    /// Tag of `Unsubscribe`.
+    pub const UNSUBSCRIBE: u8 = 27;
+}
+
+/// A core request inside an engine's request, borrowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreRequestRef<'a> {
+    /// See [`CoreRequest::ReadLog`].
+    ReadLog {
+        /// Group.
+        group: GroupId,
+        /// First index wanted.
+        from: LogIndex,
+        /// Reply size cap.
+        max_bytes: u32,
+    },
+    /// See [`CoreRequest::Subscribe`].
+    Subscribe {
+        /// Groups.
+        groups: &'a [GroupId],
+        /// Replace the connection's set.
+        replace: bool,
+    },
+    /// See [`CoreRequest::Unsubscribe`].
+    Unsubscribe {
+        /// Groups.
+        groups: &'a [GroupId],
+    },
+}
+
+/// An engine's client request type: the core requests are among its arms.
+pub trait ClientRequest: From<CoreRequest> {
+    /// The core request this is, if it is one. O(1), no allocation.
+    fn core(&self) -> Option<CoreRequestRef<'_>>;
+}

@@ -1,0 +1,406 @@
+//! Unit tests of the kv engine: every apply branch, the delivery protocol,
+//! the encodings and the side part.
+
+use plinth_core::cmd::{CoreCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef};
+use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
+use plinth_core::request::CoreRequest;
+use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_state::hooks::LeaderEngine;
+use plinth_state::{Effects, Prepared, PreparedDelivery, Queried};
+use plinth_wire::Wire;
+
+use super::*;
+
+const DC: DcId = DcId(1);
+const G: GroupId = GroupId(1);
+const OTHER: GroupId = GroupId(2);
+
+struct H {
+    s: State,
+    index: u64,
+}
+
+impl H {
+    /// Group `G` serving every vshard of keys 1..=8.
+    fn new() -> Self {
+        let mut h = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+        let mut vs: Vec<VShardId> = (1..=8).map(|i| key(i).vshard()).collect();
+        vs.sort();
+        vs.dedup();
+        let cmds: Vec<KvCmd> = vs.iter().map(|v| KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(*v), epoch: 1 }))).collect();
+        h.apply(cmds);
+        h.s.set_map(MapEpoch(1), &vs);
+        h
+    }
+
+    fn apply(&mut self, cmds: Vec<KvCmd>) -> Effects<Kv> {
+        self.index += 1;
+        let mut fx = Effects::default();
+        self.s.apply(LogIndex(self.index), LogTime(1_000 + self.index), &cmds, &mut fx);
+        fx
+    }
+
+    fn one(&mut self, cmd: KvCmd) -> (KvReply, Effects<Kv>) {
+        let mut fx = self.apply(vec![cmd]);
+        (fx.results.remove(0), fx)
+    }
+
+    fn get_key(&self, k: Key) -> KvReply {
+        match Kv::query(&self.s, &KvRequest::Get { key: k }) {
+            Queried::Reply(r) => r,
+            _ => panic!("a get answers at once"),
+        }
+    }
+
+    fn get(&self, id: u64) -> KvReply {
+        self.get_key(key(id))
+    }
+
+    fn put(&mut self, id: u64, value: u64, if_version: Option<u64>) -> KvReply {
+        self.one(KvCmd::Put { key: key(id), value, if_version }).0
+    }
+
+    /// A key whose vshard this group does not serve.
+    fn far(&self) -> Key {
+        (1..).map(key).find(|k| !self.s.sh.vshards.contains_key(&k.vshard())).unwrap()
+    }
+}
+
+fn inbound() -> StreamKey {
+    StreamKey { src_dc: DC, src_group: OTHER, dst_dc: DC, dst_group: G }
+}
+
+/// A delivery command's fields, to vary one at a time.
+struct D {
+    stream: StreamKey,
+    seq: u64,
+    key: Key,
+    item: KvItem,
+    unblocks: bool,
+    acked: u64,
+    unresolved: bool,
+}
+
+impl D {
+    fn cmd(self) -> KvCmd {
+        let D { stream, seq, key, item, unblocks, acked, unresolved } = self;
+        KvCmd::Deliver { stream, seq: StreamSeq(seq), key, item, unblocks, acked: StreamSeq(acked), unresolved }
+    }
+}
+
+/// A credit of `amount` to key `to`, entry `seq` of the inbound stream.
+fn d(seq: u64, to: u64, amount: u64) -> D {
+    let item = KvItem::Credit { from: KeyAt { key: key(100), dc: DC }, amount };
+    D { stream: inbound(), seq, key: key(to), item, unblocks: false, acked: 0, unresolved: false }
+}
+
+fn credit(seq: u64, to: u64, amount: u64) -> KvCmd {
+    d(seq, to, amount).cmd()
+}
+
+fn applied(h: &H) -> u64 {
+    h.s.sh.outbox.streams.inbound.get(&inbound()).map_or(0, |s| s.applied.0)
+}
+
+fn value(version: u64, value: u64, balance: u64) -> KvReply {
+    KvReply::Value { version, value, balance }
+}
+
+#[test]
+fn puts_count_versions_and_check_if_version() {
+    let mut h = H::new();
+    assert_eq!(h.get(1), value(0, 0, 0));
+    assert_eq!(h.put(1, 7, Some(1)), KvReply::Conflict { version: 0 });
+    assert_eq!(h.get(1), value(0, 0, 0), "a refused put creates nothing");
+    assert_eq!(h.put(1, 7, Some(0)), KvReply::Done { version: 1 });
+    assert_eq!(h.put(1, 8, None), KvReply::Done { version: 2 });
+    assert_eq!(h.put(1, 9, Some(1)), KvReply::Conflict { version: 2 });
+    assert_eq!(h.get(1), value(2, 8, INITIAL_BALANCE));
+}
+
+#[test]
+fn a_debit_queues_its_credit_and_refuses_what_it_cannot() {
+    let mut h = H::new();
+    let to = KeyAt { key: key(2), dc: DC };
+    let debit = |amount| KvCmd::Debit { from: key(1), to, group: Some(G), amount };
+    assert_eq!(h.one(debit(5)).0, KvReply::Err(CoreError::NotFound));
+    h.put(1, 1, None);
+    assert_eq!(h.one(debit(INITIAL_BALANCE + 1)).0, KvReply::Err(CoreError::Invalid("balance too low".into())));
+    let (r, fx) = h.one(debit(30));
+    assert_eq!(r, KvReply::Done { version: 1 });
+    assert_eq!(fx.outbox.len(), 1);
+    assert_eq!(h.get(1), value(1, 1, INITIAL_BALANCE - 30));
+}
+
+#[test]
+fn a_credit_adds_to_a_key_and_comes_back_from_a_missing_one() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    let (r, fx) = h.one(credit(1, 2, 5));
+    assert_eq!(r, KvReply::Done { version: 1 });
+    assert!(fx.outbox.is_empty());
+    assert_eq!(fx.applied, vec![(inbound(), StreamSeq(1))]);
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 5));
+    // Key 3 does not exist: the credit goes back as a refund, to the group
+    // that sent it.
+    let (r, fx) = h.one(credit(2, 3, 7));
+    assert_eq!(r, KvReply::Done { version: 0 });
+    assert_eq!(h.get(3), value(0, 0, 0));
+    let (stream, seq) = fx.outbox[0];
+    assert_eq!((stream.dst_dc, stream.dst_group), (DC, OTHER));
+    let sent: Vec<_> = h.s.outbox_from(stream, seq, 1).into_iter().map(|e| (e.key, e.item)).collect();
+    assert_eq!(sent, vec![(key(100), KvItem::Refund { amount: 7 })]);
+}
+
+#[test]
+fn a_credit_to_a_blank_unit_comes_back_too() {
+    let mut h = H::new();
+    // A key never put may still have a unit (a move or freeze makes one).
+    h.s.sh.units.insert(bkey(key(3)), KvUnit::created());
+    let (_, fx) = h.one(credit(1, 3, 7));
+    assert_eq!(h.get(3), value(0, 0, 0));
+    assert_eq!(fx.outbox.len(), 1, "the credit went back as a refund");
+}
+
+#[test]
+fn the_first_put_on_a_blank_unit_creates_the_key() {
+    let mut h = H::new();
+    h.s.sh.units.insert(bkey(key(3)), KvUnit::created());
+    assert_eq!(h.put(3, 5, Some(0)), KvReply::Done { version: 1 });
+    assert_eq!(h.get(3), value(1, 5, INITIAL_BALANCE));
+}
+
+#[test]
+fn a_refund_adds_back() {
+    let mut h = H::new();
+    h.put(4, 1, None);
+    let refund = D { key: key(4), item: KvItem::Refund { amount: 9 }, ..d(1, 4, 0) }.cmd();
+    let (_, fx) = h.one(refund);
+    assert!(fx.outbox.is_empty(), "a refund is never sent back again");
+    assert_eq!(h.get(4), value(1, 1, INITIAL_BALANCE + 9));
+}
+
+#[test]
+fn deliveries_skip_duplicates_and_refuse_gaps() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(credit(1, 2, 5));
+    assert_eq!(h.one(credit(1, 2, 5)).0, KvReply::Done { version: 0 }, "a duplicate is skipped");
+    assert_eq!(h.one(credit(3, 2, 5)).0, KvReply::Err(CoreError::Invalid("delivery out of order".into())));
+    assert_eq!(applied(&h), 1);
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 5));
+    let wrong = D { stream: StreamKey { dst_group: OTHER, ..inbound() }, ..d(2, 2, 5) }.cmd();
+    assert_eq!(h.one(wrong).0, KvReply::Err(CoreError::Invalid("stream into another group".into())));
+}
+
+#[test]
+fn an_unresolved_delivery_bounces_and_blocks_its_key_until_the_requeue() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(D { unresolved: true, ..d(1, 2, 5) }.cmd());
+    let s = &h.s.sh.outbox.streams.inbound[&inbound()];
+    assert_eq!((s.applied, s.bounced.len()), (StreamSeq(1), 1));
+    assert!(s.blocked.contains(&key(2)));
+    // Later entries for the key bounce too, until the requeued one.
+    h.one(credit(2, 2, 5));
+    assert_eq!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.len(), 2);
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE));
+    h.one(D { unblocks: true, acked: 2, ..d(3, 2, 5) }.cmd());
+    let s = &h.s.sh.outbox.streams.inbound[&inbound()];
+    assert!(s.blocked.is_empty() && s.bounced.is_empty(), "acked bounces are pruned");
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 5));
+}
+
+#[test]
+fn a_key_not_served_refuses_writes_and_reads() {
+    let mut h = H::new();
+    let far = h.far();
+    let moved = KvReply::Err(CoreError::Moved { epoch: MapEpoch(1) });
+    assert_eq!(h.one(KvCmd::Put { key: far, value: 1, if_version: None }).0, moved);
+    let debit = KvCmd::Debit { from: far, to: KeyAt { key: key(1), dc: DC }, group: None, amount: 1 };
+    assert_eq!(h.one(debit).0, moved);
+    assert_eq!(h.get_key(far), moved);
+    // A delivery to it bounces.
+    h.one(D { key: far, ..d(1, 1, 5) }.cmd());
+    assert_eq!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.len(), 1);
+}
+
+#[test]
+fn prepare_delivery_tells_commands_gaps_duplicates_and_waits_apart() {
+    let mut h = H::new();
+    let entry = |seq, k| StreamEntry { seq: StreamSeq(seq), key: key(k), item: KvItem::Refund { amount: 1 }, unblocks: false };
+    let is_cmd = |p: &PreparedDelivery<Kv>, wanted: bool| matches!(p, PreparedDelivery::Command(KvCmd::Deliver { unresolved, .. }) if *unresolved == wanted);
+    assert!(is_cmd(&h.s.prepare_delivery(inbound(), entry(1, 1)), false));
+    assert!(matches!(h.s.prepare_delivery(inbound(), entry(2, 1)), PreparedDelivery::Gap));
+    let elsewhere = StreamKey { dst_group: OTHER, ..inbound() };
+    assert!(matches!(h.s.prepare_delivery(elsewhere, entry(1, 1)), PreparedDelivery::NotHere));
+    h.put(1, 1, None);
+    h.one(D { item: KvItem::Refund { amount: 1 }, ..d(1, 1, 0) }.cmd());
+    assert!(matches!(h.s.prepare_delivery(inbound(), entry(1, 1)), PreparedDelivery::Duplicate));
+    let far = h.far();
+    assert!(is_cmd(&h.s.prepare_delivery(inbound(), StreamEntry { key: far, ..entry(2, 1) }), true));
+    h.s.sh.loading = true;
+    assert!(matches!(h.s.prepare_delivery(inbound(), entry(2, 1)), PreparedDelivery::Later));
+}
+
+#[test]
+fn prepare_turns_writes_into_commands() {
+    let h = H::new();
+    let to = KeyAt { key: key(2), dc: DC };
+    assert!(matches!(h.s.prepare(KvRequest::Put { key: key(1), value: 3, if_version: None }, LogTime(0)), Prepared::Command(KvCmd::Put { value: 3, .. })));
+    assert!(matches!(h.s.prepare(KvRequest::Transfer { from: key(1), to, amount: 2 }, LogTime(0)), Prepared::Command(KvCmd::Debit { group: None, amount: 2, .. })));
+    assert!(matches!(h.s.prepare(KvRequest::Get { key: key(1) }, LogTime(0)), Prepared::Reply(KvReply::Err(_))));
+    assert_eq!(Kv::write_dests(&KvRequest::Transfer { from: key(1), to, amount: 2 }), &[to]);
+    assert!(Kv::write_dests(&KvRequest::Get { key: key(1) }).is_empty());
+}
+
+#[test]
+fn an_ack_reaches_the_outbox_and_an_index_merge_is_refused() {
+    let mut h = H::new();
+    h.put(1, 1, None);
+    let to = KeyAt { key: key(2), dc: DC };
+    let (_, fx) = h.one(KvCmd::Debit { from: key(1), to, group: Some(OTHER), amount: 3 });
+    let (stream, seq) = fx.outbox[0];
+    let ack = DeliveryAck { stream, applied: seq, bounced: Vec::new(), moved: Vec::new() };
+    assert_eq!(h.one(KvCmd::Ack(ack)).0, KvReply::Done { version: 0 });
+    let stranger = DeliveryAck { stream: StreamKey { src_group: OTHER, ..stream }, applied: seq, bounced: Vec::new(), moved: Vec::new() };
+    assert!(matches!(h.one(KvCmd::Ack(stranger)).0, KvReply::Err(CoreError::Invalid(_))));
+    assert!(matches!(h.one(KvCmd::Merge(merge())).0, KvReply::Err(CoreError::Invalid(_))));
+}
+
+fn merge() -> IndexMerge {
+    IndexMerge { merged: ObjectRef { key: "m".into(), len: 1, crc: 2 }, keys: Vec::new() }
+}
+
+#[test]
+fn routes_costs_and_reply_classes() {
+    let to = KeyAt { key: key(2), dc: DC };
+    assert_eq!(Kv::route(&KvRequest::Get { key: key(1) }), Route::Key(key(1)));
+    let read = KvRequest::Core(plinth_core::request::CoreRequest::ReadLog { group: GroupId(3), from: LogIndex(1), max_bytes: 10 });
+    assert_eq!(Kv::route(&read), Route::Group(GroupId(3)));
+    assert_eq!(Kv::route(&KvRequest::Transfer { from: key(1), to, amount: 1 }), Route::Key(key(1)));
+    let user = Key { kind: 1, id: 1 };
+    assert!(matches!(Kv::route(&KvRequest::Get { key: user }), Route::Invalid(_)));
+    assert!(matches!(Kv::route(&KvRequest::Transfer { from: key(1), to: KeyAt { key: user, dc: DC }, amount: 1 }), Route::Invalid(_)));
+    assert!(!Kv::cost(&KvRequest::Get { key: key(1) }).write);
+    assert!(Kv::cost(&KvRequest::Put { key: key(1), value: 1, if_version: None }).write);
+    assert_eq!(Kv::reply_class(&KvReply::Err(CoreError::RetryLater { ms: 4 })), ReplyClass::RetryLater { ms: 4 });
+    assert_eq!(Kv::reply_class(&KvReply::Err(CoreError::NotFound)), ReplyClass::Err);
+    assert_eq!(Kv::reply_class(&KvReply::Done { version: 1 }), ReplyClass::Ok);
+    assert_eq!(Kv::reply_error(&KvReply::Err(CoreError::NotFound)).as_deref(), Some("NotFound"));
+    assert_eq!(Kv::reply_error(&KvReply::Done { version: 1 }), None);
+    assert_eq!((Kv::kind_name(KV_KIND), Kv::kind_name(1)), (Some("kv"), None));
+}
+
+#[test]
+fn encodings_round_trip() {
+    fn round<T: Wire + PartialEq + std::fmt::Debug>(v: T) {
+        let bytes = plinth_wire::to_bytes(&v);
+        assert_eq!(plinth_wire::from_bytes::<T>(&bytes).unwrap(), v);
+    }
+    let to = KeyAt { key: key(2), dc: DC };
+    round(KvRequest::Get { key: key(1) });
+    round(KvRequest::Put { key: key(1), value: 2, if_version: Some(3) });
+    round(KvRequest::Transfer { from: key(1), to, amount: 4 });
+    round(KvRequest::Core(CoreRequest::Subscribe { groups: vec![G], replace: true }));
+    for e in [
+        CoreError::NotLeader { hint: Some(plinth_core::NodeId(3)) },
+        CoreError::NotReady,
+        CoreError::Moved { epoch: MapEpoch(2) },
+        CoreError::WrongDc,
+        CoreError::RetryLater { ms: 5 },
+        CoreError::NotFound,
+        CoreError::Invalid("x".into()),
+    ] {
+        round(KvReply::Err(e));
+    }
+    round(value(1, 2, 3));
+    round(KvReply::Done { version: 1 });
+    round(KvReply::Conflict { version: 1 });
+    round(KvReply::Subscribed { not_leader: vec![(G, None)] });
+    round(KvReply::Log { entries: Vec::new(), next: LogIndex(4), trimmed: true });
+    round(KvCmd::Put { key: key(1), value: 2, if_version: None });
+    round(KvCmd::Debit { from: key(1), to, group: Some(G), amount: 4 });
+    round(credit(1, 2, 3));
+    round(D { item: KvItem::Refund { amount: 1 }, unresolved: true, unblocks: true, ..d(1, 2, 3) }.cmd());
+    round(KvCmd::Ack(DeliveryAck { stream: inbound(), applied: StreamSeq(1), bounced: Vec::new(), moved: Vec::new() }));
+    round(KvCmd::Merge(merge()));
+    round(KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::Key(key(1)), epoch: 1 })));
+    assert!(plinth_wire::from_bytes::<KvRequest>(&[99]).is_err());
+    assert!(plinth_wire::from_bytes::<KvReply>(&[99]).is_err());
+    assert!(plinth_wire::from_bytes::<KvCmd>(&[99]).is_err());
+    assert!(plinth_wire::from_bytes::<KvItem>(&[99]).is_err());
+    assert!(plinth_wire::from_bytes::<KvReply>(&[3, 99]).is_err());
+}
+
+#[test]
+fn units_and_items_encode_as_the_shell_stores_them() {
+    let u = KvUnit { version: 3, value: 4, balance: 5, status: UnitStatus::Frozen, epoch: 6 };
+    let mut out = Vec::new();
+    u.encode(&mut out);
+    assert_eq!(KvUnit::decode(&mut Dec::new(&out)).unwrap(), u);
+    assert!(KvUnit::created().is_blank() && !u.is_blank());
+    for item in [KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 2 }, KvItem::Refund { amount: 3 }] {
+        let mut out = Vec::new();
+        <Kv as ItemCodec>::put(&item, &mut out);
+        assert!(out.len() >= <Kv as ItemCodec>::MIN_BYTES);
+        assert_eq!(<Kv as ItemCodec>::get(&mut Dec::new(&out)).unwrap(), item);
+    }
+    assert!(<Kv as ItemCodec>::get(&mut Dec::new(&[9])).is_err());
+}
+
+#[test]
+fn the_side_part_verifies_and_damage_is_caught() {
+    let mut h = H::new();
+    h.put(1, 1, None);
+    let (index, time) = Kv::side_begin(&mut h.s);
+    let part = Kv::side_next(&mut h.s, 1 << 20).unwrap();
+    assert_eq!(Kv::side_next(&mut h.s, 1 << 20), None);
+    assert_eq!(<Kv as EngineFiles>::verify_side(&mut &part[..]).unwrap(), (index, time));
+    // Each record restores through the shell's side hooks, after the
+    // snapshot chain that ends at the part's index.
+    let restore = |h: &mut H, part: &[u8], last_end: Option<LogIndex>| -> Result<(), DecodeError> {
+        h.s.sh.restore = Default::default();
+        h.s.sh.restore.last_end = last_end;
+        h.s.restore_chunk(part)
+    };
+    restore(&mut h, &part, Some(index)).unwrap();
+    assert!(h.s.sh.restore.side_seen && !h.s.sh.restore.in_file);
+    assert!(restore(&mut h, &part, Some(LogIndex(index.0 + 1))).is_err(), "a part of another snapshot");
+    assert!(restore(&mut h, &part, None).is_err(), "a part before any snapshot file");
+    let mut twice = part.clone();
+    twice.extend_from_slice(&part);
+    assert!(restore(&mut h, &twice, Some(index)).is_err(), "a second part");
+    let end_only = &part[first_record_len(&part)..];
+    assert!(restore(&mut h, end_only, Some(index)).is_err(), "an end without its header");
+    assert_eq!(Kv::side_tag(1), None);
+    // A kv part has no body records.
+    assert!(h.s.eng.side_restore(&mut h.s.sh, REC_SIDE_END, &mut Dec::new(&[])).is_err());
+    assert!(<Kv as EngineFiles>::verify_side(&mut &part[..part.len() - 1]).is_err());
+    assert!(<Kv as EngineFiles>::verify_side(&mut &[][..]).is_err());
+    assert!(<Kv as EngineFiles>::verify_side(&mut &twice[..]).is_err());
+    let mut no_header = Vec::new();
+    put_record(&mut no_header, &side_end(index));
+    assert!(<Kv as EngineFiles>::verify_side(&mut &no_header[..]).is_err());
+    let mut wrong_end = Vec::new();
+    put_record(&mut wrong_end, &side_header(G, index, time));
+    put_record(&mut wrong_end, &side_end(LogIndex(index.0 + 1)));
+    assert!(<Kv as EngineFiles>::verify_side(&mut &wrong_end[..]).is_err());
+}
+
+/// Length of the first framed record of `part`.
+fn first_record_len(part: &[u8]) -> usize {
+    let mut r = part;
+    plinth_state::codec::read_record_io(&mut r).unwrap().unwrap();
+    part.len() - r.len()
+}
+
+#[test]
+fn there_are_no_block_files() {
+    assert!(<Kv as EngineFiles>::build(&(), &Default::default(), &mut Vec::new()).is_err());
+    assert!(<Kv as EngineFiles>::check_file(&[]).is_err());
+    assert!(<Kv as EngineFiles>::carry_run(&[], None, &mut Vec::new()).is_err());
+    assert_eq!(<Kv as EngineFiles>::export_files(MoveUnit::Key(key(1)), &[]), Ok(Vec::new()));
+    let h = H::new();
+    assert_eq!(Kv::warm_floor(&h.s), Some(LogIndex(h.s.sh.applied.0 + 1)));
+}

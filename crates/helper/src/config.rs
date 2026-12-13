@@ -1,0 +1,382 @@
+//! Helper and admin-tool configuration (TOML).
+//!
+//! S3 credentials are never in the file: the file names the environment
+//! variables that hold them, so the config can be shared and logged.
+
+use plinth_core::{DcId, NodeId};
+use serde::Deserialize;
+
+/// One helper process (one per engine process).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperConfig {
+    /// The engine process this helper serves.
+    pub node: NodeId,
+    /// This DC.
+    pub dc: DcId,
+    /// The engine's data directory (same as the engine config).
+    pub data_dir: String,
+    /// The engine's control listener (loopback).
+    pub engine_control_addr: String,
+    /// The engine's client listener, registered in etcd for clients.
+    pub engine_client_addr: String,
+    /// The engine's peer listener, registered in etcd for other engines.
+    pub engine_peer_addr: String,
+    /// Where this helper listens for the admin CLI.
+    pub admin_addr: String,
+    /// This DC's etcd endpoints.
+    pub dc_etcd: Vec<String>,
+    /// Every other DC, read-only: the engine gets their maps and members
+    /// so its outbox can deliver to keys homed there.
+    #[serde(default)]
+    pub other_dcs: Vec<OtherDc>,
+    /// S3 of this DC.
+    pub home_s3: S3Config,
+    /// S3 of the backup DC, if one is configured.
+    #[serde(default)]
+    pub backup_s3: Option<S3Config>,
+    /// Upload, merge, keeper and archive settings.
+    #[serde(default)]
+    pub upload: UploadConfig,
+    /// Local warm segments older than this are removed once verified in
+    /// every configured S3 (engine `tune.warm_window_ms`).
+    #[serde(default = "default_warm_window_ms")]
+    pub warm_window_ms: u64,
+    /// Placement planner (off unless `enabled`).
+    #[serde(default)]
+    pub planner: PlannerConfig,
+}
+
+fn default_warm_window_ms() -> u64 {
+    plinth_core::config::Tune::default().warm_window_ms
+}
+
+impl HelperConfig {
+    /// DC prefixes to search in S3: objects are keyed by the uploader's DC,
+    /// and a learner here keeps groups of another DC.
+    pub fn search_dcs(&self) -> Vec<DcId> {
+        let mut d: Vec<DcId> = self.other_dcs.iter().map(|o| o.id).collect();
+        d.push(self.dc);
+        d.sort();
+        d.dedup();
+        d
+    }
+
+    /// Parse a TOML file's contents.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| format!("helper config: {e}"))
+    }
+}
+
+/// Another DC, as a helper sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherDc {
+    /// DC id.
+    pub id: DcId,
+    /// Its etcd endpoints (only read).
+    pub etcd: Vec<String>,
+    /// Its S3, read only: a fetch this DC's S3 cannot serve is tried there
+    /// (a key moved home from that DC reads records in segments its
+    /// helper uploaded; a move copies none of them). None: never asked.
+    #[serde(default)]
+    pub s3: Option<S3Config>,
+}
+
+/// One S3-compatible store (Ceph RGW).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Config {
+    /// The DC this store belongs to (reported in `Verified`).
+    pub dc: DcId,
+    /// Endpoint URL, e.g. `http://rgw.dc1:7480`.
+    pub endpoint: String,
+    /// Region name (RGW ignores it, the SDK needs one).
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// Bucket.
+    pub bucket: String,
+    /// Name of the environment variable holding the access key id.
+    pub access_key_env: String,
+    /// Name of the environment variable holding the secret key.
+    pub secret_key_env: String,
+    /// Send `x-amz-checksum-crc32c` so the store checks the body on upload.
+    /// Off by default: older RGW versions reject unknown checksum headers.
+    #[serde(default)]
+    pub send_checksum: bool,
+    /// Send `If-None-Match: *` on create-only puts (warm segments,
+    /// snapshots, bases), so no writer can replace such an object even in
+    /// a race. The helper HEADs before and after every put either way. Off
+    /// by default: turn on once the store is checked to honour it (a store
+    /// that ignores the header makes it a plain put).
+    #[serde(default)]
+    pub conditional_put: bool,
+    /// Longest wait to open a connection to the store.
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Longest wait from sending a request until the store's answer starts
+    /// (a put's body is sent within it: it must cover the largest file at
+    /// the slowest expected rate). A stalled body is cut sooner by the SDK's
+    /// stalled-stream protection. Without it a half-open connection hangs a
+    /// request, and the job waiting on it, for good.
+    #[serde(default = "default_read_timeout_ms")]
+    pub read_timeout_ms: u64,
+}
+
+fn default_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn default_connect_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_read_timeout_ms() -> u64 {
+    300_000
+}
+
+/// Upload, merge, keeper and archive settings.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UploadConfig {
+    /// Uploads running at once.
+    pub concurrency: usize,
+    /// Uploads waiting at most; more are refused (the engine resends
+    /// unverified files when it reconnects).
+    pub queue_max: usize,
+    /// First retry delay of a failed upload.
+    pub retry_min_ms: u64,
+    /// Largest retry delay.
+    pub retry_max_ms: u64,
+    /// Merge snapshot deltas into a new base after this many deltas (a cap
+    /// on files; 60 = 10 minutes at the 10 s snapshot interval).
+    pub merge_after_deltas: usize,
+    /// Merge also once the deltas reach this percentage of the base's
+    /// bytes: a restore (a new leader's load) reads at most 2x the state
+    /// at 100, and base rewrites cost no more bytes than the deltas. Lower
+    /// values merge on almost every delta of a busy group (measured: at 25
+    /// and 10 s snapshots, base uploads outweighed delta uploads 2.5:1.6
+    /// and cost ~3.5% throughput). 0 = count only.
+    pub merge_delta_pct: u64,
+    /// How often keepers look for new objects of their groups.
+    pub keeper_sync_ms: u64,
+    /// How often the cold archive scans local warm segments.
+    pub archive_scan_ms: u64,
+    /// Superseded local snapshot files are removed only this long after a
+    /// newer base is verified (an engine may be restoring from them).
+    pub superseded_grace_ms: u64,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            queue_max: 100_000,
+            retry_min_ms: 200,
+            retry_max_ms: 30_000,
+            merge_after_deltas: 60,
+            merge_delta_pct: 100,
+            keeper_sync_ms: 5_000,
+            archive_scan_ms: 600_000,
+            superseded_grace_ms: 600_000,
+        }
+    }
+}
+
+/// Placement planner: leader balancing, hot-vshard moves and dedicated
+/// groups (`planner.rs`). One runs per DC, chosen by a lock in etcd.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlannerConfig {
+    /// Run the planner in this helper (it competes for the DC's lock).
+    pub enabled: bool,
+    /// Pause between rounds.
+    pub interval_ms: u64,
+    /// Most leadership transfers started in one round.
+    pub transfers_per_round: usize,
+    /// Least time between two transfers of the same group.
+    pub transfer_gap_ms: u64,
+    /// A voter is caught up (may become leader) when its commit index is
+    /// at most this many entries behind the leader's.
+    pub lag_max: u64,
+    /// A group is hot when its load is above this percentage of the
+    /// average group load (200 = twice the average).
+    pub hot_pct: u32,
+    /// Rounds in a row a group (or vshard) must stay hot before it moves.
+    pub hot_rounds: u32,
+    /// After a move, neither group moves again for this long. Also the
+    /// pause after taking over the planner lock.
+    pub cooldown_ms: u64,
+    /// A vshard applying at least this many commands per status interval
+    /// (1 s) for `hot_rounds` rounds gets a group of its own; 0 = never.
+    pub dedicate_load: u32,
+    /// The planner lock expires this long after its last renewal (before
+    /// each action of a round); it must outlast one move.
+    pub lock_ttl_ms: u64,
+    /// Longest wait for one admin step of the planner.
+    pub step_timeout_ms: u64,
+    /// A group whose state passes this many MiB gives a vshard to a group
+    /// with room, or to a new group (a new
+    /// leader's load time grows with its group's state). 0 = off.
+    pub max_group_state_mib: u64,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: 10_000,
+            transfers_per_round: 4,
+            transfer_gap_ms: 60_000,
+            lag_max: 1_000,
+            hot_pct: 200,
+            hot_rounds: 6,
+            cooldown_ms: 300_000,
+            dedicate_load: 0,
+            lock_ttl_ms: 600_000,
+            step_timeout_ms: 60_000,
+            max_group_state_mib: 512,
+        }
+    }
+}
+
+/// One DC as the admin tool sees it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DcConfig {
+    /// DC id.
+    pub id: DcId,
+    /// Its etcd endpoints.
+    pub etcd: Vec<String>,
+    /// Its S3.
+    pub s3: S3Config,
+}
+
+/// The admin tool.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// The DC commands act on by default.
+    pub dc: DcId,
+    /// Every DC.
+    pub dcs: Vec<DcConfig>,
+    /// Longest wait for one admin step, in ms.
+    #[serde(default = "default_step_timeout_ms")]
+    pub step_timeout_ms: u64,
+    /// Planner settings for `balance` (`enabled` is ignored there).
+    #[serde(default)]
+    pub planner: PlannerConfig,
+}
+
+fn default_step_timeout_ms() -> u64 {
+    120_000
+}
+
+impl AdminConfig {
+    /// Parse a TOML file's contents.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| format!("admin config: {e}"))
+    }
+
+    /// One DC's settings.
+    pub fn dc(&self, id: DcId) -> Result<&DcConfig, String> {
+        self.dcs.iter().find(|d| d.id == id).ok_or_else(|| format!("DC {} is not configured", id.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deltas merge once they reach the base's size, or after 60 of them.
+    #[test]
+    fn deltas_merge_at_the_base_size_by_default() {
+        let up = UploadConfig::default();
+        assert_eq!((up.merge_delta_pct, up.merge_after_deltas), (100, 60));
+    }
+
+    const HELPER: &str = r#"
+        node = 3
+        dc = 1
+        data_dir = "/data/e3"
+        engine_control_addr = "127.0.0.1:9003"
+        engine_client_addr = "127.0.0.1:7003"
+        engine_peer_addr = "127.0.0.1:8003"
+        admin_addr = "127.0.0.1:9103"
+        dc_etcd = ["http://etcd1:2379"]
+        [home_s3]
+        dc = 1
+        endpoint = "http://rgw1:7480"
+        bucket = "bucket-1"
+        access_key_env = "MS_S3_KEY"
+        secret_key_env = "MS_S3_SECRET"
+    "#;
+
+    #[test]
+    fn minimal_helper_config_gets_defaults() {
+        let c = HelperConfig::parse(HELPER).unwrap();
+        assert_eq!(c.node, NodeId(3));
+        assert!(c.other_dcs.is_empty());
+        assert!(c.backup_s3.is_none());
+        assert_eq!(c.upload, UploadConfig::default());
+        assert_eq!(c.planner, PlannerConfig::default());
+        assert!(!c.planner.enabled);
+        assert_eq!(c.home_s3.region, "us-east-1");
+        assert!(!c.home_s3.send_checksum);
+        assert!(!c.home_s3.conditional_put);
+        assert_eq!((c.home_s3.connect_timeout_ms, c.home_s3.read_timeout_ms), (10_000, 300_000));
+        assert_eq!(c.search_dcs(), vec![DcId(1)]);
+    }
+
+    #[test]
+    fn planner_section_overrides_defaults() {
+        let c = HelperConfig::parse(&format!("{HELPER}\n[planner]\nenabled = true\nhot_pct = 300\n")).unwrap();
+        assert!(c.planner.enabled);
+        assert_eq!(c.planner.hot_pct, 300);
+        assert_eq!(c.planner.hot_rounds, PlannerConfig::default().hot_rounds);
+        assert!(HelperConfig::parse(&format!("{HELPER}\n[planner]\nbogus = 1\n")).is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        let bad = format!("{HELPER}\nbogus = 1\n");
+        assert!(HelperConfig::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn search_dcs_adds_own_dc_once() {
+        // Own DC listed by mistake is not searched twice.
+        let text = format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = [\"http://e2:2379\"]\n[[other_dcs]]\nid = 1\netcd = []\n");
+        let c = HelperConfig::parse(&text).unwrap();
+        assert_eq!(c.search_dcs(), vec![DcId(1), DcId(2)]);
+        assert!(c.other_dcs.iter().all(|o| o.s3.is_none()), "no other DC's S3 unless given");
+    }
+
+    #[test]
+    fn other_dcs_may_name_their_s3_for_fetches() {
+        let s3 = "[other_dcs.s3]\ndc = 2\nendpoint = \"http://rgw2:7480\"\nbucket = \"bucket-2\"\naccess_key_env = \"K2\"\nsecret_key_env = \"S2\"\n";
+        let text = format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = []\n{s3}");
+        let c = HelperConfig::parse(&text).unwrap();
+        assert_eq!(c.other_dcs[0].s3.as_ref().map(|s| (s.dc, s.endpoint.as_str())), Some((DcId(2), "http://rgw2:7480")));
+    }
+
+    #[test]
+    fn admin_config_lookup() {
+        let text = r#"
+            dc = 1
+            [[dcs]]
+            id = 1
+            etcd = ["http://e1:2379"]
+            [dcs.s3]
+            dc = 1
+            endpoint = "http://rgw1"
+            bucket = "b"
+            access_key_env = "K"
+            secret_key_env = "S"
+        "#;
+        let c = AdminConfig::parse(text).unwrap();
+        assert_eq!(c.step_timeout_ms, 120_000);
+        assert!(c.dc(DcId(1)).is_ok());
+        assert!(c.dc(DcId(2)).is_err());
+    }
+}

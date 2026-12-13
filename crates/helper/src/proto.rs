@@ -1,0 +1,324 @@
+//! The admin protocol between the admin CLI (and movers) and helpers.
+//!
+//! Framing is the usual `u32 length + to_bytes(..)`. The messages are built
+//! only from types `plinth-wire` already encodes, plus one tag byte.
+//! One request at a time per connection.
+
+use plinth_core::cmd::ObjectRef;
+use plinth_core::control::{Admin, GroupStatus};
+use plinth_core::limits::CLIENT_FRAME_MAX;
+use plinth_core::{GroupId, MoveUnit};
+use plinth_wire::{frame_into, DecodeError, FrameReader, Reader, Wire};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+/// A request to a helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminRequest {
+    /// Forward an admin step to the engine and wait for `AdminDone`.
+    Engine(Admin),
+    /// Export a frozen unit, upload it under `key` and return the verified object.
+    Export {
+        /// Source group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// S3 key to upload it under (`move/<unit>/<epoch>`).
+        key: String,
+    },
+    /// The engine's latest group status.
+    Status,
+    // CONTRACT: added (item 38, live vshard moves; tag 3).
+    /// Export a live move's base (`base` none: the vshard is served) or its
+    /// delta against `base` (frozen), upload it under `key` and return the
+    /// verified object (`Admin::ExportLive`).
+    ExportLive {
+        /// Source group.
+        group: GroupId,
+        /// Unit (a vshard).
+        unit: MoveUnit,
+        /// S3 key to upload it under.
+        key: String,
+        /// The uploaded base a delta is against.
+        base: Option<ObjectRef>,
+    },
+}
+
+/// A helper's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminReply {
+    /// Result of `Engine`.
+    Done(Result<(), String>),
+    /// Result of `Export`.
+    Exported(Result<ObjectRef, String>),
+    /// Result of `Status`.
+    Status(Vec<GroupStatus>),
+}
+
+fn encode_err(r: &Result<(), String>, out: &mut Vec<u8>) {
+    match r {
+        Ok(()) => out.push(0),
+        Err(e) => {
+            out.push(1);
+            e.encode(out);
+        }
+    }
+}
+
+fn decode_err(r: &mut Reader<'_>) -> Result<Result<(), String>, DecodeError> {
+    match r.u8()? {
+        0 => Ok(Ok(())),
+        1 => Ok(Err(String::decode(r)?)),
+        tag => Err(DecodeError::BadTag { what: "AdminResult", tag }),
+    }
+}
+
+impl Wire for AdminRequest {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            AdminRequest::Engine(a) => {
+                out.push(0);
+                a.encode(out);
+            }
+            AdminRequest::Export { group, unit, key } => {
+                out.push(1);
+                group.encode(out);
+                unit.encode(out);
+                key.encode(out);
+            }
+            AdminRequest::Status => out.push(2),
+            AdminRequest::ExportLive { group, unit, key, base } => {
+                out.push(3);
+                group.encode(out);
+                unit.encode(out);
+                key.encode(out);
+                base.encode(out);
+            }
+        }
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(AdminRequest::Engine(Admin::decode(r)?)),
+            1 => Ok(AdminRequest::Export { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, key: String::decode(r)? }),
+            2 => Ok(AdminRequest::Status),
+            3 => Ok(AdminRequest::ExportLive {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                key: String::decode(r)?,
+                base: Option::<ObjectRef>::decode(r)?,
+            }),
+            tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
+        }
+    }
+}
+
+impl Wire for AdminReply {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            AdminReply::Done(r) => {
+                out.push(0);
+                encode_err(r, out);
+            }
+            AdminReply::Exported(r) => {
+                out.push(1);
+                match r {
+                    Ok(o) => {
+                        out.push(0);
+                        o.encode(out);
+                    }
+                    Err(e) => {
+                        out.push(1);
+                        e.encode(out);
+                    }
+                }
+            }
+            AdminReply::Status(s) => {
+                out.push(2);
+                s.encode(out);
+            }
+        }
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(AdminReply::Done(decode_err(r)?)),
+            1 => match r.u8()? {
+                0 => Ok(AdminReply::Exported(Ok(ObjectRef::decode(r)?))),
+                1 => Ok(AdminReply::Exported(Err(String::decode(r)?))),
+                tag => Err(DecodeError::BadTag { what: "Exported", tag }),
+            },
+            2 => Ok(AdminReply::Status(Vec::<GroupStatus>::decode(r)?)),
+            tag => Err(DecodeError::BadTag { what: "AdminReply", tag }),
+        }
+    }
+}
+
+/// Send one request to the helper at `addr` and wait for the answer.
+pub async fn call(addr: &str, request: &AdminRequest, timeout: Duration) -> Result<AdminReply, String> {
+    let work = async {
+        let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
+        let mut out = Vec::new();
+        frame_into(&plinth_wire::to_bytes(request), &mut out);
+        s.write_all(&out).await.map_err(|e| format!("send to {addr}: {e}"))?;
+        let payload = read_frame(&mut s).await?.ok_or_else(|| format!("{addr} closed the connection"))?;
+        plinth_wire::from_bytes::<AdminReply>(&payload).map_err(|e| format!("bad reply from {addr}: {e:?}"))
+    };
+    tokio::time::timeout(timeout, work).await.map_err(|_| format!("{addr}: no answer within {timeout:?}"))?
+}
+
+async fn read_frame(s: &mut TcpStream) -> Result<Option<Vec<u8>>, String> {
+    let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        match frames.next_frame() {
+            Ok(Some(p)) => return Ok(Some(p)),
+            Ok(None) => {}
+            Err(e) => return Err(format!("{e:?}")),
+        }
+        let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
+        frames.push(&buf[..n]);
+    }
+}
+
+/// One admin request handed to the helper core, with where to answer.
+pub type AdminCall = (AdminRequest, oneshot::Sender<AdminReply>);
+
+/// Longest a helper waits for its core to answer one request (exports of
+/// large vshards take minutes).
+pub const SERVE_TIMEOUT: Duration = Duration::from_secs(1_800);
+
+/// Accept admin connections forever, handing requests to `calls`.
+pub async fn serve<T: From<AdminCall> + Send + 'static>(listener: TcpListener, calls: mpsc::Sender<T>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let calls = calls.clone();
+        tokio::spawn(async move {
+            let _ = serve_conn(stream, calls).await;
+        });
+    }
+}
+
+async fn serve_conn<T: From<AdminCall>>(mut s: TcpStream, calls: mpsc::Sender<T>) -> Result<(), String> {
+    let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        // A request that does not decode means the peer is not an admin
+        // tool speaking this protocol: drop the connection.
+        let request = loop {
+            if let Some(p) = frames.next_payload().map_err(|e| format!("{e:?}"))? {
+                break plinth_wire::from_bytes::<AdminRequest>(p).map_err(|e| format!("{e:?}"))?;
+            }
+            let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(());
+            }
+            frames.push(&buf[..n]);
+        };
+        let (tx, rx) = oneshot::channel();
+        calls.send(T::from((request, tx))).await.map_err(|_| "helper is shutting down".to_string())?;
+        let reply = match tokio::time::timeout(SERVE_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => AdminReply::Done(Err("helper dropped the request".into())),
+            Err(_) => AdminReply::Done(Err("timed out in the helper".into())),
+        };
+        let mut out = Vec::new();
+        frame_into(&plinth_wire::to_bytes(&reply), &mut out);
+        s.write_all(&out).await.map_err(|e| e.to_string())?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::control::Role;
+    use plinth_core::{LogIndex, VShardId};
+
+    fn round<T: Wire + PartialEq + std::fmt::Debug>(v: T) {
+        let bytes = plinth_wire::to_bytes(&v);
+        assert_eq!(plinth_wire::from_bytes::<T>(&bytes), Ok(v));
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        round(AdminRequest::Engine(Admin::Freeze { group: GroupId(1), unit: MoveUnit::VShard(VShardId(2)), epoch: 3 }));
+        round(AdminRequest::Export { group: GroupId(1), unit: MoveUnit::VShard(VShardId(2)), key: "move/v2/3".into() });
+        round(AdminRequest::Status);
+        let unit = MoveUnit::VShard(VShardId(2));
+        round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3b".into(), base: None });
+        let base = Some(ObjectRef { key: "move/v2/3b".into(), len: 9, crc: 7 });
+        round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3d".into(), base });
+    }
+
+    #[test]
+    fn replies_round_trip() {
+        round(AdminReply::Done(Ok(())));
+        round(AdminReply::Done(Err("no".into())));
+        round(AdminReply::Exported(Ok(ObjectRef { key: "k".into(), len: 3, crc: 4 })));
+        round(AdminReply::Exported(Err("x".into())));
+        round(AdminReply::Status(vec![GroupStatus {
+            group: GroupId(1),
+            role: Role::Leader,
+            term: 2,
+            commit: LogIndex(3),
+            applied: LogIndex(3),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        }]));
+    }
+
+    #[test]
+    fn bad_tags_are_errors() {
+        assert!(matches!(plinth_wire::from_bytes::<AdminRequest>(&[plinth_wire::VERSION, 9]), Err(DecodeError::BadTag { .. })));
+        assert!(matches!(plinth_wire::from_bytes::<AdminReply>(&[plinth_wire::VERSION, 9]), Err(DecodeError::BadTag { .. })));
+        assert!(matches!(plinth_wire::from_bytes::<AdminReply>(&[plinth_wire::VERSION, 0, 7]), Err(DecodeError::BadTag { .. })));
+        assert!(plinth_wire::from_bytes::<AdminRequest>(&[plinth_wire::VERSION]).is_err());
+    }
+
+    struct Call(AdminCall);
+    impl From<AdminCall> for Call {
+        fn from(c: AdminCall) -> Self {
+            Call(c)
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_and_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, mut rx) = mpsc::channel::<Call>(4);
+        tokio::spawn(serve(listener, tx));
+        tokio::spawn(async move {
+            while let Some(Call((req, reply))) = rx.recv().await {
+                let r = match req {
+                    AdminRequest::Status => AdminReply::Status(vec![]),
+                    _ => AdminReply::Done(Err("nope".into())),
+                };
+                let _ = reply.send(r);
+            }
+        });
+        let t = Duration::from_secs(2);
+        assert_eq!(call(&addr, &AdminRequest::Status, t).await, Ok(AdminReply::Status(vec![])));
+        let e = AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) });
+        assert_eq!(call(&addr, &e, t).await, Ok(AdminReply::Done(Err("nope".into()))));
+        assert!(call("127.0.0.1:1", &AdminRequest::Status, t).await.is_err());
+    }
+}

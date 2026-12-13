@@ -1,0 +1,173 @@
+//! One engine process, for any engine: an engine's binary calls [`main`]
+//! with its engine type.
+//!
+//! Usage: `<engine binary> --config <file.toml>`. Reads the TOML
+//! `EngineConfig`, creates the data directory, pins the thread to the
+//! configured core, raises the open file limit, and runs the node on the
+//! io_uring executor until it exits. A fatal engine error exits with status 1: the process is meant to
+//! be restarted by its supervisor and recovers from its files.
+
+#![deny(missing_docs)]
+// Only `uring` and `syncfs` may use unsafe code (they allow it locally).
+#![deny(unsafe_code)]
+
+mod slab;
+mod stats;
+mod syncfs;
+mod uring;
+
+/// The global allocator under the `mimalloc` feature (the default: +16 %
+/// max throughput on the messenger mix, 2026-12-09).
+#[cfg(all(feature = "mimalloc", not(feature = "alloc-count")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// The same, counting allocations (feature `alloc-count`).
+#[cfg(all(feature = "mimalloc", feature = "alloc-count"))]
+#[global_allocator]
+static GLOBAL: uring::Counting<mimalloc::MiMalloc> = uring::Counting(mimalloc::MiMalloc);
+
+/// The system allocator, counting allocations (feature `alloc-count`).
+#[cfg(all(not(feature = "mimalloc"), feature = "alloc-count"))]
+#[global_allocator]
+static GLOBAL: uring::Counting<std::alloc::System> = uring::Counting(std::alloc::System);
+
+use plinth_core::config::EngineConfig;
+use plinth_core::io::Listener;
+use plinth_node::{Node, NodeEngine};
+use std::path::Path;
+use std::process::ExitCode;
+
+/// The `--config` argument.
+fn config_path(args: &[String]) -> Result<&str, String> {
+    match args {
+        [_, flag, path] if flag == "--config" => Ok(path),
+        _ => Err("usage: <engine binary> --config <file.toml>".into()),
+    }
+}
+
+/// This machine boot (`EngineConfig::boot_id`): the first 16 hex digits of
+/// the kernel's boot id.
+fn boot_id() -> Result<u64, String> {
+    let path = "/proc/sys/kernel/random/boot_id";
+    let text = std::fs::read_to_string(path).map_err(|e| format!("reading {}: {}", path, e))?;
+    parse_boot_id(&text).ok_or_else(|| format!("{}: not a boot id: {:?}", path, text.trim()))
+}
+
+fn parse_boot_id(text: &str) -> Option<u64> {
+    let hex: String = text.chars().filter(char::is_ascii_hexdigit).take(16).collect();
+    (hex.len() == 16).then(|| u64::from_str_radix(&hex, 16).ok()).flatten()
+}
+
+/// Parse a configuration file's contents.
+fn parse_config(text: &str) -> Result<EngineConfig, String> {
+    toml::from_str(text).map_err(|e| format!("bad config: {}", e))
+}
+
+fn run<E: NodeEngine>() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let path = config_path(&args)?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("reading {}: {}", path, e))?;
+    let mut cfg = parse_config(&text)?;
+    cfg.boot_id = boot_id()?;
+    let dir = Path::new(&cfg.data_dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {}", cfg.data_dir, e))?;
+    if let Some(core) = cfg.core {
+        uring::pin_to_core(core).map_err(|e| format!("pinning to core {}: {}", core, e))?;
+    }
+    let seed = uring::os_seed().map_err(|e| format!("getrandom: {}", e))?;
+    let listen = vec![
+        (Listener::Client, cfg.client_addr.clone()),
+        (Listener::Peer, cfg.peer_addr.clone()),
+        (Listener::Control, cfg.control_addr.clone()),
+    ];
+    let mut node = Node::<E>::new(cfg.clone(), seed);
+    // Standard practice for servers: the soft descriptor limit (often
+    // 1,024) up to the hard one. The node sizes its read handle cache and
+    // read job bound from what it got.
+    let fd_soft = match uring::raise_fd_limit() {
+        Ok(l) => {
+            eprintln!("INFO open file limit: soft {} -> {}, hard {}", l.old_soft, l.soft, l.hard);
+            l.soft
+        }
+        Err(e) => {
+            // Size for the common default rather than guess higher.
+            eprintln!("WARN open file limit not raised: {}", e);
+            1_024
+        }
+    };
+    node.set_fd_limit(fd_soft);
+    let iowq = [cfg.tune.iowq_bounded_workers, cfg.tune.iowq_unbounded_workers];
+    let recv = uring::RecvRingSize::ENGINE;
+    let clients = uring::client_conns_max(cfg.tune.client_conns_max, fd_soft);
+    let mut exec =
+        uring::Executor::new(node, dir, &listen, iowq, recv, cfg.tune.send_coalesce_us, clients).map_err(|e| format!("start: {}", e))?;
+    exec.run().map_err(|e| format!("io_uring: {}", e))?;
+    // The machine only stops on a fatal error (logged by the node).
+    Err("engine stopped after a fatal error".into())
+}
+
+impl<E: NodeEngine> stats::StatsSource for Node<E> {
+    fn stats_lines(&mut self) -> Vec<String> {
+        self.take_stats()
+    }
+}
+
+/// Run engine `E`'s process: parse the command line and configuration,
+/// run the node until a fatal error, and give the exit status.
+pub fn main<E: NodeEngine>() -> ExitCode {
+    match run::<E>() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("engine: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_need_config_flag() {
+        let ok = vec!["x".to_string(), "--config".to_string(), "a.toml".to_string()];
+        assert_eq!(config_path(&ok), Ok("a.toml"));
+        assert!(config_path(&["x".to_string()]).is_err());
+        assert!(config_path(&["x".to_string(), "--other".to_string(), "a".to_string()]).is_err());
+    }
+
+    #[test]
+    fn minimal_config_parses() {
+        let text = r#"
+            node = 1
+            dc = 1
+            data_dir = "/var/lib/engine/1"
+            client_addr = "127.0.0.1:7001"
+            peer_addr = "127.0.0.1:7101"
+            control_addr = "127.0.0.1:7201"
+            memory_mib = 1024
+            [tune]
+        "#;
+        let cfg = parse_config(text).expect("parses");
+        assert_eq!(cfg.node.0, 1);
+        assert!(cfg.sync_on_commit);
+        // The ring's io-wq bound leaves room for many groups' WAL syncs at
+        // once (it was 8).
+        assert_eq!(cfg.tune.iowq_bounded_workers, 32);
+        assert!(parse_config("node = 1\nbogus = 2").is_err());
+        assert_eq!(cfg.boot_id, 0, "never from the file");
+        assert_eq!(parse_boot_id("0123abcd-4567-89ef-0123-456789abcdef\n"), Some(0x0123_abcd_4567_89ef));
+        assert_eq!(parse_boot_id("short"), None);
+    }
+
+    #[test]
+    fn the_load_section_reads_its_names() {
+        let base = "node = 1\ndc = 1\ndata_dir = \"d\"\nclient_addr = \"127.0.0.1:1\"\npeer_addr = \"127.0.0.1:2\"\ncontrol_addr = \"127.0.0.1:3\"\nmemory_mib = 1\n[tune]\ncache_entries = 7\nhot_read_keys_max = 9\n[load]\n";
+        let cfg = parse_config(&format!("{base}op = \"paired\"\nkeys = 5\nsecond_keys = 6\nvalue_bytes = 7\n")).expect("parses");
+        assert_eq!((cfg.tune.cache_entries, cfg.tune.hot_read_keys_max), (7, 9));
+        let load = cfg.load.expect("a load section");
+        assert_eq!((load.op, load.keys, load.second_keys, load.value_bytes), (plinth_core::config::LoadOp::Paired, 5, 6, 7));
+        assert!(parse_config(&format!("{base}op = \"send-private\"\n")).is_err(), "old names are gone");
+    }
+}

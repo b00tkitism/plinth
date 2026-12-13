@@ -1,0 +1,368 @@
+//! The control connection to the engine.
+//!
+//! The helper connects to the engine's loopback control port and keeps
+//! reconnecting. After the engine's `Hello` it sends the map and group
+//! members of every DC and every peer address, then keeps them current,
+//! and forwards whatever the core wants to send. The other DCs' maps let
+//! the engine's outbox deliver to keys homed there.
+
+use crate::core::CoreEvent;
+use plinth_directory::ClusterView;
+use plinth_core::control::{FromEngine, ToEngine};
+use plinth_core::limits::CLIENT_FRAME_MAX;
+use plinth_core::{DcId, GroupId, MapEpoch, NodeId, VShardId};
+use plinth_wire::{frame_into, FrameReader};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+
+/// The view of every DC (this one included), by DC.
+pub type Views = BTreeMap<DcId, Arc<ClusterView>>;
+
+/// Combine one watched view per DC into one watched map of views.
+pub fn merge_views(views: Vec<(DcId, watch::Receiver<Arc<ClusterView>>)>) -> watch::Receiver<Arc<Views>> {
+    let start: Views = views.iter().map(|(dc, rx)| (*dc, rx.borrow().clone())).collect();
+    let (tx, rx) = watch::channel(Arc::new(start));
+    let tx = Arc::new(tx);
+    for (dc, mut view) in views {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            while view.changed().await.is_ok() {
+                let v = view.borrow_and_update().clone();
+                tx.send_modify(|all| {
+                    Arc::make_mut(all).insert(dc, v);
+                });
+                if tx.is_closed() {
+                    return;
+                }
+            }
+        });
+    }
+    rx
+}
+
+/// What the engine was last told, so only changes are sent.
+#[derive(Default)]
+pub struct Sent {
+    maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
+    members: BTreeMap<GroupId, (DcId, Vec<NodeId>)>,
+    peers: BTreeMap<NodeId, String>,
+    /// Group ids found in two DCs' views (a broken deployment), alarmed once.
+    clashes: BTreeSet<GroupId>,
+}
+
+impl Sent {
+    /// Messages that bring the engine from what it was told to `views`.
+    /// Node and group ids are unique across DCs, so peers and members of
+    /// every DC share one table in the engine. A DC's map goes whole the
+    /// first time and when an entry went away; otherwise only the changed
+    /// entries go. A group gone from every view is sent with no
+    /// voters, which the engine reads as removed.
+    pub fn diff(&mut self, views: &Views) -> Vec<ToEngine> {
+        let mut out = Vec::new();
+        // The DC each group id is in; a second DC with the same id is a
+        // deployment error: its members are not sent (they would replace
+        // the first DC's, and every delivery to that group would go to the
+        // wrong DC's nodes).
+        let mut owner: BTreeMap<GroupId, DcId> = BTreeMap::new();
+        for (dc, view) in views {
+            match self.maps.get(dc) {
+                Some(old) if *old == view.map => {}
+                Some(old) if old.keys().all(|v| view.map.contains_key(v)) => {
+                    let entries = view.map.iter().filter(|(v, e)| old.get(*v) != Some(*e)).map(|(v, (g, e))| (*v, *g, *e)).collect();
+                    out.push(ToEngine::MapChanges { dc: *dc, epoch: view.epoch(), entries });
+                    self.maps.insert(*dc, view.map.clone());
+                }
+                _ => {
+                    out.push(ToEngine::Map { dc: *dc, epoch: view.epoch(), entries: view.map_entries() });
+                    self.maps.insert(*dc, view.map.clone());
+                }
+            }
+            for (group, m) in &view.groups {
+                if let Some(first) = owner.insert(*group, *dc).filter(|first| first != dc) {
+                    owner.insert(*group, first);
+                    if self.clashes.insert(*group) {
+                        eprintln!("plinth-helper: ALARM: group {} is in DC {} and DC {}: group ids must be unique across DCs; DC {}'s is ignored", group.0, first.0, dc.0, dc.0);
+                    }
+                    continue;
+                }
+                let now = (*dc, m.voters.clone());
+                if self.members.get(group) != Some(&now) {
+                    out.push(ToEngine::Members { dc: *dc, group: *group, voters: m.voters.clone() });
+                    self.members.insert(*group, now);
+                }
+            }
+            for (node, addr) in &view.peers {
+                if self.peers.get(node) != Some(addr) {
+                    out.push(ToEngine::PeerAddr { node: *node, addr: addr.clone() });
+                    self.peers.insert(*node, addr.clone());
+                }
+            }
+        }
+        let gone: Vec<GroupId> = self.members.keys().filter(|g| !views.values().any(|v| v.groups.contains_key(*g))).copied().collect();
+        for group in gone {
+            if let Some((dc, _)) = self.members.remove(&group) {
+                out.push(ToEngine::Members { dc, group, voters: Vec::new() });
+            }
+        }
+        // A peer gone from every view: the engine drops its link.
+        // Forgotten here, a peer that comes back is sent again.
+        let gone: Vec<NodeId> = self.peers.keys().filter(|n| !views.values().any(|v| v.peers.contains_key(*n))).copied().collect();
+        for node in gone {
+            self.peers.remove(&node);
+            out.push(ToEngine::PeerGone { node });
+        }
+        out
+    }
+}
+
+/// Run the link forever.
+pub async fn run(
+    addr: String,
+    node: NodeId,
+    mut views: watch::Receiver<Arc<Views>>,
+    mut outgoing: mpsc::Receiver<ToEngine>,
+    events: mpsc::Sender<CoreEvent>,
+) {
+    loop {
+        let r = session(&addr, node, &mut views, &mut outgoing, &events).await;
+        if events.send(CoreEvent::EngineDown).await.is_err() {
+            return;
+        }
+        if let Err(e) = r {
+            eprintln!("plinth-helper: engine link: {e}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn write(s: &mut TcpStream, msg: &ToEngine) -> Result<(), String> {
+    let mut out = Vec::new();
+    frame_into(&plinth_wire::to_bytes(msg), &mut out);
+    s.write_all(&out).await.map_err(|e| format!("write: {e}"))
+}
+
+/// Next decoded message, or `None` when the engine closed the connection.
+async fn read(s: &mut TcpStream, frames: &mut FrameReader, buf: &mut [u8]) -> Result<Option<FromEngine>, String> {
+    loop {
+        if let Some(p) = frames.next_payload().map_err(|e| format!("frame: {e:?}"))? {
+            return plinth_wire::from_bytes::<FromEngine>(p).map(Some).map_err(|e| format!("decode: {e:?}"));
+        }
+        let n = s.read(buf).await.map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        frames.push(&buf[..n]);
+    }
+}
+
+async fn session(
+    addr: &str,
+    node: NodeId,
+    views: &mut watch::Receiver<Arc<Views>>,
+    outgoing: &mut mpsc::Receiver<ToEngine>,
+    events: &mpsc::Sender<CoreEvent>,
+) -> Result<(), String> {
+    let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = s.set_nodelay(true);
+    let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+    let mut buf = vec![0u8; 256 << 10];
+    match read(&mut s, &mut frames, &mut buf).await? {
+        Some(FromEngine::Hello { node: n }) if n == node => {}
+        Some(FromEngine::Hello { node: n }) => return Err(format!("engine at {addr} is node {}, expected {}", n.0, node.0)),
+        Some(_) => return Err("engine did not start with Hello".into()),
+        None => return Err("engine closed before Hello".into()),
+    }
+    // Anything queued for the previous engine (Fetched answers, Verified)
+    // refers to requests a restarted engine no longer has.
+    while outgoing.try_recv().is_ok() {}
+    events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
+    let mut sent = Sent::default();
+    let v = views.borrow_and_update().clone();
+    for m in &sent.diff(&v) {
+        write(&mut s, m).await?;
+    }
+    loop {
+        tokio::select! {
+            r = read(&mut s, &mut frames, &mut buf) => match r? {
+                Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
+                None => return Err("engine closed the connection".into()),
+            },
+            r = views.changed() => {
+                r.map_err(|_| "views gone")?;
+                let v = views.borrow_and_update().clone();
+                for m in sent.diff(&v) {
+                    write(&mut s, &m).await?;
+                }
+            }
+            m = outgoing.recv() => match m {
+                Some(m) => write(&mut s, &m).await?,
+                None => return Err("helper stopping".into()),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn view(epoch: u64, group: u32, node: u64) -> ClusterView {
+        let mut v = ClusterView::default();
+        v.map.insert(VShardId(1), (GroupId(group), MapEpoch(epoch)));
+        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![] });
+        v.peers.insert(NodeId(node), format!("n{node}:1"));
+        v
+    }
+
+    fn views(epoch: u64) -> Views {
+        [(DcId(1), Arc::new(view(epoch, 2, 1))), (DcId(2), Arc::new(view(1, 9, 5)))].into()
+    }
+
+    #[test]
+    fn diff_sends_every_dc_and_only_changes() {
+        let mut s = Sent::default();
+        let first = s.diff(&views(1));
+        assert_eq!(first.len(), 6, "map, members and peer of each DC: {first:?}");
+        assert!(first.contains(&ToEngine::Map { dc: DcId(2), epoch: MapEpoch(1), entries: vec![(VShardId(1), GroupId(9), MapEpoch(1))] }));
+        assert!(first.contains(&ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(5)] }));
+        assert!(s.diff(&views(1)).is_empty());
+        let next = s.diff(&views(2));
+        assert_eq!(next, vec![ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(VShardId(1), GroupId(2), MapEpoch(2))] }]);
+        let mut v = views(2);
+        let mut d2 = view(1, 9, 5);
+        d2.peers.insert(NodeId(5), "moved:2".into());
+        d2.groups.insert(GroupId(9), plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![] });
+        v.insert(DcId(2), Arc::new(d2));
+        let changes = s.diff(&v);
+        assert_eq!(changes.len(), 2);
+        assert!(changes.contains(&ToEngine::PeerAddr { node: NodeId(5), addr: "moved:2".into() }));
+        assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(5), NodeId(6)] }));
+    }
+
+    #[test]
+    fn a_group_id_in_two_dcs_keeps_the_first_dcs_members() {
+        // Lab drill 2026-12-11: both DCs bootstrapped groups 1-3; DC 2's
+        // members replaced DC 1's in the engine and every delivery into a
+        // DC 1 key went to DC 2's nodes.
+        let mut s = Sent::default();
+        let v: Views = [(DcId(1), Arc::new(view(1, 2, 1))), (DcId(2), Arc::new(view(1, 2, 5)))].into();
+        let first = s.diff(&v);
+        let members: Vec<_> = first.iter().filter(|m| matches!(m, ToEngine::Members { .. })).collect();
+        assert_eq!(members, vec![&ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![NodeId(1)] }]);
+        assert!(s.diff(&v).is_empty(), "no flip-flop between the DCs");
+        assert_eq!(s.clashes, BTreeSet::from([GroupId(2)]));
+    }
+
+    #[test]
+    fn diff_sends_map_changes_only_and_removals() {
+        // A changed entry goes alone; a removed entry resends the
+        // whole map; removed groups and peers are dropped.
+        let mut s = Sent::default();
+        let mut one = view(1, 2, 1);
+        for v in 2..100 {
+            one.map.insert(VShardId(v), (GroupId(2), MapEpoch(1)));
+        }
+        s.diff(&[(DcId(1), Arc::new(one.clone()))].into());
+        let mut moved = one.clone();
+        moved.map.insert(VShardId(50), (GroupId(3), MapEpoch(2)));
+        moved.map.insert(VShardId(200), (GroupId(3), MapEpoch(1)));
+        assert_eq!(
+            s.diff(&[(DcId(1), Arc::new(moved.clone()))].into()),
+            vec![ToEngine::MapChanges {
+                dc: DcId(1),
+                epoch: MapEpoch(2),
+                entries: vec![(VShardId(50), GroupId(3), MapEpoch(2)), (VShardId(200), GroupId(3), MapEpoch(1))]
+            }]
+        );
+        let mut less = moved.clone();
+        less.map.remove(&VShardId(200));
+        let whole = s.diff(&[(DcId(1), Arc::new(less.clone()))].into());
+        assert!(matches!(whole.as_slice(), [ToEngine::Map { entries, .. }] if entries.len() == 99), "{whole:?}");
+        // Group 2 and peer 1 leave the view.
+        let mut gone = less.clone();
+        gone.groups.clear();
+        gone.peers.clear();
+        assert_eq!(
+            s.diff(&[(DcId(1), Arc::new(gone.clone()))].into()),
+            vec![ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![] }, ToEngine::PeerGone { node: NodeId(1) }]
+        );
+        assert!(s.diff(&[(DcId(1), Arc::new(gone))].into()).is_empty(), "removed once");
+        // They come back: sent again.
+        let back = s.diff(&[(DcId(1), Arc::new(less))].into());
+        assert!(back.contains(&ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![NodeId(1)] }));
+        assert!(back.contains(&ToEngine::PeerAddr { node: NodeId(1), addr: "n1:1".into() }));
+    }
+
+    #[tokio::test]
+    async fn merged_views_follow_each_dc() {
+        let (tx1, rx1) = watch::channel(Arc::new(view(1, 2, 1)));
+        let (_tx2, rx2) = watch::channel(Arc::new(view(1, 9, 5)));
+        let mut all = merge_views(vec![(DcId(1), rx1), (DcId(2), rx2)]);
+        assert_eq!(all.borrow().len(), 2);
+        tx1.send_replace(Arc::new(view(3, 2, 1)));
+        all.changed().await.unwrap();
+        assert_eq!(all.borrow_and_update()[&DcId(1)].epoch(), MapEpoch(3));
+    }
+
+    async fn engine_read(s: &mut TcpStream, frames: &mut FrameReader) -> ToEngine {
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(p) = frames.next_frame().unwrap() {
+                return plinth_wire::from_bytes(&p).unwrap();
+            }
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            frames.push(&buf[..n]);
+        }
+    }
+
+    async fn engine_write(s: &mut TcpStream, m: &FromEngine) {
+        let mut out = Vec::new();
+        frame_into(&plinth_wire::to_bytes(m), &mut out);
+        s.write_all(&out).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn link_sends_state_forwards_and_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let one: Views = [(DcId(1), Arc::new(view(1, 2, 1)))].into();
+        let (view_tx, view_rx) = watch::channel(Arc::new(one));
+        let (out_tx, out_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx));
+
+        // A wrong node id is refused.
+        let (mut s, _) = listener.accept().await.unwrap();
+        engine_write(&mut s, &FromEngine::Hello { node: NodeId(8) }).await;
+        assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineDown)));
+        drop(s);
+
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+        engine_write(&mut s, &FromEngine::Hello { node: NodeId(7) }).await;
+        assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineUp)));
+        assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
+        assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Members { .. }));
+        assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::PeerAddr { .. }));
+
+        let two: Views = [(DcId(1), Arc::new(view(2, 2, 1)))].into();
+        view_tx.send_replace(Arc::new(two));
+        assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::MapChanges { epoch: MapEpoch(2), .. }));
+
+        out_tx.send(ToEngine::Fetched { request: 1, result: Err("x".into()), covers: None }).await.unwrap();
+        assert_eq!(engine_read(&mut s, &mut frames).await, ToEngine::Fetched { request: 1, result: Err("x".into()), covers: None });
+
+        engine_write(&mut s, &FromEngine::Status(vec![])).await;
+        assert!(matches!(ev_rx.recv().await, Some(CoreEvent::Engine(FromEngine::Status(_)))));
+
+        // Garbage from the engine drops the connection.
+        s.write_all(&[1, 0, 0, 0, 0xff]).await.unwrap();
+        assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineDown)));
+    }
+}

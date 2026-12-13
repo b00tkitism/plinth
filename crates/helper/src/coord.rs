@@ -1,0 +1,432 @@
+//! Coordination store (etcd): the small trait the helper logic needs, the
+//! etcd implementation, and an in-memory one for tests.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Mutex;
+
+/// An etcd failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordError(pub String);
+
+impl std::fmt::Display for CoordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "etcd: {}", self.0)
+    }
+}
+
+impl From<etcd_client::Error> for CoordError {
+    fn from(e: etcd_client::Error) -> Self {
+        CoordError(e.to_string())
+    }
+}
+
+/// Key-value operations. Every write that decides something is a
+/// compare-and-swap on one key.
+pub trait Coord: Send + Sync + 'static {
+    /// The value of a key.
+    fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, CoordError>> + Send;
+    /// Every (key, value) under a prefix, sorted by key.
+    fn get_prefix(&self, prefix: &str) -> impl Future<Output = Result<Vec<(String, String)>, CoordError>> + Send;
+    /// Set a key.
+    fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send;
+    /// Set `key` to `new` only if it is `expected` now (`None` = absent).
+    fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> impl Future<Output = Result<bool, CoordError>> + Send;
+    /// Create every key of `entries` in one transaction, only if none of
+    /// them exists now; false (nothing written) otherwise. The caller keeps
+    /// a call within etcd's ops-per-transaction limit.
+    fn create_all(&self, entries: &[(String, String)]) -> impl Future<Output = Result<bool, CoordError>> + Send;
+    /// Remove a key.
+    fn delete(&self, key: &str) -> impl Future<Output = Result<(), CoordError>> + Send;
+    /// Remove `key` only if its value is still `expected`; false if it
+    /// changed or is gone.
+    fn delete_if(&self, key: &str, expected: &str) -> impl Future<Output = Result<bool, CoordError>> + Send;
+    /// Set `key` under a new lease of `ttl_secs`: etcd removes the key once
+    /// the lease is not kept alive. Returns the lease.
+    fn put_leased(&self, key: &str, value: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send;
+    /// Renew a lease; false if it expired (its keys are gone).
+    fn keep_alive(&self, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send;
+}
+
+/// Shared handles work as the store itself.
+impl<T: Coord> Coord for std::sync::Arc<T> {
+    fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, CoordError>> + Send {
+        (**self).get(key)
+    }
+    fn get_prefix(&self, prefix: &str) -> impl Future<Output = Result<Vec<(String, String)>, CoordError>> + Send {
+        (**self).get_prefix(prefix)
+    }
+    fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send {
+        (**self).put(key, value)
+    }
+    fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).cas(key, expected, new)
+    }
+    fn create_all(&self, entries: &[(String, String)]) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).create_all(entries)
+    }
+    fn delete(&self, key: &str) -> impl Future<Output = Result<(), CoordError>> + Send {
+        (**self).delete(key)
+    }
+    fn delete_if(&self, key: &str, expected: &str) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).delete_if(key, expected)
+    }
+    fn put_leased(&self, key: &str, value: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send {
+        (**self).put_leased(key, value, ttl_secs)
+    }
+    fn keep_alive(&self, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).keep_alive(lease)
+    }
+}
+
+/// etcd through etcd-client.
+#[derive(Clone)]
+pub struct EtcdCoord {
+    client: etcd_client::Client,
+}
+
+impl EtcdCoord {
+    /// Connect to these endpoints.
+    pub async fn connect(endpoints: &[String]) -> Result<Self, CoordError> {
+        Ok(Self { client: etcd_client::Client::connect(endpoints, None).await? })
+    }
+}
+
+impl Coord for EtcdCoord {
+    async fn get(&self, key: &str) -> Result<Option<String>, CoordError> {
+        let mut kv = self.client.kv_client();
+        let resp = kv.get(key, None).await?;
+        Ok(resp.kvs().first().and_then(|kv| kv.value_str().ok()).map(str::to_string))
+    }
+
+    async fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, CoordError> {
+        let mut kv = self.client.kv_client();
+        let resp = kv.get(prefix, Some(etcd_client::GetOptions::new().with_prefix())).await?;
+        let mut out: Vec<(String, String)> = resp
+            .kvs()
+            .iter()
+            .filter_map(|kv| Some((kv.key_str().ok()?.to_string(), kv.value_str().ok()?.to_string())))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    async fn put(&self, key: &str, value: &str) -> Result<(), CoordError> {
+        let mut kv = self.client.kv_client();
+        kv.put(key, value, None).await?;
+        Ok(())
+    }
+
+    async fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> Result<bool, CoordError> {
+        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+        let compare = match expected {
+            // A key that never existed (or was deleted) has create revision 0.
+            None => Compare::create_revision(key, CompareOp::Equal, 0),
+            Some(v) => Compare::value(key, CompareOp::Equal, v),
+        };
+        let txn = Txn::new().when(vec![compare]).and_then(vec![TxnOp::put(key, new, None)]);
+        let mut kv = self.client.kv_client();
+        Ok(kv.txn(txn).await?.succeeded())
+    }
+
+    async fn create_all(&self, entries: &[(String, String)]) -> Result<bool, CoordError> {
+        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+        // A key that never existed (or was deleted) has create revision 0.
+        let absent: Vec<Compare> = entries.iter().map(|(k, _)| Compare::create_revision(k.as_str(), CompareOp::Equal, 0)).collect();
+        let puts: Vec<TxnOp> = entries.iter().map(|(k, v)| TxnOp::put(k.as_str(), v.as_str(), None)).collect();
+        let mut kv = self.client.kv_client();
+        Ok(kv.txn(Txn::new().when(absent).and_then(puts)).await?.succeeded())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), CoordError> {
+        let mut kv = self.client.kv_client();
+        kv.delete(key, None).await?;
+        Ok(())
+    }
+
+    async fn delete_if(&self, key: &str, expected: &str) -> Result<bool, CoordError> {
+        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+        let txn = Txn::new().when(vec![Compare::value(key, CompareOp::Equal, expected)]).and_then(vec![TxnOp::delete(key, None)]);
+        let mut kv = self.client.kv_client();
+        Ok(kv.txn(txn).await?.succeeded())
+    }
+
+    async fn put_leased(&self, key: &str, value: &str, ttl_secs: i64) -> Result<i64, CoordError> {
+        let mut client = self.client.clone();
+        let lease = client.lease_grant(ttl_secs, None).await?.id();
+        client.put(key, value, Some(etcd_client::PutOptions::new().with_lease(lease))).await?;
+        Ok(lease)
+    }
+
+    async fn keep_alive(&self, lease: i64) -> Result<bool, CoordError> {
+        let mut client = self.client.clone();
+        // Opening the keep-alive stream sends one renewal and reads its
+        // answer; an expired lease is refused as not found.
+        match client.lease_keep_alive(lease).await {
+            Ok(_) => Ok(true),
+            Err(etcd_client::Error::LeaseKeepAliveError(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// In-memory coordination store for tests.
+#[derive(Default)]
+pub struct MemCoord {
+    inner: Mutex<MemInner>,
+}
+
+#[derive(Default)]
+struct MemInner {
+    /// Values by key.
+    kv: BTreeMap<String, Vec<u8>>,
+    /// Fail every call while set.
+    down: bool,
+    /// Fail the next `cas` calls (counts down).
+    fail_cas: u32,
+    /// Let this many `cas` calls through, then fail one.
+    fail_after: Option<u32>,
+    /// Written just before the next `cas` or `create_all` (another writer
+    /// that wins the race between its read and its write).
+    race: Option<(String, String)>,
+    /// Number of keys of each `create_all` call, in order.
+    created: Vec<usize>,
+    /// Live leases and their keys.
+    leases: BTreeMap<i64, Vec<String>>,
+    /// Last lease id granted.
+    last_lease: i64,
+}
+
+impl MemCoord {
+    /// An empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Simulate an unreachable etcd.
+    pub fn set_down(&self, down: bool) {
+        crate::store::lock(&self.inner).down = down;
+    }
+
+    /// Fail the next `n` compare-and-swaps with an error.
+    pub fn fail_next_cas(&self, n: u32) {
+        crate::store::lock(&self.inner).fail_cas = n;
+    }
+
+    /// Every lease expires now: their keys are removed.
+    pub fn expire_leases(&self) {
+        let mut g = crate::store::lock(&self.inner);
+        let keys: Vec<String> = std::mem::take(&mut g.leases).into_values().flatten().collect();
+        for k in keys {
+            g.kv.remove(&k);
+        }
+    }
+
+    /// Let `ok` compare-and-swaps through, then fail the next one.
+    pub fn fail_cas_after(&self, ok: u32) {
+        crate::store::lock(&self.inner).fail_after = Some(ok);
+    }
+
+    /// Another writer sets `key` to `value` just before the next `cas` or
+    /// `create_all`.
+    pub fn race_next_cas(&self, key: &str, value: &str) {
+        crate::store::lock(&self.inner).race = Some((key.to_string(), value.to_string()));
+    }
+
+    /// The number of keys of every `create_all` call so far.
+    pub fn create_all_sizes(&self) -> Vec<usize> {
+        crate::store::lock(&self.inner).created.clone()
+    }
+
+    fn check(&self) -> Result<std::sync::MutexGuard<'_, MemInner>, CoordError> {
+        let g = crate::store::lock(&self.inner);
+        if g.down {
+            Err(CoordError("down".into()))
+        } else {
+            Ok(g)
+        }
+    }
+
+    /// The next `cas` or `create_all` fails if a failure was injected; an
+    /// injected racing write lands first.
+    fn injected(g: &mut MemInner) -> Result<(), CoordError> {
+        if let Some((k, v)) = g.race.take() {
+            g.set(&k, v.into_bytes());
+        }
+        if let Some(n) = g.fail_after {
+            g.fail_after = n.checked_sub(1);
+            if n == 0 {
+                return Err(CoordError("injected cas failure".into()));
+            }
+        }
+        if g.fail_cas > 0 {
+            g.fail_cas -= 1;
+            return Err(CoordError("injected cas failure".into()));
+        }
+        Ok(())
+    }
+}
+
+impl MemInner {
+    fn set(&mut self, key: &str, value: Vec<u8>) {
+        self.kv.insert(key.to_string(), value);
+    }
+}
+
+/// A text value (as `EtcdCoord` reads one: non-UTF-8 values are skipped).
+fn text(v: &[u8]) -> Option<String> {
+    String::from_utf8(v.to_vec()).ok()
+}
+
+impl Coord for MemCoord {
+    async fn get(&self, key: &str) -> Result<Option<String>, CoordError> {
+        Ok(self.check()?.kv.get(key).and_then(|v| text(v)))
+    }
+
+    async fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, CoordError> {
+        let g = self.check()?;
+        Ok(g.kv.iter().filter(|(k, _)| k.starts_with(prefix)).filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect())
+    }
+
+    async fn put(&self, key: &str, value: &str) -> Result<(), CoordError> {
+        self.check()?.set(key, value.as_bytes().to_vec());
+        Ok(())
+    }
+
+    async fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> Result<bool, CoordError> {
+        let mut g = self.check()?;
+        Self::injected(&mut g)?;
+        if g.kv.get(key).map(Vec::as_slice) != expected.map(str::as_bytes) {
+            return Ok(false);
+        }
+        g.set(key, new.as_bytes().to_vec());
+        Ok(true)
+    }
+
+    async fn create_all(&self, entries: &[(String, String)]) -> Result<bool, CoordError> {
+        let mut g = self.check()?;
+        Self::injected(&mut g)?;
+        g.created.push(entries.len());
+        if entries.iter().any(|(k, _)| g.kv.contains_key(k)) {
+            return Ok(false);
+        }
+        for (k, v) in entries {
+            g.set(k, v.as_bytes().to_vec());
+        }
+        Ok(true)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), CoordError> {
+        let mut g = self.check()?;
+        g.kv.remove(key);
+        Ok(())
+    }
+
+    async fn delete_if(&self, key: &str, expected: &str) -> Result<bool, CoordError> {
+        let mut g = self.check()?;
+        if g.kv.get(key).map(Vec::as_slice) != Some(expected.as_bytes()) {
+            return Ok(false);
+        }
+        g.kv.remove(key);
+        Ok(true)
+    }
+
+    async fn put_leased(&self, key: &str, value: &str, _ttl_secs: i64) -> Result<i64, CoordError> {
+        let mut g = self.check()?;
+        g.last_lease += 1;
+        let lease = g.last_lease;
+        g.set(key, value.as_bytes().to_vec());
+        g.leases.insert(lease, vec![key.to_string()]);
+        Ok(lease)
+    }
+
+    async fn keep_alive(&self, lease: i64) -> Result<bool, CoordError> {
+        Ok(self.check()?.leases.contains_key(&lease))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mem_cas_semantics() {
+        let c = MemCoord::new();
+        assert!(c.cas("k", None, "a").await.unwrap());
+        assert!(!c.cas("k", None, "b").await.unwrap());
+        assert!(!c.cas("k", Some("x"), "b").await.unwrap());
+        assert!(c.cas("k", Some("a"), "b").await.unwrap());
+        assert_eq!(c.get("k").await.unwrap().as_deref(), Some("b"));
+        c.fail_next_cas(1);
+        assert!(c.cas("k", Some("b"), "c").await.is_err());
+        assert!(c.cas("k", Some("b"), "c").await.unwrap());
+        c.delete("k").await.unwrap();
+        assert_eq!(c.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mem_fail_cas_after_lets_some_through() {
+        let c = MemCoord::new();
+        c.fail_cas_after(1);
+        assert!(c.cas("k", None, "a").await.unwrap());
+        assert!(c.cas("k", Some("a"), "b").await.is_err());
+        assert!(c.cas("k", Some("a"), "b").await.unwrap(), "only one fails");
+    }
+
+    #[tokio::test]
+    async fn mem_delete_if_semantics() {
+        let c = MemCoord::new();
+        assert!(!c.delete_if("k", "a").await.unwrap(), "absent");
+        c.put("k", "a").await.unwrap();
+        assert!(!c.delete_if("k", "b").await.unwrap(), "another value");
+        assert_eq!(c.get("k").await.unwrap().as_deref(), Some("a"));
+        assert!(c.delete_if("k", "a").await.unwrap());
+        assert_eq!(c.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mem_create_all_semantics() {
+        let c = MemCoord::new();
+        let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert!(c.create_all(&[kv("a", "1"), kv("b", "2")]).await.unwrap());
+        assert_eq!(c.get("b").await.unwrap().as_deref(), Some("2"));
+        // One existing key refuses the whole call, nothing written.
+        assert!(!c.create_all(&[kv("c", "3"), kv("a", "9")]).await.unwrap());
+        assert_eq!(c.get("c").await.unwrap(), None);
+        assert_eq!(c.get("a").await.unwrap().as_deref(), Some("1"));
+        // A racing writer lands first.
+        c.race_next_cas("d", "x");
+        assert!(!c.create_all(&[kv("d", "4")]).await.unwrap());
+        assert_eq!(c.get("d").await.unwrap().as_deref(), Some("x"));
+        c.fail_next_cas(1);
+        assert!(c.create_all(&[kv("e", "5")]).await.is_err());
+        assert_eq!(c.get("e").await.unwrap(), None);
+        // A deleted key is absent again.
+        c.delete("a").await.unwrap();
+        assert!(c.create_all(&[kv("a", "7")]).await.unwrap());
+        assert_eq!(c.create_all_sizes(), vec![2, 2, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn mem_race_lands_before_a_cas() {
+        let c = MemCoord::new();
+        c.put("k", "a").await.unwrap();
+        c.race_next_cas("k", "b");
+        assert!(!c.cas("k", Some("a"), "c").await.unwrap());
+        assert_eq!(c.get("k").await.unwrap().as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn mem_prefix_and_down() {
+        let c = MemCoord::new();
+        c.put("/a/2", "y").await.unwrap();
+        c.put("/a/1", "x").await.unwrap();
+        c.put("/b/1", "z").await.unwrap();
+        assert_eq!(c.get_prefix("/a/").await.unwrap(), vec![("/a/1".into(), "x".into()), ("/a/2".into(), "y".into())]);
+        c.set_down(true);
+        assert!(c.get("/a/1").await.is_err());
+        assert!(c.put("/a/3", "q").await.is_err());
+        c.set_down(false);
+        assert!(c.get("/a/1").await.is_ok());
+    }
+}

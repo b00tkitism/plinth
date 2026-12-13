@@ -1,0 +1,127 @@
+//! The shell's own helpers: this group as a stream end, outbox room,
+//! unit activity and stream pruning.
+
+use std::collections::BTreeMap;
+
+use plinth_core::engine::{CoreError, CoreReply};
+use plinth_core::{KeyAt, Key, DcId, GroupId, LogTime, MoveUnit};
+
+use crate::store::UnitStatus;
+use crate::store::{bkey, BKey};
+use crate::streams::{unit_has, Dst, UNKNOWN_GROUP};
+use crate::store::Unit;
+use crate::hooks::ShellEngine;
+use crate::Shell;
+
+/// Lists up to this long are checked pairwise, without allocating (the
+/// common send has one destination); longer ones through a set.
+pub const PAIRWISE_MAX: usize = 32;
+
+/// Suggested wait when an outbox is full.
+const OUTBOX_FULL_RETRY_MS: u32 = 1_000;
+
+impl<E: ShellEngine> Shell<E> {
+    /// This group as a stream end.
+    pub fn me(&self) -> Dst {
+        (self.dc, self.group)
+    }
+
+    /// The DC key `key` moved home to, if it moved away from here.
+    pub fn moved_to(&self, key: Key) -> Option<DcId> {
+        self.vshards.get(&key.vshard()).and_then(|vs| vs.away.get(&key)).copied()
+    }
+
+    /// Drop stream state that no longer matters (`Streams::prune`), and
+    /// the marks of units gone from here that have nothing left in flight
+    /// or held. Run by every `Slice`.
+    pub(crate) fn prune_streams(&mut self) {
+        self.outbox.streams.prune(self.me());
+        let (vshards, keys, held) = (&self.vshards, &self.units, &self.outbox.streams.held);
+        self.outbox.streams.marks.retain(|unit, marks| {
+            let here = match *unit {
+                MoveUnit::VShard(v) => vshards.contains_key(&v),
+                MoveUnit::Key(b) => keys.get(&bkey(b)).is_some(),
+            };
+            let held = held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| unit_has(*unit, s)));
+            here || !marks.is_empty() || held
+        });
+        // A blocked key whose vshard is not here any more, or that moved
+        // to another DC, would bounce anyway: forget it (its requeued
+        // entries go to its new group or DC).
+        let gone = |b: &Key| keys.get(&bkey(*b)).is_none() && vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(b));
+        if self.outbox.streams.blocked_keys > 0 {
+            for s in self.outbox.streams.inbound.values_mut() {
+                s.blocked.retain(|b| !gone(b));
+            }
+            self.outbox.streams.recount_blocked();
+        }
+    }
+
+    /// Room in the outbox for one entry to each of `dests`, going to the
+    /// groups in `groups` (same order; a missing one is not known yet).
+    /// Entries past the RAM cap move to disk at the next cut,
+    /// so only the disk safety bound `outbox_disk_cap_per_dst` (group
+    /// setting) refuses, and a slow destination group refuses only sends
+    /// to itself.
+    pub fn outbox_room(&self, dests: &[KeyAt], groups: &[Option<GroupId>]) -> CoreReply {
+        let dst = |i: usize| -> Dst { (dests[i].dc, groups.get(i).copied().flatten().unwrap_or(UNKNOWN_GROUP)) };
+        let full = |at: Dst, n: u64| self.outbox_waiting(at).saturating_add(n) > self.group_tune.outbox_disk_cap_per_dst;
+        let refused = if dests.len() <= PAIRWISE_MAX {
+            // Count each destination once, at its first occurrence; no
+            // allocation for the common send.
+            (0..dests.len()).any(|i| {
+                let at = dst(i);
+                let first = !(0..i).any(|j| dst(j) == at);
+                first && full(at, (i..dests.len()).filter(|&j| dst(j) == at).count() as u64)
+            })
+        } else {
+            let mut per_dst: BTreeMap<Dst, u64> = BTreeMap::new();
+            for i in 0..dests.len() {
+                *per_dst.entry(dst(i)).or_insert(0) += 1;
+            }
+            per_dst.into_iter().any(|(at, n)| full(at, n))
+        };
+        if refused {
+            return Err(CoreError::RetryLater { ms: OUTBOX_FULL_RETRY_MS });
+        }
+        Ok(())
+    }
+
+    /// Entries waiting for `dst`: in RAM, on disk and held.
+    pub(crate) fn outbox_waiting(&self, dst: Dst) -> u64 {
+        (self.outbox.tally.ram(dst) as u64).saturating_add(self.outbox.tally.disk(dst)).saturating_add(self.outbox.tally.held(dst))
+    }
+
+    /// True if key `k` and its vshard are active here: a slice may change
+    /// it. Frozen or imported units stay exactly as exported.
+    pub fn unit_active(&self, k: &BKey) -> bool {
+        self.vshards.get(&k.0).is_some_and(|v| v.status == UnitStatus::Active)
+            && self.units.get(k).is_some_and(|b| b.status() == UnitStatus::Active)
+    }
+
+    /// True if key `key` is served here: its vshard is active, the key is
+    /// not away, and it is not being moved on its own (`unit_active`
+    /// needs the key to exist).
+    pub fn key_served(&self, key: Key) -> bool {
+        self.vshards.get(&key.vshard()).is_some_and(|vs| vs.status == UnitStatus::Active && !vs.away.contains_key(&key))
+            && self.units.get(&bkey(key)).is_none_or(|u| u.status() == UnitStatus::Active)
+    }
+
+    /// Time of the last applied batch (restored from snapshots too). A new
+    /// leader stamps its batches no earlier than this, so batch times never
+    /// go backwards.
+    pub fn last_time(&self) -> LogTime {
+        self.time
+    }
+
+    /// True if run file `f` never changes again: a block file (a
+    /// carried run's too), or a
+    /// warm segment of this group that is not the open one. Another
+    /// group's segment is not known here: never kept.
+    pub fn immutable(&self, f: &plinth_core::cmd::RunFile) -> bool {
+        match f {
+            plinth_core::cmd::RunFile::Merged(_) | plinth_core::cmd::RunFile::Carried(_) => true,
+            plinth_core::cmd::RunFile::Warm { group, seg } => *group == self.group && self.seg.as_ref().is_none_or(|o| o.index != *seg),
+        }
+    }
+}

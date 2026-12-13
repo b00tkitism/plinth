@@ -1,0 +1,126 @@
+//! The groups of this process: found by id in O(1), walked in id order
+//! (ticks, status and settle rounds step groups in the same order on
+//! every run).
+
+use plinth_core::{FastMap, GroupId};
+
+/// Groups by id. A group is never removed; adding one (rare: create, join,
+/// restart) keeps the list sorted and renumbers the index.
+pub(crate) struct Groups<G> {
+    /// Sorted by id.
+    list: Vec<(GroupId, G)>,
+    /// Position in `list` of each id.
+    index: FastMap<GroupId, usize>,
+}
+
+impl<G> Groups<G> {
+    /// No groups.
+    pub fn new() -> Self {
+        Self { list: Vec::new(), index: FastMap::default() }
+    }
+
+    /// True if `id` is here.
+    pub fn contains_key(&self, id: &GroupId) -> bool {
+        self.index.contains_key(id)
+    }
+
+    /// The group `id`.
+    pub fn get(&self, id: &GroupId) -> Option<&G> {
+        let at = *self.index.get(id)?;
+        self.list.get(at).map(|(_, g)| g)
+    }
+
+    /// The group `id`.
+    pub fn get_mut(&mut self, id: &GroupId) -> Option<&mut G> {
+        let at = *self.index.get(id)?;
+        self.list.get_mut(at).map(|(_, g)| g)
+    }
+
+    /// Add group `id`, or replace it if present.
+    pub fn insert(&mut self, id: GroupId, group: G) {
+        match self.list.binary_search_by_key(&id, |(i, _)| *i) {
+            Ok(at) => self.list[at].1 = group,
+            Err(at) => {
+                self.list.insert(at, (id, group));
+                for (pos, (i, _)) in self.list.iter().enumerate().skip(at) {
+                    self.index.insert(*i, pos);
+                }
+            }
+        }
+    }
+
+    /// Ids and groups in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (&GroupId, &G)> {
+        self.list.iter().map(|(id, g)| (id, g))
+    }
+
+    /// Ids and groups in id order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&GroupId, &mut G)> {
+        self.list.iter_mut().map(|(id, g)| (&*id, g))
+    }
+
+    /// Ids in order.
+    pub fn keys(&self) -> impl Iterator<Item = &GroupId> {
+        self.list.iter().map(|(id, _)| id)
+    }
+
+    /// Groups in id order.
+    pub fn values(&self) -> impl Iterator<Item = &G> {
+        self.list.iter().map(|(_, g)| g)
+    }
+
+    /// Groups in id order.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut G> {
+        self.list.iter_mut().map(|(_, g)| g)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walks_in_id_order_whatever_the_insert_order() {
+        let mut a = Groups::new();
+        let mut b = Groups::new();
+        for id in [5, 1, 9, 3] {
+            a.insert(GroupId(id), id * 10);
+        }
+        for id in [9, 3, 5, 1] {
+            b.insert(GroupId(id), id * 10);
+        }
+        let ids: Vec<u32> = a.keys().map(|g| g.0).collect();
+        assert_eq!(ids, vec![1, 3, 5, 9]);
+        assert_eq!(a.iter().collect::<Vec<_>>(), b.iter().collect::<Vec<_>>());
+        assert_eq!(a.values().copied().collect::<Vec<_>>(), vec![10, 30, 50, 90]);
+    }
+
+    #[test]
+    fn lookups_follow_groups_moved_by_an_insert() {
+        let mut g = Groups::new();
+        g.insert(GroupId(4), 'd');
+        g.insert(GroupId(8), 'h');
+        // Shifts 4 and 8 one place right.
+        g.insert(GroupId(2), 'b');
+        assert_eq!(g.get_mut(&GroupId(2)).copied(), Some('b'));
+        assert_eq!(g.get_mut(&GroupId(4)).copied(), Some('d'));
+        assert_eq!(g.get_mut(&GroupId(8)).copied(), Some('h'));
+        assert_eq!(g.get_mut(&GroupId(3)), None);
+        assert_eq!(g.get(&GroupId(4)).copied(), Some('d'));
+        assert_eq!(g.get(&GroupId(3)), None);
+        assert!(g.contains_key(&GroupId(8)) && !g.contains_key(&GroupId(3)));
+        // Replacing keeps the place.
+        g.insert(GroupId(4), 'D');
+        assert_eq!(g.values().copied().collect::<String>(), "bDh");
+        for v in g.values_mut() {
+            *v = v.to_ascii_uppercase();
+        }
+        for (id, v) in g.iter_mut() {
+            if id.0 == 8 {
+                *v = 'x';
+            }
+        }
+        assert_eq!(g.get_mut(&GroupId(8)).copied(), Some('x'));
+        assert_eq!(g.values().copied().collect::<String>(), "BDx");
+    }
+}

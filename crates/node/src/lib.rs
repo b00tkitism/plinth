@@ -1,0 +1,2366 @@
+//! The engine process as a sans-IO machine.
+//!
+//! `Node` implements `plinth_core::io::Machine`. The runtime (io_uring) and
+//! the simulator drive it identically: every input is handled to completion,
+//! outputs are appended, nothing blocks and nothing reads a clock or a file.
+//!
+//! Layout:
+//! - `lib.rs` (this file): inputs, connections, routing of requests and
+//!   peer frames, the control channel, timers;
+//! - `group`: one member of one Raft group; `leader`: the leader role with
+//!   the state, batching, reads, outbox and files;
+//! - small pure parts with their own tests: `batch`, `admission`,
+//!   `routing`, `outbox`, `trim`, `files`, `fds`, `peers`, `conns`, `groups`,
+//!   `uploads`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod admission;
+mod batch;
+mod cache;
+mod conns;
+mod dirty;
+mod env;
+mod fds;
+mod files;
+mod framing;
+mod group;
+pub use group::RaftView;
+mod groups;
+mod handed;
+mod leader;
+mod logging;
+mod outbox;
+mod peers;
+mod routing;
+mod load;
+mod sink;
+mod stats;
+mod subs;
+mod sweep;
+mod trim;
+mod uploads;
+
+#[cfg(test)]
+mod cluster_tests;
+#[cfg(test)]
+mod lost_tail_tests;
+
+// The readers of incoming byte streams, for `cargo
+// fuzz` and tests.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub mod testkit;
+
+#[cfg(any(test, fuzzing, feature = "testkit"))]
+#[doc(hidden)]
+pub mod fuzz;
+
+use crate::admission::{cache_target, memory_level, MemoryLevel, WriteGate, CLIENT_INFLIGHT_MAX};
+use crate::cache::{IndexCache, INDEX_SHARE};
+use crate::conns::{Conns, Kind};
+use crate::dirty::Dirty;
+use crate::env::Env;
+use crate::fds::{fd_budget, DiskReads};
+use crate::group::{conf_state, tick_ms, Group};
+use crate::groups::Groups;
+use crate::peers::Peers;
+use crate::routing::Routing;
+use crate::sink::{Class, ClientRef, Sink};
+use crate::subs::Subs;
+use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
+use crate::uploads::Uploads;
+use std::fmt::Write as _;
+use plinth_core::config::{EngineConfig, MEMORY_MIB_MIN};
+use plinth_core::control::{Admin, FromEngine, ToEngine};
+use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
+use plinth_state::hooks::LeaderEngine;
+use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
+use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
+use plinth_core::peer::PeerMsg;
+use plinth_core::request::{ClientRequest, CoreRequestRef};
+use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
+use plinth_wire::{from_bytes, ClientFrame, Wire};
+use prost::Message as _;
+use raft::eraftpb::{Message as RaftMessage, MessageType};
+use raft::StateRole;
+use slog::{error, warn, Logger};
+use std::collections::{BTreeSet, VecDeque};
+
+/// Rounds of "step groups, route their output" per settle. Loopback traffic
+/// (outbox frames to this same process) can create more work; anything
+/// left continues on the next wake.
+const SETTLE_ROUNDS_MAX: usize = 8;
+/// Messages to the helper kept while it is disconnected (status excluded).
+const HELPER_PENDING_MAX: usize = 65_536;
+/// Status and memory accounting interval.
+const STATUS_MS: u64 = 1_000;
+/// Most senders counted in `peer_rx` (a trace counter; node ids are few).
+const PEER_RX_TRACKED_MAX: usize = 4_096;
+/// A connection's partial-frame buffer larger than this is freed once empty.
+const PARTIAL_KEEP_MAX: usize = 1 << 20;
+
+/// The engine a node runs (`Node<E>`, `Group<E>`, `Leader<E>`): any
+/// leader engine; the node names none of its types.
+pub trait NodeEngine:
+    LeaderEngine + Engine<Request: Wire, Reply: Wire, Cmd: Wire, Item: Wire, Push: Wire + Clone>
+{
+}
+
+impl<E> NodeEngine for E where E: LeaderEngine + Engine<Request: Wire, Reply: Wire, Cmd: Wire, Item: Wire, Push: Wire + Clone> {}
+
+/// Engine `E`'s reply carrying an error the node answers with itself.
+#[inline]
+pub(crate) fn error_reply<E: NodeEngine>(e: CoreError) -> E::Reply {
+    E::core_reply(Err(e))
+}
+
+/// Engine `E`'s reply to a request the node serves itself (`CoreRequest`).
+#[inline]
+pub(crate) fn answer_reply<E: NodeEngine>(r: Result<CoreAnswer<E::Cmd>, CoreError>) -> E::Reply {
+    match r {
+        Ok(answer) => E::core_answer(answer),
+        Err(e) => error_reply::<E>(e),
+    }
+}
+
+/// A peer frame carrying engine `E`'s stream items.
+pub(crate) type PeerFrame<E> = PeerMsg<<E as plinth_core::engine::Engine>::Item>;
+
+/// A client frame of engine `E`.
+pub(crate) type ClientFrameFor<E> = ClientFrame<
+    <E as plinth_core::engine::Engine>::Request,
+    <E as plinth_core::engine::Engine>::Reply,
+    <E as plinth_core::engine::Engine>::Push,
+>;
+
+/// A frame the engine sends with replies only (`Reply`, `ReplyBatch`):
+/// the request and push types take no part in its bytes.
+type ReplyFrame<R> = ClientFrame<(), R, ()>;
+
+/// One engine process, serving engine `E`.
+pub struct Node<E: NodeEngine> {
+    cfg: EngineConfig,
+    seed: u64,
+    log: Logger,
+    exit: bool,
+    start_error: Option<String>,
+    seq: u64,
+    conns: Conns<E::Reply>,
+    peers: Peers,
+    routing: Routing,
+    memory: MemoryLevel,
+    /// Refuses client writes while they queue, engine-wide.
+    gate: WriteGate,
+    /// The engine's read cache of every group this node leads.
+    cache: E::Cache,
+    /// Open read handles and read job slots of every group (one engine
+    /// bound, not one per group).
+    disk: DiskReads,
+    /// Client push subscriptions.
+    subs: Subs<E::Push>,
+    groups: Groups<Group<E>>,
+    dirty: Dirty,
+    /// The groups a settle round steps (reused).
+    dirty_scratch: Vec<GroupId>,
+    /// Uploads until verified, fetches until answered (re-sent on reconnect).
+    uploads: Uploads,
+    /// `AdminDone` answers produced while the helper was disconnected.
+    helper_pending: VecDeque<FromEngine>,
+    loopback: VecDeque<PeerFrame<E>>,
+    list_seq: Option<u64>,
+    tick_seq: Option<u64>,
+    /// Periodic sync (`sync_on_commit = false`): some log wrote since the
+    /// last syncfs was issued (`LogEvent::SyncWanted`). When `sync_seq`,
+    /// the engine's one sync timer, fires, one syncfs covers every log.
+    sync_wanted: bool,
+    sync_seq: Option<u64>,
+    /// The syncfs in flight (its token sequence). At most one runs.
+    syncfs_seq: Option<u64>,
+    /// The sync timer fired while a syncfs ran: issue the next one as soon
+    /// as it ends.
+    sync_again: bool,
+    /// Disk write bytes by stage since the last `take_stats`, and before.
+    disk_period: DiskBytes,
+    disk_total: DiskBytes,
+    /// The armed wake timer: the next settle (see `handle`).
+    wake_seq: Option<u64>,
+    /// The armed timer for the load generator's `RetryLater` wait (its
+    /// input feeds the generator, as every input does).
+    load_seq: Option<u64>,
+    /// Something asked to be stepped again (`Sink::wake`) where the node
+    /// cannot tell which group: the next settle steps every group. Where it
+    /// can (a group's step, IO, timer or peer frame) only that group is
+    /// marked.
+    wake_all: bool,
+    /// Groups whose step asked to be stepped again, marked dirty once the
+    /// settle round ends (reused).
+    woken: Vec<GroupId>,
+    next_status: Mono,
+    /// Peer messages received per sending node (trace counter).
+    peer_rx: FastMap<NodeId, u64>,
+    /// Counters since the last `take_stats`.
+    stats: NodeStats,
+    /// The in-process load generator (`[load]` in the config).
+    load: Option<Box<load::LoadGen<E>>>,
+    /// The sink of the last `handle` call, reused by the next one so its
+    /// vectors keep their capacity (not grown again every call).
+    spare: Option<Sink<E>>,
+    /// Emptied vectors swapped with the sink's in `flush`, for the same reason.
+    raft_scratch: Vec<(GroupId, RaftMessage)>,
+    peer_scratch: Vec<(NodeId, PeerFrame<E>)>,
+    reply_scratch: Vec<(ClientRef, E::Reply)>,
+}
+
+/// Why the node refuses to start with `config`, if it does.
+fn config_error(config: &EngineConfig) -> Option<String> {
+    if config.node.0 == 0 {
+        Some("node id 0 is reserved (raft uses it for 'none')".to_string())
+    } else if config.memory_mib < MEMORY_MIB_MIN {
+        Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
+    } else {
+        None
+    }
+}
+
+impl<E: NodeEngine> Node<E> {
+    /// A node with this configuration. `seed` feeds every random choice
+    /// (raft election timeouts); the runtime passes OS randomness, the
+    /// simulator a test seed.
+    pub fn new(config: EngineConfig, seed: u64) -> Self {
+        let start_error = config_error(&config);
+        let me = config.node;
+        let dc = config.dc;
+        let load_cfg = config.load.clone();
+        let cache_bytes = usize::try_from(config.tune.cache_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+        let cache = E::cache_new(cache_bytes, &config.tune);
+        let gate = WriteGate::new(config.tune.admission_target_ms, config.tune.admission_interval_ms);
+        Self {
+            cfg: config,
+            seed,
+            log: logging::node_logger(),
+            exit: false,
+            start_error,
+            seq: 0,
+            conns: Conns::new(),
+            peers: Peers::new(me),
+            routing: Routing::new(dc),
+            memory: MemoryLevel::Normal,
+            gate,
+            cache,
+            disk: DiskReads { index: IndexCache::new(cache_bytes / INDEX_SHARE), ..DiskReads::new() },
+            subs: Subs::default(),
+            groups: Groups::new(),
+            dirty: Dirty::default(),
+            dirty_scratch: Vec::new(),
+            uploads: Uploads::new(dc),
+            helper_pending: VecDeque::new(),
+            loopback: VecDeque::new(),
+            list_seq: None,
+            tick_seq: None,
+            sync_wanted: false,
+            sync_seq: None,
+            syncfs_seq: None,
+            sync_again: false,
+            disk_period: DiskBytes::default(),
+            disk_total: DiskBytes::default(),
+            wake_seq: None,
+            load_seq: None,
+            wake_all: false,
+            woken: Vec::new(),
+            next_status: Mono(0),
+            peer_rx: FastMap::default(),
+            stats: NodeStats::default(),
+            load: load_cfg.map(|cfg| Box::new(load::LoadGen::new(cfg, me, dc))),
+            spare: None,
+            raft_scratch: Vec::new(),
+            peer_scratch: Vec::new(),
+            reply_scratch: Vec::new(),
+        }
+    }
+
+    /// The process may open `soft` descriptors (`RLIMIT_NOFILE`): size the
+    /// read handle cache and the read job bound to leave most of them for
+    /// sockets and writes (see `fds::fd_budget`). Call before the first
+    /// input (nothing is open yet).
+    pub fn set_fd_limit(&mut self, soft: u64) {
+        let (handles, jobs) = fd_budget(soft);
+        let index = std::mem::take(&mut self.disk.index);
+        self.disk = DiskReads { index, ..DiskReads::with_bounds(handles, jobs) };
+    }
+
+    /// Counters since the last call, then reset: one line for the node,
+    /// one for the stage times of its client writes, one per group member
+    /// that did anything, and the RAM line. The runtime prints them
+    /// periodically.
+    pub fn take_stats(&mut self) -> Vec<String> {
+        self.stats.gate_share = self.gate.share();
+        let mut out = vec![std::mem::take(&mut self.stats).line()];
+        let mut writes = WriteTimes::default();
+        for (id, g) in self.groups.iter_mut() {
+            let role = g.role();
+            let stats = g.take_stats();
+            writes.merge(&stats.writes);
+            if let Some(line) = stats.line() {
+                out.push(format!("group {} ({:?}): {}", id.0, role, line));
+            }
+        }
+        // Right after the node line: the stage times of every group's writes.
+        out.insert(1, writes.line());
+        let mut ram = self.ram_report().line();
+        let n = E::cache_take_counts(&mut self.cache);
+        // Writing into a String cannot fail.
+        let _ = write!(
+            ram,
+            "; read cache: {} keys, hits {} misses {} fills {} evicted {}",
+            E::cache_len(&self.cache),
+            n.hits,
+            n.misses,
+            n.fills,
+            n.evicted
+        );
+        let p = self.subs.take_counts();
+        let _ = write!(
+            ram,
+            "; pushes: {} subscribed connections, events {} in {} frames, dropped {}",
+            self.subs.subscribers(),
+            p.events,
+            p.frames,
+            p.dropped
+        );
+        let f = self.disk.fds.take_counts();
+        let q = self.disk.slots.take_counts();
+        let _ = write!(
+            ram,
+            "; read files: {} open ({} in use), hits {} misses {} evicted {} invalidated {} fd limit {}; read jobs: {} reads in flight, {} jobs queued (queued {} refused {} expired {}), disk reads {} ({} of blocks)",
+            self.disk.fds.open_fds(),
+            self.disk.fds.pinned(),
+            f.hits,
+            f.misses,
+            f.evicted,
+            f.invalidated,
+            f.fd_limit,
+            self.disk.slots.in_flight(),
+            self.disk.slots.queued(),
+            q.queued,
+            q.refused,
+            q.expired,
+            q.reads,
+            q.block_reads
+        );
+        self.disk_total.merge(&self.disk_period);
+        out.push(std::mem::take(&mut self.disk_period).line("disk"));
+        out.push(self.disk_total.line("disk since start"));
+        out.push(ram);
+        out
+    }
+
+    /// Where this node's RAM goes (the runtime adds RSS, the allocator's
+    /// totals and its own buffers).
+    fn ram_report(&self) -> RamReport {
+        use std::mem::size_of;
+        let mut r = RamReport::default();
+        for g in self.groups.values() {
+            g.ram_parts(&mut r);
+        }
+        r.add("read cache (est.)", E::cache_bytes(&self.cache));
+        r.add("index cache (est.)", self.disk.index.bytes());
+        r.add("conn partial frames", self.conns.partial_bytes());
+        r.add("push queues", self.subs.ram_bytes());
+        r.add("peer queues while down", self.peers.pending_bytes());
+        r.add("replies of this call (est.)", self.conns.reply_room() * size_of::<(u64, E::Reply)>());
+        r.add("helper queue (est.)", self.helper_pending.len() * size_of::<FromEngine>());
+        // Uploads until verified and fetches until answered (up to
+        // TRACKED_MAX entries): a slow helper grows this.
+        r.add("helper uploads and fetches tracked (est.)", self.uploads.len() * (size_of::<FromEngine>() + 64));
+        r.add("loopback queue (est.)", self.loopback.len() * size_of::<PeerFrame<E>>());
+        let scratch = self.spare.as_ref().map_or(0, |s| s.ram_bytes())
+            + self.raft_scratch.capacity() * size_of::<(GroupId, RaftMessage)>()
+            + self.peer_scratch.capacity() * size_of::<(NodeId, PeerFrame<E>)>()
+            + self.reply_scratch.capacity() * size_of::<(ClientRef, E::Reply)>();
+        r.add("reused call vectors", scratch);
+        r
+    }
+
+    /// For simulation checkers: (group, vshard) pairs this node currently
+    /// serves as leader with the vshard `Active` in that group's log.
+    pub fn debug_active(&self) -> Vec<(GroupId, VShardId)> {
+        self.groups.iter().flat_map(|(g, grp)| grp.serving().into_iter().map(move |v| (*g, v))).collect()
+    }
+
+    /// For simulation checkers: every running group's Raft view.
+    pub fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
+        self.groups.iter().filter_map(|(g, grp)| grp.debug_raft().map(|v| (*g, v))).collect()
+    }
+
+    /// For simulation checkers: the term of `group`'s entry at `index`, if
+    /// this node's log still holds it.
+    pub fn debug_term(&self, group: GroupId, index: u64) -> Option<u64> {
+        self.groups.get(&group).and_then(|g| g.debug_term(index))
+    }
+
+    /// For simulation traces: what every group this node leads has in its
+    /// delivery streams that is not idle (see `Leader::debug_streams`).
+    pub fn debug_streams(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.peers.describe().into_iter().map(|l| format!("peer {}", l)).collect();
+        let mut rx: Vec<(u64, u64)> = self.peer_rx.iter().map(|(n, c)| (n.0, *c)).collect();
+        rx.sort_unstable();
+        out.push(format!("peer messages received by sender: {:?}", rx));
+        out.push(format!(
+            "read files {} open ({} in use); read jobs: {} reads in flight, {} jobs queued",
+            self.disk.fds.open_fds(),
+            self.disk.fds.pinned(),
+            self.disk.slots.in_flight(),
+            self.disk.slots.queued()
+        ));
+        out.extend(
+            self.groups
+                .iter()
+                .flat_map(|(g, grp)| grp.debug_streams().into_iter().map(move |l| format!("group {}: {}", g.0, l))),
+        );
+        out
+    }
+
+    /// The shared context and the groups, borrowed together.
+    fn env(&mut self) -> (Env<'_, E>, &mut Groups<Group<E>>) {
+        let env = Env {
+            cfg: &self.cfg,
+            routing: &mut self.routing,
+            memory: self.memory,
+            gate: &mut self.gate,
+            cache: &mut self.cache,
+            disk: &mut self.disk,
+            subs: &mut self.subs,
+            sync_wanted: &mut self.sync_wanted,
+        };
+        (env, &mut self.groups)
+    }
+
+    // ----- dispatch -----------------------------------------------------
+
+    fn dispatch(&mut self, input: Input, sink: &mut Sink<E>) {
+        match input {
+            Input::Start => self.start(sink),
+            Input::Accepted { conn, listener } => self.accepted(conn, listener, sink),
+            Input::Connected { token, conn } => {
+                if let Some(node) = self.peers.on_connected(token.seq, conn, sink) {
+                    self.conns.add(conn, Kind::PeerOut { to: node });
+                }
+            }
+            Input::ConnectFailed { token } => {
+                if let Some(node) = self.peers.on_connect_failed(token.seq, sink.now) {
+                    self.unreachable(node);
+                }
+            }
+            Input::Received { conn, data } => {
+                self.received(conn, &data, sink);
+                plinth_core::buf::recycle(data);
+            }
+            Input::Closed { conn } => {
+                self.conns.remove(conn);
+                self.subs.closed(conn);
+                if let Some(node) = self.peers.on_closed(conn, sink.now) {
+                    self.unreachable(node);
+                }
+            }
+            Input::Timer { token } => self.timer(token, sink),
+            io => self.io(io, sink),
+        }
+    }
+
+    fn start(&mut self, sink: &mut Sink<E>) {
+        if let Some(why) = self.start_error.take() {
+            sink.fail(why);
+            return;
+        }
+        let token = sink.token(tag::META, GroupId(0));
+        self.list_seq = Some(token.seq);
+        sink.out.push(Output::List { token, path: "log".into() });
+        self.arm_tick(sink);
+    }
+
+    fn arm_tick(&mut self, sink: &mut Sink<E>) {
+        let token = sink.token(tag::TIMER, GroupId(0));
+        self.tick_seq = Some(token.seq);
+        let at = sink.now.plus_ms(tick_ms(&self.cfg.tune));
+        sink.out.push(Output::SetTimer { token, at });
+    }
+
+    /// Groups found on disk: every `log/<group>` directory.
+    fn listed_groups(&mut self, result: Result<Vec<String>, IoError>, sink: &mut Sink<E>) {
+        let names = match result {
+            Ok(n) => n,
+            Err(IoError::NotFound) => Vec::new(),
+            Err(e) => {
+                sink.fail(format!("listing log directory failed: {:?}", e));
+                return;
+            }
+        };
+        for name in names {
+            let Ok(id) = name.parse::<u32>() else {
+                warn!(self.log, "ignoring unexpected entry in log/"; "name" => name);
+                continue;
+            };
+            let id = GroupId(id);
+            if self.groups.contains_key(&id) {
+                continue;
+            }
+            let seed = self.seed;
+            let log = self.log.clone();
+            let (env, groups) = self.env();
+            groups.insert(id, Group::restart(id, &env, seed, log, sink));
+        }
+    }
+
+    fn accepted(&mut self, conn: ConnId, listener: Listener, sink: &mut Sink<E>) {
+        match listener {
+            Listener::Client => self.conns.add(conn, Kind::Client),
+            Listener::Peer => self.conns.add(conn, Kind::PeerIn { from: None }),
+            Listener::Control => {
+                // One helper at a time; a new connection replaces the old.
+                if let Some(old) = self.conns.control() {
+                    self.close(old, sink);
+                }
+                self.conns.add(conn, Kind::Control);
+                // `FileChanged` notices sent while no helper was connected
+                // are lost: drop every cached read handle (reopened by name).
+                self.disk.fds.forget_all(&mut sink.out);
+                self.send_helper(FromEngine::Hello { node: self.cfg.node }, sink);
+                // The helper forgets queued work when its link breaks:
+                // announce unverified files and ask pending fetches again.
+                for m in self.uploads.resend() {
+                    self.send_helper(m, sink);
+                }
+                while let Some(m) = self.helper_pending.pop_front() {
+                    self.send_helper(m, sink);
+                }
+            }
+        }
+    }
+
+    /// Bytes arrived on a connection. Complete frames are decoded straight
+    /// from `data`; only the bytes of an unfinished frame are copied (into
+    /// the connection's partial buffer), so a frame costs no buffer of its own.
+    fn received(&mut self, conn: ConnId, data: &[u8], sink: &mut Sink<E>) {
+        let Some(kind) = self.conns.get(conn).map(|c| c.kind) else { return };
+        let Some((mut partial, max)) = self.conns.take_partial(conn) else { return };
+        let mut rest = data;
+        if !partial.is_empty() {
+            // Finish the frame begun earlier from the front of `data`; the
+            // frames after it are read from `data` in place.
+            let taken = match framing::finish_partial(&mut partial, data, max) {
+                Ok(taken) => taken,
+                Err(e) => {
+                    self.bad_framing(conn, e, sink);
+                    return;
+                }
+            };
+            rest = &data[taken..];
+            let Some(used) = self.frames(conn, kind, &partial, max, sink) else { return };
+            // Either the whole frame was handled, or `data` ran out first.
+            partial.drain(..used);
+        }
+        let Some(used) = self.frames(conn, kind, rest, max, sink) else { return };
+        partial.extend_from_slice(&rest[used..]);
+        if partial.is_empty() && partial.capacity() > PARTIAL_KEEP_MAX {
+            // A big frame passed: do not keep its buffer for every connection.
+            partial = Vec::new();
+        }
+        self.conns.put_partial(conn, partial);
+    }
+
+    /// Handle the complete frames at the start of `bytes`; how many bytes
+    /// they took. `None` if the connection was closed (bad framing or a bad
+    /// frame) or is gone: the rest is not read.
+    fn frames(&mut self, conn: ConnId, kind: Kind, bytes: &[u8], max: usize, sink: &mut Sink<E>) -> Option<usize> {
+        let mut ok = true;
+        let split = framing::split_frames(bytes, max, |frame| {
+            ok = self.frame(conn, kind, frame, sink);
+            // Stop at once if the connection is gone.
+            ok && self.conns.get(conn).is_some()
+        });
+        let used = match split {
+            Ok(used) => used,
+            Err(e) => {
+                self.bad_framing(conn, e, sink);
+                return None;
+            }
+        };
+        if !ok {
+            self.close(conn, sink);
+            return None;
+        }
+        self.conns.get(conn).map(|_| used)
+    }
+
+    fn bad_framing(&mut self, conn: ConnId, e: framing::TooLarge, sink: &mut Sink<E>) {
+        warn!(self.log, "closing connection: bad framing"; "conn" => conn.0, "error" => format!("{:?}", e));
+        self.close(conn, sink);
+    }
+
+    /// One frame of a connection of `kind`; false if it must close.
+    fn frame(&mut self, conn: ConnId, kind: Kind, frame: &[u8], sink: &mut Sink<E>) -> bool {
+        match kind {
+            Kind::Client => self.client_frame(conn, frame, sink),
+            Kind::PeerIn { .. } => self.peer_frame(conn, frame, sink),
+            // Our own links carry only the peer's `Hello` back.
+            Kind::PeerOut { .. } => from_bytes::<PeerFrame<E>>(frame).is_ok(),
+            Kind::Control => self.control_frame(frame, sink),
+        }
+    }
+
+    fn close(&mut self, conn: ConnId, sink: &mut Sink<E>) {
+        sink.close(conn);
+        // `Closed` follows; until then ignore anything else from it.
+        self.conns.remove(conn);
+        self.subs.closed(conn);
+    }
+
+    fn io(&mut self, input: Input, sink: &mut Sink<E>) {
+        let token = match &input {
+            Input::Opened { token, .. }
+            | Input::Written { token, .. }
+            | Input::Synced { token, .. }
+            | Input::Allocated { token, .. }
+            | Input::Read { token, .. }
+            | Input::Listed { token, .. }
+            | Input::Done { token, .. } => *token,
+            _ => return,
+        };
+        let orphan = match &input {
+            Input::Opened { result: Ok((file, _)), .. } => Some(*file),
+            _ => None,
+        };
+        if token.group == 0 {
+            if self.syncfs_seq == Some(token.seq) {
+                if let Input::Synced { result, .. } = input {
+                    self.syncfs_done(result, sink);
+                }
+            } else if self.list_seq == Some(token.seq) {
+                self.list_seq = None;
+                if let Input::Listed { result, .. } = input {
+                    self.listed_groups(result, sink);
+                }
+            } else if let Some(file) = orphan {
+                sink.out.push(Output::CloseFile { file });
+            }
+            return;
+        }
+        let id = GroupId(token.group);
+        self.dirty.insert(id);
+        let earlier = std::mem::take(&mut sink.wake);
+        let (mut env, groups) = self.env();
+        let handled = match groups.get_mut(&id) {
+            Some(group) if group.owns_log_token(&token) => {
+                group.on_log_input(input, &mut env, sink);
+                true
+            }
+            Some(group) => group.on_io(input, &mut env, sink),
+            None => false,
+        };
+        // The group is dirty already: its own wake (e.g. a persisted Ready)
+        // steps it alone, not every group.
+        sink.wake = earlier;
+        if !handled {
+            // The owner is gone (leadership ended): never leak a file.
+            if let Some(file) = orphan {
+                sink.out.push(Output::CloseFile { file });
+            }
+        }
+    }
+
+    // ----- timers -------------------------------------------------------
+
+    fn timer(&mut self, token: Token, sink: &mut Sink<E>) {
+        if token.group != 0 {
+            let id = GroupId(token.group);
+            // The timer of a batch that already closed (full) is stale: it
+            // steps nothing.
+            let current = self.groups.get(&id).is_some_and(|g| g.owns_log_token(&token) || g.is_batch_timer(token.seq));
+            if !current {
+                return;
+            }
+            self.dirty.insert(id);
+            let earlier = std::mem::take(&mut sink.wake);
+            let (mut env, groups) = self.env();
+            if let Some(g) = groups.get_mut(&id) {
+                if g.owns_log_token(&token) {
+                    // The log delivers IO-free events through its own timers.
+                    g.on_log_input(Input::Timer { token }, &mut env, sink);
+                } else {
+                    g.on_timer(token.seq, &mut env, sink);
+                }
+            }
+            // Dirty already: its wake needs no step of every group.
+            sink.wake = earlier;
+            return;
+        }
+        if self.wake_seq == Some(token.seq) {
+            self.wake_seq = None;
+            if std::mem::take(&mut self.wake_all) {
+                self.dirty.insert_all();
+            }
+            return;
+        }
+        if self.load_seq == Some(token.seq) {
+            self.load_seq = None;
+            return;
+        }
+        if self.sync_seq == Some(token.seq) {
+            self.sync_seq = None;
+            if self.syncfs_seq.is_some() {
+                self.sync_again = true;
+                self.stats.syncfs_waited += 1;
+            } else {
+                self.start_syncfs(sink);
+            }
+            return;
+        }
+        if self.tick_seq == Some(token.seq) {
+            self.periodic(sink);
+            self.arm_tick(sink);
+        }
+    }
+
+    /// The engine's periodic sync: one syncfs makes
+    /// every log write completed before it durable, however many logs
+    /// wrote, so its cost does not grow with the groups. Writes completing
+    /// while it runs set `sync_wanted` again and get the next one.
+    fn start_syncfs(&mut self, sink: &mut Sink<E>) {
+        if !std::mem::take(&mut self.sync_wanted) {
+            return;
+        }
+        let token = sink.token(tag::LOG, GroupId(0));
+        self.syncfs_seq = Some(token.seq);
+        self.stats.syncfs += 1;
+        sink.out.push(Output::SyncFs { token });
+    }
+
+    /// The syncfs ended. An error is a writeback error somewhere on the
+    /// filesystem: an acknowledged write may be lost, so the engine stops,
+    /// as for a failed fdatasync.
+    fn syncfs_done(&mut self, result: Result<(), IoError>, sink: &mut Sink<E>) {
+        self.syncfs_seq = None;
+        if let Err(e) = result {
+            sink.fail(format!("periodic syncfs failed: {e:?}"));
+            return;
+        }
+        if std::mem::take(&mut self.sync_again) {
+            self.start_syncfs(sink);
+        }
+    }
+
+    /// Add this call's disk writes to the stage counters: the files' were
+    /// counted where they were issued, the logs' are their `LOG` writes.
+    fn count_disk(&mut self, sink: &mut Sink<E>) {
+        for o in &sink.out {
+            if let Output::Write { token, data, .. } = o {
+                if token.tag == tag::LOG {
+                    self.disk_period.log += data.len() as u64;
+                }
+            }
+        }
+        self.disk_period.merge(&sink.disk);
+        sink.disk = DiskBytes::default();
+    }
+
+    /// Arm the sync timer once a log asked for a sync: each written byte
+    /// is synced at most `periodic_sync_ms` after it was reported.
+    fn arm_sync(&mut self, sink: &mut Sink<E>) {
+        if self.sync_seq.is_none() && self.sync_wanted && !self.sync_again {
+            let token = sink.token(tag::TIMER, GroupId(0));
+            self.sync_seq = Some(token.seq);
+            let at = sink.now.plus_ms(self.cfg.periodic_sync_ms);
+            sink.out.push(Output::SetTimer { token, at });
+        }
+    }
+
+    fn periodic(&mut self, sink: &mut Sink<E>) {
+        self.peers.tick(sink);
+        if let Some(started) = self.load.as_ref().map(|l| l.started()) {
+            let ready = started || self.load_ready();
+            let serving: Vec<VShardId> = self.debug_active().into_iter().map(|(_, v)| v).collect();
+            if let Some(l) = self.load.as_mut() {
+                for line in l.tick(sink.now, ready, &serving) {
+                    // The benchmark script reads these lines from stderr.
+                    eprintln!("{}", line);
+                }
+            }
+        }
+        let second = sink.now >= self.next_status;
+        if second {
+            self.next_status = sink.now.plus_ms(STATUS_MS);
+            let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
+            let budget = usize::try_from(self.cfg.memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+            let caches = E::cache_bytes(&self.cache).saturating_add(self.disk.index.bytes());
+            let used = groups.saturating_add(caches);
+            // The caches give way first; the level counts what
+            // is left. Their caps are lowered to the target and stay there
+            // (the read cache used to grow back and be trimmed every
+            // second); they rise with the room the groups leave below 80 %
+            // once the pressure ends. The index cache takes
+            // its share of either.
+            let (room, index_room) = cache::split_cap(cache::cache_room(groups, budget));
+            if memory_level(used, budget) != MemoryLevel::Normal {
+                let (read, index) = cache::split_cap(cache_target(used, budget, caches));
+                E::cache_cap_to(&mut self.cache, read);
+                self.disk.index.cap_to(index);
+            } else {
+                if E::cache_cap(&self.cache) < room {
+                    E::cache_cap_to(&mut self.cache, room);
+                }
+                if self.disk.index.cap() < index_room {
+                    self.disk.index.cap_to(index_room);
+                }
+            }
+            let used = groups.saturating_add(E::cache_bytes(&self.cache)).saturating_add(self.disk.index.bytes());
+            self.memory = memory_level(used, budget);
+            if self.memory != MemoryLevel::Normal {
+                warn!(self.log, "memory pressure"; "used" => used, "budget" => budget, "cache" => E::cache_bytes(&self.cache));
+            }
+            // Load counts reset when taken: take them only to send them.
+            if self.conns.control().is_some() {
+                let (now, wall_ms) = (sink.now, sink.wall_ms);
+                let status = self.groups.values_mut().map(|g| g.take_status(now, wall_ms)).collect();
+                self.send_helper(FromEngine::Status(status), sink);
+            }
+        }
+        let (mut env, groups) = self.env();
+        for g in groups.values_mut() {
+            g.tick(second, &mut env, sink);
+        }
+        self.dirty.insert_all();
+    }
+
+    // ----- clients ------------------------------------------------------
+
+    fn client_frame(&mut self, conn: ConnId, frame: &[u8], sink: &mut Sink<E>) -> bool {
+        match from_bytes::<ClientFrameFor<E>>(frame) {
+            Ok(ClientFrame::Request { id, request }) => self.client_item(conn, id, request, sink),
+            Ok(ClientFrame::RequestBatch { items }) => {
+                // The decoder already refuses these; a bad batch closes the
+                // connection like any bad frame.
+                if items.is_empty() || items.len() > CLIENT_BATCH_MAX_ITEMS {
+                    return false;
+                }
+                items.into_iter().all(|(id, request)| self.client_item(conn, id, request, sink))
+            }
+            // Replies and pushes come from us, never from a client.
+            Ok(ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. })
+            | Err(_) => false,
+        }
+    }
+
+    /// One client request, alone or from a batch.
+    fn client_item(&mut self, conn: ConnId, id: u64, request: E::Request, sink: &mut Sink<E>) -> bool {
+        let c = ClientRef { conn, id };
+        let Some(cn) = self.conns.get_mut(conn) else { return false };
+        // Every request is answered exactly once, so `inflight` counts up
+        // here and down in `reply`.
+        cn.inflight += 1;
+        if cn.inflight > CLIENT_INFLIGHT_MAX {
+            self.stats.refused.add(Refusal::ClientInflight);
+            sink.replies.push((c, error_reply::<E>(admission::retry(self.cfg.tune.admission_budget_ms))));
+            return true;
+        }
+        match request.core() {
+            // Connection state, answered here: not routed to a group.
+            Some(CoreRequestRef::Subscribe { groups, replace }) => {
+                let reply = self.subscribe(conn, groups, replace);
+                sink.replies.push((c, reply));
+            }
+            Some(CoreRequestRef::Unsubscribe { groups }) => {
+                let done = self.subs.unsubscribe(conn, groups).map(|()| CoreAnswer::Subscribed { not_leader: Vec::new() });
+                sink.replies.push((c, answer_reply::<E>(done)));
+            }
+            _ => self.client_request(c, request, sink),
+        }
+        true
+    }
+
+    /// `Request::Subscribe` of `conn`: the groups this engine leads are
+    /// subscribed; the others come back with the leader known here.
+    fn subscribe(&mut self, conn: ConnId, groups: &[GroupId], replace: bool) -> E::Reply {
+        let local = &self.groups;
+        // Raft's own leadership, not the role from the last handled Ready.
+        let leads = |g: GroupId| local.get(&g).map_or(Err(None), |group| group.leads());
+        let done = self.subs.subscribe(conn, groups, replace, leads).map(|not_leader| CoreAnswer::Subscribed { not_leader });
+        answer_reply::<E>(done)
+    }
+
+    fn client_request(&mut self, c: ClientRef, req: E::Request, sink: &mut Sink<E>) {
+        let group = match self.route(&req) {
+            Ok(g) => g,
+            Err(e) => {
+                sink.replies.push((c, error_reply::<E>(e)));
+                return;
+            }
+        };
+        self.dirty.insert(group);
+        let (mut env, groups) = self.env();
+        match groups.get_mut(&group) {
+            Some(g) => g.client_request(c, req, &mut env, sink),
+            None => sink.replies.push((c, error_reply::<E>(CoreError::Moved { epoch: env.routing.epoch() }))),
+        }
+    }
+
+    /// The local group a request goes to, or why it cannot be served here.
+    fn route(&self, req: &E::Request) -> Result<GroupId, CoreError> {
+        let moved = || CoreError::Moved { epoch: self.routing.epoch() };
+        let key = match E::route(req) {
+            Route::Key(key) => key,
+            Route::Group(group) => return if self.groups.contains_key(&group) { Ok(group) } else { Err(moved()) },
+            Route::Invalid(why) => return Err(CoreError::Invalid(why.into())),
+        };
+        if !self.routing.known() {
+            return Err(CoreError::NotReady);
+        }
+        // A key whose home moved away is refused by its group (`WrongDc`).
+        match self.routing.group_of(key.vshard()) {
+            Some(g) if self.groups.contains_key(&g) => Ok(g),
+            _ => Err(moved()),
+        }
+    }
+
+    // ----- peers --------------------------------------------------------
+
+    fn peer_frame(&mut self, conn: ConnId, frame: &[u8], sink: &mut Sink<E>) -> bool {
+        let Some(Kind::PeerIn { from }) = self.conns.get(conn).map(|c| c.kind) else { return false };
+        // Raft traffic, the bulk: decoded in place, without first copying
+        // the message out of the frame.
+        if let Some((group, msg)) = framing::raft_in_place(frame) {
+            let Some(node) = from else { return false };
+            self.count_peer_rx(node);
+            self.raft_in(node, group, msg);
+            return true;
+        }
+        let Ok(msg) = from_bytes::<PeerFrame<E>>(frame) else { return false };
+        match (from, msg) {
+            (None, PeerMsg::Hello { node }) => {
+                if let Some(c) = self.conns.get_mut(conn) {
+                    c.kind = Kind::PeerIn { from: Some(node) };
+                }
+                true
+            }
+            // Everything else needs a `Hello` first.
+            (None, _) => false,
+            (Some(_), PeerMsg::Hello { .. }) => true,
+            (Some(node), msg) => {
+                self.count_peer_rx(node);
+                self.peer_msg(node, msg, sink);
+                true
+            }
+        }
+    }
+
+    fn count_peer_rx(&mut self, node: NodeId) {
+        if self.peer_rx.len() < PEER_RX_TRACKED_MAX || self.peer_rx.contains_key(&node) {
+            let n = self.peer_rx.entry(node).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+    }
+
+    /// A Raft message for `group` from `from`.
+    fn raft_in(&mut self, from: NodeId, group: GroupId, msg: &[u8]) {
+        let Ok(m) = RaftMessage::decode(msg) else {
+            warn!(self.log, "undecodable raft message"; "from" => from.0, "group" => group.0);
+            return;
+        };
+        if let Some(g) = self.groups.get_mut(&group) {
+            g.on_raft_message(m);
+            self.dirty.insert(group);
+        }
+    }
+
+    fn peer_msg(&mut self, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
+        match msg {
+            PeerMsg::Hello { .. } => {}
+            PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
+            PeerMsg::Deliveries { stream, acked, entries } => {
+                // Streams go group to group: the destination
+                // group, if this node has it.
+                let here = stream.dst_dc == self.cfg.dc;
+                let target = Some(stream.dst_group).filter(|id| here && self.groups.contains_key(id));
+                let handled = match target {
+                    Some(id) => {
+                        self.dirty.insert(id);
+                        let earlier = std::mem::take(&mut sink.wake);
+                        let msg = PeerMsg::Deliveries { stream, acked, entries };
+                        let (mut env, groups) = self.env();
+                        let handled = groups.get_mut(&id).is_some_and(|g| g.on_peer(from, msg, &mut env, sink));
+                        // Dirty already: its wake steps it alone.
+                        sink.wake = earlier;
+                        handled
+                    }
+                    None => false,
+                };
+                if !handled {
+                    sink.peer.push((from, PeerMsg::NotHere { stream }));
+                }
+            }
+            PeerMsg::Ack { stream, .. } | PeerMsg::NotHere { stream } | PeerMsg::Resume { stream, .. } | PeerMsg::Paused { stream, .. } => {
+                // These go to the source side: the source group.
+                if stream.src_dc != self.cfg.dc {
+                    return;
+                }
+                self.group_peer_msg(stream.src_group, from, msg, sink);
+            }
+            // A source unit's new group asks its old group.
+            PeerMsg::DrainQuery { group, .. } => self.group_peer_msg(group, from, msg, sink),
+            PeerMsg::Drained { asker, .. } => self.group_peer_msg(asker, from, msg, sink),
+        }
+    }
+
+    /// Hand a delivery-control message to local group `id` (nothing if this
+    /// node does not have it: the sender retries on its timer).
+    fn group_peer_msg(&mut self, id: GroupId, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
+        if !self.groups.contains_key(&id) {
+            return;
+        }
+        self.dirty.insert(id);
+        let earlier = std::mem::take(&mut sink.wake);
+        let (mut env, groups) = self.env();
+        if let Some(g) = groups.get_mut(&id) {
+            g.on_peer(from, msg, &mut env, sink);
+        }
+        // Dirty already: its wake steps it alone.
+        sink.wake = earlier;
+    }
+
+    fn unreachable(&mut self, node: NodeId) {
+        for (id, g) in self.groups.iter_mut() {
+            if g.members().contains(&node) {
+                g.report_unreachable(node);
+                self.dirty.insert(*id);
+            }
+        }
+    }
+
+    // ----- helper -------------------------------------------------------
+
+    fn control_frame(&mut self, frame: &[u8], sink: &mut Sink<E>) -> bool {
+        let Ok(msg) = from_bytes::<ToEngine>(frame) else { return false };
+        self.control(msg, sink);
+        true
+    }
+
+    /// `dc`'s map changed: this DC's map gives every leader its vshards and
+    /// the new epoch (one pass over the map for all groups).
+    fn map_changed(&mut self, dc: DcId, epoch: MapEpoch) {
+        if dc != self.cfg.dc {
+            // Another DC's map only routes delivery streams: held entries
+            // may have a group now.
+            for g in self.groups.values_mut() {
+                if let Some(l) = g.leader_mut() {
+                    l.map_moved();
+                }
+            }
+            return;
+        }
+        let mut owned = self.routing.owned_all();
+        for (id, g) in self.groups.iter_mut() {
+            if let Some(l) = g.leader_mut() {
+                l.set_map(epoch, owned.remove(id).unwrap_or_default());
+            }
+        }
+    }
+
+    fn control(&mut self, msg: ToEngine, sink: &mut Sink<E>) {
+        match msg {
+            ToEngine::Map { dc, epoch, entries } => {
+                if let Err(e) = self.routing.set_map(dc, epoch, &entries) {
+                    warn!(self.log, "map rejected"; "dc" => dc.0, "error" => e);
+                    return;
+                }
+                self.map_changed(dc, epoch);
+            }
+            ToEngine::MapChanges { dc, epoch, entries } => {
+                if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
+                    warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
+                    return;
+                }
+                self.map_changed(dc, epoch);
+            }
+            ToEngine::PeerAddr { node, addr } => self.peers.set_addr(node, addr, sink),
+            ToEngine::PeerGone { node } => self.peers.remove(node, sink),
+            ToEngine::Members { group, voters, .. } => self.routing.set_members(group, voters),
+            ToEngine::Verified { group, object, dc } => {
+                for m in self.uploads.verified(group, &object, dc) {
+                    self.send_helper(m, sink);
+                }
+                if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
+                    l.on_verified(&object, dc);
+                }
+            }
+            ToEngine::Fetched { request, result, covers } => {
+                let Some(id) = self.uploads.fetched(request) else { return };
+                self.dirty.insert(id);
+                let (mut env, groups) = self.env();
+                if let Some(g) = groups.get_mut(&id) {
+                    g.on_fetched(request, result, covers, &mut env, sink);
+                }
+            }
+            ToEngine::Admin(admin) => self.admin(admin, sink),
+            // The helper replaced or removed it: never read the old file.
+            ToEngine::FileChanged { path } => self.disk.invalidate(&path, &mut sink.out),
+        }
+    }
+
+    fn admin(&mut self, admin: Admin, sink: &mut Sink<E>) {
+        let seed = self.seed;
+        let log = self.log.clone();
+        match &admin {
+            Admin::CreateGroup { group, voters, learners } => {
+                if self.groups.contains_key(group) {
+                    sink.admin_done(admin.clone(), Ok(()));
+                    return;
+                }
+                let (id, conf) = (*group, conf_state(voters, learners));
+                let (env, groups) = self.env();
+                let g = Group::create(id, conf, admin, &env, seed, log, sink);
+                groups.insert(id, g);
+            }
+            Admin::JoinGroup { group } => {
+                if self.groups.contains_key(group) {
+                    sink.admin_done(admin.clone(), Ok(()));
+                    return;
+                }
+                let id = *group;
+                let (env, groups) = self.env();
+                let g = Group::join(id, admin, &env, seed, log, sink);
+                groups.insert(id, g);
+            }
+            other => {
+                let id = admin_group(other);
+                self.dirty.insert(id);
+                let (mut env, groups) = self.env();
+                match groups.get_mut(&id) {
+                    Some(g) => g.admin(admin, &mut env, sink),
+                    None => sink.admin_done(admin, Err(format!("group {} is not on this node", id.0))),
+                }
+            }
+        }
+    }
+
+    fn send_helper(&mut self, msg: FromEngine, sink: &mut Sink<E>) {
+        match self.conns.control() {
+            Some(conn) => sink.send_with(conn, |out| {
+                framing::frame_value(&msg, out);
+            }),
+            None => {
+                // Status is periodic, Hello is sent on every connect, and
+                // uploads and fetches are re-sent from `uploads`: only admin
+                // answers are worth keeping.
+                if !matches!(msg, FromEngine::AdminDone { .. }) {
+                    return;
+                }
+                if self.helper_pending.len() >= HELPER_PENDING_MAX {
+                    warn!(self.log, "helper disconnected too long; dropping oldest message");
+                    self.helper_pending.pop_front();
+                }
+                self.helper_pending.push_back(msg);
+            }
+        }
+    }
+
+    // ----- after each input ---------------------------------------------
+
+    /// After an input that is not the wake timer: route what the input
+    /// produced (replies, admin answers, released raft messages, peer
+    /// frames) but leave group stepping to the wake, which the runtime fires
+    /// once the inputs of this loop turn are handled. Several inputs that
+    /// touch a group then make one Ready, and its messages go out together.
+    fn defer(&mut self, sink: &mut Sink<E>) {
+        self.flush(sink);
+        self.send_replies(sink);
+        self.arm_wake(sink);
+    }
+
+    /// Arm the wake timer (at "now") if anything waits for a settle.
+    fn arm_wake(&mut self, sink: &mut Sink<E>) {
+        if std::mem::take(&mut sink.wake) {
+            self.wake_all = true;
+        }
+        let load = self.load.as_ref().is_some_and(|l| l.wants_more(sink.now));
+        let pending = self.wake_all || load || !self.dirty.is_empty() || !self.loopback.is_empty();
+        if pending && self.wake_seq.is_none() {
+            let token = sink.token(tag::TIMER, GroupId(0));
+            self.wake_seq = Some(token.seq);
+            let at = sink.now;
+            sink.out.push(Output::SetTimer { token, at });
+        }
+        self.arm_load_retry(sink);
+    }
+
+    /// Arm a timer for when the load generator's `RetryLater` wait ends,
+    /// unless one is armed (a later refusal moves the wait: that timer
+    /// then finds nothing to send and arms the next).
+    fn arm_load_retry(&mut self, sink: &mut Sink<E>) {
+        if self.load_seq.is_some() {
+            return;
+        }
+        let Some(at) = self.load.as_ref().and_then(|l| l.retry_at(sink.now)) else { return };
+        let token = sink.token(tag::TIMER, GroupId(0));
+        self.load_seq = Some(token.seq);
+        sink.out.push(Output::SetTimer { token, at });
+    }
+
+    /// Step every touched group and route what they produced, until quiet
+    /// (or `SETTLE_ROUNDS_MAX` rounds; what is left gets the next wake).
+    fn settle(&mut self, sink: &mut Sink<E>) {
+        self.stats.settles += 1;
+        let mut woken = std::mem::take(&mut self.woken);
+        for _ in 0..SETTLE_ROUNDS_MAX {
+            let mut dirty = std::mem::take(&mut self.dirty_scratch);
+            self.dirty.take_into(self.groups.keys().copied(), &mut dirty);
+            {
+                let earlier = std::mem::take(&mut sink.wake);
+                let (mut env, groups) = self.env();
+                for id in &dirty {
+                    if let Some(g) = groups.get_mut(id) {
+                        g.step(&mut env, sink);
+                        // It stopped early to keep the turn short: step it
+                        // (alone) on the next wake, not in this settle.
+                        if std::mem::take(&mut sink.wake) {
+                            woken.push(*id);
+                        }
+                    }
+                }
+                sink.wake = earlier;
+            }
+            self.dirty_scratch = dirty;
+            self.flush(sink);
+            let me = self.cfg.node;
+            while let Some(msg) = self.loopback.pop_front() {
+                self.peer_msg(me, msg, sink);
+            }
+            if self.dirty.is_empty() && sink.raft.is_empty() && sink.peer.is_empty() {
+                break;
+            }
+        }
+        for id in woken.drain(..) {
+            self.dirty.insert(id);
+        }
+        self.woken = woken;
+        self.flush(sink);
+        self.send_replies(sink);
+        self.arm_wake(sink);
+    }
+
+    /// Route everything the groups produced.
+    fn flush(&mut self, sink: &mut Sink<E>) {
+        // Each list is swapped with an emptied one and drained, so both keep
+        // their capacity across calls.
+        let mut raft = std::mem::take(&mut self.raft_scratch);
+        std::mem::swap(&mut raft, &mut sink.raft);
+        for (group, m) in raft.drain(..) {
+            let to = NodeId(m.to);
+            let is_snapshot = m.get_msg_type() == MessageType::MsgSnapshot;
+            self.stats.raft_out += 1;
+            let sent = self.peers.send_raft(to, group, &m, sink);
+            if is_snapshot {
+                // Snapshots carry only a marker, so "queued on the link" is
+                // as good as delivered; raft needs the report to resume. (A
+                // marker the runtime drops at its queue cap is caught by the
+                // follower's reject, and raft sends it again.)
+                if let Some(g) = self.groups.get_mut(&group) {
+                    g.report_snapshot(to, sent);
+                    self.dirty.insert(group);
+                }
+            }
+        }
+        self.raft_scratch = raft;
+        let mut peer = std::mem::take(&mut self.peer_scratch);
+        std::mem::swap(&mut peer, &mut sink.peer);
+        for (to, msg) in peer.drain(..) {
+            if to == self.cfg.node {
+                self.loopback.push_back(msg);
+            } else {
+                self.stats.peer_out += 1;
+                self.peers.send(to, &msg, sink);
+            }
+        }
+        self.peer_scratch = peer;
+        let mut replies = std::mem::take(&mut self.reply_scratch);
+        std::mem::swap(&mut replies, &mut sink.replies);
+        for (c, reply) in replies.drain(..) {
+            self.reply(c, reply, sink);
+        }
+        self.reply_scratch = replies;
+        for msg in std::mem::take(&mut sink.helper) {
+            // Uploads and fetches are tracked; a snapshot may be held back.
+            if let Some(m) = self.uploads.outgoing(msg) {
+                self.send_helper(m, sink);
+            }
+        }
+        for (request, group) in std::mem::take(&mut sink.fetch_requesters) {
+            self.uploads.set_requester(request, group);
+        }
+        if let Some(why) = sink.fatal.take() {
+            error!(self.log, "fatal error, exiting"; "error" => why);
+            self.exit = true;
+        }
+    }
+
+    fn reply(&mut self, c: ClientRef, reply: E::Reply, sink: &mut Sink<E>) {
+        if c.conn == load::LOAD_CONN {
+            self.count_reply(&reply);
+            if let Some(l) = self.load.as_mut() {
+                l.on_reply(c.id, &reply, sink.now);
+            }
+            return;
+        }
+        let Some(conn) = self.conns.get_mut(c.conn) else { return };
+        if conn.kind != Kind::Client {
+            return;
+        }
+        conn.inflight = conn.inflight.saturating_sub(1);
+        self.count_reply(&reply);
+        self.conns.queue_reply(c.conn, c.id, reply);
+    }
+
+    fn count_reply(&mut self, reply: &E::Reply) {
+        match E::reply_class(reply) {
+            ReplyClass::Ok => self.stats.replies_ok += 1,
+            ReplyClass::RetryLater { .. } => self.stats.replies_retry += 1,
+            ReplyClass::Err => self.stats.replies_err += 1,
+        }
+    }
+
+    /// Start reads waiting while their reads fit, first in line first,
+    /// whichever group queued them; a job whose request is too old is
+    /// answered "retry later" instead. O(1) per started, answered or stale
+    /// entry. True if a job was answered (its reply is in `sink`).
+    fn start_queued_reads(&mut self, sink: &mut Sink<E>) -> bool {
+        let mut answered = false;
+        while let Some((id, lane)) = self.disk.slots.next_waiter() {
+            let (mut env, groups) = self.env();
+            if let Some(g) = groups.get_mut(&id) {
+                answered |= g.start_queued_read(lane, &mut env, sink);
+            }
+        }
+        answered
+    }
+
+    /// Drop cached read handles of paths this call removes, renames over
+    /// or creates (a rewrite from offset 0): a later read opens the file
+    /// as it is then. O(1) per output.
+    fn forget_changed_files(&mut self, sink: &mut Sink<E>) {
+        let mut closes = Vec::new();
+        for o in &sink.out {
+            match o {
+                Output::Remove { path, .. } | Output::Open { path, create: true, .. } | Output::Rename { to: path, .. } => {
+                    self.disk.invalidate(path, &mut closes);
+                }
+                _ => {}
+            }
+        }
+        sink.out.append(&mut closes);
+    }
+
+    /// Send the replies collected in this call: one `Send` per connection;
+    /// then the pushes: per subscribed connection one
+    /// `Ended` frame on the reliable lane and one `Pushed` frame on the bulk
+    /// lane, which the runtime drops whole for a client that stopped reading.
+    fn send_replies(&mut self, sink: &mut Sink<E>) {
+        self.conns.take_replies(|conn, items| sink.send_with(conn, |out| push_replies(items, CLIENT_FRAME_MAX, out)));
+        self.subs.take_frames(|conn, frame, bulk| {
+            let class = if bulk { Class::Bulk } else { Class::Control };
+            sink.send_class_with(conn, class, |out| {
+                framing::frame_value(frame, out);
+            });
+        });
+    }
+
+    /// The load mode's start condition: this DC's map covers every vshard,
+    /// and every vshard it gives to a group led here is active there.
+    fn load_ready(&self) -> bool {
+        self.routing.map_complete()
+            && self.groups.iter().filter(|(_, g)| g.role() == StateRole::Leader).all(|(id, g)| {
+                let served: BTreeSet<VShardId> = g.serving().into_iter().collect();
+                self.routing.owned_by(*id).iter().all(|v| served.contains(v))
+            })
+    }
+
+    /// Requests of the load generator, if it has free slots.
+    fn feed_load(&mut self, sink: &mut Sink<E>) {
+        let Some(l) = self.load.as_mut() else { return };
+        for (id, request) in l.next_requests(sink.now) {
+            self.client_request(ClientRef { conn: load::LOAD_CONN, id }, request, sink);
+        }
+    }
+}
+
+/// `push_replies` into a new buffer.
+#[cfg(test)]
+fn reply_frames<R: Wire>(items: Vec<(u64, R)>, max_bytes: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    push_replies(items, max_bytes, &mut data);
+    data
+}
+
+/// Append the framed replies for one connection to `data`, each frame
+/// encoded in place: a single reply as `Reply`, more as `ReplyBatch`
+/// frames of at most `CLIENT_BATCH_MAX_ITEMS` items and `max_bytes` payload
+/// bytes (a batch over it is split in halves; a single reply goes out
+/// whatever its size, as before batching).
+fn push_replies<R: Wire>(mut items: Vec<(u64, R)>, max_bytes: usize, data: &mut Vec<u8>) {
+    while !items.is_empty() {
+        let rest = if items.len() > CLIENT_BATCH_MAX_ITEMS { items.split_off(CLIENT_BATCH_MAX_ITEMS) } else { Vec::new() };
+        push_reply_frames(items, max_bytes, data);
+        items = rest;
+    }
+}
+
+fn push_reply_frames<R: Wire>(mut items: Vec<(u64, R)>, max_bytes: usize, data: &mut Vec<u8>) {
+    if items.len() <= 1 {
+        if let Some((id, reply)) = items.pop() {
+            framing::frame_value(&ReplyFrame::Reply { id, reply }, data);
+        }
+        return;
+    }
+    let frame = ReplyFrame::ReplyBatch { items };
+    let start = data.len();
+    if framing::frame_value(&frame, data) <= max_bytes {
+        return;
+    }
+    // Too big for one frame: take it back and send it in halves.
+    data.truncate(start);
+    let ReplyFrame::ReplyBatch { mut items } = frame else { return };
+    let back = items.split_off(items.len() / 2);
+    push_reply_frames(items, max_bytes, data);
+    push_reply_frames(back, max_bytes, data);
+}
+
+impl<E: NodeEngine> Machine for Node<E> {
+    fn handle(&mut self, now: Mono, wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+        if self.exit {
+            return;
+        }
+        let mut sink = match self.spare.take() {
+            Some(mut s) => {
+                s.reset(now, wall_ms, self.seq);
+                s
+            }
+            None => Sink::new(now, wall_ms, self.seq),
+        };
+        let wake = matches!(&input, Input::Timer { token } if token.group == 0 && self.wake_seq == Some(token.seq));
+        if !wake {
+            self.stats.inputs += 1;
+        }
+        self.dispatch(input, &mut sink);
+        self.feed_load(&mut sink);
+        if wake {
+            self.settle(&mut sink);
+        } else {
+            self.defer(&mut sink);
+        }
+        if self.start_queued_reads(&mut sink) {
+            // Route the answers of jobs dropped unread.
+            self.defer(&mut sink);
+        }
+        self.forget_changed_files(&mut sink);
+        self.arm_sync(&mut sink);
+        self.count_disk(&mut sink);
+        self.seq = sink.seq();
+        out.append(&mut sink.out);
+        self.spare = Some(sink);
+    }
+
+    fn should_exit(&self) -> bool {
+        self.exit
+    }
+}
+
+/// The group an admin step is about.
+fn admin_group(admin: &Admin) -> GroupId {
+    match admin {
+        Admin::CreateGroup { group, .. }
+        | Admin::JoinGroup { group }
+        | Admin::ChangeMembers { group, .. }
+        | Admin::TransferLeader { group, .. }
+        | Admin::Freeze { group, .. }
+        | Admin::Export { group, .. }
+        | Admin::Import { group, .. }
+        | Admin::Activate { group, .. }
+        | Admin::Release { group, .. }
+        | Admin::Unfreeze { group, .. }
+        | Admin::DropImport { group, .. }
+        | Admin::ExportLive { group, .. }
+        | Admin::ImportDelta { group, .. }
+        | Admin::IndexMerge { group, .. } => *group,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::engine::{CoreError, StreamEntry};
+    use plinth_core::request::CoreRequest;
+    use plinth_kvtest::{key, Kv, KvItem, KvReply, KvRequest};
+    type Sink = crate::sink::Sink<Kv>;
+    /// The test engine's peer frames.
+    type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
+    /// The test engine's client frames.
+    type ClientFrame = plinth_wire::ClientFrame<KvRequest, KvReply, ()>;
+    type Request = KvRequest;
+    type Reply = KvReply;
+    use plinth_core::config::Tune;
+    use plinth_core::Key;
+    use plinth_core::control::Uploaded;
+    use plinth_core::io::FileId;
+    use plinth_core::{DcId, LogIndex, MapEpoch, MoveUnit, StreamKey, StreamSeq};
+    use plinth_wire::{frame_into, to_bytes};
+
+    /// The node with the test engine.
+    type Node = crate::Node<Kv>;
+
+    /// A test configuration for node `node`.
+    pub(crate) fn config(node: u64) -> EngineConfig {
+        EngineConfig {
+            node: NodeId(node),
+            dc: DcId(1),
+            data_dir: "data".into(),
+            core: None,
+            client_addr: "127.0.0.1:1".into(),
+            peer_addr: format!("127.0.0.1:{}", 7000 + node),
+            control_addr: "127.0.0.1:2".into(),
+            sync_on_commit: true,
+            periodic_sync_ms: 10,
+            boot_id: 1,
+            memory_mib: 1024,
+            tune: Tune::default(),
+            load: None,
+        }
+    }
+
+    fn run(n: &mut Node, input: Input) -> Vec<Output> {
+        let mut out = Vec::new();
+        n.handle(Mono(1_000_000), 1_000, input, &mut out);
+        out
+    }
+
+    fn client(n: &mut Node, conn: u64) {
+        run(n, Input::Accepted { conn: ConnId(conn), listener: Listener::Client });
+    }
+
+    fn request(n: &mut Node, conn: u64, id: u64, request: Request) -> Vec<Output> {
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&ClientFrame::Request { id, request }), &mut data);
+        run(n, Input::Received { conn: ConnId(conn), data })
+    }
+
+    /// Client replies found in `out`.
+    pub(crate) fn replies(out: &[Output]) -> Vec<(u64, Reply)> {
+        let mut r = Vec::new();
+        for o in out {
+            if let Output::Send { data, .. } = o {
+                let mut fr = plinth_wire::FrameReader::new(1 << 24);
+                fr.push(data);
+                while let Ok(Some(f)) = fr.next_frame() {
+                    match from_bytes::<ClientFrame>(&f) {
+                        Ok(ClientFrame::Reply { id, reply }) => r.push((id, reply)),
+                        Ok(ClientFrame::ReplyBatch { items }) => r.extend(items),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// A read of `key`.
+    fn get(key: Key) -> Request {
+        KvRequest::Get { key }
+    }
+
+    fn sink() -> Sink {
+        Sink::new(Mono(0), 0, 1_000_000)
+    }
+
+    #[test]
+    fn node_id_zero_exits_at_start() {
+        let mut n = Node::new(config(0), 1);
+        run(&mut n, Input::Start);
+        assert!(n.should_exit());
+    }
+
+    #[test]
+    fn a_budget_under_1_gib_exits_at_start() {
+        let mut small = config(1);
+        small.memory_mib = MEMORY_MIB_MIN - 1;
+        let why = config_error(&small).expect("refused");
+        assert!(why.contains("memory_mib = 1023") && why.contains("1024"), "{why}");
+        let mut n = Node::new(small, 1);
+        run(&mut n, Input::Start);
+        assert!(n.should_exit());
+        let mut floor = config(1);
+        floor.memory_mib = MEMORY_MIB_MIN;
+        assert_eq!(config_error(&floor), None, "the floor itself starts");
+    }
+
+    #[test]
+    fn start_lists_log_dir_and_arms_tick() {
+        let mut n = Node::new(config(1), 1);
+        let out = run(&mut n, Input::Start);
+        assert!(out.iter().any(|o| matches!(o, Output::List { path, .. } if path == "log")));
+        assert!(out.iter().any(|o| matches!(o, Output::SetTimer { .. })));
+        assert!(!n.should_exit());
+    }
+
+    #[test]
+    fn requests_before_map_are_not_ready() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        let out = request(&mut n, 5, 9, get(key(1)));
+        assert_eq!(replies(&out), vec![(9, KvReply::Err(CoreError::NotReady))]);
+    }
+
+    #[test]
+    fn map_changes_update_routing() {
+        // The helper sends only changed entries after the whole map.
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        let key = key(1);
+        let change = vec![(key.vshard(), GroupId(8), MapEpoch(5))];
+        // Before this DC's whole map: refused, still no map.
+        n.control(ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(5), entries: change.clone() }, &mut sink());
+        client(&mut n, 5);
+        let out = request(&mut n, 5, 1, get(key));
+        assert_eq!(replies(&out), vec![(1, KvReply::Err(CoreError::NotReady))]);
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(4), entries: vec![(key.vshard(), GroupId(9), MapEpoch(4))] }, &mut sink());
+        n.control(ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(5), entries: change }, &mut sink());
+        let out = request(&mut n, 5, 2, get(key));
+        assert_eq!(replies(&out), vec![(2, KvReply::Err(CoreError::Moved { epoch: MapEpoch(5) }))]);
+    }
+
+    #[test]
+    fn requests_for_foreign_groups_are_moved() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        let key = key(1);
+        let entries = vec![(key.vshard(), GroupId(9), MapEpoch(4))];
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(4), entries }, &mut sink());
+        client(&mut n, 5);
+        let out = request(&mut n, 5, 1, get(key));
+        assert_eq!(replies(&out), vec![(1, KvReply::Err(CoreError::Moved { epoch: MapEpoch(4) }))]);
+        let out = request(&mut n, 5, 2, KvRequest::Core(CoreRequest::ReadLog { group: GroupId(3), from: LogIndex(1), max_bytes: 10 }));
+        assert_eq!(replies(&out), vec![(2, KvReply::Err(CoreError::Moved { epoch: MapEpoch(4) }))]);
+    }
+
+    /// A request is routed by its engine's key (the first of several):
+    /// a group that is not here answers `Moved`.
+    #[test]
+    fn a_transfer_is_routed_by_its_debited_key() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        let from = key(8);
+        let mut s = sink();
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(from.vshard(), GroupId(9), MapEpoch(1))] }, &mut s);
+        client(&mut n, 5);
+        let to = plinth_core::KeyAt { key: key(9), dc: DcId(1) };
+        let out = request(&mut n, 5, 1, KvRequest::Transfer { from, to, amount: 1 });
+        // Group 9 is not here.
+        assert_eq!(replies(&out), vec![(1, KvReply::Err(CoreError::Moved { epoch: MapEpoch(1) }))]);
+    }
+
+    #[test]
+    fn malformed_client_frame_closes_connection() {
+        let mut n = Node::new(config(1), 1);
+        client(&mut n, 5);
+        let mut data = Vec::new();
+        frame_into(b"\x01\xff\xff", &mut data);
+        let out = run(&mut n, Input::Received { conn: ConnId(5), data });
+        assert!(out.contains(&Output::Close { conn: ConnId(5) }));
+    }
+
+    #[test]
+    fn stats_end_with_the_ram_line() {
+        let mut n = Node::new(config(1), 1);
+        client(&mut n, 5);
+        // Half a frame waits in the connection's partial buffer.
+        run(&mut n, Input::Received { conn: ConnId(5), data: vec![100, 0, 0, 0, 1, 2] });
+        let lines = n.take_stats();
+        let ram = lines.last().expect("lines");
+        assert!(ram.starts_with("ram: node parts "), "{}", ram);
+        assert!(ram.contains("; conn partial frames "), "{}", ram);
+        assert!(n.ram_report().line().contains("reused call vectors"));
+        assert!(n.conns.partial_bytes() >= 6);
+    }
+
+    #[test]
+    fn frames_split_across_receives_are_joined() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        let mut data = Vec::new();
+        for id in 1..=3 {
+            frame_into(&to_bytes(&ClientFrame::Request { id, request: get(key(1)) }), &mut data);
+        }
+        // One and a half frames, then a few bytes, then the rest.
+        let one = data.len() / 3;
+        let cuts = [one + one / 2, one + one / 2 + 3, data.len()];
+        let mut got = Vec::new();
+        let mut from = 0;
+        for to in cuts {
+            let out = run(&mut n, Input::Received { conn: ConnId(5), data: data[from..to].to_vec() });
+            assert!(!out.contains(&Output::Close { conn: ConnId(5) }));
+            got.extend(replies(&out).into_iter().map(|(id, _)| id));
+            from = to;
+        }
+        assert_eq!(got, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn oversized_client_frame_closes_connection() {
+        let mut n = Node::new(config(1), 1);
+        client(&mut n, 5);
+        let data = (u32::MAX).to_le_bytes().to_vec();
+        let out = run(&mut n, Input::Received { conn: ConnId(5), data });
+        assert!(out.contains(&Output::Close { conn: ConnId(5) }));
+    }
+
+    /// Every client frame in `data`, decoded.
+    /// The frames in `data`, undecoded.
+    fn raw_frames(data: &[u8]) -> Vec<Vec<u8>> {
+        let mut fr = plinth_wire::FrameReader::new(1 << 24);
+        fr.push(data);
+        let mut frames = Vec::new();
+        while let Ok(Some(f)) = fr.next_frame() {
+            frames.push(f.to_vec());
+        }
+        frames
+    }
+
+    fn client_frames(data: &[u8]) -> Vec<ClientFrame> {
+        let mut fr = plinth_wire::FrameReader::new(1 << 24);
+        fr.push(data);
+        let mut frames = Vec::new();
+        while let Ok(Some(f)) = fr.next_frame() {
+            frames.extend(from_bytes::<ClientFrame>(&f).ok());
+        }
+        frames
+    }
+
+    #[test]
+    fn batch_request_gets_per_item_replies_in_one_frame() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        let items: Vec<(u64, Request)> = (1..=3).map(|id| (id, get(key(id)))).collect();
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&ClientFrame::RequestBatch { items }), &mut data);
+        let out = run(&mut n, Input::Received { conn: ConnId(5), data });
+        let sends: Vec<&Vec<u8>> = out.iter().filter_map(|o| if let Output::Send { conn: ConnId(5), data } = o { Some(data) } else { None }).collect();
+        assert_eq!(sends.len(), 1, "one send per connection and call");
+        let frames = client_frames(sends[0]);
+        let expected: Vec<(u64, Reply)> = (1..=3).map(|id| (id, KvReply::Err(CoreError::NotReady))).collect();
+        assert_eq!(frames, vec![ClientFrame::ReplyBatch { items: expected }]);
+        assert_eq!(n.conns.get(ConnId(5)).map(|c| c.inflight), Some(0), "every item answered");
+    }
+
+    #[test]
+    fn batch_over_the_item_cap_closes_connection() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        // Encoding does not check the cap; decoding (and the node) refuse it.
+        let items: Vec<(u64, Request)> = (0..=CLIENT_BATCH_MAX_ITEMS as u64).map(|id| (id, get(key(1)))).collect();
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&ClientFrame::RequestBatch { items }), &mut data);
+        let out = run(&mut n, Input::Received { conn: ConnId(5), data });
+        assert!(out.contains(&Output::Close { conn: ConnId(5) }));
+        assert!(replies(&out).is_empty());
+    }
+
+    #[test]
+    fn reply_frames_respect_item_and_byte_caps() {
+        let item = |id: u64| (id, KvReply::Err(CoreError::NotReady));
+        // One reply: a plain `Reply` frame.
+        assert_eq!(client_frames(&reply_frames(vec![item(7)], CLIENT_FRAME_MAX)), vec![ClientFrame::Reply { id: 7, reply: KvReply::Err(CoreError::NotReady) }]);
+        // Item cap.
+        let many: Vec<(u64, Reply)> = (0..2_500).map(item).collect();
+        let sizes: Vec<usize> = client_frames(&reply_frames(many, CLIENT_FRAME_MAX))
+            .into_iter()
+            .map(|f| if let ClientFrame::ReplyBatch { items } = f { items.len() } else { 0 })
+            .collect();
+        assert_eq!(sizes, vec![CLIENT_BATCH_MAX_ITEMS, CLIENT_BATCH_MAX_ITEMS, 2_500 - 2 * CLIENT_BATCH_MAX_ITEMS]);
+        // Byte cap: four items that fit only two per frame.
+        let two = to_bytes(&ClientFrame::ReplyBatch { items: vec![item(1), item(2)] }).len();
+        let frames = client_frames(&reply_frames((1..=4).map(item).collect(), two));
+        let sizes: Vec<usize> = frames.iter().map(|f| if let ClientFrame::ReplyBatch { items } = f { items.len() } else { 0 }).collect();
+        assert_eq!(sizes, vec![2, 2]);
+    }
+
+    #[test]
+    fn load_starts_only_with_a_complete_map() {
+        let mut cfg = config(1);
+        cfg.load = Some(plinth_core::config::LoadConfig { keys: 100, ..Default::default() });
+        let mut n = Node::new(cfg, 1);
+        run(&mut n, Input::Start);
+        let started = |n: &Node| n.load.as_ref().is_some_and(|l| l.started());
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(0), GroupId(9), MapEpoch(1))] }, &mut sink());
+        n.periodic(&mut sink());
+        assert!(!started(&n), "map covers one vshard");
+        let all = (0..plinth_core::VSHARDS).map(|v| (VShardId(v as u16), GroupId(9), MapEpoch(2))).collect();
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(2), entries: all }, &mut sink());
+        n.periodic(&mut sink());
+        assert!(started(&n), "complete map, no group led here");
+        // Leading nothing, it sends nothing.
+        assert!(n.load.as_mut().is_some_and(|l| l.next_requests(Mono(1_000_000_000)).is_empty()));
+    }
+
+    /// Load requests that are all refused at once (no map yet) must not
+    /// loop inside one `handle`: it returns, with one wake timer at most,
+    /// and the generator is free to send again on the next turn.
+    #[test]
+    fn load_refused_at_once_returns_with_one_wake() {
+        let mut cfg = config(1);
+        cfg.load = Some(plinth_core::config::LoadConfig {
+            concurrency: 64,
+            start_delay_secs: 0,
+            warmup_secs: 0,
+            duration_secs: 10,
+            keys: 100,
+            ..Default::default()
+        });
+        let mut n = Node::new(cfg, 1);
+        run(&mut n, Input::Start);
+        let led: Vec<VShardId> = (1..=100).map(|id| key(id).vshard()).collect();
+        if let Some(l) = n.load.as_mut() {
+            assert_eq!(l.tick(Mono(1_000_000), true, &led).len(), 1, "start line");
+        }
+        let wakes = |out: &[Output]| out.iter().filter(|o| matches!(o, Output::SetTimer { at: Mono(1_000_000), .. })).count();
+        let out = run(&mut n, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq: 999_999 } });
+        assert_eq!(wakes(&out), 1, "{:?}", out);
+        assert!(n.load.as_ref().is_some_and(|l| l.wants_more(Mono(1_000_000))), "every request came back at once");
+        // A wake is already armed: the next turn does not add another.
+        let out = run(&mut n, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq: 999_998 } });
+        assert_eq!(wakes(&out), 0, "{:?}", out);
+    }
+
+    /// A load request refused with `RetryLater` arms no immediate wake for
+    /// the generator (that spun at 100 % CPU): one timer at the end of the
+    /// hint, armed once, after which the generator sends again.
+    #[test]
+    fn load_refused_with_a_hint_waits_for_it() {
+        let mut cfg = config(1);
+        cfg.load = Some(plinth_core::config::LoadConfig {
+            concurrency: 4,
+            start_delay_secs: 0,
+            warmup_secs: 0,
+            duration_secs: 10,
+            keys: 100,
+            ..Default::default()
+        });
+        let mut n = Node::new(cfg, 1);
+        run(&mut n, Input::Start);
+        let now = Mono(1_000_000);
+        let led: Vec<VShardId> = (1..=100).map(|id| key(id).vshard()).collect();
+        let retry = now.plus_ms(30);
+        if let Some(l) = n.load.as_mut() {
+            assert_eq!(l.tick(now, true, &led).len(), 1, "start line");
+            let sent = l.next_requests(now);
+            assert_eq!(sent.len(), 4);
+            l.on_reply(sent[0].0, &KvReply::Err(CoreError::RetryLater { ms: 30 }), now);
+        }
+        let timers = |out: &[Output], at: Mono| out.iter().filter(|o| matches!(o, Output::SetTimer { at: t, .. } if *t == at)).count();
+        let out = run(&mut n, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq: 999_999 } });
+        assert_eq!(timers(&out, retry), 1, "{:?}", out);
+        assert!(n.load.as_ref().is_some_and(|l| !l.wants_more(now)), "a refused slot is held for the hint");
+        // Armed once.
+        let out = run(&mut n, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq: 999_998 } });
+        assert_eq!(timers(&out, retry), 0, "{:?}", out);
+        // The timer fires at the end of the hint: the generator sends again.
+        let seq = n.load_seq.expect("armed");
+        let mut out = Vec::new();
+        n.handle(retry, 1_000, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq } }, &mut out);
+        assert_eq!(n.load_seq, None);
+        assert!(n.load.as_ref().is_some_and(|l| l.retry_at(retry).is_none()));
+    }
+
+    #[test]
+    fn too_many_inflight_requests_are_refused() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        if let Some(c) = n.conns.get_mut(ConnId(5)) {
+            c.inflight = CLIENT_INFLIGHT_MAX;
+        }
+        let out = request(&mut n, 5, 1, get(key(1)));
+        assert!(matches!(replies(&out)[..], [(1, KvReply::Err(CoreError::RetryLater { .. }))]));
+    }
+
+    #[test]
+    fn peer_frames_need_hello_first() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Accepted { conn: ConnId(7), listener: Listener::Peer });
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&PeerMsg::Raft { group: GroupId(1), msg: vec![] }), &mut data);
+        let out = run(&mut n, Input::Received { conn: ConnId(7), data });
+        assert!(out.contains(&Output::Close { conn: ConnId(7) }));
+    }
+
+    /// A peer's `Hello` and deliveries to two streams this node does not
+    /// serve, as one byte stream, with the answers they get.
+    fn unserved_deliveries() -> (Vec<u8>, Vec<(NodeId, PeerMsg)>) {
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2) }), &mut data);
+        let stream = StreamKey { src_dc: DcId(2), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
+        let other_dc = StreamKey { dst_dc: DcId(3), ..stream };
+        let entry = StreamEntry { seq: StreamSeq(1), key: key(3), item: KvItem::Refund { amount: 1 }, unblocks: false };
+        frame_into(&to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), entries: vec![entry.clone()] }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Deliveries { stream: other_dc, acked: StreamSeq(0), entries: vec![entry] }), &mut data);
+        let want = vec![(NodeId(2), PeerMsg::NotHere { stream }), (NodeId(2), PeerMsg::NotHere { stream: other_dc })];
+        (data, want)
+    }
+
+    /// A node with peer connection 7 open, mapping this DC's vshard 2 to a
+    /// group it does not have.
+    fn node_with_peer(s: &mut Sink) -> Node {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Accepted { conn: ConnId(7), listener: Listener::Peer });
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(2), GroupId(5), MapEpoch(1))] }, s);
+        n
+    }
+
+    #[test]
+    fn deliveries_for_unserved_vshards_get_not_here() {
+        let (data, want) = unserved_deliveries();
+        let mut s = sink();
+        let mut n = node_with_peer(&mut s);
+        n.received(ConnId(7), &data, &mut s);
+        assert_eq!(s.peer, want);
+    }
+
+    #[test]
+    fn frames_cut_anywhere_are_each_handled_once() {
+        let (data, want) = unserved_deliveries();
+        for cut in 0..=data.len() {
+            let mut s = sink();
+            let mut n = node_with_peer(&mut s);
+            n.received(ConnId(7), &data[..cut], &mut s);
+            n.received(ConnId(7), &data[cut..], &mut s);
+            assert_eq!(s.peer, want, "cut at {cut}");
+            let partial = n.conns.take_partial(ConnId(7)).map(|(p, _)| p);
+            assert_eq!(partial, Some(Vec::new()), "cut at {cut}");
+        }
+        // Three pieces: the middle one alone does not finish its frame.
+        let mut s = sink();
+        let mut n = node_with_peer(&mut s);
+        for piece in [&data[..10], &data[10..12], &data[12..]] {
+            n.received(ConnId(7), piece, &mut s);
+        }
+        assert_eq!(s.peer, want);
+    }
+
+    #[test]
+    fn a_frame_over_the_limit_closes_even_when_its_length_arrives_in_pieces() {
+        let mut s = sink();
+        let mut n = node_with_peer(&mut s);
+        let max = n.conns.take_partial(ConnId(7)).map_or(0, |(_, max)| max);
+        let len = u32::try_from(max + 1).unwrap_or(u32::MAX).to_le_bytes();
+        n.received(ConnId(7), &len[..2], &mut s);
+        assert!(!s.out.contains(&Output::Close { conn: ConnId(7) }));
+        n.received(ConnId(7), &len[2..], &mut s);
+        assert!(s.out.contains(&Output::Close { conn: ConnId(7) }));
+    }
+
+    #[test]
+    fn loopback_peer_traffic_is_handled_in_process() {
+        let mut n = Node::new(config(1), 1);
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
+        let mut s = sink();
+        s.peer.push((NodeId(1), PeerMsg::Resume { stream, applied: StreamSeq(0) }));
+        n.flush(&mut s);
+        assert_eq!(n.loopback.len(), 1);
+        n.settle(&mut s);
+        assert!(n.loopback.is_empty());
+    }
+
+    #[test]
+    fn helper_reconnect_resends_uploads_fetches_and_answers() {
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        s.helper.push(FromEngine::Status(vec![]));
+        s.helper.push(FromEngine::Fetch { request: 1, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(1) }, key: None });
+        let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: "w".into(), len: 1, crc: 1 };
+        s.helper.push(up.clone());
+        s.admin_done(Admin::JoinGroup { group: GroupId(1) }, Ok(()));
+        n.flush(&mut s);
+        assert_eq!(n.helper_pending.len(), 1, "only the admin answer is queued");
+        let frames = |out: &[Output], conn: ConnId| -> Vec<FromEngine> {
+            let mut v = Vec::new();
+            for o in out {
+                if let Output::Send { conn: c, data } = o {
+                    if *c != conn {
+                        continue;
+                    }
+                    let mut fr = plinth_wire::FrameReader::new(1 << 24);
+                    fr.push(data);
+                    while let Ok(Some(f)) = fr.next_frame() {
+                        if let Ok(m) = from_bytes::<FromEngine>(&f) {
+                            v.push(m);
+                        }
+                    }
+                }
+            }
+            v
+        };
+        let out = run(&mut n, Input::Accepted { conn: ConnId(3), listener: Listener::Control });
+        let got = frames(&out, ConnId(3));
+        assert_eq!(got.len(), 4, "hello, upload, fetch, admin answer: {:?}", got);
+        assert!(matches!(got[0], FromEngine::Hello { .. }));
+        assert_eq!(got[1], up);
+        assert!(n.helper_pending.is_empty());
+        // Verified: not announced again on the next reconnect.
+        let mut s = sink();
+        n.control(ToEngine::Verified { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, dc: DcId(1) }, &mut s);
+        n.control(ToEngine::Fetched { request: 1, result: Err("gone".into()), covers: None }, &mut s);
+        let out = run(&mut n, Input::Accepted { conn: ConnId(4), listener: Listener::Control });
+        assert_eq!(frames(&out, ConnId(4)).len(), 1, "only hello");
+        assert_eq!(n.uploads.len(), 0);
+    }
+
+    #[test]
+    fn snapshot_upload_waits_for_warm_verification() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Accepted { conn: ConnId(3), listener: Listener::Control });
+        let mut s = sink();
+        let warm = Uploaded::Warm { index: LogIndex(5) };
+        s.helper.push(FromEngine::Upload { group: GroupId(1), object: warm.clone(), path: "w".into(), len: 1, crc: 1 });
+        s.helper.push(FromEngine::Upload { group: GroupId(1), object: Uploaded::Snapshot { index: LogIndex(9) }, path: "s".into(), len: 1, crc: 1 });
+        n.flush(&mut s);
+        assert_eq!(s.out.iter().filter(|o| matches!(o, Output::Send { .. })).count(), 1, "only the warm file");
+        let mut s = sink();
+        n.control(ToEngine::Verified { group: GroupId(1), object: warm, dc: DcId(1) }, &mut s);
+        assert_eq!(s.out.iter().filter(|o| matches!(o, Output::Send { .. })).count(), 1, "the snapshot");
+    }
+
+    #[test]
+    fn second_control_connection_replaces_the_first() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Accepted { conn: ConnId(3), listener: Listener::Control });
+        let out = run(&mut n, Input::Accepted { conn: ConnId(4), listener: Listener::Control });
+        assert!(out.contains(&Output::Close { conn: ConnId(3) }));
+        assert_eq!(n.conns.control(), Some(ConnId(4)));
+    }
+
+    #[test]
+    fn peer_addr_and_members_are_recorded() {
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.control(ToEngine::Members { dc: DcId(2), group: GroupId(8), voters: vec![NodeId(5)] }, &mut s);
+        assert_eq!(n.routing.target(GroupId(8)), Some(NodeId(5)));
+        n.control(ToEngine::PeerAddr { node: NodeId(2), addr: "h:1".into() }, &mut s);
+        assert!(!n.peers.is_up(NodeId(2)));
+        assert_eq!(n.peers.describe().len(), 1);
+        // A peer that left the view loses its link.
+        n.control(ToEngine::PeerGone { node: NodeId(2) }, &mut s);
+        assert!(n.peers.describe().is_empty());
+    }
+
+    #[test]
+    fn bad_map_is_ignored() {
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(u16::MAX), GroupId(1), MapEpoch(1))] }, &mut s);
+        assert!(!n.routing.known());
+        // Another DC's map routes streams only.
+        n.control(ToEngine::Map { dc: DcId(2), epoch: MapEpoch(1), entries: vec![(VShardId(0), GroupId(1), MapEpoch(1))] }, &mut s);
+        assert!(!n.routing.known());
+        assert_eq!(n.routing.group_in(DcId(2), VShardId(0)), Some(GroupId(1)));
+    }
+
+    #[test]
+    fn admin_for_unknown_group_fails() {
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.control(ToEngine::Admin(Admin::TransferLeader { group: GroupId(4), to: NodeId(2) }), &mut s);
+        assert!(matches!(s.helper.last(), Some(FromEngine::AdminDone { result: Err(_), .. })));
+    }
+
+    #[test]
+    fn fetched_for_unknown_request_is_ignored() {
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.control(ToEngine::Fetched { request: 99, result: Ok("x".into()), covers: None }, &mut s);
+        assert!(s.out.is_empty() && s.helper.is_empty());
+    }
+
+    #[test]
+    fn admin_group_is_found() {
+        assert_eq!(admin_group(&Admin::DropImport { group: GroupId(3), unit: MoveUnit::VShard(VShardId(1)), epoch: 1 }), GroupId(3));
+        let merge = Admin::IndexMerge { group: GroupId(4), merged: plinth_core::cmd::ObjectRef { key: "runs/4/x.blk".into(), len: 1, crc: 2 }, keys: vec![] };
+        assert_eq!(admin_group(&merge), GroupId(4));
+    }
+
+    #[test]
+    fn orphan_opened_file_is_closed() {
+        let mut n = Node::new(config(1), 1);
+        let token = Token { tag: tag::QUERY, group: 42, seq: 1 };
+        let out = run(&mut n, Input::Opened { token, result: Ok((FileId(3), 0)) });
+        assert!(out.contains(&Output::CloseFile { file: FileId(3) }));
+    }
+
+    /// A path this call removes, renames over or creates (a rewrite from
+    /// offset 0) loses its cached read handle; other paths keep theirs.
+    #[test]
+    fn changed_paths_drop_their_cached_read_handles() {
+        let mut n = Node::new(config(1), 1);
+        let mut out = Vec::new();
+        for (i, p) in ["warm/1/a.seg", "runs/1/b.run", "warm/1/c.seg", "warm/1/d.seg"].into_iter().enumerate() {
+            n.disk.fds.begin_open(p);
+            let f = n.disk.fds.opened(p, FileId(i as u64 + 1), false, &mut out);
+            n.disk.fds.unpin(f, &mut out);
+        }
+        assert!(out.is_empty());
+        let token = Token { tag: tag::WARM, group: 1, seq: 1 };
+        let mut s = sink();
+        s.out.push(Output::Remove { token, path: "warm/1/a.seg".into() });
+        s.out.push(Output::Rename { token, from: "runs/1/b.run.tmp".into(), to: "runs/1/b.run".into() });
+        s.out.push(Output::Open { token, path: "warm/1/c.seg".into(), create: true });
+        s.out.push(Output::Open { token, path: "warm/1/d.seg".into(), create: false });
+        n.forget_changed_files(&mut s);
+        let closed: Vec<FileId> = s.out.iter().filter_map(|o| match o { Output::CloseFile { file } => Some(*file), _ => None }).collect();
+        assert_eq!(closed, vec![FileId(1), FileId(2), FileId(3)]);
+        assert_eq!(n.disk.fds.get("warm/1/d.seg"), Some(FileId(4)));
+        assert_eq!(n.disk.fds.get("warm/1/a.seg"), None);
+    }
+
+    /// The helper replaced a file under a cached read handle (an upload
+    /// installed on this voter): its notice closes the handle, so the next
+    /// read opens the new file. A helper that connects anew drops every
+    /// handle, since notices sent while it was away are lost.
+    #[test]
+    fn helper_file_notices_and_reconnects_drop_cached_read_handles() {
+        let mut n = Node::new(config(1), 1);
+        let mut out = Vec::new();
+        for (i, p) in ["warm/1/a.seg", "warm/1/b.seg", "runs/1/c.run"].into_iter().enumerate() {
+            n.disk.fds.begin_open(p);
+            let f = n.disk.fds.opened(p, FileId(i as u64 + 1), false, &mut out);
+            n.disk.fds.unpin(f, &mut out);
+        }
+        let mut s = sink();
+        n.control(ToEngine::FileChanged { path: "warm/1/a.seg".into() }, &mut s);
+        assert_eq!(s.out, vec![Output::CloseFile { file: FileId(1) }]);
+        assert_eq!(n.disk.fds.get("warm/1/a.seg"), None, "reopened by name");
+        assert_eq!(n.disk.fds.get("warm/1/b.seg"), Some(FileId(2)));
+        n.disk.fds.unpin(FileId(2), &mut out);
+        let out = run(&mut n, Input::Accepted { conn: ConnId(3), listener: Listener::Control });
+        assert!(out.contains(&Output::CloseFile { file: FileId(2) }) && out.contains(&Output::CloseFile { file: FileId(3) }), "{:?}", out);
+        assert_eq!(n.disk.fds.open_fds(), 0);
+    }
+
+    #[test]
+    fn stats_report_read_files_and_jobs() {
+        let mut n = Node::new(config(1), 1);
+        let ram = n.take_stats().last().cloned().unwrap_or_default();
+        assert!(ram.contains("; read files: 0 open (0 in use)"), "{}", ram);
+        assert!(ram.contains("; read jobs: 0 reads in flight, 0 jobs queued"), "{}", ram);
+        n.set_fd_limit(1_024);
+        assert!(n.disk.fds.get("x").is_none());
+    }
+
+    #[test]
+    fn fatal_stops_the_machine() {
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        s.fail("disk".into());
+        n.flush(&mut s);
+        assert!(n.should_exit());
+        let mut out = Vec::new();
+        n.handle(Mono(0), 0, Input::Start, &mut out);
+        assert!(out.is_empty(), "no work after exit");
+    }
+
+    // ----- push of delivered copies ----------------------
+
+    fn subscribed(not_leader: Vec<(GroupId, Option<NodeId>)>) -> Reply {
+        KvReply::Subscribed { not_leader }
+    }
+
+    #[test]
+    fn subscribe_is_answered_by_the_node_and_goes_with_the_connection() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        // No group here: not subscribed, no leader known.
+        let out = request(&mut n, 5, 1, KvRequest::Core(CoreRequest::Subscribe { groups: vec![GroupId(3)], replace: false }));
+        assert_eq!(replies(&out), vec![(1, subscribed(vec![(GroupId(3), None)]))]);
+        assert!(!n.subs.wants(GroupId(3)));
+        let out = request(&mut n, 5, 2, KvRequest::Core(CoreRequest::Unsubscribe { groups: vec![GroupId(3)] }));
+        assert_eq!(replies(&out), vec![(2, subscribed(vec![]))]);
+        assert_eq!(n.conns.get(ConnId(5)).map(|c| c.inflight), Some(0), "both answered");
+        // A subscription goes when its connection closes...
+        n.subs.subscribe(ConnId(5), &[GroupId(4)], false, |_| Ok(())).expect("subscribed");
+        assert!(n.subs.wants(GroupId(4)));
+        run(&mut n, Input::Closed { conn: ConnId(5) });
+        assert!(!n.subs.wants(GroupId(4)));
+        // ...or when the node closes it (a bad frame).
+        client(&mut n, 6);
+        n.subs.subscribe(ConnId(6), &[GroupId(4)], false, |_| Ok(())).expect("subscribed");
+        let mut data = Vec::new();
+        frame_into(b"\x01\xff\xff", &mut data);
+        let out = run(&mut n, Input::Received { conn: ConnId(6), data });
+        assert!(out.contains(&Output::Close { conn: ConnId(6) }));
+        assert!(!n.subs.wants(GroupId(4)));
+    }
+
+    #[test]
+    fn a_client_sending_a_push_frame_is_closed() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        for (conn, frame) in [
+            (5, ClientFrame::Pushed { next: 0, events: vec![] }),
+            (6, ClientFrame::Ended { groups: vec![(GroupId(1), None)] }),
+        ] {
+            client(&mut n, conn);
+            let mut data = Vec::new();
+            frame_into(&to_bytes(&frame), &mut data);
+            let out = run(&mut n, Input::Received { conn: ConnId(conn), data });
+            assert!(out.contains(&Output::Close { conn: ConnId(conn) }), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn pushes_go_on_the_bulk_lane_and_ends_on_the_reliable_one() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        n.subs.subscribe(ConnId(5), &[GroupId(4)], false, |_| Ok(())).expect("subscribed");
+        // The test engine's push is `()`: one event.
+        let ev = ();
+        n.subs.push(GroupId(4), &[ev]);
+        n.subs.ended(GroupId(4), Some(NodeId(2)));
+        // Any input's turn sends them.
+        let out = run(&mut n, Input::Received { conn: ConnId(5), data: Vec::new() });
+        let mut bulk = Vec::new();
+        let mut plain = Vec::new();
+        for o in &out {
+            match o {
+                Output::SendBulk { conn: ConnId(5), data } => bulk.extend(raw_frames(data)),
+                Output::Send { conn: ConnId(5), data } => plain.extend(client_frames(data)),
+                _ => {}
+            }
+        }
+        // Compared as bytes: a list of `()` events does not decode (its
+        // count is bounded by the bytes left), and the test engine pushes `()`.
+        assert_eq!(bulk, vec![to_bytes(&ClientFrame::Pushed { next: 1, events: vec![ev] })]);
+        assert_eq!(plain, vec![ClientFrame::Ended { groups: vec![(GroupId(4), Some(NodeId(2)))] }]);
+        let ram = n.take_stats().last().cloned().unwrap_or_default();
+        assert!(ram.contains("; pushes: 0 subscribed connections, events 1 in 1 frames, dropped 0"), "{}", ram);
+        assert!(n.ram_report().line().contains("push queues"));
+    }
+
+    // ----- periodic syncfs --------------------------
+
+    /// A started periodic-mode engine; `nop` is an input that steps it.
+    fn periodic_node() -> Node {
+        let mut n = Node::new(EngineConfig { sync_on_commit: false, ..config(1) }, 1);
+        run(&mut n, Input::Start);
+        n
+    }
+
+    fn nop() -> Input {
+        Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq: 999_999 } }
+    }
+
+    /// A log write completed: what `LogEvent::SyncWanted` does.
+    fn log_wrote(n: &mut Node) -> Vec<Output> {
+        n.sync_wanted = true;
+        run(n, nop())
+    }
+
+    fn fire_sync_timer(n: &mut Node) -> Vec<Output> {
+        let seq = n.sync_seq.expect("the sync timer is armed");
+        run(n, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq } })
+    }
+
+    fn syncfs_of(out: &[Output]) -> Vec<Token> {
+        out.iter().filter_map(|o| if let Output::SyncFs { token } = o { Some(*token) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_log_write_arms_the_timer_and_it_issues_one_syncfs() {
+        let mut n = periodic_node();
+        let out = log_wrote(&mut n);
+        let seq = n.sync_seq.expect("armed");
+        assert!(out.iter().any(|o| matches!(o, Output::SetTimer { token, at } if token.seq == seq && *at == Mono(1_000_000).plus_ms(10))), "{out:?}");
+        assert!(syncfs_of(&out).is_empty(), "not before the period ends");
+        let out = fire_sync_timer(&mut n);
+        assert_eq!(syncfs_of(&out).len(), 1, "{out:?}");
+        assert!(!out.iter().any(|o| matches!(o, Output::Sync { .. })), "no per-file sync: {out:?}");
+        assert!(n.sync_seq.is_none(), "nothing new: no timer");
+    }
+
+    #[test]
+    fn an_idle_engine_never_syncs() {
+        let mut n = periodic_node();
+        let out = run(&mut n, nop());
+        assert!(n.sync_seq.is_none());
+        assert!(syncfs_of(&out).is_empty());
+    }
+
+    /// A tick while a syncfs runs starts no second one: it is issued as
+    /// soon as the running one ends (it may not cover the writes that
+    /// completed while it ran).
+    #[test]
+    fn a_tick_while_a_syncfs_runs_syncs_again_when_it_ends() {
+        let mut n = periodic_node();
+        log_wrote(&mut n);
+        let first = syncfs_of(&fire_sync_timer(&mut n))[0];
+        // A write completes while it runs: the timer is armed again.
+        log_wrote(&mut n);
+        let out = fire_sync_timer(&mut n);
+        assert!(syncfs_of(&out).is_empty(), "a second syncfs while one runs: {out:?}");
+        assert!(n.sync_seq.is_none(), "no timer: the end of the running one issues the next");
+        let out = run(&mut n, Input::Synced { token: first, result: Ok(()) });
+        let again = syncfs_of(&out);
+        assert_eq!(again.len(), 1, "{out:?}");
+        let out = run(&mut n, Input::Synced { token: again[0], result: Ok(()) });
+        assert!(syncfs_of(&out).is_empty());
+        assert!(n.sync_seq.is_none(), "all synced");
+        assert!(n.take_stats().iter().any(|l| l.contains("periodic syncfs 2 (timer waited for a running one 1)")));
+    }
+
+    /// Writes completed while a syncfs runs are not counted as synced by
+    /// it: they get the next one, a period later.
+    #[test]
+    fn writes_during_a_syncfs_wait_for_the_next_one() {
+        let mut n = periodic_node();
+        log_wrote(&mut n);
+        let first = syncfs_of(&fire_sync_timer(&mut n))[0];
+        log_wrote(&mut n);
+        let out = run(&mut n, Input::Synced { token: first, result: Ok(()) });
+        assert!(syncfs_of(&out).is_empty(), "the timer has not fired yet: {out:?}");
+        assert!(n.sync_seq.is_some(), "still wanted");
+        assert_eq!(syncfs_of(&fire_sync_timer(&mut n)).len(), 1);
+    }
+
+    /// syncfs reports a writeback error of any file on the filesystem: an
+    /// acknowledged write may be gone, so the engine stops.
+    #[test]
+    fn a_syncfs_error_stops_the_engine() {
+        let mut n = periodic_node();
+        log_wrote(&mut n);
+        let token = syncfs_of(&fire_sync_timer(&mut n))[0];
+        assert!(!n.should_exit());
+        run(&mut n, Input::Synced { token, result: Err(IoError::Os(5)) });
+        assert!(n.should_exit());
+    }
+
+    /// A stale completion (not the running syncfs) is ignored.
+    #[test]
+    fn a_stale_engine_sync_completion_is_ignored() {
+        let mut n = periodic_node();
+        log_wrote(&mut n);
+        let token = syncfs_of(&fire_sync_timer(&mut n))[0];
+        let stale = Token { seq: token.seq + 1000, ..token };
+        run(&mut n, Input::Synced { token: stale, result: Err(IoError::Os(5)) });
+        assert!(!n.should_exit());
+        assert_eq!(n.syncfs_seq, Some(token.seq));
+    }
+}

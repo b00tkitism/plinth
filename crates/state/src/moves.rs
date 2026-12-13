@@ -1,0 +1,862 @@
+//! Shard and home moves: the move commands and the export
+//! file that carries a unit (a vshard or one key) to its new group.
+//!
+//! Safety rule: a unit is served only while it is `Active` in this log.
+//! `Freeze` stops serving; `Import` loads the export as `Inactive`;
+//! `Activate`/`Unfreeze` need an epoch strictly above the unit's last one
+//! (they follow the map or directory compare-and-swap); `Release` and
+//! `DropImport` drop it. `Freeze`, `Release` and `DropImport` carry the
+//! move's epoch (the one its `Activate` or `Unfreeze` uses) and are refused
+//! once the unit holds that epoch or a later one, so a stale mover's step
+//! cannot touch a move that was already decided.
+//!
+//! Delivery streams are group state and do not move: the old
+//! group keeps delivering what it sequenced for the unit (`Freeze` notes
+//! those stream positions), and the new group holds the unit's new entries
+//! under `HeldKey::Src` until the old group answers that it is drained. A frozen or imported unit never changes (slices,
+//! deliveries and schedules skip or refuse it), so a chunked export
+//! is consistent. `Freeze` first writes a closing slice, so a frozen unit
+//! holds nothing in RAM but its headers, and every warm record and index
+//! run it refers to is in a closed segment (uploaded before the export is,
+//! as for a snapshot). An `Activate` without an import creates an empty vshard
+//! only if this log has never seen it: the bootstrap of a new cluster, and
+//! never a stale step of an old mover.
+//!
+//! Export file: records (see `codec`) `header, [delta], [vshard], key...,
+//! end`. Key records use the snapshot key format.
+//!
+//! Live vshard moves (item 38): a **base** is exported while the vshard is
+//! still served. It is a fuzzy copy: each key as of some index at or after
+//! the base began, and keys with data waiting for a slice are left out.
+//! After `Freeze`, a **delta** (the `delta` record names the base's index)
+//! carries every key of the vshard changed after that index, as a key
+//! record or a tombstone (`State::changed_since`), plus the vshard record.
+//! A key changed after the base began, or left out of it, is changed again
+//! later: at the latest by the closing slice of the freeze. So base plus
+//! delta equal the frozen vshard. The target imports the base as usual
+//! (`Import`, inactive) and applies the delta with `ImportDelta`, which is
+//! refused unless its import is still the one that move's base made (same
+//! source group and source epoch, below the move's).
+
+use std::collections::VecDeque;
+
+use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef};
+use plinth_core::{DcId, GroupId, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_wire::DecodeError;
+
+use crate::hooks::ShellEngine;
+use crate::store::UnitStatus;
+use crate::codec::*;
+use crate::snapshot::{key_record, decode_key_record, end_record, get_bkey, REC_KEY, REC_END, REC_TOMB};
+use crate::store::{bkey, BKey, Unit};
+use crate::streams::{unit_has, Held, VShard};
+use crate::core_apply::Ctx;
+use crate::{Effects, ImportNeed, MoveEvent, State};
+use plinth_core::engine::{CoreError, CoreReply};
+
+const REC_EXP_HEADER: u8 = 10;
+const REC_EXP_VSHARD: u8 = 11;
+/// A delta export: the index of the base it applies on.
+const REC_EXP_DELTA: u8 = 12;
+const EXP_MAGIC: &[u8; 4] = b"MSEX";
+// Version 12: the engines' unit encodings it was last raised for.
+const EXP_VERSION: u8 = 12;
+
+fn done0() -> CoreReply {
+    Ok(())
+}
+
+fn invalid(msg: &str) -> CoreReply {
+    Err(CoreError::Invalid(msg.to_string()))
+}
+
+/// A running export.
+pub(crate) struct ExportRun {
+    /// Encoded records not yet returned.
+    head: Vec<u8>,
+    /// Keys still to write, in key order.
+    keys: VecDeque<BKey>,
+    /// Key records written.
+    count: u64,
+    /// The end record was written.
+    ended: bool,
+    /// A base (item 38): keys with data waiting for a slice are left out.
+    skip_pending: bool,
+    /// A delta (item 38): a listed key that is gone is written as a
+    /// tombstone.
+    delta: bool,
+}
+
+/// An import being staged before its `Import` command applies.
+pub struct Staged<U> {
+    unit: MoveUnit,
+    /// The group the export came from (its header).
+    from: GroupId,
+    stream: RecordStream,
+    crc: u32,
+    len: u64,
+    header: bool,
+    /// A delta export: the base's index (item 38).
+    delta: Option<plinth_core::LogIndex>,
+    vshard: Option<VShard>,
+    keys: Vec<(BKey, U)>,
+    /// A delta's removed keys.
+    tombs: Vec<BKey>,
+    /// The last key or tombstone key read (records come in key order).
+    last: Option<BKey>,
+    ended: bool,
+    /// `(crc, len)` once finished and checked.
+    ready: Option<(u32, u64)>,
+    ram: usize,
+}
+
+impl<U: Unit> Staged<U> {
+    /// Staging for an import of `unit`, empty.
+    pub fn new(unit: MoveUnit) -> Self {
+        Self {
+            unit,
+            from: GroupId(0),
+            stream: RecordStream::default(),
+            crc: 0,
+            len: 0,
+            header: false,
+            delta: None,
+            vshard: None,
+            keys: Vec::new(),
+            tombs: Vec::new(),
+            last: None,
+            ended: false,
+            ready: None,
+            ram: 0,
+        }
+    }
+
+    /// Estimated RAM held by the staged data.
+    pub fn ram(&self) -> usize {
+        self.ram
+    }
+
+    fn take_record(&mut self, payload: &[u8]) -> Result<(), DecodeError> {
+        if self.ended {
+            return Err(DecodeError::Invalid("record after the end of the export"));
+        }
+        let mut d = Dec::new(payload);
+        match d.u8()? {
+            REC_EXP_HEADER => {
+                if self.header || d.u8()? != EXP_MAGIC[0] || d.u8()? != EXP_MAGIC[1] || d.u8()? != EXP_MAGIC[2] || d.u8()? != EXP_MAGIC[3] {
+                    return Err(DecodeError::Invalid("export header"));
+                }
+                if d.u8()? != EXP_VERSION {
+                    return Err(DecodeError::Invalid("export version"));
+                }
+                if get_unit(&mut d)? != self.unit {
+                    return Err(DecodeError::Invalid("export of another unit"));
+                }
+                self.from = GroupId(d.u32()?);
+                let _source_index = get_index(&mut d)?;
+                self.header = true;
+            }
+            REC_EXP_DELTA => {
+                if !self.header || self.delta.is_some() || self.vshard.is_some() || !matches!(self.unit, MoveUnit::VShard(_)) {
+                    return Err(DecodeError::Invalid("unexpected delta record"));
+                }
+                self.delta = Some(get_index(&mut d)?);
+            }
+            REC_EXP_VSHARD => {
+                let v = VShardId(d.u16()?);
+                if !self.header || self.vshard.is_some() || self.unit != MoveUnit::VShard(v) {
+                    return Err(DecodeError::Invalid("unexpected vshard record"));
+                }
+                let vs = VShard::decode(&mut d)?;
+                self.ram += vs.fixed_ram();
+                self.vshard = Some(vs);
+            }
+            REC_KEY => {
+                let needs_vshard = matches!(self.unit, MoveUnit::VShard(_));
+                if !self.header || (needs_vshard && self.vshard.is_none()) {
+                    return Err(DecodeError::Invalid("key record before the header"));
+                }
+                let (k, b) = decode_key_record::<U>(&mut d)?;
+                let belongs = match self.unit {
+                    MoveUnit::VShard(v) => k.0 == v,
+                    MoveUnit::Key(key) => k == bkey(key),
+                };
+                if !belongs || self.last.is_some_and(|last| last >= k) {
+                    return Err(DecodeError::Invalid("key record out of place"));
+                }
+                self.ram += b.ram();
+                self.last = Some(k);
+                self.keys.push((k, b));
+            }
+            REC_TOMB => {
+                let k = get_bkey(&mut d)?;
+                let in_unit = matches!(self.unit, MoveUnit::VShard(v) if k.0 == v);
+                if self.delta.is_none() || self.vshard.is_none() || !in_unit || self.last.is_some_and(|last| last >= k) {
+                    return Err(DecodeError::Invalid("tombstone out of place"));
+                }
+                self.last = Some(k);
+                self.tombs.push(k);
+            }
+            REC_END => {
+                let _index = get_index(&mut d)?;
+                let count = d.u64()?;
+                if count != (self.keys.len() + self.tombs.len()) as u64 {
+                    return Err(DecodeError::Invalid("export key count"));
+                }
+                self.ended = true;
+            }
+            tag => {
+                // A record of the unit read last (an engine's extra record);
+                // it may change that unit's size.
+                let before = self.keys.last().map_or(0, |(_, b)| b.ram());
+                if !U::import_extra(tag, &mut d, self.keys.last_mut().map(|(k, b)| (*k, b)))? {
+                    return Err(DecodeError::BadTag { what: "export record", tag });
+                }
+                let after = self.keys.last().map_or(0, |(_, b)| b.ram());
+                self.ram = self.ram.saturating_sub(before) + after;
+            }
+        }
+        d.finish()
+    }
+}
+
+/// The units of an export, read whole (`snapfile::export_blocks`).
+pub fn export_units<U: Unit>(unit: MoveUnit, export: &[u8]) -> Result<Vec<(BKey, U)>, DecodeError> {
+    let mut st = Staged::new(unit);
+    st.stream.push(export);
+    while let Some(payload) = st.stream.next()? {
+        st.take_record(&payload)?;
+    }
+    if !st.stream.is_empty() || !st.ended {
+        return Err(DecodeError::Truncated);
+    }
+    Ok(st.keys)
+}
+
+impl<E: ShellEngine> State<E> {
+    // ----- move commands -------------------------------------------------------
+
+    pub(crate) fn apply_move(&mut self, ctx: Ctx, m: &MoveCmd, fx: &mut Effects<E>) -> CoreReply {
+        match m {
+            MoveCmd::Freeze { unit, epoch } => self.freeze(ctx, *unit, *epoch, fx),
+            MoveCmd::Import { unit, object } => {
+                let r = self.import(*unit, object);
+                // Index lookups in flight do not know the new keys.
+                self.sh.data_gen = self.sh.data_gen.wrapping_add(1);
+                r
+            }
+            MoveCmd::ImportDelta { unit, object, epoch } => {
+                let r = self.import_delta(*unit, object, *epoch);
+                // Index lookups in flight do not know the replaced keys.
+                self.sh.data_gen = self.sh.data_gen.wrapping_add(1);
+                r
+            }
+            MoveCmd::Activate { unit, epoch } => self.activate(*unit, *epoch, fx),
+            MoveCmd::Release { unit, home, epoch } => self.release(*unit, *home, *epoch, fx),
+            MoveCmd::Unfreeze { unit, epoch } => self.unfreeze(*unit, *epoch, fx),
+            MoveCmd::DropImport { unit, epoch } => self.drop_import(*unit, *epoch, fx),
+        }
+    }
+
+    /// The vshard of a key unit must be served here.
+    fn key_unit_vshard_active(&self, key: plinth_core::Key) -> bool {
+        self.sh.vshards.get(&key.vshard()).is_some_and(|v| v.status == UnitStatus::Active)
+    }
+
+    /// The unit's epoch here (a key never written: 0), if known.
+    fn unit_epoch(&self, unit: MoveUnit) -> Option<u64> {
+        match unit {
+            MoveUnit::VShard(v) => self.sh.vshards.get(&v).map(|vs| vs.epoch),
+            MoveUnit::Key(key) => Some(self.sh.units.get(&bkey(key)).map_or(0, |b| b.epoch())),
+        }
+    }
+
+    /// A step of the move to `epoch` is stale once the unit holds
+    /// that epoch or a later one (the move was decided already).
+    fn stale_step(&self, unit: MoveUnit, epoch: u64) -> bool {
+        self.unit_epoch(unit).is_some_and(|e| e >= epoch)
+    }
+
+    /// Stop serving a unit for the move to `epoch`. Refused if it is not
+    /// active here or the step is stale; a repeat freeze answers Ok without
+    /// a change or a new event. A closing slice runs first (see the module
+    /// docs), then the unit's stream positions are noted (`drained`).
+    fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        if self.stale_step(unit, epoch) {
+            return invalid("stale freeze: the unit has the move's epoch already");
+        }
+        match unit {
+            MoveUnit::VShard(v) => {
+                match self.sh.vshards.get(&v).map(|vs| vs.status) {
+                    None => return invalid("unknown vshard"),
+                    Some(UnitStatus::Frozen) => return done0(),
+                    Some(UnitStatus::Inactive) => return invalid("an imported vshard cannot be frozen"),
+                    Some(UnitStatus::Active) => {}
+                }
+                if !self.slice_now(ctx, true, fx) {
+                    return Err(CoreError::RetryLater { ms: 1 });
+                }
+                if let Some(vs) = self.sh.vshards.get_mut(&v) {
+                    vs.status = UnitStatus::Frozen;
+                }
+            }
+            MoveUnit::Key(key) => {
+                if !self.key_unit_vshard_active(key) {
+                    return Err(CoreError::Moved { epoch: self.sh.map_epoch });
+                }
+                if self.sh.vshards.get(&key.vshard()).is_some_and(|v| v.away.contains_key(&key)) {
+                    return Err(CoreError::WrongDc);
+                }
+                match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
+                    Some(UnitStatus::Frozen) => return done0(),
+                    Some(UnitStatus::Inactive) => return invalid("an imported key cannot be frozen"),
+                    // A key never written is frozen too: its export is an empty key.
+                    Some(UnitStatus::Active) | None => {
+                        if !self.slice_now(ctx, true, fx) {
+                            return Err(CoreError::RetryLater { ms: 1 });
+                        }
+                        self.sh.units.edit(bkey(key), |b| b.set_status(UnitStatus::Frozen));
+                    }
+                }
+            }
+        }
+        let marks = self.unit_marks(unit);
+        self.sh.outbox.streams.marks.insert(unit, marks);
+        fx.moves.push(MoveEvent::Frozen(unit));
+        done0()
+    }
+
+    /// Per outbox stream with entries in flight, the last one that may be
+    /// `unit`'s: its newest in RAM, else the newest on disk (a spilled entry
+    /// keeps no source key). O(entries in RAM): run once per freeze.
+    fn unit_marks(&self, unit: MoveUnit) -> Vec<(StreamKey, StreamSeq)> {
+        let mut marks: Vec<(StreamKey, StreamSeq)> = self
+            .sh.outbox.streams
+            .out
+            .iter()
+            .filter_map(|(k, s)| {
+                let ram = s.entries.iter().rev().find(|e| e.src.is_none_or(|b| unit_has(unit, b))).map(|e| e.entry.seq);
+                let last = ram.or(s.spilled.back().map(|r| r.last))?;
+                (last > s.applied).then_some((*k, last))
+            })
+            .collect();
+        marks.sort_unstable();
+        marks
+    }
+
+    fn import(&mut self, unit: MoveUnit, object: &ObjectRef) -> CoreReply {
+        let ready = self
+            .sh.staged
+            .as_ref()
+            .is_some_and(|s| s.unit == unit && s.ready == Some((object.crc, object.len)));
+        if !ready {
+            return invalid("import not staged");
+        }
+        if self.sh.staged.as_ref().is_some_and(|s| s.delta.is_some()) {
+            return invalid("a delta export is applied by ImportDelta");
+        }
+        match unit {
+            MoveUnit::VShard(v) => {
+                if self.sh.vshards.contains_key(&v) {
+                    return invalid("vshard already present");
+                }
+            }
+            MoveUnit::Key(key) => {
+                if !self.key_unit_vshard_active(key) {
+                    return Err(CoreError::Moved { epoch: self.sh.map_epoch });
+                }
+                if self.sh.units.get(&bkey(key)).is_some_and(|b| !b.is_blank()) {
+                    return invalid("key already present");
+                }
+            }
+        }
+        // The unit came back before the entries held for its earlier move
+        // left: a new key would drop them and the old group's wait.
+        // Refused; the mover retries once they are requeued.
+        if self.sh.outbox.streams.held.contains_key(&HeldKey::Src(unit)) {
+            return invalid("entries of the unit still wait for an earlier move");
+        }
+        let Some(staged) = self.sh.staged.take() else {
+            return invalid("import not staged");
+        };
+        if let MoveUnit::VShard(v) = unit {
+            let Some(mut vs) = staged.vshard else {
+                return invalid("export without a vshard record");
+            };
+            vs.status = UnitStatus::Inactive;
+            self.sh.meta_bytes += vs.fixed_ram();
+            self.sh.vshards.insert(v, vs);
+            self.sh.seen.insert(v);
+        }
+        // A key's moved-to note stays until it activates: an
+        // aborted move back keeps naming the key's real home.
+        // The unit's new entries wait until its old group is drained.
+        self.sh.outbox.streams.held.insert(HeldKey::Src(unit), Held { from: Some(staged.from), ..Held::default() });
+        for (k, mut b) in staged.keys {
+            if matches!(unit, MoveUnit::Key(_)) {
+                b.set_status(UnitStatus::Inactive);
+            }
+            self.eng.unit_imported(k, &b);
+            self.sh.units.insert(k, b);
+        }
+        done0()
+    }
+
+    /// Apply a staged delta to the inactive vshard its base made (item 38).
+    /// Refused unless the import here is the one this move's base made:
+    /// the delta was exported at the import's epoch (bases and deltas of
+    /// one move share the source's epoch; another move's are at another)
+    /// from the import's source group, and the move's epoch is above it.
+    fn import_delta(&mut self, unit: MoveUnit, object: &ObjectRef, epoch: u64) -> CoreReply {
+        let ready = self
+            .sh.staged
+            .as_ref()
+            .is_some_and(|s| s.unit == unit && s.ready == Some((object.crc, object.len)));
+        if !ready {
+            return invalid("delta not staged");
+        }
+        let MoveUnit::VShard(v) = unit else {
+            return invalid("only a vshard moves live");
+        };
+        let Some(st) = self.sh.staged.as_ref() else { return invalid("delta not staged") };
+        let (Some(_), Some(delta_vs)) = (st.delta, st.vshard.as_ref()) else {
+            return invalid("not a delta export");
+        };
+        let Some(vs) = self.sh.vshards.get(&v) else {
+            return invalid("no import of the vshard here");
+        };
+        if vs.status != UnitStatus::Inactive {
+            return invalid("a delta applies to an inactive import only");
+        }
+        // The import here came from a base exported at `vs.epoch`; a delta
+        // exported at another epoch belongs to another move's base (a
+        // stale mover's), and the move's epoch is above both.
+        if epoch <= vs.epoch || delta_vs.epoch != vs.epoch {
+            return invalid("the delta is for another move than the import here");
+        }
+        if self.sh.outbox.streams.held.get(&HeldKey::Src(unit)).and_then(|h| h.from) != Some(st.from) {
+            return invalid("the delta comes from another group than the import here");
+        }
+        let Some(st) = self.sh.staged.take() else { return invalid("delta not staged") };
+        if let (Some(vs), Some(new)) = (self.sh.vshards.get_mut(&v), st.vshard) {
+            let before = vs.fixed_ram();
+            vs.away = new.away;
+            self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
+        }
+        for k in st.tombs {
+            self.unschedule(k);
+            self.sh.units.remove(k);
+        }
+        for (k, b) in st.keys {
+            self.unschedule(k);
+            self.eng.unit_imported(k, &b);
+            self.sh.units.insert(k, b);
+        }
+        done0()
+    }
+
+    /// Key `k` is about to be replaced or removed by an import: the
+    /// engine forgets what it derived from it.
+    fn unschedule(&mut self, k: BKey) {
+        if let Some(b) = self.sh.units.get(&k) {
+            self.eng.unit_replaced(k, b);
+        }
+    }
+
+    fn activate(&mut self, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        match unit {
+            MoveUnit::VShard(v) => match self.sh.vshards.get_mut(&v) {
+                Some(vs) if vs.status == UnitStatus::Active && vs.epoch == epoch => return done0(),
+                Some(vs) if vs.status == UnitStatus::Inactive && epoch > vs.epoch => {
+                    vs.status = UnitStatus::Active;
+                    vs.epoch = epoch;
+                }
+                Some(_) => return invalid("activate needs an imported unit and a higher epoch"),
+                None if !self.sh.seen.contains(&v) => {
+                    let vs = VShard::new(UnitStatus::Active, epoch);
+                    self.sh.meta_bytes += vs.fixed_ram();
+                    self.sh.vshards.insert(v, vs);
+                    self.sh.seen.insert(v);
+                }
+                None => return invalid("stale activate: vshard was here before"),
+            },
+            MoveUnit::Key(key) => {
+                if !self.key_unit_vshard_active(key) {
+                    return Err(CoreError::Moved { epoch: self.sh.map_epoch });
+                }
+                match self.sh.units.get(&bkey(key)).map(|b| (b.status(), b.epoch())) {
+                    Some((UnitStatus::Active, e)) if e == epoch => return done0(),
+                    Some((UnitStatus::Inactive, e)) if epoch > e => {
+                        self.sh.units.edit(bkey(key), |b| {
+                            b.set_status(UnitStatus::Active);
+                            b.set_epoch(epoch);
+                        });
+                        // Served here now: its old home's note goes.
+                        if let Some(vs) = self.sh.vshards.get_mut(&key.vshard()) {
+                            let before = vs.fixed_ram();
+                            vs.away.remove(&key);
+                            self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
+                        }
+                    }
+                    _ => return invalid("activate needs an imported key and a higher epoch"),
+                }
+            }
+        }
+        fx.moves.push(MoveEvent::Activated(unit));
+        done0()
+    }
+
+    /// Serve the unit again after the abort swap. Idempotent: a
+    /// unit that is still Active (its `Freeze` never committed, e.g. the
+    /// leader crashed, but the mover aborted from the map alone) takes the
+    /// higher epoch. It never stopped serving, so there is no event.
+    fn unfreeze(&mut self, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        match unit {
+            MoveUnit::VShard(v) => match self.sh.vshards.get_mut(&v) {
+                Some(vs) if vs.status == UnitStatus::Active && vs.epoch == epoch => return done0(),
+                Some(vs) if vs.status == UnitStatus::Active && vs.epoch < epoch => {
+                    vs.epoch = epoch;
+                    return done0();
+                }
+                Some(vs) if vs.status == UnitStatus::Frozen && epoch > vs.epoch => {
+                    vs.status = UnitStatus::Active;
+                    vs.epoch = epoch;
+                }
+                other => {
+                    let saw = other.map(|vs| (vs.status, vs.epoch));
+                    return invalid(&format!("unfreeze to epoch {epoch} needs a frozen or active unit at a lower epoch; found {saw:?}"));
+                }
+            },
+            MoveUnit::Key(key) => match self.sh.units.get(&bkey(key)).map(|b| (b.status(), b.epoch())) {
+                Some((UnitStatus::Active, e)) if e == epoch => return done0(),
+                Some((UnitStatus::Active, e)) if e < epoch => {
+                    self.sh.units.edit(bkey(key), |b| b.set_epoch(epoch));
+                    return done0();
+                }
+                // A key never written here counts as Active at epoch 0 when
+                // its vshard is served: the blank key holds the new epoch.
+                None if self.key_unit_vshard_active(key)
+                    && !self.sh.vshards.get(&key.vshard()).is_some_and(|vs| vs.away.contains_key(&key)) =>
+                {
+                    if epoch > 0 {
+                        self.sh.units.edit(bkey(key), |b| b.set_epoch(epoch));
+                    }
+                    return done0();
+                }
+                Some((UnitStatus::Frozen, e)) if epoch > e => {
+                    self.sh.units.edit(bkey(key), |b| {
+                        b.set_status(UnitStatus::Active);
+                        b.set_epoch(epoch);
+                    });
+                }
+                saw => {
+                    return invalid(&format!("unfreeze to epoch {epoch} needs a frozen or active key at a lower epoch; found {saw:?}"));
+                }
+            },
+        }
+        // Served here again: its entries are this group's as before.
+        self.sh.outbox.streams.marks.remove(&unit);
+        fx.moves.push(MoveEvent::Unfrozen(unit));
+        done0()
+    }
+
+    /// Release a frozen unit. A key released here moved to DC `home`:
+    /// deliveries that still arrive for it bounce back to their source,
+    /// whose ack names `home`. A vshard moves within
+    /// this DC, so `home` is not needed.
+    fn release(&mut self, unit: MoveUnit, home: DcId, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        if self.stale_step(unit, epoch) {
+            return invalid("stale release: the unit has the move's epoch already");
+        }
+        match unit {
+            MoveUnit::VShard(v) => match self.sh.vshards.get(&v).map(|vs| vs.status) {
+                None => return done0(),
+                Some(UnitStatus::Frozen) => self.remove_vshard(v),
+                Some(_) => return invalid("only a frozen vshard is released"),
+            },
+            MoveUnit::Key(key) => {
+                if home == self.sh.dc {
+                    // Bouncing to this DC would come back to this vshard.
+                    return invalid("a key released here must move to another DC");
+                }
+                let away = self.sh.vshards.get(&key.vshard()).is_some_and(|vs| vs.away.contains_key(&key));
+                match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
+                    None if away => return done0(),
+                    Some(UnitStatus::Frozen) if self.sh.vshards.contains_key(&key.vshard()) => {
+                        self.remove_key(bkey(key));
+                        if let Some(vs) = self.sh.vshards.get_mut(&key.vshard()) {
+                            let before = vs.fixed_ram();
+                            vs.away.insert(key, home);
+                            self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
+                        }
+                    }
+                    _ => return invalid("only a frozen key is released"),
+                }
+            }
+        }
+        fx.moves.push(MoveEvent::Released(unit));
+        done0()
+    }
+
+    fn drop_import(&mut self, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        if self.stale_step(unit, epoch) {
+            return invalid("stale drop: the import has the move's epoch already");
+        }
+        match unit {
+            MoveUnit::VShard(v) => match self.sh.vshards.get(&v).map(|vs| vs.status) {
+                None => return done0(),
+                Some(UnitStatus::Inactive) => self.remove_vshard(v),
+                Some(_) => return invalid("only an inactive import is dropped"),
+            },
+            MoveUnit::Key(key) => match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
+                None => return done0(),
+                Some(UnitStatus::Inactive) => self.remove_key(bkey(key)),
+                Some(_) => return invalid("only an inactive import is dropped"),
+            },
+        }
+        // Never served here, so nothing was held under it.
+        self.sh.outbox.streams.held.remove(&HeldKey::Src(unit));
+        fx.moves.push(MoveEvent::Released(unit));
+        done0()
+    }
+
+    fn remove_key(&mut self, k: BKey) {
+        self.sh.units.remove(k);
+        self.eng.units_removed(|dk| dk == k);
+        // Index walks read their key's run list at each step: walks of a
+        // removed key start over.
+        self.sh.data_gen = self.sh.data_gen.wrapping_add(1);
+    }
+
+    fn remove_vshard(&mut self, v: VShardId) {
+        for k in self.sh.units.keys_of_vshard(v) {
+            self.sh.units.remove(k);
+        }
+        self.sh.data_gen = self.sh.data_gen.wrapping_add(1);
+        self.eng.units_removed(|k| k.0 == v);
+        if let Some(vs) = self.sh.vshards.remove(&v) {
+            self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(vs.fixed_ram());
+        }
+    }
+
+    // ----- export --------------------------------------------------------------
+
+    pub(crate) fn export_begin_impl(&mut self, unit: MoveUnit) -> Result<(), String> {
+        if self.sh.export.is_some() {
+            return Err("an export is already running".into());
+        }
+        let mut head = Vec::new();
+        let mut payload = Vec::new();
+        put_u8(&mut payload, REC_EXP_HEADER);
+        payload.extend_from_slice(EXP_MAGIC);
+        put_u8(&mut payload, EXP_VERSION);
+        put_unit(&mut payload, unit);
+        put_u32(&mut payload, self.sh.group.0);
+        put_index(&mut payload, self.sh.applied);
+        put_record(&mut head, &payload);
+        let keys: VecDeque<BKey> = match unit {
+            MoveUnit::VShard(v) => {
+                let vs = self.sh.vshards.get(&v).filter(|vs| vs.status == UnitStatus::Frozen);
+                let Some(vs) = vs else {
+                    return Err("only a frozen vshard is exported".into());
+                };
+                let mut payload = Vec::new();
+                put_u8(&mut payload, REC_EXP_VSHARD);
+                put_u16(&mut payload, v.0);
+                vs.encode(&mut payload);
+                put_record(&mut head, &payload);
+                self.sh.units.keys_of_vshard(v).into()
+            }
+            MoveUnit::Key(key) => {
+                if !self.sh.units.get(&bkey(key)).is_some_and(|b| b.status() == UnitStatus::Frozen) {
+                    return Err("only a frozen key is exported".into());
+                }
+                VecDeque::from([bkey(key)])
+            }
+        };
+        self.sh.export = Some(ExportRun { head, keys, count: 0, ended: false, skip_pending: false, delta: false });
+        Ok(())
+    }
+
+    /// The header and vshard records of a live export of `v` (item 38);
+    /// `delta`: the base index a delta applies on.
+    fn live_head(&self, v: VShardId, vs: &VShard, delta: Option<plinth_core::LogIndex>) -> Vec<u8> {
+        let mut head = Vec::new();
+        let mut payload = Vec::new();
+        put_u8(&mut payload, REC_EXP_HEADER);
+        payload.extend_from_slice(EXP_MAGIC);
+        put_u8(&mut payload, EXP_VERSION);
+        put_unit(&mut payload, MoveUnit::VShard(v));
+        put_u32(&mut payload, self.sh.group.0);
+        put_index(&mut payload, self.sh.applied);
+        put_record(&mut head, &payload);
+        if let Some(base) = delta {
+            let mut payload = Vec::new();
+            put_u8(&mut payload, REC_EXP_DELTA);
+            put_index(&mut payload, base);
+            put_record(&mut head, &payload);
+        }
+        let mut payload = Vec::new();
+        put_u8(&mut payload, REC_EXP_VSHARD);
+        put_u16(&mut payload, v.0);
+        vs.encode(&mut payload);
+        put_record(&mut head, &payload);
+        head
+    }
+
+    pub(crate) fn export_base_begin_impl(&mut self, unit: MoveUnit) -> Result<plinth_core::LogIndex, String> {
+        if self.sh.export.is_some() {
+            return Err("an export is already running".into());
+        }
+        let MoveUnit::VShard(v) = unit else {
+            return Err("only a vshard moves live".into());
+        };
+        let Some(vs) = self.sh.vshards.get(&v).filter(|vs| vs.status == UnitStatus::Active) else {
+            return Err("a base is exported from a served vshard only".into());
+        };
+        let head = self.live_head(v, vs, None);
+        let keys = self.sh.units.keys_of_vshard(v).into();
+        self.sh.export = Some(ExportRun { head, keys, count: 0, ended: false, skip_pending: true, delta: false });
+        Ok(self.sh.applied)
+    }
+
+    pub(crate) fn export_delta_begin_impl(&mut self, unit: MoveUnit, base: plinth_core::LogIndex) -> Result<(), String> {
+        if self.sh.export.is_some() {
+            return Err("an export is already running".into());
+        }
+        let MoveUnit::VShard(v) = unit else {
+            return Err("only a vshard moves live".into());
+        };
+        let Some(vs) = self.sh.vshards.get(&v).filter(|vs| vs.status == UnitStatus::Frozen) else {
+            return Err("only a frozen vshard is exported".into());
+        };
+        let Some(keys) = self.sh.units.changed_since(v, base) else {
+            return Err("the changes since the base are no longer known; abort the move".into());
+        };
+        let head = self.live_head(v, vs, Some(base));
+        self.sh.export = Some(ExportRun { head, keys: keys.into(), count: 0, ended: false, skip_pending: false, delta: true });
+        Ok(())
+    }
+
+    pub(crate) fn export_next_impl(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
+        let run = self.sh.export.as_mut()?;
+        let mut chunk = std::mem::take(&mut run.head);
+        while chunk.len() < max_bytes.max(1) && !run.ended {
+            match run.keys.pop_front() {
+                Some(k) => {
+                    // A frozen unit does not change, so writing keys across
+                    // several calls still gives one consistent state. A
+                    // base's keys may change between calls: each is written
+                    // whole, and the delta resends the changed ones. A
+                    // device key's queue follows its key (`side`).
+                    match self.sh.units.get(&k) {
+                        Some(b) if run.skip_pending && b.has_pending() => {}
+                        Some(b) => {
+                            put_record(&mut chunk, &key_record(k, Some(b)));
+                            run.count += 1;
+                            b.export_extra(k, &mut chunk);
+                        }
+                        None if run.delta => {
+                            put_record(&mut chunk, &key_record::<E::Unit>(k, None));
+                            run.count += 1;
+                        }
+                        None => {}
+                    }
+                }
+                None => {
+                    put_record(&mut chunk, &end_record(self.sh.applied, run.count));
+                    run.ended = true;
+                }
+            }
+        }
+        if chunk.is_empty() {
+            self.sh.export = None;
+            return None;
+        }
+        Some(chunk)
+    }
+
+    // ----- import staging ------------------------------------------------------
+
+    pub(crate) fn import_stage_chunk_impl(&mut self, unit: MoveUnit, chunk: &[u8]) -> Result<(), DecodeError> {
+        let Some(st) = self.sh.staged.as_mut().filter(|st| st.unit == unit) else {
+            return Err(DecodeError::Invalid("this import is not being staged"));
+        };
+        if st.ready.is_some() {
+            return Err(DecodeError::Invalid("staging already finished"));
+        }
+        st.crc = crc32c::crc32c_append(st.crc, chunk);
+        st.len += chunk.len() as u64;
+        st.stream.push(chunk);
+        while let Some(payload) = st.stream.next()? {
+            st.take_record(&payload)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn import_stage_finish_impl(&mut self, unit: MoveUnit, crc: u32) -> Result<(), String> {
+        let Some(st) = self.sh.staged.as_mut().filter(|st| st.unit == unit) else {
+            return Err("this import is not being staged".into());
+        };
+        if !st.stream.is_empty() || !st.ended {
+            return Err("export file is incomplete".into());
+        }
+        if st.crc != crc {
+            return Err(format!("export checksum {:08x}, expected {crc:08x}", st.crc));
+        }
+        st.stream.clear();
+        st.ready = Some((st.crc, st.len));
+        Ok(())
+    }
+
+    pub(crate) fn import_needs_impl(&self, cmds: &[E::Cmd]) -> Vec<(MoveUnit, ImportNeed)> {
+        cmds.iter()
+            .filter_map(|c| match c.core() {
+                Some(CoreCmdRef::Move(MoveCmd::Import { unit, object } | MoveCmd::ImportDelta { unit, object, .. })) => {
+                    let ready = self
+                        .sh.staged
+                        .as_ref()
+                        .is_some_and(|s| s.unit == *unit && s.ready == Some((object.crc, object.len)));
+                    Some((*unit, if ready { ImportNeed::Ready } else { ImportNeed::Missing(object.clone()) }))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiny::Tiny;
+    use plinth_core::{Key, LogIndex};
+
+    /// A key export of `key` holding `unit`, as `export_begin_impl` frames it.
+    fn key_export(key: Key, unit: &Tiny, cut_end: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut header = Vec::new();
+        put_u8(&mut header, REC_EXP_HEADER);
+        header.extend_from_slice(EXP_MAGIC);
+        put_u8(&mut header, EXP_VERSION);
+        put_unit(&mut header, MoveUnit::Key(key));
+        put_u32(&mut header, 3);
+        put_index(&mut header, LogIndex(8));
+        put_record(&mut out, &header);
+        put_record(&mut out, &key_record(bkey(key), Some(unit)));
+        if !cut_end {
+            put_record(&mut out, &end_record(LogIndex(8), 1));
+        }
+        out
+    }
+
+    #[test]
+    fn an_export_reads_back_as_its_units() {
+        let key = Key::new(0, 4);
+        let unit = Tiny { n: 6, ..Tiny::default() };
+        let got = export_units::<Tiny>(MoveUnit::Key(key), &key_export(key, &unit, false)).unwrap();
+        assert_eq!(got, vec![(bkey(key), unit.clone())]);
+        // Without its end record, or as another unit's: refused.
+        assert_eq!(export_units::<Tiny>(MoveUnit::Key(key), &key_export(key, &unit, true)), Err(DecodeError::Truncated));
+        assert!(export_units::<Tiny>(MoveUnit::Key(Key::new(0, 5)), &key_export(key, &unit, false)).is_err());
+    }
+}

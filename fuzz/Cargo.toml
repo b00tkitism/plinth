@@ -1,0 +1,72 @@
+# Fuzzers of every reader of untrusted or stored bytes in the core. Its own
+# workspace, outside the main one: run with `cargo fuzz run <target>` from
+# this directory. The same entry points run in the normal suite as
+# random-bytes and damaged-file tests (each crate's `fuzz` module).
+[package]
+name = "plinth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+plinth-log = { path = "../crates/log" }
+plinth-node = { path = "../crates/node" }
+plinth-helper = { path = "../crates/helper" }
+plinth-kvtest = { path = "../crates/kvtest" }
+
+[workspace]
+
+[patch.crates-io]
+raft = { path = "../vendor/raft" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "admin"
+path = "fuzz_targets/admin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log"
+path = "fuzz_targets/log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_names"
+path = "fuzz_targets/log_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "objects"
+path = "fuzz_targets/objects.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,3043 @@
+//! The leader role of one group: it holds the `State`, loads it, applies the
+//! log into it, batches writes, serves reads through ReadIndex, runs the
+//! outbox and the leader timers, and writes snapshot, warm and export files.
+//!
+//! Life cycle: `Loading` (list and restore snapshot files) -> `Replaying`
+//! (apply the log up to the first entry of this term) -> `Serving`. Clients
+//! get `NotReady` until `Serving`.
+
+use crate::admission::{self, Load};
+use crate::batch::{Batcher, Push};
+use crate::env::{Env, Raw};
+use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
+use crate::handed::Handed;
+use crate::files::{self, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
+use crate::outbox::{self, InAction, Inbound, Outbox};
+use crate::sink::{ClientRef, Sink, Waiter};
+use crate::stats::{GroupStats, RamReport, Refusal};
+use crate::sweep::SegSweep;
+use crate::trim::{trim_point, TrimTracker};
+use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
+use plinth_core::cmd::{Batch, CoreCmd, EntryData, LogCmd};
+use plinth_core::control::{Admin, FromEngine, Uploaded};
+use crate::{error_reply, NodeEngine};
+use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
+use plinth_core::io::{tag, Input, IoError, Output};
+use crate::PeerFrame;
+use plinth_core::peer::PeerMsg;
+use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
+use plinth_state::hooks::{ColdJobs, Due, ReadStep};
+use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
+use plinth_wire::{encode_into, from_bytes, to_bytes};
+use raft::eraftpb::{Entry, EntryType};
+use raft::{ReadState, StateRole, Storage};
+use slog::{error, warn, Logger};
+use std::collections::{BTreeSet, VecDeque};
+
+/// Most bytes of log applied per call; the rest continues on the next wake.
+const APPLY_SLICE_BYTES: usize = 8 << 20;
+/// Bytes of a log entry beyond its commands' estimate (version byte,
+/// batch header).
+const ENTRY_HEADER_BYTES: usize = 64;
+/// Most bytes fetched from the log per apply step.
+const APPLY_CHUNK_BYTES: usize = 4 << 20;
+/// Time between passes of the engine's optional repairs (`Pace::Pass`):
+/// a repair proposed in one pass is applied before the next looks again.
+const REPAIR_EVERY_MS: u64 = 1_000;
+/// How often the leader asks the state whether a `Slice` is due (the
+/// default `slice_ms` is 1 s; `slice_bytes` may make one due sooner).
+pub(crate) const SLICE_CHECK_MS: u64 = 100;
+/// Wait before retrying a failed fetch (snapshot or import object).
+const FETCH_RETRY_MS: u64 = 1_000;
+/// First wait before retrying a failed snapshot write; it doubles per
+/// failure in a row up to `SNAPSHOT_RETRY_MAX_MS` (a full disk may last).
+const SNAPSHOT_RETRY_MS: u64 = 1_000;
+/// Longest wait between snapshot write retries.
+const SNAPSHOT_RETRY_MAX_MS: u64 = 60_000;
+/// Most repeats of a running `Export`/`Import` step kept to answer together.
+const REPEATS_MAX: usize = 64;
+/// Vshards listed in `GroupStatus.hot`.
+const HOT_VSHARDS_MAX: usize = 8;
+/// Most keys in one group reindex job (`FromEngine::IndexRuns`): keeps
+/// the frame well under the control link's frame limit (a key's runs are a
+/// few hundred bytes).
+const MERGE_JOB_KEYS: usize = 1_024;
+/// A reindex job with no answer for this long is handed out again (the
+/// helper drops a job on error and says nothing).
+const MERGE_RETRY_MS: u64 = 600_000;
+/// Most held keys one `Requeue` names; the rest go next time.
+const REQUEUE_KEYS_MAX: usize = 1_024;
+/// Inbound marks of a source group absent from every map this long are
+/// forgotten (`ForgetStreams`).
+const FORGET_STREAMS_AFTER_MS: u64 = 7 * 24 * 3_600 * 1_000;
+/// Most bytes of bounced entries one `Ack` carries (a frame of the bulk
+/// link holds far more); the rest goes with the next ack.
+const ACK_BOUNCED_BYTES_MAX: usize = 4 << 20;
+
+/// Longest a due snapshot waits for this leadership's previous one to be
+/// verified in the stores before it is written whole instead. Without the
+/// wait, uploads that lag one interval (a busy S3) made every snapshot
+/// whole: the full state serialized each interval, and bigger uploads
+/// lagging further (item 30, 10 s snapshots: -17 % on the bench).
+const SNAPSHOT_VERIFY_WAIT_MS: u64 = 60_000;
+
+/// Longest time a live move's base holds snapshots back (item 38): from
+/// the base's start to its delta. Past it snapshots go on and the delta is
+/// refused (the move aborts), so a stuck mover cannot stop snapshots.
+const PRECOPY_HOLD_MS: u64 = 120_000;
+
+/// How often the leader's status lists the dead block files: the list holds
+/// up to an hour of deaths (thousands of keys), and a deleted file stays
+/// listed, so a slow cadence loses nothing.
+const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
+
+/// Why a disk read was started; `T`: what a query's answer still does
+/// (the engine's `LeaderEngine::Then`).
+pub(crate) enum ReadFor<T> {
+    /// A write whose `prepare` needed reads.
+    Prepare(Waiter),
+    /// A query, the disk reads it used so far, and what its answer does
+    /// besides the reply.
+    Query(ClientRef, Cost, T),
+    /// A fill query of the engine's read cache, and what its answer does.
+    Fill(T),
+    /// An inbound delivery that needs origins resolved.
+    Delivery(StreamKey, StreamSeq),
+    /// An optional repair of the engine's (`Pace::Pass`).
+    Repair,
+    /// A timer of the engine's that must fire (`Pace::Tick`).
+    Timer(TimerId),
+}
+
+
+/// Disk reads and read rounds a query used so far (the cold-read stats).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cost {
+    /// Disk reads.
+    pub reads: u32,
+    /// Rounds of reads.
+    pub rounds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Loading,
+    Replaying,
+    Serving,
+}
+
+enum LoadStep {
+    Listing(u64),
+    /// A whole state (base) covering at least `needed` is being fetched
+    /// from S3.
+    Fetching { request: u64, needed: LogIndex },
+    /// The fetched base is being renamed to `snap/<group>/<covered>.base`
+    /// (`Rename` with this token).
+    Keeping { token: u64, path: String, covered: LogIndex },
+    /// The chain's files are known but the side part of its last
+    /// snapshot is not local: it is being fetched.
+    FetchingSide { request: u64, files: Vec<String>, index: LogIndex, chain: Chain },
+    /// Restoring a chain that covers the index.
+    Feeding(FileFeed, LogIndex, Chain),
+    Retry(Mono),
+    Done,
+}
+
+/// The base of a live vshard move this leader exported (item 38).
+struct Precopy {
+    unit: MoveUnit,
+    /// The index the base began at: the delta carries what changed after.
+    index: LogIndex,
+    /// The base file's `(crc, len)` once written: a delta request names
+    /// the uploaded base, and only that one is answered.
+    file: Option<(u32, u64)>,
+    /// When it began (`PRECOPY_HOLD_MS`).
+    at: Mono,
+}
+
+/// Where a restored chain came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chain {
+    /// Local snapshot files. The state refuses a chain that does not start
+    /// with a whole state or has a gap (a delta alone, a delta missed);
+    /// then a base is fetched, or with the whole log here (`needed` 0) the
+    /// log is replayed from an empty state.
+    Local { needed: LogIndex },
+    /// A fetched base alone: the log holds every entry after it.
+    Base,
+}
+
+enum StageStep {
+    Fetching(u64),
+    Feeding(FileFeed),
+    Retry(Mono),
+}
+
+enum AfterStage {
+    /// Admin `Import`: propose it once staged.
+    Propose(Admin),
+    /// The applier needs it to apply a committed `Import`.
+    Apply,
+}
+
+struct Staging {
+    unit: MoveUnit,
+    object: ObjectRef,
+    then: AfterStage,
+    step: StageStep,
+    /// Repeats of the same `Import` step that arrived while staging; each
+    /// is proposed too (applying an import twice is a no-op).
+    also: Vec<Admin>,
+}
+
+struct Pending<C> {
+    term: u64,
+    waiters: Vec<Waiter>,
+    /// When it was proposed.
+    at: Mono,
+    /// When Raft handed it out as committed (stats only).
+    committed: Option<Mono>,
+    bytes: usize,
+    /// The proposed batch, applied as is once its entry commits in `term`
+    /// (same index and term: the same entry), so the leader never decodes
+    /// its own batches.
+    batch: Option<Batch<C>>,
+}
+
+/// Our proposed entries not applied yet, by log index, oldest first. A
+/// leader proposes at increasing indexes in its term and applies without
+/// gaps, so the entry an apply looks for, if ours, is the oldest one.
+struct Proposed<T> {
+    queue: VecDeque<(u64, T)>,
+}
+
+impl<T> Proposed<T> {
+    fn new() -> Self {
+        Self { queue: VecDeque::new() }
+    }
+
+    /// Add the entry proposed at `index` (above every index held).
+    fn push(&mut self, index: u64, item: T) {
+        debug_assert!(self.queue.back().is_none_or(|(i, _)| *i < index), "proposals at increasing indexes");
+        self.queue.push_back((index, item));
+    }
+
+    /// Ours at `index`, the next index to apply.
+    fn get_mut(&mut self, index: u64) -> Option<&mut T> {
+        self.queue.front_mut().filter(|(i, _)| *i == index).map(|(_, t)| t)
+    }
+
+    /// Take ours at `index`, the index just applied.
+    fn remove(&mut self, index: u64) -> Option<T> {
+        if self.queue.front().is_some_and(|(i, _)| *i == index) {
+            self.queue.pop_front().map(|(_, t)| t)
+        } else {
+            None
+        }
+    }
+
+    /// The oldest one.
+    fn oldest(&self) -> Option<&T> {
+        self.queue.front().map(|(_, t)| t)
+    }
+
+    /// Take all, oldest first.
+    fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.queue.drain(..).map(|(_, t)| t)
+    }
+}
+
+impl<C> Proposed<Pending<C>> {
+    /// Raft handed out entries up to `index` as committed at `now`: stamp
+    /// ours. Commits come in index order, so the stamped ones are a prefix
+    /// and only new ones are visited.
+    fn committed(&mut self, index: u64, now: Mono) {
+        let from = self.queue.partition_point(|(_, p)| p.committed.is_some());
+        for (i, p) in self.queue.range_mut(from..) {
+            if *i > index {
+                break;
+            }
+            p.committed = Some(now);
+        }
+    }
+}
+
+/// `R`: the engine's request.
+struct RoundWait<R> {
+    reqs: Vec<(ClientRef, R)>,
+    at: Mono,
+}
+
+/// Reads waiting for ReadIndex rounds. Reads queued in a turn
+/// share the round the group starts at the end of the turn (`start_round`);
+/// several rounds may be out at once.
+struct ReadQueue<R> {
+    queued: Vec<(ClientRef, R)>,
+    /// Rounds out, oldest first, with their contexts. raft answers them in
+    /// order, and its answer to one covers every older one.
+    rounds: VecDeque<(u64, RoundWait<R>)>,
+    /// Reads in `rounds`.
+    in_rounds: usize,
+    /// Reads waiting for their read index to be applied, in index order:
+    /// rounds end in order and the commit index never goes back, so
+    /// `run_reads` takes ready ones from the front (O(ready) per apply).
+    waiting: VecDeque<(u64, ClientRef, R)>,
+}
+
+impl<R> ReadQueue<R> {
+    fn new() -> Self {
+        Self { queued: Vec::new(), rounds: VecDeque::new(), in_rounds: 0, waiting: VecDeque::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.queued.len() + self.waiting.len() + self.in_rounds
+    }
+
+    /// A round with context `ctx` went out.
+    fn push_round(&mut self, ctx: u64, round: RoundWait<R>) {
+        self.in_rounds += round.reqs.len();
+        self.rounds.push_back((ctx, round));
+    }
+
+    /// raft confirmed the round with context `ctx` at read index `index`:
+    /// its reads and those of every older round wait for `index` (it was
+    /// confirmed after they arrived, and is at least their own index; raft
+    /// may drop a round silently). Returns when that round was sent;
+    /// nothing if it is not out (it expired).
+    fn end_round(&mut self, ctx: u64, index: u64) -> Option<Mono> {
+        let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
+        let mut at = None;
+        for (_, r) in self.rounds.drain(..=pos) {
+            self.in_rounds -= r.reqs.len();
+            at = Some(r.at);
+            for (c, req) in r.reqs {
+                self.waiting.push_back((index, c, req));
+            }
+        }
+        at
+    }
+
+    /// Take the oldest round if it was sent at least `limit_ns` before `now`.
+    fn expire_oldest(&mut self, now: Mono, limit_ns: u64) -> Option<RoundWait<R>> {
+        if !self.rounds.front().is_some_and(|(_, r)| now.since(r.at) >= limit_ns) {
+            return None;
+        }
+        let (_, r) = self.rounds.pop_front()?;
+        self.in_rounds -= r.reqs.len();
+        Some(r)
+    }
+
+    fn drain_all(&mut self) -> Vec<ClientRef> {
+        let mut all: Vec<ClientRef> = self.queued.drain(..).map(|(c, _)| c).collect();
+        all.extend(self.waiting.drain(..).map(|(_, c, _)| c));
+        for (_, r) in self.rounds.drain(..) {
+            all.extend(r.reqs.into_iter().map(|(c, _)| c));
+        }
+        self.in_rounds = 0;
+        all
+    }
+}
+
+/// The leader role of one group.
+pub(crate) struct Leader<E: NodeEngine> {
+    group: GroupId,
+    term: u64,
+    log: Logger,
+    state: State<E>,
+    phase: Phase,
+    /// Peer frames ignored because the leader was not serving (trace counter).
+    unserved_frames: u64,
+    /// First index of this term; serving starts once it is applied.
+    ready_at: u64,
+    load: LoadStep,
+    next_apply: u64,
+    /// Committed entries from raft's Readies, applied from here.
+    handed: Handed,
+    apply_read: Option<u64>,
+    staging: Option<Staging>,
+    map: Option<(MapEpoch, Vec<VShardId>)>,
+    batcher: Batcher<E>,
+    pending: Proposed<Pending<E::Cmd>>,
+    unapplied_bytes: usize,
+    /// Reads of queries and cache fills.
+    prepares: Reads<ReadFor<E::Then>, Continuation<E>>,
+    /// Reads of write prepares and inbound deliveries: their own lane,
+    /// served before queries, so a burst of reads does not stall
+    /// writes or make delivery sources time out.
+    writes: Reads<ReadFor<E::Then>, Continuation<E>>,
+    /// Reads of spilled outbox records: `(stream, from)`.
+    spill_reads: Reads<(StreamKey, StreamSeq), ()>,
+    reads: ReadQueue<E::Request>,
+    /// Read lease: until this time no other leader can have been
+    /// elected, so reads are answered without a ReadIndex round. `Mono(0)`
+    /// before the first round.
+    lease_until: Mono,
+    /// Length of a lease (`group::lease_ns`); `None`: leases are off.
+    lease_ns: Option<u64>,
+    /// A read arrived since the last renewal round: keep the lease.
+    lease_wanted: bool,
+    outbox: Outbox<<E as Engine>::Item>,
+    inbound: Inbound<<E as Engine>::Item>,
+    /// Spare buffer for the actions of inbound deliveries, so a frame or an
+    /// applied batch allocates none; empty between uses.
+    in_acts: Vec<InAction<State<E>>>,
+    /// Source units whose old group answered `Drained`: the
+    /// next `Requeue` sends their held entries on.
+    drained: Vec<MoveUnit>,
+    /// `DrainQuery`s sent and not answered yet: `(unit, group, node)`. Still
+    /// unanswered at the next round, the node is likely not the group's
+    /// leader: the target moves on (`Routing::rotate_from`).
+    drain_asked: Vec<(MoveUnit, GroupId, NodeId)>,
+    /// A map or a unit changed: look for held keys to requeue at the next
+    /// tick, not only at the once-a-second one.
+    requeue_now: bool,
+    /// Source groups this group keeps inbound marks for that no map lists,
+    /// and since when (`ForgetStreams` after `FORGET_STREAMS_AFTER_MS`).
+    absent: FastMap<(DcId, GroupId), Mono>,
+    /// Spare `Effects` for applying batches: its lists keep their buffers
+    /// from batch to batch (`clear_effects`); empty between uses.
+    fx: Effects<E>,
+    writer: files::Writer,
+    /// Repeats of the running `Export` step, answered with its result.
+    export_also: Vec<Admin>,
+    /// The base of a live vshard move exported in this leadership (item
+    /// 38): its delta is exported against it, and while it is open no
+    /// snapshot starts (`snapshot_held`).
+    precopy: Option<Precopy>,
+    trim: TrimTracker,
+    last_snapshot_at: Mono,
+    /// After a failed snapshot write: when to try again, and the wait used
+    /// (doubled on the next failure, cleared by a written snapshot).
+    snapshot_retry: Option<(Mono, u64)>,
+    last_snapshot_index: LogIndex,
+    /// When this leadership wrote its last snapshot (`None`: none yet; the
+    /// last one is a restored file). Until it is verified in the stores
+    /// the next one waits for it (`SNAPSHOT_VERIFY_WAIT_MS`).
+    own_snapshot_at: Option<Mono>,
+    /// The engine's timers being fired (resolving or proposed): one step
+    /// per timer at a time.
+    timers: FastSet<TimerId>,
+    /// Timer steps the engine prepared for this leader (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    timer_steps: usize,
+    /// Optional repairs waiting for disk reads (`Pace::Pass`): a new pass
+    /// starts only when none is left.
+    repairs: usize,
+    /// When the next repair pass may run.
+    next_repair: Mono,
+    /// A `Slice` is proposed and not applied yet (one at a time).
+    slice_inflight: bool,
+    /// When the slice timer next asks `due_slice`.
+    next_slice_check: Mono,
+    /// A snapshot is due: slices close the segment, and the snapshot
+    /// begins in the apply turn of the closing slice.
+    snapshot_wanted: bool,
+    /// The wanted snapshot is written whole (every key, from index 0): its
+    /// predecessor is not known to be in the stores (`maybe_snapshot`).
+    snapshot_whole: bool,
+    invalidating: BTreeSet<String>,
+    /// The group's index merge job handed to the helper.
+    merges: MergeJob,
+    /// When a status next lists the dead block files (`gc_status`).
+    dead_blocks: Cadence,
+    /// The stale-segment sweep run once before serving.
+    sweep: Option<SegSweep>,
+    /// Counters since the last `take_stats` (batches, refusals).
+    stats: GroupStats,
+}
+
+impl<E: NodeEngine> Leader<E> {
+    /// A new leader for `term`. `ready_at` is the index of the first entry
+    /// of the term. Starts listing snapshot files.
+    pub fn new(group: GroupId, term: u64, ready_at: u64, env: &Env<'_, E>, log: Logger, sink: &mut Sink<E>) -> Self {
+        let tune = &env.cfg.tune;
+        let token = sink.token(tag::SNAPSHOT, group);
+        sink.out.push(Output::List { token, path: files::snap_dir(group) });
+        Self {
+            group,
+            term,
+            log,
+            state: State::new(group, env.cfg.dc, tune),
+            phase: Phase::Loading,
+            unserved_frames: 0,
+            ready_at,
+            load: LoadStep::Listing(token.seq),
+            next_apply: 1,
+            handed: Handed::default(),
+            apply_read: None,
+            staging: None,
+            map: None,
+            batcher: Batcher::new(tune.batch_close_us, tune.batch_close_bytes, LogTime(0)),
+            pending: Proposed::new(),
+            unapplied_bytes: 0,
+            prepares: Reads::new(group, Lane::Prepares),
+            writes: Reads::new(group, Lane::Writes),
+            spill_reads: Reads::new(group, Lane::Spill),
+            reads: ReadQueue::new(),
+            lease_until: Mono(0),
+            lease_ns: crate::group::lease_ns(tune),
+            lease_wanted: false,
+            outbox: Outbox::new(),
+            inbound: Inbound::new(),
+            in_acts: Vec::new(),
+            drained: Vec::new(),
+            drain_asked: Vec::new(),
+            requeue_now: true,
+            absent: FastMap::default(),
+            fx: Effects::default(),
+            writer: files::Writer::new(group),
+            export_also: Vec::new(),
+            precopy: None,
+            trim: TrimTracker::new(),
+            last_snapshot_at: sink.now,
+            snapshot_retry: None,
+            last_snapshot_index: LogIndex(0),
+            own_snapshot_at: None,
+            timers: FastSet::default(),
+            #[cfg(any(test, feature = "testkit"))]
+            timer_steps: 0,
+            repairs: 0,
+            next_repair: sink.now,
+            slice_inflight: false,
+            next_slice_check: sink.now,
+            snapshot_wanted: false,
+            snapshot_whole: true,
+            invalidating: BTreeSet::new(),
+            merges: MergeJob::default(),
+            dead_blocks: Cadence::default(),
+            sweep: None,
+            stats: GroupStats::default(),
+        }
+    }
+
+    /// Counters since the last call, then reset.
+    pub fn take_stats(&mut self) -> GroupStats {
+        let mut s = std::mem::take(&mut self.stats);
+        s.leader = true;
+        s.reindex_in_flight = u64::from(self.merges.sent.is_some());
+        s.reindex_keys = self.merges.keys as u64;
+        s
+    }
+
+    /// The term this leadership belongs to.
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+
+    /// True until the state is loaded and caught up.
+    pub fn loading(&self) -> bool {
+        self.phase != Phase::Serving
+    }
+
+    /// Applied index of the state.
+    pub fn applied(&self) -> LogIndex {
+        if self.phase == Phase::Loading {
+            LogIndex(0)
+        } else {
+            LogIndex(self.next_apply - 1)
+        }
+    }
+
+    /// Next index the state will apply (trims must not pass it).
+    pub fn next_apply(&self) -> u64 {
+        if self.phase == Phase::Loading {
+            0
+        } else {
+            self.next_apply
+        }
+    }
+
+    /// Commands applied since the last call and the hottest vshards
+    /// (`GroupStatus.load` / `.hot`); resets the counts.
+    pub fn take_load(&mut self) -> (u32, Vec<(VShardId, u32)>) {
+        self.state.take_load(HOT_VSHARDS_MAX)
+    }
+
+    /// Warm segments holding undelivered outbox entries (`GroupStatus.keep_warm`).
+    pub fn keep_warm(&self) -> Vec<LogIndex> {
+        self.state.keep_warm()
+    }
+
+    /// The GC parts of a status (`GroupStatus.warm_floor`, `.dead_blocks`):
+    /// the floor every time; the full list of dead block files (up to an
+    /// hour of deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`,
+    /// `None` (not sent) between.
+    pub fn gc_status(&mut self, now: Mono, wall_ms: u64) -> (Option<LogIndex>, Option<Vec<String>>) {
+        let floor = self.state.warm_floor();
+        let dead = self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS).then(|| self.state.block_files_dead(self.batcher.stamp(wall_ms)));
+        (floor, dead)
+    }
+
+    /// Approximate RAM of the leader: every part `ram_parts` reports (
+    /// batches, outbox, inbound, read queue and file writes were left out,
+    /// so the memory level missed them).
+    pub fn ram_bytes(&self) -> usize {
+        self.state.ram_bytes()
+            + self.batcher.bytes()
+            + self.unapplied_bytes
+            + self.outbox.ram_bytes()
+            + self.inbound.ram_bytes()
+            + self.reads.len() * std::mem::size_of::<(ClientRef, E::Request)>()
+            + self.writer.queued_bytes()
+            + self.prepares.ram_bytes()
+            + self.writes.ram_bytes()
+            + self.spill_reads.ram_bytes()
+            + self.handed.bytes()
+    }
+
+    /// RAM by part, for the periodic report.
+    pub fn ram_parts(&self, r: &mut RamReport) {
+        for (part, bytes) in self.state.ram_breakdown() {
+            r.add(part, bytes);
+        }
+        r.add("write batches not applied", self.batcher.bytes().saturating_add(self.unapplied_bytes));
+        r.add("outbox streams (est.)", self.outbox.ram_bytes());
+        r.add("inbound deliveries (est.)", self.inbound.ram_bytes());
+        r.add("read queue (est.)", self.reads.len() * std::mem::size_of::<(ClientRef, E::Request)>());
+        r.add("file writes queued", self.writer.queued_bytes());
+        r.add("read job buffers", self.prepares.ram_bytes() + self.writes.ram_bytes() + self.spill_reads.ram_bytes());
+        r.add("committed entries held for apply", self.handed.bytes());
+    }
+
+    /// Reads came free for a job of `lane` this leader queued: start its
+    /// first one (nothing if it was cancelled meanwhile), or answer it
+    /// "retry later" if its request is too old to be read now.
+    /// True if it was answered.
+    pub fn start_queued_read(&mut self, lane: Lane, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        match lane {
+            Lane::Prepares => match self.prepares.start_next(&self.writer, env.disk, sink) {
+                Some(done) => {
+                    self.read_done(done, raw, env, sink);
+                    true
+                }
+                None => false,
+            },
+            Lane::Writes => match self.writes.start_next(&self.writer, env.disk, sink) {
+                Some(done) => {
+                    self.read_done(done, raw, env, sink);
+                    true
+                }
+                None => false,
+            },
+            Lane::Spill => match self.spill_reads.start_next(&self.writer, env.disk, sink) {
+                Some(done) => {
+                    self.spill_done(done, env, sink);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Vshards served (for simulation checkers).
+    pub fn serving_vshards(&self) -> Vec<VShardId> {
+        if self.phase == Phase::Serving {
+            self.state.active_vshards()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Delivery streams, one line each (for simulation traces): source
+    /// streams with entries the destination has not applied, every
+    /// destination stream heard from, and reads waiting for files.
+    pub fn debug_streams(&self) -> Vec<String> {
+        let mut out = vec![format!(
+            "phase {:?}, frames ignored while not serving {}, read jobs {} (and {} outbox), parked paths {:?}, writing {:?}",
+            self.phase,
+            self.unserved_frames,
+            self.prepares.len() + self.writes.len(),
+            self.spill_reads.len(),
+            self.prepares.parked_paths().into_iter().chain(self.writes.parked_paths()).collect::<Vec<_>>(),
+            self.writer.active_path()
+        )];
+        for stream in self.state.pending_streams() {
+            let (first, spilled) = match self.state.outbox_next(stream, StreamSeq(0), 1) {
+                OutboxNext::Read(_) => (None, true),
+                OutboxNext::Entries(e) => (e.first().map(|e| e.seq.0), false),
+            };
+            out.push(format!("out {:?}: first unacked entry {:?} (spilled to disk: {}), {}", stream, first, spilled, self.outbox.describe(stream)));
+        }
+        out.extend(self.inbound.describe(&self.state));
+        out
+    }
+
+    /// A new map: tell the state which vshards the map gives this group.
+    pub fn set_map(&mut self, epoch: MapEpoch, owned: Vec<VShardId>) {
+        if self.phase != Phase::Loading {
+            self.state.set_map(epoch, &owned);
+        }
+        self.map = Some((epoch, owned));
+        self.requeue_now = true;
+    }
+
+    /// Some DC's map changed: held entries may have a group now.
+    pub fn map_moved(&mut self) {
+        self.requeue_now = true;
+    }
+
+    // ----- loading ------------------------------------------------------
+
+    fn on_listed(&mut self, result: Result<Vec<String>, IoError>, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let names = match result {
+            Ok(n) => n,
+            Err(IoError::NotFound) => Vec::new(),
+            Err(e) => {
+                sink.fail(format!("group {}: listing snapshots failed: {:?}", self.group.0, e));
+                return;
+            }
+        };
+        let (chain, index) = files::restore_chain(self.group, &names);
+        // Entries below the log's first index exist only in a snapshot.
+        let needed = LogIndex(raw.store().first_index().unwrap_or(1).saturating_sub(1));
+        if index < needed {
+            self.fetch_base(needed, sink);
+            return;
+        }
+        match files::local_side(self.group, &names, index) {
+            Some(part) => {
+                let mut files = chain;
+                files.push(part);
+                self.start_feed(files, index, Chain::Local { needed }, env, sink);
+            }
+            None => self.fetch_side(chain, index, Chain::Local { needed }, env, sink),
+        }
+    }
+
+    /// Ask the helper for the side part of the snapshot at `index` (the
+    /// chain `files` ends there), then restore. The helper answers an
+    /// empty file when no store has one: a part is deleted only once a
+    /// newer one is 8 days of log time younger, so the log replayed after
+    /// it brings the queues to the same state (every entry in it is swept
+    /// by then). A group with no snapshot needs none.
+    fn fetch_side(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if files.is_empty() {
+            self.start_feed(files, index, chain, env, sink);
+            return;
+        }
+        let request = sink.fetch(self.group, Uploaded::Side { index, time: LogTime(0) }, None);
+        self.load = LoadStep::FetchingSide { request, files, index, chain };
+    }
+
+    /// Ask the helper for a whole state covering at least `needed` (the
+    /// log's entries start after it): it merges the group's S3 chain up to
+    /// the first snapshot index at or above it and says which.
+    fn fetch_base(&mut self, needed: LogIndex, sink: &mut Sink<E>) {
+        let request = sink.fetch(self.group, Uploaded::Snapshot { index: needed }, None);
+        self.load = LoadStep::Fetching { request, needed };
+    }
+
+    /// The base is fetched: keep it under `snap/` before restoring it, so
+    /// the deltas this leader writes next chain onto it after a restart.
+    /// The rename becomes durable with the directory sync of the next
+    /// snapshot written there; lost before that, the chain is refused and
+    /// a base fetched again.
+    fn on_snapshot_fetched(&mut self, result: Result<(String, LogIndex), String>, sink: &mut Sink<E>) {
+        match result {
+            Ok((at, covered)) => {
+                let token = sink.token(tag::SNAPSHOT, self.group);
+                let path = files::base_path(self.group, covered);
+                sink.out.push(Output::Rename { token, from: at, to: path.clone() });
+                self.load = LoadStep::Keeping { token: token.seq, path, covered };
+            }
+            Err(e) => {
+                warn!(self.log, "snapshot fetch failed, retrying"; "group" => self.group.0, "error" => e);
+                self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+            }
+        }
+    }
+
+    /// The fetched base was renamed (or not: fetched again after a wait).
+    fn on_base_kept(&mut self, result: Result<(), IoError>, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let LoadStep::Keeping { path, covered, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return };
+        match result {
+            Ok(()) => self.fetch_side(vec![path], covered, Chain::Base, env, sink),
+            Err(e) => {
+                warn!(self.log, "keeping the fetched snapshot failed, retrying"; "group" => self.group.0, "error" => format!("{:?}", e));
+                self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+            }
+        }
+    }
+
+    fn start_feed(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if files.is_empty() {
+            // A group with no snapshot yet: the state starts empty and the
+            // log replays from index 1. `restore_finish` is only for a state
+            // that was fed snapshot chunks.
+            self.load = LoadStep::Done;
+            self.restored(LogIndex(0), sink);
+            return;
+        }
+        let mut feed = FileFeed::new(self.group, files);
+        let ev = feed.advance(sink);
+        self.load = LoadStep::Feeding(feed, index, chain);
+        if let Some(ev) = ev {
+            self.on_feed_event(ev, env, sink);
+        }
+    }
+
+    fn on_feed_event(&mut self, mut ev: FeedEvent, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        loop {
+            let LoadStep::Feeding(feed, index, chain) = &mut self.load else { return };
+            let (index, chain) = (*index, *chain);
+            let refused = match ev {
+                FeedEvent::Chunk(bytes) => match self.state.restore_chunk(&bytes) {
+                    Ok(()) => match feed.advance(sink) {
+                        Some(next) => {
+                            ev = next;
+                            continue;
+                        }
+                        None => return,
+                    },
+                    Err(e) => {
+                        feed.close(sink);
+                        format!("{:?}", e)
+                    }
+                },
+                FeedEvent::Done => match self.state.restore_finish(index) {
+                    Ok(()) => {
+                        self.load = LoadStep::Done;
+                        self.restored(index, sink);
+                        return;
+                    }
+                    Err(e) => e,
+                },
+                FeedEvent::Failed(why) => {
+                    feed.close(sink);
+                    why
+                }
+            };
+            self.load = LoadStep::Done;
+            self.restore_refused(chain, index, refused, env, sink);
+            return;
+        }
+    }
+
+    /// Restoring the chain covering `index` failed. A fetched base is
+    /// final (the engine stops); a local chain is dropped for a base, or
+    /// for the whole log when it is all here.
+    fn restore_refused(&mut self, chain: Chain, index: LogIndex, why: String, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let Chain::Local { needed } = chain else {
+            sink.fail(format!("group {}: restoring the fetched snapshot at {} failed: {}", self.group.0, index.0, why));
+            return;
+        };
+        warn!(self.log, "local snapshot chain refused"; "group" => self.group.0, "index" => index.0, "why" => why);
+        // The chunks fed so far are not a state to build on.
+        self.state = State::new(self.group, env.cfg.dc, &env.cfg.tune);
+        if needed == LogIndex(0) {
+            self.restored(LogIndex(0), sink);
+        } else {
+            self.fetch_base(needed, sink);
+        }
+    }
+
+    /// The snapshot chain covering `index` is loaded (0: there was none;
+    /// the state is the empty state of `State::new`).
+    fn restored(&mut self, index: LogIndex, sink: &mut Sink<E>) {
+        self.batcher.observe_time(self.state.last_time());
+        if let Some((epoch, owned)) = &self.map {
+            self.state.set_map(*epoch, owned);
+        }
+        self.next_apply = index.0 + 1;
+        self.last_snapshot_index = index;
+        self.phase = Phase::Replaying;
+        sink.wake = true;
+    }
+
+    // ----- applying -----------------------------------------------------
+
+    /// Apply committed entries up to `limit` (what raft handed out as
+    /// committed and locally persisted), in slices.
+    pub fn apply(&mut self, raw: &mut Raw, limit: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() {
+            return;
+        }
+        let mut budget = APPLY_SLICE_BYTES;
+        while self.next_apply <= limit && budget > 0 {
+            if let Some(e) = self.handed.take(self.next_apply, limit) {
+                budget = budget.saturating_sub(e.data.len().max(1));
+                if !self.apply_entry(e, raw, env, sink) {
+                    return;
+                }
+                continue;
+            }
+            let (from, to) = (LogIndex(self.next_apply), LogIndex(limit + 1));
+            let Some(entries) = raw.store().committed_in_ram(from, to, APPLY_CHUNK_BYTES) else {
+                let request = sink.next_id();
+                raw.mut_store().read_committed(request, from, to, APPLY_CHUNK_BYTES, &mut sink.out);
+                self.apply_read = Some(request);
+                return;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            for e in entries {
+                budget = budget.saturating_sub(e.data.len().max(1));
+                if !self.apply_entry(e, raw, env, sink) {
+                    return;
+                }
+            }
+        }
+        if self.next_apply <= limit {
+            sink.wake = true;
+        }
+        self.after_apply(raw, env, sink);
+    }
+
+    /// Committed entries of a Ready (after the group looked at them),
+    /// held for apply (`Handed`); `now` stamps ours as committed.
+    pub fn hand_committed(&mut self, entries: Vec<Entry>, now: Mono) {
+        if let Some(last) = entries.last() {
+            self.pending.committed(last.index, now);
+        }
+        self.handed.offer(entries, self.next_apply);
+    }
+
+    /// A `read_committed` finished. Returns false if it was not ours.
+    pub fn on_log_read(&mut self, request: u64, entries: Vec<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        if self.apply_read != Some(request) {
+            return false;
+        }
+        self.apply_read = None;
+        if entries.is_empty() {
+            sink.fail(format!("group {}: entry {} needed for apply was compacted", self.group.0, self.next_apply));
+            return true;
+        }
+        for e in entries {
+            if !self.apply_entry(e, raw, env, sink) {
+                return true;
+            }
+        }
+        sink.wake = true;
+        self.after_apply(raw, env, sink);
+        true
+    }
+
+    /// Apply one entry. Returns false if applying must stop here (an import
+    /// must be staged first, or a fatal error).
+    fn apply_entry(&mut self, e: Entry, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        if e.index < self.next_apply {
+            return true;
+        }
+        if e.index > self.next_apply {
+            sink.fail(format!("group {}: apply gap at {} (got {})", self.group.0, self.next_apply, e.index));
+            return false;
+        }
+        let mut results = None;
+        let mut retries = Vec::new();
+        if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
+            let own = self.pending.get_mut(e.index).filter(|p| p.term == e.term).and_then(|p| p.batch.take());
+            let decoded = match own {
+                Some(batch) => Ok(EntryData::Batch(batch)),
+                None => from_bytes::<EntryData<E::Cmd>>(&e.data),
+            };
+            match decoded {
+                Ok(EntryData::Batch(batch)) => {
+                    if let Some((unit, object)) = self.missing_import(&batch) {
+                        self.start_staging(unit, object, AfterStage::Apply, sink);
+                        // Applied again once staged: keep it undecoded.
+                        if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
+                            p.batch = Some(batch);
+                        }
+                        return false;
+                    }
+                    let mut fx = std::mem::take(&mut self.fx);
+                    // Copies are pushed only while serving: entries
+                    // replayed before were the last leader's to push
+                    //, and nobody subscribed costs nothing.
+                    fx.subscribed = self.phase == Phase::Serving && env.subs.wants(self.group);
+                    self.state.apply(LogIndex(e.index), batch.time, &batch.cmds, &mut fx);
+                    self.batcher.observe_time(batch.time);
+                    retries = conflict_retries::<E>(&batch.cmds, &fx.results);
+                    results = Some(std::mem::take(&mut fx.results));
+                    self.effects(&mut fx, raw, env, sink);
+                    clear_effects(&mut fx);
+                    self.fx = fx;
+                }
+                Ok(EntryData::Trim { .. }) => {}
+                Err(err) => {
+                    sink.fail(format!("group {}: committed entry {} does not decode: {:?}", self.group.0, e.index, err));
+                    return false;
+                }
+            }
+        }
+        self.next_apply = e.index + 1;
+        self.settle(e.index, e.term, results, retries, raw, env, sink);
+        if self.phase == Phase::Replaying && self.next_apply > self.ready_at {
+            self.start_serving(sink);
+        }
+        true
+    }
+
+    fn missing_import(&self, batch: &Batch<E::Cmd>) -> Option<(MoveUnit, ObjectRef)> {
+        self.state.import_needs(&batch.cmds).into_iter().find_map(|(unit, need)| match need {
+            ImportNeed::Missing(object) => Some((unit, object)),
+            ImportNeed::Ready => None,
+        })
+    }
+
+    /// Caught up: remove stale local segments first (`sweep`), then serve.
+    fn start_serving(&mut self, sink: &mut Sink<E>) {
+        if self.sweep.is_none() {
+            self.sweep = Some(SegSweep::start(self.group, sink));
+        }
+    }
+
+    /// The sweep of stale segments answered `input`; serve once it is done.
+    fn on_sweep(&mut self, input: Input, sink: &mut Sink<E>) {
+        let Some(sw) = self.sweep.as_mut() else { return };
+        let writer = &self.writer;
+        let busy = |p: &str| writer.holds(p);
+        match input {
+            Input::Listed { result, .. } => sw.on_listed(result, &busy, sink),
+            Input::Opened { token, result } => sw.on_opened(token.seq, result, &busy, sink),
+            Input::Read { token, result } => sw.on_read(token.seq, result, &busy, sink),
+            Input::Done { token, .. } => sw.on_done(token.seq, &busy, sink),
+            _ => {}
+        }
+        if sw.done() && self.phase != Phase::Serving {
+            if !sw.removed().is_empty() {
+                warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
+            }
+            self.serve(sink);
+        }
+    }
+
+    fn serve(&mut self, sink: &mut Sink<E>) {
+        self.phase = Phase::Serving;
+        for stream in self.state.pending_streams() {
+            self.outbox.track(stream);
+        }
+        self.last_snapshot_at = sink.now;
+        sink.wake = true;
+    }
+
+    /// Route the results of one applied entry to its waiters. A client
+    /// write in `retries` (by position) that answered `Conflict` the first
+    /// time is prepared again instead.
+    #[allow(clippy::too_many_arguments)] // reason: the entry's parts and the turn's context
+    fn settle(
+        &mut self,
+        index: u64,
+        term: u64,
+        results: Option<Vec<E::Reply>>,
+        mut retries: Vec<(usize, E::Request)>,
+        raw: &mut Raw,
+        env: &mut Env<'_, E>,
+        sink: &mut Sink<E>,
+    ) {
+        let Some(p) = self.pending.remove(index) else { return };
+        self.unapplied_bytes = self.unapplied_bytes.saturating_sub(p.bytes);
+        if p.term != term {
+            // Our entry was replaced by another leader's; it never applied.
+            for w in p.waiters {
+                self.finish(w, error_reply::<E>(CoreError::NotLeader { hint: None }), sink);
+            }
+            return;
+        }
+        let mut results = results.unwrap_or_default().into_iter();
+        let committed = p.committed.unwrap_or(sink.now);
+        for (i, w) in p.waiters.into_iter().enumerate() {
+            let r = results.next().unwrap_or_else(|| error_reply::<E>(CoreError::Invalid("no result for command".into())));
+            // `retries` holds the commands refused as stale (`retry_request`).
+            if let Waiter::Client(c, decoded) = &w {
+                if let Some(at) = retries.iter().position(|(pos, _)| *pos == i) {
+                    let (_, req) = retries.swap_remove(at);
+                    let again = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
+                    self.prepared(again, Waiter::Retry(*c, *decoded), Round::First, raw, env, sink);
+                    continue;
+                }
+            }
+            if let Waiter::Client(_, decoded) | Waiter::Retry(_, decoded) = w {
+                self.stats.writes.record(decoded, p.at, committed, sink.now);
+                env.gate.completed(decoded, sink.now);
+            }
+            self.finish(w, r, sink);
+        }
+    }
+
+    /// Deliver one command result.
+    fn finish(&mut self, waiter: Waiter, reply: E::Reply, sink: &mut Sink<E>) {
+        match waiter {
+            Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, reply)),
+            Waiter::Admin(a) => {
+                if matches!(a, Admin::IndexMerge { .. }) {
+                    // Answered: the next job may go out.
+                    self.merges.answered();
+                }
+                sink.admin_done(a, E::reply_error(&reply).map_or(Ok(()), Err));
+            }
+            Waiter::Deliver { stream, seq } => {
+                // A failed one is resumed at the next tick.
+                let applied = self.state.inbound_applied(stream);
+                self.inbound.settled(stream, seq, applied);
+            }
+            Waiter::Timer(timer) => {
+                self.timers.remove(&timer);
+            }
+            Waiter::Slice { snapshot } => {
+                self.slice_inflight = false;
+                // A refused closing slice closed nothing: the slice
+                // timer tries again while the snapshot is wanted.
+                if snapshot && E::reply_class(&reply) == ReplyClass::Ok {
+                    // Same apply turn as the closing slice: no other slice
+                    // can have reopened a segment.
+                    self.begin_snapshot(sink);
+                }
+            }
+            Waiter::Invalidate(name) => {
+                self.invalidating.remove(&name);
+            }
+            Waiter::Nobody => {}
+        }
+    }
+
+    /// Bytes of state a new leader of this group loads (O(1)); 0 while
+    /// loading (a partial count would under-report).
+    pub fn state_bytes(&self) -> u64 {
+        if self.loading() {
+            return 0;
+        }
+        self.state.ram_bytes() as u64
+    }
+
+    /// True if log trimming stopped for this leadership: the
+    /// status's `trim_stopped`.
+    pub fn trim_stopped(&self) -> bool {
+        self.trim.is_full()
+    }
+
+    /// The trim tracker is full: the helper has not verified this
+    /// leadership's uploads for a long time, and log trimming stopped until
+    /// the leadership changes. Operator case: fix
+    /// the uploads, then transfer the group's leadership.
+    fn trim_tracker_full(&self) {
+        error!(self.log, "ALARM: log trimming stopped (too many unverified uploads); fix the helper's uploads, then transfer this group's leadership";
+            "group" => self.group.0);
+    }
+
+    /// Act on what applying a batch produced (besides results).
+    fn effects(&mut self, fx: &mut Effects<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.outbox.track_new(&fx.outbox);
+        for f in fx.files.drain(..) {
+            if f.offset == 0 {
+                // A new segment: it must be verified before a trim past it.
+                if let Some((_, first)) = files::warm_location(&f.path) {
+                    if self.trim.wrote_warm(first) {
+                        self.trim_tracker_full();
+                    }
+                }
+            }
+            self.writer.push_append(f);
+        }
+        // Read cache: changes in apply order, then units that moved.
+        for ev in fx.cache.drain(..) {
+            E::cache_on_event(env.cache, self.group, ev);
+        }
+        if !fx.push.is_empty() {
+            env.subs.push(self.group, &fx.push);
+        }
+        if !fx.moves.is_empty() {
+            for m in &fx.moves {
+                E::cache_drop_unit(env.cache, self.group, move_unit(m));
+                // A move that ended (aborted, or released after the delta)
+                // holds snapshots no longer (item 38).
+                if matches!(m, MoveEvent::Unfrozen(_) | MoveEvent::Released(_)) && self.precopy.as_ref().is_some_and(|p| p.unit == move_unit(m)) {
+                    self.precopy = None;
+                }
+            }
+            // A unit imported here may hold entries to ask about.
+            self.requeue_now = true;
+        }
+        self.inbound.set_hold(admission::hold_background(&self.load(env)));
+        let mut acts = std::mem::take(&mut self.in_acts);
+        for (stream, seq) in fx.applied.drain(..) {
+            self.inbound.on_applied(stream, seq, &self.state, &mut acts);
+        }
+        self.in_actions(&mut acts, None, raw, env, sink);
+        self.in_acts = acts;
+    }
+
+    /// Work that follows applying: queued reads whose index is reached,
+    /// and file writes.
+    fn after_apply(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.run_reads(raw, env, sink);
+        self.kick_writer(raw, env, sink);
+        self.pump(env, sink);
+    }
+
+    // ----- writes -------------------------------------------------------
+
+    fn load(&self, env: &Env<'_, E>) -> Load {
+        Load {
+            oldest_unapplied: self.pending.oldest().map(|p| p.at),
+            unapplied_bytes: self.unapplied_bytes + self.batcher.bytes(),
+            prepares: self.prepares.len() + self.writes.len(),
+            memory: env.memory,
+        }
+    }
+
+    /// A client write (or cursor op) routed to this group.
+    pub fn client_write(&mut self, c: ClientRef, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Err((why, e)) = self.admit_write(&req, env, sink.now) {
+            self.stats.refused.add(why);
+            sink.replies.push((c, error_reply::<E>(e)));
+            return;
+        }
+        let p = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
+        self.prepared(p, Waiter::Client(c, sink.now), Round::First, raw, env, sink);
+    }
+
+    /// `Ok`, or why the write is refused and the reply.
+    fn admit_write(&self, req: &E::Request, env: &mut Env<'_, E>, now: Mono) -> Result<(), (Refusal, CoreError)> {
+        if self.phase != Phase::Serving {
+            return Err((Refusal::NotReady, CoreError::NotReady));
+        }
+        let t = &env.cfg.tune;
+        if let Some(refused) = admission::write_refusal(&self.load(env), now, t.admission_budget_ms, t.batch_close_us) {
+            return Err(refused);
+        }
+        // A slow destination group holds back only sends to itself, once its
+        // entries in RAM, on disk and held reach the cap.
+        // Destinations whose group is not known are checked after
+        // `prepare` (`outbox_check`).
+        for d in E::write_dests(req) {
+            let Some(g) = env.routing.group_in(d.dc, d.key.vshard()) else { continue };
+            if self.state.outbox_full(d.dc, g) {
+                warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => d.dc.0, "dst_group" => g.0);
+                return Err((Refusal::OutboxCap, admission::retry(t.admission_budget_ms)));
+            }
+        }
+        // The gate last: a write the fixed limits above refuse
+        // takes no turn of the gate's evenly spread refusals.
+        if env.gate.refuses(now) {
+            return Err((Refusal::Queue, admission::retry(t.admission_interval_ms)));
+        }
+        Ok(())
+    }
+
+    /// `round`: whether `p` continues a prepare that read before.
+    fn prepared(&mut self, p: Prepared<E>, waiter: Waiter, round: Round, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match p {
+            Prepared::Command(mut cmd) => {
+                // The destinations' groups go into the log, so
+                // apply routes the same way on every replica.
+                fill_groups(&self.state, &mut cmd, env.routing);
+                if let Err(e) = self.state.outbox_check(&cmd) {
+                    self.stats.refused.add(Refusal::OutboxCap);
+                    self.finish(waiter, error_reply::<E>(e), sink);
+                    return;
+                }
+                self.propose(cmd, waiter, raw, env, sink)
+            }
+            Prepared::Reply(r) => self.finish(waiter, r, sink),
+            Prepared::NeedRead { reads, cont } => {
+                if let Some(done) = self.writes.start(reads, cont, ReadFor::Prepare(waiter), round, &self.writer, env.disk, sink) {
+                    self.read_done(done, raw, env, sink);
+                }
+            }
+        }
+    }
+
+    /// Add one command to the open batch.
+    fn propose(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match self.batcher.push(cmd, waiter) {
+            Push::Opened => {
+                let token = sink.token(tag::TIMER, self.group);
+                self.batcher.set_timer(token.seq);
+                let at = self.batcher.close_at(sink.now);
+                sink.out.push(Output::SetTimer { token, at });
+            }
+            Push::Added => {}
+            Push::Full => self.close_batch(raw, env, sink),
+        }
+    }
+
+    /// True if `seq` is the open batch's close timer.
+    pub fn is_batch_timer(&self, seq: u64) -> bool {
+        self.batcher.is_timer(seq)
+    }
+
+    /// The batch close timer fired. Returns false if `seq` is not ours.
+    pub fn on_batch_timer(&mut self, seq: u64, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        if !self.batcher.is_timer(seq) {
+            return false;
+        }
+        self.close_batch(raw, env, sink);
+        true
+    }
+
+    fn close_batch(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        // The batcher's size estimate: the encoding below then rarely grows
+        // its buffer (a batch is up to `batch_close_bytes`).
+        let estimate = self.batcher.bytes();
+        let Some((batch, waiters)) = self.batcher.take(sink.wall_ms) else { return };
+        self.stats.batches += 1;
+        self.stats.batch_cmds += batch.cmds.len() as u64;
+        let entry = EntryData::Batch(batch);
+        // As `to_bytes`, into a buffer of the estimated size.
+        let mut data = Vec::with_capacity(estimate.saturating_add(ENTRY_HEADER_BYTES));
+        encode_into(&entry, &mut data);
+        let batch = match entry {
+            EntryData::Batch(b) => Some(b),
+            _ => None,
+        };
+        let bytes = data.len();
+        let before = raw.raft.raft_log.last_index();
+        match raw.propose(Vec::new(), data) {
+            Ok(()) if raw.raft.raft_log.last_index() > before => {
+                let index = raw.raft.raft_log.last_index();
+                self.unapplied_bytes += bytes;
+                self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch });
+            }
+            _ => {
+                // Dropped by raft (leader transfer, or the uncommitted-size
+                // cap): the pipeline is full, retry soon.
+                let budget = env.cfg.tune.admission_budget_ms;
+                self.stats.refused.add_n(Refusal::RaftDropped, waiters.len() as u64);
+                for w in waiters {
+                    self.finish(w, error_reply::<E>(admission::retry(budget)), sink);
+                }
+            }
+        }
+    }
+
+    // ----- reads --------------------------------------------------------
+
+    /// A client read (the engine's read requests).
+    pub fn client_read(&mut self, c: ClientRef, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving {
+            self.stats.refused.add(Refusal::NotReady);
+            sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+            return;
+        }
+        if let Err(e) = admission::admit_read(self.reads.len(), env.cfg.tune.admission_budget_ms) {
+            self.stats.refused.add(Refusal::ReadQueue);
+            sink.replies.push((c, error_reply::<E>(e)));
+            return;
+        }
+        // History and Difference reads make a key hot (filled in the read cache).
+        let now = self.batcher.stamp(sink.wall_ms);
+        self.state.note_read(&req, now);
+        self.lease_wanted = true;
+        if self.lease_read(raw, sink.now) {
+            self.serve_read(c, req, raw, env, sink);
+            return;
+        }
+        // It joins the round the group starts at the end of this turn.
+        self.reads.queued.push((c, req));
+    }
+
+    /// Whether this member may hold or renew a lease: still raft's
+    /// leader in our term and a voter, and no leadership transfer in
+    /// the term. The transferee campaigns past the followers' vote fence,
+    /// even on a `MsgTimeoutNow` that arrives after the transfer was
+    /// aborted here, so one transfer ends leases for the whole term.
+    /// Checked on raft itself: it may have stepped down in this turn
+    /// before the group drops the leader.
+    fn lease_allowed(&self, raw: &Raw) -> bool {
+        let r = &raw.raft;
+        self.lease_ns.is_some()
+            && r.state == StateRole::Leader
+            && r.term == self.term
+            && r.promotable()
+            && r.lead_transferee.is_none()
+            && !r.timeout_now_sent
+    }
+
+    /// Whether a read arriving at `now` is answered from the lease: it
+    /// holds, everything committed is applied (a new leader's entries from
+    /// earlier terms included), and no read waits ahead of it. `now` is when
+    /// the input that brought the read began, after the read arrived.
+    fn lease_read(&self, raw: &Raw, now: Mono) -> bool {
+        now < self.lease_until && self.lease_allowed(raw) && self.next_apply > raw.raft.raft_log.committed && self.reads.len() == 0
+    }
+
+    /// A quorum answered a round sent at `at`: each of them heard us at or
+    /// after `at` and ignores other candidates' votes for longer than a
+    /// lease from then (`group::lease_ns`), so no other leader can be
+    /// elected before `at` plus a lease.
+    fn renew_lease(&mut self, at: Mono, raw: &Raw) {
+        if let (Some(ns), true) = (self.lease_ns, self.lease_allowed(raw)) {
+            self.lease_until = self.lease_until.max(Mono(at.0.saturating_add(ns)));
+        }
+    }
+
+    /// While reads arrive, renew the lease once half of it is left, by an
+    /// empty round when none is out (a read round renews it too). A group
+    /// nobody reads sends none.
+    fn keep_lease(&mut self, raw: &mut Raw, sink: &mut Sink<E>) {
+        let Some(ns) = self.lease_ns else { return };
+        if !self.lease_wanted || !self.reads.rounds.is_empty() || !self.lease_allowed(raw) {
+            return;
+        }
+        if self.lease_until.since(sink.now) > ns / 2 {
+            return;
+        }
+        self.lease_wanted = false;
+        self.send_round(raw, sink);
+    }
+
+    /// Start a round for the queued reads, if any, whether or not other
+    /// rounds are out (no read waits for an earlier round to end).
+    pub fn start_round(&mut self, raw: &mut Raw, sink: &mut Sink<E>) {
+        if !self.reads.queued.is_empty() {
+            self.send_round(raw, sink);
+        }
+    }
+
+    /// Send a ReadIndex round with the queued reads (none: a lease renewal).
+    fn send_round(&mut self, raw: &mut Raw, sink: &mut Sink<E>) {
+        let ctx = sink.next_id();
+        raw.read_index(ctx.to_le_bytes().to_vec());
+        let reqs = std::mem::take(&mut self.reads.queued);
+        self.reads.push_round(ctx, RoundWait { reqs, at: sink.now });
+    }
+
+    /// A ReadIndex round finished.
+    pub fn on_read_state(&mut self, rs: ReadState, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()).map(u64::from_le_bytes) else { return };
+        let Some(at) = self.reads.end_round(ctx, rs.index) else { return };
+        self.renew_lease(at, raw);
+        self.run_reads(raw, env, sink);
+    }
+
+    fn run_reads(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving || self.reads.waiting.is_empty() {
+            return;
+        }
+        let applied = self.next_apply - 1;
+        // A read whose index is not applied yet stops the walk: never served
+        // early, even if an index were ever out of order behind it.
+        while self.reads.waiting.front().is_some_and(|(i, _, _)| *i <= applied) {
+            let Some((_, c, req)) = self.reads.waiting.pop_front() else { break };
+            self.serve_read(c, req, raw, env, sink);
+        }
+    }
+
+    /// Answer a read whose read index is applied: from the engine's read
+    /// cache, or by a query (after the fill query the engine asks for, if
+    /// any: a fill is optional work).
+    fn serve_read(&mut self, c: ClientRef, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let now = self.batcher.stamp(sink.wall_ms);
+        let (group, routing) = (self.group, &*env.routing);
+        let ours = |v: VShardId| routing.group_of(v) == Some(group);
+        let reads_wait = env.disk.slots.queued() > 0;
+        let (req, then) = match E::read(&self.state, env.cache, group, req, now, &env.cfg.tune, reads_wait, ours) {
+            ReadStep::Hit(r) => {
+                sink.replies.push((c, r));
+                return;
+            }
+            ReadStep::Ask { req, then, fill } => {
+                if let Some((page, fill)) = fill {
+                    let q = self.state.query(&page);
+                    self.fill_queried(q, fill, raw, env, sink);
+                }
+                (req, then)
+            }
+        };
+        let q = self.state.query(&req);
+        self.queried(q, c, Cost::default(), then, raw, env, sink);
+    }
+
+    /// A fill query's result: the engine fills its cache from the answer.
+    /// A fill is optional work: a round whose reads would wait in the disk
+    /// queue drops the fill.
+    fn fill_queried(&mut self, q: Queried<E>, then: E::Then, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match q {
+            Queried::Reply(r) => {
+                // A fill's own answer goes to no client.
+                let _ = E::read_answered(&self.state, env.cache, self.group, then, r);
+            }
+            Queried::NeedRead { reads, cont } => {
+                if !env.disk.slots.free_now(reads.len()) {
+                    E::read_dropped(env.cache, self.group, then);
+                    return;
+                }
+                if let Some(done) = self.prepares.start(reads, cont, ReadFor::Fill(then), Round::First, &self.writer, env.disk, sink) {
+                    self.read_done(done, raw, env, sink);
+                }
+            }
+        }
+    }
+
+    /// `round`: whether `q` continues a query that read before.
+    /// A query's answer, or its next round of reads (`cost`: what it read
+    /// so far; a query that read the disk counts in the cold-read stats).
+    #[allow(clippy::too_many_arguments)] // the query, what it is for, and the leader's context
+    fn queried(&mut self, q: Queried<E>, c: ClientRef, mut cost: Cost, then: E::Then, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match q {
+            Queried::Reply(r) => {
+                if cost.rounds > 0 {
+                    self.stats.cold_read(cost.reads, cost.rounds);
+                }
+                let r = E::read_answered(&self.state, env.cache, self.group, then, r);
+                sink.replies.push((c, r));
+            }
+            Queried::NeedRead { reads, cont } => {
+                let round = if cost.rounds == 0 { Round::First } else { Round::Later };
+                cost.reads = cost.reads.saturating_add(u32::try_from(reads.len()).unwrap_or(u32::MAX));
+                cost.rounds = cost.rounds.saturating_add(1);
+                if let Some(done) = self.prepares.start(reads, cont, ReadFor::Query(c, cost, then), round, &self.writer, env.disk, sink) {
+                    self.read_done(done, raw, env, sink);
+                }
+            }
+        }
+    }
+
+    fn read_done(&mut self, done: ReadDone<ReadFor<E::Then>, Continuation<E>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let ReadDone { purpose, cont, result } = done;
+        let data = match result {
+            Ok(d) => d,
+            Err(why) => {
+                // Busy and Expired are load (the engine's read queue is
+                // full or past capacity, or no descriptor came free):
+                // counted, not logged; the client waits about as long as
+                // the queue holds a job before asking again.
+                let (refusal, retry_ms) = match why {
+                    ReadFail::Busy => (Refusal::ReadQueue, READ_QUEUE_WAIT_MS),
+                    ReadFail::Expired => (Refusal::ReadExpired, READ_QUEUE_WAIT_MS),
+                    ReadFail::Io(why) => {
+                        warn!(self.log, "disk read failed"; "group" => self.group.0, "error" => why);
+                        (Refusal::ReadFailed, env.cfg.tune.admission_budget_ms)
+                    }
+                };
+                let retry = admission::retry(retry_ms);
+                match purpose {
+                    ReadFor::Prepare(w) => {
+                        self.stats.refused.add(refusal);
+                        self.finish(w, error_reply::<E>(retry), sink);
+                    }
+                    ReadFor::Query(c, _, then) => {
+                        E::read_dropped(env.cache, self.group, then);
+                        self.stats.refused.add(refusal);
+                        sink.replies.push((c, error_reply::<E>(retry)));
+                    }
+                    ReadFor::Fill(then) => E::read_dropped(env.cache, self.group, then),
+                    ReadFor::Repair => self.repairs = self.repairs.saturating_sub(1),
+                    // The next tick asks again.
+                    ReadFor::Timer(timer) => {
+                        self.timers.remove(&timer);
+                    }
+                    ReadFor::Delivery(stream, _) => {
+                        let applied = self.state.inbound_applied(stream);
+                        if let Some((to, applied)) = self.inbound.read_failed(stream, applied) {
+                            // Load: the whole stream waits. Silence
+                            // made the source time out and move away from
+                            // a healthy leader; `Resume` would resend at
+                            // once into the same full queue.
+                            let msg = if matches!(refusal, Refusal::ReadQueue | Refusal::ReadExpired) {
+                                PeerMsg::Paused { stream, ms: outbox::LOAD_PAUSE_MS }
+                            } else {
+                                PeerMsg::Resume { stream, applied }
+                            };
+                            sink.peer.push((to, msg));
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        match purpose {
+            ReadFor::Prepare(w) => {
+                let p = self.state.prepare_continue(cont, data);
+                self.prepared(p, w, Round::Later, raw, env, sink);
+            }
+            ReadFor::Query(c, cost, then) => {
+                let q = self.state.query_continue(cont, data);
+                self.queried(q, c, cost, then, raw, env, sink);
+            }
+            ReadFor::Fill(then) => {
+                let q = self.state.query_continue(cont, data);
+                self.fill_queried(q, then, raw, env, sink);
+            }
+            ReadFor::Repair => {
+                self.repairs = self.repairs.saturating_sub(1);
+                let p = self.state.due_continue(cont, data);
+                self.repaired(p, raw, env, sink);
+            }
+            ReadFor::Timer(timer) => {
+                let p = self.state.due_continue(cont, data);
+                self.timer_step(timer, p, raw, env, sink);
+            }
+            ReadFor::Delivery(stream, seq) => {
+                let prep = outbox::from_prepared(self.state.prepare_delivery_continue(cont, data));
+                let mut acts = std::mem::take(&mut self.in_acts);
+                self.inbound.resolved(stream, seq, prep, &self.state, &mut acts);
+                self.in_actions(&mut acts, Some((stream, seq)), raw, env, sink);
+                self.in_acts = acts;
+            }
+        }
+    }
+
+    // ----- delivery streams ---------------------------------------------
+
+    /// A delivery-stream frame for a stream this group is the source or the
+    /// destination of.
+    pub fn on_peer(&mut self, from: NodeId, msg: PeerFrame<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving {
+            // Not loaded yet: the source resends after its timeout.
+            self.unserved_frames = self.unserved_frames.saturating_add(1);
+            return;
+        }
+        match msg {
+            PeerMsg::Deliveries { stream, acked, entries } => self.on_deliveries(from, stream, acked, entries, raw, env, sink),
+            PeerMsg::Ack { stream, applied, bounced, moved } => {
+                if let Some(cmd) = self.outbox.on_ack(stream, applied, bounced, moved) {
+                    self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                }
+                self.pump(env, sink);
+            }
+            PeerMsg::NotHere { stream } => {
+                self.outbox.on_not_here(stream, sink.now);
+                // Only a refusal by the member we target moves the target,
+                // once (see `Routing::rotate_from`).
+                env.routing.rotate_from(stream.dst_group, from);
+            }
+            PeerMsg::Paused { stream, ms } => {
+                // The leader is right but busy: same member later.
+                self.outbox.on_paused(stream, ms, sink.now);
+            }
+            PeerMsg::Resume { stream, applied } => {
+                self.outbox.on_resume(stream, applied);
+                self.pump(env, sink);
+            }
+            PeerMsg::DrainQuery { unit, asker, .. } => {
+                let drained = self.state.drained(unit);
+                sink.peer.push((from, PeerMsg::Drained { asker, unit, drained }));
+            }
+            PeerMsg::Drained { unit, drained, .. } => {
+                self.drain_asked.retain(|(u, _, _)| *u != unit);
+                if drained && !self.drained.contains(&unit) {
+                    self.drained.push(unit);
+                    self.requeue_now = true;
+                }
+            }
+            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_deliveries(
+        &mut self,
+        from: NodeId,
+        stream: StreamKey,
+        acked: StreamSeq,
+        entries: Vec<StreamEntry<<E as Engine>::Item>>,
+        raw: &mut Raw,
+        env: &mut Env<'_, E>,
+        sink: &mut Sink<E>,
+    ) {
+        // Keys and vshards not served here are the state's to bounce; a
+        // stream into another group is a routing mistake of the source.
+        if stream.dst_dc != env.routing.my_dc() || stream.dst_group != self.group {
+            sink.peer.push((from, PeerMsg::NotHere { stream }));
+            return;
+        }
+        let mut acts = std::mem::take(&mut self.in_acts);
+        self.inbound.set_hold(admission::hold_background(&self.load(env)));
+        self.inbound.on_deliveries(stream, acked, entries, from, &self.state, &mut acts);
+        self.in_actions(&mut acts, None, raw, env, sink);
+        self.in_acts = acts;
+    }
+
+    /// Carry out `acts`, leaving it empty (callers take `in_acts` and put it
+    /// back; a nested call, for a read that finished at once, uses a new
+    /// one). `resolving`: the delivery entry whose read just finished; a
+    /// read for it again is a later round.
+    fn in_actions(
+        &mut self,
+        acts: &mut Vec<InAction<State<E>>>,
+        resolving: Option<(StreamKey, StreamSeq)>,
+        raw: &mut Raw,
+        env: &mut Env<'_, E>,
+        sink: &mut Sink<E>,
+    ) {
+        for a in acts.drain(..) {
+            match a {
+                InAction::Propose { stream, seq, cmd } => {
+                    self.stats.delivers += 1;
+                    self.stats.delivered += cmd.delivery().map_or(1, |d| d.count());
+                    self.propose(cmd, Waiter::Deliver { stream, seq }, raw, env, sink)
+                }
+                // Always sent: a duplicate's re-ack replaces an ack the
+                // source may have lost. The state's mark and bounced
+                // entries, not the action's: they are what was consumed.
+                InAction::Ack { to, stream, .. } => {
+                    let (applied, bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
+                    let moved = self.state.moved_units(&bounced);
+                    sink.peer.push((to, PeerMsg::Ack { stream, applied, bounced, moved }));
+                }
+                InAction::Resume { to, stream, applied } => sink.peer.push((to, PeerMsg::Resume { stream, applied })),
+                InAction::NotHere { to, stream } => sink.peer.push((to, PeerMsg::NotHere { stream })),
+                InAction::Paused { to, stream, ms } => sink.peer.push((to, PeerMsg::Paused { stream, ms })),
+                InAction::Read { stream, seq, reads, cont } => {
+                    self.stats.delivery_reads += reads.len() as u64;
+                    let round = if resolving == Some((stream, seq)) { Round::Later } else { Round::First };
+                    if let Some(done) = self.writes.start(reads, cont, ReadFor::Delivery(stream, seq), round, &self.writer, env.disk, sink) {
+                        self.read_done(done, raw, env, sink);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send outbox entries the windows allow.
+    fn pump(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving || !self.outbox.has_ready() {
+            return;
+        }
+        for (stream, entries) in self.outbox.pump(&self.state, sink.now) {
+            self.send_frame(stream, entries, env, sink);
+        }
+        for (stream, from, read) in self.outbox.take_reads() {
+            if let Some(done) = self.spill_reads.start(vec![read], (), (stream, from), Round::First, &self.writer, env.disk, sink) {
+                self.spill_done(done, env, sink);
+            }
+        }
+        if self.outbox.has_ready() {
+            sink.wake = true;
+        }
+    }
+
+    fn send_frame(&mut self, stream: StreamKey, entries: Vec<StreamEntry<<E as Engine>::Item>>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        // The destination group's members: engines of other
+        // DCs are reached by node id like local ones.
+        let target = env.routing.target(stream.dst_group);
+        self.outbox.sent_to(stream, target);
+        // No route yet: the resend timer retries once the members are
+        // known.
+        if let Some(to) = target {
+            let acked = self.state.outbox_acked(stream);
+            sink.peer.push((to, PeerMsg::Deliveries { stream, acked, entries }));
+        }
+    }
+
+    /// A read of a spilled outbox record finished: send what it holds.
+    fn spill_done(&mut self, done: ReadDone<(StreamKey, StreamSeq), ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let ReadDone { purpose: (stream, from), result, .. } = done;
+        let bytes = match result {
+            Ok(mut data) => data.pop(),
+            // The outbox reads again later either way.
+            Err(ReadFail::Busy | ReadFail::Expired) => None,
+            Err(ReadFail::Io(why)) => {
+                warn!(self.log, "outbox read failed"; "group" => self.group.0, "error" => why);
+                None
+            }
+        };
+        if let Some(entries) = self.outbox.on_spill_read(stream, from, bytes.as_deref(), &self.state, sink.now) {
+            self.send_frame(stream, entries, env, sink);
+        }
+        if let Some(b) = bytes {
+            plinth_core::buf::recycle(b);
+        }
+        if self.outbox.has_ready() {
+            sink.wake = true;
+        }
+    }
+
+    // ----- timers -------------------------------------------------------
+
+    /// Periodic leader work (every Raft tick). `trim_due` is true about
+    /// once per second.
+    pub fn tick(&mut self, raw: &mut Raw, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.retry_fetches(sink);
+        self.writer.retry_opens(sink);
+        self.prepares.retry_opens(&self.writer, env.disk, sink);
+        self.writes.retry_opens(&self.writer, env.disk, sink);
+        self.spill_reads.retry_opens(&self.writer, env.disk, sink);
+        if self.phase != Phase::Serving {
+            return;
+        }
+        // A batch unapplied for a whole interval is a stall: the write
+        // gate must not read the missing completions as no queue.
+        if let Some(p) = self.pending.oldest() {
+            env.gate.unapplied(p.at, sink.now);
+        }
+        self.expire_rounds(raw, env, sink);
+        for (stream, to) in self.outbox.tick(sink.now, &self.state) {
+            if let Some(to) = to {
+                env.routing.rotate_from(stream.dst_group, to);
+            }
+        }
+        self.inbound_tick(raw, env, sink);
+        if trim_due || self.requeue_now {
+            self.requeue(trim_due, raw, env, sink);
+        }
+        if trim_due {
+            self.forget_streams(raw, env, sink);
+        }
+        self.fire_timers(raw, env, sink);
+        self.repair(raw, env, sink);
+        self.maybe_snapshot(raw, env, sink);
+        self.slices(raw, env, sink);
+        if trim_due {
+            self.trim_check(raw, env, sink);
+            self.send_index_merges(sink);
+        }
+        // A bounded slice per tick (it goes round), not every stream at once.
+        self.inbound.forget_idle();
+        self.kick_writer(raw, env, sink);
+        self.pump(env, sink);
+    }
+
+    /// Inbound work the tick retries: proposals held under load
+    /// once the load is gone, and the `Resume`s of failed proposals.
+    fn inbound_tick(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut acts = std::mem::take(&mut self.in_acts);
+        self.inbound.set_hold(admission::hold_background(&self.load(env)));
+        self.inbound.release(&self.state, &mut acts);
+        self.inbound.tick_resumes(&self.state, &mut acts);
+        self.in_actions(&mut acts, None, raw, env, sink);
+        self.in_acts = acts;
+    }
+
+    /// Send held entries on: propose a `Requeue` for every held
+    /// key whose group the map names now, or whose source unit its old
+    /// group said is drained. `ask`: also ask the old groups of the held
+    /// source units whether they are drained (once a second).
+    fn requeue(&mut self, ask: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.requeue_now = false;
+        let routing = &env.routing;
+        let drained = std::mem::take(&mut self.drained);
+        if let Some(cmd) = self.state.requeue_due(|dc, v| routing.group_in(dc, v), &drained, REQUEUE_KEYS_MAX) {
+            self.propose(cmd, Waiter::Nobody, raw, env, sink);
+        }
+        if !ask {
+            return;
+        }
+        for (_, group, node) in self.drain_asked.drain(..) {
+            env.routing.rotate_from(group, node);
+        }
+        for (key, from) in self.state.held_keys() {
+            let (plinth_core::cmd::HeldKey::Src(unit), Some(group)) = (key, from) else { continue };
+            if let Some(to) = env.routing.target(group) {
+                sink.peer.push((to, PeerMsg::DrainQuery { group, unit, asker: self.group }));
+                self.drain_asked.push((unit, group, to));
+            }
+        }
+    }
+
+    /// Forget the inbound marks of source groups no map has listed for
+    /// `FORGET_STREAMS_AFTER_MS`. Absence is timed by this
+    /// leader: a new leader starts the wait again (only later, never
+    /// sooner). A DC whose map is not known forgets nothing.
+    fn forget_streams(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let sources = self.state.inbound_groups();
+        let mut gone = Vec::new();
+        let now = sink.now;
+        for (dc, g) in &sources {
+            // The node keeps each DC's group list as its map changes.
+            let Some(listed) = env.routing.groups_in(*dc) else { continue };
+            if listed.contains(g) {
+                self.absent.remove(&(*dc, *g));
+                continue;
+            }
+            let since = *self.absent.entry((*dc, *g)).or_insert(now);
+            if now.since(since) >= FORGET_STREAMS_AFTER_MS.saturating_mul(1_000_000) {
+                gone.push((*dc, *g));
+            }
+        }
+        // Entries of groups no longer kept go too.
+        self.absent.retain(|k, _| sources.binary_search(k).is_ok());
+        if !gone.is_empty() {
+            for k in &gone {
+                self.absent.remove(k);
+            }
+            let cmd = E::Cmd::from(CoreCmd::ForgetStreams(plinth_core::cmd::ForgetStreams { groups: gone }));
+            self.propose(cmd, Waiter::Nobody, raw, env, sink);
+        }
+    }
+
+    /// Hand the helper the reindex jobs that are due, if none is in flight
+    /// (`FromEngine::IndexRuns`): per key, its
+    /// block and slice runs, cut before the first run our writer has not
+    /// written yet. `gen`, the applied index, orders the output files;
+    /// `limits` bound the block's head and pages; `drain` names the
+    /// draining files whose pages the jobs' blocks move out (computed after
+    /// the cut, from the keys actually sent); `carry` the keys whose runs
+    /// are carried, not folded. The answer is `Admin::IndexMerge`.
+    fn send_index_merges(&mut self, sink: &mut Sink<E>) {
+        if !self.merges.free(sink.now) {
+            return;
+        }
+        let now = self.batcher.stamp(sink.wall_ms);
+        // One lookup per segment, not per run: a job's runs share a few.
+        let (group, writer) = (self.group, &self.writer);
+        let mut seen: Option<(LogIndex, Option<u64>)> = None;
+        let mut written = |seg: LogIndex| match seen {
+            Some((s, w)) if s == seg => w,
+            _ => {
+                let w = writer.warm_written(seg);
+                seen = Some((seg, w));
+                w
+            }
+        };
+        let ColdJobs { jobs, drain, carry } = self.state.cold_jobs_due(MERGE_JOB_KEYS, now, |runs| cut_unwritten(group, runs, &mut written));
+        if jobs.is_empty() {
+            return;
+        }
+        self.merges.sent(sink.now, jobs.len());
+        let (gen, limits) = (self.state.applied(), self.state.block_limits());
+        sink.helper.push(FromEngine::IndexRuns { group: self.group, gen, limits, drain, jobs, carry });
+    }
+
+    fn retry_fetches(&mut self, sink: &mut Sink<E>) {
+        if let LoadStep::Retry(at) = self.load {
+            if sink.now >= at {
+                let token = sink.token(tag::SNAPSHOT, self.group);
+                sink.out.push(Output::List { token, path: files::snap_dir(self.group) });
+                self.load = LoadStep::Listing(token.seq);
+            }
+        }
+        if let Some(st) = &mut self.staging {
+            if let StageStep::Retry(at) = st.step {
+                if sink.now >= at {
+                    let request = sink.fetch(self.group, Uploaded::Export { unit: st.unit }, Some(st.object.clone()));
+                    st.step = StageStep::Fetching(request);
+                }
+            }
+        }
+    }
+
+    fn expire_rounds(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        // raft drops a ReadIndex silently in some cases (leadership
+        // changing); a round older than an election timeout will not come.
+        let limit_ns = env.cfg.tune.election_ms.saturating_mul(1_000_000);
+        while let Some(r) = self.reads.expire_oldest(sink.now, limit_ns) {
+            self.stats.refused.add_n(Refusal::RoundExpired, r.reqs.len() as u64);
+            for (c, _) in r.reqs {
+                sink.replies.push((c, error_reply::<E>(admission::retry(env.cfg.tune.admission_budget_ms))));
+            }
+        }
+        // Rounds start at the end of each turn (`Group::step`); this one
+        // only backs that up.
+        self.start_round(raw, sink);
+        self.keep_lease(raw, sink);
+    }
+
+    /// Fire the engine's due timers (`Pace::Tick`), kind by kind in the engine's
+    /// order: each timer's step proposed, or its reads started, one step
+    /// per timer at a time (`timers`). A step whose reads would not start
+    /// at once is left for the next tick. Nothing is prepared while the
+    /// pipeline or memory is at its limit, checked before each kind:
+    /// one kind's proposals may fill the pipeline. Apply fires a timer
+    /// once, so a repeat (a new leader) is a no-op.
+    fn fire_timers(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let now = self.batcher.stamp(sink.wall_ms);
+        for nth in 0.. {
+            if admission::hold_background(&self.load(env)) {
+                return;
+            }
+            // No allocation when nothing is due.
+            let mut due = Vec::new();
+            let timers = &self.timers;
+            if !self.state.due(Pace::Tick, nth, now, |t| timers.contains(&t), &mut due) {
+                return;
+            }
+            #[cfg(any(test, feature = "testkit"))]
+            {
+                self.timer_steps += due.len();
+            }
+            for Due { timer, step } in due {
+                if let Prepared::NeedRead { reads, .. } = &step {
+                    if !env.disk.slots.free_now(reads.len()) {
+                        continue;
+                    }
+                }
+                if self.timers.insert(timer) {
+                    self.timer_step(timer, step, raw, env, sink);
+                }
+            }
+        }
+    }
+
+    /// Timers in flight (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn timers_len(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Timer steps the engine has prepared for this leader (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn timer_steps(&self) -> usize {
+        self.timer_steps
+    }
+
+    /// Count `bytes` more (or, negative, fewer) as proposed and not applied
+    /// (tests: the pipeline's hold at its limit).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn add_unapplied(&mut self, bytes: isize) {
+        self.unapplied_bytes = self.unapplied_bytes.saturating_add_signed(bytes);
+    }
+
+    /// The group's state (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn state(&self) -> &State<E> {
+        &self.state
+    }
+
+    /// A timer's next step: propose (its destinations' groups filled in),
+    /// nothing to do, or its reads.
+    fn timer_step(&mut self, timer: TimerId, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match p {
+            Prepared::Command(mut cmd) => {
+                fill_groups(&self.state, &mut cmd, env.routing);
+                self.propose(cmd, Waiter::Timer(timer), raw, env, sink);
+            }
+            Prepared::Reply(_) => {
+                self.timers.remove(&timer);
+            }
+            Prepared::NeedRead { reads, cont } => {
+                if let Some(done) = self.prepares.start(reads, cont, ReadFor::Timer(timer), Round::First, &self.writer, env.disk, sink) {
+                    self.read_done(done, raw, env, sink);
+                }
+            }
+        }
+    }
+
+    /// The engine's optional repairs (`Pace::Pass`). Optional work, like a cache fill:
+    /// one pass every `REPAIR_EVERY_MS` once the last pass's reads are
+    /// done, bounded per pass by the engine, and a repair whose reads would
+    /// not start at once is left for the next pass. A repeated proposal is
+    /// a no-op at apply.
+    fn repair(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.repairs > 0 || sink.now < self.next_repair {
+            return;
+        }
+        self.next_repair = sink.now.plus_ms(REPAIR_EVERY_MS);
+        let now = self.batcher.stamp(sink.wall_ms);
+        for nth in 0.. {
+            let mut due = Vec::new();
+            if !self.state.due(Pace::Pass, nth, now, |_| false, &mut due) {
+                return;
+            }
+            for Due { step, .. } in due {
+                if let Prepared::NeedRead { reads, .. } = &step {
+                    if !env.disk.slots.free_now(reads.len()) {
+                        continue;
+                    }
+                }
+                self.repaired(step, raw, env, sink);
+            }
+        }
+    }
+
+    /// A repair's next step: propose (its destinations' groups filled in),
+    /// nothing to do, or its reads (a later round queues like a fill's:
+    /// behind every waiting client).
+    fn repaired(&mut self, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match p {
+            Prepared::Command(mut cmd) => {
+                fill_groups(&self.state, &mut cmd, env.routing);
+                self.propose(cmd, Waiter::Nobody, raw, env, sink);
+            }
+            Prepared::Reply(_) => {}
+            Prepared::NeedRead { reads, cont } => {
+                self.repairs += 1;
+                if let Some(done) = self.prepares.start(reads, cont, ReadFor::Repair, Round::First, &self.writer, env.disk, sink) {
+                    self.read_done(done, raw, env, sink);
+                }
+            }
+        }
+    }
+
+    /// The slice timer: every `SLICE_CHECK_MS`, propose the
+    /// config's group settings if they changed, else the due
+    /// `Slice`, one at a time. While a snapshot is wanted the slice
+    /// closes the open segment; with nothing open the snapshot begins now.
+    fn slices(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.slice_inflight || sink.now < self.next_slice_check {
+            return;
+        }
+        self.next_slice_check = sink.now.plus_ms(SLICE_CHECK_MS);
+        // The config's group settings reach `apply` only through the log
+        //: proposed on the first tick after this leader starts
+        // and again whenever they differ. Shares the slice's one slot.
+        if let Some(cmd) = self.state.tune_change() {
+            self.slice_inflight = true;
+            self.propose(cmd, Waiter::Slice { snapshot: false }, raw, env, sink);
+            return;
+        }
+        let now = self.batcher.stamp(sink.wall_ms);
+        let due = self.state.due_slice(now);
+        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now);
+        let cmd = match (due, snapshot) {
+            (Some(_), true) => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
+            (None, true) if self.state.segment_open() => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
+            (None, true) => {
+                self.begin_snapshot(sink);
+                return;
+            }
+            (Some(cmd), false) => cmd,
+            (None, false) => return,
+        };
+        self.slice_inflight = true;
+        self.propose(cmd, Waiter::Slice { snapshot }, raw, env, sink);
+    }
+
+    /// Begin the wanted snapshot now if no segment is open (else the next
+    /// slice closes it and this runs again).
+    fn begin_snapshot(&mut self, sink: &mut Sink<E>) {
+        if self.snapshot_held(sink.now) {
+            // `slices` asks again once the base is done.
+            return;
+        }
+        if self.snapshot_whole {
+            self.state.snapshot_whole();
+        }
+        match self.state.snapshot_begin() {
+            Ok(()) => {
+                self.snapshot_wanted = false;
+                self.last_snapshot_at = sink.now;
+                // The side part first: no snapshot file without it.
+                let (index, time) = self.state.side_begin();
+                self.writer.push_side(index, time);
+                self.writer.push_snapshot(self.state.applied(), self.snapshot_whole);
+            }
+            // Still open (a `Freeze` or a closing slice was refused): the
+            // timer proposes another closing slice.
+            Err(why) => warn!(self.log, "snapshot not begun"; "group" => self.group.0, "why" => why),
+        }
+    }
+
+    /// While a live move's base is open (at most `PRECOPY_HOLD_MS`), no
+    /// snapshot starts (item 38): one that started after the base began and
+    /// completed would forget the changes the delta must carry. Snapshots
+    /// already running go on (their marks still count).
+    pub(crate) fn snapshot_held(&self, now: Mono) -> bool {
+        self.precopy.as_ref().is_some_and(|p| now.since(p.at) < PRECOPY_HOLD_MS.saturating_mul(1_000_000))
+    }
+
+    /// The index the base `base` of `unit` began at, if this leader
+    /// exported that base and still holds its changes.
+    fn precopy_base(&self, unit: MoveUnit, base: &ObjectRef, now: Mono) -> Option<LogIndex> {
+        let p = self.precopy.as_ref()?;
+        let ours = p.unit == unit && p.file == Some((base.crc, base.len));
+        (ours && self.snapshot_held(now)).then_some(p.index)
+    }
+
+    /// Want a snapshot when one is due. It is a delta (keys changed since
+    /// the previous one) only if that previous one is this leader's and
+    /// verified in the stores; otherwise it is whole. So a stored chain
+    /// never has a gap: a delta's predecessor is always stored, and a new
+    /// leader (whose restored chain may hold files never uploaded) starts
+    /// with a whole file. While this leadership's previous snapshot is
+    /// still uploading, the due one waits for it (at most
+    /// `SNAPSHOT_VERIFY_WAIT_MS`), so lagging uploads never turn every
+    /// snapshot whole.
+    fn maybe_snapshot(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let due = match self.snapshot_retry {
+            Some((at, _)) => sink.now >= at,
+            None => sink.now.since(self.last_snapshot_at) >= env.cfg.tune.snapshot_interval_ms.saturating_mul(1_000_000),
+        };
+        if due && !self.snapshot_wanted && !self.writer.has_snapshot() && self.state.applied() > self.last_snapshot_index {
+            let backup = crate::group::learner_match(raw).is_some();
+            let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
+            // Our own previous snapshot still uploading: its delta follows
+            // once it is stored, rather than a whole one now.
+            let wait = SNAPSHOT_VERIFY_WAIT_MS.saturating_mul(1_000_000);
+            if !verified && self.own_snapshot_at.is_some_and(|at| sink.now.since(at) < wait) {
+                return;
+            }
+            self.snapshot_whole = !verified;
+            self.snapshot_wanted = true;
+        }
+    }
+
+    fn trim_check(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let learners = crate::group::learner_match(raw);
+        let Some(snapshot) = self.trim.safe_snapshot(env.cfg.dc, learners.is_some()) else { return };
+        let now = self.batcher.stamp(sink.wall_ms);
+        let cap = now.minus_ms(env.cfg.tune.cursor_cap_ms);
+        let mut floor: Option<LogIndex> = None;
+        for c in self.state.cursors() {
+            if c.invalid {
+                // Its consumer restarts from a snapshot; it holds nothing back.
+                continue;
+            }
+            let (name, index) = (c.name, c.index);
+            if c.advanced_at < cap && index < snapshot && !self.invalidating.contains(&name) {
+                warn!(self.log, "invalidating stuck cursor"; "group" => self.group.0, "cursor" => &name);
+                self.invalidating.insert(name.clone());
+                let cmd = E::Cmd::from(CoreCmd::Cursor(CursorCmd::Invalidate { name: name.clone() }));
+                self.propose(cmd, Waiter::Invalidate(name), raw, env, sink);
+            }
+            floor = Some(floor.map_or(index, |f| f.min(index)));
+        }
+        let first = LogIndex(raw.store().first_index().unwrap_or(1));
+        let Some(below) = trim_point(snapshot, learners, floor, first, self.trim.proposed_below()) else { return };
+        let Ok(snapshot_term) = raw.raft.raft_log.term(snapshot.0) else { return };
+        let data = to_bytes(&EntryData::<E::Cmd>::Trim { below, snapshot_index: snapshot, snapshot_term });
+        if raw.propose(Vec::new(), data).is_ok() {
+            self.trim.proposed(below);
+        }
+    }
+
+    // ----- files --------------------------------------------------------
+
+    /// A file-IO completion with a group token. Returns false if not ours.
+    pub fn on_io(&mut self, input: Input, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        let seq = match &input {
+            Input::Opened { token, .. }
+            | Input::Written { token, .. }
+            | Input::Synced { token, .. }
+            | Input::Read { token, .. }
+            | Input::Listed { token, .. }
+            | Input::Done { token, .. } => token.seq,
+            _ => return false,
+        };
+        if let LoadStep::Listing(s) = self.load {
+            if s == seq {
+                if let Input::Listed { result, .. } = input {
+                    self.on_listed(result, raw, env, sink);
+                }
+                return true;
+            }
+        }
+        if self.sweep.as_ref().is_some_and(|sw| sw.owns(seq)) {
+            self.on_sweep(input, sink);
+            return true;
+        }
+        if let LoadStep::Keeping { token, .. } = self.load {
+            if token == seq {
+                if let Input::Done { result, .. } = input {
+                    self.on_base_kept(result, env, sink);
+                }
+                return true;
+            }
+        }
+        if let LoadStep::Feeding(feed, ..) = &mut self.load {
+            if feed.owns(seq) {
+                let ev = match input {
+                    Input::Opened { result, .. } => feed.on_opened(result, sink),
+                    Input::Read { result, .. } => feed.on_read(result, sink),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    self.on_feed_event(ev, env, sink);
+                }
+                return true;
+            }
+        }
+        if let Some(Staging { step: StageStep::Feeding(feed), .. }) = &mut self.staging {
+            if feed.owns(seq) {
+                let ev = match input {
+                    Input::Opened { result, .. } => feed.on_opened(result, sink),
+                    Input::Read { result, .. } => feed.on_read(result, sink),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    self.on_stage_event(ev, raw, env, sink);
+                }
+                return true;
+            }
+        }
+        if self.prepares.owns(seq) {
+            let done = match input {
+                Input::Opened { result, .. } => self.prepares.on_opened(seq, result, env.disk, sink),
+                Input::Read { result, .. } => self.prepares.on_read(seq, result, env.disk, sink).into_iter().collect(),
+                _ => Vec::new(),
+            };
+            for done in done {
+                self.read_done(done, raw, env, sink);
+            }
+            return true;
+        }
+        if self.writes.owns(seq) {
+            let done = match input {
+                Input::Opened { result, .. } => self.writes.on_opened(seq, result, env.disk, sink),
+                Input::Read { result, .. } => self.writes.on_read(seq, result, env.disk, sink).into_iter().collect(),
+                _ => Vec::new(),
+            };
+            for done in done {
+                self.read_done(done, raw, env, sink);
+            }
+            return true;
+        }
+        if self.spill_reads.owns(seq) {
+            let done = match input {
+                Input::Opened { result, .. } => self.spill_reads.on_opened(seq, result, env.disk, sink),
+                Input::Read { result, .. } => self.spill_reads.on_read(seq, result, env.disk, sink).into_iter().collect(),
+                _ => Vec::new(),
+            };
+            for done in done {
+                self.spill_done(done, env, sink);
+            }
+            return true;
+        }
+        if self.writer.owns(seq) {
+            let res = match input {
+                Input::Opened { result: Err(e), .. } if self.writer.retry_open(seq, &e, env.disk, sink) => None,
+                Input::Opened { result, .. } => self.writer.on_opened(seq, result, &mut self.state, sink),
+                Input::Written { result, .. } => self.writer.on_written(seq, result, &mut self.state, sink),
+                Input::Synced { result, .. } => self.writer.on_synced(seq, result, sink),
+                Input::Done { result, .. } => self.writer.on_done(seq, result, sink),
+                _ => None,
+            };
+            if let Some(res) = res {
+                self.write_result(res, raw, env, sink);
+                self.kick_writer(raw, env, sink);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Start the writer's next job; an append that fails at once is
+    /// handled like any failed write.
+    fn kick_writer(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        // Each failed start drops its job, so this ends.
+        while let Some(res) = self.writer.kick(&mut self.state, sink) {
+            self.write_result(res, raw, env, sink);
+        }
+    }
+
+    /// A write finished: reads parked behind its file open now (once no
+    /// other write to it is queued), or fail with it.
+    fn write_result(&mut self, res: Result<Written, WriteFailed>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let (failed, spill_failed) = match &res {
+            Ok(w) if self.writer.writing(&w.path) => (Vec::new(), Vec::new()),
+            Ok(w) => {
+                self.prepares.on_file_written(&w.path, env.disk, sink);
+                self.writes.on_file_written(&w.path, env.disk, sink);
+                self.spill_reads.on_file_written(&w.path, env.disk, sink);
+                (Vec::new(), Vec::new())
+            }
+            Err(f) => {
+                let mut failed = self.prepares.on_file_failed(&f.path, &f.why, env.disk);
+                failed.extend(self.writes.on_file_failed(&f.path, &f.why, env.disk));
+                (failed, self.spill_reads.on_file_failed(&f.path, &f.why, env.disk))
+            }
+        };
+        self.file_written(res, sink);
+        for done in failed {
+            self.read_done(done, raw, env, sink);
+        }
+        for done in spill_failed {
+            self.spill_done(done, env, sink);
+        }
+    }
+
+    fn file_written(&mut self, res: Result<Written, WriteFailed>, sink: &mut Sink<E>) {
+        match res {
+            // An append that leaves the segment open: nothing to upload yet.
+            Ok(w) if !w.closed => {}
+            Ok(w) => {
+                let object = match &w.kind {
+                    WriteKind::Snapshot => {
+                        self.state.snapshot_done(w.index);
+                        if self.trim.wrote_snapshot(w.index) {
+                            self.trim_tracker_full();
+                        }
+                        self.last_snapshot_index = w.index;
+                        self.own_snapshot_at = Some(sink.now);
+                        self.snapshot_retry = None;
+                        Uploaded::Snapshot { index: w.index }
+                    }
+                    WriteKind::Side(time) => {
+                        if self.trim.wrote_side(w.index) {
+                            self.trim_tracker_full();
+                        }
+                        Uploaded::Side { index: w.index, time: *time }
+                    }
+                    WriteKind::Warm(i) => Uploaded::Warm { index: *i },
+                    WriteKind::Export { unit, admin } => {
+                        match admin {
+                            // The base is out: its delta may be asked for.
+                            Admin::ExportLive { base: None, .. } => {
+                                if let Some(p) = self.precopy.as_mut().filter(|p| p.unit == *unit) {
+                                    p.file = Some((w.crc, w.len));
+                                }
+                            }
+                            // The move's last export: snapshots go on.
+                            Admin::ExportLive { base: Some(_), .. } => self.precopy = None,
+                            _ => {}
+                        }
+                        sink.admin_done(admin.clone(), Ok(()));
+                        for a in std::mem::take(&mut self.export_also) {
+                            sink.admin_done(a, Ok(()));
+                        }
+                        Uploaded::Export { unit: *unit }
+                    }
+                };
+                sink.helper.push(FromEngine::Upload { group: self.group, object, path: w.path, len: w.len, crc: w.crc });
+            }
+            Err(f) => match f.kind {
+                // The slice already left RAM: without the segment this
+                // leader cannot serve those entries. A new leader rebuilds
+                // it by replaying the log.
+                WriteKind::Warm(i) => sink.fail(format!("group {}: writing warm segment {} failed: {}", self.group.0, i.0, f.why)),
+                // Every key the snapshot covered, written into the failed
+                // file or not, goes into the next one (`snapshot_abort`),
+                // so the delta chain has no hole. Retried after a backoff:
+                // a full disk is a fault the engine survives.
+                // The snapshot queued after it goes too: a snapshot file
+                // never exists without its part.
+                WriteKind::Snapshot | WriteKind::Side(_) => {
+                    self.writer.drop_queued_snapshot();
+                    self.state.snapshot_abort();
+                    let wait = self.snapshot_retry.map_or(SNAPSHOT_RETRY_MS, |(_, w)| w.saturating_mul(2)).min(SNAPSHOT_RETRY_MAX_MS);
+                    self.snapshot_retry = Some((sink.now.plus_ms(wait), wait));
+                    warn!(self.log, "snapshot write failed; retrying"; "group" => self.group.0, "error" => f.why, "in_ms" => wait);
+                }
+                WriteKind::Export { admin, .. } => {
+                    if matches!(admin, Admin::ExportLive { base: None, .. }) {
+                        self.precopy = None;
+                    }
+                    for a in std::mem::take(&mut self.export_also) {
+                        sink.admin_done(a, Err(f.why.clone()));
+                    }
+                    sink.admin_done(admin, Err(f.why));
+                }
+            },
+        }
+    }
+
+    /// The helper verified an upload.
+    pub fn on_verified(&mut self, object: &Uploaded, dc: DcId) {
+        self.trim.verified(object, dc);
+    }
+
+    /// A helper fetch finished. Returns false if not ours.
+    pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, covers: Option<LogIndex>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        if matches!(self.load, LoadStep::FetchingSide { request: r, .. } if r == request) {
+            let LoadStep::FetchingSide { mut files, index, chain, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return true };
+            match result {
+                Ok(part) => {
+                    files.push(part);
+                    self.start_feed(files, index, chain, env, sink);
+                }
+                Err(e) => {
+                    warn!(self.log, "side part fetch failed, retrying"; "group" => self.group.0, "index" => index.0, "error" => e);
+                    self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                }
+            }
+            return true;
+        }
+        if let LoadStep::Fetching { request: r, needed } = self.load {
+            if r == request {
+                let last = LogIndex(raw.raft.raft_log.last_index());
+                self.on_snapshot_fetched(result.and_then(|at| base_at(at, covers, needed, last)), sink);
+                return true;
+            }
+        }
+        if let Some(st) = &mut self.staging {
+            if st.step_is_fetch(request) {
+                match result {
+                    Ok(path) => {
+                        self.state.import_stage_begin(st.unit);
+                        let mut feed = FileFeed::new(self.group, vec![path]);
+                        let ev = feed.advance(sink);
+                        st.step = StageStep::Feeding(feed);
+                        if let Some(ev) = ev {
+                            self.on_stage_event(ev, raw, env, sink);
+                        }
+                    }
+                    Err(e) => self.stage_failed(e, sink),
+                }
+                return true;
+            }
+        }
+        if self.prepares.owns_fetch(request) {
+            if let Some(done) = self.prepares.on_fetched(request, result, env.disk, sink) {
+                self.read_done(done, raw, env, sink);
+            }
+            return true;
+        }
+        if self.writes.owns_fetch(request) {
+            if let Some(done) = self.writes.on_fetched(request, result, env.disk, sink) {
+                self.read_done(done, raw, env, sink);
+            }
+            return true;
+        }
+        if self.spill_reads.owns_fetch(request) {
+            if let Some(done) = self.spill_reads.on_fetched(request, result, env.disk, sink) {
+                self.spill_done(done, env, sink);
+            }
+            return true;
+        }
+        false
+    }
+
+    // ----- import staging -----------------------------------------------
+
+    fn staging_blocks_apply(&self) -> bool {
+        matches!(&self.staging, Some(Staging { then: AfterStage::Apply, .. }))
+    }
+
+    fn start_staging(&mut self, unit: MoveUnit, object: ObjectRef, then: AfterStage, sink: &mut Sink<E>) {
+        self.drop_staging(sink);
+        let request = sink.fetch(self.group, Uploaded::Export { unit }, Some(object.clone()));
+        self.staging = Some(Staging { unit, object, then, step: StageStep::Fetching(request), also: Vec::new() });
+    }
+
+    /// End a staging that is replaced before it finished: close its
+    /// file and answer its admin steps "retry later". Before, they were
+    /// never answered and the file stayed open.
+    fn drop_staging(&mut self, sink: &mut Sink<E>) {
+        let Some(st) = self.staging.take() else { return };
+        if let StageStep::Feeding(mut feed) = st.step {
+            feed.close(sink);
+        }
+        if let AfterStage::Propose(admin) = st.then {
+            for a in std::iter::once(admin).chain(st.also) {
+                sink.admin_done(a, Err("import staging replaced; retry later".into()));
+            }
+        }
+    }
+
+    fn on_stage_event(&mut self, mut ev: FeedEvent, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        loop {
+            let Some(Staging { step: StageStep::Feeding(feed), unit, .. }) = &mut self.staging else { return };
+            match ev {
+                FeedEvent::Chunk(bytes) => {
+                    if let Err(e) = self.state.import_stage_chunk(*unit, &bytes) {
+                        feed.close(sink);
+                        self.stage_failed(format!("{:?}", e), sink);
+                        return;
+                    }
+                    match feed.advance(sink) {
+                        Some(next) => ev = next,
+                        None => return,
+                    }
+                }
+                FeedEvent::Failed(why) => {
+                    feed.close(sink);
+                    self.stage_failed(why, sink);
+                    return;
+                }
+                FeedEvent::Done => {
+                    let Some(st) = self.staging.take() else { return };
+                    match self.state.import_stage_finish(st.unit, st.object.crc) {
+                        Ok(()) => match st.then {
+                            AfterStage::Propose(admin) => {
+                                for admin in std::iter::once(admin).chain(st.also) {
+                                    let Some(cmd) = import_cmd(&admin) else { continue };
+                                    self.propose(cmd.into(), Waiter::Admin(admin.clone()), raw, env, sink);
+                                }
+                            }
+                            AfterStage::Apply => sink.wake = true,
+                        },
+                        Err(e) => {
+                            self.staging = Some(st);
+                            self.stage_failed(e, sink);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn stage_failed(&mut self, why: String, sink: &mut Sink<E>) {
+        let Some(st) = self.staging.take() else { return };
+        match st.then {
+            AfterStage::Propose(admin) => {
+                for a in st.also {
+                    sink.admin_done(a, Err(why.clone()));
+                }
+                sink.admin_done(admin, Err(why));
+            }
+            AfterStage::Apply => {
+                // The log needs this object; keep trying (S3 may be back).
+                warn!(self.log, "import staging failed, retrying"; "group" => self.group.0, "error" => why);
+                let step = StageStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                self.staging = Some(Staging { unit: st.unit, object: st.object, then: AfterStage::Apply, step, also: Vec::new() });
+            }
+        }
+    }
+
+    // ----- admin --------------------------------------------------------
+
+    /// A leader-only admin step.
+    pub fn admin(&mut self, admin: Admin, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving {
+            sink.admin_done(admin, Err("leader is loading".into()));
+            return;
+        }
+        let mv = |cmd: MoveCmd| Some(E::Cmd::from(CoreCmd::Move(cmd)));
+        let cmd = match &admin {
+            Admin::Freeze { unit, epoch, .. } => mv(MoveCmd::Freeze { unit: *unit, epoch: *epoch }),
+            Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
+            Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),
+            Admin::Unfreeze { unit, epoch, .. } => mv(MoveCmd::Unfreeze { unit: *unit, epoch: *epoch }),
+            Admin::DropImport { unit, epoch, .. } => mv(MoveCmd::DropImport { unit: *unit, epoch: *epoch }),
+            // The helper merged runs we listed in `IndexRuns`; apply checks
+            // they are still the key's runs.
+            Admin::IndexMerge { merged, keys, .. } => Some(E::Cmd::from(IndexMerge { merged: merged.clone(), keys: keys.clone() })),
+            Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } => {
+                if self.writer.export_admin() == Some(&admin) && self.export_also.len() < REPEATS_MAX {
+                    // A retry of the running export: same answer when done.
+                    self.export_also.push(admin.clone());
+                } else if self.writer.has_export() {
+                    sink.admin_done(admin.clone(), Err("an export is already running".into()));
+                } else {
+                    match self.begin_export(&admin, *unit, sink.now) {
+                        Ok(()) => {
+                            self.writer.push_export(*unit, admin.clone(), files::export_path::<E>(*unit));
+                            self.kick_writer(raw, env, sink);
+                        }
+                        Err(e) => sink.admin_done(admin.clone(), Err(e)),
+                    }
+                }
+                None
+            }
+            Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } => {
+                let same = self.staging.as_ref().filter(|st| st.unit == *unit && st.object == *object);
+                if let Some(applying) = same.map(|st| matches!(st.then, AfterStage::Apply)) {
+                    if let (true, Some(cmd)) = (applying, import_cmd(&admin)) {
+                        // The log already holds this import; propose the
+                        // repeat behind it (a no-op once applied).
+                        self.propose(cmd.into(), Waiter::Admin(admin.clone()), raw, env, sink);
+                    } else if let Some(st) = self.staging.as_mut().filter(|st| st.also.len() < REPEATS_MAX) {
+                        // A retry of the import being staged.
+                        st.also.push(admin.clone());
+                    } else {
+                        sink.admin_done(admin.clone(), Err("too many repeats; retry later".into()));
+                    }
+                } else if self.staging.is_some() {
+                    sink.admin_done(admin.clone(), Err("an import is already staging".into()));
+                } else {
+                    self.start_staging(*unit, object.clone(), AfterStage::Propose(admin.clone()), sink);
+                }
+                None
+            }
+            _ => {
+                sink.admin_done(admin.clone(), Err("not a leader step".into()));
+                None
+            }
+        };
+        if let Some(cmd) = cmd {
+            self.propose(cmd, Waiter::Admin(admin), raw, env, sink);
+        }
+    }
+
+    /// Start the state's export for an `Export` or `ExportLive` step.
+    fn begin_export(&mut self, admin: &Admin, unit: MoveUnit, now: Mono) -> Result<(), String> {
+        match admin {
+            Admin::ExportLive { base: None, .. } => {
+                let index = self.state.export_base_begin(unit)?;
+                self.precopy = Some(Precopy { unit, index, file: None, at: now });
+                Ok(())
+            }
+            Admin::ExportLive { base: Some(base), .. } => match self.precopy_base(unit, base, now) {
+                Some(index) => self.state.export_delta_begin(unit, index),
+                None => Err("this leader holds no open base of that unit (exported by another leadership, or past its hold); abort the move".into()),
+            },
+            _ => self.state.export_begin(unit),
+        }
+    }
+
+    // ----- end ----------------------------------------------------------
+
+    /// Leadership is over: fail everything waiting with `NotLeader`, answer
+    /// waiting admin steps, and close files.
+    pub fn abandon(mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let err = CoreError::NotLeader { hint };
+        // Subscribers move to the next leader.
+        env.subs.ended(self.group, hint);
+        // The open batch was never proposed; pending ones were.
+        let mut waiters = self.batcher.abandon();
+        let proposed: Vec<Waiter> = self.pending.drain().flat_map(|p| p.waiters).collect();
+        // Outbox reads need no answer: the next leader sends from its state.
+        self.spill_reads.cancel_all(env.disk, sink);
+        if let Some(sw) = self.sweep.take() {
+            sw.cancel(sink);
+        }
+        let mut cancelled = self.prepares.cancel_all(env.disk, sink);
+        cancelled.extend(self.writes.cancel_all(env.disk, sink));
+        for purpose in cancelled {
+            match purpose {
+                ReadFor::Prepare(w) => waiters.push(w),
+                ReadFor::Query(c, ..) => sink.replies.push((c, error_reply::<E>(err.clone()))),
+                // The group's cache entries and fills are dropped with it.
+                ReadFor::Fill(..) => {}
+                ReadFor::Delivery(..) => {}
+                ReadFor::Repair => {}
+                ReadFor::Timer(_) => {}
+            }
+        }
+        for c in self.reads.drain_all() {
+            sink.replies.push((c, error_reply::<E>(err.clone())));
+        }
+        for w in waiters {
+            match w {
+                Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, error_reply::<E>(err.clone()))),
+                Waiter::Admin(a) => sink.admin_done(a, Err("leadership lost before it was proposed".into())),
+                _ => {}
+            }
+        }
+        for w in proposed {
+            match w {
+                Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, error_reply::<E>(err.clone()))),
+                Waiter::Admin(a) => sink.admin_unknown(a),
+                _ => {}
+            }
+        }
+        for a in self.writer.cancel_all(sink).into_iter().chain(std::mem::take(&mut self.export_also)) {
+            sink.admin_done(a, Err("leadership lost".into()));
+        }
+        if let Some(mut st) = self.staging.take() {
+            if let StageStep::Feeding(feed) = &mut st.step {
+                feed.close(sink);
+            }
+            if let AfterStage::Propose(a) = st.then {
+                sink.admin_done(a, Err("leadership lost".into()));
+            }
+            for a in st.also {
+                sink.admin_done(a, Err("leadership lost".into()));
+            }
+        }
+        if let LoadStep::Feeding(feed, ..) = &mut self.load {
+            feed.close(sink);
+        }
+    }
+}
+
+impl Staging {
+    fn step_is_fetch(&self, request: u64) -> bool {
+        matches!(self.step, StageStep::Fetching(r) if r == request)
+    }
+}
+
+/// The group's reindex job (one in flight per group):
+/// when it was handed to the helper. Unanswered for `MERGE_RETRY_MS`, it
+/// is handed out again.
+#[derive(Default)]
+struct MergeJob {
+    sent: Option<Mono>,
+    /// Keys in the job in flight.
+    keys: usize,
+}
+
+impl MergeJob {
+    /// True if a new job may go out now.
+    fn free(&self, now: Mono) -> bool {
+        self.sent.is_none_or(|at| now.since(at) >= MERGE_RETRY_MS.saturating_mul(1_000_000))
+    }
+
+    /// A job of `keys` keys went out.
+    fn sent(&mut self, now: Mono, keys: usize) {
+        self.sent = Some(now);
+        self.keys = keys;
+    }
+
+    /// The helper's `IndexMerge` was settled.
+    fn answered(&mut self) {
+        self.sent = None;
+        self.keys = 0;
+    }
+}
+
+/// The fetched base `at` with the index it covers, if usable: at or above
+/// `needed` (the log holds every entry after that) and within the log
+/// (`last`). A leader's log holds every committed entry, so a snapshot
+/// index past it cannot come from this group's chain; it is refused (and
+/// fetched again) rather than cutting the leader's log.
+fn base_at(at: String, covers: Option<LogIndex>, needed: LogIndex, last: LogIndex) -> Result<(String, LogIndex), String> {
+    match covers {
+        Some(s) if s >= needed && s <= last => Ok((at, s)),
+        Some(s) => Err(format!("fetched base at {} is outside {}..={}", s.0, needed.0, last.0)),
+        None => Err("the fetched base has no index".into()),
+    }
+}
+
+/// A slow cadence: due at the first call, then once per period.
+#[derive(Debug, Default)]
+struct Cadence {
+    next: Mono,
+}
+
+impl Cadence {
+    /// True if due at `now` (then the next is `every_ms` later).
+    fn due(&mut self, now: Mono, every_ms: u64) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now.plus_ms(every_ms);
+        true
+    }
+}
+
+/// Cut a key's listed runs (its block first, then slice runs, oldest
+/// first) before the first run of this group's warm segments that is not
+/// fully written (`written`: a segment's written bytes if our writer still
+/// writes it). The helper reads those bytes from the local file, so only
+/// written ones may go; they never change (replay writes the same bytes).
+/// False if the cut left nothing to fold: no run, or the key's block
+/// alone. A list that was a block alone to begin with (a key moved in with
+/// its block in another group's file) is uncut and sent as is.
+fn cut_unwritten(group: GroupId, runs: &mut Vec<RunRef>, mut written: impl FnMut(LogIndex) -> Option<u64>) -> bool {
+    let unwritten = runs.iter().position(|r| match r.file {
+        RunFile::Warm { group: g, seg } if g == group => written(seg).is_some_and(|w| r.offset.saturating_add(r.len) > w),
+        _ => false,
+    });
+    let Some(n) = unwritten else { return !runs.is_empty() };
+    runs.truncate(n);
+    !matches!(runs.as_slice(), [] | [RunRef { file: RunFile::Merged(_), .. }])
+}
+
+/// The log command an import step proposes (`Import` or `ImportDelta`).
+fn import_cmd(admin: &Admin) -> Option<CoreCmd> {
+    match admin {
+        Admin::Import { unit, object, .. } => Some(CoreCmd::Move(MoveCmd::Import { unit: *unit, object: object.clone() })),
+        Admin::ImportDelta { unit, object, epoch, .. } => {
+            Some(CoreCmd::Move(MoveCmd::ImportDelta { unit: *unit, object: object.clone(), epoch: *epoch }))
+        }
+        _ => None,
+    }
+}
+
+/// The unit a move step is about.
+fn move_unit(m: &MoveEvent) -> MoveUnit {
+    match m {
+        MoveEvent::Frozen(u) | MoveEvent::Activated(u) | MoveEvent::Released(u) | MoveEvent::Unfrozen(u) => *u,
+    }
+}
+
+/// The client writes of an applied batch to prepare again, by position:
+/// those the engine says were refused because a fact their prepare read
+/// went stale (`LeaderEngine::retry_request`). Empty (no allocation) when none was.
+fn conflict_retries<E: NodeEngine>(cmds: &[E::Cmd], results: &[E::Reply]) -> Vec<(usize, E::Request)> {
+    cmds.iter().zip(results).enumerate().filter_map(|(i, (cmd, reply))| E::retry_request(cmd, reply).map(|req| (i, req))).collect()
+}
+
+/// Add each destination's group, from the DC maps, to a prepared write or
+/// a fired schedule (the copies go out at once instead of waiting in
+/// held). `None`: the map does not name one; apply holds the entry until
+/// the leader's `Requeue` names it. O(1) per destination.
+#[inline]
+fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crate::routing::Routing) {
+    state.dest_keys(cmd, |d, group| *group = routing.group_in(d.dc, d.key.vshard()));
+}
+
+/// Empty every list of `fx`, keeping its buffer for the next batch.
+fn clear_effects<E: NodeEngine>(fx: &mut Effects<E>) {
+    let Effects { results, outbox, applied, files, moves, cache, subscribed, push } = fx;
+    results.clear();
+    outbox.clear();
+    applied.clear();
+    files.clear();
+    moves.clear();
+    cache.clear();
+    *subscribed = false;
+    push.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::KeyAt;
+    use plinth_kvtest::{key, Kv, KvCmd, KvReply, KvRequest};
+
+    #[test]
+    fn cleared_effects_keep_their_buffers() {
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
+        let mut fx = Effects::<Kv>::default();
+        fx.results.push(KvReply::Done { version: 1 });
+        fx.outbox.push((stream, StreamSeq(1)));
+        fx.applied.push((stream, StreamSeq(1)));
+        fx.files.push(plinth_state::FileWrite { path: "warm/1/x.seg".into(), offset: 0, bytes: vec![1], close: false, crc: crc32c::crc32c(&[1]) });
+        fx.moves.push(MoveEvent::Frozen(MoveUnit::VShard(VShardId(2))));
+        fx.cache.push(());
+        fx.subscribed = true;
+        fx.push.push(());
+        clear_effects(&mut fx);
+        let lens = [fx.results.len(), fx.outbox.len(), fx.applied.len(), fx.files.len(), fx.moves.len(), fx.cache.len(), fx.push.len()];
+        let caps = [
+            fx.results.capacity(),
+            fx.outbox.capacity(),
+            fx.applied.capacity(),
+            fx.files.capacity(),
+            fx.moves.capacity(),
+            fx.cache.capacity(),
+            fx.push.capacity(),
+        ];
+        assert_eq!(lens, [0; 7]);
+        assert!(caps.iter().all(|c| *c > 0), "{caps:?}");
+        assert!(!fx.subscribed, "the next batch asks again");
+    }
+
+    #[test]
+    fn proposals_are_found_at_the_front_only() {
+        let mut p = Proposed::new();
+        // 11 is not ours (another kind of entry between two of ours).
+        p.push(10, 'a');
+        p.push(12, 'c');
+        assert_eq!(p.oldest(), Some(&'a'));
+        assert_eq!(p.get_mut(10).copied(), Some('a'));
+        assert_eq!(p.get_mut(12), None, "not the next to apply");
+        assert_eq!(p.remove(10), Some('a'));
+        assert_eq!(p.get_mut(11), None);
+        assert_eq!(p.remove(11), None, "a foreign index takes nothing");
+        assert_eq!(p.oldest(), Some(&'c'));
+        if let Some(c) = p.get_mut(12) {
+            *c = 'C';
+        }
+        p.push(13, 'd');
+        assert_eq!(p.drain().collect::<String>(), "Cd", "oldest first");
+        assert_eq!(p.oldest(), None);
+        assert_eq!(p.remove(12), None);
+    }
+
+    #[test]
+    fn commits_stamp_only_new_proposals_up_to_the_index() {
+        let pending = || Pending { term: 1, waiters: Vec::new(), at: Mono(0), committed: None, bytes: 0, batch: None };
+        let mut p = Proposed::new();
+        for index in [10, 12, 13] {
+            p.push(index, pending());
+        }
+        let stamps = |p: &Proposed<Pending<KvCmd>>| p.queue.iter().map(|(_, x)| x.committed).collect::<Vec<_>>();
+        p.committed(12, Mono(5));
+        assert_eq!(stamps(&p), vec![Some(Mono(5)), Some(Mono(5)), None]);
+        // A later commit keeps the earlier stamps.
+        p.committed(13, Mono(9));
+        assert_eq!(stamps(&p), vec![Some(Mono(5)), Some(Mono(5)), Some(Mono(9))]);
+        // Below every unstamped one: nothing changes.
+        p.push(20, pending());
+        p.committed(15, Mono(11));
+        assert_eq!(stamps(&p)[3], None);
+    }
+
+    fn reqs(ids: &[u64]) -> Vec<(ClientRef, KvRequest)> {
+        ids.iter().map(|id| (ClientRef { conn: plinth_core::io::ConnId(1), id: *id }, KvRequest::Get { key: key(1) })).collect()
+    }
+
+    fn waiting_ids(q: &ReadQueue<KvRequest>) -> Vec<(u64, u64)> {
+        q.waiting.iter().map(|(i, c, _)| (*i, c.id)).collect()
+    }
+
+    #[test]
+    fn a_read_state_ends_its_round_and_every_older_one() {
+        let mut q = ReadQueue::new();
+        assert!(q.end_round(5, 10).is_none());
+        q.push_round(4, RoundWait { reqs: reqs(&[1]), at: Mono(1) });
+        q.push_round(5, RoundWait { reqs: reqs(&[]), at: Mono(2) });
+        q.push_round(6, RoundWait { reqs: reqs(&[2, 3]), at: Mono(3) });
+        assert_eq!(q.len(), 3);
+        assert!(q.end_round(9, 10).is_none(), "a stale context (an expired round) is ignored");
+        assert_eq!(q.len(), 3);
+        // raft dropped round 4: round 5's answer covers it.
+        assert_eq!(q.end_round(5, 10), Some(Mono(2)), "the time round 5 was sent");
+        assert_eq!(waiting_ids(&q), vec![(10, 1)]);
+        assert_eq!((q.rounds.len(), q.in_rounds, q.len()), (1, 2, 3));
+        assert_eq!(q.end_round(6, 12), Some(Mono(3)));
+        assert_eq!(waiting_ids(&q), vec![(10, 1), (12, 2), (12, 3)], "in index order");
+        assert!(q.end_round(6, 12).is_none(), "ends once");
+        assert_eq!((q.rounds.len(), q.in_rounds, q.len()), (0, 0, 3));
+    }
+
+    #[test]
+    fn rounds_expire_oldest_first() {
+        let mut q = ReadQueue::new();
+        q.push_round(1, RoundWait { reqs: reqs(&[1, 2]), at: Mono(100) });
+        q.push_round(2, RoundWait { reqs: reqs(&[3]), at: Mono(150) });
+        assert!(q.expire_oldest(Mono(199), 100).is_none(), "younger than the limit");
+        let r = q.expire_oldest(Mono(200), 100).map(|r| r.reqs.len());
+        assert_eq!(r, Some(2));
+        assert_eq!((q.in_rounds, q.len()), (1, 1));
+        assert!(q.expire_oldest(Mono(249), 100).is_none());
+        assert!(q.expire_oldest(Mono(250), 100).is_some());
+        assert!(q.expire_oldest(Mono(999), 100).is_none(), "none left");
+        assert!(q.end_round(2, 5).is_none(), "an expired round is not answered again");
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn drain_all_answers_queued_out_and_waiting_reads() {
+        let mut q = ReadQueue::new();
+        q.queued.extend(reqs(&[1]));
+        q.push_round(7, RoundWait { reqs: reqs(&[2]), at: Mono(0) });
+        q.push_round(8, RoundWait { reqs: reqs(&[3]), at: Mono(0) });
+        q.end_round(7, 4);
+        let mut ids: Vec<u64> = q.drain_all().iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(q.len(), 0);
+        assert!(q.rounds.is_empty());
+    }
+
+    #[test]
+    fn one_merge_job_in_flight_until_answered_or_expired() {
+        let mut m = MergeJob::default();
+        let t0 = Mono(1);
+        assert!(m.free(t0));
+        m.sent(t0, 3);
+        assert!(!m.free(t0.plus_ms(1_000)), "one in flight");
+        assert_eq!(m.keys, 3);
+        assert!(m.free(t0.plus_ms(MERGE_RETRY_MS)), "unanswered: sent again");
+        m.sent(t0.plus_ms(MERGE_RETRY_MS), 5);
+        m.answered();
+        assert!(m.free(t0.plus_ms(MERGE_RETRY_MS)));
+        assert_eq!(m.keys, 0);
+    }
+
+    #[test]
+    fn a_fetched_base_covers_needed_and_stays_within_the_log() {
+        let ok = |s: u64| base_at("f".into(), Some(LogIndex(s)), LogIndex(10), LogIndex(30));
+        assert_eq!(ok(10), Ok(("f".to_string(), LogIndex(10))));
+        assert_eq!(ok(25), Ok(("f".to_string(), LogIndex(25))), "above needed: replay after it");
+        assert_eq!(ok(30), Ok(("f".to_string(), LogIndex(30))));
+        assert!(ok(9).is_err(), "below needed: entries missing");
+        assert!(ok(31).is_err(), "past the log");
+        assert!(base_at("f".into(), None, LogIndex(10), LogIndex(30)).is_err());
+    }
+
+    #[test]
+    fn dead_blocks_go_at_a_slow_cadence() {
+        let mut c = Cadence::default();
+        let t0 = Mono(5);
+        assert!(c.due(t0, DEAD_BLOCKS_EVERY_MS), "a new leader lists them at once");
+        assert!(!c.due(t0.plus_ms(DEAD_BLOCKS_EVERY_MS - 1), DEAD_BLOCKS_EVERY_MS));
+        assert!(c.due(t0.plus_ms(DEAD_BLOCKS_EVERY_MS), DEAD_BLOCKS_EVERY_MS));
+        assert!(!c.due(t0.plus_ms(DEAD_BLOCKS_EVERY_MS + 1), DEAD_BLOCKS_EVERY_MS));
+    }
+
+    #[test]
+    fn reindex_jobs_stop_before_unwritten_runs() {
+        let g = GroupId(1);
+        let block = RunRef { file: RunFile::Merged(ObjectRef { key: "runs/1/x.blk".into(), len: 9, crc: 1 }), offset: 0, len: 9 };
+        let warm = |seg: u64, offset: u64| RunRef { file: RunFile::Warm { group: g, seg: LogIndex(seg) }, offset, len: 10 };
+        // Segment 5 is closed (not held); 7 is open, written up to 20.
+        let written = |seg: LogIndex| (seg == LogIndex(7)).then_some(20);
+        let mut runs = vec![block.clone(), warm(5, 0), warm(7, 0), warm(7, 10), warm(7, 20), warm(7, 30)];
+        assert!(cut_unwritten(g, &mut runs, written));
+        assert_eq!(runs, vec![block.clone(), warm(5, 0), warm(7, 0), warm(7, 10)]);
+        // Another group's segment (an imported key) is never ours to cut.
+        let other = RunRef { file: RunFile::Warm { group: GroupId(2), seg: LogIndex(7) }, offset: 90, len: 10 };
+        let mut runs = vec![block.clone(), other.clone()];
+        assert!(cut_unwritten(g, &mut runs, written));
+        assert_eq!(runs.len(), 2);
+        // Cut down to nothing to fold: the block alone, or no run at all.
+        let mut runs = vec![block.clone(), warm(7, 20)];
+        assert!(!cut_unwritten(g, &mut runs, written));
+        let mut runs = vec![warm(7, 25)];
+        assert!(!cut_unwritten(g, &mut runs, written));
+        // A block alone from the start (moved in) goes as is.
+        let mut runs = vec![block.clone()];
+        assert!(cut_unwritten(g, &mut runs, written));
+        assert_eq!(runs, vec![block.clone()]);
+        assert!(!cut_unwritten(g, &mut Vec::new(), written));
+        // A slice run alone (no block yet) is folded into the first block.
+        let mut runs = vec![warm(7, 0)];
+        assert!(cut_unwritten(g, &mut runs, written));
+    }
+
+    /// G4: the leader fills each destination's group from its map
+    /// (`fill_groups`); a DC the map does not name stays `None`.
+    #[test]
+    fn destination_groups_are_filled_from_the_map() {
+        let mut routing = crate::routing::Routing::new(DcId(1));
+        let epoch = plinth_core::MapEpoch(1);
+        routing.set_map(DcId(1), epoch, &[(key(2).vshard(), GroupId(4), epoch)]).unwrap();
+        let state = State::<Kv>::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let debit = |dc| KvCmd::Debit { from: key(1), to: KeyAt { key: key(2), dc: DcId(dc) }, group: None, amount: 1 };
+        let mut here = debit(1);
+        fill_groups(&state, &mut here, &routing);
+        assert!(matches!(here, KvCmd::Debit { group: Some(GroupId(4)), .. }), "{here:?}");
+        let mut elsewhere = debit(2);
+        fill_groups(&state, &mut elsewhere, &routing);
+        assert!(matches!(elsewhere, KvCmd::Debit { group: None, .. }), "{elsewhere:?}");
+    }
+}

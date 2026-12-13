@@ -1,0 +1,708 @@
+//! Outgoing links to other engine processes: one connection per peer
+//!, connected on demand, reconnected with
+//! backoff, with a bounded queue while it is down.
+//!
+//! Each frame has a class (`raft_class`, `peer_class`). **Control** frames
+//! (Raft votes, heartbeats, ReadIndex rounds, `TimeoutNow` and every
+//! response; delivery `Ack`s without bodies, `NotHere`, `Resume`,
+//! `Paused`, `DrainQuery`, `Drained`) go out as `Output::Send`: the runtime
+//! sends them before every bulk buffer it has not handed to the kernel
+//! yet, so a heartbeat or a lease renewal never waits behind megabytes of
+//! appends. **Bulk** frames (Raft appends and snapshots, delivery runs,
+//! `Ack`s carrying bounced bodies) go out as `Output::SendBulk`, in their
+//! own order; at the runtime's queue cap a bulk buffer is dropped and the
+//! connection, with its control frames, stays up.
+//!
+//! Control frames overtaking bulk ones is safe:
+//! - Raft: appends and snapshots keep their order (an append that overtook
+//!   an earlier one of its group would be rejected and drop the follower
+//!   back to probing). Raft tolerates the rest arriving early or not at
+//!   all: a heartbeat's commit is capped at the follower's match.
+//! - Deliveries: a stream's runs go source to destination and its `Ack`,
+//!   `NotHere`, `Resume` and `Paused` the other way, so only the latter
+//!   share a direction. Of those only an `Ack` with bounced entries is bulk.
+//!   A bodiless `Ack` that overtakes it is harmless: the destination sends
+//!   the bounced entries with every ack until the source's recorded mark
+//!   covers them, so a bodiless one only goes out once the source recorded
+//!   them. `NotHere`, `Resume` and `Paused` only rewind the source, and a
+//!   late `Ack` above the source's recorded mark is still recorded.
+//!   `DrainQuery` is asked again every second.
+//! - A dropped bulk buffer costs time only: Raft retransmits, the outbox
+//!   resends from its acknowledged mark.
+
+use crate::framing::{frame_raft, frame_value};
+use crate::sink::{Class, IoSink};
+use plinth_core::io::{tag, ConnId, Output};
+use plinth_core::peer::PeerMsg;
+use plinth_core::{FastMap, GroupId, Mono, NodeId};
+use plinth_wire::Wire;
+use raft::eraftpb::{Message as RaftMessage, MessageType};
+use std::collections::VecDeque;
+
+/// Most bytes queued per class for one peer while its link is down. Beyond
+/// it frames of that class are dropped (Raft retransmits and the outbox
+/// resends, so a drop only costs time); a full bulk queue leaves room for
+/// control frames.
+pub(crate) const PEER_PENDING_MAX: usize = 8 << 20;
+const BACKOFF_MIN_MS: u64 = 50;
+const BACKOFF_MAX_MS: u64 = 5_000;
+
+/// The class of a Raft message. Appends (empty ones too) and snapshots are
+/// bulk, in one order: an append that overtook an earlier one of its group
+/// would be rejected, and raft would drop that follower back to probing
+/// and send the window again. Everything else is small.
+pub(crate) fn raft_class(m: &RaftMessage) -> Class {
+    match m.get_msg_type() {
+        MessageType::MsgAppend | MessageType::MsgSnapshot => Class::Bulk,
+        _ => Class::Control,
+    }
+}
+
+/// The class of a peer message: delivery runs (and a raw Raft frame, which
+/// `send_raft` normally carries) and acks carrying bodies are bulk, the
+/// rest is small. See the module comment for why the order between the
+/// classes does not matter.
+pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
+    match msg {
+        PeerMsg::Deliveries { .. } | PeerMsg::Raft { .. } => Class::Bulk,
+        // An ack carrying bounced entries carries their bodies.
+        PeerMsg::Ack { bounced, .. } if !bounced.is_empty() => Class::Bulk,
+        PeerMsg::Hello { .. }
+        | PeerMsg::Ack { .. }
+        | PeerMsg::NotHere { .. }
+        | PeerMsg::Resume { .. }
+        | PeerMsg::Paused { .. }
+        | PeerMsg::DrainQuery { .. }
+        | PeerMsg::Drained { .. } => Class::Control,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Idle,
+    Connecting(u64),
+    Up(ConnId),
+}
+
+/// Frames of one class waiting for the link to come up.
+#[derive(Default)]
+struct Pending {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Pending {
+    /// Queue `frame`; false (dropped) past `PEER_PENDING_MAX`.
+    fn push(&mut self, frame: Vec<u8>) -> bool {
+        if self.bytes + frame.len() > PEER_PENDING_MAX {
+            return false;
+        }
+        self.bytes += frame.len();
+        self.frames.push_back(frame);
+        true
+    }
+
+    /// Hand every frame to `conn` as `class`, in order.
+    fn flush(&mut self, conn: ConnId, class: Class, sink: &mut IoSink) {
+        for data in self.frames.drain(..) {
+            sink.send_class_vec(conn, class, data);
+        }
+        self.bytes = 0;
+    }
+}
+
+/// The connection to one peer, with what waits for it.
+struct Link {
+    addr: Option<String>,
+    state: State,
+    control: Pending,
+    bulk: Pending,
+    backoff_ms: u64,
+    retry_at: Mono,
+}
+
+impl Link {
+    fn new() -> Self {
+        Self {
+            addr: None,
+            state: State::Idle,
+            control: Pending::default(),
+            bulk: Pending::default(),
+            backoff_ms: BACKOFF_MIN_MS,
+            retry_at: Mono(0),
+        }
+    }
+
+    fn pending(&mut self, class: Class) -> &mut Pending {
+        match class {
+            Class::Control => &mut self.control,
+            Class::Bulk => &mut self.bulk,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.control.frames.is_empty() || !self.bulk.frames.is_empty()
+    }
+
+    fn back_off(&mut self, now: Mono) {
+        self.state = State::Idle;
+        self.retry_at = now.plus_ms(self.backoff_ms);
+        self.backoff_ms = (self.backoff_ms * 2).min(BACKOFF_MAX_MS);
+    }
+}
+
+impl Peers {
+    /// Bytes queued on links that are down, for the RAM report.
+    pub fn pending_bytes(&self) -> usize {
+        self.links.values().map(|l| l.control.bytes + l.bulk.bytes).sum()
+    }
+}
+
+/// All outgoing peer links.
+pub(crate) struct Peers {
+    me: NodeId,
+    links: FastMap<NodeId, Link>,
+    by_conn: FastMap<ConnId, NodeId>,
+    by_token: FastMap<u64, NodeId>,
+}
+
+impl Peers {
+    /// No links yet.
+    pub fn new(me: NodeId) -> Self {
+        Self { me, links: FastMap::default(), by_conn: FastMap::default(), by_token: FastMap::default() }
+    }
+
+    /// Record a peer's address. A changed address takes effect on the next
+    /// connect; an open link is closed so that happens soon.
+    pub fn set_addr(&mut self, node: NodeId, addr: String, sink: &mut IoSink) {
+        if node == self.me {
+            return;
+        }
+        let link = self.links.entry(node).or_insert_with(Link::new);
+        if link.addr.as_deref() == Some(addr.as_str()) {
+            return;
+        }
+        link.addr = Some(addr);
+        if let State::Up(conn) = link.state {
+            sink.close(conn);
+        }
+        if link.state == State::Idle && link.has_pending() {
+            self.connect(node, sink);
+        }
+    }
+
+    /// `node` left the view: close its link and drop it with its
+    /// queued frames, so it is neither kept nor reconnected forever. A
+    /// later send to it queues on a new link with no address.
+    pub fn remove(&mut self, node: NodeId, sink: &mut IoSink) {
+        let Some(link) = self.links.remove(&node) else { return };
+        match link.state {
+            State::Up(conn) => {
+                self.by_conn.remove(&conn);
+                sink.close(conn);
+            }
+            // Its completion finds no link and is dropped as stale.
+            State::Connecting(seq) => {
+                self.by_token.remove(&seq);
+            }
+            State::Idle => {}
+        }
+    }
+
+    /// Send one message in its class (`peer_class`). Returns false if it
+    /// was dropped (queue full or no address known).
+    pub fn send<I: Wire>(&mut self, node: NodeId, msg: &PeerMsg<I>, sink: &mut IoSink) -> bool {
+        self.send_encoded(node, peer_class(msg), sink, |out| {
+            frame_value(msg, out);
+            true
+        })
+    }
+
+    /// Send a Raft message of `group` in its class (`raft_class`), encoded
+    /// straight into the call's send buffer. Returns false if it was
+    /// dropped.
+    pub fn send_raft(&mut self, node: NodeId, group: GroupId, m: &RaftMessage, sink: &mut IoSink) -> bool {
+        self.send_encoded(node, raft_class(m), sink, |out| frame_raft(group, m, out))
+    }
+
+    /// Frame a message with `encode` (false: it could not be encoded): on
+    /// an open link into the call's send buffer of its class, else into
+    /// the link's queue of that class.
+    fn send_encoded(&mut self, node: NodeId, class: Class, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+        let link = self.links.entry(node).or_insert_with(Link::new);
+        if let State::Up(conn) = link.state {
+            let mut ok = false;
+            sink.send_class_with(conn, class, |out| ok = encode(out));
+            return ok;
+        }
+        let mut frame = Vec::new();
+        if !encode(&mut frame) || !link.pending(class).push(frame) {
+            return false;
+        }
+        if link.state == State::Idle && sink.now >= link.retry_at {
+            self.connect(node, sink);
+        }
+        true
+    }
+
+    fn connect(&mut self, node: NodeId, sink: &mut IoSink) {
+        let Some(link) = self.links.get_mut(&node) else { return };
+        let Some(addr) = link.addr.clone() else { return };
+        let token = sink.token(tag::CONNECT, GroupId(0));
+        link.state = State::Connecting(token.seq);
+        self.by_token.insert(token.seq, node);
+        sink.out.push(Output::Connect { token, addr });
+    }
+
+    /// A connect finished: send `Hello`, then the queued control frames,
+    /// then the queued bulk ones.
+    pub fn on_connected(&mut self, seq: u64, conn: ConnId, sink: &mut IoSink) -> Option<NodeId> {
+        let node = self.by_token.remove(&seq);
+        let live = node.and_then(|n| self.links.get(&n)).is_some_and(|l| l.state == State::Connecting(seq));
+        let (Some(node), true) = (node, live) else {
+            // A stale connect (it failed or was replaced meanwhile).
+            sink.close(conn);
+            return None;
+        };
+        self.by_conn.insert(conn, node);
+        let me = self.me;
+        sink.send_with(conn, |out| {
+            // No stream items in a Hello: any item type encodes it alike.
+            frame_value(&PeerMsg::<()>::Hello { node: me }, out);
+        });
+        let link = self.links.get_mut(&node)?;
+        link.state = State::Up(conn);
+        link.backoff_ms = BACKOFF_MIN_MS;
+        link.control.flush(conn, Class::Control, sink);
+        link.bulk.flush(conn, Class::Bulk, sink);
+        Some(node)
+    }
+
+    /// A connect failed; retry later with a longer backoff.
+    pub fn on_connect_failed(&mut self, seq: u64, now: Mono) -> Option<NodeId> {
+        let node = self.by_token.remove(&seq)?;
+        let link = self.links.get_mut(&node)?;
+        if link.state == State::Connecting(seq) {
+            link.back_off(now);
+        }
+        Some(node)
+    }
+
+    /// An outgoing link closed.
+    pub fn on_closed(&mut self, conn: ConnId, now: Mono) -> Option<NodeId> {
+        let node = self.by_conn.remove(&conn)?;
+        let link = self.links.get_mut(&node)?;
+        if link.state == State::Up(conn) {
+            link.back_off(now);
+        }
+        Some(node)
+    }
+
+    /// Reconnect idle links that have queued frames and whose backoff
+    /// passed, in node order (connect tokens are handed out in it).
+    pub fn tick(&mut self, sink: &mut IoSink) {
+        let mut due: Vec<NodeId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.state == State::Idle && l.has_pending() && sink.now >= l.retry_at)
+            .map(|(n, _)| *n)
+            .collect();
+        due.sort_unstable();
+        for node in due {
+            self.connect(node, sink);
+        }
+    }
+
+    /// One line per outgoing link, in node order (for simulation traces).
+    pub fn describe(&self) -> Vec<String> {
+        let mut links: Vec<(&NodeId, &Link)> = self.links.iter().collect();
+        links.sort_unstable_by_key(|(n, _)| **n);
+        links
+            .into_iter()
+            .map(|(n, l)| {
+                format!(
+                    "link to {}: {:?}, addr known {}, {} control and {} bulk frames queued, retry_at {}",
+                    n.0,
+                    l.state,
+                    l.addr.is_some(),
+                    l.control.frames.len(),
+                    l.bulk.frames.len(),
+                    l.retry_at.0
+                )
+            })
+            .collect()
+    }
+
+    /// True if `seq` is one of our connect tokens.
+    #[cfg(test)]
+    pub fn owns_token(&self, seq: u64) -> bool {
+        self.by_token.contains_key(&seq)
+    }
+
+    /// True if `conn` is one of our outgoing links.
+    #[cfg(test)]
+    pub fn owns_conn(&self, conn: ConnId) -> bool {
+        self.by_conn.contains_key(&conn)
+    }
+
+    /// True if the link to `node` is up.
+    #[cfg(test)]
+    pub fn is_up(&self, node: NodeId) -> bool {
+        self.links.get(&node).is_some_and(|l| matches!(l.state, State::Up(_)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The test engine's peer frames.
+    type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
+    use plinth_core::io::Token;
+
+    /// A small control frame (any would do).
+    fn hello() -> PeerMsg {
+        PeerMsg::Hello { node: NodeId(1) }
+    }
+
+    fn connect_token(out: &[Output]) -> Token {
+        out.iter()
+            .find_map(|o| match o {
+                Output::Connect { token, .. } => Some(*token),
+                _ => None,
+            })
+            .expect("connect")
+    }
+
+    #[test]
+    fn queues_until_connected_then_flushes_after_hello() {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        assert!(s.out.is_empty(), "no connect without traffic");
+        assert!(p.send(NodeId(2), &hello(), &mut s));
+        let t = connect_token(&s.out);
+        assert!(p.owns_token(t.seq));
+        s.out.clear();
+        assert_eq!(p.on_connected(t.seq, ConnId(5), &mut s), Some(NodeId(2)));
+        assert_eq!(s.out.len(), 2, "hello + queued frame");
+        assert!(p.is_up(NodeId(2)));
+        s.out.clear();
+        p.send(NodeId(2), &hello(), &mut s);
+        assert!(matches!(s.out[0], Output::Send { conn: ConnId(5), .. }));
+    }
+
+    #[test]
+    fn a_gone_peer_is_dropped_with_its_queue() {
+        // No link, queue or reconnect is kept for a removed peer.
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        // Up: closed and dropped.
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        p.send(NodeId(2), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        p.on_connected(t.seq, ConnId(5), &mut s);
+        s.out.clear();
+        p.remove(NodeId(2), &mut s);
+        assert!(s.out.iter().any(|o| matches!(o, Output::Close { conn: ConnId(5) })), "{:?}", s.out);
+        assert!(!p.is_up(NodeId(2)) && !p.owns_conn(ConnId(5)));
+        // Connecting with a frame queued: the queue goes, and the connect's
+        // completion is stale.
+        s.out.clear();
+        p.set_addr(NodeId(3), "b:1".into(), &mut s);
+        p.send(NodeId(3), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        assert!(p.pending_bytes() > 0);
+        p.remove(NodeId(3), &mut s);
+        assert_eq!(p.pending_bytes(), 0);
+        assert!(!p.owns_token(t.seq));
+        assert_eq!(p.on_connected(t.seq, ConnId(6), &mut s), None);
+        // Nothing to reconnect later; an unknown peer is a no-op.
+        let mut later = IoSink::new(Mono(u64::MAX / 2), 0, 100);
+        p.tick(&mut later);
+        assert!(!later.out.iter().any(|o| matches!(o, Output::Connect { .. })));
+        p.remove(NodeId(9), &mut s);
+        assert!(p.describe().is_empty());
+    }
+
+    #[test]
+    fn messages_to_an_open_link_join_one_send_in_order() {
+        use plinth_core::{DcId, GroupId, StreamKey};
+        use plinth_wire::{from_bytes, FrameReader};
+        use prost::Message as _;
+        const SK: StreamKey = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        p.send(NodeId(2), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        p.on_connected(t.seq, ConnId(5), &mut s);
+        let mut s = IoSink::new(Mono(0), 0, 50);
+        let m = RaftMessage { to: 2, from: 1, term: 3, ..Default::default() };
+        assert!(p.send_raft(NodeId(2), GroupId(4), &m, &mut s));
+        assert!(p.send(NodeId(2), &PeerMsg::NotHere { stream: SK }, &mut s));
+        assert_eq!(s.out.len(), 1, "one Send for both");
+        let Output::Send { conn: ConnId(5), data } = &s.out[0] else { panic!("not a send: {:?}", s.out) };
+        let mut fr = FrameReader::new(1 << 20);
+        fr.push(data);
+        let first = fr.next_frame().expect("ok").expect("frame");
+        assert_eq!(from_bytes::<PeerMsg>(&first), Ok(PeerMsg::Raft { group: GroupId(4), msg: m.encode_to_vec() }));
+        let second = fr.next_frame().expect("ok").expect("frame");
+        assert!(matches!(from_bytes::<PeerMsg>(&second), Ok(PeerMsg::NotHere { .. })));
+    }
+
+    #[test]
+    fn backoff_after_failure() {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        p.send(NodeId(2), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        assert_eq!(p.on_connect_failed(t.seq, Mono(0)), Some(NodeId(2)));
+        let mut s = IoSink::new(Mono(10_000_000), 0, 10);
+        p.tick(&mut s);
+        assert!(s.out.is_empty(), "still backing off at 10 ms");
+        let mut s = IoSink::new(Mono(60_000_000), 0, 20);
+        p.tick(&mut s);
+        connect_token(&s.out);
+    }
+
+    #[test]
+    fn closed_link_reconnects_on_traffic() {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        p.send(NodeId(2), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        p.on_connected(t.seq, ConnId(5), &mut s);
+        assert!(p.owns_conn(ConnId(5)));
+        assert_eq!(p.on_closed(ConnId(5), Mono(0)), Some(NodeId(2)));
+        assert!(!p.is_up(NodeId(2)));
+    }
+
+    #[test]
+    fn pending_is_bounded() {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let big = PeerMsg::Raft { group: GroupId(1), msg: vec![0; PEER_PENDING_MAX / 2] };
+        assert!(p.send(NodeId(2), &big, &mut s));
+        assert!(!p.send(NodeId(2), &big, &mut s));
+    }
+
+    /// Nodes in the order `tick` connects them, after links to `nodes`
+    /// (added in this order) failed their first connect.
+    fn reconnect_order(nodes: &[u64]) -> Vec<String> {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        for &n in nodes {
+            p.set_addr(NodeId(n), format!("n{}:1", n), &mut s);
+            p.send(NodeId(n), &hello(), &mut s);
+        }
+        let tokens: Vec<u64> = s
+            .out
+            .iter()
+            .filter_map(|o| match o {
+                Output::Connect { token, .. } => Some(token.seq),
+                _ => None,
+            })
+            .collect();
+        for seq in tokens {
+            p.on_connect_failed(seq, Mono(0));
+        }
+        let mut s = IoSink::new(Mono(60_000_000), 0, 100);
+        p.tick(&mut s);
+        let lines = p.describe();
+        assert!(lines.windows(2).all(|w| w[0] < w[1]), "described in node order: {:?}", lines);
+        s.out
+            .iter()
+            .filter_map(|o| match o {
+                Output::Connect { token, addr } => Some(format!("{}@{}", addr, token.seq)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reconnects_go_out_in_node_order() {
+        let a = reconnect_order(&[4, 2, 3]);
+        assert_eq!(a, vec!["n2:1@101", "n3:1@102", "n4:1@103"]);
+        assert_eq!(a, reconnect_order(&[3, 4, 2]));
+    }
+
+    #[test]
+    fn stale_connect_is_closed() {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        p.send(NodeId(2), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        p.on_connect_failed(t.seq, Mono(0));
+        s.out.clear();
+        assert_eq!(p.on_connected(t.seq, ConnId(9), &mut s), None);
+        assert_eq!(s.out, vec![Output::Close { conn: ConnId(9) }]);
+    }
+
+    fn raft(t: MessageType, entries: usize) -> RaftMessage {
+        let e = raft::eraftpb::Entry { data: vec![7; 10], ..Default::default() };
+        RaftMessage { msg_type: t as i32, to: 2, from: 1, term: 3, entries: vec![e; entries], ..Default::default() }
+    }
+
+    const SK: plinth_core::StreamKey = plinth_core::StreamKey {
+        src_dc: plinth_core::DcId(1),
+        src_group: GroupId(1),
+        dst_dc: plinth_core::DcId(2),
+        dst_group: GroupId(2),
+    };
+
+    /// The frames in `data`, decoded.
+    fn frames(data: &[u8]) -> Vec<PeerMsg> {
+        use plinth_wire::{from_bytes, FrameReader};
+        let mut fr = FrameReader::new(1 << 20);
+        fr.push(data);
+        let mut v = Vec::new();
+        while let Ok(Some(f)) = fr.next_frame() {
+            v.push(from_bytes::<PeerMsg>(&f).expect("peer frame"));
+        }
+        v
+    }
+
+    /// `m` of group 1 as the receiver decodes it.
+    fn as_frame(m: &RaftMessage) -> PeerMsg {
+        use prost::Message as _;
+        PeerMsg::Raft { group: GroupId(1), msg: m.encode_to_vec() }
+    }
+
+    /// Each output as (bulk?, its frames); other outputs are left out.
+    fn sends(out: &[Output]) -> Vec<(bool, Vec<PeerMsg>)> {
+        out.iter()
+            .filter_map(|o| match o {
+                Output::Send { data, .. } => Some((false, frames(data))),
+                Output::SendBulk { data, .. } => Some((true, frames(data))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The link to node 2 up on conn 5.
+    fn up(p: &mut Peers) {
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        p.send(NodeId(2), &hello(), &mut s);
+        let t = connect_token(&s.out);
+        let mut s = IoSink::new(Mono(0), 0, 10);
+        assert_eq!(p.on_connected(t.seq, ConnId(5), &mut s), Some(NodeId(2)));
+    }
+
+    #[test]
+    fn frames_pick_their_class() {
+        for t in [MessageType::MsgAppend, MessageType::MsgSnapshot] {
+            assert_eq!(raft_class(&raft(t, 0)), Class::Bulk, "{:?}", t);
+            assert_eq!(raft_class(&raft(t, 3)), Class::Bulk, "{:?}", t);
+        }
+        for t in [
+            MessageType::MsgHeartbeat,
+            MessageType::MsgHeartbeatResponse,
+            MessageType::MsgRequestVote,
+            MessageType::MsgRequestVoteResponse,
+            MessageType::MsgRequestPreVote,
+            MessageType::MsgRequestPreVoteResponse,
+            MessageType::MsgAppendResponse,
+            MessageType::MsgReadIndex,
+            MessageType::MsgReadIndexResp,
+            MessageType::MsgTimeoutNow,
+        ] {
+            assert_eq!(raft_class(&raft(t, 0)), Class::Control, "{:?}", t);
+        }
+        use plinth_core::{MoveUnit, StreamSeq, VShardId};
+        let stream = SK;
+        assert_eq!(peer_class(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), entries: Vec::new() }), Class::Bulk);
+        assert_eq!(peer_class(&PeerMsg::Raft { group: GroupId(1), msg: Vec::new() }), Class::Bulk);
+        assert_eq!(peer_class(&PeerMsg::Ack { stream, applied: StreamSeq(1), bounced: Vec::new(), moved: Vec::new() }), Class::Control);
+        let bounced = vec![plinth_core::engine::StreamEntry {
+            seq: StreamSeq(1),
+            key: plinth_core::Key::new(0, 1),
+            item: plinth_kvtest::KvItem::Refund { amount: 1 },
+            unblocks: false,
+        }];
+        assert_eq!(peer_class(&PeerMsg::Ack { stream, applied: StreamSeq(1), bounced, moved: Vec::new() }), Class::Bulk, "bodies go bulk");
+        assert_eq!(peer_class(&PeerMsg::NotHere { stream }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::Resume { stream, applied: StreamSeq(1) }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::Paused { stream, ms: 50 }), Class::Control);
+        let unit = MoveUnit::VShard(VShardId(1));
+        assert_eq!(peer_class(&PeerMsg::DrainQuery { group: GroupId(1), unit, asker: GroupId(2) }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::Drained { asker: GroupId(2), unit, drained: true }), Class::Control);
+        assert_eq!(peer_class(&hello()), Class::Control);
+    }
+
+    /// On an open link, bulk frames join one `SendBulk` in their order and
+    /// control frames one `Send` (which the runtime sends ahead of bulk
+    /// bytes it has not handed to the kernel).
+    #[test]
+    fn each_class_keeps_its_order_on_one_connection() {
+        let mut p = Peers::new(NodeId(1));
+        up(&mut p);
+        let mut s = IoSink::new(Mono(0), 0, 20);
+        let (a1, a2, hb) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgHeartbeat, 0));
+        let run = PeerMsg::Deliveries { stream: SK, acked: plinth_core::StreamSeq(0), entries: Vec::new() };
+        assert!(p.send_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &hb, &mut s));
+        assert!(p.send(NodeId(2), &run, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &a2, &mut s));
+        assert!(p.send(NodeId(2), &PeerMsg::NotHere { stream: SK }, &mut s));
+        assert!(s.out.iter().all(|o| matches!(o, Output::Send { conn: ConnId(5), .. } | Output::SendBulk { conn: ConnId(5), .. })), "{:?}", s.out);
+        assert_eq!(sends(&s.out), vec![
+            (true, vec![as_frame(&a1), run, as_frame(&a2)]),
+            (false, vec![as_frame(&hb), PeerMsg::NotHere { stream: SK }]),
+        ]);
+    }
+
+    /// Frames queued while the link was down go out after `Hello` control
+    /// first, each class in its order.
+    #[test]
+    fn reconnect_sends_queued_control_frames_first() {
+        let mut p = Peers::new(NodeId(1));
+        up(&mut p);
+        assert_eq!(p.on_closed(ConnId(5), Mono(0)), Some(NodeId(2)));
+        let mut s = IoSink::new(Mono(0), 0, 20);
+        let (a1, a2, hb) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgHeartbeat, 0));
+        let ack = PeerMsg::Ack { stream: SK, applied: plinth_core::StreamSeq(4), bounced: Vec::new(), moved: Vec::new() };
+        assert!(p.send_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &hb, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &a2, &mut s));
+        assert!(p.send(NodeId(2), &ack, &mut s));
+        assert!(s.out.is_empty(), "inside the backoff: {:?}", s.out);
+        let mut s = IoSink::new(Mono(60_000_000), 0, 30);
+        p.tick(&mut s);
+        let t = connect_token(&s.out);
+        let mut s = IoSink::new(Mono(60_000_000), 0, 40);
+        assert_eq!(p.on_connected(t.seq, ConnId(7), &mut s), Some(NodeId(2)));
+        assert_eq!(p.pending_bytes(), 0);
+        let got: Vec<(bool, PeerMsg)> = sends(&s.out).into_iter().flat_map(|(bulk, f)| f.into_iter().map(move |m| (bulk, m))).collect();
+        assert_eq!(got, vec![
+            (false, PeerMsg::Hello { node: NodeId(1) }),
+            (false, as_frame(&hb)),
+            (false, ack),
+            (true, as_frame(&a1)),
+            (true, as_frame(&a2)),
+        ]);
+    }
+
+    /// While the link is down a full bulk queue drops bulk frames only:
+    /// control frames still queue, and go out first on connect.
+    #[test]
+    fn full_bulk_queue_leaves_room_for_control() {
+        let mut p = Peers::new(NodeId(1));
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let big = PeerMsg::Raft { group: GroupId(1), msg: vec![0; PEER_PENDING_MAX / 2] };
+        assert!(p.send(NodeId(2), &big, &mut s));
+        assert!(!p.send(NodeId(2), &big, &mut s), "bulk queue full");
+        assert!(p.send_raft(NodeId(2), GroupId(1), &raft(MessageType::MsgHeartbeat, 0), &mut s), "control still queues");
+        assert!(p.send(NodeId(2), &PeerMsg::NotHere { stream: SK }, &mut s));
+        assert!(p.pending_bytes() > PEER_PENDING_MAX / 2);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        let t = connect_token(&s.out);
+        let mut s = IoSink::new(Mono(0), 0, 10);
+        p.on_connected(t.seq, ConnId(5), &mut s);
+        let kinds: Vec<bool> = sends(&s.out).into_iter().map(|(bulk, _)| bulk).collect();
+        assert_eq!(kinds, vec![false, false, false, true], "hello, heartbeat, NotHere, then the bulk frame");
+    }
+}

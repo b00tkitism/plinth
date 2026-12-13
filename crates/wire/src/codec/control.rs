@@ -1,0 +1,463 @@
+//! Engine <-> helper messages (`plinth_core::control`).
+
+use super::{put_slice, put_tag, DecodeError, Reader, Wire};
+use plinth_core::cmd::{ObjectRef, RunRef};
+use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
+use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VSHARDS};
+
+/// Most vshards in a map message: the map lists every vshard once.
+const MAP_ENTRIES_MAX: usize = VSHARDS as usize;
+
+impl Wire for ToEngine {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            ToEngine::Map { dc, epoch, entries } => {
+                put_tag(out, 0);
+                dc.encode(out);
+                epoch.encode(out);
+                put_slice(out, entries);
+            }
+            ToEngine::PeerAddr { node, addr } => {
+                put_tag(out, 1);
+                node.encode(out);
+                addr.encode(out);
+            }
+            ToEngine::Members { dc, group, voters } => {
+                put_tag(out, 2);
+                dc.encode(out);
+                group.encode(out);
+                put_slice(out, voters);
+            }
+            ToEngine::Verified { group, object, dc } => {
+                put_tag(out, 3);
+                group.encode(out);
+                object.encode(out);
+                dc.encode(out);
+            }
+            ToEngine::Fetched { request, result, covers } => {
+                put_tag(out, 4);
+                request.encode(out);
+                result.encode(out);
+                covers.encode(out);
+            }
+            ToEngine::Admin(admin) => {
+                put_tag(out, 5);
+                admin.encode(out);
+            }
+            ToEngine::FileChanged { path } => {
+                put_tag(out, 6);
+                path.encode(out);
+            }
+            ToEngine::MapChanges { dc, epoch, entries } => {
+                put_tag(out, 7);
+                dc.encode(out);
+                epoch.encode(out);
+                put_slice(out, entries);
+            }
+            ToEngine::PeerGone { node } => {
+                put_tag(out, 8);
+                node.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(ToEngine::Map {
+                dc: DcId::decode(r)?,
+                epoch: MapEpoch::decode(r)?,
+                entries: r.vec("ToEngine.entries", MAP_ENTRIES_MAX)?,
+            }),
+            1 => Ok(ToEngine::PeerAddr { node: NodeId::decode(r)?, addr: String::decode(r)? }),
+            // Member lists come from the trusted helper: bounded by the frame.
+            2 => Ok(ToEngine::Members {
+                dc: DcId::decode(r)?,
+                group: GroupId::decode(r)?,
+                voters: r.vec("ToEngine.voters", usize::MAX)?,
+            }),
+            3 => Ok(ToEngine::Verified {
+                group: GroupId::decode(r)?,
+                object: Uploaded::decode(r)?,
+                dc: DcId::decode(r)?,
+            }),
+            4 => Ok(ToEngine::Fetched {
+                request: r.u64()?,
+                result: Result::<String, String>::decode(r)?,
+                covers: Option::<LogIndex>::decode(r)?,
+            }),
+            5 => Ok(ToEngine::Admin(Admin::decode(r)?)),
+            6 => Ok(ToEngine::FileChanged { path: String::decode(r)? }),
+            7 => Ok(ToEngine::MapChanges {
+                dc: DcId::decode(r)?,
+                epoch: MapEpoch::decode(r)?,
+                entries: r.vec("ToEngine.entries", MAP_ENTRIES_MAX)?,
+            }),
+            8 => Ok(ToEngine::PeerGone { node: NodeId::decode(r)? }),
+            tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
+        }
+    }
+}
+
+impl Wire for Admin {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Admin::CreateGroup { group, voters, learners } => {
+                put_tag(out, 0);
+                group.encode(out);
+                put_slice(out, voters);
+                put_slice(out, learners);
+            }
+            Admin::JoinGroup { group } => {
+                put_tag(out, 1);
+                group.encode(out);
+            }
+            Admin::ChangeMembers { group, voters, learners } => {
+                put_tag(out, 2);
+                group.encode(out);
+                put_slice(out, voters);
+                put_slice(out, learners);
+            }
+            Admin::TransferLeader { group, to } => {
+                put_tag(out, 3);
+                group.encode(out);
+                to.encode(out);
+            }
+            Admin::Freeze { group, unit, epoch } => {
+                put_tag(out, 4);
+                group.encode(out);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            Admin::Export { group, unit } => {
+                put_tag(out, 5);
+                group.encode(out);
+                unit.encode(out);
+            }
+            Admin::Import { group, unit, object } => {
+                put_tag(out, 6);
+                group.encode(out);
+                unit.encode(out);
+                object.encode(out);
+            }
+            Admin::Activate { group, unit, epoch } => {
+                put_tag(out, 7);
+                group.encode(out);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            Admin::Release { group, unit, home, epoch } => {
+                put_tag(out, 8);
+                group.encode(out);
+                unit.encode(out);
+                home.encode(out);
+                epoch.encode(out);
+            }
+            Admin::Unfreeze { group, unit, epoch } => {
+                put_tag(out, 9);
+                group.encode(out);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            Admin::DropImport { group, unit, epoch } => {
+                put_tag(out, 10);
+                group.encode(out);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            Admin::IndexMerge { group, merged, keys } => {
+                put_tag(out, 11);
+                group.encode(out);
+                merged.encode(out);
+                put_slice(out, keys);
+            }
+            Admin::ExportLive { group, unit, base } => {
+                put_tag(out, 12);
+                group.encode(out);
+                unit.encode(out);
+                base.encode(out);
+            }
+            Admin::ImportDelta { group, unit, object, epoch } => {
+                put_tag(out, 13);
+                group.encode(out);
+                unit.encode(out);
+                object.encode(out);
+                epoch.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(Admin::CreateGroup {
+                group: GroupId::decode(r)?,
+                voters: r.vec("Admin.voters", usize::MAX)?,
+                learners: r.vec("Admin.learners", usize::MAX)?,
+            }),
+            1 => Ok(Admin::JoinGroup { group: GroupId::decode(r)? }),
+            2 => Ok(Admin::ChangeMembers {
+                group: GroupId::decode(r)?,
+                voters: r.vec("Admin.voters", usize::MAX)?,
+                learners: r.vec("Admin.learners", usize::MAX)?,
+            }),
+            3 => Ok(Admin::TransferLeader { group: GroupId::decode(r)?, to: NodeId::decode(r)? }),
+            4 => Ok(Admin::Freeze { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            5 => Ok(Admin::Export { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)? }),
+            6 => Ok(Admin::Import {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                object: ObjectRef::decode(r)?,
+            }),
+            7 => Ok(Admin::Activate {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                epoch: r.u64()?,
+            }),
+            8 => Ok(Admin::Release {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                home: DcId::decode(r)?,
+                epoch: r.u64()?,
+            }),
+            9 => Ok(Admin::Unfreeze {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                epoch: r.u64()?,
+            }),
+            10 => Ok(Admin::DropImport { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            // Key lists come from the trusted helper: bounded by the frame.
+            11 => Ok(Admin::IndexMerge {
+                group: GroupId::decode(r)?,
+                merged: ObjectRef::decode(r)?,
+                keys: r.vec("Admin.keys", usize::MAX)?,
+            }),
+            12 => Ok(Admin::ExportLive {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                base: Option::<ObjectRef>::decode(r)?,
+            }),
+            13 => Ok(Admin::ImportDelta {
+                group: GroupId::decode(r)?,
+                unit: MoveUnit::decode(r)?,
+                object: ObjectRef::decode(r)?,
+                epoch: r.u64()?,
+            }),
+            tag => Err(DecodeError::BadTag { what: "Admin", tag }),
+        }
+    }
+}
+
+impl Wire for Uploaded {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Uploaded::Snapshot { index } => {
+                put_tag(out, 0);
+                index.encode(out);
+            }
+            Uploaded::Warm { index } => {
+                put_tag(out, 1);
+                index.encode(out);
+            }
+            Uploaded::Export { unit } => {
+                put_tag(out, 2);
+                unit.encode(out);
+            }
+            Uploaded::Side { index, time } => {
+                put_tag(out, 3);
+                index.encode(out);
+                time.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(Uploaded::Snapshot { index: LogIndex::decode(r)? }),
+            1 => Ok(Uploaded::Warm { index: LogIndex::decode(r)? }),
+            2 => Ok(Uploaded::Export { unit: MoveUnit::decode(r)? }),
+            3 => Ok(Uploaded::Side { index: LogIndex::decode(r)?, time: LogTime::decode(r)? }),
+            tag => Err(DecodeError::BadTag { what: "Uploaded", tag }),
+        }
+    }
+}
+
+impl Wire for FromEngine {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            FromEngine::Hello { node } => {
+                put_tag(out, 0);
+                node.encode(out);
+            }
+            FromEngine::Upload { group, object, path, len, crc } => {
+                put_tag(out, 1);
+                group.encode(out);
+                object.encode(out);
+                path.encode(out);
+                len.encode(out);
+                crc.encode(out);
+            }
+            FromEngine::Fetch { request, group, object, key } => {
+                put_tag(out, 2);
+                request.encode(out);
+                group.encode(out);
+                object.encode(out);
+                key.encode(out);
+            }
+            FromEngine::Status(groups) => {
+                put_tag(out, 3);
+                put_slice(out, groups);
+            }
+            FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => {
+                put_tag(out, 4);
+                group.encode(out);
+                gen.encode(out);
+                limits.encode(out);
+                put_slice(out, drain);
+                put_slice(out, jobs);
+                put_slice(out, carry);
+            }
+            FromEngine::AdminDone { admin, result } => {
+                put_tag(out, 5);
+                admin.encode(out);
+                result.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(FromEngine::Hello { node: NodeId::decode(r)? }),
+            1 => Ok(FromEngine::Upload {
+                group: GroupId::decode(r)?,
+                object: Uploaded::decode(r)?,
+                path: String::decode(r)?,
+                len: r.u64()?,
+                crc: r.u32()?,
+            }),
+            2 => Ok(FromEngine::Fetch {
+                request: r.u64()?,
+                group: GroupId::decode(r)?,
+                object: Uploaded::decode(r)?,
+                key: Option::<ObjectRef>::decode(r)?,
+            }),
+            3 => Ok(FromEngine::Status(r.vec("FromEngine.status", usize::MAX)?)),
+            // Jobs and their run lists: bounded by the frame.
+            4 => Ok(FromEngine::IndexRuns {
+                group: GroupId::decode(r)?,
+                gen: LogIndex::decode(r)?,
+                limits: BlockLimits::decode(r)?,
+                // At most `DRAIN_FILES_MAX` from the local engine: bounded by the frame.
+                drain: r.vec("FromEngine.drain", usize::MAX)?,
+                jobs: r.vec::<(Key, Vec<RunRef>)>("FromEngine.jobs", usize::MAX)?,
+                // A subset of the jobs' keys: bounded by the frame.
+                carry: r.vec("FromEngine.carry", usize::MAX)?,
+            }),
+            5 => Ok(FromEngine::AdminDone {
+                admin: Admin::decode(r)?,
+                result: Result::<(), AdminError>::decode(r)?,
+            }),
+            tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
+        }
+    }
+}
+
+impl Wire for AdminError {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let (tag, why) = match self {
+            AdminError::Refused(why) => (0, why),
+            AdminError::Unknown(why) => (1, why),
+        };
+        put_tag(out, tag);
+        why.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(AdminError::Refused(String::decode(r)?)),
+            1 => Ok(AdminError::Unknown(String::decode(r)?)),
+            tag => Err(DecodeError::BadTag { what: "AdminError", tag }),
+        }
+    }
+}
+
+impl Wire for GroupStatus {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group.encode(out);
+        self.role.encode(out);
+        self.term.encode(out);
+        self.commit.encode(out);
+        self.applied.encode(out);
+        self.first_index.encode(out);
+        self.learner_match.encode(out);
+        self.loading.encode(out);
+        self.load.encode(out);
+        put_slice(out, &self.hot);
+        put_slice(out, &self.keep_warm);
+        self.warm_floor.encode(out);
+        self.dead_blocks.encode(out);
+        self.trim_stopped.encode(out);
+        self.state_bytes.encode(out);
+        self.tail_guard.encode(out);
+        self.tail_unguarded.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(GroupStatus {
+            group: GroupId::decode(r)?,
+            role: Role::decode(r)?,
+            term: r.u64()?,
+            commit: LogIndex::decode(r)?,
+            applied: LogIndex::decode(r)?,
+            first_index: LogIndex::decode(r)?,
+            learner_match: Option::<LogIndex>::decode(r)?,
+            loading: r.bool()?,
+            load: r.u32()?,
+            // Status comes from the local engine: bounded by the frame.
+            hot: r.vec("GroupStatus.hot", usize::MAX)?,
+            keep_warm: r.vec("GroupStatus.keep_warm", usize::MAX)?,
+            warm_floor: Option::<LogIndex>::decode(r)?,
+            dead_blocks: Option::<Vec<String>>::decode(r)?,
+            trim_stopped: r.bool()?,
+            state_bytes: r.u64()?,
+            tail_guard: r.bool()?,
+            tail_unguarded: r.u32()?,
+        })
+    }
+}
+
+impl Wire for Role {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_tag(
+            out,
+            match self {
+                Role::Leader => 0,
+                Role::Keeper => 1,
+                Role::Candidate => 2,
+                Role::Learner => 3,
+            },
+        );
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(Role::Leader),
+            1 => Ok(Role::Keeper),
+            2 => Ok(Role::Candidate),
+            3 => Ok(Role::Learner),
+            tag => Err(DecodeError::BadTag { what: "Role", tag }),
+        }
+    }
+}
+
+impl Wire for BlockLimits {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.head_max.encode(out);
+        self.page_max.encode(out);
+        self.pts_since.encode(out);
+        self.rid_since.encode(out);
+        self.act_since.encode(out);
+        self.compress.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(BlockLimits {
+            head_max: u32::decode(r)?,
+            page_max: u32::decode(r)?,
+            pts_since: LogTime::decode(r)?,
+            rid_since: LogTime::decode(r)?,
+            act_since: LogTime::decode(r)?,
+            compress: bool::decode(r)?,
+        })
+    }
+}

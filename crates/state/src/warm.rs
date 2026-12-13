@@ -1,0 +1,625 @@
+//! Warm segments and slices: what was written since the
+//! last `Slice` leaves RAM and is appended to the group's open segment, an
+//! immutable-once-closed file on the leader's disk.
+//!
+//! File `warm/<group>/<index:020>.seg` (index = log index of the slice that
+//! opened it) is a sequence of records (see `codec`): one header, then per
+//! slice, for each key that had something in RAM (in key key order, so the
+//! bytes depend only on the log), the key record and the key's index run
+//! (`runfile`), then outbox records. A new leader replays the log from the
+//! snapshot and writes the same bytes at the same offsets.
+//!
+//! A key record holds the engine's entries that left RAM, as the engine
+//! encodes them (new entries and changes to older ones since the last
+//! slice). Update records go only into the
+//! run (by pts). A record or run is found through the index, never by
+//! walking records.
+//!
+//! The open segment closes after a slice with `close` (proposed before a
+//! snapshot, so a snapshot point is always a segment boundary and every
+//! record a snapshot refers to is in a closed file), at a `Freeze` (an
+//! exported unit refers only to closed files) or once it passes
+//! `SEGMENT_CLOSE_BYTES`. Closing appends a **trailer** record of fixed
+//! size (`TRAILER_BYTES`): the length of everything before it, the number of
+//! records and their CRC32C. A file without a valid trailer is open or
+//! partial (a crashed leader's): never upload or serve it as closed
+//! (`crate::segment`). The node uploads closed segments.
+//!
+//! Outbox records: each slice also moves the RAM outbox entries
+//! of destinations over the group's `outbox_cap_per_dst` into the segment (see
+//! `streams`). Each slice also prunes the dedup entries of keys whose
+//! oldest entry left the dedup window.
+
+use plinth_core::cmd::{CoreCmd, RunFile, RunRef, Slice};
+use plinth_core::engine::{CoreReply, Engine, StreamEntry};
+use plinth_core::{GroupId, LogIndex, LogTime, StreamKey};
+use plinth_wire::DecodeError;
+
+use crate::core_apply::Ctx;
+
+use crate::codec::*;
+use crate::hooks::ShellEngine;
+use crate::streams::{entry_ram, SpillRef};
+use crate::{Effects, FileWrite, State};
+
+/// The open segment closes after the slice that takes it past this size.
+pub(crate) const SEGMENT_CLOSE_BYTES: u64 = 256 << 20;
+/// One slice moves at most this many bytes of outbox entries.
+pub(crate) const SLICE_SPILL_BYTES: usize = 64 << 20;
+
+/// Most outbox entries in one outbox record.
+const SPILL_RECORD_ENTRIES: usize = 4096;
+/// An outbox record stops growing past this many bytes of entries.
+const SPILL_RECORD_BYTES: usize = 4 << 20;
+
+const REC_SEG_HEADER: u8 = 20;
+const REC_SEG_OUTBOX: u8 = 22;
+const REC_SEG_TRAILER: u8 = 23;
+const SEG_MAGIC: &[u8; 4] = b"MSWS";
+const TRAILER_MAGIC: &[u8; 4] = b"MSWE";
+const SEG_VERSION: u8 = 6;
+/// Trailer payload: tag, magic, version, length, records, CRC.
+const TRAILER_PAYLOAD: usize = 1 + 4 + 1 + 8 + 8 + 4;
+/// Size of the trailer that ends every closed segment (a framed record).
+pub const TRAILER_BYTES: usize = FRAME_HEADER + TRAILER_PAYLOAD;
+
+/// What the trailer of a closed segment states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentEnd {
+    /// Bytes before the trailer (the file is `len + TRAILER_BYTES` long).
+    pub len: u64,
+    /// Records before the trailer (the header included).
+    pub records: u64,
+    /// CRC32C of the bytes before the trailer.
+    pub crc: u32,
+}
+
+impl SegmentEnd {
+    fn payload(&self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(TRAILER_PAYLOAD);
+        put_u8(&mut p, REC_SEG_TRAILER);
+        p.extend_from_slice(TRAILER_MAGIC);
+        put_u8(&mut p, SEG_VERSION);
+        put_u64(&mut p, self.len);
+        put_u64(&mut p, self.records);
+        put_u32(&mut p, self.crc);
+        p
+    }
+
+    /// The trailer in `tail` (exactly the last `TRAILER_BYTES` of a file of
+    /// `file_len` bytes), if it is one and states that length. Does not
+    /// check the CRC of the rest (`segment_closed` does).
+    pub(crate) fn from_tail(tail: &[u8], file_len: u64) -> Option<Self> {
+        if tail.len() != TRAILER_BYTES {
+            return None;
+        }
+        let payload = one_record(tail).ok()?;
+        let mut d = Dec::new(payload);
+        if d.u8().ok()? != REC_SEG_TRAILER || &d.array::<4>().ok()? != TRAILER_MAGIC || d.u8().ok()? != SEG_VERSION {
+            return None;
+        }
+        let end = Self { len: d.u64().ok()?, records: d.u64().ok()?, crc: d.u32().ok()? };
+        d.finish().ok()?;
+        (end.len.checked_add(TRAILER_BYTES as u64) == Some(file_len)).then_some(end)
+    }
+}
+
+/// The trailer of a whole segment file, if the file is a complete closed
+/// segment: a valid trailer whose length and CRC match the bytes before it.
+pub(crate) fn segment_closed(file: &[u8]) -> Option<SegmentEnd> {
+    let split = file.len().checked_sub(TRAILER_BYTES)?;
+    let (body, tail) = file.split_at(split);
+    let end = SegmentEnd::from_tail(tail, file.len() as u64)?;
+    (crc32c::crc32c(body) == end.crc && end.records >= 1).then_some(end)
+}
+
+/// The segment slices append to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenSeg {
+    /// Its name: the log index of the slice that opened it.
+    pub index: LogIndex,
+    /// Bytes written so far.
+    pub len: u64,
+    /// Records written so far (the header included).
+    pub records: u64,
+    /// CRC32C of the bytes written so far.
+    pub crc: u32,
+}
+
+/// Payload of an outbox record: entries of one stream, consecutive.
+pub fn outbox_payload<C: ItemCodec>(stream: StreamKey, entries: &[StreamEntry<C::Item>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u8(&mut out, REC_SEG_OUTBOX);
+    put_stream_key(&mut out, stream);
+    put_vec(&mut out, entries, put_entry::<C>);
+    out
+}
+
+/// An outbox record frame: its stream and entries.
+pub type OutboxFrame<I> = (StreamKey, Vec<StreamEntry<I>>);
+
+/// Decode an outbox record frame read at a `SpillRef`.
+pub fn outbox_from_frame<C: ItemCodec>(bytes: &[u8]) -> Result<OutboxFrame<C::Item>, DecodeError> {
+    let payload = one_record(bytes)?;
+    let mut d = Dec::new(payload);
+    if d.u8()? != REC_SEG_OUTBOX {
+        return Err(DecodeError::Invalid("not an outbox record"));
+    }
+    let stream = get_stream_key(&mut d)?;
+    let entries = d.vec("outbox", ENTRY_SHELL_MIN + C::MIN_BYTES, get_entry::<C>)?;
+    d.finish()?;
+    Ok((stream, entries))
+}
+
+/// Position of one record in a warm segment file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WarmRef {
+    /// Group that wrote the segment (imported keys point into another group's files).
+    pub group: GroupId,
+    /// The segment (named by the log index of the slice that opened it).
+    pub seg: LogIndex,
+    /// Byte offset of the record frame.
+    pub offset: u64,
+    /// Length of the record frame.
+    pub len: u32,
+}
+
+impl WarmRef {
+    /// The location of a copy still in RAM: it has no record yet. Only its
+    /// facts are used (`StoredMsg::idx_copy` in `prepare`); never read.
+    pub const UNWRITTEN: WarmRef = WarmRef { group: GroupId(0), seg: LogIndex(0), offset: 0, len: 0 };
+
+    /// Append the location.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.group.0);
+        put_index(out, self.seg);
+        put_u64(out, self.offset);
+        put_u32(out, self.len);
+    }
+    /// Read a location (`encode`).
+    pub fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        Ok(Self { group: GroupId(d.u32()?), seg: get_index(d)?, offset: d.u64()?, len: d.u32()? })
+    }
+
+    /// The record a carried run names (`cmd::CarriedFile::record`).
+    pub fn of(r: &plinth_core::cmd::RecordAt) -> Self {
+        WarmRef { group: r.group, seg: r.seg, offset: r.offset, len: r.len }
+    }
+}
+
+/// A record an engine appends to a segment (`SegmentWriter::add`).
+pub trait SegRecord {
+    /// The payload, tag first.
+    fn encode(&self, out: &mut Vec<u8>);
+}
+
+/// Longest warm segment path: `warm/`, a u32 group, `/`, 20 digits, `.seg`.
+const SEGMENT_PATH_MAX: usize = 5 + 10 + 1 + 20 + 4;
+
+/// Relative path of a warm segment, in one allocation of its final size
+/// (`format!` guesses short and grows once).
+pub fn segment_path(group: GroupId, seg: LogIndex) -> String {
+    use std::fmt::Write as _;
+    let mut path = String::with_capacity(SEGMENT_PATH_MAX);
+    // Writing into a `String` cannot fail.
+    let _ = write!(path, "warm/{}/{:020}.seg", group.0, seg.0);
+    path
+}
+
+/// Appends one slice to a segment.
+pub struct SegmentWriter {
+    group: GroupId,
+    index: LogIndex,
+    /// File offset of `bytes`.
+    base: u64,
+    /// Records and CRC of the bytes before `base`.
+    base_records: u64,
+    base_crc: u32,
+    bytes: Vec<u8>,
+    /// Records in `bytes` (the header included).
+    frames: u64,
+    /// Key records, runs and outbox records added (the header not).
+    records: usize,
+}
+
+impl SegmentWriter {
+    /// Start segment `index` (its header first).
+    pub fn new(group: GroupId, index: LogIndex, time: LogTime) -> Self {
+        let mut payload = Vec::new();
+        put_u8(&mut payload, REC_SEG_HEADER);
+        payload.extend_from_slice(SEG_MAGIC);
+        put_u8(&mut payload, SEG_VERSION);
+        put_u32(&mut payload, group.0);
+        put_index(&mut payload, index);
+        put_time(&mut payload, time);
+        let mut bytes = Vec::new();
+        put_record(&mut bytes, &payload);
+        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0 }
+    }
+
+    /// Continue the open segment `seg`.
+    pub(crate) fn resume(group: GroupId, seg: OpenSeg) -> Self {
+        Self {
+            group,
+            index: seg.index,
+            base: seg.len,
+            base_records: seg.records,
+            base_crc: seg.crc,
+            bytes: Vec::new(),
+            frames: 0,
+            records: 0,
+        }
+    }
+
+    /// Make room for `n` more bytes at once (a slice knows about how much
+    /// it writes), so the buffer does not grow step by step.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        self.bytes.reserve(n);
+    }
+
+    /// The segment as it stands after this writer's bytes.
+    pub fn open_seg(&self) -> OpenSeg {
+        OpenSeg {
+            index: self.index,
+            len: self.base.saturating_add(self.bytes.len() as u64),
+            records: self.base_records.saturating_add(self.frames),
+            crc: crc32c::crc32c_append(self.base_crc, &self.bytes),
+        }
+    }
+
+    /// End the segment: append its trailer. Nothing may follow. `s` is
+    /// `open_seg()` as the caller already has it (the CRC of the
+    /// slice's bytes is computed once, not again here).
+    pub(crate) fn close(&mut self, s: OpenSeg) {
+        debug_assert_eq!(s, self.open_seg(), "the segment as it stands");
+        let end = SegmentEnd { len: s.len, records: s.records, crc: s.crc };
+        put_record(&mut self.bytes, &end.payload());
+    }
+
+    /// Append an engine's record, encoded in place; returns its position.
+    pub fn add<R: SegRecord>(&mut self, rec: &R) -> WarmRef {
+        self.add_with(|o| rec.encode(o))
+    }
+
+    /// Append one record; returns its position.
+    fn add_payload(&mut self, payload: &[u8]) -> WarmRef {
+        self.add_with(|o| o.extend_from_slice(payload))
+    }
+
+    /// Append one record whose payload `put` writes; returns its position.
+    pub(crate) fn add_with(&mut self, put: impl FnOnce(&mut Vec<u8>)) -> WarmRef {
+        let at = self.bytes.len() as u64;
+        put_record_with(&mut self.bytes, put);
+        let len = u32::try_from(self.bytes.len() as u64 - at).unwrap_or(u32::MAX);
+        self.frames += 1;
+        self.records += 1;
+        WarmRef { group: self.group, seg: self.index, offset: self.base + at, len }
+    }
+
+    /// Append one run that `put` encodes whole (it writes its own frame,
+    /// `runfile::encode_slice`); returns where it is and what `put`
+    /// returned.
+    pub fn add_run_with<T>(&mut self, put: impl FnOnce(&mut Vec<u8>) -> T) -> (RunRef, T) {
+        let start = self.bytes.len() as u64;
+        let facts = put(&mut self.bytes);
+        let len = self.bytes.len() as u64 - start;
+        self.frames += 1;
+        self.records += 1;
+        (RunRef { file: RunFile::Warm { group: self.group, seg: self.index }, offset: self.base + start, len }, facts)
+    }
+
+    /// Bytes appended by this writer.
+    pub fn written(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// True if a record or run was added.
+    pub(crate) fn has_records(&self) -> bool {
+        self.records > 0
+    }
+
+    /// The bytes to write at `base` (not closing the file). `open` is
+    /// `open_seg()` as the caller has it (before a `close`): the file's CRC
+    /// extends its CRC over the trailer only, if one was added.
+    pub fn finish(self, open: OpenSeg) -> FileWrite {
+        debug_assert!(open.len >= self.base && open.len - self.base <= self.bytes.len() as u64, "open_seg of this writer");
+        let body = usize::try_from(open.len - self.base).unwrap_or(self.bytes.len()).min(self.bytes.len());
+        let crc = crc32c::crc32c_append(open.crc, &self.bytes[body..]);
+        FileWrite { path: segment_path(self.group, self.index), offset: self.base, bytes: self.bytes, close: false, crc }
+    }
+}
+
+impl<E: ShellEngine> State<E> {
+    /// The `Slice` to propose at leader time `now`, if one is due: something
+    /// waits in RAM and `tune.slice_ms` passed since the last slice (or
+    /// `tune.slice_bytes` wait), or a destination's outbox is over its RAM
+    /// cap, or a key's dedup entries expired.
+    pub(crate) fn due_slice_impl(&self, now: LogTime) -> Option<E::Cmd> {
+        let interval = now >= self.sh.slice_at.plus_ms(self.sh.tune.slice_ms);
+        let (pending, bytes) = self.eng.slice_pending(&self.sh);
+        let big = bytes as u64 >= self.sh.tune.slice_bytes;
+        let due = (pending && (interval || big)) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
+        due.then(|| CoreCmd::Slice(Slice { close: false }).into())
+    }
+
+    /// True if some destination group has more RAM outbox entries than
+    /// its cap. O(1): streams are group state, so a slice may always spill.
+    pub(crate) fn spill_due(&self) -> bool {
+        self.sh.outbox.tally.any_over()
+    }
+
+    pub(crate) fn apply_slice(&mut self, ctx: Ctx, s: &Slice, fx: &mut Effects<E>) -> CoreReply {
+        // A slice that cannot run in this batch leaves the data for the
+        // next one; nothing is lost.
+        self.slice_now(ctx, s.close, fx);
+        self.sh.prune_streams();
+        Ok(())
+    }
+
+    /// True if a slice in the batch at `index` would have to open a second
+    /// segment under the name `index` (one was opened and closed earlier in
+    /// the same batch) to write what waits.
+    fn slice_blocked(&self, index: LogIndex) -> bool {
+        self.sh.seg.is_none() && self.sh.opened_at == index && (self.eng.slice_pending(&self.sh).0 || self.spill_due())
+    }
+
+    /// Write one slice: every active key with data in RAM moves it to the
+    /// open segment (opened here if none), with its index run; then outbox
+    /// entries over their cap; then expired dedup entries are pruned. Closes
+    /// the segment if `close` or if it grew past `SEGMENT_CLOSE_BYTES`.
+    ///
+    /// Returns false, changing nothing, if it would need to open a second
+    /// segment in this batch (`slice_blocked`): segments are named by batch
+    /// index, and a name must never get a second content.
+    pub(crate) fn slice_now(&mut self, ctx: Ctx, close: bool, fx: &mut Effects<E>) -> bool {
+        if self.slice_blocked(ctx.index) {
+            return false;
+        }
+        let mut seg = match self.sh.seg {
+            Some(open) => SegmentWriter::resume(self.sh.group, open),
+            None => SegmentWriter::new(self.sh.group, ctx.index, ctx.time),
+        };
+        seg.reserve(self.eng.slice_pending(&self.sh).1);
+        self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
+        self.spill_outbox(&mut seg);
+        self.eng.slice_after(&mut self.sh, ctx.time);
+        // Index walks of the keys sliced start over: `add_run` bumped their
+        // `walk_gen`; other keys' walks go on.
+        self.sh.slice_at = ctx.time;
+        if !seg.has_records() {
+            // Nothing written: only a close of an open segment is reported
+            // (its trailer).
+            if close {
+                if let Some(o) = self.sh.seg.take() {
+                    let mut w = SegmentWriter::resume(self.sh.group, o);
+                    w.close(o);
+                    let mut file = w.finish(o);
+                    file.close = true;
+                    fx.files.push(file);
+                }
+            }
+            return true;
+        }
+        if self.sh.seg.is_none() {
+            self.sh.opened_at = ctx.index;
+        }
+        let open = seg.open_seg();
+        let close = close || open.len >= SEGMENT_CLOSE_BYTES;
+        if close {
+            seg.close(open);
+        }
+        let mut file = seg.finish(open);
+        file.close = close;
+        self.sh.seg = (!close).then_some(open);
+        fx.files.push(file);
+        true
+    }
+
+    /// Move the RAM outbox entries of every destination over its RAM cap
+    /// into `seg`. Stops at `SLICE_SPILL_BYTES`; the rest moves
+    /// at the next slice (`spill_due` keeps one coming). A spilled entry
+    /// keeps no source key (`OutEntry::src`): a unit frozen later counts
+    /// the spilled part of every stream as its own (`unit_marks`).
+    fn spill_outbox(&mut self, seg: &mut SegmentWriter) {
+        if !self.sh.outbox.tally.any_over() {
+            return;
+        }
+        // In key order: every replica writes the same segment bytes.
+        let mut over: Vec<StreamKey> =
+            self.sh.outbox.streams.out.keys().filter(|k| self.sh.outbox.tally.is_over((k.dst_dc, k.dst_group))).copied().collect();
+        over.sort_unstable();
+        for key in over {
+            let Some(st) = self.sh.outbox.streams.out.get_mut(&key) else { continue };
+            let dst = (key.dst_dc, key.dst_group);
+            let slack_before = st.queue_slack();
+            let mut full = false;
+            while !st.entries.is_empty() {
+                if seg.written() >= SLICE_SPILL_BYTES {
+                    full = true;
+                    break;
+                }
+                let mut n = 0;
+                let mut bytes = 0;
+                for e in st.entries.iter().take(SPILL_RECORD_ENTRIES) {
+                    n += 1;
+                    bytes += entry_ram(&e.entry);
+                    if bytes >= SPILL_RECORD_BYTES {
+                        break;
+                    }
+                }
+                let chunk: Vec<StreamEntry<<E as Engine>::Item>> = st.entries.drain(..n).map(|e| e.entry).collect();
+                let (Some(first), Some(last)) = (chunk.first().map(|e| e.seq), chunk.last().map(|e| e.seq)) else {
+                    break;
+                };
+                let at = seg.add_payload(&outbox_payload::<E>(key, &chunk));
+                let r = SpillRef { first, last, at };
+                st.spilled.push_back(r);
+                let ram: usize = chunk.iter().map(entry_ram).sum();
+                self.sh.outbox.bytes = self.sh.outbox.bytes.saturating_sub(ram);
+                self.sh.outbox.tally.sub_ram(dst, chunk.len());
+                self.sh.outbox.tally.add_disk(dst, chunk.len() as u64);
+                self.sh.outbox.tally.add_seg(&r);
+            }
+            if !full {
+                st.fit();
+            }
+            self.sh.outbox.slack = self.sh.outbox.slack.saturating_sub(slack_before).saturating_add(st.queue_slack());
+            if full {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiny::{Note, Notes};
+    use plinth_core::{Key, DcId, StreamSeq};
+
+    /// A tiny record: a tag and some bytes.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Blob(Vec<u8>);
+
+    const REC_BLOB: u8 = 99;
+
+    impl SegRecord for Blob {
+        fn encode(&self, out: &mut Vec<u8>) {
+            put_u8(out, REC_BLOB);
+            out.extend_from_slice(&self.0);
+        }
+    }
+
+    /// The blob in a frame read at a `WarmRef`.
+    fn blob_of(frame: &[u8]) -> Result<Blob, DecodeError> {
+        let payload = one_record(frame)?;
+        match payload.split_first() {
+            Some((&REC_BLOB, rest)) => Ok(Blob(rest.to_vec())),
+            _ => Err(DecodeError::Invalid("not a blob")),
+        }
+    }
+
+    #[test]
+    fn segment_paths_fit_their_first_allocation() {
+        assert_eq!(segment_path(GroupId(3), LogIndex(42)), "warm/3/00000000000000000042.seg");
+        let longest = segment_path(GroupId(u32::MAX), LogIndex(u64::MAX));
+        assert_eq!(longest.len(), SEGMENT_PATH_MAX);
+        assert_eq!(longest.capacity(), SEGMENT_PATH_MAX);
+    }
+
+    #[test]
+    fn records_round_trip_through_appended_segments() {
+        let rec = Blob(b"one record".to_vec());
+        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
+        let at = w.add(&rec);
+        let open = w.open_seg();
+        let first = w.finish(open);
+        assert_eq!((first.path.as_str(), first.offset, first.close), ("warm/7/00000000000000000009.seg", 0, false));
+        let frame = &first.bytes[at.offset as usize..at.offset as usize + at.len as usize];
+        assert_eq!(blob_of(frame).unwrap(), rec);
+        // A frame cut short or from the header is refused.
+        assert!(blob_of(&frame[..frame.len() - 1]).is_err());
+        assert!(blob_of(&first.bytes[..at.offset as usize]).is_err());
+        // The next slice appends: positions are file offsets.
+        let len = first.bytes.len() as u64;
+        // The first slice wrote the header and one record.
+        let open = OpenSeg { index: LogIndex(9), len, records: 2, crc: crc32c::crc32c(&first.bytes) };
+        let mut w = SegmentWriter::resume(GroupId(7), open);
+        assert!(!w.has_records());
+        let at2 = w.add(&rec);
+        assert_eq!(at2.offset, len);
+        let open = w.open_seg();
+        let second = w.finish(open);
+        assert_eq!(second.offset, len);
+        let mut file = first.bytes.clone();
+        file.extend_from_slice(&second.bytes);
+        let frame = &file[at2.offset as usize..at2.offset as usize + at2.len as usize];
+        assert_eq!(blob_of(frame).unwrap(), rec);
+    }
+
+    #[test]
+    fn a_run_written_whole_is_placed_and_counted_like_a_record() {
+        // A resumed segment: the run's position is a file offset, its
+        // length what `put` wrote, and it counts as one record.
+        let open = OpenSeg { index: LogIndex(9), len: 100, records: 3, crc: 0 };
+        let mut w = SegmentWriter::resume(GroupId(7), open);
+        let (at, got) = w.add_run_with(|out| {
+            put_record(out, b"run");
+            out.len()
+        });
+        assert_eq!(at, RunRef { file: RunFile::Warm { group: GroupId(7), seg: LogIndex(9) }, offset: 100, len: got as u64 });
+        assert!(w.has_records());
+        let next = w.add(&Blob(vec![1]));
+        assert_eq!(next.offset, 100 + got as u64);
+        assert_eq!(w.open_seg().records, 5);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the segment as it stands")]
+    fn a_close_with_a_stale_segment_state_is_caught() {
+        // `close` takes the state the caller computed; an old one
+        // would write a wrong trailer.
+        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
+        let stale = w.open_seg();
+        w.add(&Blob(vec![1]));
+        w.close(stale);
+    }
+
+    #[test]
+    fn only_a_closed_segment_has_a_valid_trailer() {
+        let rec = Blob(vec![1, 2, 3]);
+        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
+        w.add(&rec);
+        let open = w.open_seg();
+        let first = w.finish(open);
+        // The file's CRC comes with it.
+        assert_eq!(first.crc, crc32c::crc32c(&first.bytes));
+        let mut file = first.bytes;
+        // Open: no trailer.
+        assert_eq!(segment_closed(&file), None);
+        assert_eq!((open.len, open.records, open.crc), (file.len() as u64, 2, crc32c::crc32c(&file)));
+        // A second slice appends, then the segment closes.
+        let mut w = SegmentWriter::resume(GroupId(7), open);
+        w.add(&rec);
+        let before = w.open_seg();
+        w.close(before);
+        let second = w.finish(before);
+        file.extend_from_slice(&second.bytes);
+        // Whole file, trailer included.
+        assert_eq!(second.crc, crc32c::crc32c(&file));
+        let end = segment_closed(&file).expect("closed");
+        assert_eq!(end, SegmentEnd { len: before.len, records: 3, crc: crc32c::crc32c(&file[..before.len as usize]) });
+        assert_eq!(file.len(), before.len as usize + TRAILER_BYTES);
+        let tail = &file[file.len() - TRAILER_BYTES..];
+        assert_eq!(SegmentEnd::from_tail(tail, file.len() as u64), Some(end));
+        assert_eq!(SegmentEnd::from_tail(tail, file.len() as u64 + 1), None, "another length");
+        // Cut short, grown, or changed anywhere: not a closed segment.
+        assert_eq!(segment_closed(&file[..file.len() - 1]), None);
+        let mut longer = file.clone();
+        longer.push(0);
+        assert_eq!(segment_closed(&longer), None);
+        for i in [0, 20, file.len() - TRAILER_BYTES - 1, file.len() - 5] {
+            let mut bad = file.clone();
+            bad[i] ^= 1;
+            assert_eq!(segment_closed(&bad), None, "byte {i}");
+        }
+        assert_eq!(segment_closed(&[]), None);
+        // The trailer is not an engine or outbox record.
+        assert!(blob_of(tail).is_err() && outbox_from_frame::<Notes>(tail).is_err());
+    }
+
+    #[test]
+    fn outbox_record_round_trip() {
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
+        let entries: Vec<StreamEntry<Note>> =
+            (1..=3).map(|i| StreamEntry { seq: StreamSeq(i), key: Key::new(0, 2), item: Note(i as u32), unblocks: i == 2 }).collect();
+        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
+        let at = w.add_payload(&outbox_payload::<Notes>(stream, &entries));
+        let open = w.open_seg();
+        let file = w.finish(open);
+        let frame = &file.bytes[at.offset as usize..at.offset as usize + at.len as usize];
+        assert_eq!(outbox_from_frame::<Notes>(frame).unwrap(), (stream, entries));
+        assert!(outbox_from_frame::<Notes>(&frame[..frame.len() - 1]).is_err());
+    }
+}

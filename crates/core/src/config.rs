@@ -1,0 +1,346 @@
+//! Process configuration (TOML file, loaded by the runtime).
+
+use crate::limits;
+use crate::{DcId, NodeId};
+use serde::{Deserialize, Serialize};
+
+/// Smallest supported `memory_mib`: engines
+/// run with 2 GiB and more, and nothing is tuned or tested below 1 GiB.
+pub const MEMORY_MIB_MIN: u64 = 1024;
+
+/// One engine process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineConfig {
+    /// This process.
+    pub node: NodeId,
+    /// This DC.
+    pub dc: DcId,
+    /// Data directory (all file paths are relative to it).
+    pub data_dir: String,
+    /// CPU core to pin to.
+    pub core: Option<usize>,
+    /// Client listener "host:port".
+    pub client_addr: String,
+    /// Peer listener "host:port".
+    pub peer_addr: String,
+    /// Control listener for the local helper, must be loopback.
+    pub control_addr: String,
+    /// Durability: `true` = fdatasync before acknowledging (default).
+    /// `false` = sync every `periodic_sync_ms`, for disks without power-loss
+    /// protection: what it guarantees and may lose is in docs/DESIGN.md.
+    #[serde(default = "default_true")]
+    pub sync_on_commit: bool,
+    /// Used only when `sync_on_commit` is false.
+    #[serde(default = "default_periodic_sync_ms")]
+    pub periodic_sync_ms: u64,
+    // CONTRACT: added (periodic sync).
+    /// This machine boot, set by the runtime from
+    /// `/proc/sys/kernel/random/boot_id` (not read from the file). A log
+    /// last opened in another boot may have lost unsynced writes to a
+    /// power loss; a process crash keeps them.
+    #[serde(skip)]
+    pub boot_id: u64,
+    /// Memory budget for this process in MiB; at least
+    /// `MEMORY_MIB_MIN`.
+    pub memory_mib: u64,
+    /// Tunables; every field has a default.
+    #[serde(default)]
+    pub tune: Tune,
+    /// In-process load mode (benchmarks only); absent = normal engine.
+    #[serde(default)]
+    pub load: Option<LoadConfig>,
+}
+
+/// In-process load mode: the engine feeds requests into itself as a local
+/// client (no client TCP; Raft still replicates over the network), to keys
+/// of groups it leads, and prints one `LOAD result` line at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoadConfig {
+    /// What to send.
+    pub op: LoadOp,
+    /// Requests in flight.
+    pub concurrency: u32,
+    /// Wait after the engine first leads a serving group with an active
+    /// vshard, before any request.
+    pub start_delay_secs: u64,
+    /// Requests sent but not measured, after the delay.
+    pub warmup_secs: u64,
+    /// Measured time, after the warm-up.
+    pub duration_secs: u64,
+    /// Keys of the first set, ids 1..=keys (`paired` writes: sources and
+    /// destinations).
+    pub keys: u64,
+    /// Keys of the second set, ids 1..=second_keys (`single` writes).
+    pub second_keys: u64,
+    /// Payload size of every write.
+    pub value_bytes: usize,
+    /// Seed for key choice and random ids.
+    pub seed: u64,
+}
+
+impl Default for LoadConfig {
+    fn default() -> Self {
+        Self {
+            op: LoadOp::Single,
+            concurrency: 256,
+            start_delay_secs: 0,
+            warmup_secs: 5,
+            duration_secs: 30,
+            keys: 1_000_000,
+            second_keys: 10_000,
+            value_bytes: 100,
+            seed: 1,
+        }
+    }
+}
+
+/// The request kind of the load mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadOp {
+    /// A write to one key of the second set, with no destination.
+    Single,
+    /// A write to a key of the first set with another key of that set as
+    /// its destination.
+    Paired,
+}
+
+impl LoadOp {
+    /// The config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            LoadOp::Single => "single",
+            LoadOp::Paired => "paired",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_periodic_sync_ms() -> u64 {
+    10
+}
+
+/// Tunables.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tune {
+    /// Batch closes after this many microseconds...
+    pub batch_close_us: u64,
+    /// ...or this many bytes.
+    pub batch_close_bytes: usize,
+    /// Log segment file size.
+    pub log_segment_bytes: u64,
+    // CONTRACT: per-log RAM budget.
+    /// RAM budget of one group member's Raft log: its newest entries plus
+    /// the cache of entries read back from disk for slow followers. Entries
+    /// raft still reads synchronously (above the applied index) are kept even
+    /// past it. An engine uses this times the group members it hosts.
+    pub log_ram_bytes: usize,
+    // CONTRACT: slices replace the hot window.
+    /// A warm slice is proposed this often: entries stay in RAM at most
+    /// about this long after commit...
+    pub slice_ms: u64,
+    /// ...or sooner, once this many bytes of entries wait in RAM.
+    pub slice_bytes: u64,
+    // CONTRACT: the read cache (node, one per engine).
+    /// Byte budget of the engine's read cache.
+    pub cache_mib: u64,
+    /// Newest entries cached per hot key.
+    pub cache_entries: u32,
+    /// A key is hot after this many `History`/`Difference` reads...
+    pub hot_reads: u32,
+    /// ...within this window (leader-local, not logged).
+    pub hot_read_window_ms: u64,
+    /// Most keys whose reads are tracked at once per group leader
+    /// (~64 B each); 0 turns read tracking (and so hot keys) off.
+    pub hot_read_keys_max: u32,
+    /// Dedup window (retries within it get the first reply).
+    pub dedup_window_ms: u64,
+    /// Update window served at all.
+    pub update_window_ms: u64,
+    /// Snapshot interval. A new leader replays the log since the last
+    /// snapshot, so this bounds the replay part of a takeover (default 60 s;
+    /// 10 s waits for S3 on its own machine). Snapshots
+    /// after the first are deltas (changed keys only).
+    pub snapshot_interval_ms: u64,
+    // CONTRACT: 7 days: older segments
+    // are folded into blocks.
+    /// Warm window on local disk.
+    pub warm_window_ms: u64,
+    /// Change-stream cursor cap.
+    pub cursor_cap_ms: u64,
+    /// Admission budget (predicted queue wait).
+    pub admission_budget_ms: u64,
+    /// While even the fastest client write of an interval waits longer
+    /// than this from decode to apply, a growing share of client writes is
+    /// refused; 0 turns that check off.
+    pub admission_target_ms: u64,
+    /// The interval of that check.
+    pub admission_interval_ms: u64,
+    // CONTRACT: default 100 -> 50 ms (item 30, failover): the raft tick is
+    // half of it, and leases need a heartbeat well inside the election.
+    /// Raft heartbeat interval.
+    pub heartbeat_ms: u64,
+    // CONTRACT: default 1,000 -> 300 ms (item 30, failover; FAILOVER.md).
+    // A leader turn longer than this less a heartbeat starts a false
+    // election.
+    /// Raft election timeout (minimum; randomized up to 2x).
+    pub election_ms: u64,
+    // CONTRACT: added (periodic sync).
+    /// With `sync_on_commit = false`: how long a member restarted after a
+    /// power loss, which may have lost writes it acknowledged, waits to
+    /// catch up with a leader before its vote counts in full anyway, once
+    /// another member that lost its tail answered it. Longer
+    /// than a member restart or a partition should take; past it, writes
+    /// acked in the last `periodic_sync_ms` before two members lost power
+    /// may be lost, and the member reports it (`GroupStatus::tail_unguarded`).
+    pub lost_tail_grace_ms: u64,
+    // CONTRACT: added (periodic sync).
+    /// The same when no other member that lost its tail answered it: the
+    /// members holding the writes it lost may only be away, so it waits
+    /// much longer (an operator should bring them back first).
+    pub lost_tail_alone_ms: u64,
+    /// Outbox entries per destination (DC, group) kept in RAM; older ones
+    /// move to disk at the next slice.
+    pub outbox_cap_per_dst: u32,
+    /// Outbox entries per destination on disk before new sends to it are
+    /// refused with `RetryLater` (disk safety bound).
+    pub outbox_disk_cap_per_dst: u64,
+    // CONTRACT: default 8 -> 32: 8 was set against worker
+    // storms from statx, punted sends and tmpfs reads, all since removed.
+    /// Most io_uring worker threads (io-wq "bounded" pool) of the engine
+    /// process's ring (one ring per process): file work the kernel cannot
+    /// finish inline (fsync, open with create, rename, unlink, buffered
+    /// writes on some file systems). Every group's WAL sync takes one while
+    /// it runs, so this bounds the syncs in flight across the process's
+    /// groups. 0 = kernel default (min(ring entries, 4 x CPUs)).
+    pub iowq_bounded_workers: u32,
+    /// Most io-wq "unbounded" workers (blocking work on sockets and other
+    /// non-regular files; the runtime's socket ops normally need none).
+    /// 0 = kernel default (RLIMIT_NPROC).
+    pub iowq_unbounded_workers: u32,
+    // CONTRACT: added (2026-12-11).
+    /// Most client connections open at once; one more is closed at its
+    /// accept, so a flood of them cannot take the descriptors logs and
+    /// reads need. 0 = a quarter of the open file limit.
+    pub client_conns_max: u32,
+    /// A connection's queued sends wait up to this many microseconds for
+    /// more frames, so one `sendmsg` carries more of them; they go at once
+    /// when the queue fills a send (256 KiB or 64 buffers) or the
+    /// connection closes. 0 = sent at the end of every loop turn.
+    pub send_coalesce_us: u64,
+    // CONTRACT: added. Read by the leader only (due rule, job limits), never by
+    // apply, so replicas need not agree on them.
+    /// A key is due for a reindex (its block folded again with its slice
+    /// runs) once it has this many slice runs...
+    pub reindex_runs: u32,
+    /// ...or once its oldest slice run is this old.
+    pub reindex_ms: u64,
+    /// A block's head region (head record and open pages) stays under this.
+    pub block_head_max: u32,
+    /// A block page is sealed at this size.
+    pub block_page_max: u32,
+    // CONTRACT: added. Leader-only, like the fields
+    // above: it only changes how the helper writes new block files.
+    /// Sealed block pages (cold data, written by the helper's reindex) are
+    /// stored LZ4-packed when that saves an eighth or more. Head regions,
+    /// slice runs and warm segments are never packed. Default on (to be
+    /// confirmed by the read-latency benchmark).
+    pub block_compress: bool,
+    // CONTRACT: added (liveness GC).
+    // Leader-only, like the fields above.
+    /// A block file no key refers to is listed for deletion this long after
+    /// (reads in flight restart or fetch from S3). Under an hour: dead files
+    /// leave the list an hour after they died.
+    pub gc_grace_ms: u64,
+    // CONTRACT: added. Leader-only.
+    /// The keys whose slice runs hold the warm floor
+    /// (`State::warm_floor`) are due for a reindex once that run is this
+    /// old, so old segments free in minutes, not after `reindex_ms`.
+    pub warm_hold_ms: u64,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Self {
+            batch_close_us: 200,
+            batch_close_bytes: 1 << 20,
+            log_segment_bytes: 256 << 20,
+            log_ram_bytes: 8 << 20,
+            slice_ms: 1_000,
+            slice_bytes: 4 << 20,
+            cache_mib: 1_024,
+            cache_entries: 50,
+            hot_reads: 3,
+            hot_read_window_ms: 10 * 60_000,
+            hot_read_keys_max: 65_536,
+            // CONTRACT: 1 h.
+            dedup_window_ms: 60 * 60_000,
+            update_window_ms: 7 * limits::DAY_MS,
+            snapshot_interval_ms: 60_000,
+            warm_window_ms: 7 * limits::DAY_MS,
+            cursor_cap_ms: 7 * limits::DAY_MS,
+            admission_budget_ms: 50,
+            admission_target_ms: 10,
+            admission_interval_ms: 100,
+            heartbeat_ms: 50,
+            election_ms: 300,
+            lost_tail_grace_ms: 10_000,
+            lost_tail_alone_ms: 600_000,
+            outbox_cap_per_dst: 100_000,
+            outbox_disk_cap_per_dst: 10_000_000,
+            iowq_bounded_workers: 32,
+            iowq_unbounded_workers: 4,
+            client_conns_max: 0,
+            send_coalesce_us: 0,
+            reindex_runs: 32,
+            reindex_ms: limits::DAY_MS,
+            block_head_max: 32 << 10,
+            block_page_max: 16 << 10,
+            block_compress: true,
+            gc_grace_ms: 10 * 60_000,
+            warm_hold_ms: 10 * 60_000,
+        }
+    }
+}
+
+// CONTRACT: added (settings `apply` reads travel in the log).
+/// The settings `apply` reads: carried in the log by
+/// `Command::SetGroupTune` so every replica switches at the same log index
+///. Node-side settings (timers, I/O, cache) stay in `Tune`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTune {
+    /// `Tune::dedup_window_ms`.
+    pub dedup_window_ms: u64,
+    /// `Tune::outbox_cap_per_dst`.
+    pub outbox_cap_per_dst: u32,
+    /// `Tune::outbox_disk_cap_per_dst`.
+    pub outbox_disk_cap_per_dst: u64,
+}
+
+impl GroupTune {
+    /// The group settings of a node config.
+    pub fn of(t: &Tune) -> Self {
+        Self {
+            dedup_window_ms: t.dedup_window_ms,
+            outbox_cap_per_dst: t.outbox_cap_per_dst,
+            outbox_disk_cap_per_dst: t.outbox_disk_cap_per_dst,
+        }
+    }
+
+    /// True if every value is usable: none is 0.
+    pub fn valid(&self) -> bool {
+        self.dedup_window_ms > 0 && self.outbox_cap_per_dst > 0 && self.outbox_disk_cap_per_dst > 0
+    }
+}
+
+/// The values of a group that never applied a `SetGroupTune`.
+impl Default for GroupTune {
+    fn default() -> Self {
+        Self::of(&Tune::default())
+    }
+}

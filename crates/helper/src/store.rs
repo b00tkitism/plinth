@@ -1,0 +1,441 @@
+//! Object stores: the trait the helper logic uses, the S3 implementation
+//! (Ceph RGW through aws-sdk-s3) and an in-memory one for tests.
+//!
+//! Every object carries its length and CRC32C as user metadata
+//! (`plinth-len`, `plinth-crc32c`; lowercase, because S3 returns user
+//! metadata keys lowercased). Verification is a HEAD that must show both.
+
+use crate::config::S3Config;
+use plinth_core::DcId;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+/// Metadata key of the object length.
+pub const META_LEN: &str = "plinth-len";
+/// Metadata key of the object CRC32C (decimal).
+pub const META_CRC: &str = "plinth-crc32c";
+
+/// A store failure (network, permissions, missing bucket ...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreError(pub String);
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "store: {}", self.0)
+    }
+}
+
+/// What a HEAD shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectMeta {
+    /// Content length.
+    pub len: u64,
+    /// CRC32C from our metadata, if present.
+    pub crc: Option<u32>,
+}
+
+/// An S3-like store. The core deletes only engine objects: old
+/// snapshot side parts and move exports a target has covered.
+pub trait ObjectStore: Send + Sync + 'static {
+    /// The DC this store is in.
+    fn dc(&self) -> DcId;
+
+    /// Upload a local file with its length and CRC as metadata. With
+    /// `create_only`, an existing object is left as it is (no error): the
+    /// caller's HEAD afterwards decides whether it is ours. Where the store
+    /// supports it, the put is conditional (`If-None-Match: *`), so even a
+    /// racing writer cannot replace an object.
+    fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// HEAD an object; `None` if it does not exist.
+    fn head(&self, key: &str) -> impl Future<Output = Result<Option<ObjectMeta>, StoreError>> + Send;
+
+    /// Download an object into `path` (created or truncated, then synced).
+    /// Returns the length and CRC32C of what was written, and the CRC the
+    /// object's metadata claims; `None` if there is no such object (then
+    /// `path` is not touched). One request: no HEAD first.
+    fn get_to_file(&self, key: &str, path: &Path) -> impl Future<Output = Result<Option<Downloaded>, StoreError>> + Send;
+
+    /// Keys under `prefix` after `start_after`, in order, at most `max`.
+    fn list(&self, prefix: &str, start_after: Option<&str>, max: usize)
+        -> impl Future<Output = Result<Vec<String>, StoreError>> + Send;
+
+    /// Delete an object; a missing one is no error.
+    fn delete(&self, key: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// Result of a download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Downloaded {
+    /// Bytes written.
+    pub len: u64,
+    /// CRC32C of the bytes written.
+    pub crc: u32,
+    /// CRC32C from the object's metadata.
+    pub meta_crc: Option<u32>,
+}
+
+impl Downloaded {
+    /// True if the bytes match what the uploader recorded.
+    pub fn intact(&self) -> bool {
+        self.meta_crc == Some(self.crc)
+    }
+}
+
+/// True if `meta` proves the object is the file with `len` and `crc`.
+pub fn verifies(meta: Option<ObjectMeta>, len: u64, crc: u32) -> bool {
+    matches!(meta, Some(m) if m.len == len && m.crc == Some(crc))
+}
+
+fn parse_meta(len: Option<i64>, crc: Option<&String>) -> ObjectMeta {
+    ObjectMeta {
+        len: len.and_then(|l| u64::try_from(l).ok()).unwrap_or(0),
+        crc: crc.and_then(|c| c.parse().ok()),
+    }
+}
+
+/// An in-memory store (tests, and fault injection in them).
+pub struct MemStore {
+    dc: DcId,
+    objects: Mutex<BTreeMap<String, (Vec<u8>, ObjectMeta)>>,
+    /// Fail this many puts before succeeding.
+    pub fail_puts: Mutex<u32>,
+    /// Store a corrupted copy on the next put (metadata stays honest).
+    pub corrupt_next: Mutex<bool>,
+    /// Fail this many downloads before succeeding.
+    pub fail_gets: Mutex<u32>,
+}
+
+impl MemStore {
+    /// An empty store in `dc`.
+    pub fn new(dc: DcId) -> Self {
+        Self { dc, objects: Mutex::new(BTreeMap::new()), fail_puts: Mutex::new(0), corrupt_next: Mutex::new(false), fail_gets: Mutex::new(0) }
+    }
+
+    /// Put bytes directly (test setup).
+    pub fn insert(&self, key: &str, bytes: Vec<u8>) {
+        let meta = ObjectMeta { len: bytes.len() as u64, crc: Some(crc32c::crc32c(&bytes)) };
+        lock(&self.objects).insert(key.to_string(), (bytes, meta));
+    }
+
+    /// Bytes of an object.
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        lock(&self.objects).get(key).map(|(b, _)| b.clone())
+    }
+
+    /// Every key.
+    pub fn keys(&self) -> Vec<String> {
+        lock(&self.objects).keys().cloned().collect()
+    }
+}
+
+/// Lock ignoring poison (the protected data stays consistent).
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ObjectStore for MemStore {
+    fn dc(&self) -> DcId {
+        self.dc
+    }
+
+    async fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> Result<(), StoreError> {
+        {
+            let mut fails = lock(&self.fail_puts);
+            if *fails > 0 {
+                *fails -= 1;
+                return Err(StoreError("injected put failure".into()));
+            }
+        }
+        let mut bytes = tokio::fs::read(path).await.map_err(|e| StoreError(e.to_string()))?;
+        if std::mem::take(&mut *lock(&self.corrupt_next)) {
+            if let Some(b) = bytes.first_mut() {
+                *b ^= 0xff;
+            }
+        }
+        let mut objects = lock(&self.objects);
+        // Conditional create, like `If-None-Match: *`: checked and written
+        // under one lock.
+        if !(create_only && objects.contains_key(key)) {
+            objects.insert(key.to_string(), (bytes, ObjectMeta { len, crc: Some(crc) }));
+        }
+        Ok(())
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, crc: m.crc }))
+    }
+
+    async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+        {
+            let mut fails = lock(&self.fail_gets);
+            if *fails > 0 {
+                *fails -= 1;
+                return Err(StoreError("injected get failure".into()));
+            }
+        }
+        let Some((bytes, meta)) = lock(&self.objects).get(key).cloned() else {
+            return Ok(None);
+        };
+        let mut f = tokio::fs::File::create(path).await.map_err(|e| StoreError(e.to_string()))?;
+        f.write_all(&bytes).await.map_err(|e| StoreError(e.to_string()))?;
+        f.sync_all().await.map_err(|e| StoreError(e.to_string()))?;
+        Ok(Some(Downloaded { len: bytes.len() as u64, crc: crc32c::crc32c(&bytes), meta_crc: meta.crc }))
+    }
+
+    async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        let objects = lock(&self.objects);
+        Ok(objects
+            .keys()
+            .filter(|k| k.starts_with(prefix) && start_after.is_none_or(|s| k.as_str() > s))
+            .take(max)
+            .cloned()
+            .collect())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        lock(&self.objects).remove(key);
+        Ok(())
+    }
+}
+
+/// An S3 store through aws-sdk-s3.
+pub struct S3Store {
+    dc: DcId,
+    bucket: String,
+    send_checksum: bool,
+    conditional_put: bool,
+    client: aws_sdk_s3::Client,
+}
+
+impl S3Store {
+    /// Build the client. Credentials come from the environment variables
+    /// the config names; their values are never logged.
+    pub async fn new(cfg: &S3Config) -> Result<Self, String> {
+        let key = std::env::var(&cfg.access_key_env).map_err(|_| format!("{} is not set", cfg.access_key_env))?;
+        let side = std::env::var(&cfg.secret_key_env).map_err(|_| format!("{} is not set", cfg.secret_key_env))?;
+        let client = build_s3_client(cfg, key, side).await;
+        Ok(Self { dc: cfg.dc, bucket: cfg.bucket.clone(), send_checksum: cfg.send_checksum, conditional_put: cfg.conditional_put, client })
+    }
+}
+
+/// The one place that builds an SDK client (API written from the SDK's
+/// documented builder pattern).
+async fn build_s3_client(cfg: &S3Config, key: String, side: String) -> aws_sdk_s3::Client {
+    let creds = aws_sdk_s3::config::Credentials::new(key, side, None, None, "plinth-helper");
+    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_sdk_s3::config::Region::new(cfg.region.clone()))
+        .endpoint_url(cfg.endpoint.clone())
+        .credentials_provider(creds)
+        .load()
+        .await;
+    // RGW buckets are addressed by path, not by virtual host.
+    let conf = aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).timeout_config(timeouts(cfg)).build();
+    aws_sdk_s3::Client::from_conf(conf)
+}
+
+/// The store's request timeouts: no call may hang for good on a stalled
+/// connection (it would hold its job, and its upload slot, forever).
+fn timeouts(cfg: &S3Config) -> aws_sdk_s3::config::timeout::TimeoutConfig {
+    aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+        .connect_timeout(Duration::from_millis(cfg.connect_timeout_ms))
+        .read_timeout(Duration::from_millis(cfg.read_timeout_ms))
+        .build()
+}
+
+/// CRC32C in the base64 big-endian form `x-amz-checksum-crc32c` wants.
+pub fn checksum_header(crc: u32) -> String {
+    base64_encode(&crc.to_be_bytes())
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+impl ObjectStore for S3Store {
+    fn dc(&self) -> DcId {
+        self.dc
+    }
+
+    async fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> Result<(), StoreError> {
+        let body = aws_sdk_s3::primitives::ByteStream::from_path(path).await.map_err(|e| StoreError(e.to_string()))?;
+        let mut req = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .content_length(i64::try_from(len).map_err(|_| StoreError("file too large".into()))?)
+            .metadata(META_LEN, len.to_string())
+            .metadata(META_CRC, crc.to_string())
+            .body(body);
+        if self.send_checksum {
+            req = req.checksum_crc32_c(checksum_header(crc));
+        }
+        let conditional = create_only && self.conditional_put;
+        if conditional {
+            req = req.if_none_match("*");
+        }
+        match req.send().await {
+            Ok(_) => Ok(()),
+            // 412: the object exists; 409: a conditional write raced ours.
+            // Either way the caller's HEAD decides.
+            Err(e) if conditional && e.raw_response().is_some_and(|r| matches!(r.status().as_u16(), 409 | 412)) => Ok(()),
+            Err(e) => Err(StoreError(format!("put {key}: {e}"))),
+        }
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        match self.client.head_object().bucket(&self.bucket).key(key).send().await {
+            Ok(out) => Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC))))),
+            Err(e) => {
+                if e.as_service_error().is_some_and(|s| s.is_not_found()) {
+                    Ok(None)
+                } else {
+                    Err(StoreError(format!("head {key}: {e}")))
+                }
+            }
+        }
+    }
+
+    async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+        let out = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+            Ok(out) => out,
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
+            Err(e) => return Err(StoreError(format!("get {key}: {e}"))),
+        };
+        let meta_crc = out.metadata().and_then(|m| m.get(META_CRC)).and_then(|c| c.parse().ok());
+        let mut body = out.body;
+        let mut f = tokio::fs::File::create(path).await.map_err(|e| StoreError(e.to_string()))?;
+        let (mut len, mut crc) = (0u64, 0u32);
+        while let Some(chunk) = body.try_next().await.map_err(|e| StoreError(format!("get {key}: {e}")))? {
+            crc = crc32c::crc32c_append(crc, &chunk);
+            len += chunk.len() as u64;
+            f.write_all(&chunk).await.map_err(|e| StoreError(e.to_string()))?;
+        }
+        f.sync_all().await.map_err(|e| StoreError(e.to_string()))?;
+        Ok(Some(Downloaded { len, crc, meta_crc }))
+    }
+
+    async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        let out = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_start_after(start_after.map(str::to_string))
+            .max_keys(i32::try_from(max.min(1000)).unwrap_or(1000))
+            .send()
+            .await
+            .map_err(|e| StoreError(format!("list {prefix}: {e}")))?;
+        Ok(out.contents().iter().filter_map(|o| o.key().map(str::to_string)).collect())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.client.delete_object().bucket(&self.bucket).key(key).send().await.map_err(|e| StoreError(format!("delete {key}: {e}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_header_is_base64_big_endian() {
+        // CRC32C("123456789") = 0xE3069283
+        assert_eq!(crc32c::crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(checksum_header(0xE306_9283), "4waSgw==");
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn verify_needs_len_and_crc() {
+        let m = |len, crc| Some(ObjectMeta { len, crc });
+        assert!(verifies(m(3, Some(7)), 3, 7));
+        assert!(!verifies(m(3, Some(8)), 3, 7));
+        assert!(!verifies(m(4, Some(7)), 3, 7));
+        assert!(!verifies(m(3, None), 3, 7));
+        assert!(!verifies(None, 3, 7));
+    }
+
+    #[test]
+    fn store_requests_have_timeouts() {
+        // Without them a half-open connection hangs a request for good.
+        let text = "dc = 1\nendpoint = \"http://x\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\nread_timeout_ms = 7000\n";
+        let cfg: S3Config = toml::from_str(text).unwrap();
+        let t = timeouts(&cfg);
+        assert_eq!(t.connect_timeout(), Some(Duration::from_secs(10)));
+        assert_eq!(t.read_timeout(), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn meta_parsing() {
+        let crc = "42".to_string();
+        assert_eq!(parse_meta(Some(5), Some(&crc)), ObjectMeta { len: 5, crc: Some(42) });
+        let bad = "x".to_string();
+        assert_eq!(parse_meta(Some(-1), Some(&bad)), ObjectMeta { len: 0, crc: None });
+        assert_eq!(parse_meta(None, None), ObjectMeta { len: 0, crc: None });
+    }
+
+    #[tokio::test]
+    async fn mem_store_put_head_get_list() {
+        let dir = std::env::temp_dir().join(format!("plinth-store-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("src");
+        tokio::fs::write(&src, b"abc").await.unwrap();
+        let s = MemStore::new(DcId(1));
+        let crc = crc32c::crc32c(b"abc");
+        s.put_file("k/1", &src, 3, crc, false).await.unwrap();
+        assert!(verifies(s.head("k/1").await.unwrap(), 3, crc));
+        assert_eq!(s.head("k/2").await.unwrap(), None);
+        let dst = dir.join("dst");
+        let d = s.get_to_file("k/1", &dst).await.unwrap().unwrap();
+        assert!(d.intact());
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"abc");
+        assert_eq!(s.get_to_file("nope", &dst).await, Ok(None), "missing is not an error");
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"abc", "and leaves the file alone");
+        *lock(&s.fail_gets) = 1;
+        assert!(s.get_to_file("k/1", &dst).await.is_err());
+        assert!(s.get_to_file("k/1", &dst).await.unwrap().is_some(), "one failure only");
+        s.insert("k/2", vec![1]);
+        s.insert("x/1", vec![1]);
+        assert_eq!(s.list("k/", None, 10).await.unwrap(), vec!["k/1", "k/2"]);
+        assert_eq!(s.list("k/", Some("k/1"), 10).await.unwrap(), vec!["k/2"]);
+        assert_eq!(s.list("k/", None, 1).await.unwrap(), vec!["k/1"]);
+        *lock(&s.fail_puts) = 1;
+        assert!(s.put_file("k/3", &src, 3, crc, false).await.is_err());
+        assert!(s.put_file("k/3", &src, 3, crc, false).await.is_ok());
+        *lock(&s.corrupt_next) = true;
+        s.put_file("k/4", &src, 3, crc, false).await.unwrap();
+        assert!(!s.get_to_file("k/4", &dst).await.unwrap().unwrap().intact());
+        // Create-only leaves an existing object alone; a plain put replaces it.
+        tokio::fs::write(&src, b"xyz").await.unwrap();
+        let crc2 = crc32c::crc32c(b"xyz");
+        s.put_file("k/1", &src, 3, crc2, true).await.unwrap();
+        assert_eq!(s.get("k/1").unwrap(), b"abc");
+        s.put_file("k/5", &src, 3, crc2, true).await.unwrap();
+        assert_eq!(s.get("k/5").unwrap(), b"xyz");
+        s.put_file("k/1", &src, 3, crc2, false).await.unwrap();
+        assert_eq!(s.get("k/1").unwrap(), b"xyz");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}

@@ -1,0 +1,471 @@
+//! The helper process (one per engine process) and the admin
+//! tool's building blocks.
+//!
+//! The engine never talks to etcd or S3: the helper does, and tells the
+//! engine what it learned over the loopback control connection
+//! (`core::control`). The helper:
+//! - registers the engine's addresses and keeps the engine's maps, group
+//!   members and peer addresses of every DC current (the other DCs' etcd
+//!   are only read);
+//! - uploads snapshot deltas, warm segments and exports to the home and
+//!   backup S3, verifies them and reports `Verified` per DC;
+//! - fetches objects the engine asks for;
+//! - merges snapshot deltas into bases off the engine;
+//! - builds the leader's key blocks (reindex jobs);
+//! - keeps keepers' and learners' local copies of their groups' objects;
+//! - removes local warm segments once archived and covered by blocks or
+//!   past the warm window, and dead block files (GC; S3 keeps everything);
+//! - serves admin requests (moves) for the admin CLI.
+//!
+//! IO-free decisions live in [`core`]; IO jobs in [`jobs`]; etcd and S3 are
+//! behind the [`coord::Coord`] and [`store::ObjectStore`] traits.
+
+#![forbid(unsafe_code)]
+
+pub mod cluster;
+pub mod config;
+pub mod coord;
+pub mod core;
+pub mod files;
+pub mod homemove;
+pub mod jobs;
+pub mod link;
+pub mod mover;
+pub mod planner;
+pub mod proto;
+pub mod store;
+/// Internals for the tests of engine crates (feature `testkit`): not a
+/// stable API.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+pub mod testkit {
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `body` as a sealed segment file.
+    pub fn sealed(body: &[u8]) -> Vec<u8> {
+        crate::files::sealed(body)
+    }
+
+    /// Lock `m`, through a poisoned lock too.
+    pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        crate::store::lock(m)
+    }
+}
+
+// Readers of untrusted bytes, for `cargo fuzz` and tests.
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
+
+use crate::config::HelperConfig;
+use crate::coord::{Coord, EtcdCoord};
+use crate::core::{Action, Core, CoreEvent};
+use crate::jobs::Backoff;
+use crate::store::{ObjectStore, S3Store};
+use plinth_directory::keys::{node_key, EtcdKeys};
+use plinth_core::control::{GroupStatus, ToEngine};
+use plinth_core::engine::EngineFiles;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch, Semaphore};
+
+/// Events waiting for the core at most (engine messages, job results).
+const EVENTS_MAX: usize = 65_536;
+/// Messages waiting for the engine link at most.
+const OUTGOING_MAX: usize = 65_536;
+/// Seconds a dead helper stays registered (its entry's etcd lease).
+const HELPER_LEASE_SECS: i64 = 10;
+
+/// Run the helper until a fatal error.
+pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
+    files::reset_tmp(&cfg.data_dir).await.map_err(|e| format!("temp dir in {}: {e}", cfg.data_dir))?;
+    let mut stores = vec![Arc::new(S3Store::new(&cfg.home_s3).await?)];
+    if let Some(s) = &cfg.backup_s3 {
+        stores.push(Arc::new(S3Store::new(s).await?));
+    }
+    // Other DCs' S3, for fetches this DC's cannot serve.
+    let mut remote = Vec::new();
+    for s in cfg.other_dcs.iter().filter(|o| o.id != cfg.dc).filter_map(|o| o.s3.as_ref()) {
+        remote.push(Arc::new(S3Store::new(s).await?));
+    }
+    let keys = EtcdKeys::new(F::ETCD_ROOT);
+    let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
+    let lease = register(&etcd, &keys, &cfg).await.map_err(|e| e.to_string())?;
+    tokio::spawn(keep_registered(etcd.clone(), node_key(keys.helpers_prefix(), cfg.node), cfg.admin_addr.clone(), lease));
+    // This DC's view plus a read-only view of every other DC.
+    let mut views = vec![(cfg.dc, plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1)))];
+    for other in cfg.other_dcs.iter().filter(|o| o.id != cfg.dc) {
+        views.push((other.id, plinth_directory::spawn_etcd_view(other.etcd.clone(), keys.clone(), Duration::from_secs(1))));
+    }
+    let views = link::merge_views(views);
+
+    let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
+    let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
+    tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone()));
+
+    let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
+    tokio::spawn(proto::serve(listener, events_tx.clone()));
+
+    if cfg.planner.enabled {
+        spawn_planner(&cfg, &keys, etcd.clone());
+    }
+
+    // One pool of upload slots per store, and one for reindex jobs: a
+    // store that fails or stalls holds only its own slots.
+    let slots = cfg.upload.concurrency.max(1);
+    let upload_slots: Arc<Vec<Semaphore>> = Arc::new(stores.iter().map(|_| Semaphore::new(slots)).collect());
+    let (status_tx, status_rx) = watch::channel(Vec::<GroupStatus>::new());
+    spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, events_tx.clone());
+
+    let store_dcs = stores.iter().map(|s| s.dc()).collect();
+    let mut core = Core::new(cfg.dc, cfg.search_dcs(), store_dcs, cfg.upload.queue_max);
+    let rt = Runtime::<_, F> {
+        cfg: Arc::new(cfg),
+        stores: Arc::new(stores),
+        remote: Arc::new(remote),
+        events: events_tx,
+        out: out_tx,
+        statuses: status_tx,
+        upload_slots,
+        reindex_slots: Arc::new(Semaphore::new(slots)),
+        files: PhantomData,
+    };
+    while let Some(ev) = events_rx.recv().await {
+        for action in core.handle(ev) {
+            rt.execute(action);
+        }
+    }
+    Err("event channel closed".into())
+}
+
+/// Run the DC's placement planner here while this helper holds its lock.
+fn spawn_planner(cfg: &HelperConfig, keys: &EtcdKeys, etcd: EtcdCoord) {
+    let view = plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1));
+    let step_timeout = Duration::from_millis(cfg.planner.step_timeout_ms);
+    let mover = mover::Mover { cluster: cluster::HelperCluster::new(view.clone(), step_timeout), map: etcd, keys: keys.clone(), dc: cfg.dc, step_timeout };
+    tokio::spawn(planner::run(planner::Driver::new(mover, view, cfg.node, cfg.planner.clone())));
+}
+
+/// Register the engine's and helper's addresses in the DC's etcd. The
+/// helper's entry is leased: it goes away within
+/// `HELPER_LEASE_SECS` of this helper dying, so placement stops counting
+/// the node. The engine's entries stay (the engine outlives a helper
+/// restart). Returns the lease.
+async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Result<i64, coord::CoordError> {
+    etcd.put(&node_key(keys.peers_prefix(), cfg.node), &cfg.engine_peer_addr).await?;
+    etcd.put(&node_key(keys.clients_prefix(), cfg.node), &cfg.engine_client_addr).await?;
+    etcd.put_leased(&node_key(keys.helpers_prefix(), cfg.node), &cfg.admin_addr, HELPER_LEASE_SECS).await
+}
+
+/// Keep the helper's entry `key` registered: renew its lease three times
+/// per lease life, forever.
+async fn keep_registered<K: Coord>(etcd: K, key: String, value: String, lease: i64) {
+    let mut lease = Some(lease);
+    loop {
+        tokio::time::sleep(Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3)).await;
+        lease = renew(&etcd, &key, &value, lease).await;
+    }
+}
+
+/// One renewal of the registration; returns the lease to renew next time
+/// (`None`: register again next time). A lease that expired anyway (etcd
+/// unreachable too long) is granted again with the entry written again.
+async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -> Option<i64> {
+    if let Some(id) = lease {
+        match etcd.keep_alive(id).await {
+            Ok(true) => return Some(id),
+            Ok(false) => eprintln!("plinth-helper: registration lease expired; registering again"),
+            // Not known to be gone: renewed next time.
+            Err(e) => {
+                eprintln!("plinth-helper: renewing the registration: {e}");
+                return Some(id);
+            }
+        }
+    }
+    match etcd.put_leased(key, value, HELPER_LEASE_SECS).await {
+        Ok(id) => Some(id),
+        Err(e) => {
+            eprintln!("plinth-helper: registering: {e}");
+            None
+        }
+    }
+}
+
+/// The start-up upload sweep, keeper downloads, GC (dead block files and
+/// the warm archive) and the core's tick.
+fn spawn_background<F: EngineFiles, S: ObjectStore>(
+    cfg: &HelperConfig,
+    stores: &[Arc<S>],
+    upload_slots: Arc<Vec<Semaphore>>,
+    statuses: watch::Receiver<Vec<GroupStatus>>,
+    events: mpsc::Sender<CoreEvent>,
+) {
+    let (data, dc, dcs, all) = (cfg.data_dir.clone(), cfg.dc, cfg.search_dcs(), stores.to_vec());
+    let backoff = Backoff { min: Duration::from_millis(cfg.upload.retry_min_ms), max: Duration::from_millis(cfg.upload.retry_max_ms) };
+    tokio::spawn(async move {
+        let n = jobs::upload_sweep::<F, S>(&all, &data, dc, &dcs, backoff, &upload_slots).await;
+        if n > 0 {
+            eprintln!("plinth-helper: start-up sweep uploaded {n} files");
+        }
+    });
+
+    let (data, dcs) = (cfg.data_dir.clone(), cfg.search_dcs());
+    let home = stores[0].clone();
+    let every = Duration::from_millis(cfg.upload.keeper_sync_ms.max(100));
+    let gc_statuses = statuses.clone();
+    let keeper_events = events.clone();
+    let keeper_window = Duration::from_millis(cfg.warm_window_ms);
+    tokio::spawn(async move {
+        let mut keeper = jobs::Keeper::new(keeper_window);
+        loop {
+            tokio::time::sleep(every).await;
+            let list = statuses.borrow().clone();
+            if let Err(e) = keeper.sync(home.as_ref(), &data, &dcs, &list).await {
+                eprintln!("plinth-helper: keeper sync: {e}");
+            }
+            // Also after an error: files written before it count.
+            tell_changed(&keeper_events, keeper.take_changed()).await;
+        }
+    });
+
+    // GC runs on every helper in its own loop: keeper downloads (which
+    // may take long) never delay it.
+    let (data, dcs, all) = (cfg.data_dir.clone(), cfg.search_dcs(), stores.to_vec());
+    let every = Duration::from_millis(cfg.upload.archive_scan_ms.max(1_000));
+    let window = Duration::from_millis(cfg.warm_window_ms);
+    let gc_events = events.clone();
+    tokio::spawn(async move {
+        let mut collector = jobs::Collector::default();
+        loop {
+            tokio::time::sleep(every).await;
+            let list = gc_statuses.borrow().clone();
+            let (removed, lines) = jobs::gc_pass(&mut collector, &all, &data, &dcs, window, &list).await;
+            for line in lines {
+                eprintln!("plinth-helper: {line}");
+            }
+            tell_changed(&gc_events, removed).await;
+        }
+    });
+
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if events.send(CoreEvent::Tick).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Tell the core (and so the engine) about files a background job created,
+/// replaced or removed under the data directory.
+async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
+    if !paths.is_empty() {
+        let _ = events.send(CoreEvent::FilesChanged(paths)).await;
+    }
+}
+
+/// Carries out the core's actions.
+struct Runtime<S, F> {
+    cfg: Arc<HelperConfig>,
+    stores: Arc<Vec<Arc<S>>>,
+    /// Other DCs' S3, read only: a fetch's fallback (`jobs::fetch`).
+    remote: Arc<Vec<Arc<S>>>,
+    events: mpsc::Sender<CoreEvent>,
+    out: mpsc::Sender<ToEngine>,
+    statuses: watch::Sender<Vec<GroupStatus>>,
+    /// Upload slots per store (index as `stores`); an upload holds one
+    /// while it reads and sends, never while it waits to retry.
+    upload_slots: Arc<Vec<Semaphore>>,
+    /// Reindex jobs running at once (each holds up to
+    /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
+    reindex_slots: Arc<Semaphore>,
+    /// The engine whose files the jobs build and check.
+    files: PhantomData<fn() -> F>,
+}
+
+impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
+    fn execute(&self, action: Action) {
+        match action {
+            Action::ToEngine(m) => {
+                // Never block the core on the link (the link blocks on the
+                // core). A dropped message is recovered on reconnect: the
+                // engine re-announces unverified files and re-asks fetches.
+                if self.out.try_send(m).is_err() {
+                    eprintln!("plinth-helper: engine link backlog full or closed; message dropped");
+                }
+            }
+            Action::Upload(job) => {
+                let Some(store) = self.stores.get(job.store).cloned() else { return };
+                let (cfg, events, slots) = (self.cfg.clone(), self.events.clone(), self.upload_slots.clone());
+                tokio::spawn(async move {
+                    let Some(slots) = slots.get(job.store) else { return };
+                    let b = Backoff {
+                        min: Duration::from_millis(cfg.upload.retry_min_ms),
+                        max: Duration::from_millis(cfg.upload.retry_max_ms),
+                    };
+                    let result = jobs::upload(store.as_ref(), &cfg.data_dir, &job, b, slots).await;
+                    let _ = events.send(CoreEvent::UploadDone { job, result }).await;
+                });
+            }
+            Action::Fetch(job) => {
+                let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
+                tokio::spawn(async move {
+                    let result = jobs::fetch(&stores, &remote, &cfg.data_dir, &cfg.search_dcs(), &job).await;
+                    let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
+                });
+            }
+            Action::Merge(group) => {
+                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    let (data, after, pct) = (cfg.data_dir.clone(), cfg.upload.merge_after_deltas, cfg.upload.merge_delta_pct);
+                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, after, pct))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("merge task: {e}")));
+                    let _ = events.send(CoreEvent::MergeDone { group, result }).await;
+                });
+            }
+            Action::PruneSides { group, store, index, time } => {
+                let Some(s) = self.stores.get(store).cloned() else { return };
+                let dc = self.cfg.dc;
+                tokio::spawn(async move {
+                    if let Err(e) = jobs::prune_sides(s.as_ref(), dc, group, index, time).await {
+                        eprintln!("plinth-helper: deleting old side parts of group {} in store {store}: {e}", group.0);
+                    }
+                });
+            }
+            Action::DeleteExport { key } => {
+                let stores = self.stores.clone();
+                tokio::spawn(async move {
+                    for (i, s) in stores.iter().enumerate() {
+                        if let Err(e) = s.delete(&key).await {
+                            eprintln!("plinth-helper: deleting export {key} in store {i}: {e}");
+                        }
+                    }
+                });
+            }
+            Action::Cleanup { group, base } => {
+                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(cfg.upload.superseded_grace_ms)).await;
+                    let data = cfg.data_dir.clone();
+                    match tokio::task::spawn_blocking(move || jobs::cleanup_superseded(&data, group, base)).await {
+                        Ok(Ok(removed)) => tell_changed(&events, removed).await,
+                        Ok(Err(e)) => eprintln!("plinth-helper: cleanup group {}: {e}", group.0),
+                        Err(e) => eprintln!("plinth-helper: cleanup task: {e}"),
+                    }
+                });
+            }
+            Action::Statuses(list) => {
+                self.statuses.send_replace(list);
+            }
+            Action::Reindex { group, gen, limits, drain, jobs: work, carry } => {
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (permits, slots) = (self.reindex_slots.clone(), self.upload_slots.clone());
+                tokio::spawn(async move {
+                    // Its own pool; its uploads take the stores' slots too.
+                    let Ok(_permit) = permits.acquire_owned().await else { return };
+                    let b = Backoff {
+                        min: Duration::from_millis(cfg.upload.retry_min_ms),
+                        max: Duration::from_millis(cfg.upload.retry_max_ms),
+                    };
+                    let job = jobs::Reindex { group, gen, limits, drain: &drain, jobs: &work, carry: &carry };
+                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &cfg.search_dcs(), &job, b, &slots).await;
+                    let _ = events.send(CoreEvent::ReindexDone { group, result }).await;
+                });
+            }
+            Action::RemoveOrphan { group, key } => {
+                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    // Only locally: S3 keeps it, and no marker, as a later
+                    // job of the same gen and keys writes the same name. A
+                    // keeper that mirrored it keeps it (a leak, never a loss).
+                    match jobs::remove_local(&cfg.data_dir, &key).await {
+                        Ok(true) => tell_changed(&events, vec![key]).await,
+                        Ok(false) => {}
+                        Err(e) => eprintln!("plinth-helper: orphaned job file {key}: {e}"),
+                    }
+                    let _ = events.send(CoreEvent::OrphanRemoved(group)).await;
+                });
+            }
+            Action::Log(line) => eprintln!("plinth-helper: {line}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coord::MemCoord;
+
+    #[tokio::test]
+    async fn changed_files_go_to_the_core_in_one_event() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tell_changed(&tx, vec![]).await;
+        assert!(rx.try_recv().is_err(), "nothing changed: nothing sent");
+        tell_changed(&tx, vec!["warm/1/a".into(), "snap/1/b".into()]).await;
+        let Ok(CoreEvent::FilesChanged(paths)) = rx.try_recv() else { panic!("no FilesChanged event") };
+        assert_eq!(paths, vec!["warm/1/a", "snap/1/b"]);
+        assert!(rx.try_recv().is_err(), "exactly one event");
+    }
+
+    #[tokio::test]
+    async fn register_writes_three_addresses() {
+        let cfg = HelperConfig::parse(
+            r#"
+            node = 4
+            dc = 1
+            data_dir = "/d"
+            engine_control_addr = "127.0.0.1:1"
+            engine_client_addr = "c:1"
+            engine_peer_addr = "p:1"
+            admin_addr = "a:1"
+            dc_etcd = []
+            [home_s3]
+            dc = 1
+            endpoint = "http://x"
+            bucket = "b"
+            access_key_env = "K"
+            secret_key_env = "S"
+        "#,
+        )
+        .unwrap();
+        let c = MemCoord::new();
+        register(&c, &EtcdKeys::default(), &cfg).await.unwrap();
+        let all = c.get_prefix("/plinth/").await.unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("/plinth/clients/4".to_string(), "c:1".to_string()),
+                ("/plinth/helpers/4".to_string(), "a:1".to_string()),
+                ("/plinth/peers/4".to_string(), "p:1".to_string()),
+            ]
+        );
+        // Only the helper's entry is leased; it goes with its lease.
+        c.expire_leases();
+        let left: Vec<String> = c.get_prefix("/plinth/").await.unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(left, vec!["/plinth/clients/4".to_string(), "/plinth/peers/4".to_string()]);
+        c.set_down(true);
+        assert!(register(&c, &EtcdKeys::default(), &cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lost_registration_is_written_again() {
+        let c = MemCoord::new();
+        let key = "/plinth/helpers/4";
+        let lease = renew(&c, key, "a:1", None).await.expect("registered");
+        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, Some(lease), "renewed");
+        // Unreachable: the same lease is tried again later.
+        c.set_down(true);
+        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, Some(lease));
+        assert_eq!(renew(&c, key, "a:1", None).await, None);
+        c.set_down(false);
+        // Expired meanwhile: the entry is gone and is written again.
+        c.expire_leases();
+        assert_eq!(c.get(key).await.unwrap(), None);
+        let again = renew(&c, key, "a:1", Some(lease)).await.expect("registered again");
+        assert_ne!(again, lease);
+        assert_eq!(c.get(key).await.unwrap().as_deref(), Some("a:1"));
+    }
+}

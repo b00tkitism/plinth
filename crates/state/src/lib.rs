@@ -1,0 +1,1071 @@
+//! The state machine shell of one group.
+//!
+//! Pure and deterministic: no IO, no clocks, no randomness, no hash-map
+//! iteration order in anything that reaches output (use `BTreeMap` or
+//! sorted vectors where order matters). Applying the same batches in the
+//! same order gives byte-identical snapshots, warm segments and results.
+//!
+//! Life cycle on a member that becomes leader:
+//! `State::new` -> restore snapshot chunks -> `restore_finish` -> `apply`
+//! every committed batch after the snapshot -> serve.
+//!
+//! Disk reads (warm segments, cold S3 copies fetched by the helper) are never
+//! done here: a step that needs one returns `NeedRead` with the reads and a
+//! continuation; the node performs them and calls `*_continue`.
+//!
+//! Module map (the shell every engine shares):
+//! - [`hooks`]: the interfaces the shell calls its engine through;
+//! - [`store`]: the units and their single mutation entry point (snapshot
+//!   copy-on-write, dirty marks, RAM accounting); [`gc`]: cold-file
+//!   liveness;
+//! - [`streams`]: delivery streams per group pair (outbox, held entries,
+//!   inbound marks) and per-vshard move status;
+//! - [`core_apply`]: the core commands; [`warm`]: the segment format and
+//!   `Slice`; [`codec`]: the encoding primitives;
+//! - [`moves`]: freeze/import/activate/release and export/import files;
+//! - [`snapshot`]: incremental snapshots, restore, and [`snapfile`].
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod codec;
+pub mod core_apply;
+pub mod gc;
+pub mod hooks;
+pub mod moves;
+mod outbox;
+pub mod inbound;
+pub mod shell;
+pub mod snapshot;
+pub mod store;
+pub mod streams;
+#[cfg(test)]
+mod tiny;
+pub mod warm;
+
+// Readers of stored bytes, for `cargo fuzz` and tests.
+#[cfg(any(test, fuzzing, feature = "testkit"))]
+#[doc(hidden)]
+pub mod fuzz;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use plinth_core::cmd::{CoreCmd, HeldKey, Requeue, RunRef};
+use plinth_core::config::{GroupTune, Tune};
+use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
+use plinth_core::{
+    KeyAt, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
+    VShardId,
+};
+
+use crate::hooks::{ColdJobs, Due, LeaderEngine, ShellEngine};
+use crate::store::UnitStatus;
+use crate::store::Units;
+use crate::streams::VShard;
+
+/// One read of a local file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRead {
+    /// Relative path under the data directory.
+    pub path: String,
+    /// Offset.
+    pub offset: u64,
+    /// Length.
+    pub len: u32,
+    // CONTRACT: added (the node's index cache).
+    /// Index data at an immutable location (a block file, a closed warm
+    /// segment of this group): the node may keep the bytes and answer the
+    /// same read from RAM later. Never an open segment or engine records.
+    pub keep: bool,
+}
+
+/// What an outbox stream sends next (`State::outbox_next`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboxNext<I> {
+    /// The next entries are on disk: perform this read, then call
+    /// `State::outbox_spilled` with its bytes.
+    Read(FileRead),
+    /// The next entries in RAM (empty if none).
+    Entries(Vec<StreamEntry<I>>),
+}
+
+/// Opaque continuation of a step that needed disk reads.
+pub struct Continuation<E: LeaderEngine> {
+    /// What is being resolved, what was learned so far, and the walks in flight.
+    pub inner: E::Cont,
+}
+
+/// Result of `prepare`.
+pub enum Prepared<E: LeaderEngine> {
+    /// Propose this command.
+    Command(E::Cmd),
+    /// Answer without proposing (dedup hit, validation error, not served).
+    Reply(E::Reply),
+    /// Perform these reads (in any order) and call `prepare_continue` with
+    /// their bytes in the same order as `reads`.
+    NeedRead {
+        /// Reads.
+        reads: Vec<FileRead>,
+        /// Continuation.
+        cont: Continuation<E>,
+    },
+}
+
+/// Result of `query`.
+#[allow(clippy::large_enum_variant)] // returned by value once per query: boxing the reply would allocate per query
+pub enum Queried<E: LeaderEngine> {
+    /// The answer.
+    Reply(E::Reply),
+    /// As in [`Prepared::NeedRead`]; call `query_continue`.
+    NeedRead {
+        /// Reads.
+        reads: Vec<FileRead>,
+        /// Continuation.
+        cont: Continuation<E>,
+    },
+}
+
+// CONTRACT: `offset` and `close` added (slices append).
+/// Bytes the state wants written to a warm segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileWrite {
+    /// Relative path under the data directory.
+    pub path: String,
+    /// Where `bytes` go in the file: the end of what earlier writes to this
+    /// path put there. 0 starts the file: drop any old file of that name
+    /// first (a partial segment of an earlier leadership).
+    pub offset: u64,
+    /// Content (may be empty for a close).
+    pub bytes: Vec<u8>,
+    /// The file is complete after this write: sync it and upload it.
+    pub close: bool,
+    /// CRC32C of the whole file after this write. The state computes it
+    /// once (for the segment's trailer); the node does not again.
+    pub crc: u32,
+}
+
+/// What applying one batch produced, besides the state change. The
+/// replies, cache events and pushes are engine `E`'s; the rest is the
+/// shell's.
+pub struct Effects<E: Engine> {
+    /// One reply per command of the batch, same order.
+    pub results: Vec<E::Reply>,
+    // CONTRACT: the stream and sequence only (the entry stays in the
+    // state's outbox, read through `outbox_from`; it was a second copy).
+    /// New outbox entries created by this batch, per stream in
+    /// ascending sequence. The node sends them (`outbox_from`); the state
+    /// keeps them for resends until the destination's `applied` mark
+    /// covers them.
+    pub outbox: Vec<(StreamKey, StreamSeq)>,
+    /// Streams whose `applied` mark advanced in this batch (destination side);
+    /// the node acknowledges them to the source.
+    pub applied: Vec<(StreamKey, StreamSeq)>,
+    /// Warm segment writes from `Slice` and `Freeze`, in order. Write them
+    /// in order; a snapshot waits until every closed segment is uploaded.
+    pub files: Vec<FileWrite>,
+    /// Move steps that took effect in this batch.
+    pub moves: Vec<MoveEvent>,
+    // CONTRACT: added (node read cache).
+    /// Key changes for the read cache. Units that move (`moves`) drop their
+    /// keys' entries too.
+    pub cache: Vec<E::CacheEvent>,
+    // CONTRACT: added (push of delivered copies).
+    /// Set by the caller before `apply`: a client is subscribed to this
+    /// group. Without it nothing is pushed, so a group
+    /// nobody subscribes to pays one flag test per copy.
+    pub subscribed: bool,
+    /// With `subscribed`: the copies this batch applied, in apply order: a new
+    /// copy or a new revision of a copy delivered from another key (one
+    /// per copy changed), and what a fired timer pushes. Bounced, forwarded and duplicate deliveries make none.
+    pub push: Vec<E::Push>,
+}
+
+impl<E: Engine> Default for Effects<E> {
+    fn default() -> Self {
+        Self {
+            results: Vec::new(),
+            outbox: Vec::new(),
+            applied: Vec::new(),
+            files: Vec::new(),
+            moves: Vec::new(),
+            cache: Vec::new(),
+            subscribed: false,
+            push: Vec::new(),
+        }
+    }
+}
+
+/// A move step that took effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveEvent {
+    /// The unit is now frozen (export may start).
+    Frozen(MoveUnit),
+    /// The unit is now served here.
+    Activated(MoveUnit),
+    /// The unit was dropped here.
+    Released(MoveUnit),
+    /// The unit is served again after an abort.
+    Unfrozen(MoveUnit),
+}
+
+/// Result of `prepare_delivery`.
+pub enum PreparedDelivery<E: LeaderEngine> {
+    /// Propose this `Deliver` command.
+    Command(E::Cmd),
+    /// Already applied (seq <= applied): acknowledge again, propose nothing.
+    Duplicate,
+    /// A gap (seq > applied + 1): ask the source to resume from applied + 1.
+    Gap,
+    /// The stream is not into this group: answer `NotHere`.
+    NotHere,
+    /// Not now (state loading, a read failed): answer `Paused`, the source
+    /// sends it again later.
+    Later,
+    /// As in [`Prepared::NeedRead`]; call `prepare_delivery_continue`.
+    NeedRead {
+        /// Reads.
+        reads: Vec<FileRead>,
+        /// Continuation.
+        cont: Continuation<E>,
+    },
+}
+
+/// Status of a unit an `Import` needs.
+pub enum ImportNeed {
+    /// The staged data for this unit is ready; the command can be applied.
+    Ready,
+    /// Stage it first (fetch the object, then `import_stage_*`).
+    Missing(plinth_core::cmd::ObjectRef),
+}
+
+// CONTRACT: added: cursor positions for log trimming.
+/// One change-stream cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorInfo {
+    /// Name.
+    pub name: String,
+    /// Everything up to and including this index was consumed.
+    pub index: LogIndex,
+    /// Batch time of its last `Register` or `Advance` (the cursor cap
+    /// counts from here).
+    pub advanced_at: LogTime,
+    /// Invalidated (fell behind the cursor cap).
+    pub invalid: bool,
+}
+
+/// State of one cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorState {
+    /// Everything up to and including this index was consumed.
+    pub index: LogIndex,
+    /// Batch time of its last `Register` or `Advance`.
+    pub advanced_at: LogTime,
+    /// Invalidated (fell behind the cursor cap).
+    pub invalid: bool,
+}
+
+/// The state of one group: the shell every engine shares (units, outbox,
+/// vshards, warm segments, snapshots, moves) and the engine's own.
+pub struct State<E: ShellEngine> {
+    /// The shell: what every engine shares.
+    pub sh: Shell<E>,
+    /// The engine's own state.
+    pub eng: E,
+}
+
+/// The shell of a group's state.
+pub struct Shell<E: ShellEngine> {
+    /// This group.
+    pub group: GroupId,
+    /// This DC: the source DC of every outbox stream.
+    pub dc: DcId,
+    /// The node's config: only node-side values (slice timer, read cache)
+    /// are read from it, never for state, replies or segment bytes (apply
+    /// reads only `hot_*`, to tag its cache events).
+    pub tune: Tune,
+    /// The settings `apply` reads, as last set by `SetGroupTune` (defaults
+    /// before any). Encoded in snapshots.
+    pub group_tune: GroupTune,
+    /// Last applied log index.
+    pub applied: LogIndex,
+    /// Newest batch time applied (the clock of every time rule).
+    pub time: LogTime,
+    /// Between the first restore chunk and `restore_finish`.
+    pub loading: bool,
+    /// The DC's map, as last installed (routing only, never used by `apply`).
+    pub map_epoch: MapEpoch,
+    /// The vshards the map gives this group (routing only).
+    pub owned: FastSet<VShardId>,
+    /// Vshards this log knows (encoded in id order).
+    pub vshards: FastMap<VShardId, VShard>,
+    /// Delivery streams of the group, held entries and their totals
+    ///.
+    pub outbox: outbox::Outbox<<E as Engine>::Item>,
+    /// Every vshard this log ever had state for (guards bootstrap `Activate`).
+    pub(crate) seen: BTreeSet<VShardId>,
+    /// The engine's units, with their marks and cold files.
+    pub units: Units<E::Unit>,
+    /// Named log cursors (`CursorCmd`).
+    pub cursors: BTreeMap<String, CursorState>,
+    /// The warm segment slices append to (`None` after a close). Never open
+    /// at a snapshot, so never encoded.
+    pub seg: Option<warm::OpenSeg>,
+    /// Batch time of the last slice (when the next one is due; not encoded:
+    /// after a restore a slice is due at once).
+    pub(crate) slice_at: LogTime,
+    /// Counts moves (and rare by-media changes) that may change what any
+    /// index lookup sees; lookups started before the latest one are asked
+    /// again (`walk::gen_of`; slices and merges count per key). Not
+    /// encoded.
+    pub data_gen: u64,
+    /// Log index of the batch that opened the newest segment (its name).
+    /// One batch opens at most one segment, so a name has one content.
+    /// Not encoded: batches after a restore have higher indexes.
+    pub(crate) opened_at: LogIndex,
+    /// Estimated RAM of the vshards (`VShard::fixed_ram`), kept so the RAM
+    /// total is O(1).
+    pub meta_bytes: usize,
+    // Leader-local statistics, never encoded and not part of the state.
+    /// Commands applied since the last `take_load`, per vshard.
+    pub load: FastMap<VShardId, u32>,
+    /// Commands applied since the last `take_load`.
+    pub load_total: u32,
+    // Runs in progress.
+    /// The snapshot being written, if any.
+    pub snap: Option<snapshot::SnapRun>,
+    /// The restore in progress (between `restore_chunk` calls).
+    pub restore: snapshot::RestoreRun,
+    pub(crate) export: Option<moves::ExportRun>,
+    /// The import being staged, if any.
+    pub staged: Option<moves::Staged<E::Unit>>,
+}
+
+impl<E: ShellEngine> State<E> {
+    /// Empty state for `group` in DC `dc`.
+    pub fn new(group: GroupId, dc: DcId, tune: &Tune) -> Self {
+        let mut sh = Shell {
+            group,
+            dc,
+            tune: tune.clone(),
+            group_tune: GroupTune::default(),
+            applied: LogIndex(0),
+            time: LogTime(0),
+            loading: false,
+            map_epoch: MapEpoch(0),
+            owned: FastSet::default(),
+            vshards: FastMap::default(),
+            outbox: outbox::Outbox::new((dc, group)),
+            seen: BTreeSet::new(),
+            units: E::new_units(group, tune),
+            cursors: BTreeMap::new(),
+            seg: None,
+            slice_at: LogTime(0),
+            data_gen: 0,
+            opened_at: LogIndex(0),
+            meta_bytes: 0,
+            load: FastMap::default(),
+            load_total: 0,
+            snap: None,
+            restore: snapshot::RestoreRun::default(),
+            export: None,
+            staged: None,
+        };
+        sh.outbox.tally.set_cap(sh.group_tune.outbox_cap_per_dst as usize);
+        Self { sh, eng: E::new(group, dc, tune) }
+    }
+
+    // ----- map / routing -----------------------------------------------
+
+    /// Install the DC's vshard map. Requests for keys on vshards this group
+    /// does not own (or owns but has not `Active` in its own log) get
+    /// `Error::Moved`. The log, not the map, decides activity.
+    pub fn set_map(&mut self, epoch: MapEpoch, owned: &[VShardId]) {
+        self.sh.map_epoch = epoch;
+        self.sh.owned = owned.iter().copied().collect();
+    }
+
+    /// Vshards active in this group's log, in id order.
+    pub fn active_vshards(&self) -> Vec<VShardId> {
+        let mut out: Vec<VShardId> = self.sh.vshards.iter().filter(|(_, v)| v.status == UnitStatus::Active).map(|(id, _)| *id).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Imports a batch needs before it can be applied.
+    pub fn import_needs(&self, cmds: &[E::Cmd]) -> Vec<(MoveUnit, ImportNeed)> {
+        self.import_needs_impl(cmds)
+    }
+
+    /// Apply one committed batch. Never fails as a whole: an invalid command
+    /// gets an error result and changes nothing. Panics only on a broken
+    /// internal invariant (a bug), never on input.
+    pub fn apply(&mut self, index: LogIndex, time: LogTime, cmds: &[E::Cmd], fx: &mut Effects<E>) {
+        self.apply_batch(index, time, cmds, fx);
+    }
+
+    /// Last applied index.
+    pub fn applied(&self) -> LogIndex {
+        self.sh.applied
+    }
+
+    // CONTRACT: added.
+    /// Time of the last applied batch (restored from snapshots too). A new
+    /// leader stamps its batches no earlier than this, so batch times never
+    /// go backwards.
+    pub fn last_time(&self) -> LogTime {
+        self.sh.last_time()
+    }
+
+    // CONTRACT: replaces `due_warm_cut` and `warm_cut_at`.
+    /// The `Slice` to propose at leader time `now`, if one is due (data in
+    /// RAM and `tune.slice_ms` passed or `tune.slice_bytes` waiting, an
+    /// outbox over its RAM cap, or expired dedup entries).
+    pub fn due_slice(&self, now: LogTime) -> Option<E::Cmd> {
+        self.due_slice_impl(now)
+    }
+
+    /// The group's settings `apply` reads (set by `SetGroupTune`).
+    pub fn group_tune(&self) -> GroupTune {
+        self.sh.group_tune
+    }
+
+    // CONTRACT: added. The leader proposes this (one at a time) when it
+    // starts serving and whenever it returns `Some`.
+    /// `SetGroupTune` with the node config's values, if they differ from
+    /// the group's and are valid (`apply` would refuse invalid ones).
+    pub fn tune_change(&self) -> Option<E::Cmd> {
+        let wanted = GroupTune::of(&self.sh.tune);
+        (wanted != self.sh.group_tune && wanted.valid()).then(|| CoreCmd::SetGroupTune(wanted).into())
+    }
+
+    // CONTRACT: added. Propose `Slice { close: true }` while true before
+    // taking a snapshot (`snapshot_begin` refuses while a segment is open).
+    /// True while a warm segment is open (slices append to it).
+    pub fn segment_open(&self) -> bool {
+        self.sh.seg.is_some()
+    }
+
+    // CONTRACT: added (GroupStatus.load / .hot).
+    /// Commands applied since the last call, and the `top` vshards with the
+    /// most of them (most first, then by id). Resets the counts.
+    pub fn take_load(&mut self, top: usize) -> (u32, Vec<(VShardId, u32)>) {
+        let total = std::mem::take(&mut self.sh.load_total);
+        // Drained, not replaced: the table keeps its room for the next period.
+        let mut per: Vec<(VShardId, u32)> = self.sh.load.drain().collect();
+        per.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        per.truncate(top);
+        (total, per)
+    }
+
+    /// Leader: the sizes and windows of a reindex job
+    /// (`FromEngine::IndexRuns::limits`). The windows start from the newest
+    /// applied batch time, the clock reads judge them by, so a block never
+    /// drops what a read still counts as inside.
+    pub fn block_limits(&self) -> plinth_core::control::BlockLimits {
+        plinth_core::control::BlockLimits {
+            head_max: self.sh.tune.block_head_max,
+            page_max: self.sh.tune.block_page_max,
+            compress: self.sh.tune.block_compress,
+            pts_since: self.sh.time.minus_ms(self.sh.tune.update_window_ms),
+            rid_since: self.sh.time.minus_ms(E::BLOCK_WINDOWS_MS.0),
+            act_since: self.sh.time.minus_ms(E::BLOCK_WINDOWS_MS.1),
+        }
+    }
+
+    // CONTRACT: added (liveness GC).
+    /// Leader: keys (= local paths) of this group's block files no block
+    /// refers to (no head region, no page), for at least
+    /// `tune.gc_grace_ms` before `now`, oldest first. A file stays listed
+    /// until an hour after it died: deleting it again is a no-op.
+    pub fn block_files_dead(&self, now: LogTime) -> Vec<String> {
+        self.sh.units.cold.dead_by(now.minus_ms(self.sh.tune.gc_grace_ms)).map(|f| f.key()).collect()
+    }
+
+    // ----- outbox (source side) ---------------------------------------
+
+    /// Streams with entries not yet consumed by their destination.
+    pub fn pending_streams(&self) -> Vec<StreamKey> {
+        let mut out: Vec<StreamKey> = self.sh.outbox.streams.out.iter().filter(|(_, s)| s.last > s.applied).map(|(k, _)| *k).collect();
+        out.sort();
+        out
+    }
+
+    /// Outbox entries of `stream` in RAM from `from`, at most `max`. Empty
+    /// while `from` is in the part moved to disk: read that first through
+    /// `outbox_spill_read` (so entries are never sent out of order).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn outbox_from(&self, stream: StreamKey, from: StreamSeq, max: usize) -> Vec<StreamEntry<<E as Engine>::Item>> {
+        self.out_stream(stream).map_or_else(Vec::new, |s| ram_entries(s, from, max))
+    }
+
+    // CONTRACT: added (outbox spill).
+    /// The read that holds entry `from` (or the next one) of `stream` if it
+    /// is on disk. Perform it, then call `outbox_spilled` with its bytes.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn outbox_spill_read(&self, stream: StreamKey, from: StreamSeq) -> Option<FileRead> {
+        spill_read(self.out_stream(stream)?, from)
+    }
+
+    /// What `stream` sends next from `from`, with one stream lookup: the
+    /// read of its part on disk that holds `from` (or the next entry) if
+    /// there is one, else its entries in RAM from `from`, at most `max`
+    /// (`outbox_spill_read`, then `outbox_from`).
+    pub fn outbox_next(&self, stream: StreamKey, from: StreamSeq, max: usize) -> OutboxNext<<E as Engine>::Item> {
+        let Some(s) = self.out_stream(stream) else {
+            return OutboxNext::Entries(Vec::new());
+        };
+        match spill_read(s, from) {
+            Some(read) => OutboxNext::Read(read),
+            None => OutboxNext::Entries(ram_entries(s, from, max)),
+        }
+    }
+
+    /// True if `stream` still holds entries not consumed by its
+    /// destination, in RAM or on disk. O(1), copies nothing.
+    pub fn outbox_retained(&self, stream: StreamKey) -> bool {
+        // Consumed entries leave the queue and wholly consumed spilled
+        // records leave the list (`apply_ack`).
+        self.out_stream(stream).is_some_and(|s| !s.entries.is_empty() || s.spilled.back().is_some_and(|r| r.last > s.applied))
+    }
+
+    /// The committed `applied` mark of outbox stream `stream` (0 if none):
+    /// sent with every frame (`Deliveries.acked`) so the destination can
+    /// drop the bounced entries this group has recorded.
+    pub fn outbox_acked(&self, stream: StreamKey) -> StreamSeq {
+        self.out_stream(stream).map_or(StreamSeq(0), |s| s.applied)
+    }
+
+    /// The outbox stream `stream`, if known.
+    fn out_stream(&self, stream: StreamKey) -> Option<&streams::OutStream<<E as Engine>::Item>> {
+        self.sh.outbox.streams.out.get(&stream)
+    }
+
+    // CONTRACT: added (outbox spill).
+    /// Entries of `stream` from `from`, at most `max`, out of the bytes read
+    /// for `outbox_spill_read(stream, from)`. `None` if the bytes are not
+    /// that record (short, corrupt, or the stream moved on): retry later.
+    pub fn outbox_spilled(&self, stream: StreamKey, from: StreamSeq, max: usize, bytes: &[u8]) -> Option<Vec<StreamEntry<<E as Engine>::Item>>> {
+        let s = self.out_stream(stream)?;
+        let from = from.max(StreamSeq(s.applied.0.saturating_add(1)));
+        let r = s.spilled.get(s.spilled.partition_point(|r| r.last < from))?;
+        let (key, entries) = warm::outbox_from_frame::<E>(bytes).ok()?;
+        let matches = key == stream
+            && entries.first().map(|e| e.seq) == Some(r.first)
+            && entries.last().map(|e| e.seq) == Some(r.last)
+            && entries.windows(2).all(|w| w[1].seq.0 == w[0].seq.0.wrapping_add(1));
+        if !matches {
+            return None;
+        }
+        Some(entries.into_iter().filter(|e| e.seq >= from).take(max).collect())
+    }
+
+    // CONTRACT: changed (per destination group, was per vshard).
+    /// True if new sends to group `dst_group` of DC `dst_dc` are refused:
+    /// its entries in RAM, on disk and held reached the group's
+    /// `outbox_disk_cap_per_dst`.
+    pub fn outbox_full(&self, dst_dc: DcId, dst_group: GroupId) -> bool {
+        self.sh.outbox_waiting((dst_dc, dst_group)) >= self.sh.group_tune.outbox_disk_cap_per_dst
+    }
+
+    // CONTRACT: added (GroupStatus.keep_warm).
+    /// This group's warm segments that hold outbox entries not yet applied
+    /// by their destination: the local archive must keep them.
+    pub fn keep_warm(&self) -> Vec<LogIndex> {
+        self.sh.outbox.tally.segments_of(self.sh.group)
+    }
+
+    // CONTRACT: changed (per destination group, held entries too).
+    /// Outbox entries waiting for group `dst_group` of DC `dst_dc`: in RAM,
+    /// on disk and held.
+    pub fn outbox_len(&self, dst_dc: DcId, dst_group: GroupId) -> u64 {
+        self.sh.outbox_waiting((dst_dc, dst_group))
+    }
+
+    // CONTRACT: added (a group with outbox entries may not be removed).
+    /// Outbox entries of every stream not consumed yet, held ones included.
+    pub fn outbox_total(&self) -> u64 {
+        let queued: u64 = self.sh.outbox.streams.out.values().map(|s| s.last.0.saturating_sub(s.applied.0)).sum();
+        queued.saturating_add(self.sh.outbox.tally.held_total())
+    }
+
+    // ----- held entries -----------------
+
+    /// Every held key with the group a `Src` key's unit came from (ask it
+    /// `DrainQuery`), in key order.
+    pub fn held_keys(&self) -> Vec<(HeldKey, Option<GroupId>)> {
+        self.sh.outbox.streams.held.iter().map(|(k, h)| (*k, h.from)).collect()
+    }
+
+    /// The `Requeue` the leader proposes now, if any: every `Dst` key whose
+    /// vshard `group_of(dc, vshard)` finds in the leader's map, unless that
+    /// vshard's entries are still pending on another group's stream (they
+    /// would only be held again), and every `Src` key whose unit is in
+    /// `drained` (its old group said so) and served here. An inactive
+    /// import keeps its key: nothing is held under it yet, and a live
+    /// move's delta import checks it (the source is drained once it
+    /// freezes, before the delta). At most `max` keys.
+    pub fn requeue_due(
+        &self,
+        group_of: impl Fn(DcId, VShardId) -> Option<GroupId>,
+        drained: &[MoveUnit],
+        max: usize,
+    ) -> Option<E::Cmd> {
+        let me = self.sh.me();
+        let keys: Vec<(HeldKey, Option<GroupId>)> = self
+            .sh.outbox.streams
+            .held
+            .iter()
+            // Entries a bounce waits for are still on the way (`Held::wait`).
+            .filter(|(_, h)| !self.sh.outbox.streams.waits(h))
+            .filter_map(|(k, _)| match *k {
+                HeldKey::Src(u) => (drained.contains(&u) && self.unit_served(u)).then_some((*k, None)),
+                HeldKey::Dst(dc, u) => {
+                    let v = match u {
+                        MoveUnit::VShard(v) => v,
+                        MoveUnit::Key(b) => b.vshard(),
+                    };
+                    let g = group_of(dc, v)?;
+                    let blocked = self.sh.outbox.streams.pending_on(me, dc, v).is_some_and(|p| p != g);
+                    (!blocked).then_some((*k, Some(g)))
+                }
+            })
+            .take(max)
+            .collect();
+        (!keys.is_empty()).then(|| CoreCmd::Requeue(Requeue { keys }).into())
+    }
+
+    // CONTRACT: added (source-unit moves).
+    /// Answer to `DrainQuery(unit)` from the unit's new group: true once
+    /// the unit is not served here, every entry this group sequenced for
+    /// it was consumed, and none of its entries (nor any of no known key)
+    /// is held here.
+    pub fn drained(&self, unit: MoveUnit) -> bool {
+        let served = self.unit_served(unit);
+        let me = self.sh.me();
+        let consumed = self.sh.outbox.streams.marks.get(&unit).is_none_or(|m| {
+            m.iter().all(|(k, seq)| (k.src_dc, k.src_group) != me || !self.sh.outbox.streams.live(k, *seq))
+        });
+        let held = self.sh.outbox.streams.held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| streams::unit_has(unit, s)));
+        !served && consumed && !held
+    }
+
+    /// True if `unit` is served here: its vshard active, or its key served.
+    fn unit_served(&self, unit: MoveUnit) -> bool {
+        match unit {
+            MoveUnit::VShard(v) => self.sh.vshards.get(&v).is_some_and(|vs| vs.status == UnitStatus::Active),
+            MoveUnit::Key(b) => self.sh.key_served(b),
+        }
+    }
+
+    // ----- inbound streams (destination side) -------------------------
+
+    /// Highest consumed sequence of an inbound stream (0 if none).
+    pub fn inbound_applied(&self, stream: StreamKey) -> StreamSeq {
+        self.sh.outbox.streams.inbound.get(&stream).map_or(StreamSeq(0), |s| s.applied)
+    }
+
+    /// What to acknowledge on inbound stream `stream`: the consumed mark and
+    /// the bounced entries the source has not recorded. If those do not fit
+    /// in `max_bytes` (at least one is sent), the mark stops before the
+    /// first one left out, and the next ack carries the rest.
+    pub fn inbound_ack(&self, stream: StreamKey, max_bytes: usize) -> (StreamSeq, Vec<StreamEntry<<E as Engine>::Item>>) {
+        let Some(s) = self.sh.outbox.streams.inbound.get(&stream) else {
+            return (StreamSeq(0), Vec::new());
+        };
+        let mut bytes = 0usize;
+        let mut out = Vec::new();
+        for e in &s.bounced {
+            bytes = bytes.saturating_add(streams::entry_ram(e));
+            if !out.is_empty() && bytes > max_bytes {
+                return (StreamSeq(e.seq.0.saturating_sub(1)), out);
+            }
+            out.push(e.clone());
+        }
+        (s.applied, out)
+    }
+
+    // CONTRACT: added (old marks are forgotten).
+    /// Source groups this group keeps an inbound mark for, in order.
+    pub fn inbound_groups(&self) -> Vec<(DcId, GroupId)> {
+        let mut out: Vec<(DcId, GroupId)> = self.sh.outbox.streams.inbound.keys().map(|k| (k.src_dc, k.src_group)).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    // ----- cursors ------------------------------------------------------
+
+    /// Every change-stream cursor, by name.
+    pub fn cursors(&self) -> Vec<CursorInfo> {
+        self.sh.cursors
+            .iter()
+            .map(|(name, c)| CursorInfo {
+                name: name.clone(),
+                index: c.index,
+                advanced_at: c.advanced_at,
+                invalid: c.invalid,
+            })
+            .collect()
+    }
+
+    // ----- snapshots ------------------------------------
+
+    /// Make the next snapshot whole (every key, `since` 0): the node calls
+    /// it when the previous snapshot is not this leadership's verified file,
+    /// so the stored chain never has a gap.
+    pub fn snapshot_whole(&mut self) {
+        self.sh.units.mark_all_dirty();
+    }
+
+    // CONTRACT: returns a Result now.
+    /// Start an incremental snapshot as of `applied()`: every key changed
+    /// since the previous snapshot is captured. Keys are copied on write
+    /// if `apply` touches them before `snapshot_next` has written them.
+    /// Refused while a warm segment is open (`segment_open`): propose
+    /// `Slice { close: true }` first, so the snapshot refers only to
+    /// closed segments. Starting one confirms the previous snapshot as
+    /// written: if any of its writes failed, call `snapshot_abort` first
+    /// (an unfinished one is aborted here anyway).
+    pub fn snapshot_begin(&mut self) -> Result<(), String> {
+        if self.sh.seg.is_some() {
+            return Err("a warm segment is open: close it with a slice first".into());
+        }
+        self.snapshot_begin_impl();
+        Ok(())
+    }
+
+    /// The next chunk (about `max_bytes`), or `None` when done.
+    pub fn snapshot_next(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
+        self.snapshot_next_impl(max_bytes)
+    }
+
+    /// The file of the snapshot begun at `index` is written and synced: it
+    /// is confirmed now (a later `snapshot_abort` no longer brings its
+    /// keys back), and what it kept for an abort is freed. No effect for
+    /// another or an unfinished snapshot.
+    pub fn snapshot_done(&mut self, index: LogIndex) {
+        if self.sh.snap.is_none() {
+            self.sh.units.snapshot_done(index);
+        }
+    }
+
+    // CONTRACT: added (a failed snapshot write must not lose keys).
+    /// The current snapshot's file was not written (a write or sync failed,
+    /// even after `snapshot_next` returned `None`): forget it. Every key it
+    /// covered, written into the failed file or not, goes into the next
+    /// one, which is then exactly the delta this one would have been plus
+    /// later changes. Then retry with `snapshot_begin`. No effect once a
+    /// later `snapshot_begin` confirmed it.
+    pub fn snapshot_abort(&mut self) {
+        self.sh.snap = None;
+        self.eng.side_drop();
+        self.sh.units.snapshot_abort();
+    }
+
+    // CONTRACT: changed (sim seed 4302100): the chain must start with a
+    // whole state and have no gap (`snapfile::merge`), else an error.
+    /// Restore: feed chunks of a base snapshot then of each delta, in order,
+    /// then (if there is one) the side part of the last file. Without a
+    /// side part every device key restores with an empty queue.
+    pub fn restore_chunk(&mut self, chunk: &[u8]) -> Result<(), plinth_wire::DecodeError> {
+        self.restore_chunk_impl(chunk)
+    }
+
+    /// Restore finished; `index` is what the last snapshot covers.
+    pub fn restore_finish(&mut self, index: LogIndex) -> Result<(), String> {
+        self.restore_finish_impl(index)
+    }
+
+    // ----- moves ------------------------------------
+
+    /// Start exporting a frozen unit. One export at a time.
+    pub fn export_begin(&mut self, unit: MoveUnit) -> Result<(), String> {
+        self.export_begin_impl(unit)
+    }
+
+    // CONTRACT: added (item 38, live vshard moves).
+    /// Start exporting the base of a served vshard (a live move's first
+    /// copy; see `moves`). Returns the index it begins at, which the
+    /// delta names. One export at a time.
+    pub fn export_base_begin(&mut self, unit: MoveUnit) -> Result<LogIndex, String> {
+        self.export_base_begin_impl(unit)
+    }
+
+    // CONTRACT: added (item 38, live vshard moves).
+    /// Start exporting the delta of a frozen vshard against a base that
+    /// began at `base`. Refused if the changes since then are no longer
+    /// known (a snapshot started after `base` completed).
+    pub fn export_delta_begin(&mut self, unit: MoveUnit, base: LogIndex) -> Result<(), String> {
+        self.export_delta_begin_impl(unit, base)
+    }
+
+    /// Next export chunk, `None` when done.
+    pub fn export_next(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
+        self.export_next_impl(max_bytes)
+    }
+
+    /// Start staging an import (before its `Import` command is applied).
+    /// One staging at a time; starting a new one drops the previous one.
+    pub fn import_stage_begin(&mut self, unit: MoveUnit) {
+        self.sh.staged = Some(moves::Staged::new(unit));
+    }
+
+    // CONTRACT: changed (the staging slot is checked by unit).
+    /// Feed one chunk of the export file of `unit`. Refused if the slot
+    /// stages another unit.
+    pub fn import_stage_chunk(&mut self, unit: MoveUnit, chunk: &[u8]) -> Result<(), plinth_wire::DecodeError> {
+        self.import_stage_chunk_impl(unit, chunk)
+    }
+
+    // CONTRACT: changed.
+    /// Finish staging `unit`; checks the whole-object CRC. Refused if the
+    /// slot stages another unit.
+    pub fn import_stage_finish(&mut self, unit: MoveUnit, crc: u32) -> Result<(), String> {
+        self.import_stage_finish_impl(unit, crc)
+    }
+}
+
+impl<E: LeaderEngine> State<E> {
+
+    // ----- writes ------------------------------------------------------
+
+    /// Validate and resolve a client write into a command (leader only).
+    /// `now` is the leader's current wall time (only for early refusal; apply
+    /// re-checks everything with the batch time). Never mutates state.
+    // CONTRACT: takes the request by value: its body moves
+    // into the command, never copied.
+    pub fn prepare(&self, request: E::Request, now: LogTime) -> Prepared<E> {
+        E::prepare(self, request, now)
+    }
+
+    /// Resolve an incoming delivery (origins -> local ids) into a `Deliver`
+    /// command, or a reply that it is a duplicate / not served. Takes the
+    /// entry by value: its body moves into the command, never copied.
+    // CONTRACT: takes the entry by value (like `prepare`); was `&DeliveryEntry`.
+    pub fn prepare_delivery(&self, stream: StreamKey, entry: StreamEntry<<E as Engine>::Item>) -> PreparedDelivery<E> {
+        E::prepare_delivery(self, stream, entry)
+    }
+
+    /// Continue a `prepare_delivery` after reads.
+    pub fn prepare_delivery_continue(&self, cont: Continuation<E>, data: Vec<Vec<u8>>) -> PreparedDelivery<E> {
+        E::prepare_delivery_continue(self, cont, data)
+    }
+
+    /// Continue a `prepare` after reads.
+    pub fn prepare_continue(&self, cont: Continuation<E>, data: Vec<Vec<u8>>) -> Prepared<E> {
+        E::prepare_continue(self, cont, data)
+    }
+
+    // ----- reads -------------------------------------------------------
+
+    /// Answer a read request.
+    pub fn query(&self, request: &E::Request) -> Queried<E> {
+        E::query(self, request)
+    }
+
+    /// Continue a query after reads.
+    pub fn query_continue(&self, cont: Continuation<E>, data: Vec<Vec<u8>>) -> Queried<E> {
+        E::query_continue(self, cont, data)
+    }
+
+    // ----- timers driven by the leader --------------------------------
+
+    /// Leader: the engine's timers of kind `nth` of `pace` due at `now`
+    /// (kinds count from 0 in the order to propose them), in the order to
+    /// propose them, each with its prepared step (a command, `Reply` if
+    /// there is nothing to do now, or reads first: `due_continue`). False
+    /// if `pace` has no kind `nth`. Each kind is cut at the engine's own
+    /// cap; a timer `busy` names (in flight) is passed over unprepared and
+    /// still counts toward it. A repeated step is a no-op at apply.
+    pub fn due(&self, pace: Pace, nth: usize, now: LogTime, busy: impl FnMut(TimerId) -> bool, out: &mut Vec<Due<E>>) -> bool {
+        E::due(self, pace, nth, now, busy, out)
+    }
+
+    /// Continue a `due` step after reads. A failed read answers nothing:
+    /// the next tick or pass asks again.
+    pub fn due_continue(&self, cont: Continuation<E>, data: Vec<Vec<u8>>) -> Prepared<E> {
+        E::due_continue(self, cont, data)
+    }
+
+    /// Fill in the group of each destination of a prepared write or a
+    /// fired timer: `f` gets each destination and its group's slot (the
+    /// slot holds `None`; `f` leaves it `None` if the map names no group).
+    /// The groups go into the log, so apply routes the same way
+    /// on every replica. A timer whose target is gone has none.
+    pub fn dest_keys(&self, cmd: &mut E::Cmd, f: impl FnMut(KeyAt, &mut Option<GroupId>)) {
+        E::dest_keys(self, cmd, f)
+    }
+
+    // ----- leader statistics (not logged) -------------------------------
+
+    // CONTRACT: added (RAM policy).
+    /// Leader: note a client read. `History` and `Difference` of a key count
+    /// towards making it hot for the node's read cache (`tune.hot_reads`
+    /// within `tune.hot_read_window_ms`); other requests are ignored.
+    /// Bounded: at most `tune.hot_read_boxes_max` keys are tracked; expired
+    /// entries make room in O(1) amortised time (`readstats`).
+    pub fn note_read(&mut self, request: &E::Request, now: LogTime) {
+        E::note_read(self, request, now)
+    }
+
+    // CONTRACT: added (blocks reindex jobs).
+    /// Leader: the reindex jobs due, at most `max` units, as one
+    /// `FromEngine::IndexRuns` takes them (with `block_limits`): per unit,
+    /// the runs to fold. `cut` trims each list to the runs the segment
+    /// writer has synced and drops a unit with none (returns false);
+    /// `drain` and `carry` are then the engine's for the jobs that remain.
+    /// The answer is one `IndexMerge` command. O(answer).
+    pub fn cold_jobs_due(&self, max: usize, now: LogTime, cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
+        E::cold_jobs_due(self, max, now, cut)
+    }
+
+    // CONTRACT: added (liveness GC).
+    /// Leader: this group's warm segments named below this index hold no
+    /// live slice run (folded into blocks, or their keys moved out). It is
+    /// never above the open segment (or, with none open, the next index,
+    /// which names any segment opened later). `None` while loading: unknown,
+    /// delete nothing. With `keep_warm` and the stores' copies, it says
+    /// which local segments may go.
+    pub fn warm_floor(&self) -> Option<LogIndex> {
+        E::warm_floor(self)
+    }
+
+    // CONTRACT: added (the leader adds the groups after `prepare`).
+    /// The outbox room check of a write command whose destination groups
+    /// the leader has filled in (`Send`, `Edit`, `Delete`, `ReadMark`):
+    /// `Err(RetryLater)` if a destination group is full. Advisory, as
+    /// `prepare` is; `apply` checks again.
+    pub fn outbox_check(&self, cmd: &E::Cmd) -> Result<(), CoreError> {
+        E::outbox_check(self, cmd)
+    }
+
+    // CONTRACT: added (home move rules).
+    /// The keys of `bounced` (an ack's, from `inbound_ack`) that moved home
+    /// to another DC, with that DC, each once: the ack names them so the
+    /// source sends their entries there. Empty, and
+    /// free, when nothing bounced.
+    pub fn moved_units(&self, bounced: &[StreamEntry<<E as Engine>::Item>]) -> Vec<plinth_core::peer::MovedUnit> {
+        E::moved_units(self, bounced)
+    }
+
+    /// Capture the snapshot's side part: engine data kept in a file of its
+    /// own (`<index>.sec`) so the object store can delete it 8 days after
+    /// upload. Call right after
+    /// `snapshot_begin` (same index); O(queued entries), refcounts only.
+    /// A node that writes no part never calls it and pays nothing.
+    /// Returns the part's index and log time (`Uploaded::Side`).
+    pub fn side_begin(&mut self) -> (plinth_core::LogIndex, LogTime) {
+        E::side_begin(self)
+    }
+
+    /// The next chunk of the side part (`side_begin`), or
+    /// `None` when done. Write it after the snapshot file; a restore feeds
+    /// it after the chain (`restore_chunk`).
+    pub fn side_next(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
+        E::side_next(self, max_bytes)
+    }
+
+    // ----- memory ----------------------------------------
+
+    /// Approximate bytes of RAM used: the sum of `ram_breakdown`.
+    /// O(1), no allocation: every part is a kept total or a length.
+    pub fn ram_bytes(&self) -> usize {
+        E::ram_bytes(self)
+    }
+
+    // CONTRACT: added (RAM round).
+    /// Estimated RAM per component, every component listed (zero too).
+    /// Per-item sizes times real counts (kept totals, lengths): not RSS;
+    /// allocator overhead and free capacity are not counted.
+    pub fn ram_breakdown(&self) -> Vec<(&'static str, usize)> {
+        E::ram_breakdown(self)
+    }
+}
+
+/// Entries of outbox stream `s` in RAM from `from`, at most `max`. Empty
+/// while `from` is in the part on disk (`State::outbox_from`).
+fn ram_entries<I: Clone>(s: &streams::OutStream<I>, from: StreamSeq, max: usize) -> Vec<StreamEntry<I>> {
+    if s.spilled.back().is_some_and(|r| r.last >= from && r.last > s.applied) {
+        return Vec::new();
+    }
+    // Consecutive sequences: index directly, O(max).
+    let first = s.entries.front().map_or(0, |e| e.entry.seq.0);
+    let skip = usize::try_from(from.0.saturating_sub(first)).unwrap_or(usize::MAX).min(s.entries.len());
+    s.entries.range(skip..).take(max).map(|e| e.entry.clone()).collect()
+}
+
+/// The read of outbox stream `s` that holds entry `from` (or the next one)
+/// if it is on disk (`State::outbox_spill_read`).
+fn spill_read<I>(s: &streams::OutStream<I>, from: StreamSeq) -> Option<FileRead> {
+    let from = from.max(StreamSeq(s.applied.0.saturating_add(1)));
+    let r = s.spilled.get(s.spilled.partition_point(|r| r.last < from))?;
+    Some(FileRead { path: warm::segment_path(r.at.group, r.at.seg), offset: r.at.offset, len: r.at.len, keep: false })
+}
+
+// CONTRACT: added (closed-segment trailer; node and helper use it).
+/// Warm segment files, for the node and the helper: a segment is closed
+/// (complete, safe to upload, serve and keep) only if it ends with a valid
+/// trailer. Never upload, overwrite with, or serve as closed a file
+/// without one: it is an open or partial segment (a crashed leader's).
+pub mod segment {
+    pub use crate::warm::{SegmentEnd, TRAILER_BYTES};
+
+    /// The trailer of a whole segment file if it is a complete closed
+    /// segment (trailer valid, its length and the CRC of all bytes before
+    /// it match); `None` for an open, partial, grown or changed file.
+    pub fn closed(file: &[u8]) -> Option<SegmentEnd> {
+        crate::warm::segment_closed(file)
+    }
+
+    /// Cheap check from the file's last `TRAILER_BYTES` (`tail`) and its
+    /// length: the trailer is valid and states that length. Does not check
+    /// the CRC of the rest; use `closed` (or the stated `crc`) for that.
+    pub fn trailer(tail: &[u8], file_len: u64) -> Option<SegmentEnd> {
+        crate::warm::SegmentEnd::from_tail(tail, file_len)
+    }
+}
+
+/// RAM per entry of a `BTreeMap`/`BTreeSet` whose entries are `entry`
+/// bytes: nodes hold 11 entries and are about two thirds full, plus the
+/// node header. (A map of a few entries still allocates a whole node.)
+pub const fn btree_entry_bytes(entry: usize) -> usize {
+    entry * 3 / 2 + 8
+}
+
+/// RAM per entry of a `FastMap`/`FastSet` whose entries are `entry` bytes:
+/// a slot plus its control byte, tables between 7/16 and 7/8 full (about
+/// two thirds on average).
+pub(crate) const fn hash_entry_bytes(entry: usize) -> usize {
+    (entry + 1) * 3 / 2
+}
+
+/// Snapshot files, for the helper process (it merges deltas into a base
+/// outside the engine loop). Pure functions over byte streams.
+pub mod snapfile {
+    use std::io::{Read, Write};
+
+    // CONTRACT: changed (sim seed 4302100): chains are checked.
+    /// Merge a base snapshot and later deltas (oldest first) into one base.
+    /// The result restores to the same state as base + deltas. Refused
+    /// unless the files cover every change: the first holds every key (a
+    /// base, or a group's first delta) and each later one starts at or
+    /// below the index of the one before. A restore checks the same, so a
+    /// delta alone, or a chain missing a delta, is an error, never a state
+    /// without the keys those files held. A later file that holds every
+    /// key (a leadership's first snapshot) replaces the files before it.
+    pub fn merge(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out: &mut dyn Write) -> std::io::Result<()> {
+        crate::snapshot::merge_files(base, deltas, out)
+    }
+
+    /// Check a snapshot file's structure and checksums without loading it.
+    pub fn verify(file: &mut dyn Read) -> std::io::Result<()> {
+        crate::snapshot::verify_file(file)
+    }
+
+    /// The index a snapshot file's changes start after: 0 for a file that
+    /// holds every key (a base, or a leadership's first snapshot). Reads and
+    /// checks only the header.
+    pub fn since(file: &mut dyn Read) -> std::io::Result<plinth_core::LogIndex> {
+        crate::snapshot::file_since(file)
+    }
+}

@@ -1,0 +1,3395 @@
+//! The helper's IO jobs: upload + verify, the start-up upload sweep,
+//! fetch, snapshot merge, cleanup, reindex, keeper downloads, the
+//! cold archive and the leader's GC of dead block files. Each is a plain async function over an
+//! [`ObjectStore`], so tests run them against [`crate::store::MemStore`].
+
+use crate::core::{FetchJob, Reindexed, UploadJob, UploadWhat};
+use crate::files::{
+    closed_segment, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
+    resolve, side_index_prefix, sync_dir, tmp_path, Kind,
+};
+use crate::store::{verifies, ObjectMeta, ObjectStore, StoreError};
+use plinth_core::cmd::{KeyMerge, ObjectRef, PagesFreed, RunFile, RunRef};
+use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
+use plinth_core::engine::{BlockDone, EngineFiles};
+use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime};
+use plinth_core::cold::FileId;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Semaphore;
+
+/// Retry delays of a failing store.
+#[derive(Clone, Copy, Debug)]
+pub struct Backoff {
+    /// First delay.
+    pub min: Duration,
+    /// Largest delay.
+    pub max: Duration,
+}
+
+impl Backoff {
+    fn delay(&self, attempt: u32) -> Duration {
+        self.min.saturating_mul(1u32 << attempt.min(16)).min(self.max)
+    }
+}
+
+/// Upload one job's file to its store and verify it (HEAD: length and CRC
+/// metadata), retrying store errors with backoff until it works (a full
+/// queue stops new ones); a local file that is missing or differs from
+/// what the engine announced is an error at once. Rules by kind
+/// ([`PutRule`]): a warm segment must be closed, and segments, snapshots
+/// and bases are never overwritten. `slots` are the store's upload slots:
+/// one is held while reading and sending, never while waiting to retry.
+pub async fn upload<S: ObjectStore>(store: &S, data_dir: &str, job: &UploadJob, backoff: Backoff, slots: &Semaphore) -> Result<(u64, u32), String> {
+    upload_file(store, data_dir, &job.path, &job.key, job.expect, put_rule(&job.what), backoff, slots).await
+}
+
+/// How an object may be written to S3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutRule {
+    /// Written, or replaced if it differs (exports: a retried export of the
+    /// same epoch rewrites it before any import reads it).
+    Replace,
+    /// Created once: an existing object must be identical, else nothing is
+    /// written and the upload fails with an alarm. Snapshots and bases.
+    CreateOnly,
+    /// A warm segment: closed (valid trailer) and created once. An open or
+    /// partial segment is never uploaded.
+    Segment,
+}
+
+/// The rule for what a job uploads.
+pub fn put_rule(what: &UploadWhat) -> PutRule {
+    match what {
+        UploadWhat::Engine(Uploaded::Warm { .. }) => PutRule::Segment,
+        UploadWhat::Engine(Uploaded::Snapshot { .. } | Uploaded::Side { .. }) | UploadWhat::Base(_) => PutRule::CreateOnly,
+        UploadWhat::Engine(Uploaded::Export { .. }) => PutRule::Replace,
+    }
+}
+
+/// [`upload`] of the file at `rel` under `key`.
+#[allow(clippy::too_many_arguments)]
+async fn upload_file<S: ObjectStore>(
+    store: &S,
+    data_dir: &str,
+    rel: &str,
+    key: &str,
+    expect: Option<(u64, u32)>,
+    rule: PutRule,
+    backoff: Backoff,
+    slots: &Semaphore,
+) -> Result<(u64, u32), String> {
+    upload_path(store, &resolve(data_dir, rel)?, rel, key, expect, rule, backoff, slots).await
+}
+
+/// [`upload_file`] of the file at `path`; `rel` names it in messages.
+#[allow(clippy::too_many_arguments)]
+async fn upload_path<S: ObjectStore>(
+    store: &S,
+    path: &Path,
+    rel: &str,
+    key: &str,
+    expect: Option<(u64, u32)>,
+    rule: PutRule,
+    backoff: Backoff,
+    slots: &Semaphore,
+) -> Result<(u64, u32), String> {
+    let path = path.to_path_buf();
+    let slot = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+    // One read of the file: a segment's check yields its CRC too.
+    let (len, crc) = if rule == PutRule::Segment {
+        match closed_segment(&path).await.map_err(|e| format!("read {rel}: {e}"))? {
+            Some(c) => (c.len, c.crc),
+            None => {
+                let e = format!("{rel} is not a closed segment (no valid trailer): an open or partial segment is never uploaded");
+                eprintln!("plinth-helper: {e}");
+                return Err(e);
+            }
+        }
+    } else {
+        file_crc(&path).await.map_err(|e| format!("read {rel}: {e}"))?
+    };
+    if let Some(expect) = expect {
+        if expect != (len, crc) {
+            return Err(format!("{rel} has len/crc {len}/{crc}, engine said {}/{}", expect.0, expect.1));
+        }
+    }
+    let mut attempt = 0;
+    // The slot taken to read the file serves the first attempt.
+    let mut first = Some(slot);
+    loop {
+        let put = {
+            let _slot = match first.take() {
+                Some(s) => s,
+                None => slots.acquire().await.map_err(|_| "upload slots closed".to_string())?,
+            };
+            put_and_verify(store, key, &path, len, crc, rule).await
+        };
+        match put {
+            Ok(Put::Done) => return Ok((len, crc)),
+            Ok(Put::Differs(m)) => {
+                let e = format!(
+                    "ALARM: {key} already exists with other contents (len {} crc {:?}; ours {rel}: len {len} crc {crc}); not overwritten",
+                    m.len, m.crc
+                );
+                eprintln!("plinth-helper: {e}");
+                return Err(e);
+            }
+            Ok(Put::NotVisible) => eprintln!("plinth-helper: {key} did not verify after upload, retrying"),
+            Err(e) => eprintln!("plinth-helper: upload {key}: {e}"),
+        }
+        if tokio::fs::metadata(&path).await.is_err() {
+            return Err(format!("{rel} disappeared during upload"));
+        }
+        // A failing store waits without a slot: the store's other jobs
+        // still get theirs.
+        tokio::time::sleep(backoff.delay(attempt)).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Result of one put attempt.
+enum Put {
+    /// The store holds exactly our bytes (length and CRC metadata).
+    Done,
+    /// A create-only object exists with other contents.
+    Differs(ObjectMeta),
+    /// Not (yet) visible after the put: retry.
+    NotVisible,
+}
+
+async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &Path, len: u64, crc: u32, rule: PutRule) -> Result<Put, StoreError> {
+    let create_only = rule != PutRule::Replace;
+    // Already there from an earlier attempt or helper run: nothing to send.
+    match store.head(key).await? {
+        Some(m) if verifies(Some(m), len, crc) => return Ok(Put::Done),
+        Some(m) if create_only => return Ok(Put::Differs(m)),
+        _ => {}
+    }
+    store.put_file(key, path, len, crc, create_only).await?;
+    Ok(match store.head(key).await? {
+        Some(m) if verifies(Some(m), len, crc) => Put::Done,
+        // Another writer created it between our HEAD and our put.
+        Some(m) if create_only => Put::Differs(m),
+        _ => Put::NotVisible,
+    })
+}
+
+/// Every local snapshot (delta and base) and warm file, as
+/// (group, kind, index), sorted. Directories that are not group ids are
+/// skipped; a missing `snap/` or `warm/` is empty.
+fn local_files(data_dir: &str) -> Vec<(GroupId, Kind, LogIndex)> {
+    let mut out = Vec::new();
+    for top in ["snap", "warm"] {
+        let Ok(groups) = std::fs::read_dir(Path::new(data_dir).join(top)) else { continue };
+        for g in groups.flatten() {
+            let Some(group) = g.file_name().to_str().and_then(|n| n.parse().ok()).map(GroupId) else { continue };
+            let Ok(files) = std::fs::read_dir(g.path()) else { continue };
+            for f in files.flatten() {
+                let Some(name) = f.file_name().to_str().map(str::to_string) else { continue };
+                let parsed = if top == "snap" { parse_snap_name(&name) } else { parse_warm_name(&name).map(|i| (Kind::Warm, i)) };
+                if let Some((kind, index)) = parsed {
+                    out.push((group, kind, index));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// True if `store` holds a verified copy under some DC's prefix. A store
+/// error counts as "not held": the upload then retries until it works.
+async fn held<S: ObjectStore>(store: &S, dcs: &[DcId], group: GroupId, kind: Kind, index: LogIndex, len: u64, crc: u32) -> bool {
+    for dc in dcs {
+        if let Ok(meta) = store.head(&object_key(*dc, group, kind, index)).await {
+            if verifies(meta, len, crc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if `store` has an object for this segment under some DC's prefix.
+/// Only closed segments are uploaded and never overwritten, so any object
+/// there is the complete segment. A store error counts as "no".
+async fn present<S: ObjectStore>(store: &S, dcs: &[DcId], group: GroupId, index: LogIndex) -> bool {
+    for dc in dcs {
+        if let Ok(Some(_)) = store.head(&object_key(*dc, group, Kind::Warm, index)).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Once at helper start: upload every local file a store (home or backup)
+/// lacks, so a file whose upload an engine or helper restart cut short
+/// still reaches S3. Rules:
+/// - warm segments first, and only closed ones: an open or partial segment
+///   (a crashed leader's) is never uploaded, and each group's newest
+///   segment is skipped (it may still be open; the engine announces it);
+/// - nothing is overwritten: an object with other contents is an alarm;
+/// - a snapshot or base at index I goes to a store only once that store
+///   has every local segment below I (a snapshot never points
+///   at a segment S3 lacks).
+///
+/// No `Verified` is sent: the engine re-announces unverified files after
+/// `Hello` and those uploads find the object already there. Returns how
+/// many uploads were made.
+pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: DcId, dcs: &[DcId], backoff: Backoff, slots: &[Semaphore]) -> usize {
+    let mut n = 0;
+    let files = local_files(data_dir);
+    let open = newest_warm(files.iter().copied());
+    // Per store: the local segments it lacks after the warm pass.
+    let mut lacking: Vec<BTreeSet<(GroupId, LogIndex)>> = vec![BTreeSet::new(); stores.len()];
+    for &(group, _, index) in files.iter().filter(|(_, k, _)| *k == Kind::Warm) {
+        // The file is read once for every store.
+        let mut sum = None;
+        for (i, store) in stores.iter().enumerate() {
+            if open.get(&group) != Some(&index) && sweep_one::<F, S>(store.as_ref(), i, data_dir, dc, dcs, (group, Kind::Warm, index), &mut sum, backoff, slots).await == Swept::Uploaded {
+                n += 1;
+            }
+            if !present(store.as_ref(), dcs, group, index).await {
+                lacking[i].insert((group, index));
+            }
+        }
+    }
+    // A snapshot's side part goes first, and a snapshot whose local part
+    // did not reach a store is not swept there (S3 never holds
+    // a snapshot without its part).
+    let mut snaps: Vec<(GroupId, LogIndex, bool, Kind)> =
+        files.iter().filter(|(_, k, _)| *k != Kind::Warm).map(|&(g, k, i)| (g, i, k != Kind::Sec, k)).collect();
+    snaps.sort();
+    let mut parts_failed: BTreeSet<(usize, GroupId, LogIndex)> = BTreeSet::new();
+    for (group, index, _, kind) in snaps {
+        let mut sum = None;
+        for (i, store) in stores.iter().enumerate() {
+            if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..(group, index)).next() {
+                eprintln!("plinth-helper: {kind:?} {} of group {} not swept to store {i}: segment {} is not there", index.0, group.0, seg.0);
+                if kind == Kind::Sec {
+                    parts_failed.insert((i, group, index));
+                }
+                continue;
+            }
+            if kind == Kind::Snap && parts_failed.contains(&(i, group, index)) {
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is not there", index.0, group.0);
+                continue;
+            }
+            match sweep_one::<F, S>(store.as_ref(), i, data_dir, dc, dcs, (group, kind, index), &mut sum, backoff, slots).await {
+                Swept::Uploaded => n += 1,
+                Swept::Held => {}
+                Swept::Failed if kind == Kind::Sec => {
+                    parts_failed.insert((i, group, index));
+                }
+                Swept::Failed => {}
+            }
+        }
+    }
+    n
+}
+
+/// What [`sweep_one`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Swept {
+    /// The store held it already (or the file is gone).
+    Held,
+    /// Uploaded now.
+    Uploaded,
+    /// Not uploaded (logged).
+    Failed,
+}
+
+/// Upload one local file to store `i` unless it already holds it;
+/// failures are logged (the engine re-announces). `sum` carries the file's
+/// length and CRC between the stores: read once. A side part is named by
+/// its snapshot's log time, read from the part itself.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_one<F: EngineFiles, S: ObjectStore>(
+    store: &S,
+    i: usize,
+    data_dir: &str,
+    dc: DcId,
+    dcs: &[DcId],
+    (group, kind, index): (GroupId, Kind, LogIndex),
+    sum: &mut Option<(u64, u32)>,
+    backoff: Backoff,
+    slots: &[Semaphore],
+) -> Swept {
+    let Some(slots) = slots.get(i) else { return Swept::Failed };
+    let rel = local_path(group, kind, index);
+    let Ok(path) = resolve(data_dir, &rel) else { return Swept::Failed };
+    let (len, crc) = match *sum {
+        Some(v) => v,
+        None => {
+            // Gone meanwhile (cleanup, archive): nothing to do.
+            let Ok(v) = file_crc(&path).await else { return Swept::Held };
+            *sum = Some(v);
+            v
+        }
+    };
+    let (what, key) = match kind {
+        Kind::Snap => (UploadWhat::Engine(Uploaded::Snapshot { index }), object_key(dc, group, kind, index)),
+        Kind::Warm => (UploadWhat::Engine(Uploaded::Warm { index }), object_key(dc, group, kind, index)),
+        Kind::Base => (UploadWhat::Base(index), object_key(dc, group, kind, index)),
+        Kind::Sec => {
+            let time = tokio::task::block_in_place(|| {
+                std::fs::File::open(&path).and_then(|f| F::verify_side(&mut std::io::BufReader::new(f)))
+            });
+            match time {
+                Ok((_, time)) => (UploadWhat::Engine(Uploaded::Side { index, time }), crate::files::side_key(dc, group, index, time)),
+                Err(e) => {
+                    eprintln!("plinth-helper: ALARM: side part {rel} is damaged, not uploaded: {e}");
+                    return Swept::Failed;
+                }
+            }
+        }
+    };
+    let have = if kind == Kind::Sec {
+        store.head(&key).await.is_ok_and(|m| verifies(m, len, crc))
+    } else {
+        held(store, dcs, group, kind, index, len, crc).await
+    };
+    if have {
+        return Swept::Held;
+    }
+    let job = UploadJob { group, what, path: rel.clone(), expect: Some((len, crc)), key, store: i };
+    match upload(store, data_dir, &job, backoff, slots).await {
+        Ok(_) => Swept::Uploaded,
+        Err(e) => {
+            eprintln!("plinth-helper: start-up upload of {rel}: {e}");
+            Swept::Failed
+        }
+    }
+}
+
+/// Find the object of a fetch in any store, download it, check its CRC and
+/// put it at `fetch/<request>`. Returns that relative path, and for a
+/// snapshot the index its base covers ([`fetch_base`]).
+///
+/// `remote` (other DCs' S3, read only) is tried only when no key is in this
+/// DC's `stores`: a key moved home from another DC keeps naming
+/// records in warm segments that DC's helper uploaded, and the move copies
+/// none of them (S3 keeps every segment forever). An unreachable remote
+/// store is an error like any other: the engine answers the read
+/// `RETRY_LATER` and asks again.
+pub async fn fetch<S: ObjectStore>(
+    stores: &[Arc<S>],
+    remote: &[Arc<S>],
+    data_dir: &str,
+    dcs: &[DcId],
+    job: &FetchJob,
+) -> Result<(String, Option<LogIndex>), String> {
+    if let Some((group, needed)) = job.base {
+        let (rel, covers) = fetch_base(stores, data_dir, dcs, job.request, group, needed).await?;
+        return Ok((rel, Some(covers)));
+    }
+    if let Some((group, index)) = job.side {
+        return fetch_side(stores, data_dir, dcs, job.request, group, index).await.map(|rel| (rel, None));
+    }
+    let mut keys = job.keys.clone();
+    if let Some(prefix) = &job.latest_under {
+        match latest_export(stores, prefix).await? {
+            Some(k) => keys.push(k),
+            None => return Err(format!("no export under {prefix}")),
+        }
+    }
+    let rel = format!("fetch/{}", job.request);
+    let mut last = format!("none of {keys:?} found");
+    for pass in [stores, remote] {
+        for key in &keys {
+            for store in pass {
+                match download_verified(store.as_ref(), data_dir, key, &rel, job.expect).await {
+                    Ok(true) => return Ok((rel, None)),
+                    Ok(false) => {}
+                    Err(e) => last = e,
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// A side part lives on until a verified newer one of its group is this
+/// much log time younger (8 days). By then every entry
+/// in it is acknowledged or dropped by the 7-day rule.
+pub const SIDE_PART_KEEP_MS: u64 = 8 * plinth_core::limits::DAY_MS;
+
+/// The side part of `group`'s snapshot at `index` for the engine, at
+/// `fetch/<request>`: from the first store and DC prefix holding one, else
+/// (every store answered, none holds one) an empty file. A part is missing
+/// only once deleted (`prune_sides`): restoring without it and replaying
+/// the log gives the same queues. Any store error is an error (the engine
+/// asks again), never "none".
+pub async fn fetch_side<S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    dcs: &[DcId],
+    request: u64,
+    group: GroupId,
+    index: LogIndex,
+) -> Result<String, String> {
+    let rel = format!("fetch/{request}");
+    let mut failed = None;
+    for store in stores {
+        for dc in dcs {
+            let prefix = side_index_prefix(*dc, group, index);
+            let key = match store.list(&prefix, None, 1).await {
+                Ok(keys) => keys.into_iter().next(),
+                Err(e) => {
+                    failed = Some(format!("list {prefix}: {e}"));
+                    continue;
+                }
+            };
+            let Some(key) = key else { continue };
+            match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
+                Ok(true) => return Ok(rel),
+                Ok(false) => failed = Some(format!("{key} vanished")),
+                Err(e) => failed = Some(e),
+            }
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    let tmp = tmp_path(data_dir, &rel);
+    tokio::fs::write(&tmp, b"").await.map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    publish(&tmp, data_dir, &rel).await?;
+    Ok(rel)
+}
+
+/// Delete the side parts of `group` (under `dc`'s prefix) in `store`
+/// that the part at `index`, log time `time`, verified there, makes old:
+/// lower index and more than `SIDE_PART_KEEP_MS` older. Returns how many.
+pub async fn prune_sides<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, index: LogIndex, time: LogTime) -> Result<usize, String> {
+    let prefix = object_prefix(dc, group, Kind::Sec);
+    let mut n = 0;
+    for key in list_all(store, &prefix, None).await? {
+        let Some((i, t)) = parse_side_key(&prefix, &key) else { continue };
+        if i < index && t.0.saturating_add(SIDE_PART_KEEP_MS) < time.0 {
+            store.delete(&key).await.map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// A whole snapshot (a base) of `group` for the engine, ending at the first
+/// snapshot index S at or after `needed` (the log may start below a
+/// snapshot index: a learner or cursor holds the trim lower), at
+/// `fetch/<request>`, with S (`ToEngine::Fetched::covers`): the base stored
+/// at S if there is one, else the newest base
+/// below S merged with every delta after it up to S (with no base, the
+/// group's deltas from its first, which holds every key). Tried per store,
+/// then per DC prefix (never mixing them). Never a lone delta (it holds
+/// only the keys changed since the snapshot before), never a base ending
+/// below `needed`; "not yet" if no snapshot reaches it (the engine asks
+/// again).
+pub async fn fetch_base<S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    dcs: &[DcId],
+    request: u64,
+    group: GroupId,
+    needed: LogIndex,
+) -> Result<(String, LogIndex), String> {
+    let mut last = format!("not yet: no snapshot of group {} at or after {}", group.0, needed.0);
+    for store in stores {
+        for dc in dcs {
+            match base_from(store.as_ref(), data_dir, *dc, group, needed, request).await {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => {}
+                Err(e) => last = e,
+            }
+        }
+    }
+    Err(last)
+}
+
+/// The first `kind` object index at or after `needed` under one prefix.
+async fn first_at<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
+    let prefix = object_prefix(dc, group, kind);
+    let after = needed.0.checked_sub(1).map(|i| object_key(dc, group, kind, LogIndex(i)));
+    let page = store.list(&prefix, after.as_deref(), 1).await.map_err(|e| format!("list {prefix}: {e}"))?;
+    Ok(page.first().and_then(|k| parse_object_key(&prefix, k)))
+}
+
+/// [`fetch_base`] from one store and DC prefix: the relative path written
+/// and the index it covers, or `None` if they hold no snapshot at or after
+/// `needed`.
+async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: GroupId, needed: LogIndex, request: u64) -> Result<Option<(String, LogIndex)>, String> {
+    let based = first_at(store, dc, group, Kind::Base, needed).await?;
+    let delta = first_at(store, dc, group, Kind::Snap, needed).await?;
+    let Some(index) = based.into_iter().chain(delta).min() else { return Ok(None) };
+    let rel = format!("fetch/{request}");
+    if based == Some(index) {
+        let key = object_key(dc, group, Kind::Base, index);
+        if download_verified(store, data_dir, &key, &rel, None).await? {
+            return Ok(Some((rel, index)));
+        }
+        return Err(format!("{key} vanished"));
+    }
+    let next = LogIndex(index.0.saturating_add(1));
+    let base_prefix = object_prefix(dc, group, Kind::Base);
+    let bases = list_until(store, &base_prefix, None, Some(&object_key(dc, group, Kind::Base, next))).await?;
+    let base = bases.last().filter(|k| parse_object_key(&base_prefix, k).is_some()).cloned();
+    let snap_prefix = object_prefix(dc, group, Kind::Snap);
+    let after = base.as_ref().and_then(|k| parse_object_key(&base_prefix, k)).map(|b| object_key(dc, group, Kind::Snap, b));
+    let deltas = list_until(store, &snap_prefix, after, Some(&object_key(dc, group, Kind::Snap, next))).await?;
+    let keys: Vec<String> = base.into_iter().chain(deltas).collect();
+    let out = tmp_path(data_dir, "base");
+    let mut files = Vec::with_capacity(keys.len());
+    let result = async {
+        for key in &keys {
+            let tmp = tmp_path(data_dir, key);
+            files.push(tmp.clone());
+            match store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? {
+                Some(d) if d.intact() => {}
+                Some(d) => return Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
+                None => return Err(format!("{key} vanished")),
+            }
+        }
+        // Decodes every key: off the async threads.
+        tokio::task::block_in_place(|| merge_snapshots(&files, &out)).map_err(|e| format!("merge of {} files up to {}: {e}", files.len(), index.0))?;
+        publish(&out, data_dir, &rel).await
+    }
+    .await;
+    for tmp in files.iter().chain([&out]) {
+        let _ = tokio::fs::remove_file(tmp).await;
+    }
+    result.map(|()| Some((rel, index)))
+}
+
+/// Merge snapshot files into `out`, synced and verified: the first a base
+/// (or a group's first delta, which holds every key), then later deltas,
+/// oldest first. `snapfile::merge` refuses a chain that does not cover
+/// every change. Blocking.
+fn merge_snapshots(inputs: &[PathBuf], out: &Path) -> std::io::Result<()> {
+    use std::io::{BufReader, BufWriter, Read};
+    let open = |p: &PathBuf| std::fs::File::open(p).map(BufReader::new);
+    let (first, rest) = inputs.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no snapshot file"))?;
+    let mut base = open(first)?;
+    let mut readers = rest.iter().map(open).collect::<std::io::Result<Vec<_>>>()?;
+    let mut refs: Vec<&mut dyn Read> = readers.iter_mut().map(|r| r as &mut dyn Read).collect();
+    let mut w = BufWriter::new(std::fs::File::create(out)?);
+    plinth_state::snapfile::merge(&mut base, &mut refs, &mut w)?;
+    w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    plinth_state::snapfile::verify(&mut BufReader::new(std::fs::File::open(out)?))
+}
+
+/// Download `key` to `rel` if the store has it. Ok(false) = not there.
+/// One GET, no HEAD first: a cold read waits for one round trip. With
+/// `expect`, a copy of another length or CRC is refused.
+pub async fn download_verified<S: ObjectStore>(store: &S, data_dir: &str, key: &str, rel: &str, expect: Option<(u64, u32)>) -> Result<bool, String> {
+    let tmp = tmp_path(data_dir, key);
+    let result = match store.get_to_file(key, &tmp).await {
+        Ok(None) => Ok(false),
+        Ok(Some(d)) if !d.intact() => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
+        Ok(Some(d)) if expect.is_some_and(|e| e != (d.len, d.crc)) => Err(format!("{key}: len {} CRC {} are not what its name states", d.len, d.crc)),
+        Ok(Some(_)) => publish(&tmp, data_dir, rel).await.map(|()| true),
+        Err(e) => Err(e.to_string()),
+    };
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+/// [`download_verified`] for a warm segment: published only if it is a
+/// closed segment. An S3 object without a valid trailer (written before
+/// segments had one, or damaged) is logged and skipped.
+pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &str, rel: &str) -> Result<bool, String> {
+    let tmp = tmp_path(data_dir, key);
+    let result = match store.get_to_file(key, &tmp).await {
+        Ok(None) => Ok(false),
+        Ok(Some(d)) if !d.intact() => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
+        Ok(Some(_)) => match closed_segment(&tmp).await {
+            Ok(Some(_)) => publish(&tmp, data_dir, rel).await.map(|()| true),
+            Ok(None) => {
+                eprintln!("plinth-helper: ALARM: {key} in S3 is not a closed segment; not kept");
+                Ok(false)
+            }
+            Err(e) => Err(format!("read {key}: {e}")),
+        },
+        Err(e) => Err(e.to_string()),
+    };
+    if !matches!(result, Ok(true)) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+/// Key of the export with the highest epoch under `prefix`
+/// (`move/<unit>/<epoch>`; unrequested `x..` exports are skipped).
+async fn latest_export<S: ObjectStore>(stores: &[Arc<S>], prefix: &str) -> Result<Option<String>, String> {
+    let mut best: Option<(u64, String)> = None;
+    for store in stores {
+        let mut after: Option<String> = None;
+        loop {
+            let page = store.list(prefix, after.as_deref(), 1000).await.map_err(|e| e.to_string())?;
+            for k in &page {
+                if let Some(e) = k.strip_prefix(prefix).and_then(|e| e.parse::<u64>().ok()) {
+                    if best.as_ref().is_none_or(|(b, _)| e > *b) {
+                        best = Some((e, k.clone()));
+                    }
+                }
+            }
+            if page.len() < 1000 {
+                break;
+            }
+            after = page.last().cloned();
+        }
+    }
+    Ok(best.map(|(_, k)| k))
+}
+
+/// Most bytes a reindex job holds at once: the block file so far plus one
+/// key's inputs (runs, records, pages). A key past it is left out of this
+/// job, and the keys after it still get their turn. (The engine lists at
+/// most `MERGE_MAX_BYTES`, 256 MiB, of runs per key; their records can be a
+/// few times more, so only an extreme key can pass it.)
+pub const REINDEX_BYTES_MAX: u64 = 768 << 20;
+
+/// One reindex job (`FromEngine::IndexRuns`).
+#[derive(Clone, Copy, Debug)]
+pub struct Reindex<'a> {
+    /// Group.
+    pub group: GroupId,
+    /// Names the block file (`FileId::gen`).
+    pub gen: LogIndex,
+    /// The builder's sizes and windows.
+    pub limits: BlockLimits,
+    /// Gens of the group's block files to empty: their pages are rewritten
+    /// into the new file (`IndexRuns::drain`).
+    pub drain: &'a [LogIndex],
+    /// Per key, its runs: its block first if it has one, then slice runs.
+    pub jobs: &'a [(Key, Vec<RunRef>)],
+    /// The keys whose listed slice runs are carried into the file as they
+    /// are, not folded, sorted (`IndexRuns::carry`).
+    pub carry: &'a [Key],
+}
+
+/// A group's reindex job: build every key's new block
+/// (its block folded with its slice runs), or carry its slice runs (
+/// `carry_key`), into ONE block file named by
+/// `gen`, upload it to every store, verify it, then publish it under the
+/// data directory. Keys whose inputs cannot be read or built are left out;
+/// an error only if none was built. An input deleted locally meanwhile (GC)
+/// is read from S3; if that fails too the key is left out, and the engine
+/// lists it again in a later job.
+pub async fn reindex<F: EngineFiles, S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    dcs: &[DcId],
+    job: &Reindex<'_>,
+    backoff: Backoff,
+    slots: &[Semaphore],
+) -> Result<Reindexed, String> {
+    let mut files = Inputs { stores, data_dir, dcs, fetched: BTreeMap::new(), budget: 0 };
+    let (mut out, mut keys, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for (key, runs) in job.jobs {
+        let at = out.len();
+        files.budget = REINDEX_BYTES_MAX.saturating_sub(at as u64);
+        let done = if job.carry.binary_search(key).is_ok() {
+            carry_key::<F, S>(&mut files, *key, runs, &mut out).await
+        } else {
+            build_key::<F, S>(&mut files, job, *key, runs, &mut out).await
+        };
+        match done {
+            Ok(merge) => keys.push(merge),
+            Err(e) => {
+                // A failed build may have written part of its block.
+                out.truncate(at);
+                failed.push(format!("{key:?}: {e}"));
+            }
+        }
+    }
+    files.clear().await;
+    if let Some(first) = failed.first() {
+        eprintln!("plinth-helper: reindex of group {}: {} of {} keys left out (first: {first})", job.group.0, failed.len(), job.jobs.len());
+    }
+    if keys.is_empty() {
+        return Err(format!("no key built ({} failed)", failed.len()));
+    }
+    // The file's CRC comes with its trailer: no second pass over it.
+    let (len, crc) = F::finish_file(&mut out);
+    let id = FileId { group: job.group, gen: job.gen, crc, len };
+    let merged = store_block(stores, data_dir, &id, &out, backoff, slots).await?;
+    Ok(Reindexed { merged, keys })
+}
+
+/// Carry one key's slice runs into `out`: read
+/// the runs, then the record each names (where it was written, or a
+/// carried run's copy), and append each record then its run, as they are
+/// (`EngineFiles::carry_run`). The swap states where each run now is.
+async fn carry_key<F: EngineFiles, S: ObjectStore>(files: &mut Inputs<'_, S>, key: Key, runs: &[RunRef], out: &mut Vec<u8>) -> Result<KeyMerge, String> {
+    let wants: Vec<Want> = runs.iter().map(|r| (run_path(r), r.offset, r.len)).collect();
+    let bytes = files.read_all(&wants).await?;
+    let records = runs.iter().zip(&bytes).map(|(r, b)| F::run_record(r, b)).collect::<Result<Vec<_>, _>>()?;
+    let wants: Vec<Want> = records.iter().flatten().map(want::<F>).collect();
+    let mut read = files.read_all(&wants).await?.into_iter();
+    let mut carried = Vec::with_capacity(runs.len());
+    for (run, record) in bytes.iter().zip(&records) {
+        let record = match record {
+            Some(_) => Some(read.next().ok_or("a read went missing")?),
+            None => None,
+        };
+        carried.push(F::carry_run(run, record.as_deref(), out)?);
+    }
+    Ok(KeyMerge { key, replaces: runs.to_vec(), offset: 0, len: 0, sealed: 0, freed: Vec::new(), carried })
+}
+
+/// Build one key's block into `out`: read its runs, then what the builder
+/// asks for, round by round (records, then pages), until it is done; each
+/// round's reads run concurrently. A carried run's record is read from its
+/// copy (`EngineFiles::carried_record`): its warm segment may be gone. The swap
+/// carries the head region's place, the sealed page bytes written and the
+/// old pages freed (the state's per-file byte counts, GC rule 1).
+async fn build_key<F: EngineFiles, S: ObjectStore>(
+    files: &mut Inputs<'_, S>,
+    job: &Reindex<'_>,
+    key: Key,
+    runs: &[RunRef],
+    out: &mut Vec<u8>,
+) -> Result<KeyMerge, String> {
+    let (old, slices) = split_runs(runs)?;
+    // The old block is the first run (its head region), then the slice
+    // runs: all read at once.
+    let first = usize::from(old.is_some());
+    let wants: Vec<Want> = runs.iter().take(first).chain(slices).map(|r| (run_path(r), r.offset, r.len)).collect();
+    let mut inputs = files.read_all(&wants).await?;
+    let region = if first == 1 { Some(inputs.remove(0)) } else { None };
+    let old = match (old, runs.first(), region.as_deref()) {
+        (Some(file), Some(r), Some(region)) => Some(F::old_block(file, r.offset, region)),
+        _ => None,
+    };
+    let input = F::input(job.group, old, &inputs, job.drain, job.limits);
+    let copies: BTreeMap<F::Need, F::Need> = slices.iter().filter_map(F::carried_record).collect();
+    let mut got = BTreeMap::new();
+    loop {
+        // Folding decodes and encodes every entry: off the async threads.
+        match F::built(tokio::task::block_in_place(|| F::build(&input, &got, out))?) {
+            Ok(BlockDone { offset, len, sealed, freed }) => {
+                // Every freed file is the job group's (the builder counts
+                // no other group's), so the group is left out.
+                let freed = freed.into_iter().map(|(id, bytes)| PagesFreed { gen: id.gen, crc: id.crc, len: id.len, bytes }).collect();
+                return Ok(KeyMerge { key, replaces: runs.to_vec(), offset, len, sealed, freed, carried: Vec::new() });
+            }
+            Err(needs) => {
+                let new: Vec<F::Need> = needs.into_iter().filter(|n| !got.contains_key(n)).collect();
+                // Each round must read something new: with the job's byte
+                // budget, the loop ends.
+                if new.is_empty() {
+                    return Err("the builder asked again for what it was given".into());
+                }
+                let wants: Vec<Want> = new.iter().map(|n| copies.get(n).unwrap_or(n)).map(want::<F>).collect();
+                got.extend(new.into_iter().zip(files.read_all(&wants).await?));
+            }
+        }
+    }
+}
+
+/// The file of a job's old block (its first run, if that is in a block
+/// file) and its slice runs (the rest, in warm segments or carried).
+fn split_runs(runs: &[RunRef]) -> Result<(Option<FileId>, &[RunRef]), String> {
+    let old = match runs.first().map(|r| &r.file) {
+        Some(RunFile::Merged(o)) => Some(FileId::parse(&o.key).ok_or_else(|| format!("{} is not a block file", o.key))?),
+        _ => None,
+    };
+    let slices = runs.get(usize::from(old.is_some())..).unwrap_or_default();
+    if slices.iter().any(|r| matches!(r.file, RunFile::Merged(_))) {
+        return Err("a block after the first run".into());
+    }
+    Ok((old, slices))
+}
+
+/// Path of a run's file under the data directory (also the S3 key of a
+/// block file).
+fn run_path(run: &RunRef) -> String {
+    match &run.file {
+        RunFile::Warm { group, seg } => local_path(*group, Kind::Warm, *seg),
+        RunFile::Merged(o) => o.key.clone(),
+        RunFile::Carried(c) => c.file.key.clone(),
+    }
+}
+
+/// The S3 keys a file under the data directory may be stored at: a block
+/// file's path is its key; a warm segment is under each DC's prefix.
+/// `None` for any other path.
+fn s3_keys(path: &str, dcs: &[DcId]) -> Option<Vec<String>> {
+    if FileId::parse(path).is_some() {
+        return Some(vec![path.to_string()]);
+    }
+    let (group, name) = path.strip_prefix("warm/")?.split_once('/')?;
+    let (group, seg) = (GroupId(group.parse().ok()?), parse_warm_name(name)?);
+    (local_path(group, Kind::Warm, seg) == path).then(|| dcs.iter().map(|dc| object_key(*dc, group, Kind::Warm, seg)).collect())
+}
+
+/// One read of a build: `len` bytes of the file at `path` (under the data
+/// directory) from `offset`.
+type Want = (String, u64, u64);
+
+/// The read an engine's build asks for.
+fn want<F: EngineFiles>(need: &F::Need) -> Want {
+    let (path, offset, len) = F::need_range(need);
+    (path.to_string(), offset, len)
+}
+
+/// Most reads of one build round in flight at once (each opens its file).
+const READS_AT_ONCE: usize = 32;
+
+/// Reads a job's inputs: from the local file, else from a copy downloaded
+/// from S3 once per job (an archived segment, a block file not mirrored
+/// here), kept in the temp directory until the job ends.
+struct Inputs<'a, S> {
+    stores: &'a [Arc<S>],
+    data_dir: &'a str,
+    dcs: &'a [DcId],
+    /// Downloaded copies, by path.
+    fetched: BTreeMap<String, PathBuf>,
+    /// Bytes the current key may still read.
+    budget: u64,
+}
+
+impl<S: ObjectStore> Inputs<'_, S> {
+    /// `len` bytes of the file at `path` from `offset`.
+    #[cfg(test)]
+    async fn read(&mut self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        let mut b = self.read_all(&[(path.to_string(), offset, len)]).await?;
+        b.pop().ok_or_else(|| "a read went missing".to_string())
+    }
+
+    /// The bytes of each of `wants`, in order. The round's bytes are taken
+    /// from the budget first, then the reads run concurrently
+    /// (`READS_AT_ONCE` at a time); a file not here is then downloaded,
+    /// once per job, and read from its copy.
+    async fn read_all(&mut self, wants: &[Want]) -> Result<Vec<Vec<u8>>, String> {
+        let total = wants.iter().fold(0u64, |n, w| n.saturating_add(w.2));
+        if total > self.budget {
+            return Err(format!("past the job's {REINDEX_BYTES_MAX} bytes"));
+        }
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; wants.len()];
+        let mut missing = Vec::new();
+        for (c, chunk) in wants.chunks(READS_AT_ONCE).enumerate() {
+            let mut reads = tokio::task::JoinSet::new();
+            for (j, (path, offset, len)) in chunk.iter().enumerate() {
+                let file = match self.fetched.get(path) {
+                    Some(copy) => copy.clone(),
+                    None => resolve(self.data_dir, path)?,
+                };
+                let (i, offset, len) = (c * READS_AT_ONCE + j, *offset, *len);
+                reads.spawn(async move { (i, read_range(&file, offset, len).await) });
+            }
+            while let Some(done) = reads.join_next().await {
+                let (i, read) = done.map_err(|e| format!("read task: {e}"))?;
+                match read {
+                    Ok(bytes) => out[i] = Some(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(i),
+                    Err(e) => return Err(format!("read {}: {e}", wants[i].0)),
+                }
+            }
+        }
+        // Not here (deleted by GC, never mirrored, archived): from S3.
+        missing.sort_unstable();
+        for i in missing {
+            let (path, offset, len) = &wants[i];
+            let copy = match self.fetched.get(path) {
+                Some(copy) => copy.clone(),
+                None => self.fetch(path).await?,
+            };
+            out[i] = Some(read_range(&copy, *offset, *len).await.map_err(|e| format!("read {path}: {e}"))?);
+        }
+        self.budget -= total;
+        out.into_iter().map(|b| b.ok_or_else(|| "a read went missing".to_string())).collect()
+    }
+
+    /// Download `path`'s file from the first store that has an intact copy.
+    async fn fetch(&mut self, path: &str) -> Result<PathBuf, String> {
+        let keys = s3_keys(path, self.dcs).ok_or_else(|| format!("{path} is not a segment or block file"))?;
+        let mut last = format!("{path} is not local and in no store");
+        for key in &keys {
+            for store in self.stores {
+                let tmp = tmp_path(self.data_dir, key);
+                match store.get_to_file(key, &tmp).await {
+                    Ok(Some(d)) if d.intact() => {
+                        self.fetched.insert(path.to_string(), tmp.clone());
+                        return Ok(tmp);
+                    }
+                    Ok(Some(d)) => last = format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
+                    Ok(None) => {}
+                    Err(e) => last = format!("{key}: {e}"),
+                }
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+        }
+        Err(last)
+    }
+
+    /// Remove the downloaded copies.
+    async fn clear(self) {
+        for copy in self.fetched.values() {
+            let _ = tokio::fs::remove_file(copy).await;
+        }
+    }
+}
+
+/// `len` bytes of a file from `offset`.
+pub(crate) async fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let len = usize::try_from(len).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "run too long"))?;
+    let mut f = tokio::fs::File::open(path).await?;
+    f.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+/// Upload the finished block file `bytes` (named by `id`) to every store
+/// and verify it, then publish it durably at its key under the data
+/// directory. The local file appears only after every store holds it, so
+/// the engine is told of it exactly then, and a crash in between leaves at
+/// most an object in S3 that no key refers to (a retry of the same job
+/// finds it identical; a later job has another `gen`, so another name).
+/// `slots` are the stores' upload slots (index as `stores`).
+pub async fn store_block<S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    id: &FileId,
+    bytes: &[u8],
+    backoff: Backoff,
+    slots: &[Semaphore],
+) -> Result<ObjectRef, String> {
+    let key = id.key();
+    let tmp = tmp_path(data_dir, &key);
+    let written = async {
+        use tokio::io::AsyncWriteExt;
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(bytes).await?;
+        f.sync_all().await
+    }
+    .await;
+    let result = async {
+        written.map_err(|e| format!("write {key}: {e}"))?;
+        if slots.len() < stores.len() {
+            return Err(format!("{key}: no upload slots for every store"));
+        }
+        for (store, slots) in stores.iter().zip(slots) {
+            // The key names the CRC: an existing object is the same file.
+            upload_path(store.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
+        }
+        publish(&tmp, data_dir, &key).await
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(ObjectRef { key, len: id.len, crc: id.crc })
+}
+
+/// True when a group's deltas should be merged into a new base: `count`
+/// deltas after the base reached `merge_after`, or (with `merge_pct` > 0)
+/// their bytes reached `merge_pct` percent of the base's. The byte rule
+/// keeps a restore's read at most `1 + merge_pct/100` times the state (a
+/// new leader's load time) however often snapshots run, and an idle
+/// group's base is never rewritten; the count rule bounds the files.
+pub(crate) fn merge_due(count: usize, base_bytes: u64, delta_bytes: u64, merge_after: usize, merge_pct: u64) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let by_bytes = merge_pct > 0 && u128::from(delta_bytes) * 100 >= u128::from(base_bytes) * u128::from(merge_pct);
+    count >= merge_after.max(1) || by_bytes
+}
+
+/// Merge a group's newest base with the deltas after it into a new base,
+/// once `merge_due` says so. Blocking: run it with `spawn_blocking`.
+/// Returns the new base's index, or `None` if not due.
+///
+/// A base at index i holds the state of the newest base before it plus every
+/// delta up to i. With no base yet, the group's first delta serves as the
+/// base: the engine writes only deltas, and only a group's first holds every
+/// key (`since` 0); `snapfile::merge` refuses any other start, and a gap.
+pub fn merge_group(data_dir: &str, group: GroupId, merge_after: usize, merge_pct: u64) -> Result<Option<LogIndex>, String> {
+    let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
+    let (bases, deltas) = scan_snaps(&dir)?;
+    let newest_base = bases.last().copied();
+    let mut todo: Vec<LogIndex> = deltas.into_iter().filter(|d| newest_base.is_none_or(|b| *d > b)).collect();
+    let count = todo.len();
+    let base_path = match newest_base {
+        Some(b) => dir.join(file_name(Kind::Base, b)),
+        None if todo.is_empty() => return Ok(None),
+        None => dir.join(file_name(Kind::Snap, todo.remove(0))),
+    };
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let delta_bytes: u64 = todo.iter().map(|d| size(&dir.join(file_name(Kind::Snap, *d)))).sum();
+    if todo.is_empty() || !merge_due(count, size(&base_path), delta_bytes, merge_after, merge_pct) {
+        return Ok(None);
+    }
+    let Some(last) = todo.last().copied() else { return Ok(None) };
+    let inputs: Vec<PathBuf> = std::iter::once(base_path).chain(todo.iter().map(|d| dir.join(file_name(Kind::Snap, *d)))).collect();
+    let tmp = tmp_path(data_dir, "merge");
+    let write = || -> std::io::Result<()> {
+        merge_snapshots(&inputs, &tmp)?;
+        std::fs::rename(&tmp, dir.join(file_name(Kind::Base, last)))?;
+        std::fs::File::open(&dir)?.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("merge group {}: {e}", group.0));
+    }
+    Ok(Some(last))
+}
+
+fn file_name(kind: Kind, index: LogIndex) -> String {
+    match kind {
+        Kind::Base => format!("{:020}.base", index.0),
+        Kind::Sec => format!("{:020}.sec", index.0),
+        Kind::Snap | Kind::Warm => format!("{:020}.snap", index.0),
+    }
+}
+
+/// Sorted base and delta indexes in a snapshot directory.
+fn scan_snaps(dir: &Path) -> Result<(Vec<LogIndex>, Vec<LogIndex>), String> {
+    let mut bases = Vec::new();
+    let mut deltas = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((bases, deltas)),
+        Err(e) => return Err(format!("list {}: {e}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        match entry.file_name().to_str().and_then(parse_snap_name) {
+            Some((Kind::Base, i)) => bases.push(i),
+            Some((Kind::Snap, i)) => deltas.push(i),
+            _ => {}
+        }
+    }
+    bases.sort();
+    deltas.sort();
+    Ok((bases, deltas))
+}
+
+/// Sorted side part indexes in a snapshot directory.
+fn scan_sides(dir: &Path) -> Result<Vec<LogIndex>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("list {}: {e}", dir.display())),
+    };
+    let mut out: Vec<LogIndex> = entries
+        .flatten()
+        .filter_map(|e| match e.file_name().to_str().and_then(parse_snap_name) {
+            Some((Kind::Sec, i)) => Some(i),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+/// Remove snapshot files that the verified base at `base` replaces: older
+/// bases and deltas up to it. Blocking. Returns the removed files'
+/// relative paths (the engine must be told).
+pub fn cleanup_superseded(data_dir: &str, group: GroupId, base: LogIndex) -> Result<Vec<String>, String> {
+    let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
+    let (bases, deltas) = scan_snaps(&dir)?;
+    if !bases.contains(&base) {
+        return Ok(vec![]);
+    }
+    let mut removed = Vec::new();
+    let old = bases.iter().filter(|b| **b < base).map(|b| (Kind::Base, *b));
+    let covered = deltas.iter().filter(|d| **d <= base).map(|d| (Kind::Snap, *d));
+    for (kind, i) in old.chain(covered) {
+        if std::fs::remove_file(dir.join(file_name(kind, i))).is_ok() {
+            removed.push(local_path(group, kind, i));
+        }
+    }
+    let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+    Ok(removed)
+}
+
+/// The newest local snapshot file at or below `limit` that a restore can
+/// start from: a base, or a whole delta (`since` 0: a leadership's first,
+/// or one written while the one before was not yet verified). Blocking:
+/// reads the headers of the deltas after the newest such base, newest
+/// first.
+fn chain_start(dir: &Path, bases: &[LogIndex], deltas: &[LogIndex], limit: LogIndex) -> Option<LogIndex> {
+    let base = bases.iter().rev().find(|b| **b <= limit).copied();
+    let newer = deltas.iter().rev().filter(|d| **d <= limit && base.is_none_or(|b| **d > b));
+    newer.copied().find(|d| is_whole(&dir.join(file_name(Kind::Snap, *d)))).or(base)
+}
+
+/// True if the delta file at `path` holds every key (it starts at 0). An
+/// unreadable file is not whole.
+fn is_whole(path: &Path) -> bool {
+    let since = std::fs::File::open(path).and_then(|f| plinth_state::snapfile::since(&mut std::io::BufReader::new(f)));
+    since.is_ok_and(|s| s == LogIndex(0))
+}
+
+/// Remove the local snapshot files of `group` that a restore never reads
+/// again: those below the newest base or whole delta that the log is
+/// trimmed past (`first_index`, the log's first entry; S3 keeps every
+/// file). Without this, between merges a node keeps every delta and every
+/// earlier whole file (one per group per snapshot interval). Blocking.
+/// Returns the removed files' relative paths (the engine must be told).
+///
+/// Deltas go newest first, then bases: stopped part way (a crash), what
+/// is left still restores. Removing a delta before a later one would leave
+/// a gap, and the base before them a chain with no whole start; either
+/// makes the node refuse its chain and fetch a base.
+pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex) -> Result<Vec<String>, String> {
+    let Some(limit) = first_index.0.checked_sub(1) else { return Ok(vec![]) };
+    let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
+    let (bases, deltas) = scan_snaps(&dir)?;
+    let Some(start) = chain_start(&dir, &bases, &deltas, LogIndex(limit)) else { return Ok(vec![]) };
+    // Side parts below the newest snapshot: a restore reads only the
+    // part of its chain's last snapshot.
+    let newest = deltas.iter().chain(&bases).max().copied().unwrap_or(LogIndex(0));
+    let sides: Vec<(Kind, LogIndex)> = scan_sides(&dir)?.into_iter().filter(|i| *i < newest).map(|i| (Kind::Sec, i)).collect();
+    let deltas = deltas.iter().rev().filter(|d| **d < start).map(|d| (Kind::Snap, *d));
+    let bases = bases.iter().rev().filter(|b| **b < start).map(|b| (Kind::Base, *b));
+    let mut removed = Vec::new();
+    for (kind, i) in sides.into_iter().chain(deltas).chain(bases) {
+        if std::fs::remove_file(dir.join(file_name(kind, i))).is_ok() {
+            removed.push(local_path(group, kind, i));
+        }
+    }
+    if !removed.is_empty() {
+        std::fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(|e| format!("sync {}: {e}", dir.display()))?;
+    }
+    Ok(removed)
+}
+
+/// Where a keeper without a cursor starts (inclusive) on a group's warm
+/// segments, from the local files:
+/// - the lowest local segment younger than `window` (file mtime, as
+///   archive judges age). Everything below it was archived or is past the
+///   window; everything from it on is checked, so a gap inside the window
+///   (a crash mid-download) is still fetched;
+/// - with none that young (the node was down longer than the window), the
+///   newest local segment: older ones were had and archived;
+/// - with no local segment at all, `None`: a new keeper back-fills every
+///   segment (nothing local tells where the window starts).
+///
+/// Downloads and the engine write segments in index order, so local
+/// in-window segments have no older missing neighbour inside the window.
+fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime) -> Option<LogIndex> {
+    let entries = std::fs::read_dir(Path::new(data_dir).join(format!("warm/{}", group.0))).ok()?;
+    let mut young: Option<LogIndex> = None;
+    let mut newest: Option<LogIndex> = None;
+    for e in entries.flatten() {
+        let Some(index) = e.file_name().to_str().and_then(parse_warm_name) else { continue };
+        newest = newest.max(Some(index));
+        // An unreadable or future mtime counts as young, as in `archive`.
+        let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok());
+        if age.is_none_or(|a| a < window) {
+            young = Some(young.map_or(index, |y| y.min(index)));
+        }
+    }
+    young.or(newest)
+}
+
+/// Key of the group's newest local block file (by `gen`), if any.
+fn newest_block(data_dir: &str, group: GroupId) -> Option<String> {
+    let entries = std::fs::read_dir(Path::new(data_dir).join(format!("runs/{}", group.0))).ok()?;
+    let keys = entries.flatten().filter_map(|e| e.file_name().to_str().map(|name| format!("runs/{}/{name}", group.0)));
+    keys.filter_map(|k| FileId::parse(&k).map(|id| (id.gen, k))).max().map(|(_, k)| k)
+}
+
+/// Download block file `id` to its path if the store has it. A copy that
+/// is not the file its name states (length and CRC) is never kept: an
+/// alarm, and `Ok(false)` so the pass moves on.
+async fn download_block<S: ObjectStore>(store: &S, data_dir: &str, id: &FileId) -> Result<bool, String> {
+    let key = id.key();
+    let tmp = tmp_path(data_dir, &key);
+    let result = match store.get_to_file(&key, &tmp).await {
+        Ok(None) => Ok(false),
+        Ok(Some(d)) if (d.len, d.crc) == (id.len, id.crc) => publish(&tmp, data_dir, &key).await.map(|()| true),
+        Ok(Some(d)) => {
+            eprintln!("plinth-helper: ALARM: {key} in S3 has len {} CRC {}, not what its name states; not kept", d.len, d.crc);
+            Ok(false)
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    if !matches!(result, Ok(true)) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+/// S3 key of the marker that says block file `id` is dead:
+/// `runs/<group>/dead/<name>`. Keepers never download a marked
+/// file. Markers stay: nothing is deleted from S3.
+pub fn dead_marker(id: &FileId) -> String {
+    let dir = format!("runs/{}/", id.group.0);
+    id.key().replacen(&dir, &format!("{dir}dead/"), 1)
+}
+
+/// S3 key of a group's dead list: the block files the leader's state lists
+/// as dead (at most the last hour's), one key per line. The leader rewrites
+/// it as it changes; running keepers delete their copies from it. A name
+/// cursor over the markers would miss files that die out of `gen` order (a
+/// quiet key keeps an old file alive long after newer ones died).
+pub fn dead_list_key(group: GroupId) -> String {
+    format!("runs/{}/dead-list", group.0)
+}
+
+/// S3 key of a group's warm floor ([`Floor`]), which the leader writes for
+/// its keepers.
+pub fn floor_key(group: GroupId) -> String {
+    format!("warm/{}/floor", group.0)
+}
+
+/// Where a group's covered warm segments end (the GC contract): a segment
+/// below the floor holds no live slice run of the group, so its local copy
+/// may go once every store has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Floor {
+    /// Not known (no leader status, no floor object): only the warm window
+    /// applies.
+    #[default]
+    Unknown,
+    /// Every closed segment is covered.
+    All,
+    /// Segments with a lower index are covered.
+    Below(LogIndex),
+}
+
+impl Floor {
+    /// A leader's own floor (`GroupStatus.warm_floor`; `None` = no key has
+    /// a slice run of the group, so every closed segment is covered).
+    /// `Unknown` while its state loads (its `None` means nothing then).
+    pub fn of_leader(status: &GroupStatus) -> Floor {
+        if status.loading {
+            return Floor::Unknown;
+        }
+        status.warm_floor.map_or(Floor::All, Floor::Below)
+    }
+
+    /// The floor a leader gives its keepers: its own, lowered to its lowest
+    /// `keep_warm` segment, as keepers do not see that list.
+    pub fn for_keepers(status: &GroupStatus) -> Floor {
+        if status.loading {
+            return Floor::Unknown;
+        }
+        let keep = status.keep_warm.iter().min().copied();
+        status.warm_floor.into_iter().chain(keep).min().map_or(Floor::All, Floor::Below)
+    }
+
+    /// True if segment `index` is covered.
+    pub fn covers(self, index: LogIndex) -> bool {
+        match self {
+            Floor::Unknown => false,
+            Floor::All => true,
+            Floor::Below(f) => index < f,
+        }
+    }
+
+    /// The floor object's bytes: `all`, or the index in decimal.
+    fn encode(self) -> Option<Vec<u8>> {
+        match self {
+            Floor::Unknown => None,
+            Floor::All => Some(b"all".to_vec()),
+            Floor::Below(f) => Some(f.0.to_string().into_bytes()),
+        }
+    }
+
+    /// The floor in an object's bytes; `Unknown` for anything else.
+    pub(crate) fn decode(bytes: &[u8]) -> Floor {
+        match std::str::from_utf8(bytes) {
+            Ok("all") => Floor::All,
+            Ok(n) => n.parse().map_or(Floor::Unknown, |n| Floor::Below(LogIndex(n))),
+            Err(_) => Floor::Unknown,
+        }
+    }
+}
+
+/// A group's floor as its leader last wrote it; `Unknown` if there is none.
+pub async fn read_floor<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<Floor, String> {
+    Ok(get_small(store, data_dir, &floor_key(group)).await?.map_or(Floor::Unknown, |b| Floor::decode(&b)))
+}
+
+/// A small object's bytes (`None` if there is none), through a temp file.
+async fn get_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
+    let tmp = tmp_path(data_dir, key);
+    let result = match store.get_to_file(key, &tmp).await {
+        Ok(None) => Ok(None),
+        Ok(Some(d)) if d.intact() => tokio::fs::read(&tmp).await.map(Some).map_err(|e| format!("read {key}: {e}")),
+        Ok(Some(d)) => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
+        Err(e) => Err(format!("{key}: {e}")),
+    };
+    let _ = tokio::fs::remove_file(&tmp).await;
+    result
+}
+
+/// Put a small object once (no retry loop: the caller's next pass tries
+/// again), through a temp file.
+async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8], rule: PutRule) -> Result<(), String> {
+    let tmp = tmp_path(data_dir, key);
+    let result = async {
+        tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("write {key}: {e}"))?;
+        let crc = crc32c::crc32c(bytes);
+        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, rule).await.map_err(|e| format!("{key}: {e}"))? {
+            Put::Done => Ok(()),
+            Put::Differs(m) => Err(format!("ALARM: {key} exists with other contents (len {} crc {:?})", m.len, m.crc)),
+            Put::NotVisible => Err(format!("{key} not visible after the put")),
+        }
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    result
+}
+
+/// Remove the local file at `rel`, durably. `Ok(false)` if it was not
+/// there (deletes repeat: the state lists a dead file for an hour).
+pub(crate) async fn remove_local(data_dir: &str, rel: &str) -> Result<bool, String> {
+    let path = resolve(data_dir, rel)?;
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("remove {rel}: {e}")),
+    }
+    // Else a crash could bring the file back after the state forgot it.
+    if let Some(dir) = path.parent() {
+        sync_dir(dir).await.map_err(|e| format!("sync dir of {rel}: {e}"))?;
+    }
+    Ok(true)
+}
+
+/// The leader side of GC, one pass per GC pass
+/// ([`gc_pass`]) over the groups this node leads: remove the block files the
+/// state lists as dead (`GroupStatus.dead_blocks`, sent every 30 s and at
+/// once by a new leader; `None` in the statuses between) and mark each in
+/// every store, then write the group's dead list and warm floor for its
+/// keepers.
+/// Nothing is deleted from S3. What it did is kept in memory only, so after
+/// a restart it repeats the removals (missing files are fine) and finds the
+/// markers already there.
+#[derive(Default)]
+pub struct Collector {
+    groups: BTreeMap<GroupId, Collected>,
+    /// Files removed since the last `take_changed`.
+    changed: Vec<String>,
+}
+
+/// What a [`Collector`] did for one led group.
+#[derive(Default)]
+struct Collected {
+    /// Dead block files removed here and marked in every store (pruned to
+    /// the state's current list).
+    marked: BTreeSet<String>,
+    /// The dead list object last written to every store.
+    list: Option<Vec<u8>>,
+    /// The floor object last written to every store.
+    floor: Option<Vec<u8>>,
+}
+
+impl Collector {
+    /// Relative paths of the files removed since the last call (the engine
+    /// must be told).
+    pub fn take_changed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// One pass over the groups this node leads. Returns how many local
+    /// files were removed; a group's error does not stop the others (the
+    /// first is returned after the pass).
+    pub async fn pass<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
+        let led: Vec<&GroupStatus> = statuses.iter().filter(|s| s.role == Role::Leader).collect();
+        // A group led again later rewrites its objects.
+        self.groups.retain(|g, _| led.iter().any(|s| s.group == *g));
+        let (mut n, mut first_err) = (0, None);
+        for s in led {
+            match self.collect_group(stores, data_dir, s).await {
+                Ok(k) => n += k,
+                Err(e) => {
+                    first_err.get_or_insert(format!("group {}: {e}", s.group.0));
+                }
+            }
+        }
+        first_err.map_or(Ok(n), Err)
+    }
+
+    async fn collect_group<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, s: &GroupStatus) -> Result<usize, String> {
+        let Self { groups, changed } = self;
+        let c = groups.entry(s.group).or_default();
+        let n = match &s.dead_blocks {
+            Some(list) => Self::remove_dead(c, changed, stores, data_dir, s.group, list).await?,
+            None => 0,
+        };
+        let floor = Floor::for_keepers(s).encode();
+        if let Some(bytes) = floor.filter(|b| c.floor.as_ref() != Some(b)) {
+            for store in stores {
+                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes, PutRule::Replace).await?;
+            }
+            c.floor = Some(bytes);
+        }
+        Ok(n)
+    }
+
+    /// Remove and mark the files of the state's full dead `list`, then
+    /// rewrite the group's dead list object if it changed. Returns how many
+    /// local files were removed.
+    async fn remove_dead<S: ObjectStore>(
+        c: &mut Collected,
+        changed: &mut Vec<String>,
+        stores: &[Arc<S>],
+        data_dir: &str,
+        group: GroupId,
+        list: &[String],
+    ) -> Result<usize, String> {
+        // Only this group's block files (the state names only those).
+        let dead: BTreeMap<&str, FileId> =
+            list.iter().filter_map(|k| FileId::parse(k).filter(|id| id.group == group).map(|id| (k.as_str(), id))).collect();
+        c.marked.retain(|k| dead.contains_key(k.as_str()));
+        let mut n = 0;
+        for (key, id) in dead {
+            if c.marked.contains(key) {
+                continue;
+            }
+            if remove_local(data_dir, key).await? {
+                n += 1;
+                changed.push(key.to_string());
+            }
+            for store in stores {
+                put_small(store.as_ref(), data_dir, &dead_marker(&id), b"", PutRule::CreateOnly).await?;
+            }
+            c.marked.insert(key.to_string());
+        }
+        // Only marked files are listed: a keeper never meets a listed file
+        // without its marker.
+        let mut bytes = Vec::new();
+        for k in &c.marked {
+            bytes.extend_from_slice(k.as_bytes());
+            bytes.push(b'\n');
+        }
+        if c.list.as_ref() != Some(&bytes) {
+            for store in stores {
+                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes, PutRule::Replace).await?;
+            }
+            c.list = Some(bytes);
+        }
+        Ok(n)
+    }
+}
+
+/// One GC pass of a helper, whatever its groups' roles (every
+/// `archive_scan_ms`): the leader side of block GC ([`Collector`]), then the
+/// warm archive by floor and window ([`archive`]; keepers' floors from the
+/// home store, `stores[0]`). Returns the files removed (the engine must be
+/// told) and the lines to log: one per led group ([`gc_lines`]) and any
+/// error.
+pub async fn gc_pass<S: ObjectStore>(
+    collector: &mut Collector,
+    stores: &[Arc<S>],
+    data_dir: &str,
+    dcs: &[DcId],
+    window: Duration,
+    statuses: &[GroupStatus],
+) -> (Vec<String>, Vec<String>) {
+    let mut lines = Vec::new();
+    if let Err(e) = collector.pass(stores, data_dir, statuses).await {
+        lines.push(format!("gc: blocks: {e}"));
+    }
+    let mut removed = collector.take_changed();
+    let rules = match stores.first() {
+        Some(home) => warm_rules(home.as_ref(), data_dir, statuses).await,
+        None => BTreeMap::new(),
+    };
+    match archive(stores, data_dir, dcs, window, &rules).await {
+        Ok(segments) => removed.extend(segments),
+        Err(e) => lines.push(format!("gc: archive: {e}")),
+    }
+    // A loading engine is reading its chain, and its first index is not
+    // final yet.
+    for s in statuses.iter().filter(|s| !s.loading) {
+        match tokio::task::block_in_place(|| prune_snapshots(data_dir, s.group, s.first_index)) {
+            Ok(snaps) => removed.extend(snaps),
+            Err(e) => lines.push(format!("gc: snapshots of group {}: {e}", s.group.0)),
+        }
+    }
+    lines.extend(gc_lines(statuses, &removed));
+    (removed, lines)
+}
+
+/// One line per led group: the dead names its last status carried (`none`:
+/// no list yet), the block files and warm segments this pass removed, and
+/// its floor; then the copies removed for groups this node does not lead.
+/// With no group led, one line says so (statuses may not arrive at all).
+pub fn gc_lines(statuses: &[GroupStatus], removed: &[String]) -> Vec<String> {
+    let mut blocks: BTreeMap<GroupId, usize> = BTreeMap::new();
+    let mut segments: BTreeMap<GroupId, usize> = BTreeMap::new();
+    let mut snaps: BTreeMap<GroupId, usize> = BTreeMap::new();
+    let group_under = |prefix: &str, path: &str| path.strip_prefix(prefix).and_then(|p| p.split_once('/')).and_then(|(g, _)| g.parse().ok()).map(GroupId);
+    for path in removed {
+        if let Some(id) = FileId::parse(path) {
+            *blocks.entry(id.group).or_default() += 1;
+        } else if let Some(group) = group_under("warm/", path) {
+            *segments.entry(group).or_default() += 1;
+        } else if let Some(group) = group_under("snap/", path) {
+            *snaps.entry(group).or_default() += 1;
+        }
+    }
+    let mut lines = Vec::new();
+    for s in statuses.iter().filter(|s| s.role == Role::Leader) {
+        let dead = s.dead_blocks.as_ref().map_or("none".to_string(), |d| d.len().to_string());
+        let floor = match Floor::of_leader(s) {
+            Floor::Unknown => "unknown".to_string(),
+            Floor::All => "all".to_string(),
+            Floor::Below(f) => f.0.to_string(),
+        };
+        let (b, sg, sn) = (blocks.remove(&s.group).unwrap_or(0), segments.remove(&s.group).unwrap_or(0), snaps.remove(&s.group).unwrap_or(0));
+        lines.push(format!("gc: group {} dead names {dead}, removed {b} blocks, {sg} segments, {sn} snapshots, floor {floor}", s.group.0));
+    }
+    if lines.is_empty() {
+        lines.push(format!("gc: no group led here ({} statuses)", statuses.len()));
+    }
+    let others = blocks.values().chain(segments.values()).chain(snaps.values()).sum::<usize>();
+    if others > 0 {
+        lines.push(format!("gc: removed {others} copies of groups not led here"));
+    }
+    lines
+}
+
+/// True if block file `id` has a dead marker: a keeper never downloads it.
+async fn is_dead<S: ObjectStore>(store: &S, id: &FileId) -> Result<bool, String> {
+    let key = dead_marker(id);
+    Ok(store.head(&key).await.map_err(|e| format!("{key}: {e}"))?.is_some())
+}
+
+/// Local warm segment indexes of a group (tests: the keeper never reads
+/// the directory, see `sync_group`).
+#[cfg(test)]
+fn local_warm(data_dir: &str, group: GroupId) -> BTreeSet<LogIndex> {
+    let Ok(entries) = std::fs::read_dir(Path::new(data_dir).join(format!("warm/{}", group.0))) else { return BTreeSet::new() };
+    entries.flatten().filter_map(|e| e.file_name().to_str().and_then(parse_warm_name)).collect()
+}
+
+/// Every S3 key under `prefix` after `after`, in order.
+async fn list_all<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>) -> Result<Vec<String>, String> {
+    list_until(store, prefix, after, None).await
+}
+
+/// Every S3 key under `prefix` after `after` and below `end`, in order;
+/// listing stops at the first key at or past `end`.
+async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>, end: Option<&str>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut after = after;
+    loop {
+        let page = store.list(prefix, after.as_deref(), 1000).await.map_err(|e| e.to_string())?;
+        let full = page.len() == 1000;
+        after = page.last().cloned();
+        for key in page {
+            if end.is_some_and(|e| key.as_str() >= e) {
+                return Ok(out);
+            }
+            out.push(key);
+        }
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
+/// Keepers, learners and candidates keep local copies of their groups'
+/// objects, so a takeover reads local files: the newest base,
+/// every delta after it, every warm segment and every block file. A node
+/// that becomes keeper of an existing group back-fills all of that on its
+/// first pass; later passes list only keys after a per-(group, DC, kind)
+/// cursor (per group for block files). Cursors are in memory: after a
+/// restart the warm cursor starts from the local files (see
+/// [`warm_start`]), so segments archived past the window are not
+/// downloaded again; the block cursor starts at the newest local block file.
+pub struct Keeper {
+    /// The archive window (`warm_window_ms`).
+    window: Duration,
+    cursors: BTreeMap<(GroupId, DcId, Kind), String>,
+    /// Per group, where block file listing restarts (block keys have no DC).
+    blocks: BTreeMap<GroupId, BlockCursor>,
+    /// Per group, the dead list last applied (its length and CRC).
+    dead_lists: BTreeMap<GroupId, ObjectMeta>,
+    /// Per group, the floor object last read (its length and CRC) and its value.
+    floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
+    /// Files created, replaced or removed since the last `take_changed`.
+    changed: Vec<String>,
+}
+
+/// A keeper's block listing cursor of one group. Listing restarts at the
+/// cursor's gen, not after the last name: two files can share a gen (an
+/// abandoned job's and a later one's at the same applied index of an idle
+/// group), and names of one gen sort by CRC, so a live file may sort before
+/// one handled already. The names of that gen handled already are skipped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BlockCursor {
+    /// The highest gen handled.
+    gen: LogIndex,
+    /// Names of that gen handled already.
+    handled: BTreeSet<String>,
+}
+
+impl BlockCursor {
+    /// A cursor at `key`'s gen with `key` handled (`None` if `key` is not a
+    /// block file name).
+    fn at(key: &str) -> Option<Self> {
+        let id = FileId::parse(key)?;
+        Some(Self { gen: id.gen, handled: BTreeSet::from([key.to_string()]) })
+    }
+
+    /// Note `key` (of block file `id`) as handled; a newer gen starts a new set.
+    fn handle(&mut self, id: &FileId, key: String) {
+        if id.gen > self.gen {
+            self.gen = id.gen;
+            self.handled.clear();
+        }
+        self.handled.insert(key);
+    }
+}
+
+impl Keeper {
+    /// A keeper with no cursors; `window` is the archive window.
+    pub fn new(window: Duration) -> Self {
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new() }
+    }
+
+    /// Relative paths of the files the passes since the last call created,
+    /// replaced or removed, once each (the engine must be told).
+    pub fn take_changed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// One pass over the groups this node does not lead. Returns how many
+    /// files were downloaded; a group's error does not stop the others (the
+    /// first is returned after the pass).
+    pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, dcs: &[DcId], statuses: &[GroupStatus]) -> Result<usize, String> {
+        let (mut n, mut first_err) = (0, None);
+        for s in statuses.iter().filter(|s| s.role != Role::Leader) {
+            match self.sync_group(store, data_dir, dcs, s.group).await {
+                Ok(k) => n += k,
+                Err(e) => {
+                    first_err.get_or_insert(format!("group {}: {e}", s.group.0));
+                }
+            }
+        }
+        first_err.map_or(Ok(n), Err)
+    }
+
+    async fn sync_group<S: ObjectStore>(&mut self, store: &S, data_dir: &str, dcs: &[DcId], group: GroupId) -> Result<usize, String> {
+        let snap_dir = resolve(data_dir, &format!("snap/{}", group.0))?;
+        // The newest local base or whole delta: nothing older is needed (a
+        // pruned delta is never fetched again).
+        let (deltas, start) = tokio::task::block_in_place(|| {
+            scan_snaps(&snap_dir).map(|(bases, deltas)| {
+                let start = chain_start(&snap_dir, &bases, &deltas, LogIndex(u64::MAX));
+                (deltas, start)
+            })
+        })?;
+        let mut n = 0;
+
+        // The newest base in any DC prefix after it; older ones are never needed.
+        let mut floor = start.unwrap_or(LogIndex(0));
+        let mut newest: Option<(LogIndex, String)> = None;
+        let mut listed = Vec::new();
+        for dc in dcs {
+            let prefix = object_prefix(*dc, group, Kind::Base);
+            let keys = list_all(store, &prefix, self.cursors.get(&(group, *dc, Kind::Base)).cloned()).await?;
+            for k in &keys {
+                if let Some(i) = parse_object_key(&prefix, k) {
+                    if i > floor && newest.as_ref().is_none_or(|(b, _)| i > *b) {
+                        newest = Some((i, k.clone()));
+                    }
+                }
+            }
+            if let Some(last) = keys.last() {
+                listed.push((*dc, last.clone()));
+            }
+        }
+        if let Some((index, key)) = newest {
+            let rel = local_path(group, Kind::Base, index);
+            // An error leaves the cursors where they were: the base is
+            // listed again next pass, never skipped.
+            if !download_verified(store, data_dir, &key, &rel, None).await? {
+                // Listed but gone: list again next pass.
+                for dc in dcs {
+                    self.cursors.remove(&(group, *dc, Kind::Base));
+                }
+                return Err(format!("{key} vanished"));
+            }
+            n += 1;
+            self.changed.push(rel);
+            floor = index;
+            // The new base replaces older local snapshot files.
+            if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index)) {
+                self.changed.extend(removed);
+            }
+        }
+        for (dc, last) in listed {
+            self.cursors.insert((group, dc, Kind::Base), last);
+        }
+
+        // Every delta after the base that is not local.
+        for dc in dcs {
+            let start = object_key(*dc, group, Kind::Snap, floor);
+            let after = self.cursors.get(&(group, *dc, Kind::Snap)).filter(|c| **c > start).cloned().unwrap_or(start);
+            n += self.fetch_missing(store, data_dir, (group, *dc, Kind::Snap), after, |i| deltas.contains(&i)).await?;
+        }
+        n += self.newest_side(store, data_dir, dcs, group).await?;
+
+        // Every warm segment that is not local and not covered by the
+        // leader's floor (a new keeper back-fills the rest; covered ones
+        // would only be removed again). Only keys past the cursor are looked at, each with one
+        // `stat` of its own file: no directory scan (a group holds up to
+        // ~130k segments), so a pass costs O(new segments).
+        let window = self.window;
+        let floor = self.floor(store, data_dir, group).await?;
+        let mut start: Option<Option<LogIndex>> = None;
+        for dc in dcs {
+            let after = match self.cursors.get(&(group, *dc, Kind::Warm)) {
+                Some(c) => c.clone(),
+                None => {
+                    // No cursor (first pass or a restart): one directory
+                    // scan per group, then the cursor carries on.
+                    let s = *start.get_or_insert_with(|| tokio::task::block_in_place(|| warm_start(data_dir, group, window, SystemTime::now())));
+                    // Listing is "after a key": start one below, so the
+                    // start segment itself is checked (it may be partial).
+                    let after = s.and_then(|i| i.0.checked_sub(1)).map(|i| object_key(*dc, group, Kind::Warm, LogIndex(i))).unwrap_or_default();
+                    if !after.is_empty() {
+                        // Kept even if S3 has nothing yet: no rescan next pass.
+                        self.cursors.insert((group, *dc, Kind::Warm), after.clone());
+                    }
+                    after
+                }
+            };
+            // Only a `Below` floor: a stale `All` would cover a segment
+            // written since, and the cursor would pass it for good.
+            n += self.fetch_missing(store, data_dir, (group, *dc, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
+        }
+        self.drop_dead(store, data_dir, group).await?;
+        n += self.mirror_blocks(store, data_dir, group).await?;
+        Ok(n)
+    }
+
+    /// The group's floor as its leader last wrote it, read again only when
+    /// the object changed; `Unknown` if there is none.
+    async fn floor<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<Floor, String> {
+        let key = floor_key(group);
+        let Some(meta) = store.head(&key).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(Floor::Unknown) };
+        if let Some((seen, floor)) = self.floors.get(&group) {
+            if *seen == meta {
+                return Ok(*floor);
+            }
+        }
+        let floor = read_floor(store, data_dir, group).await?;
+        self.floors.insert(group, (meta, floor));
+        Ok(floor)
+    }
+
+    /// Remove local copies of the block files the leader lists as dead
+    /// (its dead list object), when that list changed since the last pass.
+    /// A keeper down longer than the list holds a file (an hour) keeps its
+    /// copy: a leak, never a loss.
+    async fn drop_dead<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
+        let key = dead_list_key(group);
+        let Some(meta) = store.head(&key).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(()) };
+        if self.dead_lists.get(&group) == Some(&meta) {
+            return Ok(());
+        }
+        let Some(bytes) = get_small(store, data_dir, &key).await? else { return Ok(()) };
+        let list = String::from_utf8_lossy(&bytes);
+        for dead in list.lines().filter(|k| FileId::parse(k).is_some_and(|id| id.group == group)) {
+            if remove_local(data_dir, dead).await? {
+                self.changed.push(dead.to_string());
+            }
+        }
+        // Applied whole: the next change is read again (a newer list than
+        // this HEAD showed is read again too, which is harmless).
+        self.dead_lists.insert(group, meta);
+        Ok(())
+    }
+
+    /// Download the group's block files that are not local: they hold its
+    /// folded history, so a takeover reads them
+    /// locally. Names sort by `gen`, so a cursor finds the new ones; the
+    /// listing restarts at the cursor's gen ([`BlockCursor`]). A file that
+    /// shows up at a lower `gen` is from a deposed leader's job, which never
+    /// applies: not needed (a read that wants it anyway fetches it). After a
+    /// restart the cursor starts at the newest local block file. A file with
+    /// a dead marker is never downloaded.
+    async fn mirror_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.blocks.entry(group) {
+            // No cursor (first pass or a restart): one directory scan,
+            // kept even if S3 has nothing newer, so no rescan next pass.
+            let start = tokio::task::block_in_place(|| newest_block(data_dir, group));
+            if let Some(c) = start.as_deref().and_then(BlockCursor::at) {
+                e.insert(c);
+            }
+        }
+        let dir = format!("runs/{}/", group.0);
+        // Listing is "after a key": the bare gen sorts before every name of it.
+        let after = self.blocks.get(&group).map(|c| format!("{dir}{:020}", c.gen.0));
+        let mut n = 0;
+        // Block names start with their 20-digit gen and ':' sorts right
+        // after '9': the listing ends before the GC objects (`dead/`,
+        // `dead-list`), whose markers grow with every dead file.
+        for key in list_until(store, &dir, after, Some(&format!("{dir}:"))).await? {
+            // Other names under `runs/` are not block files: skipped, and the
+            // cursor stays.
+            let Some(id) = FileId::parse(&key) else { continue };
+            if self.blocks.get(&group).is_some_and(|c| c.handled.contains(&key)) {
+                continue;
+            }
+            let missing = tokio::fs::metadata(resolve(data_dir, &key)?).await.is_err();
+            if missing && !is_dead(store, &id).await? && download_block(store, data_dir, &id).await? {
+                n += 1;
+                self.changed.push(key.clone());
+            }
+            self.blocks.entry(group).or_default().handle(&id, key);
+        }
+        Ok(n)
+    }
+
+    /// Download keys under `prefix` after `after` that `have` says are not
+    /// local, moving the cursor past each one handled.
+    #[allow(clippy::too_many_arguments)]
+    /// Download the group's newest side part if it is newer than every
+    /// local one (a takeover restores only its chain's last part; older
+    /// local parts go at the next GC pass, `prune_snapshots`).
+    async fn newest_side<S: ObjectStore>(&mut self, store: &S, data_dir: &str, dcs: &[DcId], group: GroupId) -> Result<usize, String> {
+        let local = tokio::task::block_in_place(|| resolve(data_dir, &format!("snap/{}", group.0)).and_then(|d| scan_sides(&d)))?;
+        let mut newest: Option<(LogIndex, String)> = None;
+        let mut listed = Vec::new();
+        for dc in dcs {
+            let prefix = object_prefix(*dc, group, Kind::Sec);
+            let keys = list_all(store, &prefix, self.cursors.get(&(group, *dc, Kind::Sec)).cloned()).await?;
+            for k in &keys {
+                if let Some((i, _)) = parse_side_key(&prefix, k) {
+                    if newest.as_ref().is_none_or(|(b, _)| i > *b) {
+                        newest = Some((i, k.clone()));
+                    }
+                }
+            }
+            if let Some(last) = keys.last() {
+                listed.push((*dc, last.clone()));
+            }
+        }
+        let mut n = 0;
+        if let Some((index, key)) = newest.filter(|(i, _)| local.last().is_none_or(|l| i > l)) {
+            let rel = local_path(group, Kind::Sec, index);
+            // An error leaves the cursors: listed again next pass.
+            if !download_verified(store, data_dir, &key, &rel, None).await? {
+                return Err(format!("{key} vanished"));
+            }
+            self.changed.push(rel);
+            n = 1;
+        }
+        for (dc, last) in listed {
+            self.cursors.insert((group, dc, Kind::Sec), last);
+        }
+        Ok(n)
+    }
+
+    async fn fetch_missing<S: ObjectStore>(
+        &mut self,
+        store: &S,
+        data_dir: &str,
+        (group, dc, kind): (GroupId, DcId, Kind),
+        after: String,
+        have: impl Fn(LogIndex) -> bool,
+    ) -> Result<usize, String> {
+        let prefix = &object_prefix(dc, group, kind);
+        let after = if after.is_empty() { None } else { Some(after) };
+        let mut n = 0;
+        for key in list_all(store, prefix, after).await? {
+            if let Some(index) = parse_object_key(prefix, &key) {
+                let rel = local_path(group, kind, index);
+                // Not local and not written meanwhile by the engine (it may
+                // have become leader).
+                let local = resolve(data_dir, &rel)?;
+                let need = match tokio::fs::metadata(&local).await {
+                    Err(_) => !have(index),
+                    // A crashed leader may have left this segment open or
+                    // partial; S3 holds the closed one (only closed
+                    // segments are uploaded): replace it, or a takeover
+                    // here would serve the partial file.
+                    Ok(_) if kind == Kind::Warm => closed_segment(&local).await.map_err(|e| format!("read {rel}: {e}"))?.is_none(),
+                    Ok(_) => false,
+                };
+                let got = match (need, kind) {
+                    (false, _) => false,
+                    (true, Kind::Warm) => download_segment(store, data_dir, &key, &rel).await?,
+                    (true, _) => download_verified(store, data_dir, &key, &rel, None).await?,
+                };
+                if got {
+                    n += 1;
+                    self.changed.push(rel);
+                }
+            }
+            self.cursors.insert((group, dc, kind), key);
+        }
+        Ok(n)
+    }
+}
+
+/// The newest local warm segment of each group: the only one that can be
+/// open (appended to in 1 s slices until closed; a closed one is announced
+/// by the engine). Sweep and archive never touch it.
+pub fn newest_warm(files: impl Iterator<Item = (GroupId, Kind, LogIndex)>) -> BTreeMap<GroupId, LogIndex> {
+    let mut newest: BTreeMap<GroupId, LogIndex> = BTreeMap::new();
+    for (g, _, i) in files.filter(|(_, k, _)| *k == Kind::Warm) {
+        let n = newest.entry(g).or_insert(i);
+        *n = (*n).max(i);
+    }
+    newest
+}
+
+/// What [`archive`] may remove of one group's local warm segments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WarmRule {
+    /// Segments below it are covered by blocks.
+    pub floor: Floor,
+    /// Segments kept whatever their age (the leader's `keep_warm`: they
+    /// hold outbox entries not yet delivered).
+    pub keep: BTreeSet<LogIndex>,
+}
+
+/// Each group's [`WarmRule`]: a leader's from its status; a keeper's from
+/// the floor its leader wrote to `store` (`Unknown` if it cannot be read,
+/// so only the window applies). Groups without a status are not listed
+/// (the window only).
+pub async fn warm_rules<S: ObjectStore>(store: &S, data_dir: &str, statuses: &[GroupStatus]) -> BTreeMap<GroupId, WarmRule> {
+    let mut rules = BTreeMap::new();
+    for s in statuses {
+        let rule = if s.role == Role::Leader {
+            WarmRule { floor: Floor::of_leader(s), keep: s.keep_warm.iter().copied().collect() }
+        } else {
+            WarmRule { floor: read_floor(store, data_dir, s.group).await.unwrap_or_default(), keep: BTreeSet::new() }
+        };
+        rules.insert(s.group, rule);
+    }
+    rules
+}
+
+/// Remove local warm segments once every store has a verified copy
+/// and they are covered by blocks (below the group's floor)
+/// or older than `window`; never one its rule keeps, nor a group's newest
+/// segment (it may be open). Block files are removed by [`Collector`] and
+/// keepers. Nothing is deleted from S3. Returns the removed files'
+/// relative paths (the engine must be told).
+pub async fn archive<S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    dcs: &[DcId],
+    window: Duration,
+    rules: &BTreeMap<GroupId, WarmRule>,
+) -> Result<Vec<String>, String> {
+    let root = Path::new(data_dir).join("warm");
+    let Ok(mut groups) = tokio::fs::read_dir(&root).await else { return Ok(vec![]) };
+    let now = SystemTime::now();
+    let none = WarmRule::default();
+    let mut removed = Vec::new();
+    while let Ok(Some(g)) = groups.next_entry().await {
+        let Some(group) = g.file_name().to_str().and_then(|s| s.parse().ok()).map(GroupId) else { continue };
+        let rule = rules.get(&group).unwrap_or(&none);
+        let Ok(mut dir) = tokio::fs::read_dir(g.path()).await else { continue };
+        let mut files = Vec::new();
+        while let Ok(Some(f)) = dir.next_entry().await {
+            if let Some(index) = f.file_name().to_str().and_then(parse_warm_name) {
+                files.push((index, f));
+            }
+        }
+        let open = files.iter().map(|(i, _)| *i).max();
+        for (index, f) in files {
+            if rule.keep.contains(&index) || Some(index) == open {
+                continue;
+            }
+            // Age by file mtime: no control message
+            // carries the segment's log time. Read only if not covered.
+            let aged = async { f.metadata().await.ok().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= window) };
+            if !(rule.floor.covers(index) || aged.await) {
+                continue;
+            }
+            let path = f.path();
+            let Ok((len, crc)) = file_crc(&path).await else { continue };
+            if everywhere(stores, dcs, group, index, len, crc).await && tokio::fs::remove_file(&path).await.is_ok() {
+                removed.push(local_path(group, Kind::Warm, index));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// True if every store holds a verified copy under some DC's prefix.
+async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], dcs: &[DcId], group: GroupId, index: LogIndex, len: u64, crc: u32) -> bool {
+    for store in stores {
+        let mut found = false;
+        for dc in dcs {
+            if let Ok(meta) = store.head(&object_key(*dc, group, Kind::Warm, index)).await {
+                if verifies(meta, len, crc) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::UploadWhat;
+    use crate::files::{reset_tmp, sealed};
+    use crate::store::{lock, MemStore};
+    use plinth_core::control::Uploaded;
+    use plinth_core::LogTime;
+
+    /// A group state of the test engine: its snapshots and side parts.
+    type KvState = plinth_state::State<plinth_kvtest::Kv>;
+
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn data(name: &str) -> (Dir, String) {
+        let d = std::env::temp_dir().join(format!("plinth-jobs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let s = d.to_string_lossy().to_string();
+        reset_tmp(&s).await.unwrap();
+        (Dir(d), s)
+    }
+
+    fn put(data: &str, rel: &str, bytes: &[u8]) {
+        let p = Path::new(data).join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    const B: Backoff = Backoff { min: Duration::from_millis(1), max: Duration::from_millis(5) };
+    /// Upload slots of two stores.
+    static SLOTS: [Semaphore; 2] = [Semaphore::const_new(4), Semaphore::const_new(4)];
+
+    fn job(path: &str, expect: Option<(u64, u32)>) -> UploadJob {
+        UploadJob {
+            group: GroupId(1),
+            what: UploadWhat::Engine(Uploaded::Warm { index: LogIndex(1) }),
+            path: path.into(),
+            expect,
+            key: "1/1/warm/00000000000000000001".into(),
+            store: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_verifies_and_retries() {
+        let (_d, data) = data("up").await;
+        let seg = sealed(b"seg");
+        put(&data, "warm/1/a.seg", &seg);
+        let s = MemStore::new(DcId(1));
+        *lock(&s.fail_puts) = 2;
+        let (len, crc) = (seg.len() as u64, crc32c::crc32c(&seg));
+        assert_eq!(upload(&s, &data, &job("warm/1/a.seg", Some((len, crc))), B, &SLOTS[0]).await, Ok((len, crc)));
+        assert_eq!(s.get("1/1/warm/00000000000000000001").unwrap(), seg);
+        // Identical re-upload: a no-op (nothing sent, so no failure either).
+        *lock(&s.fail_puts) = 100;
+        assert_eq!(upload(&s, &data, &job("warm/1/a.seg", None), B, &SLOTS[0]).await, Ok((len, crc)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_upload_waits_without_its_slot() {
+        // A store error must not keep the store's slot through the
+        // retry wait, or a few failing uploads stop every other one.
+        let (_d, data) = data("slotwait").await;
+        put(&data, "snap/1/a.snap", b"a");
+        put(&data, "snap/1/b.snap", b"b");
+        let s = Arc::new(MemStore::new(DcId(1)));
+        *lock(&s.fail_puts) = 1;
+        let slots = Arc::new(Semaphore::new(1));
+        let slow = Backoff { min: Duration::from_secs(60), max: Duration::from_secs(60) };
+        let snap = |path: &str, key: &str| UploadJob {
+            group: GroupId(1),
+            what: UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(1) }),
+            path: path.into(),
+            expect: None,
+            key: key.into(),
+            store: 0,
+        };
+        let a = {
+            let (s, data, slots, job) = (s.clone(), data.clone(), slots.clone(), snap("snap/1/a.snap", "a"));
+            tokio::spawn(async move { upload(s.as_ref(), &data, &job, slow, &slots).await })
+        };
+        // `a` failed once and now waits a minute before its retry.
+        while *lock(&s.fail_puts) > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let b = tokio::time::timeout(Duration::from_secs(5), upload(s.as_ref(), &data, &snap("snap/1/b.snap", "b"), slow, &slots)).await;
+        assert_eq!(b.expect("the other job got the slot"), Ok((1, crc32c::crc32c(b"b"))));
+        assert!(!a.is_finished(), "still waiting to retry");
+        assert_eq!(slots.available_permits(), 1);
+        a.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_segments_are_never_uploaded() {
+        let (_d, data) = data("uppartial").await;
+        let seg = sealed(b"records");
+        // Open (no trailer) and cut short (a crashed leader's file).
+        put(&data, "warm/1/open.seg", b"records");
+        put(&data, "warm/1/cut.seg", &seg[..seg.len() - 3]);
+        let s = MemStore::new(DcId(1));
+        for path in ["warm/1/open.seg", "warm/1/cut.seg"] {
+            let e = upload(&s, &data, &job(path, None), B, &SLOTS[0]).await.unwrap_err();
+            assert!(e.contains("not a closed segment"), "{e}");
+        }
+        assert!(s.keys().is_empty());
+        // Snapshots have no trailer rule.
+        put(&data, "snap/1/x.snap", b"snap");
+        let snap = UploadJob { what: UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(1) }), ..job("snap/1/x.snap", None) };
+        assert!(upload(&s, &data, &snap, B, &SLOTS[0]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn existing_objects_are_never_overwritten() {
+        let (_d, data) = data("upexists").await;
+        let (ours, theirs) = (sealed(b"ours"), sealed(b"theirs"));
+        put(&data, "warm/1/a.seg", &ours);
+        put(&data, "snap/1/x.snap", b"snap-ours");
+        let s = MemStore::new(DcId(1));
+        s.insert("1/1/warm/00000000000000000001", theirs.clone());
+        let e = upload(&s, &data, &job("warm/1/a.seg", None), B, &SLOTS[0]).await.unwrap_err();
+        assert!(e.starts_with("ALARM"), "{e}");
+        assert_eq!(s.get("1/1/warm/00000000000000000001").unwrap(), theirs, "original intact");
+        // Snapshots and bases are create-only too.
+        s.insert("1/1/snap/x", b"snap-theirs".to_vec());
+        let snap = UploadJob { what: UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(1) }), key: "1/1/snap/x".into(), ..job("snap/1/x.snap", None) };
+        assert!(upload(&s, &data, &snap, B, &SLOTS[0]).await.unwrap_err().starts_with("ALARM"));
+        assert_eq!(s.get("1/1/snap/x").unwrap(), b"snap-theirs");
+        // Exports may be replaced (a retried export of the same epoch).
+        s.insert("move/v1/2", b"old".to_vec());
+        let export = UploadJob {
+            what: UploadWhat::Engine(Uploaded::Export { unit: plinth_core::MoveUnit::VShard(plinth_core::VShardId(1)) }),
+            key: "move/v1/2".into(),
+            ..job("snap/1/x.snap", None)
+        };
+        assert!(upload(&s, &data, &export, B, &SLOTS[0]).await.is_ok());
+        assert_eq!(s.get("move/v1/2").unwrap(), b"snap-ours");
+        assert_eq!(put_rule(&UploadWhat::Base(LogIndex(1))), PutRule::CreateOnly);
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_mismatch_and_missing() {
+        let (_d, data) = data("upbad").await;
+        put(&data, "warm/1/a.seg", &sealed(b"seg"));
+        let s = MemStore::new(DcId(1));
+        assert!(upload(&s, &data, &job("warm/1/a.seg", Some((3, 0))), B, &SLOTS[0]).await.unwrap_err().contains("engine said"));
+        assert!(upload(&s, &data, &job("warm/1/none.seg", None), B, &SLOTS[0]).await.is_err());
+        assert!(upload(&s, &data, &job("../x", None), B, &SLOTS[0]).await.is_err());
+        assert!(s.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_trusts_the_head_metadata() {
+        let (_d, data) = data("upcorrupt").await;
+        put(&data, "warm/1/a.seg", &sealed(b"seg"));
+        let s = MemStore::new(DcId(1));
+        *lock(&s.corrupt_next) = true;
+        // MemStore's HEAD reports the stored length but our metadata CRC; a
+        // corrupt body shows up on download, so the uploader's HEAD check
+        // passes here. The fetch side catches it (see fetch tests).
+        assert!(upload(&s, &data, &job("warm/1/a.seg", None), B, &SLOTS[0]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_tries_keys_and_stores_and_checks_crc() {
+        let (_d, data) = data("fetch").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        b.insert("k2", b"two".to_vec());
+        let stores = vec![a.clone(), b.clone()];
+        let j = FetchJob { request: 4, keys: vec!["k1".into(), "k2".into()], latest_under: None, expect: None, base: None, side: None };
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/4".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/4")).unwrap(), b"two");
+        let missing = FetchJob { request: 5, keys: vec!["k9".into()], latest_under: None, expect: None, base: None, side: None };
+        assert!(fetch(&stores, &[], &data, &[DcId(1)], &missing).await.is_err());
+        // A corrupt copy in the first store is skipped for a good one.
+        put(&data, "src", b"three");
+        *lock(&a.corrupt_next) = true;
+        a.put_file("k3", &Path::new(&data).join("src"), 5, crc32c::crc32c(b"three"), false).await.unwrap();
+        b.insert("k3", b"three".to_vec());
+        let j = FetchJob { request: 6, keys: vec!["k3".into()], latest_under: None, expect: None, base: None, side: None };
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/6".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/6")).unwrap(), b"three");
+        // A block file must be what its name states, or it is not handed over.
+        let id = FileId::of(GroupId(1), LogIndex(5), b"block");
+        b.insert(&id.key(), b"other".to_vec());
+        let j = FetchJob { request: 7, keys: vec![id.key()], latest_under: None, expect: Some((id.len, id.crc)), base: None, side: None };
+        assert!(fetch(&stores, &[], &data, &[DcId(1)], &j).await.unwrap_err().contains("not what its name states"));
+        assert!(!Path::new(&data).join("fetch/7").exists());
+        assert_eq!(tmp_files(&data), 0);
+        a.insert(&id.key(), b"block".to_vec());
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/7".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/7")).unwrap(), b"block");
+    }
+
+    #[tokio::test]
+    async fn fetch_falls_back_to_other_dcs_only_on_a_miss() {
+        // A moved key's records may be in segments only another DC's
+        // S3 holds.
+        let (_d, data) = data("remote").await;
+        let home = Arc::new(MemStore::new(DcId(2)));
+        let other = Arc::new(MemStore::new(DcId(1)));
+        let (stores, remote) = (vec![home.clone()], vec![other.clone()]);
+        let seg = |dc: u16| object_key(DcId(dc), GroupId(1), Kind::Warm, LogIndex(4));
+        let job = |request: u64| FetchJob { request, keys: vec![seg(1), seg(2)], latest_under: None, expect: None, base: None, side: None };
+        // A hit in this DC never touches the other DC's store (it would fail).
+        home.insert(&seg(2), b"here".to_vec());
+        *lock(&other.fail_gets) = 1;
+        assert_eq!(fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &job(1)).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"here");
+        assert_eq!(*lock(&other.fail_gets), 1, "the other DC's store was not asked");
+        // Unreachable: an error (the engine answers RETRY_LATER and asks again).
+        let missing = FetchJob { request: 2, keys: vec![seg(1)], latest_under: None, expect: None, base: None, side: None };
+        let e = fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &missing).await.unwrap_err();
+        assert!(e.contains("injected get failure"), "{e}");
+        // Missing in every DC: an error.
+        assert!(fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &missing).await.unwrap_err().contains("found"));
+        // Only the other DC holds it: served from there.
+        other.insert(&seg(1), b"there".to_vec());
+        let only_there = FetchJob { request: 3, ..missing.clone() };
+        assert_eq!(fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &only_there).await, Ok(("fetch/3".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"there");
+        assert!(!Path::new(&data).join("fetch/2").exists());
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_latest_export() {
+        let (_d, data) = data("latest").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        a.insert("move/v4/2", b"old".to_vec());
+        a.insert("move/v4/10", b"new".to_vec());
+        a.insert("move/v4/x5-6", b"stray".to_vec());
+        let stores = vec![a];
+        let j = FetchJob { request: 1, keys: vec![], latest_under: Some("move/v4/".into()), expect: None, base: None, side: None };
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"new");
+        let none = FetchJob { request: 2, keys: vec![], latest_under: Some("move/v9/".into()), expect: None, base: None, side: None };
+        assert!(fetch(&stores, &[], &data, &[DcId(1)], &none).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn merge_is_not_due_below_threshold() {
+        let (_d, data) = data("merge0").await;
+        assert_eq!(merge_group(&data, GroupId(1), 2, 0), Ok(None));
+        put(&data, "snap/1/00000000000000000005.snap", b"x");
+        assert_eq!(merge_group(&data, GroupId(1), 3, 0), Ok(None));
+        // The threshold counts every delta after the newest base.
+        put(&data, "snap/1/00000000000000000006.snap", b"y");
+        assert_eq!(merge_group(&data, GroupId(1), 3, 0), Ok(None));
+        // By bytes: the delta (1 byte) is under 25% of the base (1 byte)?
+        // No: 100% of it, so due by bytes (it then fails on the garbage).
+        assert!(merge_group(&data, GroupId(1), 3, 25).is_err());
+        // A base and nothing after it: never due.
+        let (_d2, data2) = super::tests::data("merge0b").await;
+        put(&data2, "snap/1/00000000000000000005.base", b"x");
+        assert_eq!(merge_group(&data2, GroupId(1), 1, 25), Ok(None));
+    }
+
+    /// Owner choice B (10 s snapshots): a merge is due by count, or once
+    /// the deltas reach the percentage of the base; an idle group (no
+    /// delta) never rewrites its base.
+    #[test]
+    fn merge_is_due_by_count_or_by_delta_bytes() {
+        assert!(!merge_due(0, 100, 0, 1, 100), "nothing to merge");
+        assert!(merge_due(60, 1_000, 1, 60, 100), "by count");
+        assert!(!merge_due(59, 1_000, 999, 60, 100), "under both");
+        assert!(merge_due(5, 1_000, 1_000, 60, 100), "by bytes");
+        assert!(merge_due(5, 1_000, 250, 60, 25), "a lower percentage merges sooner");
+        assert!(!merge_due(5, 1_000, 999, 60, 0), "bytes rule off");
+        assert!(merge_due(1, 0, 0, 60, 100), "an empty base: any delta");
+        assert!(!merge_due(1, u64::MAX, u64::MAX / 2, 60, 100), "no overflow");
+    }
+
+    #[tokio::test]
+    async fn merge_of_garbage_fails_and_leaves_no_base() {
+        let (_d, data) = data("mergebad").await;
+        put(&data, "snap/1/00000000000000000005.snap", b"not a snapshot");
+        put(&data, "snap/1/00000000000000000006.snap", b"nor this");
+        assert!(merge_group(&data, GroupId(1), 1, 0).is_err());
+        let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert!(bases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_only_superseded() {
+        let (_d, data) = data("cleanup").await;
+        for f in ["00000000000000000002.base", "00000000000000000003.snap", "00000000000000000009.base", "00000000000000000009.snap", "00000000000000000011.snap"] {
+            put(&data, &format!("snap/1/{f}"), b"x");
+        }
+        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(7)), Ok(vec![]), "unknown base: nothing removed");
+        let removed = cleanup_superseded(&data, GroupId(1), LogIndex(9)).unwrap();
+        assert_eq!(removed, vec!["snap/1/00000000000000000002.base", "snap/1/00000000000000000003.snap", "snap/1/00000000000000000009.snap"]);
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(9)]);
+        assert_eq!(deltas, vec![LogIndex(11)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeper_downloads_new_objects_of_non_leader_groups() {
+        let (_d, data) = data("keeper").await;
+        let s = MemStore::new(DcId(1));
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3)), sealed(b"w3"));
+        s.insert(&object_key(DcId(2), GroupId(1), Kind::Snap, LogIndex(4)), b"s4".to_vec());
+        s.insert(&object_key(DcId(1), GroupId(2), Kind::Warm, LogIndex(3)), b"leader".to_vec());
+        put(&data, "warm/1/00000000000000000001.seg", b"have");
+        let st = |g, role| GroupStatus {
+            group: GroupId(g),
+            role,
+            term: 1,
+            commit: LogIndex(1),
+            applied: LogIndex(1),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        };
+        let statuses = vec![st(1, Role::Keeper), st(2, Role::Leader)];
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1), DcId(2)], &statuses).await, Ok(2));
+        assert_eq!(k.take_changed(), vec!["snap/1/00000000000000000004.snap".to_string(), "warm/1/00000000000000000003.seg".into()]);
+        assert_eq!(std::fs::read(Path::new(&data).join("warm/1/00000000000000000003.seg")).unwrap(), sealed(b"w3"));
+        assert_eq!(std::fs::read(Path::new(&data).join("snap/1/00000000000000000004.snap")).unwrap(), b"s4");
+        assert!(!Path::new(&data).join("warm/2").exists());
+        assert_eq!(k.sync(&s, &data, &[DcId(1), DcId(2)], &statuses).await, Ok(0));
+        // Only block files are mirrored from `runs/`.
+        s.insert("runs/1/5-3.run", b"run".to_vec());
+        assert_eq!(k.sync(&s, &data, &[DcId(1), DcId(2)], &statuses).await, Ok(0));
+        assert!(!Path::new(&data).join("runs").exists());
+    }
+
+    fn run_ref(file: RunFile, offset: u64, len: u64) -> RunRef {
+        RunRef { file, offset, len }
+    }
+
+    fn warm(seg: u64, offset: u64, len: u64) -> RunRef {
+        run_ref(RunFile::Warm { group: GroupId(1), seg: LogIndex(seg) }, offset, len)
+    }
+
+    fn block_run(id: &FileId, offset: u64, len: u64) -> RunRef {
+        run_ref(RunFile::Merged(ObjectRef { key: id.key(), len: id.len, crc: id.crc }), offset, len)
+    }
+
+    fn tmp_files(data: &str) -> usize {
+        std::fs::read_dir(Path::new(data).join(crate::files::TMP_DIR)).unwrap().count()
+    }
+
+    #[test]
+    fn runs_split_into_the_old_block_and_slice_runs() {
+        let id = FileId { group: GroupId(1), gen: LogIndex(4), crc: 1, len: 9 };
+        let block = block_run(&id, 3, 5);
+        let runs = vec![block.clone(), warm(1, 0, 1), warm(2, 0, 1)];
+        assert_eq!(split_runs(&runs), Ok((Some(id), &runs[1..])));
+        assert_eq!(split_runs(&runs[1..]), Ok((None, &runs[1..])));
+        assert_eq!(split_runs(&runs[..0]), Ok((None, &runs[..0])));
+        assert!(split_runs(&[warm(1, 0, 1), block.clone()]).unwrap_err().contains("after the first run"));
+        let not_block = run_ref(RunFile::Merged(ObjectRef { key: "runs/1/a-1.run".into(), len: 1, crc: 0 }), 0, 1);
+        assert!(split_runs(&[not_block]).unwrap_err().contains("not a block file"));
+        assert_eq!(run_path(&warm(3, 0, 1)), "warm/1/00000000000000000003.seg");
+        assert_eq!(run_path(&block), id.key());
+    }
+
+    #[test]
+    fn s3_keys_of_segments_and_block_files() {
+        let dcs = [DcId(1), DcId(2)];
+        let seg = |dc| object_key(DcId(dc), GroupId(1), Kind::Warm, LogIndex(3));
+        assert_eq!(s3_keys("warm/1/00000000000000000003.seg", &dcs), Some(vec![seg(1), seg(2)]));
+        let blk = FileId { group: GroupId(1), gen: LogIndex(4), crc: 1, len: 9 }.key();
+        assert_eq!(s3_keys(&blk, &dcs), Some(vec![blk.clone()]));
+        for other in ["warm/1/3.seg", "warm/x/00000000000000000003.seg", "warm/01/00000000000000000003.seg", "warm/1", "runs/1/a-1.run", "snap/1/x.snap"] {
+            assert_eq!(s3_keys(other, &dcs), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inputs_are_read_locally_or_from_s3_once_per_job() {
+        let (_d, data) = data("inputs").await;
+        put(&data, "warm/1/00000000000000000002.seg", b"..AAAA..");
+        let s = Arc::new(MemStore::new(DcId(1)));
+        // Warm segment 3 was archived: only S3 has it (under the backup DC's prefix).
+        s.insert(&object_key(DcId(2), GroupId(1), Kind::Warm, LogIndex(3)), b"BBBB".to_vec());
+        let blk = FileId { group: GroupId(1), gen: LogIndex(4), crc: 1, len: 4 }.key();
+        s.insert(&blk, b"xxCC".to_vec());
+        let stores = vec![s.clone()];
+        let dcs = [DcId(1), DcId(2)];
+        let mut f = Inputs { stores: &stores, data_dir: &data, dcs: &dcs, fetched: BTreeMap::new(), budget: 100 };
+        assert_eq!(f.read("warm/1/00000000000000000002.seg", 2, 4).await.unwrap(), b"AAAA");
+        assert_eq!(f.read("warm/1/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
+        assert_eq!(f.read(&blk, 2, 2).await.unwrap(), b"CC");
+        assert!(!Path::new(&data).join("warm/1/00000000000000000003.seg").exists(), "a download for a job is not published");
+        // Downloaded once per job: the next read of it asks no store.
+        *lock(&s.fail_gets) = 5;
+        assert_eq!(f.read("warm/1/00000000000000000003.seg", 1, 2).await.unwrap(), b"BB");
+        assert_eq!(f.budget, 100 - 12);
+        // Past the budget or past the end of the file.
+        assert!(f.read("warm/1/00000000000000000002.seg", 0, 89).await.unwrap_err().contains("past the job's"));
+        assert!(f.read("warm/1/00000000000000000002.seg", 6, 10).await.is_err());
+        assert!(f.read("warm/1/00000000000000000003.seg", 2, 10).await.is_err(), "past the end of a downloaded copy");
+        // Missing everywhere, or every try failed: the last error.
+        *lock(&s.fail_gets) = 0;
+        assert!(f.read("warm/1/00000000000000000009.seg", 0, 1).await.unwrap_err().contains("in no store"));
+        *lock(&s.fail_gets) = 2;
+        assert!(f.read("warm/1/00000000000000000009.seg", 0, 1).await.unwrap_err().contains("injected"));
+        // Not a file a job reads, or not a safe path.
+        assert!(f.read("snap/1/x.snap", 0, 1).await.unwrap_err().contains("not a segment or block file"));
+        assert!(f.read("../x", 0, 1).await.unwrap_err().contains("unsafe"));
+        f.clear().await;
+        assert_eq!(tmp_files(&data), 0, "copies are removed when the job ends");
+
+        // A failing store is skipped for the next; a copy whose CRC does
+        // not match its metadata is never used.
+        let broken = Arc::new(MemStore::new(DcId(1)));
+        *lock(&broken.fail_gets) = 1;
+        put(&data, "src", b"DDDD");
+        broken.put_file(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
+        let both = vec![broken.clone(), s.clone()];
+        let mut g = Inputs { stores: &both, data_dir: &data, dcs: &dcs, fetched: BTreeMap::new(), budget: 100 };
+        assert_eq!(g.read("warm/1/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
+        assert!(g.read("warm/1/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
+        g.clear().await;
+        assert_eq!(tmp_files(&data), 0);
+
+        // A failed download is an error, not "not there".
+        *lock(&s.fail_gets) = 1;
+        assert!(download_verified(s.as_ref(), &data, &blk, "snap/1/x.snap", None).await.is_err());
+        assert_eq!(download_verified(s.as_ref(), &data, "nope", "snap/1/x.snap", None).await, Ok(false));
+        *lock(&s.fail_gets) = 1;
+        assert!(download_segment(s.as_ref(), &data, &blk, "warm/1/00000000000000000007.seg").await.is_err());
+        assert_eq!(download_segment(s.as_ref(), &data, "nope", "warm/1/00000000000000000007.seg").await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_round_is_read_at_once_in_order_within_the_budget() {
+        let (_d, data) = data("read-all").await;
+        put(&data, "warm/1/00000000000000000002.seg", b"0123456789");
+        let s = Arc::new(MemStore::new(DcId(1)));
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3)), b"abcdef".to_vec());
+        let stores = vec![s.clone()];
+        let dcs = [DcId(1)];
+        let mut f = Inputs { stores: &stores, data_dir: &data, dcs: &dcs, fetched: BTreeMap::new(), budget: 100 };
+        let (local, remote) = ("warm/1/00000000000000000002.seg".to_string(), "warm/1/00000000000000000003.seg".to_string());
+        // More reads than run at once; two of a file only S3 has, among them.
+        let mut wants: Vec<Want> = (0..READS_AT_ONCE as u64 + 5).map(|i| (local.clone(), i % 10, 1)).collect();
+        wants.insert(3, (remote.clone(), 0, 2));
+        wants.push((remote.clone(), 4, 2));
+        let got = f.read_all(&wants).await.unwrap();
+        let mut want: Vec<Vec<u8>> = (0..READS_AT_ONCE as u8 + 5).map(|i| vec![b'0' + i % 10]).collect();
+        want.insert(3, b"ab".to_vec());
+        want.push(b"ef".to_vec());
+        assert_eq!(got, want, "in the order asked");
+        assert_eq!(f.fetched.len(), 1, "downloaded once");
+        assert_eq!(f.budget, 100 - (READS_AT_ONCE as u64 + 5) - 4);
+        // A round past what is left fails whole, and takes nothing.
+        let left = f.budget;
+        let big = vec![(local.clone(), 0, 10); 10];
+        assert!(f.read_all(&big).await.unwrap_err().contains("past the job's"));
+        assert_eq!(f.budget, left);
+        // One failed read fails the round.
+        assert!(f.read_all(&[(local.clone(), 0, 1), (local.clone(), 9, 5)]).await.is_err());
+        f.clear().await;
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[tokio::test]
+    async fn block_files_are_published_only_once_every_store_holds_them() {
+        let (_d, data) = data("storeblock").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        let stores = vec![a.clone(), b.clone()];
+        let id = FileId::of(GroupId(1), LogIndex(9), b"abc");
+        let o = store_block(&stores, &data, &id, b"abc", B, &SLOTS).await.unwrap();
+        assert_eq!(o, ObjectRef { key: id.key(), len: 3, crc: crc32c::crc32c(b"abc") });
+        assert_eq!(std::fs::read(Path::new(&data).join(id.key())).unwrap(), b"abc");
+        assert_eq!(a.get(&id.key()).unwrap(), b"abc");
+        assert_eq!(b.get(&id.key()).unwrap(), b"abc");
+        // A store holding other bytes under the name: no local file.
+        let other = FileId::of(GroupId(1), LogIndex(10), b"abc");
+        b.insert(&other.key(), b"other".to_vec());
+        assert!(store_block(&stores, &data, &other, b"abc", B, &SLOTS).await.unwrap_err().contains("ALARM"));
+        assert!(!Path::new(&data).join(other.key()).exists());
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeper_mirrors_block_files_in_gen_order() {
+        let (_d, data) = data("keeperblocks").await;
+        let s = MemStore::new(DcId(1));
+        let file = |gen, bytes: &[u8]| {
+            let key = FileId::of(GroupId(1), LogIndex(gen), bytes).key();
+            s.insert(&key, bytes.to_vec());
+            key
+        };
+        let local = |key: &str| Path::new(&data).join(key);
+        let (k5, k9) = (file(5, b"five"), file(9, b"nine"));
+        s.insert("runs/1/5-3.run", b"not a block file".to_vec());
+        let statuses = keeper_status();
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(2));
+        assert_eq!(k.take_changed(), vec![k5.clone(), k9.clone()]);
+        assert_eq!(std::fs::read(local(&k9)).unwrap(), b"nine");
+        assert!(!local("runs/1/5-3.run").exists());
+        // A deposed leader's late file (a gen behind the cursor) is not
+        // fetched; a newer one is.
+        let (k7, k12) = (file(7, b"seven"), file(12, b"twelve"));
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![k12.clone()]);
+        assert!(!local(&k7).exists());
+        // A copy that is not the file its name states is never kept.
+        let bad = FileId { group: GroupId(1), gen: LogIndex(20), crc: 1, len: 4 }.key();
+        s.insert(&bad, b"oops".to_vec());
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(0));
+        assert!(!local(&bad).exists());
+        assert_eq!(tmp_files(&data), 0);
+        // A store error ends the pass; the next pass retries.
+        let k25 = file(25, b"twenty-five");
+        *lock(&s.fail_gets) = 1;
+        assert!(k.sync(&s, &data, &[DcId(1)], &statuses).await.unwrap_err().contains("injected"));
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert!(local(&k25).exists());
+        // A restarted keeper carries on after its newest local block file
+        // (k7, behind it, is still not fetched).
+        assert_eq!(newest_block(&data, GroupId(1)), Some(k25));
+        let k30 = file(30, b"thirty");
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![k30.clone()]);
+        assert!(!local(&k7).exists());
+        assert_eq!(newest_block(&data, GroupId(1)), Some(k30.clone()));
+        assert_eq!(newest_block(&data, GroupId(2)), None);
+        // A restart with nothing newer in S3 still sets the cursor (no
+        // directory scan on every pass).
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(0));
+        assert_eq!(k.blocks.get(&GroupId(1)), BlockCursor::at(&k30).as_ref());
+        // Listed, then gone before the download: not there, no error.
+        let gone = FileId::of(GroupId(1), LogIndex(40), b"gone");
+        assert_eq!(download_block(&s, &data, &gone).await, Ok(false));
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeper_mirrors_a_later_file_of_the_cursors_gen_that_sorts_first() {
+        // An abandoned job and a later one at the same applied index
+        // (an idle group) share a gen; their names sort by CRC.
+        let (_d, data) = data("keepersamegen").await;
+        let s = MemStore::new(DcId(1));
+        let local = |key: &str| Path::new(&data).join(key);
+        let name = |bytes: &'static [u8]| (FileId::of(GroupId(1), LogIndex(5), bytes).key(), bytes);
+        let (mut first, mut second) = (name(b"abandoned job"), name(b"later job"));
+        if first.0 < second.0 {
+            std::mem::swap(&mut first, &mut second);
+        }
+        // `first` is mirrored first and sorts after `second`.
+        s.insert(&first.0, first.1.to_vec());
+        let statuses = keeper_status();
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        s.insert(&second.0, second.1.to_vec());
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1), "the cursor's gen is listed again");
+        assert_eq!(k.take_changed(), vec![first.0.clone(), second.0.clone()]);
+        assert_eq!(std::fs::read(local(&second.0)).unwrap(), second.1);
+        // Names handled already are not downloaded again (even if removed here).
+        std::fs::remove_file(local(&first.0)).unwrap();
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(0));
+        assert!(!local(&first.0).exists());
+        // A newer gen moves the cursor on; the older gen is not listed again.
+        let k6 = FileId::of(GroupId(1), LogIndex(6), b"six").key();
+        s.insert(&k6, b"six".to_vec());
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.blocks.get(&GroupId(1)), BlockCursor::at(&k6).as_ref());
+        // A restarted keeper lists its newest local file's gen again too.
+        put(&data, &first.0, first.1);
+        std::fs::remove_file(local(&k6)).unwrap();
+        let k5b = name(b"third job at five").0;
+        s.insert(&k5b, b"third job at five".to_vec());
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(2), "k6 and the gen-5 file it never saw");
+        assert!(local(&k5b).exists() && local(&k6).exists());
+    }
+
+    fn keeper_status() -> Vec<GroupStatus> {
+        vec![GroupStatus {
+            group: GroupId(1),
+            role: Role::Learner,
+            term: 1,
+            commit: LogIndex(1),
+            applied: LogIndex(0),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        }]
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// Set `rel`'s mtime `secs` seconds in the past.
+    fn age(data: &str, rel: &str, secs: u64) {
+        let f = std::fs::File::options().write(true).open(Path::new(data).join(rel)).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn warm_start_is_the_window_edge_else_the_newest_local() {
+        let d = std::env::temp_dir().join(format!("plinth-jobs-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        let now = SystemTime::now();
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), None, "no directory");
+        for i in [2, 5, 7] {
+            put(&data, &format!("warm/1/{i:020}.seg"), b"x");
+        }
+        put(&data, "warm/1/notes.txt", b"ignored");
+        age(&data, &format!("warm/1/{:020}.seg", 2), 7200);
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Some(LogIndex(5)), "lowest young");
+        for i in [5, 7] {
+            age(&data, &format!("warm/1/{i:020}.seg"), 7200);
+        }
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Some(LogIndex(7)), "all old: the newest");
+        // A future mtime counts as young.
+        let f = std::fs::File::options().write(true).open(Path::new(&data).join(format!("warm/1/{:020}.seg", 5))).unwrap();
+        f.set_modified(now + HOUR).unwrap();
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Some(LogIndex(5)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_keeper_fetches_only_gaps_inside_the_window() {
+        let (_d, data) = data("restart").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        let seg = |i: u64| sealed(format!("w{i}").as_bytes());
+        for i in 1..=6 {
+            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), seg(i));
+        }
+        // 1 and 2 were archived; 3 is local but past the window; 5 is a
+        // gap inside it (a crash mid-download).
+        for i in [3, 4, 6] {
+            put(&data, &format!("warm/1/{i:020}.seg"), &seg(i));
+        }
+        age(&data, &format!("warm/1/{:020}.seg", 3), 7200);
+        let dcs = [DcId(1)];
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Warm, LogIndex(5))], "only the gap");
+        assert_eq!(local_warm(&data, g), [3, 4, 5, 6].into_iter().map(LogIndex).collect(), "nothing past the window");
+        // Another restart with every file local: nothing downloaded.
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(0));
+        assert!(k.take_changed().is_empty());
+        // Later segments still arrive past the restored cursor.
+        s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(7)), seg(7));
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        // Down longer than the window: start at the newest local segment.
+        for i in [4, 5, 6, 7] {
+            age(&data, &format!("warm/1/{i:020}.seg"), 7200);
+        }
+        std::fs::remove_file(Path::new(&data).join(local_path(g, Kind::Warm, LogIndex(4)))).unwrap();
+        s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(8)), seg(8));
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Warm, LogIndex(8))], "4 is past the window: not fetched");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_keeper_back_fills_newest_base_later_deltas_and_all_warm() {
+        let (_d, data) = data("backfill").await;
+        let s = MemStore::new(DcId(2));
+        let g = GroupId(1);
+        for i in [5, 10] {
+            s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(i)), format!("b{i}").into_bytes());
+        }
+        for i in [3, 7, 12, 14] {
+            s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
+        }
+        for i in [1, 2] {
+            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), sealed(format!("w{i}").as_bytes()));
+        }
+        let mut k = Keeper::new(HOUR);
+        let dcs = [DcId(1), DcId(2)];
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(5));
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(10)], "only the newest base");
+        assert_eq!(deltas, vec![LogIndex(12), LogIndex(14)], "only deltas after it");
+        assert_eq!(local_warm(&data, g).len(), 2);
+        // One notice per file created.
+        let lp = |kind, i| local_path(g, kind, LogIndex(i));
+        assert_eq!(
+            k.take_changed(),
+            vec![lp(Kind::Base, 10), lp(Kind::Snap, 12), lp(Kind::Snap, 14), lp(Kind::Warm, 1), lp(Kind::Warm, 2)]
+        );
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(0));
+        assert!(k.take_changed().is_empty());
+        // Later objects arrive incrementally; a newer base drops covered deltas.
+        s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(15)), b"s15".to_vec());
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![lp(Kind::Snap, 15)]);
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        // The new base, then the files it superseded (removed).
+        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 14), lp(Kind::Base, 10), lp(Kind::Snap, 12), lp(Kind::Snap, 14)]);
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(14)]);
+        assert_eq!(deltas, vec![LogIndex(15)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_base_download_is_retried_next_pass() {
+        // The base cursor moves only once the download worked.
+        let (_d, data) = data("basefail").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(10)), b"b10".to_vec());
+        let mut k = Keeper::new(HOUR);
+        *lock(&s.fail_gets) = 1;
+        assert!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await.unwrap_err().contains("injected"));
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(10))]);
+        let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(10)]);
+        // Downloaded: the cursor is past it now, no second download.
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_groups_error_does_not_stop_the_keeper_for_the_others() {
+        // Group 1's download fails; group 2 is still synced in that pass.
+        let (_d, data) = data("keepergroups").await;
+        let s = MemStore::new(DcId(1));
+        for g in [1, 2] {
+            s.insert(&object_key(DcId(1), GroupId(g), Kind::Base, LogIndex(10)), format!("b{g}").into_bytes());
+        }
+        let two = GroupStatus { group: GroupId(2), ..keeper_status().remove(0) };
+        let statuses = vec![keeper_status().remove(0), two];
+        let mut k = Keeper::new(HOUR);
+        *lock(&s.fail_gets) = 1;
+        let e = k.sync(&s, &data, &[DcId(1)], &statuses).await.unwrap_err();
+        assert!(e.contains("group 1") && e.contains("injected"), "{e}");
+        assert_eq!(k.take_changed(), vec![local_path(GroupId(2), Kind::Base, LogIndex(10))]);
+        // Group 1 next pass.
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(GroupId(1), Kind::Base, LogIndex(10))]);
+    }
+
+    #[test]
+    fn local_files_lists_snap_base_and_warm_of_every_group() {
+        let d = std::env::temp_dir().join(format!("plinth-jobs-lf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let _guard = Dir(d.clone());
+        let data = d.to_string_lossy().to_string();
+        assert_eq!(local_files(&data), vec![], "no directories yet");
+        put(&data, "snap/2/00000000000000000004.snap", b"s");
+        put(&data, "snap/2/00000000000000000003.base", b"b");
+        put(&data, "warm/7/00000000000000000001.seg", b"w");
+        put(&data, "warm/7/notes.txt", b"x");
+        put(&data, "snap/abc/00000000000000000001.snap", b"x");
+        assert_eq!(
+            local_files(&data),
+            vec![
+                (GroupId(2), Kind::Snap, LogIndex(4)),
+                (GroupId(2), Kind::Base, LogIndex(3)),
+                (GroupId(7), Kind::Warm, LogIndex(1)),
+            ]
+        );
+    }
+
+    const DAY: u64 = plinth_core::limits::DAY_MS;
+
+    fn sec_key(index: u64, time: u64) -> String {
+        crate::files::side_key(DcId(1), GroupId(1), LogIndex(index), LogTime(time))
+    }
+
+    #[tokio::test]
+    async fn a_side_part_fetch_takes_that_index_or_an_empty_file_when_none_is_stored() {
+        let (_d, data) = data("fetch-side").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        b.insert(&sec_key(5, 50), b"part5".to_vec());
+        b.insert(&sec_key(6, 60), b"part6".to_vec());
+        let stores = vec![a.clone(), b.clone()];
+        let job = |request, index| FetchJob { request, keys: vec![], latest_under: None, expect: None, base: None, side: Some((GroupId(1), LogIndex(index))) };
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &job(1, 5)).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"part5");
+        // None stored (deleted: old): an empty file.
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &job(2, 4)).await, Ok(("fetch/2".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/2")).unwrap(), b"");
+        // A store error is an error, never "none".
+        *lock(&b.fail_gets) = 1;
+        assert!(fetch(&stores, &[], &data, &[DcId(1)], &job(3, 6)).await.is_err());
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &job(3, 6)).await, Ok(("fetch/3".into(), None)));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"part6");
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[tokio::test]
+    async fn old_side_parts_go_once_a_newer_one_is_8_days_younger() {
+        let s = MemStore::new(DcId(1));
+        for (i, t) in [(3, 0), (4, DAY), (5, 9 * DAY), (6, 0)] {
+            s.insert(&sec_key(i, t), vec![1]);
+        }
+        s.insert("1/2/sec/00000000000000000001-00000000000000000000", vec![1]);
+        // The part at 5 (day 9): 3 is more than 8 days older, 4 is not; 6 is
+        // newer whatever its time; another group's are not looked at.
+        assert_eq!(prune_sides(&s, DcId(1), GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(1));
+        let left: Vec<String> = s.keys();
+        assert_eq!(left, vec![sec_key(4, DAY), sec_key(5, 9 * DAY), sec_key(6, 0), "1/2/sec/00000000000000000001-00000000000000000000".to_string()]);
+        assert_eq!(prune_sides(&s, DcId(1), GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn local_side_parts_below_the_newest_snapshot_are_pruned() {
+        let (_d, data) = data("prune-side").await;
+        put(&data, "snap/1/00000000000000000002.base", b"b");
+        put(&data, "snap/1/00000000000000000005.snap", b"d");
+        for i in [1, 2, 5, 6] {
+            put(&data, &local_path(GroupId(1), Kind::Sec, LogIndex(i)), b"p");
+        }
+        let removed = prune_snapshots(&data, GroupId(1), LogIndex(3)).unwrap();
+        let sec = |i| local_path(GroupId(1), Kind::Sec, LogIndex(i));
+        assert_eq!(removed, vec![sec(1), sec(2)]);
+        assert_eq!(scan_sides(&Path::new(&data).join("snap/1")).unwrap(), vec![LogIndex(5), LogIndex(6)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_keeps_only_the_newest_side_part() {
+        let (_d, data) = data("keeper-side").await;
+        let s = MemStore::new(DcId(1));
+        s.insert(&sec_key(3, 30), b"p3".to_vec());
+        s.insert(&sec_key(7, 70), b"p7".to_vec());
+        let mut k = Keeper::new(HOUR);
+        let dcs = [DcId(1)];
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        let sec = |i| local_path(GroupId(1), Kind::Sec, LogIndex(i));
+        assert_eq!(k.take_changed(), vec![sec(7)]);
+        assert_eq!(std::fs::read(Path::new(&data).join(sec(7))).unwrap(), b"p7");
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(0));
+        // An older one appearing later is not fetched; a newer one is.
+        s.insert(&sec_key(5, 50), b"p5".to_vec());
+        s.insert(&sec_key(9, 90), b"p9".to_vec());
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![sec(9)]);
+    }
+
+    #[test]
+    fn newest_warm_is_per_group_and_ignores_snapshots() {
+        let files = [
+            (GroupId(1), Kind::Warm, LogIndex(3)),
+            (GroupId(1), Kind::Warm, LogIndex(9)),
+            (GroupId(1), Kind::Snap, LogIndex(20)),
+            (GroupId(2), Kind::Warm, LogIndex(4)),
+            (GroupId(3), Kind::Base, LogIndex(4)),
+        ];
+        assert_eq!(newest_warm(files.into_iter()), BTreeMap::from([(GroupId(1), LogIndex(9)), (GroupId(2), LogIndex(4))]));
+    }
+
+    #[tokio::test]
+    async fn archive_needs_age_and_every_store() {
+        let (_d, data) = data("archive").await;
+        put(&data, "warm/1/00000000000000000003.seg", b"old");
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        let key = object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3));
+        a.insert(&key, b"old".to_vec());
+        // The newest segment may be open: kept even when both stores match.
+        put(&data, "warm/1/00000000000000000009.seg", b"new");
+        for s in [&a, &b] {
+            s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(9)), b"new".to_vec());
+        }
+        let stores = vec![a, b.clone()];
+        let none = BTreeMap::new();
+        let nothing: Result<Vec<String>, String> = Ok(vec![]);
+        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::from_secs(3_600), &none).await, nothing, "too young");
+        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &none).await, nothing, "missing in the backup DC");
+        b.insert(&key, b"different".to_vec());
+        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &none).await, nothing, "backup copy differs");
+        b.insert(&key, b"old".to_vec());
+        let keep = BTreeMap::from([(GroupId(1), WarmRule { floor: Floor::All, keep: BTreeSet::from([LogIndex(3)]) })]);
+        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &keep).await, nothing, "kept for the outbox");
+        // Block files are not the archive's (GC removes them).
+        put(&data, "runs/1/u5-1-2.run", b"run");
+        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &none).await, Ok(vec!["warm/1/00000000000000000003.seg".to_string()]));
+        assert!(Path::new(&data).join("runs/1/u5-1-2.run").exists());
+        assert!(!Path::new(&data).join("warm/1/00000000000000000003.seg").exists());
+        assert!(Path::new(&data).join("warm/1/00000000000000000009.seg").exists(), "possibly open");
+        assert!(stores[0].get(&key).is_some(), "never deleted from S3");
+        // Covered by blocks: removed however young, unless at or past the
+        // floor, kept, or the newest.
+        let seg = |i: u64| local_path(GroupId(1), Kind::Warm, LogIndex(i));
+        for i in [4, 6, 7] {
+            put(&data, &seg(i), b"w");
+            for s in &stores {
+                s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(i)), b"w".to_vec());
+            }
+        }
+        let rule = |floor, keep: &[u64]| BTreeMap::from([(GroupId(1), WarmRule { floor, keep: keep.iter().map(|i| LogIndex(*i)).collect() })]);
+        assert_eq!(archive(&stores, &data, &[DcId(1)], HOUR, &rule(Floor::Unknown, &[])).await, nothing, "no floor: the window only");
+        assert_eq!(archive(&stores, &data, &[DcId(1)], HOUR, &rule(Floor::Below(LogIndex(7)), &[6])).await, Ok(vec![seg(4)]));
+        let mut all = archive(&stores, &data, &[DcId(1)], HOUR, &rule(Floor::All, &[])).await.unwrap();
+        all.sort();
+        assert_eq!(all, vec![seg(6), seg(7)]);
+        assert!(Path::new(&data).join(seg(9)).exists(), "the newest stays even when every segment is covered");
+    }
+
+    #[test]
+    fn floors_cover_what_blocks_hold_and_round_trip() {
+        let mut st = keeper_status().remove(0);
+        assert_eq!((Floor::of_leader(&st), Floor::for_keepers(&st)), (Floor::All, Floor::All));
+        let loading = GroupStatus { loading: true, ..st.clone() };
+        assert_eq!((Floor::of_leader(&loading), Floor::for_keepers(&loading)), (Floor::Unknown, Floor::Unknown), "not known while loading");
+        st.keep_warm = vec![LogIndex(9), LogIndex(4)];
+        assert_eq!(Floor::of_leader(&st), Floor::All, "keep_warm is the leader's own rule");
+        assert_eq!(Floor::for_keepers(&st), Floor::Below(LogIndex(4)), "keepers do not see keep_warm");
+        st.warm_floor = Some(LogIndex(3));
+        assert_eq!(Floor::for_keepers(&st), Floor::Below(LogIndex(3)));
+        st.warm_floor = Some(LogIndex(7));
+        assert_eq!((Floor::of_leader(&st), Floor::for_keepers(&st)), (Floor::Below(LogIndex(7)), Floor::Below(LogIndex(4))));
+        let below = Floor::Below(LogIndex(7));
+        assert!(below.covers(LogIndex(6)) && !below.covers(LogIndex(7)));
+        assert!(Floor::All.covers(LogIndex(u64::MAX)) && !Floor::Unknown.covers(LogIndex(0)));
+        for f in [Floor::All, below] {
+            assert_eq!(f.encode().map(|b| Floor::decode(&b)), Some(f));
+        }
+        assert_eq!(Floor::Unknown.encode(), None, "never written");
+        assert_eq!((Floor::decode(b"junk"), Floor::decode(&[0xff])), (Floor::Unknown, Floor::Unknown));
+    }
+
+    #[tokio::test]
+    async fn warm_rules_come_from_the_leader_status_or_its_floor_object() {
+        let (_d, data) = data("rules").await;
+        let s = MemStore::new(DcId(1));
+        let status = |g, role| GroupStatus { group: GroupId(g), role, ..keeper_status().remove(0) };
+        let leader = GroupStatus { warm_floor: Some(LogIndex(30)), keep_warm: vec![LogIndex(20)], ..status(1, Role::Leader) };
+        put_small(&s, &data, &floor_key(GroupId(2)), b"all", PutRule::Replace).await.unwrap();
+        let rules = warm_rules(&s, &data, &[leader, status(2, Role::Keeper), status(3, Role::Learner)]).await;
+        assert_eq!(rules[&GroupId(1)], WarmRule { floor: Floor::Below(LogIndex(30)), keep: BTreeSet::from([LogIndex(20)]) });
+        assert_eq!(rules[&GroupId(2)], WarmRule { floor: Floor::All, keep: BTreeSet::new() });
+        assert_eq!(rules[&GroupId(3)], WarmRule::default(), "no floor object: the window only");
+        // A floor that cannot be read is not known.
+        *lock(&s.fail_gets) = 1;
+        assert!(read_floor(&s, &data, GroupId(2)).await.unwrap_err().contains("injected"));
+        *lock(&s.corrupt_next) = true;
+        put_small(&s, &data, &floor_key(GroupId(4)), b"5", PutRule::Replace).await.unwrap();
+        assert!(read_floor(&s, &data, GroupId(4)).await.unwrap_err().contains("CRC"));
+        assert_eq!(warm_rules(&s, &data, &[status(4, Role::Keeper)]).await[&GroupId(4)], WarmRule::default());
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// A snapshot file of an empty group state (`since` 0: it holds every
+    /// key), as the engine writes them.
+    fn empty_snapshot(s: &mut KvState) -> Vec<u8> {
+        s.snapshot_begin().unwrap();
+        let mut out = Vec::new();
+        while let Some(chunk) = s.snapshot_next(1 << 20) {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshots_below_the_newest_trimmed_base_or_whole_file_are_pruned() {
+        let (_d, data) = data("prune").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let snap = |i| local_path(GroupId(1), Kind::Snap, LogIndex(i));
+        let base = |i| local_path(GroupId(1), Kind::Base, LogIndex(i));
+        // Not snapshot files: deltas that are not whole.
+        put(&data, &base(2), b"b2");
+        put(&data, &snap(3), b"d3");
+        put(&data, &snap(5), &whole);
+        put(&data, &snap(6), b"d6");
+        put(&data, &snap(8), &whole);
+        put(&data, &snap(9), b"d9");
+        let here = |rel: &str| Path::new(&data).join(rel).exists();
+        // Nothing trimmed, or a group with no files: nothing goes.
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(1)), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(0)), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(7), LogIndex(20)), Ok(vec![]));
+        // Trimmed past 5: the whole file there starts the chain; deltas
+        // newest first, then bases.
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(6)), Ok(vec![snap(3), base(2)]));
+        // Trimmed past 9: the newest whole file at or below (8) starts it.
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(20)), Ok(vec![snap(6), snap(5)]));
+        assert!(here(&snap(8)) && here(&snap(9)));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(20)), Ok(vec![]));
+        // A base not yet trimmed past starts nothing; once it is, it does.
+        put(&data, &base(12), b"b12");
+        put(&data, &snap(13), b"d13");
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(12)), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(14)), Ok(vec![snap(9), snap(8)]));
+        assert!(here(&base(12)) && here(&snap(13)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gc_prunes_snapshots_of_every_group_not_loading() {
+        let (_d, data) = data("gcprune").await;
+        let stores = vec![Arc::new(MemStore::new(DcId(1)))];
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let old = local_path(GroupId(1), Kind::Snap, LogIndex(3));
+        put(&data, &old, b"d3");
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &whole);
+        let status = |loading| GroupStatus { first_index: LogIndex(9), loading, ..keeper_status().remove(0) };
+        let mut collector = Collector::default();
+        let (removed, _) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &[status(true)]).await;
+        assert!(removed.is_empty() && Path::new(&data).join(&old).exists(), "a loading engine reads its chain");
+        let (removed, lines) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &[status(false)]).await;
+        assert_eq!(removed, vec![old.clone()]);
+        assert_eq!(lines, vec!["gc: no group led here (1 statuses)".to_string(), "gc: removed 1 copies of groups not led here".into()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keepers_never_fetch_snapshots_below_a_local_whole_file() {
+        let (_d, data) = data("keeperwhole").await;
+        let s = MemStore::new(DcId(1));
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &empty_snapshot(&mut st));
+        let key = |kind, i| object_key(DcId(1), GroupId(1), kind, LogIndex(i));
+        s.insert(&key(Kind::Snap, 3), b"s3".to_vec());
+        s.insert(&key(Kind::Base, 4), b"b4".to_vec());
+        s.insert(&key(Kind::Snap, 6), b"s6".to_vec());
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(GroupId(1), Kind::Snap, LogIndex(6))]);
+        assert!(!Path::new(&data).join(local_path(GroupId(1), Kind::Base, LogIndex(4))).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_fetches_return_a_base_never_a_lone_delta() {
+        let (_d, data) = data("fetchbase").await;
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = vec![s.clone()];
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let (base4, delta5) = (empty_snapshot(&mut st), empty_snapshot(&mut st));
+        let key = |kind, i| object_key(DcId(1), GroupId(1), kind, LogIndex(i));
+        // Delta 3 is not a whole state: any chain starting with it is refused.
+        s.insert(&key(Kind::Snap, 3), b"not whole".to_vec());
+        s.insert(&key(Kind::Base, 4), base4.clone());
+        s.insert(&key(Kind::Snap, 5), delta5.clone());
+        s.insert(&key(Kind::Base, 7), b"exact base".to_vec());
+        let read = |rel: &str| std::fs::read(Path::new(&data).join(rel)).unwrap();
+        let dcs = [DcId(2), DcId(1)];
+        let fetch_at = |request, needed| fetch_base(&stores, &data, &dcs, request, GroupId(1), LogIndex(needed));
+        // A base stored at the first snapshot index at or after `needed` is
+        // handed over as it is; the name tells the index.
+        assert_eq!(fetch_at(1, 7).await, Ok(("fetch/1".into(), LogIndex(7))));
+        assert_eq!(read("fetch/1"), b"exact base");
+        assert_eq!(fetch_at(2, 6).await, Ok(("fetch/2".into(), LogIndex(7))), "the log may start below a snapshot index");
+        assert_eq!(fetch_at(3, 4).await, Ok(("fetch/3".into(), LogIndex(4))));
+        assert_eq!(read("fetch/3"), base4);
+        // Else the newest base below, merged with the deltas up to that
+        // index (delta 3 is before base 4: not read).
+        assert_eq!(fetch_at(4, 5).await, Ok(("fetch/4".into(), LogIndex(5))));
+        let mut want = Vec::new();
+        plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut want).unwrap();
+        assert_eq!(read("fetch/4"), want);
+        // A chain that is not whole is refused, never served.
+        assert!(fetch_at(5, 2).await.unwrap_err().contains("merge"));
+        // Nothing at or after `needed` yet: the engine asks again.
+        assert!(fetch_at(6, 8).await.unwrap_err().starts_with("not yet"));
+        assert!(!Path::new(&data).join("fetch/5").exists() && !Path::new(&data).join("fetch/6").exists());
+        // Through `fetch`, as the core asks.
+        let j = FetchJob { request: 7, keys: vec![], latest_under: None, expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
+        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[test]
+    fn merge_starts_with_the_groups_first_delta() {
+        let dir = std::env::temp_dir().join(format!("plinth-helper-mergefirst-{}", std::process::id()));
+        let snap = dir.join("snap/1");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(dir.join(crate::files::TMP_DIR)).unwrap();
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        for i in 1..=3u64 {
+            std::fs::write(snap.join(file_name(Kind::Snap, LogIndex(i))), empty_snapshot(&mut st)).unwrap();
+        }
+        let data = dir.to_str().unwrap();
+        assert_eq!(merge_group(data, GroupId(1), 2, 0), Ok(Some(LogIndex(3))));
+        assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(snap.join(file_name(Kind::Base, LogIndex(3)))).unwrap()).is_ok());
+        assert!(merge_snapshots(&[], &dir.join("x")).is_err(), "no input");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_removes_repeat_and_markers_are_create_only() {
+        let (_d, data) = data("remove").await;
+        put(&data, "runs/1/a", b"x");
+        assert_eq!(remove_local(&data, "runs/1/a").await, Ok(true));
+        assert_eq!(remove_local(&data, "runs/1/a").await, Ok(false), "already gone: fine");
+        std::fs::create_dir_all(Path::new(&data).join("runs/1/dir")).unwrap();
+        assert!(remove_local(&data, "runs/1/dir").await.unwrap_err().contains("remove"));
+        assert!(remove_local(&data, "../x").await.is_err());
+        let s = MemStore::new(DcId(1));
+        s.insert("m", b"junk".to_vec());
+        assert!(put_small(&s, &data, "m", b"", PutRule::CreateOnly).await.unwrap_err().contains("ALARM"));
+        *lock(&s.fail_puts) = 1;
+        assert!(put_small(&s, &data, "n", b"", PutRule::CreateOnly).await.unwrap_err().contains("injected"));
+        assert_eq!(get_small(&s, &data, "n").await, Ok(None));
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// Group 1's leader status with these dead block files.
+    fn leader_with_dead(dead: &[&FileId]) -> GroupStatus {
+        let st = keeper_status().remove(0);
+        GroupStatus { role: Role::Leader, dead_blocks: Some(dead.iter().map(|id| id.key()).collect()), ..st }
+    }
+
+    #[tokio::test]
+    async fn the_collector_removes_dead_blocks_marks_them_and_tells_keepers() {
+        let (_d, data) = data("collect").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        let stores = vec![a.clone(), b.clone()];
+        let local = |k: &str| Path::new(&data).join(k);
+        let id = |g, gen, bytes: &[u8]| FileId::of(GroupId(g), LogIndex(gen), bytes);
+        let (d1, d2, live, foreign) = (id(1, 5, b"d1"), id(1, 6, b"d2"), id(1, 7, b"live"), id(2, 5, b"f"));
+        for f in [&d1, &live, &foreign] {
+            put(&data, &f.key(), b"x");
+        }
+        let mut st = leader_with_dead(&[&d1, &d2, &foreign]);
+        st.dead_blocks.as_mut().unwrap().push("runs/1/../x.blk".into());
+        st.warm_floor = Some(LogIndex(30));
+        st.keep_warm = vec![LogIndex(20)];
+        let mut c = Collector::default();
+        assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(1), "d2 was never here");
+        assert_eq!(c.take_changed(), vec![d1.key()]);
+        assert!(!local(&d1.key()).exists() && local(&live.key()).exists());
+        assert!(local(&foreign.key()).exists(), "another group's file is not ours to delete");
+        assert_eq!(dead_marker(&d1), format!("runs/1/dead/{}", &d1.key()["runs/1/".len()..]));
+        let list = format!("{}\n{}\n", d1.key(), d2.key()).into_bytes();
+        for s in [&a, &b] {
+            assert_eq!((s.get(&dead_marker(&d1)), s.get(&dead_marker(&d2))), (Some(vec![]), Some(vec![])));
+            assert_eq!(s.get(&dead_marker(&foreign)), None);
+            assert_eq!(s.get(&dead_list_key(GroupId(1))), Some(list.clone()));
+            assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"20".to_vec()), "lowered to keep_warm for keepers");
+        }
+        // Nothing new: nothing written (a put would fail). Statuses between
+        // two dead lists carry none (`None`): what was marked stays, the
+        // keepers' list is not rewritten.
+        *lock(&a.fail_puts) = 1;
+        assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
+        let between = GroupStatus { dead_blocks: None, ..st.clone() };
+        for _ in 0..3 {
+            assert_eq!(c.pass(&stores, &data, std::slice::from_ref(&between)).await, Ok(0));
+        }
+        assert_eq!(c.groups[&GroupId(1)].marked.len(), 2);
+        assert_eq!(a.get(&dead_list_key(GroupId(1))), Some(list.clone()));
+        assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
+        assert_eq!(*lock(&a.fail_puts), 1, "no put");
+        // A restart forgets what was done: the removals repeat (nothing is
+        // there), the markers and objects are found as they are.
+        let mut c = Collector::default();
+        assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
+        assert!(c.take_changed().is_empty());
+        assert_eq!(*lock(&a.fail_puts), 1, "nothing was written");
+        // The state forgets d1 (an hour after it died): the list shrinks; a
+        // failed put ends the group's pass and the next pass retries.
+        st.dead_blocks = Some(vec![d2.key()]);
+        st.warm_floor = None;
+        st.keep_warm = vec![];
+        assert!(c.pass(&stores, &data, &[st.clone()]).await.unwrap_err().contains("injected"));
+        assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
+        assert_eq!(a.get(&dead_list_key(GroupId(1))), Some(format!("{}\n", d2.key()).into_bytes()));
+        assert_eq!(a.get(&floor_key(GroupId(1))), Some(b"all".to_vec()));
+        assert!(a.get(&dead_marker(&d1)).is_some(), "markers stay: nothing is deleted from S3");
+        // Not the leader any more: the group is forgotten.
+        st.role = Role::Keeper;
+        assert_eq!(c.pass(&stores, &data, &[st]).await, Ok(0));
+        assert!(c.groups.is_empty());
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// The whole chain on a helper with no keeper groups: engine statuses
+    /// through the core (a dead list, then a status without one) into a GC
+    /// pass, which removes the dead block file and the covered segment,
+    /// marks the file and writes the floor, and logs what it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_status_drives_gc_on_a_helper_without_keepers() {
+        use crate::core::{Action, Core, CoreEvent};
+        use plinth_core::control::FromEngine;
+        let (_d, data) = data("gcchain").await;
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = vec![s.clone()];
+        let local = |k: &str| Path::new(&data).join(k);
+        let (dead, live) = (FileId::of(GroupId(1), LogIndex(5), b"dead"), FileId::of(GroupId(1), LogIndex(6), b"live"));
+        put(&data, &dead.key(), b"dead");
+        put(&data, &live.key(), b"live");
+        let seg = |i: u64| local_path(GroupId(1), Kind::Warm, LogIndex(i));
+        for i in [3, 8, 9] {
+            put(&data, &seg(i), b"w");
+            s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(i)), b"w".to_vec());
+        }
+        let mut core = Core::new(DcId(1), vec![DcId(1)], vec![DcId(1)], 10);
+        core.handle(CoreEvent::EngineUp);
+        let mut status = |dead_blocks| {
+            let st = GroupStatus { role: Role::Leader, warm_floor: Some(LogIndex(8)), dead_blocks, ..keeper_status().remove(0) };
+            match core.handle(CoreEvent::Engine(FromEngine::Status(vec![st]))).as_slice() {
+                [Action::Statuses(list)] => list.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        status(Some(vec![dead.key()]));
+        // The GC pass reads a status between two lists.
+        let list = status(None);
+        let mut collector = Collector::default();
+        let (removed, lines) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &list).await;
+        assert_eq!(removed, vec![dead.key(), seg(3)]);
+        assert!(!local(&dead.key()).exists() && !local(&seg(3)).exists());
+        assert!(local(&live.key()).exists() && local(&seg(8)).exists() && local(&seg(9)).exists());
+        assert_eq!(s.get(&dead_marker(&dead)), Some(vec![]));
+        assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"8".to_vec()));
+        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, 0 snapshots, floor 8".to_string()]);
+        // The next pass has nothing to do and says so.
+        let (removed, lines) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &list).await;
+        assert!(removed.is_empty());
+        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 0 blocks, 0 segments, 0 snapshots, floor 8".to_string()]);
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[test]
+    fn gc_lines_count_per_led_group_and_sum_the_rest() {
+        let led = GroupStatus { role: Role::Leader, ..keeper_status().remove(0) };
+        let loading = GroupStatus { group: GroupId(3), loading: true, ..led.clone() };
+        let removed = [
+            FileId::of(GroupId(1), LogIndex(5), b"a").key(),
+            local_path(GroupId(1), Kind::Warm, LogIndex(2)),
+            local_path(GroupId(1), Kind::Warm, LogIndex(3)),
+            FileId::of(GroupId(2), LogIndex(5), b"b").key(),
+            local_path(GroupId(2), Kind::Warm, LogIndex(2)),
+            "snap/1/x".to_string(),
+            "snap/2/y".to_string(),
+        ];
+        assert_eq!(
+            gc_lines(&[led, loading, keeper_status().remove(0)], &removed),
+            vec![
+                "gc: group 1 dead names none, removed 1 blocks, 2 segments, 1 snapshots, floor all".to_string(),
+                "gc: group 3 dead names none, removed 0 blocks, 0 segments, 0 snapshots, floor unknown".into(),
+                "gc: removed 3 copies of groups not led here".into(),
+            ]
+        );
+        assert_eq!(gc_lines(&keeper_status(), &[]), vec!["gc: no group led here (1 statuses)".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keepers_drop_dead_copies_and_never_fetch_dead_or_covered_files() {
+        let (_d, data) = data("keeperdead").await;
+        let s = MemStore::new(DcId(1));
+        let local = |k: &str| Path::new(&data).join(k);
+        let id = |gen, bytes: &[u8]| FileId::of(GroupId(1), LogIndex(gen), bytes);
+        let (old, dead, live) = (id(5, b"old"), id(6, b"dead"), id(7, b"live"));
+        // `old` was mirrored before it died; `dead` died before it was.
+        put(&data, &old.key(), b"old");
+        for (f, bytes) in [(&old, &b"old"[..]), (&dead, b"dead"), (&live, b"live")] {
+            s.insert(&f.key(), bytes.to_vec());
+        }
+        for f in [&old, &dead] {
+            s.insert(&dead_marker(f), vec![]);
+        }
+        s.insert(&dead_list_key(GroupId(1)), format!("{}\n{}\n", old.key(), dead.key()).into_bytes());
+        // Segment 3 is covered by blocks: not fetched; segment 8 (the floor's) is.
+        let (w3, w8) = (local_path(GroupId(1), Kind::Warm, LogIndex(3)), local_path(GroupId(1), Kind::Warm, LogIndex(8)));
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3)), sealed(b"w3"));
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(8)), sealed(b"w8"));
+        s.insert(&floor_key(GroupId(1)), b"8".to_vec());
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(2));
+        assert_eq!(k.take_changed(), vec![w8.clone(), old.key(), live.key()]);
+        assert!(!local(&old.key()).exists() && !local(&dead.key()).exists() && local(&live.key()).exists());
+        assert!(!local(&w3).exists() && local(&w8).exists());
+        // An unchanged list is not read again: a copy that came back (a
+        // crash undid the delete) goes when the list next changes.
+        put(&data, &old.key(), b"old");
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert!(local(&old.key()).exists());
+        s.insert(&dead_list_key(GroupId(1)), format!("{}\n", old.key()).into_bytes());
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(k.take_changed(), vec![old.key()]);
+        assert!(!local(&old.key()).exists());
+        // An unchanged floor is not read again (no GET to fail).
+        *lock(&s.fail_gets) = 1;
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(std::mem::take(&mut *lock(&s.fail_gets)), 1);
+        // `all` never stops a download: it may be stale, and the cursor
+        // would pass the segment for good.
+        let w9 = local_path(GroupId(1), Kind::Warm, LogIndex(9));
+        s.insert(&floor_key(GroupId(1)), b"all".to_vec());
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(9)), sealed(b"w9"));
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![w9]);
+        // A restarted keeper forgets the list it applied: it reads it again
+        // (nothing left to remove) and still fetches no dead file.
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert!(k.take_changed().is_empty());
+        let mut k = Keeper::new(HOUR);
+        std::fs::remove_file(local(&live.key())).unwrap();
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1), "a back-fill skips dead files");
+        assert_eq!(k.take_changed(), vec![live.key()]);
+        assert!(!local(&old.key()).exists() && !local(&dead.key()).exists());
+        // The block listing ends before the GC objects.
+        let blocks = list_until(&s, "runs/1/", None, Some("runs/1/:")).await.unwrap();
+        assert_eq!(blocks, vec![old.key(), dead.key(), live.key()]);
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeper_replaces_a_partial_segment_and_keeps_closed_ones() {
+        let (_d, data) = data("keeper-partial-warm").await;
+        let full = sealed(b"slices 10..19");
+        put(&data, "warm/1/00000000000000000010.seg", &full[..6]);
+        put(&data, "warm/1/00000000000000000020.seg", &sealed(b"local 20"));
+        let s = MemStore::new(DcId(1));
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(10)), full.clone());
+        // A closed local copy is never replaced (by anything).
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(20)), sealed(b"other 20"));
+        // An S3 object without a trailer is never kept.
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(30)), b"no trailer".to_vec());
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        // Only the replaced file is told; the kept and the refused ones are not.
+        assert_eq!(k.take_changed(), vec!["warm/1/00000000000000000010.seg".to_string()]);
+        let read = |i: u64| std::fs::read(Path::new(&data).join(format!("warm/1/{i:020}.seg"))).ok();
+        assert_eq!(read(10), Some(full));
+        assert_eq!(read(20), Some(sealed(b"local 20")));
+        assert_eq!(read(30), None);
+    }
+
+    #[test]
+    fn backoff_grows_and_caps() {
+        let b = Backoff { min: Duration::from_millis(10), max: Duration::from_millis(100) };
+        assert_eq!(b.delay(0), Duration::from_millis(10));
+        assert_eq!(b.delay(2), Duration::from_millis(40));
+        assert_eq!(b.delay(40), Duration::from_millis(100));
+    }
+}

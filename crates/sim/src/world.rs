@@ -1,0 +1,1865 @@
+//! The simulated world: event queue, clock, nodes, disks, network, faults.
+//!
+//! Everything happens through one priority queue ordered by (time, seq),
+//! and every random choice comes from one ChaCha RNG, so a seed fully
+//! determines a run. Only ordered maps are iterated.
+
+use crate::disk::{SimDisk, EOPNOTSUPP};
+use crate::helper::{HelperState, MemberChange, SimMove};
+use crate::history::{ActiveSample, History, Violation};
+use plinth_core::engine::EngineFiles;
+use plinth_core::config::{EngineConfig, Tune, MEMORY_MIB_MIN};
+use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, NodeId, VShardId};
+use plinth_wire::Wire;
+use std::fmt::Debug;
+pub use crate::clients::{Client, Op, Retry};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+/// The engine a simulation runs, besides its machine: its files (for the
+/// fake helper's block jobs) and its client workload. The harness carries
+/// the workload's requests (`crate::clients`) and the engine makes them,
+/// records their outcomes and judges the records with its checkers. Every
+/// call is static; the harness keeps the one rng and calls them at fixed
+/// points, so a seed still fixes the run.
+pub trait SimEngine: Sized {
+    /// The engine's file code (block jobs, export files, side parts).
+    type Files: EngineFiles;
+    /// A client request.
+    type Request: Wire + Clone;
+    /// A reply.
+    type Reply: Wire;
+    /// A refusal kept for a timeout report.
+    type Error: Debug;
+    /// Why an operation runs: the workload (`WORKLOAD`) or a final read.
+    type Purpose;
+    /// What the workload knows across clients.
+    type Work: Default;
+    /// One recorded operation (`History::ops`).
+    type Record;
+    /// One key's final reads (`History::finals`).
+    type Final;
+
+    /// The purpose of a workload operation.
+    const WORKLOAD: Self::Purpose;
+
+    /// The next workload request (the harness checks the client has one
+    /// left).
+    fn next_request<M: SimMachine>(w: &mut World<M, Self>) -> Self::Request;
+    /// The key a request routes by; `None`: the request is not sent.
+    fn key_of(request: &Self::Request) -> Option<Key>;
+    /// A refusal the client acts on (the error kept, and what to do), or
+    /// `None` for an answer.
+    fn refused(reply: &Self::Reply) -> Option<(Self::Error, Retry)>;
+    /// True for a final read's purpose (not the workload's).
+    fn is_final(purpose: &Self::Purpose) -> bool;
+    /// Record workload operation `id`, ended with `reply` (`None`: not
+    /// known).
+    fn record<M: SimMachine>(w: &mut World<M, Self>, id: u64, op: Op<Self>, reply: Option<Self::Reply>);
+    /// Start the final reads (the workload, moves and member changes are
+    /// over); call `World::finish` after the last.
+    fn start_final_reads<M: SimMachine>(w: &mut World<M, Self>);
+    /// A final read ended with `reply` (`None`: it timed out).
+    fn final_step<M: SimMachine>(w: &mut World<M, Self>, op: Op<Self>, reply: Option<Self::Reply>);
+    /// True if no workload write to or from key `b` is in flight (a home
+    /// move takes only idle keys).
+    fn key_idle<M: SimMachine>(w: &World<M, Self>, b: Key) -> bool;
+    /// Put the recorded operations in their final order.
+    fn finish(h: &mut History<Self::Record, Self::Final>);
+    /// Every checker over a finished run.
+    fn check(h: &History<Self::Record, Self::Final>) -> Vec<Violation>;
+    /// Every key (key) the workload touches.
+    fn keys(cfg: &SimConfig) -> Vec<Key>;
+    /// The letter export object keys give a key of `kind` (`None`: the
+    /// kind's number).
+    fn kind_letter(kind: u8) -> Option<char>;
+}
+
+/// What the simulator needs from an engine besides `Machine`.
+pub trait SimMachine: Machine {
+    /// (group, vshard) pairs this machine serves as leader with the vshard
+    /// `Active` in that group's log.
+    fn debug_active(&self) -> Vec<(GroupId, VShardId)>;
+    /// Busy delivery streams, one line each, for `--trace` notes.
+    fn debug_streams(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Every running group's Raft view (leader completeness checker).
+    fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
+        Vec::new()
+    }
+    /// The term of `group`'s entry at `index`, if this machine holds it.
+    fn debug_term(&self, _group: GroupId, _index: u64) -> Option<u64> {
+        None
+    }
+}
+
+/// A member's Raft state as the checkers see it.
+pub use plinth_node::RaftView;
+
+/// The highest entry a leader of a group reported committed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Committed {
+    index: u64,
+    /// The entry's term.
+    term: u64,
+    /// The term of the leader that reported it: every leader of a later
+    /// term must hold the entry.
+    leader_term: u64,
+    /// When the checker first saw it committed.
+    at: u64,
+}
+
+/// A crashed node comes back within this.
+const RESTART_MAX_MS: u64 = 3_000;
+
+/// A sync's own time beyond the sync period (a write and an fdatasync of
+/// the sim disk take at most about 2 ms).
+const SYNC_LATENCY_MS: u64 = 5;
+
+/// How long before the checker sees an entry committed its copies may be
+/// written (replication, slow links).
+const COMMIT_SEEN_MS: u64 = 100;
+
+/// Builds a machine from its config and a seed.
+pub type Factory<M> = Box<dyn Fn(EngineConfig, u64) -> M>;
+
+/// Settings of one run.
+#[derive(Clone, Debug)]
+pub struct SimConfig {
+    /// The seed every random choice comes from.
+    pub seed: u64,
+    /// DCs (1 or more). Keys are homed round robin over the DCs; sends
+    /// between keys of different DCs cross the WAN.
+    pub dcs: u16,
+    /// Engine processes per DC (one per simulated server).
+    pub nodes: usize,
+    /// Raft groups per DC (members spread over the DC's nodes, at most 3
+    /// voters each). Group ids are unique across DCs.
+    pub groups: u32,
+    /// Keys of the workload's first set (ids 1..=keys; the engine's
+    /// `SimEngine::keys` says what they are).
+    pub keys: u64,
+    /// Keys of the workload's second set (ids 1..=second_keys).
+    pub second_keys: u64,
+    /// Concurrent simulated clients.
+    pub clients: usize,
+    /// Operations per client.
+    pub ops_per_client: usize,
+    /// Inject faults.
+    pub faults: bool,
+    /// Most nodes crashed or cut off (partitioned) at once. 2 lets a
+    /// group lose its quorum and lets two members crash together.
+    pub max_out: usize,
+    /// `sync_on_commit` of every engine; `None` draws it per seed. Both
+    /// modes get power losses, of one member and of two together; with
+    /// periodic sync only the second may lose acknowledged writes, and the
+    /// leader completeness checker allows only that.
+    pub sync_on_commit: Option<bool>,
+    /// Memory budget of every engine in MiB (the engine refuses less than
+    /// `MEMORY_MIB_MIN`, the default).
+    pub memory_mib: u64,
+    /// Move vshards between groups and key homes between DCs during the
+    /// run (vshard moves need >= 2 groups in a DC, home moves >= 2 DCs).
+    pub moves: bool,
+    /// Most moves (vshard and home) per run.
+    pub max_moves: u32,
+    /// Change group members during the run (remove a voter, add it back).
+    pub members: bool,
+    /// Longest workload phase, in simulated ms.
+    pub duration_ms: u64,
+    /// Quiet time after faults stop, before final reads.
+    pub settle_ms: u64,
+    /// Stop after this many events (a livelock guard).
+    pub max_events: u64,
+    /// Engine tunables.
+    pub tune: Tune,
+    /// Crash at these durable steps, in order (the crash-point sweep).
+    pub crash_at: Vec<crate::crash::CrashAt>,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            seed: 1,
+            dcs: 2,
+            nodes: 3,
+            groups: 2,
+            keys: 16,
+            second_keys: 4,
+            clients: 4,
+            ops_per_client: 60,
+            faults: true,
+            max_out: 2,
+            sync_on_commit: None,
+            memory_mib: MEMORY_MIB_MIN,
+            moves: true,
+            max_moves: 6,
+            members: true,
+            duration_ms: 60_000,
+            settle_ms: 10_000,
+            max_events: 50_000_000,
+            // Small reindex trigger and block sizes: blocks form, seal pages
+            // and fold again many times in a run, racing moves and faults.
+            tune: Tune {
+                slice_ms: 1_000,
+                cache_entries: 20,
+                snapshot_interval_ms: 5_000,
+                reindex_runs: 4,
+                reindex_ms: 10_000,
+                block_head_max: 4096,
+                block_page_max: 1024,
+                // Dead block files go within a run (the default waits
+                // 10 min), and floor keys reindex soon after their runs.
+                gc_grace_ms: 2_000,
+                warm_hold_ms: 5_000,
+                // Above the longest restart and partition (3 s each), so
+                // one power loss never lets a member vote before it caught
+                // up; short enough that a double power loss heals inside
+                // the settle time.
+                lost_tail_grace_ms: 4_000,
+                ..Tune::default()
+            },
+            crash_at: Vec::new(),
+        }
+    }
+}
+
+/// Blocks a run made and used (proof that seeds exercise them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockStats {
+    /// Reindex jobs the sim helpers finished (a block file stored, the swap asked for).
+    pub jobs: u64,
+    /// Keys whose slice runs the sim helpers carried into a job's file
+    /// as they are.
+    pub carried: u64,
+    /// Swaps (`IndexMerge`) the engines applied.
+    pub swaps: u64,
+    /// Engine reads from block files.
+    pub reads: u64,
+    /// Local files GC removed (dead block files and covered warm
+    /// segments, once per node holding a copy).
+    pub dropped: u64,
+    /// Block files GC removed as dead (no byte of them used: emptied by
+    /// reindexing or compaction), once per file.
+    pub freed: u64,
+}
+
+/// Simulated time of the Unix epoch offset used for wall clocks.
+pub const WALL_BASE_MS: u64 = 1_765_000_000_000;
+const MS: u64 = 1_000_000;
+/// Extra one-way delay between DCs, in ms (a range).
+const WAN_MS: std::ops::Range<u64> = 5..30;
+/// Home move rule 1: after a home move ends, its key stays quiet this long
+/// (the grace G: the application's directory caches are younger).
+pub(crate) const HOME_MOVE_GRACE_MS: u64 = 5_000;
+
+/// One endpoint of a simulated TCP connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// An engine.
+    Node(usize),
+    /// A node's fake helper.
+    Helper(usize),
+    /// A simulated client.
+    Client(usize),
+}
+
+/// One direction-owner of a connection. Each connection is two links.
+#[derive(Clone, Debug)]
+pub(crate) struct Link {
+    /// Who reads from this link.
+    pub owner: End,
+    /// Owner's node incarnation when the link was made (nodes and helpers).
+    pub inc: u64,
+    /// The other side.
+    pub peer: u64,
+    /// The owner may still send.
+    pub open: bool,
+    /// The owner has been told the link closed.
+    pub closed_seen: bool,
+    /// Data to this owner is delivered no earlier than this (FIFO).
+    pub next_at: u64,
+}
+
+/// Something scheduled to happen.
+#[derive(Clone, Debug)]
+pub(crate) enum Event {
+    /// An input for a node, valid only for that incarnation.
+    Input { node: usize, inc: u64, input: Input },
+    /// A disk operation of a node completes: its effect lands now, then
+    /// the node learns it (valid only for that incarnation).
+    Disk { node: usize, inc: u64, id: u64 },
+    /// Bytes (or, with `None`, a close) arriving at the owner of `conn`.
+    Net { conn: u64, data: Option<Vec<u8>> },
+    /// A crashed node comes back.
+    Restart { node: usize },
+    /// A helper (re)connects to its engine.
+    HelperConnect { node: usize },
+    /// A client starts its next operation.
+    ClientNext { client: usize },
+    /// Retry an operation's attempt.
+    OpRetry { op: u64, attempt: u32 },
+    /// An attempt got no answer in time.
+    OpTimeout { op: u64, attempt: u32 },
+    /// Inject the next fault.
+    Fault,
+    /// Undo a fault.
+    Heal(Heal),
+    /// Sample active vshards.
+    Sample,
+    /// Drive admin steps (bootstrap, moves).
+    AdminTick,
+    /// Faults stop; the cluster heals.
+    EndFaults,
+    /// Final reads start.
+    FinalReads,
+    /// A syncfs of a node was issued (disk operation `id`): while it is
+    /// still in flight, its crash point (`Point::LogSyncFsInFlight`).
+    SyncFsIssued { node: usize, inc: u64, id: u64 },
+}
+
+/// A fault to undo.
+#[derive(Clone, Debug)]
+pub(crate) enum Heal {
+    /// Reconnect these pairs of nodes (one partition's cuts); the nodes
+    /// it counted as cut off.
+    Partition(Vec<(usize, usize)>, Vec<usize>),
+    /// Speed a slow node up again.
+    Slow(usize),
+}
+
+#[derive(Debug)]
+struct Scheduled {
+    at: u64,
+    seq: u64,
+    event: Event,
+}
+
+impl PartialEq for Scheduled {
+    fn eq(&self, o: &Self) -> bool {
+        (self.at, self.seq) == (o.at, o.seq)
+    }
+}
+impl Eq for Scheduled {}
+impl PartialOrd for Scheduled {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Scheduled {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (self.at, self.seq).cmp(&(o.at, o.seq))
+    }
+}
+
+/// One simulated server.
+pub(crate) struct NodeSlot<M> {
+    pub machine: Option<M>,
+    pub inc: u64,
+    pub disk: SimDisk,
+    pub config: EngineConfig,
+    /// Monotonic clock = sim time + offset (machines boot at different times).
+    pub mono_offset: u64,
+    /// Wall clock skew in ms (bounded, never moves backwards).
+    pub wall_skew_ms: u64,
+    /// Extra network delay while slow.
+    pub slow_ns: u64,
+    /// Disk operations submitted and not completed, by id.
+    pub pending: BTreeMap<u64, PendingIo>,
+}
+
+/// A disk operation in flight. Its effect lands when it completes (a
+/// kernel runs it some time before the completion), so operations in
+/// flight together land in any order, as io_uring may run them.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingIo {
+    token: Token,
+    op: IoOp,
+}
+
+/// What a pending disk operation does. File operations hold the inode
+/// their file id named at submission (or the submission's error): the
+/// kernel keeps the file alive for an operation in flight.
+#[derive(Clone, Debug)]
+enum IoOp {
+    Open { path: String, create: bool },
+    Write { inode: Result<u64, IoError>, offset: u64, data: Vec<u8>, path: Option<String> },
+    /// `fail`: an injected "not supported" answer (faults on).
+    Allocate { inode: Result<u64, IoError>, fail: bool },
+    Sync { inode: Result<u64, IoError>, path: Option<String> },
+    Read { inode: Result<u64, IoError>, offset: u64, len: u32 },
+    Remove { path: String },
+    Rename { from: String, to: String },
+    SyncDir { path: String },
+    /// Periodic mode's syncfs: at completion every write up to `mark` (the
+    /// disk's writes completed at issue) becomes durable.
+    SyncFs { mark: u64 },
+}
+
+impl IoOp {
+    /// The crash-point view of a durable operation: what it does and the
+    /// path it acts on (a rename's target). `None` for reads, plain opens
+    /// and reservations.
+    fn durable(&self) -> Option<(crate::crash::DiskOp, String)> {
+        use crate::crash::DiskOp;
+        match self {
+            IoOp::Open { path, create: true } => Some((DiskOp::Create, path.clone())),
+            IoOp::Write { path, .. } => Some((DiskOp::Write, path.clone().unwrap_or_default())),
+            IoOp::Sync { path, .. } => Some((DiskOp::Sync, path.clone().unwrap_or_default())),
+            IoOp::Remove { path } => Some((DiskOp::Remove, path.clone())),
+            IoOp::Rename { to, .. } => Some((DiskOp::Rename, to.clone())),
+            IoOp::SyncDir { path } => Some((DiskOp::SyncDir, path.clone())),
+            // It syncs the log writes (the only ones periodic mode leaves
+            // unsynced): the log's point.
+            IoOp::SyncFs { .. } => Some((DiskOp::SyncFs, "log".to_string())),
+            IoOp::Open { create: false, .. } | IoOp::Allocate { .. } | IoOp::Read { .. } => None,
+        }
+    }
+}
+
+/// Carry out a pending operation on `disk`; the input that reports it.
+fn complete_io(disk: &mut SimDisk, p: PendingIo) -> Input {
+    let token = p.token;
+    match p.op {
+        IoOp::Open { path, create } => Input::Opened { token, result: disk.open(&path, create) },
+        IoOp::Write { inode, offset, data, .. } => Input::Written { token, result: inode.and_then(|n| disk.write_inode(n, offset, &data)) },
+        IoOp::Allocate { inode, fail } => {
+            let mut result = inode.and_then(|n| disk.allocate_inode(n));
+            // A failed reservation must be harmless.
+            if result.is_ok() && fail {
+                result = Err(IoError::Os(EOPNOTSUPP));
+            }
+            Input::Allocated { token, result }
+        }
+        IoOp::Sync { inode, .. } => Input::Synced { token, result: inode.and_then(|n| disk.sync_inode(n)) },
+        IoOp::Read { inode, offset, len } => Input::Read { token, result: inode.and_then(|n| disk.read_inode(n, offset, len)) },
+        IoOp::Remove { path } => Input::Done { token, result: disk.remove(&path) },
+        IoOp::Rename { from, to } => Input::Done { token, result: disk.rename(&from, &to) },
+        IoOp::SyncDir { path } => Input::Done { token, result: disk.sync_dir(&path) },
+        IoOp::SyncFs { mark } => {
+            disk.syncfs(mark);
+            Input::Synced { token, result: Ok(()) }
+        }
+    }
+}
+
+/// The whole simulated cluster.
+pub struct World<M, E: SimEngine> {
+    /// The run's settings.
+    pub cfg: SimConfig,
+    /// The one rng every random choice comes from.
+    pub rng: ChaCha8Rng,
+    /// The simulated clock, in ns.
+    pub now: u64,
+    seq: u64,
+    queue: BinaryHeap<Reverse<Scheduled>>,
+    factory: Factory<M>,
+    pub(crate) nodes: Vec<NodeSlot<M>>,
+    pub(crate) links: BTreeMap<u64, Link>,
+    next_conn: u64,
+    next_io: u64,
+    /// Pairs of nodes (lower index first) that cannot talk, with how many
+    /// partitions cut each.
+    pub(crate) cuts: BTreeMap<(usize, usize), u32>,
+    /// Nodes a partition cut off (from all, or from some nodes), with how
+    /// many partitions count each: they count toward `max_out`.
+    cut_off: BTreeMap<usize, u32>,
+    pub(crate) helpers: Vec<HelperState>,
+    /// Simulated S3: key -> bytes.
+    pub(crate) s3: BTreeMap<String, Vec<u8>>,
+    /// Each DC's etcd map: vshard -> (group, entry epoch).
+    pub(crate) maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
+    /// group -> voter node indexes (all in the group's DC).
+    pub(crate) groups: BTreeMap<GroupId, Vec<usize>>,
+    /// group -> its DC.
+    pub(crate) group_dc: BTreeMap<GroupId, DcId>,
+    /// The directory: each key's home DC and entry epoch.
+    pub homes: BTreeMap<Key, (DcId, DirEpoch)>,
+    /// This seed's `sync_on_commit` (drawn or pinned).
+    pub(crate) sync_on_commit: bool,
+    /// The engines' memory budget in MiB.
+    pub(crate) memory_mib: u64,
+    pub(crate) clients: Vec<Client>,
+    /// What the engine's workload knows.
+    pub work: E::Work,
+    /// Operations in flight.
+    pub ops: BTreeMap<u64, Op<E>>,
+    pub(crate) next_op: u64,
+    /// What happened, for the checkers.
+    pub history: History<E::Record, E::Final>,
+    /// Block activity, for the seed's result line.
+    pub(crate) blocks: BlockStats,
+    /// Crash points reached.
+    pub(crate) points: crate::crash::Tally,
+    pub(crate) moving: Option<SimMove>,
+    /// Keys whose home move ended, with the time their quiet window ends
+    /// (rule 1; while the move runs its key is quiet too: `home_quiet`).
+    pub quiet_until: BTreeMap<Key, u64>,
+    pub(crate) moves_done: u32,
+    /// The longest pause of a committed vshard move, frozen to active (ms).
+    pub(crate) move_pause_max_ms: u64,
+    pub(crate) member_change: Option<MemberChange>,
+    pub(crate) member_changes_done: u32,
+    /// When final reads were first due (they wait, bounded, for a move or
+    /// member change to finish).
+    pub(crate) final_due: Option<u64>,
+    pub(crate) tasks: Vec<crate::helper::AdminTask>,
+    pub(crate) activation_added: bool,
+    pub(crate) faults_on: bool,
+    pub(crate) finished: bool,
+    /// No new workload operations start (faults ended).
+    pub(crate) closed: bool,
+    last_active: Vec<(NodeId, DcId, GroupId, VShardId)>,
+    /// Leader completeness: the highest committed entry seen per group.
+    committed: BTreeMap<GroupId, Committed>,
+    /// Per node: when it lost power.
+    power_losses: Vec<Vec<u64>>,
+    /// Groups a member of which counted a guard expiry
+    /// (`GroupStatus::tail_unguarded`).
+    unguarded: BTreeSet<GroupId>,
+}
+
+impl<M: SimMachine, E: SimEngine> World<M, E> {
+    /// A world ready to run `cfg` with machines from `factory`.
+    pub fn new(cfg: SimConfig, factory: Factory<M>) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
+        let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
+        let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
+        let nodes = (0..per_dc * usize::from(dcs))
+            .map(|i| NodeSlot {
+                machine: None,
+                inc: 0,
+                disk: SimDisk::new(),
+                config: engine_config(i, dc_of_node(i, per_dc), &cfg.tune, sync_on_commit, memory_mib),
+                mono_offset: rng.gen_range(0..1_000_000) * MS,
+                wall_skew_ms: rng.gen_range(0..50),
+                slow_ns: 0,
+                pending: BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        let n = nodes.len();
+        let per_group = cfg.groups.max(1);
+        let mut groups = BTreeMap::new();
+        let mut group_dc = BTreeMap::new();
+        for d in 0..dcs {
+            let base = usize::from(d) * per_dc;
+            for g in 1..=per_group {
+                let id = GroupId(u32::from(d) * per_group + g);
+                let voters: Vec<usize> = (0..per_dc.min(3)).map(|k| base + (g as usize - 1 + k) % per_dc).collect();
+                groups.insert(id, voters);
+                group_dc.insert(id, DcId(d + 1));
+            }
+        }
+        let helpers = (0..n).map(|_| HelperState::default()).collect();
+        let clients = (0..=cfg.clients).map(|_| Client::default()).collect();
+        let mut w = World {
+            cfg,
+            rng,
+            now: 0,
+            seq: 0,
+            queue: BinaryHeap::new(),
+            factory,
+            nodes,
+            links: BTreeMap::new(),
+            next_conn: 0,
+            next_io: 0,
+            cuts: BTreeMap::new(),
+            cut_off: BTreeMap::new(),
+            helpers,
+            s3: BTreeMap::new(),
+            maps: BTreeMap::new(),
+            groups,
+            group_dc,
+            homes: BTreeMap::new(),
+            sync_on_commit,
+            memory_mib,
+            clients,
+            work: E::Work::default(),
+            ops: BTreeMap::new(),
+            next_op: 1,
+            history: History::default(),
+            blocks: BlockStats::default(),
+            points: crate::crash::Tally::default(),
+            moving: None,
+            quiet_until: BTreeMap::new(),
+            moves_done: 0,
+            move_pause_max_ms: 0,
+            member_change: None,
+            member_changes_done: 0,
+            final_due: None,
+            tasks: Vec::new(),
+            activation_added: false,
+            faults_on: false,
+            finished: false,
+            closed: false,
+            last_active: Vec::new(),
+            committed: BTreeMap::new(),
+            power_losses: vec![Vec::new(); n],
+            unguarded: BTreeSet::new(),
+        };
+        w.homes = w.keys().into_iter().map(|b| (b, (home_dc(b, w.cfg.dcs), DirEpoch(0)))).collect();
+        w.assign_vshards();
+        w
+    }
+
+    /// In each DC, give every vshard the workload's keys use to one of the
+    /// DC's groups, round robin. Every DC serves every such vshard, so a
+    /// key can move its home to any DC (a key import needs its vshard
+    /// active in the target group).
+    fn assign_vshards(&mut self) {
+        let used: BTreeSet<VShardId> = self.keys().into_iter().map(|b| b.vshard()).collect();
+        for d in 1..=self.cfg.dcs.max(1) {
+            let dc = DcId(d);
+            let groups: Vec<GroupId> = self.group_dc.iter().filter(|(_, x)| **x == dc).map(|(g, _)| *g).collect();
+            let map = self.maps.entry(dc).or_default();
+            for (i, v) in used.iter().enumerate() {
+                map.insert(*v, (groups[i % groups.len()], MapEpoch(1)));
+            }
+        }
+    }
+
+    /// The home DC of a key, as the directory says now (round robin by id
+    /// until a home move).
+    pub fn home_of(&self, b: Key) -> DcId {
+        self.homes.get(&b).map_or_else(|| home_dc(b, self.cfg.dcs), |h| h.0)
+    }
+
+    /// The group serving `b`'s vshard in DC `dc`.
+    pub(crate) fn group_in(&self, dc: DcId, b: Key) -> Option<GroupId> {
+        self.maps.get(&dc)?.get(&b.vshard()).map(|(g, _)| *g)
+    }
+
+    /// The group serving a key in its home DC.
+    pub fn group_of_key(&self, b: Key) -> Option<GroupId> {
+        self.group_in(self.home_of(b), b)
+    }
+
+    /// The DC of node `i`.
+    pub(crate) fn node_dc(&self, i: usize) -> DcId {
+        dc_of_node(i, self.cfg.nodes.max(1))
+    }
+
+    /// Every key the workload touches.
+    pub fn keys(&self) -> Vec<Key> {
+        E::keys(&self.cfg)
+    }
+
+    /// Run to the end. Returns the number of events processed.
+    pub fn run(&mut self) -> u64 {
+        self.note(format!(
+            "config: sync_on_commit={} memory_mib={} max_out={} moves={} members={}",
+            self.sync_on_commit, self.memory_mib, self.cfg.max_out, self.cfg.moves, self.cfg.members
+        ));
+        for i in 0..self.nodes.len() {
+            self.start_node(i);
+        }
+        self.schedule(MS, Event::AdminTick);
+        self.schedule(MS, Event::Sample);
+        self.schedule(2_000 * MS, Event::ClientNext { client: 0 });
+        for c in 1..self.cfg.clients {
+            self.schedule(2_000 * MS + c as u64 * MS, Event::ClientNext { client: c });
+        }
+        if self.cfg.faults {
+            self.faults_on = true;
+            self.schedule(3_000 * MS, Event::Fault);
+        }
+        self.schedule((2_000 + self.cfg.duration_ms) * MS, Event::EndFaults);
+        let mut events = 0u64;
+        while !self.finished {
+            let Some(Reverse(s)) = self.queue.pop() else { break };
+            self.now = s.at;
+            self.handle(s.event);
+            events += 1;
+            if events >= self.cfg.max_events {
+                self.note("event cap reached".to_string());
+                break;
+            }
+        }
+        events
+    }
+
+    /// Every file of every node's disk and of S3, as (count, CRC32C over path
+    /// and bytes in path order) per area: the first path component and the
+    /// file name's extension (`snap/.sec`), S3 keys under `s3:`. Pins what
+    /// the engines write.
+    pub fn files_fingerprint(&self) -> BTreeMap<String, (u32, u32)> {
+        fn area(path: &str) -> String {
+            let dir = path.split('/').next().unwrap_or("");
+            let name = path.rsplit('/').next().unwrap_or("");
+            let ext = name.split_once('.').map_or("", |(_, e)| e);
+            format!("{dir}/.{ext}")
+        }
+        let mut out: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        let mut add = |area: String, path: &str, bytes: &[u8]| {
+            let (count, crc) = out.entry(area).or_insert((0, 0));
+            *count += 1;
+            *crc = crc32c::crc32c_append(crc32c::crc32c_append(*crc, path.as_bytes()), bytes);
+        };
+        for (i, slot) in self.nodes.iter().enumerate() {
+            for path in slot.disk.paths() {
+                let bytes = slot.disk.read_path(path).unwrap_or_default();
+                add(area(path), &format!("{i}:{path}"), &bytes);
+            }
+        }
+        for (key, bytes) in &self.s3 {
+            let path = key.split_once(':').map_or(key.as_str(), |(_, p)| p);
+            add(format!("s3:{}", area(path)), key, bytes);
+        }
+        out
+    }
+
+    /// The recorded history (ops sorted by id).
+    pub fn into_history(mut self) -> History<E::Record, E::Final> {
+        E::finish(&mut self.history);
+        self.history.keys = self.keys();
+        self.history
+    }
+
+    /// Add a note to the history (with the time).
+    pub fn note(&mut self, s: String) {
+        let t = self.now / MS;
+        // `PLINTH_SIM_LIVE`: also print each note as it happens (a run
+        // that panics never reaches the end-of-run trace).
+        if std::env::var_os("PLINTH_SIM_LIVE").is_some() {
+            eprintln!("seed {}: t={t}ms {s}", self.cfg.seed);
+        }
+        self.history.notes.push(format!("t={t}ms {s}"));
+    }
+
+    pub(crate) fn schedule(&mut self, at: u64, event: Event) {
+        self.seq += 1;
+        self.queue.push(Reverse(Scheduled { at: at.max(self.now), seq: self.seq, event }));
+    }
+
+    pub(crate) fn schedule_in(&mut self, delay: u64, event: Event) {
+        self.schedule(self.now.saturating_add(delay), event);
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Input { node, inc, input } => self.deliver(node, inc, input),
+            Event::Disk { node, inc, id } => {
+                let step = self.nodes[node].pending.get(&id).filter(|_| self.nodes[node].inc == inc).and_then(|p| p.op.durable());
+                if let Some(input) = self.finish_io(node, inc, id) {
+                    if let Some((op, path)) = step {
+                        if self.disk_step(node, op, &path) {
+                            return;
+                        }
+                    }
+                    self.deliver(node, inc, input);
+                }
+            }
+            Event::Net { conn, data } => self.on_net(conn, data),
+            Event::Restart { node } => self.start_node(node),
+            Event::HelperConnect { node } => self.helper_connect(node),
+            Event::ClientNext { client } => self.client_next(client),
+            Event::OpRetry { op, attempt } => self.op_retry(op, attempt),
+            Event::OpTimeout { op, attempt } => self.op_timeout(op, attempt),
+            Event::Fault => self.inject_fault(),
+            Event::Heal(h) => self.heal(h),
+            Event::Sample => self.sample(),
+            Event::AdminTick => self.admin_tick(),
+            Event::EndFaults => self.end_faults(),
+            Event::FinalReads => self.final_reads(),
+            Event::SyncFsIssued { node, inc, id } => {
+                if self.nodes[node].inc == inc && self.nodes[node].pending.contains_key(&id) {
+                    self.reach(node, crate::crash::Point::LogSyncFsInFlight);
+                }
+            }
+        }
+    }
+
+    // ----- nodes ---------------------------------------------------------
+
+    pub(crate) fn node_up(&self, i: usize) -> bool {
+        self.nodes.get(i).is_some_and(|n| n.machine.is_some())
+    }
+
+    fn start_node(&mut self, i: usize) {
+        let seed = self.rng.gen();
+        let slot = &mut self.nodes[i];
+        slot.machine = Some((self.factory)(slot.config.clone(), seed));
+        slot.inc += 1;
+        let inc = slot.inc;
+        self.note(format!("node {} starts", i + 1));
+        self.deliver(i, inc, Input::Start);
+        let d = self.rng.gen_range(1..20) * MS;
+        self.schedule_in(d, Event::HelperConnect { node: i });
+    }
+
+    /// Hand one input to a node and carry out what it asks for.
+    fn deliver(&mut self, i: usize, inc: u64, input: Input) {
+        let slot = &mut self.nodes[i];
+        if slot.inc != inc {
+            return;
+        }
+        let Some(m) = slot.machine.as_mut() else { return };
+        let mono = Mono(self.now + slot.mono_offset);
+        let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
+        let mut out = Vec::new();
+        m.handle(mono, wall, input, &mut out);
+        let exit = m.should_exit();
+        // Before its replies leave: a commit is seen before any client
+        // hears of it, and before a power loss can take it.
+        self.check_leader_completeness(i);
+        for o in out {
+            self.execute(i, o);
+        }
+        if exit {
+            self.note(format!("node {} exits after a fatal error", i + 1));
+            self.crash(i, false);
+        }
+    }
+
+    pub(crate) fn input_at(&mut self, i: usize, at: u64, input: Input) {
+        let inc = self.nodes[i].inc;
+        self.schedule(at, Event::Input { node: i, inc, input });
+    }
+
+    fn disk_delay(&mut self, sync: bool) -> u64 {
+        if sync {
+            self.rng.gen_range(100..2_000) * 1_000
+        } else {
+            self.rng.gen_range(10..200) * 1_000
+        }
+    }
+
+    fn execute(&mut self, i: usize, o: Output) {
+        let now = self.now;
+        match o {
+            Output::Connect { token, addr } => {
+                let d = self.net_delay(i) + resolve(&addr).map_or(0, |(j, _)| self.wan_delay(i, j));
+                match resolve(&addr) {
+                    Some((j, Listener::Peer)) if self.node_up(j) && !self.cut(i, j) => {
+                        let (a, b) = self.new_link(End::Node(i), End::Node(j));
+                        let t = now + d;
+                        self.input_at(j, t, Input::Accepted { conn: ConnId(b), listener: Listener::Peer });
+                        self.input_at(i, t, Input::Connected { token, conn: ConnId(a) });
+                        self.set_next_at(a, t);
+                        self.set_next_at(b, t);
+                    }
+                    _ => self.input_at(i, now + d, Input::ConnectFailed { token }),
+                }
+            }
+            // Bytes arrive in the order sent (control frames never
+            // overtake bulk ones here; the runtime only may).
+            Output::Send { conn, data } | Output::SendBulk { conn, data } => self.send(conn.0, data),
+            Output::Close { conn } => self.close(conn.0),
+            Output::Open { token, path, create } => {
+                self.submit_io(i, token, IoOp::Open { path, create }, false);
+            }
+            Output::Write { token, file, offset, data } => {
+                let inode = self.nodes[i].disk.inode_of(file);
+                let path = self.nodes[i].disk.path_of(file);
+                self.submit_io(i, token, IoOp::Write { inode, offset, data, path }, false);
+            }
+            Output::Allocate { token, file, .. } => {
+                let inode = self.nodes[i].disk.inode_of(file);
+                // While faults run, some fail as if the filesystem did not
+                // support it.
+                let fail = self.faults_on && self.rng.gen_bool(0.05);
+                self.submit_io(i, token, IoOp::Allocate { inode, fail }, false);
+            }
+            Output::Sync { token, file } => {
+                let inode = self.nodes[i].disk.inode_of(file);
+                let path = self.nodes[i].disk.path_of(file);
+                self.submit_io(i, token, IoOp::Sync { inode, path }, true);
+            }
+            Output::Read { token, file, offset, len } => {
+                if self.nodes[i].disk.is_block(file) {
+                    self.blocks.reads += 1;
+                }
+                let inode = self.nodes[i].disk.inode_of(file);
+                self.submit_io(i, token, IoOp::Read { inode, offset, len }, false);
+            }
+            Output::CloseFile { file } => self.nodes[i].disk.close(file),
+            Output::List { token, path } => {
+                // The runtime lists at once (not through the ring): the
+                // answer is the directory as of now.
+                let result = self.nodes[i].disk.list(&path);
+                let d = self.disk_delay(false);
+                self.input_at(i, now + d, Input::Listed { token, result });
+            }
+            Output::Remove { token, path } => {
+                self.submit_io(i, token, IoOp::Remove { path }, false);
+            }
+            Output::Rename { token, from, to } => {
+                self.submit_io(i, token, IoOp::Rename { from, to }, false);
+            }
+            Output::SyncDir { token, path } => {
+                self.submit_io(i, token, IoOp::SyncDir { path }, true);
+            }
+            Output::SyncFs { token } => {
+                let mark = self.nodes[i].disk.syncfs_mark();
+                let id = self.submit_io(i, token, IoOp::SyncFs { mark }, true);
+                // Its in-flight crash point comes before it lands (a sync
+                // takes at least 100 us), never inside this output loop.
+                let inc = self.nodes[i].inc;
+                self.schedule_in(0, Event::SyncFsIssued { node: i, inc, id });
+            }
+            Output::SetTimer { token, at } => {
+                let t = at.0.saturating_sub(self.nodes[i].mono_offset).max(now);
+                self.input_at(i, t, Input::Timer { token });
+            }
+        }
+    }
+
+    /// Queue a disk operation of node `i`; it lands when it completes.
+    /// Its id.
+    fn submit_io(&mut self, i: usize, token: Token, op: IoOp, sync: bool) -> u64 {
+        self.next_io += 1;
+        let id = self.next_io;
+        let inc = self.nodes[i].inc;
+        self.nodes[i].pending.insert(id, PendingIo { token, op });
+        let d = self.disk_delay(sync);
+        self.schedule_in(d, Event::Disk { node: i, inc, id });
+        id
+    }
+
+    /// Disk operation `id` of node `i` completes: its effect lands and
+    /// the input reporting it is returned. `None` if the node crashed
+    /// since (the crash settled the operation).
+    pub(crate) fn finish_io(&mut self, i: usize, inc: u64, id: u64) -> Option<Input> {
+        let slot = &mut self.nodes[i];
+        if slot.inc != inc {
+            return None;
+        }
+        let p = slot.pending.remove(&id)?;
+        Some(complete_io(&mut slot.disk, p))
+    }
+
+    /// A durable disk operation of node `i` on `path` landed: count its
+    /// crash point (an unnamed one is recorded) and crash the node if the
+    /// armed crash is due. True if it crashed.
+    fn disk_step(&mut self, i: usize, op: crate::crash::DiskOp, path: &str) -> bool {
+        let closes = op == crate::crash::DiskOp::Write
+            && path.starts_with("warm/")
+            && self.nodes[i].disk.read_path(path).is_some_and(|b| plinth_state::segment::closed(&b).is_some());
+        match crate::crash::Point::of_disk(op, path, closes) {
+            Some(point) => self.reach(i, point),
+            None => {
+                self.points.unknown.insert(format!("{op:?} {path}"));
+                false
+            }
+        }
+    }
+
+    /// Node `i` reached crash point `point` (its effect landed, nobody
+    /// learned of it yet): count it, and crash the node if the armed
+    /// crash is due. True if it crashed.
+    pub(crate) fn reach(&mut self, i: usize, point: crate::crash::Point) -> bool {
+        let Some(arm) = self.points.reach(&self.cfg.crash_at, point) else {
+            return false;
+        };
+        let power = arm.power;
+        self.points.fired += 1;
+        self.note(format!("crash point {point:?} #{}", self.points.counts[&point]));
+        self.crash(i, power);
+        true
+    }
+
+    /// The mover reached crash point `point` (its commit landed): count
+    /// it, and crash the mover if the armed crash is due. True if it did.
+    pub(crate) fn reach_mover(&mut self, point: crate::crash::Point) -> bool {
+        if self.points.reach(&self.cfg.crash_at, point).is_none() {
+            return false;
+        }
+        self.points.fired += 1;
+        self.note(format!("crash point {point:?} #{}", self.points.counts[&point]));
+        self.crash_mover();
+        true
+    }
+
+        /// Kill a node: its machine and connections go. `power`: a power loss
+    /// (operations in flight die, unsynced data may be lost); otherwise
+    /// the process dies alone: the kernel finishes or cancels each
+    /// operation in flight, and everything written stays (unsynced).
+    pub(crate) fn crash(&mut self, i: usize, power: bool) {
+        if !self.node_up(i) {
+            return;
+        }
+        let how = if power { "power loss" } else { "process killed" };
+        self.note(format!("node {} crashes ({how})", i + 1));
+        self.nodes[i].machine = None;
+        self.nodes[i].inc += 1;
+        let owned: Vec<u64> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.owner == End::Node(i))
+            .map(|(c, _)| *c)
+            .collect();
+        for c in owned {
+            self.drop_link(c);
+        }
+        let pending = std::mem::take(&mut self.nodes[i].pending);
+        if power {
+            let tear = self.rng.gen_bool(0.5);
+            let mut rng = ChaCha8Rng::seed_from_u64(self.rng.gen());
+            self.nodes[i].disk.power_loss(&mut rng, tear);
+            // The machine boots again: a new boot id.
+            self.nodes[i].config.boot_id += 1;
+            self.power_losses[i].push(self.now);
+        } else {
+            for (_, p) in pending {
+                if self.rng.gen_bool(0.5) {
+                    complete_io(&mut self.nodes[i].disk, p);
+                }
+            }
+            self.nodes[i].disk.process_crash();
+        }
+        let back = self.rng.gen_range(100..RESTART_MAX_MS) * MS;
+        self.schedule_in(back, Event::Restart { node: i });
+    }
+
+    // ----- network -------------------------------------------------------
+
+    pub(crate) fn net_delay(&mut self, i: usize) -> u64 {
+        let slow = self.nodes.get(i).map(|n| n.slow_ns).unwrap_or(0);
+        self.rng.gen_range(50..600) * 1_000 + slow
+    }
+
+    /// Extra delay between nodes of different DCs.
+    pub(crate) fn wan_delay(&mut self, a: usize, b: usize) -> u64 {
+        if self.node_dc(a) == self.node_dc(b) {
+            0
+        } else {
+            self.rng.gen_range(WAN_MS) * MS
+        }
+    }
+
+    /// True if nodes `a` and `b` cannot talk.
+    pub(crate) fn cut(&self, a: usize, b: usize) -> bool {
+        a != b && self.cuts.contains_key(&pair(a, b))
+    }
+
+    /// Make a connection: returns (link owned by `a`, link owned by `b`).
+    pub(crate) fn new_link(&mut self, a: End, b: End) -> (u64, u64) {
+        let inc_of = |w: &Self, e: End| match e {
+            End::Node(i) | End::Helper(i) => w.nodes[i].inc,
+            End::Client(_) => 0,
+        };
+        let (ia, ib) = (inc_of(self, a), inc_of(self, b));
+        self.next_conn += 2;
+        let (ca, cb) = (self.next_conn - 1, self.next_conn);
+        let link = |owner, inc, peer| Link { owner, inc, peer, open: true, closed_seen: false, next_at: 0 };
+        self.links.insert(ca, link(a, ia, cb));
+        self.links.insert(cb, link(b, ib, ca));
+        (ca, cb)
+    }
+
+    pub(crate) fn set_next_at(&mut self, conn: u64, t: u64) {
+        if let Some(l) = self.links.get_mut(&conn) {
+            l.next_at = l.next_at.max(t);
+        }
+    }
+
+    fn end_node(e: End) -> Option<usize> {
+        match e {
+            End::Node(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Send on `conn` to its peer, in order after earlier sends.
+    pub(crate) fn send(&mut self, conn: u64, data: Vec<u8>) {
+        let Some(link) = self.links.get(&conn) else { return };
+        if !link.open {
+            return;
+        }
+        let (owner, peer) = (link.owner, link.peer);
+        let Some(peer_owner) = self.links.get(&peer).map(|p| p.owner) else { return };
+        let nodes = (Self::end_node(owner), Self::end_node(peer_owner));
+        if let (Some(a), Some(b)) = nodes {
+            if self.cut(a, b) {
+                // A partition breaks the TCP connection rather than
+                // silently losing bytes in the middle of a stream.
+                self.close(conn);
+                return;
+            }
+        }
+        let from = match owner {
+            End::Node(i) | End::Helper(i) => i,
+            End::Client(_) => usize::MAX,
+        };
+        let wan = match nodes {
+            (Some(a), Some(b)) => self.wan_delay(a, b),
+            _ => 0,
+        };
+        let d = self.net_delay(from) + wan;
+        let next_at = self.links.get(&peer).map_or(0, |p| p.next_at);
+        let at = fifo_at(self.now, d, next_at);
+        self.set_next_at(peer, at);
+        self.schedule(at, Event::Net { conn: peer, data: Some(data) });
+    }
+
+    /// Close `conn`: its owner and the peer both learn it.
+    pub(crate) fn close(&mut self, conn: u64) {
+        let Some(link) = self.links.get_mut(&conn) else { return };
+        if !link.open {
+            return;
+        }
+        link.open = false;
+        let peer = link.peer;
+        // After anything still due on this link (e.g. its `Connected`): a
+        // real runtime never reports a close before the connect result.
+        let at = fifo_at(self.now, 0, link.next_at);
+        self.schedule(at, Event::Net { conn, data: None });
+        self.close_peer(peer);
+    }
+
+    fn close_peer(&mut self, peer: u64) {
+        let d = self.rng.gen_range(50..600) * 1_000;
+        let Some(p) = self.links.get_mut(&peer) else { return };
+        if p.open {
+            p.open = false;
+            let at = fifo_at(self.now, d, p.next_at);
+            self.schedule(at, Event::Net { conn: peer, data: None });
+        }
+    }
+
+    /// The owner of `conn` is gone: it needs no notice; the peer gets one.
+    fn drop_link(&mut self, conn: u64) {
+        let Some(link) = self.links.get_mut(&conn) else { return };
+        link.open = false;
+        link.closed_seen = true;
+        let peer = link.peer;
+        self.close_peer(peer);
+    }
+
+    fn on_net(&mut self, conn: u64, data: Option<Vec<u8>>) {
+        let Some(link) = self.links.get_mut(&conn) else { return };
+        if link.closed_seen {
+            return;
+        }
+        let closing = data.is_none();
+        if closing {
+            link.closed_seen = true;
+            link.open = false;
+        }
+        let (owner, inc, peer) = (link.owner, link.inc, link.peer);
+        if closing && self.links.get(&peer).is_some_and(|p| p.closed_seen) {
+            self.links.remove(&conn);
+            self.links.remove(&peer);
+        }
+        match owner {
+            End::Node(i) => {
+                let input = match data {
+                    Some(data) => Input::Received { conn: ConnId(conn), data },
+                    None => Input::Closed { conn: ConnId(conn) },
+                };
+                self.deliver(i, inc, input);
+            }
+            // The helper outlives engine restarts; it ignores links that are
+            // not its current one.
+            End::Helper(i) => self.helper_net(i, conn, data),
+            End::Client(c) => self.client_net(c, conn, data),
+        }
+    }
+
+    // ----- faults --------------------------------------------------------
+
+    /// Nodes crashed or cut off by a partition.
+    pub(crate) fn out_nodes(&self) -> BTreeSet<usize> {
+        let down = (0..self.nodes.len()).filter(|i| !self.node_up(*i));
+        down.chain(self.cut_off.keys().copied()).collect()
+    }
+
+    /// A node of `i`'s DC, other than `i`, that is neither down nor cut
+    /// off (so a second fault there hits the same groups' quorum).
+    fn partner(&mut self, i: usize, out: &BTreeSet<usize>, same_dc: bool) -> Option<usize> {
+        let dc = self.node_dc(i);
+        let free: Vec<usize> =
+            (0..self.nodes.len()).filter(|j| *j != i && !out.contains(j) && (!same_dc || self.node_dc(*j) == dc)).collect();
+        (!free.is_empty()).then(|| free[self.rng.gen_range(0..free.len())])
+    }
+
+    fn inject_fault(&mut self) {
+        if !self.faults_on {
+            return;
+        }
+        let n = self.nodes.len();
+        let out = self.out_nodes();
+        // How many more nodes may go out: up to `max_out` at once, so two
+        // can be down or cut off together (a group may lose its quorum).
+        let room = self.cfg.max_out.saturating_sub(out.len());
+        let i = self.rng.gen_range(0..n);
+        let free = !out.contains(&i);
+        let kind = self.rng.gen_range(0..100);
+        match kind {
+            0..=21 if free && room >= 1 => {
+                let power = self.rng.gen_bool(0.5);
+                self.crash(i, power);
+            }
+            // Two members of one DC crash at the same instant (a shared
+            // power feed, or a kill of both).
+            22..=27 if free && room >= 2 => {
+                if let Some(j) = self.partner(i, &out, true) {
+                    let power = self.rng.gen_bool(0.5);
+                    self.crash(i, power);
+                    self.crash(j, power);
+                }
+            }
+            28..=39 if free && room >= 1 && n > 1 => {
+                let pairs = (0..n).filter(|j| *j != i).map(|j| pair(i, j)).collect();
+                self.partition(pairs, vec![i], format!("node {} isolated", i + 1));
+            }
+            // Two nodes cut off together from the rest (they still talk).
+            40..=44 if free && room >= 2 && n > 2 => {
+                if let Some(j) = self.partner(i, &out, false) {
+                    let pairs = (0..n).filter(|k| *k != i && *k != j).flat_map(|k| [pair(i, k), pair(j, k)]).collect();
+                    self.partition(pairs, vec![i, j], format!("nodes {} and {} cut off from the rest", i + 1, j + 1));
+                }
+            }
+            // One link between two nodes breaks; both still reach the rest.
+            45..=49 if free && room >= 2 && n > 1 => {
+                if let Some(j) = self.partner(i, &out, false) {
+                    self.partition(vec![pair(i, j)], vec![i, j], format!("link between nodes {} and {} cut", i + 1, j + 1));
+                }
+            }
+            50..=69 => {
+                self.note(format!("node {} slow", i + 1));
+                self.nodes[i].slow_ns = self.rng.gen_range(5..60) * MS;
+                let d = self.rng.gen_range(500..4_000) * MS;
+                self.schedule_in(d, Event::Heal(Heal::Slow(i)));
+            }
+            80..=84 if self.node_up(i) => {
+                self.note(format!("node {} disk full", i + 1));
+                self.nodes[i].disk.full = true;
+            }
+            85..=92 => self.crash_mover(),
+            _ => {
+                if let Some(c) = self.helpers[i].conn {
+                    self.note(format!("helper {} reconnects", i + 1));
+                    self.close(c);
+                }
+            }
+        }
+        let next = self.rng.gen_range(100..800) * MS;
+        self.schedule_in(next, Event::Fault);
+    }
+
+    /// Cut `pairs` of nodes apart for a while: their connections break (a
+    /// partition breaks TCP rather than losing bytes mid-stream) and new
+    /// ones fail until the heal.
+    pub(crate) fn partition(&mut self, pairs: Vec<(usize, usize)>, nodes: Vec<usize>, what: String) {
+        self.note(what);
+        for p in &pairs {
+            *self.cuts.entry(*p).or_insert(0) += 1;
+        }
+        for n in &nodes {
+            *self.cut_off.entry(*n).or_insert(0) += 1;
+        }
+        let doomed: Vec<u64> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.open)
+            .filter_map(|(c, l)| {
+                let End::Node(a) = l.owner else { return None };
+                let End::Node(b) = self.links.get(&l.peer)?.owner else { return None };
+                self.cut(a, b).then_some(*c)
+            })
+            .collect();
+        for c in doomed {
+            self.close(c);
+        }
+        let d = self.rng.gen_range(200..3_000) * MS;
+        self.schedule_in(d, Event::Heal(Heal::Partition(pairs, nodes)));
+    }
+
+    /// Take one count off each key of `counts` in `keys`; the keys whose
+    /// count reached zero (they are removed).
+    fn uncount<K: Ord + Copy>(counts: &mut BTreeMap<K, u32>, keys: &[K]) -> Vec<K> {
+        let mut gone = Vec::new();
+        for k in keys {
+            if let std::collections::btree_map::Entry::Occupied(mut e) = counts.entry(*k) {
+                *e.get_mut() -= 1;
+                if *e.get() == 0 {
+                    e.remove();
+                    gone.push(*k);
+                }
+            }
+        }
+        gone
+    }
+
+    fn heal(&mut self, h: Heal) {
+        match h {
+            Heal::Partition(pairs, nodes) => {
+                let healed = Self::uncount(&mut self.cuts, &pairs);
+                Self::uncount(&mut self.cut_off, &nodes);
+                if !healed.is_empty() {
+                    let names: Vec<String> = healed.iter().map(|(a, b)| format!("{}-{}", a + 1, b + 1)).collect();
+                    self.note(format!("links {} heal", names.join(" ")));
+                }
+            }
+            Heal::Slow(i) => self.nodes[i].slow_ns = 0,
+        }
+    }
+
+    fn end_faults(&mut self) {
+        self.note("faults stop".to_string());
+        self.faults_on = false;
+        self.closed = true;
+        self.cuts.clear();
+        self.cut_off.clear();
+        for i in 0..self.nodes.len() {
+            self.nodes[i].slow_ns = 0;
+            self.nodes[i].disk.full = false;
+        }
+        let settle = self.cfg.settle_ms * MS;
+        self.schedule_in(settle, Event::FinalReads);
+    }
+
+    // ----- active-vshard sampling ---------------------------------------
+
+    /// Can node `i` reach a majority of `g`'s voters (itself included)?
+    fn has_quorum(&self, i: usize, g: GroupId) -> bool {
+        let Some(voters) = self.groups.get(&g) else { return false };
+        let reachable = voters.iter().filter(|j| self.node_up(**j) && !self.cut(i, **j)).count();
+        reachable * 2 > voters.len()
+    }
+
+    fn sample(&mut self) {
+        let mut active = Vec::new();
+        for i in 0..self.nodes.len() {
+            let Some(m) = self.nodes[i].machine.as_ref() else { continue };
+            for (g, v) in m.debug_active() {
+                // A leader cut off from its majority may still believe it
+                // leads; it cannot commit or serve linearizable reads, so it
+                // does not count.
+                if self.has_quorum(i, g) {
+                    let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(0));
+                    active.push((NodeId(i as u64 + 1), dc, g, v));
+                }
+            }
+        }
+        active.sort();
+        if active != self.last_active {
+            self.history.active.push(ActiveSample { at_ns: self.now, active: active.clone() });
+            self.last_active = active;
+        }
+        if !self.finished {
+            self.schedule_in(20 * MS, Event::Sample);
+        }
+    }
+
+    /// End the run (the engine's last final read is done).
+    pub fn finish(&mut self) {
+        self.finished = true;
+    }
+
+    /// Leader completeness: an entry a leader reported committed is in
+    /// the log of every leader of a later term. A miss is a lost
+    /// acknowledged write; it is allowed only after two of the group's
+    /// members lost power, the second before the first could have caught
+    /// up (restart plus guard), and a member counted it.
+    /// Checked on node `i` after each input it handled.
+    fn check_leader_completeness(&mut self, i: usize) {
+        let mut lost = Vec::new();
+        {
+            let Some(m) = self.nodes[i].machine.as_ref() else { return };
+            for (g, v) in m.debug_raft() {
+                if v.unguarded > 0 {
+                    self.unguarded.insert(g);
+                }
+                if !v.leader {
+                    continue;
+                }
+                let held = self.committed.get(&g).copied();
+                if let Some(c) = held.filter(|c| v.term > c.leader_term) {
+                    let has = if v.last_index < c.index { Some(0) } else { m.debug_term(g, c.index) };
+                    // None: compacted, so applied and covered by its snapshot.
+                    if has.is_some_and(|t| t != c.term) {
+                        let found = format!(
+                            "t={}ms group {}: leader node {} of term {} lacks committed entry {} (term {}, committed under term {}); its last index {}",
+                            self.now / MS, g.0, i + 1, v.term, c.index, c.term, c.leader_term, v.last_index
+                        );
+                        lost.push((g, found, c.at));
+                        self.committed.remove(&g);
+                        continue;
+                    }
+                }
+                if v.commit > held.map_or(0, |c| c.index) || held.is_some_and(|c| v.term > c.leader_term) {
+                    if let Some(term) = m.debug_term(g, v.commit) {
+                        self.committed.insert(g, Committed { index: v.commit, term, leader_term: v.term, at: self.now });
+                    }
+                }
+            }
+        }
+        for (g, mut found, at) in lost {
+            let losses: Vec<String> = self.groups.get(&g).into_iter().flatten().flat_map(|n| {
+                self.power_losses[*n].iter().filter(|t| **t + 1000 * MS >= at).map(move |t| format!("node {} {:+}ms", n + 1, (*t as i64 - at as i64) / MS as i64))
+            }).collect();
+            found.push_str(&format!("; committed by {}ms; voters' power losses since 1 s before: [{}]", at / MS, losses.join(", ")));
+            if self.double_loss_allowed(g, at) {
+                self.note(format!("allowed loss: {found}"));
+                self.history.allowed_losses.push(found);
+            } else {
+                self.history.lost_commits.push(Violation(found));
+            }
+        }
+    }
+
+    /// Two of `g`'s voters lost power, the second while the first may
+    /// still have been guarded; one of them within a sync period of the
+    /// lost entry's commit at `at` (only an unsynced write may go); and a
+    /// member counted an unguarded vote or an election by every voter.
+    fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
+        let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
+        let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms);
+        let (from, to) = (at.saturating_sub(COMMIT_SEEN_MS * MS), at + (period + SYNC_LATENCY_MS) * MS);
+        let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
+        let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
+        let close = voters.iter().enumerate().any(|(k, a)| {
+            voters[k + 1..].iter().any(|b| {
+                self.power_losses[*a]
+                    .iter()
+                    .any(|ta| self.power_losses[*b].iter().any(|tb| ta.abs_diff(*tb) <= window))
+            })
+        });
+        close && fresh && self.unguarded.contains(&g)
+    }
+}
+
+/// A pair of nodes, lower index first (the key of `World::cuts`).
+pub(crate) fn pair(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+/// Salt of the RNG the per-seed engine settings come from (apart from the
+/// world's, so pinning one setting replays the rest of the seed unchanged).
+const KNOB_SALT: u64 = 0x5EED_C0F1_6000_0001;
+/// This seed's `sync_on_commit`: drawn from the seed, unless `cfg` pins it.
+pub(crate) fn draw_sync(cfg: &SimConfig) -> bool {
+    let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed ^ KNOB_SALT);
+    let sync = rng.gen_bool(0.7);
+    cfg.sync_on_commit.unwrap_or(sync)
+}
+
+/// When data sent now with `delay` arrives, given the link's FIFO floor.
+pub(crate) fn fifo_at(now: u64, delay: u64, next_at: u64) -> u64 {
+    now.saturating_add(delay).max(next_at)
+}
+
+/// Address naming: `n<id>:client`, `n<id>:peer`, `n<id>:control`.
+pub(crate) fn addr(i: usize, kind: &str) -> String {
+    format!("n{}:{kind}", i + 1)
+}
+
+/// Which node and listener an address names.
+pub(crate) fn resolve(a: &str) -> Option<(usize, Listener)> {
+    let rest = a.strip_prefix('n')?;
+    let (id, kind) = rest.split_once(':')?;
+    let id: usize = id.parse().ok()?;
+    let listener = match kind {
+        "client" => Listener::Client,
+        "peer" => Listener::Peer,
+        "control" => Listener::Control,
+        _ => return None,
+    };
+    id.checked_sub(1).map(|i| (i, listener))
+}
+
+/// Home DC of a key among `dcs` DCs (ids from 1).
+pub(crate) fn home_dc(b: Key, dcs: u16) -> DcId {
+    let dcs = u64::from(dcs.max(1));
+    // `% dcs` < 65536, so the conversion cannot fail.
+    DcId(u16::try_from(b.id.saturating_sub(1) % dcs).unwrap_or(0) + 1)
+}
+
+/// DC of node index `i` when every DC has `per_dc` nodes.
+pub(crate) fn dc_of_node(i: usize, per_dc: usize) -> DcId {
+    DcId(u16::try_from(i / per_dc.max(1)).unwrap_or(u16::MAX - 1) + 1)
+}
+
+fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_mib: u64) -> EngineConfig {
+    EngineConfig {
+        node: NodeId(i as u64 + 1),
+        dc,
+        data_dir: format!("/sim/n{}", i + 1),
+        core: None,
+        client_addr: addr(i, "client"),
+        peer_addr: addr(i, "peer"),
+        control_addr: addr(i, "control"),
+        sync_on_commit,
+        periodic_sync_ms: 10,
+        boot_id: 1,
+        memory_mib,
+        tune: tune.clone(),
+        load: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_never_reorders_one_link() {
+        assert_eq!(fifo_at(10, 5, 0), 15);
+        assert_eq!(fifo_at(10, 5, 40), 40);
+        assert_eq!(fifo_at(u64::MAX, 5, 0), u64::MAX);
+    }
+
+    #[test]
+    fn addresses_resolve() {
+        assert_eq!(resolve(&addr(0, "peer")), Some((0, Listener::Peer)));
+        assert_eq!(resolve("n3:client"), Some((2, Listener::Client)));
+        assert_eq!(resolve("n2:control"), Some((1, Listener::Control)));
+        assert_eq!(resolve("n0:peer"), None);
+        assert_eq!(resolve("n1:other"), None);
+        assert_eq!(resolve("x1:peer"), None);
+        assert_eq!(resolve("n1peer"), None);
+    }
+
+    #[test]
+    fn engine_config_names_its_listeners() {
+        let c = engine_config(1, DcId(2), &Tune::default(), true, 1024);
+        assert_eq!(c.node, NodeId(2));
+        assert_eq!(c.dc, DcId(2));
+        assert_eq!(c.peer_addr, "n2:peer");
+        assert!(c.sync_on_commit);
+        assert_eq!((c.memory_mib, c.tune.log_ram_bytes), (1024, Tune::default().log_ram_bytes));
+    }
+
+    #[test]
+    fn sync_is_drawn_per_seed_unless_pinned_and_memory_is_the_configured_budget() {
+        let cfg = |seed, sync, memory| SimConfig { seed, sync_on_commit: sync, memory_mib: memory, ..SimConfig::default() };
+        assert_eq!(SimConfig::default().memory_mib, MEMORY_MIB_MIN, "the sim runs at the floor");
+        let drawn: Vec<bool> = (1..=200).map(|s| draw_sync(&cfg(s, None, MEMORY_MIB_MIN))).collect();
+        assert!(drawn.iter().any(|k| *k) && drawn.iter().any(|k| !k), "both sync modes occur");
+        for (s, sync) in (1..=200).zip(&drawn) {
+            assert_eq!(draw_sync(&cfg(s, Some(!sync), MEMORY_MIB_MIN)), !sync, "a pin wins");
+            assert_eq!(draw_sync(&cfg(s, None, 4096)), *sync, "the budget does not change the draw");
+        }
+        let w = crate::kv::world(cfg(5, Some(false), 2048));
+        assert!(w.nodes.iter().all(|n| !n.config.sync_on_commit && n.config.memory_mib == 2048));
+    }
+
+    #[test]
+    fn a_lost_commit_is_allowed_only_after_close_power_losses_a_member_counted() {
+        let cfg = |sync| SimConfig { seed: 5, sync_on_commit: Some(sync), ..SimConfig::default() };
+        let mut w = crate::kv::world(cfg(false));
+        let g = *w.groups.keys().next().unwrap();
+        let v = w.groups[&g].clone();
+        let window = (RESTART_MAX_MS + w.cfg.tune.lost_tail_grace_ms) * MS;
+        w.unguarded.insert(g);
+        let at = MS;
+        assert!(!w.double_loss_allowed(g, at), "no power loss");
+        w.power_losses[v[0]].push(MS);
+        w.power_losses[v[1]].push(2 * MS + window);
+        assert!(!w.double_loss_allowed(g, at), "the first had caught up");
+        w.power_losses[v[1]].push(MS + window);
+        assert!(w.double_loss_allowed(g, at));
+        assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
+        w.unguarded.clear();
+        assert!(!w.double_loss_allowed(g, at), "no member counted it");
+        let mut s = crate::kv::world(cfg(true));
+        s.unguarded.insert(g);
+        s.power_losses = w.power_losses.clone();
+        assert!(!s.double_loss_allowed(g, at), "sync on commit never loses an acked write");
+    }
+
+    #[test]
+    fn every_dc_serves_every_key_vshard_and_homes_follow_the_directory() {
+        let mut w = two_dc_world();
+        for b in w.keys() {
+            for dc in [DcId(1), DcId(2)] {
+                let g = w.group_in(dc, b).expect("served in every DC");
+                assert_eq!(w.group_dc[&g], dc);
+            }
+        }
+        let b = plinth_kvtest::key(1);
+        assert_eq!(w.home_of(b), DcId(1));
+        w.homes.insert(b, (DcId(2), DirEpoch(1)));
+        assert_eq!(w.home_of(b), DcId(2));
+        assert_eq!(w.group_of_key(b), w.group_in(DcId(2), b));
+    }
+
+    #[test]
+    fn homes_and_node_dcs() {
+        assert_eq!(home_dc(Key::new(0, 1), 2), DcId(1));
+        assert_eq!(home_dc(Key::new(0, 2), 2), DcId(2));
+        assert_eq!(home_dc(Key::new(1, 3), 2), DcId(1));
+        assert_eq!(home_dc(Key::new(0, 7), 1), DcId(1));
+        assert_eq!(home_dc(Key::new(0, 7), 0), DcId(1));
+        assert_eq!(dc_of_node(0, 3), DcId(1));
+        assert_eq!(dc_of_node(2, 3), DcId(1));
+        assert_eq!(dc_of_node(3, 3), DcId(2));
+    }
+
+    #[test]
+    fn two_dc_world_has_disjoint_groups_and_per_dc_maps() {
+        let w = two_dc_world();
+        assert_eq!(w.nodes.len(), 6);
+        assert_eq!(w.groups.len(), 4);
+        for (g, voters) in &w.groups {
+            let dc = w.group_dc[g];
+            assert!(voters.iter().all(|n| w.node_dc(*n) == dc), "group {g:?} spans DCs");
+        }
+        for (dc, map) in &w.maps {
+            assert!(map.values().all(|(g, e)| w.group_dc[g] == *dc && *e == MapEpoch(1)));
+        }
+        for b in w.keys() {
+            let g = w.group_of_key(b).unwrap();
+            assert_eq!(w.group_dc[&g], w.home_of(b));
+        }
+        assert_eq!(w.nodes[4].config.dc, DcId(2));
+    }
+
+    /// A two-DC world (machines are built only when it runs).
+    fn two_dc_world() -> crate::kv::KvWorld {
+        crate::kv::two_dc_world()
+    }
+
+    /// Run `Allocate` on node 0 and return its answer and when it comes.
+    fn allocate(w: &mut crate::kv::KvWorld, file: plinth_core::io::FileId) -> (u64, Result<(), IoError>) {
+        let token = plinth_core::io::Token { tag: 1, group: 0, seq: 7 };
+        w.execute(0, Output::Allocate { token, file, len: 1 << 20 });
+        let (at, input) = complete_next(w);
+        match input {
+            Input::Allocated { token: t, result } if t == token => (at, result),
+            _ => panic!("not an Allocated input"),
+        }
+    }
+
+    /// Pop the next event, a disk completion of node 0, and complete it:
+    /// when it was due and the input it reports.
+    fn complete_next(w: &mut crate::kv::KvWorld) -> (u64, Input) {
+        let Some(Reverse(s)) = w.queue.pop() else { panic!("no completion scheduled") };
+        let Event::Disk { node: 0, inc, id } = s.event else { panic!("not a disk completion: {:?}", s.event) };
+        (s.at, w.finish_io(0, inc, id).expect("still pending"))
+    }
+
+    /// The pending disk events of the queue, in due order: (due, id).
+    fn pending_disk(w: &mut crate::kv::KvWorld) -> Vec<(u64, u64, u64)> {
+        let mut v: Vec<(u64, u64, u64)> = std::mem::take(&mut w.queue)
+            .into_iter()
+            .filter_map(|Reverse(s)| match s.event {
+                Event::Disk { node: 0, inc, id } => Some((s.at, inc, id)),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn token(seq: u64) -> Token {
+        Token { tag: 1, group: 0, seq }
+    }
+
+    /// Effects used to land at submission, so a sync submitted
+    /// after a write always covered it. Now a write lands only when it
+    /// completes, and a sync that completes first does not cover it.
+    #[test]
+    fn a_write_lands_at_completion_and_an_earlier_sync_misses_it() {
+        let mut w = two_dc_world();
+        let (f, _) = w.nodes[0].disk.open("log/a", true).unwrap();
+        w.nodes[0].disk.sync_dir("log").unwrap();
+        w.execute(0, Output::Write { token: token(1), file: f, offset: 0, data: b"abc".to_vec() });
+        assert_eq!(w.nodes[0].disk.read_path("log/a"), Some(vec![]), "nothing lands at submission");
+        w.execute(0, Output::Sync { token: token(2), file: f });
+        let mut due = pending_disk(&mut w);
+        assert_eq!(due.len(), 2);
+        // The sync completes first, then the write.
+        due.sort_by_key(|(_, _, id)| std::cmp::Reverse(*id));
+        let results: Vec<Input> = due.iter().map(|(_, inc, id)| w.finish_io(0, *inc, *id).unwrap()).collect();
+        assert!(matches!(results[0], Input::Synced { result: Ok(()), .. }));
+        assert!(matches!(results[1], Input::Written { result: Ok(()), .. }));
+        assert_eq!(w.nodes[0].disk.read_path("log/a"), Some(b"abc".to_vec()), "readable once landed");
+        let mut lost = false;
+        for seed in 0..32 {
+            let mut d = w.nodes[0].disk.clone();
+            d.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+            lost |= d.read_path("log/a") == Some(vec![]);
+        }
+        assert!(lost, "the write was not covered by the sync that finished before it");
+    }
+
+    /// Periodic mode's syncfs covers the writes landed before it was
+    /// issued, in every file, once it lands; not a write landing while it
+    /// runs, and nothing while it is still in flight (a power cut then).
+    #[test]
+    fn a_syncfs_covers_what_landed_before_its_issue_once_it_lands() {
+        // (syncfs lands before the power cut, file, survives in all seeds)
+        let cases = [(true, "log/1/a", true), (true, "log/2/b", false), (false, "log/1/a", false)];
+        for (lands, path, always) in cases {
+            let mut survived = 0;
+            for seed in 0..32 {
+                let mut w = two_dc_world();
+                let (a, _) = w.nodes[0].disk.open("log/1/a", true).unwrap();
+                let (b, _) = w.nodes[0].disk.open("log/2/b", true).unwrap();
+                w.nodes[0].disk.sync_dir("log/1").unwrap();
+                w.nodes[0].disk.sync_dir("log/2").unwrap();
+                w.execute(0, Output::Write { token: token(1), file: a, offset: 0, data: b"a".to_vec() });
+                complete_next(&mut w);
+                w.execute(0, Output::SyncFs { token: token(2) });
+                // Lands while the syncfs runs.
+                w.execute(0, Output::Write { token: token(3), file: b, offset: 0, data: b"b".to_vec() });
+                // Submitted first, the syncfs has the lower id.
+                let due = pending_disk(&mut w);
+                assert_eq!(due.len(), 2);
+                let inc = due[0].1;
+                let syncfs = due.iter().map(|d| d.2).min().unwrap();
+                let write = due.iter().map(|d| d.2).max().unwrap();
+                w.finish_io(0, inc, write).unwrap();
+                if lands {
+                    assert!(matches!(w.finish_io(0, inc, syncfs), Some(Input::Synced { result: Ok(()), .. })));
+                }
+                w.nodes[0].disk.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+                survived += usize::from(w.nodes[0].disk.read_path(path).is_some_and(|d| !d.is_empty()));
+            }
+            if always {
+                assert_eq!(survived, 32, "{path}: a write landed before the syncfs's issue was lost after it landed");
+            } else {
+                assert!(survived < 32, "{path} (syncfs landed: {lands}): durable without a syncfs covering it");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_op_keeps_its_file_after_the_id_closes_and_renames_land_late() {
+        let mut w = two_dc_world();
+        let (f, _) = w.nodes[0].disk.open("d/x", true).unwrap();
+        w.execute(0, Output::Write { token: token(1), file: f, offset: 0, data: b"z".to_vec() });
+        w.execute(0, Output::CloseFile { file: f });
+        let (_, input) = complete_next(&mut w);
+        assert!(matches!(input, Input::Written { result: Ok(()), .. }), "{input:?}");
+        assert_eq!(w.nodes[0].disk.read_path("d/x"), Some(b"z".to_vec()));
+        w.execute(0, Output::Rename { token: token(2), from: "d/x".into(), to: "d/y".into() });
+        assert!(w.nodes[0].disk.read_path("d/x").is_some(), "not renamed before completion");
+        let (_, input) = complete_next(&mut w);
+        assert!(matches!(input, Input::Done { result: Ok(()), .. }));
+        assert!(w.nodes[0].disk.read_path("d/y").is_some());
+        // An id that names nothing fails at completion, without effect.
+        w.execute(0, Output::Read { token: token(3), file: f, offset: 0, len: 4 });
+        let (_, input) = complete_next(&mut w);
+        assert!(matches!(input, Input::Read { result: Err(IoError::Os(_)), .. }), "{input:?}");
+    }
+
+    #[test]
+    fn a_crash_settles_operations_in_flight() {
+        // A power loss drops them; a killed process leaves some landed.
+        let mut landed = 0;
+        for seed in 0..32 {
+            for power in [true, false] {
+                let mut w = crate::kv::world(SimConfig { seed, ..SimConfig::default() });
+                w.start_node(0);
+                let (f, _) = w.nodes[0].disk.open("log/b", true).unwrap();
+                w.nodes[0].disk.sync_dir("log").unwrap();
+                w.execute(0, Output::Write { token: token(1), file: f, offset: 0, data: b"q".to_vec() });
+                let (inc, id) = (w.nodes[0].inc, w.next_io);
+                w.crash(0, power);
+                assert!(w.nodes[0].pending.is_empty());
+                assert_eq!(w.finish_io(0, inc, id), None, "a stale completion does nothing");
+                let got = w.nodes[0].disk.read_path("log/b");
+                if power {
+                    assert_eq!(got, Some(vec![]), "nothing in flight survives a power loss");
+                } else {
+                    landed += usize::from(got == Some(b"q".to_vec()));
+                }
+            }
+        }
+        assert!(landed > 0 && landed < 32, "a kill finishes some operations in flight, not all");
+    }
+
+    #[test]
+    fn partitions_cut_pairs_and_heal_by_count() {
+        let mut w = two_dc_world();
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+        }
+        w.partition(vec![pair(0, 1), pair(0, 2)], vec![0], "node 1 isolated".into());
+        w.partition(vec![pair(1, 0)], vec![0, 1], "link 1-2".into());
+        assert!(w.cut(0, 1) && w.cut(1, 0) && w.cut(2, 0) && !w.cut(1, 2) && !w.cut(0, 0));
+        assert_eq!(w.out_nodes(), [0, 1].into_iter().collect(), "node 3 is not out: it only lost node 1");
+        w.heal(Heal::Partition(vec![pair(0, 1), pair(0, 2)], vec![0]));
+        assert!(w.cut(0, 1), "still cut by the second partition");
+        assert!(!w.cut(0, 2));
+        assert_eq!(w.out_nodes(), [0, 1].into_iter().collect());
+        w.heal(Heal::Partition(vec![pair(0, 1)], vec![0, 1]));
+        assert!(w.cuts.is_empty());
+        assert!(w.out_nodes().is_empty());
+    }
+
+    #[test]
+    fn faults_keep_at_most_max_out_nodes_out_and_reach_two() {
+        for max_out in [1usize, 2] {
+            let mut w = crate::kv::world(SimConfig { seed: 3, max_out, ..SimConfig::default() });
+            for i in 0..w.nodes.len() {
+                w.start_node(i);
+            }
+            w.faults_on = true;
+            let mut most = 0;
+            for _ in 0..3_000 {
+                w.inject_fault();
+                most = most.max(w.out_nodes().len());
+                assert!(most <= max_out, "{most} nodes out with max_out {max_out}");
+                // Heal and restart now and then, so faults keep coming.
+                if w.rng.gen_bool(0.3) {
+                    w.cuts.clear();
+                    w.cut_off.clear();
+                    for i in 0..w.nodes.len() {
+                        if !w.node_up(i) {
+                            w.start_node(i);
+                        }
+                    }
+                }
+            }
+            assert_eq!(most, max_out, "max_out {max_out} is reached");
+        }
+    }
+
+    #[test]
+    fn allocate_answers_after_a_disk_delay_and_changes_nothing() {
+        let mut w = two_dc_world();
+        let (f, _) = w.nodes[0].disk.open("log/a", true).unwrap();
+        w.nodes[0].disk.write(f, 0, b"abc").unwrap();
+        let (at, result) = allocate(&mut w, f);
+        assert_eq!(result, Ok(()));
+        assert!(at > w.now, "answered after a delay");
+        assert_eq!(w.nodes[0].disk.read(f, 0, 100).unwrap(), b"abc");
+        // An unknown or closed file is an error, not a panic.
+        let (_, unknown) = allocate(&mut w, plinth_core::io::FileId(999));
+        assert!(unknown.is_err());
+        w.nodes[0].disk.close(f);
+        let (_, closed) = allocate(&mut w, f);
+        assert!(closed.is_err());
+    }
+
+    #[test]
+    fn allocate_sometimes_fails_while_faults_run() {
+        let mut w = two_dc_world();
+        let (f, _) = w.nodes[0].disk.open("log/a", true).unwrap();
+        w.nodes[0].disk.write(f, 0, b"abc").unwrap();
+        w.faults_on = true;
+        let results: Vec<_> = (0..400).map(|_| allocate(&mut w, f).1).collect();
+        assert!(results.contains(&Err(IoError::Os(EOPNOTSUPP))), "some fail");
+        assert!(results.contains(&Ok(())), "most succeed");
+        assert_eq!(w.nodes[0].disk.read(f, 0, 100).unwrap(), b"abc", "failures change nothing");
+        w.faults_on = false;
+        assert!((0..100).all(|_| allocate(&mut w, f).1.is_ok()), "no injected failures without faults");
+    }
+
+    #[test]
+    fn wan_delay_only_between_dcs() {
+        let mut w = two_dc_world();
+        for _ in 0..50 {
+            assert_eq!(w.wan_delay(0, 2), 0);
+            let d = w.wan_delay(1, 4);
+            assert!((WAN_MS.start * MS..WAN_MS.end * MS).contains(&d), "{d}");
+        }
+    }
+
+    #[test]
+    fn scheduled_orders_by_time_then_seq() {
+        let a = Scheduled { at: 1, seq: 2, event: Event::Sample };
+        let b = Scheduled { at: 1, seq: 3, event: Event::Sample };
+        let c = Scheduled { at: 0, seq: 9, event: Event::Sample };
+        assert!(a < b && c < a);
+    }
+}

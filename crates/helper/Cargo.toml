@@ -1,0 +1,33 @@
+[package]
+name = "plinth-helper"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Per-engine helper process (etcd, S3, snapshot merge, moves, DC promotion, archive) and the admin CLI library (the binaries are the engine's)."
+
+[dependencies]
+plinth-core.workspace = true
+plinth-wire.workspace = true
+plinth-state.workspace = true
+plinth-directory.workspace = true
+tokio.workspace = true
+etcd-client.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+crc32c.workspace = true
+clap.workspace = true
+toml.workspace = true
+serde.workspace = true
+
+[features]
+# Internals for the tests of engine crates: not a stable API.
+testkit = []
+
+[dev-dependencies]
+plinth-kvtest.workspace = true
+proptest.workspace = true
+
+[lints.rust]
+# `cargo fuzz` builds with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

@@ -1,0 +1,1773 @@
+//! The fake helper of each simulated node, the simulated S3 and etcd map,
+//! bootstrap admin steps, and the simulated shard mover.
+//!
+//! The mover moves vshards between groups of one DC and key homes between
+//! DCs (the steps of `plinth-helper`'s `Mover` and
+//! `HomeMover`, with the map or directory entry as the commit point), and
+//! sometimes aborts a move on purpose. Group members change too: a voter
+//! is removed and later added back (`ChangeMembers`).
+//!
+//! It speaks the real control protocol (`ToEngine`/`FromEngine` frames) so
+//! the engine cannot tell it from the real helper. Like the real helper it
+//! gives every engine the maps and group members of every DC, so outboxes
+//! can deliver across DCs. It copies every uploaded snapshot and warm
+//! segment to the group's other voters, as keepers' helpers download them
+//! in production, and builds blocks with the real builder.
+
+use plinth_core::engine::EngineFiles;
+use crate::world::{addr, End, Event, World, SimEngine, SimMachine};
+use plinth_core::engine::BlockDone;
+use plinth_core::cmd::{KeyMerge, CarriedRun, ObjectRef, PagesFreed, RunFile, RunRef};
+use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
+use plinth_core::io::{Input, Listener};
+use plinth_core::limits::CLIENT_FRAME_MAX;
+use crate::crash::Point;
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
+use plinth_core::cold::FileId;
+use plinth_wire::{frame_into, FrameReader};
+use rand::Rng;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A built key: head region offset and length, sealed page bytes, pages freed per file.
+type BuiltKey = (u64, u64, u64, Vec<(FileId, u64)>);
+
+const MS: u64 = 1_000_000;
+/// How long one move step may take before the mover is treated as crashed.
+const STEP_TIMEOUT: u64 = 20_000 * MS;
+/// Share of moves the mover aborts on purpose at the commit point.
+const ABORT_SHARE: f64 = 0.2;
+/// Share of vshard moves that move live (the rest freeze first).
+const LIVE_SHARE: f64 = 0.75;
+/// At most this many member changes per run.
+const MAX_MEMBER_CHANGES: u32 = 3;
+/// A voter that still leads this long into its removal is asked to hand
+/// leadership over (an engine may refuse to remove its leader).
+const TRANSFER_AFTER: u64 = 2_000 * MS;
+
+/// One node's fake helper.
+pub(crate) struct HelperState {
+    /// Current control connection (helper side).
+    pub conn: Option<u64>,
+    frames: FrameReader,
+    /// The engine said hello on `conn`.
+    pub ready: bool,
+    /// Raft role per group from the last status.
+    pub roles: BTreeMap<GroupId, Role>,
+    /// The last full status per group, for failure reports.
+    pub status: BTreeMap<GroupId, GroupStatus>,
+}
+
+impl Default for HelperState {
+    fn default() -> Self {
+        Self {
+            conn: None,
+            frames: FrameReader::new(CLIENT_FRAME_MAX),
+            ready: false,
+            roles: BTreeMap::new(),
+            status: BTreeMap::new(),
+        }
+    }
+}
+
+/// An admin step sent until a member reports it done.
+pub(crate) struct AdminTask {
+    admin: Admin,
+    nodes: Vec<usize>,
+    /// Every node must report it (group creation), not just one (leader steps).
+    every_node: bool,
+    /// Part of cluster bootstrap (group creation, first activation).
+    bootstrap: bool,
+    done_nodes: BTreeSet<usize>,
+    done: bool,
+    /// Last refusal noted (trace aid: each new error text is noted once).
+    last_err: Option<String>,
+}
+
+/// Stage of the simulated move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Live vshard moves (item 38): the base, copied while served...
+    Base,
+    UploadBase,
+    ImportBase,
+    Freeze,
+    /// ...then, frozen, only what changed since the base.
+    Delta,
+    UploadDelta,
+    ImportDelta,
+    Export,
+    Upload,
+    Import,
+    Swap,
+    Activate,
+    Release,
+    Unfreeze,
+    DropImport,
+}
+
+/// The move in progress: a vshard between two groups of one DC, or a
+/// key's home between two DCs.
+pub(crate) struct SimMove {
+    unit: MoveUnit,
+    /// The DC the unit leaves (a vshard stays in it).
+    src_dc: DcId,
+    /// The DC the unit goes to (`src_dc` for a vshard).
+    dst_dc: DcId,
+    from: GroupId,
+    to: GroupId,
+    /// The map entry's epoch (vshard) or directory entry's epoch (key)
+    /// when the move started.
+    epoch: u64,
+    stage: Stage,
+    object: Option<ObjectRef>,
+    /// A live vshard move's uploaded base (its delta is against it).
+    base: Option<ObjectRef>,
+    /// When the source froze (item 38: the pause runs to the activation).
+    frozen_at: Option<u64>,
+    /// A live vshard move (base, freeze, delta); otherwise frozen first
+    /// and exported whole (every key move, some vshard moves).
+    live: bool,
+    stage_started: u64,
+    task: Option<usize>,
+}
+
+/// Where a move stands, from the map (vshard) or directory (key) alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Commit {
+    /// Still at the source at the old epoch: not committed.
+    Before,
+    /// Swapped to the target: committed.
+    Moved,
+    /// Swapped back to the source at the next epoch: aborted.
+    Aborted,
+    /// Anything else (another move changed it).
+    Unknown,
+}
+
+/// A member change in progress: one voter is removed, then added back.
+pub(crate) struct MemberChange {
+    group: GroupId,
+    /// The voter removed (node index).
+    victim: usize,
+    /// The voters before the change (restored at the end).
+    full: Vec<usize>,
+    stage: MemberStage,
+    stage_started: u64,
+    task: Option<usize>,
+}
+
+/// Steps of a member change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberStage {
+    /// `ChangeMembers` without the victim.
+    Remove,
+    /// The group runs without it until this time.
+    Hold(u64),
+    /// `JoinGroup` on the victim (it may have kept the group's state).
+    Join,
+    /// `ChangeMembers` with every voter again.
+    AddBack,
+}
+
+/// Node ids of node indexes.
+fn node_ids(nodes: &[usize]) -> Vec<NodeId> {
+    nodes.iter().map(|n| NodeId(*n as u64 + 1)).collect()
+}
+
+/// What every key of one reindex job is built with.
+#[derive(Clone, Copy)]
+pub(crate) struct Job<'a> {
+    group: GroupId,
+    limits: BlockLimits,
+    /// Gens of the group's block files to empty (`IndexRuns::drain`).
+    drain: &'a [LogIndex],
+}
+
+/// Path of a run's file under a data directory.
+fn run_path(run: &RunRef) -> String {
+    match &run.file {
+        RunFile::Warm { group, seg } => format!("warm/{}/{:020}.seg", group.0, seg.0),
+        RunFile::Merged(o) => o.key.clone(),
+        RunFile::Carried(c) => c.file.key.clone(),
+    }
+}
+
+/// S3 key of an uploaded object (`<dc>/<group>/<kind>/<index:020>`).
+pub(crate) fn object_key<E: SimEngine>(dc: DcId, group: GroupId, object: &Uploaded, map_epoch: u64) -> String {
+    match object {
+        Uploaded::Snapshot { index } => format!("{}/{}/snap/{:020}", dc.0, group.0, index.0),
+        Uploaded::Warm { index } => format!("{}/{}/warm/{:020}", dc.0, group.0, index.0),
+        Uploaded::Export { unit } => export_key::<E>(dc, *unit, map_epoch),
+        Uploaded::Side { index, time } => format!("{}{:020}", side_prefix(dc, group, *index), time.0),
+    }
+}
+
+/// S3 key prefix of the side part of the snapshot at `index`.
+pub(crate) fn side_prefix(dc: DcId, group: GroupId, index: LogIndex) -> String {
+    format!("{}/{}/sec/{:020}-", dc.0, group.0, index.0)
+}
+
+/// S3 key of an export (`move/<unit>/<epoch>`). Each DC has its
+/// own S3 in production; the sim keeps all of them in one map, so the key
+/// starts with a `dc<id>:` bucket name (vshard ids repeat per DC).
+pub(crate) fn export_key<E: SimEngine>(dc: DcId, unit: MoveUnit, epoch: u64) -> String {
+    format!("{}{epoch}", export_prefix::<E>(dc, unit))
+}
+
+/// A key export's prefix names the key by its kind's letter where the
+/// engine has one (`u4`), else by the kind's number (`k7.4`).
+fn export_prefix<E: SimEngine>(dc: DcId, unit: MoveUnit) -> String {
+    match unit {
+        MoveUnit::VShard(v) => format!("dc{}:move/v{}/", dc.0, v.0),
+        MoveUnit::Key(b) => match E::kind_letter(b.kind) {
+            Some(letter) => format!("dc{}:move/{letter}{}/", dc.0, b.id),
+            None => format!("dc{}:move/k{}.{}/", dc.0, b.kind, b.id),
+        },
+    }
+}
+
+impl<M: SimMachine, E: SimEngine> World<M, E> {
+    // ----- control connection -------------------------------------------
+
+    pub(crate) fn helper_connect(&mut self, i: usize) {
+        if self.helpers[i].conn.is_some() || !self.node_up(i) {
+            return;
+        }
+        let (h, e) = self.new_link(End::Helper(i), End::Node(i));
+        let at = self.now + self.net_delay(i);
+        self.input_at(i, at, Input::Accepted { conn: plinth_core::io::ConnId(e), listener: Listener::Control });
+        self.set_next_at(h, at);
+        self.set_next_at(e, at);
+        let state = &mut self.helpers[i];
+        state.conn = Some(h);
+        state.frames = FrameReader::new(CLIENT_FRAME_MAX);
+        state.ready = false;
+    }
+
+    pub(crate) fn helper_net(&mut self, i: usize, conn: u64, data: Option<Vec<u8>>) {
+        if self.helpers[i].conn != Some(conn) {
+            return;
+        }
+        let Some(data) = data else {
+            self.helpers[i].conn = None;
+            self.helpers[i].ready = false;
+            let d = self.rng.gen_range(10..60) * MS;
+            self.schedule_in(d, Event::HelperConnect { node: i });
+            return;
+        };
+        self.helpers[i].frames.push(&data);
+        loop {
+            // Decoded before handling: the payload borrows the reader.
+            let next = self.helpers[i].frames.next_payload().map(|p| p.map(plinth_wire::from_bytes::<FromEngine>));
+            match next {
+                Ok(Some(decoded)) => match decoded {
+                    Ok(msg) => self.on_from_engine(i, msg),
+                    Err(e) => {
+                        self.note(format!("helper {}: bad frame from engine: {e:?}", i + 1));
+                        self.close(conn);
+                        return;
+                    }
+                },
+                Ok(None) => return,
+                Err(e) => {
+                    self.note(format!("helper {}: frame error {e:?}", i + 1));
+                    self.close(conn);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn helper_send(&mut self, i: usize, msg: &ToEngine) {
+        let Some(conn) = self.helpers[i].conn else { return };
+        let mut bytes = Vec::new();
+        frame_into(&plinth_wire::to_bytes(msg), &mut bytes);
+        self.send(conn, bytes);
+    }
+
+    fn on_from_engine(&mut self, i: usize, msg: FromEngine) {
+        match msg {
+            FromEngine::Hello { .. } => {
+                self.helpers[i].ready = true;
+                let dcs: Vec<DcId> = self.maps.keys().copied().collect();
+                for dc in dcs {
+                    let map = self.map_message(dc);
+                    self.helper_send(i, &map);
+                }
+                let members: Vec<ToEngine> = self
+                    .groups
+                    .iter()
+                    .map(|(g, voters)| ToEngine::Members {
+                        dc: self.group_dc.get(g).copied().unwrap_or(DcId(1)),
+                        group: *g,
+                        voters: voters.iter().map(|n| NodeId(*n as u64 + 1)).collect(),
+                    })
+                    .collect();
+                for m in &members {
+                    self.helper_send(i, m);
+                }
+                for j in 0..self.nodes.len() {
+                    let m = ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr: addr(j, "peer") };
+                    self.helper_send(i, &m);
+                }
+            }
+            FromEngine::Upload { group, object, path, len, crc } => self.on_upload(i, group, object, &path, len, crc),
+            FromEngine::Fetch { request, group, object, key } => self.on_fetch(i, request, group, &object, key),
+            FromEngine::Status(list) => {
+                for s in list.iter().filter(|s| s.role == Role::Leader) {
+                    self.collect(i, s);
+                }
+                for s in &list {
+                    self.prune_snapshots(i, s);
+                }
+                self.helpers[i].roles = list.iter().map(|s| (s.group, s.role)).collect();
+                self.helpers[i].status = list.into_iter().map(|s| (s.group, s)).collect();
+            }
+            FromEngine::AdminDone { admin, result } => match result {
+                Ok(()) => {
+                    // Applied; nobody learns it if the node crashes here.
+                    if self.reach(i, Point::of_admin(&admin)) {
+                        return;
+                    }
+                    if matches!(admin, Admin::IndexMerge { .. }) {
+                        self.blocks.swaps += 1;
+                    }
+                    self.admin_done(i, &admin);
+                }
+                Err(e) => {
+                    // As the real helper: a refused merge never applies, so
+                    // its file is no state's; one whose outcome is not known
+                    // may still apply through the next leader and stays.
+                    if let (Admin::IndexMerge { group, merged, .. }, AdminError::Refused(_)) = (&admin, &e) {
+                        self.drop_orphan(i, *group, &merged.key);
+                    }
+                    let why = match e {
+                        AdminError::Refused(why) => why,
+                        AdminError::Unknown(why) => format!("outcome not known: {why}"),
+                    };
+                    self.admin_refused(i, &admin, why);
+                }
+            },
+            FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
+        }
+    }
+
+    /// The real helper's reindex job (`jobs::reindex`), at once and with the
+    /// same builder: build every key's block (or carry its runs:
+    /// `carry`) into one block file named by `gen`, store it in S3 and then
+    /// on every voter, and ask the leader to swap the keys built (failed
+    /// ones left out). The engine repeats the request until a reindex
+    /// applies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_index_runs(
+        &mut self,
+        i: usize,
+        group: GroupId,
+        gen: LogIndex,
+        limits: BlockLimits,
+        drain: &[LogIndex],
+        jobs: Vec<(Key, Vec<RunRef>)>,
+        carry: &[Key],
+    ) {
+        let mut out = Vec::new();
+        let mut keys = Vec::new();
+        let job = Job { group, limits, drain };
+        for (key, runs) in &jobs {
+            let at = out.len();
+            if carry.binary_search(key).is_ok() {
+                match self.carry_key(i, runs, &mut out) {
+                    Ok(carried) => {
+                        self.blocks.carried += 1;
+                        let (offset, len, sealed, freed) = (0, 0, 0, Vec::new());
+                        keys.push(KeyMerge { key: *key, replaces: runs.clone(), offset, len, sealed, freed, carried });
+                    }
+                    Err(e) => {
+                        out.truncate(at);
+                        self.note(format!("helper {}: carry of {key:?} in {group:?}: {e}", i + 1));
+                    }
+                }
+                continue;
+            }
+            match self.build_key(i, job, runs, &mut out) {
+                Ok((offset, len, sealed, freed)) => {
+                    // Every freed file is the group's (the builder counts no other).
+                    let freed = freed.into_iter().map(|(id, bytes)| PagesFreed { gen: id.gen, crc: id.crc, len: id.len, bytes }).collect();
+                    keys.push(KeyMerge { key: *key, replaces: runs.clone(), offset, len, sealed, freed, carried: Vec::new() });
+                }
+                Err(e) => {
+                    // A failed build may have written part of its block.
+                    out.truncate(at);
+                    self.note(format!("helper {}: reindex of {key:?} in {group:?}: {e}", i + 1));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return;
+        }
+        E::Files::finish_file(&mut out);
+        let id = FileId::of(group, gen, &out);
+        let merged = ObjectRef { key: id.key(), len: id.len, crc: id.crc };
+        // Uploaded before it is published, as the real helper does.
+        self.s3.insert(id.key(), out.clone());
+        let mut holders = self.groups.get(&group).cloned().unwrap_or_default();
+        holders.push(i);
+        for h in holders {
+            self.install(h, &id.key(), out.clone());
+        }
+        self.blocks.jobs += 1;
+        if self.reach(i, Point::BlockWrite) {
+            return;
+        }
+        self.helper_send(i, &ToEngine::Admin(Admin::IndexMerge { group, merged, keys }));
+    }
+
+    /// The real helper's GC (`jobs::Collector`, its keepers and
+    /// `jobs::archive`), at once, for a group node `i` leads: remove the
+    /// block files its state lists as dead (when the status carries the
+    /// list), and the warm segments below its
+    /// floor whose S3 copy matches (never one in `keep_warm`, nor the
+    /// newest), from every voter. S3 keeps everything, so a read that
+    /// started before the removal fetches the file from it. Production
+    /// keepers follow the floor lowered to `keep_warm`; here every voter
+    /// follows the leader's own rule, which removes at least as much.
+    fn collect(&mut self, i: usize, s: &GroupStatus) {
+        let dead: Vec<String> = s.dead_blocks.iter().flatten().filter(|k| FileId::parse(k).is_some_and(|id| id.group == s.group)).cloned().collect();
+        let mut paths = Vec::new();
+        let dir = format!("warm/{}", s.group.0);
+        // A loading state's floor means nothing yet.
+        let listed = if s.loading { Vec::new() } else { self.nodes[i].disk.list(&dir).unwrap_or_default() };
+        let segs: Vec<(LogIndex, String)> = listed
+            .into_iter()
+            .filter_map(|name| Some((LogIndex(name.strip_suffix(".seg")?.parse().ok()?), format!("{dir}/{name}"))))
+            .collect();
+        let newest = segs.iter().map(|(seg, _)| *seg).max();
+        for (seg, path) in segs {
+            let covered = s.warm_floor.is_none_or(|f| seg < f);
+            if !covered || Some(seg) == newest || s.keep_warm.contains(&seg) {
+                continue;
+            }
+            let archived = self.s3_key(&path).and_then(|k| self.s3.get(&k));
+            if archived.is_some() && archived == self.nodes[i].disk.read_path(&path).as_ref() {
+                paths.push(path);
+            }
+        }
+        let mut holders = self.groups.get(&s.group).cloned().unwrap_or_default();
+        holders.push(i);
+        holders.sort_unstable();
+        holders.dedup();
+        for path in &dead {
+            let mut removed = false;
+            for &j in &holders {
+                let gone = self.drop_file(j, path);
+                removed |= gone;
+                if gone && self.reach(j, Point::GcDelete) {
+                    return;
+                }
+            }
+            if removed {
+                self.blocks.freed += 1;
+            }
+        }
+        for path in &paths {
+            for &j in &holders {
+                if self.drop_file(j, path) && self.reach(j, Point::GcDelete) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Remove a reindex file whose merge node `i`'s engine refused from
+    /// every node it was installed on (S3 keeps it).
+    fn drop_orphan(&mut self, i: usize, group: GroupId, key: &str) {
+        let mut holders = self.groups.get(&group).cloned().unwrap_or_default();
+        holders.push(i);
+        holders.sort_unstable();
+        holders.dedup();
+        for j in holders {
+            self.drop_file(j, key);
+        }
+    }
+
+    /// Remove `path` from node `j`'s disk durably, count it and tell the
+    /// engine (it drops a cached read handle). A file already gone is
+    /// fine: the state lists a dead file for an hour. True if it was there.
+    fn drop_file(&mut self, j: usize, path: &str) -> bool {
+        let removed = self.remove_file(j, path);
+        if removed {
+            self.blocks.dropped += 1;
+        }
+        removed
+    }
+
+    /// Remove `path` from node `j`'s disk durably and tell its engine.
+    fn remove_file(&mut self, j: usize, path: &str) -> bool {
+        if !self.nodes[j].disk.remove_durable(path) {
+            return false;
+        }
+        self.helper_send(j, &ToEngine::FileChanged { path: path.to_string() });
+        true
+    }
+
+    /// As the real helper's `jobs::prune_snapshots`: remove node `i`'s
+    /// snapshot files of `s.group` below the newest base or whole delta
+    /// the log is trimmed past (S3 keeps them). Deltas newest first, then
+    /// bases, so what is left at any point still restores. Not while the
+    /// engine loads (it reads its chain). Returns how many went.
+    pub(crate) fn prune_snapshots(&mut self, i: usize, s: &GroupStatus) -> usize {
+        let Some(limit) = s.first_index.0.checked_sub(1) else { return 0 };
+        if s.loading {
+            return 0;
+        }
+        let dir = format!("snap/{}", s.group.0);
+        let mut files: Vec<(LogIndex, bool, String)> = self.nodes[i]
+            .disk
+            .list(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| {
+                let (stem, base) = match name.strip_suffix(".base") {
+                    Some(stem) => (stem, true),
+                    None => (name.strip_suffix(".snap")?, false),
+                };
+                Some((LogIndex(stem.parse().ok()?), base, format!("{dir}/{name}")))
+            })
+            .collect();
+        files.sort();
+        let disk = &self.nodes[i].disk;
+        let whole = |path: &str| disk.read_path(path).is_some_and(|b| plinth_state::snapfile::since(&mut b.as_slice()).is_ok_and(|x| x == LogIndex(0)));
+        let start = files.iter().rev().filter(|(x, ..)| x.0 <= limit).find(|(_, base, path)| *base || whole(path)).map(|(x, ..)| *x);
+        let Some(start) = start else { return 0 };
+        let below = |base: bool| files.iter().rev().filter(move |(x, b, _)| *x < start && *b == base).map(|(.., p)| p.clone());
+        let dead: Vec<String> = below(false).chain(below(true)).collect();
+        let mut removed = 0;
+        for path in &dead {
+            if self.remove_file(i, path) {
+                removed += 1;
+                if self.reach(i, Point::SnapshotPrune) {
+                    break;
+                }
+            }
+        }
+        removed
+    }
+
+    /// The real helper's carry (`jobs::carry_key`): each of `runs` after
+    /// the record it names, into `out`, as they are, read from node `i`'s
+    /// files (else S3).
+    fn carry_key(&self, i: usize, runs: &[RunRef], out: &mut Vec<u8>) -> Result<Vec<CarriedRun>, String> {
+        let read = |path: &str, offset: u64, len: u64| self.file_range(i, path, offset, len).ok_or_else(|| format!("{path} not readable"));
+        let mut carried = Vec::with_capacity(runs.len());
+        for r in runs {
+            let run = read(&run_path(r), r.offset, r.len)?;
+            let record = match E::Files::run_record(r, &run)? {
+                Some(n) => {
+                    let (path, offset, len) = E::Files::need_range(&n);
+                    Some(read(path, offset, len)?)
+                }
+                None => None,
+            };
+            carried.push(E::Files::carry_run(&run, record.as_deref(), out)?);
+        }
+        Ok(carried)
+    }
+
+    /// One key's block, built into `out` from node `i`'s files (else S3):
+    /// its old block (its first run, if in a block file) and slice runs,
+    /// then what the builder asks for, round by round; a carried run's
+    /// record is read from its copy (`EngineFiles::carried_record`). Returns the head
+    /// region's offset and length, the sealed page bytes and the old pages
+    /// freed per file (`BlockDone`).
+    fn build_key(&self, i: usize, job: Job<'_>, runs: &[RunRef], out: &mut Vec<u8>) -> Result<BuiltKey, String> {
+        let read = |path: &str, offset: u64, len: u64| self.file_range(i, path, offset, len).ok_or_else(|| format!("{path} not readable"));
+        let old = match runs.first().map(|r| (&r.file, r)) {
+            Some((RunFile::Merged(o), r)) => Some((FileId::parse(&o.key).ok_or("not a block file")?, r.offset, read(&o.key, r.offset, r.len)?)),
+            _ => None,
+        };
+        let slices = runs.get(usize::from(old.is_some())..).unwrap_or_default();
+        let inputs = slices.iter().map(|r| read(&run_path(r), r.offset, r.len)).collect::<Result<Vec<_>, _>>()?;
+        let old = old.as_ref().map(|(file, at, region)| E::Files::old_block(*file, *at, region));
+        let input = E::Files::input(job.group, old, &inputs, job.drain, job.limits);
+        let copies: BTreeMap<<E::Files as EngineFiles>::Need, <E::Files as EngineFiles>::Need> = slices.iter().filter_map(E::Files::carried_record).collect();
+        let mut got = BTreeMap::new();
+        loop {
+            match E::Files::built(E::Files::build(&input, &got, out)?) {
+                Ok(BlockDone { offset, len, sealed, freed }) => return Ok((offset, len, sealed, freed)),
+                Err(needs) => {
+                    let before = got.len();
+                    for n in needs {
+                        if let std::collections::btree_map::Entry::Vacant(slot) = got.entry(n) {
+                            let (path, offset, len) = E::Files::need_range(copies.get(slot.key()).unwrap_or(slot.key()));
+                            let bytes = read(path, offset, len)?;
+                            slot.insert(bytes);
+                        }
+                    }
+                    if got.len() == before {
+                        return Err("the builder asked again for what it was given".into());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bytes of a warm segment or block file (by path) from node `i`'s
+    /// disk, else from S3.
+    fn file_range(&self, i: usize, path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
+        let file = self.nodes[i].disk.read_path(path).or_else(|| self.s3.get(&self.s3_key(path)?).cloned())?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        file.get(start..end).map(<[u8]>::to_vec)
+    }
+
+    /// The S3 key of a file under a data directory: a block file's path is
+    /// its key; a warm segment is under its group's DC.
+    fn s3_key(&self, path: &str) -> Option<String> {
+        if FileId::parse(path).is_some() {
+            return Some(path.to_string());
+        }
+        let (group, name) = path.strip_prefix("warm/")?.split_once('/')?;
+        let group = GroupId(group.parse().ok()?);
+        let seg = LogIndex(name.strip_suffix(".seg")?.parse().ok()?);
+        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
+        Some(object_key::<E>(dc, group, &Uploaded::Warm { index: seg }, 0))
+    }
+
+    /// Put a file on node `j`'s disk as the real helper does (a new file
+    /// renamed over the name) and tell its engine (`FileChanged`), which
+    /// drops a cached read handle of the old file. A notice that finds no
+    /// helper connection is covered by the engine dropping every handle
+    /// when its helper connects.
+    fn install(&mut self, j: usize, path: &str, bytes: Vec<u8>) {
+        self.nodes[j].disk.put_durable(path, bytes);
+        self.helper_send(j, &ToEngine::FileChanged { path: path.to_string() });
+    }
+
+    fn on_upload(&mut self, i: usize, group: GroupId, object: Uploaded, path: &str, len: u64, crc: u32) {
+        let Some(bytes) = self.nodes[i].disk.read_path(path) else {
+            self.note(format!("helper {}: upload of missing file {path}", i + 1));
+            return;
+        };
+        if bytes.len() as u64 != len || crc32c::crc32c(&bytes) != crc {
+            // The real helper refuses to upload a file that does not match
+            // what the engine reported; it is never marked verified.
+            self.note(format!("helper {}: upload {path} does not match its len/crc", i + 1));
+            return;
+        }
+        // As the real helper: an open or partial segment (a crashed
+        // leader's) is never uploaded.
+        if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&bytes).is_none() {
+            self.note(format!("helper {}: upload of {path} refused: not a closed segment", i + 1));
+            return;
+        }
+        let dc = self.node_dc(i);
+        // The mover names an export after the epoch it moves from: the
+        // map entry's (vshard) or the directory entry's (key).
+        let epoch = match object {
+            Uploaded::Export { unit: MoveUnit::VShard(v) } => self.maps.get(&dc).and_then(|m| m.get(&v)).map(|(_, e)| e.0).unwrap_or(0),
+            Uploaded::Export { unit: MoveUnit::Key(b) } => self.homes.get(&b).map_or(0, |h| h.1 .0),
+            _ => 0,
+        };
+        let mut key = object_key::<E>(dc, group, &object, epoch);
+        if let Uploaded::Export { unit: MoveUnit::VShard(_) } = object {
+            // A live move uploads a base and a delta at one epoch: each
+            // under its own key (the mover tells them apart by key).
+            key = format!("{key}-{crc:08x}");
+        }
+        // Segments and snapshots are create-only: an existing object must be
+        // identical (exports may be rewritten by a retried export).
+        let create_only = !matches!(object, Uploaded::Export { .. });
+        match self.s3.get(&key) {
+            Some(old) if create_only && *old != bytes => {
+                self.note(format!("helper {}: ALARM: {key} exists with other contents; {path} not uploaded", i + 1));
+                return;
+            }
+            Some(_) if create_only => {}
+            _ => {
+                self.s3.insert(key, bytes.clone());
+            }
+        }
+        if self.reach(i, Point::S3Upload) {
+            return;
+        }
+        if !matches!(object, Uploaded::Export { .. }) {
+            let voters = self.groups.get(&group).cloned().unwrap_or_default();
+            for j in voters.into_iter().filter(|j| *j != i) {
+                self.install(j, path, bytes.clone());
+            }
+        }
+        if self.reach(i, Point::S3Verify) {
+            return;
+        }
+        self.helper_send(i, &ToEngine::Verified { group, object, dc });
+    }
+
+    fn on_fetch(&mut self, i: usize, request: u64, group: GroupId, object: &Uploaded, exact: Option<ObjectRef>) {
+        if let (Uploaded::Snapshot { index }, None) = (object, &exact) {
+            let (result, covers) = match self.base_at(group, *index) {
+                Ok((at, bytes)) => {
+                    let path = format!("fetch/{request}");
+                    self.nodes[i].disk.put_durable(&path, bytes);
+                    (Ok(path), Some(at))
+                }
+                Err(e) => (Err(e), None),
+            };
+            if result.is_ok() && self.reach(i, Point::MergeFetch) {
+                return;
+            }
+            self.note(format!("helper {}: fetch {request} of {group:?} base from {index:?}: {covers:?} {result:?}", i + 1));
+            self.helper_send(i, &ToEngine::Fetched { request, result, covers });
+            return;
+        }
+        if let Uploaded::Side { index, .. } = object {
+            // As the real helper: the part at exactly `index`, or an empty
+            // file when none is stored (deleted: older than 8 days).
+            let prefix = side_prefix(self.group_dc.get(&group).copied().unwrap_or(DcId(1)), group, *index);
+            let bytes = self.s3.range(prefix.clone()..).next().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v.clone());
+            self.note(format!("helper {}: fetch {request} of {group:?} side part {index:?}: {}", i + 1, if bytes.is_some() { "ok" } else { "none" }));
+            let path = format!("fetch/{request}");
+            self.nodes[i].disk.put_durable(&path, bytes.unwrap_or_default());
+            self.helper_send(i, &ToEngine::Fetched { request, result: Ok(path), covers: None });
+            return;
+        }
+        let key = match object {
+            // The engine names the export it imports.
+            _ if exact.is_some() => exact.map(|o| o.key),
+            Uploaded::Export { unit } => {
+                let prefix = export_prefix::<E>(self.node_dc(i), *unit);
+                self.s3
+                    .range(prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&prefix))
+                    .filter_map(|(k, _)| k[prefix.len()..].parse::<u64>().ok().map(|e| (e, k.clone())))
+                    .max()
+                    .map(|(_, k)| k)
+            }
+            other => Some(object_key::<E>(self.group_dc.get(&group).copied().unwrap_or(DcId(1)), group, other, 0)),
+        };
+        let result = match key.and_then(|k| self.s3.get(&k).cloned()) {
+            Some(bytes) => {
+                let path = format!("fetch/{request}");
+                self.nodes[i].disk.put_durable(&path, bytes);
+                Ok(path)
+            }
+            None => Err("not found in S3".to_string()),
+        };
+        self.note(format!("helper {}: fetch {request} of {group:?} {object:?}: {}", i + 1, if result.is_ok() { "ok" } else { "missing" }));
+        self.helper_send(i, &ToEngine::Fetched { request, result, covers: None });
+    }
+
+    /// A whole snapshot (a base) of `group`, as the real helper's
+    /// `jobs::fetch_base` serves it: ending at the first snapshot index S at
+    /// or after `needed`, the group's deltas in S3 from its first (which
+    /// holds every key) up to S, merged; with S. The sim keeps no bases.
+    /// Never a lone delta (it holds only the keys changed since the
+    /// snapshot before, sim seed 4302100), never one ending below `needed`:
+    /// "not yet" if no snapshot reaches it (the engine asks again).
+    pub(crate) fn base_at(&self, group: GroupId, needed: LogIndex) -> Result<(LogIndex, Vec<u8>), String> {
+        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
+        let key = |index| object_key::<E>(dc, group, &Uploaded::Snapshot { index }, 0);
+        let (first, from, end) = (key(LogIndex(0)), key(needed), key(LogIndex(u64::MAX)));
+        let Some(last) = self.s3.range(from..=end).next().map(|(k, _)| k.clone()) else {
+            return Err(format!("not yet: no snapshot at or after {}", needed.0));
+        };
+        let index = last.rsplit('/').next().and_then(|n| n.parse().ok()).map_or(needed, LogIndex);
+        let mut files = self.s3.range(first..=last).map(|(_, v)| v.as_slice());
+        let Some(mut base) = files.next() else { return Err(format!("no snapshot at {}", index.0)) };
+        let mut deltas: Vec<&[u8]> = files.collect();
+        let mut readers: Vec<&mut dyn std::io::Read> = deltas.iter_mut().map(|d| d as &mut dyn std::io::Read).collect();
+        let mut out = Vec::new();
+        plinth_state::snapfile::merge(&mut base, &mut readers, &mut out).map_err(|e| format!("merge up to {}: {e}", index.0))?;
+        Ok((index, out))
+    }
+
+    /// One DC's map, for every engine of every DC.
+    pub(crate) fn map_message(&self, dc: DcId) -> ToEngine {
+        let entries: Vec<_> = self.maps.get(&dc).map(|m| m.iter().map(|(v, (g, e))| (*v, *g, *e)).collect()).unwrap_or_default();
+        let epoch = entries.iter().map(|(_, _, e)| *e).max().unwrap_or_default();
+        ToEngine::Map { dc, epoch, entries }
+    }
+
+    fn broadcast_map(&mut self, dc: DcId) {
+        let msg = self.map_message(dc);
+        self.broadcast(&msg);
+    }
+
+    /// Send `msg` to every engine whose helper is connected.
+    fn broadcast(&mut self, msg: &ToEngine) {
+        for i in 0..self.nodes.len() {
+            if self.helpers[i].ready {
+                self.helper_send(i, msg);
+            }
+        }
+    }
+
+    /// Tell every engine the voters of `g` (after a member change).
+    fn broadcast_members(&mut self, g: GroupId) {
+        let voters = node_ids(&self.groups.get(&g).cloned().unwrap_or_default());
+        let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(1));
+        self.broadcast(&ToEngine::Members { dc, group: g, voters });
+    }
+
+    // ----- admin steps ----------------------------------------------------
+
+    fn add_task(&mut self, admin: Admin, nodes: Vec<usize>, every_node: bool, bootstrap: bool) -> usize {
+        self.tasks.push(AdminTask { admin, nodes, every_node, bootstrap, done_nodes: BTreeSet::new(), done: false, last_err: None });
+        self.tasks.len() - 1
+    }
+
+    fn activation_done(&self) -> bool {
+        self.activation_added && self.tasks.iter().filter(|t| t.bootstrap).all(|t| t.done)
+    }
+
+    fn task_done(&self, t: usize) -> bool {
+        self.tasks.get(t).is_some_and(|t| t.done)
+    }
+
+    /// Note a refusal of an unfinished step once per distinct error text.
+    fn admin_refused(&mut self, i: usize, admin: &Admin, e: String) {
+        let mut notes = Vec::new();
+        for t in self.tasks.iter_mut().filter(|t| !t.done && t.admin == *admin && t.nodes.contains(&i)) {
+            if t.last_err.as_deref() != Some(e.as_str()) {
+                notes.push(format!("helper {}: {:?} refused: {}", i + 1, admin, e));
+                t.last_err = Some(e.clone());
+            }
+        }
+        for n in notes {
+            self.note(n);
+        }
+    }
+
+    fn admin_done(&mut self, i: usize, admin: &Admin) {
+        for t in self.tasks.iter_mut().filter(|t| !t.done && t.admin == *admin && t.nodes.contains(&i)) {
+            t.done_nodes.insert(i);
+            t.done = !t.every_node || t.nodes.iter().all(|n| t.done_nodes.contains(n));
+        }
+    }
+
+    /// Resend every unfinished step; drive bootstrap and moves.
+    pub(crate) fn admin_tick(&mut self) {
+        if self.tasks.is_empty() {
+            self.add_bootstrap_tasks();
+        }
+        if self.bootstrap_groups_done() && !self.activation_added {
+            self.activation_added = true;
+            // First assignment of a vshard: Activate at epoch 1 without an
+            // Import, in every DC.
+            let entries: Vec<_> = self.maps.values().flat_map(|m| m.iter().map(|(v, (g, _))| (*v, *g))).collect();
+            for (v, g) in entries {
+                let nodes = self.groups.get(&g).cloned().unwrap_or_default();
+                self.add_task(Admin::Activate { group: g, unit: MoveUnit::VShard(v), epoch: 1 }, nodes, false, true);
+            }
+        }
+        let mut sends = Vec::new();
+        for t in self.tasks.iter().filter(|t| !t.done) {
+            for n in t.nodes.iter().filter(|n| !t.done_nodes.contains(n)) {
+                sends.push((*n, ToEngine::Admin(t.admin.clone())));
+            }
+        }
+        for (n, m) in sends {
+            if self.helpers[n].ready {
+                self.helper_send(n, &m);
+            }
+        }
+        self.drive_move();
+        self.drive_members();
+        if !self.finished {
+            self.schedule_in(300 * MS, Event::AdminTick);
+        }
+    }
+
+    fn add_bootstrap_tasks(&mut self) {
+        let groups: Vec<_> = self.groups.iter().map(|(g, v)| (*g, v.clone())).collect();
+        for (g, voters) in groups {
+            let ids = voters.iter().map(|n| NodeId(*n as u64 + 1)).collect();
+            self.add_task(Admin::CreateGroup { group: g, voters: ids, learners: vec![] }, voters, true, true);
+        }
+    }
+
+    fn bootstrap_groups_done(&self) -> bool {
+        self.tasks.iter().filter(|t| matches!(t.admin, Admin::CreateGroup { .. })).all(|t| t.done)
+    }
+
+    /// True once every bootstrap step is done (clients may start earlier and retry).
+    pub(crate) fn bootstrapped(&self) -> bool {
+        self.activation_done()
+    }
+
+    // ----- the simulated mover --------------------------------------------
+
+    fn maybe_start_move(&mut self) {
+        let eligible = self.cfg.moves && self.faults_on_or_workload() && self.moves_done < self.cfg.max_moves && self.bootstrapped();
+        if !eligible || !self.rng.gen_bool(0.2) {
+            return;
+        }
+        let dcs: Vec<DcId> = self.maps.keys().copied().collect();
+        let vshard_ok = dcs.iter().any(|dc| self.group_dc.values().filter(|d| *d == dc).count() >= 2);
+        let home_ok = dcs.len() >= 2;
+        match (vshard_ok, home_ok) {
+            (true, true) if self.rng.gen_bool(0.5) => self.start_home_move(),
+            (true, _) => self.start_vshard_move(),
+            (false, true) => self.start_home_move(),
+            (false, false) => {}
+        }
+    }
+
+    /// Move a random vshard of a random DC to another group of that DC.
+    fn start_vshard_move(&mut self) {
+        let dcs: Vec<DcId> = self.maps.keys().copied().collect();
+        if dcs.is_empty() {
+            return;
+        }
+        let dc = dcs[self.rng.gen_range(0..dcs.len())];
+        let vs: Vec<_> = self.maps.get(&dc).map(|m| m.iter().map(|(v, (g, e))| (*v, *g, *e)).collect()).unwrap_or_default();
+        if vs.is_empty() {
+            return;
+        }
+        let (v, from, e) = vs[self.rng.gen_range(0..vs.len())];
+        // Shard moves stay inside one DC.
+        let others: Vec<GroupId> = self.group_dc.iter().filter(|(g, d)| **d == dc && **g != from).map(|(g, _)| *g).collect();
+        if others.is_empty() {
+            return;
+        }
+        let to = others[self.rng.gen_range(0..others.len())];
+        // Most vshards move live (item 38); some frozen, as an operator's
+        // `Export` request moves one (crash points need both paths).
+        let live = self.rng.gen_bool(LIVE_SHARE);
+        let how = if live { "live" } else { "frozen" };
+        self.note(format!("move DC{} v{} from group {} to {} at epoch {} ({how})", dc.0, v.0, from.0, to.0, e.0));
+        self.begin_move(MoveUnit::VShard(v), (dc, dc), (from, to), e.0, live);
+    }
+
+    /// Move a random key's home to another DC (`HomeMover`): from the group
+    /// serving its vshard in its home DC to the one serving it there. As
+    /// the application does: only an idle key (rule 2: no write
+    /// to or from it in flight, not in a quiet window), and from now until
+    /// the window after the move ends, no write to or from it starts
+    /// (rule 1: `home_quiet`).
+    fn start_home_move(&mut self) {
+        let keys: Vec<Key> = self.keys().into_iter().filter(|b| E::key_idle(self, *b)).collect();
+        if keys.is_empty() {
+            return;
+        }
+        let b = keys[self.rng.gen_range(0..keys.len())];
+        let Some((src_dc, epoch)) = self.homes.get(&b).copied() else { return };
+        let others: Vec<DcId> = self.maps.keys().copied().filter(|d| *d != src_dc).collect();
+        if others.is_empty() {
+            return;
+        }
+        let dst_dc = others[self.rng.gen_range(0..others.len())];
+        let (Some(from), Some(to)) = (self.group_in(src_dc, b), self.group_in(dst_dc, b)) else { return };
+        self.note(format!(
+            "home move of {b:?} from DC{} group {} to DC{} group {} at epoch {}",
+            src_dc.0, from.0, dst_dc.0, to.0, epoch.0
+        ));
+        self.begin_move(MoveUnit::Key(b), (src_dc, dst_dc), (from, to), epoch.0, false);
+    }
+
+    fn begin_move(&mut self, unit: MoveUnit, (src_dc, dst_dc): (DcId, DcId), (from, to): (GroupId, GroupId), epoch: u64, live: bool) {
+        let now = self.now;
+        // Only a vshard moves live (item 38); a key's home as before.
+        let live = live && matches!(unit, MoveUnit::VShard(_));
+        let stage = if live { Stage::Base } else { Stage::Freeze };
+        self.moving = Some(SimMove {
+            unit,
+            src_dc,
+            dst_dc,
+            from,
+            to,
+            epoch,
+            stage,
+            object: None,
+            base: None,
+            frozen_at: None,
+            live,
+            stage_started: now,
+            task: None,
+        });
+    }
+
+    /// A live export of the move's vshard uploaded at this epoch, other
+    /// than `not` (the base, when looking for the delta).
+    fn uploaded_live(&self, dc: DcId, unit: MoveUnit, epoch: u64, not: Option<&ObjectRef>) -> Option<ObjectRef> {
+        let prefix = format!("{}-", export_key::<E>(dc, unit, epoch));
+        self.s3
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .find(|(k, _)| not.is_none_or(|o| o.key != **k))
+            .map(|(k, bytes)| ObjectRef { key: k.clone(), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) })
+    }
+
+    fn faults_on_or_workload(&self) -> bool {
+        self.faults_on || self.workload_in_flight()
+    }
+
+    /// Enter `stage`. The previous step's task stops being resent: it is
+    /// either done or abandoned by a crashed mover (a resent stale `Freeze`
+    /// would freeze the vshard again after an abort).
+    fn set_stage(&mut self, stage: Stage) {
+        let now = self.now;
+        let Some(m) = self.moving.as_mut() else { return };
+        if let Some(t) = m.task.take() {
+            if let Some(task) = self.tasks.get_mut(t) {
+                task.done = true;
+            }
+        }
+        m.stage = stage;
+        m.stage_started = now;
+    }
+
+    /// Run the current admin step of the move; returns true when it is done.
+    fn move_step(&mut self, admin: Admin, group: GroupId) -> bool {
+        let Some(m) = self.moving.as_ref() else { return false };
+        match m.task {
+            Some(t) => self.task_done(t),
+            None => {
+                let nodes = self.groups.get(&group).cloned().unwrap_or_default();
+                let t = self.add_task(admin, nodes, false, false);
+                if let Some(m) = self.moving.as_mut() {
+                    m.task = Some(t);
+                }
+                false
+            }
+        }
+    }
+
+    fn drive_move(&mut self) {
+        let Some(m) = self.moving.as_ref() else {
+            self.maybe_start_move();
+            return;
+        };
+        let (unit, src_dc, dst_dc, from, to, epoch, stage, started) =
+            (m.unit, m.src_dc, m.dst_dc, m.from, m.to, m.epoch, m.stage, m.stage_started);
+        if self.now.saturating_sub(started) > STEP_TIMEOUT {
+            self.crash_mover();
+            return;
+        }
+        let base = self.moving.as_ref().and_then(|m| m.base.clone());
+        match stage {
+            Stage::Base => {
+                if self.move_step(Admin::ExportLive { group: from, unit, base: None }, from) {
+                    self.set_stage(Stage::UploadBase);
+                }
+            }
+            Stage::UploadBase => {
+                if let Some(o) = self.uploaded_live(src_dc, unit, epoch, None) {
+                    if let Some(m) = self.moving.as_mut() {
+                        m.base = Some(o);
+                    }
+                    self.set_stage(Stage::ImportBase);
+                }
+            }
+            Stage::ImportBase => {
+                let Some(object) = base else { return self.set_stage(Stage::UploadBase) };
+                if self.move_step(Admin::Import { group: to, unit, object }, to) {
+                    self.set_stage(Stage::Freeze);
+                }
+            }
+            Stage::Freeze => {
+                if self.move_step(Admin::Freeze { group: from, unit, epoch: epoch + 1 }, from) {
+                    let now = self.now;
+                    if let Some(m) = self.moving.as_mut() {
+                        m.frozen_at = Some(now);
+                    }
+                    let live = self.moving.as_ref().is_some_and(|m| m.live);
+                    self.set_stage(if live { Stage::Delta } else { Stage::Export });
+                }
+            }
+            Stage::Delta => {
+                if self.move_step(Admin::ExportLive { group: from, unit, base: base.clone() }, from) {
+                    self.set_stage(Stage::UploadDelta);
+                }
+            }
+            Stage::UploadDelta => {
+                if let Some(o) = self.uploaded_live(src_dc, unit, epoch, base.as_ref()) {
+                    if let Some(m) = self.moving.as_mut() {
+                        m.object = Some(o);
+                    }
+                    self.set_stage(Stage::ImportDelta);
+                }
+            }
+            Stage::ImportDelta => {
+                let Some(object) = self.moving.as_ref().and_then(|m| m.object.clone()) else {
+                    return self.set_stage(Stage::UploadDelta);
+                };
+                if self.move_step(Admin::ImportDelta { group: to, unit, object, epoch: epoch + 1 }, to) {
+                    self.set_stage(Stage::Swap);
+                }
+            }
+            Stage::Export => {
+                if self.move_step(Admin::Export { group: from, unit }, from) {
+                    self.set_stage(Stage::Upload);
+                }
+            }
+            Stage::Upload => {
+                // One S3 holds every DC's objects here, so the target DC
+                // reads the export (and the key's files) where the source
+                // put them; `HomeMover` copies them between DCs first.
+                // A vshard's export is keyed by its CRC too (`on_upload`).
+                let key = export_key::<E>(src_dc, unit, epoch);
+                let found = match unit {
+                    MoveUnit::VShard(_) => self.uploaded_live(src_dc, unit, epoch, None),
+                    MoveUnit::Key(_) => self.s3.get(&key).map(|bytes| ObjectRef { key, len: bytes.len() as u64, crc: crc32c::crc32c(bytes) }),
+                };
+                if let Some(object) = found {
+                    if let Some(m) = self.moving.as_mut() {
+                        m.object = Some(object);
+                    }
+                    self.set_stage(Stage::Import);
+                }
+            }
+            Stage::Import => {
+                let Some(object) = self.moving.as_ref().and_then(|m| m.object.clone()) else {
+                    self.set_stage(Stage::Upload);
+                    return;
+                };
+                if self.move_step(Admin::Import { group: to, unit, object }, to) {
+                    self.set_stage(Stage::Swap);
+                }
+            }
+            Stage::Swap => {
+                if self.rng.gen_bool(ABORT_SHARE) {
+                    self.note(format!("mover aborts the move of {unit:?}"));
+                    self.abort_swap();
+                    return;
+                }
+                if self.commit_state() != Commit::Before {
+                    self.crash_mover();
+                    return;
+                }
+                // The commit point: one compare-and-swap of the map or the
+                // directory entry.
+                match unit {
+                    MoveUnit::VShard(v) => {
+                        self.maps.entry(src_dc).or_default().insert(v, (to, MapEpoch(epoch + 1)));
+                        self.note(format!("map DC{} v{} -> group {} epoch {}", src_dc.0, v.0, to.0, epoch + 1));
+                        self.broadcast_map(src_dc);
+                    }
+                    MoveUnit::Key(b) => {
+                        self.homes.insert(b, (dst_dc, DirEpoch(epoch + 1)));
+                        self.note(format!("directory {b:?} -> DC{} epoch {}", dst_dc.0, epoch + 1));
+                    }
+                }
+                if self.reach_mover(Point::of_swap(unit)) {
+                    return;
+                }
+                self.set_stage(Stage::Activate);
+            }
+            Stage::Activate => {
+                if self.move_step(Admin::Activate { group: to, unit, epoch: epoch + 1 }, to) {
+                    if let Some(at) = self.moving.as_ref().and_then(|m| m.frozen_at) {
+                        let ms = self.now.saturating_sub(at) / MS;
+                        self.note(format!("move of {unit:?} paused {ms} ms (frozen to active)"));
+                        self.move_pause_max_ms = self.move_pause_max_ms.max(ms);
+                    }
+                    self.set_stage(Stage::Release);
+                }
+            }
+            Stage::Release => {
+                if self.move_step(Admin::Release { group: from, unit, home: dst_dc, epoch: epoch + 1 }, from) {
+                    self.finish_move();
+                }
+            }
+            Stage::Unfreeze => {
+                if self.move_step(Admin::Unfreeze { group: from, unit, epoch: epoch + 1 }, from) {
+                    self.set_stage(Stage::DropImport);
+                }
+            }
+            Stage::DropImport => {
+                if self.move_step(Admin::DropImport { group: to, unit, epoch: epoch + 1 }, to) {
+                    self.finish_move();
+                }
+            }
+        }
+    }
+
+    /// Where the move stands, from the map or directory alone.
+    fn commit_state(&self) -> Commit {
+        let Some(m) = self.moving.as_ref() else { return Commit::Unknown };
+        let (e, next) = (m.epoch, m.epoch + 1);
+        match m.unit {
+            MoveUnit::VShard(v) => match self.maps.get(&m.src_dc).and_then(|x| x.get(&v)).copied() {
+                Some((g, MapEpoch(x))) if g == m.from && x == e => Commit::Before,
+                Some((g, MapEpoch(x))) if g == m.to && x == next => Commit::Moved,
+                Some((g, MapEpoch(x))) if g == m.from && x == next => Commit::Aborted,
+                _ => Commit::Unknown,
+            },
+            MoveUnit::Key(b) => match self.homes.get(&b).copied() {
+                Some((dc, DirEpoch(x))) if dc == m.src_dc && x == e => Commit::Before,
+                Some((dc, DirEpoch(x))) if dc == m.dst_dc && x == next => Commit::Moved,
+                Some((dc, DirEpoch(x))) if dc == m.src_dc && x == next => Commit::Aborted,
+                _ => Commit::Unknown,
+            },
+        }
+    }
+
+    /// The abort swap: the unit stays at the source at the next epoch
+    /// (the source unfreezes, the target drops its import).
+    fn abort_swap(&mut self) {
+        let Some(m) = self.moving.as_ref() else { return };
+        let (unit, dc, from, next) = (m.unit, m.src_dc, m.from, m.epoch + 1);
+        match unit {
+            MoveUnit::VShard(v) => {
+                self.maps.entry(dc).or_default().insert(v, (from, MapEpoch(next)));
+                self.note(format!("map DC{} v{} abort swap to group {} epoch {next}", dc.0, v.0, from.0));
+                self.broadcast_map(dc);
+            }
+            MoveUnit::Key(b) => {
+                self.homes.insert(b, (dc, DirEpoch(next)));
+                self.note(format!("directory {b:?} abort swap to DC{} epoch {next}", dc.0));
+            }
+        }
+        self.set_stage(Stage::Unfreeze);
+    }
+
+    fn finish_move(&mut self) {
+        if let Some(m) = self.moving.take() {
+            self.note(format!("move of {:?} finished", m.unit));
+            self.start_quiet_window(m.unit);
+        }
+        self.moves_done += 1;
+    }
+
+    /// A home move of `unit` ended (moved, aborted or left): its key stays
+    /// quiet for `HOME_MOVE_GRACE_MS` more (rule 1).
+    fn start_quiet_window(&mut self, unit: MoveUnit) {
+        let now = self.now;
+        self.quiet_until.retain(|_, until| *until > now);
+        if let MoveUnit::Key(b) = unit {
+            self.quiet_until.insert(b, now + crate::world::HOME_MOVE_GRACE_MS * MS);
+        }
+    }
+
+    /// True while key `b` is in a home move's quiet window (rule 1).
+    pub fn home_quiet(&self, b: Key) -> bool {
+        self.moving.as_ref().is_some_and(|m| m.unit == MoveUnit::Key(b)) || self.quiet_until.get(&b).is_some_and(|until| self.now < *until)
+    }
+
+    /// The mover dies; a new one resolves the move from the map or
+    /// directory alone: still (A, e) -> abort by swapping to
+    /// (A, e+1); (B, e+1) -> finish; (A, e+1) -> the abort swap already
+    /// happened.
+    pub(crate) fn crash_mover(&mut self) {
+        let Some(m) = self.moving.as_ref() else { return };
+        let (unit, stage) = (m.unit, m.stage);
+        self.note(format!("mover crashes during {stage:?} of {unit:?}"));
+        match self.commit_state() {
+            Commit::Before => self.abort_swap(),
+            Commit::Moved => self.set_stage(Stage::Activate),
+            Commit::Aborted => self.set_stage(Stage::Unfreeze),
+            Commit::Unknown => {
+                self.note(format!("move of {unit:?} left in an unknown map or directory state"));
+                self.set_stage(Stage::Freeze);
+                self.moving = None;
+                self.start_quiet_window(unit);
+            }
+        }
+    }
+
+    // ----- member changes ---------------------------------------------------
+
+    fn maybe_change_members(&mut self) {
+        let eligible = self.cfg.members
+            && self.faults_on_or_workload()
+            && self.member_changes_done < MAX_MEMBER_CHANGES
+            && self.bootstrapped();
+        if !eligible || !self.rng.gen_bool(0.1) {
+            return;
+        }
+        let groups: Vec<(GroupId, Vec<usize>)> = self.groups.iter().filter(|(_, v)| v.len() >= 3).map(|(g, v)| (*g, v.clone())).collect();
+        if groups.is_empty() {
+            return;
+        }
+        let (group, full) = groups[self.rng.gen_range(0..groups.len())].clone();
+        let victim = full[self.rng.gen_range(0..full.len())];
+        self.note(format!("member change: group {} removes node {} for a while", group.0, victim + 1));
+        let now = self.now;
+        self.member_change = Some(MemberChange { group, victim, full, stage: MemberStage::Remove, stage_started: now, task: None });
+    }
+
+    fn set_member_stage(&mut self, stage: MemberStage) {
+        let now = self.now;
+        let Some(mc) = self.member_change.as_mut() else { return };
+        if let Some(t) = mc.task.take() {
+            if let Some(task) = self.tasks.get_mut(t) {
+                task.done = true;
+            }
+        }
+        mc.stage = stage;
+        mc.stage_started = now;
+    }
+
+    /// Run the current admin step of the member change on `nodes`; true
+    /// when one of them reported it done.
+    fn member_step(&mut self, admin: Admin, nodes: Vec<usize>) -> bool {
+        let Some(mc) = self.member_change.as_ref() else { return false };
+        match mc.task {
+            Some(t) => self.task_done(t),
+            None => {
+                let t = self.add_task(admin, nodes, false, false);
+                if let Some(mc) = self.member_change.as_mut() {
+                    mc.task = Some(t);
+                }
+                false
+            }
+        }
+    }
+
+    /// Drive the member change: remove the victim (the leader proposes;
+    /// `World::groups` follows once it is done), hold, join it again, add
+    /// it back. A victim that keeps leading is asked to hand over.
+    fn drive_members(&mut self) {
+        let Some(mc) = self.member_change.as_ref() else {
+            self.maybe_change_members();
+            return;
+        };
+        let (g, victim, full, stage, started) = (mc.group, mc.victim, mc.full.clone(), mc.stage, mc.stage_started);
+        let without: Vec<usize> = full.iter().copied().filter(|n| *n != victim).collect();
+        match stage {
+            MemberStage::Remove => {
+                let admin = Admin::ChangeMembers { group: g, voters: node_ids(&without), learners: vec![] };
+                if self.member_step(admin, full.clone()) {
+                    self.groups.insert(g, without);
+                    self.broadcast_members(g);
+                    self.note(format!("group {} runs without node {}", g.0, victim + 1));
+                    let until = self.now + self.rng.gen_range(2_000..8_000) * MS;
+                    self.set_member_stage(MemberStage::Hold(until));
+                } else if self.now.saturating_sub(started) > TRANSFER_AFTER && self.helpers[victim].roles.get(&g) == Some(&Role::Leader) {
+                    let to = node_ids(&without)[self.rng.gen_range(0..without.len())];
+                    self.helper_send(victim, &ToEngine::Admin(Admin::TransferLeader { group: g, to }));
+                }
+            }
+            MemberStage::Hold(until) => {
+                if self.now >= until {
+                    self.set_member_stage(MemberStage::Join);
+                }
+            }
+            MemberStage::Join => {
+                if self.member_step(Admin::JoinGroup { group: g }, vec![victim]) {
+                    self.set_member_stage(MemberStage::AddBack);
+                }
+            }
+            MemberStage::AddBack => {
+                // Asked of every member: once the change applied, the node
+                // added back may lead, and only the leader answers (sim
+                // seed 5357 waited forever on the other two).
+                let admin = Admin::ChangeMembers { group: g, voters: node_ids(&full), learners: vec![] };
+                if self.member_step(admin, full.clone()) {
+                    self.groups.insert(g, full);
+                    self.broadcast_members(g);
+                    self.note(format!("group {} has node {} back", g.0, victim + 1));
+                    self.set_member_stage(MemberStage::Remove);
+                    self.member_change = None;
+                    self.member_changes_done += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::VShardId;
+
+    use crate::kv::KvSim;
+
+    #[test]
+    fn export_keys_name_a_kind_by_its_letter_or_its_number() {
+        let at = |key| export_key::<KvSim>(DcId(1), MoveUnit::Key(key), 4);
+        assert_eq!(at(plinth_kvtest::key(3)), "dc1:move/k3/4");
+        assert_eq!(at(Key { kind: 1, id: 3 }), "dc1:move/k1.3/4");
+    }
+    use crate::SimConfig;
+    use plinth_core::{Key, LogIndex};
+
+    #[test]
+    fn gc_drops_dead_blocks_and_covered_segments_on_every_voter() {
+        let mut w = crate::kv::two_dc_world();
+        let mut holders = w.groups.get(&GroupId(1)).cloned().unwrap_or_default();
+        holders.push(0);
+        holders.sort_unstable();
+        holders.dedup();
+        let blk = |g, gen| FileId { group: GroupId(g), gen: LogIndex(gen), crc: 1, len: 4 }.key();
+        let seg = |i: u64| format!("warm/1/{i:020}.seg");
+        for &j in &holders {
+            for path in [blk(1, 5), blk(1, 6), blk(2, 5)] {
+                w.nodes[j].disk.put_durable(&path, b"blk".to_vec());
+            }
+            for i in 1..=5 {
+                w.nodes[j].disk.put_durable(&seg(i), format!("s{i}").into_bytes());
+            }
+        }
+        for i in 1..=5 {
+            // Segment 3's S3 copy is not this one: never removed.
+            let bytes = if i == 3 { b"other".to_vec() } else { format!("s{i}").into_bytes() };
+            w.s3.insert(object_key::<KvSim>(DcId(1), GroupId(1), &Uploaded::Warm { index: LogIndex(i) }, 0), bytes);
+        }
+        let mut st = GroupStatus {
+            group: GroupId(1),
+            role: Role::Leader,
+            term: 1,
+            commit: LogIndex(1),
+            applied: LogIndex(1),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![LogIndex(2)],
+            warm_floor: Some(LogIndex(4)),
+            dead_blocks: Some(vec![blk(1, 5), blk(1, 7), blk(2, 5)]),
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        };
+        let has = |w: &crate::kv::KvWorld, path: &str| holders.iter().filter(|j| w.nodes[**j].disk.read_path(path).is_some()).count();
+        w.collect(0, &st);
+        // The dead block (another group's is not ours) and segment 1 (below
+        // the floor, archived, not kept) go from every holder.
+        assert_eq!(w.blocks.dropped, 2 * holders.len() as u64);
+        assert_eq!(w.blocks.freed, 1, "one dead block file (blk 1/7 was nowhere)");
+        assert_eq!((has(&w, &blk(1, 5)), has(&w, &seg(1))), (0, 0));
+        for path in [blk(1, 6), blk(2, 5), seg(2), seg(3), seg(4), seg(5)] {
+            assert_eq!(has(&w, &path), holders.len(), "{path}");
+        }
+        // Listed again (the state keeps a dead file for an hour): nothing
+        // more to drop.
+        w.collect(0, &st);
+        assert_eq!((w.blocks.dropped, w.blocks.freed), (2 * holders.len() as u64, 1));
+        // No key has a slice run: every closed segment is covered, but the
+        // newest may be open.
+        st.warm_floor = None;
+        w.collect(0, &st);
+        assert_eq!((has(&w, &seg(4)), has(&w, &seg(5))), (0, holders.len()));
+        assert_eq!(has(&w, &seg(3)), holders.len());
+        assert!(w.s3.len() >= 5, "S3 keeps everything");
+        // While the leader loads, its floor is not known.
+        let loading = GroupStatus { loading: true, dead_blocks: None, keep_warm: vec![], ..st };
+        w.collect(0, &loading);
+        assert_eq!(has(&w, &seg(2)), holders.len());
+    }
+
+    #[test]
+    fn snapshot_fetches_get_the_merged_chain_never_a_lone_delta() {
+        let mut w = crate::kv::two_dc_world();
+        let mut st = plinth_kvtest::State::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = || {
+            st.snapshot_begin().unwrap();
+            let mut out = Vec::new();
+            while let Some(chunk) = st.snapshot_next(1 << 20) {
+                out.extend_from_slice(&chunk);
+            }
+            out
+        };
+        let (first, second) = (snap(), snap());
+        let key = |i| object_key::<KvSim>(DcId(1), GroupId(1), &Uploaded::Snapshot { index: LogIndex(i) }, 0);
+        w.s3.insert(key(2), first.clone());
+        w.s3.insert(key(5), second.clone());
+        let mut want = Vec::new();
+        plinth_state::snapfile::merge(&mut &first[..], &mut [&mut &second[..] as &mut dyn std::io::Read], &mut want).unwrap();
+        assert_eq!(w.base_at(GroupId(1), LogIndex(5)), Ok((LogIndex(5), want.clone())));
+        // The log may start below a snapshot index: the first one at or
+        // after `needed` is served, never one ending below it.
+        assert_eq!(w.base_at(GroupId(1), LogIndex(3)), Ok((LogIndex(5), want)));
+        let mut alone = Vec::new();
+        plinth_state::snapfile::merge(&mut &first[..], &mut [], &mut alone).unwrap();
+        assert_eq!(w.base_at(GroupId(1), LogIndex(2)), Ok((LogIndex(2), alone)));
+        assert!(w.base_at(GroupId(1), LogIndex(6)).unwrap_err().starts_with("not yet"));
+        // A chain that does not start whole is refused, never served.
+        w.s3.insert(key(1), b"not whole".to_vec());
+        assert!(w.base_at(GroupId(1), LogIndex(5)).unwrap_err().contains("merge"));
+    }
+
+    #[test]
+    fn snapshots_below_the_newest_trimmed_whole_file_are_pruned() {
+        let mut w = crate::kv::two_dc_world();
+        let mut st = plinth_kvtest::State::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        st.snapshot_begin().unwrap();
+        let mut whole = Vec::new();
+        while let Some(chunk) = st.snapshot_next(1 << 20) {
+            whole.extend_from_slice(&chunk);
+        }
+        let path = |i: u64, ext| format!("snap/1/{i:020}.{ext}");
+        // Not snapshot files: deltas that are not whole.
+        w.nodes[0].disk.put_durable(&path(2, "base"), b"b2".to_vec());
+        w.nodes[0].disk.put_durable(&path(3, "snap"), b"d3".to_vec());
+        w.nodes[0].disk.put_durable(&path(5, "snap"), whole.clone());
+        w.nodes[0].disk.put_durable(&path(6, "snap"), b"d6".to_vec());
+        let status = |first, loading| GroupStatus {
+            group: GroupId(1),
+            role: Role::Keeper,
+            term: 1,
+            commit: LogIndex(9),
+            applied: LogIndex(9),
+            first_index: LogIndex(first),
+            learner_match: None,
+            loading,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        };
+        assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");
+        assert_eq!(w.prune_snapshots(0, &status(9, true)), 0, "loading");
+        assert_eq!(w.prune_snapshots(0, &status(9, false)), 2);
+        let left: Vec<String> = w.nodes[0].disk.list("snap/1").unwrap();
+        assert_eq!(left, vec![format!("{:020}.snap", 5), format!("{:020}.snap", 6)]);
+        assert_eq!(w.prune_snapshots(0, &status(9, false)), 0);
+    }
+
+    #[test]
+    fn a_refused_merge_drops_its_file_and_an_unknown_one_keeps_it() {
+        let mut w = crate::kv::two_dc_world();
+        let mut holders = w.groups.get(&GroupId(1)).cloned().unwrap_or_default();
+        holders.push(0);
+        holders.sort_unstable();
+        holders.dedup();
+        let merge = |gen| {
+            let id = FileId { group: GroupId(1), gen: LogIndex(gen), crc: 1, len: 3 };
+            Admin::IndexMerge { group: GroupId(1), merged: ObjectRef { key: id.key(), len: 3, crc: 1 }, keys: vec![] }
+        };
+        let key = |a: &Admin| match a {
+            Admin::IndexMerge { merged, .. } => merged.key.clone(),
+            _ => unreachable!("an IndexMerge"),
+        };
+        let (refused, unknown) = (merge(5), merge(6));
+        for &j in &holders {
+            for a in [&refused, &unknown] {
+                w.nodes[j].disk.put_durable(&key(a), b"blk".to_vec());
+            }
+        }
+        w.on_from_engine(0, FromEngine::AdminDone { admin: refused.clone(), result: Err(AdminError::Refused("key moved".into())) });
+        w.on_from_engine(0, FromEngine::AdminDone { admin: unknown.clone(), result: Err(AdminError::Unknown("leadership lost".into())) });
+        for &j in &holders {
+            assert!(w.nodes[j].disk.read_path(&key(&refused)).is_none(), "refused: never applies, removed");
+            assert!(w.nodes[j].disk.read_path(&key(&unknown)).is_some(), "may still apply: kept");
+        }
+    }
+
+    /// A home move of key 1 from DC1 to DC2 that reached `stage`.
+    fn home_move(w: &mut crate::kv::KvWorld, stage: Stage) -> Key {
+        let b = plinth_kvtest::key(1);
+        let (src, dst) = (w.home_of(b), if w.home_of(b) == DcId(1) { DcId(2) } else { DcId(1) });
+        let (from, to) = (w.group_in(src, b).unwrap(), w.group_in(dst, b).unwrap());
+        w.begin_move(MoveUnit::Key(b), (src, dst), (from, to), 0, false);
+        w.set_stage(stage);
+        b
+    }
+
+    /// Item 38: a vshard moves live (base first, unfrozen); the base and
+    /// the delta of one epoch are told apart by key.
+    #[test]
+    fn a_vshard_move_starts_with_a_live_base() {
+        let mut w = crate::kv::two_dc_world();
+        let unit = MoveUnit::VShard(VShardId(3));
+        w.begin_move(unit, (DcId(1), DcId(1)), (GroupId(1), GroupId(2)), 4, true);
+        assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Base);
+        assert_eq!(w.uploaded_live(DcId(1), unit, 4, None), None);
+        let key = |crc: u32| format!("{}-{crc:08x}", export_key::<KvSim>(DcId(1), unit, 4));
+        w.s3.insert(key(1), b"base".to_vec());
+        let base = w.uploaded_live(DcId(1), unit, 4, None).unwrap();
+        assert_eq!(base.key, key(1));
+        assert_eq!(w.uploaded_live(DcId(1), unit, 4, Some(&base)), None, "the base is not its own delta");
+        w.s3.insert(key(2), b"delta".to_vec());
+        assert_eq!(w.uploaded_live(DcId(1), unit, 4, Some(&base)).unwrap().key, key(2));
+        assert_eq!(w.uploaded_live(DcId(1), unit, 5, None), None, "another epoch's");
+        // A key's home still moves frozen first, even if asked live.
+        let b = plinth_kvtest::key(1);
+        w.begin_move(MoveUnit::Key(b), (DcId(1), DcId(2)), (GroupId(1), GroupId(2)), 0, true);
+        assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Freeze);
+        // A frozen vshard move freezes first and finds its export by key.
+        w.begin_move(unit, (DcId(1), DcId(1)), (GroupId(1), GroupId(2)), 4, false);
+        assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Freeze);
+    }
+
+    #[test]
+    fn a_home_move_commits_in_the_directory() {
+        let mut w = crate::kv::two_dc_world();
+        let b = home_move(&mut w, Stage::Swap);
+        let dst = w.moving.as_ref().unwrap().dst_dc;
+        // The mover commits or aborts (drawn).
+        w.drive_move();
+        let m = w.moving.as_ref().unwrap();
+        match m.stage {
+            Stage::Activate => assert_eq!(w.homes[&b], (dst, DirEpoch(1))),
+            Stage::Unfreeze => assert_eq!(w.homes[&b], (m.src_dc, DirEpoch(1)), "an abort keeps the home at the next epoch"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(w.group_of_key(b), w.group_in(w.homes[&b].0, b), "clients follow the directory");
+    }
+
+    #[test]
+    fn the_mover_aborts_some_moves_on_purpose() {
+        let (mut moved, mut aborted) = (0, 0);
+        for seed in 0..40 {
+            let mut w = crate::kv::world(SimConfig { seed, dcs: 2, nodes: 3, groups: 2, ..SimConfig::default() });
+            home_move(&mut w, Stage::Swap);
+            w.drive_move();
+            match w.moving.as_ref().unwrap().stage {
+                Stage::Activate => moved += 1,
+                Stage::Unfreeze => aborted += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(moved > 0 && aborted > 0, "{moved} moved, {aborted} aborted");
+    }
+
+    #[test]
+    fn a_new_mover_resolves_a_home_move_from_the_directory() {
+        let mut w = crate::kv::two_dc_world();
+        // Not committed: abort by swapping to the next epoch at the source.
+        let b = home_move(&mut w, Stage::Import);
+        let src = w.moving.as_ref().unwrap().src_dc;
+        w.crash_mover();
+        assert_eq!((w.moving.as_ref().unwrap().stage, w.homes[&b]), (Stage::Unfreeze, (src, DirEpoch(1))));
+        // Already aborted: unfreeze again.
+        w.crash_mover();
+        assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Unfreeze);
+        // Committed: finish.
+        let mut w = crate::kv::two_dc_world();
+        let b = home_move(&mut w, Stage::Release);
+        let dst = w.moving.as_ref().unwrap().dst_dc;
+        w.homes.insert(b, (dst, DirEpoch(1)));
+        w.crash_mover();
+        assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Activate);
+        // Changed by someone else: given up.
+        w.homes.insert(b, (dst, DirEpoch(5)));
+        w.crash_mover();
+        assert!(w.moving.is_none());
+    }
+
+    #[test]
+    fn a_member_change_removes_a_voter_then_adds_it_back() {
+        let mut w = crate::kv::two_dc_world();
+        let (g, full) = w.groups.iter().next().map(|(g, v)| (*g, v.clone())).unwrap();
+        let victim = full[0];
+        let without: Vec<usize> = full[1..].to_vec();
+        w.member_change = Some(MemberChange { group: g, victim, full: full.clone(), stage: MemberStage::Remove, stage_started: 0, task: None });
+        // Remove: the leader proposes; the groups follow once it is done.
+        w.drive_members();
+        let remove = Admin::ChangeMembers { group: g, voters: node_ids(&without), learners: vec![] };
+        assert_eq!(w.groups[&g], full, "unchanged until done");
+        w.admin_done(full[1], &remove);
+        w.drive_members();
+        assert_eq!(w.groups[&g], without);
+        assert!(matches!(w.member_change.as_ref().unwrap().stage, MemberStage::Hold(_)));
+        // Hold, then join the victim again and add it back.
+        w.now += 10_000 * MS;
+        w.drive_members();
+        w.drive_members();
+        w.admin_done(victim, &Admin::JoinGroup { group: g });
+        w.drive_members();
+        w.drive_members();
+        w.admin_done(without[0], &Admin::ChangeMembers { group: g, voters: node_ids(&full), learners: vec![] });
+        w.drive_members();
+        assert_eq!(w.groups[&g], full);
+        assert!(w.member_change.is_none());
+        assert_eq!(w.member_changes_done, 1);
+    }
+
+    #[test]
+    fn map_message_carries_one_dc() {
+        let w = crate::kv::two_dc_world();
+        for dc in [DcId(1), DcId(2)] {
+            let ToEngine::Map { dc: got, epoch, entries } = w.map_message(dc) else { panic!("not a map") };
+            assert_eq!(got, dc);
+            assert_eq!(epoch, MapEpoch(1));
+            assert!(!entries.is_empty());
+            assert!(entries.iter().all(|(_, g, _)| w.group_dc[g] == dc));
+        }
+        let ToEngine::Map { entries, .. } = w.map_message(DcId(9)) else { panic!("not a map") };
+        assert!(entries.is_empty());
+    }
+
+    const LIMITS: BlockLimits = BlockLimits { head_max: 4096, page_max: 1024, pts_since: plinth_core::LogTime(0), rid_since: plinth_core::LogTime(0), act_since: plinth_core::LogTime(0), compress: true };
+
+    #[test]
+    fn unreadable_or_unbuildable_runs_store_nothing() {
+        let mut w = crate::kv::two_dc_world();
+        let warm = |seg| RunRef { file: RunFile::Warm { group: GroupId(1), seg: LogIndex(seg) }, offset: 2, len: 4 };
+        // Segment 1 is local, segment 2 only in S3; neither holds a run.
+        w.nodes[0].disk.put_durable("warm/1/00000000000000000001.seg", b"..AAAA..".to_vec());
+        w.s3.insert(object_key::<KvSim>(DcId(1), GroupId(1), &Uploaded::Warm { index: LogIndex(2) }, 0), b"..BBBB".to_vec());
+        let s3_before = w.s3.len();
+        w.on_index_runs(0, GroupId(1), LogIndex(9), LIMITS, &[], vec![(plinth_kvtest::key(5), vec![warm(1), warm(2)])], &[]);
+        assert!(w.history.notes.last().is_some_and(|n| n.contains("reindex of")), "{:?}", w.history.notes);
+        // Past the end of the file, missing everywhere, or a first run that
+        // is not in a block file: that key is left out.
+        let not_block = RunRef { file: RunFile::Merged(ObjectRef { key: "runs/1/a-1.run".into(), len: 1, crc: 0 }), offset: 0, len: 1 };
+        let bad = vec![(plinth_kvtest::key(6), vec![RunRef { offset: 6, ..warm(1) }]), (plinth_kvtest::key(7), vec![warm(3)]), (plinth_kvtest::key(8), vec![not_block])];
+        let notes = w.history.notes.len();
+        w.on_index_runs(0, GroupId(1), LogIndex(9), LIMITS, &[], bad, &[]);
+        assert_eq!(w.history.notes.len(), notes + 3);
+        assert!(w.history.notes.iter().skip(notes).take(2).all(|n| n.contains("not readable")));
+        assert!(w.history.notes.last().is_some_and(|n| n.contains("not a block file")));
+        assert_eq!(w.s3.len(), s3_before);
+        assert!(w.nodes[0].disk.list("runs").unwrap_or_default().is_empty());
+        // The readable bytes come back from disk or S3 (a segment under its
+        // group's DC, a block file under its path).
+        assert_eq!(w.file_range(0, "warm/1/00000000000000000002.seg", 2, 4), Some(b"BBBB".to_vec()));
+        assert_eq!(w.file_range(0, "warm/1/00000000000000000001.seg", 2, 4), Some(b"AAAA".to_vec()));
+        let blk = FileId { group: GroupId(1), gen: LogIndex(3), crc: 1, len: 4 }.key();
+        w.s3.insert(blk.clone(), b"HEAD".to_vec());
+        assert_eq!(w.file_range(0, &blk, 1, 2), Some(b"EA".to_vec()));
+        assert_eq!(w.s3_key("snap/1/x"), None);
+        assert_eq!(w.s3_key("warm/1/x.seg"), None);
+        assert_eq!(run_path(&warm(2)), "warm/1/00000000000000000002.seg");
+    }
+
+    /// A closed segment: `body` and its trailer (format of `state::warm`).
+    fn sealed(body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![23u8];
+        payload.extend_from_slice(b"MSWE");
+        payload.push(6);
+        payload.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&1u64.to_le_bytes());
+        payload.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
+        let mut out = body.to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn uploads_need_closed_segments_and_never_overwrite() {
+        let mut w = crate::kv::two_dc_world();
+        let warm = Uploaded::Warm { index: LogIndex(10) };
+        let key = object_key::<KvSim>(DcId(1), GroupId(1), &warm, 0);
+        let path = "warm/1/00000000000000000010.seg";
+        let up = |w: &mut crate::kv::KvWorld, bytes: &[u8]| {
+            w.nodes[0].disk.put_durable(path, bytes.to_vec());
+            w.on_upload(0, GroupId(1), warm.clone(), path, bytes.len() as u64, crc32c::crc32c(bytes));
+        };
+        let full = sealed(b"slices 10..19");
+        // A partial segment (a crashed leader's) is refused.
+        up(&mut w, &full[..9]);
+        assert!(!w.s3.contains_key(&key));
+        assert!(plinth_state::segment::closed(&full).is_some(), "test trailer matches the state's format");
+        up(&mut w, &full);
+        assert_eq!(w.s3.get(&key), Some(&full));
+        // Identical again: fine. Different closed bytes: alarm, original kept.
+        up(&mut w, &full);
+        up(&mut w, &sealed(b"other"));
+        assert_eq!(w.s3.get(&key), Some(&full));
+        assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
+    }
+
+    #[test]
+    fn object_keys_follow_the_plan() {
+        let g = GroupId(7);
+        assert_eq!(object_key::<KvSim>(DcId(1), g, &Uploaded::Snapshot { index: LogIndex(5) }, 0), "1/7/snap/00000000000000000005");
+        assert_eq!(object_key::<KvSim>(DcId(2), g, &Uploaded::Warm { index: LogIndex(1) }, 0), "2/7/warm/00000000000000000001");
+        assert_eq!(object_key::<KvSim>(DcId(1), g, &Uploaded::Export { unit: MoveUnit::VShard(VShardId(3)) }, 9), "dc1:move/v3/9");
+        assert_eq!(export_key::<KvSim>(DcId(2), MoveUnit::Key(plinth_kvtest::key(4)), 1), "dc2:move/k4/1");
+        // The same vshard id in two DCs never shares an export key.
+        assert_ne!(export_key::<KvSim>(DcId(1), MoveUnit::VShard(VShardId(3)), 1), export_key::<KvSim>(DcId(2), MoveUnit::VShard(VShardId(3)), 1));
+    }
+}

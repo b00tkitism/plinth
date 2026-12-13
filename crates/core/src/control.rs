@@ -1,0 +1,452 @@
+//! Messages between an engine process and its local helper process.
+//!
+//! The engine never talks to etcd or S3 itself: the helper (async, may use
+//! threads) does, and tells the engine what it learned over a local TCP
+//! connection. Encoded by `plinth-wire`.
+
+use crate::cmd::{KeyMerge, ObjectRef, RunRef};
+use crate::{
+    DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId,
+};
+
+/// Helper -> engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToEngine {
+    /// Full vshard map of one DC (this one and every other DC, so the
+    /// outbox can reach keys homed elsewhere). Sent on connect and after
+    /// every change.
+    Map {
+        /// Which DC's map.
+        dc: DcId,
+        /// Map version (the highest epoch in it).
+        epoch: MapEpoch,
+        /// (vshard, owning group, epoch of that entry), sorted by vshard, all vshards.
+        entries: Vec<(VShardId, GroupId, MapEpoch)>,
+    },
+    // CONTRACT: added (a map change sends only what changed).
+    /// Entries of one DC's map that changed since the last `Map` or
+    /// `MapChanges` of that DC on this connection (an entry that went away
+    /// is sent as a whole `Map`). Refused without an earlier `Map`.
+    MapChanges {
+        /// Which DC's map.
+        dc: DcId,
+        /// Map version after the changes (the highest epoch in it).
+        epoch: MapEpoch,
+        /// (vshard, owning group, epoch of that entry), changed ones only.
+        entries: Vec<(VShardId, GroupId, MapEpoch)>,
+    },
+    /// Address of a peer engine process.
+    PeerAddr {
+        /// Process.
+        node: NodeId,
+        /// "host:port".
+        addr: String,
+    },
+    /// Voters of a group (of any DC; group ids are unique across DCs). Sent for every group on
+    /// connect and after every change, so the outbox can find the leader of
+    /// a destination group this node is not a member of.
+    Members {
+        /// The group's DC.
+        dc: DcId,
+        /// Group.
+        group: GroupId,
+        /// Its voters.
+        voters: Vec<NodeId>,
+    },
+    /// An uploaded file was verified in S3.
+    Verified {
+        /// Group.
+        group: GroupId,
+        /// What was verified.
+        object: Uploaded,
+        /// In which DC's S3.
+        dc: DcId,
+    },
+    /// A file the engine asked for is now on local disk.
+    Fetched {
+        /// From `FromEngine::Fetch`.
+        request: u64,
+        /// Relative path, or the error.
+        result: Result<String, String>,
+        // CONTRACT: added (whole snapshot chains): the base's index.
+        /// A snapshot fetch: the index the fetched base covers, the first
+        /// snapshot index at or above the one asked for (the engine
+        /// restores it and replays the log after it). `None` otherwise.
+        covers: Option<LogIndex>,
+    },
+    /// An operator or orchestration step.
+    Admin(Admin),
+    // CONTRACT: added (fd cache). Sent by the helper after it creates,
+    // replaces (rename over) or removes a file in the engine's data
+    // directory: uploads installed on other voters, keeper downloads,
+    // merged runs, run drops. Not needed for `fetch/<request>` (answered
+    // by `Fetched`). The engine drops a cached read handle of `path`, so it
+    // never keeps reading a file replaced underneath it. A notice lost
+    // with the connection is covered: the engine drops every cached handle
+    // when a helper connects.
+    /// A file in the data directory was created, replaced or removed by the helper.
+    FileChanged {
+        /// Relative path.
+        path: String,
+    },
+    /// A peer engine process left every DC's view: drop its link and what
+    /// is queued for it. A peer that comes back gets a new `PeerAddr`.
+    PeerGone {
+        /// Process.
+        node: NodeId,
+    },
+}
+
+// CONTRACT: added (typed outcome of `FromEngine::AdminDone`).
+/// Why an admin step was not done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminError {
+    /// Not done, and this request never will be (refused, or dropped
+    /// before it was proposed): retry or clean up.
+    Refused(String),
+    /// Proposed to the group's log, but leadership was lost before it
+    /// applied: it may still apply through the next leader.
+    Unknown(String),
+}
+
+/// Operator or orchestration steps. Each is idempotent and answered with
+/// `FromEngine::AdminDone`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admin {
+    /// Bootstrap a new group with these voters (only on an empty member).
+    CreateGroup {
+        /// Group.
+        group: GroupId,
+        /// Voters.
+        voters: Vec<NodeId>,
+        /// Learners (standby DC).
+        learners: Vec<NodeId>,
+    },
+    /// Join an existing group as an empty member (it will receive a snapshot).
+    JoinGroup {
+        /// Group.
+        group: GroupId,
+    },
+    /// Raft membership change, proposed by the leader.
+    ChangeMembers {
+        /// Group.
+        group: GroupId,
+        /// New voters.
+        voters: Vec<NodeId>,
+        /// New learners.
+        learners: Vec<NodeId>,
+    },
+    /// Leadership transfer.
+    TransferLeader {
+        /// Group.
+        group: GroupId,
+        /// Target.
+        to: NodeId,
+    },
+    /// Move step: freeze (proposed on the source group's leader).
+    Freeze {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// The move's epoch (the one its `Activate` or `Unfreeze` uses):
+        /// refused once the unit holds it or a later one.
+        epoch: u64,
+    },
+    /// Move step: export the frozen unit to a local file and report it.
+    Export {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+    },
+    /// Move step: import (on the target group's leader).
+    Import {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// The uploaded export.
+        object: ObjectRef,
+    },
+    /// Move step: activate after the swap.
+    Activate {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// New epoch.
+        epoch: u64,
+    },
+    /// Move step: release after the swap.
+    Release {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// The unit's home DC from now on.
+        home: DcId,
+        /// The move's epoch: refused once the unit holds it or a later one.
+        epoch: u64,
+    },
+    /// Move step: unfreeze after the abort swap.
+    Unfreeze {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// New epoch.
+        epoch: u64,
+    },
+    /// Move step: drop an inactive import after an abort.
+    DropImport {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// The aborted move's epoch: refused once the unit holds it or a
+        /// later one.
+        epoch: u64,
+    },
+    // CONTRACT: added (item 38, live vshard moves; wire tag 12).
+    /// Move step of a live vshard move: with no `base`, export the vshard
+    /// while it is served (the base, a fuzzy copy: the delta resends
+    /// every key changed after it began); with `base` (the uploaded base),
+    /// export the frozen vshard's changes since that base (the delta).
+    /// The leader refuses a delta for a base it did not export in this
+    /// leadership, or whose changes it no longer tracks.
+    ExportLive {
+        /// Group.
+        group: GroupId,
+        /// Unit (a vshard).
+        unit: MoveUnit,
+        /// The base the delta is against; `None`: export the base.
+        base: Option<ObjectRef>,
+    },
+    // CONTRACT: added (item 38, live vshard moves; wire tag 13).
+    /// Move step: apply a delta export to the inactive base (on the target
+    /// group's leader; proposes `MoveCmd::ImportDelta`).
+    ImportDelta {
+        /// Group.
+        group: GroupId,
+        /// Unit (a vshard).
+        unit: MoveUnit,
+        /// The uploaded delta.
+        object: ObjectRef,
+        /// The move's epoch.
+        epoch: u64,
+    },
+    // CONTRACT: per group (one file for many keys); since blocks
+    // the file is a block file.
+    /// Reindex step: the helper built a new block for every key of one
+    /// `FromEngine::IndexRuns` into one block file, wrote it under the data
+    /// directory at `merged.key` (`plinth_core::cold::FileId::key`) and verified it in
+    /// S3. The leader proposes `cmd::IndexMerge`.
+    IndexMerge {
+        /// Group.
+        group: GroupId,
+        /// The block file.
+        merged: ObjectRef,
+        /// Per key: the runs folded (a prefix of its list, as received) and
+        /// its head region's place in the file.
+        keys: Vec<KeyMerge>,
+    },
+}
+
+/// A file the engine wrote and the helper uploads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Uploaded {
+    /// Snapshot covering the log up to `index`.
+    Snapshot {
+        /// Covered index.
+        index: LogIndex,
+    },
+    /// Closed warm segment opened by the slice at log `index`.
+    Warm {
+        /// The segment's first slice's index.
+        index: LogIndex,
+    },
+    /// Move export.
+    Export {
+        /// Unit.
+        unit: MoveUnit,
+    },
+    // CONTRACT: added (side data).
+    /// The side part of the snapshot at `index` (device key queues).
+    /// Written and verified before that snapshot is uploaded.
+    Side {
+        /// The snapshot's index.
+        index: LogIndex,
+        /// Log time of the snapshot: the helper deletes a part once a
+        /// verified newer one is more than 8 days of log time younger.
+        time: LogTime,
+    },
+}
+
+/// Engine -> helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FromEngine {
+    /// Sent on connect: who this is.
+    Hello {
+        /// This process.
+        node: NodeId,
+    },
+    /// A closed file is ready to upload.
+    Upload {
+        /// Group.
+        group: GroupId,
+        /// What it is.
+        object: Uploaded,
+        /// Relative path under the data directory.
+        path: String,
+        /// Length.
+        len: u64,
+        /// CRC32C of the file.
+        crc: u32,
+    },
+    /// Please download an object to local disk.
+    Fetch {
+        /// Echoed in `ToEngine::Fetched`.
+        request: u64,
+        /// Group.
+        group: GroupId,
+        /// What.
+        object: Uploaded,
+        /// The exact S3 object when the engine knows it (imports).
+        key: Option<ObjectRef>,
+    },
+    /// Periodic status, once per second.
+    Status(Vec<GroupStatus>),
+    // CONTRACT: changed: a reindex job.
+    /// Leader: please reindex each listed key: fold its runs, oldest first
+    /// (its block first, if it has one, then its slice runs), into a new
+    /// block (`the engine's block builder`), every key into one
+    /// block file named by `gen` (`plinth_core::cold::FileId`), and answer with
+    /// `Admin::IndexMerge`. Repeated until applied; the helper runs one job
+    /// per group at a time.
+    IndexRuns {
+        /// Group.
+        group: GroupId,
+        /// The leader's applied index when it listed the job: orders the
+        /// group's block files (`plinth_core::cold::FileId::gen`).
+        gen: LogIndex,
+        /// Sizes and windows for the builder (`block::Limits`).
+        limits: BlockLimits,
+        /// Gens of this group's block files to empty: the builder rewrites
+        /// their pages into the new file (`block::BlockInput::drain`;
+        /// `State::cold_jobs_due`). Sorted.
+        drain: Vec<LogIndex>,
+        /// Per key, its runs from the first one, oldest first; a key in
+        /// `carry` lists only the slice runs to carry. The node may cut a
+        /// list's tail (runs past the writer's synced end of the open
+        /// segment), never its start.
+        jobs: Vec<(crate::Key, Vec<RunRef>)>,
+        // CONTRACT: added (`State::cold_jobs_due`).
+        /// Keys of `jobs` whose runs are carried, not folded: each listed
+        /// run is copied into the block file as it is, with the warm record
+        /// it names (`the engine's `carry_run``), and answered in
+        /// `KeyMerge::carried`. Sorted.
+        carry: Vec<crate::Key>,
+    },
+    /// An admin step finished.
+    AdminDone {
+        /// Which step (echo of the request).
+        admin: Admin,
+        // CONTRACT: changed (typed outcome; was `Result<(), String>`).
+        /// Result.
+        result: Result<(), AdminError>,
+    },
+}
+
+/// Sizes and windows of one reindex job (`the engine's limits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLimits {
+    /// The head region stays under this (`Tune::block_head_max`).
+    pub head_max: u32,
+    /// Pages are sealed at this size (`Tune::block_page_max`).
+    pub page_max: u32,
+    /// Update records older than this leave the block (the update window:
+    /// `difference` from before it answers `TooLong`).
+    pub pts_since: LogTime,
+    /// Rows of the engine's first windowed kind older than this leave the
+    /// block (`ShellEngine::BLOCK_WINDOWS_MS`).
+    pub rid_since: LogTime,
+    /// Rows of the engine's second windowed kind older than this leave the
+    /// block.
+    pub act_since: LogTime,
+    // CONTRACT: added (compression).
+    /// Sealed data pages are stored packed (LZ4) when that saves enough
+    /// (`Tune::block_compress`).
+    pub compress: bool,
+}
+
+/// One group as seen by this member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupStatus {
+    /// Group.
+    pub group: GroupId,
+    /// Raft role.
+    pub role: Role,
+    /// Raft term.
+    pub term: u64,
+    /// Commit index.
+    pub commit: LogIndex,
+    /// Applied index (0 on keepers).
+    pub applied: LogIndex,
+    /// First index still in the local log.
+    pub first_index: LogIndex,
+    /// Lowest learner match index (None = no learners).
+    pub learner_match: Option<LogIndex>,
+    /// True while loading state.
+    pub loading: bool,
+    /// Leader: commands applied in the last status interval (0 elsewhere).
+    pub load: u32,
+    /// Leader: the (at most 8) vshards with the most applied commands in the
+    /// last status interval, most first.
+    pub hot: Vec<(VShardId, u32)>,
+    /// Leader: warm segments of this group (by first slice index) that hold
+    /// outbox entries not yet delivered; the local archive keeps them.
+    pub keep_warm: Vec<LogIndex>,
+    /// Leader: every warm segment of this group named below this index is
+    /// covered by blocks (`State::warm_floor`). `None` (other roles, or
+    /// loading) is unknown: delete nothing by it.
+    pub warm_floor: Option<LogIndex>,
+    /// Leader, at a slow cadence: the full current list of local block
+    /// files of this group no block is in any more, past their grace
+    /// (`State::block_files_dead`, paths under the data directory; possibly
+    /// empty). `None`: not sent in this status (no change). Deleting is
+    /// idempotent.
+    pub dead_blocks: Option<Vec<String>>,
+    /// Leader: its trim tracker is full (the helper has not verified its
+    /// uploads for a long time) and log trimming stopped. Operator action:
+    /// fix the uploads, then transfer the group's leadership.
+    pub trim_stopped: bool,
+    // CONTRACT: added (: group sizing).
+    /// Leader: bytes of state a new leader loads (`State::ram_bytes`); 0
+    /// elsewhere. The planner keeps groups under `max_group_state_mib`.
+    pub state_bytes: u64,
+    // CONTRACT: added (periodic sync).
+    /// This member restarted after a power loss in periodic-sync mode and
+    /// has not caught up with a leader yet: its votes are weak.
+    pub tail_guard: bool,
+    /// Times since this process started that this member voted or led
+    /// without proof that a quorum held every acknowledged write: its
+    /// guard ran out before it caught up, or it won an election only with
+    /// the votes of every member, some of which restarted after a power
+    /// loss. Writes acked in the last `periodic_sync_ms` before two
+    /// members lost power together may then be lost. Operator alarm.
+    pub tail_unguarded: u32,
+}
+
+/// Raft role of a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Leader (applies, serves).
+    Leader,
+    /// Voter, stores the log only.
+    Keeper,
+    /// Candidate or pre-candidate.
+    Candidate,
+    /// Non-voting standby-DC copy.
+    Learner,
+}

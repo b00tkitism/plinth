@@ -1,0 +1,17 @@
+[package]
+name = "plinth-kvtest"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A small key-value engine for tests only: proves the core runs any engine."
+
+[dependencies]
+plinth-core.workspace = true
+plinth-wire.workspace = true
+plinth-state.workspace = true
+
+[dev-dependencies]
+# State internals its tests read (`State::outbox_from`).
+plinth-state = { workspace = true, features = ["testkit"] }

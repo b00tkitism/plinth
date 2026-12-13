@@ -1,0 +1,507 @@
+//! Log command parts every engine shares (`plinth_core::cmd`), and the
+//! batch and entry around an engine's commands.
+
+use super::{put_slice, put_tag, DecodeError, Reader, Wire};
+use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, HeldKey, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
+use plinth_core::config::GroupTune;
+use plinth_core::engine::StreamEntry;
+use plinth_core::limits::CURSOR_NAME_MAX;
+use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
+
+/// Encode a core command with its tag, inside an engine's command encoding.
+pub fn put_core_cmd(out: &mut Vec<u8>, cmd: CoreCmdRef<'_>) {
+    match cmd {
+        CoreCmdRef::Slice(c) => {
+            put_tag(out, CoreCmd::SLICE);
+            c.encode(out);
+        }
+        CoreCmdRef::Move(c) => {
+            put_tag(out, CoreCmd::MOVE);
+            c.encode(out);
+        }
+        CoreCmdRef::Cursor(c) => {
+            put_tag(out, CoreCmd::CURSOR);
+            c.encode(out);
+        }
+        CoreCmdRef::SetGroupTune(c) => {
+            put_tag(out, CoreCmd::SET_GROUP_TUNE);
+            c.encode(out);
+        }
+        CoreCmdRef::Requeue(c) => {
+            put_tag(out, CoreCmd::REQUEUE);
+            c.encode(out);
+        }
+        CoreCmdRef::ForgetStreams(c) => {
+            put_tag(out, CoreCmd::FORGET_STREAMS);
+            c.encode(out);
+        }
+    }
+}
+
+/// Decode the payload of the core command whose tag (already read) is
+/// `tag`; `None` if the tag is not the core's.
+pub fn get_core_cmd(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreCmd, DecodeError>> {
+    let cmd = match tag {
+        CoreCmd::SLICE => Slice::decode(r).map(CoreCmd::Slice),
+        CoreCmd::MOVE => MoveCmd::decode(r).map(CoreCmd::Move),
+        CoreCmd::CURSOR => CursorCmd::decode(r).map(CoreCmd::Cursor),
+        CoreCmd::SET_GROUP_TUNE => GroupTune::decode(r).map(CoreCmd::SetGroupTune),
+        CoreCmd::REQUEUE => Requeue::decode(r).map(CoreCmd::Requeue),
+        CoreCmd::FORGET_STREAMS => ForgetStreams::decode(r).map(CoreCmd::ForgetStreams),
+        _ => return None,
+    };
+    Some(cmd)
+}
+
+impl Wire for HeldKey {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            HeldKey::Src(unit) => {
+                put_tag(out, 0);
+                unit.encode(out);
+            }
+            HeldKey::Dst(dc, unit) => {
+                put_tag(out, 1);
+                dc.encode(out);
+                unit.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(HeldKey::Src(MoveUnit::decode(r)?)),
+            1 => Ok(HeldKey::Dst(DcId::decode(r)?, MoveUnit::decode(r)?)),
+            tag => Err(DecodeError::BadTag { what: "HeldKey", tag }),
+        }
+    }
+}
+
+impl Wire for Requeue {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_slice(out, &self.keys);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        // One leader tick's keys: bounded by the entry.
+        Ok(Requeue { keys: r.vec("Requeue.keys", usize::MAX)? })
+    }
+}
+
+impl Wire for ForgetStreams {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_slice(out, &self.groups);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(ForgetStreams { groups: r.vec("ForgetStreams.groups", usize::MAX)? })
+    }
+}
+
+impl Wire for GroupTune {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.dedup_window_ms.encode(out);
+        self.outbox_cap_per_dst.encode(out);
+        self.outbox_disk_cap_per_dst.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(GroupTune {
+            dedup_window_ms: u64::decode(r)?,
+            outbox_cap_per_dst: u32::decode(r)?,
+            outbox_disk_cap_per_dst: u64::decode(r)?,
+        })
+    }
+}
+
+impl Wire for Slice {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.close.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Slice { close: bool::decode(r)? })
+    }
+}
+
+impl Wire for RunFile {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            RunFile::Warm { group, seg } => {
+                put_tag(out, 0);
+                group.encode(out);
+                seg.encode(out);
+            }
+            RunFile::Merged(object) => {
+                put_tag(out, 1);
+                object.encode(out);
+            }
+            RunFile::Carried(c) => {
+                put_tag(out, 2);
+                c.file.encode(out);
+                c.record.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(RunFile::Warm { group: GroupId::decode(r)?, seg: LogIndex::decode(r)? }),
+            1 => Ok(RunFile::Merged(ObjectRef::decode(r)?)),
+            2 => Ok(RunFile::Carried(Box::new(CarriedFile { file: ObjectRef::decode(r)?, record: RecordAt::decode(r)? }))),
+            tag => Err(DecodeError::BadTag { what: "RunFile", tag }),
+        }
+    }
+}
+
+impl Wire for RecordAt {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group.encode(out);
+        self.seg.encode(out);
+        self.offset.encode(out);
+        self.len.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(RecordAt { group: GroupId::decode(r)?, seg: LogIndex::decode(r)?, offset: r.u64()?, len: r.u32()? })
+    }
+}
+
+impl Wire for RunRef {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.file.encode(out);
+        self.offset.encode(out);
+        self.len.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(RunRef { file: RunFile::decode(r)?, offset: r.u64()?, len: r.u64()? })
+    }
+}
+
+impl Wire for IndexMerge {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.merged.encode(out);
+        put_slice(out, &self.keys);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(IndexMerge {
+            merged: ObjectRef::decode(r)?,
+            // One group's merge job: bounded by the log entry, like a batch.
+            keys: r.vec("IndexMerge.keys", usize::MAX)?,
+        })
+    }
+}
+
+impl Wire for KeyMerge {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.key.encode(out);
+        put_slice(out, &self.replaces);
+        self.offset.encode(out);
+        self.len.encode(out);
+        self.sealed.encode(out);
+        put_slice(out, &self.freed);
+        put_slice(out, &self.carried);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(KeyMerge {
+            key: Key::decode(r)?,
+            replaces: r.vec("BoxMerge.replaces", usize::MAX)?,
+            offset: r.u64()?,
+            len: r.u64()?,
+            sealed: r.u64()?,
+            // One entry per file of the old block: bounded by the frame.
+            freed: r.vec("BoxMerge.freed", usize::MAX)?,
+            // One entry per run replaced: bounded by the frame.
+            carried: r.vec("BoxMerge.carried", usize::MAX)?,
+        })
+    }
+}
+
+impl Wire for CarriedRun {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.offset.encode(out);
+        self.record.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(CarriedRun { offset: r.u64()?, record: r.u32()? })
+    }
+}
+
+impl Wire for PagesFreed {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.gen.encode(out);
+        self.crc.encode(out);
+        self.len.encode(out);
+        self.bytes.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(PagesFreed { gen: LogIndex::decode(r)?, crc: r.u32()?, len: r.u64()?, bytes: r.u64()? })
+    }
+}
+
+impl Wire for ObjectRef {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.key.encode(out);
+        self.len.encode(out);
+        self.crc.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(ObjectRef { key: String::decode(r)?, len: r.u64()?, crc: r.u32()? })
+    }
+}
+
+impl Wire for MoveCmd {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            MoveCmd::Freeze { unit, epoch } => {
+                put_tag(out, 0);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            MoveCmd::Import { unit, object } => {
+                put_tag(out, 1);
+                unit.encode(out);
+                object.encode(out);
+            }
+            MoveCmd::Activate { unit, epoch } => {
+                put_tag(out, 2);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            MoveCmd::Release { unit, home, epoch } => {
+                put_tag(out, 3);
+                unit.encode(out);
+                home.encode(out);
+                epoch.encode(out);
+            }
+            MoveCmd::Unfreeze { unit, epoch } => {
+                put_tag(out, 4);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            MoveCmd::DropImport { unit, epoch } => {
+                put_tag(out, 5);
+                unit.encode(out);
+                epoch.encode(out);
+            }
+            MoveCmd::ImportDelta { unit, object, epoch } => {
+                put_tag(out, 6);
+                unit.encode(out);
+                object.encode(out);
+                epoch.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(MoveCmd::Freeze { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            1 => Ok(MoveCmd::Import { unit: MoveUnit::decode(r)?, object: ObjectRef::decode(r)? }),
+            2 => Ok(MoveCmd::Activate { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            3 => Ok(MoveCmd::Release { unit: MoveUnit::decode(r)?, home: DcId::decode(r)?, epoch: r.u64()? }),
+            4 => Ok(MoveCmd::Unfreeze { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            5 => Ok(MoveCmd::DropImport { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            6 => Ok(MoveCmd::ImportDelta { unit: MoveUnit::decode(r)?, object: ObjectRef::decode(r)?, epoch: r.u64()? }),
+            tag => Err(DecodeError::BadTag { what: "MoveCmd", tag }),
+        }
+    }
+}
+
+/// Cursor names are short identifiers chosen by operators.
+fn cursor_name(r: &mut Reader<'_>) -> Result<String, DecodeError> {
+    r.string("cursor name", CURSOR_NAME_MAX)
+}
+
+impl Wire for CursorCmd {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            CursorCmd::Register { name } => {
+                put_tag(out, 0);
+                name.encode(out);
+            }
+            CursorCmd::Advance { name, index } => {
+                put_tag(out, 1);
+                name.encode(out);
+                index.encode(out);
+            }
+            CursorCmd::Remove { name } => {
+                put_tag(out, 2);
+                name.encode(out);
+            }
+            CursorCmd::Invalidate { name } => {
+                put_tag(out, 3);
+                name.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(CursorCmd::Register { name: cursor_name(r)? }),
+            1 => Ok(CursorCmd::Advance { name: cursor_name(r)?, index: LogIndex::decode(r)? }),
+            2 => Ok(CursorCmd::Remove { name: cursor_name(r)? }),
+            3 => Ok(CursorCmd::Invalidate { name: cursor_name(r)? }),
+            tag => Err(DecodeError::BadTag { what: "CursorCmd", tag }),
+        }
+    }
+}
+
+impl<I: Wire> Wire for StreamEntry<I> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.seq.encode(out);
+        self.key.encode(out);
+        self.item.encode(out);
+        self.unblocks.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(StreamEntry { seq: StreamSeq::decode(r)?, key: Key::decode(r)?, item: I::decode(r)?, unblocks: r.bool()? })
+    }
+}
+
+impl<C: Wire> Wire for EntryData<C> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            EntryData::Batch(batch) => {
+                put_tag(out, 0);
+                batch.encode(out);
+            }
+            EntryData::Trim { below, snapshot_index, snapshot_term } => {
+                put_tag(out, 1);
+                below.encode(out);
+                snapshot_index.encode(out);
+                snapshot_term.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(EntryData::Batch(Batch::decode(r)?)),
+            1 => Ok(EntryData::Trim {
+                below: LogIndex::decode(r)?,
+                snapshot_index: LogIndex::decode(r)?,
+                snapshot_term: r.u64()?,
+            }),
+            tag => Err(DecodeError::BadTag { what: "EntryData", tag }),
+        }
+    }
+}
+
+impl<I: Wire> Wire for DeliveryAck<I> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.stream.encode(out);
+        self.applied.encode(out);
+        put_slice(out, &self.bounced);
+        put_slice(out, &self.moved);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(DeliveryAck {
+            stream: StreamKey::decode(r)?,
+            applied: StreamSeq::decode(r)?,
+            // Bounded by the entries in flight on one stream: by the entry.
+            bounced: r.vec("DeliveryAck.bounced", usize::MAX)?,
+            moved: r.vec("DeliveryAck.moved", usize::MAX)?,
+        })
+    }
+}
+
+impl<C: Wire> Wire for Batch<C> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.time.encode(out);
+        put_slice(out, &self.cmds);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        // The number of commands is bounded by the batch size, i.e. the input.
+        Ok(Batch { time: LogTime::decode(r)?, cmds: r.vec("Batch.cmds", usize::MAX)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_core_cmd() -> Vec<CoreCmd> {
+        vec![
+            CoreCmd::Slice(Slice { close: true }),
+            CoreCmd::Move(MoveCmd::Unfreeze { unit: MoveUnit::Key(Key::new(0, 7)), epoch: 3 }),
+            CoreCmd::Cursor(CursorCmd::Remove { name: "c".to_string() }),
+            CoreCmd::SetGroupTune(GroupTune::default()),
+            CoreCmd::Requeue(Requeue { keys: vec![(HeldKey::Src(MoveUnit::Key(Key::new(0, 1))), Some(GroupId(2)))] }),
+            CoreCmd::ForgetStreams(ForgetStreams { groups: vec![(DcId(1), GroupId(4))] }),
+        ]
+    }
+
+    fn as_ref(cmd: &CoreCmd) -> CoreCmdRef<'_> {
+        match cmd {
+            CoreCmd::Slice(c) => CoreCmdRef::Slice(c),
+            CoreCmd::Move(c) => CoreCmdRef::Move(c),
+            CoreCmd::Cursor(c) => CoreCmdRef::Cursor(c),
+            CoreCmd::SetGroupTune(c) => CoreCmdRef::SetGroupTune(c),
+            CoreCmd::Requeue(c) => CoreCmdRef::Requeue(c),
+            CoreCmd::ForgetStreams(c) => CoreCmdRef::ForgetStreams(c),
+        }
+    }
+
+    #[test]
+    fn the_core_owns_exactly_its_frozen_tags() {
+        let owned: Vec<u8> = (0..=u8::MAX).filter(|t| CoreCmd::owns(*t)).collect();
+        assert_eq!(owned, vec![11, 12, 13, 15, 19, 20]);
+        let written: Vec<u8> = every_core_cmd()
+            .iter()
+            .map(|c| {
+                let mut out = Vec::new();
+                put_core_cmd(&mut out, as_ref(c));
+                out[0]
+            })
+            .collect();
+        assert_eq!(written, owned);
+    }
+
+    #[test]
+    fn core_commands_round_trip_after_their_tag() {
+        for cmd in every_core_cmd() {
+            let mut out = Vec::new();
+            put_core_cmd(&mut out, as_ref(&cmd));
+            let mut r = Reader::new(&out[1..]);
+            assert_eq!(get_core_cmd(out[0], &mut r), Some(Ok(cmd.clone())));
+            assert_eq!(r.finish(), Ok(()));
+        }
+    }
+
+    /// The batch and entry around any engine's commands: tag, time, then
+    /// the counted commands in that engine's encoding (u32 stands for one).
+    #[test]
+    fn a_batch_and_a_trim_encode_around_any_command_type() {
+        let batch = EntryData::Batch(Batch { time: LogTime(7), cmds: vec![5u32, 6] });
+        let mut out = Vec::new();
+        batch.encode(&mut out);
+        assert_eq!(out, [0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0]);
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(batch));
+        let trim = EntryData::<u32>::Trim { below: LogIndex(3), snapshot_index: LogIndex(2), snapshot_term: 1 };
+        let mut out = Vec::new();
+        trim.encode(&mut out);
+        assert_eq!(out[0], 1);
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(trim));
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[2])), Err(DecodeError::BadTag { what: "EntryData", tag: 2 }));
+    }
+
+    /// An acknowledgement around any engine's items: stream, mark, then
+    /// the counted bounced entries and moved units.
+    #[test]
+    fn a_delivery_ack_encodes_around_any_item_type() {
+        let entry = StreamEntry { seq: StreamSeq(2), key: Key::new(0, 3), item: 7u32, unblocks: true };
+        let moved = plinth_core::peer::MovedUnit { key: Key::new(0, 3), home: DcId(2) };
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
+        let ack = DeliveryAck { stream, applied: StreamSeq(2), bounced: vec![entry.clone()], moved: vec![moved] };
+        let mut out = Vec::new();
+        ack.encode(&mut out);
+        let mut want = Vec::new();
+        stream.encode(&mut want);
+        StreamSeq(2).encode(&mut want);
+        want.extend_from_slice(&[1, 0, 0, 0]);
+        entry.encode(&mut want);
+        want.extend_from_slice(&[1, 0, 0, 0]);
+        moved.encode(&mut want);
+        assert_eq!(out, want);
+        assert_eq!(DeliveryAck::<u32>::decode(&mut Reader::new(&out)), Ok(ack));
+    }
+
+    #[test]
+    fn other_tags_are_left_to_the_engine() {
+        let mut r = Reader::new(&[1, 2, 3]);
+        for tag in [0, 9, 10, 14, 16, 18, 21, 31, 255] {
+            assert!(get_core_cmd(tag, &mut r).is_none(), "tag {tag}");
+        }
+        assert_eq!(r.remaining(), 3, "nothing read for a tag that is not the core's");
+    }
+}

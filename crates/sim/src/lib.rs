@@ -1,0 +1,97 @@
+//! Deterministic simulation of a whole cluster of engines.
+//!
+//! N engine machines in one or more DCs (two by default) run in one thread
+//! against a simulated clock, disk and network; links between DCs get a WAN
+//! delay. A fake helper per node plays the helper side of the control
+//! channel (every DC's map and group members, peers, uploads to a simulated
+//! S3, fetches, admin steps, shard moves). Simulated clients run the
+//! engine's random workload with retries, including writes to keys homed
+//! in the other DC and deliveries between keys. Vshards move between groups, key homes between
+//! DCs, and voters leave and rejoin groups while deliveries run. Faults:
+//! one or two nodes at once crash (power loss loses unsynced writes) or are
+//! cut off, links break, nodes slow down, disks fill, movers crash. Disk
+//! operations land when they complete, in any order. `sync_on_commit` is
+//! drawn per seed; engines run at the 1 GiB memory floor unless set. Every
+//! random choice comes from one
+//! seed, so a failing seed replays exactly. Checkers then judge the
+//! recorded [`history::History`]: the harness's own checkers and the
+//! engine's (`SimEngine::check`). An engine brings its workload, checkers
+//! and command; the harness's own tests run the test-only kv engine
+//! (`plinth-kvtest`).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod clients;
+pub mod crash;
+pub mod disk;
+mod helper;
+pub mod history;
+mod world;
+
+#[cfg(test)]
+mod kv;
+
+pub use clients::{FINAL_DEADLINE, OP_DEADLINE};
+pub use world::{BlockStats, Client, Op, Retry, SimConfig, SimEngine, SimMachine, World, WALL_BASE_MS};
+
+use history::Violation;
+use plinth_core::config::EngineConfig;
+
+/// Result of one seed: the engine's operation records `O` and final reads
+/// `F`.
+#[derive(Debug)]
+pub struct RunResult<O, F> {
+    /// The seed.
+    pub seed: u64,
+    /// What happened.
+    pub history: history::History<O, F>,
+    /// What the checkers found (empty = pass).
+    pub violations: Vec<Violation>,
+    /// After a loss periodic-sync mode allows (`History::allowed_losses`):
+    /// what the other checkers then found. Not failures: a lost write may
+    /// already have been delivered to another group or answered to a
+    /// client.
+    pub allowed: Vec<Violation>,
+    /// Events processed.
+    pub events: u64,
+    /// Block jobs, swaps and reads.
+    pub blocks: BlockStats,
+    /// Crash points reached (and whether the armed crash fired).
+    pub points: crash::Tally,
+    /// `World::files_fingerprint` at the end of the run.
+    pub files: std::collections::BTreeMap<String, (u32, u32)>,
+}
+
+/// Run one seed to the end and check it.
+pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineConfig, u64) -> M + 'static) -> RunResult<E::Record, E::Final> {
+    let seed = cfg.seed;
+    let mut world = World::<M, E>::new(cfg, Box::new(factory));
+    let events = world.run();
+    let blocks = world.blocks;
+    let points = world.points.clone();
+    let files = world.files_fingerprint();
+    let history = world.into_history();
+    let mut violations = E::check(&history);
+    let mut allowed = Vec::new();
+    if !history.allowed_losses.is_empty() {
+        // Only an unallowed lost commit still fails the seed.
+        (violations, allowed) = violations.into_iter().partition(|v| history.lost_commits.contains(v));
+    }
+    RunResult { seed, history, violations, allowed, events, blocks, points, files }
+}
+
+impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
+    fn debug_active(&self) -> Vec<(plinth_core::GroupId, plinth_core::VShardId)> {
+        plinth_node::Node::<E>::debug_active(self)
+    }
+    fn debug_streams(&self) -> Vec<String> {
+        plinth_node::Node::<E>::debug_streams(self)
+    }
+    fn debug_raft(&self) -> Vec<(plinth_core::GroupId, plinth_node::RaftView)> {
+        plinth_node::Node::<E>::debug_raft(self)
+    }
+    fn debug_term(&self, group: plinth_core::GroupId, index: u64) -> Option<u64> {
+        plinth_node::Node::<E>::debug_term(self, group, index)
+    }
+}

@@ -1,0 +1,1678 @@
+//! One group member: its Raft log, its `RawNode`, and (while leader) its
+//! [`Leader`].
+//!
+//! Every member, whatever its role, handles Raft's committed entries the
+//! same way: configuration changes and `Trim` (keepers read only
+//! the tag byte of other entries). The leader's state applies the log
+//! separately, with its own cursor (see `leader.rs`).
+//!
+//! Persistence is asynchronous (`advance_append_async`): messages that must
+//! follow persistence wait, keyed by Ready number, until the log reports the
+//! write durable; then `on_persist_ready` runs.
+
+use crate::admission::UNAPPLIED_BYTES_MAX;
+use crate::env::{Env, Raw};
+use crate::fds::Lane;
+use crate::leader::Leader;
+use crate::{answer_reply, error_reply, NodeEngine};
+use crate::logging::raft_logger;
+use crate::sink::{ClientRef, IoSink, Sink};
+use crate::stats::{GroupStats, RamReport, Refusal};
+use plinth_core::cmd::{Batch, EntryData, LogCmd};
+use plinth_core::engine::{CoreAnswer, CoreError};
+use plinth_core::config::Tune;
+use plinth_core::control::{Admin, GroupStatus, Role};
+use plinth_core::io::Input;
+use plinth_core::limits::CLIENT_FRAME_MAX;
+use crate::PeerFrame;
+use plinth_core::request::{ClientRequest, CoreRequestRef};
+use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
+use plinth_log::{LogEvent, RaftLog, SnapshotMarker};
+use plinth_wire::{from_bytes, to_bytes, Wire};
+use prost::Message as _;
+use raft::eraftpb::{ConfChange, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message as RaftMessage, MessageType};
+use raft_proto::{new_conf_change_single, ConfChangeI};
+use raft::{RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
+use slog::{warn, Logger};
+use std::collections::{BTreeMap, VecDeque};
+use std::marker::PhantomData;
+
+/// Most `ReadLog` disk reads in flight per group.
+const READ_LOGS_MAX: usize = 1_024;
+/// Bytes kept free in a `ReadLog` reply frame for its envelope.
+const READ_LOG_SLACK: usize = 64 << 10;
+/// Most Ready rounds handled per call; more continue on the next wake.
+const READY_ROUNDS_MAX: usize = 16;
+/// Committed entries handed out per Ready.
+const COMMITTED_PER_READY: u64 = 16 << 20;
+/// Raft append messages in flight per follower.
+const INFLIGHT_MSGS: usize = 256;
+/// A leadership transfer is refused to a member more entries behind than
+/// this: raft drops proposals while it catches up (up to an election
+/// timeout), so a balancer must not pick a lagging member.
+const TRANSFER_LAG_MAX: u64 = 1_000;
+
+/// Interval of the Raft tick, derived from the heartbeat.
+pub(crate) fn tick_ms(tune: &Tune) -> u64 {
+    (tune.heartbeat_ms / 2).max(1)
+}
+
+/// Raft ticks per heartbeat.
+fn heartbeat_tick(tune: &Tune) -> usize {
+    usize::try_from((tune.heartbeat_ms / tick_ms(tune)).max(1)).unwrap_or(1)
+}
+
+/// Raft ticks per election timeout (more than a heartbeat, as raft needs).
+fn election_tick(tune: &Tune) -> usize {
+    usize::try_from(tune.election_ms / tick_ms(tune)).unwrap_or(usize::MAX).max(heartbeat_tick(tune) + 1)
+}
+
+/// Margin of the lease for timer and turn delays.
+const LEASE_JITTER_MS: u64 = 10;
+
+/// Length of a leader's read lease in ns, or `None` if the timeouts
+/// are too short for one. A follower that heard the leader ignores
+/// non-transfer votes until `election_tick` of its ticks passed (raft's
+/// `in_lease`, check_quorum on); its first tick may come at once, so that is
+/// at least `(election_tick - 1) * tick_ms`. A lease counted from before the
+/// heartbeat round was sent ends earlier: less 0.2 % for the two clocks'
+/// drift, less a jitter margin, and at most half the election timeout. No
+/// lease that would not outlast a heartbeat interval.
+pub(crate) fn lease_ns(tune: &Tune) -> Option<u64> {
+    let tick = tick_ms(tune);
+    let election = election_tick(tune) as u64;
+    let follower_ms = (election - 1).saturating_mul(tick);
+    let lease_ms = (follower_ms.saturating_mul(998) / 1_000).saturating_sub(LEASE_JITTER_MS).min(election.saturating_mul(tick) / 2);
+    let heartbeat_ms = (heartbeat_tick(tune) as u64).saturating_mul(tick);
+    (lease_ms > heartbeat_ms).then(|| lease_ms.saturating_mul(1_000_000))
+}
+
+/// The tag byte of `EntryData::Trim` in an encoded entry (offset 1, after the
+/// version byte). Computed from the codec so it can never drift.
+fn trim_tag<C: Wire>() -> Option<u8> {
+    let probe = EntryData::<C>::Trim { below: LogIndex(0), snapshot_index: LogIndex(0), snapshot_term: 0 };
+    to_bytes(&probe).get(1).copied()
+}
+
+/// splitmix64, to derive per-group seeds from the node seed.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Raft configuration of one member.
+pub(crate) fn raft_config(me: NodeId, group: GroupId, seed: u64, tune: &Tune, applied: u64) -> raft::Config {
+    raft::Config {
+        id: me.0,
+        election_tick: election_tick(tune),
+        heartbeat_tick: heartbeat_tick(tune),
+        applied,
+        max_size_per_msg: tune.batch_close_bytes as u64,
+        max_inflight_msgs: INFLIGHT_MSGS,
+        // check_quorum makes followers ignore votes while they hear from a
+        // leader: the leader lease (`lease_ns`) rests on it.
+        check_quorum: true,
+        pre_vote: true,
+        // Every read the lease cannot serve confirms leadership by a round.
+        read_only_option: ReadOnlyOption::Safe,
+        max_uncommitted_size: UNAPPLIED_BYTES_MAX as u64,
+        max_committed_size_per_ready: COMMITTED_PER_READY,
+        // A commit advance rides on the next append or heartbeat instead of
+        // its own empty MsgAppend (and response) to every follower: fewer
+        // raft messages per entry when batches are small. Only the leader
+        // answers clients, so followers learning the commit up to one
+        // heartbeat later delays nothing a client waits for (raft still
+        // broadcasts at once while a configuration change is pending).
+        skip_bcast_commit: true,
+        // CONTRACT: vendor/raft-seeded-rng.md adds this field.
+        election_seed: mix(seed ^ mix(u64::from(group.0))),
+        ..raft::Config::default()
+    }
+}
+
+/// Whether the leader may hand leadership to `to` now (leader balancing):
+/// a voter at most `TRANSFER_LAG_MAX` entries behind, and no other transfer
+/// running. A transfer to the leader itself is a repeat of one already
+/// done. (`recent_active` is not used: raft clears it at every quorum
+/// check, so it would refuse healthy members at random.)
+pub(crate) fn transfer_check(raw: &Raw, to: NodeId) -> Result<(), String> {
+    let prs = raw.raft.prs();
+    let view = TransferView {
+        leader: raw.raft.state == StateRole::Leader,
+        me: raw.raft.id,
+        voter: prs.conf().voters().contains(to.0),
+        transferring: raw.raft.lead_transferee,
+        last_index: raw.raft.raft_log.last_index(),
+        matched: prs.get(to.0).map(|p| p.matched),
+    };
+    view.check(to)
+}
+
+/// What `transfer_check` looks at.
+struct TransferView {
+    leader: bool,
+    me: u64,
+    voter: bool,
+    /// The member a running transfer goes to.
+    transferring: Option<u64>,
+    last_index: u64,
+    /// The target's match index; `None` if it has no progress.
+    matched: Option<u64>,
+}
+
+impl TransferView {
+    fn check(&self, to: NodeId) -> Result<(), String> {
+        if !self.leader {
+            return Err("not leader".into());
+        }
+        if to.0 == self.me {
+            return Ok(());
+        }
+        let (true, Some(matched)) = (self.voter, self.matched) else {
+            return Err(format!("node {} is not a voter of this group", to.0));
+        };
+        match self.transferring {
+            // A repeat of the running transfer.
+            Some(t) if t == to.0 => return Ok(()),
+            Some(_) => return Err("a leadership transfer is running; retry".into()),
+            None => {}
+        }
+        let lag = self.last_index.saturating_sub(matched);
+        if lag > TRANSFER_LAG_MAX {
+            return Err(format!("node {} is {} entries behind; retry", to.0, lag));
+        }
+        Ok(())
+    }
+}
+
+/// Lowest match index among the group's learners, on the leader only.
+pub(crate) fn learner_match(raw: &Raw) -> Option<LogIndex> {
+    if raw.raft.state != StateRole::Leader {
+        return None;
+    }
+    let prs = raw.raft.prs();
+    let mut ids: Vec<u64> = prs.conf().learners().iter().copied().collect();
+    ids.sort_unstable();
+    ids.iter().filter_map(|id| prs.get(*id)).map(|p| LogIndex(p.matched)).min()
+}
+
+/// What to do once the log has recovered.
+enum Start {
+    /// An existing member restarting.
+    Restart,
+    /// `Admin::CreateGroup`: bootstrap with this configuration.
+    Create(ConfState, Admin),
+    /// `Admin::JoinGroup`: start empty and wait for the leader.
+    Join(Admin),
+}
+
+enum Store {
+    Recovering(RaftLog),
+    Bootstrapping(RaftLog, Admin),
+    Running(Box<Raw>),
+    /// Transient while moving the log between states.
+    Gone,
+}
+
+/// A Ready whose persisted messages wait for the log.
+struct Waiting {
+    msgs: Vec<RaftMessage>,
+    /// True if something was handed to `RaftLog::persist` for it.
+    real: bool,
+    /// Snapshot index it carried, if any.
+    snapshot: Option<u64>,
+    /// It changed term or vote or carried a snapshot (`meta_change`).
+    meta: bool,
+}
+
+/// One member of one group.
+/// `E`: the engine whose requests the group serves.
+pub(crate) struct Group<E: NodeEngine> {
+    id: GroupId,
+    me: NodeId,
+    seed: u64,
+    tune: Tune,
+    log: Logger,
+    store: Store,
+    start: Option<Start>,
+    trim_tag: Option<u8>,
+    /// Readies whose messages wait for their persist, by Ready number
+    /// (raft numbers Readies in increasing order: oldest first).
+    waiting: VecDeque<(u64, Waiting)>,
+    /// Entries of `waiting` with `meta` set.
+    meta_waiting: usize,
+    /// Term and vote of the last hard state raft handed out.
+    hard: (u64, u64),
+    /// Highest index Raft handed out as committed (and locally persisted).
+    raft_applied: u64,
+    /// Configuration changes at or below this index are already in the
+    /// recovered `ConfState`.
+    conf_floor: u64,
+    leader_id: u64,
+    role: StateRole,
+    leader: Option<Leader<E>>,
+    /// Proposed configuration changes by log index (at most one pending
+    /// in raft; ordered so a lost leadership answers them in index order).
+    conf_waiters: BTreeMap<u64, Admin>,
+    pending_trim: Option<(LogIndex, SnapshotMarker)>,
+    read_logs: FastMap<u64, (ClientRef, LogIndex)>,
+    /// Read states that arrived inside a Ready, handled after `advance`.
+    read_states: Vec<ReadState>,
+    /// Soft-state change seen inside a Ready, handled after `advance`.
+    soft: Option<(u64, StateRole)>,
+    /// The log's events of one completion (reused).
+    log_events: Vec<LogEvent>,
+    /// Counters since the last `take_stats`.
+    stats: GroupStats,
+    /// Raft ticks left during which vote and pre-vote requests that are not
+    /// part of a leadership transfer are dropped: a restarted member
+    /// lost the time it last heard the leader, which made it ignore them,
+    /// and must not help elect a new leader while an old one's lease holds.
+    vote_fence_ticks: usize,
+    /// Periodic-sync mode: a member
+    /// restarted after a power loss may have lost writes it acknowledged,
+    /// so its votes are weak (`raft.lost_tail`) until it caught up with a
+    /// leader, or until this time once another member that lost its tail
+    /// answered it, or until `tail_alone_until`. None: not waiting.
+    tail_guard_until: Option<Mono>,
+    tail_alone_until: Mono,
+    /// Times the guard ran out before the member caught up (an alarm:
+    /// `GroupStatus::tail_unguarded`).
+    tail_unguarded: u32,
+    engine: PhantomData<fn() -> E>,
+}
+
+impl<E: NodeEngine> Group<E> {
+    fn new(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, start: Start, sink: &mut Sink<E>) -> Self {
+        let mut raft_log = RaftLog::new(id, &env.cfg.tune, env.cfg.sync_on_commit);
+        raft_log.set_boot(env.cfg.boot_id);
+        raft_log.start(sink.now, &mut sink.out);
+        Self {
+            id,
+            me: env.cfg.node,
+            seed,
+            tune: env.cfg.tune.clone(),
+            log,
+            store: Store::Recovering(raft_log),
+            start: Some(start),
+            trim_tag: trim_tag::<E::Cmd>(),
+            waiting: VecDeque::new(),
+            meta_waiting: 0,
+            hard: (0, 0),
+            raft_applied: 0,
+            conf_floor: 0,
+            leader_id: 0,
+            role: StateRole::Follower,
+            leader: None,
+            conf_waiters: BTreeMap::new(),
+            pending_trim: None,
+            read_logs: FastMap::default(),
+            read_states: Vec::new(),
+            soft: None,
+            log_events: Vec::new(),
+            stats: GroupStats::default(),
+            vote_fence_ticks: 0,
+            tail_guard_until: None,
+            tail_alone_until: Mono(0),
+            tail_unguarded: 0,
+            engine: PhantomData,
+        }
+    }
+
+    /// An existing member found on disk at start.
+    pub fn restart(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        Self::new(id, env, seed, log, Start::Restart, sink)
+    }
+
+    /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`].
+    pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
+    }
+
+    /// `Admin::JoinGroup` on an empty member.
+    pub fn join(id: GroupId, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        Self::new(id, env, seed, log, Start::Join(admin), sink)
+    }
+
+    fn raft_log(&self) -> Option<&RaftLog> {
+        match &self.store {
+            Store::Recovering(l) | Store::Bootstrapping(l, _) => Some(l),
+            Store::Running(raw) => Some(raw.store()),
+            Store::Gone => None,
+        }
+    }
+
+    fn raft_log_mut(&mut self) -> Option<&mut RaftLog> {
+        match &mut self.store {
+            Store::Recovering(l) | Store::Bootstrapping(l, _) => Some(l),
+            Store::Running(raw) => Some(raw.mut_store()),
+            Store::Gone => None,
+        }
+    }
+
+    /// True if the log owns this token.
+    pub fn owns_log_token(&self, token: &plinth_core::io::Token) -> bool {
+        self.raft_log().is_some_and(|l| l.owns(token))
+    }
+
+    /// True once Raft runs.
+    pub fn is_running(&self) -> bool {
+        matches!(self.store, Store::Running(_))
+    }
+
+    /// Whether this member leads now, as Raft itself says (`role` is
+    /// only updated when a Ready's soft state is handled, later in the
+    /// turn or on the next wake); else the leader Raft knows of.
+    pub fn leads(&self) -> Result<(), Option<NodeId>> {
+        match &self.store {
+            Store::Running(raw) if raw.raft.state == StateRole::Leader => Ok(()),
+            Store::Running(raw) => Err((raw.raft.leader_id != 0).then_some(NodeId(raw.raft.leader_id))),
+            _ => Err(self.leader_hint()),
+        }
+    }
+
+    /// The leader we know of.
+    pub fn leader_hint(&self) -> Option<NodeId> {
+        (self.leader_id != 0).then_some(NodeId(self.leader_id))
+    }
+
+    /// The leader role, if this member is leader.
+    pub fn leader_mut(&mut self) -> Option<&mut Leader<E>> {
+        self.leader.as_mut()
+    }
+
+    /// Bytes of RAM held (state and log tail).
+    pub fn ram_bytes(&self) -> usize {
+        self.leader.as_ref().map_or(0, |l| l.ram_bytes()) + self.raft_log().map_or(0, |l| l.ram_bytes())
+    }
+
+    /// RAM by part, for the periodic report.
+    pub fn ram_parts(&self, r: &mut RamReport) {
+        if let Some(l) = self.leader.as_ref() {
+            l.ram_parts(r);
+        }
+        r.add("raft log in RAM (tail + read cache)", self.raft_log().map_or(0, |l| l.ram_bytes()));
+        if let Store::Running(raw) = &self.store {
+            let u = &raw.raft.raft_log.unstable;
+            let entries = u.entries_size.saturating_add(u.entries.capacity() * std::mem::size_of::<raft::eraftpb::Entry>());
+            r.add("raft unstable entries", entries);
+            r.add("raft messages queued", raw.raft.msgs.capacity() * std::mem::size_of::<raft::eraftpb::Message>());
+        }
+    }
+
+    /// Current voters and learners (empty before Raft runs).
+    pub fn members(&self) -> Vec<NodeId> {
+        match &self.store {
+            Store::Running(raw) => {
+                let cs = raw.raft.prs().conf().to_conf_state();
+                let mut all: Vec<NodeId> = cs.voters.iter().chain(cs.learners.iter()).chain(cs.voters_outgoing.iter()).map(|n| NodeId(*n)).collect();
+                all.sort();
+                all.dedup();
+                all
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    // ----- log events ---------------------------------------------------
+
+    /// A completion for the log.
+    pub fn on_log_input(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let now = sink.now;
+        let mut events = std::mem::take(&mut self.log_events);
+        if let Some(log) = self.raft_log_mut() {
+            log.on_input_into(now, input, &mut sink.out, &mut events);
+        }
+        for ev in events.drain(..) {
+            self.on_log_event(ev, env, sink);
+        }
+        self.log_events = events;
+    }
+
+    fn on_log_event(&mut self, ev: LogEvent, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match ev {
+            LogEvent::Recovered => self.recovered(env, sink),
+            LogEvent::Persisted(n) => self.persisted(n, env, sink),
+            LogEvent::Fetched(ctx) => {
+                if let Store::Running(raw) = &mut self.store {
+                    raw.on_entries_fetched(ctx);
+                }
+            }
+            LogEvent::ReadDone { request, entries } => self.log_read_done(request, entries, env, sink),
+            // The log's segment open found no descriptor: close idle
+            // read handles; the log tries again at its next tick.
+            LogEvent::FdShortage => env.disk.fds.shed(&mut sink.out),
+            LogEvent::SyncWanted => *env.sync_wanted = true,
+            LogEvent::Fatal(why) => sink.fail(format!("group {}: {}", self.id.0, why)),
+        }
+    }
+
+    fn recovered(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Some(start) = self.start.take() else { return };
+        let initialized = self.raft_log().is_some_and(|l| {
+            l.initial_state().is_ok_and(|s| !s.conf_state.voters.is_empty() || !s.conf_state.learners.is_empty())
+        });
+        if initialized {
+            // A member before this start: it may have answered a leader's
+            // heartbeats a moment ago.
+            self.vote_fence_ticks = election_tick(&self.tune);
+            if !env.cfg.sync_on_commit && self.raft_log().is_some_and(RaftLog::rebooted) {
+                // The machine restarted since the log was last whole: a
+                // power loss may have taken writes it acknowledged but
+                // never synced (a process crash keeps them).
+                self.tail_guard_until = Some(sink.now.plus_ms(self.tune.lost_tail_grace_ms));
+                self.tail_alone_until = sink.now.plus_ms(self.tune.lost_tail_alone_ms);
+            }
+        }
+        if self.tail_guard_until.is_none() {
+            if let Some(l) = self.raft_log_mut() {
+                l.boot_whole(&mut sink.out);
+            }
+        }
+        match start {
+            Start::Restart => self.start_raft(env, sink),
+            Start::Join(admin) => {
+                self.start_raft(env, sink);
+                sink.admin_done(admin, Ok(()));
+            }
+            Start::Create(_, admin) if initialized => {
+                // Idempotent: the group already exists here.
+                self.start_raft(env, sink);
+                sink.admin_done(admin, Ok(()));
+            }
+            Start::Create(conf, admin) => {
+                let Store::Recovering(mut log) = std::mem::replace(&mut self.store, Store::Gone) else { return };
+                log.bootstrap(0, conf, &mut sink.out);
+                self.store = Store::Bootstrapping(log, admin);
+            }
+        }
+    }
+
+    /// Build the `RawNode` over the recovered log.
+    fn start_raft(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let log = match std::mem::replace(&mut self.store, Store::Gone) {
+            Store::Recovering(l) | Store::Bootstrapping(l, _) => l,
+            other => {
+                self.store = other;
+                return;
+            }
+        };
+        let hs_commit = log.initial_state().map(|s| s.hard_state.commit).unwrap_or(0);
+        let first = log.first_index().unwrap_or(1);
+        // The applied floor the log recorded; raft
+        // redelivers every committed entry above it. Never above the durable
+        // commit (raft panics on that).
+        let applied = first.saturating_sub(1).max(log.applied().0.min(hs_commit));
+        let cfg = raft_config(self.me, self.id, self.seed, &env.cfg.tune, applied);
+        match RawNode::new(&cfg, log, &raft_logger()) {
+            Ok(mut raw) => {
+                // CONTRACT: vendor/raft-lost-tail.md adds this field.
+                raw.raft.lost_tail = self.tail_guard_until.is_some();
+                self.hard = (raw.raft.term, raw.raft.vote);
+                self.store = Store::Running(Box::new(raw));
+                self.raft_applied = applied;
+                self.conf_floor = applied;
+                sink.wake = true;
+            }
+            Err(e) => sink.fail(format!("group {}: raft start failed: {}", self.id.0, e)),
+        }
+    }
+
+    fn persisted(&mut self, n: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Store::Bootstrapping(..) = self.store {
+            let Store::Bootstrapping(log, admin) = std::mem::replace(&mut self.store, Store::Gone) else { return };
+            self.store = Store::Recovering(log);
+            self.start_raft(env, sink);
+            sink.admin_done(admin, Ok(()));
+            return;
+        }
+        // Ready numbers start at 1; 0 is the bootstrap's, handled above.
+        self.release(Some(n), sink);
+        sink.wake = true;
+    }
+
+    /// Send held messages of every Ready up to `upto` (a durable number),
+    /// plus following Readies that had nothing to persist.
+    fn release(&mut self, upto: Option<u64>, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &mut self.store else { return };
+        let mut last = None;
+        let mut snap = None;
+        while let Some((number, w)) = self.waiting.front() {
+            let number = *number;
+            let durable = upto.is_some_and(|u| number <= u);
+            if !durable && w.real {
+                break;
+            }
+            let Some((_, w)) = self.waiting.pop_front() else { break };
+            if w.meta {
+                self.meta_waiting -= 1;
+            }
+            for m in w.msgs {
+                sink.raft.push((self.id, m));
+            }
+            if w.snapshot.is_some() {
+                snap = w.snapshot;
+            }
+            last = Some(number);
+        }
+        if let Some(number) = last {
+            raw.on_persist_ready(number);
+        }
+        if let Some(index) = snap {
+            // The snapshot marker replaced the log below it: everything up to
+            // it counts as applied for Raft (the state lives in S3 files).
+            if index > self.raft_applied {
+                raw.advance_apply_to(index);
+                raw.mut_store().set_applied(LogIndex(index));
+                self.raft_applied = index;
+                self.conf_floor = self.conf_floor.max(index);
+            }
+        }
+    }
+
+    // ----- the Ready loop -----------------------------------------------
+
+    /// Drive Raft and the leader until nothing is ready (or the slice ends).
+    pub fn step(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        // Reads queued since the last step share one ReadIndex round, sent
+        // in this step's Ready.
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            leader.start_round(raw, sink);
+        }
+        for _ in 0..READY_ROUNDS_MAX {
+            let Store::Running(raw) = &mut self.store else { return };
+            if !raw.has_ready() {
+                break;
+            }
+            self.one_ready(sink);
+            self.after_ready(env, sink);
+        }
+        if let Store::Running(raw) = &self.store {
+            if raw.has_ready() {
+                sink.wake = true;
+            }
+        }
+        self.drive_leader(env, sink);
+        // Async fetches raft started inside `&self` storage calls are only
+        // issued by the next `&mut` log call with an output vector.
+        let now = sink.now;
+        if let Store::Running(raw) = &mut self.store {
+            raw.mut_store().tick(now, &mut sink.out);
+        }
+    }
+
+    fn one_ready(&mut self, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &mut self.store else { return };
+        let mut rd = raw.ready();
+        let number = rd.number();
+        for m in rd.take_messages() {
+            sink.raft.push((self.id, m));
+        }
+        if let Some(ss) = rd.ss() {
+            self.soft = Some((ss.leader_id, ss.raft_state));
+        }
+        self.read_states.extend(rd.take_read_states());
+        let committed = rd.take_committed_entries();
+        let snapshot = if rd.snapshot().is_empty() { None } else { Some(rd.snapshot().clone()) };
+        let snap_index = snapshot.as_ref().map(|s| s.get_metadata().index);
+        let entries = rd.take_entries();
+        let hs = rd.hs().cloned();
+        let mut msgs = rd.take_persisted_messages();
+        let meta = meta_change(hs.as_ref(), snapshot.is_some(), self.hard);
+        if let Some(h) = &hs {
+            self.hard = (h.term, h.vote);
+        }
+        // A follower's heartbeat responses go out now instead of
+        // behind the log write, unless a term, vote or snapshot change is
+        // not durable yet (this Ready's or an earlier one's).
+        if !meta && self.meta_waiting == 0 {
+            send_heartbeat_responses(self.id, &mut msgs, sink);
+        }
+        let must_sync = rd.must_sync();
+        let real = snapshot.is_some() || !entries.is_empty() || must_sync;
+        self.stats.readies += 1;
+        self.stats.committed += committed.len() as u64;
+        if !entries.is_empty() {
+            self.stats.appends += 1;
+            self.stats.entries += entries.len() as u64;
+        }
+        if real {
+            raw.mut_store().persist(number, snapshot, entries, hs, &mut sink.out);
+        } else if let Some(hs) = hs {
+            // Only the commit index moved: no sync needed (raft's must_sync).
+            raw.mut_store().set_commit(hs.commit, &mut sink.out);
+        }
+        raw.advance_append_async(rd);
+        if meta {
+            self.meta_waiting += 1;
+        }
+        self.waiting.push_back((number, Waiting { msgs, real, snapshot: snap_index, meta }));
+        let mut last = None;
+        for e in &committed {
+            self.raft_path_entry(e, sink);
+            last = Some(e.index);
+        }
+        // The leader applies them from here (raft already cloned them out
+        // of the log; a second clone was wasted).
+        if let Some(l) = self.leader.as_mut() {
+            l.hand_committed(committed, sink.now);
+        }
+        if let (Some(index), Store::Running(raw)) = (last, &mut self.store) {
+            if index > self.raft_applied {
+                raw.advance_apply_to(index);
+                raw.mut_store().set_applied(LogIndex(index));
+                self.raft_applied = index;
+            }
+        }
+        // A Ready with nothing to persist is released at once if no earlier
+        // write is still in flight (`on_persist_ready` covers all lower
+        // numbers, so it must never run ahead of a real write).
+        self.release(None, sink);
+    }
+
+    /// Committed entries as every member sees them: configuration changes
+    /// and trims. Batches are left to the leader's state.
+    fn raft_path_entry(&mut self, e: &Entry, sink: &mut Sink<E>) {
+        match e.get_entry_type() {
+            EntryType::EntryConfChange => match ConfChange::decode(e.data.as_slice()) {
+                Ok(cc) => self.apply_conf(e.index, &cc.into_v2(), sink),
+                Err(err) => sink.fail(format!("group {}: conf change {} does not decode: {}", self.id.0, e.index, err)),
+            },
+            // An empty V2 change is valid: it is how a joint configuration is left.
+            EntryType::EntryConfChangeV2 => match ConfChangeV2::decode(e.data.as_slice()) {
+                Ok(cc) => self.apply_conf(e.index, &cc, sink),
+                Err(err) => sink.fail(format!("group {}: conf change {} does not decode: {}", self.id.0, e.index, err)),
+            },
+            EntryType::EntryNormal => {
+                if let Some(admin) = self.conf_waiters.remove(&e.index) {
+                    // raft turned our conf change into an empty entry (another
+                    // change was still pending).
+                    sink.admin_done(admin, Err("configuration change dropped by raft; retry".into()));
+                }
+                if self.trim_tag.is_some() && e.data.get(1).copied() == self.trim_tag {
+                    if let Ok(EntryData::Trim { below, snapshot_index, snapshot_term }) = from_bytes::<EntryData<E::Cmd>>(&e.data) {
+                        self.pending_trim = Some((below, SnapshotMarker { index: snapshot_index, term: snapshot_term }));
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_conf(&mut self, index: u64, cc: &ConfChangeV2, sink: &mut Sink<E>) {
+        if index <= self.conf_floor {
+            return;
+        }
+        let Store::Running(raw) = &mut self.store else { return };
+        match raw.apply_conf_change(cc) {
+            Ok(cs) => {
+                raw.mut_store().set_conf_state(LogIndex(index), cs, &mut sink.out);
+                // Record it applied at once, right after the configuration,
+                // so a restart does not hand this change to raft again.
+                if index > self.raft_applied {
+                    raw.advance_apply_to(index);
+                    raw.mut_store().set_applied(LogIndex(index));
+                    self.raft_applied = index;
+                }
+                if let Some(admin) = self.conf_waiters.remove(&index) {
+                    sink.admin_done(admin, Ok(()));
+                }
+            }
+            Err(e) => {
+                // Also the case of a change replayed after a crash between
+                // its CONF and APPLIED records (raft refuses to enter or
+                // leave a joint configuration twice): the recovered
+                // configuration already contains it.
+                warn!(self.log, "configuration change rejected"; "group" => self.id.0, "index" => index, "error" => e.to_string());
+                if let Some(admin) = self.conf_waiters.remove(&index) {
+                    sink.admin_done(admin, Err(e.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Work deferred until after `advance` (raft forbids stepping while a
+    /// Ready is out): role changes and read states.
+    fn after_ready(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some((leader_id, role)) = self.soft.take() {
+            self.on_soft_state(leader_id, role, env, sink);
+        }
+        let states = std::mem::take(&mut self.read_states);
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            for rs in states {
+                leader.on_read_state(rs, raw, env, sink);
+            }
+        }
+    }
+
+    fn on_soft_state(&mut self, leader_id: u64, role: StateRole, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.leader_id = leader_id;
+        self.role = role;
+        if leader_id != 0 {
+            env.routing.set_leader(self.id, NodeId(leader_id));
+        }
+        // Computed before borrowing the store mutably.
+        let hint = self.leader_hint();
+        let is_leader = role == StateRole::Leader;
+        if !is_leader {
+            // Subscriptions are taken as soon as Raft leads (`leads`), so
+            // they end here even if no leader side was built.
+            env.subs.ended(self.id, hint);
+        }
+        let Store::Running(raw) = &mut self.store else { return };
+        if !is_leader {
+            if let Some(old) = self.leader.take() {
+                // The read cache is the leader's only.
+                E::cache_drop_group(env.cache, self.id);
+                old.abandon(hint, env, sink);
+            }
+            // Proposed conf changes: they may still apply.
+            for (_, admin) in std::mem::take(&mut self.conf_waiters) {
+                sink.admin_unknown(admin);
+            }
+            return;
+        }
+        if self.leader.as_ref().is_some_and(|l| l.term() == raw.raft.term) {
+            return;
+        }
+        if let Some(old) = self.leader.take() {
+            old.abandon(hint, env, sink);
+        }
+        // Entries of an earlier term here may have missed changes.
+        E::cache_drop_group(env.cache, self.id);
+        let ready_at = raw.raft.raft_log.last_index();
+        let mut leader = Leader::new(self.id, raw.raft.term, ready_at, env, self.log.clone(), sink);
+        if env.routing.known() {
+            leader.set_map(env.routing.epoch(), env.routing.owned_by(self.id));
+        }
+        self.leader = Some(leader);
+        // raft-rs leaves a joint configuration automatically only on the
+        // leader that entered it; a new leader must propose the leave.
+        let cs = raw.raft.prs().conf().to_conf_state();
+        if !cs.voters_outgoing.is_empty() && cs.auto_leave {
+            let _ = raw.propose_conf_change(Vec::new(), ConfChangeV2::default());
+        }
+    }
+
+    fn drive_leader(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &mut self.store else { return };
+        if let Some(leader) = self.leader.as_mut() {
+            leader.apply(raw, self.raft_applied, env, sink);
+        }
+        self.trim_if_safe(sink);
+    }
+
+    /// Act on a committed `Trim` once the leader's state is past it (a
+    /// loading leader still needs the entries above its snapshot).
+    fn trim_if_safe(&mut self, sink: &mut Sink<E>) {
+        let Some((below, marker)) = self.pending_trim.clone() else { return };
+        if let Some(l) = &self.leader {
+            if l.next_apply() < below.0 {
+                return;
+            }
+        }
+        let Store::Running(raw) = &mut self.store else { return };
+        self.pending_trim = None;
+        let first = raw.store().first_index().unwrap_or(1);
+        if below.0 <= first {
+            return;
+        }
+        raw.mut_store().set_snapshot_marker(marker);
+        raw.mut_store().compact(below, &mut sink.out);
+    }
+
+    // ----- inputs from the node -----------------------------------------
+
+    /// A Raft message from a peer.
+    pub fn on_raft_message(&mut self, msg: RaftMessage) {
+        if self.vote_fence_ticks > 0 && plain_vote(&msg) {
+            // Dropped unanswered, as raft drops one inside its own lease.
+            return;
+        }
+        if let Store::Running(raw) = &mut self.store {
+            // Errors are messages for removed peers or local types sent by a
+            // confused peer; dropping them is what raft expects.
+            let _ = raw.step(msg);
+        }
+    }
+
+    /// The peer link to `node` failed: raft probes it again later.
+    pub fn report_unreachable(&mut self, node: NodeId) {
+        if let Store::Running(raw) = &mut self.store {
+            raw.report_unreachable(node.0);
+        }
+    }
+
+    /// A snapshot message was handed to (or dropped by) the peer link.
+    pub fn report_snapshot(&mut self, node: NodeId, sent: bool) {
+        if let Store::Running(raw) = &mut self.store {
+            let status = if sent { SnapshotStatus::Finish } else { SnapshotStatus::Failure };
+            raw.report_snapshot(node.0, status);
+        }
+    }
+
+    /// One Raft tick, plus leader timers.
+    pub fn tick(&mut self, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        // Counted in ticks, like a follower's own lease: a paused process
+        // only makes the fence last longer.
+        self.vote_fence_ticks = self.vote_fence_ticks.saturating_sub(1);
+        if let Some(log) = self.raft_log_mut() {
+            log.tick(sink.now, &mut sink.out);
+        }
+        let Store::Running(raw) = &mut self.store else { return };
+        raw.tick();
+        if !raw.raft.lost_tail {
+            // Caught up with a leader (or never guarded): it holds every
+            // write it acknowledged. A flag check once it is recorded.
+            self.tail_guard_until = None;
+            raw.mut_store().boot_whole(&mut sink.out);
+        } else if let Some(until) = self.tail_guard_until {
+            if guard_gives_up(sink.now, until, self.tail_alone_until, raw.raft.lost_tail_peer_seen) {
+                // Its vote counts in full; the rest of the guard (commits only
+                // what a leader verified) holds until it catches up.
+                raw.raft.lost_tail_may_vote = true;
+                self.tail_guard_until = None;
+                self.tail_unguarded = self.tail_unguarded.saturating_add(1);
+                warn!(self.log, "member restarted after a power loss votes in full without catching up: writes acked just before a power loss of two members may be lost";
+                    "group" => self.id.0, "term" => raw.raft.term, "grace_ms" => self.tune.lost_tail_grace_ms);
+            }
+        }
+        hand_over_if_removed(raw);
+        if let Some(leader) = self.leader.as_mut() {
+            leader.tick(raw, trim_due, env, sink);
+        }
+    }
+
+    /// A batch timer or other group timer.
+    pub fn on_timer(&mut self, seq: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            leader.on_batch_timer(seq, raw, env, sink);
+        }
+    }
+
+    /// True if `seq` is the timer of this leader's open batch.
+    pub fn is_batch_timer(&self, seq: u64) -> bool {
+        self.leader.as_ref().is_some_and(|l| l.is_batch_timer(seq))
+    }
+
+    /// A file completion with this group's token (not the log's).
+    pub fn on_io(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        match (self.leader.as_mut(), &mut self.store) {
+            (Some(leader), Store::Running(raw)) => leader.on_io(input, raw, env, sink),
+            _ => false,
+        }
+    }
+
+    /// Reads came free for a job of `lane` this group's leader queued:
+    /// start it, or answer it if it is too old. True if it was answered.
+    pub fn start_queued_read(&mut self, lane: Lane, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        match (self.leader.as_mut(), &mut self.store) {
+            (Some(leader), Store::Running(raw)) => leader.start_queued_read(lane, raw, env, sink),
+            _ => false,
+        }
+    }
+
+    /// A helper fetch finished.
+    pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, covers: Option<LogIndex>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        match (self.leader.as_mut(), &mut self.store) {
+            (Some(leader), Store::Running(raw)) => leader.on_fetched(request, result, covers, raw, env, sink),
+            _ => false,
+        }
+    }
+
+    /// A client write or read for this group.
+    pub fn client_request(&mut self, c: ClientRef, req: E::Request, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some(CoreRequestRef::ReadLog { from, max_bytes, .. }) = req.core() {
+            self.read_log(c, from, max_bytes, sink);
+            return;
+        }
+        let hint = self.leader_hint();
+        let running = self.is_running();
+        let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) else {
+            let err = if running { CoreError::NotLeader { hint } } else { CoreError::NotReady };
+            sink.replies.push((c, error_reply::<E>(err)));
+            return;
+        };
+        if E::cost(&req).write {
+            leader.client_write(c, req, raw, env, sink)
+        } else {
+            leader.client_read(c, req, raw, env, sink)
+        }
+    }
+
+    /// A delivery-stream frame for this group's leader.
+    pub fn on_peer(&mut self, from: NodeId, msg: PeerFrame<E>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        match (self.leader.as_mut(), &mut self.store) {
+            (Some(leader), Store::Running(raw)) => {
+                leader.on_peer(from, msg, raw, env, sink);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ----- change stream ------------------------------------------------
+
+    fn read_log(&mut self, c: ClientRef, from: LogIndex, max_bytes: u32, sink: &mut Sink<E>) {
+        let hint = self.leader_hint();
+        let Store::Running(raw) = &mut self.store else {
+            sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+            return;
+        };
+        let learner = raw.raft.prs().conf().learners().contains(&self.me.0);
+        if learner {
+            sink.replies.push((c, error_reply::<E>(CoreError::NotLeader { hint })));
+            return;
+        }
+        let first = raw.store().first_index().unwrap_or(1);
+        if from.0 < first {
+            let reply = Ok(CoreAnswer::Log { entries: Vec::new(), next: LogIndex(first), trimmed: true });
+            sink.replies.push((c, answer_reply::<E>(reply)));
+            return;
+        }
+        if from.0 > self.raft_applied {
+            sink.replies.push((c, answer_reply::<E>(Ok(CoreAnswer::Log { entries: Vec::new(), next: from, trimmed: false }))));
+            return;
+        }
+        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX).min(CLIENT_FRAME_MAX - READ_LOG_SLACK);
+        let to = LogIndex(self.raft_applied + 1);
+        if let Some(entries) = raw.store().committed_in_ram(from, to, max) {
+            sink.replies.push((c, answer_reply::<E>(Ok(log_reply(from, entries)))));
+            return;
+        }
+        if self.read_logs.len() >= READ_LOGS_MAX {
+            self.stats.refused.add(Refusal::ReadLogs);
+            sink.replies.push((c, error_reply::<E>(crate::admission::retry(self.tune.admission_budget_ms))));
+            return;
+        }
+        let request = sink.next_id();
+        raw.mut_store().read_committed(request, from, to, max, &mut sink.out);
+        self.read_logs.insert(request, (c, from));
+    }
+
+    fn log_read_done(&mut self, request: u64, entries: Vec<Entry>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some((c, from)) = self.read_logs.remove(&request) {
+            let reply = if entries.is_empty() {
+                let first = self.raft_log().and_then(|l| l.first_index().ok()).unwrap_or(1);
+                CoreAnswer::Log { entries: Vec::new(), next: LogIndex(first.max(from.0)), trimmed: true }
+            } else {
+                log_reply(from, entries)
+            };
+            sink.replies.push((c, answer_reply::<E>(Ok(reply))));
+            return;
+        }
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            leader.on_log_read(request, entries, raw, env, sink);
+        }
+    }
+
+    // ----- admin --------------------------------------------------------
+
+    /// `ChangeMembers`, `TransferLeader`, or a leader step. Every step is
+    /// idempotent: a repeat of a step already in effect answers `Ok`.
+    pub fn admin(&mut self, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &mut self.store else {
+            sink.admin_done(admin, Err("group is starting".into()));
+            return;
+        };
+        match &admin {
+            Admin::ChangeMembers { voters, learners, .. } => {
+                if raw.raft.state != StateRole::Leader {
+                    sink.admin_done(admin.clone(), Err("not leader".into()));
+                    return;
+                }
+                if let Err(why) = keeps_leader(self.me, voters) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
+                let cc = member_change(&raw.raft.prs().conf().to_conf_state(), voters, learners);
+                if cc.changes.is_empty() {
+                    sink.admin_done(admin.clone(), Ok(()));
+                    return;
+                }
+                if raw.raft.has_pending_conf() {
+                    sink.admin_done(admin.clone(), Err("a configuration change is pending; retry".into()));
+                    return;
+                }
+                let before = raw.raft.raft_log.last_index();
+                match raw.propose_conf_change(Vec::new(), cc) {
+                    Ok(()) if raw.raft.raft_log.last_index() > before => {
+                        self.conf_waiters.insert(raw.raft.raft_log.last_index(), admin);
+                    }
+                    Ok(()) => sink.admin_done(admin, Err("proposal dropped".into())),
+                    Err(e) => sink.admin_done(admin, Err(e.to_string())),
+                }
+            }
+            Admin::TransferLeader { to, .. } => {
+                let result = transfer_check(raw, *to);
+                if result.is_ok() && to.0 != raw.raft.id && raw.raft.lead_transferee != Some(to.0) {
+                    raw.transfer_leader(to.0);
+                }
+                sink.admin_done(admin, result);
+            }
+            _ => match (self.leader.as_mut(), &mut self.store) {
+                (Some(leader), Store::Running(raw)) => leader.admin(admin, raw, env, sink),
+                _ => sink.admin_done(admin, Err("not leader".into())),
+            },
+        }
+    }
+
+    // ----- status -------------------------------------------------------
+
+    /// This member's status line.
+    pub fn status(&self) -> GroupStatus {
+        let first = self.raft_log().and_then(|l| l.first_index().ok()).unwrap_or(1);
+        let (role, term, commit, learner) = match &self.store {
+            Store::Running(raw) => {
+                let learner = raw.raft.prs().conf().learners().contains(&self.me.0);
+                let role = match raw.raft.state {
+                    StateRole::Leader => Role::Leader,
+                    StateRole::Candidate | StateRole::PreCandidate => Role::Candidate,
+                    StateRole::Follower if learner => Role::Learner,
+                    StateRole::Follower => Role::Keeper,
+                };
+                (role, raw.raft.term, raw.raft.raft_log.committed, learner_match(raw))
+            }
+            _ => (Role::Keeper, 0, 0, None),
+        };
+        GroupStatus {
+            group: self.id,
+            role,
+            term,
+            commit: LogIndex(commit),
+            applied: self.leader.as_ref().map_or(LogIndex(0), |l| l.applied()),
+            first_index: LogIndex(first),
+            learner_match: learner,
+            // Raft can make this member leader while the node handles an
+            // input; the leader itself is built on the turn's settle. Until
+            // then it cannot serve or take admin steps: report it loading.
+            loading: self.leader.as_ref().map_or(!self.is_running() || role == Role::Leader, |l| l.loading()),
+            // Filled by `take_status` (they reset or cost a walk).
+            load: 0,
+            hot: Vec::new(),
+            keep_warm: Vec::new(),
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
+            state_bytes: self.leader.as_ref().map_or(0, |l| l.state_bytes()),
+            tail_guard: self.tail_guard_until.is_some(),
+            tail_unguarded: self.tail_unguarded(),
+        }
+    }
+
+    /// `status` for the helper, once per status interval: on the leader
+    /// also the load since the last call (which resets it), the hottest
+    /// vshards, the warm segments the local archive must keep and the GC
+    /// parts (warm floor; dead block files at a slower cadence).
+    pub fn take_status(&mut self, now: Mono, wall_ms: u64) -> GroupStatus {
+        let mut st = self.status();
+        if let Some(l) = self.leader.as_mut() {
+            let (load, hot) = l.take_load();
+            st.load = load;
+            st.hot = hot;
+            st.keep_warm = l.keep_warm();
+            (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
+        }
+        st
+    }
+
+    /// True once the leader side is built (tests).
+    #[cfg(test)]
+    pub fn leader_built(&self) -> bool {
+        self.leader.is_some()
+    }
+
+    /// The leader side, if built (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn leader_side(&self) -> Option<&Leader<E>> {
+        self.leader.as_ref()
+    }
+
+    /// This member's Raft role.
+    pub fn role(&self) -> StateRole {
+        self.role
+    }
+
+    /// Counters since the last call (the leader's included), then reset.
+    pub fn take_stats(&mut self) -> GroupStats {
+        let mut s = std::mem::take(&mut self.stats);
+        if let Some(l) = self.leader.as_mut() {
+            s.merge(&l.take_stats());
+        }
+        s
+    }
+
+    /// Busy delivery streams of this member's leader, and its raft view of
+    /// the peers (for simulation traces).
+    pub fn debug_streams(&self) -> Vec<String> {
+        let mut out = self.leader.as_ref().map_or_else(Vec::new, |l| l.debug_streams());
+        if let (Some(_), Store::Running(raw)) = (&self.leader, &self.store) {
+            out.push(raft_view(raw));
+        }
+        out
+    }
+
+    /// Vshards served as leader (for simulation checkers).
+    pub fn serving(&self) -> Vec<plinth_core::VShardId> {
+        self.leader.as_ref().map_or_else(Vec::new, |l| l.serving_vshards())
+    }
+
+    /// `GroupStatus::tail_unguarded`: guard expiries, plus elections won
+    /// with the votes of members that may have lost acknowledged writes.
+    fn tail_unguarded(&self) -> u32 {
+        let wins = match &self.store {
+            Store::Running(raw) => raw.raft.lost_tail_weak_wins,
+            _ => 0,
+        };
+        self.tail_unguarded.saturating_add(u32::try_from(wins).unwrap_or(u32::MAX))
+    }
+
+    /// For simulation checkers: this member's Raft view, or None before
+    /// Raft runs.
+    pub fn debug_raft(&self) -> Option<RaftView> {
+        let Store::Running(raw) = &self.store else { return None };
+        let r = &raw.raft;
+        Some(RaftView {
+            leader: r.state == StateRole::Leader,
+            term: r.term,
+            commit: r.raft_log.committed,
+            last_index: r.raft_log.last_index(),
+            unguarded: self.tail_unguarded(),
+        })
+    }
+
+    /// For simulation checkers: the term of the entry at `index`, if this
+    /// member's log still holds it.
+    pub fn debug_term(&self, index: u64) -> Option<u64> {
+        let Store::Running(raw) = &self.store else { return None };
+        raw.raft.raft_log.term(index).ok().filter(|_| index >= raw.raft.raft_log.first_index())
+    }
+}
+
+/// A member's Raft state, for simulation checkers (`Group::debug_raft`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftView {
+    /// It leads its term.
+    pub leader: bool,
+    /// Current term.
+    pub term: u64,
+    /// Commit index.
+    pub commit: u64,
+    /// Last log index.
+    pub last_index: u64,
+    /// `GroupStatus::tail_unguarded`.
+    pub unguarded: u32,
+}
+
+/// The initial configuration of a new group.
+pub(crate) fn conf_state(voters: &[NodeId], learners: &[NodeId]) -> ConfState {
+    ConfState {
+        voters: voters.iter().map(|n| n.0).collect(),
+        learners: learners.iter().map(|n| n.0).collect(),
+        ..Default::default()
+    }
+}
+
+/// A leader's raft view for traces: commit, log bounds, the marker it
+/// serves lagging peers (index, term, configuration), the configuration
+/// and each peer's progress.
+fn raft_view(raw: &Raw) -> String {
+    let log = &raw.raft.raft_log;
+    let marker = raw.store().snapshot(0, 0).ok().and_then(|s| s.metadata).map(|m| (m.index, m.term, m.conf_state));
+    let mut peers: Vec<String> = raw
+        .raft
+        .prs()
+        .iter()
+        .map(|(id, p)| {
+            format!(
+                "{}: {:?} matched {} next {} pending snapshot {} active {} paused {}",
+                id, p.state, p.matched, p.next_idx, p.pending_snapshot, p.recent_active, p.paused
+            )
+        })
+        .collect();
+    peers.sort();
+    format!(
+        "raft commit {}, log [{}, {}], marker {:?}, conf {:?}, peers [{}]",
+        log.committed,
+        log.first_index(),
+        log.last_index(),
+        marker,
+        raw.raft.prs().conf().to_conf_state(),
+        peers.join("; ")
+    )
+}
+
+/// raft leaves a leader that its configuration no longer lists as a voter
+/// leading (its TODO in `post_conf_change`): it drops every proposal while
+/// its heartbeats keep the voters from electing anyone, so the group stops
+/// for good. The proposer refuses such a change at the proposer, but a removed
+/// member that restarts without its removal (sim seed 5000081: periodic
+/// sync, it was down while the others committed it) can still win an
+/// election and then commit its own removal as leader. It hands leadership
+/// to the most caught-up voter; `tick` calls this again once raft gives up
+/// on a transfer. Returns the voter asked.
+pub(crate) fn hand_over_if_removed<S: Storage>(raw: &mut RawNode<S>) -> Option<u64> {
+    let me = raw.raft.id;
+    let prs = raw.raft.prs();
+    if raw.raft.state != StateRole::Leader || prs.conf().voters().contains(me) || raw.raft.lead_transferee.is_some() {
+        return None;
+    }
+    let voters = prs.conf().voters();
+    let (to, _) = prs
+        .iter()
+        .filter(|(id, _)| **id != me && voters.contains(**id))
+        .max_by_key(|(id, p)| (p.matched, std::cmp::Reverse(**id)))?;
+    let to = *to;
+    raw.transfer_leader(to);
+    Some(to)
+}
+
+/// A member change must keep the leader `me` a
+/// voter. raft leaves a removed or demoted leader leading (its TODO in
+/// `post_conf_change`): it drops every proposal while its heartbeats keep
+/// the others from electing anyone, so writes stop. The operator transfers
+/// leadership first, then changes the members.
+fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
+    if voters.contains(&me) {
+        Ok(())
+    } else {
+        Err(format!("node {} leads this group and must stay a voter; transfer leadership first", me.0))
+    }
+}
+
+/// A `ConfChangeV2` from `current` to the wanted voters and learners.
+/// raft picks the simple protocol for one change and joint consensus (left
+/// automatically) for more.
+pub(crate) fn member_change(current: &ConfState, voters: &[NodeId], learners: &[NodeId]) -> ConfChangeV2 {
+    let single = |t: ConfChangeType, n: u64| new_conf_change_single(n, t);
+    let want_v: Vec<u64> = voters.iter().map(|n| n.0).collect();
+    let want_l: Vec<u64> = learners.iter().map(|n| n.0).collect();
+    let mut cc = ConfChangeV2 { transition: ConfChangeTransition::Auto as i32, ..Default::default() };
+    for v in &want_v {
+        if !current.voters.contains(v) {
+            cc.changes.push(single(ConfChangeType::AddNode, *v));
+        }
+    }
+    for l in &want_l {
+        if !current.learners.contains(l) && !want_v.contains(l) {
+            cc.changes.push(single(ConfChangeType::AddLearnerNode, *l));
+        }
+    }
+    let mut old: Vec<u64> = current.voters.iter().chain(current.learners.iter()).copied().collect();
+    old.sort_unstable();
+    old.dedup();
+    for o in old {
+        if !want_v.contains(&o) && !want_l.contains(&o) {
+            cc.changes.push(single(ConfChangeType::RemoveNode, o));
+        }
+    }
+    cc
+}
+
+/// A vote or pre-vote request not sent for a leadership transfer (raft
+/// marks those with `CAMPAIGN_TRANSFER` and lets them through its lease).
+fn plain_vote(m: &RaftMessage) -> bool {
+    matches!(m.get_msg_type(), MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) && m.context != raft::CAMPAIGN_TRANSFER
+}
+
+/// Whether a Ready changes what must be durable before a follower answers
+/// anything: its term or vote (`hard` holds the last ones) or a snapshot.
+fn meta_change(hs: Option<&HardState>, snapshot: bool, hard: (u64, u64)) -> bool {
+    snapshot || hs.is_some_and(|h| (h.term, h.vote) != hard)
+}
+
+/// Move a follower's heartbeat responses out of `msgs` into the sink, the
+/// other messages keeping their order. A heartbeat appends nothing
+/// and, at an unchanged term, changes only the commit index, which raft
+/// never needs durable; the leader takes the answer as a ReadIndex ack and
+/// a liveness sign, never as a match index. So it need not wait for the
+/// log write of the Ready it came in (an fsync, ~14 ms).
+fn send_heartbeat_responses(group: GroupId, msgs: &mut Vec<RaftMessage>, sink: &mut IoSink) {
+    let mut i = 0;
+    while i < msgs.len() {
+        if msgs[i].get_msg_type() == MessageType::MsgHeartbeatResponse {
+            sink.raft.push((group, msgs.remove(i)));
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// A `ReadLog` reply from raw entries: batches only, in order.
+fn log_reply<C: LogCmd + Wire>(from: LogIndex, entries: Vec<Entry>) -> CoreAnswer<C> {
+    let mut next = from;
+    let mut out: Vec<(LogIndex, Batch<C>)> = Vec::new();
+    for e in entries {
+        next = LogIndex(e.index + 1);
+        if e.get_entry_type() != EntryType::EntryNormal || e.data.is_empty() {
+            continue;
+        }
+        if let Ok(EntryData::Batch(mut b)) = from_bytes::<EntryData<C>>(&e.data) {
+            // Commands the change stream hides (side data)
+            // leave; the batch stays, so a consumer still sees every index.
+            b.cmds.retain(|c| c.in_change_stream());
+            out.push((LogIndex(e.index), b));
+        }
+    }
+    CoreAnswer::Log { entries: out, next, trimmed: false }
+}
+
+/// A member that lost its tail stops waiting to catch up and votes in full:
+/// past `until` once another member that lost its tail answered it (two
+/// power losses: waiting longer may never end), else only past
+/// `alone_until` (the members holding the writes it lost may only be away).
+fn guard_gives_up(now: Mono, until: Mono, alone_until: Mono, peer_seen: bool) -> bool {
+    now >= until && (peer_seen || now >= alone_until)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lone_lost_tail_waits_for_the_long_timeout() {
+        let (until, alone) = (Mono(10), Mono(600));
+        assert!(!guard_gives_up(Mono(9), until, alone, true), "inside the grace");
+        assert!(guard_gives_up(Mono(10), until, alone, true), "another member lost its tail too");
+        assert!(!guard_gives_up(Mono(10), until, alone, false), "alone: the others may only be away");
+        assert!(guard_gives_up(Mono(600), until, alone, false));
+    }
+
+    use plinth_core::cmd::{CoreCmd, CoreCmdRef, DeliverySpan, LogCmd, Slice};
+    use plinth_core::LogTime;
+    use plinth_kvtest::KvCmd;
+    use plinth_wire::{DecodeError, Reader};
+
+    /// A log command: a core one, or one the engine keeps out of the
+    /// change stream.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Cmd {
+        Core(CoreCmd),
+        Hidden,
+    }
+
+    impl From<CoreCmd> for Cmd {
+        fn from(c: CoreCmd) -> Self {
+            Cmd::Core(c)
+        }
+    }
+
+    /// Tag of `Cmd::Hidden`, clear of the core commands' tags.
+    const HIDDEN: u8 = 200;
+
+    impl Wire for Cmd {
+        fn encode(&self, out: &mut Vec<u8>) {
+            match self {
+                Cmd::Core(c) => plinth_wire::put_core_cmd(out, c.by_ref()),
+                Cmd::Hidden => out.push(HIDDEN),
+            }
+        }
+        fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+            match r.u8()? {
+                HIDDEN => Ok(Cmd::Hidden),
+                tag => match plinth_wire::get_core_cmd(tag, r) {
+                    Some(c) => Ok(Cmd::Core(c?)),
+                    None => Err(DecodeError::BadTag { what: "Cmd", tag }),
+                },
+            }
+        }
+    }
+
+    impl LogCmd for Cmd {
+        fn core(&self) -> Option<CoreCmdRef<'_>> {
+            match self {
+                Cmd::Core(c) => Some(c.by_ref()),
+                Cmd::Hidden => None,
+            }
+        }
+        fn in_change_stream(&self) -> bool {
+            *self != Cmd::Hidden
+        }
+        fn delivery(&self) -> Option<DeliverySpan> {
+            None
+        }
+        fn set_delivery_acked(&mut self, _: plinth_core::StreamSeq) {}
+    }
+
+    #[test]
+    fn the_change_stream_drops_hidden_commands_but_keeps_their_batches() {
+        let hidden = Cmd::Hidden;
+        let plain = Cmd::Core(CoreCmd::Slice(Slice { close: true }));
+        let entry = |index: u64, cmds: Vec<Cmd>| Entry { index, data: to_bytes(&EntryData::Batch(Batch { time: LogTime(1), cmds })), ..Default::default() };
+        let reply = log_reply(LogIndex(4), vec![entry(4, vec![hidden.clone(), plain.clone()]), entry(5, vec![hidden])]);
+        let want = vec![
+            (LogIndex(4), Batch { time: LogTime(1), cmds: vec![plain] }),
+            (LogIndex(5), Batch { time: LogTime(1), cmds: vec![] }),
+        ];
+        assert_eq!(reply, CoreAnswer::Log { entries: want, next: LogIndex(6), trimmed: false });
+    }
+
+    #[test]
+    fn trim_tag_differs_from_batch_tag() {
+        let batch = to_bytes(&EntryData::Batch(Batch::<KvCmd> { time: LogTime(1), cmds: vec![] }));
+        assert_ne!(trim_tag::<KvCmd>(), batch.get(1).copied());
+        assert!(trim_tag::<KvCmd>().is_some());
+    }
+
+    #[test]
+    fn config_is_valid_and_seeded_per_group() {
+        let tune = Tune::default();
+        let a = raft_config(NodeId(1), GroupId(1), 7, &tune, 0);
+        let b = raft_config(NodeId(1), GroupId(2), 7, &tune, 0);
+        assert!(a.validate().is_ok());
+        assert!(a.pre_vote && a.check_quorum);
+        assert_eq!(a.read_only_option, ReadOnlyOption::Safe);
+        assert_eq!(a.heartbeat_tick, 2);
+        assert_eq!(a.election_tick, 12);
+        assert_ne!(a.election_seed, b.election_seed);
+        assert!(a.skip_bcast_commit, "commit rides on the next append");
+    }
+
+    #[test]
+    fn transfer_goes_only_to_a_close_voter() {
+        let ok = ok_view();
+        assert_eq!(ok.check(NodeId(2)), Ok(()));
+        let edge = TransferView { matched: Some(5_000 - TRANSFER_LAG_MAX), ..ok };
+        assert_eq!(edge.check(NodeId(2)), Ok(()));
+        let behind = TransferView { matched: Some(5_000 - TRANSFER_LAG_MAX - 1), ..edge };
+        assert!(behind.check(NodeId(2)).is_err_and(|e| e.contains("behind")));
+        let follower = TransferView { leader: false, ..ok_view() };
+        assert_eq!(follower.check(NodeId(2)), Err("not leader".into()));
+        // A repeat after the transfer reaches the new leader: done already.
+        assert_eq!(ok_view().check(NodeId(1)), Ok(()));
+        let learner = TransferView { voter: false, ..ok_view() };
+        assert!(learner.check(NodeId(2)).is_err());
+        let unknown = TransferView { matched: None, ..ok_view() };
+        assert!(unknown.check(NodeId(9)).is_err());
+        let busy = TransferView { transferring: Some(3), ..ok_view() };
+        assert!(busy.check(NodeId(2)).is_err_and(|e| e.contains("running")));
+        let repeat = TransferView { transferring: Some(2), ..ok_view() };
+        assert_eq!(repeat.check(NodeId(2)), Ok(()), "a repeat of the running transfer");
+    }
+
+    fn ok_view() -> TransferView {
+        TransferView { leader: true, me: 1, voter: true, transferring: None, last_index: 5_000, matched: Some(4_500) }
+    }
+
+    #[test]
+    fn odd_tunes_still_validate() {
+        let tune = Tune { heartbeat_ms: 1, election_ms: 0, ..Default::default() };
+        assert!(raft_config(NodeId(1), GroupId(1), 0, &tune, 0).validate().is_ok());
+        assert_eq!(lease_ns(&tune), None, "no lease on a 2-tick election timeout");
+    }
+
+    #[test]
+    fn the_lease_ends_before_a_follower_votes() {
+        const MS: u64 = 1_000_000;
+        // Defaults: 25 ms ticks, election after 12; a follower ignores
+        // votes for at least 275 ms; capped at half of 300 ms, which
+        // outlasts the 50 ms heartbeat (FAILOVER.md).
+        let tune = Tune::default();
+        assert_eq!((tick_ms(&tune), heartbeat_tick(&tune), election_tick(&tune)), (25, 2, 12));
+        assert_eq!(lease_ns(&tune), Some(150 * MS));
+        // 2 ms ticks, 5 of them: (5 - 1) * 2 = 8 ms, less 0.2 % and the
+        // 10 ms jitter margin: nothing left.
+        let tiny = Tune { heartbeat_ms: 4, election_ms: 10, ..Default::default() };
+        assert_eq!(lease_ns(&tiny), None);
+        // 100 ms heartbeat, 300 ms election: (6 - 1) * 50 = 250 ms, capped
+        // at 150 ms, which outlasts the 100 ms heartbeat.
+        let short = Tune { heartbeat_ms: 100, election_ms: 300, ..Default::default() };
+        assert_eq!(lease_ns(&short), Some(150 * MS));
+        // 200 ms election: 100 ms cap, not above the heartbeat: no lease.
+        let shorter = Tune { heartbeat_ms: 100, election_ms: 200, ..Default::default() };
+        assert_eq!(lease_ns(&shorter), None);
+        // Long timeouts: half the election timeout.
+        let long = Tune { heartbeat_ms: 100, election_ms: 3_000, ..Default::default() };
+        assert_eq!(lease_ns(&long), Some(1_500 * MS));
+        for t in [&tune, &short, &long] {
+            let follower_ms = (election_tick(t) as u64 - 1) * tick_ms(t);
+            assert!(lease_ns(t).is_some_and(|l| l < follower_ms * MS * 998 / 1_000), "{:?}", t.election_ms);
+        }
+    }
+
+    #[test]
+    fn plain_votes_are_told_from_transfer_votes() {
+        let msg = |t: MessageType, transfer: bool| {
+            let mut m = RaftMessage::default();
+            m.set_msg_type(t);
+            if transfer {
+                m.context = raft::CAMPAIGN_TRANSFER.to_vec();
+            }
+            m
+        };
+        assert!(plain_vote(&msg(MessageType::MsgRequestVote, false)));
+        assert!(plain_vote(&msg(MessageType::MsgRequestPreVote, false)));
+        assert!(!plain_vote(&msg(MessageType::MsgRequestVote, true)));
+        assert!(!plain_vote(&msg(MessageType::MsgRequestPreVote, true)));
+        assert!(!plain_vote(&msg(MessageType::MsgHeartbeat, false)));
+        assert!(!plain_vote(&msg(MessageType::MsgRequestVoteResponse, false)));
+    }
+
+    #[test]
+    fn member_change_adds_and_removes() {
+        let cs = ConfState { voters: vec![1, 2, 3], ..Default::default() };
+        let cc = member_change(&cs, &[NodeId(1), NodeId(2), NodeId(4)], &[NodeId(9)]);
+        let kinds: Vec<(i32, u64)> = cc.changes.iter().map(|c| (c.change_type, c.node_id)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (ConfChangeType::AddNode as i32, 4),
+                (ConfChangeType::AddLearnerNode as i32, 9),
+                (ConfChangeType::RemoveNode as i32, 3),
+            ]
+        );
+        assert!(member_change(&cs, &[NodeId(1), NodeId(2), NodeId(3)], &[]).changes.is_empty());
+    }
+
+    /// Sim seed 5000081: a leader that committed its own removal kept
+    /// leading with every proposal dropped. It hands over to a voter, once
+    /// per transfer, and a leader that is a voter keeps leading.
+    #[test]
+    fn a_leader_its_configuration_removed_hands_over() {
+        let storage = raft::storage::MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
+        let cfg = raft::Config { id: 1, ..raft::Config::default() };
+        let mut raw = RawNode::new(&cfg, storage, &raft_logger()).expect("raft starts");
+        raw.raft.become_candidate();
+        raw.raft.become_leader();
+        assert_eq!(hand_over_if_removed(&mut raw), None, "a voter keeps leading");
+        let cc = member_change(&raw.raft.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+        raw.apply_conf_change(&cc).expect("its removal applies");
+        assert_eq!(raw.raft.state, StateRole::Leader, "raft leaves it leading");
+        let to = hand_over_if_removed(&mut raw);
+        assert_eq!(to, Some(2), "the most caught-up voter, lowest id on a tie");
+        assert_eq!(raw.raft.lead_transferee, to);
+        assert_eq!(hand_over_if_removed(&mut raw), None, "one transfer at a time");
+    }
+
+    /// Sim seed 5000462: a leader that applied its own removal while its own
+    /// entries were still being written panicked when the write finished,
+    /// and when the voters' answers committed them: raft unwrapped its own
+    /// progress, which the removal deleted (patch:
+    /// vendor/raft-removed-leader-progress.md).
+    #[test]
+    fn a_removed_leader_survives_its_writes_and_commits() {
+        let storage = raft::storage::MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
+        let cfg = raft::Config { id: 1, ..raft::Config::default() };
+        let mut raw = RawNode::new(&cfg, storage.clone(), &raft_logger()).expect("raft starts");
+        raw.raft.become_candidate();
+        raw.raft.become_leader();
+        // Its first entry goes to the log; the write is still running.
+        let rd = raw.ready();
+        let number = rd.number();
+        storage.wl().append(rd.entries()).expect("append");
+        raw.advance_append_async(rd);
+        let cc = member_change(&raw.raft.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+        raw.apply_conf_change(&cc).expect("its removal applies");
+        raw.on_persist_ready(number);
+        // The voters store the entry: it commits without the leader.
+        for from in [2, 3] {
+            let mut m = RaftMessage::default();
+            m.set_msg_type(MessageType::MsgAppendResponse);
+            (m.from, m.to, m.term, m.index) = (from, 1, raw.raft.term, 1);
+            raw.step(m).expect("an answer from a voter");
+        }
+        assert_eq!(raw.raft.raft_log.committed, 1);
+        assert_eq!(raw.raft.state, StateRole::Leader);
+    }
+
+    #[test]
+    fn the_leader_must_stay_a_voter() {
+        assert_eq!(keeps_leader(NodeId(1), &[NodeId(1), NodeId(2)]), Ok(()));
+        assert!(keeps_leader(NodeId(1), &[NodeId(2), NodeId(3)]).is_err_and(|e| e.contains("transfer leadership first")));
+        assert!(keeps_leader(NodeId(1), &[]).is_err());
+    }
+
+    #[test]
+    fn only_term_vote_or_snapshot_changes_hold_heartbeat_answers() {
+        let hs = |term, vote, commit| HardState { term, vote, commit };
+        assert!(!meta_change(None, false, (3, 1)));
+        assert!(!meta_change(Some(&hs(3, 1, 9)), false, (3, 1)), "only the commit index moved");
+        assert!(meta_change(Some(&hs(4, 0, 9)), false, (3, 1)), "new term");
+        assert!(meta_change(Some(&hs(3, 2, 9)), false, (3, 0)), "new vote");
+        assert!(meta_change(None, true, (3, 1)), "snapshot");
+    }
+
+    #[test]
+    fn heartbeat_answers_leave_and_the_rest_keep_their_order() {
+        let msg = |t: MessageType, to: u64| {
+            let mut m = RaftMessage { to, ..Default::default() };
+            m.set_msg_type(t);
+            m
+        };
+        let mut msgs = vec![
+            msg(MessageType::MsgAppendResponse, 1),
+            msg(MessageType::MsgHeartbeatResponse, 2),
+            msg(MessageType::MsgRequestVoteResponse, 3),
+            msg(MessageType::MsgHeartbeatResponse, 4),
+            msg(MessageType::MsgAppendResponse, 5),
+        ];
+        let mut sink = IoSink::new(Mono(0), 0, 1);
+        send_heartbeat_responses(GroupId(7), &mut msgs, &mut sink);
+        assert_eq!(msgs.iter().map(|m| m.to).collect::<Vec<_>>(), vec![1, 3, 5]);
+        assert_eq!(sink.raft.iter().map(|(g, m)| (g.0, m.to)).collect::<Vec<_>>(), vec![(7, 2), (7, 4)]);
+        assert!(sink.raft.iter().all(|(_, m)| m.get_msg_type() == MessageType::MsgHeartbeatResponse));
+    }
+
+    #[test]
+    fn log_reply_keeps_batches_only() {
+        let batch = Batch { time: LogTime(5), cmds: vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))] };
+        let e1 = Entry { index: 3, data: to_bytes(&EntryData::Batch(batch.clone())), ..Default::default() };
+        let e2 = Entry { index: 4, ..Default::default() };
+        let mut e3 = Entry { index: 5, ..Default::default() };
+        e3.set_entry_type(EntryType::EntryConfChangeV2);
+        match log_reply::<KvCmd>(LogIndex(3), vec![e1, e2, e3]) {
+            CoreAnswer::Log { entries, next, trimmed } => {
+                assert_eq!(entries, vec![(LogIndex(3), batch)]);
+                assert_eq!(next, LogIndex(6));
+                assert!(!trimmed);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn mix_spreads() {
+        assert_ne!(mix(1), mix(2));
+    }
+}

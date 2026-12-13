@@ -1,0 +1,12 @@
+[package]
+name = "plinth-core"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared types and contracts of the plinth core. No IO, no dependencies on other plinth crates."
+
+[dependencies]
+crc32c.workspace = true
+serde.workspace = true
+foldhash.workspace = true

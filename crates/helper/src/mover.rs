@@ -1,0 +1,597 @@
+//! Vshard moves between groups of one DC.
+//!
+//! The vshard's entry in the map (its own key `<root>map/<v>`, changed
+//! only by a compare-and-swap of that key's value) is the only commit
+//! point. Before the first step the mover writes an intent (`<root>moves/v<v>`), so a new
+//! mover can resolve a crashed one by reading the map:
+//! - still `(A, e)`: abort with the swap `(A, e) -> (A, e+1)`;
+//! - `(B, e+1)`: finish (B activates, A releases);
+//! - `(A, e+1)`: the abort committed; finish the cleanup.
+//!
+//! Exactly one swap from `(A, e)` can succeed, so `v` is never active in two
+//! groups, whatever old movers do later.
+
+use crate::cluster::{self, Cluster};
+use crate::coord::{Coord, CoordError};
+use crate::files::export_key;
+use plinth_directory::keys::{
+    intent_value, map_value, parse_map_value, EtcdKeys, MoveIntent, MAP_TXN_OPS,
+};
+use std::collections::BTreeMap;
+use plinth_core::control::Admin;
+use plinth_core::{DcId, GroupId, MapEpoch, MoveUnit, VShardId};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How a move ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The vshard now belongs to the target group at this epoch.
+    Moved(MapEpoch),
+    /// The move was aborted; the source keeps it at this epoch.
+    Aborted(MapEpoch),
+}
+
+/// Moves vshards between groups of one DC.
+pub struct Mover<C, K> {
+    /// The DC's engines.
+    pub cluster: C,
+    /// The DC's etcd.
+    pub map: K,
+    /// Its keys.
+    pub keys: EtcdKeys,
+    /// This DC (a released vshard's keys stay homed here).
+    pub dc: DcId,
+    /// Longest wait for one step.
+    pub step_timeout: Duration,
+}
+
+impl<C: Cluster, K: Coord> Mover<C, K> {
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.step_timeout
+    }
+
+    /// The whole map: one prefix read. A vshard entry that does not parse
+    /// is an error: it cannot be assigned over, and guessing it is free
+    /// could serve the vshard twice. Keys that name no vshard are skipped.
+    pub async fn read_table(&self) -> Result<BTreeMap<VShardId, (GroupId, MapEpoch)>, String> {
+        let entries = self.map.get_prefix(self.keys.map_prefix()).await.map_err(|e| e.to_string())?;
+        let mut table = BTreeMap::new();
+        for (key, text) in &entries {
+            let Some(v) = self.keys.parse_map_key(key) else { continue };
+            let entry = parse_map_value(text).ok_or_else(|| format!("map entry of vshard {} is unreadable: {text:?}", v.0))?;
+            table.insert(v, entry);
+        }
+        Ok(table)
+    }
+
+    /// `v`'s entry, `None` if unassigned; an error if it does not parse.
+    async fn read_map(&self, v: VShardId) -> Result<Option<(GroupId, MapEpoch)>, String> {
+        match self.map.get(&self.keys.map_key(v)).await.map_err(|e| e.to_string())? {
+            None => Ok(None),
+            Some(text) => parse_map_value(&text).map(Some).ok_or_else(|| format!("map entry of vshard {} is unreadable: {text:?}", v.0)),
+        }
+    }
+
+    /// Set `v`'s entry to `new` if it is `old` now: one compare-and-swap of
+    /// `v`'s key, so moves of other vshards never conflict with it.
+    /// `Ok(false)`: `v` is not `old` (nothing written); an error leaves the
+    /// result unknown.
+    async fn swap(&self, v: VShardId, old: (GroupId, MapEpoch), new: (GroupId, MapEpoch)) -> Result<bool, String> {
+        let (old, new) = (map_value(old.0, old.1), map_value(new.0, new.1));
+        self.map.cas(&self.keys.map_key(v), Some(&old), &new).await.map_err(|e| e.to_string())
+    }
+
+    /// First owner of unassigned vshards: each gets `(g, 1)`, created in
+    /// transactions of at most [`MAP_TXN_OPS`] keys, then `g` activates
+    /// each. Safe to repeat; a vshard owned otherwise refuses them all
+    /// before any write. A transaction that loses a race (a key created
+    /// since the read) writes nothing and the read is done again; keys
+    /// created by earlier transactions stay, as a repeat would write them.
+    pub async fn assign(&self, vs: &[VShardId], g: GroupId) -> Result<(), String> {
+        let mine = (g, MapEpoch(1));
+        loop {
+            let table = self.read_table().await?;
+            let mut missing = Vec::new();
+            for &v in vs {
+                match table.get(&v) {
+                    None => missing.push((self.keys.map_key(v), map_value(g, MapEpoch(1)))),
+                    Some(e) if *e == mine => {}
+                    Some(_) => return Err(format!("vshard {} is already assigned", v.0)),
+                }
+            }
+            let mut lost = false;
+            for chunk in missing.chunks(MAP_TXN_OPS) {
+                if !self.map.create_all(chunk).await.map_err(|e| e.to_string())? {
+                    lost = true;
+                    break;
+                }
+            }
+            if !lost {
+                break;
+            }
+        }
+        for &v in vs {
+            // First activation has no Import.
+            let activate = Admin::Activate { group: g, unit: MoveUnit::VShard(v), epoch: 1 };
+            cluster::step(&self.cluster, g, &activate, self.deadline()).await.map_err(|e| format!("vshard {}: {e}", v.0))?;
+        }
+        Ok(())
+    }
+
+    /// Move `v` to group `to`. Any failure before the commit point aborts.
+    pub async fn move_vshard(&self, v: VShardId, to: GroupId) -> Result<Outcome, String> {
+        let unit = MoveUnit::VShard(v);
+        let (from, e) = self.read_map(v).await?.ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
+        if from == to {
+            return Err(format!("vshard {} is already in group {}", v.0, to.0));
+        }
+        let mut intent = MoveIntent { unit, from, to, epoch: e.0, dcs: None, object: None };
+        let ikey = self.keys.move_key(unit);
+        let created = self.map.cas(&ikey, None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
+        if !created {
+            return Err(format!("a move of vshard {} is already recorded; run recover first", v.0));
+        }
+        match self.prepare(&mut intent).await {
+            Ok(()) => self.commit(&intent).await,
+            Err(why) => {
+                eprintln!("admin: move of vshard {} failed before commit ({why}); aborting", v.0);
+                self.resolve(&intent).await
+            }
+        }
+    }
+
+    /// Steps 1-3, live (item 38): copy the vshard while it is served (the
+    /// base, imported inactive), freeze, then copy only what changed since
+    /// the base (the delta). `v` is offline only for the freeze, the delta
+    /// and its import, not for the bulk copy.
+    async fn prepare(&self, intent: &mut MoveIntent) -> Result<(), String> {
+        let unit = intent.unit;
+        let (from, to) = (intent.from, intent.to);
+        // Every step of this move carries its epoch: a late step of
+        // an older move is refused by the engine.
+        let epoch = intent.epoch + 1;
+        let key = export_key(unit, epoch);
+        let base = cluster::export_live(&self.cluster, from, unit, &format!("{key}b"), None, self.deadline()).await?;
+        let before = intent_value(intent);
+        intent.object = Some(base.clone());
+        // Recorded so a recovering mover could re-import; losing this write
+        // is harmless (recovery decides from the map alone).
+        let _ = self.map.cas(&self.keys.move_key(unit), Some(before.as_str()), &intent_value(intent)).await;
+        cluster::step(&self.cluster, to, &Admin::Import { group: to, unit, object: base.clone() }, self.deadline()).await?;
+        cluster::step(&self.cluster, from, &Admin::Freeze { group: from, unit, epoch }, self.deadline()).await?;
+        // Refused if `from`'s leader changed since the base or held it past
+        // its bound: the move then aborts, nothing is lost.
+        let delta = cluster::export_live(&self.cluster, from, unit, &format!("{key}d"), Some(&base), self.deadline()).await?;
+        cluster::step(&self.cluster, to, &Admin::ImportDelta { group: to, unit, object: delta, epoch }, self.deadline()).await
+    }
+
+    /// Step 4 (the swap) and step 5.
+    async fn commit(&self, intent: &MoveIntent) -> Result<Outcome, String> {
+        let MoveUnit::VShard(v) = intent.unit else { return Err("not a vshard move".into()) };
+        let old = (intent.from, MapEpoch(intent.epoch));
+        let new = (intent.to, MapEpoch(intent.epoch + 1));
+        match self.swap(v, old, new).await {
+            // Swapped, or lost the race: either way the map now decides.
+            Ok(_) => self.resolve(intent).await,
+            // Unknown whether the swap applied: leave the intent for recover.
+            Err(e) => Err(format!("map swap of vshard {} has an unknown result ({e}); run recover", v.0)),
+        }
+    }
+
+    /// Finish or abort a recorded move according to the map. Idempotent.
+    pub async fn resolve(&self, intent: &MoveIntent) -> Result<Outcome, String> {
+        let MoveUnit::VShard(v) = intent.unit else { return Err("not a vshard move".into()) };
+        let unit = intent.unit;
+        let (from, to, e) = (intent.from, intent.to, intent.epoch);
+        let next = MapEpoch(e + 1);
+        let mut now = self.read_map(v).await?;
+        if now == Some((from, MapEpoch(e))) {
+            let won = self.swap(v, (from, MapEpoch(e)), (from, next)).await.map_err(|err| format!("abort swap of vshard {}: {err}", v.0))?;
+            now = if won { Some((from, next)) } else { self.read_map(v).await? };
+        }
+        let outcome = match now {
+            Some((g, ep)) if g == to && ep == next => {
+                cluster::step(&self.cluster, to, &Admin::Activate { group: to, unit, epoch: next.0 }, self.deadline()).await?;
+                cluster::step(&self.cluster, from, &Admin::Release { group: from, unit, home: self.dc, epoch: next.0 }, self.deadline()).await?;
+                Outcome::Moved(next)
+            }
+            Some((g, ep)) if g == from && ep == next => {
+                cluster::step(&self.cluster, from, &Admin::Unfreeze { group: from, unit, epoch: next.0 }, self.deadline()).await?;
+                cluster::step(&self.cluster, to, &Admin::DropImport { group: to, unit, epoch: next.0 }, self.deadline()).await?;
+                Outcome::Aborted(next)
+            }
+            other => {
+                // The map moved on past this intent: a later move already
+                // decided the vshard's fate; the intent is only stale.
+                let _ = forget_intent(&self.map, &self.keys, unit, e).await;
+                return Err(format!("intent for vshard {} (epoch {e}) is stale, map is {other:?}; removed", v.0));
+            }
+        };
+        forget_intent(&self.map, &self.keys, unit, e).await.map_err(|e| e.to_string())?;
+        Ok(outcome)
+    }
+
+    /// Resolve every recorded vshard move (after a mover crash).
+    pub async fn recover(&self) -> Vec<(MoveUnit, Result<Outcome, String>)> {
+        let entries = match self.map.get_prefix(self.keys.moves_prefix()).await {
+            Ok(e) => e,
+            Err(e) => return vec![(MoveUnit::VShard(VShardId(0)), Err(e.to_string()))],
+        };
+        let mut out = Vec::new();
+        for (k, val) in entries {
+            match self.keys.parse_intent(&k, &val) {
+                Some(i) if matches!(i.unit, MoveUnit::VShard(_)) && i.dcs.is_none() => {
+                    let r = self.resolve(&i).await;
+                    out.push((i.unit, r));
+                }
+                // Home moves are resolved by `homemove::recover`.
+                Some(_) => {}
+                None => eprintln!("admin: unreadable move intent {k}"),
+            }
+        }
+        out
+    }
+}
+
+/// Remove the intent of `unit`'s move from `epoch` only while it is still
+/// that move's: a late mover (an expired planner lock, an operator
+/// `recover-moves` beside a running mover) never removes the intent of a
+/// newer move, which a crash would then leave unresolved. The value may or
+/// may not name the export yet, so the epoch decides; a move's epoch is
+/// unique, since an intent is only created where none is.
+pub(crate) async fn forget_intent<K: Coord>(coord: &K, keys: &EtcdKeys, unit: MoveUnit, epoch: u64) -> Result<(), CoordError> {
+    let key = keys.move_key(unit);
+    let Some(value) = coord.get(&key).await? else { return Ok(()) };
+    if keys.parse_intent(&key, &value).is_some_and(|i| i.epoch == epoch) {
+        // False only if it changed since the read: then it is not ours.
+        coord.delete_if(&key, &value).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::fake::FakeCluster;
+    use crate::coord::MemCoord;
+    use crate::store::lock;
+    use plinth_core::NodeId;
+
+    const V: VShardId = VShardId(7);
+    const U: MoveUnit = MoveUnit::VShard(V);
+    const A: GroupId = GroupId(1);
+    const B: GroupId = GroupId(2);
+
+    fn mover() -> Mover<FakeCluster, MemCoord> {
+        let mut c = FakeCluster::default();
+        c.voters.insert(A, vec![NodeId(1), NodeId(2)]);
+        c.voters.insert(B, vec![NodeId(3), NodeId(4)]);
+        lock(&c.leader).insert(A, NodeId(2));
+        lock(&c.leader).insert(B, NodeId(3));
+        Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO }
+    }
+
+    async fn map_of(m: &Mover<FakeCluster, MemCoord>) -> Option<(GroupId, MapEpoch)> {
+        m.read_map(V).await.unwrap()
+    }
+
+    /// Write `v`'s entry `(g, e)` into the map as a test setup.
+    async fn put_entry(m: &Mover<FakeCluster, MemCoord>, v: VShardId, g: u32, e: u64) {
+        m.map.put(&m.keys.map_key(v), &map_value(GroupId(g), MapEpoch(e))).await.unwrap();
+    }
+
+    fn entry(g: GroupId, e: u64) -> Option<(GroupId, MapEpoch)> {
+        Some((g, MapEpoch(e)))
+    }
+
+    #[tokio::test]
+    async fn assign_then_repeat() {
+        let m = mover();
+        m.assign(&[V], A).await.unwrap();
+        assert_eq!(map_of(&m).await, entry(A, 1));
+        assert_eq!(m.map.get(&m.keys.map_key(V)).await.unwrap().as_deref(), Some("1:1"));
+        m.assign(&[V], A).await.unwrap();
+        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: A, unit: U, epoch: 1 }; 2]);
+        assert!(m.assign(&[V], B).await.is_err());
+    }
+
+    /// Bootstrap of the whole map: one key per vshard, created in
+    /// transactions within etcd's ops-per-transaction limit.
+    #[tokio::test]
+    async fn assign_writes_the_whole_map_in_chunks_within_the_txn_limit() {
+        let m = mover();
+        let vs: Vec<VShardId> = (0..plinth_core::VSHARDS as u16).map(VShardId).collect();
+        m.assign(&vs, A).await.unwrap();
+        let sizes = m.map.create_all_sizes();
+        assert_eq!(sizes.len(), plinth_core::VSHARDS as usize / MAP_TXN_OPS);
+        assert!(sizes.iter().all(|n| *n == MAP_TXN_OPS));
+        let table = m.read_table().await.unwrap();
+        assert_eq!(table.len(), vs.len());
+        assert!(table.values().all(|e| *e == (A, MapEpoch(1))));
+        assert_eq!(m.cluster.steps().len(), vs.len(), "one activation each");
+        // Repeated: nothing written, activated again.
+        m.assign(&vs[..10], A).await.unwrap();
+        assert_eq!(m.map.create_all_sizes().len(), sizes.len());
+    }
+
+    #[tokio::test]
+    async fn assign_refusals_and_races() {
+        let m = mover();
+        m.assign(&[VShardId(3)], B).await.unwrap();
+        // One vshard owned by another group refuses the whole batch, unwritten.
+        assert!(m.assign(&[VShardId(5_000), VShardId(3)], A).await.unwrap_err().contains("vshard 3"));
+        assert_eq!(m.read_map(VShardId(5_000)).await.unwrap(), None);
+        // A key created by a parallel assigner of the same group: read
+        // again, the rest is written.
+        m.map.race_next_cas(&m.keys.map_key(VShardId(6_001)), "1:1");
+        m.assign(&[VShardId(6_000), VShardId(6_001)], A).await.unwrap();
+        assert_eq!(m.read_map(VShardId(6_000)).await.unwrap(), entry(A, 1));
+        // Created by another group meanwhile: refused after the read again.
+        m.map.race_next_cas(&m.keys.map_key(VShardId(7_000)), "2:1");
+        assert!(m.assign(&[VShardId(7_000)], A).await.unwrap_err().contains("vshard 7000"));
+        assert_eq!(m.read_map(VShardId(7_000)).await.unwrap(), entry(B, 1));
+        // An unreadable entry refuses (no guess that it is free).
+        m.map.put(&m.keys.map_key(VShardId(8_000)), "garbage").await.unwrap();
+        assert!(m.assign(&[VShardId(8_000)], A).await.unwrap_err().contains("unreadable"));
+        assert!(m.assign(&[VShardId(8_001)], A).await.unwrap_err().contains("unreadable"), "whole-map read refuses");
+        // Keys under the prefix that name no vshard are not entries.
+        m.map.delete(&m.keys.map_key(VShardId(8_000))).await.unwrap();
+        m.map.put("/plinth/map/x", "1:1").await.unwrap();
+        m.assign(&[VShardId(8_001)], A).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_swap_writes_only_its_own_key() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        put_entry(&m, VShardId(8), 1, 1).await;
+        assert_eq!(m.swap(V, (A, MapEpoch(5)), (B, MapEpoch(6))).await, Ok(true));
+        assert_eq!(map_of(&m).await, entry(B, 6));
+        assert_eq!(m.read_map(VShardId(8)).await.unwrap(), entry(A, 1), "other vshards untouched");
+        // Not the expected entry: nothing written.
+        assert_eq!(m.swap(V, (A, MapEpoch(5)), (A, MapEpoch(6))).await, Ok(false));
+        assert_eq!(m.swap(VShardId(9), (A, MapEpoch(1)), (B, MapEpoch(2))).await, Ok(false), "absent");
+        assert_eq!(m.read_map(VShardId(9)).await.unwrap(), None);
+        assert_eq!(map_of(&m).await, entry(B, 6));
+    }
+
+    /// Two movers decide the same move at once (a mover committing while a
+    /// recovering one aborts its intent): exactly one swap from `(A, 5)`
+    /// wins and both follow the winner.
+    #[tokio::test]
+    async fn two_movers_racing_on_one_vshard_follow_the_winning_swap() {
+        // The recovering mover's abort lands just before the commit swap.
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
+        m.prepare(&mut intent).await.unwrap();
+        m.map.race_next_cas(&m.keys.map_key(V), "1:6");
+        assert_eq!(m.commit(&intent).await, Ok(Outcome::Aborted(MapEpoch(6))));
+        assert_eq!(map_of(&m).await, entry(A, 6));
+        assert!(!m.cluster.steps().iter().any(|s| matches!(s, Admin::Activate { .. })), "B never activates");
+        // The committing mover's swap lands just before the abort swap.
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        let intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
+        m.map.race_next_cas(&m.keys.map_key(V), "2:6");
+        assert_eq!(m.resolve(&intent).await, Ok(Outcome::Moved(MapEpoch(6))));
+        assert_eq!(map_of(&m).await, entry(B, 6));
+        assert!(!m.cluster.steps().iter().any(|s| matches!(s, Admin::Unfreeze { .. })), "A never unfreezes");
+    }
+
+    /// Two movers on different vshards never conflict: each swap is its own key.
+    #[tokio::test]
+    async fn movers_of_different_vshards_do_not_conflict() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        put_entry(&m, VShardId(8), 1, 3).await;
+        // Another mover's swap of vshard 8 lands just before ours.
+        m.map.race_next_cas(&m.keys.map_key(VShardId(8)), "2:4");
+        assert_eq!(m.swap(V, (A, MapEpoch(5)), (B, MapEpoch(6))).await, Ok(true));
+        assert_eq!(m.read_map(VShardId(8)).await.unwrap(), entry(B, 4));
+    }
+
+    #[tokio::test]
+    async fn successful_move() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Moved(MapEpoch(6))));
+        assert_eq!(map_of(&m).await, entry(B, 6));
+        // Item 38: the base is copied before the freeze; only the delta after.
+        let base = crate::cluster::fake::export_object("move/v7/6b");
+        let delta = crate::cluster::fake::export_object("move/v7/6d");
+        assert_eq!(
+            m.cluster.steps(),
+            vec![
+                Admin::ExportLive { group: A, unit: U, base: None },
+                Admin::Import { group: B, unit: U, object: base.clone() },
+                Admin::Freeze { group: A, unit: U, epoch: 6 },
+                Admin::ExportLive { group: A, unit: U, base: Some(base) },
+                Admin::ImportDelta { group: B, unit: U, object: delta, epoch: 6 },
+                Admin::Activate { group: B, unit: U, epoch: 6 },
+                Admin::Release { group: A, unit: U, home: DcId(1), epoch: 6 },
+            ]
+        );
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None, "intent removed");
+    }
+
+    #[tokio::test]
+    async fn failed_import_aborts_and_unfreezes() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        lock(&m.cluster.refuse).push(Admin::Import { group: B, unit: U, object: crate::cluster::fake::export_object("move/v7/6b") });
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
+        assert_eq!(map_of(&m).await, entry(A, 6));
+        let steps = m.cluster.steps();
+        assert_eq!(steps[1], Admin::Unfreeze { group: A, unit: U, epoch: 6 });
+        assert_eq!(steps[2], Admin::DropImport { group: B, unit: U, epoch: 6 });
+    }
+
+    /// Item 38: a delta the source refuses (its leader changed since the
+    /// base, or the hold ran out) aborts the move: unfrozen, import dropped.
+    #[tokio::test]
+    async fn a_refused_delta_aborts_and_unfreezes() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        let base = crate::cluster::fake::export_object("move/v7/6b");
+        lock(&m.cluster.refuse).push(Admin::ExportLive { group: A, unit: U, base: Some(base) });
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
+        assert_eq!(map_of(&m).await, entry(A, 6));
+        let steps = m.cluster.steps();
+        let tail = &steps[steps.len() - 2..];
+        assert_eq!(tail, [Admin::Unfreeze { group: A, unit: U, epoch: 6 }, Admin::DropImport { group: B, unit: U, epoch: 6 }]);
+        assert!(!steps.iter().any(|s| matches!(s, Admin::ImportDelta { .. } | Admin::Activate { .. })));
+    }
+
+    #[tokio::test]
+    async fn refusals_before_any_step() {
+        let m = mover();
+        assert!(m.move_vshard(V, B).await.is_err(), "unassigned");
+        put_entry(&m, V, 1, 5).await;
+        assert!(m.move_vshard(V, A).await.is_err(), "same group");
+        m.map.put(&m.keys.move_key(U), "from=1;to=2;epoch=5").await.unwrap();
+        assert!(m.move_vshard(V, B).await.unwrap_err().contains("recover"));
+        m.map.delete(&m.keys.move_key(U)).await.unwrap();
+        m.map.put(&m.keys.map_key(V), "garbage").await.unwrap();
+        assert!(m.move_vshard(V, B).await.unwrap_err().contains("unreadable"));
+        assert!(m.cluster.steps().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_swap_result_leaves_the_intent() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
+        m.prepare(&mut intent).await.unwrap();
+        // The map swap fails with an error: its result is unknown.
+        m.map.fail_next_cas(1);
+        assert!(m.commit(&intent).await.unwrap_err().contains("recover"));
+        assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some());
+        // Recovery then aborts (map still (A,5)).
+        let r = m.recover().await;
+        assert_eq!(r, vec![(U, Ok(Outcome::Aborted(MapEpoch(6))))]);
+    }
+
+    async fn crashed_at(m: &Mover<FakeCluster, MemCoord>, (g, e): (u32, u64)) {
+        put_entry(m, V, g, e).await;
+        m.map.put(&m.keys.move_key(U), "from=1;to=2;epoch=5").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recover_crash_before_swap_aborts() {
+        let m = mover();
+        crashed_at(&m, (1, 5)).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(6))))]);
+        assert_eq!(map_of(&m).await, entry(A, 6));
+        assert_eq!(m.cluster.steps(), vec![Admin::Unfreeze { group: A, unit: U, epoch: 6 }, Admin::DropImport { group: B, unit: U, epoch: 6 }]);
+    }
+
+    #[tokio::test]
+    async fn recover_crash_after_swap_finishes() {
+        let m = mover();
+        crashed_at(&m, (2, 6)).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
+        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: B, unit: U, epoch: 6 }, Admin::Release { group: A, unit: U, home: DcId(1), epoch: 6 }]);
+        assert!(m.recover().await.is_empty(), "intent gone");
+    }
+
+    /// Recovery reads only the crashed move's own key: other vshards'
+    /// entries, even unreadable ones, do not matter.
+    #[tokio::test]
+    async fn recover_resolves_from_the_vshards_own_key() {
+        let m = mover();
+        put_entry(&m, VShardId(8), 1, 1).await;
+        m.map.put(&m.keys.map_key(VShardId(9)), "garbage").await.unwrap();
+        crashed_at(&m, (2, 6)).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
+        assert_eq!(m.read_map(VShardId(8)).await.unwrap(), entry(A, 1));
+        // An unreadable entry of the vshard itself: left for the operator.
+        let m = mover();
+        m.map.put(&m.keys.map_key(V), "garbage").await.unwrap();
+        m.map.put(&m.keys.move_key(U), "from=1;to=2;epoch=5").await.unwrap();
+        assert!(m.recover().await[0].1.as_ref().unwrap_err().contains("unreadable"));
+        assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "intent kept");
+        assert!(m.cluster.steps().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recover_crash_after_abort_swap_unfreezes() {
+        let m = mover();
+        crashed_at(&m, (1, 6)).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(6))))]);
+        assert_eq!(map_of(&m).await, entry(A, 6), "no second swap");
+    }
+
+    #[tokio::test]
+    async fn recover_stale_intent_is_removed_without_steps() {
+        let m = mover();
+        crashed_at(&m, (3, 9)).await;
+        let r = m.recover().await;
+        assert!(r[0].1.is_err());
+        assert!(m.cluster.steps().is_empty());
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    /// A late resolve of a finished move (epoch 5) must not remove
+    /// the intent of the newer move that started from its result (epoch 6).
+    #[tokio::test]
+    async fn a_late_resolve_keeps_a_newer_moves_intent() {
+        let m = mover();
+        put_entry(&m, V, 2, 6).await;
+        let newer = MoveIntent { unit: U, from: B, to: A, epoch: 6, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(U), &intent_value(&newer)).await.unwrap();
+        let late = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        // The map is (B, 6): the late mover finishes its own move again
+        // (idempotent steps), then removes only its own intent.
+        assert_eq!(m.resolve(&late).await, Ok(Outcome::Moved(MapEpoch(6))));
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), Some(intent_value(&newer)), "the newer intent stays");
+        // Stale branch: the map moved past both.
+        put_entry(&m, V, 1, 9).await;
+        assert!(m.resolve(&late).await.is_err());
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), Some(intent_value(&newer)), "still kept");
+        // Its own intent, with or without the export named, goes.
+        assert!(m.resolve(&newer).await.is_err(), "stale too");
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn forget_intent_removes_only_the_moves_own_epoch() {
+        let m = mover();
+        forget_intent(&m.map, &m.keys, U, 5).await.unwrap();
+        let mut i = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        i.object = Some(crate::cluster::fake::export_object("move/v7/6"));
+        m.map.put(&m.keys.move_key(U), &intent_value(&i)).await.unwrap();
+        forget_intent(&m.map, &m.keys, U, 4).await.unwrap();
+        assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "another epoch stays");
+        m.map.put(&m.keys.move_key(U), "garbage").await.unwrap();
+        forget_intent(&m.map, &m.keys, U, 5).await.unwrap();
+        assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "an unreadable value stays");
+        m.map.put(&m.keys.move_key(U), &intent_value(&i)).await.unwrap();
+        forget_intent(&m.map, &m.keys, U, 5).await.unwrap();
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn recover_keeps_intent_when_a_step_fails() {
+        let m = mover();
+        crashed_at(&m, (2, 6)).await;
+        lock(&m.cluster.refuse).push(Admin::Activate { group: B, unit: U, epoch: 6 });
+        assert!(m.recover().await[0].1.is_err());
+        assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "retry later");
+        lock(&m.cluster.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
+    }
+
+    #[tokio::test]
+    async fn recover_ignores_home_moves_and_reports_etcd_errors() {
+        let m = mover();
+        m.map.put("/plinth/moves/u5", "from=1;to=2;epoch=3;fromdc=1;todc=2").await.unwrap();
+        assert!(m.recover().await.is_empty());
+        m.map.set_down(true);
+        assert!(m.recover().await[0].1.is_err());
+    }
+}

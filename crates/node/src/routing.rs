@@ -1,0 +1,355 @@
+//! Where requests and deliveries go: the vshard map of every DC (
+//! this DC's map routes requests, the others route delivery streams to
+//! keys homed there), the members of every group (for outbox traffic
+//! to groups this node is not in). A key whose home moved to another DC is
+//! its old group's own record (its `Release`), not this table's.
+
+use plinth_core::{DcId, FastMap, FastSet, GroupId, MapEpoch, NodeId, VShardId, VSHARDS};
+
+/// Most DCs whose maps are kept (each map is 16,384 entries).
+pub(crate) const DCS_MAX: usize = 64;
+
+/// One DC's map.
+struct DcMap {
+    epoch: MapEpoch,
+    /// Owner group per vshard (index = vshard).
+    owner: Vec<Option<GroupId>>,
+    /// Every group `owner` names: derived, rebuilt when the map changes
+    /// (the leaders' once-a-second `ForgetStreams` check reads it).
+    groups: FastSet<GroupId>,
+}
+
+impl DcMap {
+    fn new(epoch: MapEpoch, owner: Vec<Option<GroupId>>) -> Self {
+        let mut map = Self { epoch, owner, groups: FastSet::default() };
+        map.list_groups();
+        map
+    }
+
+    /// Rebuild `groups` from `owner`: one pass, once per map change.
+    fn list_groups(&mut self) {
+        self.groups.clear();
+        self.groups.extend(self.owner.iter().flatten().copied());
+    }
+}
+
+/// Routing tables of one process.
+pub(crate) struct Routing {
+    my_dc: DcId,
+    maps: FastMap<DcId, DcMap>,
+    members: FastMap<GroupId, Vec<NodeId>>,
+    /// Which member of a group the outbox tries first (index into members).
+    guess: FastMap<GroupId, usize>,
+}
+
+impl Routing {
+    /// Empty tables for a process in `my_dc`: no map yet.
+    pub fn new(my_dc: DcId) -> Self {
+        Self {
+            my_dc,
+            maps: FastMap::default(),
+            members: FastMap::default(),
+            guess: FastMap::default(),
+        }
+    }
+
+    /// This process's DC.
+    pub fn my_dc(&self) -> DcId {
+        self.my_dc
+    }
+
+    /// True once this DC's map arrived.
+    pub fn known(&self) -> bool {
+        self.maps.contains_key(&self.my_dc)
+    }
+
+    /// This DC's map version (0 before the first map).
+    pub fn epoch(&self) -> MapEpoch {
+        self.maps.get(&self.my_dc).map_or(MapEpoch(0), |m| m.epoch)
+    }
+
+    /// Install the full map of `dc`. Entries with a vshard out of range are
+    /// rejected as a whole (the helper sent garbage; keep the old map), and
+    /// so is a map older than the one held.
+    pub fn set_map(&mut self, dc: DcId, epoch: MapEpoch, entries: &[(VShardId, GroupId, MapEpoch)]) -> Result<(), String> {
+        if let Some((v, _, _)) = entries.iter().find(|(v, _, _)| u32::from(v.0) >= VSHARDS) {
+            return Err(format!("map entry for vshard {} out of range", v.0));
+        }
+        if let Some(old) = self.maps.get(&dc) {
+            if epoch < old.epoch {
+                return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, old.epoch.0));
+            }
+        } else if self.maps.len() >= DCS_MAX {
+            return Err(format!("more than {} DCs", DCS_MAX));
+        }
+        let mut owner = vec![None; VSHARDS as usize];
+        for (v, g, _) in entries {
+            owner[usize::from(v.0)] = Some(*g);
+        }
+        self.maps.insert(dc, DcMap::new(epoch, owner));
+        Ok(())
+    }
+
+    /// Apply changed entries to `dc`'s map (`ToEngine::MapChanges`). Refused
+    /// as a whole, keeping the map, if `dc` has no map yet, an entry is out
+    /// of range, or `epoch` is older than the map's.
+    pub fn apply_changes(&mut self, dc: DcId, epoch: MapEpoch, entries: &[(VShardId, GroupId, MapEpoch)]) -> Result<(), String> {
+        if let Some((v, _, _)) = entries.iter().find(|(v, _, _)| u32::from(v.0) >= VSHARDS) {
+            return Err(format!("map entry for vshard {} out of range", v.0));
+        }
+        let Some(map) = self.maps.get_mut(&dc) else { return Err(format!("map changes of dc {} before its map", dc.0)) };
+        if epoch < map.epoch {
+            return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, map.epoch.0));
+        }
+        for (v, g, _) in entries {
+            map.owner[usize::from(v.0)] = Some(*g);
+        }
+        map.epoch = epoch;
+        if !entries.is_empty() {
+            map.list_groups();
+        }
+        Ok(())
+    }
+
+    /// Every group's vshards in this DC's map, ascending: one pass over the
+    /// map for all groups (not one per group).
+    pub fn owned_all(&self) -> FastMap<GroupId, Vec<VShardId>> {
+        let mut out: FastMap<GroupId, Vec<VShardId>> = FastMap::default();
+        let Some(map) = self.maps.get(&self.my_dc) else { return out };
+        for (v, g) in map.owner.iter().enumerate() {
+            if let Some(g) = g {
+                // The index is below VSHARDS, which fits in u16.
+                out.entry(*g).or_default().push(VShardId(v as u16));
+            }
+        }
+        out
+    }
+
+    /// True if this DC's map gives every vshard to a group.
+    pub fn map_complete(&self) -> bool {
+        self.maps.get(&self.my_dc).is_some_and(|m| m.owner.iter().all(Option::is_some))
+    }
+
+    /// Every group `dc`'s map names (`None` if that map is not known),
+    /// kept up to date as the map changes: no pass over the map here.
+    pub fn groups_in(&self, dc: DcId) -> Option<&FastSet<GroupId>> {
+        Some(&self.maps.get(&dc)?.groups)
+    }
+
+    /// The group that owns `vshard` in this DC's map.
+    pub fn group_of(&self, vshard: VShardId) -> Option<GroupId> {
+        self.group_in(self.my_dc, vshard)
+    }
+
+    /// The group that owns `vshard` in `dc`'s map.
+    #[inline]
+    pub fn group_in(&self, dc: DcId, vshard: VShardId) -> Option<GroupId> {
+        self.maps.get(&dc)?.owner.get(usize::from(vshard.0)).copied().flatten()
+    }
+
+    /// Every vshard this DC's map gives to `group`, ascending.
+    pub fn owned_by(&self, group: GroupId) -> Vec<VShardId> {
+        let Some(map) = self.maps.get(&self.my_dc) else { return Vec::new() };
+        map.owner
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| **g == Some(group))
+            // The index is below VSHARDS, which fits in u16.
+            .map(|(v, _)| VShardId(v as u16))
+            .collect()
+    }
+
+    /// Set the voters of a group (`ToEngine::Members`; group ids are unique
+    /// across DCs, so they are keyed by group alone).
+    pub fn set_members(&mut self, group: GroupId, mut voters: Vec<NodeId>) {
+        voters.sort();
+        voters.dedup();
+        if voters.is_empty() {
+            self.members.remove(&group);
+            self.guess.remove(&group);
+        } else {
+            self.members.insert(group, voters);
+        }
+    }
+
+    /// Record a leader we learned from Raft for a group we are in.
+    pub fn set_leader(&mut self, group: GroupId, leader: NodeId) {
+        if let Some(pos) = self.members.get(&group).and_then(|m| m.iter().position(|n| *n == leader)) {
+            self.guess.insert(group, pos);
+        }
+    }
+
+    /// The member of `group` to send to now.
+    pub fn target(&self, group: GroupId) -> Option<NodeId> {
+        let members = self.members.get(&group)?;
+        let at = self.guess.get(&group).copied().unwrap_or(0) % members.len();
+        members.get(at).copied()
+    }
+
+    /// Member `node` of `group` refused (`NotHere`) or did not answer: try
+    /// the next member, but only if `node` is still the current target.
+    ///
+    /// Every stream to a group shares one target, so one bad member makes
+    /// many streams fail at once. Moving once per failure would move the
+    /// target by the number of failed streams: with that number a multiple
+    /// of the member count it lands on the same member again, and the streams
+    /// cycle through refusals forever (a stuck delivery seen in the
+    /// simulator). Failures reported by a member we no longer target are
+    /// stale and change nothing.
+    pub fn rotate_from(&mut self, group: GroupId, node: NodeId) {
+        if self.target(group) != Some(node) {
+            return;
+        }
+        if let Some(members) = self.members.get(&group) {
+            let next = (self.guess.get(&group).copied().unwrap_or(0) + 1) % members.len();
+            self.guess.insert(group, next);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_until_map() {
+        let mut r = Routing::new(DcId(1));
+        assert!(!r.known());
+        assert_eq!(r.group_of(VShardId(0)), None);
+        // Another DC's map does not make this DC's known.
+        r.set_map(DcId(2), MapEpoch(1), &[(VShardId(0), GroupId(9), MapEpoch(1))]).expect("valid");
+        assert!(!r.known());
+        assert_eq!(r.group_of(VShardId(0)), None);
+        assert_eq!(r.group_in(DcId(2), VShardId(0)), Some(GroupId(9)));
+        assert!(r.owned_by(GroupId(9)).is_empty());
+    }
+
+    #[test]
+    fn groups_in_lists_a_dcs_groups_once() {
+        let mut r = Routing::new(DcId(1));
+        assert_eq!(r.groups_in(DcId(2)), None, "map not known");
+        let entries = [(VShardId(0), GroupId(9), MapEpoch(1)), (VShardId(1), GroupId(9), MapEpoch(1)), (VShardId(2), GroupId(4), MapEpoch(1))];
+        r.set_map(DcId(2), MapEpoch(1), &entries).expect("valid");
+        let listed = |r: &Routing| {
+            let mut got: Vec<GroupId> = r.groups_in(DcId(2)).expect("known").iter().copied().collect();
+            got.sort_unstable();
+            got
+        };
+        assert_eq!(listed(&r), vec![GroupId(4), GroupId(9)]);
+        // Changes update the list: group 4's only vshard goes to group 5.
+        r.apply_changes(DcId(2), MapEpoch(2), &[(VShardId(2), GroupId(5), MapEpoch(2))]).expect("valid");
+        assert_eq!(listed(&r), vec![GroupId(5), GroupId(9)]);
+        // A refused change keeps it; a whole new map replaces it.
+        assert!(r.apply_changes(DcId(2), MapEpoch(1), &[(VShardId(0), GroupId(6), MapEpoch(1))]).is_err());
+        assert_eq!(listed(&r), vec![GroupId(5), GroupId(9)]);
+        r.set_map(DcId(2), MapEpoch(3), &[(VShardId(0), GroupId(7), MapEpoch(3))]).expect("valid");
+        assert_eq!(listed(&r), vec![GroupId(7)]);
+    }
+
+    #[test]
+    fn map_routes_and_lists() {
+        let mut r = Routing::new(DcId(1));
+        let entries = vec![
+            (VShardId(0), GroupId(1), MapEpoch(1)),
+            (VShardId(1), GroupId(2), MapEpoch(3)),
+            (VShardId(5), GroupId(1), MapEpoch(2)),
+        ];
+        r.set_map(DcId(1), MapEpoch(3), &entries).expect("valid");
+        assert!(r.known());
+        assert_eq!(r.epoch(), MapEpoch(3));
+        assert_eq!(r.group_of(VShardId(1)), Some(GroupId(2)));
+        assert_eq!(r.group_of(VShardId(2)), None);
+        assert_eq!(r.owned_by(GroupId(1)), vec![VShardId(0), VShardId(5)]);
+    }
+
+    #[test]
+    fn bad_map_is_rejected_and_old_kept() {
+        let mut r = Routing::new(DcId(1));
+        r.set_map(DcId(1), MapEpoch(2), &[(VShardId(0), GroupId(1), MapEpoch(2))]).expect("valid");
+        assert!(r.set_map(DcId(1), MapEpoch(3), &[(VShardId(u16::MAX), GroupId(1), MapEpoch(3))]).is_err());
+        assert!(r.set_map(DcId(1), MapEpoch(1), &[]).is_err());
+        // Epochs are per DC.
+        assert!(r.set_map(DcId(2), MapEpoch(1), &[]).is_ok());
+        assert_eq!(r.group_of(VShardId(0)), Some(GroupId(1)));
+    }
+
+    #[test]
+    fn map_changes_apply_to_a_known_map_only() {
+        // Changed entries only, never before the DC's whole map.
+        let mut r = Routing::new(DcId(1));
+        let change = [(VShardId(5), GroupId(2), MapEpoch(4))];
+        assert!(r.apply_changes(DcId(1), MapEpoch(4), &change).is_err());
+        assert!(!r.known());
+        r.set_map(DcId(1), MapEpoch(3), &[(VShardId(0), GroupId(1), MapEpoch(1)), (VShardId(5), GroupId(1), MapEpoch(3))]).expect("valid");
+        r.apply_changes(DcId(1), MapEpoch(4), &change).expect("valid");
+        assert_eq!(r.epoch(), MapEpoch(4));
+        assert_eq!(r.group_of(VShardId(5)), Some(GroupId(2)));
+        assert_eq!(r.group_of(VShardId(0)), Some(GroupId(1)), "others kept");
+        // Out of range or older: refused, map kept.
+        assert!(r.apply_changes(DcId(1), MapEpoch(5), &[(VShardId(u16::MAX), GroupId(3), MapEpoch(5))]).is_err());
+        assert!(r.apply_changes(DcId(1), MapEpoch(3), &[(VShardId(0), GroupId(3), MapEpoch(3))]).is_err());
+        assert_eq!((r.epoch(), r.group_of(VShardId(0))), (MapEpoch(4), Some(GroupId(1))));
+    }
+
+    #[test]
+    fn owned_all_matches_owned_by() {
+        let mut r = Routing::new(DcId(1));
+        assert!(r.owned_all().is_empty());
+        let entries = [(VShardId(0), GroupId(1), MapEpoch(1)), (VShardId(1), GroupId(2), MapEpoch(1)), (VShardId(7), GroupId(1), MapEpoch(1))];
+        r.set_map(DcId(1), MapEpoch(1), &entries).expect("valid");
+        r.set_map(DcId(2), MapEpoch(1), &[(VShardId(3), GroupId(9), MapEpoch(1))]).expect("valid");
+        let all = r.owned_all();
+        assert_eq!(all.len(), 2, "this DC's groups only");
+        for g in [GroupId(1), GroupId(2)] {
+            assert_eq!(all.get(&g), Some(&r.owned_by(g)));
+        }
+    }
+
+    #[test]
+    fn targets_rotate_through_members() {
+        let mut r = Routing::new(DcId(1));
+        assert_eq!(r.target(GroupId(1)), None);
+        r.set_members(GroupId(1), vec![NodeId(3), NodeId(1), NodeId(2)]);
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(1)));
+        r.rotate_from(GroupId(1), NodeId(1));
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(2)));
+        r.rotate_from(GroupId(1), NodeId(2));
+        r.rotate_from(GroupId(1), NodeId(3));
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(1)));
+        r.set_leader(GroupId(1), NodeId(3));
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(3)));
+        r.set_members(GroupId(1), vec![]);
+        assert_eq!(r.target(GroupId(1)), None);
+    }
+
+    #[test]
+    fn many_refusals_from_one_member_move_the_target_once() {
+        // Three streams to a three-member group were all sent to node 1, a
+        // follower, and all three got NotHere. Moving once per refusal went
+        // 1 -> 2 -> 3 -> 1: the next resend hit node 1 again, forever.
+        let mut r = Routing::new(DcId(1));
+        r.set_members(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        for _ in 0..3 {
+            r.rotate_from(GroupId(1), NodeId(1));
+        }
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(2)));
+        // A late refusal from a member no longer targeted is stale.
+        r.rotate_from(GroupId(1), NodeId(1));
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(2)));
+        // Unknown groups and non-members change nothing.
+        r.rotate_from(GroupId(1), NodeId(9));
+        r.rotate_from(GroupId(7), NodeId(1));
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(2)));
+        assert_eq!(r.target(GroupId(7)), None);
+    }
+
+    #[test]
+    fn dc_count_is_capped() {
+        let mut r = Routing::new(DcId(0));
+        for dc in 0..DCS_MAX as u16 {
+            assert!(r.set_map(DcId(dc), MapEpoch(1), &[]).is_ok());
+        }
+        assert!(r.set_map(DcId(DCS_MAX as u16), MapEpoch(1), &[]).is_err());
+        assert!(r.set_map(DcId(3), MapEpoch(2), &[]).is_ok(), "known DCs still update");
+    }
+}

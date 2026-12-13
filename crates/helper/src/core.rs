@@ -1,0 +1,1419 @@
+//! The helper's decision logic, free of IO: events in, actions out.
+//!
+//! The runtime (`lib.rs`) feeds it engine messages, admin calls and job
+//! completions, and carries out the actions it returns (send to the
+//! engine, start uploads, fetches, merges, reindex jobs, cleanups).
+//! Keeping this pure means every branch is unit-tested without sockets or
+//! S3.
+
+use crate::files::{export_prefix, local_path, object_key, safe_relative, side_key, Kind};
+use crate::proto::{AdminCall, AdminReply, AdminRequest};
+use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
+use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
+use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use tokio::sync::oneshot;
+
+/// Most admin requests waiting for the engine at once.
+pub const PENDING_MAX: usize = 1_024;
+/// Most groups with a reindex job running or waiting for the engine's
+/// answer at once (one job per group). The engine repeats `IndexRuns`
+/// until a reindex applies, so a request refused here is only delayed.
+pub const REINDEX_JOBS_MAX: usize = 64;
+/// Ticks (seconds) a reindex waits for the engine's `AdminDone` before the
+/// group is free again (e.g. the leader moved on). Its file is then kept:
+/// whether the merge applied is not known.
+pub const REINDEX_WAIT_TICKS: u32 = 60;
+
+/// An engine refusal as the admin tool shows it.
+fn admin_error_text(e: AdminError) -> String {
+    match e {
+        AdminError::Refused(why) => why,
+        AdminError::Unknown(why) => format!("outcome not known (it may still apply): {why}"),
+    }
+}
+
+/// A leader sends its dead block list only every 30 s (`None` in the
+/// statuses between), and the GC pass reads the newest status at its own
+/// pace: a leader status without a list keeps the last one of the same
+/// leader term, so GC never misses a list.
+fn carry_dead_lists(previous: &[GroupStatus], list: &mut [GroupStatus]) {
+    let last: BTreeMap<GroupId, &GroupStatus> = previous.iter().filter(|p| p.role == Role::Leader && p.dead_blocks.is_some()).map(|p| (p.group, p)).collect();
+    for s in list.iter_mut().filter(|s| s.role == Role::Leader && s.dead_blocks.is_none()) {
+        if let Some(p) = last.get(&s.group).filter(|p| p.term == s.term) {
+            s.dead_blocks = p.dead_blocks.clone();
+        }
+    }
+}
+
+/// What a reindex job built (`jobs::reindex`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reindexed {
+    /// The block file, verified in every store and published locally.
+    pub merged: ObjectRef,
+    /// The keys built (failed ones left out).
+    pub keys: Vec<KeyMerge>,
+}
+
+/// Something that happened, for the core.
+pub enum CoreEvent {
+    /// The engine connected and said hello.
+    EngineUp,
+    /// The engine connection broke.
+    EngineDown,
+    /// A message from the engine.
+    Engine(FromEngine),
+    /// A request from the admin listener.
+    Admin(AdminCall),
+    /// An upload job ended: verified (len, crc) or why not.
+    UploadDone {
+        /// The job.
+        job: UploadJob,
+        /// Result.
+        result: Result<(u64, u32), String>,
+    },
+    /// A fetch job ended with the relative path or an error.
+    FetchDone {
+        /// From the engine's request.
+        request: u64,
+        /// The relative path, and for a snapshot the index its base covers;
+        /// or the error.
+        result: Result<(String, Option<LogIndex>), String>,
+    },
+    /// A merge job ended: the new base's index, `None` if not due.
+    MergeDone {
+        /// Group.
+        group: GroupId,
+        /// Result.
+        result: Result<Option<LogIndex>, String>,
+    },
+    /// A group's reindex job ended: the block file, verified in every store
+    /// and published locally, with the keys built (failed ones left out);
+    /// or why none was.
+    ReindexDone {
+        /// Group.
+        group: GroupId,
+        /// Result.
+        result: Result<Reindexed, String>,
+    },
+    /// An orphaned job file of this group is removed (`Action::RemoveOrphan`).
+    OrphanRemoved(GroupId),
+    /// Background jobs created, replaced or removed these files under the
+    /// engine's data directory (relative paths): the engine drops cached
+    /// read handles of them.
+    FilesChanged(Vec<String>),
+    /// Periodic housekeeping.
+    Tick,
+}
+
+impl From<AdminCall> for CoreEvent {
+    fn from(c: AdminCall) -> Self {
+        CoreEvent::Admin(c)
+    }
+}
+
+/// What an upload is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadWhat {
+    /// A file the engine announced; verified per DC to the engine.
+    Engine(Uploaded),
+    /// A snapshot base the helper merged.
+    Base(LogIndex),
+}
+
+/// One file to one store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadJob {
+    /// Group.
+    pub group: GroupId,
+    /// What it is.
+    pub what: UploadWhat,
+    /// Relative path.
+    pub path: String,
+    /// Length and CRC the engine reported (checked against the file).
+    pub expect: Option<(u64, u32)>,
+    /// S3 key.
+    pub key: String,
+    /// Index into the helper's store list.
+    pub store: usize,
+}
+
+/// One download for the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchJob {
+    /// From the engine's request.
+    pub request: u64,
+    /// Keys to try, in order.
+    pub keys: Vec<String>,
+    /// If set, list this prefix and take the export with the highest epoch.
+    pub latest_under: Option<String>,
+    /// The length and CRC the download must have: those a block file's
+    /// name states (a copy that differs is never handed to the engine).
+    pub expect: Option<(u64, u32)>,
+    /// A snapshot: hand the engine a whole state (a base) of this group
+    /// ending at the first snapshot index at or after this one (`needed`),
+    /// never a lone delta (`jobs::fetch_base`).
+    pub base: Option<(GroupId, LogIndex)>,
+    /// The side part of this group's snapshot at this index, or an empty
+    /// file when no store holds one (`jobs::fetch_side`).
+    pub side: Option<(GroupId, LogIndex)>,
+}
+
+/// What the runtime must do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Send to the engine.
+    ToEngine(ToEngine),
+    /// Start an upload.
+    Upload(UploadJob),
+    /// Start a download.
+    Fetch(FetchJob),
+    /// Merge the group's snapshot deltas if enough have piled up.
+    Merge(GroupId),
+    /// Delete the side parts of `group` in store `store` that the part
+    /// at `index` (log time `time`), just verified there, makes old
+    /// (`jobs::prune_sides`).
+    PruneSides {
+        /// Group.
+        group: GroupId,
+        /// The store (index into the helper's stores).
+        store: usize,
+        /// The verified part's index.
+        index: LogIndex,
+        /// Its log time.
+        time: LogTime,
+    },
+    /// Delete a move export from every store: its import is covered by a
+    /// verified snapshot of the importing group (`Core::export_gc_due`).
+    DeleteExport {
+        /// S3 key.
+        key: String,
+    },
+    /// Remove local snapshot files superseded by this base (after the grace time).
+    Cleanup {
+        /// Group.
+        group: GroupId,
+        /// The verified base.
+        base: LogIndex,
+    },
+    /// Publish the engine's latest status to the keeper task.
+    Statuses(Vec<GroupStatus>),
+    /// Build a group's reindex job into one block file, store it and
+    /// verify it (`jobs::reindex`).
+    Reindex {
+        /// Group.
+        group: GroupId,
+        /// Names the block file.
+        gen: LogIndex,
+        /// The builder's sizes and windows.
+        limits: BlockLimits,
+        /// Gens of the group's block files to empty (`IndexRuns::drain`).
+        drain: Vec<LogIndex>,
+        /// Per key, its runs, oldest first (its block first).
+        jobs: Vec<(Key, Vec<RunRef>)>,
+        /// The keys whose runs are carried, not folded, sorted
+        /// (`IndexRuns::carry`).
+        carry: Vec<Key>,
+    },
+    /// Remove a local block file whose `IndexMerge` never applied (not
+    /// sent, or refused): no state refers to it or ever lists it dead. S3
+    /// keeps its copy. The group runs no new job until `OrphanRemoved`, so
+    /// the removal never meets a new file of the same name.
+    RemoveOrphan {
+        /// Group.
+        group: GroupId,
+        /// The file (its path and S3 key).
+        key: String,
+    },
+    /// Log a problem.
+    Log(String),
+}
+
+enum Pending {
+    Done(oneshot::Sender<AdminReply>),
+    ThenExport((GroupId, MoveUnit), oneshot::Sender<AdminReply>),
+    /// The helper's own `Admin::IndexMerge` (a reindex); counts the ticks
+    /// waited.
+    Reindex(u32),
+}
+
+impl Pending {
+    fn is_closed(&self) -> bool {
+        match self {
+            Pending::Done(r) | Pending::ThenExport(_, r) => r.is_closed(),
+            Pending::Reindex(waited) => *waited >= REINDEX_WAIT_TICKS,
+        }
+    }
+
+    fn fail(self, e: &str) {
+        let _ = match self {
+            Pending::Done(r) => r.send(AdminReply::Done(Err(e.to_string()))),
+            Pending::ThenExport(_, r) => r.send(AdminReply::Exported(Err(e.to_string()))),
+            Pending::Reindex(_) => Ok(()),
+        };
+    }
+}
+
+/// The helper core.
+pub struct Core {
+    dc: DcId,
+    search_dcs: Vec<DcId>,
+    /// DC of each configured store, by index.
+    store_dcs: Vec<DcId>,
+    queue_max: usize,
+    engine_up: bool,
+    pending: VecDeque<(Admin, Pending)>,
+    export_keys: BTreeMap<(GroupId, MoveUnit), String>,
+    exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
+    export_waiters: Vec<((GroupId, MoveUnit), oneshot::Sender<AdminReply>)>,
+    /// Warm segments (group, index) whose home-store upload runs.
+    home_warm: BTreeSet<(GroupId, LogIndex)>,
+    /// Per export announced, the home warm uploads of its group that ran
+    /// then: the export is handed out only after them (a mover then
+    /// finds every segment the export's keys read in the home store).
+    export_waits: BTreeMap<(GroupId, MoveUnit), BTreeSet<LogIndex>>,
+    /// Exports verified in the home store, waiting for `export_waits`.
+    held_exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
+    imports: BTreeMap<MoveUnit, ObjectRef>,
+    /// Exports imported and activated here, to delete from the stores once
+    /// the group's log is trimmed past the import (a verified snapshot
+    /// covers it): the export key and the group's applied index seen in
+    /// the first leader status after the `Activate` (`None` until then).
+    export_gc: BTreeMap<(GroupId, MoveUnit), (String, Option<LogIndex>)>,
+    statuses: Vec<GroupStatus>,
+    /// Uploads waiting or running, per store (index as `store_dcs`): one
+    /// store's backlog never refuses another store's uploads.
+    uploads_in_flight: Vec<usize>,
+    merging: BTreeMap<GroupId, ()>,
+    base_verified: BTreeMap<(GroupId, LogIndex), usize>,
+    /// Groups with a reindex job running or waiting for the engine.
+    reindexing: BTreeSet<GroupId>,
+}
+
+/// Tell the engine a file under its data directory was created, replaced
+/// or removed by the helper (it caches open read handles).
+fn file_changed(path: String) -> Action {
+    Action::ToEngine(ToEngine::FileChanged { path })
+}
+
+impl Core {
+    /// A core for a helper in `dc` with these stores (home first).
+    pub fn new(dc: DcId, search_dcs: Vec<DcId>, store_dcs: Vec<DcId>, queue_max: usize) -> Self {
+        let stores = store_dcs.len();
+        Self {
+            dc,
+            search_dcs,
+            store_dcs,
+            queue_max,
+            engine_up: false,
+            pending: VecDeque::new(),
+            export_keys: BTreeMap::new(),
+            exports: BTreeMap::new(),
+            export_waiters: Vec::new(),
+            home_warm: BTreeSet::new(),
+            export_waits: BTreeMap::new(),
+            held_exports: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            export_gc: BTreeMap::new(),
+            statuses: Vec::new(),
+            uploads_in_flight: vec![0; stores],
+            merging: BTreeMap::new(),
+            base_verified: BTreeMap::new(),
+            reindexing: BTreeSet::new(),
+        }
+    }
+
+    /// Handle one event.
+    pub fn handle(&mut self, event: CoreEvent) -> Vec<Action> {
+        match event {
+            CoreEvent::EngineUp => {
+                self.engine_up = true;
+                vec![]
+            }
+            CoreEvent::EngineDown => {
+                self.engine_down();
+                vec![]
+            }
+            CoreEvent::Engine(msg) => self.on_engine(msg),
+            CoreEvent::Admin((request, reply)) => self.on_admin(request, reply),
+            CoreEvent::UploadDone { job, result } => self.on_upload_done(job, result),
+            CoreEvent::FetchDone { request, result } => {
+                let covers = result.as_ref().ok().and_then(|(_, covers)| *covers);
+                vec![Action::ToEngine(ToEngine::Fetched { request, result: result.map(|(path, _)| path), covers })]
+            }
+            CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
+            CoreEvent::ReindexDone { group, result } => self.on_reindex_done(group, result),
+            CoreEvent::FilesChanged(paths) => paths.into_iter().map(file_changed).collect(),
+            CoreEvent::OrphanRemoved(group) => {
+                self.reindexing.remove(&group);
+                vec![]
+            }
+            CoreEvent::Tick => {
+                for (_, p) in self.pending.iter_mut() {
+                    if let Pending::Reindex(waited) = p {
+                        *waited += 1;
+                    }
+                }
+                let (stale, keep): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|(_, p)| p.is_closed());
+                self.pending = keep.into();
+                for (admin, _) in stale {
+                    if let Admin::IndexMerge { group, .. } = admin {
+                        self.reindexing.remove(&group);
+                    }
+                }
+                self.export_waiters.retain(|(_, r)| !r.is_closed());
+                vec![]
+            }
+        }
+    }
+
+    fn engine_down(&mut self) {
+        self.engine_up = false;
+        // Running jobs still report; their answer is then dropped. The
+        // engine asks again after it reconnects.
+        self.reindexing.clear();
+        for (_, p) in self.pending.drain(..) {
+            p.fail("engine disconnected");
+        }
+        for (_, r) in self.export_waiters.drain(..) {
+            let _ = r.send(AdminReply::Exported(Err("engine disconnected".into())));
+        }
+    }
+
+    fn on_engine(&mut self, msg: FromEngine) -> Vec<Action> {
+        match msg {
+            // The link consumed the first hello; a repeat changes nothing.
+            FromEngine::Hello { .. } => vec![],
+            FromEngine::Upload { group, object, path, len, crc } => self.on_upload(group, object, path, len, crc),
+            FromEngine::Fetch { request, group, object, key } => vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))],
+            FromEngine::Status(mut list) => {
+                carry_dead_lists(&self.statuses, &mut list);
+                let mut out = self.export_gc_due(&list);
+                self.statuses = list.clone();
+                out.push(Action::Statuses(list));
+                out
+            }
+            FromEngine::AdminDone { admin, result } => self.on_admin_done(&admin, result),
+            FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(group, gen, limits, drain, jobs, carry),
+        }
+    }
+
+    /// One job per group at a time; repeats while it runs are ignored.
+    fn on_index_runs(
+        &mut self,
+        group: GroupId,
+        gen: LogIndex,
+        limits: BlockLimits,
+        drain: Vec<LogIndex>,
+        jobs: Vec<(Key, Vec<RunRef>)>,
+        carry: Vec<Key>,
+    ) -> Vec<Action> {
+        if jobs.is_empty() || self.reindexing.contains(&group) || self.reindexing.len() >= REINDEX_JOBS_MAX {
+            return vec![];
+        }
+        self.reindexing.insert(group);
+        vec![Action::Reindex { group, gen, limits, drain, jobs, carry }]
+    }
+
+    fn on_reindex_done(&mut self, group: GroupId, result: Result<Reindexed, String>) -> Vec<Action> {
+        let Reindexed { merged, keys } = match result {
+            Ok(done) => done,
+            Err(e) => {
+                self.reindexing.remove(&group);
+                return vec![Action::Log(format!("reindex of group {}: {e}", group.0))];
+            }
+        };
+        // The job published the block file locally, whatever happens next.
+        let mut out = vec![file_changed(merged.key.clone())];
+        if !self.reindexing.contains(&group) {
+            // The engine went away meanwhile; it asks again. Never sent:
+            // the file is no state's.
+            self.reindexing.insert(group);
+            out.push(Action::RemoveOrphan { group, key: merged.key });
+            return out;
+        }
+        if let Err(e) = self.can_forward() {
+            out.push(Action::Log(format!("reindex of group {} not sent: {e}", group.0)));
+            out.push(Action::RemoveOrphan { group, key: merged.key });
+            return out;
+        }
+        let admin = Admin::IndexMerge { group, merged, keys };
+        self.pending.push_back((admin.clone(), Pending::Reindex(0)));
+        out.push(Action::ToEngine(ToEngine::Admin(admin)));
+        out
+    }
+
+    /// The S3 key of an engine upload.
+    fn upload_key(&self, group: GroupId, object: &Uploaded, len: u64, crc: u32) -> String {
+        match object {
+            Uploaded::Snapshot { index } => object_key(self.dc, group, Kind::Snap, *index),
+            Uploaded::Warm { index } => object_key(self.dc, group, Kind::Warm, *index),
+            Uploaded::Side { index, time } => side_key(self.dc, group, *index, *time),
+            // The mover names the key before asking for the export. An export
+            // nobody asked for (engine resend after a helper restart) gets a
+            // content-derived key, so it can never overwrite a named one.
+            Uploaded::Export { unit } => self
+                .export_keys
+                .get(&(group, *unit))
+                .cloned()
+                .unwrap_or_else(|| format!("{}x{len}-{crc}", export_prefix(*unit))),
+        }
+    }
+
+    fn on_upload(&mut self, group: GroupId, object: Uploaded, path: String, len: u64, crc: u32) -> Vec<Action> {
+        if !safe_relative(&path) {
+            return vec![Action::Log(format!("engine asked to upload unsafe path {path:?}"))];
+        }
+        let key = self.upload_key(group, &object, len, crc);
+        let share = self.store_queue_max();
+        let (mut out, mut refused) = (Vec::new(), Vec::new());
+        for (store, queued) in self.uploads_in_flight.iter_mut().enumerate() {
+            if *queued >= share {
+                refused.push(store);
+                continue;
+            }
+            *queued += 1;
+            let what = UploadWhat::Engine(object.clone());
+            out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: Some((len, crc)), key: key.clone(), store }));
+        }
+        if !refused.is_empty() {
+            out.push(Action::Log(format!("upload queue full for stores {refused:?}, refusing {path} there")));
+        }
+        let home = !refused.contains(&0);
+        match object {
+            Uploaded::Warm { index } if home => {
+                self.home_warm.insert((group, index));
+            }
+            Uploaded::Export { unit } if home => {
+                let earlier = self.home_warm.range((group, LogIndex(0))..=(group, LogIndex(u64::MAX))).map(|(_, i)| *i).collect();
+                self.export_waits.insert((group, unit), earlier);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Uploads one store may have waiting or running: an equal share of
+    /// `queue_max`.
+    fn store_queue_max(&self) -> usize {
+        (self.queue_max / self.store_dcs.len().max(1)).max(1)
+    }
+
+    fn on_upload_done(&mut self, job: UploadJob, result: Result<(u64, u32), String>) -> Vec<Action> {
+        if let Some(queued) = self.uploads_in_flight.get_mut(job.store) {
+            *queued = queued.saturating_sub(1);
+        }
+        if job.store == 0 {
+            // Ended either way: a failed segment never comes, and a mover
+            // that needs it fails on its copy and aborts (safe).
+            match &job.what {
+                UploadWhat::Engine(Uploaded::Warm { index }) => self.home_warm_done(job.group, *index),
+                UploadWhat::Engine(Uploaded::Export { unit }) if result.is_err() => {
+                    self.export_waits.remove(&(job.group, *unit));
+                }
+                _ => {}
+            }
+        }
+        let (len, crc) = match result {
+            Ok(v) => v,
+            Err(e) => return vec![Action::Log(format!("upload of {} to store {} failed: {e}", job.path, job.store))],
+        };
+        let Some(dc) = self.store_dcs.get(job.store).copied() else { return vec![] };
+        let home = job.store == 0;
+        match job.what {
+            UploadWhat::Engine(object) => {
+                let mut out = vec![Action::ToEngine(ToEngine::Verified { group: job.group, object: object.clone(), dc })];
+                match object {
+                    Uploaded::Export { unit } if home => {
+                        self.held_exports.insert((job.group, unit), ObjectRef { key: job.key, len, crc });
+                        self.release_exports(job.group);
+                    }
+                    Uploaded::Snapshot { .. } if home && !self.merging.contains_key(&job.group) => {
+                        self.merging.insert(job.group, ());
+                        out.push(Action::Merge(job.group));
+                    }
+                    Uploaded::Side { index, time } => {
+                        out.push(Action::PruneSides { group: job.group, store: job.store, index, time });
+                    }
+                    _ => {}
+                }
+                out
+            }
+            UploadWhat::Base(index) => {
+                let n = self.base_verified.entry((job.group, index)).or_default();
+                *n += 1;
+                if *n == self.store_dcs.len() {
+                    self.base_verified.remove(&(job.group, index));
+                    vec![Action::Cleanup { group: job.group, base: index }]
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    fn on_merge_done(&mut self, group: GroupId, result: Result<Option<LogIndex>, String>) -> Vec<Action> {
+        self.merging.remove(&group);
+        match result {
+            Ok(None) => vec![],
+            Ok(Some(index)) => {
+                let path = local_path(group, Kind::Base, index);
+                let key = object_key(self.dc, group, Kind::Base, index);
+                let jobs = self.store_dcs.len();
+                for queued in &mut self.uploads_in_flight {
+                    *queued += 1;
+                }
+                // The merge wrote a new base file.
+                let mut out = vec![file_changed(path.clone())];
+                out.extend((0..jobs).map(|store| {
+                    Action::Upload(UploadJob { group, what: UploadWhat::Base(index), path: path.clone(), expect: None, key: key.clone(), store })
+                }));
+                out
+            }
+            Err(e) => vec![Action::Log(format!("merge of group {} failed: {e}", group.0))],
+        }
+    }
+
+    fn fetch_job(&self, request: u64, group: GroupId, object: &Uploaded, exact: Option<&ObjectRef>) -> FetchJob {
+        let mut keys = Vec::new();
+        let mut latest_under = None;
+        // The engine names the object when it knows it (imports).
+        if let Some(o) = exact {
+            let expect = plinth_core::cold::FileId::parse(&o.key).map(|id| (id.len, id.crc));
+            return FetchJob { request, keys: vec![o.key.clone()], latest_under, expect, base: None, side: None };
+        }
+        match object {
+            // A delta holds only the keys changed since the snapshot before
+            // it: restored alone it loses every other key (sim seed
+            // 4302100). The job finds or merges a base instead.
+            Uploaded::Snapshot { index } => return FetchJob { request, keys, latest_under, expect: None, base: Some((group, *index)), side: None },
+            Uploaded::Side { index, .. } => {
+                return FetchJob { request, keys, latest_under, expect: None, base: None, side: Some((group, *index)) };
+            }
+            Uploaded::Warm { index } => {
+                for dc in &self.search_dcs {
+                    keys.push(object_key(*dc, group, Kind::Warm, *index));
+                }
+            }
+            Uploaded::Export { unit } => match self.imports.get(unit) {
+                Some(o) => keys.push(o.key.clone()),
+                // No key from the engine and no Import seen by this helper
+                // run: the newest export of the unit is the one to import.
+                None => latest_under = Some(export_prefix(*unit)),
+            },
+        }
+        FetchJob { request, keys, latest_under, expect: None, base: None, side: None }
+    }
+
+    fn on_admin(&mut self, request: AdminRequest, reply: oneshot::Sender<AdminReply>) -> Vec<Action> {
+        match request {
+            AdminRequest::Status => {
+                let _ = reply.send(AdminReply::Status(self.statuses.clone()));
+                vec![]
+            }
+            AdminRequest::Engine(admin) => {
+                if let Err(e) = self.can_forward() {
+                    let _ = reply.send(AdminReply::Done(Err(e)));
+                    return vec![];
+                }
+                if let Admin::Import { unit, object, .. } = &admin {
+                    self.imports.insert(*unit, object.clone());
+                }
+                self.pending.push_back((admin.clone(), Pending::Done(reply)));
+                vec![Action::ToEngine(ToEngine::Admin(admin))]
+            }
+            AdminRequest::Export { group, unit, key } => self.export(Admin::Export { group, unit }, key, reply),
+            AdminRequest::ExportLive { group, unit, key, base } => self.export(Admin::ExportLive { group, unit, base }, key, reply),
+        }
+    }
+
+    /// An export step (`Admin::Export` or `ExportLive`) of `admin`'s unit,
+    /// uploaded under `key`; answered with the verified object. A repeat
+    /// of a finished one under the same key gets the same object.
+    fn export(&mut self, admin: Admin, key: String, reply: oneshot::Sender<AdminReply>) -> Vec<Action> {
+        let (Admin::Export { group, unit } | Admin::ExportLive { group, unit, .. }) = &admin else {
+            let _ = reply.send(AdminReply::Exported(Err("not an export step".into())));
+            return vec![];
+        };
+        let (group, unit) = (*group, *unit);
+        if let Some(o) = self.exports.get(&(group, unit)).filter(|o| o.key == key) {
+            let _ = reply.send(AdminReply::Exported(Ok(o.clone())));
+            return vec![];
+        }
+        if let Err(e) = self.can_forward() {
+            let _ = reply.send(AdminReply::Exported(Err(e)));
+            return vec![];
+        }
+        self.export_keys.insert((group, unit), key);
+        self.exports.remove(&(group, unit));
+        self.held_exports.remove(&(group, unit));
+        self.pending.push_back((admin.clone(), Pending::ThenExport((group, unit), reply)));
+        vec![Action::ToEngine(ToEngine::Admin(admin))]
+    }
+
+    fn can_forward(&self) -> Result<(), String> {
+        if !self.engine_up {
+            Err("engine not connected".into())
+        } else if self.pending.len() >= PENDING_MAX {
+            Err("helper busy".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn on_admin_done(&mut self, admin: &Admin, result: Result<(), AdminError>) -> Vec<Action> {
+        let Some(pos) = self.pending.iter().position(|(a, _)| a == admin) else { return vec![] };
+        let Some((_, pending)) = self.pending.remove(pos) else { return vec![] };
+        if let Admin::IndexMerge { group, .. } = admin {
+            self.reindexing.remove(group);
+        }
+        match (pending, result) {
+            // An error drops the job; the engine asks again if still due.
+            // A refused merge never applies, so its file is no state's. One
+            // proposed before the leadership was lost may still commit
+            // through the next leader: kept (then the state lists it dead if
+            // no key took it).
+            (Pending::Reindex(_), Err(AdminError::Unknown(e))) => {
+                return vec![Action::Log(format!("reindex outcome not known (kept): {e}"))];
+            }
+            (Pending::Reindex(_), Err(AdminError::Refused(e))) => {
+                let mut out = vec![Action::Log(format!("reindex refused by the engine: {e}"))];
+                if let Admin::IndexMerge { group, merged, .. } = admin {
+                    self.reindexing.insert(*group);
+                    out.push(Action::RemoveOrphan { group: *group, key: merged.key.clone() });
+                }
+                return out;
+            }
+            // Applied; keys whose run lists changed meanwhile (moved,
+            // reindexed already) were skipped and are listed again; a file
+            // no key took is listed dead by the state.
+            (Pending::Reindex(_), Ok(())) => {}
+            (Pending::Done(r), result) => {
+                if let (Admin::Activate { group, unit, .. }, Ok(())) = (admin, &result) {
+                    if let Some(o) = self.imports.get(unit) {
+                        self.export_gc.insert((*group, *unit), (o.key.clone(), None));
+                    }
+                }
+                let _ = r.send(AdminReply::Done(result.map_err(admin_error_text)));
+            }
+            (Pending::ThenExport(_, r), Err(e)) => {
+                let _ = r.send(AdminReply::Exported(Err(admin_error_text(e))));
+            }
+            (Pending::ThenExport(unit, r), Ok(())) => match self.exports.get(&unit) {
+                // The upload may finish before the engine's AdminDone arrives.
+                Some(o) => {
+                    let _ = r.send(AdminReply::Exported(Ok(o.clone())));
+                }
+                None => self.export_waiters.push((unit, r)),
+            },
+        }
+        vec![]
+    }
+
+    /// The exports whose import a verified snapshot of the importing group
+    /// now covers: its log is trimmed past the index applied when the
+    /// `Activate` was answered (the import is below it), and trimming
+    /// waits for a verified snapshot. Nothing reads an export
+    /// after that.
+    fn export_gc_due(&mut self, list: &[GroupStatus]) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.export_gc.retain(|(group, _), (key, mark)| {
+            let Some(s) = list.iter().find(|s| s.group == *group) else { return true };
+            match mark {
+                None if s.role == Role::Leader && !s.loading => *mark = Some(s.applied),
+                Some(m) if s.first_index > *m => {
+                    out.push(Action::DeleteExport { key: key.clone() });
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        out
+    }
+
+    /// A home warm upload of `group` ended: exports waiting only for it go out.
+    fn home_warm_done(&mut self, group: GroupId, index: LogIndex) {
+        self.home_warm.remove(&(group, index));
+        for (_, waits) in self.export_waits.range_mut((group, MoveUnit::VShard(plinth_core::VShardId(0)))..).take_while(|((g, _), _)| *g == group) {
+            waits.remove(&index);
+        }
+        self.release_exports(group);
+    }
+
+    /// Hand out `group`'s held exports that wait for no warm upload.
+    fn release_exports(&mut self, group: GroupId) {
+        let ready: Vec<(GroupId, MoveUnit)> = self
+            .held_exports
+            .keys()
+            .filter(|(g, _)| *g == group)
+            .filter(|u| self.export_waits.get(*u).is_none_or(BTreeSet::is_empty))
+            .copied()
+            .collect();
+        for unit in ready {
+            let Some(o) = self.held_exports.remove(&unit) else { continue };
+            self.export_waits.remove(&unit);
+            self.exports.insert(unit, o.clone());
+            self.wake_export_waiters(unit, &o);
+        }
+    }
+
+    fn wake_export_waiters(&mut self, unit: (GroupId, MoveUnit), o: &ObjectRef) {
+        let (ready, rest): (Vec<_>, Vec<_>) = self.export_waiters.drain(..).partition(|(u, _)| *u == unit);
+        self.export_waiters = rest;
+        for (_, r) in ready {
+            let _ = r.send(AdminReply::Exported(Ok(o.clone())));
+        }
+    }
+
+    /// Uploads waiting or running.
+    pub fn uploads_in_flight(&self) -> usize {
+        self.uploads_in_flight.iter().sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::cmd::{PagesFreed, RunFile};
+    use plinth_core::control::Role;
+    use plinth_core::VShardId;
+
+    fn core() -> Core {
+        let mut c = Core::new(DcId(1), vec![DcId(1), DcId(2)], vec![DcId(1), DcId(2)], 10);
+        c.handle(CoreEvent::EngineUp);
+        c
+    }
+
+    fn call(c: &mut Core, req: AdminRequest) -> (Vec<Action>, oneshot::Receiver<AdminReply>) {
+        let (tx, rx) = oneshot::channel();
+        (c.handle(CoreEvent::Admin((req, tx))), rx)
+    }
+
+    const V: MoveUnit = MoveUnit::VShard(VShardId(4));
+
+    #[test]
+    fn upload_makes_one_job_per_store_and_verifies_per_dc() {
+        let mut c = core();
+        let obj = Uploaded::Warm { index: LogIndex(9) };
+        let a = c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: GroupId(2),
+            object: obj.clone(),
+            path: "warm/2/00000000000000000009.seg".into(),
+            len: 5,
+            crc: 6,
+        }));
+        assert_eq!(a.len(), 2);
+        let Action::Upload(job) = &a[1] else { panic!("{a:?}") };
+        assert_eq!(job.key, "1/2/warm/00000000000000000009");
+        assert_eq!(job.store, 1);
+        assert_eq!(c.uploads_in_flight(), 2);
+        let done = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((5, 6)) });
+        assert_eq!(done, vec![Action::ToEngine(ToEngine::Verified { group: GroupId(2), object: obj, dc: DcId(2) })]);
+        // Per-store slots: the other store's job is the one that fails.
+        let Action::Upload(home) = &a[0] else { panic!("{a:?}") };
+        assert_eq!(home.store, 0);
+        let failed = c.handle(CoreEvent::UploadDone { job: home.clone(), result: Err("x".into()) });
+        assert!(matches!(failed.as_slice(), [Action::Log(_)]));
+        assert_eq!(c.uploads_in_flight(), 0);
+    }
+
+    #[test]
+    fn unsafe_paths_and_full_queue_are_refused() {
+        let mut c = core();
+        let up = |path: &str| FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Snapshot { index: LogIndex(1) },
+            path: path.into(),
+            len: 1,
+            crc: 1,
+        };
+        assert!(matches!(c.handle(CoreEvent::Engine(up("../x"))).as_slice(), [Action::Log(_)]));
+        for _ in 0..5 {
+            assert_eq!(c.handle(CoreEvent::Engine(up("snap/1/a.snap"))).len(), 2);
+        }
+        assert!(matches!(c.handle(CoreEvent::Engine(up("snap/1/a.snap"))).as_slice(), [Action::Log(_)]));
+    }
+
+    #[test]
+    fn a_stuck_store_never_refuses_the_other_stores_uploads() {
+        // The backup store stops answering; its queue fills up, the
+        // home store's uploads go on.
+        let mut c = core();
+        let up = |i: u64| FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Warm { index: LogIndex(i) },
+            path: format!("warm/1/{i:020}.seg"),
+            len: 1,
+            crc: 1,
+        };
+        for i in 1..=20 {
+            let a = c.handle(CoreEvent::Engine(up(i)));
+            let home = a.iter().find_map(|x| match x {
+                Action::Upload(j) if j.store == 0 => Some(j.clone()),
+                _ => None,
+            });
+            let home = home.unwrap_or_else(|| panic!("upload {i}: no home job: {a:?}"));
+            // Home answers at once; the backup never does.
+            assert_eq!(c.handle(CoreEvent::UploadDone { job: home, result: Ok((1, 1)) }).len(), 1);
+            let backup = a.iter().any(|x| matches!(x, Action::Upload(j) if j.store == 1));
+            assert_eq!(backup, i <= 5, "upload {i}: the backup's share is 5: {a:?}");
+            assert_eq!(a.iter().any(|x| matches!(x, Action::Log(_))), i > 5);
+        }
+        assert_eq!(c.uploads_in_flight(), 5);
+    }
+
+    #[test]
+    fn verified_home_snapshot_triggers_one_merge() {
+        let mut c = core();
+        let job = UploadJob {
+            group: GroupId(3),
+            what: UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(8) }),
+            path: "snap/3/x.snap".into(),
+            expect: Some((1, 1)),
+            key: "k".into(),
+            store: 0,
+        };
+        let a = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((1, 1)) });
+        assert!(a.contains(&Action::Merge(GroupId(3))));
+        let b = c.handle(CoreEvent::UploadDone { job, result: Ok((1, 1)) });
+        assert!(!b.contains(&Action::Merge(GroupId(3))), "already merging");
+        assert!(c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Ok(None) }).is_empty());
+    }
+
+    #[test]
+    fn merged_base_is_uploaded_and_cleaned_after_all_stores() {
+        let mut c = core();
+        let a = c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Ok(Some(LogIndex(20))) });
+        assert_eq!(a.len(), 3, "the new file's notice and two uploads");
+        let jobs: Vec<UploadJob> = a
+            .into_iter()
+            .skip(1)
+            .map(|x| match x {
+                Action::Upload(j) => j,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(jobs[0].key, "1/3/base/00000000000000000020");
+        assert_eq!(jobs[0].path, "snap/3/00000000000000000020.base");
+        assert!(c.handle(CoreEvent::UploadDone { job: jobs[0].clone(), result: Ok((1, 1)) }).is_empty());
+        assert_eq!(
+            c.handle(CoreEvent::UploadDone { job: jobs[1].clone(), result: Ok((1, 1)) }),
+            vec![Action::Cleanup { group: GroupId(3), base: LogIndex(20) }]
+        );
+        let e = c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Err("bad".into()) });
+        assert!(matches!(e.as_slice(), [Action::Log(_)]));
+    }
+
+    #[test]
+    fn snapshot_fetches_ask_for_a_base() {
+        let mut c = core();
+        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 7, group: GroupId(1), object: Uploaded::Snapshot { index: LogIndex(3) }, key: None }));
+        let [Action::Fetch(f)] = a.as_slice() else { panic!("{a:?}") };
+        assert_eq!((f.keys.len(), f.base), (0, Some((GroupId(1), LogIndex(3)))), "a base, never a delta");
+        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 8, group: GroupId(1), object: Uploaded::Export { unit: V }, key: None }));
+        let [Action::Fetch(f)] = a.as_slice() else { panic!() };
+        assert_eq!(f.latest_under.as_deref(), Some("move/v4/"));
+        let done = c.handle(CoreEvent::FetchDone { request: 8, result: Err("no".into()) });
+        assert_eq!(done, vec![Action::ToEngine(ToEngine::Fetched { request: 8, result: Err("no".into()), covers: None })]);
+        let base = c.handle(CoreEvent::FetchDone { request: 7, result: Ok(("fetch/7".into(), Some(LogIndex(9)))) });
+        assert_eq!(base, vec![Action::ToEngine(ToEngine::Fetched { request: 7, result: Ok("fetch/7".into()), covers: Some(LogIndex(9)) })]);
+    }
+
+    #[test]
+    fn engine_named_key_is_fetched_directly() {
+        let mut c = core();
+        let key = Some(ObjectRef { key: "move/v4/9".into(), len: 1, crc: 2 });
+        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 3, group: GroupId(2), object: Uploaded::Export { unit: V }, key }));
+        let [Action::Fetch(f)] = a.as_slice() else { panic!("{a:?}") };
+        assert_eq!(f.keys, vec!["move/v4/9".to_string()]);
+        assert_eq!(f.latest_under, None);
+        assert_eq!(f.expect, None, "only a block file's name states its length and CRC");
+        // A block file (a read's S3 fallback): checked against its name.
+        let blk = "runs/1/00000000000000000040-0000002a-9.blk";
+        let key = Some(ObjectRef { key: blk.into(), len: 9, crc: 42 });
+        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 4, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(1) }, key }));
+        let [Action::Fetch(f)] = a.as_slice() else { panic!("{a:?}") };
+        assert_eq!((f.keys.clone(), f.expect), (vec![blk.to_string()], Some((9, 42))));
+    }
+
+    #[test]
+    fn forwarded_import_names_the_export_key_for_fetch() {
+        let mut c = core();
+        let object = ObjectRef { key: "move/v4/2".into(), len: 1, crc: 2 };
+        let (a, _rx) = call(&mut c, AdminRequest::Engine(Admin::Import { group: GroupId(2), unit: V, object }));
+        assert_eq!(a.len(), 1);
+        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 1, group: GroupId(2), object: Uploaded::Export { unit: V }, key: None }));
+        let [Action::Fetch(f)] = a.as_slice() else { panic!() };
+        assert_eq!(f.keys, vec!["move/v4/2".to_string()]);
+        assert_eq!(f.latest_under, None);
+    }
+
+    #[test]
+    fn admin_is_forwarded_and_answered() {
+        let mut c = core();
+        let admin = Admin::Freeze { group: GroupId(1), unit: V, epoch: 1 };
+        let (a, mut rx) = call(&mut c, AdminRequest::Engine(admin.clone()));
+        assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(admin.clone()))]);
+        assert!(rx.try_recv().is_err());
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result: Err(AdminError::Refused("not leader".into())) }));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Err("not leader".into()))));
+        let (_, mut rx) = call(&mut c, AdminRequest::Engine(admin.clone()));
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result: Err(AdminError::Unknown("leadership lost".into())) }));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Err("outcome not known (it may still apply): leadership lost".into()))));
+        // An answer nobody waits for is ignored.
+        assert!(c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) })).is_empty());
+    }
+
+    #[test]
+    fn admin_without_engine_fails_at_once() {
+        let mut c = Core::new(DcId(1), vec![DcId(1)], vec![DcId(1)], 10);
+        let (a, mut rx) = call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) }));
+        assert!(a.is_empty());
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Err("engine not connected".into()))));
+        let (_, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "k".into() });
+        assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Err(_)))));
+    }
+
+    #[test]
+    fn engine_down_fails_everything_pending() {
+        let mut c = core();
+        let (_, mut a) = call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) }));
+        let (_, mut b) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "k".into() });
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
+        c.handle(CoreEvent::EngineDown);
+        assert!(matches!(a.try_recv(), Ok(AdminReply::Done(Err(_)))));
+        assert!(matches!(b.try_recv(), Ok(AdminReply::Exported(Err(_)))));
+    }
+
+    fn export_upload_done(c: &mut Core, key: &str) -> Vec<Action> {
+        let job = UploadJob {
+            group: GroupId(1),
+            what: UploadWhat::Engine(Uploaded::Export { unit: V }),
+            path: "move/v4.exp".into(),
+            expect: Some((10, 11)),
+            key: key.into(),
+            store: 0,
+        };
+        c.handle(CoreEvent::UploadDone { job, result: Ok((10, 11)) })
+    }
+
+    #[test]
+    fn export_waits_for_admin_done_and_upload_in_either_order() {
+        // AdminDone first, upload second.
+        let mut c = core();
+        let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
+        assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(Admin::Export { group: GroupId(1), unit: V }))]);
+        let up = c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Export { unit: V },
+            path: "move/v4.exp".into(),
+            len: 10,
+            crc: 11,
+        }));
+        let Action::Upload(j) = &up[0] else { panic!() };
+        assert_eq!(j.key, "move/v4/3");
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
+        assert!(rx.try_recv().is_err());
+        export_upload_done(&mut c, "move/v4/3");
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3".into(), len: 10, crc: 11 }))));
+        // Asking again for the same key answers from memory.
+        let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
+        assert!(a.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+
+        // Upload first, AdminDone second.
+        let mut c = core();
+        let (_, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/5".into() });
+        export_upload_done(&mut c, "move/v4/5");
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
+        assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+    }
+
+    /// Group 1's warm segment `i` announced: its two upload jobs (home first).
+    fn warm_jobs(c: &mut Core, i: u64) -> (UploadJob, UploadJob) {
+        let a = c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Warm { index: LogIndex(i) },
+            path: format!("warm/1/{i:020}.seg"),
+            len: 1,
+            crc: 1,
+        }));
+        let [Action::Upload(home), Action::Upload(backup)] = a.as_slice() else { panic!("{a:?}") };
+        (home.clone(), backup.clone())
+    }
+
+    /// An export of `V` asked for, announced and done by the engine.
+    fn export_announced(c: &mut Core, key: &str) -> oneshot::Receiver<AdminReply> {
+        let (_, rx) = call(c, AdminRequest::Export { group: GroupId(1), unit: V, key: key.into() });
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), len: 10, crc: 11 }));
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
+        rx
+    }
+
+    #[test]
+    fn an_export_is_handed_out_only_after_the_earlier_warm_uploads() {
+        // A mover copies the segments the export's keys read from
+        // the home store: the export waits for the warm uploads before it.
+        let mut c = core();
+        let (home7, backup7) = warm_jobs(&mut c, 7);
+        let mut rx = export_announced(&mut c, "move/v4/3");
+        // A later segment does not hold it.
+        let (home9, _) = warm_jobs(&mut c, 9);
+        export_upload_done(&mut c, "move/v4/3");
+        assert!(rx.try_recv().is_err(), "segment 7 is not in the home store yet");
+        // Only the home store counts.
+        c.handle(CoreEvent::UploadDone { job: backup7, result: Ok((1, 1)) });
+        assert!(rx.try_recv().is_err());
+        c.handle(CoreEvent::UploadDone { job: home7, result: Ok((1, 1)) });
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3".into(), len: 10, crc: 11 }))));
+        // Asking again answers from memory; segment 9 is still uploading.
+        let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
+        assert!(a.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+        c.handle(CoreEvent::UploadDone { job: home9, result: Ok((1, 1)) });
+    }
+
+    #[test]
+    fn a_failed_warm_upload_releases_the_export() {
+        // The mover then finds the segment missing and aborts the move.
+        let mut c = core();
+        let (home7, _) = warm_jobs(&mut c, 7);
+        let mut rx = export_announced(&mut c, "move/v4/3");
+        export_upload_done(&mut c, "move/v4/3");
+        assert!(rx.try_recv().is_err());
+        c.handle(CoreEvent::UploadDone { job: home7, result: Err("gone".into()) });
+        assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+    }
+
+    #[test]
+    fn export_failure_is_reported() {
+        let mut c = core();
+        let (_, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "k".into() });
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Err(AdminError::Refused("not frozen".into())) }));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Err("not frozen".into()))));
+    }
+
+    fn group_status(group: u32, role: Role, applied: u64, first_index: u64) -> GroupStatus {
+        GroupStatus {
+            group: GroupId(group),
+            role,
+            term: 1,
+            commit: LogIndex(applied),
+            applied: LogIndex(applied),
+            first_index: LogIndex(first_index),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_verified_side_part_prunes_the_old_ones_of_its_store() {
+        let mut c = core();
+        let obj = Uploaded::Side { index: LogIndex(9), time: plinth_core::LogTime(77) };
+        let path = "snap/2/00000000000000000009.sec".to_string();
+        let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(2), object: obj.clone(), path, len: 5, crc: 6 }));
+        let Action::Upload(job) = &a[1] else { panic!("{a:?}") };
+        assert_eq!(job.key, "1/2/sec/00000000000000000009-00000000000000000077");
+        assert_eq!(crate::jobs::put_rule(&job.what), crate::jobs::PutRule::CreateOnly);
+        let done = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((5, 6)) });
+        assert_eq!(
+            done,
+            vec![
+                Action::ToEngine(ToEngine::Verified { group: GroupId(2), object: obj, dc: DcId(2) }),
+                Action::PruneSides { group: GroupId(2), store: 1, index: LogIndex(9), time: plinth_core::LogTime(77) },
+            ]
+        );
+        // A failed upload prunes nothing.
+        let failed = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Err("x".into()) });
+        assert!(matches!(failed.as_slice(), [Action::Log(_)]));
+    }
+
+    #[test]
+    fn a_side_part_fetch_asks_for_that_index() {
+        let mut c = core();
+        let object = Uploaded::Side { index: LogIndex(9), time: plinth_core::LogTime(0) };
+        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 3, group: GroupId(2), object, key: None }));
+        let [Action::Fetch(job)] = a.as_slice() else { panic!("{a:?}") };
+        assert_eq!((job.side, job.base, job.keys.len()), (Some((GroupId(2), LogIndex(9))), None, 0));
+    }
+
+    #[test]
+    fn an_activated_imports_export_is_deleted_once_a_verified_snapshot_covers_it() {
+        let mut c = core();
+        let object = ObjectRef { key: "move/v4/6".into(), len: 1, crc: 2 };
+        call(&mut c, AdminRequest::Engine(Admin::Import { group: GroupId(2), unit: V, object }));
+        let activate = Admin::Activate { group: GroupId(2), unit: V, epoch: 6 };
+        call(&mut c, AdminRequest::Engine(activate.clone()));
+        let st = |c: &mut Core, role, applied, first| c.handle(CoreEvent::Engine(FromEngine::Status(vec![group_status(2, role, applied, first)])));
+        // Before the Activate is answered nothing is due.
+        assert_eq!(st(&mut c, Role::Leader, 40, 100).len(), 1);
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: activate, result: Ok(()) }));
+        // The first leader status marks the applied index; a keeper's does not.
+        assert_eq!(st(&mut c, Role::Keeper, 0, 1).len(), 1);
+        assert_eq!(st(&mut c, Role::Leader, 50, 10).len(), 1);
+        // Trimmed up to the mark only: not yet.
+        assert_eq!(st(&mut c, Role::Leader, 60, 50).len(), 1);
+        let due = st(&mut c, Role::Keeper, 0, 51);
+        assert_eq!(due[0], Action::DeleteExport { key: "move/v4/6".into() });
+        assert_eq!(st(&mut c, Role::Leader, 70, 70).len(), 1, "once");
+        // A refused Activate deletes nothing.
+        let mut c = core();
+        let object = ObjectRef { key: "move/v4/7".into(), len: 1, crc: 2 };
+        call(&mut c, AdminRequest::Engine(Admin::Import { group: GroupId(2), unit: V, object }));
+        let activate = Admin::Activate { group: GroupId(2), unit: V, epoch: 7 };
+        call(&mut c, AdminRequest::Engine(activate.clone()));
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: activate, result: Err(AdminError::Refused("no".into())) }));
+        assert_eq!(st(&mut c, Role::Leader, 50, 10).len(), 1);
+        assert_eq!(st(&mut c, Role::Leader, 60, 60).len(), 1);
+    }
+
+    #[test]
+    fn unrequested_export_gets_a_content_key() {
+        let c = core();
+        let k = c.upload_key(GroupId(1), &Uploaded::Export { unit: V }, 10, 11);
+        assert_eq!(k, "move/v4/x10-11");
+    }
+
+    #[test]
+    fn status_is_cached_and_published() {
+        let mut c = core();
+        let s = GroupStatus {
+            group: GroupId(1),
+            role: Role::Keeper,
+            term: 1,
+            commit: LogIndex(1),
+            applied: LogIndex(0),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            dead_blocks: None,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        };
+        assert_eq!(c.handle(CoreEvent::Engine(FromEngine::Status(vec![s.clone()]))), vec![Action::Statuses(vec![s.clone()])]);
+        let (_, mut rx) = call(&mut c, AdminRequest::Status);
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Status(vec![s])));
+    }
+
+    #[test]
+    fn a_leaders_last_dead_list_is_carried_until_the_next() {
+        let mut c = core();
+        let status = |g, role, term, dead: Option<Vec<String>>| GroupStatus {
+            group: GroupId(g),
+            role,
+            term,
+            commit: LogIndex(1),
+            applied: LogIndex(1),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: Some(LogIndex(4)),
+            dead_blocks: dead,
+            trim_stopped: false,
+            tail_guard: false,
+            tail_unguarded: 0,
+            state_bytes: 0,
+        };
+        let list = Some(vec!["runs/1/a.blk".to_string()]);
+        let published = |a: Vec<Action>| match a.as_slice() {
+            [Action::Statuses(l)] => l.iter().map(|s| s.dead_blocks.clone()).collect::<Vec<_>>(),
+            _ => panic!("{a:?}"),
+        };
+        let first = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, list.clone()), status(2, Role::Leader, 3, None)])));
+        assert_eq!(published(first), vec![list.clone(), None]);
+        // The statuses between lists carry the last one; an empty list is a list.
+        let between = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, None)])));
+        assert_eq!(published(between), vec![list.clone()]);
+        let empty = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, Some(vec![]))])));
+        assert_eq!(published(empty), vec![Some(vec![])]);
+        let after = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, None)])));
+        assert_eq!(published(after), vec![Some(vec![])]);
+        // Another term (a new leader sends its own at once), or not leading: nothing carried.
+        c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, list.clone())])));
+        let new_term = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 4, None)])));
+        assert_eq!(published(new_term), vec![None]);
+        c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 4, list.clone())])));
+        let keeper = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Keeper, 4, None)])));
+        assert_eq!(published(keeper), vec![None]);
+    }
+
+    #[test]
+    fn tick_drops_abandoned_requests() {
+        let mut c = core();
+        let (_, rx) = call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) }));
+        drop(rx);
+        c.handle(CoreEvent::Tick);
+        assert!(c.pending.is_empty());
+    }
+
+    #[test]
+    fn pending_is_bounded() {
+        let mut c = core();
+        let mut keep = Vec::new();
+        for _ in 0..PENDING_MAX {
+            keep.push(call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) })).1);
+        }
+        let (_, mut rx) = call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) }));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Err("helper busy".into()))));
+    }
+    fn runs(n: u64) -> Vec<RunRef> {
+        (0..n).map(|i| RunRef { file: RunFile::Warm { group: GroupId(1), seg: LogIndex(i + 1) }, offset: 0, len: 10 }).collect()
+    }
+
+    fn jobs(keys: &[u64]) -> Vec<(Key, Vec<RunRef>)> {
+        keys.iter().map(|b| (Key::new(0, *b), runs(2))).collect()
+    }
+
+    const LIMITS: BlockLimits = BlockLimits { head_max: 4096, page_max: 1024, pts_since: plinth_core::LogTime(1), rid_since: plinth_core::LogTime(2), act_since: plinth_core::LogTime(3), compress: true };
+
+    fn index_runs(g: u32, keys: &[u64]) -> CoreEvent {
+        let carry = vec![Key::new(0, 6)];
+        CoreEvent::Engine(FromEngine::IndexRuns { group: GroupId(g), gen: LogIndex(40), limits: LIMITS, drain: vec![LogIndex(7)], jobs: jobs(keys), carry })
+    }
+
+    fn changed(path: &str) -> Action {
+        Action::ToEngine(ToEngine::FileChanged { path: path.into() })
+    }
+
+    #[test]
+    fn changed_files_are_told_to_the_engine_once_each() {
+        let mut c = core();
+        let paths = vec!["warm/1/00000000000000000003.seg".to_string(), "snap/1/00000000000000000004.snap".into()];
+        assert_eq!(c.handle(CoreEvent::FilesChanged(paths)), vec![changed("warm/1/00000000000000000003.seg"), changed("snap/1/00000000000000000004.snap")]);
+        assert!(c.handle(CoreEvent::FilesChanged(vec![])).is_empty());
+        // A snapshot merge wrote a new base: one notice, then its uploads.
+        let a = c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Ok(Some(LogIndex(20))) });
+        assert_eq!(a.iter().filter(|x| matches!(x, Action::ToEngine(ToEngine::FileChanged { .. }))).count(), 1);
+        assert_eq!(a[0], changed("snap/3/00000000000000000020.base"));
+        assert!(c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Ok(None) }).is_empty(), "nothing written");
+    }
+
+    const BLK: &str = "runs/1/00000000000000000040-0000002a-9.blk";
+
+    fn merged(key: &str) -> ObjectRef {
+        ObjectRef { key: key.into(), len: 9, crc: 42 }
+    }
+
+    fn built(keys: Vec<KeyMerge>) -> Reindexed {
+        Reindexed { merged: merged(BLK), keys }
+    }
+
+    fn key_merge(b: u64, replaces: Vec<RunRef>) -> KeyMerge {
+        let freed = vec![PagesFreed { gen: LogIndex(7), crc: 1, len: 9, bytes: 3 }];
+        KeyMerge { key: Key::new(0, b), replaces, offset: 0, len: 1, sealed: 2, freed, carried: vec![] }
+    }
+
+    #[test]
+    fn reindex_runs_once_per_group_and_answers_the_engine() {
+        let mut c = core();
+        let a = c.handle(index_runs(1, &[5, 6]));
+        let carry = vec![Key::new(0, 6)];
+        assert_eq!(a, vec![Action::Reindex { group: GroupId(1), gen: LogIndex(40), limits: LIMITS, drain: vec![LogIndex(7)], jobs: jobs(&[5, 6]), carry }]);
+        assert!(c.handle(index_runs(1, &[7])).is_empty(), "one job per group");
+        assert_eq!(c.handle(index_runs(2, &[5])).len(), 1, "other groups run alongside");
+        assert!(c.handle(CoreEvent::Engine(FromEngine::IndexRuns { group: GroupId(3), gen: LogIndex(1), limits: LIMITS, drain: vec![], jobs: vec![], carry: vec![] })).is_empty());
+        // Key 6 failed in the job: the admin lists key 5 only. The file was
+        // published before the engine hears of it.
+        let keys = vec![key_merge(5, runs(2))];
+        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(keys.clone())) });
+        let admin = Admin::IndexMerge { group: GroupId(1), merged: merged(BLK), keys };
+        assert_eq!(done, vec![changed(BLK), Action::ToEngine(ToEngine::Admin(admin.clone()))]);
+        assert!(c.handle(index_runs(1, &[5])).is_empty(), "still waiting for the engine");
+        assert!(c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) })).is_empty());
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "free again once applied");
+    }
+
+    #[test]
+    fn a_swap_that_races_a_key_move_frees_the_group_and_removes_only_refused_files() {
+        let mut c = core();
+        // The key moved while its block was built: the engine refuses the
+        // swap (or skips the key and applies the rest). Either way the
+        // group is free again. A refused merge never applies: its file is
+        // removed. An applied one stays (the state lists it dead if no key
+        // took it), as does one whose outcome is not known.
+        let orphan = Action::RemoveOrphan { group: GroupId(1), key: BLK.into() };
+        for result in [Err(AdminError::Refused("key moved".into())), Ok(()), Err(AdminError::Unknown("leadership lost".into()))] {
+            assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
+            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])) });
+            let Action::ToEngine(ToEngine::Admin(admin)) = &done[1] else { panic!("{done:?}") };
+            let answer = c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result: result.clone() }));
+            match result {
+                Err(AdminError::Refused(_)) => {
+                    assert!(matches!(answer.as_slice(), [Action::Log(_), o] if *o == orphan), "{answer:?}");
+                    assert!(c.handle(index_runs(1, &[5])).is_empty(), "no new job before the file is gone");
+                    assert!(c.handle(CoreEvent::OrphanRemoved(GroupId(1))).is_empty());
+                }
+                Err(AdminError::Unknown(_)) => assert!(matches!(answer.as_slice(), [Action::Log(_)]), "{answer:?}"),
+                Ok(()) => assert!(answer.is_empty()),
+            }
+        }
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "the engine lists the key again");
+    }
+
+    #[test]
+    fn failed_or_orphaned_reindex_jobs_free_the_group() {
+        let mut c = core();
+        c.handle(index_runs(1, &[5]));
+        let failed = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Err("no key built".into()) });
+        assert!(matches!(failed.as_slice(), [Action::Log(_)]));
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
+        // The engine goes away: the job's answer is dropped.
+        c.handle(CoreEvent::EngineDown);
+        let orphan = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])) });
+        assert_eq!(orphan, vec![changed(BLK), Action::RemoveOrphan { group: GroupId(1), key: BLK.into() }], "published, never sent: removed");
+        c.handle(CoreEvent::OrphanRemoved(GroupId(1)));
+        // No AdminDone ever comes (leader moved on): free after the wait.
+        c.handle(CoreEvent::EngineUp);
+        c.handle(index_runs(1, &[5]));
+        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])) }).len(), 2);
+        for _ in 0..REINDEX_WAIT_TICKS - 1 {
+            c.handle(CoreEvent::Tick);
+        }
+        assert!(c.handle(index_runs(1, &[5])).is_empty(), "still waiting");
+        assert!(c.handle(CoreEvent::Tick).is_empty(), "outcome not known: the file is kept");
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "freed by the wait limit");
+    }
+
+    #[test]
+    fn a_reindex_that_cannot_be_sent_frees_the_group() {
+        let mut c = core();
+        c.handle(index_runs(1, &[5]));
+        let mut keep = Vec::new();
+        for _ in 0..PENDING_MAX {
+            keep.push(call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) })).1);
+        }
+        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])) });
+        assert!(matches!(done.as_slice(), [Action::ToEngine(ToEngine::FileChanged { .. }), Action::Log(_), Action::RemoveOrphan { key, .. }] if key == BLK), "{done:?}");
+        assert!(c.handle(index_runs(1, &[5])).is_empty(), "busy until the file is gone");
+        c.handle(CoreEvent::OrphanRemoved(GroupId(1)));
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
+    }
+
+    #[test]
+    fn reindex_jobs_are_bounded() {
+        let mut c = core();
+        for g in 1..=REINDEX_JOBS_MAX as u32 {
+            assert_eq!(c.handle(index_runs(g, &[1])).len(), 1);
+        }
+        assert!(c.handle(index_runs(9_999, &[1])).is_empty(), "the engine asks again later");
+    }
+}

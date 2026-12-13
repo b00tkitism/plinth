@@ -1,0 +1,22 @@
+[package]
+name = "plinth-log"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-IO Raft log storage for one group member, plus the snapshot and file containers."
+
+[dependencies]
+plinth-core.workspace = true
+plinth-wire.workspace = true
+raft.workspace = true
+raft-proto.workspace = true
+prost.workspace = true
+crc32c.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints.rust]
+# `cargo fuzz` builds with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
