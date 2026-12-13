@@ -1600,7 +1600,7 @@ async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<Strin
 /// first pass; later passes list only keys after a per-(group, DC, kind)
 /// cursor (per group for block files). Cursors are in memory: after a
 /// restart the warm cursor starts from the local files (see
-/// [`warm_start`]), so segments archived past the window are not
+/// `warm_start`), so segments archived past the window are not
 /// downloaded again; the block cursor starts at the newest local block file.
 pub struct Keeper {
     /// The archive window (`warm_window_ms`).
