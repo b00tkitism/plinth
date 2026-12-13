@@ -188,6 +188,8 @@ pub struct SimConfig {
     /// an engine with a RAM cache (`Unit::EVICT`) reads units back all the
     /// time.
     pub evict_stress: bool,
+    /// Files put on every node's disk before the run (path, bytes).
+    pub disk_files: Vec<(String, Vec<u8>)>,
 }
 
 impl Default for SimConfig {
@@ -234,6 +236,7 @@ impl Default for SimConfig {
             },
             crash_at: Vec::new(),
             evict_stress: false,
+            disk_files: Vec::new(),
         }
     }
 }
@@ -542,7 +545,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
-        let nodes = (0..per_dc * usize::from(dcs))
+        let mut nodes = (0..per_dc * usize::from(dcs))
             .map(|i| NodeSlot {
                 machine: None,
                 inc: 0,
@@ -554,6 +557,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 pending: BTreeMap::new(),
             })
             .collect::<Vec<_>>();
+        for slot in &mut nodes {
+            for (path, bytes) in &cfg.disk_files {
+                slot.disk.put_durable(path, bytes.clone());
+            }
+        }
         let n = nodes.len();
         let per_group = cfg.groups.max(1);
         let mut groups = BTreeMap::new();

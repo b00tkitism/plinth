@@ -318,9 +318,11 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::Merge(group) => {
                 let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                // The leader here keeps a RAM cache: the base needs its sidecar.
+                let pidx = self.statuses.borrow().iter().any(|s| s.group == group && s.snap_floor.is_some());
                 tokio::spawn(async move {
                     let (data, after, pct) = (cfg.data_dir.clone(), cfg.upload.merge_after_deltas, cfg.upload.merge_delta_pct);
-                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, after, pct))
+                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, after, pct, pidx))
                         .await
                         .unwrap_or_else(|e| Err(format!("merge task: {e}")));
                     let _ = events.send(CoreEvent::MergeDone { group, result }).await;
@@ -346,11 +348,13 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::Cleanup { group, base } => {
-                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                let (cfg, events, statuses) = (self.cfg.clone(), self.events.clone(), self.statuses.subscribe());
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(cfg.upload.superseded_grace_ms)).await;
                     let data = cfg.data_dir.clone();
-                    match tokio::task::spawn_blocking(move || jobs::cleanup_superseded(&data, group, base)).await {
+                    // The leader's RAM cache may still read older files.
+                    let floor = statuses.borrow().iter().find(|s| s.group == group).and_then(|s| s.snap_floor);
+                    match tokio::task::spawn_blocking(move || jobs::cleanup_superseded(&data, group, base, floor)).await {
                         Ok(Ok(removed)) => tell_changed(&events, removed).await,
                         Ok(Err(e)) => eprintln!("plinth-helper: cleanup group {}: {e}", group.0),
                         Err(e) => eprintln!("plinth-helper: cleanup task: {e}"),

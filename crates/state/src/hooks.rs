@@ -196,6 +196,19 @@ pub trait LeaderEngine: ShellEngine {
     fn due(state: &State<Self>, pace: Pace, nth: usize, now: LogTime, busy: impl FnMut(TimerId) -> bool, out: &mut Vec<Due<Self>>) -> bool;
     /// See `State::due_continue`.
     fn due_continue(state: &State<Self>, cont: Continuation<Self>, data: Vec<Vec<u8>>) -> Prepared<Self>;
+
+    // ----- the units these steps read (`Unit::EVICT` on) -----------------
+    // The node puts each named key back in RAM before it runs the step,
+    // and runs it again once they are in. With eviction off these are
+    // unused. An engine with eviction on must name every unit the step
+    // reads.
+
+    /// The keys the `*_continue` call of `cont` reads.
+    fn cont_touches(_cont: &Self::Cont, _f: impl FnMut(Key)) {}
+    /// The keys `due(state, pace, nth, now, ..)` and its steps read.
+    fn due_touches(_state: &State<Self>, _pace: Pace, _nth: usize, _now: LogTime, _f: impl FnMut(Key)) {}
+    /// The keys `cold_jobs_due(state, max, now, ..)` reads.
+    fn cold_touches(_state: &State<Self>, _max: usize, _now: LogTime, _f: impl FnMut(Key)) {}
     /// See `State::dest_keys`.
     fn dest_keys(state: &State<Self>, cmd: &mut Self::Cmd, f: impl FnMut(KeyAt, &mut Option<GroupId>));
     /// About how many bytes `cmd` adds to a batch (the leader closes a

@@ -385,6 +385,26 @@ fn changed_units_past_the_budget_make_a_snapshot_due() {
 }
 
 #[test]
+fn units_past_the_budget_once_changed_do_not_fit() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        s.edit(bk(1), |u| u.n = 1);
+        s.edit(bk(2), |u| u.n = 1);
+        let one = s.get(&bk(1)).map_or(0, |u| u.ram());
+        s.set_cache_budget(3 * one);
+        assert!(s.fits(one), "mode {M}: two changed and one more fit");
+        assert!(!s.fits(one + 1), "mode {M}: past the budget");
+        snapshot(&mut s, &mut disk, 10, false);
+        assert!(s.fits(3 * one), "mode {M}: clean units may leave, so they do not count");
+        s.set_cache_budget(0);
+        assert!(s.fits(usize::MAX), "mode {M}: no bound");
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
 fn a_strict_index_only_cache_counts_a_step_on_a_unit_left_in_the_base() {
     let mut s = units::<2>();
     let mut disk = Disk::default();
@@ -408,4 +428,27 @@ fn a_strict_index_only_cache_counts_a_step_on_a_unit_left_in_the_base() {
     ready(&mut s, &disk, k);
     let _ = s.get(&k);
     assert_eq!(s.cache_violations(), 0);
+}
+
+#[test]
+fn a_files_index_built_by_reading_it_finds_every_key_as_the_writers_does() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    for id in 0..2_000 {
+        s.edit(bk(id), |u| u.n = (id % 50) as _);
+    }
+    snapshot(&mut s, &mut disk, 10, true);
+    let file = &disk.0[&SnapFileId { index: LogIndex(10), base: false }];
+    let (pages, filter) = crate::cache::index_file(&mut file.as_slice()).unwrap();
+    assert!(pages.ram() > 0, "more than one page");
+    for (k, rec) in records(file) {
+        let (offset, len) = pages.span(k).unwrap_or_else(|| panic!("{k:?} has no span"));
+        let span = &file[offset as usize..(offset + u64::from(len)) as usize];
+        assert!(span_records(span).any(|p| p.unwrap() == rec.as_slice()), "{k:?} is not in its span");
+        assert!(filter.maybe(k.1));
+    }
+    let missing = (5_000..6_000).filter(|id| filter.maybe(bk(*id).1)).count();
+    assert!(missing < 100, "{missing} of 1000 absent keys pass the filter");
+    let bytes = crate::cache::encode_sidecar(&pages, &filter);
+    assert_eq!(crate::cache::decode_sidecar(&bytes).unwrap(), (pages, filter));
 }

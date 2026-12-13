@@ -394,6 +394,8 @@ pub(crate) enum Lane {
     Writes,
     /// Outbox spill reads.
     Spill,
+    /// A RAM cache's units read back (`Unit::EVICT`).
+    Units,
 }
 
 /// Most smaller jobs that may go ahead of a waiting job too big for the
@@ -532,6 +534,12 @@ impl ReadSlots {
         } else {
             false
         }
+    }
+
+    /// Take `units` reads whether they fit or not: admitted work that must
+    /// not wait behind a full queue (a RAM cache's apply gate).
+    pub fn force(&mut self, units: usize) {
+        self.in_flight += units;
     }
 
     /// Queue a new job of `group`'s `lane` at `now`. False (refuse it) if

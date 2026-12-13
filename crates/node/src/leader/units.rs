@@ -9,7 +9,9 @@
 //! runs.
 
 use super::*;
-use crate::unitload::{LoadOf, Loaded};
+use crate::fds::DiskReads;
+use crate::unitload::{Asker, LoadOf, Loaded};
+use plinth_core::Key;
 use plinth_state::cache::{Evict, Locate, SnapFileId};
 use plinth_state::store::{bkey, BKey, Loaded as UnitLoaded, Unit};
 
@@ -22,6 +24,39 @@ pub(super) enum UnitWaiter<E: NodeEngine> {
     Write(ClientRef, Mono, E::Request),
     /// A client read whose read index is applied.
     Read(ClientRef, E::Request),
+    /// A step whose file reads are back (`Leader::read_continue`).
+    Cont(ReadFor<E::Then>, Continuation<E>, Vec<Vec<u8>>),
+}
+
+/// The units a step reads that are out of RAM.
+pub(super) enum Missing {
+    /// None: the step runs now.
+    None,
+    /// This one first (all are asked for).
+    Wait(BKey),
+    /// A client request the disk reads queue refused.
+    Refused,
+}
+
+impl Missing {
+    /// The unit to wait for (an admitted read is never refused).
+    fn first(self) -> Option<BKey> {
+        match self {
+            Missing::Wait(k) => Some(k),
+            Missing::None | Missing::Refused => None,
+        }
+    }
+}
+
+/// A leader job that runs again once a unit it reads is in RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Job {
+    /// The engine's timers (`fire_timers`).
+    Timers,
+    /// The engine's repairs (`repair_pass`).
+    Repairs,
+    /// The cold jobs (`send_index_merges`).
+    ColdJobs,
 }
 
 impl<E: NodeEngine> Leader<E> {
@@ -30,50 +65,85 @@ impl<E: NodeEngine> Leader<E> {
         <E::Unit as Unit>::EVICT != Evict::Off
     }
 
-    /// Ask for every unit of `keys` out of RAM; the first, if any.
-    fn ask_units(&mut self, keys: &[BKey], sink: &mut Sink<E>) -> Option<BKey> {
+    /// Ask for every unit of `keys` out of RAM (`who` asks).
+    fn ask_units(&mut self, keys: &[BKey], who: Asker, disk: &mut DiskReads, sink: &mut Sink<E>) -> Missing {
         let mut first = None;
         for &k in keys {
             if let Locate::Read(r) = self.state.sh.units.locate(k) {
-                self.loads.unit(k, r, sink);
+                if !self.loads.unit(k, r, who, disk, sink) {
+                    return Missing::Refused;
+                }
                 first.get_or_insert(k);
             }
         }
-        first
+        first.map_or(Missing::None, Missing::Wait)
     }
 
-    /// The first unit `req` reads that is out of RAM (all are asked for).
-    pub(super) fn request_units(&mut self, req: &E::Request, sink: &mut Sink<E>) -> Option<BKey> {
+    /// Ask for every unit `touch` names out of RAM (`who` asks).
+    fn ask_touched(&mut self, touch: impl FnOnce(&State<E>, &mut dyn FnMut(Key)), who: Asker, disk: &mut DiskReads, sink: &mut Sink<E>) -> Missing {
         let mut keys = std::mem::take(&mut self.touch_buf);
         keys.clear();
-        E::request_touches(req, |k| keys.push(bkey(k)));
-        let first = self.ask_units(&keys, sink);
+        touch(&self.state, &mut |k| keys.push(bkey(k)));
+        let missing = self.ask_units(&keys, who, disk, sink);
         self.touch_buf = keys;
-        first
+        missing
+    }
+
+    /// The units client request `req` reads that are out of RAM (all are
+    /// asked for, unless the disk reads queue refuses it).
+    pub(super) fn request_units(&mut self, req: &E::Request, disk: &mut DiskReads, sink: &mut Sink<E>) -> Missing {
+        self.ask_touched(|_, f| E::request_touches(req, f), Asker::Client, disk, sink)
+    }
+
+    /// The first unit the continuation `cont` reads that is out of RAM
+    /// (all are asked for).
+    pub(super) fn cont_units(&mut self, cont: &Continuation<E>, disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<BKey> {
+        self.ask_touched(|_, f| E::cont_touches(&cont.inner, f), Asker::Admitted, disk, sink).first()
+    }
+
+    /// True if `due(pace, nth, now)` reads a unit out of RAM: the job
+    /// waits for it (all are asked for) and runs again once it is in.
+    pub(super) fn due_wait(&mut self, pace: Pace, nth: usize, now: LogTime, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
+        let job = if pace == Pace::Tick { Job::Timers } else { Job::Repairs };
+        let first = self.ask_touched(|st, f| E::due_touches(st, pace, nth, now, f), Asker::Admitted, disk, sink).first();
+        first.inspect(|k| self.wait_job(*k, job)).is_some()
+    }
+
+    /// `job` waits for unit `k` (once).
+    fn wait_job(&mut self, k: BKey, job: Job) {
+        if !self.job_waits.contains(&(k, job)) {
+            self.job_waits.push((k, job));
+        }
+    }
+
+    /// True if `cold_jobs_due(now)` reads a unit out of RAM (as `due_wait`).
+    pub(super) fn cold_wait(&mut self, now: LogTime, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
+        let first = self.ask_touched(|st, f| E::cold_touches(st, MERGE_JOB_KEYS, now, f), Asker::Admitted, disk, sink).first();
+        first.inspect(|k| self.wait_job(*k, Job::ColdJobs)).is_some()
     }
 
     /// The first unit applying `cmds` touches that is out of RAM (all are
     /// asked for).
-    pub(super) fn batch_units(&mut self, cmds: &[E::Cmd], sink: &mut Sink<E>) -> Option<BKey> {
+    pub(super) fn batch_units(&mut self, cmds: &[E::Cmd], disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<BKey> {
         let mut keys = std::mem::take(&mut self.touch_buf);
         keys.clear();
         self.state.touches(cmds, |k| keys.push(k));
-        let first = self.ask_units(&keys, sink);
+        let first = self.ask_units(&keys, Asker::Admitted, disk, sink).first();
         self.touch_buf = keys;
         first
     }
 
     /// True if every unit of `unit` is in RAM; else asks for the rest.
-    pub(super) fn move_ready(&mut self, unit: MoveUnit, sink: &mut Sink<E>) -> bool {
+    pub(super) fn move_ready(&mut self, unit: MoveUnit, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
         let mut out = std::mem::take(&mut self.move_buf);
         out.clear();
         let span = self.state.unit_out(unit, &mut out);
         let ready = out.is_empty() && span.is_none();
         for (k, r) in out.drain(..) {
-            self.loads.unit(k, r, sink);
+            self.loads.unit(k, r, Asker::Admitted, disk, sink);
         }
         if let (Some(r), MoveUnit::VShard(v)) = (span, unit) {
-            self.loads.span(v, r, sink);
+            self.loads.span(v, r, disk, sink);
         }
         self.move_buf = out;
         ready
@@ -81,10 +151,10 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The first vshard applying `cmds` drops whole (`State::drops_whole`)
     /// with units out of RAM (all are asked for).
-    pub(super) fn batch_drops(&mut self, cmds: &[E::Cmd], sink: &mut Sink<E>) -> Option<VShardId> {
+    pub(super) fn batch_drops(&mut self, cmds: &[E::Cmd], disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<VShardId> {
         let mut vs = Vec::new();
         self.state.drops_whole(cmds, |v| vs.push(v));
-        vs.into_iter().find(|v| !self.move_ready(MoveUnit::VShard(*v), sink))
+        vs.into_iter().find(|v| !self.move_ready(MoveUnit::VShard(*v), disk, sink))
     }
 
     /// A unit of vshard `v` (or its span) is in RAM: a release or export
@@ -104,11 +174,18 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Client request `c` read a unit out of RAM and the disk reads queue
+    /// is full: refused early, as a full query queue refuses it.
+    pub(super) fn units_refused(&mut self, c: ClientRef, sink: &mut Sink<E>) {
+        self.stats.refused.add(Refusal::ReadQueue);
+        sink.replies.push((c, error_reply::<E>(admission::retry(READ_QUEUE_WAIT_MS))));
+    }
+
     /// A delivery entry of `stream` waits for unit `key` (`InAction::Load`).
     pub(super) fn delivery_unit(&mut self, stream: StreamKey, key: BKey, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match self.state.sh.units.locate(key) {
             Locate::Read(r) => {
-                self.loads.unit(key, r, sink);
+                self.loads.unit(key, r, Asker::Admitted, env.disk, sink);
                 self.unit_streams.push((stream, key));
             }
             Locate::Ram | Locate::Absent => self.delivery_unit_in(stream, raw, env, sink),
@@ -123,10 +200,10 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The running whole snapshot waits for a read of the state's files:
     /// ask for it.
-    pub(super) fn whole_reads(&mut self, sink: &mut Sink<E>) {
+    pub(super) fn whole_reads(&mut self, disk: &mut DiskReads, sink: &mut Sink<E>) {
         if Self::evicting() && self.writer.waits_source() && !self.loads.whole_busy() {
             if let Some(r) = self.state.snapshot_read() {
-                self.loads.whole(r, sink);
+                self.loads.whole(r, disk, sink);
             }
         }
     }
@@ -144,6 +221,16 @@ impl<E: NodeEngine> Leader<E> {
         snaps
     }
 
+    /// The oldest local snapshot file a unit read may still need
+    /// (`GroupStatus::snap_floor`): the helper prunes none at or above it.
+    pub fn snap_floor(&self) -> Option<LogIndex> {
+        if Self::evicting() {
+            self.state.sh.units.cache_floor()
+        } else {
+            None
+        }
+    }
+
     /// Units over the RAM budget leave (a bounded number looked at).
     pub(super) fn evict_some(&mut self) {
         if Self::evicting() {
@@ -156,13 +243,15 @@ impl<E: NodeEngine> Leader<E> {
         if !self.loads.owns(seq) {
             return false;
         }
-        for done in self.loads.on_input(seq, input, sink) {
+        for done in self.loads.on_input(seq, input, env.disk, sink) {
             match done {
                 Loaded::Done(LoadOf::Unit(k), read, bytes) => match self.state.sh.units.load(k, &read, &bytes) {
                     Ok(UnitLoaded::Stale) => {
                         // Its file changed meanwhile: read it where it is now.
                         match self.state.sh.units.locate(k) {
-                            Locate::Read(r) => self.loads.unit(k, r, sink),
+                            Locate::Read(r) => {
+                                self.loads.unit(k, r, Asker::Admitted, env.disk, sink);
+                            }
                             Locate::Ram | Locate::Absent => self.unit_in(k, raw, env, sink),
                         }
                     }
@@ -177,7 +266,7 @@ impl<E: NodeEngine> Leader<E> {
                         self.write_result(res, raw, env, sink);
                     }
                     self.kick_writer(raw, env, sink);
-                    self.whole_reads(sink);
+                    self.whole_reads(env.disk, sink);
                 }
                 Loaded::Done(LoadOf::Span(v), read, bytes) => {
                     if let Err(e) = self.state.sh.units.load_span(v, &read, &bytes) {
@@ -207,6 +296,19 @@ impl<E: NodeEngine> Leader<E> {
             match w {
                 UnitWaiter::Write(c, at, req) => self.client_write_ready(c, at, req, raw, env, sink),
                 UnitWaiter::Read(c, req) => self.serve_read(c, req, raw, env, sink),
+                UnitWaiter::Cont(purpose, cont, data) => self.read_continue(purpose, cont, data, raw, env, sink),
+            }
+        }
+        if self.job_waits.iter().any(|(key, _)| *key == k) {
+            let mut jobs: Vec<Job> = Vec::new();
+            self.job_waits.retain(|&(key, job)| {
+                if key == k && !jobs.contains(&job) {
+                    jobs.push(job);
+                }
+                key != k
+            });
+            for job in jobs {
+                self.job_again(job, raw, env, sink);
             }
         }
         for (stream, key) in std::mem::take(&mut self.unit_streams) {
@@ -218,17 +320,36 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// A job that waited for a unit runs again (each looks for what is due
+    /// now; a timer or repair in flight is not started twice).
+    fn job_again(&mut self, job: Job, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match job {
+            Job::Timers => self.fire_timers(raw, env, sink),
+            // A pass with reads in flight goes on; the next pass looks again.
+            Job::Repairs if self.repairs == 0 => self.repair_pass(raw, env, sink),
+            Job::Repairs => {}
+            Job::ColdJobs => self.send_index_merges(env, sink),
+        }
+    }
+
     /// The leadership ended: close the files, answer the waiting requests.
-    pub(super) fn unit_loads_end(&mut self, err: &CoreError, sink: &mut Sink<E>) {
-        self.loads.close_all(sink);
+    /// Returns the steps that waited after their file reads, for the
+    /// caller to end as it ends those still reading.
+    pub(super) fn unit_loads_end(&mut self, err: &CoreError, disk: &mut DiskReads, sink: &mut Sink<E>) -> Vec<ReadFor<E::Then>> {
+        self.loads.close_all(disk, sink);
+        let mut parked = Vec::new();
         for (_, w) in self.unit_waiters.drain(..) {
-            let (UnitWaiter::Write(c, ..) | UnitWaiter::Read(c, _)) = w;
-            sink.replies.push((c, error_reply::<E>(err.clone())));
+            match w {
+                UnitWaiter::Write(c, ..) | UnitWaiter::Read(c, _) => sink.replies.push((c, error_reply::<E>(err.clone()))),
+                UnitWaiter::Cont(purpose, ..) => parked.push(purpose),
+            }
         }
         self.unit_streams.clear();
+        self.job_waits.clear();
         if let Some(admin) = self.export_wait.take() {
             sink.admin_done(admin, Err(format!("{err:?}")));
         }
+        parked
     }
 }
 

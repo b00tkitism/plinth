@@ -411,6 +411,10 @@ pub struct GroupStatus {
     /// covered by blocks (`State::warm_floor`). `None` (other roles, or
     /// loading) is unknown: delete nothing by it.
     pub warm_floor: Option<LogIndex>,
+    /// Leader with a RAM cache (`Unit::EVICT`): the oldest local snapshot
+    /// file a unit read may still need. Pruning keeps every file at or
+    /// above it. `None`: no cache, or not a leader (prune as before).
+    pub snap_floor: Option<LogIndex>,
     /// Leader, at a slow cadence: the full current list of local block
     /// files of this group no block is in any more, past their grace
     /// (`State::block_files_dead`, paths under the data directory; possibly

@@ -899,6 +899,13 @@ impl<E: ShellEngine> State<E> {
         self.import_stage_chunk_impl(unit, chunk)
     }
 
+    /// True if the staged import's units fit in the RAM cache's budget
+    /// beside the units changed since the last snapshot (`Unit::EVICT`;
+    /// always with no bound). O(units changed).
+    pub fn import_fits(&self) -> bool {
+        self.sh.units.fits(self.sh.staged.as_ref().map_or(0, |s| s.ram()))
+    }
+
     // CONTRACT: changed.
     /// Finish staging `unit`; checks the whole-object CRC. Refused if the
     /// slot stages another unit.

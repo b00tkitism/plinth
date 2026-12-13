@@ -187,6 +187,11 @@ impl VShardKeys {
     }
 
     /// Every key, in no particular order.
+    fn iter(&self) -> impl Iterator<Item = BKey> + '_ {
+        self.by_vshard.iter().flat_map(|(v, keys)| keys.iter().map(move |k| (*v, *k)))
+    }
+
+    /// Every key, in no particular order.
     fn into_keys(self) -> impl Iterator<Item = BKey> {
         self.by_vshard.into_iter().flat_map(|(v, set)| set.into_iter().map(move |b| (v, b)))
     }
@@ -740,6 +745,20 @@ impl<U: Unit> Units<U> {
     /// is due (it makes them clean).
     pub fn over_budget(&self) -> bool {
         self.cache.budget > 0 && self.cache.bytes > self.cache.budget
+    }
+
+    /// True if `bytes` more of changed units (an import's) fit in the
+    /// budget beside the units changed since the last snapshot (clean ones
+    /// may leave). Always true with no bound.
+    /// O(units changed): an import's check, not a hot path.
+    pub fn fits(&self, bytes: usize) -> bool {
+        if self.cache.budget == 0 {
+            return true;
+        }
+        let m = &self.snap;
+        let pending = m.snap_pending.iter().filter(|k| !m.dirty.contains(k));
+        let changed = m.dirty.iter().chain(pending).filter_map(|k| self.map.get(&k.1)).map(|u| u.ram()).fold(0usize, usize::saturating_add);
+        changed.saturating_add(bytes) <= self.cache.budget
     }
 
     /// Bytes of the units in RAM (`U::EVICT`; 0 when off).

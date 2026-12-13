@@ -295,6 +295,42 @@ pub fn decode_sidecar(bytes: &[u8]) -> Result<(Pages, KeyFilter), DecodeError> {
     Ok((pages, filter))
 }
 
+/// The page index and key filter of whole snapshot file `r` (a base the
+/// helper merged: its `.pidx` sidecar), from one sequential read of it.
+pub fn index_file(r: &mut dyn std::io::Read) -> std::io::Result<(Pages, KeyFilter)> {
+    use crate::snapshot::{get_bkey, REC_KEY, REC_TOMB};
+    let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("indexing a snapshot file: {what}"));
+    let (mut pages, mut filter) = (Pages::default(), KeyFilter::default());
+    let mut offset = 0u64;
+    let mut head = [0u8; FRAME_HEADER];
+    let mut payload = Vec::new();
+    loop {
+        match r.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let crc = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        payload.resize(len as usize, 0);
+        r.read_exact(&mut payload)?;
+        if crc32c::crc32c(&payload) != crc {
+            return Err(bad("record checksum"));
+        }
+        let next = offset + FRAME_HEADER as u64 + u64::from(len);
+        if let Some(&tag @ (REC_KEY | REC_TOMB)) = payload.first() {
+            let k = get_bkey(&mut Dec::new(&payload[1..])).map_err(|_| bad("record key"))?;
+            pages.note(k, offset);
+            pages.end(next);
+            if tag == REC_KEY {
+                filter.insert(k.1);
+            }
+        }
+        offset = next;
+    }
+    Ok((pages, filter))
+}
+
 /// A slot id that names no file.
 pub(crate) const NO_FILE: u32 = u32::MAX;
 

@@ -19,9 +19,11 @@
 mod apply;
 mod files;
 mod load;
+mod probe;
 mod types;
 
 pub use load::KvLoad;
+pub use probe::{KvCont, ALL, COLD, CONT, DUE, PROBE_PATH, WATCH_MAX};
 pub use types::{key, KvCmd, KvItem, KvReply, KvRequest, KV_KIND};
 
 use plinth_core::cmd::RunRef;
@@ -53,6 +55,9 @@ pub type StateOf<M> = plinth_state::State<KvOf<M>>;
 pub trait KvMode: Clone + Copy + std::fmt::Debug + Default + PartialEq + Eq + Send + Sync + 'static {
     /// The units' `Unit::EVICT`.
     const EVICT: Evict;
+    /// Probe mode (`probe`): the leader steps of these paths
+    /// (`probe::CONT`, ...) read their units; 0 for none.
+    const PROBE: u8 = 0;
 }
 
 /// Every unit in RAM.
@@ -75,12 +80,25 @@ impl KvMode for IndexOnly {
     const EVICT: Evict = Evict::IndexOnly;
 }
 
+/// A RAM cache (`PerKey` if `PER_KEY`, else `IndexOnly`) in probe mode on
+/// the paths `PATHS` names (`probe::CONT | probe::DUE | ...`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Probe<const PER_KEY: bool, const PATHS: u8>;
+
+impl<const PER_KEY: bool, const PATHS: u8> KvMode for Probe<PER_KEY, PATHS> {
+    const EVICT: Evict = if PER_KEY { Evict::PerKey } else { Evict::IndexOnly };
+    const PROBE: u8 = PATHS;
+}
+
 /// kvtest with every unit in RAM.
 pub type Kv = KvOf<Ram>;
 /// kvtest with a RAM cache, an entry per unit out of RAM.
 pub type KvCache = KvOf<PerKey>;
 /// kvtest with a RAM cache that keeps only the base's page index.
 pub type KvIndexed = KvOf<IndexOnly>;
+/// kvtest with a RAM cache whose leader steps of `PATHS` read their units
+/// (`probe`).
+pub type KvProbe<const PER_KEY: bool, const PATHS: u8> = KvOf<Probe<PER_KEY, PATHS>>;
 /// One key of kvtest with every unit in RAM.
 pub type KvUnit = KvUnitOf<Ram>;
 
@@ -92,11 +110,12 @@ const REC_SIDE_HEADER: u8 = 200;
 /// Side-part record: its end.
 const REC_SIDE_END: u8 = 201;
 
-/// The engine half of a group's state: only the side part being written
-/// (`side_begin`, `side_next`).
+/// The engine half of a group's state: the side part being written
+/// (`side_begin`, `side_next`) and, in probe mode, the watched keys.
 #[derive(Debug, Default)]
 pub struct KvOf<M: KvMode> {
     side: Option<Vec<u8>>,
+    watch: Vec<Key>,
     mode: PhantomData<M>,
 }
 
@@ -290,6 +309,9 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
     }
 
     fn apply_cmd(&mut self, sh: &mut Shell<Self>, ctx: Ctx, cmd: &KvCmd, fx: &mut Effects<Self>) -> KvReply {
+        if let (true, KvCmd::Put { key, .. } | KvCmd::Deliver { key, .. }) = (M::PROBE & (DUE | COLD) != 0, cmd) {
+            probe::watch(self, *key);
+        }
         apply::apply(sh, ctx, cmd, fx)
     }
 
@@ -378,78 +400,136 @@ pub(crate) fn served<M: KvMode>(sh: &Shell<KvOf<M>>, key: Key) -> bool {
     sh.vshards.get(&key.vshard()).is_some_and(|v| v.status == UnitStatus::Active && !v.away.contains_key(&key))
 }
 
+/// `prepare` of a write, without the probe's read.
+fn prepare_now<M: KvMode>(request: KvRequest) -> Prepared<KvOf<M>> {
+    match request {
+        KvRequest::Put { key, value, if_version } => Prepared::Command(KvCmd::Put { key, value, if_version }),
+        KvRequest::Transfer { from, to, amount } => Prepared::Command(KvCmd::Debit { from, to, group: None, amount }),
+        KvRequest::Get { .. } | KvRequest::Core(_) => Prepared::Reply(KvReply::Err(CoreError::Invalid("not a write".into()))),
+    }
+}
+
+/// `prepare_delivery`, without the probe's read.
+fn prepare_delivery_now<M: KvMode>(state: &StateOf<M>, stream: StreamKey, entry: StreamEntry<KvItem>) -> PreparedDelivery<KvOf<M>> {
+    if state.sh.loading {
+        return PreparedDelivery::Later;
+    }
+    if stream.dst_dc != state.sh.dc || stream.dst_group != state.sh.group {
+        return PreparedDelivery::NotHere;
+    }
+    let applied = state.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.applied.0);
+    if entry.seq.0 <= applied {
+        return PreparedDelivery::Duplicate;
+    }
+    if entry.seq.0 > applied.saturating_add(1) {
+        return PreparedDelivery::Gap;
+    }
+    // Not served now: apply bounces it even if served by then.
+    let unit_frozen = state.sh.units.get(&bkey(entry.key)).is_some_and(|u| u.status != UnitStatus::Active);
+    let unresolved = !served(&state.sh, entry.key) || unit_frozen;
+    PreparedDelivery::Command(KvCmd::Deliver {
+        stream,
+        seq: entry.seq,
+        key: entry.key,
+        item: entry.item,
+        unblocks: entry.unblocks,
+        acked: StreamSeq(0),
+        unresolved,
+    })
+}
+
 impl<M: KvMode> LeaderEngine for KvOf<M> {
-    type Cont = ();
+    type Cont = KvCont;
     type Cache = ();
     type Then = ();
     type Load = KvLoad;
 
     fn prepare(_state: &StateOf<M>, request: KvRequest, _now: LogTime) -> Prepared<Self> {
-        match request {
-            KvRequest::Put { key, value, if_version } => Prepared::Command(KvCmd::Put { key, value, if_version }),
-            KvRequest::Transfer { from, to, amount } => Prepared::Command(KvCmd::Debit { from, to, group: None, amount }),
-            KvRequest::Get { .. } | KvRequest::Core(_) => Prepared::Reply(KvReply::Err(CoreError::Invalid("not a write".into()))),
+        if M::PROBE & CONT != 0 && matches!(request, KvRequest::Put { .. } | KvRequest::Transfer { .. }) {
+            return Prepared::NeedRead { reads: probe::probe_read(), cont: probe::cont(KvCont::Prepare(request)) };
         }
+        prepare_now(request)
     }
 
     fn prepare_delivery(state: &StateOf<M>, stream: StreamKey, entry: StreamEntry<KvItem>) -> PreparedDelivery<Self> {
-        if state.sh.loading {
-            return PreparedDelivery::Later;
+        if M::PROBE & CONT != 0 && !state.sh.loading {
+            return PreparedDelivery::NeedRead { reads: probe::probe_read(), cont: probe::cont(KvCont::Delivery(stream, entry)) };
         }
-        if stream.dst_dc != state.sh.dc || stream.dst_group != state.sh.group {
-            return PreparedDelivery::NotHere;
-        }
-        let applied = state.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.applied.0);
-        if entry.seq.0 <= applied {
-            return PreparedDelivery::Duplicate;
-        }
-        if entry.seq.0 > applied.saturating_add(1) {
-            return PreparedDelivery::Gap;
-        }
-        // Not served now: apply bounces it even if served by then.
-        let unit_frozen = state.sh.units.get(&bkey(entry.key)).is_some_and(|u| u.status != UnitStatus::Active);
-        let unresolved = !served(&state.sh, entry.key) || unit_frozen;
-        PreparedDelivery::Command(KvCmd::Deliver {
-            stream,
-            seq: entry.seq,
-            key: entry.key,
-            item: entry.item,
-            unblocks: entry.unblocks,
-            acked: StreamSeq(0),
-            unresolved,
-        })
+        prepare_delivery_now(state, stream, entry)
     }
 
-    fn prepare_delivery_continue(_state: &StateOf<M>, _cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> PreparedDelivery<Self> {
-        // `prepare_delivery` never reads.
-        PreparedDelivery::Later
+    fn prepare_delivery_continue(state: &StateOf<M>, cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> PreparedDelivery<Self> {
+        match cont.inner {
+            KvCont::Delivery(stream, entry) => prepare_delivery_now(state, stream, entry),
+            // Only the probe's deliveries read.
+            _ => PreparedDelivery::Later,
+        }
     }
 
-    fn prepare_continue(_state: &StateOf<M>, _cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> Prepared<Self> {
-        // `prepare` never reads.
-        Prepared::Reply(KvReply::Err(CoreError::Invalid("kv reads nothing".into())))
+    fn prepare_continue(state: &StateOf<M>, cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> Prepared<Self> {
+        match cont.inner {
+            KvCont::Prepare(request) => {
+                <Self as ShellEngine>::request_touches(&request, |k| probe::look(state, k));
+                prepare_now(request)
+            }
+            // Only the probe's writes read.
+            _ => Prepared::Reply(KvReply::Err(CoreError::Invalid("kv reads nothing".into()))),
+        }
     }
 
     fn query(state: &StateOf<M>, request: &KvRequest) -> Queried<Self> {
         match request {
+            KvRequest::Get { key } if M::PROBE & CONT != 0 => Queried::NeedRead { reads: probe::probe_read(), cont: probe::cont(KvCont::Query(*key)) },
             KvRequest::Get { key } => Queried::Reply(value(state, *key)),
             _ => Queried::Reply(KvReply::Err(CoreError::Invalid("not a read".into()))),
         }
     }
 
-    fn query_continue(_state: &StateOf<M>, _cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> Queried<Self> {
-        // `query` never reads.
-        Queried::Reply(KvReply::Err(CoreError::Invalid("kv reads nothing".into())))
+    fn query_continue(state: &StateOf<M>, cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> Queried<Self> {
+        match cont.inner {
+            KvCont::Query(key) => Queried::Reply(value(state, key)),
+            // Only the probe's reads read.
+            _ => Queried::Reply(KvReply::Err(CoreError::Invalid("kv reads nothing".into()))),
+        }
     }
 
-    fn due(_state: &StateOf<M>, _pace: Pace, _nth: usize, _now: LogTime, _busy: impl FnMut(TimerId) -> bool, _out: &mut Vec<Due<Self>>) -> bool {
-        // No timers.
-        false
+    fn due(state: &StateOf<M>, _pace: Pace, nth: usize, _now: LogTime, mut busy: impl FnMut(TimerId) -> bool, out: &mut Vec<Due<Self>>) -> bool {
+        // No timers, but the probe's (one kind).
+        if M::PROBE & DUE == 0 || nth > 0 {
+            return false;
+        }
+        for &k in &state.eng.watch {
+            probe::look(state, k);
+            let timer = probe::timer(k);
+            if !busy(timer) {
+                out.push(Due { timer, step: Prepared::NeedRead { reads: probe::probe_read(), cont: probe::cont(KvCont::Due(k)) } });
+            }
+        }
+        true
     }
 
-    fn due_continue(_state: &StateOf<M>, _cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> Prepared<Self> {
-        // `due` gives nothing.
-        Prepared::Reply(KvReply::Err(CoreError::Invalid("kv has no timers".into())))
+    fn due_continue(state: &StateOf<M>, cont: Continuation<Self>, _data: Vec<Vec<u8>>) -> Prepared<Self> {
+        if let KvCont::Due(k) = cont.inner {
+            probe::look(state, k);
+        }
+        // A probe's timer proposes nothing.
+        Prepared::Reply(KvReply::Done { version: 0 })
+    }
+
+    fn cont_touches(cont: &KvCont, f: impl FnMut(Key)) {
+        probe::cont_keys(cont, f);
+    }
+
+    fn due_touches(state: &StateOf<M>, _pace: Pace, nth: usize, _now: LogTime, f: impl FnMut(Key)) {
+        if M::PROBE & DUE != 0 && nth == 0 {
+            state.eng.watch.iter().copied().for_each(f);
+        }
+    }
+
+    fn cold_touches(state: &StateOf<M>, _max: usize, _now: LogTime, f: impl FnMut(Key)) {
+        if M::PROBE & COLD != 0 {
+            state.eng.watch.iter().copied().for_each(f);
+        }
     }
 
     fn dest_keys(_state: &StateOf<M>, cmd: &mut KvCmd, mut f: impl FnMut(KeyAt, &mut Option<GroupId>)) {
@@ -531,7 +611,10 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         }
     }
 
-    fn cold_jobs_due(_state: &StateOf<M>, _max: usize, _now: LogTime, _cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
+    fn cold_jobs_due(state: &StateOf<M>, _max: usize, _now: LogTime, _cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
+        if M::PROBE & COLD != 0 {
+            state.eng.watch.iter().for_each(|k| probe::look(state, *k));
+        }
         ColdJobs::default()
     }
 

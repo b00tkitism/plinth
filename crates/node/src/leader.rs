@@ -36,7 +36,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 mod units;
 use crate::unitload::UnitLoads;
-use units::UnitWaiter;
+use units::{Missing, UnitWaiter};
 
 /// Most bytes of log applied per call; the rest continues on the next wake.
 const APPLY_SLICE_BYTES: usize = 8 << 20;
@@ -463,8 +463,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     apply_wait_vshard: Option<VShardId>,
     /// An export waiting for every unit of its unit to be in RAM.
     export_wait: Option<Admin>,
-    /// Requests waiting for a unit to be read back.
+    /// Requests and steps waiting for a unit to be read back.
     unit_waiters: Vec<(plinth_state::store::BKey, UnitWaiter<E>)>,
+    /// Leader jobs (timers, repairs, cold jobs) waiting for a unit.
+    job_waits: Vec<(plinth_state::store::BKey, units::Job)>,
     /// Delivery streams whose next entry waits for a unit.
     unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
     /// A RAM cache's restore: the snapshot files fed, newest first, and
@@ -542,6 +544,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_wait_vshard: None,
             export_wait: None,
             unit_waiters: Vec::new(),
+            job_waits: Vec::new(),
             unit_streams: Vec::new(),
             restore_files: Vec::new(),
             restore_opened: 0,
@@ -664,6 +667,7 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 None => false,
             },
+            Lane::Units => self.loads.start_next(env.disk, sink),
         }
     }
 
@@ -1008,7 +1012,7 @@ impl<E: NodeEngine> Leader<E> {
                         return false;
                     }
                     if Self::evicting() {
-                        if let Some(v) = self.batch_drops(&batch.cmds, sink) {
+                        if let Some(v) = self.batch_drops(&batch.cmds, env.disk, sink) {
                             // A release drops every unit of `v`: all in RAM first.
                             self.apply_wait_vshard = Some(v);
                             if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
@@ -1016,7 +1020,7 @@ impl<E: NodeEngine> Leader<E> {
                             }
                             return false;
                         }
-                        if let Some(k) = self.batch_units(&batch.cmds, sink) {
+                        if let Some(k) = self.batch_units(&batch.cmds, env.disk, sink) {
                             // Applied again once its units are back.
                             self.apply_wait = Some(k);
                             if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
@@ -1276,9 +1280,10 @@ impl<E: NodeEngine> Leader<E> {
     /// units are in RAM.
     fn client_write_ready(&mut self, c: ClientRef, at: Mono, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if Self::evicting() {
-            if let Some(k) = self.request_units(&req, sink) {
-                self.unit_waiters.push((k, UnitWaiter::Write(c, at, req)));
-                return;
+            match self.request_units(&req, env.disk, sink) {
+                Missing::None => {}
+                Missing::Wait(k) => return self.unit_waiters.push((k, UnitWaiter::Write(c, at, req))),
+                Missing::Refused => return self.units_refused(c, sink),
             }
         }
         let p = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
@@ -1517,9 +1522,10 @@ impl<E: NodeEngine> Leader<E> {
     /// any: a fill is optional work).
     fn serve_read(&mut self, c: ClientRef, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if Self::evicting() {
-            if let Some(k) = self.request_units(&req, sink) {
-                self.unit_waiters.push((k, UnitWaiter::Read(c, req)));
-                return;
+            match self.request_units(&req, env.disk, sink) {
+                Missing::None => {}
+                Missing::Wait(k) => return self.unit_waiters.push((k, UnitWaiter::Read(c, req))),
+                Missing::Refused => return self.units_refused(c, sink),
             }
         }
         let now = self.batcher.stamp(sink.wall_ms);
@@ -1641,6 +1647,18 @@ impl<E: NodeEngine> Leader<E> {
                 return;
             }
         };
+        self.read_continue(purpose, cont, data, raw, env, sink);
+    }
+
+    /// A step's reads are back: continue it, once the units it reads are
+    /// in RAM (`Unit::EVICT`; else it waits for them and runs here again).
+    pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, data: Vec<Vec<u8>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if Self::evicting() {
+            if let Some(k) = self.cont_units(&cont, env.disk, sink) {
+                self.unit_waiters.push((k, UnitWaiter::Cont(purpose, cont, data)));
+                return;
+            }
+        }
         match purpose {
             ReadFor::Prepare(w) => {
                 let p = self.state.prepare_continue(cont, data);
@@ -1877,7 +1895,7 @@ impl<E: NodeEngine> Leader<E> {
         self.slices(raw, env, sink);
         if trim_due {
             self.trim_check(raw, env, sink);
-            self.send_index_merges(sink);
+            self.send_index_merges(env, sink);
         }
         // A bounded slice per tick (it goes round), not every stream at once.
         self.inbound.forget_idle();
@@ -1961,11 +1979,14 @@ impl<E: NodeEngine> Leader<E> {
     /// draining files whose pages the jobs' blocks move out (computed after
     /// the cut, from the keys actually sent); `carry` the keys whose runs
     /// are carried, not folded. The answer is `Admin::IndexMerge`.
-    fn send_index_merges(&mut self, sink: &mut Sink<E>) {
+    pub(super) fn send_index_merges(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if !self.merges.free(sink.now) {
             return;
         }
         let now = self.batcher.stamp(sink.wall_ms);
+        if Self::evicting() && self.cold_wait(now, env.disk, sink) {
+            return;
+        }
         // One lookup per segment, not per run: a job's runs share a few.
         let (group, writer) = (self.group, &self.writer);
         let mut seen: Option<(LogIndex, Option<u64>)> = None;
@@ -2027,10 +2048,13 @@ impl<E: NodeEngine> Leader<E> {
     /// pipeline or memory is at its limit, checked before each kind:
     /// one kind's proposals may fill the pipeline. Apply fires a timer
     /// once, so a repeat (a new leader) is a no-op.
-    fn fire_timers(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    pub(super) fn fire_timers(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let now = self.batcher.stamp(sink.wall_ms);
         for nth in 0.. {
             if admission::hold_background(&self.load(env)) {
+                return;
+            }
+            if Self::evicting() && self.due_wait(Pace::Tick, nth, now, env.disk, sink) {
                 return;
             }
             // No allocation when nothing is due.
@@ -2110,8 +2134,16 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         self.next_repair = sink.now.plus_ms(REPAIR_EVERY_MS);
+        self.repair_pass(raw, env, sink);
+    }
+
+    /// One pass of `repair`.
+    pub(super) fn repair_pass(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let now = self.batcher.stamp(sink.wall_ms);
         for nth in 0.. {
+            if Self::evicting() && self.due_wait(Pace::Pass, nth, now, env.disk, sink) {
+                return;
+            }
             let mut due = Vec::new();
             if !self.state.due(Pace::Pass, nth, now, |_| false, &mut due) {
                 return;
@@ -2389,7 +2421,7 @@ impl<E: NodeEngine> Leader<E> {
                 self.write_result(res, raw, env, sink);
                 self.kick_writer(raw, env, sink);
             }
-            self.whole_reads(sink);
+            self.whole_reads(env.disk, sink);
             return true;
         }
         false
@@ -2402,7 +2434,7 @@ impl<E: NodeEngine> Leader<E> {
         while let Some(res) = self.writer.kick(&mut self.state, sink) {
             self.write_result(res, raw, env, sink);
         }
-        self.whole_reads(sink);
+        self.whole_reads(env.disk, sink);
     }
 
     /// A write finished: reads parked behind its file open now (once no
@@ -2621,7 +2653,14 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 FeedEvent::Done => {
                     let Some(st) = self.staging.take() else { return };
+                    let proposing = matches!(st.then, AfterStage::Propose(_));
                     match self.state.import_stage_finish(st.unit, st.object.crc) {
+                        // Imported units stay in RAM until the next snapshot:
+                        // past the RAM cache's budget the move aborts.
+                        Ok(()) if Self::evicting() && proposing && !self.state.import_fits() => {
+                            self.staging = Some(st);
+                            self.stage_failed("units full: the import's units do not fit in units_ram_mib beside the changed ones; abort the move".into(), sink);
+                        }
                         Ok(()) => match st.then {
                             AfterStage::Propose(admin) => {
                                 for admin in std::iter::once(admin).chain(st.also) {
@@ -2684,7 +2723,7 @@ impl<E: NodeEngine> Leader<E> {
                     self.export_also.push(admin.clone());
                 } else if self.writer.has_export() {
                     sink.admin_done(admin.clone(), Err("an export is already running".into()));
-                } else if Self::evicting() && !self.move_ready(*unit, sink) {
+                } else if Self::evicting() && !self.move_ready(*unit, env.disk, sink) {
                     // Every unit it exports must be in RAM: it starts once
                     // they are (`move_loads_in`).
                     if let Some(old) = self.export_wait.replace(admin.clone()) {
@@ -2755,7 +2794,7 @@ impl<E: NodeEngine> Leader<E> {
     /// waiting admin steps, and close files.
     pub fn abandon(mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let err = CoreError::NotLeader { hint };
-        self.unit_loads_end(&err, sink);
+        let parked = self.unit_loads_end(&err, env.disk, sink);
         // Subscribers move to the next leader.
         env.subs.ended(self.group, hint);
         // The open batch was never proposed; pending ones were.
@@ -2768,6 +2807,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mut cancelled = self.prepares.cancel_all(env.disk, sink);
         cancelled.extend(self.writes.cancel_all(env.disk, sink));
+        cancelled.extend(parked);
         for purpose in cancelled {
             match purpose {
                 ReadFor::Prepare(w) => waiters.push(w),
