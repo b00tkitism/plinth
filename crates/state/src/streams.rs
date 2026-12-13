@@ -487,6 +487,23 @@ impl<I> Default for Streams<I> {
 /// group option 1.
 const HELD_SHELL_MIN: usize = 13;
 
+/// True if stream `k` has group `g` at either end.
+#[inline]
+fn names_group(k: &StreamKey, g: GroupId) -> bool {
+    k.src_group == g || k.dst_group == g
+}
+
+/// Stream `k` with group `from` replaced by `to` at either end.
+fn renamed(mut k: StreamKey, from: GroupId, to: GroupId) -> StreamKey {
+    if k.src_group == from {
+        k.src_group = to;
+    }
+    if k.dst_group == from {
+        k.dst_group = to;
+    }
+    k
+}
+
 /// The stream from `me` to `(dc, group)`.
 pub fn stream_key(me: Dst, dc: DcId, group: GroupId) -> StreamKey {
     StreamKey { src_dc: me.0, src_group: me.1, dst_dc: dc, dst_group: group }
@@ -523,6 +540,76 @@ impl<I> Streams<I> {
     /// True if inbound stream `stream` bounces every entry for `b`.
     pub fn is_blocked(&self, stream: &StreamKey, b: Key) -> bool {
         self.inbound.get(stream).is_some_and(|s| !s.blocked.is_empty() && s.blocked.contains(&b))
+    }
+
+    /// True if a stream, held entry, pending position or mark names group
+    /// `g` (`StreamEpoch::Retarget` would change something). O(streams,
+    /// held keys, pending positions and marks): the leader checks once per
+    /// restored group it learns of.
+    pub fn names(&self, g: GroupId) -> bool {
+        let key = |k: &StreamKey| names_group(k, g);
+        self.out.keys().any(key)
+            || self.inbound.keys().any(key)
+            || self.pending.values().any(|(p, _)| *p == g)
+            || self.marks.values().flatten().any(|(k, _)| key(k))
+            || self.held.values().any(|h| h.from == Some(g) || h.wait.iter().any(|(k, _)| key(k)) || h.iter().any(|e| e.group == Some(g)))
+    }
+
+    /// Every place these streams name group `from` names `to` instead
+    /// (`StreamEpoch::Retarget`; `Outbox::adopt`). Streams keep their
+    /// sequences, marks and entries; an inbound stream whose source is
+    /// renamed restarts at epoch 0 (`to` numbers its epochs anew). Renamed
+    /// outbox streams with entries not consumed yet are added to `moved`.
+    /// Nothing changes if a new stream name is taken already. O(state).
+    pub(crate) fn rename(&mut self, from: GroupId, to: GroupId, moved: &mut Vec<(StreamKey, StreamSeq)>) -> Result<(), &'static str> {
+        let out: Vec<StreamKey> = self.out.keys().filter(|k| names_group(k, from)).copied().collect();
+        let inbound: Vec<StreamKey> = self.inbound.keys().filter(|k| names_group(k, from)).copied().collect();
+        if out.iter().any(|k| self.out.contains_key(&renamed(*k, from, to))) || inbound.iter().any(|k| self.inbound.contains_key(&renamed(*k, from, to))) {
+            return Err("a stream with the new group exists already");
+        }
+        // In key order: the leader learns of the moved streams in a
+        // deterministic order.
+        let mut out = out;
+        out.sort_unstable();
+        for k in out {
+            if let Some(s) = self.out.remove(&k) {
+                let k = renamed(k, from, to);
+                if s.last > s.applied {
+                    moved.push((k, s.last));
+                }
+                self.out.insert(k, s);
+            }
+        }
+        for k in inbound {
+            if let Some(mut s) = self.inbound.remove(&k) {
+                if k.src_group == from {
+                    s.epoch = 0;
+                }
+                self.inbound.insert(renamed(k, from, to), s);
+            }
+        }
+        for (g, _) in self.pending.values_mut() {
+            if *g == from {
+                *g = to;
+            }
+        }
+        for (k, _) in self.marks.values_mut().flatten() {
+            *k = renamed(*k, from, to);
+        }
+        for h in self.held.values_mut() {
+            if h.from == Some(from) {
+                h.from = Some(to);
+            }
+            for (k, _) in &mut h.wait {
+                *k = renamed(*k, from, to);
+            }
+            for e in h.bounced.iter_mut().chain(h.later.iter_mut()) {
+                if e.group == Some(from) {
+                    e.group = Some(to);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Recount `blocked_keys` after inbound streams were dropped or

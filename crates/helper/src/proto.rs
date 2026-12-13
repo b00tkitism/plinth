@@ -298,7 +298,7 @@ mod tests {
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9) }));
-        round(AdminRequest::Engine(Admin::DropGroup { group: GroupId(1) }));
+        round(AdminRequest::Engine(Admin::DropGroup { group: GroupId(1), to: GroupId(5) }));
     }
 
     #[test]

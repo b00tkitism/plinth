@@ -193,9 +193,10 @@ impl Wire for Admin {
                 from.encode(out);
                 index.encode(out);
             }
-            Admin::DropGroup { group } => {
+            Admin::DropGroup { group, to } => {
                 put_tag(out, 15);
                 group.encode(out);
+                to.encode(out);
             }
         }
     }
@@ -255,7 +256,7 @@ impl Wire for Admin {
                 epoch: r.u64()?,
             }),
             14 => Ok(Admin::RestoreGroup { group: GroupId::decode(r)?, from: GroupId::decode(r)?, index: LogIndex::decode(r)? }),
-            15 => Ok(Admin::DropGroup { group: GroupId::decode(r)? }),
+            15 => Ok(Admin::DropGroup { group: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "Admin", tag }),
         }
     }
@@ -486,7 +487,7 @@ mod tests {
 
     #[test]
     fn the_restore_admin_steps_round_trip() {
-        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40) }, Admin::DropGroup { group: GroupId(3) }] {
+        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40) }, Admin::DropGroup { group: GroupId(3), to: GroupId(7) }] {
             assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
             assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
         }

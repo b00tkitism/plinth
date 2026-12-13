@@ -248,6 +248,19 @@ pub enum StreamEpoch {
         /// The source's recorded mark.
         applied: StreamSeq,
     },
+    /// Group `from`, a 1-voter group, was restored as group `to`
+    /// (`docs/DESIGN.md`, "Stream handover"): every stream of this group
+    /// with `from` becomes the same stream with `to`, its sequences, marks
+    /// and entries kept, and so do held entries, pending positions and
+    /// marks naming `from`. An inbound stream from `from` restarts at
+    /// epoch 0, as `to` numbers its epochs anew. A stream whose new name
+    /// is taken already is left as it is.
+    Retarget {
+        /// The restored group.
+        from: GroupId,
+        /// The group it was restored as.
+        to: GroupId,
+    },
 }
 
 // CONTRACT: replaces `WarmCut` (RAM model).

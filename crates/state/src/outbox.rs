@@ -13,6 +13,12 @@ use plinth_core::{KeyAt, Key, DcId, GroupId, MoveUnit, StreamKey, StreamSeq};
 
 use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
 
+/// The source epoch a restored group starts (`Outbox::adopt`): above 0,
+/// the epoch its destinations' adopted inbound streams restart at. Its
+/// own leaders' epochs (their terms) start above it, or equal it and
+/// change nothing.
+pub const RESTORE_EPOCH: u64 = 1;
+
 /// The epochs of a stream new in source epoch `epoch`: from base 0, none
 /// before any epoch started (sync-on-commit mode never starts one).
 fn epoch_start(epoch: u64) -> Vec<(u64, StreamSeq)> {
@@ -333,6 +339,47 @@ impl<I: Item> Outbox<I> {
     pub(crate) fn forget(&mut self, f: &ForgetStreams) {
         self.streams.inbound.retain(|k, _| !f.groups.contains(&(k.src_dc, k.src_group)));
         self.streams.recount_blocked();
+    }
+
+    /// `StreamEpoch::Retarget`: group `from` was restored as `to`; every
+    /// stream, held entry and position naming `from` names `to` (see
+    /// `Streams::rename`). Renamed outbox streams with entries go into
+    /// `moved`, for the leader to send.
+    pub(crate) fn retarget(&mut self, from: GroupId, to: GroupId, cap: usize, moved: &mut Vec<(StreamKey, StreamSeq)>) -> Result<(), &'static str> {
+        if from == self.me.1 || from == to {
+            return Err("a group does not retarget itself");
+        }
+        self.streams.rename(from, to, moved)?;
+        // The totals are per destination group.
+        self.recount(cap);
+        Ok(())
+    }
+
+    /// A restored state (`Admin::RestoreGroup`) names the group it was
+    /// made from where it names itself: its outbox streams come from that
+    /// group and its inbound streams go to it. Once loaded, those streams
+    /// become this group's, at both ends (`Streams::rename`), and its
+    /// outbox streams start the restore epoch `RESTORE_EPOCH`, each with
+    /// its last sequence as the base: entries the old group sent after the
+    /// snapshot and destinations applied stay applied, the kept ones apply
+    /// once (`docs/DESIGN.md`, "Stream handover"). A state of this group's
+    /// own changes nothing. O(streams); the caller recounts the totals.
+    pub(crate) fn adopt(&mut self) {
+        let me = self.me.1;
+        let mut old: Vec<GroupId> = self.streams.out.keys().map(|k| k.src_group).chain(self.streams.inbound.keys().map(|k| k.dst_group)).filter(|g| *g != me).collect();
+        if old.is_empty() {
+            return;
+        }
+        old.sort_unstable();
+        old.dedup();
+        for g in old {
+            // A new group has no stream of its own yet: nothing is taken.
+            let _ = self.streams.rename(g, me, &mut Vec::new());
+        }
+        self.streams.epoch = RESTORE_EPOCH;
+        for s in self.streams.out.values_mut() {
+            s.epochs = vec![(RESTORE_EPOCH, s.last)];
+        }
     }
 
     /// Rebuild the totals from the streams (after a restore or an import);

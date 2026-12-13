@@ -430,6 +430,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.applied = index;
         self.eng.restored(&mut self.sh);
+        self.sh.outbox.adopt();
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
         self.sh.meta_bytes = self.sh.vshards.values().map(VShard::fixed_ram).sum::<usize>();
         self.sh.units.cold.restored();

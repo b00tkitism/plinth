@@ -278,14 +278,17 @@ pub enum Admin {
     },
     // CONTRACT: added (restore of 1-voter groups; wire tag 15).
     /// Drop this engine's member of `group`, a 1-voter group restored
-    /// elsewhere: it stops at once, its log directory is renamed
-    /// `log/<group>.dropped` (never started again, kept for an operator)
-    /// and the engine then exits to close the group's files; its
+    /// elsewhere as group `to`: it stops at once, its log directory is
+    /// renamed `log/<group>.dropped` (never started again, kept for an
+    /// operator) and the engine then exits to close the group's files; its
     /// supervisor starts it again without the group. Done at once on an
-    /// engine without `group`.
+    /// engine without `group`. Every engine gets it, and from then on
+    /// hands its streams with `group` to `to` (`StreamEpoch::Retarget`).
     DropGroup {
         /// Group.
         group: GroupId,
+        /// The group it was restored as.
+        to: GroupId,
     },
 }
 

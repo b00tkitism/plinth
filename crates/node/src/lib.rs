@@ -1206,7 +1206,12 @@ impl<E: NodeEngine> Node<E> {
                 let g = Group::restore(id, index, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
-            Admin::DropGroup { group } => self.drop_group(*group, admin.clone(), sink),
+            Admin::DropGroup { group, to } => {
+                // Every engine hands its streams with the restored group
+                // to the new one (`Leader::retargets`).
+                self.routing.set_restored(*group, *to);
+                self.drop_group(*group, admin.clone(), sink)
+            }
             other => {
                 let id = admin_group(other);
                 self.dirty.insert(id);
@@ -1678,7 +1683,7 @@ fn admin_group(admin: &Admin) -> GroupId {
         Admin::CreateGroup { group, .. }
         | Admin::JoinGroup { group }
         | Admin::RestoreGroup { group, .. }
-        | Admin::DropGroup { group }
+        | Admin::DropGroup { group, .. }
         | Admin::ChangeMembers { group, .. }
         | Admin::TransferLeader { group, .. }
         | Admin::Freeze { group, .. }

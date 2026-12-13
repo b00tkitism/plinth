@@ -487,7 +487,7 @@ fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_noth
     // Its helper drops the restored group before it sends the map.
     let h = c.w.connect_test(0, Listener::Control);
     c.helpers[0] = h;
-    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
     let stopped = c.run_until(1_000, |w, _| w.nodes[0].groups.get(&G1).is_none());
     assert!(stopped && !c.w.nodes[0].should_exit(), "stopped as the drop arrives, before its marker lands");
     c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
@@ -499,7 +499,7 @@ fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_noth
     c.run_until(2_000, |_, _| false);
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "the dropped group stays dropped");
     assert!(matches!(c.ask(0, 52, send(keys[0], 9)), KvReply::Err(CoreError::Moved { .. })));
-    assert_eq!(c.step(0, Admin::DropGroup { group: G1 }), Ok(()), "done at once without the group");
+    assert_eq!(c.step(0, Admin::DropGroup { group: G1, to: G3 }), Ok(()), "done at once without the group");
     assert!(!c.w.nodes[0].should_exit());
     assert_eq!(history_len(&c.ask(1, 60, history(keys[0]))), 4, "the restored group serves on");
 }
@@ -578,13 +578,13 @@ fn a_lone_create_crashed_before_its_first_write_is_created_again() {
 fn a_drop_crashed_after_its_marker_is_done_on_the_next_start() {
     let (mut c, _) = lone_with_snapshot(&[key(42)]);
     c.done.clear();
-    c.w.control(c.helpers[0], &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    c.w.control(c.helpers[0], &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
     let marked = c.run_until(5_000, |w, done| w.disks[0].files.contains_key("log/1.dropped") && done.is_empty());
     assert!(marked, "no marker: {}", c.w.describe());
     c.restart(0, restore_tune(config(1)));
     c.run_until(1_000, |_, _| false);
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "started a dropped group");
-    assert_eq!(c.step(0, Admin::DropGroup { group: G1 }), Ok(()));
+    assert_eq!(c.step(0, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
     assert!(!c.w.nodes[0].should_exit());
 }
 
@@ -635,6 +635,9 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
         assert_eq!(ask_silent(c, 0, 2, send(k, 2)), KvReply::Err(CoreError::NotReady), "not fenced past the bound");
     };
     let before = c.status(0, G1).applied;
+    // The source group's voters are known: a 1-voter engine opens no
+    // stream from a group it does not know.
+    c.w.control(c.helpers[0], &ToEngine::Members { dc: DcId(1), group: GroupId(9), voters: vec![NodeId(9)] });
     deliver(&mut c, 0, 1);
     assert!(c.status(0, G1).applied > before, "a delivery applies while not fenced");
     silent(&mut c);
@@ -653,7 +656,7 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
     let h = c.w.connect_test(0, Listener::Control);
     c.helpers[0] = h;
     c.done.clear();
-    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1 }));
+    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
     c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
     let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
     assert!(dropped, "{}", c.w.describe());
@@ -694,4 +697,191 @@ fn a_keep_alive_read_after_an_engine_stall_does_not_count() {
             assert_eq!(r, KvReply::Err(CoreError::NotReady), "the keep-alive read after the stall counted");
         }
     }
+}
+
+// ----- stream handover -----------------------------------------------------
+
+/// A transfer of 1 from `from` to `to`.
+fn transfer(from: Key, to: Key) -> Request {
+    plinth_kvtest::KvRequest::Transfer { from, to: plinth_core::KeyAt { key: to, dc: DcId(1) }, amount: 1 }
+}
+
+/// `k`'s balance, read on node `at`.
+fn balance(c: &mut Lone, at: usize, id: u64, k: Key) -> u64 {
+    match c.ask(at, id, history(k)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("read of {k:?}: {other:?}"),
+    }
+}
+
+/// Every helper tells its engine `group`'s voters.
+fn members(c: &mut Lone, group: GroupId, voters: &[u64]) {
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group, voters: voters.iter().map(|n| NodeId(*n)).collect() });
+    }
+}
+
+/// Node `i` leads `g` and its outbox streams are all acknowledged.
+fn drained(w: &World, i: usize, g: GroupId) -> bool {
+    w.nodes[i].leader_state(g).is_some_and(|s| s.pending_streams().is_empty())
+}
+
+/// Three engines: group 1 on the first serves key `a`, group 2 on the
+/// second key `b`. Transfers go both ways, then the second engine is cut
+/// off while more go both ways: group 1's credits for `b` wait in its
+/// queue, and group 2's for `a` in its own. S3 then holds a snapshot of
+/// group 1 covering its writes, with its queue: its index. Returns the
+/// transfers group 1 and group 2 made.
+fn handover_world(a: Key, b: Key) -> (Lone, u64, u64, u64) {
+    let mut c = Lone::new(3, restore_tune);
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(a.vshard()), epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let (mut from_1, mut from_2) = (0, 0);
+    for n in 0..3 {
+        assert!(matches!(c.ask(0, 10 + n, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+        assert!(matches!(c.ask(1, 20 + n, transfer(b, a)), KvReply::Done { .. }), "{}", c.w.describe());
+        (from_1, from_2) = (from_1 + 1, from_2 + 1);
+    }
+    assert!(c.run_until(5_000, |w, _| drained(w, 0, G1) && drained(w, 1, G2)), "{}", c.w.describe());
+    c.w.cut = Some(1);
+    for n in 0..4 {
+        assert!(matches!(c.ask(0, 30 + n, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+        assert!(matches!(c.ask(1, 40 + n, transfer(b, a)), KvReply::Done { .. }), "{}", c.w.describe());
+        (from_1, from_2) = (from_1 + 1, from_2 + 1);
+    }
+    let written = c.status(0, G1).applied.0;
+    let s = (0..30).find_map(|_| {
+        let s = c.newest_snapshot(G1).filter(|s| *s >= written);
+        if s.is_none() {
+            c.run_until(1_000, |_, _| false);
+        }
+        s
+    });
+    let s = s.expect("a snapshot covering every write in S3");
+    assert!(!drained(&c.w, 0, G1), "group 1's queue for group 2 is in its snapshot");
+    (c, s, from_1, from_2)
+}
+
+/// Group 1 of `handover_world` restored as group 3 on the third engine
+/// after its machine died, group 2 having queued more for it meanwhile:
+/// the fence (every engine learns group 1 is group 3 now), the start, and
+/// group 1's vshards given to group 3. With `lag`, the second engine's
+/// helper learns all of it only seconds after group 3 started sending.
+/// With `restart`, both engines restart (new processes, new helpers) once
+/// group 2's retarget applied: group 3 again from its restored base and
+/// its log. Runs until both queues drain. Returns the keys and the
+/// transfers each side made.
+fn handed_over(lag: bool, restart: bool) -> (Lone, Key, Key, u64, u64) {
+    let (a, b) = (key(42), key(7));
+    assert_ne!(a.vshard(), b.vshard());
+    let (mut c, s, from_1, mut from_2) = handover_world(a, b);
+    c.w.frozen = Some(0);
+    c.w.cut = None;
+    for n in 0..3 {
+        assert!(matches!(c.ask(1, 50 + n, transfer(b, a)), KvReply::Done { .. }), "{}", c.w.describe());
+        from_2 += 1;
+    }
+    store_restored_base(&mut c.s3, G1, G3, s);
+    let told: &[usize] = if lag { &[2] } else { &[1, 2] };
+    let tell = |c: &mut Lone, i: usize| {
+        let h = c.helpers[i];
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G1, voters: vec![] });
+        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()), "done at once without the group");
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![NodeId(3)] });
+    };
+    for i in told {
+        tell(&mut c, *i);
+    }
+    assert_eq!(c.step(2, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    serve_restored(&mut c, 2, &[a]);
+    if lag {
+        // Group 3 sends to group 2 before group 2 knows it.
+        c.run_until(3_000, |_, _| false);
+        tell(&mut c, 1);
+    }
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    if restart {
+        let retargeted = c.run_until(10_000, |w, _| w.nodes[1].leader_state(G2).is_some_and(|s| !s.names_group(G1)));
+        assert!(retargeted, "{}", c.w.describe());
+        for i in [1, 2] {
+            // A new helper tells the restore first, as `link` does.
+            c.restart(i, restore_tune(config(i as u64 + 1)));
+            for (g, v) in [(G2, vec![NodeId(2)]), (G3, vec![NodeId(3)]), (G1, vec![])] {
+                c.w.control(c.helpers[i], &ToEngine::Members { dc: DcId(1), group: g, voters: v });
+            }
+            assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+        }
+    }
+    let settled = c.run_until(20_000, |w, _| drained(w, 1, G2) && drained(w, 2, G3));
+    assert!(settled, "queues not drained: {}", c.w.describe());
+    (c, a, b, from_1, from_2)
+}
+
+/// The owner's handover test (`docs/DESIGN.md`, "Stream handover"). Group
+/// 1's machine dies with deliveries queued both ways; it is restored as
+/// group 3. Group 2 hands its queue for group 1 to group 3 and resends
+/// everything group 1 did not acknowledge, group 3 sends what group 1's
+/// snapshot still had queued for group 2, under the restore epoch, and
+/// every transfer lands exactly once: both balances add up, and both
+/// queues drain (`handed_over`). Nothing names group 1 any more. The same
+/// when group 2's engine learns of the restore only after group 3 sent to
+/// it (its frames wait until group 2 retargeted), and when both engines
+/// restart after the retarget.
+#[test]
+fn a_restored_groups_streams_are_handed_over_and_every_item_lands_once() {
+    for (lag, restart) in [(false, false), (true, false), (false, true)] {
+        let (mut c, a, b, from_1, from_2) = handed_over(lag, restart);
+        let start = plinth_kvtest::INITIAL_BALANCE;
+        assert_eq!(balance(&mut c, 1, 60, b), start - from_2 + from_1, "every credit from group 1 once (lag {lag})");
+        assert_eq!(balance(&mut c, 2, 61, a), start - from_1 + from_2, "every credit from group 2 once (lag {lag})");
+        for (i, g) in [(1, G2), (2, G3)] {
+            let st = c.w.nodes[i].leader_state(g).expect("leads");
+            assert!(!st.names_group(G1), "group {} still names group 1 (lag {lag})", g.0);
+        }
+    }
+}
+
+/// After the handover nothing of the old group is taken: a late frame
+/// from it (here from a peer standing in for its old engine) opens no
+/// stream and applies nothing, and a frame still addressed to it is
+/// refused where its restored group runs.
+#[test]
+fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::{StreamKey, StreamSeq};
+    type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
+    let (mut c, a, b, _, _) = handed_over(false, false);
+    let before = balance(&mut c, 1, 70, b);
+    let p = c.w.connect_test(1, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(1) }));
+    let old = StreamKey { src_dc: DcId(1), src_group: G1, dst_dc: DcId(1), dst_group: G2 };
+    let item = plinth_kvtest::KvItem::Credit { from: plinth_core::KeyAt { key: a, dc: DcId(1) }, amount: 1 };
+    let entries = (1..=20).map(|seq| StreamEntry { seq: StreamSeq(seq), key: b, item: item.clone(), unblocks: false }).collect();
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream: old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries }));
+    c.run_until(2_000, |_, _| false);
+    assert_eq!(balance(&mut c, 1, 71, b), before, "nothing of the old group applied");
+    assert!(!c.w.nodes[1].leader_state(G2).expect("leads").has_inbound(old), "no stream from the old group");
+    // Addressed to the old group, on the restored group's engine: it has
+    // no such group (the answer, `NotHere`, goes to the sender's node).
+    let q = c.w.connect_test(2, Listener::Peer);
+    c.w.send_test(q, &to_bytes(&PeerMsg::Hello { node: NodeId(2) }));
+    let to_old = StreamKey { src_dc: DcId(1), src_group: G2, dst_dc: DcId(1), dst_group: G1 };
+    c.w.send_test(q, &to_bytes(&PeerMsg::Deliveries { stream: to_old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries: vec![] }));
+    c.run_until(500, |_, _| false);
+    let g3 = c.w.nodes[2].leader_state(G3).expect("leads");
+    assert!(c.w.nodes[2].groups.get(&G1).is_none() && !g3.names_group(G1));
 }

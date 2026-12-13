@@ -72,8 +72,8 @@ impl Sent {
         // Drops go first: before the map that would let a dropped group
         // serve.
         let mut out: Vec<ToEngine> = restored(views)
-            .filter(|g| self.dropped.insert(*g))
-            .map(|group| ToEngine::Admin(Admin::DropGroup { group }))
+            .filter(|(g, _)| self.dropped.insert(*g))
+            .map(|(group, to)| ToEngine::Admin(Admin::DropGroup { group, to }))
             .collect();
         // The DC each group id is in; a second DC with the same id is a
         // deployment error: its members are not sent (they would replace
@@ -137,16 +137,17 @@ fn loaded(views: &Views, node: NodeId) -> bool {
     views.values().any(|v| v.helpers.contains_key(&node))
 }
 
-/// Groups of `views` restored on another engine.
-fn restored(views: &Views) -> impl Iterator<Item = GroupId> + '_ {
-    views.values().flat_map(|v| v.groups.iter().filter(|(_, m)| m.restored.is_some()).map(|(g, _)| *g))
+/// Groups of `views` restored on another engine, with the group each was
+/// restored as.
+fn restored(views: &Views) -> impl Iterator<Item = (GroupId, GroupId)> + '_ {
+    views.values().flat_map(|v| v.groups.iter().filter_map(|(g, m)| Some((*g, m.restored?))))
 }
 
 /// Whether the core gets `msg`: an upload of a restored group is dropped,
 /// so a returning old member never writes to S3.
 fn passed_on(msg: &FromEngine, views: &Views) -> bool {
     match msg {
-        FromEngine::Upload { group, .. } => !restored(views).any(|g| g == *group),
+        FromEngine::Upload { group, .. } => !restored(views).any(|(g, _)| g == *group),
         _ => true,
     }
 }
@@ -334,7 +335,7 @@ mod tests {
         let views: Views = [(DcId(1), Arc::new(v))].into();
         let mut s = Sent::default();
         let first = s.diff(&views);
-        assert_eq!(first.first(), Some(&ToEngine::Admin(Admin::DropGroup { group: GroupId(3) })), "{first:?}");
+        assert_eq!(first.first(), Some(&ToEngine::Admin(Admin::DropGroup { group: GroupId(3), to: GroupId(2) })), "{first:?}");
         assert!(matches!(first.get(1), Some(ToEngine::Map { .. })));
         assert!(s.diff(&views).is_empty(), "dropped once");
         assert_eq!(Sent::default().diff(&views).first(), first.first(), "again on a new connection");

@@ -293,26 +293,69 @@ Units' warm and cold references name the group that wrote the file
 files from S3, as a moved key reads its old group's. S3 keeps them: only a
 group's own helper deletes its objects, and uploads never replace one.
 
-What is lost: G's writes after S, and its outbox items sequenced after S.
-Outbox streams are not handed over yet. Items other groups queued for G
-wait in their queues: G's record has no members. G2 resends the restored
-queues of G's streams (source G), and the acknowledgements go to G, which
-has no members, so those queues never drain. This is the next step,
-planned below. New streams to and from G2 work as usual.
+What is lost: G's writes after S, and the outbox items they made. Items
+G acknowledged after S are lost with them (G applied them after S).
+Everything else on G's streams is handed to G2, below.
 
-**Planned: the stream handover.** It builds on the stream epochs of the
-outbox fix (`fix/outbox-lost-tail`: `StreamEpoch` Start and Rebase, frames
-with an epoch and the unacknowledged bases, acks and resumes with the epoch).
-- G2's restored streams of source G become G2's at a new epoch
-  (`StreamEpoch::Start`, its base the last sequence kept at S). Destinations
-  rebase into it as after a lost sync window: entries G sent after S and
-  they applied stay applied, and the kept ones apply once.
-- A sender whose queue for G is not empty re-targets it once the map names
-  G2, as a stream to G2 at a new epoch: every entry G did not acknowledge is
-  resent, and G2 (whose mark starts at 0) applies each once. Entries G
-  acknowledged after S are lost with G's writes.
-- The record gains a step before done: every restored stream started at its
-  epoch and every queue for G re-targeted.
+**Stream handover.** Every stream of G, in either direction, becomes the
+same stream of G2: its sequences, marks and entries stay, so nothing is
+numbered again and nothing G did not acknowledge is dropped.
+
+- *G2's own streams.* A restored state names G where it names itself:
+  outbox streams from G, inbound streams to G. Once loaded
+  (`restore_finish`), G2 renames them, at both ends for its stream to
+  itself (`Outbox::adopt`), with held entries, pending positions and
+  marks. Its outbox streams start the restore epoch 1, each with its last
+  sequence as the base. A destination D renamed its inbound stream from G
+  (below) and restarted it at epoch 0, so it rebases into epoch 1: its
+  mark goes down to the base if above it. Entries G sent after S that D
+  applied stay applied, the kept ones it applied are taken as duplicates
+  and the rest apply once. The sequences up to the base are those of G's
+  state at S on both sides. G2's inbound streams keep their marks and
+  their sources' epochs: G2 is G after losing what came after S, the case
+  a destination's lost window already covers (`Raise`). G2's leaders
+  start epochs at their terms as usual, above 1 (or at 1, which changes
+  nothing). Loading the same base again does the same.
+- *Every other group.* G's etcd record names G2 from the fence on, and
+  for good. Each helper sends every engine `DropGroup { G, to: G2 }` on
+  every connection, before the map and before G2's voters (the fence
+  writes G's record first), and the engine notes it (`Routing::restored`).
+  A leader whose state names G proposes `StreamEpoch::Retarget { G, G2 }`
+  in front of the next batch raft takes from it (and opens one if idle),
+  so before any entry it sequences for G2. Its apply renames every stream,
+  held entry, wait position, pending position and mark naming G. Outbox
+  entries keep their sequences and the leader sends them to G2 at once.
+  G2's adopted inbound stream holds G's mark at S: entries up to it are
+  duplicates (G applied them before S, even if the sender had not
+  recorded the acknowledgement yet), entries G acknowledged after S the
+  sender dropped, so G2 raises to the sender's mark (`Raise`), and the
+  rest, everything G did not acknowledge, apply once. An inbound stream
+  from G keeps its mark and restarts at epoch 0, for G2's epoch 1. Until
+  the map names G2, entries for G's vshards go to G2 already
+  (`Routing::dest_group`): a stream to G never opens again.
+- *What waits.* A 1-voter engine takes no frame from a group known as
+  restored (a late frame of G's old member would open a stream at 0), and
+  opens no inbound stream from a group whose voters it does not know yet,
+  or whose `Retarget` has not applied here: the source resends after its
+  timeout. A frame addressed to G finds no group G on any engine
+  (`NotHere`).
+
+The restore record gains no step: nothing waits for the handover. G2's
+streams are renamed by its own load, and every other group retargets
+itself, whenever it learns of G's record (an engine down for a week does
+it when it is back; `Retarget` goes in front of its `ForgetStreams`).
+Group ids are never used twice (claims take a free id), so a retargeted
+stream never meets a stream of the same name. A restored group restored
+again chains (G to G2 to G3): entries go to the last one, and each
+retarget renames G straight to it.
+
+One case is not exact: a sender that lost a sync window of its own (its
+entries numbered again under a new epoch) after S, whose new epoch G
+acknowledged before it died. G2's mark then counts entries of the old
+numbering, and that many of the sender's renumbered entries are taken as
+duplicates. It takes a power loss of the sender and the loss of G's
+machine; the sender's epoch list keeps only the epochs its destination has
+not acknowledged.
 
 ## The units map and snapshots
 

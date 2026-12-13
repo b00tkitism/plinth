@@ -27,9 +27,12 @@
 //!    unserved and named in the alarm.
 //! 6. The record is marked done, and the alarm logged.
 //!
-//! Writes G applied after S are lost, and so are its outbox streams'
-//! deliveries after S. Outbox streams to and from G are not handed to G2
-//! yet: that is the next step (`docs/DESIGN.md`, "Restore").
+//! Writes G applied after S are lost, and so are the outbox items they
+//! made. G's outbox streams, both ways, are handed to G2 without a step
+//! here: G2 adopts its restored streams when it loads them, and every
+//! engine retargets its streams with G once its helper sends
+//! `DropGroup { G, to: G2 }`, which it does from the fence on
+//! (`docs/DESIGN.md`, "Stream handover").
 
 use crate::cluster::{self, Cluster};
 use crate::coord::Coord;

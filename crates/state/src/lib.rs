@@ -547,6 +547,18 @@ impl<E: ShellEngine> State<E> {
         self.out_stream(stream).map_or_else(Vec::new, |s| s.epochs.clone())
     }
 
+    /// True if a stream, held entry or position of this group names group
+    /// `g`: a `StreamEpoch::Retarget` from it would change something.
+    /// O(the group's streams and held keys).
+    pub fn names_group(&self, g: GroupId) -> bool {
+        self.sh.outbox.streams.names(g)
+    }
+
+    /// True if inbound stream `stream` is known here.
+    pub fn has_inbound(&self, stream: StreamKey) -> bool {
+        self.sh.outbox.streams.inbound.contains_key(&stream)
+    }
+
     /// The source epoch inbound `stream` rebased into (0: none).
     pub fn inbound_epoch(&self, stream: StreamKey) -> u64 {
         self.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.epoch)

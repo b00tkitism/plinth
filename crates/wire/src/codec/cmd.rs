@@ -118,6 +118,11 @@ impl Wire for StreamEpoch {
                 stream.encode(out);
                 applied.encode(out);
             }
+            StreamEpoch::Retarget { from, to } => {
+                put_tag(out, 3);
+                from.encode(out);
+                to.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -125,6 +130,7 @@ impl Wire for StreamEpoch {
             0 => Ok(StreamEpoch::Start { epoch: r.u64()? }),
             1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u64()?, base: Option::decode(r)? }),
             2 => Ok(StreamEpoch::Raise { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)? }),
+            3 => Ok(StreamEpoch::Retarget { from: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "StreamEpoch", tag }),
         }
     }
@@ -523,12 +529,13 @@ mod tests {
             StreamEpoch::Rebase { stream, epoch: 9, base: Some(StreamSeq(4)) },
             StreamEpoch::Rebase { stream, epoch: 10, base: None },
             StreamEpoch::Raise { stream, applied: StreamSeq(7) },
+            StreamEpoch::Retarget { from: GroupId(3), to: GroupId(7) },
         ] {
             let mut out = Vec::new();
             step.encode(&mut out);
             assert_eq!(StreamEpoch::decode(&mut Reader::new(&out)), Ok(step));
         }
-        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[3])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 3 }));
+        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[4])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 4 }));
     }
 
     /// An acknowledgement around any engine's items: stream, mark, then
