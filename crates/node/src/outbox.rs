@@ -1216,7 +1216,8 @@ impl<I: Item> Inbound<I> {
     /// The `Rebase` proposed for `stream` settled; the stream is now at
     /// source epoch `epoch` with mark `applied`. If that is the epoch
     /// proposed (or a later one), the queue starts again from the mark and
-    /// the source is asked to resume there: returns the node to ask.
+    /// the source gets an ack of it and is asked to resume there: returns
+    /// the node to send them to.
     /// Otherwise (the proposal was dropped) the next frame proposes again.
     pub fn rebased(&mut self, stream: StreamKey, epoch: u64, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
@@ -1226,14 +1227,14 @@ impl<I: Item> Inbound<I> {
         }
         s.queue.clear();
         s.proposed = applied.0;
-        s.counts.resumes = s.counts.resumes.saturating_add(1);
+        settled(s, applied.0);
         Some(s.from)
     }
 
     /// The `Raise` proposed for `stream` settled; the stream's mark is now
-    /// `applied`. The queue starts again from it and the source is asked to
-    /// resume there: returns the node to ask (none if no raise was in
-    /// flight). Were the proposal dropped, the mark is still below the
+    /// `applied`. The queue starts again from it and the source gets an ack
+    /// of it and is asked to resume there: returns the node to send them to
+    /// (none if no raise was in flight). Were the proposal dropped, the mark is still below the
     /// source's, and the next frame raises again.
     pub fn raised(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
@@ -1242,7 +1243,7 @@ impl<I: Item> Inbound<I> {
         }
         s.queue.clear();
         s.proposed = applied.0;
-        s.counts.resumes = s.counts.resumes.saturating_add(1);
+        settled(s, applied.0);
         Some(s.from)
     }
 
@@ -1346,6 +1347,14 @@ impl<I: Item> Inbound<I> {
             }
         }
     }
+}
+
+/// A rebase or raise of `s` settled at mark `applied`: the caller
+/// acknowledges it (with the bounced entries) and asks to resume after it.
+fn settled<I>(s: &mut InStream<I>, applied: u64) {
+    s.counts.acks = s.counts.acks.saturating_add(1);
+    s.counts.resumes = s.counts.resumes.saturating_add(1);
+    s.acked = applied;
 }
 
 /// Acknowledge `applied` of stream `s` to its source, and remember it.
@@ -2115,6 +2124,29 @@ mod tests {
         assert_eq!(proposed(&acts), vec![4], "renumbered entries from the mark");
         // A stream not known: nothing to settle.
         assert_eq!(i.rebased(StreamKey { src_group: GroupId(42), ..SK }, 6, StreamSeq(0)), None);
+    }
+
+    /// A settled rebase or raise counts as the ack of its mark (the leader
+    /// sends one with the resume): with nothing queued the stream is idle
+    /// and is forgotten.
+    #[test]
+    fn a_settled_rebase_or_raise_acknowledges_its_mark() {
+        let mut i = Inbound::new();
+        let d = Dst::new(7);
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 2, &[(2, StreamSeq(7))], vec![credit(5)], NodeId(8), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(2, Some(7))]);
+        *d.epoch.borrow_mut() = 2;
+        assert_eq!(i.rebased(SK, 2, StreamSeq(7)), Some(NodeId(8)));
+        i.forget_idle();
+        assert_eq!(i.source(SK), None, "acked at its mark: idle");
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(9), 2, &[], vec![credit(10)], NodeId(8), &d, &mut acts);
+        assert!(matches!(acts[..], [InAction::Raise { applied: StreamSeq(9), .. }]));
+        *d.applied.borrow_mut() = 9;
+        assert_eq!(i.raised(SK, StreamSeq(9)), Some(NodeId(8)));
+        i.forget_idle();
+        assert_eq!(i.source(SK), None, "acked at its mark: idle");
     }
 
     /// A source mark above ours (this group lost a window the source

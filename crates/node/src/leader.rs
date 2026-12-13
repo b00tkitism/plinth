@@ -1093,15 +1093,23 @@ impl<E: NodeEngine> Leader<E> {
             Waiter::Invalidate(name) => {
                 self.invalidating.remove(&name);
             }
+            // The frame that started the rebase or raise was dropped, and
+            // its entries may be ones held here already (they would have
+            // been acked as duplicates): acknowledge the mark first, with
+            // the bounced entries, then ask to resume after it. A resume
+            // alone records nothing at the source, so its entries and the
+            // bounced ones would wait for ever.
             Waiter::Rebase(stream) => {
                 let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
                 if let Some(to) = self.inbound.rebased(stream, epoch, applied) {
+                    sink.peer.push((to, self.ack_msg(stream)));
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
             Waiter::Raise(stream) => {
                 let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
                 if let Some(to) = self.inbound.raised(stream, applied) {
+                    sink.peer.push((to, self.ack_msg(stream)));
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
@@ -1642,6 +1650,15 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// The acknowledgement of inbound `stream`: its applied mark and epoch,
+    /// with the entries bounced here that the source has not recorded.
+    fn ack_msg(&self, stream: StreamKey) -> PeerMsg<<E as Engine>::Item> {
+        let (applied, bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
+        let moved = self.state.moved_units(&bounced);
+        let epoch = self.state.inbound_epoch(stream);
+        PeerMsg::Ack { stream, applied, epoch, bounced, moved }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_deliveries(
         &mut self,
@@ -1688,12 +1705,7 @@ impl<E: NodeEngine> Leader<E> {
                 // Always sent: a duplicate's re-ack replaces an ack the
                 // source may have lost. The state's mark and bounced
                 // entries, not the action's: they are what was consumed.
-                InAction::Ack { to, stream, .. } => {
-                    let (applied, bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
-                    let moved = self.state.moved_units(&bounced);
-                    let epoch = self.state.inbound_epoch(stream);
-                    sink.peer.push((to, PeerMsg::Ack { stream, applied, epoch, bounced, moved }));
-                }
+                InAction::Ack { to, stream, .. } => sink.peer.push((to, self.ack_msg(stream))),
                 InAction::Resume { to, stream, applied } => {
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }));
                 }
