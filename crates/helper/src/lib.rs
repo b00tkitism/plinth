@@ -319,11 +319,11 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }
-            Action::DrainKeys { group, files, max } => {
+            Action::DrainKeys { group, files, max, after } => {
                 let (cfg, events) = (self.cfg.clone(), self.events.clone());
                 tokio::spawn(async move {
                     let data = cfg.data_dir.clone();
-                    let keys = tokio::task::spawn_blocking(move || jobs::drain_keys::<F>(&data, group, &files, max as usize))
+                    let keys = tokio::task::spawn_blocking(move || jobs::drain_keys::<F>(&data, group, (&files, after, max as usize)))
                         .await
                         .unwrap_or_else(|e| Err(format!("drain keys task: {e}")))
                         .unwrap_or_else(|e| {

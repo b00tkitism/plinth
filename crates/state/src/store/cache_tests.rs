@@ -670,12 +670,12 @@ impl<const M: u8> plinth_core::engine::EngineFiles for TinyFiles<M> {
 
 /// What the helper answers to `FromEngine::DrainKeys` for `f`, from the
 /// chain `files` (oldest first).
-fn keys_referring<const M: u8>(files: &[&[u8]], f: FileId, max: usize) -> Vec<BKey> {
+fn keys_referring<const M: u8>(files: &[&[u8]], f: FileId, after: Option<BKey>, max: usize) -> Vec<BKey> {
     let (first, rest) = files.split_first().unwrap();
     let mut base: &[u8] = first;
     let mut rest: Vec<&[u8]> = rest.to_vec();
     let mut deltas: Vec<&mut dyn std::io::Read> = rest.iter_mut().map(|r| r as &mut dyn std::io::Read).collect();
-    let keys = crate::snapfile::keys_referring::<TinyFiles<M>>(HOME, &mut base, &mut deltas, &[f], max).unwrap();
+    let keys = crate::snapfile::keys_referring::<TinyFiles<M>>(HOME, &mut base, &mut deltas, (&[f], after.map(|k| k.1), max)).unwrap();
     keys.into_iter().map(bkey).collect()
 }
 
@@ -721,9 +721,11 @@ fn a_draining_files_keys_out_of_ram_are_found_and_the_file_dies() {
         };
         let chain = [file_of(10, 0), file_of(20, 10)];
         let files: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
-        assert_eq!(keys_referring::<M>(&files, f, 1), vec![bk(1)], "mode {M}: at most `max`");
-        assert_eq!(keys_referring::<M>(&files[..1], f, 9), vec![bk(3), bk(1)], "mode {M}: the base alone (key order) names a removed key, not a new one");
-        let found = keys_referring::<M>(&files, f, 9);
+        assert_eq!(keys_referring::<M>(&files, f, None, 1), vec![bk(1)], "mode {M}: at most `max`");
+        assert_eq!(keys_referring::<M>(&files, f, Some(bk(1)), 1), vec![bk(4)], "mode {M}: on after the last key of a full answer");
+        assert_eq!(keys_referring::<M>(&files, f, Some(bk(4)), 1), vec![], "mode {M}: the end");
+        assert_eq!(keys_referring::<M>(&files[..1], f, None, 9), vec![bk(3), bk(1)], "mode {M}: the base alone (key order) names a removed key, not a new one");
+        let found = keys_referring::<M>(&files, f, None, 9);
         assert_eq!(found, vec![bk(1), bk(4)], "mode {M}: the newest record of each key");
         for k in found {
             ready(&mut s, &disk, k);

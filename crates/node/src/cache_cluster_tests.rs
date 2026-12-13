@@ -492,3 +492,59 @@ fn the_keys_a_drain_answer_names_are_read_back() {
     run::<KvCache>();
     run::<KvIndexed>();
 }
+
+/// The `FromEngine::DrainKeys` asks the helper got: files and resume key.
+fn drain_asks<E: KvEngine>(w: &mut World<E>, helper: u64) -> Vec<(Vec<plinth_core::cold::FileId>, Option<Key>)> {
+    let asks = w.take_frames(helper).into_iter().filter_map(|f| match from_bytes::<FromEngine>(&f) {
+        Ok(FromEngine::DrainKeys { files, after, .. }) => Some((files, after)),
+        _ => None,
+    });
+    asks.collect()
+}
+
+/// A draining file with a key out of RAM: the leader asks the helper for
+/// its keys, once at a time; unanswered it asks again after 30 s, after
+/// an empty answer 30 s after it, from the first key; after a full answer
+/// at once, on after the answer's last key.
+#[test]
+fn a_leader_asks_for_a_draining_files_keys_out_of_ram_one_ask_at_a_time() {
+    fn run<E: KvEngine>() {
+        let (mut w, helpers, l, _) = written::<E>(1);
+        let h = helpers[l];
+        let f = plinth_core::cold::FileId { group: GROUP, gen: LogIndex(3), crc: 9, len: 100 };
+        assert!(w.nodes[l].debug_key_out_of_ram(GROUP, f, key(1), 10));
+        let mut got = Vec::new();
+        assert!(w.run_until(10_000, |w| {
+            got.extend(drain_asks(w, h));
+            !got.is_empty()
+        }), "no ask");
+        assert_eq!(got, vec![(vec![f], None)]);
+        w.run_until(20_000, |w| {
+            got.extend(drain_asks(w, h));
+            false
+        });
+        assert_eq!(got.len(), 1, "one ask at a time");
+        w.control(h, &ToEngine::DrainKeys { group: GROUP, keys: vec![] });
+        w.run_until(25_000, |w| {
+            got.extend(drain_asks(w, h));
+            false
+        });
+        assert_eq!(got.len(), 1, "an empty answer: the next waits");
+        assert!(w.run_until(10_000, |w| {
+            got.extend(drain_asks(w, h));
+            got.len() > 1
+        }), "never asked again");
+        assert_eq!(got[1], (vec![f], None), "from the first key again");
+        // A full answer (keys that do not exist: nothing to read).
+        let keys: Vec<Key> = (10_000..11_024).map(key).collect();
+        let last = keys.last().copied();
+        w.control(h, &ToEngine::DrainKeys { group: GROUP, keys });
+        assert!(w.run_until(5_000, |w| {
+            got.extend(drain_asks(w, h));
+            got.len() > 2
+        }), "no ask after a full answer");
+        assert_eq!(got[2], (vec![f], last), "on after the last key");
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}

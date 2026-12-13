@@ -349,8 +349,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             },
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
-            FromEngine::DrainKeys { group, files, max } => {
-                let keys = self.drain_keys(i, group, &files, max as usize);
+            FromEngine::DrainKeys { group, files, max, after } => {
+                let keys = self.drain_keys(i, group, (&files, after, max as usize));
                 self.helper_send(i, &ToEngine::DrainKeys { group, keys });
             }
         }
@@ -360,7 +360,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// in node `i`'s local chain (its newest base, else its first delta,
     /// and the deltas after it) refers to one of `files`. None if the chain
     /// does not read.
-    fn drain_keys(&self, i: usize, group: GroupId, files: &[FileId], max: usize) -> Vec<Key> {
+    fn drain_keys(&self, i: usize, group: GroupId, ask: (&[FileId], Option<Key>, usize)) -> Vec<Key> {
         let dir = format!("snap/{}", group.0);
         let mut chain: Vec<(LogIndex, bool, String)> = self.nodes[i]
             .disk
@@ -384,7 +384,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut base = first.as_slice();
         let mut rest: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
         let mut deltas: Vec<&mut dyn std::io::Read> = rest.iter_mut().map(|r| r as &mut dyn std::io::Read).collect();
-        plinth_state::snapfile::keys_referring::<E::Files>(group, &mut base, &mut deltas, files, max).unwrap_or_default()
+        plinth_state::snapfile::keys_referring::<E::Files>(group, &mut base, &mut deltas, ask).unwrap_or_default()
     }
 
     /// The real helper's reindex job (`jobs::reindex`), at once and with the

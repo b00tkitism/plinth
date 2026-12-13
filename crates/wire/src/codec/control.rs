@@ -320,11 +320,12 @@ impl Wire for FromEngine {
                 put_slice(out, jobs);
                 put_slice(out, carry);
             }
-            FromEngine::DrainKeys { group, files, max } => {
+            FromEngine::DrainKeys { group, files, max, after } => {
                 put_tag(out, 6);
                 group.encode(out);
                 put_slice(out, files);
                 max.encode(out);
+                after.encode(out);
             }
             FromEngine::AdminDone { admin, result } => {
                 put_tag(out, 5);
@@ -369,6 +370,7 @@ impl Wire for FromEngine {
                 group: GroupId::decode(r)?,
                 files: r.vec("FromEngine.files", DRAIN_ASK_FILES)?,
                 max: r.u32()?,
+                after: Option::<Key>::decode(r)?,
             }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
@@ -510,15 +512,15 @@ mod tests {
 
     #[test]
     fn drain_keys_round_trip() {
-        round(FromEngine::DrainKeys { group: GroupId(3), files: vec![file(1), file(9)], max: 1_024 });
-        round(FromEngine::DrainKeys { group: GroupId(3), files: vec![], max: 0 });
+        round(FromEngine::DrainKeys { group: GroupId(3), files: vec![file(1), file(9)], max: 1_024, after: None });
+        round(FromEngine::DrainKeys { group: GroupId(3), files: vec![], max: 0, after: Some(Key::new(1, 9)) });
         round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![Key::new(1, 2), Key::new(1, 5)] });
         round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![] });
     }
 
     #[test]
     fn a_drain_ask_past_its_file_bound_does_not_decode() {
-        let ask = |n: usize| crate::to_bytes(&FromEngine::DrainKeys { group: GroupId(3), files: (0..n as u64).map(file).collect(), max: 1 });
+        let ask = |n: usize| crate::to_bytes(&FromEngine::DrainKeys { group: GroupId(3), files: (0..n as u64).map(file).collect(), max: 1, after: None });
         assert!(crate::from_bytes::<FromEngine>(&ask(DRAIN_ASK_FILES)).is_ok());
         assert!(crate::from_bytes::<FromEngine>(&ask(DRAIN_ASK_FILES + 1)).is_err());
     }

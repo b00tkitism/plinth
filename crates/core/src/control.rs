@@ -98,8 +98,9 @@ pub enum ToEngine {
     // CONTRACT: added (RAM cache, owner Q14).
     /// Answer to `FromEngine::DrainKeys`: keys of `group` whose newest
     /// record in the local snapshot files refers to one of the files asked
-    /// for, at most the `max` asked for. The leader reads back those out of
-    /// RAM, so its reindex jobs move them out of the draining files.
+    /// for, after the `after` asked for, at most the `max` asked for, in
+    /// unit order (vshard, key). The leader reads back those out of RAM, so
+    /// its reindex jobs move them out of the draining files.
     DrainKeys {
         /// Group.
         group: GroupId,
@@ -372,6 +373,9 @@ pub enum FromEngine {
         files: Vec<crate::cold::FileId>,
         /// The most keys to answer with.
         max: u32,
+        /// Only keys after this one in unit order (vshard, key): the last
+        /// key of a full answer before (`None`: from the first).
+        after: Option<crate::Key>,
     },
     /// An admin step finished.
     AdminDone {

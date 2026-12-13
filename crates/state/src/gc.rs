@@ -177,9 +177,18 @@ impl BlockFiles {
     }
 
     /// The draining files some keys referring to which are out of RAM, so
-    /// `draining_keys` does not name them (lowest first).
+    /// `draining_keys` does not name them (lowest first). O(draining files).
     pub fn draining_out(&self) -> impl Iterator<Item = FileId> + '_ {
-        self.out.keys().filter(|f| self.draining.contains(f)).copied()
+        self.draining.iter().filter(|f| self.out.contains_key(f)).copied()
+    }
+
+    /// Key `k` refers to `bytes` of `f` and left RAM (tests of engines
+    /// whose units refer to no block file).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn debug_out_of_ram(&mut self, f: FileId, k: BKey, bytes: u64) {
+        self.add(f, bytes);
+        self.link(f, k);
+        self.left_ram(f, k);
     }
 
     /// Keys referring to `f` that are out of RAM.

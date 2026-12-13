@@ -1166,19 +1166,19 @@ pub mod snapfile {
 
     /// The keys whose newest record in the chain (`newest_units`) refers
     /// to one of `files` (`EngineFiles::unit_cold_files` for group `home`),
-    /// at most `max`, in key order: the helper's answer to
+    /// after `after`, at most `max`, in unit order: the helper's answer to
     /// `FromEngine::DrainKeys`.
     pub fn keys_referring<F: plinth_core::engine::EngineFiles>(
         home: plinth_core::GroupId,
         base: &mut dyn Read,
         deltas: &mut [&mut dyn Read],
-        files: &[plinth_core::cold::FileId],
-        max: usize,
+        (files, after, max): (&[plinth_core::cold::FileId], Option<plinth_core::Key>, usize),
     ) -> std::io::Result<Vec<plinth_core::Key>> {
         let mut found = Vec::new();
         let mut bad = None;
+        let after = after.map(crate::store::bkey);
         newest_units(base, deltas, &mut |key, unit| {
-            if found.len() >= max || bad.is_some() {
+            if found.len() >= max || bad.is_some() || after.is_some_and(|a| crate::store::bkey(key) <= a) {
                 return;
             }
             let mut hit = false;

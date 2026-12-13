@@ -580,13 +580,14 @@ fn merge_snapshots(inputs: &[PathBuf], out: &Path) -> std::io::Result<()> {
 }
 
 /// The answer to `FromEngine::DrainKeys`: the keys whose newest record in
-/// the group's local chain refers to one of `files`, at most `max`
+/// the group's local chain refers to one of `files`, after `after`, at
+/// most `max`
 /// (`snapfile::keys_referring`, `EngineFiles::unit_cold_files`). The chain
 /// is what a merge reads (`merge_group`): the newest base, else the first
 /// delta, and the deltas after it; the engine writes and the keeper
 /// downloads each file whole before it appears under its name. No file:
 /// no key. Blocking.
-pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, files: &[FileId], max: usize) -> Result<Vec<Key>, String> {
+pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, (files, after, max): (&[FileId], Option<Key>, usize)) -> Result<Vec<Key>, String> {
     use std::io::{BufReader, Read};
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
@@ -598,7 +599,7 @@ pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, files: &[FileI
     let mut base = open(first)?;
     let mut readers = rest.iter().map(open).collect::<Result<Vec<_>, String>>()?;
     let mut refs: Vec<&mut dyn Read> = readers.iter_mut().map(|r| r as &mut dyn Read).collect();
-    plinth_state::snapfile::keys_referring::<F>(group, &mut base, &mut refs, files, max).map_err(|e| format!("snapshots of group {}: {e}", group.0))
+    plinth_state::snapfile::keys_referring::<F>(group, &mut base, &mut refs, (files, after, max)).map_err(|e| format!("snapshots of group {}: {e}", group.0))
 }
 
 /// Download `key` to `rel` if the store has it. Ok(false) = not there.
@@ -3215,9 +3216,9 @@ mod tests {
         let f = [FileId { group: g, gen: LogIndex(7), crc: 1, len: 100 }];
         let mut st = KvState::new(g, DcId(1), &plinth_core::config::Tune::default());
         let whole = empty_snapshot(&mut st);
-        let scan = || drain_keys::<plinth_kvtest::Kv>(&data, g, &f, 10);
+        let scan = || drain_keys::<plinth_kvtest::Kv>(&data, g, (&f, None, 10));
         put(&data, &local_path(g, Kind::Snap, LogIndex(3)), b"older: never read");
-        assert_eq!(drain_keys::<plinth_kvtest::Kv>(&data, GroupId(2), &f, 10), Ok(vec![]), "no file: no key");
+        assert_eq!(drain_keys::<plinth_kvtest::Kv>(&data, GroupId(2), (&f, None, 10)), Ok(vec![]), "no file: no key");
         assert!(scan().is_err(), "no base: the chain starts at the first delta");
         put(&data, &local_path(g, Kind::Base, LogIndex(9)), &whole);
         assert_eq!(scan(), Ok(vec![]), "the base alone");

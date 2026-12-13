@@ -236,20 +236,24 @@ impl<E: NodeEngine> Leader<E> {
         }
         let files: Vec<FileId> = self.state.sh.units.cold.draining_out().take(DRAIN_ASK_FILES).collect();
         if !files.is_empty() {
-            sink.helper.push(FromEngine::DrainKeys { group: self.group, files, max: DRAIN_ASK_KEYS });
+            sink.helper.push(FromEngine::DrainKeys { group: self.group, files, max: DRAIN_ASK_KEYS, after: self.drain_after });
             self.drain_ask = Some(sink.now);
         }
         false
     }
 
     /// The helper's answer to `FromEngine::DrainKeys` (`ToEngine::DrainKeys`):
-    /// the keys are read back before the next reindex jobs. After an empty
-    /// answer the next ask waits; after keys it may go at once.
+    /// the keys are read back before the next reindex jobs. After a full
+    /// answer the next ask may go at once and goes on after its last key;
+    /// after a short one (the scan reached the end) it starts again from
+    /// the first key, once `DRAIN_ASK_RETRY_MS` passed.
     pub fn drain_keys_found(&mut self, keys: Vec<Key>, now: Mono) {
         if !Self::evicting() {
             return;
         }
-        self.drain_ask = keys.is_empty().then_some(now);
+        let full = keys.len() >= DRAIN_ASK_KEYS as usize;
+        self.drain_after = if full { keys.last().copied() } else { None };
+        self.drain_ask = (!full).then_some(now);
         self.drain_found = keys.into_iter().take(DRAIN_ASK_KEYS as usize).map(bkey).collect();
     }
 

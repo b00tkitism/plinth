@@ -474,6 +474,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Keys of draining files the helper found out of RAM
     /// (`ToEngine::DrainKeys`): read back before the next reindex jobs.
     drain_found: Vec<plinth_state::store::BKey>,
+    /// The last key of the last full answer: the next ask goes on after it.
+    drain_after: Option<plinth_core::Key>,
     /// Delivery streams whose next entry waits for a unit.
     unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
     /// The newest base the helper merged whose sidecar is not read yet
@@ -560,6 +562,7 @@ impl<E: NodeEngine> Leader<E> {
             job_waits: Vec::new(),
             drain_ask: None,
             drain_found: Vec::new(),
+            drain_after: None,
             unit_streams: Vec::new(),
             base_next: None,
             base_wait: None,
@@ -2127,6 +2130,12 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The group's state (tests).
     #[cfg(any(test, feature = "testkit"))]
+    /// The state, to set up a test case.
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn state_mut(&mut self) -> &mut State<E> {
+        &mut self.state
+    }
+
     pub(crate) fn state(&self) -> &State<E> {
         &self.state
     }
