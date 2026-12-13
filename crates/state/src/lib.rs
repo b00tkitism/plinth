@@ -578,7 +578,10 @@ impl<E: ShellEngine> State<E> {
         let from = from.max(StreamSeq(s.applied.0.saturating_add(1)));
         let r = s.spilled.get(s.spilled.partition_point(|r| r.last < from))?;
         let (key, entries) = warm::outbox_from_frame::<E>(bytes).ok()?;
-        let matches = key == stream
+        // A stream renamed by a restore (`Streams::rename`) keeps the
+        // records it spilled under its old name: its DCs are the same.
+        let matches = key.src_dc == stream.src_dc
+            && key.dst_dc == stream.dst_dc
             && entries.first().map(|e| e.seq) == Some(r.first)
             && entries.last().map(|e| e.seq) == Some(r.last)
             && entries.windows(2).all(|w| w[1].seq.0 == w[0].seq.0.wrapping_add(1));

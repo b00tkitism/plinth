@@ -321,8 +321,13 @@ numbered again and nothing G did not acknowledge is dropped.
   every connection, before the map and before G2's voters (the fence
   writes G's record first), and the engine notes it (`Routing::restored`).
   A leader whose state names G proposes `StreamEpoch::Retarget { G, G2 }`
-  in front of the next batch raft takes from it (and opens one if idle),
-  so before any entry it sequences for G2. Its apply renames every stream,
+  as soon as it learns of it, behind everything it proposed before
+  (entries made for G go to G's stream first and are renamed with it).
+  Until the retarget applied, entries it makes for G or G2 are held, their
+  group not filled in, and go out by the usual `Requeue` after: no entry
+  reaches a stream of either name before the rename (it proposes the
+  retarget again every second until it applied, in case raft dropped
+  it). Its apply renames every stream,
   held entry, wait position, pending position and mark naming G. Outbox
   entries keep their sequences and the leader sends them to G2 at once.
   G2's adopted inbound stream holds G's mark at S: entries up to it are
@@ -343,7 +348,10 @@ numbered again and nothing G did not acknowledge is dropped.
 The restore record gains no step: nothing waits for the handover. G2's
 streams are renamed by its own load, and every other group retargets
 itself, whenever it learns of G's record (an engine down for a week does
-it when it is back; `Retarget` goes in front of its `ForgetStreams`).
+it when it is back, before its first `ForgetStreams`). Spilled records
+keep the stream name they were written under: a read checks the DCs and
+sequences, and a restored group reads its old group's segments from S3
+like any other group's.
 Group ids are never used twice (claims take a free id), so a retargeted
 stream never meets a stream of the same name. A restored group restored
 again chains (G to G2 to G3): entries go to the last one, and each

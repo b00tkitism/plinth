@@ -726,14 +726,40 @@ fn drained(w: &World, i: usize, g: GroupId) -> bool {
     w.nodes[i].leader_state(g).is_some_and(|s| s.pending_streams().is_empty())
 }
 
-/// Three engines: group 1 on the first serves key `a`, group 2 on the
-/// second key `b`. Transfers go both ways, then the second engine is cut
+/// Variants of the handover tests.
+#[derive(Clone, Copy, Debug)]
+struct Ho {
+    /// The second engine learns of the restore late (`handed_over`).
+    lag: bool,
+    /// Both live engines restart after the retarget (`handed_over`).
+    restart: bool,
+    /// One outbox entry per destination in RAM: queues spill to disk.
+    spill: bool,
+    /// Periodic sync (leaders start stream epochs at their terms).
+    periodic: bool,
+}
+
+impl Ho {
+    fn config(self, cfg: EngineConfig) -> EngineConfig {
+        let cfg = restore_tune(cfg);
+        let tune = Tune { outbox_cap_per_dst: if self.spill { 1 } else { cfg.tune.outbox_cap_per_dst }, ..cfg.tune.clone() };
+        EngineConfig { tune, sync_on_commit: cfg.sync_on_commit && !self.periodic, ..cfg }
+    }
+}
+
+/// The key of group 1 that nothing is sent to before its restore.
+fn quiet_key() -> Key {
+    key(13)
+}
+
+/// Three engines: group 1 on the first serves key `a` (and `quiet_key`),
+/// group 2 on the second key `b`. Transfers go both ways, then the second engine is cut
 /// off while more go both ways: group 1's credits for `b` wait in its
 /// queue, and group 2's for `a` in its own. S3 then holds a snapshot of
 /// group 1 covering its writes, with its queue: its index. Returns the
 /// transfers group 1 and group 2 made.
-fn handover_world(a: Key, b: Key) -> (Lone, u64, u64, u64) {
-    let mut c = Lone::new(3, restore_tune);
+fn handover_world(a: Key, b: Key, o: Ho) -> (Lone, u64, u64, u64) {
+    let mut c = Lone::new(3, move |cfg| o.config(cfg));
     members(&mut c, G1, &[1]);
     members(&mut c, G2, &[2]);
     assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
@@ -747,6 +773,10 @@ fn handover_world(a: Key, b: Key) -> (Lone, u64, u64, u64) {
         c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
     }
     assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(a.vshard()), epoch: 1 }), Ok(()));
+    let q = quiet_key();
+    assert!(q.vshard() != a.vshard() && q.vshard() != b.vshard());
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(q.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 3, send(q, 1)), KvReply::Done { .. }));
     assert_eq!(c.step(1, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
     assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
     assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
@@ -785,10 +815,11 @@ fn handover_world(a: Key, b: Key) -> (Lone, u64, u64, u64) {
 /// group 2's retarget applied: group 3 again from its restored base and
 /// its log. Runs until both queues drain. Returns the keys and the
 /// transfers each side made.
-fn handed_over(lag: bool, restart: bool) -> (Lone, Key, Key, u64, u64) {
+fn handed_over(o: Ho) -> (Lone, Key, Key, u64, u64) {
+    let Ho { lag, restart, .. } = o;
     let (a, b) = (key(42), key(7));
     assert_ne!(a.vshard(), b.vshard());
-    let (mut c, s, from_1, mut from_2) = handover_world(a, b);
+    let (mut c, s, from_1, mut from_2) = handover_world(a, b, o);
     c.w.frozen = Some(0);
     c.w.cut = None;
     for n in 0..3 {
@@ -799,6 +830,12 @@ fn handed_over(lag: bool, restart: bool) -> (Lone, Key, Key, u64, u64) {
     let told: &[usize] = if lag { &[2] } else { &[1, 2] };
     let tell = |c: &mut Lone, i: usize| {
         let h = c.helpers[i];
+        if i == 1 {
+            // A transfer to group 1's quiet key, prepared just before the
+            // engine learns of the restore: its credit names group 1.
+            let client = c.w.connect_test(1, Listener::Client);
+            c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 90, request: transfer(b, quiet_key()) }));
+        }
         c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G1, voters: vec![] });
         assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()), "done at once without the group");
         c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![NodeId(3)] });
@@ -807,7 +844,7 @@ fn handed_over(lag: bool, restart: bool) -> (Lone, Key, Key, u64, u64) {
         tell(&mut c, *i);
     }
     assert_eq!(c.step(2, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
-    serve_restored(&mut c, 2, &[a]);
+    serve_restored(&mut c, 2, &[a, quiet_key()]);
     if lag {
         // Group 3 sends to group 2 before group 2 knows it.
         c.run_until(3_000, |_, _| false);
@@ -819,7 +856,7 @@ fn handed_over(lag: bool, restart: bool) -> (Lone, Key, Key, u64, u64) {
         assert!(retargeted, "{}", c.w.describe());
         for i in [1, 2] {
             // A new helper tells the restore first, as `link` does.
-            c.restart(i, restore_tune(config(i as u64 + 1)));
+            c.restart(i, o.config(config(i as u64 + 1)));
             for (g, v) in [(G2, vec![NodeId(2)]), (G3, vec![NodeId(3)]), (G1, vec![])] {
                 c.w.control(c.helpers[i], &ToEngine::Members { dc: DcId(1), group: g, voters: v });
             }
@@ -843,10 +880,14 @@ fn handed_over(lag: bool, restart: bool) -> (Lone, Key, Key, u64, u64) {
 /// restart after the retarget.
 #[test]
 fn a_restored_groups_streams_are_handed_over_and_every_item_lands_once() {
-    for (lag, restart) in [(false, false), (true, false), (false, true)] {
-        let (mut c, a, b, from_1, from_2) = handed_over(lag, restart);
+    let base = Ho { lag: false, restart: false, spill: false, periodic: false };
+    let variants = [base, Ho { lag: true, ..base }, Ho { restart: true, ..base }, Ho { spill: true, ..base }, Ho { periodic: true, ..base }];
+    for o in variants {
+        let lag = format!("{o:?}");
+        let (mut c, a, b, from_1, from_2) = handed_over(o);
         let start = plinth_kvtest::INITIAL_BALANCE;
-        assert_eq!(balance(&mut c, 1, 60, b), start - from_2 + from_1, "every credit from group 1 once (lag {lag})");
+        assert_eq!(balance(&mut c, 1, 60, b), start - from_2 - 1 + from_1, "every credit from group 1 once (lag {lag})");
+        assert_eq!(balance(&mut c, 2, 62, quiet_key()), start + 1, "the transfer prepared before the engine knew (lag {lag})");
         assert_eq!(balance(&mut c, 2, 61, a), start - from_1 + from_2, "every credit from group 2 once (lag {lag})");
         for (i, g) in [(1, G2), (2, G3)] {
             let st = c.w.nodes[i].leader_state(g).expect("leads");
@@ -864,7 +905,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     use plinth_core::engine::StreamEntry;
     use plinth_core::{StreamKey, StreamSeq};
     type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
-    let (mut c, a, b, _, _) = handed_over(false, false);
+    let (mut c, a, b, _, _) = handed_over(Ho { lag: false, restart: false, spill: false, periodic: false });
     let before = balance(&mut c, 1, 70, b);
     let p = c.w.connect_test(1, Listener::Peer);
     c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(1) }));

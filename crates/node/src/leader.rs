@@ -455,10 +455,12 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// `Routing::restored_gen` when this leader last looked for streams
     /// with a restored group (`retargets`).
     restored_seen: u64,
-    /// Restored groups this group's state names, with the group each was
-    /// restored as: their `StreamEpoch::Retarget` goes in front of the next
-    /// batch raft takes, before any entry the map's new group gets.
-    retarget_due: Vec<(GroupId, GroupId)>,
+    /// Restored groups whose `StreamEpoch::Retarget` this leader proposed
+    /// and that the state still names, with the group each was restored
+    /// as. Until it applies, new entries for either group are held (their
+    /// group is not filled in), so none reaches a stream of either name
+    /// before the retarget renames the old one.
+    retargeting: Vec<(GroupId, GroupId)>,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
 }
@@ -526,7 +528,7 @@ impl<E: NodeEngine> Leader<E> {
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
-            retarget_due: Vec::new(),
+            retargeting: Vec::new(),
             stats: GroupStats::default(),
         }
     }
@@ -1243,7 +1245,7 @@ impl<E: NodeEngine> Leader<E> {
         // Destinations whose group is not known are checked after
         // `prepare` (`outbox_check`).
         for d in E::write_dests(req) {
-            let Some(g) = env.routing.dest_group(d.dc, d.key.vshard()) else { continue };
+            let Some(g) = dest_group(env.routing, &self.retargeting, d.dc, d.key.vshard()) else { continue };
             if self.state.outbox_full(d.dc, g) {
                 warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => d.dc.0, "dst_group" => g.0);
                 return Err((Refusal::OutboxCap, admission::retry(t.admission_budget_ms)));
@@ -1263,7 +1265,8 @@ impl<E: NodeEngine> Leader<E> {
             Prepared::Command(mut cmd) => {
                 // The destinations' groups go into the log, so
                 // apply routes the same way on every replica.
-                fill_groups(&self.state, &mut cmd, env.routing);
+                self.check_restores(raw, env, sink);
+                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 if let Err(e) = self.state.outbox_check(&cmd) {
                     self.stats.refused.add(Refusal::OutboxCap);
                     self.finish(waiter, error_reply::<E>(e), sink);
@@ -1313,11 +1316,6 @@ impl<E: NodeEngine> Leader<E> {
         // its buffer (a batch is up to `batch_close_bytes`).
         let estimate = self.batcher.bytes();
         let Some((mut batch, mut waiters)) = self.batcher.take(sink.wall_ms) else { return };
-        self.retargets(env);
-        for (from, to) in self.retarget_due.iter().rev() {
-            batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from: *from, to: *to })));
-            waiters.insert(0, Waiter::Nobody);
-        }
         if let Some(epoch) = self.epoch_due {
             batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch })));
             waiters.insert(0, Waiter::Nobody);
@@ -1337,7 +1335,6 @@ impl<E: NodeEngine> Leader<E> {
         match raw.propose(Vec::new(), data) {
             Ok(()) if raw.raft.raft_log.last_index() > before => {
                 self.epoch_due = None;
-                self.retarget_due.clear();
                 let index = raw.raft.raft_log.last_index();
                 self.unapplied_bytes += bytes;
                 self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch });
@@ -1683,38 +1680,46 @@ impl<E: NodeEngine> Leader<E> {
         PeerMsg::Ack { stream, applied, epoch, bounced, moved }
     }
 
-    /// Look for streams with groups newly known as restored
-    /// (`Routing::restored_gen`): each one this group's state names is due
-    /// for a `StreamEpoch::Retarget` (`retarget_due`). O(restored groups ×
-    /// the state's streams), only when a restore is learned of (and once
-    /// per leader if any is known).
-    fn retargets(&mut self, env: &Env<'_, E>) {
+    /// Propose a `StreamEpoch::Retarget` for every group newly known as
+    /// restored (`Routing::restored_gen`) that the state names, behind
+    /// everything proposed so far: every entry made before goes to the old
+    /// group and is renamed with it, and every entry made after is held
+    /// until the retarget applied (`retargeting`). Called before each
+    /// command's destinations are filled in, and by the tick. O(restored
+    /// groups × the state's streams), only when a restore is learned of.
+    fn check_restores(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let gen = env.routing.restored_gen();
         if gen == self.restored_seen {
             return;
         }
         self.restored_seen = gen;
-        let me = self.group;
-        let state = &self.state;
-        let due = env.routing.restores().into_iter().filter(|(from, _)| *from != me && state.names_group(*from));
-        for d in due {
-            if !self.retarget_due.contains(&d) {
-                self.retarget_due.push(d);
+        for (from, to) in env.routing.restores() {
+            if from != self.group && !self.retargeting.contains(&(from, to)) && self.state.names_group(from) {
+                self.retargeting.push((from, to));
+                self.propose_retarget(from, to, raw, env, sink);
             }
         }
     }
 
-    /// Retargets due open a batch now, so an idle leader does not wait for
-    /// client traffic (`close_batch` puts them in front of every batch
-    /// until raft takes one; a second retarget changes nothing).
-    fn retarget_now(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        self.retargets(env);
-        if !self.batcher.is_empty() {
+    fn propose_retarget(&mut self, from: GroupId, to: GroupId, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from, to }));
+        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+    }
+
+    /// The tick's part: retargets that applied end their hold; once a
+    /// second (`again`) the others are proposed again, in case raft dropped
+    /// them (a second retarget changes nothing).
+    fn retarget_tick(&mut self, again: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.check_restores(raw, env, sink);
+        if self.retargeting.is_empty() {
             return;
         }
-        if let Some(&(from, to)) = self.retarget_due.first() {
-            let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from, to }));
-            self.propose(cmd, Waiter::Nobody, raw, env, sink);
+        let state = &self.state;
+        self.retargeting.retain(|(from, _)| state.names_group(*from));
+        if again {
+            for (from, to) in self.retargeting.clone() {
+                self.propose_retarget(from, to, raw, env, sink);
+            }
         }
     }
 
@@ -1905,7 +1910,7 @@ impl<E: NodeEngine> Leader<E> {
             env.gate.unapplied(p.at, sink.now);
         }
         self.expire_rounds(raw, env, sink);
-        self.retarget_now(raw, env, sink);
+        self.retarget_tick(trim_due, raw, env, sink);
         for (stream, to) in self.outbox.tick(sink.now, &self.state) {
             if let Some(to) = to {
                 env.routing.rotate_from(stream.dst_group, to);
@@ -1949,9 +1954,11 @@ impl<E: NodeEngine> Leader<E> {
     /// source units whether they are drained (once a second).
     fn requeue(&mut self, ask: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.requeue_now = false;
+        self.check_restores(raw, env, sink);
         let routing = &env.routing;
         let drained = std::mem::take(&mut self.drained);
-        if let Some(cmd) = self.state.requeue_due(|dc, v| routing.dest_group(dc, v), &drained, REQUEUE_KEYS_MAX) {
+        let retargeting = &self.retargeting;
+        if let Some(cmd) = self.state.requeue_due(|dc, v| dest_group(routing, retargeting, dc, v), &drained, REQUEUE_KEYS_MAX) {
             self.propose(cmd, Waiter::Nobody, raw, env, sink);
         }
         if !ask {
@@ -2133,7 +2140,8 @@ impl<E: NodeEngine> Leader<E> {
     fn timer_step(&mut self, timer: TimerId, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
             Prepared::Command(mut cmd) => {
-                fill_groups(&self.state, &mut cmd, env.routing);
+                self.check_restores(raw, env, sink);
+                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 self.propose(cmd, Waiter::Timer(timer), raw, env, sink);
             }
             Prepared::Reply(_) => {
@@ -2180,7 +2188,8 @@ impl<E: NodeEngine> Leader<E> {
     fn repaired(&mut self, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
             Prepared::Command(mut cmd) => {
-                fill_groups(&self.state, &mut cmd, env.routing);
+                self.check_restores(raw, env, sink);
+                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 self.propose(cmd, Waiter::Nobody, raw, env, sink);
             }
             Prepared::Reply(_) => {}
@@ -2965,8 +2974,17 @@ fn conflict_retries<E: NodeEngine>(cmds: &[E::Cmd], results: &[E::Reply]) -> Vec
 /// held). `None`: the map does not name one; apply holds the entry until
 /// the leader's `Requeue` names it. O(1) per destination.
 #[inline]
-fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crate::routing::Routing) {
-    state.dest_keys(cmd, |d, group| *group = routing.dest_group(d.dc, d.key.vshard()));
+fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupId)]) {
+    state.dest_keys(cmd, |d, group| *group = dest_group(routing, retargeting, d.dc, d.key.vshard()));
+}
+
+/// The group an outbox entry for `vshard` of `dc` goes to
+/// (`Routing::dest_group`), or `None` (held) while a retarget from or to
+/// it has not applied (`Leader::retargeting`).
+#[inline]
+fn dest_group(routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupId)], dc: DcId, vshard: VShardId) -> Option<GroupId> {
+    let g = routing.dest_group(dc, vshard)?;
+    (retargeting.is_empty() || !retargeting.iter().any(|(from, to)| g == *from || g == *to)).then_some(g)
 }
 
 /// Empty every list of `fx`, keeping its buffer for the next batch.
@@ -3191,10 +3209,10 @@ mod tests {
         let state = State::<Kv>::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
         let debit = |dc| KvCmd::Debit { from: key(1), to: KeyAt { key: key(2), dc: DcId(dc) }, group: None, amount: 1 };
         let mut here = debit(1);
-        fill_groups(&state, &mut here, &routing);
+        fill_groups(&state, &mut here, &routing, &[]);
         assert!(matches!(here, KvCmd::Debit { group: Some(GroupId(4)), .. }), "{here:?}");
         let mut elsewhere = debit(2);
-        fill_groups(&state, &mut elsewhere, &routing);
+        fill_groups(&state, &mut elsewhere, &routing, &[]);
         assert!(matches!(elsewhere, KvCmd::Debit { group: None, .. }), "{elsewhere:?}");
     }
 }
