@@ -208,6 +208,12 @@ pub struct Node<E: NodeEngine> {
     helper_heard: Mono,
     helper_silence_ms: u64,
     fenced: bool,
+    /// The engine's own periodic ticks, counted, and when the last ran: a
+    /// gap above half the allowed silence is a stall, and helper frames
+    /// read before the next tick after it do not count (`helper_frame_counts`).
+    ticks: u64,
+    last_tick: Option<Mono>,
+    fresh_from_tick: u64,
     /// Peer messages received per sending node (trace counter).
     peer_rx: FastMap<NodeId, u64>,
     /// Counters since the last `take_stats`.
@@ -284,6 +290,9 @@ impl<E: NodeEngine> Node<E> {
             helper_heard: Mono(0),
             helper_silence_ms: 0,
             fenced: false,
+            ticks: 0,
+            last_tick: None,
+            fresh_from_tick: 0,
             peer_rx: FastMap::default(),
             stats: NodeStats::default(),
             load: load_cfg.map(|cfg| Box::new(load::LoadGen::new(cfg, me, dc))),
@@ -807,6 +816,14 @@ impl<E: NodeEngine> Node<E> {
 
     fn periodic(&mut self, sink: &mut Sink<E>) {
         self.peers.tick(sink);
+        // Frames read in this tick after a stall do not count: only from
+        // the next one.
+        let stalled = self.stalled(sink.now);
+        self.ticks += 1;
+        if stalled {
+            self.fresh_from_tick = self.ticks + 1;
+        }
+        self.last_tick = Some(sink.now);
         self.fence_if_silent(sink);
         if let Some(started) = self.load.as_ref().map(|l| l.started()) {
             let ready = started || self.load_ready();
@@ -1076,7 +1093,9 @@ impl<E: NodeEngine> Node<E> {
 
     fn control_frame(&mut self, frame: &[u8], sink: &mut Sink<E>) -> bool {
         let Ok(msg) = from_bytes::<ToEngine>(frame) else { return false };
-        self.helper_heard = sink.now;
+        if self.helper_frame_counts(sink.now) {
+            self.helper_heard = sink.now;
+        }
         self.control(msg, sink);
         true
     }
@@ -1217,6 +1236,21 @@ impl<E: NodeEngine> Node<E> {
         if let Some(conn) = self.conns.control() {
             self.close(conn, sink);
         }
+    }
+
+    /// Whether the engine's loop stalled: more than half the allowed
+    /// silence (R/4) since its last tick. A helper frame read then may have
+    /// waited in the socket all that time.
+    fn stalled(&self, now: Mono) -> bool {
+        let gap_ms = self.last_tick.map_or(0, |t| now.since(t) / 1_000_000);
+        self.helper_silence_ms > 0 && gap_ms > self.helper_silence_ms / 2
+    }
+
+    /// Whether a helper frame read now shows the helper alive for the
+    /// self-fence: not in a stalled wake-up, nor before the first normal
+    /// tick after one.
+    fn helper_frame_counts(&self, now: Mono) -> bool {
+        !self.stalled(now) && self.ticks >= self.fresh_from_tick
     }
 
     /// A fresh map of this DC ended the fence: serve again, and announce

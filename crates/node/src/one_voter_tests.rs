@@ -588,6 +588,20 @@ fn a_drop_crashed_after_its_marker_is_done_on_the_next_start() {
     assert!(!c.w.nodes[0].should_exit());
 }
 
+/// A delivery of `seq` into group 1 (a stream from group 9) on a new peer
+/// connection to node `at`, then 300 ms of the world without the helpers.
+fn deliver(c: &mut Lone, at: usize, seq: u64) {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::{StreamKey, StreamSeq};
+    type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
+    let p = c.w.connect_test(at, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(9) }));
+    let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(9), dst_dc: DcId(1), dst_group: G1 };
+    let entry = StreamEntry { seq: StreamSeq(seq), key: key(42), item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), entries: vec![entry] }));
+    c.w.run_until(300, |_| false);
+}
+
 /// A request on node `at`, run without answering the helpers: they stay
 /// silent.
 fn ask_silent(c: &mut Lone, at: usize, id: u64, request: Request) -> KvReply {
@@ -620,10 +634,14 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
         c.w.run_until(600, |_| false);
         assert_eq!(ask_silent(c, 0, 2, send(k, 2)), KvReply::Err(CoreError::NotReady), "not fenced past the bound");
     };
+    let before = c.status(0, G1).applied;
+    deliver(&mut c, 0, 1);
+    assert!(c.status(0, G1).applied > before, "a delivery applies while not fenced");
     silent(&mut c);
     let applied = c.status(0, G1).applied;
+    deliver(&mut c, 0, 2);
     c.w.run_until(3_000, |_| false);
-    assert_eq!(c.status(0, G1).applied, applied, "a fenced engine proposes nothing");
+    assert_eq!(c.status(0, G1).applied, applied, "a fenced engine proposes nothing, nor takes a delivery");
     let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, from: LogIndex(1), max_bytes: 1 << 20 });
     assert_eq!(ask_silent(&mut c, 0, 3, read_log), KvReply::Err(CoreError::NotReady));
     // A new helper: its map ends the fence.
@@ -640,4 +658,40 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
     let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
     assert!(dropped, "{}", c.w.describe());
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "never served again");
+}
+
+/// The self-fence after a stall of the engine's own loop: a keep-alive that
+/// waited in the socket while the engine was paused longer than half the
+/// allowed silence does not count, so the engine fences on time. One read
+/// in a normal tick after the stall counts.
+#[test]
+fn a_keep_alive_read_after_an_engine_stall_does_not_count() {
+    let k = key(42);
+    for later in [false, true] {
+        let mut c = Lone::new(1, |cfg| EngineConfig { voters: Voters::ONE, ..cfg });
+        assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+        c.wait_serving(0, G1, 5_000);
+        assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+        c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        c.w.run_until(100, |_| false);
+        // Paused 1.6 s (above 1 s, half the silence) with a keep-alive queued.
+        c.w.frozen = Some(0);
+        c.w.run_until(100, |_| false);
+        c.w.now = c.w.now.plus_ms(1_400);
+        c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        c.w.run_until(100, |_| false);
+        c.w.now = c.w.now.plus_ms(100);
+        c.w.thaw();
+        c.w.run_until(300, |_| false);
+        if later {
+            c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        }
+        c.w.run_until(300, |_| false);
+        let r = ask_silent(&mut c, 0, 1, send(k, 1));
+        if later {
+            assert!(matches!(r, KvReply::Done { .. }), "a keep-alive in a normal tick counts: {r:?}");
+        } else {
+            assert_eq!(r, KvReply::Err(CoreError::NotReady), "the keep-alive read after the stall counted");
+        }
+    }
 }

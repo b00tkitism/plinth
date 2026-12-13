@@ -280,7 +280,12 @@ lives at least until its last renewal began (time c), so the detector
 sees it missing from c at the earliest and restores from c + R. The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
-period and local delays. The helper refuses `restore_after_ms` below
+period and local delays. A keep-alive may also wait in the socket while
+the engine itself is stalled: so a helper frame counts only if the
+engine's own loop gap (monotonic, from its last tick to now) is at most
+R/4, and not before the next normal tick after a larger gap. A stalled
+engine thus stays fenced, or fences, until a keep-alive arrives in a
+later normal tick. The helper refuses `restore_after_ms` below
 20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
 3-voter groups never fence.
 
