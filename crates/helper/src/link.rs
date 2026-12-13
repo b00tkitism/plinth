@@ -55,16 +55,18 @@ pub struct Sent {
     maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
     members: BTreeMap<GroupId, (DcId, Vec<NodeId>)>,
     peers: BTreeMap<NodeId, String>,
-    /// Group ids found in two DCs' views (a broken deployment), alarmed once.
-    clashes: BTreeSet<GroupId>,
+    /// Groups found outside their view's DC range (a broken deployment),
+    /// alarmed once.
+    refused: BTreeSet<(DcId, GroupId)>,
     /// Restored groups told to drop.
     dropped: BTreeSet<GroupId>,
 }
 
 impl Sent {
     /// Messages that bring the engine from what it was told to `views`.
-    /// Node and group ids are unique across DCs, so peers and members of
-    /// every DC share one table in the engine. A DC's map goes whole the
+    /// Node ids are unique across DCs and group ids hold their DC, so
+    /// peers and members of every DC share one table in the engine. A
+    /// DC's map goes whole the
     /// first time and when an entry went away; otherwise only the changed
     /// entries go. A group gone from every view is sent with no
     /// voters, which the engine reads as removed.
@@ -75,11 +77,6 @@ impl Sent {
             .filter(|(g, _)| self.dropped.insert(*g))
             .map(|(group, to)| ToEngine::Admin(Admin::DropGroup { group, to }))
             .collect();
-        // The DC each group id is in; a second DC with the same id is a
-        // deployment error: its members are not sent (they would replace
-        // the first DC's, and every delivery to that group would go to the
-        // wrong DC's nodes).
-        let mut owner: BTreeMap<GroupId, DcId> = BTreeMap::new();
         for (dc, view) in views {
             match self.maps.get(dc) {
                 Some(old) if *old == view.map => {}
@@ -94,10 +91,13 @@ impl Sent {
                 }
             }
             for (group, m) in &view.groups {
-                if let Some(first) = owner.insert(*group, *dc).filter(|first| first != dc) {
-                    owner.insert(*group, first);
-                    if self.clashes.insert(*group) {
-                        eprintln!("plinth-helper: ALARM: group {} is in DC {} and DC {}: group ids must be unique across DCs; DC {}'s is ignored", group.0, first.0, dc.0, dc.0);
+                // Group ids hold their DC, so no two DCs share one. A group
+                // outside its DC's range would share an id with another
+                // DC's group: its members would replace that group's, and
+                // every delivery to it would go to the wrong DC's nodes.
+                if !group.is_in(*dc) {
+                    if self.refused.insert((*dc, *group)) {
+                        eprintln!("plinth-helper: ALARM: group {} in DC {}'s etcd is not in DC {}'s range of group ids; it is ignored", group.0, dc.0, dc.0);
                     }
                     continue;
                 }
@@ -301,8 +301,11 @@ mod tests {
         v
     }
 
+    /// DC 2's group 9.
+    const G9: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 9);
+
     fn views(epoch: u64) -> Views {
-        [(DcId(1), Arc::new(view(epoch, 2, 1))), (DcId(2), Arc::new(view(1, 9, 5)))].into()
+        [(DcId(1), Arc::new(view(epoch, 2, 1))), (DcId(2), Arc::new(view(1, G9.0, 5)))].into()
     }
 
     #[test]
@@ -310,20 +313,20 @@ mod tests {
         let mut s = Sent::default();
         let first = s.diff(&views(1));
         assert_eq!(first.len(), 6, "map, members and peer of each DC: {first:?}");
-        assert!(first.contains(&ToEngine::Map { dc: DcId(2), epoch: MapEpoch(1), entries: vec![(VShardId(1), GroupId(9), MapEpoch(1))] }));
-        assert!(first.contains(&ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(5)] }));
+        assert!(first.contains(&ToEngine::Map { dc: DcId(2), epoch: MapEpoch(1), entries: vec![(VShardId(1), G9, MapEpoch(1))] }));
+        assert!(first.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![NodeId(5)] }));
         assert!(s.diff(&views(1)).is_empty());
         let next = s.diff(&views(2));
         assert_eq!(next, vec![ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(VShardId(1), GroupId(2), MapEpoch(2))] }]);
         let mut v = views(2);
-        let mut d2 = view(1, 9, 5);
+        let mut d2 = view(1, G9.0, 5);
         d2.peers.insert(NodeId(5), "moved:2".into());
-        d2.groups.insert(GroupId(9), plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![], restored: None });
+        d2.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![], restored: None });
         v.insert(DcId(2), Arc::new(d2));
         let changes = s.diff(&v);
         assert_eq!(changes.len(), 2);
         assert!(changes.contains(&ToEngine::PeerAddr { node: NodeId(5), addr: "moved:2".into() }));
-        assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(5), NodeId(6)] }));
+        assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![NodeId(5), NodeId(6)] }));
     }
 
     /// A restored group is dropped first, once per connection, before the
@@ -346,17 +349,20 @@ mod tests {
     }
 
     #[test]
-    fn a_group_id_in_two_dcs_keeps_the_first_dcs_members() {
+    fn a_group_outside_its_dcs_range_is_refused() {
         // Lab drill 2026-12-11: both DCs bootstrapped groups 1-3; DC 2's
         // members replaced DC 1's in the engine and every delivery into a
-        // DC 1 key went to DC 2's nodes.
+        // DC 1 key went to DC 2's nodes. Group 2 is DC 1's: DC 2's is not
+        // sent, nor is any id of DC 2's range in DC 1's view.
         let mut s = Sent::default();
-        let v: Views = [(DcId(1), Arc::new(view(1, 2, 1))), (DcId(2), Arc::new(view(1, 2, 5)))].into();
+        let mut d1 = view(1, 2, 1);
+        d1.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        let v: Views = [(DcId(1), Arc::new(d1)), (DcId(2), Arc::new(view(1, 2, 5)))].into();
         let first = s.diff(&v);
         let members: Vec<_> = first.iter().filter(|m| matches!(m, ToEngine::Members { .. })).collect();
         assert_eq!(members, vec![&ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![NodeId(1)] }]);
-        assert!(s.diff(&v).is_empty(), "no flip-flop between the DCs");
-        assert_eq!(s.clashes, BTreeSet::from([GroupId(2)]));
+        assert!(s.diff(&v).is_empty(), "alarmed once, no flip-flop between the DCs");
+        assert_eq!(s.refused, BTreeSet::from([(DcId(1), G9), (DcId(2), GroupId(2))]));
     }
 
     #[test]
@@ -402,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn merged_views_follow_each_dc() {
         let (tx1, rx1) = watch::channel(Arc::new(view(1, 2, 1)));
-        let (_tx2, rx2) = watch::channel(Arc::new(view(1, 9, 5)));
+        let (_tx2, rx2) = watch::channel(Arc::new(view(1, G9.0, 5)));
         let mut all = merge_views(vec![(DcId(1), rx1), (DcId(2), rx2)]);
         assert_eq!(all.borrow().len(), 2);
         tx1.send_replace(Arc::new(view(3, 2, 1)));

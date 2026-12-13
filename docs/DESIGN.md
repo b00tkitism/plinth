@@ -47,6 +47,18 @@ A key's vshard is a splitmix64 finaliser over `(kind, id)`, modulo 16,384. The
 function is frozen: every stored key was placed by it. Adding capacity means
 creating groups and moving whole vshards to them, so nothing is ever re-split.
 
+**Group ids hold their DC.** A group id is 32 bits: the top 8 are the DC id
+minus 1, the low 24 the group's number in its DC, from 1 (`GroupId::in_dc`).
+DC ids are 1 to 255, and each DC has 16,777,215 group ids; ids 0 and
+`u32::MAX` are in no DC's range. Every DC gives out ids from its own range
+only (new groups after the highest in its etcd, and restore claims the
+same way), so no two DCs ever pick the same id, and nothing is checked
+across DCs. Engines, helpers and the admin tool refuse a DC id outside 1 to
+255 at start; the planner, the admin tool and restores refuse to give out
+an id while this DC's etcd holds a group outside its range, and the helper
+never passes such a group to its engine (see [The helper](#the-helper)).
+Engines keep groups in maps, so sparse ids cost nothing.
+
 Each group runs raft through `raft-rs` 0.7 (its sans-IO `RawNode`, vendored
 with a few patches, one of which is the lost-tail guard below). Pre-vote and
 check-quorum are on. The heartbeat is 50 ms and the election timeout 300 ms,
@@ -225,7 +237,8 @@ count in the planner):
 
 1. **Claim.** Create the record (the new group G2, its engine with the
    fewest voter slots, G's voter) and G2's etcd record with no members, in
-   one transaction: the id is G2's alone, at the first one free, and
+   one transaction: the id is G2's alone, at the first one free in this
+   DC's range after the highest in its etcd, and
    nothing else uses G2 yet. Restores of one round each count the groups
    placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
@@ -363,7 +376,8 @@ it when it is back, before its first `ForgetStreams`). Spilled records
 keep the stream name they were written under: a read checks the DCs and
 sequences, and a restored group reads its old group's segments from S3
 like any other group's.
-Group ids are never used twice (claims take a free id), so a retargeted
+Group ids are never used twice (claims take a free id of their DC's
+range), so a retargeted
 stream never meets a stream of the same name. A restored group restored
 again chains (G to G2 to G3): entries go to the last one, and each
 retarget renames G straight to it.
@@ -624,6 +638,12 @@ map, group members and peer addresses current, uploads and verifies snapshot
 files, warm segments and move exports, fetches objects, merges snapshot
 deltas, builds cold page files, keeps followers' local copies, removes local
 files no longer needed and runs vshard moves.
+
+It sends the members of every DC's groups into one table in the engine,
+which is safe because group ids hold their DC. A group found in a DC's etcd
+outside that DC's range is not sent (it could share an id with another
+DC's group, whose members it would replace): the helper logs an alarm once
+and an operator removes it.
 
 The engine keeps every upload pending until it is verified and resends it
 after a helper reconnect; the helper deduplicates. The helper's decisions are

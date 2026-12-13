@@ -49,6 +49,54 @@ id_type!(
     LogIndex, u64
 );
 
+/// Group ids carry their DC, so no DC can ever give out another's: the
+/// top 8 bits are the DC id minus 1, the low [`GroupId::DC_SHIFT`] bits
+/// the group's number inside its DC, from 1. DC ids are 1 to
+/// [`DcId::MAX`]; each DC has 16,777,215 group ids. Id 0 and `u32::MAX`
+/// are in no DC's range.
+impl GroupId {
+    /// Bits of a group id below its DC's part.
+    pub const DC_SHIFT: u32 = 24;
+    /// Highest group number inside one DC.
+    pub const IN_DC_MAX: u32 = (1 << Self::DC_SHIFT) - 1;
+
+    /// Group number `n` (from 1) of `dc`; `None` if `dc` or `n` is out of range.
+    pub fn in_dc(dc: DcId, n: u32) -> Option<Self> {
+        dc.check().ok()?;
+        (1..=Self::IN_DC_MAX).contains(&n).then(|| Self(((u32::from(dc.0) - 1) << Self::DC_SHIFT) | n))
+    }
+
+    /// The DC whose range holds this id; `None` for an id in no DC's range.
+    pub fn dc(self) -> Option<DcId> {
+        let dc = DcId(u16::try_from((self.0 >> Self::DC_SHIFT) + 1).ok()?);
+        (self.0 & Self::IN_DC_MAX != 0 && dc.check().is_ok()).then_some(dc)
+    }
+
+    /// The group's number inside its DC.
+    pub fn number(self) -> u32 {
+        self.0 & Self::IN_DC_MAX
+    }
+
+    /// Whether this id is in `dc`'s range.
+    pub fn is_in(self, dc: DcId) -> bool {
+        self.dc() == Some(dc)
+    }
+}
+
+impl DcId {
+    /// Highest DC id: a group id holds its DC in 8 bits (see [`GroupId`]).
+    pub const MAX: DcId = DcId(255);
+
+    /// Refuse a DC id that group ids cannot hold.
+    pub fn check(self) -> Result<(), String> {
+        if (1..=Self::MAX.0).contains(&self.0) {
+            Ok(())
+        } else {
+            Err(format!("DC id {} is out of range: DC ids are 1 to {} (group ids hold their DC)", self.0, Self::MAX.0))
+        }
+    }
+}
+
 /// Number of vshards per DC. Fixed forever: changing it re-homes every key.
 pub const VSHARDS: u32 = 16_384;
 
@@ -126,6 +174,29 @@ pub enum MoveUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_ids_carry_their_dc() {
+        assert_eq!(GroupId::in_dc(DcId(1), 1), Some(GroupId(1)));
+        assert_eq!(GroupId::in_dc(DcId(1), GroupId::IN_DC_MAX), Some(GroupId(0x00FF_FFFF)));
+        assert_eq!(GroupId::in_dc(DcId(2), 1), Some(GroupId(0x0100_0001)));
+        assert_eq!(GroupId::in_dc(DcId::MAX, GroupId::IN_DC_MAX), Some(GroupId(0xFEFF_FFFF)));
+        for bad in [(DcId(0), 1), (DcId(256), 1), (DcId(1), 0), (DcId(1), 1 << 24)] {
+            assert_eq!(GroupId::in_dc(bad.0, bad.1), None, "{bad:?}");
+        }
+        for dc in [DcId(1), DcId(2), DcId(17), DcId::MAX] {
+            for n in [1, 2, GroupId::IN_DC_MAX] {
+                let g = GroupId::in_dc(dc, n).unwrap();
+                assert_eq!((g.dc(), g.number()), (Some(dc), n));
+                assert!(g.is_in(dc) && !g.is_in(DcId(dc.0 % 255 + 1)));
+            }
+        }
+        for none in [0, 1 << 24, u32::MAX, 0xFF00_0001] {
+            assert_eq!(GroupId(none).dc(), None, "{none:#x}");
+        }
+        assert!(DcId(0).check().unwrap_err().contains("1 to 255"));
+        assert!(DcId(256).check().is_err() && DcId(255).check().is_ok());
+    }
 
     #[test]
     fn vshard_is_in_range_and_spread() {

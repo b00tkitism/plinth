@@ -29,7 +29,7 @@ use plinth_directory::keys::{group_value, parse_restore_value, GroupMembers};
 use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Role};
-use plinth_core::{GroupId, LogIndex, NodeId, VShardId};
+use plinth_core::{DcId, GroupId, LogIndex, NodeId, VShardId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -114,7 +114,7 @@ pub enum Decision {
 const SPREAD_HOSTS: usize = 3;
 
 /// Server of each engine: the host of its peer address, or the engine
-/// itself when fewer than [`SPREAD_HOSTS`] hosts exist. A 1-voter group
+/// itself when fewer than `SPREAD_HOSTS` (3) hosts exist. A 1-voter group
 /// needs no spread: its voter is the engine with the fewest slots.
 pub fn servers_of(peers: &BTreeMap<NodeId, String>) -> BTreeMap<NodeId, String> {
     let host = |addr: &str| addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string();
@@ -565,7 +565,7 @@ fn pair_key(total: i64, a: &Move<'_>, b: &Move<'_>) -> (i64, GroupId, NodeId, Gr
 
 /// Create `count` groups of `voters` voters each, evenly placed (B2), and
 /// no learners; returns their ids. Group ids continue after the highest in
-/// the view.
+/// the view, inside this DC's range (`next_group_id`).
 pub async fn create_groups<C: Cluster, K: Coord>(
     mover: &Mover<C, K>,
     view: &ClusterView,
@@ -580,14 +580,14 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     let servers = servers_of(&peers);
     let mut slots = slots_of(view);
     let mut pairs = pairs_of(view);
-    let mut next = view.groups.keys().next_back().map_or(1, |g| g.0.saturating_add(1));
+    let mut next = next_group_id(view, mover.dc)?;
     let mut made = Vec::with_capacity(count);
     for _ in 0..count {
         let n = voters.get();
         let chosen = place_voters(&servers, &slots, &pairs, n).ok_or_else(|| format!("fewer than {n} engines with helpers"))?;
         add_pairs(&mut pairs, &chosen);
-        let g = GroupId(next);
-        next = next.checked_add(1).ok_or("group ids exhausted")?;
+        let g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
+        next = GroupId::in_dc(mover.dc, g.number() + 1);
         let m = GroupMembers { voters: chosen, learners: vec![], restored: None };
         if !mover.map.cas(&mover.keys.group_key(g), None, &group_value(&m)).await.map_err(|e| e.to_string())? {
             return Err(format!("group {} was created meanwhile; try again", g.0));
@@ -599,6 +599,17 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         made.push(g);
     }
     Ok(made)
+}
+
+/// The first group id of `dc`'s range after the highest in `view` (this
+/// DC's etcd); `None` once the range is used up. A group outside the range
+/// is refused: group ids hold their DC, so no DC gives out another's.
+pub fn next_group_id(view: &ClusterView, dc: DcId) -> Result<Option<GroupId>, String> {
+    if let Some(g) = view.groups.keys().find(|g| !g.is_in(dc)) {
+        return Err(format!("group {} is not in DC {}'s range of group ids: remove it from this DC's etcd", g.0, dc.0));
+    }
+    let highest = view.groups.keys().next_back().map_or(0, |g| g.number());
+    Ok(GroupId::in_dc(dc, highest + 1))
 }
 
 /// Whether a recorded group can be one of a cluster of `voters`-voter
@@ -1421,6 +1432,29 @@ mod tests {
         let mut small = view.clone();
         small.helpers.retain(|n, _| n.0 <= 2);
         assert!(create_groups(&m, &small, 1, Voters::THREE, deadline).await.is_err(), "fewer than 3 engines");
+    }
+
+    /// New groups take ids from their DC's range only, after the highest
+    /// there; a group of another DC's range in this DC's etcd is refused.
+    #[tokio::test]
+    async fn create_groups_takes_ids_from_its_dc_range() {
+        let dc2 = |n| GroupId::in_dc(DcId(2), n).unwrap();
+        let mut view = view_for(&FakeCluster::default());
+        view.map.clear();
+        let m = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(2), step_timeout: Duration::from_secs(1) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(create_groups(&m, &view, 2, Voters::ONE, deadline).await, Ok(vec![dc2(1), dc2(2)]));
+        view.groups.insert(dc2(7), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        assert_eq!(create_groups(&m, &view, 1, Voters::ONE, deadline).await, Ok(vec![dc2(8)]));
+        for foreign in [GroupId(3), GroupId::in_dc(DcId(3), 1).unwrap()] {
+            let mut bad = view.clone();
+            bad.groups.insert(foreign, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+            let e = create_groups(&m, &bad, 1, Voters::ONE, deadline).await.unwrap_err();
+            assert!(e.contains(&format!("group {} is not in DC 2's range", foreign.0)), "{e}");
+        }
+        let mut full = view.clone();
+        full.groups.insert(dc2(GroupId::IN_DC_MAX), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        assert_eq!(create_groups(&m, &full, 1, Voters::ONE, deadline).await, Err("DC 2's group ids are exhausted".into()));
     }
 
     /// With `voters = 1` each new group gets one voter, the engine with the

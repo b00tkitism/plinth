@@ -14,7 +14,8 @@ use plinth_core::StreamKey;
 use plinth_kvtest::{KvReply, KvRequest, INITIAL_BALANCE};
 
 const SRC: GroupId = GroupId(1);
-const DST: GroupId = GroupId(2);
+/// DC 2's first group.
+const DST: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
 const STREAM: StreamKey = StreamKey { src_dc: DcId(1), src_group: SRC, dst_dc: DcId(2), dst_group: DST };
 
 /// An rng of zeros: `power_loss` keeps no unsynced write and no unsynced

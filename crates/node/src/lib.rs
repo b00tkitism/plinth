@@ -236,6 +236,8 @@ pub struct Node<E: NodeEngine> {
 fn config_error(config: &EngineConfig) -> Option<String> {
     if config.node.0 == 0 {
         Some("node id 0 is reserved (raft uses it for 'none')".to_string())
+    } else if let Err(e) = config.dc.check() {
+        Some(e)
     } else if config.memory_mib < MEMORY_MIB_MIN {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
     } else {
@@ -1828,6 +1830,19 @@ mod tests {
         let mut floor = config(1);
         floor.memory_mib = MEMORY_MIB_MIN;
         assert_eq!(config_error(&floor), None, "the floor itself starts");
+    }
+
+    #[test]
+    fn a_dc_id_group_ids_cannot_hold_exits_at_start() {
+        for dc in [0, 256] {
+            let mut bad = config(1);
+            bad.dc = DcId(dc);
+            let why = config_error(&bad).expect("refused");
+            assert!(why.contains(&format!("DC id {dc} is out of range")), "{why}");
+        }
+        let mut top = config(1);
+        top.dc = DcId::MAX;
+        assert_eq!(config_error(&top), None);
     }
 
     #[test]

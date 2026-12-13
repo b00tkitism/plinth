@@ -39,7 +39,7 @@ use crate::coord::Coord;
 use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_index_prefix, side_key, tmp_path, Kind};
 use crate::jobs::{list_all, merge_chain, put_and_verify, Put, PutRule};
 use crate::mover::Mover;
-use crate::planner::{pairs_of, place_voters, servers_of, slots_of};
+use crate::planner::{next_group_id, pairs_of, place_voters, servers_of, slots_of};
 use crate::store::ObjectStore;
 use plinth_core::control::Admin;
 use plinth_core::{DcId, GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
@@ -149,7 +149,7 @@ const CLAIM_TRIES: usize = 64;
 ///
 /// A new claim creates the record and the new group's reserved record in
 /// one etcd transaction, at the first id free in etcd after the highest in
-/// `view`, on the engine with the fewest voter slots.
+/// `view` inside this DC's range, on the engine with the fewest voter slots.
 async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, voter: NodeId, now_ms: u64) -> Result<RestoreRecord, String> {
     let key = mover.keys.restore_key(from);
     let now = mover.map.get(&mover.keys.group_key(from)).await.map_err(|e| e.to_string())?.and_then(|t| parse_group_value(&t));
@@ -175,9 +175,11 @@ async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, fr
         release(mover, g).await?;
     }
     let node = place(view)?;
-    let first = view.groups.keys().next_back().map_or(1, |g| g.0).checked_add(1).ok_or("group ids exhausted")?;
-    for id in (first..=u32::MAX).take(CLAIM_TRIES) {
-        let rec = RestoreRecord { to: GroupId(id), node, voter, at_ms: now_ms, index: None, done: false, replaces: old.as_ref().map(|r| r.to) };
+    let mut next = next_group_id(view, mover.dc)?;
+    for _ in 0..CLAIM_TRIES {
+        let to = next.ok_or_else(|| format!("DC {}'s group ids are exhausted: group {} is not restored", mover.dc.0, from.0))?;
+        next = GroupId::in_dc(mover.dc, to.number() + 1);
+        let rec = RestoreRecord { to, node, voter, at_ms: now_ms, index: None, done: false, replaces: old.as_ref().map(|r| r.to) };
         let reserved = (mover.keys.group_key(rec.to), group_value(&RESERVED));
         let claimed = match &old {
             None => mover.map.create_all(&[reserved, (key.clone(), restore_value(&rec))]).await.map_err(|e| e.to_string())?,
@@ -398,6 +400,7 @@ async fn put_everywhere<S: ObjectStore>(stores: &[Arc<S>], key: &str, path: &Pat
 mod tests {
     use super::*;
     use plinth_core::{MapEpoch, VShardId};
+    use plinth_core::control::ToEngine;
     use plinth_directory::keys::GroupMembers;
 
     fn view(groups: &[(u32, &[u64])], helpers: &[u64]) -> ClusterView {
@@ -763,5 +766,60 @@ mod tests {
         m.map.put(&m.keys.restore_key(G1), &restore_value(&rec)).await.unwrap();
         assert!(restore(&m, &v, G1, NodeId(1), 200).await.is_ok());
         assert_eq!(record(&m, G1).await.map(|r| (r.to, r.at_ms, r.voter)), Some((G3, 200, NodeId(1))));
+    }
+
+    /// Every group of `m`'s etcd, as a helper loads it.
+    async fn loaded(m: &Mover<FakeCluster, MemCoord>) -> ClusterView {
+        let mut v = ClusterView::default();
+        for (key, value) in m.map.get_prefix("").await.unwrap() {
+            v.apply(&m.keys, &key, Some(&value));
+        }
+        v
+    }
+
+    /// A claim refuses while this DC's etcd holds a group outside its range,
+    /// and once the range is used up.
+    #[tokio::test]
+    async fn a_claim_takes_no_id_outside_its_dc_range() {
+        let (m, v) = cluster().await;
+        let one = GroupMembers { voters: vec![NodeId(2)], learners: vec![], restored: None };
+        let mut foreign = v.clone();
+        foreign.groups.insert(GroupId::in_dc(DcId(2), 1).unwrap(), one.clone());
+        let e = restore(&m, &foreign, G1, NodeId(1), 99).await.unwrap_err();
+        assert!(e.contains("group 16777217 is not in DC 1's range"), "{e}");
+        let mut full = v.clone();
+        full.groups.insert(GroupId::in_dc(DcId(1), GroupId::IN_DC_MAX).unwrap(), one);
+        let e = restore(&m, &full, G1, NodeId(1), 99).await.unwrap_err();
+        assert!(e.contains("DC 1's group ids are exhausted: group 1 is not restored"), "{e}");
+        assert_eq!(record(&m, G1).await, None, "nothing claimed");
+    }
+
+    /// Two DCs, each giving out group ids on its own: DC 2 creates three
+    /// groups, then DC 1 (groups 1 and 2) restores group 1. No id may be in both DCs, or
+    /// the link withholds one DC's members (and with ids chosen as "the
+    /// highest in this DC + 1" both DCs pick the same ones).
+    #[tokio::test]
+    async fn two_dcs_never_give_out_the_same_group_id() {
+        let (m1, v1) = cluster().await;
+        let m2 = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(2), step_timeout: Duration::ZERO };
+        let mut v2 = ClusterView::default();
+        for n in [5, 6] {
+            v2.peers.insert(NodeId(n), format!("server{n}:1"));
+            v2.helpers.insert(NodeId(n), format!("server{n}:2"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let made = crate::planner::create_groups(&m2, &v2, 3, plinth_core::config::Voters::ONE, deadline).await.unwrap();
+        assert!(made.iter().all(|g| g.is_in(DcId(2))), "DC 2 created {made:?}");
+        restore(&m1, &v1, G1, NodeId(1), 99).await.unwrap();
+        let to = record(&m1, G1).await.unwrap().to;
+        assert!(to.is_in(DcId(1)), "DC 1 restored as {to:?}");
+        let views: crate::link::Views = [(DcId(1), Arc::new(loaded(&m1).await)), (DcId(2), Arc::new(loaded(&m2).await))].into();
+        let sent = crate::link::Sent::default().diff(&views);
+        for (dc, view) in &views {
+            for (g, members) in view.groups.iter().filter(|(_, m)| !m.voters.is_empty()) {
+                let members = ToEngine::Members { dc: *dc, group: *g, voters: members.voters.clone() };
+                assert!(sent.contains(&members), "DC {} group {} withheld: {sent:?}", dc.0, g.0);
+            }
+        }
     }
 }

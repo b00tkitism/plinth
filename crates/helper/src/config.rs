@@ -66,6 +66,9 @@ impl HelperConfig {
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
+        for dc in std::iter::once(cfg.dc).chain(cfg.other_dcs.iter().map(|o| o.id)) {
+            dc.check().map_err(|e| format!("helper config: {e}"))?;
+        }
         let r = cfg.planner.restore_after_ms;
         if r != 0 && r < RESTORE_AFTER_MIN_MS {
             return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
@@ -294,7 +297,11 @@ fn default_step_timeout_ms() -> u64 {
 impl AdminConfig {
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|e| format!("admin config: {e}"))
+        let cfg: Self = toml::from_str(text).map_err(|e| format!("admin config: {e}"))?;
+        for dc in std::iter::once(cfg.dc).chain(cfg.dcs.iter().map(|d| d.id)) {
+            dc.check().map_err(|e| format!("admin config: {e}"))?;
+        }
+        Ok(cfg)
     }
 
     /// One DC's settings.
@@ -403,6 +410,22 @@ mod tests {
         let text = format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = []\n{s3}");
         let c = HelperConfig::parse(&text).unwrap();
         assert_eq!(c.other_dcs[0].s3.as_ref().map(|s| (s.dc, s.endpoint.as_str())), Some((DcId(2), "http://rgw2:7480")));
+    }
+
+    /// Group ids hold their DC, so a DC id they cannot hold is refused.
+    #[test]
+    fn dc_ids_out_of_group_id_range_are_refused() {
+        for dc in ["0", "256"] {
+            let e = HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", &format!("node = 3\n        dc = {dc}"))).unwrap_err();
+            assert!(e.contains(&format!("DC id {dc} is out of range")), "dc = {dc}: {e}");
+            let e = HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = {dc}\netcd = []\n")).unwrap_err();
+            assert!(e.contains(&format!("DC id {dc} is out of range")), "other dc {dc}: {e}");
+        }
+        assert!(HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 255\netcd = []\n")).is_ok());
+        let admin = |dc: u32, id: u32| AdminConfig::parse(&format!("dc = {dc}\n[[dcs]]\nid = {id}\netcd = []\n[dcs.s3]\ndc = {id}\nendpoint = \"e\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n"));
+        assert!(admin(1, 1).is_ok());
+        assert!(admin(0, 1).unwrap_err().contains("DC id 0 is out of range"));
+        assert!(admin(1, 256).unwrap_err().contains("DC id 256 is out of range"));
     }
 
     #[test]
