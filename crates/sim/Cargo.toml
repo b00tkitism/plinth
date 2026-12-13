@@ -24,3 +24,5 @@ kv = ["dep:plinth-kvtest"]
 
 [dev-dependencies]
 plinth-kvtest.workspace = true
+# `Node::leader_state` for the scripted tests.
+plinth-node = { workspace = true, features = ["testkit"] }

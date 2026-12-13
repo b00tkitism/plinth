@@ -11,7 +11,17 @@ use plinth_core::cmd::{ForgetStreams, HeldKey, Requeue};
 use plinth_core::engine::{Item, StreamEntry};
 use plinth_core::{KeyAt, Key, DcId, GroupId, MoveUnit, StreamKey, StreamSeq};
 
-use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutboxTally, Streams};
+use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
+
+/// The epochs of a stream new in source epoch `epoch`: from base 0, none
+/// before any epoch started (sync-on-commit mode never starts one).
+fn epoch_start(epoch: u64) -> Vec<(u64, StreamSeq)> {
+    if epoch == 0 {
+        Vec::new()
+    } else {
+        vec![(epoch, StreamSeq(0))]
+    }
+}
 
 /// The outbox of one group.
 pub struct Outbox<I> {
@@ -151,7 +161,11 @@ impl<I: Item> Outbox<I> {
             return self.hold(key, e, false);
         };
         let stream = stream_key(self.me, e.to.dc, group);
-        let out = self.streams.out.entry(stream).or_default();
+        let epoch = self.streams.epoch;
+        // A stream new in a source epoch starts it at base 0: a
+        // destination still at an older epoch may hold a mark of a lost
+        // window that made this stream.
+        let out = self.streams.out.entry(stream).or_insert_with(|| OutStream { epochs: epoch_start(epoch), ..OutStream::default() });
         let before = out.queue_slack();
         out.last = StreamSeq(out.last.0.saturating_add(1));
         let seq = out.last;
@@ -175,15 +189,18 @@ impl<I: Item> Outbox<I> {
         new.push((stream, seq));
     }
 
-    /// The destination of `stream` consumed every entry up to `applied`
-    /// and bounced `bounced` among them (ascending); `moved_home` gives
-    /// the DC a bounced entry's key lives in now, if it moved. Consumed
-    /// entries leave the stream; bounced ones are held again. A repeated
-    /// acknowledgement changes nothing (its bounces were recorded with the
-    /// first one).
+    /// The destination of `stream`, rebased into source epoch `epoch`,
+    /// consumed every entry up to `applied` and bounced `bounced` among
+    /// them (ascending); `moved_home` gives the DC a bounced entry's key
+    /// lives in now, if it moved. Consumed entries leave the stream;
+    /// bounced ones are held again. A repeated acknowledgement changes
+    /// nothing (its bounces were recorded with the first one), and neither
+    /// does one of another epoch than ours: its mark may count entries of
+    /// a window this group lost, numbered again since.
     pub fn ack(
         &mut self,
         stream: StreamKey,
+        epoch: u64,
         applied: StreamSeq,
         bounced: &[StreamEntry<I>],
         moved_home: impl Fn(Key) -> Option<DcId>,
@@ -194,6 +211,13 @@ impl<I: Item> Outbox<I> {
         let Some(out) = self.streams.out.get_mut(&stream) else {
             return Err("unknown stream");
         };
+        if epoch != self.streams.epoch {
+            return Ok(());
+        }
+        // The destination is in our epoch: no base is needed any more.
+        if !out.epochs.is_empty() {
+            out.epochs = Vec::new();
+        }
         if applied > out.last {
             return Err("acknowledgement above what was sent");
         }
@@ -244,6 +268,24 @@ impl<I: Item> Outbox<I> {
             self.hold_bounced(e, stream, last);
         }
         Ok(())
+    }
+
+    /// Start source epoch `epoch` (`StreamEpoch::Start`): each stream
+    /// records its last sequence as the epoch's base, for destinations
+    /// that have not acknowledged an epoch since (at most `EPOCHS_MAX`
+    /// kept). An epoch not above ours changes nothing. O(streams), once per
+    /// leader.
+    pub(crate) fn start_epoch(&mut self, epoch: u64) {
+        if epoch <= self.streams.epoch {
+            return;
+        }
+        self.streams.epoch = epoch;
+        for out in self.streams.out.values_mut() {
+            if out.epochs.len() == EPOCHS_MAX {
+                out.epochs.remove(0);
+            }
+            out.epochs.push((epoch, out.last));
+        }
     }
 
     /// Put held entries back on streams, in order: each
@@ -329,10 +371,59 @@ mod tests {
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
         // An acknowledgement drops what was consumed; one above what was
         // sent, or of another group's stream, is refused.
-        assert_eq!(o.ack(key, StreamSeq(3), &[], |_| None), Err("acknowledgement above what was sent"));
-        o.ack(key, StreamSeq(1), &[], |_| None).unwrap();
+        assert_eq!(o.ack(key, 0, StreamSeq(3), &[], |_| None), Err("acknowledgement above what was sent"));
+        o.ack(key, 0, StreamSeq(1), &[], |_| None).unwrap();
         assert_eq!(o.streams.out[&key].entries.iter().map(|e| e.entry.item.clone()).collect::<Vec<_>>(), vec![Note(2)]);
         let other = StreamKey { src_group: GroupId(9), ..key };
-        assert_eq!(o.ack(other, StreamSeq(1), &[], |_| None), Err("unknown stream"));
+        assert_eq!(o.ack(other, 0, StreamSeq(1), &[], |_| None), Err("unknown stream"));
+    }
+
+    /// An epoch records each stream's last sequence as its base; only an
+    /// acknowledgement of the current epoch counts, and it drops the bases.
+    #[test]
+    fn epochs_keep_bases_until_the_destination_acknowledges_the_current_one() {
+        let me = (DcId(1), GroupId(1));
+        let mut o = Outbox::<Note>::new(me);
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let mut new = Vec::new();
+        for n in 1..=3 {
+            o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(n), &mut new);
+        }
+        let key = new[0].0;
+        o.start_epoch(5);
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(4), &mut new);
+        o.start_epoch(7);
+        // Not above the current one: nothing.
+        o.start_epoch(7);
+        o.start_epoch(6);
+        assert_eq!((o.streams.epoch, o.streams.out[&key].epochs.clone()), (7, vec![(5, StreamSeq(3)), (7, StreamSeq(4))]));
+        // An ack of an older epoch (or a newer one) is ignored: its mark may
+        // count entries numbered again since.
+        o.ack(key, 5, StreamSeq(4), &[], |_| None).unwrap();
+        o.ack(key, 9, StreamSeq(4), &[], |_| None).unwrap();
+        assert_eq!((o.streams.out[&key].applied, o.streams.out[&key].epochs.len()), (StreamSeq(0), 2));
+        // The current epoch's: consumed entries go, and so do the bases.
+        o.ack(key, 7, StreamSeq(2), &[], |_| None).unwrap();
+        assert_eq!((o.streams.out[&key].applied, o.streams.out[&key].epochs.len()), (StreamSeq(2), 0));
+        // The bases encode with the stream.
+        o.start_epoch(8);
+        let mut out = Vec::new();
+        o.streams.encode::<Notes>(me, &mut out);
+        assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
+        // At most `EPOCHS_MAX` per stream: the oldest go.
+        for e in 9..9 + EPOCHS_MAX as u64 {
+            o.start_epoch(e);
+        }
+        let epochs = &o.streams.out[&key].epochs;
+        assert_eq!((epochs.len(), epochs[0].0, epochs[EPOCHS_MAX - 1].0), (EPOCHS_MAX, 9, 8 + EPOCHS_MAX as u64));
+        // A stream made in an epoch starts it at base 0 (its first entries
+        // may renumber a lost window's); before any epoch, with none.
+        let mut late = Outbox::<Note>::new(me);
+        late.start_epoch(4);
+        late.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(9), &mut new);
+        assert_eq!(late.streams.out[&key].epochs, vec![(4, StreamSeq(0))]);
+        let mut fresh = Outbox::<Note>::new(me);
+        fresh.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(9), &mut new);
+        assert!(fresh.streams.out[&key].epochs.is_empty());
     }
 }

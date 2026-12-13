@@ -1079,7 +1079,22 @@ fn balance(w: &mut World, client: u64, id: u64, key: Key) -> u64 {
 /// written comes back to its sender as a refund (a bounce).
 #[test]
 fn credits_land_once_across_a_leader_change_and_a_missing_key_refunds() {
-    let (mut w, helpers, l) = serving_cluster();
+    credits_land_once_across_a_leader_change(true);
+}
+
+/// Periodic sync: each leader starts a source epoch (its term) before
+/// anything it sequences, and the stream rebases into it at the
+/// destination; with no lost window that changes no mark, so every credit
+/// still lands once.
+#[test]
+fn credits_land_once_across_a_periodic_leader_change_through_its_epoch() {
+    credits_land_once_across_a_leader_change(false);
+}
+
+fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
+    let (mut w, helpers) = crate::testkit::created_cluster_on::<Kv>(World::with_config(3, |c| EngineConfig { sync_on_commit, ..c }));
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().unwrap_or(0);
     // The group's members, as the helper sends them: the outbox sends a
     // stream's frames to a member of the destination group.
     let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
@@ -1124,4 +1139,11 @@ fn credits_land_once_across_a_leader_change_and_a_missing_key_refunds() {
     let _ = w.run_until(5_000, |_| false);
     assert_eq!((balance(&mut w, reader, 53, to), balance(&mut w, reader, 54, from)), (to0 + 40, from0 - 40), "nothing lands twice");
     assert_eq!(balance(&mut w, reader, 2_000, missing), 0, "the missing key was never written");
+    // The source epoch is the leader's term in periodic mode (none with
+    // sync on commit), and the destination acknowledged it.
+    let st = w.nodes[f].leader_state(GROUP).expect("leader");
+    let term = w.nodes[f].group_status(GROUP).expect("member").term;
+    let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: GROUP };
+    let want = if sync_on_commit { 0 } else { term };
+    assert_eq!((st.outbox_epoch(), st.inbound_epoch(stream), st.outbox_bases(stream)), (want, want, vec![]));
 }

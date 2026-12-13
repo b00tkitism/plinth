@@ -2,7 +2,7 @@
 //! batch and entry around an engine's commands.
 
 use super::{put_slice, put_tag, DecodeError, Reader, Wire};
-use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, HeldKey, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
+use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, StreamEpoch, HeldKey, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
 use plinth_core::config::GroupTune;
 use plinth_core::engine::StreamEntry;
 use plinth_core::limits::CURSOR_NAME_MAX;
@@ -35,6 +35,10 @@ pub fn put_core_cmd(out: &mut Vec<u8>, cmd: CoreCmdRef<'_>) {
             put_tag(out, CoreCmd::FORGET_STREAMS);
             c.encode(out);
         }
+        CoreCmdRef::StreamEpoch(c) => {
+            put_tag(out, CoreCmd::STREAM_EPOCH);
+            c.encode(out);
+        }
     }
 }
 
@@ -48,6 +52,7 @@ pub fn get_core_cmd(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreCmd, Decod
         CoreCmd::SET_GROUP_TUNE => GroupTune::decode(r).map(CoreCmd::SetGroupTune),
         CoreCmd::REQUEUE => Requeue::decode(r).map(CoreCmd::Requeue),
         CoreCmd::FORGET_STREAMS => ForgetStreams::decode(r).map(CoreCmd::ForgetStreams),
+        CoreCmd::STREAM_EPOCH => StreamEpoch::decode(r).map(CoreCmd::StreamEpoch),
         _ => return None,
     };
     Some(cmd)
@@ -92,6 +97,30 @@ impl Wire for ForgetStreams {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(ForgetStreams { groups: r.vec("ForgetStreams.groups", usize::MAX)? })
+    }
+}
+
+impl Wire for StreamEpoch {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            StreamEpoch::Start { epoch } => {
+                put_tag(out, 0);
+                epoch.encode(out);
+            }
+            StreamEpoch::Rebase { stream, epoch, base } => {
+                put_tag(out, 1);
+                stream.encode(out);
+                epoch.encode(out);
+                base.encode(out);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(StreamEpoch::Start { epoch: r.u64()? }),
+            1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u64()?, base: Option::decode(r)? }),
+            tag => Err(DecodeError::BadTag { what: "StreamEpoch", tag }),
+        }
     }
 }
 
@@ -381,6 +410,7 @@ impl<I: Wire> Wire for DeliveryAck<I> {
     fn encode(&self, out: &mut Vec<u8>) {
         self.stream.encode(out);
         self.applied.encode(out);
+        self.epoch.encode(out);
         put_slice(out, &self.bounced);
         put_slice(out, &self.moved);
     }
@@ -388,6 +418,7 @@ impl<I: Wire> Wire for DeliveryAck<I> {
         Ok(DeliveryAck {
             stream: StreamKey::decode(r)?,
             applied: StreamSeq::decode(r)?,
+            epoch: r.u64()?,
             // Bounded by the entries in flight on one stream: by the entry.
             bounced: r.vec("DeliveryAck.bounced", usize::MAX)?,
             moved: r.vec("DeliveryAck.moved", usize::MAX)?,
@@ -418,6 +449,7 @@ mod tests {
             CoreCmd::SetGroupTune(GroupTune::default()),
             CoreCmd::Requeue(Requeue { keys: vec![(HeldKey::Src(MoveUnit::Key(Key::new(0, 1))), Some(GroupId(2)))] }),
             CoreCmd::ForgetStreams(ForgetStreams { groups: vec![(DcId(1), GroupId(4))] }),
+            CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 9 }),
         ]
     }
 
@@ -429,13 +461,14 @@ mod tests {
             CoreCmd::SetGroupTune(c) => CoreCmdRef::SetGroupTune(c),
             CoreCmd::Requeue(c) => CoreCmdRef::Requeue(c),
             CoreCmd::ForgetStreams(c) => CoreCmdRef::ForgetStreams(c),
+            CoreCmd::StreamEpoch(c) => CoreCmdRef::StreamEpoch(c),
         }
     }
 
     #[test]
     fn the_core_owns_exactly_its_frozen_tags() {
         let owned: Vec<u8> = (0..=u8::MAX).filter(|t| CoreCmd::owns(*t)).collect();
-        assert_eq!(owned, vec![11, 12, 13, 15, 19, 20]);
+        assert_eq!(owned, vec![11, 12, 13, 15, 19, 20, 32]);
         let written: Vec<u8> = every_core_cmd()
             .iter()
             .map(|c| {
@@ -475,6 +508,22 @@ mod tests {
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[2])), Err(DecodeError::BadTag { what: "EntryData", tag: 2 }));
     }
 
+    /// Every stream epoch step round-trips; an unknown step tag is refused.
+    #[test]
+    fn stream_epoch_steps_round_trip() {
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
+        for step in [
+            StreamEpoch::Start { epoch: 9 },
+            StreamEpoch::Rebase { stream, epoch: 9, base: Some(StreamSeq(4)) },
+            StreamEpoch::Rebase { stream, epoch: 10, base: None },
+        ] {
+            let mut out = Vec::new();
+            step.encode(&mut out);
+            assert_eq!(StreamEpoch::decode(&mut Reader::new(&out)), Ok(step));
+        }
+        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[2])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 2 }));
+    }
+
     /// An acknowledgement around any engine's items: stream, mark, then
     /// the counted bounced entries and moved units.
     #[test]
@@ -482,12 +531,13 @@ mod tests {
         let entry = StreamEntry { seq: StreamSeq(2), key: Key::new(0, 3), item: 7u32, unblocks: true };
         let moved = plinth_core::peer::MovedUnit { key: Key::new(0, 3), home: DcId(2) };
         let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
-        let ack = DeliveryAck { stream, applied: StreamSeq(2), bounced: vec![entry.clone()], moved: vec![moved] };
+        let ack = DeliveryAck { stream, applied: StreamSeq(2), epoch: 5, bounced: vec![entry.clone()], moved: vec![moved] };
         let mut out = Vec::new();
         ack.encode(&mut out);
         let mut want = Vec::new();
         stream.encode(&mut want);
         StreamSeq(2).encode(&mut want);
+        5u64.encode(&mut want);
         want.extend_from_slice(&[1, 0, 0, 0]);
         entry.encode(&mut want);
         want.extend_from_slice(&[1, 0, 0, 0]);

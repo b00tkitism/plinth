@@ -1,7 +1,7 @@
 //! Unit tests of the kv engine: every apply branch, the delivery protocol,
 //! the encodings and the side part.
 
-use plinth_core::cmd::{CoreCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef};
+use plinth_core::cmd::{CoreCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
 use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
@@ -193,6 +193,63 @@ fn deliveries_skip_duplicates_and_refuse_gaps() {
     assert_eq!(h.one(wrong).0, KvReply::Err(CoreError::Invalid("stream into another group".into())));
 }
 
+fn rebase(epoch: u64, base: Option<u64>) -> KvCmd {
+    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: inbound(), epoch, base: base.map(StreamSeq) }))
+}
+
+/// A rebase takes the source's epoch and lowers the mark to the base when
+/// above it (the source lost a window applied here): renumbered entries
+/// then apply, those applied stay. An older or equal epoch, a base at or
+/// above the mark, or none, keep the mark; a stream into another group is
+/// refused.
+#[test]
+fn a_rebase_lowers_the_mark_to_the_base_and_renumbered_entries_apply() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    for seq in 1..=4 {
+        h.one(credit(seq, 2, 1));
+    }
+    // Entry 5 bounces (seen as unresolved): it is in the bounced list.
+    h.one(D { unresolved: true, ..d(5, 3, 1) }.cmd());
+    assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (5, 1));
+    assert_eq!(h.one(rebase(3, Some(9))).0, KvReply::Done { version: 0 });
+    assert_eq!((applied(&h), h.s.inbound_epoch(inbound())), (5, 3), "a base above the mark keeps it");
+    h.one(rebase(4, None));
+    assert_eq!((applied(&h), h.s.inbound_epoch(inbound())), (5, 4), "no base keeps it");
+    h.one(rebase(6, Some(2)));
+    let s = &h.s.sh.outbox.streams.inbound[&inbound()];
+    assert_eq!((s.applied, s.epoch, s.bounced.len()), (StreamSeq(2), 6, 0), "lowered; the bounce above it went");
+    h.one(rebase(6, Some(0)));
+    h.one(rebase(5, Some(0)));
+    assert_eq!((applied(&h), h.s.inbound_epoch(inbound())), (2, 6), "an epoch not above changes nothing");
+    // The renumbered entry 3 applies; the four credits before stay.
+    h.one(credit(3, 2, 10));
+    assert_eq!((applied(&h), h.get(2)), (3, value(1, 1, INITIAL_BALANCE + 14)));
+    let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: StreamKey { dst_group: OTHER, ..inbound() }, epoch: 9, base: None }));
+    assert!(matches!(h.one(wrong).0, KvReply::Err(CoreError::Invalid(_))));
+    // A rebase of a stream not seen yet makes it, at mark 0.
+    let fresh = StreamKey { src_group: GroupId(5), ..inbound() };
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: fresh, epoch: 2, base: Some(StreamSeq(0)) })));
+    assert_eq!((h.s.inbound_applied(fresh), h.s.inbound_epoch(fresh)), (StreamSeq(0), 2));
+}
+
+/// The source's epoch starts with a core command; only an ack of it counts.
+#[test]
+fn an_ack_of_another_epoch_than_the_sources_changes_nothing() {
+    let mut h = H::new();
+    h.put(1, 1, None);
+    let to = KeyAt { key: key(2), dc: DC };
+    h.one(KvCmd::Debit { from: key(1), to, group: Some(OTHER), amount: 1 });
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 7 })));
+    let stream = StreamKey { src_dc: DC, src_group: G, dst_dc: DC, dst_group: OTHER };
+    assert_eq!((h.s.outbox_epoch(), h.s.outbox_bases(stream)), (7, vec![(7, StreamSeq(1))]));
+    let ack = |epoch| KvCmd::Ack(DeliveryAck { stream, applied: StreamSeq(1), epoch, bounced: Vec::new(), moved: Vec::new() });
+    assert_eq!(h.one(ack(0)).0, KvReply::Done { version: 0 });
+    assert_eq!(h.s.outbox_acked(stream), StreamSeq(0), "an ack of an older epoch is ignored");
+    h.one(ack(7));
+    assert_eq!((h.s.outbox_acked(stream), h.s.outbox_bases(stream)), (StreamSeq(1), vec![]));
+}
+
 #[test]
 fn an_unresolved_delivery_bounces_and_blocks_its_key_until_the_requeue() {
     let mut h = H::new();
@@ -261,9 +318,9 @@ fn an_ack_reaches_the_outbox_and_an_index_merge_is_refused() {
     let to = KeyAt { key: key(2), dc: DC };
     let (_, fx) = h.one(KvCmd::Debit { from: key(1), to, group: Some(OTHER), amount: 3 });
     let (stream, seq) = fx.outbox[0];
-    let ack = DeliveryAck { stream, applied: seq, bounced: Vec::new(), moved: Vec::new() };
+    let ack = DeliveryAck { stream, applied: seq, epoch: 0, bounced: Vec::new(), moved: Vec::new() };
     assert_eq!(h.one(KvCmd::Ack(ack)).0, KvReply::Done { version: 0 });
-    let stranger = DeliveryAck { stream: StreamKey { src_group: OTHER, ..stream }, applied: seq, bounced: Vec::new(), moved: Vec::new() };
+    let stranger = DeliveryAck { stream: StreamKey { src_group: OTHER, ..stream }, applied: seq, epoch: 0, bounced: Vec::new(), moved: Vec::new() };
     assert!(matches!(h.one(KvCmd::Ack(stranger)).0, KvReply::Err(CoreError::Invalid(_))));
     assert!(matches!(h.one(KvCmd::Merge(merge())).0, KvReply::Err(CoreError::Invalid(_))));
 }
@@ -323,7 +380,7 @@ fn encodings_round_trip() {
     round(KvCmd::Debit { from: key(1), to, group: Some(G), amount: 4 });
     round(credit(1, 2, 3));
     round(D { item: KvItem::Refund { amount: 1 }, unresolved: true, unblocks: true, ..d(1, 2, 3) }.cmd());
-    round(KvCmd::Ack(DeliveryAck { stream: inbound(), applied: StreamSeq(1), bounced: Vec::new(), moved: Vec::new() }));
+    round(KvCmd::Ack(DeliveryAck { stream: inbound(), applied: StreamSeq(1), epoch: 0, bounced: Vec::new(), moved: Vec::new() }));
     round(KvCmd::Merge(merge()));
     round(KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::Key(key(1)), epoch: 1 })));
     assert!(plinth_wire::from_bytes::<KvRequest>(&[99]).is_err());

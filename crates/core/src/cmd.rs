@@ -31,6 +31,8 @@ pub enum CoreCmd {
     Requeue(Requeue),
     /// Forget delivery streams of groups that are gone.
     ForgetStreams(ForgetStreams),
+    /// A delivery stream epoch step (source start, destination rebase).
+    StreamEpoch(StreamEpoch),
 }
 
 impl CoreCmd {
@@ -46,10 +48,12 @@ impl CoreCmd {
     pub const REQUEUE: u8 = 19;
     /// Tag of [`CoreCmd::ForgetStreams`].
     pub const FORGET_STREAMS: u8 = 20;
+    /// Tag of [`CoreCmd::StreamEpoch`].
+    pub const STREAM_EPOCH: u8 = 32;
 
     /// True if `tag` is one of the core's.
     pub const fn owns(tag: u8) -> bool {
-        matches!(tag, Self::SLICE | Self::MOVE | Self::CURSOR | Self::SET_GROUP_TUNE | Self::REQUEUE | Self::FORGET_STREAMS)
+        matches!(tag, Self::SLICE | Self::MOVE | Self::CURSOR | Self::SET_GROUP_TUNE | Self::REQUEUE | Self::FORGET_STREAMS | Self::STREAM_EPOCH)
     }
 
     /// The command, borrowed (what `LogCmd::core` returns).
@@ -61,6 +65,7 @@ impl CoreCmd {
             CoreCmd::SetGroupTune(c) => CoreCmdRef::SetGroupTune(c),
             CoreCmd::Requeue(c) => CoreCmdRef::Requeue(c),
             CoreCmd::ForgetStreams(c) => CoreCmdRef::ForgetStreams(c),
+            CoreCmd::StreamEpoch(c) => CoreCmdRef::StreamEpoch(c),
         }
     }
 }
@@ -80,6 +85,8 @@ pub enum CoreCmdRef<'a> {
     Requeue(&'a Requeue),
     /// See [`CoreCmd::ForgetStreams`].
     ForgetStreams(&'a ForgetStreams),
+    /// See [`CoreCmd::StreamEpoch`].
+    StreamEpoch(&'a StreamEpoch),
 }
 
 /// An engine's log command type: its own commands and the core's.
@@ -127,6 +134,9 @@ pub struct DeliveryAck<I> {
     /// Highest sequence the destination consumed (applied or bounced);
     /// entries up to it leave the stream.
     pub applied: StreamSeq,
+    /// The source epoch the destination rebased into (`PeerMsg::Ack::epoch`):
+    /// an ack of another epoch than the source's current one changes nothing.
+    pub epoch: u64,
     /// Entries at or below `applied` the destination bounced, as it echoed
     /// them (ascending): they move to the source's held list of their key,
     /// in order, instead of being dropped.
@@ -196,6 +206,37 @@ pub struct Requeue {
 pub struct ForgetStreams {
     /// The groups, with their DC.
     pub groups: Vec<(DcId, GroupId)>,
+}
+
+/// Delivery stream epochs. In periodic-sync mode a source group may lose
+/// its last sync window after the window's entries were applied at their
+/// destinations; it then numbers new entries again from its shorter log.
+/// Each new leader of such a group starts an epoch before anything it
+/// sequences, and a destination rebases into it before taking its
+/// entries: its mark goes down to the stream's last sequence at the
+/// epoch's start, so renumbered entries apply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamEpoch {
+    /// Source: epoch `epoch` (the leader's term) starts. Every outbox
+    /// stream records its last sequence as the epoch's base. An epoch not
+    /// above the current one changes nothing.
+    Start {
+        /// The epoch.
+        epoch: u64,
+    },
+    /// Destination: inbound `stream` takes the source's epoch `epoch`; its
+    /// applied mark goes down to `base` if above it (`None`: stays).
+    /// Bounced entries above the new mark go. An epoch not above the
+    /// stream's changes nothing.
+    Rebase {
+        /// The stream.
+        stream: StreamKey,
+        /// The source's epoch.
+        epoch: u64,
+        /// The stream's last sequence when the first epoch after the
+        /// destination's began, if the source sent one.
+        base: Option<StreamSeq>,
+    },
 }
 
 // CONTRACT: replaces `WarmCut` (RAM model).

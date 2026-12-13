@@ -71,6 +71,8 @@ pub(crate) enum Waiter {
     },
     /// A cursor invalidation proposed by the trim check.
     Invalidate(String),
+    /// A `StreamEpoch::Rebase` of an inbound stream (`Inbound::rebased`).
+    Rebase(StreamKey),
     /// Nobody waits (delivery acks).
     Nobody,
 }

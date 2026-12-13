@@ -2,7 +2,7 @@
 //! moves, cursors, group settings and the outbox's requeue and forget.
 //! Slices are in `warm`, moves in `moves`.
 
-use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, LogCmd, Requeue};
+use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, LogCmd, Requeue, StreamEpoch};
 use plinth_core::config::GroupTune;
 use plinth_core::engine::{CoreError, CoreReply};
 use plinth_core::limits::CURSOR_NAME_MAX;
@@ -73,6 +73,11 @@ impl<E: ShellEngine> State<E> {
             CoreCmdRef::SetGroupTune(t) => self.apply_set_group_tune(t),
             CoreCmdRef::Requeue(r) => self.apply_requeue(r, fx),
             CoreCmdRef::ForgetStreams(f) => self.apply_forget_streams(f),
+            CoreCmdRef::StreamEpoch(StreamEpoch::Start { epoch }) => {
+                self.sh.outbox.start_epoch(*epoch);
+                Ok(())
+            }
+            CoreCmdRef::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }) => self.sh.rebase_inbound(*stream, *epoch, *base),
         }
     }
 

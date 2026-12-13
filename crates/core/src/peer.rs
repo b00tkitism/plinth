@@ -27,6 +27,15 @@ pub enum PeerMsg<I> {
         /// The source's recorded acknowledgement mark (its log's): the
         /// destination stops keeping bounced entries at or below it.
         acked: StreamSeq,
+        /// The source's stream epoch (`Streams::epoch`): the destination
+        /// takes entries only of the epoch it rebased into, and rebases
+        /// first when this one is newer.
+        epoch: u64,
+        /// Epochs the destination has not acknowledged yet, ascending,
+        /// with the stream's last sequence when each began (`OutStream::epochs`):
+        /// a destination still at an older epoch lowers its mark to the
+        /// base of the first one after it. Empty once acknowledged.
+        bases: Vec<(u64, StreamSeq)>,
         /// Consecutive sequences, ascending.
         entries: Vec<StreamEntry<I>>,
     },
@@ -36,6 +45,9 @@ pub enum PeerMsg<I> {
         stream: StreamKey,
         /// Highest consumed sequence (applied or bounced).
         applied: StreamSeq,
+        /// The source epoch the destination rebased into: the source takes
+        /// only an ack of its current epoch.
+        epoch: u64,
         /// The bounced entries the source has not recorded yet (ascending,
         /// at or below `applied`): consumed without being applied because
         /// their key or vshard is not served there now. Sent again with
@@ -60,6 +72,8 @@ pub enum PeerMsg<I> {
         stream: StreamKey,
         /// Highest applied sequence.
         applied: StreamSeq,
+        /// As `Ack::epoch`.
+        epoch: u64,
     },
     /// Destination -> source: the destination leader is overloaded; send
     /// nothing on this stream for `ms`, then resend from the acknowledged

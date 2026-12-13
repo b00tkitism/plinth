@@ -236,11 +236,22 @@ pub struct OutStream<I> {
     pub spilled: VecDeque<SpillRef>,
     /// Entries in RAM after the spilled ones, ascending, consecutive, up to `last`.
     pub entries: VecDeque<OutEntry<I>>,
+    /// The epochs started since the destination last acknowledged one, in
+    /// order, each with `last` when it began (its base): every frame
+    /// carries them, so a destination still at an older epoch rebases to
+    /// the first base after it. Emptied by an acknowledgement of the
+    /// current epoch; at most `EPOCHS_MAX` (the oldest go first).
+    pub epochs: Vec<(u64, StreamSeq)>,
 }
+
+/// Most epochs a stream keeps for a destination that has not acknowledged
+/// any of them: a destination further behind rebases to the oldest kept
+/// base, which is exact unless the epochs dropped also lost a window.
+pub const EPOCHS_MAX: usize = 64;
 
 impl<I> Default for OutStream<I> {
     fn default() -> Self {
-        Self { last: StreamSeq(0), applied: StreamSeq(0), spilled: VecDeque::new(), entries: VecDeque::new() }
+        Self { last: StreamSeq(0), applied: StreamSeq(0), spilled: VecDeque::new(), entries: VecDeque::new(), epochs: Vec::new() }
     }
 }
 
@@ -279,6 +290,10 @@ impl<I> OutStream<I> {
             put_option(out, &e.src, |o, k| put_key(o, *k));
             put_entry::<C>(out, &e.entry);
         }
+        put_vec(out, &self.epochs, |o, (epoch, base)| {
+            put_u64(o, *epoch);
+            put_u64(o, base.0);
+        });
     }
 
     fn decode<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
@@ -293,6 +308,7 @@ impl<I> OutStream<I> {
             entries: d
                 .vec("outbox", 1 + ENTRY_SHELL_MIN + C::MIN_BYTES, |d| Ok(OutEntry { src: d.option(get_key)?, entry: get_entry::<C>(d)? }))?
                 .into(),
+            epochs: d.vec("outbox epochs", 16, |d| Ok((d.u64()?, StreamSeq(d.u64()?))))?,
         };
         if !s.is_valid() {
             return Err(DecodeError::Invalid("outbox stream"));
@@ -300,9 +316,13 @@ impl<I> OutStream<I> {
         Ok(s)
     }
 
-    /// Spilled ranges then RAM entries cover `applied + 1 ..= last` exactly.
+    /// Spilled ranges then RAM entries cover `applied + 1 ..= last` exactly;
+    /// epochs ascend, with bases at most `last`.
     fn is_valid(&self) -> bool {
-        if self.applied > self.last {
+        if self.applied > self.last || self.epochs.len() > EPOCHS_MAX {
+            return false;
+        }
+        if !self.epochs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1) || self.epochs.last().is_some_and(|e| e.1 > self.last) {
             return false;
         }
         let mut next = self.applied.0.saturating_add(1);
@@ -341,11 +361,14 @@ pub struct InStream<I> {
     /// one bounces too, until an entry marked `unblocks` arrives (the
     /// bounced one, requeued). So no entry overtakes one that bounced.
     pub blocked: BTreeSet<Key>,
+    /// The source epoch this stream rebased into (`StreamEpoch::Rebase`):
+    /// entries of only this epoch are taken.
+    pub epoch: u64,
 }
 
 impl<I> Default for InStream<I> {
     fn default() -> Self {
-        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeSet::new() }
+        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeSet::new(), epoch: 0 }
     }
 }
 
@@ -441,6 +464,9 @@ pub struct Streams<I> {
     pub marks: BTreeMap<MoveUnit, Vec<(StreamKey, StreamSeq)>>,
     /// Keys in every inbound stream's `blocked` (derived, for RAM).
     pub blocked_keys: usize,
+    /// This group's source epoch (`StreamEpoch::Start`): frames carry it,
+    /// and only an acknowledgement of it counts.
+    pub epoch: u64,
 }
 
 impl<I> Default for Streams<I> {
@@ -452,6 +478,7 @@ impl<I> Default for Streams<I> {
             pending: FastMap::default(),
             marks: BTreeMap::new(),
             blocked_keys: 0,
+            epoch: 0,
         }
     }
 }
@@ -565,6 +592,7 @@ impl<I> Streams<I> {
             for b in &s.blocked {
                 put_key(out, *b);
             }
+            put_u64(out, s.epoch);
         }
         put_len(out, self.held.len());
         for (k, h) in &self.held {
@@ -601,25 +629,27 @@ impl<I> Streams<I> {
                 put_u64(o, seq.0);
             });
         }
+        put_u64(out, self.epoch);
     }
 
     /// Read the streams (`encode`), items through `C`.
     pub fn decode<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
         let mut s = Self::default();
-        // Smallest encoded stream: key, last 8, applied 8, two counts 4.
-        let n = d.len("out streams", STREAM_KEY_BYTES + 24)?;
+        // Smallest encoded stream: key, last 8, applied 8, three counts 4.
+        let n = d.len("out streams", STREAM_KEY_BYTES + 28)?;
         for _ in 0..n {
             let k = get_stream_key(d)?;
             s.out.insert(k, OutStream::decode::<C>(d)?);
         }
-        // Key, applied 8, two counts 4.
-        let n = d.len("in streams", STREAM_KEY_BYTES + 16)?;
+        // Key, applied 8, two counts 4, epoch 8.
+        let n = d.len("in streams", STREAM_KEY_BYTES + 24)?;
         for _ in 0..n {
             let k = get_stream_key(d)?;
             let applied = StreamSeq(d.u64()?);
             let bounced = d.vec("bounced", ENTRY_SHELL_MIN + C::MIN_BYTES, get_entry::<C>)?;
             let blocked = d.vec("blocked", 9, get_key)?.into_iter().collect();
-            s.inbound.insert(k, InStream { applied, bounced, blocked });
+            let epoch = d.u64()?;
+            s.inbound.insert(k, InStream { applied, bounced, blocked, epoch });
         }
         s.recount_blocked();
         let n = d.len("held", 14)?;
@@ -642,6 +672,7 @@ impl<I> Streams<I> {
             let list = d.vec("mark list", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
             s.marks.insert(unit, list);
         }
+        s.epoch = d.u64()?;
         Ok(s)
     }
 }
@@ -772,14 +803,15 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     let held_entry = |src: Option<u64>, group: Option<u32>| held(src, group, item.clone());
     let mut s = Streams::<I>::default();
     let e = OutEntry { src: Some(Key::new(0, 1)), entry: receipt(1) };
-    s.out.insert(key(2), OutStream { last: StreamSeq(1), applied: StreamSeq(0), spilled: VecDeque::new(), entries: vec![e].into() });
+    s.out.insert(key(2), OutStream { last: StreamSeq(1), applied: StreamSeq(0), spilled: VecDeque::new(), entries: vec![e].into(), epochs: Vec::new() });
     // A stream with spilled entries: 3-4 on disk (3 consumed), 5 in RAM.
     let at = WarmRef { group: GroupId(1), seg: LogIndex(9), offset: 8, len: 30 };
     let spilled = VecDeque::from([SpillRef { first: StreamSeq(3), last: StreamSeq(4), at }]);
     let e5 = OutEntry { src: None, entry: receipt(5) };
-    s.out.insert(key(3), OutStream { last: StreamSeq(5), applied: StreamSeq(3), spilled, entries: vec![e5].into() });
+    let epochs = vec![(6, StreamSeq(4)), (8, StreamSeq(5))];
+    s.out.insert(key(3), OutStream { last: StreamSeq(5), applied: StreamSeq(3), spilled, entries: vec![e5].into(), epochs });
     let inbound = StreamKey { src_dc: DcId(2), src_group: GroupId(7), dst_dc: DcId(1), dst_group: GroupId(1) };
-    s.inbound.insert(inbound, InStream { applied: StreamSeq(4), bounced: vec![receipt(4)], ..Default::default() });
+    s.inbound.insert(inbound, InStream { applied: StreamSeq(4), bounced: vec![receipt(4)], epoch: 3, ..Default::default() });
     let mut h = Held::default();
     h.bounced.push_back(held_entry(Some(1), Some(3)));
     h.later.push_back(held_entry(None, None));
@@ -787,6 +819,7 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), ..Held::default() });
     s.pending.insert((DcId(2), VShardId(6)), (GroupId(2), StreamSeq(1)));
     s.marks.insert(MoveUnit::VShard(VShardId(8)), vec![(key(3), StreamSeq(5))]);
+    s.epoch = 8;
     s
 }
 
@@ -877,8 +910,8 @@ mod tests {
         }
         let mut out = Vec::new();
         s.encode::<Notes>(ME, &mut out);
-        // Per group: an out stream (12 + 24) and an in stream (12 + 12).
-        assert!(out.len() <= 1000 * 64 + 64, "{} bytes", out.len());
+        // Per group: an out stream (12 + 28) and an in stream (12 + 24).
+        assert!(out.len() <= 1000 * 76 + 64, "{} bytes", out.len());
         assert!(s.fixed_ram() < 1000 * 512);
     }
 
@@ -975,6 +1008,15 @@ mod tests {
         assert!(!decodes(OutStream { spilled: vec![r(3, 3)].into(), ..s(3, 1) }));
         assert!(!decodes(OutStream { spilled: vec![r(1, 1), r(3, 3)].into(), ..s(3, 0) }));
         assert!(!decodes(OutStream { spilled: vec![r(1, 2)].into(), ..s(3, 0) }));
+        // Epochs ascend with bases at most `last`, at most `EPOCHS_MAX`.
+        let ep = |list: &[(u64, u64)]| OutStream { epochs: list.iter().map(|(e, b)| (*e, StreamSeq(*b))).collect(), ..s(3, 3) };
+        assert!(decodes(ep(&[(2, 1), (5, 3)])));
+        assert!(!decodes(ep(&[(5, 1), (2, 3)])), "epochs out of order");
+        assert!(!decodes(ep(&[(2, 3), (5, 1)])), "bases going down");
+        assert!(!decodes(ep(&[(2, 4)])), "a base above last");
+        let many: Vec<(u64, u64)> = (1..=EPOCHS_MAX as u64 + 1).map(|e| (e, 3)).collect();
+        assert!(!decodes(ep(&many)), "more than EPOCHS_MAX");
+        assert!(decodes(ep(&many[..EPOCHS_MAX])));
     }
 
     #[test]

@@ -977,7 +977,7 @@ impl<E: NodeEngine> Node<E> {
         match msg {
             PeerMsg::Hello { .. } => {}
             PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
-            PeerMsg::Deliveries { stream, acked, entries } => {
+            PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => {
                 // Streams go group to group: the destination
                 // group, if this node has it.
                 let here = stream.dst_dc == self.cfg.dc;
@@ -986,7 +986,7 @@ impl<E: NodeEngine> Node<E> {
                     Some(id) => {
                         self.dirty.insert(id);
                         let earlier = std::mem::take(&mut sink.wake);
-                        let msg = PeerMsg::Deliveries { stream, acked, entries };
+                        let msg = PeerMsg::Deliveries { stream, acked, epoch, bases, entries };
                         let (mut env, groups) = self.env();
                         let handled = groups.get_mut(&id).is_some_and(|g| g.on_peer(from, msg, &mut env, sink));
                         // Dirty already: its wake steps it alone.
@@ -1911,8 +1911,8 @@ mod tests {
         let stream = StreamKey { src_dc: DcId(2), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
         let other_dc = StreamKey { dst_dc: DcId(3), ..stream };
         let entry = StreamEntry { seq: StreamSeq(1), key: key(3), item: KvItem::Refund { amount: 1 }, unblocks: false };
-        frame_into(&to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), entries: vec![entry.clone()] }), &mut data);
-        frame_into(&to_bytes(&PeerMsg::Deliveries { stream: other_dc, acked: StreamSeq(0), entries: vec![entry] }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry.clone()] }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Deliveries { stream: other_dc, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry] }), &mut data);
         let want = vec![(NodeId(2), PeerMsg::NotHere { stream }), (NodeId(2), PeerMsg::NotHere { stream: other_dc })];
         (data, want)
     }
@@ -1973,7 +1973,7 @@ mod tests {
         let mut n = Node::new(config(1), 1);
         let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
         let mut s = sink();
-        s.peer.push((NodeId(1), PeerMsg::Resume { stream, applied: StreamSeq(0) }));
+        s.peer.push((NodeId(1), PeerMsg::Resume { stream, applied: StreamSeq(0), epoch: 0 }));
         n.flush(&mut s);
         assert_eq!(n.loopback.len(), 1);
         n.settle(&mut s);

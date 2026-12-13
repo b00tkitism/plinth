@@ -18,7 +18,7 @@ use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
 use crate::trim::{trim_point, TrimTracker};
 use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
-use plinth_core::cmd::{Batch, CoreCmd, EntryData, LogCmd};
+use plinth_core::cmd::{Batch, CoreCmd, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
@@ -442,6 +442,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     dead_blocks: Cadence,
     /// The stale-segment sweep run once before serving.
     sweep: Option<SegSweep>,
+    /// Periodic-sync mode: the source epoch (this term) to start in front
+    /// of the first batch raft takes from this leader, so it comes before
+    /// every entry this leader sequences (`StreamEpoch::Start`).
+    epoch_due: Option<u64>,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
 }
@@ -506,6 +510,7 @@ impl<E: NodeEngine> Leader<E> {
             merges: MergeJob::default(),
             dead_blocks: Cadence::default(),
             sweep: None,
+            epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             stats: GroupStats::default(),
         }
     }
@@ -1088,6 +1093,12 @@ impl<E: NodeEngine> Leader<E> {
             Waiter::Invalidate(name) => {
                 self.invalidating.remove(&name);
             }
+            Waiter::Rebase(stream) => {
+                let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
+                if let Some(to) = self.inbound.rebased(stream, epoch, applied) {
+                    sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
+                }
+            }
             Waiter::Nobody => {}
         }
     }
@@ -1271,7 +1282,11 @@ impl<E: NodeEngine> Leader<E> {
         // The batcher's size estimate: the encoding below then rarely grows
         // its buffer (a batch is up to `batch_close_bytes`).
         let estimate = self.batcher.bytes();
-        let Some((batch, waiters)) = self.batcher.take(sink.wall_ms) else { return };
+        let Some((mut batch, mut waiters)) = self.batcher.take(sink.wall_ms) else { return };
+        if let Some(epoch) = self.epoch_due {
+            batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch })));
+            waiters.insert(0, Waiter::Nobody);
+        }
         self.stats.batches += 1;
         self.stats.batch_cmds += batch.cmds.len() as u64;
         let entry = EntryData::Batch(batch);
@@ -1286,6 +1301,7 @@ impl<E: NodeEngine> Leader<E> {
         let before = raw.raft.raft_log.last_index();
         match raw.propose(Vec::new(), data) {
             Ok(()) if raw.raft.raft_log.last_index() > before => {
+                self.epoch_due = None;
                 let index = raw.raft.raft_log.last_index();
                 self.unapplied_bytes += bytes;
                 self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch });
@@ -1529,7 +1545,7 @@ impl<E: NodeEngine> Leader<E> {
                             let msg = if matches!(refusal, Refusal::ReadQueue | Refusal::ReadExpired) {
                                 PeerMsg::Paused { stream, ms: outbox::LOAD_PAUSE_MS }
                             } else {
-                                PeerMsg::Resume { stream, applied }
+                                PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }
                             };
                             sink.peer.push((to, msg));
                         }
@@ -1581,9 +1597,9 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         match msg {
-            PeerMsg::Deliveries { stream, acked, entries } => self.on_deliveries(from, stream, acked, entries, raw, env, sink),
-            PeerMsg::Ack { stream, applied, bounced, moved } => {
-                if let Some(cmd) = self.outbox.on_ack(stream, applied, bounced, moved) {
+            PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => self.on_deliveries(from, stream, (acked, epoch, &bases), entries, raw, env, sink),
+            PeerMsg::Ack { stream, applied, epoch, bounced, moved } => {
+                if let Some(cmd) = self.outbox.on_ack(stream, epoch, self.state.outbox_epoch(), applied, bounced, moved) {
                     self.propose(cmd, Waiter::Nobody, raw, env, sink);
                 }
                 self.pump(env, sink);
@@ -1598,10 +1614,13 @@ impl<E: NodeEngine> Leader<E> {
                 // The leader is right but busy: same member later.
                 self.outbox.on_paused(stream, ms, sink.now);
             }
-            PeerMsg::Resume { stream, applied } => {
+            // Only a destination in our epoch (another's mark may count
+            // entries of a lost window).
+            PeerMsg::Resume { stream, applied, epoch } if epoch == self.state.outbox_epoch() => {
                 self.outbox.on_resume(stream, applied);
                 self.pump(env, sink);
             }
+            PeerMsg::Resume { .. } => {}
             PeerMsg::DrainQuery { unit, asker, .. } => {
                 let drained = self.state.drained(unit);
                 sink.peer.push((from, PeerMsg::Drained { asker, unit, drained }));
@@ -1622,7 +1641,7 @@ impl<E: NodeEngine> Leader<E> {
         &mut self,
         from: NodeId,
         stream: StreamKey,
-        acked: StreamSeq,
+        (acked, epoch, bases): (StreamSeq, u64, &[(u64, StreamSeq)]),
         entries: Vec<StreamEntry<<E as Engine>::Item>>,
         raw: &mut Raw,
         env: &mut Env<'_, E>,
@@ -1636,7 +1655,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mut acts = std::mem::take(&mut self.in_acts);
         self.inbound.set_hold(admission::hold_background(&self.load(env)));
-        self.inbound.on_deliveries(stream, acked, entries, from, &self.state, &mut acts);
+        self.inbound.on_deliveries(stream, acked, epoch, bases, entries, from, &self.state, &mut acts);
         self.in_actions(&mut acts, None, raw, env, sink);
         self.in_acts = acts;
     }
@@ -1666,9 +1685,16 @@ impl<E: NodeEngine> Leader<E> {
                 InAction::Ack { to, stream, .. } => {
                     let (applied, bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
                     let moved = self.state.moved_units(&bounced);
-                    sink.peer.push((to, PeerMsg::Ack { stream, applied, bounced, moved }));
+                    let epoch = self.state.inbound_epoch(stream);
+                    sink.peer.push((to, PeerMsg::Ack { stream, applied, epoch, bounced, moved }));
                 }
-                InAction::Resume { to, stream, applied } => sink.peer.push((to, PeerMsg::Resume { stream, applied })),
+                InAction::Resume { to, stream, applied } => {
+                    sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }));
+                }
+                InAction::Rebase { stream, epoch, base } => {
+                    let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }));
+                    self.propose(cmd, Waiter::Rebase(stream), raw, env, sink);
+                }
                 InAction::NotHere { to, stream } => sink.peer.push((to, PeerMsg::NotHere { stream })),
                 InAction::Paused { to, stream, ms } => sink.peer.push((to, PeerMsg::Paused { stream, ms })),
                 InAction::Read { stream, seq, reads, cont } => {
@@ -1708,8 +1734,8 @@ impl<E: NodeEngine> Leader<E> {
         // No route yet: the resend timer retries once the members are
         // known.
         if let Some(to) = target {
-            let acked = self.state.outbox_acked(stream);
-            sink.peer.push((to, PeerMsg::Deliveries { stream, acked, entries }));
+            let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
+            sink.peer.push((to, PeerMsg::Deliveries { stream, acked, epoch, bases, entries }));
         }
     }
 

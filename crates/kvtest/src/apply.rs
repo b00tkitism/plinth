@@ -19,7 +19,7 @@ pub(crate) fn apply(sh: &mut Shell<Kv>, _ctx: Ctx, cmd: &KvCmd, fx: &mut Effects
         }
         KvCmd::Ack(a) => {
             let moved_home = |b: Key| a.moved.iter().find(|m| m.key == b).map(|m| m.home);
-            match sh.outbox.ack(a.stream, a.applied, &a.bounced, moved_home) {
+            match sh.outbox.ack(a.stream, a.epoch, a.applied, &a.bounced, moved_home) {
                 Ok(()) => KvReply::Done { version: 0 },
                 Err(why) => KvReply::Err(CoreError::Invalid(why.into())),
             }

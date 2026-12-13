@@ -3,7 +3,7 @@
 //! and the bounced entries until the source has them. The engine only
 //! says, per delivery, whether it took it or it bounces.
 
-use plinth_core::engine::{Engine, StreamEntry};
+use plinth_core::engine::{CoreError, Engine, StreamEntry};
 use plinth_core::{Key, StreamKey, StreamSeq};
 
 use crate::hooks::ShellEngine;
@@ -115,5 +115,30 @@ impl<E: ShellEngine> Shell<E> {
             }
         }
         Ok(result)
+    }
+
+    /// `StreamEpoch::Rebase`: inbound `stream` takes source epoch `epoch`.
+    /// Its mark goes down to `base` if above it: the source lost a window
+    /// whose entries were applied here, and numbers its new entries from
+    /// `base + 1` (those applied stay applied). Bounced entries above the
+    /// new mark go (the source no longer has them); blocked keys stay
+    /// blocked, and the next entry for one bounces, which the source
+    /// records and requeues. The leader that proposed it then asks the
+    /// source to resume from the mark. An epoch not above the stream's
+    /// changes nothing.
+    pub(crate) fn rebase_inbound(&mut self, stream: StreamKey, epoch: u64, base: Option<StreamSeq>) -> Result<(), CoreError> {
+        if stream.dst_dc != self.dc || stream.dst_group != self.group {
+            return Err(CoreError::Invalid("stream into another group".into()));
+        }
+        let s = self.outbox.streams.inbound.entry(stream).or_default();
+        if epoch <= s.epoch {
+            return Ok(());
+        }
+        s.epoch = epoch;
+        if let Some(b) = base.filter(|b| *b < s.applied) {
+            s.applied = b;
+            s.bounced.retain(|e| e.seq <= b);
+        }
+        Ok(())
     }
 }

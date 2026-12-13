@@ -24,7 +24,7 @@ engine's binary's `main` just returns `plinth_runtime::main::<MyEngine>()`.
 The engine's `Request` must implement `ClientRequest` and its `Cmd` must
 implement `LogCmd`: the core's own requests (subscriptions, change-stream
 reads) and commands (`Slice`, moves, cursors, `SetGroupTune`, `Requeue`,
-`ForgetStreams`) ride inside the engine's enums under frozen tags. kvtest's
+`ForgetStreams`, `StreamEpoch`) ride inside the engine's enums under frozen tags. kvtest's
 `KvRequest::Core` and `KvCmd::Core` show the shape. The shell applies core
 commands itself; the engine only sees its own.
 
@@ -139,7 +139,7 @@ sh.apply_inbound(stream, entry.seq, acked, std::iter::once(&entry), fx, take_it)
 
 **Acknowledgements.** `Cmd` must convert from `DeliveryAck<Item>` (and from
 `IndexMerge`), and the engine's apply must hand an ack to
-`sh.outbox.ack(stream, applied, bounced, moved_home)`, as kvtest's `KvCmd::Ack`
+`sh.outbox.ack(stream, epoch, applied, bounced, moved_home)`, as kvtest's `KvCmd::Ack`
 arm does. That is what drains the source's outbox and holds bounced entries
 again. `LogCmd::delivery` must name the stream span of a delivery command, so
 the node can judge it by the applied mark.

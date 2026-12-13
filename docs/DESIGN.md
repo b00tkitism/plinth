@@ -151,7 +151,9 @@ do two at different moments while the third member is reachable. What can be
 lost is the last sync window of writes when two members lose power together,
 or what only unreachable members held once a guard gave up, and that always
 shows in `tail_unguarded`. The log is never corrupt and the group never gets
-stuck.
+stuck. Outbox entries of a lost window may already have been applied at their
+destinations: those stay applied (the source no longer has the writes that
+made them), and the stream epochs below keep every later entry exactly once.
 
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
@@ -302,6 +304,24 @@ log (`DeliveryAck`) and drops entries up to it. A new source leader resends
 every pending stream from its oldest kept entry, and a destination that sees
 a gap asks the source to resume from its mark. Each stream is therefore
 delivered in order and applied once across crashes, leader changes and moves.
+
+**Epochs.** A source that lost its last sync window (periodic sync) numbers
+its next entries again from the end of its shorter log, below marks its
+destinations reached with the lost entries; they would take the new entries
+for duplicates. So in periodic mode each new leader starts a source epoch (its
+term, `StreamEpoch::Start`) in front of the first batch raft takes from it,
+before anything it sequences. Each stream records its last sequence as the
+epoch's base (a stream made later starts at base 0) and keeps the bases of the
+epochs its destination has not acknowledged (at most 64). Frames carry the
+epoch and those bases; acknowledgements and resumes carry the destination's
+epoch, and the source takes only those of its current epoch. A destination
+takes entries of only the epoch its stream rebased into: a frame of an older
+one is dropped, and one of a newer one makes it propose `StreamEpoch::Rebase`
+first, which lowers the mark to the base of the first epoch after its own if
+the mark is above it, drops bounced entries above the new mark and asks the
+source to resume there. Without a loss the mark is never above the base, so
+nothing changes; after one, the renumbered entries apply once, and the lost
+ones applied before stay applied. Sync-on-commit mode starts no epochs.
 
 **Bounces.** A destination consumes a sequence without applying it when the
 key is not served there, its unit is frozen, or the entry was prepared while

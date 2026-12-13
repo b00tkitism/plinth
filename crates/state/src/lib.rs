@@ -535,6 +535,23 @@ impl<E: ShellEngine> State<E> {
         self.out_stream(stream).map_or(StreamSeq(0), |s| s.applied)
     }
 
+    /// This group's source epoch (`StreamEpoch::Start`): every frame
+    /// carries it, and only acknowledgements of it count.
+    pub fn outbox_epoch(&self) -> u64 {
+        self.sh.outbox.streams.epoch
+    }
+
+    /// The epochs `stream`'s destination has not acknowledged, with their
+    /// bases (`OutStream::epochs`): empty, without allocating, once it has.
+    pub fn outbox_bases(&self, stream: StreamKey) -> Vec<(u64, StreamSeq)> {
+        self.out_stream(stream).map_or_else(Vec::new, |s| s.epochs.clone())
+    }
+
+    /// The source epoch inbound `stream` rebased into (0: none).
+    pub fn inbound_epoch(&self, stream: StreamKey) -> u64 {
+        self.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.epoch)
+    }
+
     /// The outbox stream `stream`, if known.
     fn out_stream(&self, stream: StreamKey) -> Option<&streams::OutStream<<E as Engine>::Item>> {
         self.sh.outbox.streams.out.get(&stream)

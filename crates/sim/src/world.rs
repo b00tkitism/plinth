@@ -1495,6 +1495,9 @@ fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_m
 }
 
 #[cfg(test)]
+mod lost_window_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 

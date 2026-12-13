@@ -1,0 +1,263 @@
+//! A source group that loses its last sync window (periodic sync, two
+//! voters power cut together) after the window's outbox entries were
+//! applied at the destination: every transfer acknowledged after the loss
+//! must still land, once.
+//!
+//! Scripted on the sim: DC1's group sends to DC2's group (other machines,
+//! so the destination's log survives). DC1's third voter is cut off, the
+//! other two hold their syncfs while transfers commit and apply in DC2,
+//! then both lose power keeping nothing unsynced.
+
+use super::*;
+use crate::kv::KvWorld;
+use plinth_core::StreamKey;
+use plinth_kvtest::{KvReply, KvRequest, INITIAL_BALANCE};
+
+const SRC: GroupId = GroupId(1);
+const DST: GroupId = GroupId(2);
+const STREAM: StreamKey = StreamKey { src_dc: DcId(1), src_group: SRC, dst_dc: DcId(2), dst_group: DST };
+
+/// An rng of zeros: `power_loss` keeps no unsynced write and no unsynced
+/// namespace change (every `gen_range(0..=n)` is 0).
+struct Zeros;
+
+impl rand::RngCore for Zeros {
+    fn next_u32(&mut self) -> u32 {
+        0
+    }
+    fn next_u64(&mut self) -> u64 {
+        0
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dest.fill(0);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        dest.fill(0);
+        Ok(())
+    }
+}
+
+/// The world, and the syncfs completions held back per node.
+struct Script {
+    w: KvWorld,
+    /// Nodes whose syncfs does not land.
+    hold: BTreeSet<usize>,
+    held: Vec<Scheduled>,
+}
+
+impl Script {
+    fn new(sync_on_commit: bool) -> Self {
+        let cfg = SimConfig {
+            dcs: 2,
+            nodes: 3,
+            groups: 1,
+            keys: 2,
+            second_keys: 0,
+            clients: 0,
+            faults: false,
+            moves: false,
+            members: false,
+            sync_on_commit: Some(sync_on_commit),
+            // No snapshot or warm segment syncs inside the window: only
+            // the log holds it.
+            tune: Tune { snapshot_interval_ms: 3_600_000, lost_tail_grace_ms: 4_000, ..Tune::default() },
+            ..SimConfig::default()
+        };
+        let mut w = crate::kv::world(cfg);
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+        }
+        w.schedule(MS, Event::AdminTick);
+        w.schedule(MS, Event::Sample);
+        Script { w, hold: BTreeSet::new(), held: Vec::new() }
+    }
+
+    /// Handle the next event; false when none is left.
+    fn step(&mut self) -> bool {
+        let Some(Reverse(s)) = self.w.queue.pop() else { return false };
+        if let Event::Disk { node, id, .. } = &s.event {
+            let syncfs = self.w.nodes[*node].pending.get(id).is_some_and(|p| matches!(p.op, IoOp::SyncFs { .. }));
+            if syncfs && self.hold.contains(node) {
+                self.held.push(s);
+                return true;
+            }
+        }
+        self.w.now = s.at;
+        self.w.handle(s.event);
+        true
+    }
+
+    /// Run until `cond` holds, at most `ms` of simulated time.
+    fn until(&mut self, ms: u64, mut cond: impl FnMut(&KvWorld) -> bool) -> bool {
+        let end = self.w.now + ms * MS;
+        while self.w.now <= end {
+            if cond(&self.w) {
+                return true;
+            }
+            if !self.step() {
+                return false;
+            }
+        }
+        cond(&self.w)
+    }
+
+    fn run_ms(&mut self, ms: u64) {
+        self.until(ms, |_| false);
+    }
+
+    /// Let the held syncfs completions land.
+    fn release(&mut self) {
+        self.hold.clear();
+        let now = self.w.now;
+        for mut s in self.held.drain(..) {
+            s.at = s.at.max(now);
+            self.w.queue.push(Reverse(s));
+        }
+    }
+
+    /// Run `request` to its reply.
+    fn ask(&mut self, request: KvRequest) -> Option<KvReply> {
+        let before = self.w.history.ops.len();
+        self.w.start_op(0, request.clone(), false, crate::OP_DEADLINE);
+        assert!(self.until(30_000, |w| w.history.ops.len() > before), "{request:?}: no reply");
+        self.w.history.ops[before].reply.clone()
+    }
+
+    fn balance(&mut self, key: Key) -> u64 {
+        match self.ask(KvRequest::Get { key }) {
+            Some(KvReply::Value { balance, .. }) => balance,
+            other => panic!("read of {key:?}: {other:?}"),
+        }
+    }
+
+    fn transfer(&mut self, from: Key, to: Key) {
+        let to = plinth_core::KeyAt { key: to, dc: self.w.home_of(to) };
+        let r = self.ask(KvRequest::Transfer { from, to, amount: 1 });
+        assert!(matches!(r, Some(KvReply::Done { .. })), "transfer: {r:?}");
+    }
+
+    /// The node leading `g` (its state loaded), if one does.
+    fn leader(w: &KvWorld, g: GroupId) -> Option<usize> {
+        let voters = w.groups.get(&g)?;
+        let serves = |m: &plinth_node::Node<plinth_kvtest::Kv>| {
+            m.leader_state(g).is_some() && m.group_status(g).is_some_and(|st| st.role == plinth_core::control::Role::Leader && !st.loading)
+        };
+        voters.iter().copied().find(|i| w.nodes[*i].machine.as_ref().is_some_and(serves))
+    }
+
+    /// The destination's applied mark on the stream, at its leader.
+    fn dst_mark(w: &KvWorld) -> Option<u64> {
+        let l = Self::leader(w, DST)?;
+        let st = w.nodes[l].machine.as_ref()?.leader_state(DST)?;
+        Some(st.sh.outbox.streams.inbound.get(&STREAM).map_or(0, |s| s.applied.0))
+    }
+
+    /// The source's last sequence on the stream, at its leader.
+    fn src_last(w: &KvWorld) -> Option<u64> {
+        let l = Self::leader(w, SRC)?;
+        let st = w.nodes[l].machine.as_ref()?.leader_state(SRC)?;
+        Some(st.sh.outbox.streams.out.get(&STREAM).map_or(0, |s| s.last.0))
+    }
+
+    /// Cut node `i` off from every other node (no heal scheduled).
+    fn isolate(&mut self, i: usize) {
+        let pairs: Vec<(usize, usize)> = (0..self.w.nodes.len()).filter(|j| *j != i).map(|j| pair(i, j)).collect();
+        self.w.partition(pairs, vec![i], format!("node {} cut off", i + 1));
+        self.w.queue.retain(|Reverse(s)| !matches!(s.event, Event::Heal(_)));
+    }
+
+    fn heal(&mut self) {
+        self.w.cuts.clear();
+        self.w.cut_off.clear();
+    }
+
+    /// Node `i` loses power, keeping nothing it did not sync.
+    fn power_cut(&mut self, i: usize) {
+        self.w.nodes[i].disk.power_loss(&mut Zeros, false);
+        self.w.crash(i, true);
+    }
+}
+
+/// What a run of the script saw.
+struct Outcome {
+    /// Destination mark when the source lost power.
+    mark: u64,
+    /// The source's last sequence once a new leader served.
+    last_after: u64,
+    /// The source key's balance spent, read after the power cut.
+    spent_before: u64,
+    /// The destination key's balance gained over the run.
+    gained: u64,
+    /// The source key's balance spent over the run.
+    spent: u64,
+}
+
+/// `window` transfers commit (in RAM only, in periodic mode) on two of
+/// the source's voters and apply at the destination; both voters lose
+/// power; `after` more transfers are acknowledged.
+fn lose_the_window(sync_on_commit: bool, window: u64, after: u64) -> Outcome {
+    let mut s = Script::new(sync_on_commit);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some() && Script::leader(w, DST).is_some()), "no cluster");
+    let keys = s.w.keys();
+    let from = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    let to = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a DC2 key");
+    for k in [from, to] {
+        assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    }
+    let (from0, to0) = (s.balance(from), s.balance(to));
+    assert_eq!((from0, to0), (INITIAL_BALANCE, INITIAL_BALANCE));
+    // Everything so far is synced.
+    s.run_ms(1_000);
+
+    let l = Script::leader(&s.w, SRC).expect("a source leader");
+    let voters = s.w.groups[&SRC].clone();
+    let away = *voters.iter().find(|i| **i != l).expect("a follower");
+    let pair: Vec<usize> = voters.iter().copied().filter(|i| *i != away).collect();
+    s.isolate(away);
+    s.hold = pair.iter().copied().collect();
+    for _ in 0..window {
+        s.transfer(from, to);
+    }
+    assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(window)), "the window's credits did not apply");
+    let mark = window;
+    for i in &pair {
+        s.power_cut(*i);
+    }
+    s.release();
+    s.heal();
+    assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no source leader after the power cut");
+    // A read is answered once the leader caught up.
+    let spent_before = from0 - s.balance(from);
+    let last_after = Script::src_last(&s.w).expect("a leader");
+
+    for _ in 0..after {
+        s.transfer(from, to);
+    }
+    // Deliveries and their retries settle.
+    s.run_ms(10_000);
+    let (from1, to1) = (s.balance(from), s.balance(to));
+    Outcome { mark, last_after, spent_before, gained: to1 - to0, spent: from0 - from1 }
+}
+
+/// Periodic sync: the source loses the window (its stream restarts below
+/// the destination's mark); the window's credits stay applied (the
+/// documented divergence) and every transfer acknowledged after the loss
+/// lands once.
+#[test]
+fn transfers_acknowledged_after_a_lost_window_all_land_once() {
+    let (window, after) = (5, 12);
+    let o = lose_the_window(false, window, after);
+    assert_eq!(o.mark, window);
+    assert_eq!((o.last_after, o.spent_before), (0, 0), "precondition: the source lost the window's sequences and debits");
+    assert_eq!(o.spent, after, "the window's debits went with the window");
+    assert_eq!(o.gained, window + after, "credits acknowledged after the loss did not all land once");
+}
+
+/// Sync on commit: the same power cut loses nothing.
+#[test]
+fn sync_on_commit_loses_no_window_and_every_credit_lands_once() {
+    let (window, after) = (5, 12);
+    let o = lose_the_window(true, window, after);
+    assert_eq!((o.last_after, o.spent_before), (o.mark, window), "nothing lost");
+    assert_eq!((o.spent, o.gained), (window + after, window + after));
+}

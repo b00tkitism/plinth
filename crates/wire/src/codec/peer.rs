@@ -16,16 +16,19 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 group.encode(out);
                 put_bytes(out, msg);
             }
-            PeerMsg::Deliveries { stream, acked, entries } => {
+            PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => {
                 put_tag(out, 2);
                 stream.encode(out);
                 acked.encode(out);
+                epoch.encode(out);
+                put_slice(out, bases);
                 put_slice(out, entries);
             }
-            PeerMsg::Ack { stream, applied, bounced, moved } => {
+            PeerMsg::Ack { stream, applied, epoch, bounced, moved } => {
                 put_tag(out, 3);
                 stream.encode(out);
                 applied.encode(out);
+                epoch.encode(out);
                 put_slice(out, bounced);
                 put_slice(out, moved);
             }
@@ -33,10 +36,11 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 put_tag(out, 4);
                 stream.encode(out);
             }
-            PeerMsg::Resume { stream, applied } => {
+            PeerMsg::Resume { stream, applied, epoch } => {
                 put_tag(out, 5);
                 stream.encode(out);
                 applied.encode(out);
+                epoch.encode(out);
             }
             PeerMsg::Paused { stream, ms } => {
                 put_tag(out, 6);
@@ -65,16 +69,19 @@ impl<I: Wire> Wire for PeerMsg<I> {
             2 => Ok(PeerMsg::Deliveries {
                 stream: StreamKey::decode(r)?,
                 acked: StreamSeq::decode(r)?,
+                epoch: r.u64()?,
+                bases: r.vec("PeerMsg.bases", usize::MAX)?,
                 entries: r.vec("PeerMsg.entries", usize::MAX)?,
             }),
             3 => Ok(PeerMsg::Ack {
                 stream: StreamKey::decode(r)?,
                 applied: StreamSeq::decode(r)?,
+                epoch: r.u64()?,
                 bounced: r.vec("PeerMsg.bounced", usize::MAX)?,
                 moved: r.vec("PeerMsg.moved", usize::MAX)?,
             }),
             4 => Ok(PeerMsg::NotHere { stream: StreamKey::decode(r)? }),
-            5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)? }),
+            5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)?, epoch: r.u64()? }),
             6 => Ok(PeerMsg::Paused { stream: StreamKey::decode(r)?, ms: r.u32()? }),
             7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
             8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()? }),
