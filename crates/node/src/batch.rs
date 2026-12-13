@@ -50,7 +50,6 @@ impl<E: LeaderEngine> Batcher<E> {
     }
 
     /// True if no command is waiting.
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.cmds.is_empty()
     }

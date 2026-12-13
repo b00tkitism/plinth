@@ -446,6 +446,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
     epoch_due: Option<u64>,
+    /// Periodic-sync mode: this leader's source epoch (its term; 0 with
+    /// sync on commit). Until its `StreamEpoch::Start` applies, the state
+    /// is still in an older epoch, and an ack of that epoch would apply
+    /// after the start and be ignored (see [`Self::source_epoch`]).
+    epoch_start: u64,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
 }
@@ -511,6 +516,7 @@ impl<E: NodeEngine> Leader<E> {
             dead_blocks: Cadence::default(),
             sweep: None,
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
+            epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             stats: GroupStats::default(),
         }
     }
@@ -1613,7 +1619,8 @@ impl<E: NodeEngine> Leader<E> {
         match msg {
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => self.on_deliveries(from, stream, (acked, epoch, &bases), entries, raw, env, sink),
             PeerMsg::Ack { stream, applied, epoch, bounced, moved } => {
-                if let Some(cmd) = self.outbox.on_ack(stream, epoch, self.state.outbox_epoch(), applied, bounced, moved) {
+                let current = self.source_epoch(raw, env, sink);
+                if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
                     self.propose(cmd, Waiter::Nobody, raw, env, sink);
                 }
                 self.pump(env, sink);
@@ -1630,11 +1637,12 @@ impl<E: NodeEngine> Leader<E> {
             }
             // Only a destination in our epoch (another's mark may count
             // entries of a lost window).
-            PeerMsg::Resume { stream, applied, epoch } if epoch == self.state.outbox_epoch() => {
-                self.outbox.on_resume(stream, applied);
-                self.pump(env, sink);
+            PeerMsg::Resume { stream, applied, epoch } => {
+                if epoch == self.source_epoch(raw, env, sink) {
+                    self.outbox.on_resume(stream, applied);
+                    self.pump(env, sink);
+                }
             }
-            PeerMsg::Resume { .. } => {}
             PeerMsg::DrainQuery { unit, asker, .. } => {
                 let drained = self.state.drained(unit);
                 sink.peer.push((from, PeerMsg::Drained { asker, unit, drained }));
@@ -1657,6 +1665,23 @@ impl<E: NodeEngine> Leader<E> {
         let moved = self.state.moved_units(&bounced);
         let epoch = self.state.inbound_epoch(stream);
         PeerMsg::Ack { stream, applied, epoch, bounced, moved }
+    }
+
+    /// The source epoch an ack or resume must be of: this leader's own
+    /// once its start is due or in flight, as the ack's `DeliveryAck`
+    /// applies after the start (one of the older epoch is then ignored,
+    /// and its entries would wait for ever). An older one changes nothing
+    /// here: the source resends after its timeout, in our epoch once the
+    /// start applied. A start still due opens a batch now, so an idle
+    /// leader does not wait for client traffic to start it (`close_batch`
+    /// still puts one in front; the second start of an epoch changes
+    /// nothing, and `epoch_due` stays until a batch is taken by raft).
+    fn source_epoch(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> u64 {
+        if let Some(epoch) = self.epoch_due.filter(|_| self.batcher.is_empty()) {
+            let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch }));
+            self.propose(cmd, Waiter::Nobody, raw, env, sink);
+        }
+        self.state.outbox_epoch().max(self.epoch_start)
     }
 
     #[allow(clippy::too_many_arguments)]

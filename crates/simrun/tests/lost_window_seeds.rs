@@ -21,3 +21,17 @@ fn seed_714_keeps_every_bounced_credit_across_rebases() {
 fn seed_455_keeps_every_bounced_credit_across_rebases() {
     passes("455");
 }
+
+// A source leader whose epoch start was still due took an ack of the old
+// epoch: its DeliveryAck applied after the start and was ignored, and the
+// leader, having recorded the mark, never proposed it again.
+
+#[test]
+fn seed_1405_takes_no_ack_of_an_epoch_it_is_leaving() {
+    passes("1405");
+}
+
+#[test]
+fn seed_1589_takes_no_ack_of_an_epoch_it_is_leaving() {
+    passes("1589");
+}
