@@ -58,6 +58,10 @@ impl Wire for ToEngine {
                 put_tag(out, 8);
                 node.encode(out);
             }
+            ToEngine::KeepAlive { silence_ms } => {
+                put_tag(out, 9);
+                silence_ms.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -92,6 +96,7 @@ impl Wire for ToEngine {
                 entries: r.vec("ToEngine.entries", MAP_ENTRIES_MAX)?,
             }),
             8 => Ok(ToEngine::PeerGone { node: NodeId::decode(r)? }),
+            9 => Ok(ToEngine::KeepAlive { silence_ms: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -182,6 +187,17 @@ impl Wire for Admin {
                 object.encode(out);
                 epoch.encode(out);
             }
+            Admin::RestoreGroup { group, from, index } => {
+                put_tag(out, 14);
+                group.encode(out);
+                from.encode(out);
+                index.encode(out);
+            }
+            Admin::DropGroup { group, to } => {
+                put_tag(out, 15);
+                group.encode(out);
+                to.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -239,6 +255,8 @@ impl Wire for Admin {
                 object: ObjectRef::decode(r)?,
                 epoch: r.u64()?,
             }),
+            14 => Ok(Admin::RestoreGroup { group: GroupId::decode(r)?, from: GroupId::decode(r)?, index: LogIndex::decode(r)? }),
+            15 => Ok(Admin::DropGroup { group: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "Admin", tag }),
         }
     }
@@ -459,5 +477,21 @@ impl Wire for BlockLimits {
             act_since: LogTime::decode(r)?,
             compress: bool::decode(r)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{from_bytes, to_bytes};
+
+    #[test]
+    fn the_restore_admin_steps_round_trip() {
+        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40) }, Admin::DropGroup { group: GroupId(3), to: GroupId(7) }] {
+            assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
+            assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
+        }
+        let keep = ToEngine::KeepAlive { silence_ms: 15_000 };
+        assert_eq!(from_bytes::<ToEngine>(&to_bytes(&keep)), Ok(keep));
     }
 }

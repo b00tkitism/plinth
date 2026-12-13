@@ -20,7 +20,7 @@ use crate::sink::{ClientRef, IoSink, Sink};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
-use plinth_core::config::Tune;
+use plinth_core::config::{Tune, Voters};
 use plinth_core::control::{Admin, GroupStatus, Role};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -206,6 +206,9 @@ enum Start {
     Create(ConfState, Admin),
     /// `Admin::JoinGroup`: start empty and wait for the leader.
     Join(Admin),
+    /// `Admin::RestoreGroup`: start with this configuration from the
+    /// snapshot at this index (its state is the helper's base there).
+    Restore(ConfState, LogIndex, Admin),
 }
 
 enum Store {
@@ -237,6 +240,10 @@ pub(crate) struct Group<E: NodeEngine> {
     log: Logger,
     store: Store,
     start: Option<Start>,
+    /// A 1-voter member whose log was empty at its restart: its create or
+    /// restore crashed before its first write landed. It waits, raft not
+    /// started, for that step again (`start_again`).
+    awaits_start: bool,
     trim_tag: Option<u8>,
     /// Readies whose messages wait for their persist, by Ready number
     /// (raft numbers Readies in increasing order: oldest first).
@@ -300,6 +307,7 @@ impl<E: NodeEngine> Group<E> {
             log,
             store: Store::Recovering(raft_log),
             start: Some(start),
+            awaits_start: false,
             trim_tag: trim_tag::<E::Cmd>(),
             waiting: VecDeque::new(),
             meta_waiting: 0,
@@ -333,6 +341,30 @@ impl<E: NodeEngine> Group<E> {
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`].
     pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
+    }
+
+    /// `Admin::RestoreGroup` on an empty member: this engine is the lone
+    /// voter, and the log starts after a snapshot marker at `index`.
+    pub fn restore(id: GroupId, index: LogIndex, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        let conf = conf_state(&[env.cfg.node], &[]);
+        Self::new(id, env, seed, log, Start::Restore(conf, index, admin), sink)
+    }
+
+    /// True while this member waits for its create or restore step again
+    /// (see `awaits_start`).
+    pub fn awaits_start(&self) -> bool {
+        self.awaits_start
+    }
+
+    /// `Admin::CreateGroup` (with no `index`) or `Admin::RestoreGroup`
+    /// again, on a member that [`Self::awaits_start`].
+    pub fn start_again(&mut self, conf: ConfState, index: Option<LogIndex>, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.awaits_start = false;
+        self.start = Some(match index {
+            Some(index) => Start::Restore(conf, index, admin),
+            None => Start::Create(conf, admin),
+        });
+        self.recovered(env, sink);
     }
 
     /// `Admin::JoinGroup` on an empty member.
@@ -455,10 +487,14 @@ impl<E: NodeEngine> Group<E> {
 
     fn recovered(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(start) = self.start.take() else { return };
-        let initialized = self.raft_log().is_some_and(|l| {
-            l.initial_state().is_ok_and(|s| !s.conf_state.voters.is_empty() || !s.conf_state.learners.is_empty())
-        });
+        let conf = self.raft_log().and_then(|l| l.initial_state().ok()).map(|s| s.conf_state).unwrap_or_default();
+        let initialized = !conf.voters.is_empty() || !conf.learners.is_empty();
         if initialized {
+            if let Err(why) = members_fit(env.cfg.voters, conf.voters.len(), conf.learners.len(), false) {
+                // Written under another `voters`: one value per cluster.
+                sink.fail(format!("group {}: {}", self.id.0, why));
+                return;
+            }
             // A member before this start: it may have answered a leader's
             // heartbeats a moment ago.
             self.vote_fence_ticks = election_tick(&self.tune);
@@ -476,15 +512,31 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         match start {
+            // No other member can bring a 1-voter log to life.
+            Start::Restart if !initialized && env.cfg.voters == Voters::ONE => self.awaits_start = true,
             Start::Restart => self.start_raft(env, sink),
             Start::Join(admin) => {
                 self.start_raft(env, sink);
                 sink.admin_done(admin, Ok(()));
             }
-            Start::Create(_, admin) if initialized => {
+            Start::Create(_, admin) | Start::Restore(_, _, admin) if initialized => {
                 // Idempotent: the group already exists here.
                 self.start_raft(env, sink);
                 sink.admin_done(admin, Ok(()));
+            }
+            Start::Restore(conf, index, admin) => {
+                // What a learner's log holds after the leader sent it a
+                // snapshot: a marker at `index` and everything up to it
+                // committed. The leader loads the state there from S3.
+                let Store::Recovering(mut log) = std::mem::replace(&mut self.store, Store::Gone) else { return };
+                let mut marker = raft::eraftpb::Snapshot::default();
+                let meta = marker.mut_metadata();
+                meta.index = index.0;
+                meta.term = 1;
+                meta.set_conf_state(conf);
+                let hard = HardState { term: 1, vote: 0, commit: index.0 };
+                log.persist(0, Some(marker), Vec::new(), Some(hard), &mut sink.out);
+                self.store = Store::Bootstrapping(log, admin);
             }
             Start::Create(conf, admin) => {
                 let Store::Recovering(mut log) = std::mem::replace(&mut self.store, Store::Gone) else { return };
@@ -598,7 +650,9 @@ impl<E: NodeEngine> Group<E> {
                 sink.wake = true;
             }
         }
-        self.drive_leader(env, sink);
+        if !env.fenced {
+            self.drive_leader(env, sink);
+        }
         // Async fetches raft started inside `&self` storage calls are only
         // issued by the next `&mut` log call with an output vector.
         let now = sink.now;
@@ -898,7 +952,7 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         hand_over_if_removed(raw);
-        if let Some(leader) = self.leader.as_mut() {
+        if let Some(leader) = self.leader.as_mut().filter(|_| !env.fenced) {
             leader.tick(raw, trim_due, env, sink);
         }
     }
@@ -1042,6 +1096,10 @@ impl<E: NodeEngine> Group<E> {
                     return;
                 }
                 if let Err(why) = keeps_leader(self.me, voters) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
+                if let Err(why) = members_fit(env.cfg.voters, voters.len(), learners.len(), false) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -1297,6 +1355,27 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("node {} leads this group and must stay a voter; transfer leadership first", me.0))
+    }
+}
+
+/// Whether a group with `voters` voters and `learners` learners fits an
+/// engine configured with `cfg` voters per group (`new`: it is being
+/// created). One value per cluster, so 1- and 3-voter groups never mix: a
+/// new 3-voter group has three, and a running one never drops to one (a
+/// member change passes through two or four). A 1-voter group has one
+/// voter and no learners: no replication. A learner could hold entries a
+/// lone voter lost to a power loss, which raft cannot take back.
+pub(crate) fn members_fit(cfg: Voters, voters: usize, learners: usize, new: bool) -> Result<(), String> {
+    if cfg == Voters::ONE {
+        if voters == 1 && learners == 0 {
+            return Ok(());
+        }
+        return Err(format!("this engine runs voters = 1: a group has one voter and no learners, not {voters} and {learners}"));
+    }
+    match (new, voters) {
+        (true, 3) | (false, 2..) => Ok(()),
+        (true, _) => Err(format!("this engine runs voters = 3: a new group has 3 voters, not {voters}")),
+        (false, _) => Err(format!("this engine runs voters = 3: a group keeps at least 2 voters, not {voters}")),
     }
 }
 

@@ -79,6 +79,10 @@ impl<E: ShellEngine> State<E> {
             }
             CoreCmdRef::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }) => self.sh.rebase_inbound(*stream, *epoch, *base),
             CoreCmdRef::StreamEpoch(StreamEpoch::Raise { stream, applied }) => self.sh.raise_inbound(*stream, *applied),
+            CoreCmdRef::StreamEpoch(StreamEpoch::Retarget { from, to }) => {
+                let cap = self.sh.group_tune.outbox_cap_per_dst as usize;
+                self.sh.outbox.retarget(*from, *to, cap, &mut fx.outbox).map_err(|why| CoreError::Invalid(why.into()))
+            }
         }
     }
 

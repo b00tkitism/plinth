@@ -40,6 +40,12 @@ pub(crate) struct Routing {
     members: FastMap<GroupId, Vec<NodeId>>,
     /// Which member of a group the outbox tries first (index into members).
     guess: FastMap<GroupId, usize>,
+    /// 1-voter groups restored as another group (`Admin::DropGroup`), with
+    /// that group: streams with them go to it (`StreamEpoch::Retarget`).
+    restored: FastMap<GroupId, GroupId>,
+    /// Bumped by every new entry of `restored`: leaders look for streams to
+    /// retarget when it changes.
+    restored_gen: u64,
 }
 
 impl Routing {
@@ -50,7 +56,66 @@ impl Routing {
             maps: FastMap::default(),
             members: FastMap::default(),
             guess: FastMap::default(),
+            restored: FastMap::default(),
+            restored_gen: 0,
         }
+    }
+
+    /// Group `from` was restored as group `to` (`Admin::DropGroup`).
+    pub fn set_restored(&mut self, from: GroupId, to: GroupId) {
+        if from != to && self.restored.insert(from, to) != Some(to) {
+            self.restored_gen += 1;
+        }
+    }
+
+    /// Bumped by every group newly known as restored.
+    pub fn restored_gen(&self) -> u64 {
+        self.restored_gen
+    }
+
+    /// True if `group` was restored as another group: it sends and takes
+    /// nothing any more.
+    #[inline]
+    pub fn is_restored(&self, group: GroupId) -> bool {
+        !self.restored.is_empty() && self.restored.contains_key(&group)
+    }
+
+    /// The group that serves what `group` served: `group` itself, or the
+    /// last group of its chain of restores (a restored group may be
+    /// restored again; a cycle, which ids never make, ends the walk).
+    #[inline]
+    pub fn successor(&self, group: GroupId) -> GroupId {
+        let mut g = group;
+        for _ in 0..self.restored.len() {
+            match self.restored.get(&g) {
+                Some(next) => g = *next,
+                None => break,
+            }
+        }
+        g
+    }
+
+    /// The restored groups whose chain of restores ends at `group`
+    /// (`successor`). Nothing to walk when no group was restored.
+    pub fn restored_into(&self, group: GroupId) -> impl Iterator<Item = GroupId> + '_ {
+        self.restored.keys().copied().filter(move |g| self.successor(*g) == group)
+    }
+
+    /// Every restored group with the group that now serves what it served
+    /// (`successor`), in group order.
+    pub fn restores(&self) -> Vec<(GroupId, GroupId)> {
+        let mut out: Vec<(GroupId, GroupId)> = self.restored.keys().map(|g| (*g, self.successor(*g))).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The group an outbox entry for `vshard` of `dc` goes to: the map's
+    /// owner, or the group that owner was restored as (the map names the
+    /// new group only after the restore's last step).
+    #[inline]
+    pub fn dest_group(&self, dc: DcId, vshard: VShardId) -> Option<GroupId> {
+        let g = self.group_in(dc, vshard)?;
+        Some(if self.restored.is_empty() { g } else { self.successor(g) })
     }
 
     /// This process's DC.

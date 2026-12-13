@@ -46,6 +46,8 @@ mod uploads;
 mod cluster_tests;
 #[cfg(test)]
 mod lost_tail_tests;
+#[cfg(test)]
+mod one_voter_tests;
 
 // The readers of incoming byte streams, for `cargo
 // fuzz` and tests.
@@ -72,7 +74,7 @@ use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
-use plinth_core::config::{EngineConfig, MEMORY_MIB_MIN};
+use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
 use plinth_core::control::{Admin, FromEngine, ToEngine};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
@@ -80,12 +82,12 @@ use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, To
 use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
 use plinth_core::peer::PeerMsg;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
-use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
+use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
 use plinth_wire::{from_bytes, ClientFrame, Wire};
 use prost::Message as _;
-use raft::eraftpb::{Message as RaftMessage, MessageType};
+use raft::eraftpb::{ConfState, Message as RaftMessage, MessageType};
 use raft::StateRole;
-use slog::{error, warn, Logger};
+use slog::{error, info, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 
 /// Rounds of "step groups, route their output" per settle. Loopback traffic
@@ -171,6 +173,8 @@ pub struct Node<E: NodeEngine> {
     loopback: VecDeque<PeerFrame<E>>,
     list_seq: Option<u64>,
     tick_seq: Option<u64>,
+    /// Dropped groups' log renames and syncs in flight, by token sequence.
+    drops: FastMap<u64, (Admin, DropStep)>,
     /// Periodic sync (`sync_on_commit = false`): some log wrote since the
     /// last syncfs was issued (`LogEvent::SyncWanted`). When `sync_seq`,
     /// the engine's one sync timer, fires, one syncfs covers every log.
@@ -198,6 +202,18 @@ pub struct Node<E: NodeEngine> {
     /// settle round ends (reused).
     woken: Vec<GroupId>,
     next_status: Mono,
+    /// Self-fence (1-voter engines): when the helper last sent anything,
+    /// the silence it allows (`ToEngine::KeepAlive`; 0 = no fence), and
+    /// whether the engine is fenced now.
+    helper_heard: Mono,
+    helper_silence_ms: u64,
+    fenced: bool,
+    /// The engine's own periodic ticks, counted, and when the last ran: a
+    /// gap above half the allowed silence is a stall, and helper frames
+    /// read before the next tick after it do not count (`helper_frame_counts`).
+    ticks: u64,
+    last_tick: Option<Mono>,
+    fresh_from_tick: u64,
     /// Peer messages received per sending node (trace counter).
     peer_rx: FastMap<NodeId, u64>,
     /// Counters since the last `take_stats`.
@@ -258,6 +274,7 @@ impl<E: NodeEngine> Node<E> {
             helper_pending: VecDeque::new(),
             loopback: VecDeque::new(),
             list_seq: None,
+            drops: FastMap::default(),
             tick_seq: None,
             sync_wanted: false,
             sync_seq: None,
@@ -270,6 +287,12 @@ impl<E: NodeEngine> Node<E> {
             wake_all: false,
             woken: Vec::new(),
             next_status: Mono(0),
+            helper_heard: Mono(0),
+            helper_silence_ms: 0,
+            fenced: false,
+            ticks: 0,
+            last_tick: None,
+            fresh_from_tick: 0,
             peer_rx: FastMap::default(),
             stats: NodeStats::default(),
             load: load_cfg.map(|cfg| Box::new(load::LoadGen::new(cfg, me, dc))),
@@ -433,6 +456,7 @@ impl<E: NodeEngine> Node<E> {
             disk: &mut self.disk,
             subs: &mut self.subs,
             sync_wanted: &mut self.sync_wanted,
+            fenced: self.fenced,
         };
         (env, &mut self.groups)
     }
@@ -497,7 +521,11 @@ impl<E: NodeEngine> Node<E> {
                 return;
             }
         };
-        for name in names {
+        let dropped: BTreeSet<&str> = names.iter().filter_map(|n| n.strip_suffix(DROPPED)).collect();
+        for name in &names {
+            if dropped.contains(name.as_str()) || name.ends_with(DROPPED) {
+                continue;
+            }
             let Ok(id) = name.parse::<u32>() else {
                 warn!(self.log, "ignoring unexpected entry in log/"; "name" => name);
                 continue;
@@ -528,9 +556,12 @@ impl<E: NodeEngine> Node<E> {
                 self.disk.fds.forget_all(&mut sink.out);
                 self.send_helper(FromEngine::Hello { node: self.cfg.node }, sink);
                 // The helper forgets queued work when its link breaks:
-                // announce unverified files and ask pending fetches again.
-                for m in self.uploads.resend() {
-                    self.send_helper(m, sink);
+                // announce unverified files and ask pending fetches again
+                // (a fenced engine does once its fence ends).
+                if !self.fenced {
+                    for m in self.uploads.resend() {
+                        self.send_helper(m, sink);
+                    }
                 }
                 while let Some(m) = self.helper_pending.pop_front() {
                     self.send_helper(m, sink);
@@ -642,6 +673,13 @@ impl<E: NodeEngine> Node<E> {
                 if let Input::Listed { result, .. } = input {
                     self.listed_groups(result, sink);
                 }
+            } else if self.drops.contains_key(&token.seq) {
+                let result = match input {
+                    Input::Opened { result, .. } => result.map(|(file, _)| sink.out.push(Output::CloseFile { file })),
+                    Input::Done { result, .. } => result,
+                    _ => return,
+                };
+                self.drop_step_done(token.seq, result, sink);
             } else if let Some(file) = orphan {
                 sink.out.push(Output::CloseFile { file });
             }
@@ -778,6 +816,15 @@ impl<E: NodeEngine> Node<E> {
 
     fn periodic(&mut self, sink: &mut Sink<E>) {
         self.peers.tick(sink);
+        // Frames read in this tick after a stall do not count: only from
+        // the next one.
+        let stalled = self.stalled(sink.now);
+        self.ticks += 1;
+        if stalled {
+            self.fresh_from_tick = self.ticks + 1;
+        }
+        self.last_tick = Some(sink.now);
+        self.fence_if_silent(sink);
         if let Some(started) = self.load.as_ref().map(|l| l.started()) {
             let ready = started || self.load_ready();
             let serving: Vec<VShardId> = self.debug_active().into_iter().map(|(_, v)| v).collect();
@@ -909,13 +956,13 @@ impl<E: NodeEngine> Node<E> {
     fn route(&self, req: &E::Request) -> Result<GroupId, CoreError> {
         let moved = || CoreError::Moved { epoch: self.routing.epoch() };
         let key = match E::route(req) {
+            Route::Invalid(why) => return Err(CoreError::Invalid(why.into())),
+            // Nothing is served before the helper's first map: it first
+            // drops the groups restored elsewhere (`Admin::DropGroup`).
+            _ if !self.routing.known() || self.fenced => return Err(CoreError::NotReady),
             Route::Key(key) => key,
             Route::Group(group) => return if self.groups.contains_key(&group) { Ok(group) } else { Err(moved()) },
-            Route::Invalid(why) => return Err(CoreError::Invalid(why.into())),
         };
-        if !self.routing.known() {
-            return Err(CoreError::NotReady);
-        }
         // A key whose home moved away is refused by its group (`WrongDc`).
         match self.routing.group_of(key.vshard()) {
             Some(g) if self.groups.contains_key(&g) => Ok(g),
@@ -976,6 +1023,11 @@ impl<E: NodeEngine> Node<E> {
     fn peer_msg(&mut self, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
         match msg {
             PeerMsg::Hello { .. } => {}
+            // Fenced: no delivery is taken (the source sends it again), and
+            // no stream or drain message is acted on.
+            PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
+            PeerMsg::Ack { .. } | PeerMsg::NotHere { .. } | PeerMsg::Resume { .. } | PeerMsg::Paused { .. } | PeerMsg::DrainQuery { .. } | PeerMsg::Drained { .. }
+                if self.fenced => {}
             PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => {
                 // Streams go group to group: the destination
@@ -1041,6 +1093,9 @@ impl<E: NodeEngine> Node<E> {
 
     fn control_frame(&mut self, frame: &[u8], sink: &mut Sink<E>) -> bool {
         let Ok(msg) = from_bytes::<ToEngine>(frame) else { return false };
+        if self.helper_frame_counts(sink.now) {
+            self.helper_heard = sink.now;
+        }
         self.control(msg, sink);
         true
     }
@@ -1074,7 +1129,11 @@ impl<E: NodeEngine> Node<E> {
                     return;
                 }
                 self.map_changed(dc, epoch);
+                if dc == self.cfg.dc && self.fenced {
+                    self.end_fence(sink);
+                }
             }
+            ToEngine::KeepAlive { silence_ms } => self.helper_silence_ms = silence_ms,
             ToEngine::MapChanges { dc, epoch, entries } => {
                 if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
                     warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
@@ -1112,11 +1171,14 @@ impl<E: NodeEngine> Node<E> {
         let log = self.log.clone();
         match &admin {
             Admin::CreateGroup { group, voters, learners } => {
-                if self.groups.contains_key(group) {
-                    sink.admin_done(admin.clone(), Ok(()));
+                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), true) {
+                    sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
                 let (id, conf) = (*group, conf_state(voters, learners));
+                if self.start_again(id, &conf, None, &admin, sink) {
+                    return;
+                }
                 let (env, groups) = self.env();
                 let g = Group::create(id, conf, admin, &env, seed, log, sink);
                 groups.insert(id, g);
@@ -1131,6 +1193,25 @@ impl<E: NodeEngine> Node<E> {
                 let g = Group::join(id, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
+            Admin::RestoreGroup { group, index, .. } => {
+                if self.cfg.voters != Voters::ONE {
+                    sink.admin_done(admin.clone(), Err("only a 1-voter group is restored (voters = 1)".into()));
+                    return;
+                }
+                let (id, index, conf) = (*group, *index, conf_state(&[self.cfg.node], &[]));
+                if self.start_again(id, &conf, Some(index), &admin, sink) {
+                    return;
+                }
+                let (env, groups) = self.env();
+                let g = Group::restore(id, index, admin, &env, seed, log, sink);
+                groups.insert(id, g);
+            }
+            Admin::DropGroup { group, to } => {
+                // Every engine hands its streams with the restored group
+                // to the new one (`Leader::retargets`).
+                self.routing.set_restored(*group, *to);
+                self.drop_group(*group, admin.clone(), sink)
+            }
             other => {
                 let id = admin_group(other);
                 self.dirty.insert(id);
@@ -1143,7 +1224,114 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
+    /// The self-fence of a 1-voter engine: its helper sent nothing for more
+    /// than the silence its keep-alives allow. Then the helper may be gone
+    /// from etcd and this engine's groups restored elsewhere (the planner
+    /// waits at least twice that long, see `docs/DESIGN.md`): it serves,
+    /// proposes and uploads nothing, and closes the helper's connection, so
+    /// only a new one (which drops restored groups before its map) ends
+    /// the fence. Engines of 3-voter groups never fence.
+    fn fence_if_silent(&mut self, sink: &mut Sink<E>) {
+        let silent_ms = sink.now.since(self.helper_heard) / 1_000_000;
+        if self.cfg.voters != Voters::ONE || self.fenced || self.helper_silence_ms == 0 || silent_ms <= self.helper_silence_ms {
+            return;
+        }
+        warn!(self.log, "helper silent: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
+        self.fenced = true;
+        if let Some(conn) = self.conns.control() {
+            self.close(conn, sink);
+        }
+    }
+
+    /// Whether the engine's loop stalled: more than half the allowed
+    /// silence (R/4) since its last tick. A helper frame read then may have
+    /// waited in the socket all that time.
+    fn stalled(&self, now: Mono) -> bool {
+        let gap_ms = self.last_tick.map_or(0, |t| now.since(t) / 1_000_000);
+        self.helper_silence_ms > 0 && gap_ms > self.helper_silence_ms / 2
+    }
+
+    /// Whether a helper frame read now shows the helper alive for the
+    /// self-fence: not in a stalled wake-up, nor before the first normal
+    /// tick after one.
+    fn helper_frame_counts(&self, now: Mono) -> bool {
+        !self.stalled(now) && self.ticks >= self.fresh_from_tick
+    }
+
+    /// A fresh map of this DC ended the fence: serve again, and announce
+    /// the files held back.
+    fn end_fence(&mut self, sink: &mut Sink<E>) {
+        info!(self.log, "fence ended by a new map");
+        self.fenced = false;
+        self.dirty.insert_all();
+        for m in self.uploads.resend() {
+            self.send_helper(m, sink);
+        }
+    }
+
+    /// A create or restore of group `id`, which is here already: done, or
+    /// run again on a 1-voter member whose first write never landed
+    /// (`Group::awaits_start`). False if the group is not here.
+    fn start_again(&mut self, id: GroupId, conf: &ConfState, index: Option<LogIndex>, admin: &Admin, sink: &mut Sink<E>) -> bool {
+        match self.groups.get(&id).map(Group::awaits_start) {
+            None => false,
+            Some(false) => {
+                sink.admin_done(admin.clone(), Ok(()));
+                true
+            }
+            Some(true) => {
+                self.dirty.insert(id);
+                let (mut env, groups) = self.env();
+                if let Some(g) = groups.get_mut(&id) {
+                    g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
+                }
+                true
+            }
+        }
+    }
+
+    /// `Admin::DropGroup`: stop the member at once, then create the
+    /// marker `log/<group>.dropped`, which keeps every later start from
+    /// starting the group (its files stay, for an operator), and sync it
+    /// into the directory. Once durable the step is done and the process
+    /// exits, which closes the group's files; its supervisor starts it
+    /// again without the group.
+    fn drop_group(&mut self, group: GroupId, admin: Admin, sink: &mut Sink<E>) {
+        if self.groups.remove(&group).is_none() {
+            sink.admin_done(admin, Ok(()));
+            return;
+        }
+        warn!(self.log, "group restored on another engine: dropped here"; "group" => group.0);
+        let token = sink.token(tag::META, GroupId(0));
+        sink.out.push(Output::Open { token, path: dropped_marker(group), create: true });
+        self.drops.insert(token.seq, (admin, DropStep::Creating));
+    }
+
+    /// A step of a dropped group's marker finished.
+    fn drop_step_done(&mut self, seq: u64, result: Result<(), IoError>, sink: &mut Sink<E>) {
+        let Some((admin, step)) = self.drops.remove(&seq) else { return };
+        if let Err(e) = result {
+            sink.fail(format!("marking a restored group dropped: {e:?}"));
+            return;
+        }
+        match step {
+            DropStep::Creating => {
+                let token = sink.token(tag::META, GroupId(0));
+                sink.out.push(Output::SyncDir { token, path: "log".into() });
+                self.drops.insert(token.seq, (admin, DropStep::Syncing));
+            }
+            DropStep::Syncing => {
+                sink.admin_done(admin, Ok(()));
+                sink.fail("a group restored on another engine was dropped: restarting to close its files".into());
+            }
+        }
+    }
+
     fn send_helper(&mut self, msg: FromEngine, sink: &mut Sink<E>) {
+        // Fenced: uploads stay tracked, sent when the fence ends.
+        if self.fenced && matches!(msg, FromEngine::Upload { .. }) {
+            return;
+        }
         match self.conns.control() {
             Some(conn) => sink.send_with(conn, |out| {
                 framing::frame_value(&msg, out);
@@ -1473,11 +1661,29 @@ impl<E: NodeEngine> Machine for Node<E> {
     }
 }
 
+/// Where an `Admin::DropGroup` is.
+enum DropStep {
+    /// Its marker is being created.
+    Creating,
+    /// The log directory is being synced.
+    Syncing,
+}
+
+/// The marker of a group dropped from this engine: `log/<group>.dropped`.
+fn dropped_marker(group: GroupId) -> String {
+    format!("log/{}{DROPPED}", group.0)
+}
+
+/// The suffix of a dropped group's marker in `log/`.
+const DROPPED: &str = ".dropped";
+
 /// The group an admin step is about.
 fn admin_group(admin: &Admin) -> GroupId {
     match admin {
         Admin::CreateGroup { group, .. }
         | Admin::JoinGroup { group }
+        | Admin::RestoreGroup { group, .. }
+        | Admin::DropGroup { group, .. }
         | Admin::ChangeMembers { group, .. }
         | Admin::TransferLeader { group, .. }
         | Admin::Freeze { group, .. }
@@ -1528,6 +1734,7 @@ mod tests {
             control_addr: "127.0.0.1:2".into(),
             sync_on_commit: true,
             periodic_sync_ms: 10,
+            voters: Default::default(),
             boot_id: 1,
             memory_mib: 1024,
             tune: Tune::default(),
@@ -2258,6 +2465,22 @@ mod tests {
     // ----- periodic syncfs --------------------------
 
     /// A started periodic-mode engine; `nop` is an input that steps it.
+    /// Only 1-voter engines fence themselves, and only past the silence
+    /// their helper's keep-alive allows.
+    #[test]
+    fn only_lone_voter_engines_fence_themselves_past_the_bound() {
+        for voters in [Voters::THREE, Voters::ONE] {
+            let mut n = Node::new(EngineConfig { voters, ..config(1) }, 1);
+            run(&mut n, Input::Start);
+            n.control(ToEngine::KeepAlive { silence_ms: 1_000 }, &mut sink());
+            let at = |ms| Sink::new(Mono(0).plus_ms(ms), 0, 1_000_000);
+            n.fence_if_silent(&mut at(1_000));
+            assert!(!n.fenced, "{voters:?}: at the bound");
+            n.fence_if_silent(&mut at(1_001));
+            assert_eq!(n.fenced, voters == Voters::ONE, "{voters:?}: past it");
+        }
+    }
+
     fn periodic_node() -> Node {
         let mut n = Node::new(EngineConfig { sync_on_commit: false, ..config(1) }, 1);
         run(&mut n, Input::Start);

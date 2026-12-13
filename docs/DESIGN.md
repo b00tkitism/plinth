@@ -10,8 +10,8 @@ guarantees. How to write the engine itself is in [ENGINES.md](ENGINES.md).
 | key | `Key { kind: u8, id: u64 }`. The core treats `kind` as opaque; the engine validates it. `KeyAt` is a key plus its home DC. |
 | unit | The engine's state for one key, stored by the core in the group's units map. |
 | vshard | A fixed partition of keys. There are 16,384 of them and the number never changes. |
-| group | A raft group of three members on three machines. It owns a set of vshards. |
-| leader, follower | The leader takes writes, serves reads and applies the log. The two followers store the log. |
+| group | A raft group of three members on three machines, or of one with `voters = 1`. It owns a set of vshards. |
+| leader, follower | The leader takes writes, serves reads and applies the log. The two followers (none with one voter) store the log. |
 | item | What one unit sends another through the outbox. |
 | stream | The ordered, numbered flow of items from one group to another. |
 | helper | A separate process next to each engine process that talks to etcd and S3. |
@@ -49,7 +49,8 @@ Each group runs raft through `raft-rs` 0.7 (its sans-IO `RawNode`, vendored
 with a few patches, one of which is the lost-tail guard below). Pre-vote and
 check-quorum are on. The heartbeat is 50 ms and the election timeout 300 ms,
 randomised up to twice that. A batch is committed once two of the three
-members hold it.
+members hold it (with one voter, once its own log write is done: see
+[One voter](#one-voter)).
 
 **Followers do not apply.** They store log entries and act only on
 configuration changes and trim records, reading just the tag byte of other
@@ -161,6 +162,212 @@ made them), and the stream epochs below keep every later entry exactly once.
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
 
+### One voter
+
+`voters` is a top-level setting in each engine's config, 1 or 3 (the
+default), and the helper's `[planner]` section has the same setting for the
+groups it creates. Any other value is refused when the config loads. It is
+one value per cluster: an engine refuses to create a group of another size,
+refuses a member change that would leave its size (a 3-voter group may pass
+through 2 or 4 voters, never 1), and stops with the reason if its log holds a
+group written under the other value. A planner whose setting differs from
+the groups recorded in etcd creates none.
+
+With 1, a group is one voter and no learners: no replication, for dev boxes,
+small installs and data that can be rebuilt. raft runs unchanged, as a single
+voter is its own quorum:
+
+- The voter elects itself at its first election timeout and commits a batch
+  once its own log write is persisted (synced with `sync_on_commit`, written
+  without).
+- The read lease holds as with three: each renewal round ends at once,
+  check-quorum never steps the voter down, and no other member can be
+  elected, as there is none.
+- After a reboot in the periodic mode the lost-tail guard is armed as usual,
+  but the voter is every voter, so its own vote wins its first election. It
+  leads at once and counts that in `GroupStatus::tail_unguarded`, at every
+  such reboot, whether or not anything was lost.
+- The voter cannot be replaced by a member change (it leads and must stay a
+  voter). To take data off an engine, move its vshards to a group on another
+  one; moves between 1-voter groups work as with three.
+- There are no learners: a learner could hold entries the voter lost to a
+  power loss, and raft cannot take back entries a member has committed.
+- The planner gives each new group one voter, the engine with the fewest
+  voter slots.
+- While its engine is down, the group serves nothing, until it is
+  restored on another engine (below).
+
+What can be lost, and to what:
+
+| | `sync_on_commit = true` | `sync_on_commit = false` |
+|---|---|---|
+| Process crash | nothing | nothing (it is in the page cache) |
+| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk); counted in `tail_unguarded` |
+| Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) | the same |
+
+A lost sync window loses whatever its entries did, core commands included.
+Outbox items they sent may already be applied at their destinations, and
+stay applied. The group numbers its next items on those streams again from
+where its log ends, under a new stream epoch, so each destination rebases
+and applies them once (the outbox, "Epochs").
+
+### Restore
+
+A 1-voter group whose engine is gone is restored on another engine as a
+new group, from its newest snapshot in S3. The planner's detector finds it
+due once its voter's helper has been missing from etcd for `[planner]
+restore_after_ms` (30 s; 0 turns restores off) and the map gives it a
+vshard. The restore of G runs these steps, each repeatable from its record
+`restores/<G>` (the claim, and once done the alarm with a log line and a
+count in the planner):
+
+1. **Claim.** Create the record (the new group G2, its engine with the
+   fewest voter slots, G's voter) and G2's etcd record with no members, in
+   one transaction: the id is G2's alone, at the first one free, and
+   nothing else uses G2 yet. Restores of one round each count the groups
+   placed before them.
+2. **Base.** That engine's helper merges G's chain in S3 up to its newest
+   snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
+   the same records under a header naming G2 and G) and copies G's side
+   part at S under G2. The restored base's header names G so G2 accepts
+   that side part; G2's own later files name only G2. With no snapshot in
+   S3 the restore stops here and G is untouched.
+3. **Fence.** G's etcd record loses its members and names G2, and G2's
+   gets its engine as voter. Engines stop routing deliveries to G. If G's
+   old voter returns, its helper sends `DropGroup` for G before anything
+   else, and an engine serves no request before its helper's first map,
+   which the helper sends only once its view is loaded from etcd (the view
+   names the helper's own registration). So the old member never serves
+   again. Its engine then stops G, writes the marker `log/<G>.dropped`
+   (G's files stay, for an operator) and exits to close G's files, and
+   later starts never start G. The helper also passes on no upload of G.
+   A voter seen again before the fence ends the restore. When G is due
+   again, a claim that stored nothing is renewed (its time and voter, and
+   a gone engine replaced); one with a base is replaced by a new claim, so
+   the base is G's newest snapshot. The new claim names the old one's G2:
+   with its own base it deletes that G2's base and side part from S3 and
+   releases its id (removes its member-less record).
+   After the fence the new group's engine stays the record's: if it is
+   gone, the restore stops with the alarm `restore of group G as group G2
+   is stuck` each round (two engines must never start G2). The operator
+   brings that engine back, and the restore goes on. If it is lost for
+   good: check that it never started G2 (no `RestoreGroup` answered in its
+   log, or its disk is gone), then set the engine in both records with
+   etcdctl, `restores/<G>` (`node=M`) and G2's group record (`voters=M`),
+   M an engine with a helper. The next round starts G2 on M from its base
+   in S3.
+4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
+   snapshot marker at S and a commit there, as a learner's log holds
+   after the leader sent it a snapshot. The leader then fetches G2's base
+   at S. A crash before that write landed leaves an empty log. A 1-voter
+   member with an empty log waits for its create or restore step again.
+5. **Map.** Each vshard of G goes from `(G, e)` to `(G2, e+1)` by
+   compare-and-swap, the commit point a move uses. G2 then serves it from
+   `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
+   after S is not in the snapshot: it is left unserved and named in the
+   alarm.
+
+**Self-fence.** The detector sees a helper's registration missing, not
+its engine: a live engine whose helper died, hung or lost etcd would keep
+serving G on its old map while G2 is restored. So a 1-voter engine fences
+itself. Its helper's link sends `KeepAlive { silence_ms }` every second,
+but only while its registration was renewed within `restore_after_ms` / 4
+(R/4); `silence_ms` is R/2. An engine that heard nothing from its helper
+for more than `silence_ms` (checked every engine tick) serves nothing
+(`NotReady`, for every request), proposes nothing (no leader timers, no
+deliveries taken), uploads nothing (kept for later) and closes the
+helper's connection. Only a new connection's map ends the fence, and that
+connection drops restored groups first. The bound: the registration lease
+lives at least until its last renewal began (time c), so the detector
+sees it missing from c at the earliest and restores from c + R. The last
+keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
+tick. R/4 is left for clock drift between the machines, the keep-alive
+period and local delays. A keep-alive may also wait in the socket while
+the engine itself is stalled: so a helper frame counts only if the
+engine's own loop gap (monotonic, from its last tick to now) is at most
+R/4, and not before the next normal tick after a larger gap. A stalled
+engine thus stays fenced, or fences, until a keep-alive arrives in a
+later normal tick. The helper refuses `restore_after_ms` below
+20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
+3-voter groups never fence.
+
+Units' warm and cold references name the group that wrote the file
+(`WarmRef::group`, `FileId::group`), so G2 reads G's segments and block
+files from S3, as a moved key reads its old group's. S3 keeps them: only a
+group's own helper deletes its objects, and uploads never replace one.
+
+What is lost: G's writes after S, and the outbox items they made. Items
+G acknowledged after S are lost with them (G applied them after S).
+Everything else on G's streams is handed to G2, below.
+
+**Stream handover.** Every stream of G, in either direction, becomes the
+same stream of G2: its sequences, marks and entries stay, so nothing is
+numbered again and nothing G did not acknowledge is dropped.
+
+- *G2's own streams.* A restored state names G where it names itself:
+  outbox streams from G, inbound streams to G. Once loaded
+  (`restore_finish`), G2 renames them, at both ends for its stream to
+  itself (`Outbox::adopt`), with held entries, pending positions and
+  marks. Its outbox streams start the restore epoch 1, each with its last
+  sequence as the base. A destination D renamed its inbound stream from G
+  (below) and restarted it at epoch 0, so it rebases into epoch 1: its
+  mark goes down to the base if above it. Entries G sent after S that D
+  applied stay applied, the kept ones it applied are taken as duplicates
+  and the rest apply once. The sequences up to the base are those of G's
+  state at S on both sides. G2's inbound streams keep their marks and
+  their sources' epochs: G2 is G after losing what came after S, the case
+  a destination's lost window already covers (`Raise`). G2's leaders
+  start epochs at their terms as usual, above 1 (or at 1, which changes
+  nothing). Loading the same base again does the same.
+- *Every other group.* G's etcd record names G2 from the fence on, and
+  for good. Each helper sends every engine `DropGroup { G, to: G2 }` on
+  every connection, before the map and before G2's voters (the fence
+  writes G's record first), and the engine notes it (`Routing::restored`).
+  A leader whose state names G proposes `StreamEpoch::Retarget { G, G2 }`
+  as soon as it learns of it, behind everything it proposed before
+  (entries made for G go to G's stream first and are renamed with it).
+  Until the retarget applied, entries it makes for G or G2 are held, their
+  group not filled in, and go out by the usual `Requeue` after: no entry
+  reaches a stream of either name before the rename (it proposes the
+  retarget again every second until it applied, in case raft dropped
+  it). Its apply renames every stream,
+  held entry, wait position, pending position and mark naming G. Outbox
+  entries keep their sequences and the leader sends them to G2 at once.
+  G2's adopted inbound stream holds G's mark at S: entries up to it are
+  duplicates (G applied them before S, even if the sender had not
+  recorded the acknowledgement yet), entries G acknowledged after S the
+  sender dropped, so G2 raises to the sender's mark (`Raise`), and the
+  rest, everything G did not acknowledge, apply once. An inbound stream
+  from G keeps its mark and restarts at epoch 0, for G2's epoch 1. Until
+  the map names G2, entries for G's vshards go to G2 already
+  (`Routing::dest_group`): a stream to G never opens again.
+- *What waits.* A 1-voter engine takes no frame from a group known as
+  restored (a late frame of G's old member would open a stream at 0), and
+  opens no inbound stream from a group whose voters it does not know yet,
+  or whose `Retarget` has not applied here: the source resends after its
+  timeout. A frame addressed to G finds no group G on any engine
+  (`NotHere`).
+
+The restore record gains no step: nothing waits for the handover. G2's
+streams are renamed by its own load, and every other group retargets
+itself, whenever it learns of G's record (an engine down for a week does
+it when it is back, before its first `ForgetStreams`). Spilled records
+keep the stream name they were written under: a read checks the DCs and
+sequences, and a restored group reads its old group's segments from S3
+like any other group's.
+Group ids are never used twice (claims take a free id), so a retargeted
+stream never meets a stream of the same name. A restored group restored
+again chains (G to G2 to G3): entries go to the last one, and each
+retarget renames G straight to it.
+
+A sender that lost a sync window of its own after S numbers its entries
+again under a new epoch, and G may have acknowledged some of them before
+it died. G2's mark at S then counts entries of the old numbering, and G2
+is at an epoch older than the one G acknowledged: it rebases to the mark G
+acknowledged, which the sender keeps as that epoch's base (the outbox,
+"Epochs"), so every entry G did not acknowledge applies once at G2. The
+entries G acknowledged after S are lost with G's writes after S.
+
 ## The units map and snapshots
 
 The core keeps every unit of a group in one hash map. Nothing written or
@@ -187,7 +394,8 @@ whole each time. The unit records are the units changed since the previous
 snapshot. The header names the index the file covers and the index its changes
 start after (0 for a full base). A chain restores only if it starts with a base
 and each file follows the one before; restore and merge refuse any other
-chain, since a missing delta would silently drop units.
+chain, since a missing delta would silently drop units. A restored base
+(see [Restore](#restore)) also names the group it was made from.
 
 The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
 the open warm segment, so a snapshot point is always a segment boundary. The
@@ -315,16 +523,19 @@ for duplicates. So in periodic mode each new leader starts a source epoch (its
 term, `StreamEpoch::Start`) in front of the first batch raft takes from it,
 before anything it sequences. Each stream records its last sequence as the
 epoch's base (a stream made later starts at base 0) and keeps the bases of the
-epochs its destination has not acknowledged (at most 64). Frames carry the
+epochs its destination has not acknowledged (at most 64), behind the epoch it
+last acknowledged, with the acknowledged mark as that epoch's base. Frames carry the
 epoch and those bases; acknowledgements and resumes carry the destination's
 epoch, and the source takes only those of its current epoch. A destination
 takes entries of only the epoch its stream rebased into: a frame of an older
 one is dropped, and one of a newer one makes it propose `StreamEpoch::Rebase`
 first, which lowers the mark to the base of the first epoch after its own if
-the mark is above it, drops bounced entries above the new mark and asks the
-source to resume there. Without a loss the mark is never above the base, so
-nothing changes; after one, the renumbered entries apply once, and the lost
-ones applied before stay applied. Sync-on-commit mode starts no epochs.
+the mark is above it (with no epoch kept, to the source's recorded mark: the
+destination acknowledged the source's current epoch), drops bounced entries
+above the new mark and asks the source to resume there. Without a loss the
+mark is never above the base, so nothing changes; after one, the renumbered
+entries apply once, and the lost ones applied before stay applied.
+Sync-on-commit mode starts no epochs.
 
 A destination can lose its window too, after the source recorded its
 acknowledgement and dropped the entries. Its mark is then below the
@@ -334,6 +545,16 @@ It proposes `StreamEpoch::Raise` to that mark before taking anything, then
 asks the source to resume there. The entries up to the source's mark were
 applied in the lost window and went with it (the source cannot send them
 again); entries the source had not yet dropped are sent again and apply once.
+
+A destination that lost a window may also be back at an epoch older than
+the one it acknowledged, its mark counting the old numbering. It then
+rebases to the acknowledged mark, kept as that epoch's base (or carried as
+the recorded mark while that epoch is the source's current one), and
+raises to the recorded mark. That is exact: the destination's mark only
+ever went down to bases after its old epoch, so the acknowledged mark is at
+least the old mark or the point where the old and the new numbering part;
+entries above it are new to the destination, and the source holds every
+one it did not drop. A restored group is such a destination (below).
 
 **Bounces.** A destination consumes a sequence without applying it when the
 key is not served there, its unit is frozen, or the entry was prepared while
@@ -434,6 +655,10 @@ nth time a point is reached, right after its effect lands and before anyone
 learns of it. A durable disk operation that no point names fails the registry
 test. The engine has no hook for this, so a crash point costs nothing outside
 the simulator.
+The restore's own steps are tested at their crash points in the engine
+tests: a `RestoreGroup` crashed before or after its log's first write, and a
+`DropGroup` crashed after its marker, each finish when started and asked
+again.
 
 **Fuzzing.** Every decoder that reads bytes from disk or the network has a
 cargo-fuzz target: log records and file names, client and peer framing,

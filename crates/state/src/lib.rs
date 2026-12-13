@@ -547,6 +547,18 @@ impl<E: ShellEngine> State<E> {
         self.out_stream(stream).map_or_else(Vec::new, |s| s.epochs.clone())
     }
 
+    /// True if a stream, held entry or position of this group names group
+    /// `g`: a `StreamEpoch::Retarget` from it would change something.
+    /// O(the group's streams and held keys).
+    pub fn names_group(&self, g: GroupId) -> bool {
+        self.sh.outbox.streams.names(g)
+    }
+
+    /// True if inbound stream `stream` is known here.
+    pub fn has_inbound(&self, stream: StreamKey) -> bool {
+        self.sh.outbox.streams.inbound.contains_key(&stream)
+    }
+
     /// The source epoch inbound `stream` rebased into (0: none).
     pub fn inbound_epoch(&self, stream: StreamKey) -> u64 {
         self.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.epoch)
@@ -566,7 +578,10 @@ impl<E: ShellEngine> State<E> {
         let from = from.max(StreamSeq(s.applied.0.saturating_add(1)));
         let r = s.spilled.get(s.spilled.partition_point(|r| r.last < from))?;
         let (key, entries) = warm::outbox_from_frame::<E>(bytes).ok()?;
-        let matches = key == stream
+        // A stream renamed by a restore (`Streams::rename`) keeps the
+        // records it spilled under its old name: its DCs are the same.
+        let matches = key.src_dc == stream.src_dc
+            && key.dst_dc == stream.dst_dc
             && entries.first().map(|e| e.seq) == Some(r.first)
             && entries.last().map(|e| e.seq) == Some(r.last)
             && entries.windows(2).all(|w| w[1].seq.0 == w[0].seq.0.wrapping_add(1));
@@ -1072,6 +1087,14 @@ pub mod snapfile {
     /// key (a leadership's first snapshot) replaces the files before it.
     pub fn merge(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out: &mut dyn Write) -> std::io::Result<()> {
         crate::snapshot::merge_files(base, deltas, out)
+    }
+
+    /// A whole state of some group as the base of group `to`, the 1-voter
+    /// group restored from that group's chain (`Admin::RestoreGroup`). Its
+    /// header also names the group whose side part goes with it; a delta
+    /// is refused.
+    pub fn regroup(base: &mut dyn Read, to: plinth_core::GroupId, out: &mut dyn Write) -> std::io::Result<()> {
+        crate::snapshot::regroup_file(base, to, out)
     }
 
     /// Check a snapshot file's structure and checksums without loading it.

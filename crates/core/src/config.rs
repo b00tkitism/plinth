@@ -34,6 +34,11 @@ pub struct EngineConfig {
     /// Used only when `sync_on_commit` is false.
     #[serde(default = "default_periodic_sync_ms")]
     pub periodic_sync_ms: u64,
+    /// Voters per raft group, 1 or 3 (default). One value per cluster: the
+    /// engine refuses a group of another size. What 1 voter may lose is in
+    /// docs/DESIGN.md.
+    #[serde(default)]
+    pub voters: Voters,
     // CONTRACT: added (periodic sync).
     /// This machine boot, set by the runtime from
     /// `/proc/sys/kernel/random/boot_id` (not read from the file). A log
@@ -50,6 +55,49 @@ pub struct EngineConfig {
     /// In-process load mode (benchmarks only); absent = normal engine.
     #[serde(default)]
     pub load: Option<LoadConfig>,
+}
+
+/// Voters of every raft group in a cluster: 3 (the default), or 1 for no
+/// replication (dev boxes, small installs, data that can be rebuilt). No
+/// other value loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct Voters(u8);
+
+impl Voters {
+    /// No replication: the lone voter is its own quorum.
+    pub const ONE: Voters = Voters(1);
+    /// Three replicas, committed on two.
+    pub const THREE: Voters = Voters(3);
+
+    /// The count.
+    pub fn get(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+impl Default for Voters {
+    fn default() -> Self {
+        Self::THREE
+    }
+}
+
+impl TryFrom<u64> for Voters {
+    type Error = String;
+
+    fn try_from(n: u64) -> Result<Self, String> {
+        match n {
+            1 => Ok(Self::ONE),
+            3 => Ok(Self::THREE),
+            _ => Err(format!("voters = {n} is not supported: a group has 1 or 3 voters")),
+        }
+    }
+}
+
+impl From<Voters> for u64 {
+    fn from(v: Voters) -> u64 {
+        u64::from(v.0)
+    }
 }
 
 /// In-process load mode: the engine feeds requests into itself as a local

@@ -16,7 +16,8 @@ id_type!(
     NodeId, u64
 );
 id_type!(
-    /// One replicated log (3 voters in the home DC, plus learners).
+    /// One replicated log (3 voters in the home DC, plus learners; or a
+    /// lone voter with `voters = 1`).
     GroupId, u32
 );
 id_type!(

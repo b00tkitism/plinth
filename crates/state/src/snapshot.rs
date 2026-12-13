@@ -23,6 +23,10 @@
 //! Restoring a base and then each delta in order gives the same state as
 //! restoring the merged base.
 //!
+//! A restored base (`regroup_file`) is a base of the 1-voter group restored
+//! from another group's chain: its header names the new group and also the
+//! old one, since the side part at its index is the old group's file.
+//!
 //! Copy-on-write: `snapshot_begin` takes the dirty set; keys changed before
 //! `snapshot_next` reaches them are encoded as they were (see `store`), so a
 //! snapshot is exactly the state as of `snapshot_begin`, written in slices
@@ -53,6 +57,9 @@ const SNAP_VERSION: u8 = 15;
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
 const KIND_BASE: u8 = 1;
+/// Written by `regroup_file`: every key, of a group restored from another
+/// group's chain; the header ends with that group.
+const KIND_RESTORED: u8 = 2;
 
 // ----- record payloads -------------------------------------------------------
 
@@ -115,12 +122,28 @@ fn header_record(kind: u8, group: GroupId, since: LogIndex, index: LogIndex) -> 
     out
 }
 
+/// The header of a whole state `h` describes, `KIND_RESTORED` if it names
+/// the group it was restored from.
+fn base_header_record(h: Header) -> Vec<u8> {
+    match h.from {
+        None => header_record(KIND_BASE, h.group, LogIndex(0), h.index),
+        Some(from) => {
+            let mut out = header_record(KIND_RESTORED, h.group, LogIndex(0), h.index);
+            put_u32(&mut out, from.0);
+            out
+        }
+    }
+}
+
 /// What a header names: the group, and the file's changes `(since, index]`.
 #[derive(Clone, Copy)]
 struct Header {
     group: GroupId,
     since: LogIndex,
     index: LogIndex,
+    /// A restored base: the group whose chain it was made from (it wrote
+    /// the side part at `index`).
+    from: Option<GroupId>,
 }
 
 /// Refuse a file that would not continue a chain covering every change:
@@ -147,10 +170,16 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
         return Err(DecodeError::Version(version));
     }
     let kind = d.u8()?;
-    if kind != KIND_DELTA && kind != KIND_BASE {
+    if kind != KIND_DELTA && kind != KIND_BASE && kind != KIND_RESTORED {
         return Err(DecodeError::BadTag { what: "snapshot kind", tag: kind });
     }
-    let h = Header { group: GroupId(d.u32()?), since: get_index(d)?, index: get_index(d)? };
+    let mut h = Header { group: GroupId(d.u32()?), since: get_index(d)?, index: get_index(d)?, from: None };
+    if kind == KIND_RESTORED {
+        h.from = Some(GroupId(d.u32()?));
+        if h.since != LogIndex(0) {
+            return Err(DecodeError::Invalid("a restored base must hold every key"));
+        }
+    }
     if h.since > h.index {
         return Err(DecodeError::Invalid("snapshot starts after its index"));
     }
@@ -182,6 +211,9 @@ pub struct RestoreRun {
     pub last_end: Option<LogIndex>,
     /// A side part was fed (it comes last, once).
     pub side_seen: bool,
+    /// The group the last file read was restored from: the side part
+    /// after it is that group's.
+    pub side_from: Option<GroupId>,
 }
 
 impl<E: ShellEngine> State<E> {
@@ -300,7 +332,8 @@ impl<E: ShellEngine> State<E> {
                     return Err(DecodeError::Invalid("side part out of place"));
                 }
                 let (group, index) = E::side_header(d)?;
-                if group != self.sh.group || Some(index) != r.last_end {
+                let ours = group == self.sh.group || Some(group) == r.side_from;
+                if !ours || Some(index) != r.last_end {
                     return Err(DecodeError::Invalid("side part of another snapshot"));
                 }
                 r.in_file = true;
@@ -360,6 +393,7 @@ impl<E: ShellEngine> State<E> {
                     self.sh.restore.in_file = true;
                     self.sh.restore.index = h.index;
                     self.sh.restore.count = 0;
+                    self.sh.restore.side_from = h.from;
                 }
                 REC_GLOBAL => self.decode_global(&mut d)?,
                 REC_KEY => {
@@ -396,6 +430,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.applied = index;
         self.eng.restored(&mut self.sh);
+        self.sh.outbox.adopt();
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
         self.sh.meta_bytes = self.sh.vshards.values().map(VShard::fixed_ram).sum::<usize>();
         self.sh.units.cold.restored();
@@ -477,6 +512,7 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
     let mut group = None;
     let mut global = Vec::new();
     let mut index = LogIndex(0);
+    let mut from = None;
     // The last file holding every key: the files before it are not read
     // (it has no tombstone for a key removed after them).
     let mut start = 0;
@@ -493,6 +529,7 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
         }
         group = Some(h.group);
         index = h.index;
+        from = h.from;
         global = glob;
         let mut src = Src { index: h.index, seen: 0, last: None, head: None };
         advance(r, &mut src)?;
@@ -503,7 +540,8 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
     }
     let group = group.ok_or_else(|| invalid("no snapshot"))?;
     let mut buf = Vec::new();
-    put_record(&mut buf, &header_record(KIND_BASE, group, LogIndex(0), index));
+    // The side part at `index` is the last file's writer's.
+    put_record(&mut buf, &base_header_record(Header { group, since: LogIndex(0), index, from }));
     put_record(&mut buf, &global);
     out.write_all(&buf)?;
     let mut count = 0u64;
@@ -542,6 +580,37 @@ fn pick<'a>(deltas: &'a mut [&mut dyn Read], i: usize) -> std::io::Result<&'a mu
 }
 
 /// Check structure and checksums of one snapshot file (`snapfile::verify`).
+/// `base` (a whole state of some group G) as the base of group `to`, the
+/// 1-voter group restored from G's chain: the same records under a header
+/// naming `to` and G (or the group G itself was restored from, if G has
+/// written no snapshot since: the side part at that index is still that
+/// group's). Refused for a delta. Checks every record on the way.
+pub(crate) fn regroup_file(base: &mut dyn Read, to: GroupId, out: &mut dyn Write) -> std::io::Result<()> {
+    let (h, global) = read_head(base)?;
+    if h.since != LogIndex(0) {
+        return Err(invalid("only a whole state can be restored under another group"));
+    }
+    let from = h.from.unwrap_or(h.group);
+    let mut buf = Vec::new();
+    put_record(&mut buf, &base_header_record(Header { group: to, since: LogIndex(0), index: h.index, from: Some(from) }));
+    put_record(&mut buf, &global);
+    out.write_all(&buf)?;
+    let mut src = Src { index: h.index, seen: 0, last: None, head: None };
+    loop {
+        advance(base, &mut src)?;
+        buf.clear();
+        match src.head.take() {
+            Some((_, rec)) => put_record(&mut buf, &rec),
+            None => {
+                put_record(&mut buf, &end_record(h.index, src.seen));
+                out.write_all(&buf)?;
+                return Ok(());
+            }
+        }
+        out.write_all(&buf)?;
+    }
+}
+
 /// The index a snapshot file's changes start after (0: it holds every
 /// key), read from its checked header only.
 pub(crate) fn file_since(file: &mut dyn Read) -> std::io::Result<LogIndex> {
@@ -564,7 +633,7 @@ mod tests {
     use super::*;
 
     fn header(since: u64, index: u64) -> Header {
-        Header { group: GroupId(1), since: LogIndex(since), index: LogIndex(index) }
+        Header { group: GroupId(1), since: LogIndex(since), index: LogIndex(index), from: None }
     }
 
     #[test]

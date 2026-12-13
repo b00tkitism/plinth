@@ -446,6 +446,27 @@ impl<E: NodeEngine> World<E> {
         false
     }
 
+    /// Restart node `i` as a new process with `cfg` (a new `boot_id` is a
+    /// machine reboot): its files stay, as everything here is synced; its
+    /// connections, timers and queued inputs go, and the other ends of its
+    /// peer links see them close. Test connections to it are gone too:
+    /// open new ones.
+    pub fn restart(&mut self, i: usize, cfg: EngineConfig) {
+        let mine: Vec<(usize, u64)> = self.links.keys().filter(|(n, _)| *n == i).copied().collect();
+        for key in mine {
+            if let Some(End::Node(j, c)) = self.links.remove(&key) {
+                self.links.remove(&(j, c.0));
+                self.queue.push_back((j, Input::Closed { conn: c }));
+            }
+        }
+        self.queue.retain(|(n, _)| *n != i);
+        self.held.retain(|(n, _)| *n != i);
+        self.timers.retain(|_, (n, _)| *n != i);
+        self.disks[i].open.clear();
+        self.nodes[i] = Node::new(cfg, 2_000 + i as u64);
+        self.queue.push_back((i, Input::Start));
+    }
+
     /// Resume the paused node: it gets, in order, what was queued for it
     /// since, then everything held while it was paused.
     pub fn thaw(&mut self) {
@@ -499,6 +520,7 @@ pub fn config(node: u64) -> EngineConfig {
         control_addr: format!("h{}", node),
         sync_on_commit: true,
         periodic_sync_ms: 10,
+        voters: Default::default(),
         boot_id: 1,
         memory_mib: 1024,
         tune: Tune::default(),

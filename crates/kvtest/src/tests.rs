@@ -481,3 +481,261 @@ fn there_are_no_block_files() {
     let h = H::new();
     assert_eq!(Kv::warm_floor(&h.s), Some(LogIndex(h.s.sh.applied.0 + 1)));
 }
+
+/// The reply to a get of key `id` in `s`.
+fn read(s: &State, id: u64) -> KvReply {
+    match Kv::query(s, &KvRequest::Get { key: key(id) }) {
+        Queried::Reply(r) => r,
+        _ => panic!("a get answers at once"),
+    }
+}
+
+/// The whole state of `h` as one snapshot file, and its side part.
+fn whole_snapshot(h: &mut H) -> (Vec<u8>, Vec<u8>) {
+    h.s.snapshot_whole();
+    h.s.snapshot_begin().unwrap();
+    let mut file = Vec::new();
+    while let Some(chunk) = h.s.snapshot_next(1 << 20) {
+        file.extend_from_slice(&chunk);
+    }
+    Kv::side_begin(&mut h.s);
+    let side = Kv::side_next(&mut h.s, 1 << 20).unwrap();
+    (file, side)
+}
+
+/// A restored base (`snapfile::regroup`) loads into the new group with the
+/// old group's side part, and into no other group; merged with the new
+/// group's deltas it is a plain base of the new group. A delta cannot be
+/// restored under another group.
+#[test]
+fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 11, None);
+    h.put(2, 22, None);
+    let (base, side) = whole_snapshot(&mut h);
+    let index = h.s.applied();
+    let mut moved = Vec::new();
+    plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
+    plinth_state::snapfile::verify(&mut &moved[..]).unwrap();
+    let load = |group: GroupId, files: &[&[u8]], at: LogIndex| -> Result<State, String> {
+        let mut s = State::new(group, DC, &Tune::default());
+        for f in files {
+            s.restore_chunk(f).map_err(|e| format!("{e:?}"))?;
+        }
+        s.restore_finish(at)?;
+        Ok(s)
+    };
+    let s = load(NEW, &[&moved, &side], index).unwrap();
+    assert_eq!(read(&s, 2), value(1, 22, 100));
+    assert!(load(G, &[&moved, &side], index).is_err(), "a restored base is the new group's only");
+    assert!(load(NEW, &[&base], index).is_err(), "the old group's own file is still refused");
+    // Restoring a restored group again names the first side part's group.
+    let mut again = Vec::new();
+    plinth_state::snapfile::regroup(&mut &moved[..], GroupId(10), &mut again).unwrap();
+    assert!(load(GroupId(10), &[&again, &side], index).is_ok());
+    // The new group's next file is a delta of its own; merged, the base
+    // no longer names the old group (its side part is the new group's).
+    let mut h2 = H { s: load(NEW, &[&moved, &side], index).unwrap(), index: index.0 };
+    h2.put(3, 33, None);
+    h2.s.snapshot_begin().unwrap();
+    let mut delta = Vec::new();
+    while let Some(chunk) = h2.s.snapshot_next(1 << 20) {
+        delta.extend_from_slice(&chunk);
+    }
+    let mut merged = Vec::new();
+    plinth_state::snapfile::merge(&mut &moved[..], &mut [&mut &delta[..] as &mut dyn std::io::Read], &mut merged).unwrap();
+    let s = load(NEW, &[&merged], h2.s.applied()).unwrap();
+    assert_eq!((read(&s, 1), read(&s, 3)), (value(1, 11, 100), value(1, 33, 100)));
+    // Merged alone it still ends at the old group's part.
+    let mut alone = Vec::new();
+    plinth_state::snapfile::merge(&mut &moved[..], &mut [], &mut alone).unwrap();
+    assert!(load(NEW, &[&alone, &side], index).is_ok());
+    assert!(plinth_state::snapfile::regroup(&mut &delta[..], GroupId(10), &mut Vec::new()).is_err(), "a delta is refused");
+}
+
+// ----- stream handover (a restored 1-voter group) ---------------------------
+
+/// The stream from `src` to `dst` in this DC.
+fn sk(src: GroupId, dst: GroupId) -> StreamKey {
+    StreamKey { src_dc: DC, src_group: src, dst_dc: DC, dst_group: dst }
+}
+
+/// A debit of 1 from key 1 to key `to` in group `group`.
+fn debit(to: u64, group: GroupId) -> KvCmd {
+    KvCmd::Debit { from: key(1), to: KeyAt { key: key(to), dc: DC }, group: Some(group), amount: 1 }
+}
+
+/// An acknowledgement of `stream` up to `applied`, of source epoch `epoch`.
+fn ack(stream: StreamKey, applied: u64, epoch: u64) -> KvCmd {
+    KvCmd::Ack(DeliveryAck { stream, applied: StreamSeq(applied), epoch, bounced: Vec::new(), moved: Vec::new() })
+}
+
+fn retarget(from: GroupId, to: GroupId) -> KvCmd {
+    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from, to }))
+}
+
+/// `h`'s whole state restored as group `to` (`snapfile::regroup`, then
+/// loaded with the old group's side part).
+fn restored_as(h: &mut H, to: GroupId) -> H {
+    let (base, side) = whole_snapshot(h);
+    let index = h.s.applied();
+    let mut moved = Vec::new();
+    plinth_state::snapfile::regroup(&mut &base[..], to, &mut moved).unwrap();
+    let mut s = State::new(to, DC, &Tune::default());
+    s.restore_chunk(&moved).unwrap();
+    s.restore_chunk(&side).unwrap();
+    s.restore_finish(index).unwrap();
+    H { s, index: index.0 }
+}
+
+/// A group restored from another's snapshot takes that group's streams as
+/// its own (`Outbox::adopt`): its outbox streams, and its inbound streams,
+/// with their sequences, marks and entries, and the self stream at both
+/// ends. Its outbox streams start the restore epoch, their bases the last
+/// sequence kept, so destinations rebase into it; its inbound streams keep
+/// their sources' epochs. Nothing names the old group any more, and new
+/// entries continue the adopted streams in order.
+#[test]
+fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 1, None);
+    h.put(2, 1, None);
+    // Out to OTHER: three entries, the first acknowledged.
+    for _ in 0..3 {
+        h.one(debit(2, OTHER));
+    }
+    h.one(ack(sk(G, OTHER), 1, 0));
+    // In from OTHER: three credits applied, at OTHER's epoch 5.
+    h.one(rebase(5, None));
+    for seq in 1..=3 {
+        h.one(credit(seq, 2, 1));
+    }
+    // To itself: one entry, delivered here and not acknowledged yet.
+    h.put(3, 1, None);
+    h.one(debit(3, G));
+    h.one(D { stream: sk(G, G), ..d(1, 3, 1) }.cmd());
+    let r = restored_as(&mut h, NEW);
+    let o = &r.s.sh.outbox.streams;
+    let out: Vec<_> = o.out.keys().copied().collect();
+    assert!(out.contains(&sk(NEW, OTHER)) && out.contains(&sk(NEW, NEW)) && out.len() == 2, "{out:?}");
+    let s = &o.out[&sk(NEW, OTHER)];
+    assert_eq!((s.last, s.applied, s.entries.len(), s.epochs.clone()), (StreamSeq(3), StreamSeq(1), 2, vec![(1, StreamSeq(3))]));
+    assert_eq!(o.out[&sk(NEW, NEW)].epochs, vec![(1, StreamSeq(1))]);
+    assert_eq!(r.s.outbox_epoch(), 1, "the restore epoch");
+    assert_eq!((r.s.inbound_applied(sk(OTHER, NEW)), r.s.inbound_epoch(sk(OTHER, NEW))), (StreamSeq(3), 5), "the source's epoch stays");
+    assert_eq!((r.s.inbound_applied(sk(NEW, NEW)), r.s.inbound_epoch(sk(NEW, NEW))), (StreamSeq(1), 0), "its own epochs start anew");
+    assert!(!r.s.names_group(G), "nothing names the old group");
+    assert_eq!(r.s.pending_streams(), vec![sk(NEW, OTHER), sk(NEW, NEW)]);
+    // New entries continue the streams (the pending positions moved too).
+    let mut r = r;
+    let (_, fx) = r.one(debit(2, OTHER));
+    let (_, fx2) = r.one(debit(3, NEW));
+    assert_eq!((fx.outbox, fx2.outbox), (vec![(sk(NEW, OTHER), StreamSeq(4))], vec![(sk(NEW, NEW), StreamSeq(2))]));
+    // An acknowledgement of the restore epoch drains what was kept.
+    r.one(ack(sk(NEW, OTHER), 4, 1));
+    assert_eq!((r.s.outbox_acked(sk(NEW, OTHER)), r.s.outbox_bases(sk(NEW, OTHER))), (StreamSeq(4), vec![]));
+    // A delivery still addressed to the old group is refused.
+    let old = D { stream: sk(OTHER, G), ..d(4, 2, 1) }.cmd();
+    assert!(matches!(r.one(old).0, KvReply::Err(CoreError::Invalid(_))));
+    assert_eq!(r.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(3));
+}
+
+/// `StreamEpoch::Retarget`: every stream of a group with a restored group
+/// becomes the same stream with the new group. The outbox stream keeps its
+/// sequences, recorded mark, epochs and entries, and the leader is told to
+/// send them; the inbound stream keeps its mark and restarts at epoch 0;
+/// held entries, their wait positions and pending positions follow. A
+/// second retarget changes nothing, and one whose new name is taken is
+/// refused, changing nothing.
+#[test]
+fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 1, None);
+    h.put(2, 1, None);
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 7 })));
+    for _ in 0..4 {
+        h.one(debit(2, OTHER));
+    }
+    h.one(ack(sk(G, OTHER), 1, 7));
+    h.one(rebase(5, None));
+    for seq in 1..=3 {
+        h.one(credit(seq, 2, 1));
+    }
+    // An entry OTHER bounced, held for its key with OTHER as its group.
+    let bounced = vec![StreamEntry { seq: StreamSeq(2), key: key(2), item: KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 1 }, unblocks: false }];
+    h.one(KvCmd::Ack(DeliveryAck { stream: sk(G, OTHER), applied: StreamSeq(2), epoch: 7, bounced, moved: Vec::new() }));
+    // A later entry for that key waits behind it, for OTHER.
+    h.one(debit(2, OTHER));
+    assert!(h.s.names_group(OTHER));
+    let (r, fx) = h.one(retarget(OTHER, NEW));
+    assert_eq!(r, KvReply::Done { version: 0 });
+    assert_eq!(fx.outbox, vec![(sk(G, NEW), StreamSeq(4))], "the leader sends the kept entries");
+    assert!(!h.s.names_group(OTHER), "nothing names the restored group");
+    let o = &h.s.sh.outbox.streams;
+    let s = &o.out[&sk(G, NEW)];
+    assert_eq!((s.last, s.applied, s.entries.len()), (StreamSeq(4), StreamSeq(2), 2));
+    assert_eq!((h.s.inbound_applied(sk(NEW, G)), h.s.inbound_epoch(sk(NEW, G))), (StreamSeq(3), 0));
+    let held: Vec<_> = o.held.values().flat_map(|h| h.iter()).map(|e| e.group).collect();
+    assert_eq!(held, vec![None, Some(NEW)], "the bounced entry's group is the map's");
+    assert!(o.held.values().all(|h| h.wait.iter().all(|(k, _)| *k == sk(G, NEW))));
+    // The new group's frames: duplicates up to the kept mark, then a
+    // rebase into its epoch, then the next entry applies once.
+    let from_new = |seq| D { stream: sk(NEW, G), ..d(seq, 2, 1) }.cmd();
+    h.one(from_new(3));
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 3), "a duplicate is not applied");
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: sk(NEW, G), epoch: 1, base: Some(StreamSeq(3)) })));
+    h.one(from_new(4));
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 4));
+    // Again: nothing to change. Taken: refused, nothing changes.
+    let before = h.s.sh.outbox.streams.clone();
+    assert_eq!(h.one(retarget(OTHER, NEW)).0, KvReply::Done { version: 0 });
+    h.one(debit(5, GroupId(4)));
+    let before_taken = h.s.sh.outbox.streams.clone();
+    assert_ne!(before, before_taken);
+    assert!(matches!(h.one(retarget(GroupId(4), NEW)).0, KvReply::Err(CoreError::Invalid(_))));
+    assert_eq!(h.s.sh.outbox.streams, before_taken);
+}
+
+/// The handover end to end at the state level, with the sender's recorded
+/// mark behind the restored group's (the old group applied entries whose
+/// acknowledgement the sender had not recorded at the snapshot): the
+/// sender retargets and resends everything not acknowledged, the restored
+/// group takes the ones it holds as duplicates and applies the rest once.
+#[test]
+fn a_sender_behind_the_restored_mark_resends_and_each_entry_applies_once() {
+    const NEW: GroupId = GroupId(9);
+    // The sender (OTHER) and the old group (G), each with key 1.
+    let mut sender = H { s: State::new(OTHER, DC, &Tune::default()), index: 0 };
+    let vs = key(1).vshard();
+    sender.apply(vec![KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(vs), epoch: 1 }))]);
+    sender.s.set_map(MapEpoch(1), &[vs]);
+    sender.put(1, 1, None);
+    let mut old = H::new();
+    old.put(2, 1, None);
+    let mut sent = Vec::new();
+    for _ in 0..4 {
+        sent.extend(sender.one(debit(2, G)).1.outbox);
+    }
+    let entries = |s: &H, stream: StreamKey, from: u64| -> Vec<StreamEntry<KvItem>> {
+        match s.s.outbox_next(stream, StreamSeq(from), 10) {
+            plinth_state::OutboxNext::Entries(e) => e,
+            plinth_state::OutboxNext::Read(_) => panic!("nothing spilled"),
+        }
+    };
+    // The old group applies 1..=3, the sender records only 1.
+    for e in entries(&sender, sk(OTHER, G), 1).into_iter().take(3) {
+        old.one(KvCmd::Deliver { stream: sk(OTHER, G), seq: e.seq, key: e.key, item: e.item, unblocks: false, acked: StreamSeq(0), unresolved: false });
+    }
+    sender.one(ack(sk(OTHER, G), 1, 0));
+    let mut new = restored_as(&mut old, NEW);
+    // The sender learns of the restore and resends what is not acknowledged.
+    assert_eq!(sender.one(retarget(G, NEW)).1.outbox, vec![(sk(OTHER, NEW), StreamSeq(4))]);
+    for e in entries(&sender, sk(OTHER, NEW), 2) {
+        new.one(KvCmd::Deliver { stream: sk(OTHER, NEW), seq: e.seq, key: e.key, item: e.item, unblocks: false, acked: StreamSeq(1), unresolved: false });
+    }
+    assert_eq!(new.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(4));
+    assert_eq!(new.get(2), value(1, 1, INITIAL_BALANCE + 4), "each of the four once: {sent:?}");
+}

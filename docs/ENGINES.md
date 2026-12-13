@@ -35,7 +35,7 @@ request -> route, cost            (any node, O(1))
         -> admission
         -> LeaderEngine::prepare  (leader) -> Prepared::Command | Reply | NeedRead
         -> dest_keys, outbox_check
-        -> batch, raft, commit at 2 of 3
+        -> batch, raft, commit at 2 of 3 (1 of 1 with voters = 1)
         -> ShellEngine::apply_cmd (the state) -> reply, unit changes, outbox items
 ```
 
@@ -227,6 +227,9 @@ Implement `SimEngine` for a marker type. It supplies:
 engine, and the harness adds faults, crashes, power losses and vshard moves
 around your workload. The worked example is `crates/sim/src/kv.rs`, a
 test-only module that runs kvtest.
+`SimConfig::voters` runs it with one voter per group: there are no member
+changes then, and in the periodic sync mode the harness allows the loss of
+the last sync window when the voter loses power.
 
 Start `check` with the harness's own checks (`h.lost_commits` and
 `check_single_active`), then add the engine's invariants. kvtest's are:

@@ -16,13 +16,13 @@ use raft::eraftpb::{Message as RaftMessage, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The cluster harness with the test engine.
-type World = crate::testkit::World<Kv>;
-type Request = KvRequest;
+pub(crate) type World = crate::testkit::World<Kv>;
+pub(crate) type Request = KvRequest;
 /// The test engine's peer frames.
 type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
-type Reply = KvReply;
+pub(crate) type Reply = KvReply;
 /// The test engine's client frames.
-type ClientFrame = plinth_wire::ClientFrame<KvRequest, KvReply, ()>;
+pub(crate) type ClientFrame = plinth_wire::ClientFrame<KvRequest, KvReply, ()>;
 
 fn created_cluster() -> (World, Vec<u64>) {
     crate::testkit::created_cluster::<Kv>()
@@ -61,12 +61,12 @@ fn leased_cluster() -> (World, Vec<u64>, usize, u64, Key) {
 }
 
 /// A read of `key`.
-fn history(key: Key) -> Request {
+pub(crate) fn history(key: Key) -> Request {
     KvRequest::Get { key }
 }
 
 /// Send `request` as `id` and wait for its reply.
-fn ask(w: &mut World, client: u64, id: u64, request: Request) -> Reply {
+pub(crate) fn ask(w: &mut World, client: u64, id: u64, request: Request) -> Reply {
     w.send_test(client, &to_bytes(&ClientFrame::Request { id, request }));
     let mut got = None;
     assert!(w.run_until(5_000, |w| {
@@ -77,12 +77,12 @@ fn ask(w: &mut World, client: u64, id: u64, request: Request) -> Reply {
 }
 
 /// A write to `key` (value `n`).
-fn send(key: Key, n: u64) -> Request {
+pub(crate) fn send(key: Key, n: u64) -> Request {
     KvRequest::Put { key, value: n, if_version: None }
 }
 
 /// The writes a read saw: the key's version.
-fn history_len(r: &Reply) -> usize {
+pub(crate) fn history_len(r: &Reply) -> usize {
     match r {
         KvReply::Value { version, .. } => usize::try_from(*version).expect("small"),
         other => panic!("unexpected reply {:?}", other),
@@ -411,7 +411,7 @@ fn writes_resume_on_a_new_leader_within_a_second_of_a_leader_crash() {
 /// verified, keeps each uploaded export under `exp-<crc>` and serves
 /// export fetches. Returns the admin answers (node, step, result) and the
 /// exports uploaded (node, object).
-fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> MoveFrames {
+pub(crate) fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> MoveFrames {
     use plinth_core::cmd::ObjectRef;
     use plinth_core::control::Uploaded;
     let mut out = MoveFrames::default();
@@ -458,9 +458,9 @@ fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>
 }
 
 #[derive(Default)]
-struct MoveFrames {
-    done: Vec<(usize, Admin, Result<(), AdminError>)>,
-    exports: Vec<(usize, plinth_core::cmd::ObjectRef)>,
+pub(crate) struct MoveFrames {
+    pub(crate) done: Vec<(usize, Admin, Result<(), AdminError>)>,
+    pub(crate) exports: Vec<(usize, plinth_core::cmd::ObjectRef)>,
 }
 
 /// Node `i` leads group `g` and serves.

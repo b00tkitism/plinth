@@ -4,8 +4,9 @@
 
 use plinth_core::{FastMap, GroupId};
 
-/// Groups by id. A group is never removed; adding one (rare: create, join,
-/// restart) keeps the list sorted and renumbers the index.
+/// Groups by id. Adding one (rare: create, join, restore, restart) or
+/// removing one (rarer: a group restored elsewhere is dropped) keeps the
+/// list sorted and renumbers the index.
 pub(crate) struct Groups<G> {
     /// Sorted by id.
     list: Vec<(GroupId, G)>,
@@ -47,6 +48,16 @@ impl<G> Groups<G> {
                 }
             }
         }
+    }
+
+    /// Remove group `id`; returns it if it was here.
+    pub fn remove(&mut self, id: &GroupId) -> Option<G> {
+        let at = self.index.remove(id)?;
+        let (_, group) = self.list.remove(at);
+        for (pos, (i, _)) in self.list.iter().enumerate().skip(at) {
+            self.index.insert(*i, pos);
+        }
+        Some(group)
     }
 
     /// Ids and groups in id order.
@@ -93,6 +104,18 @@ mod tests {
         assert_eq!(ids, vec![1, 3, 5, 9]);
         assert_eq!(a.iter().collect::<Vec<_>>(), b.iter().collect::<Vec<_>>());
         assert_eq!(a.values().copied().collect::<Vec<_>>(), vec![10, 30, 50, 90]);
+    }
+
+    #[test]
+    fn lookups_follow_groups_moved_by_a_remove() {
+        let mut g = Groups::new();
+        for id in [2, 4, 8] {
+            g.insert(GroupId(id), id);
+        }
+        assert_eq!(g.remove(&GroupId(4)), Some(4));
+        assert_eq!(g.remove(&GroupId(4)), None);
+        assert_eq!((g.get(&GroupId(2)), g.get(&GroupId(4)), g.get(&GroupId(8))), (Some(&2), None, Some(&8)));
+        assert_eq!(g.keys().map(|i| i.0).collect::<Vec<_>>(), vec![2, 8]);
     }
 
     #[test]

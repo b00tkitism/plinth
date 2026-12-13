@@ -5,10 +5,15 @@
 //! members of every DC and every peer address, then keeps them current,
 //! and forwards whatever the core wants to send. The other DCs' maps let
 //! the engine's outbox deliver to keys homed there.
+//!
+//! A 1-voter group restored on another engine (its etcd record names the
+//! new group) is dropped here before anything else is sent: the engine
+//! serves nothing before its first map, so its old member never serves
+//! again. Its uploads are not passed on.
 
 use crate::core::CoreEvent;
 use plinth_directory::ClusterView;
-use plinth_core::control::{FromEngine, ToEngine};
+use plinth_core::control::{Admin, FromEngine, ToEngine};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{DcId, GroupId, MapEpoch, NodeId, VShardId};
 use plinth_wire::{frame_into, FrameReader};
@@ -52,6 +57,8 @@ pub struct Sent {
     peers: BTreeMap<NodeId, String>,
     /// Group ids found in two DCs' views (a broken deployment), alarmed once.
     clashes: BTreeSet<GroupId>,
+    /// Restored groups told to drop.
+    dropped: BTreeSet<GroupId>,
 }
 
 impl Sent {
@@ -62,7 +69,12 @@ impl Sent {
     /// entries go. A group gone from every view is sent with no
     /// voters, which the engine reads as removed.
     pub fn diff(&mut self, views: &Views) -> Vec<ToEngine> {
-        let mut out = Vec::new();
+        // Drops go first: before the map that would let a dropped group
+        // serve.
+        let mut out: Vec<ToEngine> = restored(views)
+            .filter(|(g, _)| self.dropped.insert(*g))
+            .map(|(group, to)| ToEngine::Admin(Admin::DropGroup { group, to }))
+            .collect();
         // The DC each group id is in; a second DC with the same id is a
         // deployment error: its members are not sent (they would replace
         // the first DC's, and every delivery to that group would go to the
@@ -119,6 +131,27 @@ impl Sent {
     }
 }
 
+/// Whether `views` was read from etcd: this helper registers itself there
+/// before its link starts, so a loaded view of its DC names it.
+fn loaded(views: &Views, node: NodeId) -> bool {
+    views.values().any(|v| v.helpers.contains_key(&node))
+}
+
+/// Groups of `views` restored on another engine, with the group each was
+/// restored as.
+fn restored(views: &Views) -> impl Iterator<Item = (GroupId, GroupId)> + '_ {
+    views.values().flat_map(|v| v.groups.iter().filter_map(|(g, m)| Some((*g, m.restored?))))
+}
+
+/// Whether the core gets `msg`: an upload of a restored group is dropped,
+/// so a returning old member never writes to S3.
+fn passed_on(msg: &FromEngine, views: &Views) -> bool {
+    match msg {
+        FromEngine::Upload { group, .. } => !restored(views).any(|(g, _)| g == *group),
+        _ => true,
+    }
+}
+
 /// Run the link forever.
 pub async fn run(
     addr: String,
@@ -126,9 +159,10 @@ pub async fn run(
     mut views: watch::Receiver<Arc<Views>>,
     mut outgoing: mpsc::Receiver<ToEngine>,
     events: mpsc::Sender<CoreEvent>,
+    fence: Fence,
 ) {
     loop {
-        let r = session(&addr, node, &mut views, &mut outgoing, &events).await;
+        let r = session(&addr, node, &mut views, &mut outgoing, &events, &fence).await;
         if events.send(CoreEvent::EngineDown).await.is_err() {
             return;
         }
@@ -136,6 +170,40 @@ pub async fn run(
             eprintln!("plinth-helper: engine link: {e}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// How often the link sends `ToEngine::KeepAlive`.
+pub const KEEPALIVE_MS: u64 = 1_000;
+
+/// The self-fence of 1-voter engines (`ToEngine::KeepAlive`). The planner
+/// restores a group once its voter's helper has been missing from etcd for
+/// `restore_after_ms` (R). The link sends keep-alives only while its
+/// registration was renewed within `fresh_ms` = R/4, and the engine fences
+/// itself after `silence_ms` = R/2 without one. The registration lease
+/// cannot expire before its last renewal began, so the engine is fenced
+/// at most 3R/4 after it, before any restore starts; R/4 is left for
+/// clock drift, the 1 s keep-alive period, its tick and local delays.
+#[derive(Clone, Debug)]
+pub struct Fence {
+    /// The silence the engine allows (0: keep-alives are not sent).
+    pub silence_ms: u64,
+    /// The newest renewal a keep-alive needs.
+    pub fresh_ms: u64,
+    /// When the last successful renewal of the registration began.
+    pub renewed: watch::Receiver<Option<tokio::time::Instant>>,
+}
+
+impl Fence {
+    /// The bounds for `restore_after_ms` (0: restores off, no fence).
+    pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>) -> Self {
+        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed }
+    }
+
+    /// The keep-alive to send now, if any.
+    fn keep_alive(&self) -> Option<ToEngine> {
+        let fresh = (*self.renewed.borrow()).is_some_and(|at| at.elapsed() < Duration::from_millis(self.fresh_ms));
+        (self.silence_ms > 0 && fresh).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
     }
 }
 
@@ -165,6 +233,7 @@ async fn session(
     views: &mut watch::Receiver<Arc<Views>>,
     outgoing: &mut mpsc::Receiver<ToEngine>,
     events: &mpsc::Sender<CoreEvent>,
+    fence: &Fence,
 ) -> Result<(), String> {
     let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = s.set_nodelay(true);
@@ -181,20 +250,33 @@ async fn session(
     while outgoing.try_recv().is_ok() {}
     events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
     let mut sent = Sent::default();
-    let v = views.borrow_and_update().clone();
-    for m in &sent.diff(&v) {
+    let mut current = views.borrow_and_update().clone();
+    // Nothing goes before the view is loaded from etcd: an empty first map
+    // would let the engine serve a restored group before its drop.
+    while !loaded(&current, node) {
+        views.changed().await.map_err(|_| "views gone")?;
+        current = views.borrow_and_update().clone();
+    }
+    for m in &sent.diff(&current) {
         write(&mut s, m).await?;
     }
+    let mut keep = tokio::time::interval(Duration::from_millis(KEEPALIVE_MS));
     loop {
         tokio::select! {
+            _ = keep.tick() => {
+                if let Some(m) = fence.keep_alive() {
+                    write(&mut s, &m).await?;
+                }
+            }
             r = read(&mut s, &mut frames, &mut buf) => match r? {
+                Some(msg) if !passed_on(&msg, &current) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
                 Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
                 None => return Err("engine closed the connection".into()),
             },
             r = views.changed() => {
                 r.map_err(|_| "views gone")?;
-                let v = views.borrow_and_update().clone();
-                for m in sent.diff(&v) {
+                current = views.borrow_and_update().clone();
+                for m in sent.diff(&current) {
                     write(&mut s, &m).await?;
                 }
             }
@@ -214,7 +296,7 @@ mod tests {
     fn view(epoch: u64, group: u32, node: u64) -> ClusterView {
         let mut v = ClusterView::default();
         v.map.insert(VShardId(1), (GroupId(group), MapEpoch(epoch)));
-        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![] });
+        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![], restored: None });
         v.peers.insert(NodeId(node), format!("n{node}:1"));
         v
     }
@@ -236,12 +318,31 @@ mod tests {
         let mut v = views(2);
         let mut d2 = view(1, 9, 5);
         d2.peers.insert(NodeId(5), "moved:2".into());
-        d2.groups.insert(GroupId(9), plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![] });
+        d2.groups.insert(GroupId(9), plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![], restored: None });
         v.insert(DcId(2), Arc::new(d2));
         let changes = s.diff(&v);
         assert_eq!(changes.len(), 2);
         assert!(changes.contains(&ToEngine::PeerAddr { node: NodeId(5), addr: "moved:2".into() }));
         assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(5), NodeId(6)] }));
+    }
+
+    /// A restored group is dropped first, once per connection, before the
+    /// map; its uploads stop at the link, other messages pass.
+    #[test]
+    fn a_restored_group_is_dropped_before_the_map_and_uploads_nothing() {
+        let mut v = view(1, 2, 1);
+        v.groups.insert(GroupId(3), plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(GroupId(2)) });
+        let views: Views = [(DcId(1), Arc::new(v))].into();
+        let mut s = Sent::default();
+        let first = s.diff(&views);
+        assert_eq!(first.first(), Some(&ToEngine::Admin(Admin::DropGroup { group: GroupId(3), to: GroupId(2) })), "{first:?}");
+        assert!(matches!(first.get(1), Some(ToEngine::Map { .. })));
+        assert!(s.diff(&views).is_empty(), "dropped once");
+        assert_eq!(Sent::default().diff(&views).first(), first.first(), "again on a new connection");
+        let upload = |group| FromEngine::Upload { group: GroupId(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
+        assert!(!passed_on(&upload(3), &views));
+        assert!(passed_on(&upload(2), &views));
+        assert!(passed_on(&FromEngine::Hello { node: NodeId(1) }, &views));
     }
 
     #[test]
@@ -327,15 +428,31 @@ mod tests {
         s.write_all(&out).await.unwrap();
     }
 
+    /// Keep-alives go only while the registration was renewed within
+    /// `fresh_ms`, and never with restores off.
+    #[tokio::test]
+    async fn keep_alives_need_a_fresh_renewal() {
+        let (tx, rx) = watch::channel(None);
+        let fence = Fence::for_restores(30_000, rx);
+        assert_eq!((fence.silence_ms, fence.fresh_ms), (15_000, 7_500));
+        assert_eq!(fence.keep_alive(), None, "never renewed");
+        tx.send_replace(Some(tokio::time::Instant::now()));
+        assert_eq!(fence.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
+        tx.send_replace(tokio::time::Instant::now().checked_sub(Duration::from_millis(7_500)));
+        assert_eq!(fence.keep_alive(), None, "renewed too long ago");
+        let off = Fence::for_restores(0, watch::channel(Some(tokio::time::Instant::now())).1);
+        assert_eq!(off.keep_alive(), None, "restores off");
+    }
+
     #[tokio::test]
     async fn link_sends_state_forwards_and_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let one: Views = [(DcId(1), Arc::new(view(1, 2, 1)))].into();
-        let (view_tx, view_rx) = watch::channel(Arc::new(one));
+        // Not loaded yet: the view does not name this helper.
+        let (view_tx, view_rx) = watch::channel(Arc::new(Views::new()));
         let (out_tx, out_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx));
+        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1)));
 
         // A wrong node id is refused.
         let (mut s, _) = listener.accept().await.unwrap();
@@ -347,11 +464,16 @@ mod tests {
         let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
         engine_write(&mut s, &FromEngine::Hello { node: NodeId(7) }).await;
         assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineUp)));
+        let early = tokio::time::timeout(Duration::from_millis(200), engine_read(&mut s, &mut frames)).await;
+        assert!(early.is_err(), "sent before the view was loaded: {early:?}");
+        let mut one = view(1, 2, 1);
+        one.helpers.insert(NodeId(7), "h7:1".into());
+        view_tx.send_replace(Arc::new([(DcId(1), Arc::new(one.clone()))].into()));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Members { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::PeerAddr { .. }));
 
-        let two: Views = [(DcId(1), Arc::new(view(2, 2, 1)))].into();
+        let two: Views = [(DcId(1), Arc::new(ClusterView { map: view(2, 2, 1).map, ..one }))].into();
         view_tx.send_replace(Arc::new(two));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::MapChanges { epoch: MapEpoch(2), .. }));
 

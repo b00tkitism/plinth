@@ -66,7 +66,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     }
 
     /// `v`'s entry, `None` if unassigned; an error if it does not parse.
-    async fn read_map(&self, v: VShardId) -> Result<Option<(GroupId, MapEpoch)>, String> {
+    pub(crate) async fn read_map(&self, v: VShardId) -> Result<Option<(GroupId, MapEpoch)>, String> {
         match self.map.get(&self.keys.map_key(v)).await.map_err(|e| e.to_string())? {
             None => Ok(None),
             Some(text) => parse_map_value(&text).map(Some).ok_or_else(|| format!("map entry of vshard {} is unreadable: {text:?}", v.0)),
@@ -77,7 +77,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     /// `v`'s key, so moves of other vshards never conflict with it.
     /// `Ok(false)`: `v` is not `old` (nothing written); an error leaves the
     /// result unknown.
-    async fn swap(&self, v: VShardId, old: (GroupId, MapEpoch), new: (GroupId, MapEpoch)) -> Result<bool, String> {
+    pub(crate) async fn swap(&self, v: VShardId, old: (GroupId, MapEpoch), new: (GroupId, MapEpoch)) -> Result<bool, String> {
         let (old, new) = (map_value(old.0, old.1), map_value(new.0, new.1));
         self.map.cas(&self.keys.map_key(v), Some(&old), &new).await.map_err(|e| e.to_string())
     }

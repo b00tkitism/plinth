@@ -18,4 +18,5 @@ doc = false
 [dependencies]
 plinth-sim = { workspace = true, features = ["kv"] }
 plinth-kvtest.workspace = true
+plinth-core.workspace = true
 clap.workspace = true

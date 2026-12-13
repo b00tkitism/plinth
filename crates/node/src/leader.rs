@@ -26,6 +26,7 @@ use plinth_core::io::{tag, Input, IoError, Output};
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
+use plinth_core::config::Voters;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes};
@@ -456,6 +457,15 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// is still in an older epoch, and an ack of that epoch would apply
     /// after the start and be ignored (see [`Self::source_epoch`]).
     epoch_start: u64,
+    /// `Routing::restored_gen` when this leader last looked for streams
+    /// with a restored group (`retargets`).
+    restored_seen: u64,
+    /// Restored groups whose `StreamEpoch::Retarget` this leader proposed
+    /// and that the state still names, with the group each was restored
+    /// as. Until it applies, new entries for either group are held (their
+    /// group is not filled in), so none reaches a stream of either name
+    /// before the retarget renames the old one.
+    retargeting: Vec<(GroupId, GroupId)>,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
 }
@@ -522,6 +532,8 @@ impl<E: NodeEngine> Leader<E> {
             sweep: None,
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
+            restored_seen: 0,
+            retargeting: Vec::new(),
             stats: GroupStats::default(),
         }
     }
@@ -1238,7 +1250,7 @@ impl<E: NodeEngine> Leader<E> {
         // Destinations whose group is not known are checked after
         // `prepare` (`outbox_check`).
         for d in E::write_dests(req) {
-            let Some(g) = env.routing.group_in(d.dc, d.key.vshard()) else { continue };
+            let Some(g) = dest_group(env.routing, &self.retargeting, d.dc, d.key.vshard()) else { continue };
             if self.state.outbox_full(d.dc, g) {
                 warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => d.dc.0, "dst_group" => g.0);
                 return Err((Refusal::OutboxCap, admission::retry(t.admission_budget_ms)));
@@ -1258,7 +1270,8 @@ impl<E: NodeEngine> Leader<E> {
             Prepared::Command(mut cmd) => {
                 // The destinations' groups go into the log, so
                 // apply routes the same way on every replica.
-                fill_groups(&self.state, &mut cmd, env.routing);
+                self.check_restores(raw, env, sink);
+                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 if let Err(e) = self.state.outbox_check(&cmd) {
                     self.stats.refused.add(Refusal::OutboxCap);
                     self.finish(waiter, error_reply::<E>(e), sink);
@@ -1677,6 +1690,72 @@ impl<E: NodeEngine> Leader<E> {
         PeerMsg::Ack { stream, applied, epoch, bounced, moved }
     }
 
+    /// Propose a `StreamEpoch::Retarget` for every group newly known as
+    /// restored (`Routing::restored_gen`) that the state names, behind
+    /// everything proposed so far: every entry made before goes to the old
+    /// group and is renamed with it, and every entry made after is held
+    /// until the retarget applied (`retargeting`). Called before each
+    /// command's destinations are filled in, and by the tick. O(restored
+    /// groups × the state's streams), only when a restore is learned of.
+    fn check_restores(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let gen = env.routing.restored_gen();
+        if gen == self.restored_seen {
+            return;
+        }
+        self.restored_seen = gen;
+        for (from, to) in env.routing.restores() {
+            if from != self.group && !self.retargeting.contains(&(from, to)) && self.state.names_group(from) {
+                self.retargeting.push((from, to));
+                self.propose_retarget(from, to, raw, env, sink);
+            }
+        }
+    }
+
+    fn propose_retarget(&mut self, from: GroupId, to: GroupId, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from, to }));
+        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+    }
+
+    /// The tick's part: retargets that applied end their hold; once a
+    /// second (`again`) the others are proposed again, in case raft dropped
+    /// them (a second retarget changes nothing).
+    fn retarget_tick(&mut self, again: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.check_restores(raw, env, sink);
+        if self.retargeting.is_empty() {
+            return;
+        }
+        let state = &self.state;
+        self.retargeting.retain(|(from, _)| state.names_group(*from));
+        if again {
+            for (from, to) in self.retargeting.clone() {
+                self.propose_retarget(from, to, raw, env, sink);
+            }
+        }
+    }
+
+    /// Whether a delivery on `stream` must wait: from a group restored as
+    /// another (it sends nothing any more: a late frame would open its
+    /// stream again from 0), or on a stream not known here from a group
+    /// whose voters are not known yet or that this group's state still
+    /// knows under the group it was restored from (its `Retarget` has not
+    /// applied: the frame would open the stream at 0 and apply again what
+    /// the old stream applied). The source sends again after its timeout.
+    /// 1-voter engines only (no other group is restored).
+    fn delivery_waits(&self, stream: StreamKey, env: &Env<'_, E>) -> bool {
+        if env.cfg.voters != Voters::ONE {
+            return false;
+        }
+        let routing = &env.routing;
+        let src = stream.src_group;
+        if routing.is_restored(src) {
+            return true;
+        }
+        if self.state.has_inbound(stream) {
+            return false;
+        }
+        routing.target(src).is_none() || routing.restored_into(src).any(|g| self.state.names_group(g))
+    }
+
     /// The source epoch an ack or resume must be of: this leader's own
     /// once its start is due or in flight, as the ack's `DeliveryAck`
     /// applies after the start (one of the older epoch is then ignored,
@@ -1710,6 +1789,9 @@ impl<E: NodeEngine> Leader<E> {
         // stream into another group is a routing mistake of the source.
         if stream.dst_dc != env.routing.my_dc() || stream.dst_group != self.group {
             sink.peer.push((from, PeerMsg::NotHere { stream }));
+            return;
+        }
+        if self.delivery_waits(stream, env) {
             return;
         }
         let mut acts = std::mem::take(&mut self.in_acts);
@@ -1839,6 +1921,7 @@ impl<E: NodeEngine> Leader<E> {
             env.gate.unapplied(p.at, sink.now);
         }
         self.expire_rounds(raw, env, sink);
+        self.retarget_tick(trim_due, raw, env, sink);
         for (stream, to) in self.outbox.tick(sink.now, &self.state) {
             if let Some(to) = to {
                 env.routing.rotate_from(stream.dst_group, to);
@@ -1882,9 +1965,11 @@ impl<E: NodeEngine> Leader<E> {
     /// source units whether they are drained (once a second).
     fn requeue(&mut self, ask: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.requeue_now = false;
+        self.check_restores(raw, env, sink);
         let routing = &env.routing;
         let drained = std::mem::take(&mut self.drained);
-        if let Some(cmd) = self.state.requeue_due(|dc, v| routing.group_in(dc, v), &drained, REQUEUE_KEYS_MAX) {
+        let retargeting = &self.retargeting;
+        if let Some(cmd) = self.state.requeue_due(|dc, v| dest_group(routing, retargeting, dc, v), &drained, REQUEUE_KEYS_MAX) {
             self.propose(cmd, Waiter::Nobody, raw, env, sink);
         }
         if !ask {
@@ -2066,7 +2151,8 @@ impl<E: NodeEngine> Leader<E> {
     fn timer_step(&mut self, timer: TimerId, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
             Prepared::Command(mut cmd) => {
-                fill_groups(&self.state, &mut cmd, env.routing);
+                self.check_restores(raw, env, sink);
+                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 self.propose(cmd, Waiter::Timer(timer), raw, env, sink);
             }
             Prepared::Reply(_) => {
@@ -2113,7 +2199,8 @@ impl<E: NodeEngine> Leader<E> {
     fn repaired(&mut self, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
             Prepared::Command(mut cmd) => {
-                fill_groups(&self.state, &mut cmd, env.routing);
+                self.check_restores(raw, env, sink);
+                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 self.propose(cmd, Waiter::Nobody, raw, env, sink);
             }
             Prepared::Reply(_) => {}
@@ -2183,6 +2270,12 @@ impl<E: NodeEngine> Leader<E> {
             // timer proposes another closing slice.
             Err(why) => warn!(self.log, "snapshot not begun"; "group" => self.group.0, "why" => why),
         }
+    }
+
+    /// Until when the read lease holds (tests).
+    #[cfg(test)]
+    pub(crate) fn lease_until(&self) -> Mono {
+        self.lease_until
     }
 
     /// While a live move's base is open (at most `PRECOPY_HOLD_MS`), no
@@ -2892,8 +2985,17 @@ fn conflict_retries<E: NodeEngine>(cmds: &[E::Cmd], results: &[E::Reply]) -> Vec
 /// held). `None`: the map does not name one; apply holds the entry until
 /// the leader's `Requeue` names it. O(1) per destination.
 #[inline]
-fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crate::routing::Routing) {
-    state.dest_keys(cmd, |d, group| *group = routing.group_in(d.dc, d.key.vshard()));
+fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupId)]) {
+    state.dest_keys(cmd, |d, group| *group = dest_group(routing, retargeting, d.dc, d.key.vshard()));
+}
+
+/// The group an outbox entry for `vshard` of `dc` goes to
+/// (`Routing::dest_group`), or `None` (held) while a retarget from or to
+/// it has not applied (`Leader::retargeting`).
+#[inline]
+fn dest_group(routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupId)], dc: DcId, vshard: VShardId) -> Option<GroupId> {
+    let g = routing.dest_group(dc, vshard)?;
+    (retargeting.is_empty() || !retargeting.iter().any(|(from, to)| g == *from || g == *to)).then_some(g)
 }
 
 /// Empty every list of `fx`, keeping its buffer for the next batch.
@@ -3118,10 +3220,10 @@ mod tests {
         let state = State::<Kv>::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
         let debit = |dc| KvCmd::Debit { from: key(1), to: KeyAt { key: key(2), dc: DcId(dc) }, group: None, amount: 1 };
         let mut here = debit(1);
-        fill_groups(&state, &mut here, &routing);
+        fill_groups(&state, &mut here, &routing, &[]);
         assert!(matches!(here, KvCmd::Debit { group: Some(GroupId(4)), .. }), "{here:?}");
         let mut elsewhere = debit(2);
-        fill_groups(&state, &mut elsewhere, &routing);
+        fill_groups(&state, &mut elsewhere, &routing, &[]);
         assert!(matches!(elsewhere, KvCmd::Debit { group: None, .. }), "{elsewhere:?}");
     }
 }

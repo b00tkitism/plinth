@@ -9,7 +9,7 @@ use crate::files::{parse_object_key, parse_side_key, parse_snap_name, parse_warm
 use crate::jobs::Floor;
 use crate::proto::{AdminReply, AdminRequest};
 use plinth_directory::keys::{
-    parse_group_value, parse_map_value, parse_node_key, parse_nodes, parse_unit_name, EtcdKeys,
+    parse_group_value, parse_map_value, parse_node_key, parse_nodes, parse_restore_value, parse_unit_name, EtcdKeys,
 };
 use plinth_core::config::EngineConfig;
 use plinth_core::control::{Admin, AdminError};
@@ -17,7 +17,7 @@ use plinth_core::cold::FileId;
 use plinth_wire::from_bytes;
 
 /// Small S3 objects and etcd values (floor, dead list, vshard map, move
-/// intents, group members) and the object keys and file names the helper
+/// intents, group members, restore records) and the object keys and file names the helper
 /// lists, one per line.
 pub fn objects(data: &[u8]) {
     let _ = Floor::decode(data);
@@ -38,6 +38,8 @@ pub fn objects(data: &[u8]) {
         let _ = keys.parse_map_key(line);
         let _ = parse_map_value(line);
         let _ = parse_group_value(line);
+        let _ = parse_restore_value(line);
+        let _ = keys.parse_restore_key(line);
         let _ = parse_nodes(line);
         let _ = parse_unit_name(line);
         if let Some((key, value)) = line.split_once('=') {

@@ -998,7 +998,7 @@ impl<I: Item> Inbound<I> {
                 s.queue.clear();
                 s.stale_read |= s.reading;
                 s.counts.rebases = s.counts.rebases.saturating_add(1);
-                let base = bases.iter().find(|(e, _)| *e > current).map(|(_, b)| *b);
+                let base = rebase_to(bases, current, acked);
                 acts.push(InAction::Rebase { stream, epoch, base });
             }
             return;
@@ -1351,6 +1351,23 @@ impl<I: Item> Inbound<I> {
 
 /// A rebase or raise of `s` settled at mark `applied`: the caller
 /// acknowledges it (with the bounced entries) and asks to resume after it.
+/// The mark a stream at source epoch `current` rebases to for a frame of
+/// a newer epoch: the base of the first epoch after `current` in `bases`
+/// (the epochs the source kept, the one its destination last acknowledged
+/// first, with the acknowledged mark as its base: `Outbox::start_epoch`
+/// in the state). With none kept, the source's destination acknowledged
+/// its current epoch, newer than ours: so this stream lost that
+/// acknowledgement (a lost window, or a restore), and its old numbering
+/// may be above the source's, so it goes to the source's recorded mark
+/// `acked` (`docs/DESIGN.md`, "Stream handover"). Without a loss the
+/// mark is not above either, so nothing changes.
+fn rebase_to(bases: &[(u64, StreamSeq)], current: u64, acked: StreamSeq) -> Option<StreamSeq> {
+    if bases.is_empty() {
+        return Some(acked);
+    }
+    bases.iter().find(|(e, _)| *e > current).map(|(_, b)| *b)
+}
+
 fn settled<I>(s: &mut InStream<I>, applied: u64) {
     s.counts.acks = s.counts.acks.saturating_add(1);
     s.counts.resumes = s.counts.resumes.saturating_add(1);
@@ -2112,7 +2129,7 @@ mod tests {
         assert_eq!(i.source(SK), Some(NodeId(8)));
         // Dropped (the epoch did not change): nothing; the next frame asks again.
         assert_eq!(i.rebased(SK, 2, StreamSeq(5)), None);
-        i.on_deliveries(SK, StreamSeq(0), 6, &[], vec![credit(4)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 6, &bases[..1], vec![credit(4)], NodeId(8), &d, &mut acts);
         assert_eq!(rebases(&acts), vec![(6, None)], "no base after epoch 2: none");
         // Applied: resume from the (lowered) mark; the queue starts there.
         *d.epoch.borrow_mut() = 6;
@@ -2124,6 +2141,28 @@ mod tests {
         assert_eq!(proposed(&acts), vec![4], "renumbered entries from the mark");
         // A stream not known: nothing to settle.
         assert_eq!(i.rebased(StreamKey { src_group: GroupId(42), ..SK }, 6, StreamSeq(0)), None);
+    }
+
+    /// The mark a frame of a newer epoch rebases to: the first base after
+    /// the stream's epoch, skipping the acknowledged epoch the source keeps
+    /// first if it is not newer; that epoch's mark if it is (the stream
+    /// lost the acknowledgement); the source's recorded mark when it kept
+    /// none (its destination acknowledged its current epoch).
+    #[test]
+    fn a_rebase_goes_to_the_first_base_after_the_streams_epoch_or_the_recorded_mark() {
+        let kept = [(3, StreamSeq(5)), (4, StreamSeq(8))];
+        assert_eq!(rebase_to(&kept, 3, StreamSeq(5)), Some(StreamSeq(8)), "acknowledged here: the next epoch's base");
+        assert_eq!(rebase_to(&kept, 2, StreamSeq(5)), Some(StreamSeq(5)), "an acknowledgement this stream lost: its mark");
+        assert_eq!(rebase_to(&kept, 4, StreamSeq(5)), None, "nothing after the stream's epoch");
+        assert_eq!(rebase_to(&[], 2, StreamSeq(7)), Some(StreamSeq(7)), "none kept: the recorded mark");
+        // Through the frame: a stream at epoch 1, its mark 9 in an old
+        // numbering, rebases to the recorded mark 6 of epoch 5.
+        let mut i = Inbound::new();
+        let d = Dst::new(9);
+        *d.epoch.borrow_mut() = 1;
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(6), 5, &[], vec![credit(7)], NodeId(8), &d, &mut acts);
+        assert_eq!((rebases(&acts), proposed(&acts)), (vec![(5, Some(6))], vec![]));
     }
 
     /// A settled rebase or raise counts as the ack of its mark (the leader

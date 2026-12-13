@@ -13,6 +13,12 @@ use plinth_core::{KeyAt, Key, DcId, GroupId, MoveUnit, StreamKey, StreamSeq};
 
 use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
 
+/// The source epoch a restored group starts (`Outbox::adopt`): above 0,
+/// the epoch its destinations' adopted inbound streams restart at. Its
+/// own leaders' epochs (their terms) start above it, or equal it and
+/// change nothing.
+pub const RESTORE_EPOCH: u64 = 1;
+
 /// The epochs of a stream new in source epoch `epoch`: from base 0, none
 /// before any epoch started (sync-on-commit mode never starts one).
 fn epoch_start(epoch: u64) -> Vec<(u64, StreamSeq)> {
@@ -273,14 +279,23 @@ impl<I: Item> Outbox<I> {
     /// Start source epoch `epoch` (`StreamEpoch::Start`): each stream
     /// records its last sequence as the epoch's base, for destinations
     /// that have not acknowledged an epoch since (at most `EPOCHS_MAX`
-    /// kept). An epoch not above ours changes nothing. O(streams), once per
-    /// leader.
+    /// kept). A stream whose destination acknowledged the epoch ending
+    /// first records that epoch with the acknowledged mark as its base: a
+    /// destination that is back at an older epoch (it lost a window, or
+    /// it is a restored group) then rebases to the mark, not to a later
+    /// base its old numbering may be above (`docs/DESIGN.md`, "Stream
+    /// handover"). An epoch not above ours changes nothing. O(streams),
+    /// once per leader.
     pub(crate) fn start_epoch(&mut self, epoch: u64) {
-        if epoch <= self.streams.epoch {
+        let old = self.streams.epoch;
+        if epoch <= old {
             return;
         }
         self.streams.epoch = epoch;
         for out in self.streams.out.values_mut() {
+            if out.epochs.is_empty() && old > 0 {
+                out.epochs.push((old, out.applied));
+            }
             if out.epochs.len() == EPOCHS_MAX {
                 out.epochs.remove(0);
             }
@@ -333,6 +348,47 @@ impl<I: Item> Outbox<I> {
     pub(crate) fn forget(&mut self, f: &ForgetStreams) {
         self.streams.inbound.retain(|k, _| !f.groups.contains(&(k.src_dc, k.src_group)));
         self.streams.recount_blocked();
+    }
+
+    /// `StreamEpoch::Retarget`: group `from` was restored as `to`; every
+    /// stream, held entry and position naming `from` names `to` (see
+    /// `Streams::rename`). Renamed outbox streams with entries go into
+    /// `moved`, for the leader to send.
+    pub(crate) fn retarget(&mut self, from: GroupId, to: GroupId, cap: usize, moved: &mut Vec<(StreamKey, StreamSeq)>) -> Result<(), &'static str> {
+        if from == self.me.1 || from == to {
+            return Err("a group does not retarget itself");
+        }
+        self.streams.rename(from, to, moved)?;
+        // The totals are per destination group.
+        self.recount(cap);
+        Ok(())
+    }
+
+    /// A restored state (`Admin::RestoreGroup`) names the group it was
+    /// made from where it names itself: its outbox streams come from that
+    /// group and its inbound streams go to it. Once loaded, those streams
+    /// become this group's, at both ends (`Streams::rename`), and its
+    /// outbox streams start the restore epoch `RESTORE_EPOCH`, each with
+    /// its last sequence as the base: entries the old group sent after the
+    /// snapshot and destinations applied stay applied, the kept ones apply
+    /// once (`docs/DESIGN.md`, "Stream handover"). A state of this group's
+    /// own changes nothing. O(streams); the caller recounts the totals.
+    pub(crate) fn adopt(&mut self) {
+        let me = self.me.1;
+        let mut old: Vec<GroupId> = self.streams.out.keys().map(|k| k.src_group).chain(self.streams.inbound.keys().map(|k| k.dst_group)).filter(|g| *g != me).collect();
+        if old.is_empty() {
+            return;
+        }
+        old.sort_unstable();
+        old.dedup();
+        for g in old {
+            // A new group has no stream of its own yet: nothing is taken.
+            let _ = self.streams.rename(g, me, &mut Vec::new());
+        }
+        self.streams.epoch = RESTORE_EPOCH;
+        for s in self.streams.out.values_mut() {
+            s.epochs = vec![(RESTORE_EPOCH, s.last)];
+        }
     }
 
     /// Rebuild the totals from the streams (after a restore or an import);
@@ -425,5 +481,36 @@ mod tests {
         let mut fresh = Outbox::<Note>::new(me);
         fresh.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(9), &mut new);
         assert!(fresh.streams.out[&key].epochs.is_empty());
+    }
+
+    /// A stream whose destination acknowledged the epoch ending keeps that
+    /// epoch, with the acknowledged mark as its base, in front of the new
+    /// one: a destination back at an older epoch rebases to the mark. One
+    /// still behind keeps its list as it was; before any epoch (epoch 0)
+    /// nothing is kept.
+    #[test]
+    fn a_new_epoch_keeps_the_acknowledged_one_with_its_mark() {
+        let me = (DcId(1), GroupId(1));
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let mut o = Outbox::<Note>::new(me);
+        let mut new = Vec::new();
+        for n in 1..=4 {
+            o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(n), &mut new);
+        }
+        let key = new[0].0;
+        o.ack(key, 0, StreamSeq(1), &[], |_| None).unwrap();
+        o.start_epoch(3);
+        assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(4))], "epoch 0 is not kept");
+        o.ack(key, 3, StreamSeq(2), &[], |_| None).unwrap();
+        assert!(o.streams.out[&key].epochs.is_empty());
+        o.start_epoch(5);
+        assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(2)), (5, StreamSeq(4))]);
+        // Not acknowledged since: the list only grows.
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(5), &mut new);
+        o.start_epoch(6);
+        assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(2)), (5, StreamSeq(4)), (6, StreamSeq(5))]);
+        let mut out = Vec::new();
+        o.streams.encode::<Notes>(me, &mut out);
+        assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams, "a valid list");
     }
 }

@@ -3,6 +3,7 @@
 //! S3 credentials are never in the file: the file names the environment
 //! variables that hold them, so the config can be shared and logged.
 
+use plinth_core::config::Voters;
 use plinth_core::{DcId, NodeId};
 use serde::Deserialize;
 
@@ -64,7 +65,12 @@ impl HelperConfig {
 
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|e| format!("helper config: {e}"))
+        let cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
+        let r = cfg.planner.restore_after_ms;
+        if r != 0 && r < RESTORE_AFTER_MIN_MS {
+            return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
+        }
+        Ok(cfg)
     }
 }
 
@@ -183,6 +189,11 @@ impl Default for UploadConfig {
     }
 }
 
+/// The shortest `restore_after_ms` but 0: its quarter, the renewal age a
+/// keep-alive may rely on, is above the registration's renewal period
+/// (a third of its 10 s lease) plus an etcd round trip.
+pub const RESTORE_AFTER_MIN_MS: u64 = 20_000;
+
 /// Placement planner: leader balancing, hot-vshard moves and dedicated
 /// groups (`planner.rs`). One runs per DC, chosen by a lock in etcd.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -219,6 +230,12 @@ pub struct PlannerConfig {
     /// with room, or to a new group (a new
     /// leader's load time grows with its group's state). 0 = off.
     pub max_group_state_mib: u64,
+    /// Voters of each group it creates: the engines' `voters`, 1 or 3
+    /// (default). The engines refuse a group of another size.
+    pub voters: Voters,
+    /// With `voters = 1`: restore a group on another engine once its voter's
+    /// helper has been missing from etcd this long. 0 = never.
+    pub restore_after_ms: u64,
 }
 
 impl Default for PlannerConfig {
@@ -236,6 +253,8 @@ impl Default for PlannerConfig {
             lock_ttl_ms: 600_000,
             step_timeout_ms: 60_000,
             max_group_state_mib: 512,
+            voters: Voters::THREE,
+            restore_after_ms: 30_000,
         }
     }
 }
@@ -326,6 +345,32 @@ mod tests {
         assert!(!c.home_s3.conditional_put);
         assert_eq!((c.home_s3.connect_timeout_ms, c.home_s3.read_timeout_ms), (10_000, 300_000));
         assert_eq!(c.search_dcs(), vec![DcId(1)]);
+    }
+
+    /// The planner's `voters` is 3 unless set; only 1 and 3 load.
+    #[test]
+    fn planner_voters_are_one_or_three() {
+        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.voters, Voters::THREE);
+        let with = |n: &str| HelperConfig::parse(&format!("{HELPER}\n[planner]\nvoters = {n}\n"));
+        assert_eq!(with("1").unwrap().planner.voters, Voters::ONE);
+        assert_eq!(with("3").unwrap().planner.voters, Voters::THREE);
+        for bad in ["0", "2", "4", "5", "-1"] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains("1 or 3 voters") || bad == "-1", "voters = {bad}: {e}");
+        }
+    }
+
+    /// `restore_after_ms` is 0 (off) or long enough for the self-fence.
+    #[test]
+    fn restore_after_is_off_or_long_enough_for_the_fence() {
+        let with = |n: u64| HelperConfig::parse(&format!("{HELPER}\n[planner]\nrestore_after_ms = {n}\n"));
+        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.restore_after_ms, 30_000);
+        for ok in [0, RESTORE_AFTER_MIN_MS, 60_000] {
+            assert_eq!(with(ok).unwrap().planner.restore_after_ms, ok);
+        }
+        for bad in [1, RESTORE_AFTER_MIN_MS - 1] {
+            assert!(with(bad).unwrap_err().contains("at least 20000"), "{bad}");
+        }
     }
 
     #[test]

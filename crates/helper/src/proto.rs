@@ -7,7 +7,7 @@
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
 use plinth_core::limits::CLIENT_FRAME_MAX;
-use plinth_core::{GroupId, MoveUnit};
+use plinth_core::{GroupId, LogIndex, MoveUnit};
 use plinth_wire::{frame_into, DecodeError, FrameReader, Reader, Wire};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,6 +44,18 @@ pub enum AdminRequest {
         /// The uploaded base a delta is against.
         base: Option<ObjectRef>,
     },
+    // CONTRACT: added (restore of 1-voter groups; tag 4).
+    /// Store the base of group `to` restored from group `from`'s newest
+    /// snapshot in S3 (`restore::store_base`); answered with its index.
+    RestoreBase {
+        /// The group whose voter is gone.
+        from: GroupId,
+        /// The new group.
+        to: GroupId,
+        /// The new group of a claim this one replaces: its S3 objects are
+        /// deleted first.
+        replaces: Option<GroupId>,
+    },
 }
 
 /// A helper's answer.
@@ -55,6 +67,8 @@ pub enum AdminReply {
     Exported(Result<ObjectRef, String>),
     /// Result of `Status`.
     Status(Vec<GroupStatus>),
+    /// Result of `RestoreBase`: the snapshot index restored.
+    Restored(Result<LogIndex, String>),
 }
 
 fn encode_err(r: &Result<(), String>, out: &mut Vec<u8>) {
@@ -96,6 +110,12 @@ impl Wire for AdminRequest {
                 key.encode(out);
                 base.encode(out);
             }
+            AdminRequest::RestoreBase { from, to, replaces } => {
+                out.push(4);
+                from.encode(out);
+                to.encode(out);
+                replaces.encode(out);
+            }
         }
     }
 
@@ -110,6 +130,7 @@ impl Wire for AdminRequest {
                 key: String::decode(r)?,
                 base: Option::<ObjectRef>::decode(r)?,
             }),
+            4 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -139,6 +160,19 @@ impl Wire for AdminReply {
                 out.push(2);
                 s.encode(out);
             }
+            AdminReply::Restored(r) => {
+                out.push(3);
+                match r {
+                    Ok(i) => {
+                        out.push(0);
+                        i.encode(out);
+                    }
+                    Err(e) => {
+                        out.push(1);
+                        e.encode(out);
+                    }
+                }
+            }
         }
     }
 
@@ -151,6 +185,11 @@ impl Wire for AdminReply {
                 tag => Err(DecodeError::BadTag { what: "Exported", tag }),
             },
             2 => Ok(AdminReply::Status(Vec::<GroupStatus>::decode(r)?)),
+            3 => match r.u8()? {
+                0 => Ok(AdminReply::Restored(Ok(LogIndex::decode(r)?))),
+                1 => Ok(AdminReply::Restored(Err(String::decode(r)?))),
+                tag => Err(DecodeError::BadTag { what: "Restored", tag }),
+            },
             tag => Err(DecodeError::BadTag { what: "AdminReply", tag }),
         }
     }
@@ -240,7 +279,7 @@ async fn serve_conn<T: From<AdminCall>>(mut s: TcpStream, calls: mpsc::Sender<T>
 mod tests {
     use super::*;
     use plinth_core::control::Role;
-    use plinth_core::{LogIndex, VShardId};
+    use plinth_core::VShardId;
 
     fn round<T: Wire + PartialEq + std::fmt::Debug>(v: T) {
         let bytes = plinth_wire::to_bytes(&v);
@@ -256,6 +295,10 @@ mod tests {
         round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3b".into(), base: None });
         let base = Some(ObjectRef { key: "move/v2/3b".into(), len: 9, crc: 7 });
         round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3d".into(), base });
+        round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
+        round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
+        round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9) }));
+        round(AdminRequest::Engine(Admin::DropGroup { group: GroupId(1), to: GroupId(5) }));
     }
 
     #[test]
@@ -264,6 +307,8 @@ mod tests {
         round(AdminReply::Done(Err("no".into())));
         round(AdminReply::Exported(Ok(ObjectRef { key: "k".into(), len: 3, crc: 4 })));
         round(AdminReply::Exported(Err("x".into())));
+        round(AdminReply::Restored(Ok(LogIndex(9))));
+        round(AdminReply::Restored(Err("none".into())));
         round(AdminReply::Status(vec![GroupStatus {
             group: GroupId(1),
             role: Role::Leader,

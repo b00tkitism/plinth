@@ -95,6 +95,15 @@ pub enum ToEngine {
         /// Process.
         node: NodeId,
     },
+    /// The helper is up and its etcd registration was renewed lately: sent
+    /// about every second. A 1-voter engine whose helper sent nothing for
+    /// more than `silence_ms` fences itself: it serves nothing, proposes
+    /// nothing and uploads nothing until a fresh `Map` of its DC, sent on
+    /// a new connection (`docs/DESIGN.md`, "Self-fence"). 0: never.
+    KeepAlive {
+        /// The silence after which the engine fences itself.
+        silence_ms: u64,
+    },
 }
 
 // CONTRACT: added (typed outcome of `FromEngine::AdminDone`).
@@ -250,6 +259,36 @@ pub enum Admin {
         /// Per key: the runs folded (a prefix of its list, as received) and
         /// its head region's place in the file.
         keys: Vec<KeyMerge>,
+    },
+    // CONTRACT: added (restore of 1-voter groups; wire tag 14).
+    /// Restore step, on the engine the helper picked (`voters = 1` only):
+    /// start `group`, a new group with this engine as its lone voter, from
+    /// the snapshot at `index` of group `from`, whose voter is gone. The
+    /// helper stored that state in S3 as `group`'s base at `index`
+    /// (`snapfile::regroup`). The engine persists a raft snapshot marker
+    /// at `index` and a commit there; the leader then fetches that base,
+    /// as after any trim. Done at once on an engine that has `group`.
+    RestoreGroup {
+        /// The new group.
+        group: GroupId,
+        /// The group it is restored from.
+        from: GroupId,
+        /// The snapshot index restored.
+        index: LogIndex,
+    },
+    // CONTRACT: added (restore of 1-voter groups; wire tag 15).
+    /// Drop this engine's member of `group`, a 1-voter group restored
+    /// elsewhere as group `to`: it stops at once, its log directory is
+    /// renamed `log/<group>.dropped` (never started again, kept for an
+    /// operator) and the engine then exits to close the group's files; its
+    /// supervisor starts it again without the group. Done at once on an
+    /// engine without `group`. Every engine gets it, and from then on
+    /// hands its streams with `group` to `to` (`StreamEpoch::Retarget`).
+    DropGroup {
+        /// Group.
+        group: GroupId,
+        /// The group it was restored as.
+        to: GroupId,
     },
 }
 

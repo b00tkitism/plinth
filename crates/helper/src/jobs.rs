@@ -151,7 +151,7 @@ async fn upload_path<S: ObjectStore>(
 }
 
 /// Result of one put attempt.
-enum Put {
+pub(crate) enum Put {
     /// The store holds exactly our bytes (length and CRC metadata).
     Done,
     /// A create-only object exists with other contents.
@@ -160,7 +160,7 @@ enum Put {
     NotVisible,
 }
 
-async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &Path, len: u64, crc: u32, rule: PutRule) -> Result<Put, StoreError> {
+pub(crate) async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &Path, len: u64, crc: u32, rule: PutRule) -> Result<Put, StoreError> {
     let create_only = rule != PutRule::Replace;
     // Already there from an earlier attempt or helper run: nothing to send.
     match store.head(key).await? {
@@ -531,6 +531,21 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: G
         }
         return Err(format!("{key} vanished"));
     }
+    let out = tmp_path(data_dir, "base");
+    let result = async {
+        merge_chain(store, data_dir, dc, group, index, &out).await?;
+        publish(&out, data_dir, &rel).await
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&out).await;
+    result.map(|()| Some((rel, index)))
+}
+
+/// Merge `group`'s chain under one store and DC prefix up to `index` (a
+/// snapshot index there) into `out`, synced and verified: the newest base
+/// at or below `index` and every delta after it up to `index` (with no
+/// base, the group's deltas from its first, which holds every key).
+pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: GroupId, index: LogIndex, out: &Path) -> Result<(), String> {
     let next = LogIndex(index.0.saturating_add(1));
     let base_prefix = object_prefix(dc, group, Kind::Base);
     let bases = list_until(store, &base_prefix, None, Some(&object_key(dc, group, Kind::Base, next))).await?;
@@ -539,7 +554,6 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: G
     let after = base.as_ref().and_then(|k| parse_object_key(&base_prefix, k)).map(|b| object_key(dc, group, Kind::Snap, b));
     let deltas = list_until(store, &snap_prefix, after, Some(&object_key(dc, group, Kind::Snap, next))).await?;
     let keys: Vec<String> = base.into_iter().chain(deltas).collect();
-    let out = tmp_path(data_dir, "base");
     let mut files = Vec::with_capacity(keys.len());
     let result = async {
         for key in &keys {
@@ -552,14 +566,13 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: G
             }
         }
         // Decodes every key: off the async threads.
-        tokio::task::block_in_place(|| merge_snapshots(&files, &out)).map_err(|e| format!("merge of {} files up to {}: {e}", files.len(), index.0))?;
-        publish(&out, data_dir, &rel).await
+        tokio::task::block_in_place(|| merge_snapshots(&files, out)).map_err(|e| format!("merge of {} files up to {}: {e}", files.len(), index.0))
     }
     .await;
-    for tmp in files.iter().chain([&out]) {
+    for tmp in &files {
         let _ = tokio::fs::remove_file(tmp).await;
     }
-    result.map(|()| Some((rel, index)))
+    result
 }
 
 /// Merge snapshot files into `out`, synced and verified: the first a base
@@ -1568,7 +1581,7 @@ fn local_warm(data_dir: &str, group: GroupId) -> BTreeSet<LogIndex> {
 }
 
 /// Every S3 key under `prefix` after `after`, in order.
-async fn list_all<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>) -> Result<Vec<String>, String> {
+pub(crate) async fn list_all<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>) -> Result<Vec<String>, String> {
     list_until(store, prefix, after, None).await
 }
 
