@@ -2130,14 +2130,14 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The group's state (tests).
     #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn state(&self) -> &State<E> {
+        &self.state
+    }
+
     /// The state, to set up a test case.
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn state_mut(&mut self) -> &mut State<E> {
         &mut self.state
-    }
-
-    pub(crate) fn state(&self) -> &State<E> {
-        &self.state
     }
 
     /// A timer's next step: propose (its destinations' groups filled in),
