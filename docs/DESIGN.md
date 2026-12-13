@@ -293,6 +293,12 @@ later normal tick. The helper refuses `restore_after_ms` below
 20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
 3-voter groups never fence.
 
+While fenced, a disk read or a unit load that finishes can still propose
+its write. A lone voter commits it, but the reply waits until the fence
+ends. If the group was restored meanwhile, `DropGroup` arrives before the
+map, the group stops and the reply is never sent, so no client is told a
+write succeeded that the restored group lacks.
+
 Units' warm and cold references name the group that wrote the file
 (`WarmRef::group`, `FileId::group`), so G2 reads G's segments and block
 files from S3, as a moved key reads its old group's. S3 keeps them: only a
