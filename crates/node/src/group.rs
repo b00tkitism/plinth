@@ -1153,6 +1153,11 @@ impl<E: NodeEngine> Group<E> {
         out
     }
 
+    /// `Leader::debug_evict` of this group's leader, if it leads.
+    pub fn debug_evict(&mut self) -> (u64, u64, u64) {
+        self.leader.as_mut().map_or((0, 0, 0), |l| l.debug_evict())
+    }
+
     /// Vshards served as leader (for simulation checkers).
     pub fn serving(&self) -> Vec<plinth_core::VShardId> {
         self.leader.as_ref().map_or_else(Vec::new, |l| l.serving_vshards())

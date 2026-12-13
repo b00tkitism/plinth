@@ -34,6 +34,10 @@ use raft::{ReadState, StateRole, Storage};
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 
+mod units;
+use crate::unitload::UnitLoads;
+use units::UnitWaiter;
+
 /// Most bytes of log applied per call; the rest continues on the next wake.
 const APPLY_SLICE_BYTES: usize = 8 << 20;
 /// Bytes of a log entry beyond its commands' estimate (version byte,
@@ -444,6 +448,23 @@ pub(crate) struct Leader<E: NodeEngine> {
     sweep: Option<SegSweep>,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
+    /// Reads of units out of RAM (`Unit::EVICT`).
+    loads: UnitLoads,
+    /// Keys of the step being checked (reused, no allocation per step).
+    touch_buf: Vec<plinth_state::store::BKey>,
+    /// Apply waits for this unit to be read back...
+    apply_wait: Option<plinth_state::store::BKey>,
+    /// ...up to this index (the last `apply` limit): it goes on as soon as
+    /// the unit is in, before anything can evict it again.
+    apply_limit: u64,
+    /// Requests waiting for a unit to be read back.
+    unit_waiters: Vec<(plinth_state::store::BKey, UnitWaiter<E>)>,
+    /// Delivery streams whose next entry waits for a unit.
+    unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
+    /// A RAM cache's restore: the snapshot files fed, newest first, and
+    /// how many the state was told of (`State::restore_open`).
+    restore_files: Vec<plinth_state::cache::SnapFileId>,
+    restore_opened: usize,
 }
 
 impl<E: NodeEngine> Leader<E> {
@@ -507,6 +528,14 @@ impl<E: NodeEngine> Leader<E> {
             dead_blocks: Cadence::default(),
             sweep: None,
             stats: GroupStats::default(),
+            loads: UnitLoads::new(group),
+            touch_buf: Vec::new(),
+            apply_wait: None,
+            apply_limit: 0,
+            unit_waiters: Vec::new(),
+            unit_streams: Vec::new(),
+            restore_files: Vec::new(),
+            restore_opened: 0,
         }
     }
 
@@ -629,6 +658,13 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// For the simulator's stress knob: drop every clean unit from RAM
+    /// now, and say the RAM cache's (loads, evictions, violations) so far.
+    pub fn debug_evict(&mut self) -> (u64, u64, u64) {
+        self.state.sh.units.evict_all_clean();
+        self.state.sh.units.cache_counts()
+    }
+
     /// Vshards served (for simulation checkers).
     pub fn serving_vshards(&self) -> Vec<VShardId> {
         if self.phase == Phase::Serving {
@@ -651,6 +687,16 @@ impl<E: NodeEngine> Leader<E> {
             self.prepares.parked_paths().into_iter().chain(self.writes.parked_paths()).collect::<Vec<_>>(),
             self.writer.active_path()
         )];
+        if Self::evicting() {
+            out.push(format!(
+                "units out of RAM: apply waits for {:?}, {} requests and {} streams wait, writer waits for reads {}, cache {:?}",
+                self.apply_wait,
+                self.unit_waiters.len(),
+                self.unit_streams.len(),
+                self.writer.waits_source(),
+                self.state.sh.units.cache_counts()
+            ));
+        }
         for stream in self.state.pending_streams() {
             let (first, spilled) = match self.state.outbox_next(stream, StreamSeq(0), 1) {
                 OutboxNext::Read(_) => (None, true),
@@ -768,6 +814,7 @@ impl<E: NodeEngine> Leader<E> {
             self.restored(LogIndex(0), sink);
             return;
         }
+        let files = if Self::evicting() { self.newest_first(files) } else { files };
         let mut feed = FileFeed::new(self.group, files);
         let ev = feed.advance(sink);
         self.load = LoadStep::Feeding(feed, index, chain);
@@ -780,6 +827,14 @@ impl<E: NodeEngine> Leader<E> {
         loop {
             let LoadStep::Feeding(feed, index, chain) = &mut self.load else { return };
             let (index, chain) = (*index, *chain);
+            if let FeedEvent::Chunk(_) = &ev {
+                // A RAM cache's restore learns where each file starts.
+                let opened = feed.opened().min(self.restore_files.len());
+                for f in self.restore_files.get(self.restore_opened..opened).unwrap_or(&[]) {
+                    self.state.restore_open(*f);
+                }
+                self.restore_opened = self.restore_opened.max(opened);
+            }
             let refused = match ev {
                 FeedEvent::Chunk(bytes) => match self.state.restore_chunk(&bytes) {
                     Ok(()) => match feed.advance(sink) {
@@ -849,7 +904,8 @@ impl<E: NodeEngine> Leader<E> {
     /// Apply committed entries up to `limit` (what raft handed out as
     /// committed and locally persisted), in slices.
     pub fn apply(&mut self, raw: &mut Raw, limit: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() {
+        self.apply_limit = limit;
+        if self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() || self.apply_wait.is_some() {
             return;
         }
         let mut budget = APPLY_SLICE_BYTES;
@@ -940,6 +996,16 @@ impl<E: NodeEngine> Leader<E> {
                             p.batch = Some(batch);
                         }
                         return false;
+                    }
+                    if Self::evicting() {
+                        if let Some(k) = self.batch_units(&batch.cmds, sink) {
+                            // Applied again once its units are back.
+                            self.apply_wait = Some(k);
+                            if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
+                                p.batch = Some(batch);
+                            }
+                            return false;
+                        }
                     }
                     let mut fx = std::mem::take(&mut self.fx);
                     // Copies are pushed only while serving: entries
@@ -1164,6 +1230,7 @@ impl<E: NodeEngine> Leader<E> {
         self.run_reads(raw, env, sink);
         self.kick_writer(raw, env, sink);
         self.pump(env, sink);
+        self.evict_some();
     }
 
     // ----- writes -------------------------------------------------------
@@ -1184,8 +1251,20 @@ impl<E: NodeEngine> Leader<E> {
             sink.replies.push((c, error_reply::<E>(e)));
             return;
         }
+        self.client_write_ready(c, sink.now, req, raw, env, sink);
+    }
+
+    /// An admitted client write (admitted at `at`): prepare it once its
+    /// units are in RAM.
+    fn client_write_ready(&mut self, c: ClientRef, at: Mono, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if Self::evicting() {
+            if let Some(k) = self.request_units(&req, sink) {
+                self.unit_waiters.push((k, UnitWaiter::Write(c, at, req)));
+                return;
+            }
+        }
         let p = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
-        self.prepared(p, Waiter::Client(c, sink.now), Round::First, raw, env, sink);
+        self.prepared(p, Waiter::Client(c, at), Round::First, raw, env, sink);
     }
 
     /// `Ok`, or why the write is refused and the reply.
@@ -1419,6 +1498,12 @@ impl<E: NodeEngine> Leader<E> {
     /// cache, or by a query (after the fill query the engine asks for, if
     /// any: a fill is optional work).
     fn serve_read(&mut self, c: ClientRef, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if Self::evicting() {
+            if let Some(k) = self.request_units(&req, sink) {
+                self.unit_waiters.push((k, UnitWaiter::Read(c, req)));
+                return;
+            }
+        }
         let now = self.batcher.stamp(sink.wall_ms);
         let (group, routing) = (self.group, &*env.routing);
         let ours = |v: VShardId| routing.group_of(v) == Some(group);
@@ -1655,6 +1740,7 @@ impl<E: NodeEngine> Leader<E> {
     ) {
         for a in acts.drain(..) {
             match a {
+                InAction::Load { stream, key } => self.delivery_unit(stream, key, raw, env, sink),
                 InAction::Propose { stream, seq, cmd } => {
                     self.stats.delivers += 1;
                     self.stats.delivered += cmd.delivery().map_or(1, |d| d.count());
@@ -2131,6 +2217,9 @@ impl<E: NodeEngine> Leader<E> {
             Some((at, _)) => sink.now >= at,
             None => sink.now.since(self.last_snapshot_at) >= env.cfg.tune.snapshot_interval_ms.saturating_mul(1_000_000),
         };
+        // A RAM cache past its budget with only changed units left: a
+        // snapshot makes them clean, so they may leave RAM.
+        let due = due || (Self::evicting() && self.state.sh.units.over_budget());
         if due && !self.snapshot_wanted && !self.writer.has_snapshot() && self.state.applied() > self.last_snapshot_index {
             let backup = crate::group::learner_match(raw).is_some();
             let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
@@ -2233,6 +2322,9 @@ impl<E: NodeEngine> Leader<E> {
                 return true;
             }
         }
+        if self.loads.owns(seq) {
+            return self.on_load_io(seq, input, raw, env, sink);
+        }
         if self.prepares.owns(seq) {
             let done = match input {
                 Input::Opened { result, .. } => self.prepares.on_opened(seq, result, env.disk, sink),
@@ -2279,6 +2371,7 @@ impl<E: NodeEngine> Leader<E> {
                 self.write_result(res, raw, env, sink);
                 self.kick_writer(raw, env, sink);
             }
+            self.whole_reads(sink);
             return true;
         }
         false
@@ -2291,6 +2384,7 @@ impl<E: NodeEngine> Leader<E> {
         while let Some(res) = self.writer.kick(&mut self.state, sink) {
             self.write_result(res, raw, env, sink);
         }
+        self.whole_reads(sink);
     }
 
     /// A write finished: reads parked behind its file open now (once no
@@ -2635,6 +2729,7 @@ impl<E: NodeEngine> Leader<E> {
     /// waiting admin steps, and close files.
     pub fn abandon(mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let err = CoreError::NotLeader { hint };
+        self.unit_loads_end(&err, sink);
         // Subscribers move to the next leader.
         env.subs.ended(self.group, hint);
         // The open batch was never proposed; pending ones were.

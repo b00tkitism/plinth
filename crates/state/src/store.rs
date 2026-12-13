@@ -718,6 +718,13 @@ impl<U: Unit> Units<U> {
         self.cache.budget = bytes;
     }
 
+    /// True if the units in RAM are past the budget after the clean ones
+    /// left: the rest are changed since the last snapshot, so a snapshot
+    /// is due (it makes them clean).
+    pub fn over_budget(&self) -> bool {
+        self.cache.budget > 0 && self.cache.bytes > self.cache.budget
+    }
+
     /// Bytes of the units in RAM (`U::EVICT`; 0 when off).
     pub fn cache_bytes(&self) -> usize {
         self.cache.bytes
@@ -741,7 +748,20 @@ impl<U: Unit> Units<U> {
     /// Where unit `k` is, for a step about to touch it. Sets its CLOCK bit
     /// when it is in RAM.
     pub fn locate(&mut self, k: BKey) -> Locate {
-        if U::EVICT == Evict::Off || self.cache.touch(k.1) || self.map.contains_key(&k.1) {
+        if U::EVICT != Evict::Off {
+            self.cache.touch(k.1);
+        }
+        self.place(k)
+    }
+
+    /// True if unit `k` is out of RAM: a step needs it read back first.
+    pub fn out_of_ram(&self, k: BKey) -> bool {
+        matches!(self.place(k), Locate::Read(_))
+    }
+
+    /// `locate` without the CLOCK bit.
+    fn place(&self, k: BKey) -> Locate {
+        if U::EVICT == Evict::Off || self.map.contains_key(&k.1) {
             return Locate::Ram;
         }
         // Changed since the last snapshot: the map is the truth.

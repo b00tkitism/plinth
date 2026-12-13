@@ -364,3 +364,22 @@ fn the_clock_hand_passes_a_unit_used_since_its_last_turn() {
         run::<2>(spared);
     }
 }
+
+#[test]
+fn changed_units_past_the_budget_make_a_snapshot_due() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        s.set_cache_budget(0);
+        s.edit(bk(1), |u| u.n = 1);
+        assert!(!s.over_budget(), "mode {M}: no bound");
+        s.set_cache_budget(1);
+        s.evict(64);
+        assert!(s.over_budget(), "mode {M}: a changed unit cannot leave");
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict(64);
+        assert!(!s.over_budget(), "mode {M}: written, it left");
+    }
+    run::<1>();
+    run::<2>();
+}

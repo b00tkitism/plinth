@@ -61,6 +61,9 @@ pub struct RunResult<O, F> {
     pub points: crash::Tally,
     /// `World::files_fingerprint` at the end of the run.
     pub files: std::collections::BTreeMap<String, (u32, u32)>,
+    /// `SimConfig::evict_stress`: the most RAM-cache (loads, violations)
+    /// any node had at once.
+    pub cache: (u64, u64),
 }
 
 /// Run one seed to the end and check it.
@@ -71,6 +74,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     let blocks = world.blocks;
     let points = world.points.clone();
     let files = world.files_fingerprint();
+    let cache = world.cache_seen;
     let history = world.into_history();
     let mut violations = E::check(&history);
     let mut allowed = Vec::new();
@@ -78,7 +82,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
         // Only an unallowed lost commit still fails the seed.
         (violations, allowed) = violations.into_iter().partition(|v| history.lost_commits.contains(v));
     }
-    RunResult { seed, history, violations, allowed, events, blocks, points, files }
+    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache }
 }
 
 impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
@@ -93,5 +97,8 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     }
     fn debug_term(&self, group: plinth_core::GroupId, index: u64) -> Option<u64> {
         plinth_node::Node::<E>::debug_term(self, group, index)
+    }
+    fn debug_evict(&mut self) -> (u64, u64, u64) {
+        plinth_node::Node::<E>::debug_evict(self)
     }
 }

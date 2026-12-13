@@ -301,6 +301,14 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
         }
     }
 
+    fn request_touches(request: &KvRequest, mut f: impl FnMut(Key)) {
+        match request {
+            KvRequest::Get { key } | KvRequest::Put { key, .. } => f(*key),
+            KvRequest::Transfer { from, .. } => f(*from),
+            KvRequest::Core(_) => {}
+        }
+    }
+
     fn slice_pending(&self, _sh: &Shell<Self>) -> (bool, usize) {
         (false, 0)
     }

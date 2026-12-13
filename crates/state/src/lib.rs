@@ -372,6 +372,9 @@ impl<E: ShellEngine> State<E> {
             staged: None,
         };
         sh.outbox.tally.set_cap(sh.group_tune.outbox_cap_per_dst as usize);
+        if <E::Unit as store::Unit>::EVICT != cache::Evict::Off {
+            sh.units.set_cache_budget(usize::try_from(tune.units_ram_mib << 20).unwrap_or(usize::MAX));
+        }
         Self { sh, eng: E::new(group, dc, tune) }
     }
 

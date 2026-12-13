@@ -40,6 +40,7 @@ mod stats;
 mod subs;
 mod sweep;
 mod trim;
+mod unitload;
 mod uploads;
 
 #[cfg(test)]
@@ -387,6 +388,13 @@ impl<E: NodeEngine> Node<E> {
     /// serves as leader with the vshard `Active` in that group's log.
     pub fn debug_active(&self) -> Vec<(GroupId, VShardId)> {
         self.groups.iter().flat_map(|(g, grp)| grp.serving().into_iter().map(move |v| (*g, v))).collect()
+    }
+
+    /// For the simulator's stress knob: every led group drops its clean
+    /// units from RAM; the sum of their RAM caches' (loads, evictions,
+    /// violations).
+    pub fn debug_evict(&mut self) -> (u64, u64, u64) {
+        self.groups.values_mut().map(|g| g.debug_evict()).fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
     }
 
     /// For simulation checkers: every running group's Raft view.

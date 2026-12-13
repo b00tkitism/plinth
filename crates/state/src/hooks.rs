@@ -64,6 +64,9 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     /// each is put back in RAM before it applies). An engine with eviction
     /// on must name every key its apply touches; with it off this is unused.
     fn cmd_touches(_cmd: &Self::Cmd, _f: impl FnMut(Key)) {}
+    /// The keys `prepare`, `query` and `read` of `request` read
+    /// (`Unit::EVICT` on: each is put back in RAM first).
+    fn request_touches(_request: &Self::Request, _f: impl FnMut(Key)) {}
 
     // ----- slices ----------------------------------------------------------
 

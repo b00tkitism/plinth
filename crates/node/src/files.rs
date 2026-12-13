@@ -744,6 +744,16 @@ pub(crate) trait ChunkSource {
     fn next_export_chunk(&mut self, max: usize) -> Option<Vec<u8>>;
     /// Next chunk of the snapshot's side part.
     fn next_side_chunk(&mut self, max: usize) -> Option<Vec<u8>>;
+    /// An empty snapshot chunk means: wait for a read of the state's own
+    /// files (`State::snapshot_read`, a RAM cache's whole snapshot); the
+    /// caller resumes the write (`Writer::resume`) after it.
+    fn snapshot_waits(&self) -> bool {
+        false
+    }
+    /// Why the snapshot cannot go on (a file it merges is bad).
+    fn snapshot_failed(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<E: NodeEngine> ChunkSource for plinth_state::State<E> {
@@ -755,6 +765,12 @@ impl<E: NodeEngine> ChunkSource for plinth_state::State<E> {
     }
     fn next_side_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
         self.side_next(max)
+    }
+    fn snapshot_waits(&self) -> bool {
+        self.snapshot_read().is_some()
+    }
+    fn snapshot_failed(&self) -> Option<String> {
+        plinth_state::State::snapshot_failed(self).map(str::to_string)
     }
 }
 
@@ -791,6 +807,8 @@ pub(crate) struct WriteFailed {
 enum Stage {
     RemoveTmp(u64),
     Open(u64),
+    /// Waiting for the state to read its own files (`ChunkSource::snapshot_waits`).
+    Source,
     Write(u64),
     Sync(u64),
     Rename(u64),
@@ -1271,6 +1289,20 @@ impl Writer {
 
     /// Issue the next write of `lane`'s job, or its sync when all is
     /// written. An append that leaves the segment open is done instead.
+    /// True if the snapshot being written waits for the state's reads.
+    pub fn waits_source(&self) -> bool {
+        self.active.as_ref().is_some_and(|j| matches!(j.stage, Stage::Source))
+    }
+
+    /// The state's reads for the snapshot being written are in: go on.
+    pub fn resume(&mut self, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        if !self.waits_source() {
+            return None;
+        }
+        let res = self.write_next(WriteLane::File, src, sink);
+        self.ended(WriteLane::File, res)
+    }
+
     fn write_next(&mut self, lane: WriteLane, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let tag = Self::token_tag(&self.job(lane)?.kind);
         let token = sink.token(tag, self.group);
@@ -1286,7 +1318,16 @@ impl Writer {
                 WriteKind::Export { .. } => src.next_export_chunk(FILE_CHUNK_BYTES),
             };
             match next {
-                Some(c) if c.is_empty() => continue,
+                Some(c) if c.is_empty() && matches!(job.kind, WriteKind::Snapshot) => {
+                    if let Some(why) = src.snapshot_failed() {
+                        return self.fail(lane, why, sink);
+                    }
+                    if src.snapshot_waits() {
+                        job.stage = Stage::Source;
+                        return None;
+                    }
+                }
+                Some(c) if c.is_empty() => {}
                 other => break other,
             }
         };
@@ -1340,6 +1381,7 @@ impl Writer {
     fn seq(&self) -> u64 {
         let seq = |j: &Job| match j.stage {
             Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) => s,
+            Stage::Source => panic!("waiting for the state, not for an IO"),
         };
         match (&self.append, &self.active) {
             (Some(j), None) | (None, Some(j)) => seq(j),
@@ -1400,12 +1442,19 @@ pub(crate) struct FileFeed {
     files: VecDeque<String>,
     current: Option<(FileId, u64, u64)>,
     waiting: Option<u64>,
+    opened: usize,
 }
 
 impl FileFeed {
     /// A feed over `files`, in order. Nothing happens until `advance`.
     pub fn new(group: GroupId, files: Vec<String>) -> Self {
-        Self { group, files: files.into(), current: None, waiting: None }
+        Self { group, files: files.into(), current: None, waiting: None, opened: 0 }
+    }
+
+    /// Files opened so far: the chunks that come now are of file
+    /// `opened() - 1`.
+    pub fn opened(&self) -> usize {
+        self.opened
     }
 
     /// True if the token is the feed's IO in flight.
@@ -1444,6 +1493,7 @@ impl FileFeed {
         match result {
             Ok((file, len)) => {
                 self.current = Some((file, len, 0));
+                self.opened += 1;
                 self.advance(sink)
             }
             Err(e) => Some(FeedEvent::Failed(io_text(&e))),
@@ -2084,6 +2134,55 @@ mod tests {
         fn next_side_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
             if self.snap.is_empty() { None } else { Some(self.snap.remove(0)) }
         }
+    }
+
+    /// A snapshot whose state reads its own files between chunks.
+    struct Waiting {
+        snap: Vec<Vec<u8>>,
+        waits: bool,
+        failed: Option<String>,
+    }
+    impl ChunkSource for Waiting {
+        fn next_snapshot_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
+            if self.waits || self.failed.is_some() {
+                return Some(Vec::new());
+            }
+            if self.snap.is_empty() { None } else { Some(self.snap.remove(0)) }
+        }
+        fn next_export_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn next_side_chunk(&mut self, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn snapshot_waits(&self) -> bool {
+            self.waits
+        }
+        fn snapshot_failed(&self) -> Option<String> {
+            self.failed.clone()
+        }
+    }
+
+    #[test]
+    fn a_snapshot_waiting_for_its_state_resumes_or_fails() {
+        let mut w = Writer::new(GroupId(4));
+        let mut src = Waiting { snap: vec![b"ab".to_vec()], waits: true, failed: None };
+        let mut s = sink();
+        w.push_snapshot(LogIndex(12), true);
+        w.kick(&mut src, &mut s);
+        assert!(w.on_done(w.seq(), Ok(()), &mut s).is_none());
+        assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+        assert!(w.waits_source(), "an empty chunk while the state reads: wait, no write");
+        assert!(matches!(s.out.last(), Some(Output::Open { .. })));
+        src.waits = false;
+        assert!(w.resume(&mut src, &mut s).is_none());
+        assert!(!w.waits_source());
+        assert!(matches!(s.out.last(), Some(Output::Write { offset: 0, .. })));
+        assert!(w.resume(&mut src, &mut s).is_none(), "nothing to resume while a write is out");
+        // A merge that finds a bad file fails the snapshot.
+        src.failed = Some("bad base".into());
+        let res = w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        assert!(matches!(res, Some(Err(WriteFailed { why, .. })) if why == "bad base"));
     }
 
     #[test]

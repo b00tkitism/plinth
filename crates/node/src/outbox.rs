@@ -17,6 +17,7 @@ use plinth_core::peer::MovedUnit;
 use plinth_core::engine::{Engine, Item, StreamEntry};
 use crate::NodeEngine;
 use plinth_core::{FastMap, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_state::store::BKey;
 use plinth_state::{FileRead, OutboxNext};
 use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
@@ -630,6 +631,9 @@ pub enum Prep<T: DeliveryTarget> {
     Later,
     /// Read these files, then continue.
     NeedRead(Vec<FileRead>, T::Cont),
+    /// The entry's unit is out of RAM (`Unit::EVICT`): read it back, then
+    /// judge the entry again (`InStreams::unit_loaded`).
+    Load(BKey, StreamEntry<T::Item>),
 }
 
 /// The destination state, as the inbound logic needs it.
@@ -662,6 +666,10 @@ impl<E: NodeEngine> DeliveryTarget for plinth_state::State<E> {
         self.inbound_applied(stream)
     }
     fn prepare(&self, stream: StreamKey, entry: StreamEntry<Self::Item>) -> Prep<Self> {
+        let k = plinth_state::store::bkey(entry.key);
+        if <E::Unit as plinth_state::store::Unit>::EVICT != plinth_state::cache::Evict::Off && self.sh.units.out_of_ram(k) {
+            return Prep::Load(k, entry);
+        }
         from_prepared(self.prepare_delivery(stream, entry))
     }
     // Per queued entry, on the delivery hot path: kept in its callers
@@ -687,6 +695,13 @@ pub(crate) fn from_prepared<E: NodeEngine>(p: plinth_state::PreparedDelivery<E>)
 
 /// What the destination must do.
 pub enum InAction<T: DeliveryTarget> {
+    /// Read unit `key` back into RAM, then call `InStreams::unit_loaded`.
+    Load {
+        /// Stream.
+        stream: StreamKey,
+        /// The unit.
+        key: BKey,
+    },
     /// Propose a delivery command (`LogCmd::delivery`); its waiter is
     /// `(stream, seq)`.
     Propose {
@@ -1074,7 +1089,24 @@ impl<I: Item> Inbound<I> {
                 acts.push(InAction::Read { stream, seq, reads, cont });
                 false
             }
+            Prep::Load(key, entry) => {
+                s.queue.push_front(entry);
+                s.reading = true;
+                acts.push(InAction::Load { stream, key });
+                false
+            }
         }
+    }
+
+    /// The unit an entry of `stream` waited for is in RAM (`Prep::Load`):
+    /// judge the queue again.
+    pub fn unit_loaded<T: DeliveryTarget<Item = I>>(&mut self, stream: StreamKey, target: &T, acts: &mut Vec<InAction<T>>) {
+        let applied = target.applied(stream).0;
+        let hold = self.hold;
+        let Some(i) = self.index.get(&stream).copied() else { return };
+        let Some((_, s)) = self.streams.get_mut(i) else { return };
+        s.reading = false;
+        Self::drain(s, stream, applied, hold, &mut self.held, target, acts);
     }
 
     /// Propose the delivery command `cmd` with the entries queued right
