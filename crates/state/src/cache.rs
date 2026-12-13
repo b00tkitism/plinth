@@ -399,6 +399,10 @@ pub(crate) struct Cache {
     pub(crate) pinned_bytes: usize,
     /// Bytes of units in RAM the hand keeps below (0: none).
     pub(crate) budget: usize,
+    /// A full lap of the hand found nothing to drop while over the budget
+    /// (`Units::make_room`): set until something that may make a victim
+    /// changes (bytes, a file completes, a pin goes, the budget).
+    pub(crate) dry: bool,
     /// Steps that touched a unit out of RAM (a bug; the node stops on it).
     pub(crate) violations: std::cell::Cell<u64>,
     /// Units read back.
@@ -416,6 +420,7 @@ impl Cache {
     /// The unit `k` is in RAM with `ram` bytes (new or changed): count it.
     pub(crate) fn resident(&mut self, k: Key, ram: usize, file: Option<u32>) {
         let ram = u32::try_from(ram).unwrap_or(u32::MAX);
+        self.dry = false;
         match self.res.get_mut(&k) {
             Some(r) => {
                 self.bytes = self.bytes.saturating_sub(r.ram as usize).saturating_add(ram as usize);
@@ -437,6 +442,7 @@ impl Cache {
     /// Unit `k` left RAM (removed or evicted): forget its RAM entry.
     pub(crate) fn gone_from_ram(&mut self, k: Key) -> Option<Res> {
         let r = self.res.remove(&k)?;
+        self.dry = false;
         self.bytes = self.bytes.saturating_sub(r.ram as usize);
         let at = r.at as usize;
         self.ring.swap_remove(at);
@@ -500,6 +506,7 @@ impl Cache {
         if let Some(slot) = self.slots.get_mut(s as usize) {
             if slot.state == SlotState::Writing {
                 slot.state = SlotState::Durable;
+                self.dry = false;
             }
         }
     }
@@ -624,6 +631,11 @@ impl Cache {
             self.hand += 1;
         }
         None
+    }
+
+    /// Units in RAM (the hand's lap).
+    pub(crate) fn ring_len(&self) -> usize {
+        self.ring.len()
     }
 
     /// RAM of the cache's own tables.

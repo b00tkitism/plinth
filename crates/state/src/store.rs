@@ -755,12 +755,14 @@ impl<U: Unit> Units<U> {
             }
         }
         self.cache.pinned_bytes = self.cache.pinned_bytes.saturating_sub(bytes);
+        self.cache.dry = false;
     }
 
     /// Every waiting step was dropped (the leadership ended).
     pub fn unpin_all(&mut self) {
         self.cache.pins.clear();
         self.cache.pinned_bytes = 0;
+        self.cache.dry = false;
     }
 
     /// Pins held, summed over the waiting steps (the simulator checks it
@@ -793,6 +795,7 @@ impl<U: Unit> Units<U> {
     /// Bytes of units in RAM the cache keeps below (0: no bound).
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.cache.budget = bytes;
+        self.cache.dry = false;
     }
 
     /// Strict checks (tests and the simulator): IndexOnly also counts a
@@ -1018,6 +1021,40 @@ impl<U: Unit> Units<U> {
             let Some((k, file)) = self.cache.victim(&mut steps, clean) else { return };
             self.evict_one(bkey(k), file);
         }
+    }
+
+    /// Drop clean units while over the budget (keeping what `evict_keep`
+    /// keeps) until within it, or until a full lap of the hand found none
+    /// to drop. Returns true if within the budget. A lap that found none is
+    /// remembered (`Cache::dry`), so while only changed or pinned units are
+    /// left this costs O(1) until one of them may have become a victim (a
+    /// lap that kept a unit `keep` names is not: a move may end).
+    /// O(units in RAM) at most otherwise: one lap clears CLOCK bits, the
+    /// next drops every clean unit it meets until within the budget.
+    pub fn make_room_keep(&mut self, keep: impl Fn(BKey) -> bool) -> bool {
+        if U::EVICT == Evict::Off || !self.over_budget() {
+            return true;
+        }
+        while !self.cache.dry {
+            let before = self.cache.evictions;
+            // A unit kept (being moved) may be a victim once the move ends,
+            // which resets nothing here: such a lap is not remembered.
+            let kept = std::cell::Cell::new(false);
+            self.evict_keep(self.cache.ring_len().saturating_mul(2), |k| {
+                let keep = keep(k);
+                kept.set(kept.get() | keep);
+                keep
+            });
+            if !self.over_budget() {
+                return true;
+            }
+            // Evictions reset `dry`; a lap with none sets it.
+            if self.cache.evictions == before {
+                self.cache.dry = !kept.get();
+                return false;
+            }
+        }
+        false
     }
 
     /// Drop every clean unit now but the pinned ones (tests and the

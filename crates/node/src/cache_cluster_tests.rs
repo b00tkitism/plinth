@@ -71,10 +71,16 @@ fn replies<E: KvEngine>(w: &mut World<E>, client: u64, ids: &[u64]) -> Vec<KvRep
 /// Every clean unit of the leader `l` leaves RAM, once the keys 1..=`n`
 /// are in a snapshot.
 fn all_out<E: KvEngine>(w: &mut World<E>, l: usize, n: u64) {
+    all_out_of(w, l, &(1..=n).collect::<Vec<_>>());
+}
+
+/// Every clean unit of the leader `l` leaves RAM, once the keys `ids` are
+/// in a snapshot.
+fn all_out_of<E: KvEngine>(w: &mut World<E>, l: usize, ids: &[u64]) {
     assert!(w.run_until(10_000, |w| {
         w.nodes[l].debug_evict();
         let st = w.nodes[l].leader_state(GROUP);
-        st.is_some_and(|st| (1..=n).all(|id| st.sh.units.out_of_ram(bkey(key(id)))))
+        st.is_some_and(|st| ids.iter().all(|id| st.sh.units.out_of_ram(bkey(key(*id)))))
     }), "the units never left RAM: {}", w.describe());
 }
 
@@ -425,6 +431,41 @@ fn a_client_miss_is_refused_while_changed_units_fill_the_budget() {
         }), "the changed units never left: {:?}", w.nodes[l].leader_state(GROUP).map(|st| (st.sh.units.cache_bytes(), st.sh.units.cache_counts(), st.sh.units.cache_floor(), st.applied())));
         let r = replies(&mut w, client, &[id]).remove(0);
         assert!(matches!(r, KvReply::Value { value: 1, .. }), "served: {r:?}");
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}
+
+/// About 300 clean units, all used lately (CLOCK bits set), fill a budget
+/// just below their bytes: a client's miss is served, as they may leave.
+/// One bounded pass of the hand only clears bits; the miss is refused only
+/// once a full lap found nothing clean to drop.
+#[test]
+fn a_client_miss_is_served_while_recent_clean_units_fill_the_budget() {
+    fn run<E: KvEngine>() {
+        let tune = Tune { snapshot_interval_ms: 1_000, ..Tune::default() };
+        let (mut w, helpers, l) = serving_cluster_with::<E>(tune);
+        // One vshard: one activation.
+        let v = key(1).vshard();
+        let ids: Vec<u64> = (1..).filter(|id| key(*id).vshard() == v).take(301).collect();
+        activate(&mut w, helpers[l], key(ids[0]));
+        let client = w.connect_test(l, Listener::Client);
+        for (n, &id) in ids.iter().enumerate() {
+            let put = KvRequest::Put { key: key(id), value: id, if_version: None };
+            assert!(matches!(ask(&mut w, client, n as u64 + 1, put), KvReply::Done { .. }));
+        }
+        all_out_of(&mut w, l, &ids);
+        // 300 read back: clean, each with its CLOCK bit set.
+        for (n, &id) in ids.iter().enumerate().skip(1) {
+            let r = ask(&mut w, client, 1_000 + n as u64, KvRequest::Get { key: key(id) });
+            assert!(matches!(r, KvReply::Value { .. }), "{r:?}");
+        }
+        let bytes = w.nodes[l].leader_state(GROUP).map(|st| st.sh.units.cache_bytes()).expect("leader");
+        assert!(w.nodes[l].set_units_budget(GROUP, bytes - 1));
+        let r = ask(&mut w, client, 2_000, KvRequest::Get { key: key(ids[0]) });
+        assert!(matches!(r, KvReply::Value { .. }), "the miss is served: {r:?}");
+        // The unit read back is past the budget until the hand's next turn.
+        assert!(w.run_until(1_000, |w| w.nodes[l].leader_state(GROUP).is_some_and(|st| !st.sh.units.over_budget())));
     }
     run::<KvCache>();
     run::<KvIndexed>();

@@ -116,15 +116,17 @@ impl<E: NodeEngine> Leader<E> {
 
     /// True if a client's new miss on `keys` may wait for its units: they
     /// fit the RAM budget beside the waiting steps' units, and the units
-    /// in RAM are within it once the clean ones left (else only changed
-    /// units are left, and nothing makes room before a snapshot). O(keys),
-    /// plus one bounded eviction pass while over the budget.
+    /// in RAM are within it once the clean ones left (else only changed or
+    /// pinned units are left, and nothing makes room before a snapshot or
+    /// a step runs). O(keys) while within the budget; over it, clean units
+    /// leave until within it (`State::make_room`: a lap that found none is
+    /// remembered).
     fn miss_fits(&mut self, keys: &[BKey]) -> bool {
-        if self.state.sh.units.over_budget() {
-            self.evict_some();
+        if !self.state.make_room() {
+            return false;
         }
         let units = &self.state.sh.units;
-        !units.over_budget() && units.pin_fits(units.need(keys))
+        units.pin_fits(units.need(keys))
     }
 
     /// Pin `keys` (each once) for a step that waits for some of them.

@@ -441,6 +441,14 @@ impl<E: ShellEngine> State<E> {
         self.sh.units.evict_keep(steps, |k| moving(vshards, export, k));
     }
 
+    /// Clean units leave RAM until within the budget, if any is left to
+    /// drop but the ones being moved (`Units::make_room_keep`). Returns
+    /// true if within the budget.
+    pub fn make_room(&mut self) -> bool {
+        let (vshards, export) = (&self.sh.vshards, self.sh.export.as_ref().map(|e| e.unit));
+        self.sh.units.make_room_keep(|k| moving(vshards, export, k))
+    }
+
     /// Every clean unit leaves RAM but the ones being moved (the
     /// simulator's stress knob).
     pub fn evict_all_clean(&mut self) {

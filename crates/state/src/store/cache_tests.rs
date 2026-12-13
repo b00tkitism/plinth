@@ -569,3 +569,52 @@ fn a_merged_base_is_adopted_once_no_snapshot_is_written_and_older_files_alias_to
     run::<1>();
     run::<2>();
 }
+
+/// `make_room_keep`: clean units leave until within the budget, however
+/// many were used lately; with only changed or pinned units left it says
+/// no, remembers the lap that found none, and forgets it once a pin goes
+/// or a file completes.
+#[test]
+fn make_room_drops_recent_clean_units_and_remembers_a_dry_lap() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=300 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        // Clean, each with its CLOCK bit set: more than one bounded pass.
+        s.set_cache_budget(s.cache_bytes() - 1);
+        assert!(s.make_room_keep(|_| false), "mode {M}: clean units are left");
+        assert!(!s.over_budget());
+        assert_eq!(s.map.len(), 299, "mode {M}: one left");
+        // Only a pinned unit and changed ones are left past the budget.
+        s.evict_all_clean();
+        let pinned = [bk(1)];
+        ready(&mut s, &disk, pinned[0]);
+        let bytes = s.pin(&pinned);
+        s.edit(bk(500), |u| u.n = 500);
+        s.set_cache_budget(1);
+        assert!(!s.make_room_keep(|_| false), "mode {M}: nothing to drop");
+        assert!(s.cache.dry, "mode {M}: the dry lap is remembered");
+        assert!(!s.make_room_keep(|_| false));
+        s.unpin(&pinned, bytes);
+        assert!(!s.cache.dry, "mode {M}: the pin went");
+        assert!(!s.make_room_keep(|_| false), "mode {M}: the changed unit stays");
+        assert!(s.map.contains_key(&bk(500).1) && !s.map.contains_key(&bk(1).1), "mode {M}: the unpinned unit left");
+        snapshot(&mut s, &mut disk, 20, false);
+        assert!(!s.cache.dry, "mode {M}: the file completed");
+        // A unit kept (being moved): the lap is not remembered.
+        ready(&mut s, &disk, bk(2));
+        s.set_cache_budget(1);
+        assert!(!s.make_room_keep(|k| k == bk(2)), "mode {M}: the kept unit stays");
+        assert!(!s.cache.dry, "mode {M}: a move may end");
+        assert!(s.make_room_keep(|_| false), "mode {M}: the move ended, it leaves");
+        // Off: always room.
+        let mut off = units::<0>();
+        off.edit(bk(1), |u| u.n = 1);
+        assert!(off.make_room_keep(|_| false));
+    }
+    run::<1>();
+    run::<2>();
+}
