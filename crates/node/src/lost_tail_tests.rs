@@ -1,7 +1,7 @@
 //! The lost-tail guard in raft (vendor/raft-lost-tail.md): a member restarted
 //! after a power loss in periodic-sync mode.
 
-use crate::group::raft_config;
+use crate::group::{member_change, raft_config, removed_and_ahead};
 use plinth_core::config::Tune;
 use plinth_core::{GroupId, NodeId};
 use raft::eraftpb::{ConfState, Entry, Message, MessageType};
@@ -185,4 +185,113 @@ fn a_marked_rejection_restarts_neither_a_snapshot_nor_a_probe_at_the_commit() {
     rs[0].step(marked_reject(term, 3, 3)).unwrap();
     assert_eq!(appends_to_2(&mut rs[0]), 1);
     assert_eq!(rs[0].prs().get(2).unwrap().matched, 3);
+}
+
+#[test]
+fn a_member_that_gave_up_does_not_win_over_a_longer_log() {
+    // Sim seed 1555: 1 lost its tail and gave up waiting (another member
+    // lost its tail too); 3 holds more and refuses it; 2 is behind both.
+    // 1 and 2 alone would elect a leader without 3's entries while 3 is
+    // reachable.
+    let mut rs = members([4, 3, 5]);
+    rs[0].lost_tail = true;
+    rs[0].lost_tail_may_vote = true;
+    rs[0].lost_tail_peer_seen = true;
+    campaign(&mut rs, 0);
+    settle(&mut rs, Some(2));
+    campaign(&mut rs, 0);
+    settle(&mut rs, None);
+    assert_ne!(rs[0].state, StateRole::Leader, "a longer log refused it");
+    campaign(&mut rs, 2);
+    settle(&mut rs, None);
+    assert_eq!(rs[2].state, StateRole::Leader, "the longer log wins");
+    // 3 is gone for good: once the node stops deferring to it (after
+    // `lost_tail_alone_ms`), 1 wins with 2.
+    let mut rs = members([4, 3, 5]);
+    rs[0].lost_tail = true;
+    rs[0].lost_tail_may_vote = true;
+    rs[0].lost_tail_peer_seen = true;
+    campaign(&mut rs, 0);
+    settle(&mut rs, Some(2));
+    campaign(&mut rs, 0);
+    settle(&mut rs, Some(3));
+    assert_ne!(rs[0].state, StateRole::Leader);
+    rs[0].lost_tail_longer = (0, 0);
+    campaign(&mut rs, 0);
+    settle(&mut rs, Some(3));
+    assert_eq!(rs[0].state, StateRole::Leader);
+}
+
+#[test]
+fn a_member_that_gave_up_votes_weakly_for_a_log_below_a_longer_one() {
+    // As above, but 2 holds as much as 1: 1's full vote would elect 2
+    // without 3's entries.
+    let mut rs = members([4, 4, 5]);
+    rs[0].lost_tail = true;
+    rs[0].lost_tail_may_vote = true;
+    rs[0].lost_tail_peer_seen = true;
+    campaign(&mut rs, 0);
+    settle(&mut rs, Some(2));
+    campaign(&mut rs, 1);
+    settle(&mut rs, None);
+    assert_ne!(rs[1].state, StateRole::Leader, "1's vote is weak below 3's log");
+    // 2 is down: 3 wins on 1's vote alone.
+    campaign(&mut rs, 2);
+    settle(&mut rs, Some(2));
+    assert_eq!(rs[2].state, StateRole::Leader, "1 votes in full for the longer log");
+}
+
+#[test]
+fn a_removed_member_holding_what_the_voters_lack_campaigns_and_hands_it_on() {
+    // Sim seed 1555: 1 applied its own removal (entry 5); 2 lost it in a
+    // power loss, 3 never had it. Only 1 can hand it on, and raft never
+    // lets a removed member campaign.
+    let mut rs = members([5, 4, 3]);
+    let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+    rs[0].apply_conf_change(&cc).unwrap();
+    assert!(!rs[0].promotable());
+    rs[1].lost_tail = true;
+    rs[1].lost_tail_may_vote = true;
+    rs[1].lost_tail_peer_seen = true;
+    campaign(&mut rs, 2);
+    // Deliver as the node does: a removed member asked by a voter that is
+    // behind it campaigns.
+    loop {
+        let msgs: Vec<Message> = rs.iter_mut().flat_map(|r| std::mem::take(&mut r.msgs)).collect();
+        if msgs.is_empty() {
+            break;
+        }
+        for m in msgs {
+            let to = m.to as usize - 1;
+            let hand_on = removed_and_ahead(&rs[to], &m);
+            let _ = rs[to].step(m);
+            if hand_on {
+                campaign(&mut rs, to);
+            }
+        }
+    }
+    assert_eq!(rs[0].state, StateRole::Leader, "the removed member leads");
+    assert!(rs[0].raft_log.committed > 5, "the voters committed the new leader's entry");
+    for r in &rs[1..] {
+        assert!(r.raft_log.last_index() > 5, "member {} holds entry 5 and the new leader's", r.id);
+    }
+}
+
+#[test]
+fn a_voter_or_an_equal_log_does_not_make_a_removed_member_campaign() {
+    let mut rs = members([4, 4, 3]);
+    let vote = |from: u64, index: u64| Message {
+        msg_type: MessageType::MsgRequestPreVote.into(),
+        from,
+        to: 1,
+        term: 2,
+        index,
+        log_term: 1,
+        ..Message::default()
+    };
+    assert!(!removed_and_ahead(&rs[0], &vote(3, 3)), "a voter campaigns by itself");
+    let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+    rs[0].apply_conf_change(&cc).unwrap();
+    assert!(removed_and_ahead(&rs[0], &vote(3, 3)));
+    assert!(!removed_and_ahead(&rs[0], &vote(2, 4)), "the candidate holds as much");
 }

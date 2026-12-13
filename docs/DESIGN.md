@@ -130,12 +130,19 @@ acknowledged. Until it has caught up with a leader:
 - it commits only entries that an append of the current term verified, and
   asks the leader to probe it again from its commit.
 
+A member that a longer log refused also keeps its vote for itself, and for
+any log below that one, weak: the longer log must win, not it. A member
+the group removed may hold the entries the voters lost (the removal
+itself, say); when a voter that is behind it asks for a vote, it campaigns,
+hands them on and hands leadership over.
+
 The guard clears once the member's commit reaches the leader's through
 verified entries. If it cannot catch up (no quorum of intact members, and not
 every member reachable), its vote counts in full again after
 `lost_tail_grace_ms` (10 s) when another member that also lost its tail
 answered it, or after `lost_tail_alone_ms` (10 min) when none did. The members
-holding what it lost may only be away, so in that case it waits much longer.
+holding what it lost may only be away, so in that case it waits much longer;
+it defers to a longer log that refused it until `lost_tail_alone_ms` too.
 Each such step is logged and counted in `GroupStatus::tail_unguarded`, which is
 the operator's alarm.
 

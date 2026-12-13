@@ -354,6 +354,18 @@ mod tests {
         assert_eq!(lines[2], "all 2 seeds passed");
     }
 
+    /// Sim seed 1555 (periodic sync): two power losses 15 s apart, the
+    /// third member reachable. A member that lost a committed entry won
+    /// once the only member holding it, removed by that very entry, had
+    /// refused it (vendor/raft-lost-tail-longer-log.md, and
+    /// `removed_and_ahead` in crates/node/src/group.rs).
+    #[test]
+    fn seed_1555_keeps_the_entry_only_a_removed_member_held() {
+        let mut out = Vec::new();
+        let status = cli(["plinth-sim", "--seed", "1555", "--sync", "off"], &mut out);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
     /// The same seed prints the same output (every note too) and exit
     /// status twice.
     #[test]

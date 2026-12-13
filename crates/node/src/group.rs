@@ -281,6 +281,9 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Times the guard ran out before the member caught up (an alarm:
     /// `GroupStatus::tail_unguarded`).
     tail_unguarded: u32,
+    /// `!sync_on_commit`: power losses can take entries from the voters
+    /// that only a removed member still holds (`removed_and_ahead`).
+    periodic_sync: bool,
     engine: PhantomData<fn() -> E>,
 }
 
@@ -317,6 +320,7 @@ impl<E: NodeEngine> Group<E> {
             tail_guard_until: None,
             tail_alone_until: Mono(0),
             tail_unguarded: 0,
+            periodic_sync: !env.cfg.sync_on_commit,
             engine: PhantomData,
         }
     }
@@ -831,9 +835,13 @@ impl<E: NodeEngine> Group<E> {
             return;
         }
         if let Store::Running(raw) = &mut self.store {
+            let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg);
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);
+            if hand_on {
+                let _ = raw.campaign();
+            }
         }
     }
 
@@ -867,15 +875,26 @@ impl<E: NodeEngine> Group<E> {
             // write it acknowledged. A flag check once it is recorded.
             self.tail_guard_until = None;
             raw.mut_store().boot_whole(&mut sink.out);
-        } else if let Some(until) = self.tail_guard_until {
-            if guard_gives_up(sink.now, until, self.tail_alone_until, raw.raft.lost_tail_peer_seen) {
-                // Its vote counts in full; the rest of the guard (commits only
-                // what a leader verified) holds until it catches up.
-                raw.raft.lost_tail_may_vote = true;
-                self.tail_guard_until = None;
+        } else {
+            if let Some(until) = self.tail_guard_until {
+                if guard_gives_up(sink.now, until, self.tail_alone_until, raw.raft.lost_tail_peer_seen) {
+                    // Its vote counts in full; the rest of the guard (commits only
+                    // what a leader verified) holds until it catches up.
+                    raw.raft.lost_tail_may_vote = true;
+                    self.tail_guard_until = None;
+                    self.tail_unguarded = self.tail_unguarded.saturating_add(1);
+                    warn!(self.log, "member restarted after a power loss votes in full without catching up: writes acked just before a power loss of two members may be lost";
+                        "group" => self.id.0, "term" => raw.raft.term, "grace_ms" => self.tune.lost_tail_grace_ms);
+                }
+            }
+            if stops_deferring(sink.now, self.tail_alone_until, raw.raft.lost_tail_longer) {
+                // A longer log refused it, yet nothing caught it up for the
+                // long timeout: that member may be gone for good
+                // (vendor/raft-lost-tail-longer-log.md).
+                raw.raft.lost_tail_longer = (0, 0);
                 self.tail_unguarded = self.tail_unguarded.saturating_add(1);
-                warn!(self.log, "member restarted after a power loss votes in full without catching up: writes acked just before a power loss of two members may be lost";
-                    "group" => self.id.0, "term" => raw.raft.term, "grace_ms" => self.tune.lost_tail_grace_ms);
+                warn!(self.log, "member restarted after a power loss no longer defers to a longer log that refused it: writes only that member holds may be lost";
+                    "group" => self.id.0, "term" => raw.raft.term, "alone_ms" => self.tune.lost_tail_alone_ms);
             }
         }
         hand_over_if_removed(raw);
@@ -1310,6 +1329,19 @@ pub(crate) fn member_change(current: &ConfState, voters: &[NodeId], learners: &[
     cc
 }
 
+/// Sim seed 1555 (periodic sync only): a member that applied its own removal
+/// (or demotion to learner) may hold entries the voters lost in power
+/// losses, the change itself included. raft never lets it campaign, and the voters lacking them must
+/// not win without them: the group stalls, or loses them once their guard
+/// gives up. A vote request from a voter whose log is behind this one
+/// shows they still count it as a member and lack its entries: it
+/// campaigns (in its own configuration), so that it can hand them on and
+/// then hand leadership over (`hand_over_if_removed`).
+pub(crate) fn removed_and_ahead<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) -> bool {
+    let log = &raft.raft_log;
+    plain_vote(m) && !raft.promotable() && (m.log_term, m.index) < (log.last_term(), log.last_index())
+}
+
 /// A vote or pre-vote request not sent for a leadership transfer (raft
 /// marks those with `CAMPAIGN_TRANSFER` and lets them through its lease).
 fn plain_vote(m: &RaftMessage) -> bool {
@@ -1366,9 +1398,22 @@ fn guard_gives_up(now: Mono, until: Mono, alone_until: Mono, peer_seen: bool) ->
     now >= until && (peer_seen || now >= alone_until)
 }
 
+/// A member that lost its tail stops deferring to a longer log that
+/// refused it (`raft.lost_tail_longer`) once the long timeout ran out.
+fn stops_deferring(now: Mono, alone_until: Mono, longer: (u64, u64)) -> bool {
+    longer != (0, 0) && now >= alone_until
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_longer_log_is_deferred_to_until_the_long_timeout() {
+        assert!(!stops_deferring(Mono(599), Mono(600), (2, 9)), "inside the long timeout");
+        assert!(stops_deferring(Mono(600), Mono(600), (2, 9)));
+        assert!(!stops_deferring(Mono(900), Mono(600), (0, 0)), "no longer log refused it");
+    }
 
     #[test]
     fn a_lone_lost_tail_waits_for_the_long_timeout() {

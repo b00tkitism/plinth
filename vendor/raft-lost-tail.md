@@ -49,6 +49,7 @@ Tests: `crates/node/src/lost_tail_tests.rs` (raft with `MemStorage`) and
 the simulator seeds pinned in `crates/sim/src/lib.rs`.
 
 Applied on top of the other vendor/raft-*.md patches. Nothing else changes.
+`vendor/raft-lost-tail-longer-log.md` extends it (sim seed 1555).
 
 ## Diff (from the vendor tree, `patch -p1` in vendor/raft)
 
