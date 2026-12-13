@@ -5,13 +5,14 @@
 use crate::testkit::*;
 use crate::NodeEngine;
 use plinth_core::config::Tune;
-use plinth_core::control::{Admin, Role, ToEngine};
+use plinth_core::cmd::ObjectRef;
+use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine, Uploaded};
 use plinth_core::engine::CoreError;
 use plinth_core::io::Listener;
-use plinth_core::{Key, LogIndex, MoveUnit, NodeId};
+use plinth_core::{DcId, GroupId, Key, LogIndex, MoveUnit, NodeId};
 use plinth_kvtest::{key, KvCache, KvIndexed, KvReply, KvRequest};
 use plinth_state::store::bkey;
-use plinth_wire::{to_bytes, ClientFrame};
+use plinth_wire::{from_bytes, to_bytes, ClientFrame};
 use std::collections::BTreeMap;
 
 /// An engine of kvtest's requests and replies.
@@ -290,4 +291,88 @@ fn a_merged_base_told_while_the_leader_loads_is_adopted_once_it_serves() {
     }
     run::<KvCache>();
     run::<KvIndexed>();
+}
+
+/// Plays S3 and the helpers for a move: stores uploaded exports (each
+/// verified), serves fetches of them; returns the admin answers and the
+/// exports stored, by node.
+fn serve_move<E: KvEngine>(w: &mut World<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> (Vec<(usize, Admin, Result<(), AdminError>)>, Vec<ObjectRef>) {
+    let (mut done, mut exports) = (Vec::new(), Vec::new());
+    for (i, h) in helpers.iter().enumerate() {
+        for f in w.take_frames(*h) {
+            match from_bytes::<FromEngine>(&f) {
+                Ok(FromEngine::AdminDone { admin, result }) => done.push((i, admin, result)),
+                Ok(FromEngine::Upload { group, object, path, len, crc }) => {
+                    if let (Uploaded::Export { .. }, Some(bytes)) = (&object, w.disks[i].files.get(&path)) {
+                        let key = format!("exp-{crc:08x}");
+                        s3.insert(key.clone(), bytes.clone());
+                        exports.push(ObjectRef { key, len, crc });
+                    }
+                    w.control(*h, &ToEngine::Verified { group, object, dc: DcId(1) });
+                }
+                Ok(FromEngine::Fetch { request, key: Some(o), .. }) => {
+                    let result = match s3.get(&o.key) {
+                        Some(b) => {
+                            let path = format!("fetch/{request}");
+                            w.disks[i].make_parents(&path);
+                            w.disks[i].files.insert(path.clone(), b.clone());
+                            Ok(path)
+                        }
+                        None => Err("not in S3".to_string()),
+                    };
+                    w.control(*h, &ToEngine::Fetched { request, result, covers: None });
+                }
+                _ => {}
+            }
+        }
+    }
+    (done, exports)
+}
+
+/// An import whose units do not fit `units_ram_mib` beside the units
+/// changed since the target's last snapshot aborts the move ("units
+/// full"); with room it imports.
+#[test]
+fn an_import_past_the_units_budget_aborts_the_move() {
+    fn run<E: KvEngine>(budget: Option<usize>) -> Result<(), AdminError> {
+        let (mut w, helpers, l, _) = written::<E>(3);
+        let (g2, unit) = (GroupId(2), MoveUnit::VShard(key(1).vshard()));
+        for h in &helpers {
+            w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g2, voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] }));
+        }
+        let mut s3 = BTreeMap::new();
+        let serves = |w: &World<E>, i: usize| w.nodes[i].groups.get(&g2).is_some_and(|x| x.status().role == Role::Leader && !x.status().loading);
+        assert!(w.run_until(20_000, |w| {
+            serve_move(w, &helpers, &mut s3);
+            (0..3).any(|i| serves(w, i))
+        }), "group 2 never served: {}", w.describe());
+        let l2 = (0..3).find(|i| serves(&w, *i)).unwrap_or(0);
+        if let Some(b) = budget {
+            assert!(w.nodes[l2].set_units_budget(g2, b));
+        }
+        let mut step = |w: &mut World<E>, at: usize, admin: Admin| -> (Result<(), AdminError>, Vec<ObjectRef>) {
+            w.control(helpers[at], &ToEngine::Admin(admin.clone()));
+            let (mut result, mut stored) = (None, Vec::new());
+            assert!(w.run_until(5_000, |w| {
+                let (done, exports) = serve_move(w, &helpers, &mut s3);
+                stored.extend(exports);
+                result = done.into_iter().find(|(i, a, _)| *i == at && *a == admin).map(|(_, _, r)| r).or(result.take());
+                result.is_some()
+            }), "{admin:?} not answered: {}", w.describe());
+            (result.unwrap_or(Err(AdminError::Unknown("none".into()))), stored)
+        };
+        let (exported, stored) = step(&mut w, l, Admin::ExportLive { group: GROUP, unit, base: None });
+        assert_eq!(exported, Ok(()));
+        let object = stored.last().cloned().expect("an export uploaded");
+        step(&mut w, l2, Admin::Import { group: g2, unit, object }).0
+    }
+    fn both<E: KvEngine>() {
+        assert_eq!(run::<E>(None), Ok(()), "no bound: imported");
+        match run::<E>(Some(1)) {
+            Err(AdminError::Refused(why)) => assert!(why.contains("units full"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    both::<KvCache>();
+    both::<KvIndexed>();
 }
