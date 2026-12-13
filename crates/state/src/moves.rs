@@ -72,6 +72,8 @@ fn invalid(msg: &str) -> CoreReply {
 
 /// A running export.
 pub(crate) struct ExportRun {
+    /// The unit exported (its units stay in RAM while it runs).
+    pub(crate) unit: MoveUnit,
     /// Encoded records not yet returned.
     head: Vec<u8>,
     /// Keys still to write, in key order.
@@ -701,7 +703,7 @@ impl<E: ShellEngine> State<E> {
                 VecDeque::from([bkey(key)])
             }
         };
-        self.sh.export = Some(ExportRun { head, keys, count: 0, ended: false, skip_pending: false, delta: false });
+        self.sh.export = Some(ExportRun { unit, head, keys, count: 0, ended: false, skip_pending: false, delta: false });
         Ok(())
     }
 
@@ -743,7 +745,7 @@ impl<E: ShellEngine> State<E> {
         };
         let head = self.live_head(v, vs, None);
         let keys = self.sh.units.keys_of_vshard(v).into();
-        self.sh.export = Some(ExportRun { head, keys, count: 0, ended: false, skip_pending: true, delta: false });
+        self.sh.export = Some(ExportRun { unit, head, keys, count: 0, ended: false, skip_pending: true, delta: false });
         Ok(self.sh.applied)
     }
 
@@ -761,7 +763,7 @@ impl<E: ShellEngine> State<E> {
             return Err("the changes since the base are no longer known; abort the move".into());
         };
         let head = self.live_head(v, vs, Some(base));
-        self.sh.export = Some(ExportRun { head, keys: keys.into(), count: 0, ended: false, skip_pending: false, delta: true });
+        self.sh.export = Some(ExportRun { unit, head, keys: keys.into(), count: 0, ended: false, skip_pending: false, delta: true });
         Ok(())
     }
 

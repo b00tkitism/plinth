@@ -21,7 +21,7 @@
 //! record starting at or after each 4 KiB boundary, with its offset. Files
 //! are sorted by key, so a key's record is inside one page span: one read.
 
-use plinth_core::{FastMap, Key, LogIndex, VShardId};
+use plinth_core::{FastMap, FastSet, Key, LogIndex, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::codec::{put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
@@ -364,6 +364,11 @@ pub(crate) struct Cache {
     pub(crate) loads: u64,
     /// Units dropped from RAM.
     pub(crate) evictions: u64,
+    /// Strict checks (tests, the simulator): IndexOnly also notes the units
+    /// left in the base, so a step on one is counted too. Off, nothing is
+    /// kept.
+    pub(crate) strict: bool,
+    pub(crate) left_in_base: FastSet<Key>,
 }
 
 impl Cache {
@@ -529,6 +534,14 @@ impl Cache {
     /// The file of slot `s` after aliasing.
     pub(crate) fn file_of(&self, s: u32) -> Option<SnapFileId> {
         self.slots.get(self.alias(s) as usize).map(|slot| slot.file)
+    }
+
+    /// The read of vshard `v`'s records in the base, if it has any.
+    pub(crate) fn base_vshard_span(&self, v: VShardId) -> Option<SpanRead> {
+        let slot = self.slots.get(self.base? as usize)?;
+        let (start, end) = slot.pages.vshard_span(v);
+        let len = u32::try_from(end - start).ok()?;
+        (len > 0).then_some(SpanRead { file: slot.file, offset: start, len })
     }
 
     /// The base: its file, slot, and the span of its key records.

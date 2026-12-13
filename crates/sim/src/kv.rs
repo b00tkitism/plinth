@@ -392,9 +392,7 @@ mod tests {
     #[test]
     fn kv_with_units_out_of_ram_runs_clean() {
         fn run<E: plinth_node::NodeEngine>(seed: u64) {
-            // Moves read every unit of the vshard moved: not yet (exports
-            // see only the units in RAM).
-            let cfg = SimConfig { seed, moves: false, members: true, evict_stress: true, ..SimConfig::default() };
+            let cfg = SimConfig { seed, moves: true, members: true, evict_stress: true, ..SimConfig::default() };
             let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<E>::new);
             let mode = <E::Unit as plinth_state::store::Unit>::EVICT;
             assert!(r.violations.is_empty(), "seed {seed} {mode:?}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
@@ -402,7 +400,7 @@ mod tests {
             assert_eq!(violations, 0, "seed {seed}: a step met a unit out of RAM");
             assert!(loads > 0, "seed {seed}: no unit was read back");
         }
-        for seed in 1..=3 {
+        for seed in 1..=8 {
             run::<plinth_kvtest::KvCache>(seed);
             run::<plinth_kvtest::KvIndexed>(seed);
         }

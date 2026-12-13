@@ -286,7 +286,7 @@ pub enum Loaded {
 /// A step reached key `k`, missing from the map: count it if the key is
 /// only out of RAM (a step must never see that as a missing key).
 fn guard(cache: &mut Cache, k: BKey) {
-    if matches!(cache.out.get(&k.1), Some(Out::In(_))) {
+    if matches!(cache.out.get(&k.1), Some(Out::In(_))) || (cache.strict && cache.left_in_base.contains(&k.1)) {
         cache.violations.set(cache.violations.get() + 1);
     }
 }
@@ -302,6 +302,10 @@ pub struct Units<U: Unit> {
     whole: Option<whole::WholeRun>,
     /// Keys removed since the last snapshot, when `mark_all_dirty` ran.
     whole_removed: FastSet<Key>,
+    /// Vshards whose units in the base were all read back (`load_span`)
+    /// and none left RAM since (IndexOnly: only then is a vshard whole in
+    /// RAM, the base keeping no entry per key).
+    span_loaded: FastSet<VShardId>,
     /// The group (only its own cold files are counted).
     home: GroupId,
     /// Liveness of this group's cold files.
@@ -336,6 +340,7 @@ impl<U: Unit> Units<U> {
             writing: None,
             whole: None,
             whole_removed: FastSet::default(),
+            span_loaded: FastSet::default(),
             home,
             cold: BlockFiles::default(),
             marks,
@@ -356,7 +361,8 @@ impl<U: Unit> Units<U> {
     /// A unit.
     pub fn get(&self, k: &BKey) -> Option<&U> {
         let u = self.map.get(&k.1);
-        if U::EVICT != Evict::Off && u.is_none() && matches!(self.cache.out.get(&k.1), Some(Out::In(_))) {
+        let left = |c: &Cache| matches!(c.out.get(&k.1), Some(Out::In(_))) || (c.strict && c.left_in_base.contains(&k.1));
+        if U::EVICT != Evict::Off && u.is_none() && left(&self.cache) {
             self.cache.violations.set(self.cache.violations.get() + 1);
         }
         u
@@ -462,6 +468,7 @@ impl<U: Unit> Units<U> {
                 guard(&mut self.cache, k);
             }
             self.cache.gone_from_ram(k.1);
+            self.cache.left_in_base.remove(&k.1);
         }
         let old = self.map.remove(&k.1)?;
         self.snap.before_change(k, Some(&old));
@@ -680,7 +687,8 @@ impl<U: Unit> Units<U> {
         if let Some(r) = self.cache.res.get_mut(&k.1) {
             r.file = slot;
         }
-        if self.cache.budget > 0 && self.cache.bytes > self.cache.budget {
+        let active = self.map.get(&k.1).is_some_and(|u| u.status() == UnitStatus::Active);
+        if active && self.cache.budget > 0 && self.cache.bytes > self.cache.budget {
             self.evict_one(k, slot);
         }
     }
@@ -718,6 +726,15 @@ impl<U: Unit> Units<U> {
         self.cache.budget = bytes;
     }
 
+    /// Strict checks (tests and the simulator): IndexOnly also counts a
+    /// step on a unit left in the base (`cache_violations`).
+    pub fn set_strict(&mut self, on: bool) {
+        if self.cache.strict != on {
+            self.cache.strict = on;
+            self.cache.left_in_base.clear();
+        }
+    }
+
     /// True if the units in RAM are past the budget after the clean ones
     /// left: the rest are changed since the last snapshot, so a snapshot
     /// is due (it makes them clean).
@@ -752,6 +769,24 @@ impl<U: Unit> Units<U> {
             self.cache.touch(k.1);
         }
         self.place(k)
+    }
+
+    /// The status of unit `k` (None: no such unit). A unit out of RAM is
+    /// `Active`: only those leave it (`evict_keep`, `restored_unit`), so
+    /// this needs no read.
+    pub fn status_of(&self, k: BKey) -> Option<UnitStatus> {
+        match self.map.get(&k.1) {
+            Some(u) => Some(u.status()),
+            None => self.out_of_ram(k).then_some(UnitStatus::Active),
+        }
+    }
+
+    /// Where unit `k` is to be read back, if it is out of RAM.
+    pub fn read_of(&self, k: BKey) -> Option<SpanRead> {
+        match self.place(k) {
+            Locate::Read(r) => Some(r),
+            Locate::Ram | Locate::Absent => None,
+        }
     }
 
     /// True if unit `k` is out of RAM: a step needs it read back first.
@@ -813,18 +848,80 @@ impl<U: Unit> Units<U> {
             }
             return Ok(Loaded::Absent);
         };
+        self.put_loaded(k, u, slot);
+        Ok(Loaded::Found)
+    }
+
+    /// Unit `k`, read back from the file in `slot`, is in RAM again.
+    fn put_loaded(&mut self, k: BKey, u: U, slot: u32) {
+        self.cache.left_in_base.remove(&k.1);
         let cold = &mut self.cold;
         u.cold_refs(self.home, |f, _| cold.link(f, k));
         self.cache.resident(k.1, u.ram(), Some(slot));
         self.cache.out.remove(&k.1);
         self.cache.loads += 1;
         self.map.insert(k.1, u);
-        Ok(Loaded::Found)
+    }
+
+    /// Before a move of vshard `v` (every unit of it must be in RAM):
+    /// pushes onto `out` each unit of `v` out of RAM with its read, and
+    /// returns the read of `v`'s span of the base when its units there
+    /// are not all back (IndexOnly; `load_span`). O(units out of RAM).
+    pub fn vshard_out(&self, v: VShardId, out: &mut Vec<(BKey, SpanRead)>) -> Option<SpanRead> {
+        if U::EVICT == Evict::Off {
+            return None;
+        }
+        for (k, o) in &self.cache.out {
+            let b = bkey(*k);
+            if b.0 == v && matches!(o, Out::In(_)) {
+                if let Locate::Read(r) = self.place(b) {
+                    out.push((b, r));
+                }
+            }
+        }
+        if U::EVICT != Evict::IndexOnly || self.span_loaded.contains(&v) {
+            return None;
+        }
+        self.cache.base_vshard_span(v)
+    }
+
+    /// The bytes of `v`'s span of the base (`vshard_out`): every unit of
+    /// `v` whose newest bytes are there is back in RAM.
+    pub fn load_span(&mut self, v: VShardId, read: &SpanRead, bytes: &[u8]) -> Result<(), DecodeError> {
+        let Some(slot) = self.cache.slot_of(read.file) else { return Ok(()) };
+        if self.cache.base() != Some(slot) {
+            // The base changed meanwhile: `vshard_out` again.
+            return Ok(());
+        }
+        for payload in span_records(bytes) {
+            let payload = payload?;
+            let mut d = Dec::new(payload);
+            if d.u8()? != REC_KEY {
+                continue;
+            }
+            let k = get_bkey(&mut d)?;
+            if k.0 != v || !matches!(self.place(k), Locate::Read(r) if r.file == read.file) {
+                continue;
+            }
+            let u = U::decode(&mut d)?;
+            if self.whole_active() {
+                self.whole_loaded(k, payload);
+            }
+            self.put_loaded(k, u, slot);
+        }
+        self.span_loaded.insert(v);
+        Ok(())
     }
 
     /// Drop clean units from RAM while over the budget, at most `steps`
     /// looks (the CLOCK hand). O(1) amortised per unit dropped.
     pub fn evict(&mut self, steps: usize) {
+        self.evict_keep(steps, |_| false);
+    }
+
+    /// `evict`, keeping the units `keep` names (a unit being moved).
+    /// Units not `Active` (frozen or imported) stay too.
+    pub fn evict_keep(&mut self, steps: usize, keep: impl Fn(BKey) -> bool) {
         if U::EVICT == Evict::Off {
             return;
         }
@@ -833,7 +930,7 @@ impl<U: Unit> Units<U> {
             let (snap, map) = (&self.snap, &self.map);
             let clean = |k: Key| {
                 let b = bkey(k);
-                !snap.dirty.contains(&b) && !snap.snap_pending.contains(&b) && map.get(&k).is_some_and(|u| !u.has_pending())
+                !snap.dirty.contains(&b) && !snap.snap_pending.contains(&b) && !keep(b) && map.get(&k).is_some_and(|u| !u.has_pending() && u.status() == UnitStatus::Active)
             };
             let Some((k, file)) = self.cache.victim(&mut steps, clean) else { return };
             self.evict_one(bkey(k), file);
@@ -842,10 +939,15 @@ impl<U: Unit> Units<U> {
 
     /// Drop every clean unit now (tests and the simulator's stress knob).
     pub fn evict_all_clean(&mut self) {
+        self.evict_all_clean_keep(|_| false);
+    }
+
+    /// `evict_all_clean`, keeping what `evict_keep` keeps.
+    pub fn evict_all_clean_keep(&mut self, keep: impl Fn(BKey) -> bool) {
         let keys: Vec<(Key, u32)> = self.cache.res.iter().map(|(k, r)| (*k, r.file)).collect();
         for (k, file) in keys {
             let b = bkey(k);
-            let idle = self.map.get(&k).is_some_and(|u| !u.has_pending());
+            let idle = !keep(b) && self.map.get(&k).is_some_and(|u| !u.has_pending() && u.status() == UnitStatus::Active);
             if file != NO_FILE && idle && self.cache.durable(file) && !self.snap.dirty.contains(&b) && !self.snap.snap_pending.contains(&b) {
                 self.evict_one(b, file);
             }
@@ -853,6 +955,8 @@ impl<U: Unit> Units<U> {
     }
 
     fn evict_one(&mut self, k: BKey, file: u32) {
+        // Its vshard's base span must be read again before a move.
+        self.span_loaded.remove(&k.0);
         self.cache.gone_from_ram(k.1);
         self.drop_unit(k, file);
     }
@@ -865,6 +969,9 @@ impl<U: Unit> Units<U> {
         let in_base = self.cache.base().is_some_and(|b| self.cache.file_of(file) == self.cache.file_of(b));
         if U::EVICT == Evict::IndexOnly && in_base {
             self.cache.out.remove(&k.1);
+            if self.cache.strict {
+                self.cache.left_in_base.insert(k.1);
+            }
         } else {
             self.cache.out.insert(k.1, Out::In(file));
         }

@@ -407,6 +407,48 @@ impl<E: ShellEngine> State<E> {
         self.apply_batch(index, time, cmds, fx);
     }
 
+    /// The vshards the commands drop whole (`Release`, `DropImport`):
+    /// every unit of each must be in RAM first (`unit_out`).
+    pub fn drops_whole(&self, cmds: &[E::Cmd], mut f: impl FnMut(VShardId)) {
+        for cmd in cmds {
+            if let Some(CoreCmdRef::Move(plinth_core::cmd::MoveCmd::Release { unit: MoveUnit::VShard(v), .. } | plinth_core::cmd::MoveCmd::DropImport { unit: MoveUnit::VShard(v), .. })) = cmd.core() {
+                f(*v);
+            }
+        }
+    }
+
+    /// Before a move of `unit` (every unit of it must be in RAM): pushes
+    /// each unit of it out of RAM with its read onto `out`, and returns
+    /// the read of its vshard's span of the base when that must be read
+    /// too (`Units::load_span`).
+    pub fn unit_out(&self, unit: MoveUnit, out: &mut Vec<(BKey, cache::SpanRead)>) -> Option<cache::SpanRead> {
+        match unit {
+            MoveUnit::Key(key) => {
+                let k = store::bkey(key);
+                if let Some(r) = self.sh.units.read_of(k) {
+                    out.push((k, r));
+                }
+                None
+            }
+            MoveUnit::VShard(v) => self.sh.units.vshard_out(v, out),
+        }
+    }
+
+    /// Clean units past the RAM budget leave it, at most `steps` looked
+    /// at; units being moved stay.
+    pub fn evict(&mut self, steps: usize) {
+        let (vshards, export) = (&self.sh.vshards, self.sh.export.as_ref().map(|e| e.unit));
+        self.sh.units.evict_keep(steps, |k| moving(vshards, export, k));
+    }
+
+    /// Every clean unit leaves RAM but the ones being moved (the
+    /// simulator's stress knob).
+    pub fn evict_all_clean(&mut self) {
+        let (vshards, export) = (&self.sh.vshards, self.sh.export.as_ref().map(|e| e.unit));
+        self.sh.units.evict_all_clean_keep(|k| moving(vshards, export, k));
+    }
+
+
     /// Every key the commands read or change when applied (`Unit::EVICT`
     /// on: the node puts each back in RAM first, so apply never meets a
     /// unit that left it). Keys may repeat.
@@ -1108,4 +1150,10 @@ pub mod snapfile {
     pub fn since(file: &mut dyn Read) -> std::io::Result<plinth_core::LogIndex> {
         crate::snapshot::file_since(file)
     }
+}
+
+/// True if unit `k` is being moved: its vshard is not `Active` here, or
+/// an export of it or of its vshard runs. It stays in RAM.
+fn moving(vshards: &FastMap<VShardId, VShard>, export: Option<MoveUnit>, k: BKey) -> bool {
+    vshards.get(&k.0).is_some_and(|v| v.status != UnitStatus::Active) || export == Some(MoveUnit::VShard(k.0)) || export == Some(MoveUnit::Key(k.1))
 }

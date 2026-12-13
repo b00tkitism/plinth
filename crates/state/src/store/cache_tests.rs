@@ -383,3 +383,29 @@ fn changed_units_past_the_budget_make_a_snapshot_due() {
     run::<1>();
     run::<2>();
 }
+
+#[test]
+fn a_strict_index_only_cache_counts_a_step_on_a_unit_left_in_the_base() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    s.set_strict(true);
+    let (k, never) = (bk(4), bk(5));
+    s.edit(k, |u| u.n = 9);
+    // The first snapshot of a map holds every key: it is the base.
+    snapshot(&mut s, &mut disk, 10, false);
+    s.evict(64);
+    assert!(!s.map.contains_key(&k.1));
+    let _ = s.get(&never);
+    assert_eq!(s.cache_violations(), 0, "a key never written is no violation");
+    s.edit(k, |u| u.n += 1);
+    assert_eq!(s.cache_violations(), 1, "the unit is in the base, not gone");
+    // Read back, it is in RAM again: no more counts.
+    let mut s = units::<2>();
+    s.set_strict(true);
+    s.edit(k, |u| u.n = 9);
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict(64);
+    ready(&mut s, &disk, k);
+    let _ = s.get(&k);
+    assert_eq!(s.cache_violations(), 0);
+}

@@ -9,7 +9,7 @@
 use crate::files::{base_path, snap_path};
 use crate::sink::IoSink;
 use plinth_core::io::{tag, FileId, Input, Output};
-use plinth_core::{FastMap, FastSet, GroupId, Key};
+use plinth_core::{FastMap, FastSet, GroupId, Key, VShardId};
 use plinth_state::cache::{SnapFileId, SpanRead};
 use plinth_state::store::BKey;
 
@@ -20,6 +20,8 @@ pub(crate) enum LoadOf {
     Unit(BKey),
     /// A read the running whole snapshot waits for (`State::snapshot_read`).
     Whole,
+    /// A vshard's span of the base, before a move (`Units::load_span`).
+    Span(VShardId),
 }
 
 /// A read that finished.
@@ -46,6 +48,8 @@ pub(crate) struct UnitLoads {
     units: FastSet<Key>,
     /// A whole-snapshot read is in flight.
     whole: bool,
+    /// Vshard spans being read.
+    spans: FastSet<VShardId>,
 }
 
 /// The local path of snapshot file `f`.
@@ -60,7 +64,7 @@ pub(crate) fn snap_file_path(group: GroupId, f: SnapFileId) -> String {
 impl UnitLoads {
     /// Nothing open, nothing asked.
     pub fn new(group: GroupId) -> Self {
-        Self { group, files: FastMap::default(), opening: FastMap::default(), parked: Vec::new(), reads: FastMap::default(), units: FastSet::default(), whole: false }
+        Self { group, files: FastMap::default(), opening: FastMap::default(), parked: Vec::new(), reads: FastMap::default(), units: FastSet::default(), whole: false, spans: FastSet::default() }
     }
 
     /// True if unit `k` is being read.
@@ -83,6 +87,18 @@ impl UnitLoads {
     pub fn unit(&mut self, k: BKey, read: SpanRead, sink: &mut IoSink) {
         if self.units.insert(k.1) {
             self.start(LoadOf::Unit(k), read, sink);
+        }
+    }
+
+    /// True if a unit of vshard `v` or its span is being read. O(units read).
+    pub fn vshard_busy(&self, v: VShardId) -> bool {
+        self.spans.contains(&v) || self.units.iter().any(|k| k.vshard() == v)
+    }
+
+    /// Read vshard `v`'s span of the base; nothing if it is being read.
+    pub fn span(&mut self, v: VShardId, read: SpanRead, sink: &mut IoSink) {
+        if self.spans.insert(v) {
+            self.start(LoadOf::Span(v), read, sink);
         }
     }
 
@@ -120,6 +136,9 @@ impl UnitLoads {
                 self.units.remove(&k.1);
             }
             LoadOf::Whole => self.whole = false,
+            LoadOf::Span(v) => {
+                self.spans.remove(&v);
+            }
         }
     }
 
@@ -169,6 +188,7 @@ impl UnitLoads {
         self.parked.clear();
         self.reads.clear();
         self.units.clear();
+        self.spans.clear();
         self.whole = false;
     }
 }

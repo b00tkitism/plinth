@@ -452,11 +452,17 @@ pub(crate) struct Leader<E: NodeEngine> {
     loads: UnitLoads,
     /// Keys of the step being checked (reused, no allocation per step).
     touch_buf: Vec<plinth_state::store::BKey>,
+    /// Units of a move out of RAM (reused).
+    move_buf: Vec<(plinth_state::store::BKey, plinth_state::cache::SpanRead)>,
     /// Apply waits for this unit to be read back...
     apply_wait: Option<plinth_state::store::BKey>,
     /// ...up to this index (the last `apply` limit): it goes on as soon as
     /// the unit is in, before anything can evict it again.
     apply_limit: u64,
+    /// Apply waits for every unit of this vshard to be in RAM (a release).
+    apply_wait_vshard: Option<VShardId>,
+    /// An export waiting for every unit of its unit to be in RAM.
+    export_wait: Option<Admin>,
     /// Requests waiting for a unit to be read back.
     unit_waiters: Vec<(plinth_state::store::BKey, UnitWaiter<E>)>,
     /// Delivery streams whose next entry waits for a unit.
@@ -530,8 +536,11 @@ impl<E: NodeEngine> Leader<E> {
             stats: GroupStats::default(),
             loads: UnitLoads::new(group),
             touch_buf: Vec::new(),
+            move_buf: Vec::new(),
             apply_wait: None,
             apply_limit: 0,
+            apply_wait_vshard: None,
+            export_wait: None,
             unit_waiters: Vec::new(),
             unit_streams: Vec::new(),
             restore_files: Vec::new(),
@@ -661,7 +670,8 @@ impl<E: NodeEngine> Leader<E> {
     /// For the simulator's stress knob: drop every clean unit from RAM
     /// now, and say the RAM cache's (loads, evictions, violations) so far.
     pub fn debug_evict(&mut self) -> (u64, u64, u64) {
-        self.state.sh.units.evict_all_clean();
+        self.state.sh.units.set_strict(true);
+        self.state.evict_all_clean();
         self.state.sh.units.cache_counts()
     }
 
@@ -905,7 +915,7 @@ impl<E: NodeEngine> Leader<E> {
     /// committed and locally persisted), in slices.
     pub fn apply(&mut self, raw: &mut Raw, limit: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.apply_limit = limit;
-        if self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() || self.apply_wait.is_some() {
+        if self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() || self.apply_wait.is_some() || self.apply_wait_vshard.is_some() {
             return;
         }
         let mut budget = APPLY_SLICE_BYTES;
@@ -998,6 +1008,14 @@ impl<E: NodeEngine> Leader<E> {
                         return false;
                     }
                     if Self::evicting() {
+                        if let Some(v) = self.batch_drops(&batch.cmds, sink) {
+                            // A release drops every unit of `v`: all in RAM first.
+                            self.apply_wait_vshard = Some(v);
+                            if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
+                                p.batch = Some(batch);
+                            }
+                            return false;
+                        }
                         if let Some(k) = self.batch_units(&batch.cmds, sink) {
                             // Applied again once its units are back.
                             self.apply_wait = Some(k);
@@ -2666,6 +2684,14 @@ impl<E: NodeEngine> Leader<E> {
                     self.export_also.push(admin.clone());
                 } else if self.writer.has_export() {
                     sink.admin_done(admin.clone(), Err("an export is already running".into()));
+                } else if Self::evicting() && !self.move_ready(*unit, sink) {
+                    // Every unit it exports must be in RAM: it starts once
+                    // they are (`move_loads_in`).
+                    if let Some(old) = self.export_wait.replace(admin.clone()) {
+                        if old != admin {
+                            sink.admin_done(old, Err("another export came first".into()));
+                        }
+                    }
                 } else {
                     match self.begin_export(&admin, *unit, sink.now) {
                         Ok(()) => {

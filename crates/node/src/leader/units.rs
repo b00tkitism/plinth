@@ -63,6 +63,47 @@ impl<E: NodeEngine> Leader<E> {
         first
     }
 
+    /// True if every unit of `unit` is in RAM; else asks for the rest.
+    pub(super) fn move_ready(&mut self, unit: MoveUnit, sink: &mut Sink<E>) -> bool {
+        let mut out = std::mem::take(&mut self.move_buf);
+        out.clear();
+        let span = self.state.unit_out(unit, &mut out);
+        let ready = out.is_empty() && span.is_none();
+        for (k, r) in out.drain(..) {
+            self.loads.unit(k, r, sink);
+        }
+        if let (Some(r), MoveUnit::VShard(v)) = (span, unit) {
+            self.loads.span(v, r, sink);
+        }
+        self.move_buf = out;
+        ready
+    }
+
+    /// The first vshard applying `cmds` drops whole (`State::drops_whole`)
+    /// with units out of RAM (all are asked for).
+    pub(super) fn batch_drops(&mut self, cmds: &[E::Cmd], sink: &mut Sink<E>) -> Option<VShardId> {
+        let mut vs = Vec::new();
+        self.state.drops_whole(cmds, |v| vs.push(v));
+        vs.into_iter().find(|v| !self.move_ready(MoveUnit::VShard(*v), sink))
+    }
+
+    /// A unit of vshard `v` (or its span) is in RAM: a release or export
+    /// waiting for all of `v` goes on once nothing of it is being read.
+    fn move_loads_in(&mut self, v: VShardId, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.loads.vshard_busy(v) {
+            return;
+        }
+        if self.apply_wait_vshard == Some(v) {
+            self.apply_wait_vshard = None;
+            self.apply(raw, self.apply_limit, env, sink);
+        }
+        let waits = |a: &Admin| matches!(a, Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } if unit_vshard(*unit) == v);
+        if let Some(admin) = self.export_wait.take_if(|a| waits(a)) {
+            // Checks again; asks for what left RAM meanwhile.
+            self.admin(admin, raw, env, sink);
+        }
+    }
+
     /// A delivery entry of `stream` waits for unit `key` (`InAction::Load`).
     pub(super) fn delivery_unit(&mut self, stream: StreamKey, key: BKey, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match self.state.sh.units.locate(key) {
@@ -106,7 +147,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Units over the RAM budget leave (a bounded number looked at).
     pub(super) fn evict_some(&mut self) {
         if Self::evicting() {
-            self.state.sh.units.evict(EVICT_STEPS);
+            self.state.evict(EVICT_STEPS);
         }
     }
 
@@ -138,6 +179,13 @@ impl<E: NodeEngine> Leader<E> {
                     self.kick_writer(raw, env, sink);
                     self.whole_reads(sink);
                 }
+                Loaded::Done(LoadOf::Span(v), read, bytes) => {
+                    if let Err(e) = self.state.sh.units.load_span(v, &read, &bytes) {
+                        sink.fail(format!("group {}: the base span of {:?} does not decode: {:?}", self.group.0, v, e));
+                        continue;
+                    }
+                    self.move_loads_in(v, raw, env, sink);
+                }
                 Loaded::Failed(what, why) => sink.fail(format!("group {}: reading {:?} back from its snapshot file failed: {}", self.group.0, what, why)),
             }
         }
@@ -146,6 +194,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Unit `k` is in RAM: the steps that waited for it run again.
     fn unit_in(&mut self, k: BKey, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.move_loads_in(k.0, raw, env, sink);
         if self.apply_wait == Some(k) {
             self.apply_wait = None;
             self.apply(raw, self.apply_limit, env, sink);
@@ -177,5 +226,16 @@ impl<E: NodeEngine> Leader<E> {
             sink.replies.push((c, error_reply::<E>(err.clone())));
         }
         self.unit_streams.clear();
+        if let Some(admin) = self.export_wait.take() {
+            sink.admin_done(admin, Err(format!("{err:?}")));
+        }
+    }
+}
+
+/// The vshard of `unit`.
+fn unit_vshard(unit: MoveUnit) -> VShardId {
+    match unit {
+        MoveUnit::VShard(v) => v,
+        MoveUnit::Key(k) => k.vshard(),
     }
 }
