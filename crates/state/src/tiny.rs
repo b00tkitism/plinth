@@ -7,7 +7,7 @@ use plinth_core::{Key, GroupId};
 use plinth_wire::DecodeError;
 
 use crate::cache::Evict;
-use crate::codec::{put_u32, Dec, ItemCodec};
+use crate::codec::{put_len, put_u32, put_u64, Dec, ItemCodec};
 use crate::store::{BKey, Unit, UnitStatus};
 
 /// A tiny item: a number, with no heap.
@@ -72,9 +72,24 @@ impl<const M: u8> Unit for TinyOf<M> {
     fn tidy(&mut self) {}
     fn encode(&self, out: &mut Vec<u8>) {
         put_u32(out, self.n);
+        // Its block-file refs, if any, after it (the drain scan reads them).
+        if !self.files.is_empty() {
+            put_len(out, self.files.len());
+            for (f, n) in &self.files {
+                crate::gc::put_file_id(out, f);
+                put_u64(out, *n);
+            }
+        }
     }
     fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
-        Ok(Self { n: d.u32()?, ..Self::default() })
+        let n = d.u32()?;
+        let mut files = Vec::new();
+        if d.remaining() > 0 {
+            for _ in 0..d.len("tiny files", crate::gc::FILE_ID_BYTES + 8)? {
+                files.push((crate::gc::get_file_id(d)?, d.u64()?));
+            }
+        }
+        Ok(Self { n, files, ..Self::default() })
     }
     fn ram(&self) -> usize {
         16 + self.n as usize

@@ -467,6 +467,13 @@ pub(crate) struct Leader<E: NodeEngine> {
     unit_waiters: Vec<(units::Pinned, UnitWaiter<E>)>,
     /// Leader jobs (timers, repairs, cold jobs) waiting for a unit.
     job_waits: Vec<(units::Pinned, units::Job)>,
+    /// When the last `FromEngine::DrainKeys` went (one at a time; sent
+    /// again once unanswered for `DRAIN_ASK_RETRY_MS`), or its empty
+    /// answer came.
+    drain_ask: Option<Mono>,
+    /// Keys of draining files the helper found out of RAM
+    /// (`ToEngine::DrainKeys`): read back before the next reindex jobs.
+    drain_found: Vec<plinth_state::store::BKey>,
     /// Delivery streams whose next entry waits for a unit.
     unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
     /// The newest base the helper merged whose sidecar is not read yet
@@ -551,6 +558,8 @@ impl<E: NodeEngine> Leader<E> {
             export_wait: None,
             unit_waiters: Vec::new(),
             job_waits: Vec::new(),
+            drain_ask: None,
+            drain_found: Vec::new(),
             unit_streams: Vec::new(),
             base_next: None,
             base_wait: None,
@@ -1995,7 +2004,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         let now = self.batcher.stamp(sink.wall_ms);
-        if Self::evicting() && self.cold_wait(now, env.disk, sink) {
+        if Self::evicting() && (self.drain_wait(env.disk, sink) || self.cold_wait(now, env.disk, sink)) {
             return;
         }
         // One lookup per segment, not per run: a job's runs share a few.

@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use plinth_core::{GroupId, Key, LogIndex};
+use plinth_core::cold::FileId;
+use plinth_core::{GroupId, Key, LogIndex, LogTime};
 
 use super::*;
 use crate::cache::{Locate, SnapFileId};
-use crate::codec::put_record;
+use crate::codec::{put_record, Dec};
 use crate::tiny::{TinyMarks, TinyOf};
 
 const HOME: GroupId = GroupId(1);
@@ -614,6 +615,127 @@ fn make_room_drops_recent_clean_units_and_remembers_a_dry_lap() {
         let mut off = units::<0>();
         off.edit(bk(1), |u| u.n = 1);
         assert!(off.make_room_keep(|_| false));
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// The file code of the tiny units: only `unit_cold_files` is used (the
+/// helper's `FromEngine::DrainKeys` scan); the rest is never called.
+struct TinyFiles<const M: u8>;
+
+impl<const M: u8> plinth_core::engine::EngineFiles for TinyFiles<M> {
+    type Old<'a> = ();
+    type Input<'a> = ();
+    type Need = ();
+    type Built = ();
+    fn old_block(_: FileId, _: u64, _: &[u8]) {}
+    fn input<'a>(_: GroupId, _: Option<()>, _: &'a [Vec<u8>], _: &'a [LogIndex], _: plinth_core::control::BlockLimits) {}
+    fn need_range(_: &()) -> (&str, u64, u64) {
+        ("", 0, 0)
+    }
+    fn build(_: &(), _: &BTreeMap<(), Vec<u8>>, _: &mut Vec<u8>) -> Result<(), String> {
+        Err("no blocks".into())
+    }
+    fn built(_: ()) -> Result<plinth_core::engine::BlockDone, Vec<()>> {
+        Err(Vec::new())
+    }
+    fn run_record(_: &plinth_core::cmd::RunRef, _: &[u8]) -> Result<Option<()>, String> {
+        Ok(None)
+    }
+    fn carry_run(_: &[u8], _: Option<&[u8]>, _: &mut Vec<u8>) -> Result<plinth_core::cmd::CarriedRun, String> {
+        Err("no blocks".into())
+    }
+    fn carried_record(_: &plinth_core::cmd::RunRef) -> Option<((), ())> {
+        None
+    }
+    fn finish_file(_: &mut Vec<u8>) -> (u64, u32) {
+        (0, 0)
+    }
+    fn check_file(_: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn export_files(_: plinth_core::MoveUnit, _: &[u8]) -> Result<Vec<plinth_core::engine::UnitFiles>, String> {
+        Ok(Vec::new())
+    }
+    fn verify_side(_: &mut dyn std::io::Read) -> std::io::Result<(LogIndex, plinth_core::LogTime)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn unit_cold_files(home: GroupId, unit: &[u8], f: &mut dyn FnMut(FileId)) -> Result<(), String> {
+        let u = <TinyOf<M> as Unit>::decode(&mut Dec::new(unit)).map_err(|e| format!("{e:?}"))?;
+        u.cold_refs(home, |file, _| f(file));
+        Ok(())
+    }
+}
+
+/// What the helper answers to `FromEngine::DrainKeys` for `f`, from the
+/// chain `files` (oldest first).
+fn keys_referring<const M: u8>(files: &[&[u8]], f: FileId, max: usize) -> Vec<BKey> {
+    let (first, rest) = files.split_first().unwrap();
+    let mut base: &[u8] = first;
+    let mut rest: Vec<&[u8]> = rest.to_vec();
+    let mut deltas: Vec<&mut dyn std::io::Read> = rest.iter_mut().map(|r| r as &mut dyn std::io::Read).collect();
+    let keys = crate::snapfile::keys_referring::<TinyFiles<M>>(HOME, &mut base, &mut deltas, &[f], max).unwrap();
+    keys.into_iter().map(bkey).collect()
+}
+
+/// Owner Q14: a unit that leaves RAM drops its cold-file links, so
+/// `draining_keys` no longer names it; the file counts it out of RAM
+/// instead (`draining_out`). The helper's scan of the newest base and the
+/// deltas after it finds it (newest record per key: a key removed in a
+/// delta is not named, a key only in a delta is), reading it back links it
+/// again, and its reindex empties the file, which dies.
+#[test]
+fn a_draining_files_keys_out_of_ram_are_found_and_the_file_dies() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let file = |gen, crc| FileId { group: HOME, gen: LogIndex(gen), crc, len: 100 };
+        let (f, g, h) = (file(7, 1), file(8, 2), file(9, 3));
+        let refer = |s: &mut Units<TinyOf<M>>, k, to: Vec<(FileId, u64)>| s.edit_cold(k, |u| {
+            u.n = 1;
+            u.files = to;
+        });
+        refer(&mut s, bk(1), vec![(f, 10)]);
+        refer(&mut s, bk(2), vec![(g, 60)]);
+        refer(&mut s, bk(3), vec![(f, 5)]);
+        snapshot(&mut s, &mut disk, 10, true);
+        // A delta: key 3 removed, key 4 refers to `f` only here.
+        s.remove(bk(3));
+        refer(&mut s, bk(4), vec![(f, 5)]);
+        snapshot(&mut s, &mut disk, 20, false);
+        assert!(s.cold.is_draining(&f) && !s.cold.is_draining(&g), "mode {M}: 15 of 100 bytes live");
+        assert_eq!(s.cold.draining_keys().collect::<Vec<_>>(), vec![bk(1), bk(4)]);
+        s.evict_all_clean();
+        assert!(s.out_of_ram(bk(1)) && s.out_of_ram(bk(4)), "mode {M}");
+        assert_eq!(s.cold.live_of(&f), 15, "mode {M}: the bytes stay counted");
+        assert_eq!(s.cold.draining_keys().count(), 0, "mode {M}: out of RAM, not linked");
+        assert_eq!(s.cold.draining_out().collect::<Vec<_>>(), vec![f], "mode {M}: the file has keys out of RAM");
+        assert_eq!(s.cold.out_of_ram(&f), 2);
+        // The chain as the leader's files hold it (the test's files frame
+        // only the key records).
+        let file_of = |at: u64, since: u64| {
+            let recs = records(&disk.0[&SnapFileId { index: LogIndex(at), base: false }]);
+            let recs: Vec<&[u8]> = recs.values().map(Vec::as_slice).collect();
+            crate::snapshot::test_file(HOME, LogIndex(since), LogIndex(at), &recs)
+        };
+        let chain = [file_of(10, 0), file_of(20, 10)];
+        let files: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+        assert_eq!(keys_referring::<M>(&files, f, 1), vec![bk(1)], "mode {M}: at most `max`");
+        assert_eq!(keys_referring::<M>(&files[..1], f, 9), vec![bk(3), bk(1)], "mode {M}: the base alone (key order) names a removed key, not a new one");
+        let found = keys_referring::<M>(&files, f, 9);
+        assert_eq!(found, vec![bk(1), bk(4)], "mode {M}: the newest record of each key");
+        for k in found {
+            ready(&mut s, &disk, k);
+        }
+        assert_eq!(s.cold.draining_keys().collect::<Vec<_>>(), vec![bk(1), bk(4)], "mode {M}: back in the draining set");
+        assert_eq!(s.cold.draining_out().count(), 0, "mode {M}");
+        // Their reindex moves them into `h`: `f` dies.
+        refer(&mut s, bk(1), vec![(h, 10)]);
+        refer(&mut s, bk(4), vec![(h, 5)]);
+        s.cold.settle(LogTime(1_000));
+        assert_eq!(s.cold.live_of(&f), 0, "mode {M}");
+        assert!(s.cold.dead_list().iter().any(|(_, d)| *d == f), "mode {M}: the file died");
     }
     run::<1>();
     run::<2>();

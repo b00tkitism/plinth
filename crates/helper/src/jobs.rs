@@ -579,6 +579,28 @@ fn merge_snapshots(inputs: &[PathBuf], out: &Path) -> std::io::Result<()> {
     plinth_state::snapfile::verify(&mut BufReader::new(std::fs::File::open(out)?))
 }
 
+/// The answer to `FromEngine::DrainKeys`: the keys whose newest record in
+/// the group's local chain refers to one of `files`, at most `max`
+/// (`snapfile::keys_referring`, `EngineFiles::unit_cold_files`). The chain
+/// is what a merge reads (`merge_group`): the newest base, else the first
+/// delta, and the deltas after it; the engine writes and the keeper
+/// downloads each file whole before it appears under its name. No file:
+/// no key. Blocking.
+pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, files: &[FileId], max: usize) -> Result<Vec<Key>, String> {
+    use std::io::{BufReader, Read};
+    let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
+    let (bases, deltas) = scan_snaps(&dir)?;
+    let newest_base = bases.last().copied();
+    let mut chain: Vec<PathBuf> = newest_base.map(|b| dir.join(file_name(Kind::Base, b))).into_iter().collect();
+    chain.extend(deltas.iter().filter(|d| newest_base.is_none_or(|b| **d > b)).map(|d| dir.join(file_name(Kind::Snap, *d))));
+    let Some((first, rest)) = chain.split_first() else { return Ok(Vec::new()) };
+    let open = |p: &PathBuf| std::fs::File::open(p).map(BufReader::new).map_err(|e| format!("{}: {e}", p.display()));
+    let mut base = open(first)?;
+    let mut readers = rest.iter().map(open).collect::<Result<Vec<_>, String>>()?;
+    let mut refs: Vec<&mut dyn Read> = readers.iter_mut().map(|r| r as &mut dyn Read).collect();
+    plinth_state::snapfile::keys_referring::<F>(group, &mut base, &mut refs, files, max).map_err(|e| format!("snapshots of group {}: {e}", group.0))
+}
+
 /// Download `key` to `rel` if the store has it. Ok(false) = not there.
 /// One GET, no HEAD first: a cold read waits for one round trip. With
 /// `expect`, a copy of another length or CRC is refused.
@@ -3182,6 +3204,25 @@ mod tests {
         assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(12), None), Ok(vec![]));
         assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(14), None), Ok(vec![snap(9), snap(8)]));
         assert!(here(&base(12)) && here(&snap(13)));
+    }
+
+    /// The drain scan reads the newest base and the deltas after it, never
+    /// an older file (kvtest units refer to no block file: no key).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_keys_reads_the_newest_base_and_the_deltas_after_it() {
+        let (_d, data) = data("drainkeys").await;
+        let g = GroupId(1);
+        let f = [FileId { group: g, gen: LogIndex(7), crc: 1, len: 100 }];
+        let mut st = KvState::new(g, DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let scan = || drain_keys::<plinth_kvtest::Kv>(&data, g, &f, 10);
+        put(&data, &local_path(g, Kind::Snap, LogIndex(3)), b"older: never read");
+        assert_eq!(drain_keys::<plinth_kvtest::Kv>(&data, GroupId(2), &f, 10), Ok(vec![]), "no file: no key");
+        assert!(scan().is_err(), "no base: the chain starts at the first delta");
+        put(&data, &local_path(g, Kind::Base, LogIndex(9)), &whole);
+        assert_eq!(scan(), Ok(vec![]), "the base alone");
+        put(&data, &local_path(g, Kind::Snap, LogIndex(12)), b"cut");
+        assert!(scan().is_err(), "a delta after the base is read");
     }
 
     #[tokio::test(flavor = "multi_thread")]

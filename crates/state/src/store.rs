@@ -942,7 +942,7 @@ impl<U: Unit> Units<U> {
     fn put_loaded(&mut self, k: BKey, u: U, slot: u32) {
         self.cache.left_in_base.remove(&k.1);
         let cold = &mut self.cold;
-        u.cold_refs(self.home, |f, _| cold.link(f, k));
+        u.cold_refs(self.home, |f, _| cold.back_in_ram(f, k));
         self.cache.resident(k.1, u.ram(), Some(slot));
         self.cache.out.remove(&k.1);
         self.cache.loads += 1;
@@ -1086,7 +1086,7 @@ impl<U: Unit> Units<U> {
     fn drop_unit(&mut self, k: BKey, file: u32) {
         let Some(u) = self.map.remove(&k.1) else { return };
         let cold = &mut self.cold;
-        u.cold_refs(self.home, |f, _| cold.unlink(f, k));
+        u.cold_refs(self.home, |f, _| cold.left_ram(f, k));
         let in_base = self.cache.base().is_some_and(|b| self.cache.file_of(file) == self.cache.file_of(b));
         if U::EVICT == Evict::IndexOnly && in_base {
             self.cache.out.remove(&k.1);

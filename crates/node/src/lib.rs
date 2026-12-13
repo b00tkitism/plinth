@@ -1112,6 +1112,11 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
             ToEngine::Admin(admin) => self.admin(admin, sink),
+            ToEngine::DrainKeys { group, keys } => {
+                if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
+                    l.drain_keys_found(keys, sink.now);
+                }
+            }
             // The helper replaced or removed it: never read the old file.
             ToEngine::FileChanged { path } => {
                 self.disk.invalidate(&path, &mut sink.out);

@@ -31,7 +31,7 @@
 use std::io::{Read, Write};
 
 use plinth_core::config::GroupTune;
-use plinth_core::{GroupId, LogIndex, VShardId};
+use plinth_core::{GroupId, Key, LogIndex, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::cache::{Evict, SnapFileId};
@@ -101,6 +101,21 @@ pub fn end_record(index: LogIndex, count: u64) -> Vec<u8> {
     put_u8(&mut out, REC_END);
     put_index(&mut out, index);
     put_u64(&mut out, count);
+    out
+}
+
+/// A snapshot file of `group` from `since` to `index` holding `records`
+/// (key records and tombstones, in key order) and an empty global record
+/// (tests: the chain readers check only the frame).
+#[cfg(test)]
+pub(crate) fn test_file(group: GroupId, since: LogIndex, index: LogIndex, records: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_record(&mut out, &header_record(KIND_DELTA, group, since, index));
+    put_record(&mut out, &[REC_GLOBAL]);
+    for r in records {
+        put_record(&mut out, r);
+    }
+    put_record(&mut out, &end_record(index, records.len() as u64));
     out
 }
 
@@ -646,6 +661,58 @@ fn advance(r: &mut dyn Read, src: &mut Src) -> std::io::Result<()> {
 
 /// Merge a base and later deltas into one base (`snapfile::merge`).
 pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out: &mut dyn Write) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut count = 0u64;
+    let index = walk_newest(base, deltas, &mut |step| {
+        buf.clear();
+        match step {
+            Walk::Head(group, global, index) => {
+                put_record(&mut buf, &header_record(KIND_BASE, group, LogIndex(0), index));
+                put_record(&mut buf, global);
+            }
+            Walk::Newest(rec) if rec.first() == Some(&REC_KEY) => {
+                put_record(&mut buf, rec);
+                count += 1;
+            }
+            Walk::Newest(_) => {}
+        }
+        out.write_all(&buf)
+    })?;
+    buf.clear();
+    put_record(&mut buf, &end_record(index, count));
+    out.write_all(&buf)
+}
+
+/// The newest unit record of each key in a chain of snapshot files
+/// (`snapfile::newest_units`): `f(key, unit bytes)`, in key order; a key
+/// whose newest record is a tombstone is skipped.
+pub(crate) fn newest_units(base: &mut dyn Read, deltas: &mut [&mut dyn Read], f: &mut dyn FnMut(Key, &[u8])) -> std::io::Result<()> {
+    walk_newest(base, deltas, &mut |step| {
+        let Walk::Newest(rec) = step else { return Ok(()) };
+        let mut d = Dec::new(rec);
+        if d.u8().map_err(bad)? == REC_KEY {
+            let (_, key) = get_bkey(&mut d).map_err(bad)?;
+            let unit = rec.get(rec.len() - d.remaining()..).unwrap_or_default();
+            f(key, unit);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// What `walk_newest` hands on.
+enum Walk<'a> {
+    /// The chain's group, its newest global record and its index (once,
+    /// first).
+    Head(GroupId, &'a [u8], LogIndex),
+    /// The newest record of a key (a key record or a tombstone).
+    Newest(&'a [u8]),
+}
+
+/// Read a chain of snapshot files as `merge_files` merges it (checked the
+/// same way): `Walk::Head` once, then the newest record of each key in key
+/// order. Returns the chain's index.
+fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn FnMut(Walk<'_>) -> std::io::Result<()>) -> std::io::Result<LogIndex> {
     let n = deltas.len() + 1;
     let mut srcs: Vec<Src> = Vec::with_capacity(n);
     let mut group = None;
@@ -676,21 +743,12 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
         src.head = None;
     }
     let group = group.ok_or_else(|| invalid("no snapshot"))?;
-    let mut buf = Vec::new();
-    put_record(&mut buf, &header_record(KIND_BASE, group, LogIndex(0), index));
-    put_record(&mut buf, &global);
-    out.write_all(&buf)?;
-    let mut count = 0u64;
+    each(Walk::Head(group, &global, index))?;
     // The smallest next key; the newest file holding it wins.
     while let Some(key) = srcs.iter().filter_map(|s| s.head.as_ref().map(|(k, _)| *k)).min() {
         let winner = srcs.iter().rposition(|s| s.head.as_ref().is_some_and(|(k, _)| *k == key));
         if let Some(rec) = winner.and_then(|w| srcs.get(w)).and_then(|s| s.head.as_ref()).map(|(_, rec)| rec) {
-            if rec.first() == Some(&REC_KEY) {
-                buf.clear();
-                put_record(&mut buf, rec);
-                out.write_all(&buf)?;
-                count += 1;
-            }
+            each(Walk::Newest(rec))?;
         }
         for i in 0..n {
             let at_key = srcs.get(i).is_some_and(|s| s.head.as_ref().is_some_and(|(k, _)| *k == key));
@@ -702,10 +760,7 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
             }
         }
     }
-    buf.clear();
-    put_record(&mut buf, &end_record(index, count));
-    out.write_all(&buf)?;
-    Ok(())
+    Ok(index)
 }
 
 fn pick<'a>(deltas: &'a mut [&mut dyn Read], i: usize) -> std::io::Result<&'a mut dyn Read> {

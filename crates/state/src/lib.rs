@@ -1154,6 +1154,46 @@ pub mod snapfile {
         crate::snapshot::merge_files(base, deltas, out)
     }
 
+    /// The newest unit record of each key in a chain read as `merge`
+    /// reads it (the same files, checked the same way): `f(key, unit
+    /// bytes)` in key order, the bytes as `Unit::encode` wrote them; a key
+    /// removed (its newest record a tombstone) is skipped. The helper finds
+    /// the keys of a draining block file out of the leader's RAM with it
+    /// (`EngineFiles::unit_cold_files`).
+    pub fn newest_units(base: &mut dyn Read, deltas: &mut [&mut dyn Read], f: &mut dyn FnMut(plinth_core::Key, &[u8])) -> std::io::Result<()> {
+        crate::snapshot::newest_units(base, deltas, f)
+    }
+
+    /// The keys whose newest record in the chain (`newest_units`) refers
+    /// to one of `files` (`EngineFiles::unit_cold_files` for group `home`),
+    /// at most `max`, in key order: the helper's answer to
+    /// `FromEngine::DrainKeys`.
+    pub fn keys_referring<F: plinth_core::engine::EngineFiles>(
+        home: plinth_core::GroupId,
+        base: &mut dyn Read,
+        deltas: &mut [&mut dyn Read],
+        files: &[plinth_core::cold::FileId],
+        max: usize,
+    ) -> std::io::Result<Vec<plinth_core::Key>> {
+        let mut found = Vec::new();
+        let mut bad = None;
+        newest_units(base, deltas, &mut |key, unit| {
+            if found.len() >= max || bad.is_some() {
+                return;
+            }
+            let mut hit = false;
+            match F::unit_cold_files(home, unit, &mut |f| hit |= files.contains(&f)) {
+                Ok(()) if hit => found.push(key),
+                Ok(()) => {}
+                Err(e) => bad = Some(e),
+            }
+        })?;
+        match bad {
+            Some(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            None => Ok(found),
+        }
+    }
+
     /// Check a snapshot file's structure and checksums without loading it.
     pub fn verify(file: &mut dyn Read) -> std::io::Result<()> {
         crate::snapshot::verify_file(file)

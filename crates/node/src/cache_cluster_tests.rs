@@ -470,3 +470,25 @@ fn a_client_miss_is_served_while_recent_clean_units_fill_the_budget() {
     run::<KvCache>();
     run::<KvIndexed>();
 }
+
+/// The helper's answer to `FromEngine::DrainKeys` (owner Q14): the leader
+/// reads the keys it names back before its next reindex jobs, so they are
+/// linked to their block files again, and holds no pin once the jobs ran.
+/// (kvtest units refer to no block file: the leader never asks itself.)
+#[test]
+fn the_keys_a_drain_answer_names_are_read_back() {
+    fn run<E: KvEngine>() {
+        let (mut w, helpers, l, _) = written::<E>(3);
+        all_out(&mut w, l, 3);
+        let keys = vec![key(1), key(3)];
+        w.control(helpers[l], &ToEngine::DrainKeys { group: GROUP, keys });
+        assert!(w.run_until(10_000, |w| {
+            let st = w.nodes[l].leader_state(GROUP);
+            st.is_some_and(|st| !st.sh.units.out_of_ram(bkey(key(1))) && !st.sh.units.out_of_ram(bkey(key(3))) && st.sh.units.pin_count() == 0)
+        }), "the keys were not read back: {}", w.describe());
+        let st = w.nodes[l].leader_state(GROUP).expect("leader");
+        assert!(st.sh.units.out_of_ram(bkey(key(2))), "a key not named stays out");
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}

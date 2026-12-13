@@ -319,6 +319,21 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }
+            Action::DrainKeys { group, files, max } => {
+                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    let data = cfg.data_dir.clone();
+                    let keys = tokio::task::spawn_blocking(move || jobs::drain_keys::<F>(&data, group, &files, max as usize))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("drain keys task: {e}")))
+                        .unwrap_or_else(|e| {
+                            // The engine asks again later.
+                            eprintln!("plinth-helper: drain keys: {e}");
+                            Vec::new()
+                        });
+                    let _ = events.send(CoreEvent::DrainKeysDone { group, keys }).await;
+                });
+            }
             Action::Merge(group) => {
                 let (cfg, events) = (self.cfg.clone(), self.events.clone());
                 // The leader here keeps a RAM cache: the base needs its sidecar.

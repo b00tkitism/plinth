@@ -29,6 +29,11 @@ impl<M: KvMode> EngineFiles for KvOf<M> {
         ("", 0, 0)
     }
 
+    fn unit_cold_files(_home: GroupId, _unit: &[u8], _f: &mut dyn FnMut(FileId)) -> Result<(), String> {
+        // A kvtest unit refers to no block file (`Unit::cold_refs`).
+        Ok(())
+    }
+
     fn build(_input: &(), _got: &BTreeMap<(), Vec<u8>>, _out: &mut Vec<u8>) -> Result<(), String> {
         Err(NO_FILES.into())
     }

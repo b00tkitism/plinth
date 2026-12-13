@@ -78,6 +78,10 @@ impl<'a> Dec<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Self { r: Reader::new(buf) }
     }
+    /// Bytes left to read.
+    pub fn remaining(&self) -> usize {
+        self.r.remaining()
+    }
     /// Ok if every byte was read, else an error.
     pub fn finish(&self) -> Result<(), DecodeError> {
         self.r.finish()

@@ -14,12 +14,19 @@
 use super::*;
 use crate::fds::DiskReads;
 use crate::unitload::{Asker, LoadOf, Loaded};
+use plinth_core::cold::FileId;
+use plinth_core::control::DRAIN_ASK_FILES;
 use plinth_core::Key;
 use plinth_state::cache::{Evict, Locate, SnapFileId};
 use plinth_state::store::{bkey, BKey, Loaded as UnitLoaded, Unit};
 
 /// Units the CLOCK hand looks at per apply slice or tick.
 const EVICT_STEPS: usize = 256;
+/// Most keys one `ToEngine::DrainKeys` answer names: one reindex job's.
+const DRAIN_ASK_KEYS: u32 = MERGE_JOB_KEYS as u32;
+/// A `FromEngine::DrainKeys` unanswered this long (the helper's link went)
+/// is sent again; after an empty answer, the next waits this long too.
+const DRAIN_ASK_RETRY_MS: u64 = 30_000;
 
 /// The units a waiting step reads, kept in RAM until it runs again or is
 /// dropped (`Units::pin`): each key once.
@@ -210,6 +217,40 @@ impl<E: NodeEngine> Leader<E> {
         let wait = self.ask_units(&mut keys, Asker::Admitted, disk, sink).wait();
         self.touch_buf = keys;
         wait
+    }
+
+    /// Before the reindex jobs (owner Q14): a unit that left RAM is not
+    /// linked to its block files, so the jobs do not name it. The keys the
+    /// helper found in draining files are read back first (the jobs wait
+    /// for them, pinned: true), which links them; else, if a draining file
+    /// has keys out of RAM, the helper is asked for them (one ask at a
+    /// time). O(draining files with keys out of RAM).
+    pub(super) fn drain_wait(&mut self, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
+        if !self.drain_found.is_empty() {
+            let mut keys = std::mem::take(&mut self.drain_found);
+            let wait = self.ask_units(&mut keys, Asker::Admitted, disk, sink).wait();
+            return wait.map(|p| self.wait_job(p, Job::ColdJobs)).is_some();
+        }
+        if self.drain_ask.is_some_and(|at| sink.now < at.plus_ms(DRAIN_ASK_RETRY_MS)) {
+            return false;
+        }
+        let files: Vec<FileId> = self.state.sh.units.cold.draining_out().take(DRAIN_ASK_FILES).collect();
+        if !files.is_empty() {
+            sink.helper.push(FromEngine::DrainKeys { group: self.group, files, max: DRAIN_ASK_KEYS });
+            self.drain_ask = Some(sink.now);
+        }
+        false
+    }
+
+    /// The helper's answer to `FromEngine::DrainKeys` (`ToEngine::DrainKeys`):
+    /// the keys are read back before the next reindex jobs. After an empty
+    /// answer the next ask waits; after keys it may go at once.
+    pub fn drain_keys_found(&mut self, keys: Vec<Key>, now: Mono) {
+        if !Self::evicting() {
+            return;
+        }
+        self.drain_ask = keys.is_empty().then_some(now);
+        self.drain_found = keys.into_iter().take(DRAIN_ASK_KEYS as usize).map(bkey).collect();
     }
 
     /// True if every unit of `unit` is in RAM; else asks for the rest.
