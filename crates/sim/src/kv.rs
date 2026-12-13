@@ -437,4 +437,129 @@ mod tests {
             }
         }
     }
+
+    /// Both levels of the RAM cache, every clean unit dropped after each
+    /// event: the same checkers pass, every step found its unit in RAM, and
+    /// units were read back from the snapshot files.
+    #[test]
+    fn kv_with_units_out_of_ram_runs_clean() {
+        fn run<E: plinth_node::NodeEngine>(seed: u64) {
+            let cfg = SimConfig { seed, moves: true, members: true, evict_stress: true, ..SimConfig::default() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<E>::new);
+            let mode = <E::Unit as plinth_state::store::Unit>::EVICT;
+            assert!(r.violations.is_empty(), "seed {seed} {mode:?}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
+            let (loads, violations) = r.cache;
+            assert_eq!(violations, 0, "seed {seed}: a step met a unit out of RAM");
+            assert!(loads > 0, "seed {seed}: no unit was read back");
+        }
+        for seed in 1..=8 {
+            run::<plinth_kvtest::KvCache>(seed);
+            run::<plinth_kvtest::KvIndexed>(seed);
+        }
+    }
+
+    /// A run of kvtest in probe mode (`PATHS`), every clean unit dropped
+    /// after each event: no step of those paths met a unit out of RAM.
+    fn probe_run<const PER_KEY: bool, const PATHS: u8>(seed: u64) {
+        let disk_files = vec![(plinth_kvtest::PROBE_PATH.to_string(), vec![0])];
+        let cfg = SimConfig { seed, moves: true, members: true, evict_stress: true, disk_files, ..SimConfig::default() };
+        let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<plinth_kvtest::KvProbe<PER_KEY, PATHS>>::new);
+        let (loads, violations) = r.cache;
+        assert_eq!(violations, 0, "seed {seed} per_key {PER_KEY} paths {PATHS}: a step met a unit out of RAM");
+        assert!(r.violations.is_empty(), "seed {seed} per_key {PER_KEY} paths {PATHS}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
+        assert!(loads > 0, "seed {seed}: no unit was read back");
+        let acked = r.history.ops.iter().filter(|o| matches!(o.reply, Some(KvReply::Done { .. }))).count();
+        let read = r.history.ops.iter().filter(|o| matches!(o.reply, Some(KvReply::Value { .. }))).count();
+        assert!(acked > 20 && read > 5, "seed {seed} paths {PATHS}: {acked} acked writes, {read} reads in {} events", r.events);
+    }
+
+    /// One run of the sweep's setup (moves, members, faults, every clean
+    /// unit dropped after each event): failures as text, none if it passed.
+    fn sweep_run<E: plinth_node::NodeEngine>(seed: u64, name: &str) -> Option<String> {
+        let disk_files = vec![(plinth_kvtest::PROBE_PATH.to_string(), vec![0])];
+        let cfg = SimConfig { seed, moves: true, members: true, faults: true, evict_stress: true, disk_files, ..SimConfig::default() };
+        let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<E>::new);
+        let (loads, violations) = r.cache;
+        (violations > 0 || !r.violations.is_empty() || loads == 0).then(|| format!("seed {seed} {name}: cache violations {violations}, loads {loads}, checker {:?}", r.violations))
+    }
+
+    /// Seed 21 of the sweep (probe mode, every path at once; each path
+    /// alone passed): keys never got their final read, after 10.6M unit
+    /// loads. A step waiting for several units out of RAM saw the ones
+    /// back first leave again before the rest came. The units a waiting
+    /// step reads now stay in RAM.
+    #[test]
+    fn evict_stress_seed_21_steps_on_several_units_run() {
+        use plinth_kvtest::{KvProbe, ALL, COLD, CONT, DUE};
+        let failed: Vec<String> = [
+            sweep_run::<KvProbe<true, CONT>>(21, "PerKey cont"),
+            sweep_run::<KvProbe<true, DUE>>(21, "PerKey due"),
+            sweep_run::<KvProbe<true, COLD>>(21, "PerKey cold"),
+            sweep_run::<KvProbe<true, ALL>>(21, "PerKey probe"),
+            sweep_run::<KvProbe<false, ALL>>(21, "IndexOnly probe"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The RAM cache's seed sweep, run by hand: `SWEEP_SEEDS` seeds (50 by
+    /// default, from `SWEEP_FROM`, 1) of both levels, and both in probe
+    /// mode, with moves, members and faults, every clean unit dropped after
+    /// each event. Prints one line per failure, then fails if any did.
+    #[test]
+    #[ignore]
+    fn evict_stress_seed_sweep() {
+        fn one<E: plinth_node::NodeEngine>(seed: u64, name: &str, failed: &mut Vec<String>) {
+            if let Some(line) = sweep_run::<E>(seed, name) {
+                println!("SWEEP FAIL {line}");
+                failed.push(line);
+            }
+        }
+        let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (from, n) = (env("SWEEP_FROM", 1), env("SWEEP_SEEDS", 50));
+        let mut failed = Vec::new();
+        for seed in from..from + n {
+            one::<plinth_kvtest::KvCache>(seed, "PerKey", &mut failed);
+            one::<plinth_kvtest::KvIndexed>(seed, "IndexOnly", &mut failed);
+            one::<plinth_kvtest::KvProbe<true, { plinth_kvtest::ALL }>>(seed, "PerKey probe", &mut failed);
+            one::<plinth_kvtest::KvProbe<false, { plinth_kvtest::ALL }>>(seed, "IndexOnly probe", &mut failed);
+        }
+        println!("SWEEP seeds {from}..{} : {} failed runs of {}", from + n, failed.len(), 4 * n);
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A write's, a read's and a delivery's step after a file read.
+    #[test]
+    fn probe_continuations_find_their_units_in_ram() {
+        for seed in 1..=3 {
+            probe_run::<false, { plinth_kvtest::CONT }>(seed);
+        }
+    }
+
+    /// Timers and their steps after a file read.
+    #[test]
+    fn probe_timers_find_their_units_in_ram() {
+        for seed in 1..=3 {
+            probe_run::<false, { plinth_kvtest::DUE }>(seed);
+        }
+    }
+
+    /// Cold jobs.
+    #[test]
+    fn probe_cold_jobs_find_their_units_in_ram() {
+        for seed in 1..=3 {
+            probe_run::<false, { plinth_kvtest::COLD }>(seed);
+        }
+    }
+
+    /// Every path at once, both levels.
+    #[test]
+    fn probe_all_paths_find_their_units_in_ram() {
+        for seed in 1..=4 {
+            probe_run::<true, { plinth_kvtest::ALL }>(seed);
+            probe_run::<false, { plinth_kvtest::ALL }>(seed);
+        }
+    }
 }

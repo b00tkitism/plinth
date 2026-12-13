@@ -14,7 +14,15 @@ use plinth_core::io::{Listener, Machine as _};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvReply};
 use plinth_wire::to_bytes;
+use crate::testkit::World as TestWorld;
+use crate::NodeEngine;
+use plinth_kvtest::Kv;
 use std::collections::BTreeMap;
+
+/// An engine the 1-voter tests drive: the key-value test engine's
+/// requests and replies (`Kv`, or one of its RAM-cache variants).
+trait LoneEngine: NodeEngine<Request = Request, Reply = KvReply> {}
+impl<E: NodeEngine<Request = Request, Reply = KvReply>> LoneEngine for E {}
 
 const G1: GroupId = GroupId(1);
 const G2: GroupId = GroupId(2);
@@ -24,8 +32,8 @@ type Done = (usize, Admin, Result<(), AdminError>);
 
 /// A world of 1-voter engines, the helper stand-ins (one per node,
 /// answering uploads as verified and serving exports) and their S3.
-struct Lone {
-    w: World,
+struct LoneOf<E: NodeEngine> {
+    w: TestWorld<E>,
     helpers: Vec<u64>,
     s3: BTreeMap<String, Vec<u8>>,
     /// The map every helper sends: one group per vshard, and its epoch.
@@ -36,13 +44,16 @@ struct Lone {
     exports: Vec<ObjectRef>,
 }
 
-impl Lone {
+/// The 1-voter world of the key-value test engine.
+type Lone = LoneOf<Kv>;
+
+impl<E: LoneEngine> LoneOf<E> {
     /// `n` engines with `voters = 1` and `f` applied to each config; every
     /// vshard in group 1.
     fn new(n: usize, f: impl Fn(EngineConfig) -> EngineConfig) -> Self {
-        let w = World::with_config(n, |c| f(EngineConfig { voters: Voters::ONE, ..c }));
+        let w = TestWorld::<E>::with_config(n, |c| f(EngineConfig { voters: Voters::ONE, ..c }));
         let map = (0..VSHARDS as u16).map(|v| (VShardId(v), G1, MapEpoch(1))).collect();
-        let mut l = Lone { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new() };
+        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new() };
         for i in 0..n {
             let h = l.connect_helper(i);
             l.helpers.push(h);
@@ -70,8 +81,8 @@ impl Lone {
 
     /// Run until `cond` holds, the helpers answering all along; `cond`
     /// also sees the admin answers so far.
-    fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut World, &[Done]) -> bool) -> bool {
-        let Lone { w, helpers, s3, done, exports, .. } = self;
+    fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut TestWorld<E>, &[Done]) -> bool) -> bool {
+        let LoneOf { w, helpers, s3, done, exports, .. } = self;
         w.run_until(ms, |w| {
             let f = serve_lone(w, helpers, s3);
             done.extend(f.done);
@@ -128,7 +139,7 @@ impl Lone {
 /// snapshots, side parts and warm segments, and serves them: a snapshot
 /// fetch gets the group's chain merged up to the first snapshot at or
 /// after the index asked for, as the helper's `fetch_base` does.
-fn serve_lone(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> crate::cluster_tests::MoveFrames {
+fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> crate::cluster_tests::MoveFrames {
     use plinth_core::control::{FromEngine, Uploaded};
     let mut out = crate::cluster_tests::MoveFrames::default();
     for (i, h) in helpers.iter().enumerate() {
@@ -197,7 +208,7 @@ fn chain(s3: &BTreeMap<String, Vec<u8>>, g: GroupId) -> BTreeMap<u64, Vec<u8>> {
 }
 
 /// Node `i` leads group `g` and serves.
-fn serves(w: &World, i: usize, g: GroupId) -> bool {
+fn serves<E: NodeEngine>(w: &TestWorld<E>, i: usize, g: GroupId) -> bool {
     w.nodes[i].groups.get(&g).is_some_and(|x| {
         let st = x.status();
         st.role == Role::Leader && !st.loading
@@ -408,7 +419,12 @@ fn restore_tune(cfg: EngineConfig) -> EngineConfig {
 /// each written 3 times, and S3 holds a snapshot covering every write:
 /// its index.
 fn lone_with_snapshot(keys: &[Key]) -> (Lone, u64) {
-    let mut c = Lone::new(2, restore_tune);
+    lone_with_snapshot_of::<Kv>(keys)
+}
+
+/// `lone_with_snapshot` for engine `E`.
+fn lone_with_snapshot_of<E: LoneEngine>(keys: &[Key]) -> (LoneOf<E>, u64) {
+    let mut c = LoneOf::<E>::new(2, restore_tune);
     assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
     c.wait_serving(0, G1, 5_000);
     for k in keys {
@@ -434,7 +450,7 @@ const G3: GroupId = GroupId(3);
 /// Give `keys`' vshards to group 3 at epoch 2 in the map node `i`'s
 /// helper sends, wait until group 3 serves there and serve them
 /// (`Unfreeze`), as the planner does after the swap.
-fn serve_restored(c: &mut Lone, i: usize, keys: &[Key]) {
+fn serve_restored<E: LoneEngine>(c: &mut LoneOf<E>, i: usize, keys: &[Key]) {
     c.epoch = MapEpoch(2);
     for e in c.map.iter_mut().filter(|e| keys.iter().any(|k| k.vshard() == e.0)) {
         e.1 = G3;
@@ -456,9 +472,22 @@ fn serve_restored(c: &mut Lone, i: usize, keys: &[Key]) {
 /// before sending that map, and the engine, started again, owns nothing.
 #[test]
 fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_nothing() {
+    lone_group_comes_back::<Kv>();
+}
+
+/// The same with a RAM cache (`Unit::EVICT` PerKey and IndexOnly): the
+/// restored group reads its units back from the base made for it.
+#[test]
+fn a_lone_voters_group_comes_back_with_a_ram_cache() {
+    lone_group_comes_back::<plinth_kvtest::KvCache>();
+    lone_group_comes_back::<plinth_kvtest::KvIndexed>();
+}
+
+/// The owner's restore test for engine `E`.
+fn lone_group_comes_back<E: LoneEngine>() {
     let keys = [key(42), key(7)];
     assert_ne!(keys[0].vshard(), keys[1].vshard());
-    let (mut c, s) = lone_with_snapshot(&keys);
+    let (mut c, s) = lone_with_snapshot_of::<E>(&keys);
     // The machine is gone: nothing reaches its engine any more.
     c.w.frozen = Some(0);
     store_restored_base(&mut c.s3, G1, G3, s);
@@ -466,6 +495,13 @@ fn a_lone_voters_group_comes_back_on_another_engine_and_its_old_member_owns_noth
     assert_eq!(c.step(1, start.clone()), Ok(()));
     serve_restored(&mut c, 1, &keys);
     assert_eq!(c.status(1, G3).first_index, LogIndex(s + 1), "the log starts after the snapshot");
+    if <E::Unit as plinth_state::store::Unit>::EVICT != plinth_state::cache::Evict::Off {
+        let out = c.run_until(10_000, |w, _| {
+            w.nodes[1].debug_evict();
+            w.nodes[1].leader_state(G3).is_some_and(|st| keys.iter().all(|k| st.sh.units.out_of_ram(plinth_state::store::bkey(*k))))
+        });
+        assert!(out, "the restored units never left RAM: {}", c.w.describe());
+    }
     for (i, k) in keys.into_iter().enumerate() {
         let id = 10 * (i as u64 + 1);
         assert_eq!(history_len(&c.ask(1, id, history(k))), 3, "every write up to S: {}", c.w.describe());

@@ -11,11 +11,11 @@ use plinth_core::engine::{BlockDone, EngineFiles, UnitFiles};
 use plinth_core::{GroupId, LogIndex, LogTime, MoveUnit};
 use plinth_state::codec::{read_record_io, Dec};
 
-use crate::{Kv, REC_SIDE_END, REC_SIDE_HEADER};
+use crate::{KvMode, KvOf, REC_SIDE_END, REC_SIDE_HEADER};
 
 const NO_FILES: &str = "kvtest is RAM only: no block files";
 
-impl EngineFiles for Kv {
+impl<M: KvMode> EngineFiles for KvOf<M> {
     type Old<'a> = ();
     type Input<'a> = ();
     type Need = ();
@@ -27,6 +27,11 @@ impl EngineFiles for Kv {
 
     fn need_range(_need: &()) -> (&str, u64, u64) {
         ("", 0, 0)
+    }
+
+    fn unit_cold_files(_home: GroupId, _unit: &[u8], _f: &mut dyn FnMut(FileId)) -> Result<(), String> {
+        // A kvtest unit refers to no block file (`Unit::cold_refs`).
+        Ok(())
     }
 
     fn build(_input: &(), _got: &BTreeMap<(), Vec<u8>>, _out: &mut Vec<u8>) -> Result<(), String> {

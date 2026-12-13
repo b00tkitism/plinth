@@ -40,8 +40,11 @@ mod stats;
 mod subs;
 mod sweep;
 mod trim;
+mod unitload;
 mod uploads;
 
+#[cfg(test)]
+mod cache_cluster_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]
@@ -410,6 +413,13 @@ impl<E: NodeEngine> Node<E> {
     /// serves as leader with the vshard `Active` in that group's log.
     pub fn debug_active(&self) -> Vec<(GroupId, VShardId)> {
         self.groups.iter().flat_map(|(g, grp)| grp.serving().into_iter().map(move |v| (*g, v))).collect()
+    }
+
+    /// For the simulator's stress knob: every led group drops its clean
+    /// units from RAM; the sum of their RAM caches' (loads, evictions,
+    /// violations).
+    pub fn debug_evict(&mut self) -> (u64, u64, u64) {
+        self.groups.values_mut().map(|g| g.debug_evict()).fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
     }
 
     /// For simulation checkers: every running group's Raft view.
@@ -1161,8 +1171,21 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
             ToEngine::Admin(admin) => self.admin(admin, sink),
+            ToEngine::DrainKeys { group, keys } => {
+                if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
+                    l.drain_keys_found(keys, sink.now);
+                }
+            }
             // The helper replaced or removed it: never read the old file.
-            ToEngine::FileChanged { path } => self.disk.invalidate(&path, &mut sink.out),
+            ToEngine::FileChanged { path } => {
+                self.disk.invalidate(&path, &mut sink.out);
+                // A base the helper merged: a RAM cache's leader adopts it.
+                if let Some((group, index)) = files::merged_base_of(&path) {
+                    if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
+                        l.base_merged(index, sink);
+                    }
+                }
+            }
         }
     }
 

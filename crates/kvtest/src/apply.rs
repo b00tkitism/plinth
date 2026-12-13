@@ -6,10 +6,10 @@ use plinth_state::core_apply::Ctx;
 use plinth_state::store::{bkey, UnitStatus};
 use plinth_state::{Effects, Shell};
 
-use crate::{served, Kv, KvCmd, KvItem, KvReply, INITIAL_BALANCE};
+use crate::{served, KvCmd, KvItem, KvMode, KvOf, KvReply, INITIAL_BALANCE};
 
 /// Apply one engine command.
-pub(crate) fn apply(sh: &mut Shell<Kv>, _ctx: Ctx, cmd: &KvCmd, fx: &mut Effects<Kv>) -> KvReply {
+pub(crate) fn apply<M: KvMode>(sh: &mut Shell<KvOf<M>>, _ctx: Ctx, cmd: &KvCmd, fx: &mut Effects<KvOf<M>>) -> KvReply {
     match cmd {
         KvCmd::Put { key, value, if_version } => put(sh, *key, *value, *if_version),
         KvCmd::Debit { from, to, group, amount } => debit(sh, *from, *to, *group, *amount, fx),
@@ -31,16 +31,16 @@ pub(crate) fn apply(sh: &mut Shell<Kv>, _ctx: Ctx, cmd: &KvCmd, fx: &mut Effects
 }
 
 /// The refusal of a key not served here (or frozen for a move).
-fn moved(sh: &Shell<Kv>) -> KvReply {
+fn moved<M: KvMode>(sh: &Shell<KvOf<M>>) -> KvReply {
     KvReply::Err(CoreError::Moved { epoch: sh.map_epoch })
 }
 
 /// True if `key` may change now: served, and its unit (if any) active.
-fn writable(sh: &Shell<Kv>, key: Key) -> bool {
+fn writable<M: KvMode>(sh: &Shell<KvOf<M>>, key: Key) -> bool {
     served(sh, key) && sh.units.get(&bkey(key)).is_none_or(|u| u.status == UnitStatus::Active)
 }
 
-fn put(sh: &mut Shell<Kv>, key: Key, value: u64, if_version: Option<u64>) -> KvReply {
+fn put<M: KvMode>(sh: &mut Shell<KvOf<M>>, key: Key, value: u64, if_version: Option<u64>) -> KvReply {
     if !writable(sh, key) {
         return moved(sh);
     }
@@ -61,7 +61,7 @@ fn put(sh: &mut Shell<Kv>, key: Key, value: u64, if_version: Option<u64>) -> KvR
     })
 }
 
-fn debit(sh: &mut Shell<Kv>, from: Key, to: KeyAt, group: Option<plinth_core::GroupId>, amount: u64, fx: &mut Effects<Kv>) -> KvReply {
+fn debit<M: KvMode>(sh: &mut Shell<KvOf<M>>, from: Key, to: KeyAt, group: Option<plinth_core::GroupId>, amount: u64, fx: &mut Effects<KvOf<M>>) -> KvReply {
     if !writable(sh, from) {
         return moved(sh);
     }
@@ -80,8 +80,8 @@ fn debit(sh: &mut Shell<Kv>, from: Key, to: KeyAt, group: Option<plinth_core::Gr
 /// marks, blocks and bounces (`Shell::apply_inbound`); an entry it hands
 /// over is taken here, or bounces while its key is not writable here or it
 /// was prepared unresolved.
-fn deliver(sh: &mut Shell<Kv>, stream: StreamKey, entry: StreamEntry<KvItem>, acked: StreamSeq, unresolved: bool, fx: &mut Effects<Kv>) -> KvReply {
-    let take_it = |sh: &mut Shell<Kv>, e: &StreamEntry<KvItem>, fx: &mut Effects<Kv>| {
+fn deliver<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, entry: StreamEntry<KvItem>, acked: StreamSeq, unresolved: bool, fx: &mut Effects<KvOf<M>>) -> KvReply {
+    let take_it = |sh: &mut Shell<KvOf<M>>, e: &StreamEntry<KvItem>, fx: &mut Effects<KvOf<M>>| {
         (!unresolved && writable(sh, e.key)).then(|| take(sh, stream, e.key, &e.item, fx))
     };
     match sh.apply_inbound(stream, entry.seq, acked, std::iter::once(&entry), fx, take_it) {
@@ -93,7 +93,7 @@ fn deliver(sh: &mut Shell<Kv>, stream: StreamKey, entry: StreamEntry<KvItem>, ac
 /// An entry this group takes: a credit to an existing key (one put at
 /// least once) adds to its balance, to a missing one goes back as a
 /// refund to the group that sent it; a refund adds.
-fn take(sh: &mut Shell<Kv>, stream: StreamKey, key: Key, item: &KvItem, fx: &mut Effects<Kv>) -> KvReply {
+fn take<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, key: Key, item: &KvItem, fx: &mut Effects<KvOf<M>>) -> KvReply {
     match item {
         KvItem::Credit { from, amount } => {
             // A unit may stand for a key never put (a move or freeze makes

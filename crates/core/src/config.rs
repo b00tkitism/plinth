@@ -219,6 +219,11 @@ pub struct Tune {
     /// 10 s waits for S3 on its own machine). Snapshots
     /// after the first are deltas (changed keys only).
     pub snapshot_interval_ms: u64,
+    /// RAM for one group's units when its engine keeps a RAM cache
+    /// (`Unit::EVICT`): clean units past it leave RAM and are read back
+    /// from the snapshot files when a step needs them; dirty units past it
+    /// make the next snapshot due at once. 0: no bound.
+    pub units_ram_mib: u64,
     // CONTRACT: 7 days: older segments
     // are folded into blocks.
     /// Warm window on local disk.
@@ -334,6 +339,7 @@ impl Default for Tune {
             dedup_window_ms: 60 * 60_000,
             update_window_ms: 7 * limits::DAY_MS,
             snapshot_interval_ms: 60_000,
+            units_ram_mib: 0,
             warm_window_ms: 7 * limits::DAY_MS,
             cursor_cap_ms: 7 * limits::DAY_MS,
             admission_budget_ms: 50,

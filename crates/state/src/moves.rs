@@ -72,6 +72,8 @@ fn invalid(msg: &str) -> CoreReply {
 
 /// A running export.
 pub(crate) struct ExportRun {
+    /// The unit exported (its units stay in RAM while it runs).
+    pub(crate) unit: MoveUnit,
     /// Encoded records not yet returned.
     head: Vec<u8>,
     /// Keys still to write, in key order.
@@ -639,6 +641,33 @@ impl<E: ShellEngine> State<E> {
         }
     }
 
+    /// The units a move step reads or changes (`State::touches`).
+    pub(crate) fn move_touches(&self, m: &MoveCmd, f: &mut impl FnMut(BKey)) {
+        let unit = match m {
+            MoveCmd::Freeze { unit, .. }
+            | MoveCmd::Import { unit, .. }
+            | MoveCmd::Activate { unit, .. }
+            | MoveCmd::Release { unit, .. }
+            | MoveCmd::Unfreeze { unit, .. }
+            | MoveCmd::DropImport { unit, .. }
+            | MoveCmd::ImportDelta { unit, .. } => *unit,
+        };
+        match unit {
+            MoveUnit::Key(k) => f(bkey(k)),
+            MoveUnit::VShard(v) => match m {
+                // An import's keys replace whatever this group holds.
+                MoveCmd::Import { .. } | MoveCmd::ImportDelta { .. } => {
+                    if let Some(st) = self.sh.staged.as_ref().filter(|st| st.unit == unit) {
+                        st.keys.iter().for_each(|(k, _)| f(*k));
+                        st.tombs.iter().for_each(|k| f(*k));
+                    }
+                }
+                MoveCmd::Release { .. } | MoveCmd::DropImport { .. } => self.sh.units.keys_of_vshard(v).into_iter().for_each(f),
+                _ => {}
+            },
+        }
+    }
+
     // ----- export --------------------------------------------------------------
 
     pub(crate) fn export_begin_impl(&mut self, unit: MoveUnit) -> Result<(), String> {
@@ -674,7 +703,7 @@ impl<E: ShellEngine> State<E> {
                 VecDeque::from([bkey(key)])
             }
         };
-        self.sh.export = Some(ExportRun { head, keys, count: 0, ended: false, skip_pending: false, delta: false });
+        self.sh.export = Some(ExportRun { unit, head, keys, count: 0, ended: false, skip_pending: false, delta: false });
         Ok(())
     }
 
@@ -716,7 +745,7 @@ impl<E: ShellEngine> State<E> {
         };
         let head = self.live_head(v, vs, None);
         let keys = self.sh.units.keys_of_vshard(v).into();
-        self.sh.export = Some(ExportRun { head, keys, count: 0, ended: false, skip_pending: true, delta: false });
+        self.sh.export = Some(ExportRun { unit, head, keys, count: 0, ended: false, skip_pending: true, delta: false });
         Ok(self.sh.applied)
     }
 
@@ -734,7 +763,7 @@ impl<E: ShellEngine> State<E> {
             return Err("the changes since the base are no longer known; abort the move".into());
         };
         let head = self.live_head(v, vs, Some(base));
-        self.sh.export = Some(ExportRun { head, keys: keys.into(), count: 0, ended: false, skip_pending: false, delta: true });
+        self.sh.export = Some(ExportRun { unit, head, keys: keys.into(), count: 0, ended: false, skip_pending: false, delta: true });
         Ok(())
     }
 

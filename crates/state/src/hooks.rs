@@ -60,6 +60,13 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     fn count_load(&mut self, sh: &mut Shell<Self>, cmd: &Self::Cmd);
     /// Apply one engine command (one that is not `LogCmd::core`).
     fn apply_cmd(&mut self, sh: &mut Shell<Self>, ctx: Ctx, cmd: &Self::Cmd, fx: &mut Effects<Self>) -> Self::Reply;
+    /// The keys `cmd` reads or changes when applied (`Unit::EVICT` on:
+    /// each is put back in RAM before it applies). An engine with eviction
+    /// on must name every key its apply touches; with it off this is unused.
+    fn cmd_touches(_cmd: &Self::Cmd, _f: impl FnMut(Key)) {}
+    /// The keys `prepare`, `query` and `read` of `request` read
+    /// (`Unit::EVICT` on: each is put back in RAM first).
+    fn request_touches(_request: &Self::Request, _f: impl FnMut(Key)) {}
 
     // ----- slices ----------------------------------------------------------
 
@@ -89,6 +96,11 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     fn side_drop(&mut self);
     /// Rebuild what the engine derives from the units (a restore ended).
     fn restored(&mut self, sh: &mut Shell<Self>);
+    /// A restore placed unit `k` (`Unit::EVICT` on: called once per unit,
+    /// before it may leave RAM, so the engine builds what it derives from
+    /// every unit here rather than from `restored`, which sees only those
+    /// still in RAM).
+    fn unit_restored(&mut self, _k: BKey, _unit: &Self::Unit) {}
 
     // ----- moves -----------------------------------------------------------
 
@@ -184,6 +196,19 @@ pub trait LeaderEngine: ShellEngine {
     fn due(state: &State<Self>, pace: Pace, nth: usize, now: LogTime, busy: impl FnMut(TimerId) -> bool, out: &mut Vec<Due<Self>>) -> bool;
     /// See `State::due_continue`.
     fn due_continue(state: &State<Self>, cont: Continuation<Self>, data: Vec<Vec<u8>>) -> Prepared<Self>;
+
+    // ----- the units these steps read (`Unit::EVICT` on) -----------------
+    // The node puts each named key back in RAM before it runs the step,
+    // and runs it again once they are in. With eviction off these are
+    // unused. An engine with eviction on must name every unit the step
+    // reads.
+
+    /// The keys the `*_continue` call of `cont` reads.
+    fn cont_touches(_cont: &Self::Cont, _f: impl FnMut(Key)) {}
+    /// The keys `due(state, pace, nth, now, ..)` and its steps read.
+    fn due_touches(_state: &State<Self>, _pace: Pace, _nth: usize, _now: LogTime, _f: impl FnMut(Key)) {}
+    /// The keys `cold_jobs_due(state, max, now, ..)` reads.
+    fn cold_touches(_state: &State<Self>, _max: usize, _now: LogTime, _f: impl FnMut(Key)) {}
     /// See `State::dest_keys`.
     fn dest_keys(state: &State<Self>, cmd: &mut Self::Cmd, f: impl FnMut(KeyAt, &mut Option<GroupId>));
     /// About how many bytes `cmd` adds to a batch (the leader closes a

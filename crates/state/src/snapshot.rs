@@ -35,12 +35,13 @@
 use std::io::{Read, Write};
 
 use plinth_core::config::GroupTune;
-use plinth_core::{GroupId, LogIndex, VShardId};
+use plinth_core::{GroupId, Key, LogIndex, VShardId};
 use plinth_wire::DecodeError;
 
+use crate::cache::{Evict, SnapFileId};
 use crate::codec::*;
 use crate::hooks::{ShellEngine, SideTag};
-use crate::store::{BKey, Unit};
+use crate::store::{BKey, Unit, WholeStep};
 use crate::streams::VShard;
 use crate::{CursorState, State};
 
@@ -107,6 +108,21 @@ pub fn end_record(index: LogIndex, count: u64) -> Vec<u8> {
     put_u8(&mut out, REC_END);
     put_index(&mut out, index);
     put_u64(&mut out, count);
+    out
+}
+
+/// A snapshot file of `group` from `since` to `index` holding `records`
+/// (key records and tombstones, in key order) and an empty global record
+/// (tests: the chain readers check only the frame).
+#[cfg(test)]
+pub(crate) fn test_file(group: GroupId, since: LogIndex, index: LogIndex, records: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_record(&mut out, &header_record(KIND_DELTA, group, since, index));
+    put_record(&mut out, &[REC_GLOBAL]);
+    for r in records {
+        put_record(&mut out, r);
+    }
+    put_record(&mut out, &end_record(index, records.len() as u64));
     out
 }
 
@@ -191,6 +207,10 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
 /// A snapshot being written.
 pub struct SnapRun {
     pending: Vec<u8>,
+    /// Bytes handed out so far (the file offset of the next chunk).
+    written: u64,
+    /// A whole snapshot could not read a file it merges (`snapshot_failed`).
+    pub failed: Option<String>,
     /// Index the snapshot is taken at.
     pub index: LogIndex,
     count: u64,
@@ -214,6 +234,29 @@ pub struct RestoreRun {
     /// The group the last file read was restored from: the side part
     /// after it is that group's.
     pub side_from: Option<GroupId>,
+    /// `Unit::EVICT` on: files come newest first (`restore_open`).
+    newest_first: NewestFirst,
+}
+
+/// A restore that reads the chain newest file first (`Unit::EVICT` on): the
+/// first record of a key wins, so each key is decoded once and may leave
+/// RAM at once, and the chain stops at its whole start.
+#[derive(Default)]
+struct NewestFirst {
+    /// The slot of the file being read.
+    slot: u32,
+    /// Its offset of the next record.
+    offset: u64,
+    /// The file being read holds every key (the chain's start).
+    whole: bool,
+    /// The file before it in the feed (newer): `(since, index)`.
+    newer: Option<(LogIndex, LogIndex)>,
+    /// The newest file's index.
+    newest: Option<LogIndex>,
+    /// The chain's whole start was read: later files are skipped.
+    started: bool,
+    /// Keys removed in a newer file (their older records are skipped).
+    gone: plinth_core::FastSet<plinth_core::Key>,
 }
 
 impl<E: ShellEngine> State<E> {
@@ -283,32 +326,63 @@ impl<E: ShellEngine> State<E> {
             self.sh.units.snapshot_abort();
         }
         self.sh.units.snapshot_start(self.sh.applied);
+        if E::Unit::EVICT != Evict::Off {
+            let whole = self.sh.units.snapshot_since() == LogIndex(0);
+            self.sh.units.file_writing(SnapFileId { index: self.sh.applied, base: false }, whole);
+            if whole {
+                self.sh.units.whole_begin();
+            }
+        }
         let mut pending = Vec::new();
         put_record(&mut pending, &header_record(KIND_DELTA, self.sh.group, self.sh.units.snapshot_since(), self.sh.applied));
         put_record(&mut pending, &self.global_record());
-        self.sh.snap = Some(SnapRun { pending, index: self.sh.applied, count: 0, ended: false });
+        self.sh.snap = Some(SnapRun { pending, written: 0, failed: None, index: self.sh.applied, count: 0, ended: false });
         self.eng.side_drop();
     }
 
     pub(crate) fn snapshot_next_impl(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
         let run = self.sh.snap.as_mut()?;
         let mut chunk = std::mem::take(&mut run.pending);
+        let evict = E::Unit::EVICT != Evict::Off;
         while chunk.len() < max_bytes.max(1) && !run.ended {
-            match self.sh.units.snapshot_take() {
-                Some(payload) => {
+            let offset = run.written + chunk.len() as u64;
+            let next = if self.sh.units.whole_active() {
+                match self.sh.units.whole_take() {
+                    Ok(WholeStep::Record(k, payload)) => Some((k, payload)),
+                    Ok(WholeStep::Done) => None,
+                    // Wait for the read (`snapshot_read`); an error is a bad
+                    // local file, which fails the snapshot like a write.
+                    Ok(WholeStep::Read) => break,
+                    Err(e) => {
+                        run.failed = Some(format!("{e:?}"));
+                        break;
+                    }
+                }
+            } else {
+                self.sh.units.snapshot_take_keyed()
+            };
+            match next {
+                Some((k, payload)) => {
+                    if evict {
+                        self.sh.units.file_note(k, offset);
+                    }
                     put_record(&mut chunk, &payload);
                     run.count += 1;
                 }
                 None => {
+                    if evict {
+                        self.sh.units.file_note_end(offset);
+                    }
                     put_record(&mut chunk, &end_record(run.index, run.count));
                     run.ended = true;
                 }
             }
         }
-        if chunk.is_empty() {
+        if chunk.is_empty() && run.ended {
             self.sh.snap = None;
             return None;
         }
+        run.written += chunk.len() as u64;
         Some(chunk)
     }
 
@@ -316,9 +390,125 @@ impl<E: ShellEngine> State<E> {
         self.sh.loading = true;
         self.sh.restore.stream.push(chunk);
         while let Some(payload) = self.sh.restore.stream.next()? {
-            self.restore_record(&payload)?;
+            if E::Unit::EVICT == Evict::Off {
+                self.restore_record(&payload)?;
+            } else {
+                let at = self.sh.restore.newest_first.offset;
+                self.sh.restore.newest_first.offset = at + (FRAME_HEADER + payload.len()) as u64;
+                self.restore_record_newest_first(&payload, at)?;
+            }
         }
         Ok(())
+    }
+
+    /// `Unit::EVICT` on: the next file of the chain, newest first, is
+    /// `file` (its chunks follow).
+    pub(crate) fn restore_open_impl(&mut self, file: SnapFileId) {
+        // Files older than the chain's whole start are read but not kept.
+        let slot = if self.sh.restore.newest_first.started { crate::cache::NO_FILE } else { self.sh.units.file_restored(file) };
+        let nf = &mut self.sh.restore.newest_first;
+        nf.slot = slot;
+        nf.offset = 0;
+    }
+
+    /// One record of a chain read newest file first (`restore_record` for a
+    /// cache): `at` is its offset in its file.
+    fn restore_record_newest_first(&mut self, payload: &[u8], at: u64) -> Result<(), DecodeError> {
+        let mut d = Dec::new(payload);
+        let tag = d.u8()?;
+        if E::side_tag(tag).is_some() {
+            if !self.sh.restore.newest_first.started {
+                return Err(DecodeError::Invalid("side part before the chain's whole start"));
+            }
+            return self.restore_record(payload);
+        }
+        let r = &mut self.sh.restore;
+        if tag != REC_HEADER && !r.in_file {
+            return Err(DecodeError::Invalid("snapshot record before its header"));
+        }
+        if r.side_seen {
+            return Err(DecodeError::Invalid("snapshot record after the side part"));
+        }
+        let nf = &mut r.newest_first;
+        let (slot, skip) = (nf.slot, nf.started);
+        match tag {
+            REC_HEADER => {
+                if r.in_file {
+                    return Err(DecodeError::Invalid("snapshot file without an end"));
+                }
+                let h = parse_header(&mut d)?;
+                if h.group != self.sh.group {
+                    return Err(DecodeError::Invalid("snapshot of another group"));
+                }
+                // Newer file n, then this one: n.since <= index <= n.index.
+                if let Some((since, index)) = nf.newer {
+                    if h.index > index {
+                        return Err(DecodeError::Invalid("snapshot newer than the one before it"));
+                    }
+                    if h.index < since && !skip {
+                        return Err(DecodeError::Invalid("snapshot chain has a gap"));
+                    }
+                }
+                nf.newer = Some((h.since, h.index));
+                if nf.newest.is_none() {
+                    // The side part is the newest file's writer's.
+                    nf.newest = Some(h.index);
+                    r.side_from = h.from;
+                }
+                nf.whole = h.since == LogIndex(0);
+                r.in_file = true;
+                r.index = h.index;
+                r.count = 0;
+            }
+            REC_GLOBAL => {
+                if nf.newest == Some(r.index) && r.last_end.is_none() {
+                    self.decode_global(&mut d)?;
+                }
+                return Ok(());
+            }
+            REC_KEY | REC_TOMB => {
+                let whole = nf.whole;
+                r.count += 1;
+                if skip {
+                    return Ok(());
+                }
+                let k = get_bkey(&mut d)?;
+                self.sh.units.restore_note(slot, k, at, whole);
+                let nf = &mut self.sh.restore.newest_first;
+                if nf.gone.contains(&k.1) || self.sh.units.restore_seen(&k) {
+                    return Ok(());
+                }
+                if tag == REC_TOMB {
+                    nf.gone.insert(k.1);
+                    self.sh.units.restored_gone(k, slot);
+                    return Ok(());
+                }
+                let b = E::Unit::decode(&mut d)?;
+                d.finish()?;
+                self.eng.unit_restored(k, &b);
+                self.sh.units.insert(k, b);
+                self.sh.units.restored_unit(k, slot);
+                return Ok(());
+            }
+            REC_END => {
+                let index = get_index(&mut d)?;
+                let count = d.u64()?;
+                if index != r.index || count != r.count {
+                    return Err(DecodeError::Invalid("snapshot end does not match"));
+                }
+                r.in_file = false;
+                if !skip {
+                    self.sh.units.restore_note_end(slot, at);
+                    if nf.whole {
+                        nf.started = true;
+                        r.last_end = nf.newest;
+                        self.sh.units.restored_base(slot);
+                    }
+                }
+            }
+            tag => return Err(DecodeError::BadTag { what: "snapshot record", tag }),
+        }
+        d.finish()
     }
 
     /// One record of the engine's side part. The shell keeps its place: it
@@ -425,6 +615,9 @@ impl<E: ShellEngine> State<E> {
         if !self.sh.restore.stream.is_empty() || self.sh.restore.in_file {
             return Err("snapshot file is incomplete".into());
         }
+        if E::Unit::EVICT != Evict::Off && !self.sh.restore.newest_first.started {
+            return Err("snapshot chain does not start with a whole state".into());
+        }
         if self.sh.restore.last_end != Some(index) {
             return Err(format!("snapshot covers {:?}, expected {}", self.sh.restore.last_end, index.0));
         }
@@ -507,6 +700,59 @@ fn advance(r: &mut dyn Read, src: &mut Src) -> std::io::Result<()> {
 
 /// Merge a base and later deltas into one base (`snapfile::merge`).
 pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out: &mut dyn Write) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut count = 0u64;
+    let index = walk_newest(base, deltas, &mut |step| {
+        buf.clear();
+        match step {
+            Walk::Head(head, global) => {
+                put_record(&mut buf, &base_header_record(head));
+                put_record(&mut buf, global);
+            }
+            Walk::Newest(rec) if rec.first() == Some(&REC_KEY) => {
+                put_record(&mut buf, rec);
+                count += 1;
+            }
+            Walk::Newest(_) => {}
+        }
+        out.write_all(&buf)
+    })?;
+    buf.clear();
+    put_record(&mut buf, &end_record(index, count));
+    out.write_all(&buf)
+}
+
+/// The newest unit record of each key in a chain of snapshot files
+/// (`snapfile::newest_units`): `f(key, unit bytes)`, in key order; a key
+/// whose newest record is a tombstone is skipped.
+pub(crate) fn newest_units(base: &mut dyn Read, deltas: &mut [&mut dyn Read], f: &mut dyn FnMut(Key, &[u8])) -> std::io::Result<()> {
+    walk_newest(base, deltas, &mut |step| {
+        let Walk::Newest(rec) = step else { return Ok(()) };
+        let mut d = Dec::new(rec);
+        if d.u8().map_err(bad)? == REC_KEY {
+            let (_, key) = get_bkey(&mut d).map_err(bad)?;
+            let unit = rec.get(rec.len() - d.remaining()..).unwrap_or_default();
+            f(key, unit);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// What `walk_newest` hands on.
+enum Walk<'a> {
+    /// The merged base's header (the chain's group and index, and the
+    /// group a restored newest file was made from) and the chain's newest
+    /// global record (once, first).
+    Head(Header, &'a [u8]),
+    /// The newest record of a key (a key record or a tombstone).
+    Newest(&'a [u8]),
+}
+
+/// Read a chain of snapshot files as `merge_files` merges it (checked the
+/// same way): `Walk::Head` once, then the newest record of each key in key
+/// order. Returns the chain's index.
+fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn FnMut(Walk<'_>) -> std::io::Result<()>) -> std::io::Result<LogIndex> {
     let n = deltas.len() + 1;
     let mut srcs: Vec<Src> = Vec::with_capacity(n);
     let mut group = None;
@@ -539,22 +785,13 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
         src.head = None;
     }
     let group = group.ok_or_else(|| invalid("no snapshot"))?;
-    let mut buf = Vec::new();
     // The side part at `index` is the last file's writer's.
-    put_record(&mut buf, &base_header_record(Header { group, since: LogIndex(0), index, from }));
-    put_record(&mut buf, &global);
-    out.write_all(&buf)?;
-    let mut count = 0u64;
+    each(Walk::Head(Header { group, since: LogIndex(0), index, from }, &global))?;
     // The smallest next key; the newest file holding it wins.
     while let Some(key) = srcs.iter().filter_map(|s| s.head.as_ref().map(|(k, _)| *k)).min() {
         let winner = srcs.iter().rposition(|s| s.head.as_ref().is_some_and(|(k, _)| *k == key));
         if let Some(rec) = winner.and_then(|w| srcs.get(w)).and_then(|s| s.head.as_ref()).map(|(_, rec)| rec) {
-            if rec.first() == Some(&REC_KEY) {
-                buf.clear();
-                put_record(&mut buf, rec);
-                out.write_all(&buf)?;
-                count += 1;
-            }
+            each(Walk::Newest(rec))?;
         }
         for i in 0..n {
             let at_key = srcs.get(i).is_some_and(|s| s.head.as_ref().is_some_and(|(k, _)| *k == key));
@@ -566,10 +803,7 @@ pub(crate) fn merge_files(base: &mut dyn Read, deltas: &mut [&mut dyn Read], out
             }
         }
     }
-    buf.clear();
-    put_record(&mut buf, &end_record(index, count));
-    out.write_all(&buf)?;
-    Ok(())
+    Ok(index)
 }
 
 fn pick<'a>(deltas: &'a mut [&mut dyn Read], i: usize) -> std::io::Result<&'a mut dyn Read> {

@@ -275,4 +275,12 @@ pub trait EngineFiles: 'static {
     fn export_files(unit: MoveUnit, export: &[u8]) -> Result<Vec<UnitFiles>, String>;
     /// Check a snapshot's side part whole; its snapshot's index and time.
     fn verify_side(file: &mut dyn Read) -> io::Result<(LogIndex, LogTime)>;
+    // CONTRACT: added (RAM cache, owner Q14). Required: a default naming
+    // no file would leave a draining file's keys out of RAM undrained.
+    /// Call `f` for each block file of group `home` that a unit refers to:
+    /// the files `Unit::cold_refs(home, ..)` names for it (each at least
+    /// once). `unit` is the unit's bytes as its snapshot record holds them
+    /// (`Unit::encode`). The helper finds the keys of a draining file out
+    /// of a RAM cache's RAM with it (`FromEngine::DrainKeys`).
+    fn unit_cold_files(home: GroupId, unit: &[u8], f: &mut dyn FnMut(FileId)) -> Result<(), String>;
 }

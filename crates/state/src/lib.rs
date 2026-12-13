@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod cache;
 pub mod codec;
 pub mod core_apply;
 pub mod gc;
@@ -50,7 +51,7 @@ pub mod fuzz;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use plinth_core::cmd::{CoreCmd, HeldKey, Requeue, RunRef};
+use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::{
@@ -60,7 +61,7 @@ use plinth_core::{
 
 use crate::hooks::{ColdJobs, Due, LeaderEngine, ShellEngine};
 use crate::store::UnitStatus;
-use crate::store::Units;
+use crate::store::{BKey, Units};
 use crate::streams::VShard;
 
 /// One read of a local file.
@@ -371,6 +372,9 @@ impl<E: ShellEngine> State<E> {
             staged: None,
         };
         sh.outbox.tally.set_cap(sh.group_tune.outbox_cap_per_dst as usize);
+        if <E::Unit as store::Unit>::EVICT != cache::Evict::Off {
+            sh.units.set_cache_budget(usize::try_from(tune.units_ram_mib << 20).unwrap_or(usize::MAX));
+        }
         Self { sh, eng: E::new(group, dc, tune) }
     }
 
@@ -401,6 +405,75 @@ impl<E: ShellEngine> State<E> {
     /// internal invariant (a bug), never on input.
     pub fn apply(&mut self, index: LogIndex, time: LogTime, cmds: &[E::Cmd], fx: &mut Effects<E>) {
         self.apply_batch(index, time, cmds, fx);
+    }
+
+    /// The vshards the commands drop whole (`Release`, `DropImport`):
+    /// every unit of each must be in RAM first (`unit_out`).
+    pub fn drops_whole(&self, cmds: &[E::Cmd], mut f: impl FnMut(VShardId)) {
+        for cmd in cmds {
+            if let Some(CoreCmdRef::Move(plinth_core::cmd::MoveCmd::Release { unit: MoveUnit::VShard(v), .. } | plinth_core::cmd::MoveCmd::DropImport { unit: MoveUnit::VShard(v), .. })) = cmd.core() {
+                f(*v);
+            }
+        }
+    }
+
+    /// Before a move of `unit` (every unit of it must be in RAM): pushes
+    /// each unit of it out of RAM with its read onto `out`, and returns
+    /// the read of its vshard's span of the base when that must be read
+    /// too (`Units::load_span`).
+    pub fn unit_out(&self, unit: MoveUnit, out: &mut Vec<(BKey, cache::SpanRead)>) -> Option<cache::SpanRead> {
+        match unit {
+            MoveUnit::Key(key) => {
+                let k = store::bkey(key);
+                if let Some(r) = self.sh.units.read_of(k) {
+                    out.push((k, r));
+                }
+                None
+            }
+            MoveUnit::VShard(v) => self.sh.units.vshard_out(v, out),
+        }
+    }
+
+    /// Clean units past the RAM budget leave it, at most `steps` looked
+    /// at; units being moved stay.
+    pub fn evict(&mut self, steps: usize) {
+        let (vshards, export) = (&self.sh.vshards, self.sh.export.as_ref().map(|e| e.unit));
+        self.sh.units.evict_keep(steps, |k| moving(vshards, export, k));
+    }
+
+    /// Clean units leave RAM until within the budget, if any is left to
+    /// drop but the ones being moved (`Units::make_room_keep`). Returns
+    /// true if within the budget.
+    pub fn make_room(&mut self) -> bool {
+        let (vshards, export) = (&self.sh.vshards, self.sh.export.as_ref().map(|e| e.unit));
+        self.sh.units.make_room_keep(|k| moving(vshards, export, k))
+    }
+
+    /// Every clean unit leaves RAM but the ones being moved (the
+    /// simulator's stress knob).
+    pub fn evict_all_clean(&mut self) {
+        let (vshards, export) = (&self.sh.vshards, self.sh.export.as_ref().map(|e| e.unit));
+        self.sh.units.evict_all_clean_keep(|k| moving(vshards, export, k));
+    }
+
+
+    /// Every key the commands read or change when applied (`Unit::EVICT`
+    /// on: the node puts each back in RAM first, so apply never meets a
+    /// unit that left it). Keys may repeat.
+    pub fn touches(&self, cmds: &[E::Cmd], mut f: impl FnMut(BKey)) {
+        for cmd in cmds {
+            match cmd.core() {
+                Some(CoreCmdRef::Move(m)) => self.move_touches(m, &mut f),
+                Some(_) => {}
+                None => E::cmd_touches(cmd, |k| f(store::bkey(k))),
+            }
+        }
+    }
+
+    /// The next file of a restore read newest first (`Unit::EVICT` on):
+    /// its chunks follow through `restore_chunk`.
+    pub fn restore_open(&mut self, file: cache::SnapFileId) {
+        self.restore_open_impl(file);
     }
 
     /// Last applied index.
@@ -771,6 +844,23 @@ impl<E: ShellEngine> State<E> {
         self.snapshot_next_impl(max_bytes)
     }
 
+    /// `Unit::EVICT` on: the read a whole snapshot waits for before
+    /// `snapshot_next` can go on (it merges units out of RAM from files).
+    pub fn snapshot_read(&self) -> Option<cache::SpanRead> {
+        self.sh.units.whole_wants()
+    }
+
+    /// The bytes of the read `snapshot_read` named.
+    pub fn snapshot_feed(&mut self, read: &cache::SpanRead, bytes: &[u8]) -> Result<(), plinth_wire::DecodeError> {
+        self.sh.units.whole_feed(read, bytes)
+    }
+
+    /// Why the running snapshot cannot go on (a file it merges is bad):
+    /// abort it (`snapshot_abort`).
+    pub fn snapshot_failed(&self) -> Option<&str> {
+        self.sh.snap.as_ref().and_then(|r| r.failed.as_deref())
+    }
+
     /// The file of the snapshot begun at `index` is written and synced: it
     /// is confirmed now (a later `snapshot_abort` no longer brings its
     /// keys back), and what it kept for an abort is freed. No effect for
@@ -847,6 +937,13 @@ impl<E: ShellEngine> State<E> {
     /// stages another unit.
     pub fn import_stage_chunk(&mut self, unit: MoveUnit, chunk: &[u8]) -> Result<(), plinth_wire::DecodeError> {
         self.import_stage_chunk_impl(unit, chunk)
+    }
+
+    /// True if the staged import's units fit in the RAM cache's budget
+    /// beside the units changed since the last snapshot (`Unit::EVICT`;
+    /// always with no bound). O(units changed).
+    pub fn import_fits(&self) -> bool {
+        self.sh.units.fits(self.sh.staged.as_ref().map_or(0, |s| s.ram()))
     }
 
     // CONTRACT: changed.
@@ -1097,6 +1194,46 @@ pub mod snapfile {
         crate::snapshot::regroup_file(base, to, out)
     }
 
+    /// The newest unit record of each key in a chain read as `merge`
+    /// reads it (the same files, checked the same way): `f(key, unit
+    /// bytes)` in key order, the bytes as `Unit::encode` wrote them; a key
+    /// removed (its newest record a tombstone) is skipped. The helper finds
+    /// the keys of a draining block file out of the leader's RAM with it
+    /// (`EngineFiles::unit_cold_files`).
+    pub fn newest_units(base: &mut dyn Read, deltas: &mut [&mut dyn Read], f: &mut dyn FnMut(plinth_core::Key, &[u8])) -> std::io::Result<()> {
+        crate::snapshot::newest_units(base, deltas, f)
+    }
+
+    /// The keys whose newest record in the chain (`newest_units`) refers
+    /// to one of `files` (`EngineFiles::unit_cold_files` for group `home`),
+    /// after `after`, at most `max`, in unit order: the helper's answer to
+    /// `FromEngine::DrainKeys`.
+    pub fn keys_referring<F: plinth_core::engine::EngineFiles>(
+        home: plinth_core::GroupId,
+        base: &mut dyn Read,
+        deltas: &mut [&mut dyn Read],
+        (files, after, max): (&[plinth_core::cold::FileId], Option<plinth_core::Key>, usize),
+    ) -> std::io::Result<Vec<plinth_core::Key>> {
+        let mut found = Vec::new();
+        let mut bad = None;
+        let after = after.map(crate::store::bkey);
+        newest_units(base, deltas, &mut |key, unit| {
+            if found.len() >= max || bad.is_some() || after.is_some_and(|a| crate::store::bkey(key) <= a) {
+                return;
+            }
+            let mut hit = false;
+            match F::unit_cold_files(home, unit, &mut |f| hit |= files.contains(&f)) {
+                Ok(()) if hit => found.push(key),
+                Ok(()) => {}
+                Err(e) => bad = Some(e),
+            }
+        })?;
+        match bad {
+            Some(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            None => Ok(found),
+        }
+    }
+
     /// Check a snapshot file's structure and checksums without loading it.
     pub fn verify(file: &mut dyn Read) -> std::io::Result<()> {
         crate::snapshot::verify_file(file)
@@ -1108,4 +1245,10 @@ pub mod snapfile {
     pub fn since(file: &mut dyn Read) -> std::io::Result<plinth_core::LogIndex> {
         crate::snapshot::file_since(file)
     }
+}
+
+/// True if unit `k` is being moved: its vshard is not `Active` here, or
+/// an export of it or of its vshard runs. It stays in RAM.
+fn moving(vshards: &FastMap<VShardId, VShard>, export: Option<MoveUnit>, k: BKey) -> bool {
+    vshards.get(&k.0).is_some_and(|v| v.status != UnitStatus::Active) || export == Some(MoveUnit::VShard(k.0)) || export == Some(MoveUnit::Key(k.1))
 }

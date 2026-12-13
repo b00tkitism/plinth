@@ -104,7 +104,7 @@ impl<E: ShellEngine> Shell<E> {
     /// needs the key to exist).
     pub fn key_served(&self, key: Key) -> bool {
         self.vshards.get(&key.vshard()).is_some_and(|vs| vs.status == UnitStatus::Active && !vs.away.contains_key(&key))
-            && self.units.get(&bkey(key)).is_none_or(|u| u.status() == UnitStatus::Active)
+            && self.units.status_of(bkey(key)).is_none_or(|s| s == UnitStatus::Active)
     }
 
     /// Time of the last applied batch (restored from snapshots too). A new

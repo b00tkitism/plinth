@@ -592,6 +592,29 @@ fn merge_snapshots(inputs: &[PathBuf], out: &Path) -> std::io::Result<()> {
     plinth_state::snapfile::verify(&mut BufReader::new(std::fs::File::open(out)?))
 }
 
+/// The answer to `FromEngine::DrainKeys`: the keys whose newest record in
+/// the group's local chain refers to one of `files`, after `after`, at
+/// most `max`
+/// (`snapfile::keys_referring`, `EngineFiles::unit_cold_files`). The chain
+/// is what a merge reads (`merge_group`): the newest base, else the first
+/// delta, and the deltas after it; the engine writes and the keeper
+/// downloads each file whole before it appears under its name. No file:
+/// no key. Blocking.
+pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, (files, after, max): (&[FileId], Option<Key>, usize)) -> Result<Vec<Key>, String> {
+    use std::io::{BufReader, Read};
+    let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
+    let (bases, deltas) = scan_snaps(&dir)?;
+    let newest_base = bases.last().copied();
+    let mut chain: Vec<PathBuf> = newest_base.map(|b| dir.join(file_name(Kind::Base, b))).into_iter().collect();
+    chain.extend(deltas.iter().filter(|d| newest_base.is_none_or(|b| **d > b)).map(|d| dir.join(file_name(Kind::Snap, *d))));
+    let Some((first, rest)) = chain.split_first() else { return Ok(Vec::new()) };
+    let open = |p: &PathBuf| std::fs::File::open(p).map(BufReader::new).map_err(|e| format!("{}: {e}", p.display()));
+    let mut base = open(first)?;
+    let mut readers = rest.iter().map(open).collect::<Result<Vec<_>, String>>()?;
+    let mut refs: Vec<&mut dyn Read> = readers.iter_mut().map(|r| r as &mut dyn Read).collect();
+    plinth_state::snapfile::keys_referring::<F>(group, &mut base, &mut refs, (files, after, max)).map_err(|e| format!("snapshots of group {}: {e}", group.0))
+}
+
 /// Download `key` to `rel` if the store has it. Ok(false) = not there.
 /// One GET, no HEAD first: a cold read waits for one round trip. With
 /// `expect`, a copy of another length or CRC is refused.
@@ -1024,7 +1047,10 @@ pub(crate) fn merge_due(count: usize, base_bytes: u64, delta_bytes: u64, merge_a
 /// delta up to i. With no base yet, the group's first delta serves as the
 /// base: the engine writes only deltas, and only a group's first holds every
 /// key (`since` 0); `snapfile::merge` refuses any other start, and a gap.
-pub fn merge_group(data_dir: &str, group: GroupId, merge_after: usize, merge_pct: u64) -> Result<Option<LogIndex>, String> {
+///
+/// With `pidx` (the leader here keeps a RAM cache, `GroupStatus::snap_floor`)
+/// the new base gets its `.pidx` sidecar (`write_sidecar`).
+pub fn merge_group(data_dir: &str, group: GroupId, merge_after: usize, merge_pct: u64, pidx: bool) -> Result<Option<LogIndex>, String> {
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     let newest_base = bases.last().copied();
@@ -1052,7 +1078,40 @@ pub fn merge_group(data_dir: &str, group: GroupId, merge_after: usize, merge_pct
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("merge group {}: {e}", group.0));
     }
+    if pidx {
+        // Without it the leader keeps reading the older files (the floor
+        // keeps them): a missing sidecar costs disk, never a unit.
+        if let Err(e) = write_sidecar(data_dir, &dir, last) {
+            eprintln!("plinth-helper: sidecar of group {} base {}: {e}", group.0, last.0);
+        }
+    }
     Ok(Some(last))
+}
+
+/// Name of the `.pidx` sidecar of the base at `index`.
+fn sidecar_name(index: LogIndex) -> String {
+    format!("{}.pidx", file_name(Kind::Base, index))
+}
+
+/// Write the `.pidx` sidecar of the base at `index` in `dir`: its page
+/// index and key filter (`plinth_state::cache::index_file`), for the
+/// leader's RAM cache to adopt the base without reading it. Local only,
+/// never uploaded; written after the base, so a crash between leaves a
+/// base without one.
+fn write_sidecar(data_dir: &str, dir: &Path, index: LogIndex) -> std::io::Result<()> {
+    let base = std::fs::File::open(dir.join(file_name(Kind::Base, index)))?;
+    let (pages, filter) = plinth_state::cache::index_file(&mut std::io::BufReader::new(base))?;
+    let tmp = tmp_path(data_dir, "pidx");
+    std::fs::write(&tmp, plinth_state::cache::encode_sidecar(&pages, &filter))?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, dir.join(sidecar_name(index)))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// True if a snapshot file at `index` is below `floor` (a RAM cache's
+/// oldest needed file; `None`: no cache, every file may go).
+fn below(floor: Option<LogIndex>, index: LogIndex) -> bool {
+    floor.is_none_or(|f| index < f)
 }
 
 fn file_name(kind: Kind, index: LogIndex) -> String {
@@ -1103,9 +1162,10 @@ fn scan_sides(dir: &Path) -> Result<Vec<LogIndex>, String> {
 }
 
 /// Remove snapshot files that the verified base at `base` replaces: older
-/// bases and deltas up to it. Blocking. Returns the removed files'
-/// relative paths (the engine must be told).
-pub fn cleanup_superseded(data_dir: &str, group: GroupId, base: LogIndex) -> Result<Vec<String>, String> {
+/// bases and deltas up to it, but none at or above `floor` (a leader's
+/// RAM cache still reads them: `GroupStatus::snap_floor`). Blocking.
+/// Returns the removed files' relative paths (the engine must be told).
+pub fn cleanup_superseded(data_dir: &str, group: GroupId, base: LogIndex, floor: Option<LogIndex>) -> Result<Vec<String>, String> {
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     if !bases.contains(&base) {
@@ -1114,9 +1174,12 @@ pub fn cleanup_superseded(data_dir: &str, group: GroupId, base: LogIndex) -> Res
     let mut removed = Vec::new();
     let old = bases.iter().filter(|b| **b < base).map(|b| (Kind::Base, *b));
     let covered = deltas.iter().filter(|d| **d <= base).map(|d| (Kind::Snap, *d));
-    for (kind, i) in old.chain(covered) {
+    for (kind, i) in old.chain(covered).filter(|(_, i)| below(floor, *i)) {
         if std::fs::remove_file(dir.join(file_name(kind, i))).is_ok() {
             removed.push(local_path(group, kind, i));
+        }
+        if kind == Kind::Base {
+            let _ = std::fs::remove_file(dir.join(sidecar_name(i)));
         }
     }
     let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
@@ -1152,7 +1215,9 @@ fn is_whole(path: &Path) -> bool {
 /// is left still restores. Removing a delta before a later one would leave
 /// a gap, and the base before them a chain with no whole start; either
 /// makes the node refuse its chain and fetch a base.
-pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex) -> Result<Vec<String>, String> {
+///
+/// No snapshot file at or above `floor` goes (`GroupStatus::snap_floor`).
+pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex, floor: Option<LogIndex>) -> Result<Vec<String>, String> {
     let Some(limit) = first_index.0.checked_sub(1) else { return Ok(vec![]) };
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
@@ -1164,9 +1229,13 @@ pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex) ->
     let deltas = deltas.iter().rev().filter(|d| **d < start).map(|d| (Kind::Snap, *d));
     let bases = bases.iter().rev().filter(|b| **b < start).map(|b| (Kind::Base, *b));
     let mut removed = Vec::new();
-    for (kind, i) in sides.into_iter().chain(deltas).chain(bases) {
+    let snaps = deltas.chain(bases).filter(|(_, i)| below(floor, *i));
+    for (kind, i) in sides.into_iter().chain(snaps) {
         if std::fs::remove_file(dir.join(file_name(kind, i))).is_ok() {
             removed.push(local_path(group, kind, i));
+        }
+        if kind == Kind::Base {
+            let _ = std::fs::remove_file(dir.join(sidecar_name(i)));
         }
     }
     if !removed.is_empty() {
@@ -1518,7 +1587,7 @@ pub async fn gc_pass<S: ObjectStore>(
     // A loading engine is reading its chain, and its first index is not
     // final yet.
     for s in statuses.iter().filter(|s| !s.loading) {
-        match tokio::task::block_in_place(|| prune_snapshots(data_dir, s.group, s.first_index)) {
+        match tokio::task::block_in_place(|| prune_snapshots(data_dir, s.group, s.first_index, s.snap_floor)) {
             Ok(snaps) => removed.extend(snaps),
             Err(e) => lines.push(format!("gc: snapshots of group {}: {e}", s.group.0)),
         }
@@ -1627,7 +1696,13 @@ pub struct Keeper {
     floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
     /// Files created, replaced or removed since the last `take_changed`.
     changed: Vec<String>,
+    /// True if this node leads a group now (the newest status, read live;
+    /// `None`: only the pass's statuses count).
+    leads: Option<Leads>,
 }
+
+/// Reads the newest status: true if this node leads the group.
+pub type Leads = Arc<dyn Fn(GroupId) -> bool + Send + Sync>;
 
 /// A keeper's block listing cursor of one group. Listing restarts at the
 /// cursor's gen, not after the last name: two files can share a gen (an
@@ -1663,7 +1738,14 @@ impl BlockCursor {
 impl Keeper {
     /// A keeper with no cursors; `window` is the archive window.
     pub fn new(window: Duration) -> Self {
-        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new() }
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), leads: None }
+    }
+
+    /// Check the newest status with `leads` before removing a group's
+    /// snapshot files.
+    pub fn with_leads(mut self, leads: Leads) -> Self {
+        self.leads = Some(leads);
+        self
     }
 
     /// Relative paths of the files the passes since the last call created,
@@ -1732,9 +1814,17 @@ impl Keeper {
             n += 1;
             self.changed.push(rel);
             floor = index;
-            // The new base replaces older local snapshot files.
-            if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index)) {
-                self.changed.extend(removed);
+            // The new base replaces older local snapshot files, but not the
+            // chain this pass began with (from `start`): a node made leader
+            // meanwhile (its status says so only up to a status interval
+            // later) restored from it, and a RAM cache reads its units
+            // there. `prune_snapshots` removes that chain later. None at all
+            // if the newest status says this node leads the group now.
+            let led = self.leads.as_ref().is_some_and(|leads| leads(group));
+            if !led {
+                if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index, start)) {
+                    self.changed.extend(removed);
+                }
             }
         }
         for (dc, last) in listed {
@@ -2299,19 +2389,19 @@ mod tests {
     #[tokio::test]
     async fn merge_is_not_due_below_threshold() {
         let (_d, data) = data("merge0").await;
-        assert_eq!(merge_group(&data, GroupId(1), 2, 0), Ok(None));
+        assert_eq!(merge_group(&data, GroupId(1), 2, 0, false), Ok(None));
         put(&data, "snap/1/00000000000000000005.snap", b"x");
-        assert_eq!(merge_group(&data, GroupId(1), 3, 0), Ok(None));
+        assert_eq!(merge_group(&data, GroupId(1), 3, 0, false), Ok(None));
         // The threshold counts every delta after the newest base.
         put(&data, "snap/1/00000000000000000006.snap", b"y");
-        assert_eq!(merge_group(&data, GroupId(1), 3, 0), Ok(None));
+        assert_eq!(merge_group(&data, GroupId(1), 3, 0, false), Ok(None));
         // By bytes: the delta (1 byte) is under 25% of the base (1 byte)?
         // No: 100% of it, so due by bytes (it then fails on the garbage).
-        assert!(merge_group(&data, GroupId(1), 3, 25).is_err());
+        assert!(merge_group(&data, GroupId(1), 3, 25, false).is_err());
         // A base and nothing after it: never due.
         let (_d2, data2) = super::tests::data("merge0b").await;
         put(&data2, "snap/1/00000000000000000005.base", b"x");
-        assert_eq!(merge_group(&data2, GroupId(1), 1, 25), Ok(None));
+        assert_eq!(merge_group(&data2, GroupId(1), 1, 25, false), Ok(None));
     }
 
     /// Owner choice B (10 s snapshots): a merge is due by count, or once
@@ -2334,7 +2424,7 @@ mod tests {
         let (_d, data) = data("mergebad").await;
         put(&data, "snap/1/00000000000000000005.snap", b"not a snapshot");
         put(&data, "snap/1/00000000000000000006.snap", b"nor this");
-        assert!(merge_group(&data, GroupId(1), 1, 0).is_err());
+        assert!(merge_group(&data, GroupId(1), 1, 0, false).is_err());
         let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert!(bases.is_empty());
     }
@@ -2345,8 +2435,8 @@ mod tests {
         for f in ["00000000000000000002.base", "00000000000000000003.snap", "00000000000000000009.base", "00000000000000000009.snap", "00000000000000000011.snap"] {
             put(&data, &format!("snap/1/{f}"), b"x");
         }
-        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(7)), Ok(vec![]), "unknown base: nothing removed");
-        let removed = cleanup_superseded(&data, GroupId(1), LogIndex(9)).unwrap();
+        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(7), None), Ok(vec![]), "unknown base: nothing removed");
+        let removed = cleanup_superseded(&data, GroupId(1), LogIndex(9), None).unwrap();
         assert_eq!(removed, vec!["snap/1/00000000000000000002.base", "snap/1/00000000000000000003.snap", "snap/1/00000000000000000009.snap"]);
         let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert_eq!(bases, vec![LogIndex(9)]);
@@ -2374,6 +2464,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![],
             warm_floor: None,
+            snap_floor: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -2657,6 +2748,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![],
             warm_floor: None,
+            snap_floor: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -2770,11 +2862,76 @@ mod tests {
         assert_eq!(k.take_changed(), vec![lp(Kind::Snap, 15)]);
         s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
         assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
-        // The new base, then the files it superseded (removed).
-        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 14), lp(Kind::Base, 10), lp(Kind::Snap, 12), lp(Kind::Snap, 14)]);
+        // The new base; the chain the pass began with (base 10 on) stays
+        // (`a_new_base_keeps_the_chain_the_pass_began_with`).
+        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 14)]);
         let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
-        assert_eq!(bases, vec![LogIndex(14)]);
-        assert_eq!(deltas, vec![LogIndex(15)]);
+        assert_eq!(bases, vec![LogIndex(10), LogIndex(14)]);
+        assert_eq!(deltas, vec![LogIndex(12), LogIndex(14), LogIndex(15)]);
+        // The next newer base removes what is below base 14's chain.
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(16)), b"b16".to_vec());
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 16), lp(Kind::Base, 10), lp(Kind::Snap, 12)]);
+    }
+
+    /// Local chain of group 1: base 10, deltas 12 and 14; S3 has base 14.
+    async fn chain_and_newer_base(name: &str) -> (Dir, String, MemStore) {
+        let (d, data) = data(name).await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(10)), b"b10".to_vec());
+        for i in [12, 14] {
+            s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
+        }
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(3));
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
+        (d, data, s)
+    }
+
+    /// A node made leader during a keeper pass (its status says so only
+    /// later) restored from the local chain the pass began with: a newer
+    /// base downloaded meanwhile removes none of that chain, so a RAM
+    /// cache's unit reads still find their files. `prune_snapshots` removes
+    /// it once the log is trimmed past the new base.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_base_keeps_the_chain_the_pass_began_with() {
+        let (_d, data, s) = chain_and_newer_base("keepchain").await;
+        let g = GroupId(1);
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(14))], "nothing removed");
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(10), LogIndex(14)]);
+        assert_eq!(deltas, vec![LogIndex(12), LogIndex(14)]);
+        // (Delta 14 stays until a newer chain start: a restore of base 10
+        // reads it.)
+        let removed = prune_snapshots(&data, g, LogIndex(15), None).unwrap();
+        assert_eq!(removed, vec![local_path(g, Kind::Snap, LogIndex(12)), local_path(g, Kind::Base, LogIndex(10))]);
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!((bases, deltas), (vec![LogIndex(14)], vec![LogIndex(14)]));
+    }
+
+    /// The newest status, read just before removing, says this node leads
+    /// the group now: no snapshot file of it is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_removes_no_snapshot_file_of_a_group_led_now() {
+        let (_d, data, s) = chain_and_newer_base("ledsince").await;
+        // A file below the chain's start, which a pass of a group not led
+        // removes.
+        put(&data, "snap/1/00000000000000000003.base", b"b3");
+        let led = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let now = led.clone();
+        let mut k = Keeper::new(HOUR).with_leads(Arc::new(move |g| g == GroupId(1) && now.load(std::sync::atomic::Ordering::Relaxed)));
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(3), LogIndex(10), LogIndex(14)], "led now: nothing removed");
+        // Not led: the next newer base removes what is below the chain.
+        led.store(false, std::sync::atomic::Ordering::Relaxed);
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Base, LogIndex(16)), b"b16".to_vec());
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(14), LogIndex(16)], "not led: below the chain's start (14) removed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2888,7 +3045,7 @@ mod tests {
         for i in [1, 2, 5, 6] {
             put(&data, &local_path(GroupId(1), Kind::Sec, LogIndex(i)), b"p");
         }
-        let removed = prune_snapshots(&data, GroupId(1), LogIndex(3)).unwrap();
+        let removed = prune_snapshots(&data, GroupId(1), LogIndex(3), None).unwrap();
         let sec = |i| local_path(GroupId(1), Kind::Sec, LogIndex(i));
         assert_eq!(removed, vec![sec(1), sec(2)]);
         assert_eq!(scan_sides(&Path::new(&data).join("snap/1")).unwrap(), vec![LogIndex(5), LogIndex(6)]);
@@ -3045,22 +3202,60 @@ mod tests {
         put(&data, &snap(9), b"d9");
         let here = |rel: &str| Path::new(&data).join(rel).exists();
         // Nothing trimmed, or a group with no files: nothing goes.
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(1)), Ok(vec![]));
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(0)), Ok(vec![]));
-        assert_eq!(prune_snapshots(&data, GroupId(7), LogIndex(20)), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(1), None), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(0), None), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(7), LogIndex(20), None), Ok(vec![]));
         // Trimmed past 5: the whole file there starts the chain; deltas
         // newest first, then bases.
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(6)), Ok(vec![snap(3), base(2)]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(6), None), Ok(vec![snap(3), base(2)]));
         // Trimmed past 9: the newest whole file at or below (8) starts it.
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(20)), Ok(vec![snap(6), snap(5)]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(20), None), Ok(vec![snap(6), snap(5)]));
         assert!(here(&snap(8)) && here(&snap(9)));
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(20)), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(20), None), Ok(vec![]));
         // A base not yet trimmed past starts nothing; once it is, it does.
         put(&data, &base(12), b"b12");
         put(&data, &snap(13), b"d13");
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(12)), Ok(vec![]));
-        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(14)), Ok(vec![snap(9), snap(8)]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(12), None), Ok(vec![]));
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(14), None), Ok(vec![snap(9), snap(8)]));
         assert!(here(&base(12)) && here(&snap(13)));
+    }
+
+    /// The drain scan reads the newest base and the deltas after it, never
+    /// an older file (kvtest units refer to no block file: no key).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_keys_reads_the_newest_base_and_the_deltas_after_it() {
+        let (_d, data) = data("drainkeys").await;
+        let g = GroupId(1);
+        let f = [FileId { group: g, gen: LogIndex(7), crc: 1, len: 100 }];
+        let mut st = KvState::new(g, DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let scan = || drain_keys::<plinth_kvtest::Kv>(&data, g, (&f, None, 10));
+        put(&data, &local_path(g, Kind::Snap, LogIndex(3)), b"older: never read");
+        assert_eq!(drain_keys::<plinth_kvtest::Kv>(&data, GroupId(2), (&f, None, 10)), Ok(vec![]), "no file: no key");
+        assert!(scan().is_err(), "no base: the chain starts at the first delta");
+        put(&data, &local_path(g, Kind::Base, LogIndex(9)), &whole);
+        assert_eq!(scan(), Ok(vec![]), "the base alone");
+        put(&data, &local_path(g, Kind::Snap, LogIndex(12)), b"cut");
+        assert!(scan().is_err(), "a delta after the base is read");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_snapshot_file_a_ram_cache_still_reads_is_pruned_or_cleaned_up() {
+        let (_d, data) = data("prunefloor").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let snap = |i| local_path(GroupId(1), Kind::Snap, LogIndex(i));
+        let base = |i| local_path(GroupId(1), Kind::Base, LogIndex(i));
+        put(&data, &snap(3), b"d3");
+        put(&data, &snap(4), b"d4");
+        put(&data, &snap(5), &whole);
+        // The leader's cache still reads 4: only 3 goes.
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(6), Some(LogIndex(4))), Ok(vec![snap(3)]));
+        // A base merged at 9: its cleanup keeps what the cache reads (5 and up)...
+        put(&data, &base(9), b"b9");
+        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(9), Some(LogIndex(5))), Ok(vec![snap(4)]));
+        // ...until the leader adopts the base.
+        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(9), Some(LogIndex(9))), Ok(vec![snap(5)]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3148,10 +3343,75 @@ mod tests {
             std::fs::write(snap.join(file_name(Kind::Snap, LogIndex(i))), empty_snapshot(&mut st)).unwrap();
         }
         let data = dir.to_str().unwrap();
-        assert_eq!(merge_group(data, GroupId(1), 2, 0), Ok(Some(LogIndex(3))));
+        assert_eq!(merge_group(data, GroupId(1), 2, 0, false), Ok(Some(LogIndex(3))));
         assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(snap.join(file_name(Kind::Base, LogIndex(3)))).unwrap()).is_ok());
+        assert!(!snap.join(sidecar_name(LogIndex(3))).exists(), "no RAM cache: no sidecar");
         assert!(merge_snapshots(&[], &dir.join("x")).is_err(), "no input");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_merge_for_a_ram_cache_writes_the_bases_sidecar_and_cleanup_removes_it() {
+        let dir = std::env::temp_dir().join(format!("plinth-helper-pidx-{}", std::process::id()));
+        let snap = dir.join("snap/1");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(dir.join(crate::files::TMP_DIR)).unwrap();
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        for i in 1..=3u64 {
+            std::fs::write(snap.join(file_name(Kind::Snap, LogIndex(i))), empty_snapshot(&mut st)).unwrap();
+        }
+        let data = dir.to_str().unwrap();
+        assert_eq!(merge_group(data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(3))));
+        let base = std::fs::read(snap.join(file_name(Kind::Base, LogIndex(3)))).unwrap();
+        let sidecar = std::fs::read(snap.join(sidecar_name(LogIndex(3)))).expect("the sidecar is written");
+        assert_eq!(plinth_state::cache::decode_sidecar(&sidecar).unwrap(), plinth_state::cache::index_file(&mut base.as_slice()).unwrap());
+        assert_eq!(tmp_files(data), 0);
+        // A newer base replaces it: the old base goes with its sidecar.
+        std::fs::write(snap.join(file_name(Kind::Base, LogIndex(9))), &base).unwrap();
+        let removed = cleanup_superseded(data, GroupId(1), LogIndex(9), None).unwrap();
+        assert!(removed.contains(&local_path(GroupId(1), Kind::Base, LogIndex(3))));
+        assert!(!snap.join(sidecar_name(LogIndex(3))).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Crash point `MergePidx` (the sim's helper merges no local bases):
+    /// the helper dies after the merged base is in place and before its
+    /// sidecar is (none, or only its temporary file). The leader then
+    /// never adopts that base, so its floor keeps the older files; the
+    /// restart drops the temporary file, and the next merge writes a newer
+    /// base with its sidecar, after which the older files may go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_between_a_merged_base_and_its_sidecar_heals_at_the_next_merge() {
+        let (_d, data) = data("pidxcrash").await;
+        let snap = Path::new(&data).join("snap/1");
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        for i in 1..=3u64 {
+            put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(i)), &empty_snapshot(&mut st));
+        }
+        assert_eq!(merge_group(&data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(3))));
+        // The crash: the sidecar never made it; its temporary file did.
+        std::fs::remove_file(snap.join(sidecar_name(LogIndex(3)))).unwrap();
+        std::fs::write(tmp_path(&data, "pidx"), b"half a sidecar").unwrap();
+        crate::files::reset_tmp(&data).await.unwrap();
+        assert_eq!(tmp_files(&data), 0, "the restart drops the temporary file");
+        // The leader did not adopt it: its floor is still the first file.
+        let floor = Some(LogIndex(1));
+        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(3), floor), Ok(vec![]), "the floor keeps every file");
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(4), floor), Ok(vec![]));
+        // The next merge writes a newer base with its sidecar.
+        for i in 4..=5u64 {
+            put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(i)), &empty_snapshot(&mut st));
+        }
+        assert_eq!(merge_group(&data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(5))));
+        let base = std::fs::read(snap.join(file_name(Kind::Base, LogIndex(5)))).unwrap();
+        let sidecar = std::fs::read(snap.join(sidecar_name(LogIndex(5)))).expect("the sidecar is written");
+        assert_eq!(plinth_state::cache::decode_sidecar(&sidecar).unwrap(), plinth_state::cache::index_file(&mut base.as_slice()).unwrap());
+        // Adopted (the floor is the new base): the older files go.
+        let removed = cleanup_superseded(&data, GroupId(1), LogIndex(5), Some(LogIndex(5))).unwrap();
+        for (kind, i) in [(Kind::Base, 3), (Kind::Snap, 1), (Kind::Snap, 4)] {
+            assert!(removed.contains(&local_path(GroupId(1), kind, LogIndex(i))), "{kind:?} {i}: {removed:?}");
+        }
+        assert!(snap.join(sidecar_name(LogIndex(5))).exists());
     }
 
     #[tokio::test]

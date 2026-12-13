@@ -99,6 +99,12 @@ pub enum Point {
     /// A merged base (snapshot chain) is on disk for a fetch; the engine
     /// is not told.
     MergeFetch,
+    /// The helper's local merge for a RAM-cache leader: the new base is in
+    /// place and its `.pidx` sidecar is not (or only its temporary file);
+    /// the engine is not told. The sim's helper merges no local bases, so
+    /// the sim never reaches it: the helper's own crash test covers it
+    /// (`a_crash_between_a_merged_base_and_its_sidecar_heals_at_the_next_merge`).
+    MergePidx,
     /// GC removed a dead block file or a covered warm segment from a voter.
     GcDelete,
     /// GC removed a snapshot file below the trimmed one.
@@ -159,7 +165,7 @@ pub enum Point {
 
 impl Point {
     /// Every point, in declaration order.
-    pub const ALL: [Point; 61] = {
+    pub const ALL: [Point; 62] = {
         use Point::*;
         [
             LogCreate, LogAppend, LogSync, LogDirSync, LogSyncFs, LogSyncFsInFlight, LogTrim,
@@ -167,7 +173,7 @@ impl Point {
             SideCreate, SideWrite, SideSync, SideInstall, SideTmpRemove,
             WarmCreate, WarmAppend, WarmClose, WarmSync, WarmDirSync, WarmRemove,
             ExportCreate, ExportWrite, ExportSync, ExportInstall, ExportDirSync, ExportTmpRemove,
-            S3Upload, S3Verify, BlockWrite, MergeFetch, GcDelete, SnapshotPrune,
+            S3Upload, S3Verify, BlockWrite, MergeFetch, MergePidx, GcDelete, SnapshotPrune,
             CreateGroup, JoinGroup, ChangeMembers, TransferLeader, ReindexSwap,
             VShardFreeze, VShardExportLive, VShardExport, VShardImport, VShardImportDelta, VShardActivate,
             VShardRelease, VShardUnfreeze, VShardDropImport, MoveSwap,

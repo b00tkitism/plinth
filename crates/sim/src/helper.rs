@@ -349,7 +349,42 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             },
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
+            FromEngine::DrainKeys { group, files, max, after } => {
+                let keys = self.drain_keys(i, group, (&files, after, max as usize));
+                self.helper_send(i, &ToEngine::DrainKeys { group, keys });
+            }
         }
+    }
+
+    /// The real helper's `jobs::drain_keys`: the keys whose newest record
+    /// in node `i`'s local chain (its newest base, else its first delta,
+    /// and the deltas after it) refers to one of `files`. None if the chain
+    /// does not read.
+    fn drain_keys(&self, i: usize, group: GroupId, ask: (&[FileId], Option<Key>, usize)) -> Vec<Key> {
+        let dir = format!("snap/{}", group.0);
+        let mut chain: Vec<(LogIndex, bool, String)> = self.nodes[i]
+            .disk
+            .list(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| {
+                let (stem, base) = match name.strip_suffix(".base") {
+                    Some(stem) => (stem, true),
+                    None => (name.strip_suffix(".snap")?, false),
+                };
+                Some((LogIndex(stem.parse().ok()?), base, format!("{dir}/{name}")))
+            })
+            .collect();
+        chain.sort();
+        if let Some(at) = chain.iter().rev().find(|(_, base, _)| *base).map(|(x, ..)| *x) {
+            chain.retain(|(x, base, _)| if *base { *x == at } else { *x > at });
+        }
+        let bytes: Vec<Vec<u8>> = chain.iter().filter_map(|(.., path)| self.nodes[i].disk.read_path(path)).collect();
+        let Some((first, rest)) = bytes.split_first() else { return Vec::new() };
+        let mut base = first.as_slice();
+        let mut rest: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
+        let mut deltas: Vec<&mut dyn std::io::Read> = rest.iter_mut().map(|r| r as &mut dyn std::io::Read).collect();
+        plinth_state::snapfile::keys_referring::<E::Files>(group, &mut base, &mut deltas, ask).unwrap_or_default()
     }
 
     /// The real helper's reindex job (`jobs::reindex`), at once and with the
@@ -1416,6 +1451,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![LogIndex(2)],
             warm_floor: Some(LogIndex(4)),
+            snap_floor: None,
             dead_blocks: Some(vec![blk(1, 5), blk(1, 7), blk(2, 5)]),
             trim_stopped: false,
             tail_guard: false,
@@ -1508,6 +1544,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![],
             warm_floor: None,
+            snap_floor: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,

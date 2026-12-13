@@ -95,6 +95,11 @@ pub trait SimMachine: Machine {
     fn debug_term(&self, _group: GroupId, _index: u64) -> Option<u64> {
         None
     }
+    /// `SimConfig::evict_stress`: drop every clean unit from RAM; the
+    /// RAM cache's (loads, evictions, violations) so far.
+    fn debug_evict(&mut self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
 }
 
 /// A member's Raft state as the checkers see it.
@@ -184,6 +189,12 @@ pub struct SimConfig {
     pub tune: Tune,
     /// Crash at these durable steps, in order (the crash-point sweep).
     pub crash_at: Vec<crate::crash::CrashAt>,
+    /// After every event each leader drops every clean unit from RAM, so
+    /// an engine with a RAM cache (`Unit::EVICT`) reads units back all the
+    /// time.
+    pub evict_stress: bool,
+    /// Files put on every node's disk before the run (path, bytes).
+    pub disk_files: Vec<(String, Vec<u8>)>,
 }
 
 impl Default for SimConfig {
@@ -230,6 +241,8 @@ impl Default for SimConfig {
                 ..Tune::default()
             },
             crash_at: Vec::new(),
+            evict_stress: false,
+            disk_files: Vec::new(),
         }
     }
 }
@@ -465,6 +478,9 @@ pub struct World<M, E: SimEngine> {
     queue: BinaryHeap<Reverse<Scheduled>>,
     factory: Factory<M>,
     pub(crate) nodes: Vec<NodeSlot<M>>,
+    /// `SimConfig::evict_stress`: the most RAM-cache (loads, violations)
+    /// any node had at once.
+    pub cache_seen: (u64, u64),
     pub(crate) links: BTreeMap<u64, Link>,
     next_conn: u64,
     next_io: u64,
@@ -535,7 +551,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
-        let nodes = (0..per_dc * usize::from(dcs))
+        let mut nodes = (0..per_dc * usize::from(dcs))
             .map(|i| NodeSlot {
                 machine: None,
                 inc: 0,
@@ -547,6 +563,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 pending: BTreeMap::new(),
             })
             .collect::<Vec<_>>();
+        for slot in &mut nodes {
+            for (path, bytes) in &cfg.disk_files {
+                slot.disk.put_durable(path, bytes.clone());
+            }
+        }
         let n = nodes.len();
         let per_group = cfg.groups.max(1);
         let mut groups = BTreeMap::new();
@@ -570,6 +591,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             queue: BinaryHeap::new(),
             factory,
             nodes,
+            cache_seen: (0, 0),
             links: BTreeMap::new(),
             next_conn: 0,
             next_io: 0,
@@ -680,12 +702,25 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.now = s.at;
             self.handle(s.event);
             events += 1;
+            if self.cfg.evict_stress {
+                self.evict_stress();
+            }
             if events >= self.cfg.max_events {
                 self.note("event cap reached".to_string());
                 break;
             }
         }
         events
+    }
+
+    /// `SimConfig::evict_stress`, after one event.
+    fn evict_stress(&mut self) {
+        for slot in &mut self.nodes {
+            if let Some(m) = slot.machine.as_mut() {
+                let (loads, _, violations) = m.debug_evict();
+                self.cache_seen = (self.cache_seen.0.max(loads), self.cache_seen.1.max(violations));
+            }
+        }
     }
 
     /// Every file of every node's disk and of S3, as (count, CRC32C over path

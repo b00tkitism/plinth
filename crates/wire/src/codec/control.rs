@@ -2,7 +2,8 @@
 
 use super::{put_slice, put_tag, DecodeError, Reader, Wire};
 use plinth_core::cmd::{ObjectRef, RunRef};
-use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
+use plinth_core::cold::FileId;
+use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded, DRAIN_ASK_FILES};
 use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VSHARDS};
 
 /// Most vshards in a map message: the map lists every vshard once.
@@ -62,6 +63,11 @@ impl Wire for ToEngine {
                 put_tag(out, 9);
                 silence_ms.encode(out);
             }
+            ToEngine::DrainKeys { group, keys } => {
+                put_tag(out, 10);
+                group.encode(out);
+                put_slice(out, keys);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -97,6 +103,8 @@ impl Wire for ToEngine {
             }),
             8 => Ok(ToEngine::PeerGone { node: NodeId::decode(r)? }),
             9 => Ok(ToEngine::KeepAlive { silence_ms: r.u64()? }),
+            // At most the `max` the engine asked for: bounded by the frame.
+            10 => Ok(ToEngine::DrainKeys { group: GroupId::decode(r)?, keys: r.vec("ToEngine.keys", usize::MAX)? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -330,6 +338,13 @@ impl Wire for FromEngine {
                 put_slice(out, jobs);
                 put_slice(out, carry);
             }
+            FromEngine::DrainKeys { group, files, max, after } => {
+                put_tag(out, 6);
+                group.encode(out);
+                put_slice(out, files);
+                max.encode(out);
+                after.encode(out);
+            }
             FromEngine::AdminDone { admin, result } => {
                 put_tag(out, 5);
                 admin.encode(out);
@@ -369,8 +384,26 @@ impl Wire for FromEngine {
                 admin: Admin::decode(r)?,
                 result: Result::<(), AdminError>::decode(r)?,
             }),
+            6 => Ok(FromEngine::DrainKeys {
+                group: GroupId::decode(r)?,
+                files: r.vec("FromEngine.files", DRAIN_ASK_FILES)?,
+                max: r.u32()?,
+                after: Option::<Key>::decode(r)?,
+            }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
+    }
+}
+
+impl Wire for FileId {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group.encode(out);
+        self.gen.encode(out);
+        self.crc.encode(out);
+        self.len.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(FileId { group: GroupId::decode(r)?, gen: LogIndex::decode(r)?, crc: r.u32()?, len: r.u64()? })
     }
 }
 
@@ -406,6 +439,7 @@ impl Wire for GroupStatus {
         put_slice(out, &self.hot);
         put_slice(out, &self.keep_warm);
         self.warm_floor.encode(out);
+        self.snap_floor.encode(out);
         self.dead_blocks.encode(out);
         self.trim_stopped.encode(out);
         self.state_bytes.encode(out);
@@ -427,6 +461,7 @@ impl Wire for GroupStatus {
             hot: r.vec("GroupStatus.hot", usize::MAX)?,
             keep_warm: r.vec("GroupStatus.keep_warm", usize::MAX)?,
             warm_floor: Option::<LogIndex>::decode(r)?,
+            snap_floor: Option::<LogIndex>::decode(r)?,
             dead_blocks: Option::<Vec<String>>::decode(r)?,
             trim_stopped: r.bool()?,
             state_bytes: r.u64()?,
@@ -484,6 +519,30 @@ impl Wire for BlockLimits {
 mod tests {
     use super::*;
     use crate::{from_bytes, to_bytes};
+
+    fn round<T: Wire + PartialEq + std::fmt::Debug>(v: T) {
+        let bytes = to_bytes(&v);
+        assert_eq!(from_bytes::<T>(&bytes), Ok(v));
+    }
+
+    fn file(gen: u64) -> FileId {
+        FileId { group: GroupId(3), gen: LogIndex(gen), crc: 7, len: 1 << 40 }
+    }
+
+    #[test]
+    fn drain_keys_round_trip() {
+        round(FromEngine::DrainKeys { group: GroupId(3), files: vec![file(1), file(9)], max: 1_024, after: None });
+        round(FromEngine::DrainKeys { group: GroupId(3), files: vec![], max: 0, after: Some(Key::new(1, 9)) });
+        round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![Key::new(1, 2), Key::new(1, 5)] });
+        round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![] });
+    }
+
+    #[test]
+    fn a_drain_ask_past_its_file_bound_does_not_decode() {
+        let ask = |n: usize| to_bytes(&FromEngine::DrainKeys { group: GroupId(3), files: (0..n as u64).map(file).collect(), max: 1, after: None });
+        assert!(from_bytes::<FromEngine>(&ask(DRAIN_ASK_FILES)).is_ok());
+        assert!(from_bytes::<FromEngine>(&ask(DRAIN_ASK_FILES + 1)).is_err());
+    }
 
     #[test]
     fn the_restore_admin_steps_round_trip() {

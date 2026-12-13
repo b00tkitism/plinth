@@ -23,6 +23,10 @@ pub(crate) enum Refusal {
     RaftDropped,
     /// Too many reads queued.
     ReadQueue,
+    /// A RAM cache's units (`Unit::EVICT`): a client's miss would not fit
+    /// the RAM budget (`units_ram_mib`) beside the steps waiting for units,
+    /// or units changed since the last snapshot fill it.
+    UnitsFull,
     /// A disk read failed.
     ReadFailed,
     /// A new read request waited `READ_QUEUE_WAIT_MS` for disk reads:
@@ -39,7 +43,7 @@ pub(crate) enum Refusal {
     Queue,
 }
 
-const REFUSALS: usize = 13;
+const REFUSALS: usize = 14;
 
 impl Refusal {
     const ALL: [Refusal; REFUSALS] = [
@@ -50,6 +54,7 @@ impl Refusal {
         Refusal::OutboxCap,
         Refusal::RaftDropped,
         Refusal::ReadQueue,
+        Refusal::UnitsFull,
         Refusal::ReadFailed,
         Refusal::ReadExpired,
         Refusal::RoundExpired,
@@ -67,6 +72,7 @@ impl Refusal {
             Refusal::OutboxCap => "outbox_cap",
             Refusal::RaftDropped => "raft_dropped",
             Refusal::ReadQueue => "read_queue",
+            Refusal::UnitsFull => "units_full",
             Refusal::ReadFailed => "read_failed",
             Refusal::ReadExpired => "read_expired",
             Refusal::RoundExpired => "round_expired",

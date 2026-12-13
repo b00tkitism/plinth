@@ -1170,6 +1170,7 @@ impl<E: NodeEngine> Group<E> {
             hot: Vec::new(),
             keep_warm: Vec::new(),
             warm_floor: None,
+            snap_floor: None,
             dead_blocks: None,
             trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
             state_bytes: self.leader.as_ref().map_or(0, |l| l.state_bytes()),
@@ -1190,6 +1191,7 @@ impl<E: NodeEngine> Group<E> {
             st.hot = hot;
             st.keep_warm = l.keep_warm();
             (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
+            st.snap_floor = l.snap_floor();
         }
         st
     }
@@ -1228,6 +1230,11 @@ impl<E: NodeEngine> Group<E> {
             out.push(raft_view(raw));
         }
         out
+    }
+
+    /// `Leader::debug_evict` of this group's leader, if it leads.
+    pub fn debug_evict(&mut self) -> (u64, u64, u64) {
+        self.leader.as_mut().map_or((0, 0, 0), |l| l.debug_evict())
     }
 
     /// Vshards served as leader (for simulation checkers).

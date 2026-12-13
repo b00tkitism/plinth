@@ -104,6 +104,18 @@ pub enum ToEngine {
         /// The silence after which the engine fences itself.
         silence_ms: u64,
     },
+    // CONTRACT: added (RAM cache, owner Q14).
+    /// Answer to `FromEngine::DrainKeys`: keys of `group` whose newest
+    /// record in the local snapshot files refers to one of the files asked
+    /// for, after the `after` asked for, at most the `max` asked for, in
+    /// unit order (vshard, key). The leader reads back those out of RAM, so
+    /// its reindex jobs move them out of the draining files.
+    DrainKeys {
+        /// Group.
+        group: GroupId,
+        /// The keys found.
+        keys: Vec<crate::Key>,
+    },
 }
 
 // CONTRACT: added (typed outcome of `FromEngine::AdminDone`).
@@ -387,6 +399,23 @@ pub enum FromEngine {
         /// `KeyMerge::carried`. Sorted.
         carry: Vec<crate::Key>,
     },
+    // CONTRACT: added (RAM cache, owner Q14).
+    /// Leader with a RAM cache (`Unit::EVICT`): keys referring to the
+    /// draining block files `files` left RAM, so their reindex jobs are not
+    /// listed. Please scan the group's local snapshot files (the newest
+    /// base and the deltas after it, newest record per key,
+    /// `EngineFiles::unit_cold_files`) and answer `ToEngine::DrainKeys`.
+    DrainKeys {
+        /// Group.
+        group: GroupId,
+        /// The draining files (at most `DRAIN_ASK_FILES`).
+        files: Vec<crate::cold::FileId>,
+        /// The most keys to answer with.
+        max: u32,
+        /// Only keys after this one in unit order (vshard, key): the last
+        /// key of a full answer before (`None`: from the first).
+        after: Option<crate::Key>,
+    },
     /// An admin step finished.
     AdminDone {
         /// Which step (echo of the request).
@@ -396,6 +425,9 @@ pub enum FromEngine {
         result: Result<(), AdminError>,
     },
 }
+
+/// Draining files one `FromEngine::DrainKeys` names at most.
+pub const DRAIN_ASK_FILES: usize = 64;
 
 /// Sizes and windows of one reindex job (`the engine's limits`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +482,10 @@ pub struct GroupStatus {
     /// covered by blocks (`State::warm_floor`). `None` (other roles, or
     /// loading) is unknown: delete nothing by it.
     pub warm_floor: Option<LogIndex>,
+    /// Leader with a RAM cache (`Unit::EVICT`): the oldest local snapshot
+    /// file a unit read may still need. Pruning keeps every file at or
+    /// above it. `None`: no cache, or not a leader (prune as before).
+    pub snap_floor: Option<LogIndex>,
     /// Leader, at a slow cadence: the full current list of local block
     /// files of this group no block is in any more, past their grace
     /// (`State::block_files_dead`, paths under the data directory; possibly

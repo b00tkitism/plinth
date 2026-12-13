@@ -19,6 +19,12 @@
 //! blocks refer to it (`link`), and the keys of draining files are due for
 //! a reindex (`draining_keys`; their block alone if they have nothing else
 //! to fold), so a quiet key does not keep a mostly dead file alive.
+//!
+//! A RAM cache (`Unit::EVICT`) drops the links of a unit that leaves RAM
+//! and counts it per file instead (`out`): the node asks the helper for
+//! the keys of a draining file with such keys (`draining_out`), found by
+//! scanning the snapshot files, and reads them back, which links them
+//! again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +73,9 @@ pub struct BlockFiles {
     keys: BTreeMap<FileId, BTreeSet<BKey>>,
     /// Entries in `keys` (kept: `len` is O(1)).
     links: usize,
+    /// Per file, the keys referring to it that left RAM (their links
+    /// dropped, their bytes still counted in `live`).
+    out: BTreeMap<FileId, u32>,
 }
 
 /// True if `live` bytes of `f` are under half of it.
@@ -98,6 +107,7 @@ impl BlockFiles {
         if live == 0 {
             self.live.remove(&f);
             self.draining.remove(&f);
+            self.out.remove(&f);
             self.released.push(f);
         } else {
             self.class(f, live);
@@ -107,21 +117,56 @@ impl BlockFiles {
     /// Key `k`'s block refers to `f` (one entry per key and file, however
     /// many parts of it are in `f`). Called after the `add`s of a block.
     pub(crate) fn link(&mut self, f: FileId, k: BKey) {
-        if self.keys.entry(f).or_default().insert(k) {
+        self.insert_link(f, k);
+    }
+
+    /// `link`; true if `k` was not linked to `f`.
+    fn insert_link(&mut self, f: FileId, k: BKey) -> bool {
+        let new = self.keys.entry(f).or_default().insert(k);
+        if new {
             self.links = self.links.saturating_add(1);
+        }
+        new
+    }
+
+    /// Key `k`, out of RAM, is back in RAM and refers to `f`: linked
+    /// again, and no longer counted out (`left_ram`).
+    pub(crate) fn back_in_ram(&mut self, f: FileId, k: BKey) {
+        if self.insert_link(f, k) {
+            if let Some(n) = self.out.get_mut(&f) {
+                *n -= 1;
+                if *n == 0 {
+                    self.out.remove(&f);
+                }
+            }
+        }
+    }
+
+    /// Key `k`, referring to `f`, leaves RAM: its link goes, and it is
+    /// counted out of RAM instead (once per key and file).
+    pub(crate) fn left_ram(&mut self, f: FileId, k: BKey) {
+        if self.remove_link(f, k) {
+            *self.out.entry(f).or_insert(0) += 1;
         }
     }
 
     /// Key `k`'s block no longer refers to `f`. Called with the `sub`s of a
     /// block, before the `link`s of the block that replaces it.
     pub(crate) fn unlink(&mut self, f: FileId, k: BKey) {
-        let Some(set) = self.keys.get_mut(&f) else { return };
-        if set.remove(&k) {
+        self.remove_link(f, k);
+    }
+
+    /// `unlink`; true if `k` was linked to `f`.
+    fn remove_link(&mut self, f: FileId, k: BKey) -> bool {
+        let Some(set) = self.keys.get_mut(&f) else { return false };
+        let had = set.remove(&k);
+        if had {
             self.links = self.links.saturating_sub(1);
         }
         if set.is_empty() {
             self.keys.remove(&f);
         }
+        had
     }
 
     /// The keys whose blocks refer to a draining file, file by file (lowest
@@ -129,6 +174,26 @@ impl BlockFiles {
     /// out (`State::cold_jobs_due`), so the file empties and dies.
     pub fn draining_keys(&self) -> impl Iterator<Item = BKey> + '_ {
         self.draining.iter().filter_map(|f| self.keys.get(f)).flatten().copied()
+    }
+
+    /// The draining files some keys referring to which are out of RAM, so
+    /// `draining_keys` does not name them (lowest first). O(draining files).
+    pub fn draining_out(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.draining.iter().filter(|f| self.out.contains_key(f)).copied()
+    }
+
+    /// Key `k` refers to `bytes` of `f` and left RAM (tests of engines
+    /// whose units refer to no block file).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn debug_out_of_ram(&mut self, f: FileId, k: BKey, bytes: u64) {
+        self.add(f, bytes);
+        self.link(f, k);
+        self.left_ram(f, k);
+    }
+
+    /// Keys referring to `f` that are out of RAM.
+    pub fn out_of_ram(&self, f: &FileId) -> u32 {
+        self.out.get(f).copied().unwrap_or(0)
     }
 
     /// A job wrote `f` (an applied `IndexMerge`): dead at the end of the
@@ -186,7 +251,7 @@ impl BlockFiles {
 
     /// Entries kept, for `Keys::sets_ram`.
     pub fn len(&self) -> usize {
-        self.live.len() + self.draining.len() + 2 * self.dead.len() + self.links
+        self.live.len() + self.draining.len() + 2 * self.dead.len() + self.links + self.out.len()
     }
 
     /// No entry kept.

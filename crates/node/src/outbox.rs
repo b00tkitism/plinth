@@ -17,6 +17,7 @@ use plinth_core::peer::MovedUnit;
 use plinth_core::engine::{Engine, Item, StreamEntry};
 use crate::NodeEngine;
 use plinth_core::{FastMap, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_state::store::BKey;
 use plinth_state::{FileRead, OutboxNext};
 use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
@@ -640,6 +641,9 @@ pub enum Prep<T: DeliveryTarget> {
     Later,
     /// Read these files, then continue.
     NeedRead(Vec<FileRead>, T::Cont),
+    /// The entry's unit is out of RAM (`Unit::EVICT`): read it back, then
+    /// judge the entry again (`InStreams::unit_loaded`).
+    Load(BKey, StreamEntry<T::Item>),
 }
 
 /// The destination state, as the inbound logic needs it.
@@ -677,6 +681,10 @@ impl<E: NodeEngine> DeliveryTarget for plinth_state::State<E> {
         self.inbound_epoch(stream)
     }
     fn prepare(&self, stream: StreamKey, entry: StreamEntry<Self::Item>) -> Prep<Self> {
+        let k = plinth_state::store::bkey(entry.key);
+        if <E::Unit as plinth_state::store::Unit>::EVICT != plinth_state::cache::Evict::Off && self.sh.units.out_of_ram(k) {
+            return Prep::Load(k, entry);
+        }
         from_prepared(self.prepare_delivery(stream, entry))
     }
     // Per queued entry, on the delivery hot path: kept in its callers
@@ -702,6 +710,13 @@ pub(crate) fn from_prepared<E: NodeEngine>(p: plinth_state::PreparedDelivery<E>)
 
 /// What the destination must do.
 pub enum InAction<T: DeliveryTarget> {
+    /// Read unit `key` back into RAM, then call `InStreams::unit_loaded`.
+    Load {
+        /// Stream.
+        stream: StreamKey,
+        /// The unit.
+        key: BKey,
+    },
     /// Propose a delivery command (`LogCmd::delivery`); its waiter is
     /// `(stream, seq)`.
     Propose {
@@ -1166,7 +1181,28 @@ impl<I: Item> Inbound<I> {
                 acts.push(InAction::Read { stream, seq, reads, cont });
                 false
             }
+            Prep::Load(key, entry) => {
+                s.queue.push_front(entry);
+                s.reading = true;
+                acts.push(InAction::Load { stream, key });
+                false
+            }
         }
+    }
+
+    /// The unit an entry of `stream` waited for is in RAM (`Prep::Load`):
+    /// judge the queue again.
+    pub fn unit_loaded<T: DeliveryTarget<Item = I>>(&mut self, stream: StreamKey, target: &T, acts: &mut Vec<InAction<T>>) {
+        let applied = target.applied(stream).0;
+        let hold = self.hold;
+        let Some(i) = self.index.get(&stream).copied() else { return };
+        let Some((_, s)) = self.streams.get_mut(i) else { return };
+        s.reading = false;
+        // A rebase or raise while the unit loaded cleared the queue with
+        // the entry that waited (back at its front): nothing stale is left
+        // for a later read to drop.
+        s.stale_read = false;
+        Self::drain(s, stream, applied, hold, &mut self.held, target, acts);
     }
 
     /// Propose the delivery command `cmd` with the entries queued right
@@ -2245,6 +2281,33 @@ mod tests {
         acts.clear();
         j.resolved(SK, StreamSeq(1), Prep::Command(cmd), &d, &mut acts);
         assert_eq!(proposed(&acts), vec![1], "not stale after the failure");
+    }
+
+    /// A unit load (`Prep::Load`) in flight when a rebase starts leaves
+    /// nothing stale: its entry went with the queue, so a later read of the
+    /// new epoch is judged, not dropped.
+    #[test]
+    fn a_unit_load_across_a_rebase_leaves_no_stale_read() {
+        let mut i = Inbound::new();
+        let d = Dst::new(0);
+        d.script.borrow_mut().push(Prep::Load(plinth_state::store::bkey(key(9)), refund(1)));
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        assert!(matches!(acts[..], [InAction::Load { .. }]));
+        i.on_deliveries(SK, StreamSeq(0), 3, &[(3, StreamSeq(0))], vec![credit(1)], NodeId(7), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(3, Some(0))]);
+        *d.epoch.borrow_mut() = 3;
+        assert_eq!(i.rebased(SK, 3, StreamSeq(0)), Some(NodeId(7)));
+        i.unit_loaded(SK, &d, &mut acts);
+        acts.clear();
+        // An entry of the new epoch needs a read; its result is proposed.
+        d.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
+        i.on_deliveries(SK, StreamSeq(0), 3, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        assert!(matches!(acts[..], [InAction::Read { .. }]));
+        acts.clear();
+        let cmd = KvCmd::Deliver { stream: SK, seq: StreamSeq(1), key: key(9), item: KvItem::Refund { amount: 1 }, unblocks: false, acked: StreamSeq(0), unresolved: false };
+        i.resolved(SK, StreamSeq(1), Prep::Command(cmd), &d, &mut acts);
+        assert_eq!(proposed(&acts), vec![1], "a read of the new epoch is not stale");
     }
 
     #[test]

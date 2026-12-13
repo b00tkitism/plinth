@@ -64,7 +64,7 @@ use crate::core::{Action, Core, CoreEvent};
 use crate::jobs::Backoff;
 use crate::store::{ObjectStore, S3Store};
 use plinth_directory::keys::{node_key, EtcdKeys};
-use plinth_core::control::{GroupStatus, ToEngine};
+use plinth_core::control::{GroupStatus, Role, ToEngine};
 use plinth_core::engine::EngineFiles;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -228,7 +228,10 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let keeper_events = events.clone();
     let keeper_window = Duration::from_millis(cfg.warm_window_ms);
     tokio::spawn(async move {
-        let mut keeper = jobs::Keeper::new(keeper_window);
+        // Read live just before a removal: the pass's list may be older.
+        let live = statuses.clone();
+        let leads: jobs::Leads = Arc::new(move |g| live.borrow().iter().any(|s| s.group == g && s.role == Role::Leader));
+        let mut keeper = jobs::Keeper::new(keeper_window).with_leads(leads);
         loop {
             tokio::time::sleep(every).await;
             let list = statuses.borrow().clone();
@@ -327,11 +330,28 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }
-            Action::Merge(group) => {
+            Action::DrainKeys { group, files, max, after } => {
                 let (cfg, events) = (self.cfg.clone(), self.events.clone());
                 tokio::spawn(async move {
+                    let data = cfg.data_dir.clone();
+                    let keys = tokio::task::spawn_blocking(move || jobs::drain_keys::<F>(&data, group, (&files, after, max as usize)))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("drain keys task: {e}")))
+                        .unwrap_or_else(|e| {
+                            // The engine asks again later.
+                            eprintln!("plinth-helper: drain keys: {e}");
+                            Vec::new()
+                        });
+                    let _ = events.send(CoreEvent::DrainKeysDone { group, keys }).await;
+                });
+            }
+            Action::Merge(group) => {
+                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                // The leader here keeps a RAM cache: the base needs its sidecar.
+                let pidx = self.statuses.borrow().iter().any(|s| s.group == group && s.snap_floor.is_some());
+                tokio::spawn(async move {
                     let (data, after, pct) = (cfg.data_dir.clone(), cfg.upload.merge_after_deltas, cfg.upload.merge_delta_pct);
-                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, after, pct))
+                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, after, pct, pidx))
                         .await
                         .unwrap_or_else(|e| Err(format!("merge task: {e}")));
                     let _ = events.send(CoreEvent::MergeDone { group, result }).await;
@@ -364,11 +384,13 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::Cleanup { group, base } => {
-                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                let (cfg, events, statuses) = (self.cfg.clone(), self.events.clone(), self.statuses.subscribe());
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(cfg.upload.superseded_grace_ms)).await;
                     let data = cfg.data_dir.clone();
-                    match tokio::task::spawn_blocking(move || jobs::cleanup_superseded(&data, group, base)).await {
+                    // The leader's RAM cache may still read older files.
+                    let floor = statuses.borrow().iter().find(|s| s.group == group).and_then(|s| s.snap_floor);
+                    match tokio::task::spawn_blocking(move || jobs::cleanup_superseded(&data, group, base, floor)).await {
                         Ok(Ok(removed)) => tell_changed(&events, removed).await,
                         Ok(Err(e)) => eprintln!("plinth-helper: cleanup group {}: {e}", group.0),
                         Err(e) => eprintln!("plinth-helper: cleanup task: {e}"),

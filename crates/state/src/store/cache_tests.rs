@@ -1,0 +1,744 @@
+//! The RAM cache of the units map, at both levels, against the map that
+//! keeps everything in RAM.
+
+use std::collections::BTreeMap;
+
+use plinth_core::cold::FileId;
+use plinth_core::{GroupId, Key, LogIndex, LogTime};
+
+use super::*;
+use crate::cache::{Locate, SnapFileId};
+use crate::codec::{put_record, Dec};
+use crate::tiny::{TinyMarks, TinyOf};
+
+const HOME: GroupId = GroupId(1);
+
+/// The leader's local snapshot files.
+#[derive(Default)]
+struct Disk(BTreeMap<SnapFileId, Vec<u8>>);
+
+impl Disk {
+    fn read(&self, r: &SpanRead) -> &[u8] {
+        let f = &self.0[&r.file];
+        &f[r.offset as usize..(r.offset + u64::from(r.len)) as usize]
+    }
+}
+
+fn units<const M: u8>() -> Units<TinyOf<M>> {
+    let mut u = Units::new(HOME, TinyMarks::default());
+    u.set_cache_budget(1);
+    u
+}
+
+fn bk(id: u64) -> BKey {
+    bkey(Key::new(0, id))
+}
+
+/// Write a snapshot at `index` as the state crate does (`whole`: every
+/// key, merged with the base), reading what a whole one needs from `disk`.
+fn snapshot<U: Unit>(s: &mut Units<U>, disk: &mut Disk, index: u64, whole: bool) {
+    if whole {
+        s.mark_all_dirty();
+    }
+    let since = s.snapshot_since();
+    s.snapshot_start(LogIndex(index));
+    let file = SnapFileId { index: LogIndex(index), base: false };
+    let merging = U::EVICT != Evict::Off && since == LogIndex(0);
+    if U::EVICT != Evict::Off {
+        s.file_writing(file, since == LogIndex(0));
+        if merging {
+            s.whole_begin();
+        }
+    }
+    let mut f = Vec::new();
+    put_record(&mut f, b"header and global");
+    for turn in 0.. {
+        assert!(turn < 1_000_000, "the snapshot never ends");
+        let next = if s.whole_active() {
+            match s.whole_take().unwrap() {
+                WholeStep::Record(k, p) => Some((k, p)),
+                WholeStep::Done => None,
+                WholeStep::Read => {
+                    let r = s.whole_wants().unwrap();
+                    let bytes = disk.read(&r).to_vec();
+                    s.whole_feed(&r, &bytes).unwrap();
+                    continue;
+                }
+            }
+        } else {
+            s.snapshot_take_keyed()
+        };
+        match next {
+            Some((k, p)) => {
+                if U::EVICT != Evict::Off {
+                    s.file_note(k, f.len() as u64);
+                }
+                put_record(&mut f, &p);
+            }
+            None => break,
+        }
+    }
+    if U::EVICT != Evict::Off {
+        s.file_note_end(f.len() as u64);
+    }
+    put_record(&mut f, b"end");
+    disk.0.insert(file, f);
+    s.snapshot_done(LogIndex(index));
+}
+
+/// Make unit `k` ready for a step: read it back if it is out of RAM.
+fn ready<U: Unit>(s: &mut Units<U>, disk: &Disk, k: BKey) {
+    for _ in 0..3 {
+        match s.locate(k) {
+            Locate::Ram | Locate::Absent => return,
+            Locate::Read(r) => match s.load(k, &r, disk.read(&r)).unwrap() {
+                Loaded::Found | Loaded::Absent => return,
+                Loaded::Stale => {}
+            },
+        }
+    }
+    panic!("unit {k:?} never settled");
+}
+
+/// The key records of a file, by key.
+fn records(file: &[u8]) -> BTreeMap<BKey, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for p in span_records(file) {
+        let p = p.unwrap();
+        if p.first() == Some(&REC_KEY) || p.first() == Some(&REC_TOMB) {
+            let k = get_bkey(&mut Dec::new(&p[1..])).unwrap();
+            out.insert(k, p.to_vec());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_clean_unit_leaves_ram_and_comes_back_unchanged() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let k = bk(7);
+        s.edit(k, |u| u.n = 5);
+        let marks_before = s.marks().ram;
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict(64);
+        assert!(!s.map.contains_key(&k.1), "evicted (mode {M})");
+        assert_eq!(s.cache_bytes(), 0);
+        assert_eq!(s.marks().ram, marks_before, "the engine's sets still count it");
+        assert!(matches!(s.locate(k), Locate::Read(_)));
+        ready(&mut s, &disk, k);
+        assert_eq!(s.get(&k).map(|u| u.n), Some(5));
+        assert_eq!(s.marks().ram, marks_before);
+        assert_eq!(s.snap.dirty.len(), 0, "a load is no change");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_dirty_or_unwritten_unit_stays_in_ram() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let (a, b) = (bk(1), bk(2));
+        s.edit(a, |u| u.n = 1);
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1), "never written to a file");
+        snapshot(&mut s, &mut disk, 10, false);
+        s.edit(a, |u| u.n = 2);
+        s.edit(b, |u| u.n = 3);
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1) && s.map.contains_key(&b.1), "dirty");
+        // Written but its file not complete: stays.
+        s.snapshot_start(LogIndex(20));
+        s.file_writing(SnapFileId { index: LogIndex(20), base: false }, false);
+        while s.snapshot_take_keyed().is_some() {}
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1), "its file is not complete");
+        // Aborted: dirty again, so still in RAM.
+        s.snapshot_abort();
+        s.evict(64);
+        assert!(s.map.contains_key(&a.1) && s.map.contains_key(&b.1));
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_unit_changed_while_its_snapshot_runs_is_not_evicted_against_it() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let k = bk(3);
+        s.edit(k, |u| u.n = 1);
+        snapshot(&mut s, &mut disk, 10, false);
+        s.edit(k, |u| u.n = 2);
+        s.snapshot_start(LogIndex(20));
+        s.file_writing(SnapFileId { index: LogIndex(20), base: false }, false);
+        s.edit(k, |u| u.n = 3); // copied on write: the file gets 2
+        let mut f = Vec::new();
+        while let Some((key, p)) = s.snapshot_take_keyed() {
+            s.file_note(key, f.len() as u64);
+            put_record(&mut f, &p);
+        }
+        s.file_note_end(f.len() as u64);
+        disk.0.insert(SnapFileId { index: LogIndex(20), base: false }, f);
+        s.snapshot_done(LogIndex(20));
+        s.evict(64);
+        assert_eq!(s.get(&k).map(|u| u.n), Some(3), "dirty since: kept");
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_step_on_a_unit_out_of_ram_is_counted_never_made_blank() {
+    let mut s = units::<1>();
+    let mut disk = Disk::default();
+    let k = bk(4);
+    s.edit(k, |u| u.n = 9);
+    snapshot(&mut s, &mut disk, 10, false);
+    s.evict(64);
+    s.edit(k, |u| u.n += 1);
+    assert_eq!(s.cache_violations(), 1);
+}
+
+#[test]
+fn index_only_keeps_nothing_for_a_unit_of_the_base() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    for id in 0..100 {
+        s.edit(bk(id), |u| u.n = id as u32 + 1);
+    }
+    // The first snapshot of a map holds every key: it is the base.
+    snapshot(&mut s, &mut disk, 10, false);
+    s.evict(1_000);
+    assert_eq!(s.map.len(), 0);
+    assert_eq!(s.cache.out.len(), 0, "no entry per key");
+    // A changed one, written to a delta, has one.
+    ready(&mut s, &disk, bk(5));
+    s.edit(bk(5), |u| u.n = 500);
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict(1_000);
+    assert_eq!(s.cache.out.len(), 1);
+    // A removed one too (its tombstone is newer than the base).
+    ready(&mut s, &disk, bk(6));
+    s.remove(bk(6));
+    snapshot(&mut s, &mut disk, 30, false);
+    assert_eq!(s.locate(bk(6)), Locate::Absent, "no read for a removed key");
+    for id in 0..100 {
+        ready(&mut s, &disk, bk(id));
+        let want = match id {
+            5 => Some(500),
+            6 => None,
+            _ => Some(id as u32 + 1),
+        };
+        assert_eq!(s.get(&bk(id)).map(|u| u.n), want, "key {id}");
+    }
+    // A key that never existed costs a read only on a filter false positive.
+    let absent = (1_000..1_200).filter(|id| matches!(s.locate(bk(*id)), Locate::Read(_))).count();
+    assert!(absent < 20, "{absent} of 200 absent keys needed a read");
+}
+
+#[test]
+fn a_whole_snapshot_of_a_cache_equals_the_one_with_every_unit_in_ram() {
+    fn run<const M: u8>() {
+        let mut off = units::<0>();
+        let mut s = units::<M>();
+        let (mut disk_off, mut disk) = (Disk::default(), Disk::default());
+        for id in 0..300 {
+            off.edit(bk(id), |u| u.n = id as u32);
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut off, &mut disk_off, 10, false);
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict(10_000);
+        for id in (0..300).step_by(7) {
+            off.edit(bk(id), |u| u.n += 1000);
+            ready(&mut s, &disk, bk(id));
+            s.edit(bk(id), |u| u.n += 1000);
+        }
+        snapshot(&mut off, &mut disk_off, 20, false);
+        snapshot(&mut s, &mut disk, 20, false);
+        s.evict(10_000);
+        for id in (0..300).step_by(11) {
+            off.remove(bk(id));
+            ready(&mut s, &disk, bk(id));
+            s.remove(bk(id));
+        }
+        snapshot(&mut off, &mut disk_off, 30, true);
+        snapshot(&mut s, &mut disk, 30, true);
+        let a = records(&disk_off.0[&SnapFileId { index: LogIndex(30), base: false }]);
+        let b = records(&disk.0[&SnapFileId { index: LogIndex(30), base: false }]);
+        let a: BTreeMap<_, _> = a.into_iter().filter(|(_, p)| p[0] == REC_KEY).collect();
+        let b: BTreeMap<_, _> = b.into_iter().filter(|(_, p)| p[0] == REC_KEY).collect();
+        assert_eq!(a, b, "mode {M}");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// The differential test: a random sequence of changes and snapshots,
+/// with every clean unit evicted after each step, reads back exactly what
+/// the map that keeps everything in RAM holds.
+#[test]
+fn random_changes_with_eviction_match_the_map_without_it() {
+    fn run<const M: u8>(seed: u64) {
+        let mut rng = seed;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut off = units::<0>();
+        let mut s = units::<M>();
+        let (mut disk_off, mut disk) = (Disk::default(), Disk::default());
+        let mut index = 0;
+        for step in 0..2_000 {
+            let k = bk(next() % 64);
+            ready(&mut s, &disk, k);
+            match next() % 10 {
+                0 => {
+                    off.remove(k);
+                    s.remove(k);
+                }
+                1..=6 => {
+                    let n = (next() % 1000) as u32;
+                    off.edit(k, |u| u.n = n);
+                    s.edit(k, |u| u.n = n);
+                }
+                _ => {
+                    assert_eq!(off.get(&k).map(|u| u.n), s.get(&k).map(|u| u.n), "seed {seed} step {step}");
+                }
+            }
+            if step % 50 == 49 {
+                index += 10;
+                let whole = step % 500 == 499;
+                snapshot(&mut off, &mut disk_off, index, whole);
+                snapshot(&mut s, &mut disk, index, whole);
+            }
+            s.evict_all_clean();
+        }
+        for id in 0..64 {
+            ready(&mut s, &disk, bk(id));
+            assert_eq!(off.get(&bk(id)).map(|u| u.n), s.get(&bk(id)).map(|u| u.n), "seed {seed} key {id}");
+        }
+        assert_eq!(off.marks().ram, s.marks().ram);
+        assert_eq!(s.cache_violations(), 0);
+    }
+    for seed in 1..=20 {
+        run::<1>(seed);
+        run::<2>(seed);
+    }
+}
+
+#[test]
+fn the_clock_hand_passes_a_unit_used_since_its_last_turn() {
+    fn run<const M: u8>(spared: u64) {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=4 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        // One byte short: the hand's first lap clears every bit, then one goes.
+        s.set_cache_budget(s.cache_bytes() - 1);
+        s.evict(64);
+        let left: Vec<u64> = (1..=4).filter(|id| s.map.contains_key(&bk(*id).1)).collect();
+        assert_eq!(left.len(), 3, "mode {M}");
+        // Every unit but `spared`'s pick is used again; room for two now.
+        let idle = left[spared as usize];
+        for id in left.iter().filter(|id| **id != idle) {
+            assert_eq!(s.locate(bk(*id)), Locate::Ram);
+        }
+        s.set_cache_budget(s.cache_bytes() - 1);
+        s.evict(64);
+        assert!(!s.map.contains_key(&bk(idle).1), "mode {M}: the unit not used since goes first");
+        assert_eq!(s.map.len(), 2);
+    }
+    for spared in 0..3 {
+        run::<1>(spared);
+        run::<2>(spared);
+    }
+}
+
+#[test]
+fn changed_units_past_the_budget_make_a_snapshot_due() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        s.set_cache_budget(0);
+        s.edit(bk(1), |u| u.n = 1);
+        assert!(!s.over_budget(), "mode {M}: no bound");
+        s.set_cache_budget(1);
+        s.evict(64);
+        assert!(s.over_budget(), "mode {M}: a changed unit cannot leave");
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict(64);
+        assert!(!s.over_budget(), "mode {M}: written, it left");
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn units_past_the_budget_once_changed_do_not_fit() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        s.edit(bk(1), |u| u.n = 1);
+        s.edit(bk(2), |u| u.n = 1);
+        let one = s.get(&bk(1)).map_or(0, |u| u.ram());
+        s.set_cache_budget(3 * one);
+        assert!(s.fits(one), "mode {M}: two changed and one more fit");
+        assert!(!s.fits(one + 1), "mode {M}: past the budget");
+        snapshot(&mut s, &mut disk, 10, false);
+        assert!(s.fits(3 * one), "mode {M}: clean units may leave, so they do not count");
+        s.set_cache_budget(0);
+        assert!(s.fits(usize::MAX), "mode {M}: no bound");
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_strict_index_only_cache_counts_a_step_on_a_unit_left_in_the_base() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    s.set_strict(true);
+    let (k, never) = (bk(4), bk(5));
+    s.edit(k, |u| u.n = 9);
+    // The first snapshot of a map holds every key: it is the base.
+    snapshot(&mut s, &mut disk, 10, false);
+    s.evict(64);
+    assert!(!s.map.contains_key(&k.1));
+    let _ = s.get(&never);
+    assert_eq!(s.cache_violations(), 0, "a key never written is no violation");
+    s.edit(k, |u| u.n += 1);
+    assert_eq!(s.cache_violations(), 1, "the unit is in the base, not gone");
+    // Read back, it is in RAM again: no more counts.
+    let mut s = units::<2>();
+    s.set_strict(true);
+    s.edit(k, |u| u.n = 9);
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict(64);
+    ready(&mut s, &disk, k);
+    let _ = s.get(&k);
+    assert_eq!(s.cache_violations(), 0);
+}
+
+#[test]
+fn a_files_index_built_by_reading_it_finds_every_key_as_the_writers_does() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    for id in 0..2_000 {
+        s.edit(bk(id), |u| u.n = (id % 50) as _);
+    }
+    snapshot(&mut s, &mut disk, 10, true);
+    let file = &disk.0[&SnapFileId { index: LogIndex(10), base: false }];
+    let (pages, filter) = crate::cache::index_file(&mut file.as_slice()).unwrap();
+    assert!(pages.ram() > 0, "more than one page");
+    for (k, rec) in records(file) {
+        let (offset, len) = pages.span(k).unwrap_or_else(|| panic!("{k:?} has no span"));
+        let span = &file[offset as usize..(offset + u64::from(len)) as usize];
+        assert!(span_records(span).any(|p| p.unwrap() == rec.as_slice()), "{k:?} is not in its span");
+        assert!(filter.maybe(k.1));
+    }
+    let missing = (5_000..6_000).filter(|id| filter.maybe(bk(*id).1)).count();
+    assert!(missing < 100, "{missing} of 1000 absent keys pass the filter");
+    let bytes = crate::cache::encode_sidecar(&pages, &filter);
+    assert_eq!(crate::cache::decode_sidecar(&bytes).unwrap(), (pages, filter));
+}
+
+#[test]
+fn a_pinned_unit_stays_in_ram_until_its_step_unpins_it() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=3 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        // Two steps wait on unit 1; one of them also on unit 2.
+        let one = [bk(1)];
+        let both = [bk(1), bk(2)];
+        let (b1, b2) = (s.pin(&one), s.pin(&both));
+        assert!(b1 > 0 && b2 > b1, "mode {M}: a unit in RAM holds its bytes");
+        assert_eq!(s.pin_count(), 3);
+        s.evict_all_clean();
+        s.set_cache_budget(1);
+        s.evict(64);
+        assert!(s.map.contains_key(&bk(1).1) && s.map.contains_key(&bk(2).1), "mode {M}: pinned units stay");
+        assert!(!s.map.contains_key(&bk(3).1), "mode {M}: the unpinned one left");
+        s.unpin(&both, b2);
+        s.evict_all_clean();
+        assert!(s.map.contains_key(&bk(1).1) && !s.map.contains_key(&bk(2).1), "mode {M}: unit 1 is still pinned once");
+        s.unpin(&one, b1);
+        assert_eq!(s.pin_count(), 0);
+        s.evict(64);
+        assert!(!s.map.contains_key(&bk(1).1), "mode {M}: no pin left");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_step_that_would_pin_past_the_budget_does_not_fit() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=2 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict_all_clean();
+        let one = [bk(1)];
+        let need = s.need(&one);
+        assert!(need > 0, "mode {M}: a unit out of RAM needs its record's bytes");
+        s.set_cache_budget(0);
+        assert!(s.pin_fits(usize::MAX), "mode {M}: no bound");
+        s.set_cache_budget(need);
+        assert!(s.pin_fits(need), "mode {M}");
+        let held = s.pin(&one);
+        assert_eq!(held, need);
+        assert!(!s.pin_fits(1), "mode {M}: the budget is held by the waiting step");
+        s.unpin(&one, held);
+        assert!(s.pin_fits(need), "mode {M}: given back");
+        s.unpin_all();
+        assert_eq!(s.pin_count(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// The base the helper merges from `disk`'s files up to `index`: the
+/// newest record of every key, tombstones dropped, in key order.
+fn merged(disk: &Disk, index: u64) -> Vec<u8> {
+    let mut newest = BTreeMap::new();
+    for (_, f) in disk.0.range(..=SnapFileId { index: LogIndex(index), base: false }) {
+        newest.extend(records(f));
+    }
+    let mut f = Vec::new();
+    put_record(&mut f, b"header and global");
+    for rec in newest.values().filter(|r| r.first() == Some(&REC_KEY)) {
+        put_record(&mut f, rec);
+    }
+    put_record(&mut f, b"end");
+    f
+}
+
+#[test]
+fn a_merged_base_is_adopted_once_no_snapshot_is_written_and_older_files_alias_to_it() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=4 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, true);
+        s.edit(bk(2), |u| u.n = 20);
+        s.remove(bk(3));
+        snapshot(&mut s, &mut disk, 20, false);
+        assert_eq!(s.cache_floor(), Some(LogIndex(10)), "mode {M}: the whole file");
+        let base = merged(&disk, 20);
+        let file = SnapFileId { index: LogIndex(20), base: true };
+        let (pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+        disk.0.insert(file, base);
+        // A snapshot being written: not now.
+        s.snapshot_start(LogIndex(30));
+        s.file_writing(SnapFileId { index: LogIndex(30), base: false }, false);
+        assert!(!s.adopt_base(file, pages.clone(), filter.clone()), "mode {M}: a snapshot is being written");
+        s.snapshot_abort();
+        assert!(s.adopt_base(file, pages.clone(), filter.clone()), "mode {M}");
+        assert_eq!((s.base_index(), s.cache_floor()), (Some(LogIndex(20)), Some(LogIndex(20))), "mode {M}: the floor moves up");
+        assert!(s.adopt_base(SnapFileId { index: LogIndex(10), base: true }, pages, filter), "mode {M}: an older base changes nothing");
+        assert_eq!(s.base_index(), Some(LogIndex(20)));
+        // The older files go: every unit reads from the base.
+        disk.0.retain(|f, _| f.base);
+        s.evict_all_clean();
+        for (id, n) in [(1, Some(1)), (2, Some(20)), (3, None), (4, Some(4))] {
+            ready(&mut s, &disk, bk(id));
+            assert_eq!(s.get(&bk(id)).map(|u| u.n), n, "mode {M} key {id}");
+        }
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// `make_room_keep`: clean units leave until within the budget, however
+/// many were used lately; with only changed or pinned units left it says
+/// no, remembers the lap that found none, and forgets it once a pin goes
+/// or a file completes.
+#[test]
+fn make_room_drops_recent_clean_units_and_remembers_a_dry_lap() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=300 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        // Clean, each with its CLOCK bit set: more than one bounded pass.
+        s.set_cache_budget(s.cache_bytes() - 1);
+        assert!(s.make_room_keep(|_| false), "mode {M}: clean units are left");
+        assert!(!s.over_budget());
+        assert_eq!(s.map.len(), 299, "mode {M}: one left");
+        // Only a pinned unit and changed ones are left past the budget.
+        s.evict_all_clean();
+        let pinned = [bk(1)];
+        ready(&mut s, &disk, pinned[0]);
+        let bytes = s.pin(&pinned);
+        s.edit(bk(500), |u| u.n = 500);
+        s.set_cache_budget(1);
+        assert!(!s.make_room_keep(|_| false), "mode {M}: nothing to drop");
+        assert!(s.cache.dry, "mode {M}: the dry lap is remembered");
+        assert!(!s.make_room_keep(|_| false));
+        s.unpin(&pinned, bytes);
+        assert!(!s.cache.dry, "mode {M}: the pin went");
+        assert!(!s.make_room_keep(|_| false), "mode {M}: the changed unit stays");
+        assert!(s.map.contains_key(&bk(500).1) && !s.map.contains_key(&bk(1).1), "mode {M}: the unpinned unit left");
+        snapshot(&mut s, &mut disk, 20, false);
+        assert!(!s.cache.dry, "mode {M}: the file completed");
+        // A unit kept (being moved): the lap is not remembered.
+        ready(&mut s, &disk, bk(2));
+        s.set_cache_budget(1);
+        assert!(!s.make_room_keep(|k| k == bk(2)), "mode {M}: the kept unit stays");
+        assert!(!s.cache.dry, "mode {M}: a move may end");
+        assert!(s.make_room_keep(|_| false), "mode {M}: the move ended, it leaves");
+        // Off: always room.
+        let mut off = units::<0>();
+        off.edit(bk(1), |u| u.n = 1);
+        assert!(off.make_room_keep(|_| false));
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// The file code of the tiny units: only `unit_cold_files` is used (the
+/// helper's `FromEngine::DrainKeys` scan); the rest is never called.
+struct TinyFiles<const M: u8>;
+
+impl<const M: u8> plinth_core::engine::EngineFiles for TinyFiles<M> {
+    type Old<'a> = ();
+    type Input<'a> = ();
+    type Need = ();
+    type Built = ();
+    fn old_block(_: FileId, _: u64, _: &[u8]) {}
+    fn input<'a>(_: GroupId, _: Option<()>, _: &'a [Vec<u8>], _: &'a [LogIndex], _: plinth_core::control::BlockLimits) {}
+    fn need_range(_: &()) -> (&str, u64, u64) {
+        ("", 0, 0)
+    }
+    fn build(_: &(), _: &BTreeMap<(), Vec<u8>>, _: &mut Vec<u8>) -> Result<(), String> {
+        Err("no blocks".into())
+    }
+    fn built(_: ()) -> Result<plinth_core::engine::BlockDone, Vec<()>> {
+        Err(Vec::new())
+    }
+    fn run_record(_: &plinth_core::cmd::RunRef, _: &[u8]) -> Result<Option<()>, String> {
+        Ok(None)
+    }
+    fn carry_run(_: &[u8], _: Option<&[u8]>, _: &mut Vec<u8>) -> Result<plinth_core::cmd::CarriedRun, String> {
+        Err("no blocks".into())
+    }
+    fn carried_record(_: &plinth_core::cmd::RunRef) -> Option<((), ())> {
+        None
+    }
+    fn finish_file(_: &mut Vec<u8>) -> (u64, u32) {
+        (0, 0)
+    }
+    fn check_file(_: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn export_files(_: plinth_core::MoveUnit, _: &[u8]) -> Result<Vec<plinth_core::engine::UnitFiles>, String> {
+        Ok(Vec::new())
+    }
+    fn verify_side(_: &mut dyn std::io::Read) -> std::io::Result<(LogIndex, plinth_core::LogTime)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn unit_cold_files(home: GroupId, unit: &[u8], f: &mut dyn FnMut(FileId)) -> Result<(), String> {
+        let u = <TinyOf<M> as Unit>::decode(&mut Dec::new(unit)).map_err(|e| format!("{e:?}"))?;
+        u.cold_refs(home, |file, _| f(file));
+        Ok(())
+    }
+}
+
+/// What the helper answers to `FromEngine::DrainKeys` for `f`, from the
+/// chain `files` (oldest first).
+fn keys_referring<const M: u8>(files: &[&[u8]], f: FileId, after: Option<BKey>, max: usize) -> Vec<BKey> {
+    let (first, rest) = files.split_first().unwrap();
+    let mut base: &[u8] = first;
+    let mut rest: Vec<&[u8]> = rest.to_vec();
+    let mut deltas: Vec<&mut dyn std::io::Read> = rest.iter_mut().map(|r| r as &mut dyn std::io::Read).collect();
+    let keys = crate::snapfile::keys_referring::<TinyFiles<M>>(HOME, &mut base, &mut deltas, (&[f], after.map(|k| k.1), max)).unwrap();
+    keys.into_iter().map(bkey).collect()
+}
+
+/// Owner Q14: a unit that leaves RAM drops its cold-file links, so
+/// `draining_keys` no longer names it; the file counts it out of RAM
+/// instead (`draining_out`). The helper's scan of the newest base and the
+/// deltas after it finds it (newest record per key: a key removed in a
+/// delta is not named, a key only in a delta is), reading it back links it
+/// again, and its reindex empties the file, which dies.
+#[test]
+fn a_draining_files_keys_out_of_ram_are_found_and_the_file_dies() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        let file = |gen, crc| FileId { group: HOME, gen: LogIndex(gen), crc, len: 100 };
+        let (f, g, h) = (file(7, 1), file(8, 2), file(9, 3));
+        let refer = |s: &mut Units<TinyOf<M>>, k, to: Vec<(FileId, u64)>| s.edit_cold(k, |u| {
+            u.n = 1;
+            u.files = to;
+        });
+        refer(&mut s, bk(1), vec![(f, 10)]);
+        refer(&mut s, bk(2), vec![(g, 60)]);
+        refer(&mut s, bk(3), vec![(f, 5)]);
+        snapshot(&mut s, &mut disk, 10, true);
+        // A delta: key 3 removed, key 4 refers to `f` only here.
+        s.remove(bk(3));
+        refer(&mut s, bk(4), vec![(f, 5)]);
+        snapshot(&mut s, &mut disk, 20, false);
+        assert!(s.cold.is_draining(&f) && !s.cold.is_draining(&g), "mode {M}: 15 of 100 bytes live");
+        assert_eq!(s.cold.draining_keys().collect::<Vec<_>>(), vec![bk(1), bk(4)]);
+        s.evict_all_clean();
+        assert!(s.out_of_ram(bk(1)) && s.out_of_ram(bk(4)), "mode {M}");
+        assert_eq!(s.cold.live_of(&f), 15, "mode {M}: the bytes stay counted");
+        assert_eq!(s.cold.draining_keys().count(), 0, "mode {M}: out of RAM, not linked");
+        assert_eq!(s.cold.draining_out().collect::<Vec<_>>(), vec![f], "mode {M}: the file has keys out of RAM");
+        assert_eq!(s.cold.out_of_ram(&f), 2);
+        // The chain as the leader's files hold it (the test's files frame
+        // only the key records).
+        let file_of = |at: u64, since: u64| {
+            let recs = records(&disk.0[&SnapFileId { index: LogIndex(at), base: false }]);
+            let recs: Vec<&[u8]> = recs.values().map(Vec::as_slice).collect();
+            crate::snapshot::test_file(HOME, LogIndex(since), LogIndex(at), &recs)
+        };
+        let chain = [file_of(10, 0), file_of(20, 10)];
+        let files: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+        assert_eq!(keys_referring::<M>(&files, f, None, 1), vec![bk(1)], "mode {M}: at most `max`");
+        assert_eq!(keys_referring::<M>(&files, f, Some(bk(1)), 1), vec![bk(4)], "mode {M}: on after the last key of a full answer");
+        assert_eq!(keys_referring::<M>(&files, f, Some(bk(4)), 1), vec![], "mode {M}: the end");
+        assert_eq!(keys_referring::<M>(&files[..1], f, None, 9), vec![bk(3), bk(1)], "mode {M}: the base alone (key order) names a removed key, not a new one");
+        let found = keys_referring::<M>(&files, f, None, 9);
+        assert_eq!(found, vec![bk(1), bk(4)], "mode {M}: the newest record of each key");
+        for k in found {
+            ready(&mut s, &disk, k);
+        }
+        assert_eq!(s.cold.draining_keys().collect::<Vec<_>>(), vec![bk(1), bk(4)], "mode {M}: back in the draining set");
+        assert_eq!(s.cold.draining_out().count(), 0, "mode {M}");
+        // Their reindex moves them into `h`: `f` dies.
+        refer(&mut s, bk(1), vec![(h, 10)]);
+        refer(&mut s, bk(4), vec![(h, 5)]);
+        s.cold.settle(LogTime(1_000));
+        assert_eq!(s.cold.live_of(&f), 0, "mode {M}");
+        assert!(s.cold.dead_list().iter().any(|(_, d)| *d == f), "mode {M}: the file died");
+    }
+    run::<1>();
+    run::<2>();
+}

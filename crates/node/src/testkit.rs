@@ -30,6 +30,15 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get(&g).and_then(|x| x.leader_side()).map(|l| l.state())
     }
 
+    /// Key `k` of group `g`'s leader refers to `bytes` of block file `f`
+    /// and is out of RAM (`BlockFiles::debug_out_of_ram`), for engines whose
+    /// units refer to no block file. False unless this node leads `g`.
+    pub fn debug_key_out_of_ram(&mut self, g: GroupId, f: plinth_core::cold::FileId, k: plinth_core::Key, bytes: u64) -> bool {
+        let Some(l) = self.groups.get_mut(&g).and_then(|x| x.leader_mut()) else { return false };
+        l.state_mut().sh.units.cold.debug_out_of_ram(f, plinth_state::store::bkey(k), bytes);
+        true
+    }
+
     /// Timers of group `g`'s leader being fired, and the timer steps the
     /// engine prepared for it; `None` unless this node leads `g`.
     pub fn leader_timers(&self, g: GroupId) -> Option<(usize, usize)> {
@@ -41,6 +50,12 @@ impl<E: NodeEngine> Node<E> {
     /// node leads `g`.
     pub fn add_unapplied(&mut self, g: GroupId, bytes: isize) -> bool {
         self.groups.get_mut(&g).and_then(|x| x.leader_mut()).map(|l| l.add_unapplied(bytes)).is_some()
+    }
+
+    /// Bound the RAM cache of group `g`'s leader to `bytes` of units
+    /// (`units_ram_mib` to the byte); false unless this node leads `g`.
+    pub fn set_units_budget(&mut self, g: GroupId, bytes: usize) -> bool {
+        self.groups.get_mut(&g).and_then(|x| x.leader_mut()).map(|l| l.set_units_budget(bytes)).is_some()
     }
 
     /// Set the memory budget.
@@ -256,10 +271,17 @@ impl<E: NodeEngine> World<E> {
     }
 
     pub fn send_test(&mut self, test: u64, payload: &[u8]) {
+        self.send_test_frames(test, &[payload]);
+    }
+
+    /// Send `payloads` as frames of one read: the node handles them in one turn.
+    pub fn send_test_frames(&mut self, test: u64, payloads: &[&[u8]]) {
         let found = self.links.iter().find(|(_, e)| matches!(e, End::Test(t) if *t == test)).map(|(k, _)| *k);
         let Some((i, conn)) = found else { return };
         let mut data = Vec::new();
-        frame_into(payload, &mut data);
+        for payload in payloads {
+            frame_into(payload, &mut data);
+        }
         self.queue.push_back((i, Input::Received { conn: ConnId(conn), data }));
     }
 

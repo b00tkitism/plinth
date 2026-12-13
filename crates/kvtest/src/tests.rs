@@ -412,7 +412,7 @@ fn encodings_round_trip() {
 
 #[test]
 fn units_and_items_encode_as_the_shell_stores_them() {
-    let u = KvUnit { version: 3, value: 4, balance: 5, status: UnitStatus::Frozen, epoch: 6 };
+    let u = KvUnit { version: 3, value: 4, balance: 5, status: UnitStatus::Frozen, epoch: 6, mode: std::marker::PhantomData };
     let mut out = Vec::new();
     u.encode(&mut out);
     assert_eq!(KvUnit::decode(&mut Dec::new(&out)).unwrap(), u);

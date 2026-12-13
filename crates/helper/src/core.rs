@@ -10,6 +10,7 @@ use crate::files::{export_prefix, local_path, object_key, safe_relative, side_ke
 use crate::proto::{AdminCall, AdminReply, AdminRequest};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
+use plinth_core::cold::FileId;
 use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio::sync::oneshot;
@@ -112,6 +113,14 @@ pub enum CoreEvent {
     /// engine's data directory (relative paths): the engine drops cached
     /// read handles of them.
     FilesChanged(Vec<String>),
+    /// A `FromEngine::DrainKeys` scan ended (`Action::DrainKeys`): the
+    /// keys found (none if the scan failed).
+    DrainKeysDone {
+        /// Group.
+        group: GroupId,
+        /// The keys found.
+        keys: Vec<Key>,
+    },
     /// Periodic housekeeping.
     Tick,
 }
@@ -174,6 +183,19 @@ pub struct FetchJob {
 pub enum Action {
     /// Send to the engine.
     ToEngine(ToEngine),
+    /// Scan the group's local snapshot files for the keys referring to
+    /// draining `files`, after `after`, at most `max` (`jobs::drain_keys`),
+    /// and answer `CoreEvent::DrainKeysDone`.
+    DrainKeys {
+        /// Group.
+        group: GroupId,
+        /// The draining files.
+        files: Vec<FileId>,
+        /// The most keys.
+        max: u32,
+        /// Only keys after this one.
+        after: Option<Key>,
+    },
     /// Start an upload.
     Upload(UploadJob),
     /// Start a download.
@@ -311,6 +333,8 @@ pub struct Core {
     reindexing: BTreeSet<GroupId>,
     /// Restored bases being stored, (from, to), with who waits for each.
     restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
+    /// Groups whose `FromEngine::DrainKeys` scan runs.
+    drain_scans: BTreeSet<GroupId>,
 }
 
 /// Tell the engine a file under its data directory was created, replaced
@@ -344,6 +368,7 @@ impl Core {
             base_verified: BTreeMap::new(),
             reindexing: BTreeSet::new(),
             restore_waiters: Vec::new(),
+            drain_scans: BTreeSet::new(),
         }
     }
 
@@ -367,6 +392,10 @@ impl Core {
             }
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
             CoreEvent::ReindexDone { group, result } => self.on_reindex_done(group, result),
+            CoreEvent::DrainKeysDone { group, keys } => {
+                self.drain_scans.remove(&group);
+                vec![Action::ToEngine(ToEngine::DrainKeys { group, keys })]
+            }
             CoreEvent::FilesChanged(paths) => paths.into_iter().map(file_changed).collect(),
             CoreEvent::OrphanRemoved(group) => {
                 self.reindexing.remove(&group);
@@ -427,6 +456,12 @@ impl Core {
             }
             FromEngine::AdminDone { admin, result } => self.on_admin_done(&admin, result),
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(group, gen, limits, drain, jobs, carry),
+            // One scan per group at a time; an ask meanwhile is dropped
+            // (the engine asks again).
+            FromEngine::DrainKeys { group, files, max, after } => match self.drain_scans.insert(group) {
+                true => vec![Action::DrainKeys { group, files, max, after }],
+                false => vec![],
+            },
         }
     }
 
@@ -1171,6 +1206,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![],
             warm_floor: None,
+            snap_floor: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -1263,6 +1299,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![],
             warm_floor: None,
+            snap_floor: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -1290,6 +1327,7 @@ mod tests {
             hot: vec![],
             keep_warm: vec![],
             warm_floor: Some(LogIndex(4)),
+            snap_floor: None,
             dead_blocks: dead,
             trim_stopped: false,
             tail_guard: false,
@@ -1371,6 +1409,20 @@ mod tests {
     }
 
     const BLK: &str = "runs/1/00000000000000000040-0000002a-9.blk";
+
+    /// A drain ask becomes a scan; its result goes to the engine as asked.
+    #[test]
+    fn a_drain_ask_is_scanned_and_answered() {
+        let mut c = core();
+        let files = vec![FileId { group: GroupId(1), gen: LogIndex(7), crc: 1, len: 100 }];
+        let ask = || CoreEvent::Engine(FromEngine::DrainKeys { group: GroupId(1), files: files.clone(), max: 5, after: None });
+        assert_eq!(c.handle(ask()), vec![Action::DrainKeys { group: GroupId(1), files: files.clone(), max: 5, after: None }]);
+        assert!(c.handle(ask()).is_empty(), "one scan per group at a time");
+        let keys = vec![Key::new(1, 2)];
+        let got = c.handle(CoreEvent::DrainKeysDone { group: GroupId(1), keys: keys.clone() });
+        assert_eq!(got, vec![Action::ToEngine(ToEngine::DrainKeys { group: GroupId(1), keys })]);
+        assert_eq!(c.handle(ask()).len(), 1, "the scan ended: the next ask scans");
+    }
 
     fn merged(key: &str) -> ObjectRef {
         ObjectRef { key: key.into(), len: 9, crc: 42 }

@@ -314,6 +314,7 @@ mod tests {
             blocks: Default::default(),
             points: Default::default(),
             files: Default::default(),
+            cache: (0, 0),
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));
