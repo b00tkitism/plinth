@@ -1074,6 +1074,14 @@ pub mod snapfile {
         crate::snapshot::merge_files(base, deltas, out)
     }
 
+    /// A whole state of some group as the base of group `to`, the 1-voter
+    /// group restored from that group's chain (`Admin::RestoreGroup`). Its
+    /// header also names the group whose side part goes with it; a delta
+    /// is refused.
+    pub fn regroup(base: &mut dyn Read, to: plinth_core::GroupId, out: &mut dyn Write) -> std::io::Result<()> {
+        crate::snapshot::regroup_file(base, to, out)
+    }
+
     /// Check a snapshot file's structure and checksums without loading it.
     pub fn verify(file: &mut dyn Read) -> std::io::Result<()> {
         crate::snapshot::verify_file(file)

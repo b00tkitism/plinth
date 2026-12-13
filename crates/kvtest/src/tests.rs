@@ -481,3 +481,75 @@ fn there_are_no_block_files() {
     let h = H::new();
     assert_eq!(Kv::warm_floor(&h.s), Some(LogIndex(h.s.sh.applied.0 + 1)));
 }
+
+/// The reply to a get of key `id` in `s`.
+fn read(s: &State, id: u64) -> KvReply {
+    match Kv::query(s, &KvRequest::Get { key: key(id) }) {
+        Queried::Reply(r) => r,
+        _ => panic!("a get answers at once"),
+    }
+}
+
+/// The whole state of `h` as one snapshot file, and its side part.
+fn whole_snapshot(h: &mut H) -> (Vec<u8>, Vec<u8>) {
+    h.s.snapshot_whole();
+    h.s.snapshot_begin().unwrap();
+    let mut file = Vec::new();
+    while let Some(chunk) = h.s.snapshot_next(1 << 20) {
+        file.extend_from_slice(&chunk);
+    }
+    Kv::side_begin(&mut h.s);
+    let side = Kv::side_next(&mut h.s, 1 << 20).unwrap();
+    (file, side)
+}
+
+/// A restored base (`snapfile::regroup`) loads into the new group with the
+/// old group's side part, and into no other group; merged with the new
+/// group's deltas it is a plain base of the new group. A delta cannot be
+/// restored under another group.
+#[test]
+fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 11, None);
+    h.put(2, 22, None);
+    let (base, side) = whole_snapshot(&mut h);
+    let index = h.s.applied();
+    let mut moved = Vec::new();
+    plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
+    plinth_state::snapfile::verify(&mut &moved[..]).unwrap();
+    let load = |group: GroupId, files: &[&[u8]], at: LogIndex| -> Result<State, String> {
+        let mut s = State::new(group, DC, &Tune::default());
+        for f in files {
+            s.restore_chunk(f).map_err(|e| format!("{e:?}"))?;
+        }
+        s.restore_finish(at)?;
+        Ok(s)
+    };
+    let s = load(NEW, &[&moved, &side], index).unwrap();
+    assert_eq!(read(&s, 2), value(1, 22, 100));
+    assert!(load(G, &[&moved, &side], index).is_err(), "a restored base is the new group's only");
+    assert!(load(NEW, &[&base], index).is_err(), "the old group's own file is still refused");
+    // Restoring a restored group again names the first side part's group.
+    let mut again = Vec::new();
+    plinth_state::snapfile::regroup(&mut &moved[..], GroupId(10), &mut again).unwrap();
+    assert!(load(GroupId(10), &[&again, &side], index).is_ok());
+    // The new group's next file is a delta of its own; merged, the base
+    // no longer names the old group (its side part is the new group's).
+    let mut h2 = H { s: load(NEW, &[&moved, &side], index).unwrap(), index: index.0 };
+    h2.put(3, 33, None);
+    h2.s.snapshot_begin().unwrap();
+    let mut delta = Vec::new();
+    while let Some(chunk) = h2.s.snapshot_next(1 << 20) {
+        delta.extend_from_slice(&chunk);
+    }
+    let mut merged = Vec::new();
+    plinth_state::snapfile::merge(&mut &moved[..], &mut [&mut &delta[..] as &mut dyn std::io::Read], &mut merged).unwrap();
+    let s = load(NEW, &[&merged], h2.s.applied()).unwrap();
+    assert_eq!((read(&s, 1), read(&s, 3)), (value(1, 11, 100), value(1, 33, 100)));
+    // Merged alone it still ends at the old group's part.
+    let mut alone = Vec::new();
+    plinth_state::snapfile::merge(&mut &moved[..], &mut [], &mut alone).unwrap();
+    assert!(load(NEW, &[&alone, &side], index).is_ok());
+    assert!(plinth_state::snapfile::regroup(&mut &delta[..], GroupId(10), &mut Vec::new()).is_err(), "a delta is refused");
+}
