@@ -205,10 +205,12 @@ All numbers below are for an engine built on plinth, measured on test machines, 
 virtual machines or desktop hardware with consumer SSDs. Treat them as relative,
 not as capacity figures for production hardware.
 
-On one 128-core machine with 48 engine processes and data on a RAM disk, the
-engine handled about 1.4 million operations per second in a mixed workload of
-writes (each fanned out to several keys), edits, deletes, marks and range
-reads, which is about 1 million per-key writes per second, with a p99 latency of around 25 ms and no errors.
+On one 64-core machine running three simulated servers with 24 engine cores
+in total, data on a RAM disk and 3 replicas per group, the engine handled
+about 368,000 operations per second with sync on commit and about 379,000
+with periodic sync, in a mixed workload of writes (many fanned out to
+several keys), edits, deletes, marks and range reads. Write p99 was about
+13 ms, read p99 about 10 ms, with no errors (medians of 5 runs).
 
 On a single consumer NVMe drive with 12 engines in the periodic sync mode:
 
