@@ -813,7 +813,6 @@ fn pick<'a>(deltas: &'a mut [&mut dyn Read], i: usize) -> std::io::Result<&'a mu
     }
 }
 
-/// Check structure and checksums of one snapshot file (`snapfile::verify`).
 /// `base` (a whole state of some group G) as the base of group `to`, the
 /// 1-voter group restored from G's chain: the same records under a header
 /// naming `to` and G (or the group G itself was restored from, if G has
@@ -851,6 +850,7 @@ pub(crate) fn file_since(file: &mut dyn Read) -> std::io::Result<LogIndex> {
     Ok(read_head(file)?.0.since)
 }
 
+/// Check structure and checksums of one snapshot file (`snapfile::verify`).
 pub(crate) fn verify_file(file: &mut dyn Read) -> std::io::Result<()> {
     let (h, _) = read_head(file)?;
     let mut src = Src { index: h.index, seen: 0, last: None, head: None };
