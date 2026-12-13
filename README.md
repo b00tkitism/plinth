@@ -206,6 +206,10 @@ without it and the `tail_unguarded` metric records that the newest writes may
 be gone. Place the three replicas of a group on separate power feeds and this
 case needs a whole-site outage.
 
+With `voters = 1` a group has no replicas: a crash loses nothing with
+`sync_on_commit = true`, a power loss may take the last sync window without
+it, and a lost disk loses the group (see [docs/DESIGN.md](docs/DESIGN.md#one-voter)).
+
 Snapshots and cold pages are uploaded to S3 and only referenced once the upload
 has finished. Files are deleted only when nothing refers to them.
 

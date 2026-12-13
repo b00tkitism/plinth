@@ -10,8 +10,8 @@ guarantees. How to write the engine itself is in [ENGINES.md](ENGINES.md).
 | key | `Key { kind: u8, id: u64 }`. The core treats `kind` as opaque; the engine validates it. `KeyAt` is a key plus its home DC. |
 | unit | The engine's state for one key, stored by the core in the group's units map. |
 | vshard | A fixed partition of keys. There are 16,384 of them and the number never changes. |
-| group | A raft group of three members on three machines. It owns a set of vshards. |
-| leader, follower | The leader takes writes, serves reads and applies the log. The two followers store the log. |
+| group | A raft group of three members on three machines, or of one with `voters = 1`. It owns a set of vshards. |
+| leader, follower | The leader takes writes, serves reads and applies the log. The two followers (none with one voter) store the log. |
 | item | What one unit sends another through the outbox. |
 | stream | The ordered, numbered flow of items from one group to another. |
 | helper | A separate process next to each engine process that talks to etcd and S3. |
@@ -49,7 +49,8 @@ Each group runs raft through `raft-rs` 0.7 (its sans-IO `RawNode`, vendored
 with a few patches, one of which is the lost-tail guard below). Pre-vote and
 check-quorum are on. The heartbeat is 50 ms and the election timeout 300 ms,
 randomised up to twice that. A batch is committed once two of the three
-members hold it.
+members hold it (with one voter, once its own log write is done: see
+[One voter](#one-voter)).
 
 **Followers do not apply.** They store log entries and act only on
 configuration changes and trim records, reading just the tag byte of other
@@ -157,6 +158,56 @@ made them), and the stream epochs below keep every later entry exactly once.
 
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
+
+### One voter
+
+`voters` is a top-level setting in each engine's config, 1 or 3 (the
+default), and the helper's `[planner]` section has the same setting for the
+groups it creates. Any other value is refused when the config loads. It is
+one value per cluster: an engine refuses to create a group of another size,
+refuses a member change that would leave its size (a 3-voter group may pass
+through 2 or 4 voters, never 1), and stops with the reason if its log holds a
+group written under the other value.
+
+With 1, a group is one voter and no learners: no replication, for dev boxes,
+small installs and data that can be rebuilt. raft runs unchanged, as a single
+voter is its own quorum:
+
+- The voter elects itself at its first election timeout and commits a batch
+  once its own log write is persisted (synced with `sync_on_commit`, written
+  without).
+- The read lease holds as with three: each renewal round ends at once,
+  check-quorum never steps the voter down, and no other member can be
+  elected, as there is none.
+- After a reboot in the periodic mode the lost-tail guard is armed as usual,
+  but the voter is every voter, so its own vote wins its first election. It
+  leads at once and counts that in `GroupStatus::tail_unguarded`.
+- The voter cannot be replaced by a member change (it leads and must stay a
+  voter). To take data off an engine, move its vshards to a group on another
+  one; moves between 1-voter groups work as with three.
+- There are no learners: a learner could hold entries the voter lost to a
+  power loss, and raft cannot take back entries a member has committed.
+- The planner gives each new group one voter, the engine with the fewest
+  voter slots.
+- While its engine is down, the group serves nothing.
+
+What an acknowledged write can be lost to:
+
+| | `sync_on_commit = true` | `sync_on_commit = false` |
+|---|---|---|
+| Process crash | nothing | nothing (it is in the page cache) |
+| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk); counted in `tail_unguarded` |
+| Lost disk or machine | the whole group | the whole group |
+
+S3 holds the group's verified snapshots and warm segments, but plinth has no
+step that rebuilds a group from them, so a lost disk loses the group.
+
+A lost sync window loses whatever those entries did, core commands included.
+Outbox items they sent may already be applied at their destinations; the
+group then numbers its next items on those streams again from where its log
+ends, and each destination takes as many of them as duplicates (acknowledged,
+never applied) as it had applied past that point. The same holds for three
+voters when two members lose power together.
 
 ## The units map and snapshots
 

@@ -8,7 +8,7 @@ use crate::disk::{SimDisk, EOPNOTSUPP};
 use crate::helper::{HelperState, MemberChange, SimMove};
 use crate::history::{ActiveSample, History, Violation};
 use plinth_core::engine::EngineFiles;
-use plinth_core::config::{EngineConfig, Tune, MEMORY_MIB_MIN};
+use plinth_core::config::{EngineConfig, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, NodeId, VShardId};
 use plinth_wire::Wire;
@@ -137,8 +137,8 @@ pub struct SimConfig {
     pub dcs: u16,
     /// Engine processes per DC (one per simulated server).
     pub nodes: usize,
-    /// Raft groups per DC (members spread over the DC's nodes, at most 3
-    /// voters each). Group ids are unique across DCs.
+    /// Raft groups per DC (members spread over the DC's nodes, at most
+    /// `voters` each). Group ids are unique across DCs.
     pub groups: u32,
     /// Keys of the workload's first set (ids 1..=keys; the engine's
     /// `SimEngine::keys` says what they are).
@@ -159,6 +159,11 @@ pub struct SimConfig {
     /// periodic sync only the second may lose acknowledged writes, and the
     /// leader completeness checker allows only that.
     pub sync_on_commit: Option<bool>,
+    /// Voters per group, and every engine's `voters`. Never drawn from the
+    /// seed, so 3-voter runs replay unchanged. With 1 there are no member
+    /// changes (a lone voter cannot be replaced) and a power loss of the
+    /// voter in periodic-sync mode may lose its last sync window.
+    pub voters: Voters,
     /// Memory budget of every engine in MiB (the engine refuses less than
     /// `MEMORY_MIB_MIN`, the default).
     pub memory_mib: u64,
@@ -195,6 +200,7 @@ impl Default for SimConfig {
             faults: true,
             max_out: 2,
             sync_on_commit: None,
+            voters: Voters::THREE,
             memory_mib: MEMORY_MIB_MIN,
             moves: true,
             max_moves: 6,
@@ -534,7 +540,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 machine: None,
                 inc: 0,
                 disk: SimDisk::new(),
-                config: engine_config(i, dc_of_node(i, per_dc), &cfg.tune, sync_on_commit, memory_mib),
+                config: engine_config(i, dc_of_node(i, per_dc), &cfg.tune, sync_on_commit, memory_mib, cfg.voters),
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
                 slow_ns: 0,
@@ -549,7 +555,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             let base = usize::from(d) * per_dc;
             for g in 1..=per_group {
                 let id = GroupId(u32::from(d) * per_group + g);
-                let voters: Vec<usize> = (0..per_dc.min(3)).map(|k| base + (g as usize - 1 + k) % per_dc).collect();
+                let voters: Vec<usize> = (0..per_dc.min(cfg.voters.get())).map(|k| base + (g as usize - 1 + k) % per_dc).collect();
                 groups.insert(id, voters);
                 group_dc.insert(id, DcId(d + 1));
             }
@@ -1408,11 +1414,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// still have been guarded; one of them within a sync period of the
     /// lost entry's commit at `at` (only an unsynced write may go); and a
     /// member counted an unguarded vote or an election by every voter.
+    /// A lone voter needs only its own power loss within that period, and
+    /// the count of its election after it.
     fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
         let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
         let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms);
         let (from, to) = (at.saturating_sub(COMMIT_SEEN_MS * MS), at + (period + SYNC_LATENCY_MS) * MS);
         let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
+        if voters.len() == 1 {
+            return fresh && self.unguarded.contains(&g);
+        }
         let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
         let close = voters.iter().enumerate().any(|(k, a)| {
             voters[k + 1..].iter().any(|b| {
@@ -1476,7 +1487,7 @@ pub(crate) fn dc_of_node(i: usize, per_dc: usize) -> DcId {
     DcId(u16::try_from(i / per_dc.max(1)).unwrap_or(u16::MAX - 1) + 1)
 }
 
-fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_mib: u64) -> EngineConfig {
+fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_mib: u64, voters: Voters) -> EngineConfig {
     EngineConfig {
         node: NodeId(i as u64 + 1),
         dc,
@@ -1487,6 +1498,7 @@ fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_m
         control_addr: addr(i, "control"),
         sync_on_commit,
         periodic_sync_ms: 10,
+        voters,
         boot_id: 1,
         memory_mib,
         tune: tune.clone(),
@@ -1521,7 +1533,7 @@ pub(crate) mod tests {
 
     #[test]
     fn engine_config_names_its_listeners() {
-        let c = engine_config(1, DcId(2), &Tune::default(), true, 1024);
+        let c = engine_config(1, DcId(2), &Tune::default(), true, 1024, Voters::THREE);
         assert_eq!(c.node, NodeId(2));
         assert_eq!(c.dc, DcId(2));
         assert_eq!(c.peer_addr, "n2:peer");
@@ -1561,6 +1573,28 @@ pub(crate) mod tests {
         assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
         w.unguarded.clear();
         assert!(!w.double_loss_allowed(g, at), "no member counted it");
+        let mut s = crate::kv::world(cfg(true));
+        s.unguarded.insert(g);
+        s.power_losses = w.power_losses.clone();
+        assert!(!s.double_loss_allowed(g, at), "sync on commit never loses an acked write");
+    }
+
+    #[test]
+    fn a_lone_voter_may_lose_only_its_own_last_sync_window() {
+        let cfg = |sync| SimConfig { seed: 5, sync_on_commit: Some(sync), voters: Voters::ONE, ..SimConfig::default() };
+        let mut w = crate::kv::world(cfg(false));
+        let g = *w.groups.keys().next().unwrap();
+        let v = w.groups[&g].clone();
+        assert_eq!(v.len(), 1, "one voter per group");
+        assert!(w.nodes.iter().all(|n| n.config.voters == Voters::ONE));
+        let at = MS;
+        w.unguarded.insert(g);
+        assert!(!w.double_loss_allowed(g, at), "no power loss");
+        w.power_losses[v[0]].push(MS);
+        assert!(w.double_loss_allowed(g, at), "its own power loss in the window");
+        assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
+        w.unguarded.clear();
+        assert!(!w.double_loss_allowed(g, at), "its election after the loss was not counted");
         let mut s = crate::kv::world(cfg(true));
         s.unguarded.insert(g);
         s.power_losses = w.power_losses.clone();

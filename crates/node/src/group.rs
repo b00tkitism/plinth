@@ -20,7 +20,7 @@ use crate::sink::{ClientRef, IoSink, Sink};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
-use plinth_core::config::Tune;
+use plinth_core::config::{Tune, Voters};
 use plinth_core::control::{Admin, GroupStatus, Role};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -455,10 +455,14 @@ impl<E: NodeEngine> Group<E> {
 
     fn recovered(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(start) = self.start.take() else { return };
-        let initialized = self.raft_log().is_some_and(|l| {
-            l.initial_state().is_ok_and(|s| !s.conf_state.voters.is_empty() || !s.conf_state.learners.is_empty())
-        });
+        let conf = self.raft_log().and_then(|l| l.initial_state().ok()).map(|s| s.conf_state).unwrap_or_default();
+        let initialized = !conf.voters.is_empty() || !conf.learners.is_empty();
         if initialized {
+            if let Err(why) = members_fit(env.cfg.voters, conf.voters.len(), conf.learners.len(), false) {
+                // Written under another `voters`: one value per cluster.
+                sink.fail(format!("group {}: {}", self.id.0, why));
+                return;
+            }
             // A member before this start: it may have answered a leader's
             // heartbeats a moment ago.
             self.vote_fence_ticks = election_tick(&self.tune);
@@ -1045,6 +1049,10 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
+                if let Err(why) = members_fit(env.cfg.voters, voters.len(), learners.len(), false) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
                 let cc = member_change(&raw.raft.prs().conf().to_conf_state(), voters, learners);
                 if cc.changes.is_empty() {
                     sink.admin_done(admin.clone(), Ok(()));
@@ -1297,6 +1305,27 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("node {} leads this group and must stay a voter; transfer leadership first", me.0))
+    }
+}
+
+/// Whether a group with `voters` voters and `learners` learners fits an
+/// engine configured with `cfg` voters per group (`new`: it is being
+/// created). One value per cluster, so 1- and 3-voter groups never mix: a
+/// new 3-voter group has three, and a running one never drops to one (a
+/// member change passes through two or four). A 1-voter group has one
+/// voter and no learners: no replication. A learner could hold entries a
+/// lone voter lost to a power loss, which raft cannot take back.
+pub(crate) fn members_fit(cfg: Voters, voters: usize, learners: usize, new: bool) -> Result<(), String> {
+    if cfg == Voters::ONE {
+        if voters == 1 && learners == 0 {
+            return Ok(());
+        }
+        return Err(format!("this engine runs voters = 1: a group has one voter and no learners, not {voters} and {learners}"));
+    }
+    match (new, voters) {
+        (true, 3) | (false, 2..) => Ok(()),
+        (true, _) => Err(format!("this engine runs voters = 3: a new group has 3 voters, not {voters}")),
+        (false, _) => Err(format!("this engine runs voters = 3: a group keeps at least 2 voters, not {voters}")),
     }
 }
 

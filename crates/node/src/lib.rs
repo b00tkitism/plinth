@@ -46,6 +46,8 @@ mod uploads;
 mod cluster_tests;
 #[cfg(test)]
 mod lost_tail_tests;
+#[cfg(test)]
+mod one_voter_tests;
 
 // The readers of incoming byte streams, for `cargo
 // fuzz` and tests.
@@ -1112,6 +1114,10 @@ impl<E: NodeEngine> Node<E> {
         let log = self.log.clone();
         match &admin {
             Admin::CreateGroup { group, voters, learners } => {
+                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), true) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
                 if self.groups.contains_key(group) {
                     sink.admin_done(admin.clone(), Ok(()));
                     return;
@@ -1528,6 +1534,7 @@ mod tests {
             control_addr: "127.0.0.1:2".into(),
             sync_on_commit: true,
             periodic_sync_ms: 10,
+            voters: Default::default(),
             boot_id: 1,
             memory_mib: 1024,
             tune: Tune::default(),

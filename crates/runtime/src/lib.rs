@@ -161,6 +161,22 @@ mod tests {
         assert_eq!(parse_boot_id("short"), None);
     }
 
+    /// `voters` is 3 unless set; only 1 and 3 load, anything else is
+    /// refused with the reason.
+    #[test]
+    fn voters_are_one_or_three() {
+        use plinth_core::config::Voters;
+        let base = "node = 1\ndc = 1\ndata_dir = \"d\"\nclient_addr = \"127.0.0.1:1\"\npeer_addr = \"127.0.0.1:2\"\ncontrol_addr = \"127.0.0.1:3\"\nmemory_mib = 1024\n";
+        assert_eq!(parse_config(base).expect("parses").voters, Voters::THREE);
+        assert_eq!(parse_config(&format!("{base}voters = 1\n")).expect("parses").voters, Voters::ONE);
+        assert_eq!(parse_config(&format!("{base}voters = 3\n")).expect("parses").voters, Voters::THREE);
+        for bad in ["0", "2", "4", "7"] {
+            let e = parse_config(&format!("{base}voters = {bad}\n")).unwrap_err();
+            assert!(e.contains(&format!("voters = {bad} is not supported: a group has 1 or 3 voters")), "{e}");
+        }
+        assert!(parse_config(&format!("{base}voters = \"one\"\n")).is_err());
+    }
+
     #[test]
     fn the_load_section_reads_its_names() {
         let base = "node = 1\ndc = 1\ndata_dir = \"d\"\nclient_addr = \"127.0.0.1:1\"\npeer_addr = \"127.0.0.1:2\"\ncontrol_addr = \"127.0.0.1:3\"\nmemory_mib = 1\n[tune]\ncache_entries = 7\nhot_read_keys_max = 9\n[load]\n";

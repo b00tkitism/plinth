@@ -398,4 +398,25 @@ mod tests {
             assert_eq!(r.history.finals.len(), r.history.keys.len());
         }
     }
+
+    /// The same with one voter per group, in both sync modes: no member
+    /// changes, and with periodic sync only a power loss of the lone voter
+    /// may take its last sync window.
+    #[test]
+    fn kv_runs_clean_with_one_voter_per_group() {
+        let mut moved = 0;
+        for seed in 1..=4 {
+            for sync in [true, false] {
+                let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, ..SimConfig::default() };
+                let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+                assert!(r.violations.is_empty(), "seed {seed} sync {sync}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
+                assert!(!r.history.notes.iter().any(|n| n.contains("member change:")), "seed {seed}: a lone voter was changed");
+                let acked = r.history.ops.iter().filter(|o| matches!(o.reply, Some(KvReply::Done { .. }))).count();
+                assert!(acked > 20, "seed {seed} sync {sync}: {acked} acked writes");
+                assert_eq!(r.history.finals.len(), r.history.keys.len());
+                moved += r.history.notes.iter().filter(|n| n.contains("move of") && n.ends_with("finished")).count();
+            }
+        }
+        assert!(moved > 0, "no vshard moved between 1-voter groups");
+    }
 }

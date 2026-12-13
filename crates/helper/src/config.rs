@@ -3,6 +3,7 @@
 //! S3 credentials are never in the file: the file names the environment
 //! variables that hold them, so the config can be shared and logged.
 
+use plinth_core::config::Voters;
 use plinth_core::{DcId, NodeId};
 use serde::Deserialize;
 
@@ -219,6 +220,9 @@ pub struct PlannerConfig {
     /// with room, or to a new group (a new
     /// leader's load time grows with its group's state). 0 = off.
     pub max_group_state_mib: u64,
+    /// Voters of each group it creates: the engines' `voters`, 1 or 3
+    /// (default). The engines refuse a group of another size.
+    pub voters: Voters,
 }
 
 impl Default for PlannerConfig {
@@ -236,6 +240,7 @@ impl Default for PlannerConfig {
             lock_ttl_ms: 600_000,
             step_timeout_ms: 60_000,
             max_group_state_mib: 512,
+            voters: Voters::THREE,
         }
     }
 }
@@ -326,6 +331,19 @@ mod tests {
         assert!(!c.home_s3.conditional_put);
         assert_eq!((c.home_s3.connect_timeout_ms, c.home_s3.read_timeout_ms), (10_000, 300_000));
         assert_eq!(c.search_dcs(), vec![DcId(1)]);
+    }
+
+    /// The planner's `voters` is 3 unless set; only 1 and 3 load.
+    #[test]
+    fn planner_voters_are_one_or_three() {
+        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.voters, Voters::THREE);
+        let with = |n: &str| HelperConfig::parse(&format!("{HELPER}\n[planner]\nvoters = {n}\n"));
+        assert_eq!(with("1").unwrap().planner.voters, Voters::ONE);
+        assert_eq!(with("3").unwrap().planner.voters, Voters::THREE);
+        for bad in ["0", "2", "4", "5", "-1"] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains("1 or 3 voters") || bad == "-1", "voters = {bad}: {e}");
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::coord::Coord;
 use crate::mover::{Mover, Outcome};
 use plinth_directory::keys::{group_value, GroupMembers};
 use plinth_directory::ClusterView;
+use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Role};
 use plinth_core::{GroupId, LogIndex, NodeId, VShardId};
 use std::cmp::Reverse;
@@ -35,9 +36,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-/// etcd key of the planner lock: `<node> <expiry unix ms>`.
-/// Voters of a group the planner creates.
-pub const VOTERS: usize = 3;
 
 /// One group of this DC as the planner sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,12 +109,16 @@ pub enum Decision {
     },
 }
 
+/// Hosts that let every voter of a 3-voter group sit on its own server.
+const SPREAD_HOSTS: usize = 3;
+
 /// Server of each engine: the host of its peer address, or the engine
-/// itself when fewer than [`VOTERS`] hosts exist.
+/// itself when fewer than [`SPREAD_HOSTS`] hosts exist. A 1-voter group
+/// needs no spread: its voter is the engine with the fewest slots.
 pub fn servers_of(peers: &BTreeMap<NodeId, String>) -> BTreeMap<NodeId, String> {
     let host = |addr: &str| addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string();
     let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host(a))).collect();
-    if hosts.values().collect::<BTreeSet<_>>().len() >= VOTERS {
+    if hosts.values().collect::<BTreeSet<_>>().len() >= SPREAD_HOSTS {
         return hosts;
     }
     peers.keys().map(|n| (*n, format!("node{}", n.0))).collect()
@@ -560,9 +562,16 @@ fn pair_key(total: i64, a: &Move<'_>, b: &Move<'_>) -> (i64, GroupId, NodeId, Gr
     (total, a.group, a.to, b.group, b.to)
 }
 
-/// Create `count` groups with evenly placed voters (B2) and no learners;
-/// returns their ids. Group ids continue after the highest in the view.
-pub async fn create_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, count: usize, deadline: Instant) -> Result<Vec<GroupId>, String> {
+/// Create `count` groups of `voters` voters each, evenly placed (B2), and
+/// no learners; returns their ids. Group ids continue after the highest in
+/// the view.
+pub async fn create_groups<C: Cluster, K: Coord>(
+    mover: &Mover<C, K>,
+    view: &ClusterView,
+    count: usize,
+    voters: Voters,
+    deadline: Instant,
+) -> Result<Vec<GroupId>, String> {
     let peers: BTreeMap<NodeId, String> = view.peers.iter().filter(|(n, _)| view.helpers.contains_key(n)).map(|(n, a)| (*n, a.clone())).collect();
     let servers = servers_of(&peers);
     let mut slots = slots_of(view);
@@ -570,11 +579,12 @@ pub async fn create_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &Clu
     let mut next = view.groups.keys().next_back().map_or(1, |g| g.0.saturating_add(1));
     let mut made = Vec::with_capacity(count);
     for _ in 0..count {
-        let voters = place_voters(&servers, &slots, &pairs, VOTERS).ok_or_else(|| format!("fewer than {VOTERS} engines with helpers"))?;
-        add_pairs(&mut pairs, &voters);
+        let n = voters.get();
+        let chosen = place_voters(&servers, &slots, &pairs, n).ok_or_else(|| format!("fewer than {n} engines with helpers"))?;
+        add_pairs(&mut pairs, &chosen);
         let g = GroupId(next);
         next = next.checked_add(1).ok_or("group ids exhausted")?;
-        let m = GroupMembers { voters, learners: vec![] };
+        let m = GroupMembers { voters: chosen, learners: vec![] };
         if !mover.map.cas(&mover.keys.group_key(g), None, &group_value(&m)).await.map_err(|e| e.to_string())? {
             return Err(format!("group {} was created meanwhile; try again", g.0));
         }
@@ -619,7 +629,7 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
 /// voter is gone) is skipped, so it never blocks B5. Group ids are
 /// recorded before their start (`create_groups`) so an id is never given
 /// twice: an engine answers `CreateGroup` of a group it has as done.
-pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, deadline: Instant) -> Result<GroupId, String> {
+pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, voters: Voters, deadline: Instant) -> Result<GroupId, String> {
     let from = view.group_of(v).ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
     let mut owned: BTreeMap<GroupId, usize> = BTreeMap::new();
     for (g, _) in view.map.values() {
@@ -641,7 +651,7 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     }
     let to = match to {
         Some(g) => g,
-        None => create_groups(mover, view, 1, deadline).await?.first().copied().ok_or("no group created")?,
+        None => create_groups(mover, view, 1, voters, deadline).await?.first().copied().ok_or("no group created")?,
     };
     match mover.move_vshard(v, to).await? {
         Outcome::Moved(_) => Ok(to),
@@ -743,9 +753,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 cluster::step(&self.mover.cluster, *group, &Admin::TransferLeader { group: *group, to: *to }, deadline).await.map(|()| "done".into())
             }
             Decision::Move { vshard, to, .. } => self.mover.move_vshard(*vshard, *to).await.map(|o| format!("{o:?}")),
-            Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("now alone in group {}", g.0)),
+            Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("now alone in group {}", g.0)),
             // An empty group, or a new one, as for B5; it then has room.
-            Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("moved to group {}", g.0)),
+            Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("moved to group {}", g.0)),
         }
     }
 
@@ -866,7 +876,7 @@ mod tests {
         let mut slots = BTreeMap::new();
         let mut pairs = BTreeMap::new();
         for _ in 0..96 {
-            let v = place_voters(&s, &slots, &pairs, VOTERS).unwrap();
+            let v = place_voters(&s, &slots, &pairs, 3).unwrap();
             add_pairs(&mut pairs, &v);
             let hosts: BTreeSet<&String> = v.iter().map(|e| &s[e]).collect();
             assert_eq!(hosts.len(), 3, "{v:?}");
@@ -895,7 +905,7 @@ mod tests {
         let s = servers(9, 9);
         let (mut slots, mut pairs) = (BTreeMap::new(), BTreeMap::new());
         for _ in 0..12 {
-            let v = place_voters(&s, &slots, &pairs, VOTERS).unwrap();
+            let v = place_voters(&s, &slots, &pairs, 3).unwrap();
             add_pairs(&mut pairs, &v);
             for e in v {
                 *slots.entry(e).or_insert(0) += 1;
@@ -1247,7 +1257,7 @@ mod tests {
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(1, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(dedicate(&m, &view, VShardId(1), deadline).await, Ok(GroupId(2)));
+        assert_eq!(dedicate(&m, &view, VShardId(1), Voters::THREE, deadline).await, Ok(GroupId(2)));
         let rec = m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap().unwrap();
         let members = parse_group_value(&rec).unwrap();
         assert!(members.voters.contains(&NodeId(4)), "the emptiest engine: {members:?}");
@@ -1257,8 +1267,8 @@ mod tests {
         // A vshard alone in its group, or unassigned: refused.
         let mut alone = view.clone();
         alone.map.remove(&VShardId(2));
-        assert!(dedicate(&m, &alone, VShardId(1), deadline).await.unwrap_err().contains("alone"));
-        assert!(dedicate(&m, &view, VShardId(9), deadline).await.is_err());
+        assert!(dedicate(&m, &alone, VShardId(1), Voters::THREE, deadline).await.unwrap_err().contains("alone"));
+        assert!(dedicate(&m, &view, VShardId(9), Voters::THREE, deadline).await.is_err());
     }
 
     /// A `Split` runs as B5 does: a new group, then the move.
@@ -1285,7 +1295,7 @@ mod tests {
         let view = view_for(&c);
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(2, 1, 1)]).await;
-        assert_eq!(dedicate(&m, &view, VShardId(2), Instant::now() + Duration::from_secs(1)).await, Ok(GroupId(5)));
+        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, Instant::now() + Duration::from_secs(1)).await, Ok(GroupId(5)));
         assert_eq!(m.map.get(&m.keys.group_key(GroupId(6))).await.unwrap(), None, "no new group");
     }
 
@@ -1322,7 +1332,7 @@ mod tests {
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_millis(300);
-        assert_eq!(dedicate(&m, &view, VShardId(2), deadline).await, Ok(GroupId(7)), "a new group");
+        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, deadline).await, Ok(GroupId(7)), "a new group");
         let steps = m.cluster.steps();
         assert!(!steps.iter().any(|a| matches!(a, Admin::CreateGroup { group: GroupId(5), .. })), "group 5 never tried");
     }
@@ -1336,16 +1346,43 @@ mod tests {
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(create_groups(&m, &view, 2, deadline).await, Ok(vec![GroupId(2), GroupId(3)]));
+        assert_eq!(create_groups(&m, &view, 2, Voters::THREE, deadline).await, Ok(vec![GroupId(2), GroupId(3)]));
         let g2 = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap().unwrap()).unwrap();
         let g3 = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(3))).await.unwrap().unwrap()).unwrap();
         assert_eq!(g2.voters[0], NodeId(4), "engine 4 had no voter");
         assert_ne!(g2.voters, g3.voters, "slots counted between groups");
         // Ids recorded meanwhile are refused, not overwritten.
-        assert!(create_groups(&m, &view, 1, deadline).await.unwrap_err().contains("meanwhile"));
+        assert!(create_groups(&m, &view, 1, Voters::THREE, deadline).await.unwrap_err().contains("meanwhile"));
         let mut small = view.clone();
         small.helpers.retain(|n, _| n.0 <= 2);
-        assert!(create_groups(&m, &small, 1, deadline).await.is_err(), "fewer than 3 engines");
+        assert!(create_groups(&m, &small, 1, Voters::THREE, deadline).await.is_err(), "fewer than 3 engines");
+    }
+
+    /// With `voters = 1` each new group gets one voter, the engine with the
+    /// fewest slots: groups spread evenly, also with fewer engines than a
+    /// 3-voter group needs, and every engine on one host.
+    #[tokio::test]
+    async fn one_voter_groups_place_one_voter_each_evenly() {
+        let mut view = ClusterView::default();
+        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![] });
+        for n in 1..=2 {
+            view.peers.insert(NodeId(n), format!("devbox:{n}"));
+            view.helpers.insert(NodeId(n), format!("devbox:{}", 100 + n));
+        }
+        let m = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(create_groups(&m, &view, 3, Voters::ONE, deadline).await, Ok(vec![GroupId(2), GroupId(3), GroupId(4)]));
+        let mut per_engine: BTreeMap<NodeId, usize> = BTreeMap::from([(NodeId(1), 1)]);
+        for g in 2..=4 {
+            let members = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(g))).await.unwrap().unwrap()).unwrap();
+            assert_eq!(members.voters.len(), 1, "group {g}: {members:?}");
+            assert!(members.learners.is_empty());
+            *per_engine.entry(members.voters[0]).or_insert(0) += 1;
+        }
+        assert_eq!(per_engine, BTreeMap::from([(NodeId(1), 2), (NodeId(2), 2)]), "even over the engines");
+        let creates: Vec<Admin> = m.cluster.steps().into_iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).collect();
+        assert!(creates.iter().all(|a| matches!(a, Admin::CreateGroup { voters, learners, .. } if voters.len() == 1 && learners.is_empty())), "{creates:?}");
+        assert_eq!(creates.len(), 3, "each group started on its one voter");
     }
 
     #[tokio::test]
