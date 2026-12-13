@@ -9,6 +9,7 @@ members = [
     "crates/node",
     "crates/helper",
     "crates/sim",
+    "crates/simrun",
     "crates/kvtest",
     "crates/directory",
 ]

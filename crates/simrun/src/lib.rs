@@ -1,0 +1,386 @@
+//! The `plinth-sim` seed runner: whole-cluster simulator seeds over the kv
+//! test engine (`plinth-kvtest`) through `plinth_node::Node`, with faults,
+//! moves, member changes and every checker on. One line per seed; any
+//! failing seed makes the exit status non-zero. Every random choice comes
+//! from the seed, so the same flags print the same output.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use clap::Parser;
+use plinth_kvtest::{KvReply, KvRequest};
+use plinth_sim::crash::{CrashAt, Point};
+use plinth_sim::kv::{KvFinal, KvRecord};
+use plinth_sim::{RunResult, SimConfig};
+
+/// Command line. A knob left out keeps `SimConfig::default()`.
+#[derive(Parser, Debug)]
+#[command(name = "plinth-sim", about = "Deterministic plinth cluster simulation over the kv test engine")]
+pub struct Args {
+    /// First seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// How many seeds, from `--seed` upwards.
+    #[arg(long, default_value_t = 1)]
+    pub count: u64,
+    /// DCs.
+    #[arg(long)]
+    pub dcs: Option<u16>,
+    /// Engine processes per DC.
+    #[arg(long)]
+    pub nodes: Option<usize>,
+    /// Raft groups per DC.
+    #[arg(long)]
+    pub groups: Option<u32>,
+    /// Keys of the first set.
+    #[arg(long)]
+    pub keys: Option<u64>,
+    /// Keys of the second set.
+    #[arg(long)]
+    pub second_keys: Option<u64>,
+    /// Simulated clients.
+    #[arg(long)]
+    pub clients: Option<usize>,
+    /// Operations per client.
+    #[arg(long)]
+    pub ops: Option<usize>,
+    /// Run without faults.
+    #[arg(long)]
+    pub no_faults: bool,
+    /// At most this many nodes crashed or cut off at once.
+    #[arg(long)]
+    pub max_out: Option<usize>,
+    /// `sync_on_commit` of every engine: on, off (periodic sync), or drawn
+    /// per seed.
+    #[arg(long, value_enum, default_value_t = SyncMode::Random)]
+    pub sync: SyncMode,
+    /// Engine memory budget in MiB (engines refuse less than the 1 GiB
+    /// floor).
+    #[arg(long)]
+    pub memory_mib: Option<u64>,
+    /// Run without vshard moves and home moves.
+    #[arg(long)]
+    pub no_moves: bool,
+    /// At most this many moves per run.
+    #[arg(long)]
+    pub max_moves: Option<u32>,
+    /// Run without member changes.
+    #[arg(long)]
+    pub no_members: bool,
+    /// Longest workload phase, in simulated ms.
+    #[arg(long)]
+    pub duration_ms: Option<u64>,
+    /// Quiet time after faults stop, before final reads, in simulated ms.
+    #[arg(long)]
+    pub settle_ms: Option<u64>,
+    /// Stop a run after this many events (a livelock guard).
+    #[arg(long)]
+    pub max_events: Option<u64>,
+    /// Crash at a durable step: `POINT:NTH:process` or `POINT:NTH:power`;
+    /// repeat for more crashes, armed in order.
+    #[arg(long, value_parser = parse_crash_at)]
+    pub crash_at: Vec<CrashAt>,
+    /// Print every note of every run.
+    #[arg(long)]
+    pub trace: bool,
+    /// Stop at the first failing seed.
+    #[arg(long)]
+    pub stop: bool,
+}
+
+/// `--sync` values.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Every commit is synced.
+    On,
+    /// Periodic sync (power losses are injected too).
+    Off,
+    /// Drawn per seed.
+    Random,
+}
+
+/// `POINT:NTH:process|power`.
+fn parse_crash_at(s: &str) -> Result<CrashAt, String> {
+    let mut parts = s.split(':');
+    let (Some(name), Some(nth), Some(kind), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err("expected POINT:NTH:process|power".into());
+    };
+    let point = Point::ALL.into_iter().find(|p| format!("{p:?}") == name).ok_or(format!("no crash point {name}"))?;
+    let nth = nth.parse().map_err(|_| format!("bad count {nth}"))?;
+    let power = match kind {
+        "power" => true,
+        "process" => false,
+        _ => return Err(format!("bad crash kind {kind}")),
+    };
+    Ok(CrashAt { point, nth, power })
+}
+
+/// Notes printed with a failing seed without `--trace`: the first (the
+/// knobs) and this many of the last.
+const FAILED_NOTES: usize = 30;
+
+/// Violations printed per failing seed.
+const SHOWN_VIOLATIONS: usize = 20;
+
+/// The simulator config of `seed` under `args`.
+pub fn config(args: &Args, seed: u64) -> SimConfig {
+    let base = SimConfig::default();
+    SimConfig {
+        seed,
+        dcs: args.dcs.unwrap_or(base.dcs),
+        nodes: args.nodes.unwrap_or(base.nodes),
+        groups: args.groups.unwrap_or(base.groups),
+        keys: args.keys.unwrap_or(base.keys),
+        second_keys: args.second_keys.unwrap_or(base.second_keys),
+        clients: args.clients.unwrap_or(base.clients),
+        ops_per_client: args.ops.unwrap_or(base.ops_per_client),
+        faults: !args.no_faults,
+        max_out: args.max_out.unwrap_or(base.max_out),
+        sync_on_commit: match args.sync {
+            SyncMode::On => Some(true),
+            SyncMode::Off => Some(false),
+            SyncMode::Random => None,
+        },
+        memory_mib: args.memory_mib.unwrap_or(base.memory_mib),
+        moves: !args.no_moves,
+        max_moves: args.max_moves.unwrap_or(base.max_moves),
+        members: !args.no_members,
+        duration_ms: args.duration_ms.unwrap_or(base.duration_ms),
+        settle_ms: args.settle_ms.unwrap_or(base.settle_ms),
+        max_events: args.max_events.unwrap_or(base.max_events),
+        crash_at: args.crash_at.clone(),
+        ..base
+    }
+}
+
+/// What one seed came to.
+pub enum Outcome {
+    /// The run ended and was checked.
+    Ran(Box<RunResult<KvRecord, KvFinal>>),
+    /// The run panicked, with this message.
+    Panicked(String),
+}
+
+/// Run one seed; a panic is caught and becomes the outcome.
+pub fn run_seed(cfg: SimConfig) -> Outcome {
+    caught(|| plinth_sim::kv::run(cfg))
+}
+
+/// The outcome of `run`, a panic caught.
+fn caught(run: impl FnOnce() -> RunResult<KvRecord, KvFinal>) -> Outcome {
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(r) => Outcome::Ran(Box::new(r)),
+        Err(e) => {
+            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+            Outcome::Panicked(msg.unwrap_or_else(|| "panic without a message".into()))
+        }
+    }
+}
+
+/// The `sync_on_commit` the run drew, from its first note.
+fn sync_of(notes: &[String]) -> &str {
+    let drawn = notes.iter().find_map(|n| n.split_once("config: sync_on_commit=").and_then(|(_, rest)| rest.split(' ').next()));
+    match drawn {
+        Some("true") => "sync",
+        Some("false") => "periodic",
+        _ => "unknown",
+    }
+}
+
+/// Print `outcome` of `seed`; true when it passed.
+pub fn report(seed: u64, outcome: &Outcome, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
+    let r = match outcome {
+        Outcome::Ran(r) => r,
+        Outcome::Panicked(msg) => {
+            writeln!(out, "seed {seed}: FAILED (panic) {msg}")?;
+            return Ok(false);
+        }
+    };
+    let h = &r.history;
+    if trace {
+        for n in &h.notes {
+            writeln!(out, "seed {seed}: {n}")?;
+        }
+    }
+    for loss in &h.allowed_losses {
+        writeln!(out, "seed {seed}: allowed loss (double power loss, periodic sync): {loss}")?;
+    }
+    for v in r.allowed.iter().take(SHOWN_VIOLATIONS) {
+        writeln!(out, "seed {seed}:   after the allowed loss: {}", v.0)?;
+    }
+    let sync = sync_of(&h.notes);
+    if r.violations.is_empty() {
+        let done = |o: &&KvRecord| matches!(o.reply, Some(KvReply::Done { .. }));
+        let acked = h.ops.iter().filter(done).count();
+        let transfers = h.ops.iter().filter(done).filter(|o| matches!(o.request, KvRequest::Transfer { .. })).count();
+        let written = h.finals.values().filter(|f| f.version > 0).count();
+        writeln!(
+            out,
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events)",
+            h.ops.len(),
+            h.finals.len(),
+            h.keys.len(),
+            r.events
+        )?;
+        return Ok(true);
+    }
+    writeln!(out, "seed {seed}: FAILED ({sync}, {} violations)", r.violations.len())?;
+    for v in r.violations.iter().take(SHOWN_VIOLATIONS) {
+        writeln!(out, "  {}", v.0)?;
+    }
+    if !trace {
+        let tail = h.notes.len().saturating_sub(FAILED_NOTES).max(1).min(h.notes.len());
+        for n in h.notes.iter().take(1).chain(&h.notes[tail..]) {
+            writeln!(out, "  note: {n}")?;
+        }
+    }
+    Ok(false)
+}
+
+/// Run every seed of `args`, printing as each ends. Returns the failing
+/// seeds.
+pub fn sweep(args: &Args, out: &mut impl Write) -> std::io::Result<Vec<u64>> {
+    let mut failed = Vec::new();
+    for seed in args.seed..args.seed.saturating_add(args.count) {
+        let outcome = run_seed(config(args, seed));
+        if !report(seed, &outcome, args.trace, out)? {
+            failed.push(seed);
+            if args.stop {
+                break;
+            }
+        }
+        out.flush()?;
+    }
+    Ok(failed)
+}
+
+/// The whole command: parse `argv`, sweep, print the summary. Returns the
+/// exit status: 0 when every seed passed, 1 when any failed, 2 for bad
+/// flags or output that could not be written.
+pub fn cli(argv: impl IntoIterator<Item = impl Into<OsString> + Clone>, out: &mut impl Write) -> u8 {
+    let args = match Args::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    let summary = sweep(&args, out).and_then(|failed| {
+        if failed.is_empty() {
+            writeln!(out, "all {} seeds passed", args.count)?;
+        } else {
+            writeln!(out, "{} of {} seeds failed: {failed:?}", failed.len(), args.count)?;
+            writeln!(out, "replay one with --seed N --count 1 --trace and the same other flags")?;
+        }
+        Ok(failed.is_empty())
+    });
+    match summary {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_sim::history::{History, Violation};
+
+    #[test]
+    fn crash_at_parses_and_refuses() {
+        let c = parse_crash_at("LogSync:3:power").expect("parses");
+        assert_eq!((c.point, c.nth, c.power), (Point::LogSync, 3, true));
+        assert!(!parse_crash_at("LogAppend:1:process").expect("parses").power);
+        assert!(parse_crash_at("LogSync:3").is_err());
+        assert!(parse_crash_at("NoSuchPoint:1:power").is_err());
+        assert!(parse_crash_at("LogSync:x:power").is_err());
+        assert!(parse_crash_at("LogSync:1:reboot").is_err());
+    }
+
+    #[test]
+    fn left_out_knobs_keep_the_default_config() {
+        let args = Args::try_parse_from(["plinth-sim", "--seed", "7"]).expect("parses");
+        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, ..SimConfig::default() });
+        assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
+        let args = Args::try_parse_from(["plinth-sim", "--sync", "off", "--no-moves", "--nodes", "5"]).expect("parses");
+        let cfg = config(&args, 1);
+        assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members), (Some(false), false, 5, true));
+    }
+
+    #[test]
+    fn bad_flags_exit_2() {
+        assert_eq!(cli(["plinth-sim", "--no-such-flag"], &mut Vec::new()), 2);
+        assert_eq!(cli(["plinth-sim", "--sync", "sometimes"], &mut Vec::new()), 2);
+    }
+
+    #[test]
+    fn a_failing_seed_prints_its_violations_and_notes() {
+        let history = History::<KvRecord, KvFinal> {
+            notes: vec!["t=0ms config: sync_on_commit=false memory_mib=1024".into(), "t=5ms crash 1".into()],
+            ..Default::default()
+        };
+        let r = RunResult {
+            seed: 9,
+            history,
+            violations: vec![Violation("k1: acked put at version 2 lost (final 1)".into())],
+            allowed: Vec::new(),
+            events: 0,
+            blocks: Default::default(),
+            points: Default::default(),
+            files: Default::default(),
+        };
+        let mut out = Vec::new();
+        assert!(!report(9, &Outcome::Ran(Box::new(r)), false, &mut out).expect("written"));
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "seed 9: FAILED (periodic, 1 violations)");
+        assert_eq!(lines[1], "  k1: acked put at version 2 lost (final 1)");
+        assert_eq!(lines[2], "  note: t=0ms config: sync_on_commit=false memory_mib=1024");
+        assert_eq!(lines[3], "  note: t=5ms crash 1");
+        let mut out = Vec::new();
+        assert!(!report(4, &Outcome::Panicked("boom".into()), false, &mut out).expect("written"));
+        assert_eq!(String::from_utf8(out).expect("utf8"), "seed 4: FAILED (panic) boom\n");
+    }
+
+    #[test]
+    fn a_panicking_run_is_caught() {
+        let fixed = caught(|| panic!("fixed message"));
+        assert!(matches!(&fixed, Outcome::Panicked(m) if m == "fixed message"));
+        let formatted = caught(|| panic!("seed {}", 3));
+        assert!(matches!(&formatted, Outcome::Panicked(m) if m == "seed 3"));
+    }
+
+    /// Two real seeds through the command: one ok line each, the summary,
+    /// exit status 0.
+    #[test]
+    fn two_seeds_pass_with_one_line_each() {
+        let mut out = Vec::new();
+        assert_eq!(cli(["plinth-sim", "--seed", "1", "--count", "2"], &mut out), 0);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().filter(|l| !l.contains("allowed loss")).collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for (line, seed) in lines[..2].iter().zip(1..) {
+            let ok = format!("seed {seed}: ok (");
+            assert!(line.starts_with(&ok) && line.contains("acked writes") && line.contains(" read, "), "{line}");
+        }
+        assert_eq!(lines[2], "all 2 seeds passed");
+    }
+
+    /// The same seed prints the same output (every note too) and exit
+    /// status twice.
+    #[test]
+    fn a_seed_replays_to_the_same_output() {
+        let once = || {
+            let mut out = Vec::new();
+            let status = cli(["plinth-sim", "--seed", "5", "--trace"], &mut out);
+            (status, String::from_utf8(out).expect("utf8"))
+        };
+        let first = once();
+        assert!(first.1.lines().count() > 10, "{}", first.1);
+        assert_eq!(first, once());
+    }
+}

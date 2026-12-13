@@ -1,0 +1,21 @@
+[package]
+name = "plinth-simrun"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The plinth-sim command: sweeps of whole-cluster simulator seeds over the kv test engine."
+
+# A crate of its own, so the plinth-sim library pulls in neither clap nor the
+# kv test engine for the engines that use it.
+
+[[bin]]
+name = "plinth-sim"
+# Its docs would land where the plinth_sim library's do.
+doc = false
+
+[dependencies]
+plinth-sim = { workspace = true, features = ["kv"] }
+plinth-kvtest.workspace = true
+clap.workspace = true

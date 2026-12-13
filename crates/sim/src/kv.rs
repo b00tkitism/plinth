@@ -3,7 +3,9 @@
 //! every key, and its checkers. The harness's own tests run on it, and a
 //! whole faulted run through `Node<Kv>` shows the harness drives an engine
 //! that is not the engine. The engine has no dedup, so a retried
-//! write may apply twice; the checkers allow that.
+//! write may apply twice; the checkers allow that. Outside this crate's
+//! tests it is built only with the `kv` feature (the `plinth-sim` seed
+//! runner, crates/simrun).
 
 use std::collections::BTreeMap;
 
@@ -17,25 +19,30 @@ use crate::history::{check_single_active, History, Violation};
 use crate::world::{SimConfig, SimEngine, SimMachine, World};
 
 /// The kv engine in the simulator.
-pub(crate) struct KvSim;
+pub struct KvSim;
 
 /// A world of real nodes running the kv engine: the harness's own tests
 /// use it.
-pub(crate) type KvWorld = World<plinth_node::Node<Kv>, KvSim>;
+pub type KvWorld = World<plinth_node::Node<Kv>, KvSim>;
 
 /// A world of `cfg`, not started.
-pub(crate) fn world(cfg: SimConfig) -> KvWorld {
+pub fn world(cfg: SimConfig) -> KvWorld {
     KvWorld::new(cfg, Box::new(plinth_node::Node::<Kv>::new))
 }
 
+/// Run one seed of `cfg` through `Node<Kv>` and check it.
+pub fn run(cfg: SimConfig) -> crate::RunResult<KvRecord, KvFinal> {
+    crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new)
+}
+
 /// A world of two DCs, three nodes and two groups per DC.
-pub(crate) fn two_dc_world() -> KvWorld {
+pub fn two_dc_world() -> KvWorld {
     world(SimConfig { dcs: 2, nodes: 3, groups: 2, keys: 8, second_keys: 2, ..SimConfig::default() })
 }
 
 /// What the workload knows.
 #[derive(Default)]
-pub(crate) struct KvWork {
+pub struct KvWork {
     /// The newest version each key was seen at (aims `if_version`).
     versions: BTreeMap<Key, u64>,
     /// Last value given out: every put writes a new one.
@@ -45,20 +52,26 @@ pub(crate) struct KvWork {
 
 /// One recorded workload operation.
 #[derive(Clone, Debug)]
-pub(crate) struct KvRecord {
-    pub(crate) request: KvRequest,
-    pub(crate) invoke_ns: u64,
-    pub(crate) complete_ns: u64,
+pub struct KvRecord {
+    /// What was asked.
+    pub request: KvRequest,
+    /// When it was asked (simulated ns).
+    pub invoke_ns: u64,
+    /// When it ended: the reply or the deadline (simulated ns).
+    pub complete_ns: u64,
     /// The reply; `None`: not known (the deadline passed).
-    pub(crate) reply: Option<KvReply>,
+    pub reply: Option<KvReply>,
 }
 
 /// A key's final read: its version, value and balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct KvFinal {
-    pub(crate) version: u64,
-    pub(crate) value: u64,
-    pub(crate) balance: u64,
+pub struct KvFinal {
+    /// The key's version (0: never written).
+    pub version: u64,
+    /// The last value put.
+    pub value: u64,
+    /// The balance.
+    pub balance: u64,
 }
 
 /// The key an operation is routed by.
@@ -199,7 +212,7 @@ impl SimEngine for KvSim {
 // ----- checkers ----------------------------------------------------------------
 
 /// Every kv checker, and the harness's own.
-pub(crate) fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+pub fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     let mut v = h.lost_commits.clone();
     v.extend(check_single_active(h));
     v.extend(check_finals(h));
@@ -377,7 +390,7 @@ mod tests {
     fn kv_runs_clean_through_the_node_and_the_sim() {
         for seed in 1..=3 {
             let cfg = SimConfig { seed, moves: true, members: true, ..SimConfig::default() };
-            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+            let r = run(cfg);
             assert!(r.violations.is_empty(), "seed {seed}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
             let acked = r.history.ops.iter().filter(|o| matches!(o.reply, Some(KvReply::Done { .. }))).count();
             let transfers = r.history.ops.iter().filter(|o| matches!(o.request, KvRequest::Transfer { .. }) && matches!(o.reply, Some(KvReply::Done { .. }))).count();

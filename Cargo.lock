@@ -2099,6 +2099,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plinth-simrun"
+version = "1.0.0"
+dependencies = [
+ "clap",
+ "plinth-kvtest",
+ "plinth-sim",
+]
+
+[[package]]
 name = "plinth-state"
 version = "1.0.0"
 dependencies = [

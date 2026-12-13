@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Every crate of the workspace.
-const CRATES: &[&str] = &["core", "wire", "log", "runtime", "state", "node", "helper", "sim", "kvtest", "directory"];
+const CRATES: &[&str] = &["core", "wire", "log", "runtime", "state", "node", "helper", "sim", "simrun", "kvtest", "directory"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

@@ -383,6 +383,8 @@ them.
 After a run, checkers judge the recorded history: the harness's own (no
 committed write lost, no vshard active in two groups) and the engine's
 (`SimEngine::check`).
+The `plinth-sim` command (crates/simrun) sweeps seeds over the kv test
+engine through `Node`, one line per seed, and exits non-zero if any fails.
 
 **Crash points.** Every durable step has a name: log creates, appends, syncs,
 directory syncs and trims; snapshot and side-part writes, syncs and installs;

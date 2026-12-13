@@ -14,6 +14,13 @@ plinth-state.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 crc32c.workspace = true
+# The kv test engine, only with the `kv` feature (the seed runner).
+plinth-kvtest = { workspace = true, optional = true }
+
+[features]
+# `plinth_sim::kv`: the kv test engine's workload and checkers, for the
+# `plinth-sim` seed runner (crates/simrun). Off for engines.
+kv = ["dep:plinth-kvtest"]
 
 [dev-dependencies]
 plinth-kvtest.workspace = true

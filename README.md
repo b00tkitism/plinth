@@ -74,6 +74,7 @@ The code is split into crates along the same lines.
 | `plinth-node` | Raft groups, leaders, the outbox, the read cache budget, admission |
 | `plinth-helper` | A separate process, one per engine process, that does all etcd and S3 work: maps, moves, snapshot and page uploads, fetches, merges, GC |
 | `plinth-sim` | The deterministic simulator and its harness |
+| `simrun` | The `plinth-sim` command: seed sweeps of the simulator over the kv engine |
 | `kvtest` | A small key-value engine: the worked example, and the engine the core tests run on |
 
 An engine is a type that implements the `Engine` trait and a few related ones.
@@ -104,10 +105,19 @@ The simulator is a good first thing to run. It needs nothing installed:
 
 ```sh
 cargo test --release -p plinth-sim
+./target/release/plinth-sim --seed 1 --count 100
 ```
 
-The simulator tests run many seeds with faults. Runs are deterministic, so
-the same seed always replays the exact same run.
+The simulator tests run many seeds with faults. The `plinth-sim` command
+runs a sweep of whole-cluster seeds over the kv test engine, with faults,
+vshard moves and member changes, and prints one line per seed: `seed N: ok`
+with the seed's sync mode, operation and key counts, or `seed N: FAILED`
+with the violations, the run's settings and its last notes. Any failing seed
+makes the exit status non-zero. Runs are deterministic, so the same seed
+always replays the exact same run: replay a failing seed with
+`--seed N --count 1 --trace` and the same other flags to print every note of
+that run. `plinth-sim --help` lists the knobs (sync mode, moves, member
+changes, nodes, groups and more).
 
 ## Usage
 
