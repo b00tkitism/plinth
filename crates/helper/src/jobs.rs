@@ -3233,6 +3233,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Crash point `MergePidx` (the sim's helper merges no local bases):
+    /// the helper dies after the merged base is in place and before its
+    /// sidecar is (none, or only its temporary file). The leader then
+    /// never adopts that base, so its floor keeps the older files; the
+    /// restart drops the temporary file, and the next merge writes a newer
+    /// base with its sidecar, after which the older files may go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_between_a_merged_base_and_its_sidecar_heals_at_the_next_merge() {
+        let (_d, data) = data("pidxcrash").await;
+        let snap = Path::new(&data).join("snap/1");
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        for i in 1..=3u64 {
+            put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(i)), &empty_snapshot(&mut st));
+        }
+        assert_eq!(merge_group(&data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(3))));
+        // The crash: the sidecar never made it; its temporary file did.
+        std::fs::remove_file(snap.join(sidecar_name(LogIndex(3)))).unwrap();
+        std::fs::write(tmp_path(&data, "pidx"), b"half a sidecar").unwrap();
+        crate::files::reset_tmp(&data).await.unwrap();
+        assert_eq!(tmp_files(&data), 0, "the restart drops the temporary file");
+        // The leader did not adopt it: its floor is still the first file.
+        let floor = Some(LogIndex(1));
+        assert_eq!(cleanup_superseded(&data, GroupId(1), LogIndex(3), floor), Ok(vec![]), "the floor keeps every file");
+        assert_eq!(prune_snapshots(&data, GroupId(1), LogIndex(4), floor), Ok(vec![]));
+        // The next merge writes a newer base with its sidecar.
+        for i in 4..=5u64 {
+            put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(i)), &empty_snapshot(&mut st));
+        }
+        assert_eq!(merge_group(&data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(5))));
+        let base = std::fs::read(snap.join(file_name(Kind::Base, LogIndex(5)))).unwrap();
+        let sidecar = std::fs::read(snap.join(sidecar_name(LogIndex(5)))).expect("the sidecar is written");
+        assert_eq!(plinth_state::cache::decode_sidecar(&sidecar).unwrap(), plinth_state::cache::index_file(&mut base.as_slice()).unwrap());
+        // Adopted (the floor is the new base): the older files go.
+        let removed = cleanup_superseded(&data, GroupId(1), LogIndex(5), Some(LogIndex(5))).unwrap();
+        for (kind, i) in [(Kind::Base, 3), (Kind::Snap, 1), (Kind::Snap, 4)] {
+            assert!(removed.contains(&local_path(GroupId(1), kind, LogIndex(i))), "{kind:?} {i}: {removed:?}");
+        }
+        assert!(snap.join(sidecar_name(LogIndex(5))).exists());
+    }
+
     #[tokio::test]
     async fn local_removes_repeat_and_markers_are_create_only() {
         let (_d, data) = data("remove").await;
