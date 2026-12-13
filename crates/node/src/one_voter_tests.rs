@@ -926,3 +926,127 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     let g3 = c.w.nodes[2].leader_state(G3).expect("leads");
     assert!(c.w.nodes[2].groups.get(&G1).is_none() && !g3.names_group(G1));
 }
+
+/// Wait until node `i` leads `g` with every outbox stream acknowledged.
+fn wait_drained(c: &mut Lone, i: usize, g: GroupId) {
+    let done = c.run_until(10_000, |w, _| drained(w, i, g));
+    assert!(done, "group {} on node {} not drained: {}", g.0, i + 1, c.w.describe());
+}
+
+/// The sender's lost window after the snapshot (`docs/DESIGN.md`,
+/// "Stream handover"). Group 2 (on the second engine) credits group 1's key
+/// `a`; S, group 1's snapshot, holds 4 of its entries, the last 3 of them
+/// lost by group 2's machine at a power loss after S (its disk goes back
+/// to an older copy). Group 2 numbers its next entries again from 1 under
+/// a new epoch, group 1 rebases, applies one and acknowledges it in that
+/// epoch, then its machine dies. Group 2 queues 3 more and group 1 is
+/// restored as group 3 from S. With `again`, group 2's process restarts
+/// (a new epoch, nothing lost) after the first of the 3. Returns `a`'s
+/// balance on group 3 once every queue drained, and its balance at S
+/// plus the 3 credits group 1 never acknowledged: equal when nothing of
+/// group 2's was lost (the entry group 1 acknowledged after S goes with
+/// group 1's writes after S). Without `lost` the disk keeps everything:
+/// the reboot only starts a new epoch, above every mark group 1 had, and
+/// group 3 raises to the acknowledged mark and takes the rest once.
+fn lost_window_sender(lost: bool, again: bool) -> (u64, u64) {
+    let o = Ho { lag: false, restart: false, spill: false, periodic: true };
+    let (a, b) = (key(42), key(7));
+    assert_ne!(a.vshard(), b.vshard());
+    let mut c = Lone::new(3, move |cfg| o.config(cfg));
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(a.vshard()), epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: G2, dst_dc: DcId(1), dst_group: G1 };
+    let transfers = |c: &mut Lone, ids: std::ops::Range<u64>| {
+        for id in ids {
+            assert!(matches!(c.ask(1, id, transfer(b, a)), KvReply::Done { .. }), "{}", c.w.describe());
+        }
+    };
+    transfers(&mut c, 10..11);
+    wait_drained(&mut c, 1, G2);
+    // What group 2's disk holds at the start of its lost window.
+    let (files, dirs) = (c.w.disks[1].files.clone(), c.w.disks[1].dirs.clone());
+    transfers(&mut c, 11..14);
+    wait_drained(&mut c, 1, G2);
+    let st = c.w.nodes[1].leader_state(G2).expect("leads");
+    let (acked, before) = (st.outbox_acked(stream).0, st.outbox_epoch());
+    assert_eq!(acked, 4);
+    let at_s = balance(&mut c, 0, 15, a);
+    let written = c.status(0, G1).applied.0;
+    let s = (0..30).find_map(|_| {
+        let s = c.newest_snapshot(G1).filter(|s| *s >= written);
+        if s.is_none() {
+            c.run_until(1_000, |_, _| false);
+        }
+        s
+    });
+    let s = s.expect("a snapshot covering every write in S3");
+    // The power loss: the window's writes go, the machine boots again.
+    if lost {
+        c.w.disks[1].files = files;
+        c.w.disks[1].dirs = dirs;
+    }
+    let reboot = |boot_id| o.config(EngineConfig { boot_id, ..config(2) });
+    c.restart(1, reboot(2));
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    c.wait_serving(1, G2, 5_000);
+    let (from, next) = if lost { (1, 2) } else { (4, 5) };
+    assert_eq!(c.w.nodes[1].leader_state(G2).expect("leads").outbox_acked(stream).0, from, "numbered again from 1 after a loss");
+    transfers(&mut c, 20..21);
+    wait_drained(&mut c, 1, G2);
+    let st = c.w.nodes[1].leader_state(G2).expect("leads");
+    let now = (st.outbox_acked(stream).0, st.outbox_epoch(), st.outbox_bases(stream));
+    assert!(now.0 == next && now.1 > before && now.2.is_empty(), "acknowledged in a new epoch: {now:?} before {before}");
+    // Group 1's machine dies; group 2 queues 3 more for it.
+    c.w.frozen = Some(0);
+    transfers(&mut c, 30..31);
+    if again {
+        c.restart(1, reboot(2));
+        members(&mut c, G1, &[1]);
+        members(&mut c, G2, &[2]);
+        c.wait_serving(1, G2, 5_000);
+    }
+    transfers(&mut c, 31..33);
+    // The restore of group 1 as group 3 from S, told to both live engines.
+    store_restored_base(&mut c.s3, G1, G3, s);
+    for i in [1, 2] {
+        let h = c.helpers[i];
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G1, voters: vec![] });
+        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![NodeId(3)] });
+    }
+    assert_eq!(c.step(2, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    serve_restored(&mut c, 2, &[a]);
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    let settled = c.run_until(20_000, |w, _| drained(w, 1, G2) && drained(w, 2, G3));
+    assert!(settled, "queues not drained: {}", c.w.describe());
+    (balance(&mut c, 2, 40, a), at_s + 3)
+}
+
+/// The owner's rule for a restore: senders lose nothing; only the dead
+/// group's own writes after S may be lost. A sender whose own lost window
+/// came after S, numbered again under an epoch the dead group
+/// acknowledged, has every entry the dead group did not acknowledge
+/// applied once by the restored group: also when it started another
+/// epoch since (the epoch the dead group acknowledged is no longer its
+/// current one), and when it lost nothing (nothing lands twice).
+#[test]
+fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
+    let cases = [(true, false), (true, true), (false, false), (false, true)];
+    let (got, want): (Vec<u64>, Vec<u64>) = cases.into_iter().map(|(lost, again)| lost_window_sender(lost, again)).unzip();
+    assert_eq!(got, want, "every credit group 1 did not acknowledge lands once on group 3 (lost, again: {cases:?})");
+}

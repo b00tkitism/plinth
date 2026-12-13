@@ -357,13 +357,13 @@ stream never meets a stream of the same name. A restored group restored
 again chains (G to G2 to G3): entries go to the last one, and each
 retarget renames G straight to it.
 
-One case is not exact: a sender that lost a sync window of its own (its
-entries numbered again under a new epoch) after S, whose new epoch G
-acknowledged before it died. G2's mark then counts entries of the old
-numbering, and that many of the sender's renumbered entries are taken as
-duplicates. It takes a power loss of the sender and the loss of G's
-machine; the sender's epoch list keeps only the epochs its destination has
-not acknowledged.
+A sender that lost a sync window of its own after S numbers its entries
+again under a new epoch, and G may have acknowledged some of them before
+it died. G2's mark at S then counts entries of the old numbering, and G2
+is at an epoch older than the one G acknowledged: it rebases to the mark G
+acknowledged, which the sender keeps as that epoch's base (the outbox,
+"Epochs"), so every entry G did not acknowledge applies once at G2. The
+entries G acknowledged after S are lost with G's writes after S.
 
 ## The units map and snapshots
 
@@ -520,16 +520,19 @@ for duplicates. So in periodic mode each new leader starts a source epoch (its
 term, `StreamEpoch::Start`) in front of the first batch raft takes from it,
 before anything it sequences. Each stream records its last sequence as the
 epoch's base (a stream made later starts at base 0) and keeps the bases of the
-epochs its destination has not acknowledged (at most 64). Frames carry the
+epochs its destination has not acknowledged (at most 64), behind the epoch it
+last acknowledged, with the acknowledged mark as that epoch's base. Frames carry the
 epoch and those bases; acknowledgements and resumes carry the destination's
 epoch, and the source takes only those of its current epoch. A destination
 takes entries of only the epoch its stream rebased into: a frame of an older
 one is dropped, and one of a newer one makes it propose `StreamEpoch::Rebase`
 first, which lowers the mark to the base of the first epoch after its own if
-the mark is above it, drops bounced entries above the new mark and asks the
-source to resume there. Without a loss the mark is never above the base, so
-nothing changes; after one, the renumbered entries apply once, and the lost
-ones applied before stay applied. Sync-on-commit mode starts no epochs.
+the mark is above it (with no epoch kept, to the source's recorded mark: the
+destination acknowledged the source's current epoch), drops bounced entries
+above the new mark and asks the source to resume there. Without a loss the
+mark is never above the base, so nothing changes; after one, the renumbered
+entries apply once, and the lost ones applied before stay applied.
+Sync-on-commit mode starts no epochs.
 
 A destination can lose its window too, after the source recorded its
 acknowledgement and dropped the entries. Its mark is then below the
@@ -539,6 +542,16 @@ It proposes `StreamEpoch::Raise` to that mark before taking anything, then
 asks the source to resume there. The entries up to the source's mark were
 applied in the lost window and went with it (the source cannot send them
 again); entries the source had not yet dropped are sent again and apply once.
+
+A destination that lost a window may also be back at an epoch older than
+the one it acknowledged, its mark counting the old numbering. It then
+rebases to the acknowledged mark, kept as that epoch's base (or carried as
+the recorded mark while that epoch is the source's current one), and
+raises to the recorded mark. That is exact: the destination's mark only
+ever went down to bases after its old epoch, so the acknowledged mark is at
+least the old mark or the point where the old and the new numbering part;
+entries above it are new to the destination, and the source holds every
+one it did not drop. A restored group is such a destination (below).
 
 **Bounces.** A destination consumes a sequence without applying it when the
 key is not served there, its unit is frozen, or the entry was prepared while

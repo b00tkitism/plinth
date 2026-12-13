@@ -279,14 +279,23 @@ impl<I: Item> Outbox<I> {
     /// Start source epoch `epoch` (`StreamEpoch::Start`): each stream
     /// records its last sequence as the epoch's base, for destinations
     /// that have not acknowledged an epoch since (at most `EPOCHS_MAX`
-    /// kept). An epoch not above ours changes nothing. O(streams), once per
-    /// leader.
+    /// kept). A stream whose destination acknowledged the epoch ending
+    /// first records that epoch with the acknowledged mark as its base: a
+    /// destination that is back at an older epoch (it lost a window, or
+    /// it is a restored group) then rebases to the mark, not to a later
+    /// base its old numbering may be above (`docs/DESIGN.md`, "Stream
+    /// handover"). An epoch not above ours changes nothing. O(streams),
+    /// once per leader.
     pub(crate) fn start_epoch(&mut self, epoch: u64) {
-        if epoch <= self.streams.epoch {
+        let old = self.streams.epoch;
+        if epoch <= old {
             return;
         }
         self.streams.epoch = epoch;
         for out in self.streams.out.values_mut() {
+            if out.epochs.is_empty() && old > 0 {
+                out.epochs.push((old, out.applied));
+            }
             if out.epochs.len() == EPOCHS_MAX {
                 out.epochs.remove(0);
             }
@@ -472,5 +481,36 @@ mod tests {
         let mut fresh = Outbox::<Note>::new(me);
         fresh.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(9), &mut new);
         assert!(fresh.streams.out[&key].epochs.is_empty());
+    }
+
+    /// A stream whose destination acknowledged the epoch ending keeps that
+    /// epoch, with the acknowledged mark as its base, in front of the new
+    /// one: a destination back at an older epoch rebases to the mark. One
+    /// still behind keeps its list as it was; before any epoch (epoch 0)
+    /// nothing is kept.
+    #[test]
+    fn a_new_epoch_keeps_the_acknowledged_one_with_its_mark() {
+        let me = (DcId(1), GroupId(1));
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let mut o = Outbox::<Note>::new(me);
+        let mut new = Vec::new();
+        for n in 1..=4 {
+            o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(n), &mut new);
+        }
+        let key = new[0].0;
+        o.ack(key, 0, StreamSeq(1), &[], |_| None).unwrap();
+        o.start_epoch(3);
+        assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(4))], "epoch 0 is not kept");
+        o.ack(key, 3, StreamSeq(2), &[], |_| None).unwrap();
+        assert!(o.streams.out[&key].epochs.is_empty());
+        o.start_epoch(5);
+        assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(2)), (5, StreamSeq(4))]);
+        // Not acknowledged since: the list only grows.
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(5), &mut new);
+        o.start_epoch(6);
+        assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(2)), (5, StreamSeq(4)), (6, StreamSeq(5))]);
+        let mut out = Vec::new();
+        o.streams.encode::<Notes>(me, &mut out);
+        assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams, "a valid list");
     }
 }

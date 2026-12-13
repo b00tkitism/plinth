@@ -240,7 +240,9 @@ pub struct OutStream<I> {
     /// order, each with `last` when it began (its base): every frame
     /// carries them, so a destination still at an older epoch rebases to
     /// the first base after it. Emptied by an acknowledgement of the
-    /// current epoch; at most `EPOCHS_MAX` (the oldest go first).
+    /// current epoch; the next epoch then keeps that one first, with the
+    /// acknowledged mark as its base (`Outbox::start_epoch`). At most
+    /// `EPOCHS_MAX` (the oldest go first).
     pub epochs: Vec<(u64, StreamSeq)>,
 }
 
