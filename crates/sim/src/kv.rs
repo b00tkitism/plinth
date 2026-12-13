@@ -431,9 +431,11 @@ mod tests {
         (violations > 0 || !r.violations.is_empty() || loads == 0).then(|| format!("seed {seed} {name}: cache violations {violations}, loads {loads}, checker {:?}", r.violations))
     }
 
-    /// Seed 21 of the sweep: a timer reads several units out of RAM; each
-    /// one left again while it waited for the next, and the timer never
-    /// ran (no final read). The units a waiting step reads stay in RAM.
+    /// Seed 21 of the sweep (probe mode, every path at once; each path
+    /// alone passed): keys never got their final read, after 10.6M unit
+    /// loads. A step waiting for several units out of RAM saw the ones
+    /// back first leave again before the rest came. The units a waiting
+    /// step reads now stay in RAM.
     #[test]
     fn evict_stress_seed_21_steps_on_several_units_run() {
         use plinth_kvtest::{KvProbe, ALL, COLD, CONT, DUE};
