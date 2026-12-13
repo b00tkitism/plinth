@@ -33,6 +33,7 @@ pub mod link;
 pub mod mover;
 pub mod planner;
 pub mod proto;
+pub mod restore;
 pub mod store;
 /// Internals for the tests of engine crates (feature `testkit`): not a
 /// stable API.

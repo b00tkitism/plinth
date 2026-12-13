@@ -223,6 +223,9 @@ pub struct PlannerConfig {
     /// Voters of each group it creates: the engines' `voters`, 1 or 3
     /// (default). The engines refuse a group of another size.
     pub voters: Voters,
+    /// With `voters = 1`: restore a group on another engine once its voter's
+    /// helper has been missing from etcd this long. 0 = never.
+    pub restore_after_ms: u64,
 }
 
 impl Default for PlannerConfig {
@@ -241,6 +244,7 @@ impl Default for PlannerConfig {
             step_timeout_ms: 60_000,
             max_group_state_mib: 512,
             voters: Voters::THREE,
+            restore_after_ms: 30_000,
         }
     }
 }
