@@ -293,10 +293,13 @@ fn a_merged_base_told_while_the_leader_loads_is_adopted_once_it_serves() {
     run::<KvIndexed>();
 }
 
+/// An admin step's answer to the helper of node `.0`.
+type AdminAnswer = (usize, Admin, Result<(), AdminError>);
+
 /// Plays S3 and the helpers for a move: stores uploaded exports (each
 /// verified), serves fetches of them; returns the admin answers and the
 /// exports stored, by node.
-fn serve_move<E: KvEngine>(w: &mut World<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> (Vec<(usize, Admin, Result<(), AdminError>)>, Vec<ObjectRef>) {
+fn serve_move<E: KvEngine>(w: &mut World<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> (Vec<AdminAnswer>, Vec<ObjectRef>) {
     let (mut done, mut exports) = (Vec::new(), Vec::new());
     for (i, h) in helpers.iter().enumerate() {
         for f in w.take_frames(*h) {
@@ -375,4 +378,54 @@ fn an_import_past_the_units_budget_aborts_the_move() {
     }
     both::<KvCache>();
     both::<KvIndexed>();
+}
+
+/// Units changed since the last snapshot fill the RAM budget (they
+/// cannot leave): a client's miss is refused early (`units_full`) while a
+/// hit passes; once a snapshot makes them clean, the miss is served.
+#[test]
+fn a_client_miss_is_refused_while_changed_units_fill_the_budget() {
+    fn run<E: KvEngine>() {
+        let (mut w, helpers, l, client) = written::<E>(2);
+        // (Activations take the helper's frames: before the first
+        // snapshot, so its upload is still there to verify.)
+        let mut active = vec![key(1).vshard(), key(2).vshard()];
+        for id in 3..=10 {
+            if !active.contains(&key(id).vshard()) {
+                activate(&mut w, helpers[l], key(id));
+                active.push(key(id).vshard());
+            }
+        }
+        all_out(&mut w, l, 2);
+        let budget = w.nodes[l].leader_state(GROUP).map(|st| st.sh.units.need(&[bkey(key(1))])).expect("leader");
+        assert!(w.nodes[l].set_units_budget(GROUP, budget));
+        // New keys: no miss, changed, in RAM past the budget.
+        for id in 3..=10 {
+            let put = KvRequest::Put { key: key(id), value: id, if_version: None };
+            assert!(matches!(ask(&mut w, client, id, put), KvReply::Done { .. }));
+        }
+        let over = w.nodes[l].leader_state(GROUP).is_some_and(|st| st.sh.units.over_budget());
+        assert!(over, "the changed units fill the budget");
+        let r = ask(&mut w, client, 20, KvRequest::Get { key: key(1) });
+        assert!(units_full(&r), "a miss: {r:?}");
+        let r = ask(&mut w, client, 21, KvRequest::Get { key: key(3) });
+        assert!(matches!(r, KvReply::Value { .. }), "a hit: {r:?}");
+        // A snapshot makes them clean; they leave and the miss is served.
+        let mut id = 30;
+        let mut served = false;
+        assert!(w.run_until(10_000, |w| {
+            serve(w, l, helpers[l], true, &BTreeMap::new(), l);
+            let fits = w.nodes[l].leader_state(GROUP).is_some_and(|st| !st.sh.units.over_budget());
+            if fits && !served {
+                id += 1;
+                w.send_test(client, &to_bytes(&ClientFrame::<KvRequest, KvReply, ()>::Request { id, request: KvRequest::Get { key: key(1) } }));
+                served = true;
+            }
+            fits && served
+        }), "the changed units never left: {:?}", w.nodes[l].leader_state(GROUP).map(|st| (st.sh.units.cache_bytes(), st.sh.units.cache_counts(), st.sh.units.cache_floor(), st.applied())));
+        let r = replies(&mut w, client, &[id]).remove(0);
+        assert!(matches!(r, KvReply::Value { value: 1, .. }), "served: {r:?}");
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
 }

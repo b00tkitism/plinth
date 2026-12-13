@@ -23,8 +23,9 @@ pub(crate) enum Refusal {
     RaftDropped,
     /// Too many reads queued.
     ReadQueue,
-    /// A RAM cache's units (`Unit::EVICT`): the steps waiting for units
-    /// hold the RAM budget (`units_ram_mib`).
+    /// A RAM cache's units (`Unit::EVICT`): a client's miss would not fit
+    /// the RAM budget (`units_ram_mib`) beside the steps waiting for units,
+    /// or units changed since the last snapshot fill it.
     UnitsFull,
     /// A disk read failed.
     ReadFailed,

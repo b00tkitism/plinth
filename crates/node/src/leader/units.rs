@@ -7,8 +7,9 @@
 //! units it reads are pinned while it waits (`Pinned`): the ones back
 //! first stay in RAM, and it runs again once all are in. A client's step
 //! that would pin past the RAM budget is refused early; admitted work
-//! (apply, steps under way, jobs) pins past it. With the cache off
-//! nothing here runs.
+//! (apply, steps under way, jobs) pins past it. While the units in RAM
+//! are past the budget with only changed ones left, a client's miss is
+//! refused too (hits pass). With the cache off nothing here runs.
 
 use super::*;
 use crate::fds::DiskReads;
@@ -100,7 +101,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         keys.sort_unstable();
         keys.dedup();
-        if who == Asker::Client && !units.pin_fits(units.need(keys)) {
+        if who == Asker::Client && !self.miss_fits(keys) {
             return Missing::Refused(Refusal::UnitsFull);
         }
         for &k in keys.iter() {
@@ -111,6 +112,19 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         Missing::Wait(self.pin(keys))
+    }
+
+    /// True if a client's new miss on `keys` may wait for its units: they
+    /// fit the RAM budget beside the waiting steps' units, and the units
+    /// in RAM are within it once the clean ones left (else only changed
+    /// units are left, and nothing makes room before a snapshot). O(keys),
+    /// plus one bounded eviction pass while over the budget.
+    fn miss_fits(&mut self, keys: &[BKey]) -> bool {
+        if self.state.sh.units.over_budget() {
+            self.evict_some();
+        }
+        let units = &self.state.sh.units;
+        !units.over_budget() && units.pin_fits(units.need(keys))
     }
 
     /// Pin `keys` (each once) for a step that waits for some of them.
