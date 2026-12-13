@@ -421,13 +421,13 @@ mod tests {
     }
 
     /// Under a heavier workload a lone voter's power loss in periodic-sync
-    /// mode does lose its last sync window (seeds 5 and 7, found in a
-    /// 150-seed sweep: 30 such seeds, none unallowed), and the run passes
+    /// mode does lose its last sync window (seeds 124 and 129, found in a
+    /// 150-seed sweep: 6 such seeds, none unallowed), and the run passes
     /// only through the lone-voter rule. The same seeds with sync on commit
     /// lose nothing.
     #[test]
     fn a_lone_voters_power_loss_loses_only_its_sync_window() {
-        for seed in [5, 7] {
+        for seed in [124, 129] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);

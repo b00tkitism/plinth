@@ -199,15 +199,14 @@ What can be lost, and to what:
 | | `sync_on_commit = true` | `sync_on_commit = false` |
 |---|---|---|
 | Process crash | nothing | nothing (it is in the page cache) |
-| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk), and on each outbox stream the next items, below; counted in `tail_unguarded` |
+| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk); counted in `tail_unguarded` |
 | Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) | the same |
 
 A lost sync window loses whatever its entries did, core commands included.
-Outbox items they sent may already be applied at their destinations. The
-group then numbers its next items on those streams again from where its log
-ends, and each destination takes as many of them as duplicates
-(acknowledged, never applied) as it had applied past that point: items of
-writes acknowledged after the reboot can be lost that way too.
+Outbox items they sent may already be applied at their destinations, and
+stay applied. The group numbers its next items on those streams again from
+where its log ends, under a new stream epoch, so each destination rebases
+and applies them once (the outbox, "Epochs").
 
 ### Restore
 

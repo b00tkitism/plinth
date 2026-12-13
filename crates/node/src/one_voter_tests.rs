@@ -598,7 +598,7 @@ fn deliver(c: &mut Lone, at: usize, seq: u64) {
     c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(9) }));
     let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(9), dst_dc: DcId(1), dst_group: G1 };
     let entry = StreamEntry { seq: StreamSeq(seq), key: key(42), item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
-    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), entries: vec![entry] }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry] }));
     c.w.run_until(300, |_| false);
 }
 
