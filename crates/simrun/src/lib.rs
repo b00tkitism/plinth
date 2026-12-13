@@ -2,14 +2,15 @@
 //! test engine (`plinth-kvtest`) through `plinth_node::Node`, with faults,
 //! moves, member changes and every checker on. One line per seed; any
 //! failing seed makes the exit status non-zero. Every random choice comes
-//! from the seed, so the same flags print the same output.
+//! from the seed, so the same flags print the same output. A panic aborts
+//! the process (the release profile aborts on panic): the seed after the
+//! last line printed is the one that panicked.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use clap::Parser;
 use plinth_kvtest::{KvReply, KvRequest};
@@ -157,30 +158,6 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
     }
 }
 
-/// What one seed came to.
-pub enum Outcome {
-    /// The run ended and was checked.
-    Ran(Box<RunResult<KvRecord, KvFinal>>),
-    /// The run panicked, with this message.
-    Panicked(String),
-}
-
-/// Run one seed; a panic is caught and becomes the outcome.
-pub fn run_seed(cfg: SimConfig) -> Outcome {
-    caught(|| plinth_sim::kv::run(cfg))
-}
-
-/// The outcome of `run`, a panic caught.
-fn caught(run: impl FnOnce() -> RunResult<KvRecord, KvFinal>) -> Outcome {
-    match catch_unwind(AssertUnwindSafe(run)) {
-        Ok(r) => Outcome::Ran(Box::new(r)),
-        Err(e) => {
-            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
-            Outcome::Panicked(msg.unwrap_or_else(|| "panic without a message".into()))
-        }
-    }
-}
-
 /// The `sync_on_commit` the run drew, from its first note.
 fn sync_of(notes: &[String]) -> &str {
     let drawn = notes.iter().find_map(|n| n.split_once("config: sync_on_commit=").and_then(|(_, rest)| rest.split(' ').next()));
@@ -191,15 +168,8 @@ fn sync_of(notes: &[String]) -> &str {
     }
 }
 
-/// Print `outcome` of `seed`; true when it passed.
-pub fn report(seed: u64, outcome: &Outcome, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
-    let r = match outcome {
-        Outcome::Ran(r) => r,
-        Outcome::Panicked(msg) => {
-            writeln!(out, "seed {seed}: FAILED (panic) {msg}")?;
-            return Ok(false);
-        }
-    };
+/// Print the result `r` of `seed`; true when it passed.
+pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
     let h = &r.history;
     if trace {
         for n in &h.notes {
@@ -246,8 +216,8 @@ pub fn report(seed: u64, outcome: &Outcome, trace: bool, out: &mut impl Write) -
 pub fn sweep(args: &Args, out: &mut impl Write) -> std::io::Result<Vec<u64>> {
     let mut failed = Vec::new();
     for seed in args.seed..args.seed.saturating_add(args.count) {
-        let outcome = run_seed(config(args, seed));
-        if !report(seed, &outcome, args.trace, out)? {
+        let r = plinth_sim::kv::run(config(args, seed));
+        if !report(seed, &r, args.trace, out)? {
             failed.push(seed);
             if args.stop {
                 break;
@@ -334,24 +304,38 @@ mod tests {
             files: Default::default(),
         };
         let mut out = Vec::new();
-        assert!(!report(9, &Outcome::Ran(Box::new(r)), false, &mut out).expect("written"));
+        assert!(!report(9, &r, false, &mut out).expect("written"));
         let text = String::from_utf8(out).expect("utf8");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "seed 9: FAILED (periodic, 1 violations)");
         assert_eq!(lines[1], "  k1: acked put at version 2 lost (final 1)");
         assert_eq!(lines[2], "  note: t=0ms config: sync_on_commit=false memory_mib=1024");
         assert_eq!(lines[3], "  note: t=5ms crash 1");
-        let mut out = Vec::new();
-        assert!(!report(4, &Outcome::Panicked("boom".into()), false, &mut out).expect("written"));
-        assert_eq!(String::from_utf8(out).expect("utf8"), "seed 4: FAILED (panic) boom\n");
     }
 
+    /// Runs cut off before their final reads fail: exit status 1, the
+    /// failing seeds in the summary, and `--stop` ends at the first.
     #[test]
-    fn a_panicking_run_is_caught() {
-        let fixed = caught(|| panic!("fixed message"));
-        assert!(matches!(&fixed, Outcome::Panicked(m) if m == "fixed message"));
-        let formatted = caught(|| panic!("seed {}", 3));
-        assert!(matches!(&formatted, Outcome::Panicked(m) if m == "seed 3"));
+    fn failing_seeds_exit_1_and_stop_ends_the_sweep() {
+        let sweep = |stop: bool| {
+            let mut argv = vec!["plinth-sim", "--count", "2", "--max-events", "2000"];
+            if stop {
+                argv.push("--stop");
+            }
+            let mut out = Vec::new();
+            let status = cli(argv, &mut out);
+            (status, String::from_utf8(out).expect("utf8"))
+        };
+        let (status, text) = sweep(false);
+        assert_eq!(status, 1, "{text}");
+        assert!(text.lines().any(|l| l.starts_with("seed 1: FAILED (")), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("seed 2: FAILED (")), "{text}");
+        assert!(text.lines().any(|l| l.ends_with(": no final read")), "{text}");
+        assert!(text.contains("2 of 2 seeds failed: [1, 2]\nreplay one with --seed N --count 1 --trace"), "{text}");
+        let (status, text) = sweep(true);
+        assert_eq!(status, 1, "{text}");
+        assert!(!text.contains("seed 2:"), "{text}");
+        assert!(text.contains("1 of 2 seeds failed: [1]"), "{text}");
     }
 
     /// Two real seeds through the command: one ok line each, the summary,

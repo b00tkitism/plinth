@@ -17,7 +17,7 @@
 //! recorded [`history::History`]: the harness's own checkers and the
 //! engine's (`SimEngine::check`). An engine brings its workload, checkers
 //! and command; the harness's own tests run the test-only kv engine
-//! (`plinth-kvtest`), which the `kv` feature exposes as [`kv`] for the
+//! (`plinth-kvtest`), which the `kv` feature exposes as `kv` for the
 //! seed runner (the `plinth-sim` binary of crates/simrun).
 
 #![forbid(unsafe_code)]
