@@ -1660,7 +1660,13 @@ pub struct Keeper {
     floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
     /// Files created, replaced or removed since the last `take_changed`.
     changed: Vec<String>,
+    /// True if this node leads a group now (the newest status, read live;
+    /// `None`: only the pass's statuses count).
+    leads: Option<Leads>,
 }
+
+/// Reads the newest status: true if this node leads the group.
+pub type Leads = Arc<dyn Fn(GroupId) -> bool + Send + Sync>;
 
 /// A keeper's block listing cursor of one group. Listing restarts at the
 /// cursor's gen, not after the last name: two files can share a gen (an
@@ -1696,7 +1702,14 @@ impl BlockCursor {
 impl Keeper {
     /// A keeper with no cursors; `window` is the archive window.
     pub fn new(window: Duration) -> Self {
-        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new() }
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), leads: None }
+    }
+
+    /// Check the newest status with `leads` before removing a group's
+    /// snapshot files.
+    pub fn with_leads(mut self, leads: Leads) -> Self {
+        self.leads = Some(leads);
+        self
     }
 
     /// Relative paths of the files the passes since the last call created,
@@ -1765,9 +1778,17 @@ impl Keeper {
             n += 1;
             self.changed.push(rel);
             floor = index;
-            // The new base replaces older local snapshot files.
-            if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index, None)) {
-                self.changed.extend(removed);
+            // The new base replaces older local snapshot files, but not the
+            // chain this pass began with (from `start`): a node made leader
+            // meanwhile (its status says so only up to a status interval
+            // later) restored from it, and a RAM cache reads its units
+            // there. `prune_snapshots` removes that chain later. None at all
+            // if the newest status says this node leads the group now.
+            let led = self.leads.as_ref().is_some_and(|leads| leads(group));
+            if !led {
+                if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index, start)) {
+                    self.changed.extend(removed);
+                }
             }
         }
         for (dc, last) in listed {
@@ -2805,11 +2826,76 @@ mod tests {
         assert_eq!(k.take_changed(), vec![lp(Kind::Snap, 15)]);
         s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
         assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
-        // The new base, then the files it superseded (removed).
-        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 14), lp(Kind::Base, 10), lp(Kind::Snap, 12), lp(Kind::Snap, 14)]);
+        // The new base; the chain the pass began with (base 10 on) stays
+        // (`a_new_base_keeps_the_chain_the_pass_began_with`).
+        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 14)]);
         let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
-        assert_eq!(bases, vec![LogIndex(14)]);
-        assert_eq!(deltas, vec![LogIndex(15)]);
+        assert_eq!(bases, vec![LogIndex(10), LogIndex(14)]);
+        assert_eq!(deltas, vec![LogIndex(12), LogIndex(14), LogIndex(15)]);
+        // The next newer base removes what is below base 14's chain.
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(16)), b"b16".to_vec());
+        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![lp(Kind::Base, 16), lp(Kind::Base, 10), lp(Kind::Snap, 12)]);
+    }
+
+    /// Local chain of group 1: base 10, deltas 12 and 14; S3 has base 14.
+    async fn chain_and_newer_base(name: &str) -> (Dir, String, MemStore) {
+        let (d, data) = data(name).await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(10)), b"b10".to_vec());
+        for i in [12, 14] {
+            s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
+        }
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(3));
+        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
+        (d, data, s)
+    }
+
+    /// A node made leader during a keeper pass (its status says so only
+    /// later) restored from the local chain the pass began with: a newer
+    /// base downloaded meanwhile removes none of that chain, so a RAM
+    /// cache's unit reads still find their files. `prune_snapshots` removes
+    /// it once the log is trimmed past the new base.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_base_keeps_the_chain_the_pass_began_with() {
+        let (_d, data, s) = chain_and_newer_base("keepchain").await;
+        let g = GroupId(1);
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(14))], "nothing removed");
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(10), LogIndex(14)]);
+        assert_eq!(deltas, vec![LogIndex(12), LogIndex(14)]);
+        // (Delta 14 stays until a newer chain start: a restore of base 10
+        // reads it.)
+        let removed = prune_snapshots(&data, g, LogIndex(15), None).unwrap();
+        assert_eq!(removed, vec![local_path(g, Kind::Snap, LogIndex(12)), local_path(g, Kind::Base, LogIndex(10))]);
+        let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!((bases, deltas), (vec![LogIndex(14)], vec![LogIndex(14)]));
+    }
+
+    /// The newest status, read just before removing, says this node leads
+    /// the group now: no snapshot file of it is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_removes_no_snapshot_file_of_a_group_led_now() {
+        let (_d, data, s) = chain_and_newer_base("ledsince").await;
+        // A file below the chain's start, which a pass of a group not led
+        // removes.
+        put(&data, "snap/1/00000000000000000003.base", b"b3");
+        let led = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let now = led.clone();
+        let mut k = Keeper::new(HOUR).with_leads(Arc::new(move |g| g == GroupId(1) && now.load(std::sync::atomic::Ordering::Relaxed)));
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(3), LogIndex(10), LogIndex(14)], "led now: nothing removed");
+        // Not led: the next newer base removes what is below the chain.
+        led.store(false, std::sync::atomic::Ordering::Relaxed);
+        s.insert(&object_key(DcId(1), GroupId(1), Kind::Base, LogIndex(16)), b"b16".to_vec());
+        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(bases, vec![LogIndex(14), LogIndex(16)], "not led: below the chain's start (14) removed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

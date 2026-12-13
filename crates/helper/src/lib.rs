@@ -63,7 +63,7 @@ use crate::core::{Action, Core, CoreEvent};
 use crate::jobs::Backoff;
 use crate::store::{ObjectStore, S3Store};
 use plinth_directory::keys::{node_key, EtcdKeys};
-use plinth_core::control::{GroupStatus, ToEngine};
+use plinth_core::control::{GroupStatus, Role, ToEngine};
 use plinth_core::engine::EngineFiles;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -217,7 +217,10 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let keeper_events = events.clone();
     let keeper_window = Duration::from_millis(cfg.warm_window_ms);
     tokio::spawn(async move {
-        let mut keeper = jobs::Keeper::new(keeper_window);
+        // Read live just before a removal: the pass's list may be older.
+        let live = statuses.clone();
+        let leads: jobs::Leads = Arc::new(move |g| live.borrow().iter().any(|s| s.group == g && s.role == Role::Leader));
+        let mut keeper = jobs::Keeper::new(keeper_window).with_leads(leads);
         loop {
             tokio::time::sleep(every).await;
             let list = statuses.borrow().clone();
