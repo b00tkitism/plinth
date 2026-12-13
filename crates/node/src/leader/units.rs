@@ -3,10 +3,12 @@
 //! prepare or query, a delivery's prepare, a batch's apply), the whole
 //! snapshot's merge reads its files, and units over the RAM budget leave.
 //!
-//! A step whose units are out of RAM waits for the first of them; when it
-//! is back the step runs again (its other units were asked for at the
-//! same time, so it rarely waits twice). With the cache off nothing here
-//! runs.
+//! A step whose units are out of RAM asks for all of them and waits. The
+//! units it reads are pinned while it waits (`Pinned`): the ones back
+//! first stay in RAM, and it runs again once all are in. A client's step
+//! that would pin past the RAM budget is refused early; admitted work
+//! (apply, steps under way, jobs) pins past it. With the cache off
+//! nothing here runs.
 
 use super::*;
 use crate::fds::DiskReads;
@@ -17,6 +19,21 @@ use plinth_state::store::{bkey, BKey, Loaded as UnitLoaded, Unit};
 
 /// Units the CLOCK hand looks at per apply slice or tick.
 const EVICT_STEPS: usize = 256;
+
+/// The units a waiting step reads, kept in RAM until it runs again or is
+/// dropped (`Units::pin`): each key once.
+pub(super) struct Pinned {
+    keys: Vec<BKey>,
+    /// The bytes it holds against the budget.
+    bytes: usize,
+}
+
+impl Pinned {
+    /// True if the step reads `k`.
+    fn has(&self, k: BKey) -> bool {
+        self.keys.contains(&k)
+    }
+}
 
 /// A request waiting for a unit to be read back.
 pub(super) enum UnitWaiter<E: NodeEngine> {
@@ -32,18 +49,20 @@ pub(super) enum UnitWaiter<E: NodeEngine> {
 pub(super) enum Missing {
     /// None: the step runs now.
     None,
-    /// This one first (all are asked for).
-    Wait(BKey),
-    /// A client request the disk reads queue refused.
-    Refused,
+    /// Some: all are asked for, and the step's units are pinned.
+    Wait(Pinned),
+    /// A client request refused: the disk reads queue is full
+    /// (`Refusal::ReadQueue`), or its units would pin past the RAM budget
+    /// (`Refusal::UnitsFull`).
+    Refused(Refusal),
 }
 
 impl Missing {
-    /// The unit to wait for (an admitted read is never refused).
-    fn first(self) -> Option<BKey> {
+    /// The units to wait for (admitted work is never refused).
+    fn wait(self) -> Option<Pinned> {
         match self {
-            Missing::Wait(k) => Some(k),
-            Missing::None | Missing::Refused => None,
+            Missing::Wait(p) => Some(p),
+            Missing::None | Missing::Refused(_) => None,
         }
     }
 }
@@ -65,18 +84,58 @@ impl<E: NodeEngine> Leader<E> {
         <E::Unit as Unit>::EVICT != Evict::Off
     }
 
-    /// Ask for every unit of `keys` out of RAM (`who` asks).
-    fn ask_units(&mut self, keys: &[BKey], who: Asker, disk: &mut DiskReads, sink: &mut Sink<E>) -> Missing {
-        let mut first = None;
-        for &k in keys {
-            if let Locate::Read(r) = self.state.sh.units.locate(k) {
+    /// Ask for every unit of `keys` out of RAM (`who` asks) and pin all of
+    /// `keys` if any is out. A step whose units are all in RAM costs one
+    /// look per key and no allocation.
+    fn ask_units(&mut self, keys: &mut Vec<BKey>, who: Asker, disk: &mut DiskReads, sink: &mut Sink<E>) -> Missing {
+        let units = &mut self.state.sh.units;
+        // Every key is looked at: `locate` also sets the CLOCK bit of each
+        // unit in RAM.
+        let mut out = false;
+        for &k in keys.iter() {
+            out |= matches!(units.locate(k), Locate::Read(_));
+        }
+        if !out {
+            return Missing::None;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if who == Asker::Client && !units.pin_fits(units.need(keys)) {
+            return Missing::Refused(Refusal::UnitsFull);
+        }
+        for &k in keys.iter() {
+            if let Some(r) = self.state.sh.units.read_of(k) {
                 if !self.loads.unit(k, r, who, disk, sink) {
-                    return Missing::Refused;
+                    return Missing::Refused(Refusal::ReadQueue);
                 }
-                first.get_or_insert(k);
             }
         }
-        first.map_or(Missing::None, Missing::Wait)
+        Missing::Wait(self.pin(keys))
+    }
+
+    /// Pin `keys` (each once) for a step that waits for some of them.
+    fn pin(&mut self, keys: &[BKey]) -> Pinned {
+        let bytes = self.state.sh.units.pin(keys);
+        Pinned { keys: keys.to_vec(), bytes }
+    }
+
+    /// The step that pinned `p` runs again or is dropped.
+    fn unpin(&mut self, p: Pinned) {
+        self.state.sh.units.unpin(&p.keys, p.bytes);
+    }
+
+    /// True if every unit of `p` is in RAM. A pinned unit stays, so one
+    /// still out is being read; it is asked for again all the same (a
+    /// no-op then), so a step never waits for a read nobody started.
+    fn all_in(&mut self, p: &Pinned, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
+        let mut all = true;
+        for &k in &p.keys {
+            if let Some(r) = self.state.sh.units.read_of(k) {
+                self.loads.unit(k, r, Asker::Admitted, disk, sink);
+                all = false;
+            }
+        }
+        all
     }
 
     /// Ask for every unit `touch` names out of RAM (`who` asks).
@@ -84,7 +143,7 @@ impl<E: NodeEngine> Leader<E> {
         let mut keys = std::mem::take(&mut self.touch_buf);
         keys.clear();
         touch(&self.state, &mut |k| keys.push(bkey(k)));
-        let missing = self.ask_units(&keys, who, disk, sink);
+        let missing = self.ask_units(&mut keys, who, disk, sink);
         self.touch_buf = keys;
         missing
     }
@@ -95,42 +154,46 @@ impl<E: NodeEngine> Leader<E> {
         self.ask_touched(|_, f| E::request_touches(req, f), Asker::Client, disk, sink)
     }
 
-    /// The first unit the continuation `cont` reads that is out of RAM
-    /// (all are asked for).
-    pub(super) fn cont_units(&mut self, cont: &Continuation<E>, disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<BKey> {
-        self.ask_touched(|_, f| E::cont_touches(&cont.inner, f), Asker::Admitted, disk, sink).first()
+    /// The units the continuation `cont` reads, pinned, if some are out of
+    /// RAM (all are asked for).
+    pub(super) fn cont_units(&mut self, cont: &Continuation<E>, disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<Pinned> {
+        self.ask_touched(|_, f| E::cont_touches(&cont.inner, f), Asker::Admitted, disk, sink).wait()
     }
 
     /// True if `due(pace, nth, now)` reads a unit out of RAM: the job
-    /// waits for it (all are asked for) and runs again once it is in.
+    /// waits for its units (all are asked for and pinned) and runs again
+    /// once they are in.
     pub(super) fn due_wait(&mut self, pace: Pace, nth: usize, now: LogTime, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
         let job = if pace == Pace::Tick { Job::Timers } else { Job::Repairs };
-        let first = self.ask_touched(|st, f| E::due_touches(st, pace, nth, now, f), Asker::Admitted, disk, sink).first();
-        first.inspect(|k| self.wait_job(*k, job)).is_some()
+        let wait = self.ask_touched(|st, f| E::due_touches(st, pace, nth, now, f), Asker::Admitted, disk, sink).wait();
+        wait.map(|p| self.wait_job(p, job)).is_some()
     }
 
-    /// `job` waits for unit `k` (once).
-    fn wait_job(&mut self, k: BKey, job: Job) {
-        if !self.job_waits.contains(&(k, job)) {
-            self.job_waits.push((k, job));
+    /// `job` waits for the units of `p`: once, so a job waiting already
+    /// gives up its older pins.
+    fn wait_job(&mut self, p: Pinned, job: Job) {
+        if let Some(at) = self.job_waits.iter().position(|(_, j)| *j == job) {
+            let (old, _) = self.job_waits.swap_remove(at);
+            self.unpin(old);
         }
+        self.job_waits.push((p, job));
     }
 
     /// True if `cold_jobs_due(now)` reads a unit out of RAM (as `due_wait`).
     pub(super) fn cold_wait(&mut self, now: LogTime, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
-        let first = self.ask_touched(|st, f| E::cold_touches(st, MERGE_JOB_KEYS, now, f), Asker::Admitted, disk, sink).first();
-        first.inspect(|k| self.wait_job(*k, Job::ColdJobs)).is_some()
+        let wait = self.ask_touched(|st, f| E::cold_touches(st, MERGE_JOB_KEYS, now, f), Asker::Admitted, disk, sink).wait();
+        wait.map(|p| self.wait_job(p, Job::ColdJobs)).is_some()
     }
 
-    /// The first unit applying `cmds` touches that is out of RAM (all are
-    /// asked for).
-    pub(super) fn batch_units(&mut self, cmds: &[E::Cmd], disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<BKey> {
+    /// The units applying `cmds` touches, pinned, if some are out of RAM
+    /// (all are asked for).
+    pub(super) fn batch_units(&mut self, cmds: &[E::Cmd], disk: &mut DiskReads, sink: &mut Sink<E>) -> Option<Pinned> {
         let mut keys = std::mem::take(&mut self.touch_buf);
         keys.clear();
         self.state.touches(cmds, |k| keys.push(k));
-        let first = self.ask_units(&keys, Asker::Admitted, disk, sink).first();
+        let wait = self.ask_units(&mut keys, Asker::Admitted, disk, sink).wait();
         self.touch_buf = keys;
-        first
+        wait
     }
 
     /// True if every unit of `unit` is in RAM; else asks for the rest.
@@ -175,9 +238,10 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Client request `c` read a unit out of RAM and the disk reads queue
-    /// is full: refused early, as a full query queue refuses it.
-    pub(super) fn units_refused(&mut self, c: ClientRef, sink: &mut Sink<E>) {
-        self.stats.refused.add(Refusal::ReadQueue);
+    /// is full, or its units would pin past the RAM budget (`why`):
+    /// refused early, as a full query queue refuses it.
+    pub(super) fn units_refused(&mut self, c: ClientRef, why: Refusal, sink: &mut Sink<E>) {
+        self.stats.refused.add(why);
         sink.replies.push((c, error_reply::<E>(admission::retry(READ_QUEUE_WAIT_MS))));
     }
 
@@ -281,35 +345,38 @@ impl<E: NodeEngine> Leader<E> {
         true
     }
 
-    /// Unit `k` is in RAM: the steps that waited for it run again.
+    /// Unit `k` is in RAM: the steps that waited for it run again once
+    /// all their units are in (each unpinned first; one that still misses
+    /// a unit then waits and pins again).
     fn unit_in(&mut self, k: BKey, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.move_loads_in(k.0, raw, env, sink);
-        if self.apply_wait == Some(k) {
-            self.apply_wait = None;
-            self.apply(raw, self.apply_limit, env, sink);
+        if let Some(p) = self.apply_wait.take() {
+            if p.has(k) && self.all_in(&p, env.disk, sink) {
+                self.unpin(p);
+                self.apply(raw, self.apply_limit, env, sink);
+            } else {
+                self.apply_wait = Some(p);
+            }
         }
-        for (key, w) in std::mem::take(&mut self.unit_waiters) {
-            if key != k {
-                self.unit_waiters.push((key, w));
+        for (p, w) in std::mem::take(&mut self.unit_waiters) {
+            if !p.has(k) || !self.all_in(&p, env.disk, sink) {
+                self.unit_waiters.push((p, w));
                 continue;
             }
+            self.unpin(p);
             match w {
                 UnitWaiter::Write(c, at, req) => self.client_write_ready(c, at, req, raw, env, sink),
                 UnitWaiter::Read(c, req) => self.serve_read(c, req, raw, env, sink),
                 UnitWaiter::Cont(purpose, cont, data) => self.read_continue(purpose, cont, data, raw, env, sink),
             }
         }
-        if self.job_waits.iter().any(|(key, _)| *key == k) {
-            let mut jobs: Vec<Job> = Vec::new();
-            self.job_waits.retain(|&(key, job)| {
-                if key == k && !jobs.contains(&job) {
-                    jobs.push(job);
-                }
-                key != k
-            });
-            for job in jobs {
-                self.job_again(job, raw, env, sink);
+        for (p, job) in std::mem::take(&mut self.job_waits) {
+            if !p.has(k) || !self.all_in(&p, env.disk, sink) {
+                self.job_waits.push((p, job));
+                continue;
             }
+            self.unpin(p);
+            self.job_again(job, raw, env, sink);
         }
         for (stream, key) in std::mem::take(&mut self.unit_streams) {
             if key == k {
@@ -332,6 +399,15 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// The simulator's check that no pin leaks: the units pinned are
+    /// exactly the ones the waiting steps hold (else a violation).
+    pub(super) fn check_pins(&self) {
+        let held = self.apply_wait.iter().chain(self.unit_waiters.iter().map(|(p, _)| p)).chain(self.job_waits.iter().map(|(p, _)| p));
+        if held.map(|p| p.keys.len()).sum::<usize>() != self.state.sh.units.pin_count() {
+            self.state.sh.units.count_violation();
+        }
+    }
+
     /// The leadership ended: close the files, answer the waiting requests.
     /// Returns the steps that waited after their file reads, for the
     /// caller to end as it ends those still reading.
@@ -346,6 +422,8 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.unit_streams.clear();
         self.job_waits.clear();
+        self.apply_wait = None;
+        self.state.sh.units.unpin_all();
         if let Some(admin) = self.export_wait.take() {
             sink.admin_done(admin, Err(format!("{err:?}")));
         }

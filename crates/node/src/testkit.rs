@@ -43,6 +43,12 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get_mut(&g).and_then(|x| x.leader_mut()).map(|l| l.add_unapplied(bytes)).is_some()
     }
 
+    /// Bound the RAM cache of group `g`'s leader to `bytes` of units
+    /// (`units_ram_mib` to the byte); false unless this node leads `g`.
+    pub fn set_units_budget(&mut self, g: GroupId, bytes: usize) -> bool {
+        self.groups.get_mut(&g).and_then(|x| x.leader_mut()).map(|l| l.set_units_budget(bytes)).is_some()
+    }
+
     /// Set the memory budget.
     pub fn set_memory_mib(&mut self, mib: u64) {
         self.cfg.memory_mib = mib;
@@ -256,10 +262,17 @@ impl<E: NodeEngine> World<E> {
     }
 
     pub fn send_test(&mut self, test: u64, payload: &[u8]) {
+        self.send_test_frames(test, &[payload]);
+    }
+
+    /// Send `payloads` as frames of one read: the node handles them in one turn.
+    pub fn send_test_frames(&mut self, test: u64, payloads: &[&[u8]]) {
         let found = self.links.iter().find(|(_, e)| matches!(e, End::Test(t) if *t == test)).map(|(k, _)| *k);
         let Some((i, conn)) = found else { return };
         let mut data = Vec::new();
-        frame_into(payload, &mut data);
+        for payload in payloads {
+            frame_into(payload, &mut data);
+        }
         self.queue.push_back((i, Input::Received { conn: ConnId(conn), data }));
     }
 

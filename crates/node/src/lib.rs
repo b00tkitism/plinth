@@ -44,6 +44,8 @@ mod unitload;
 mod uploads;
 
 #[cfg(test)]
+mod cache_cluster_tests;
+#[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]
 mod lost_tail_tests;

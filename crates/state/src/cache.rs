@@ -375,7 +375,7 @@ pub(crate) struct Res {
     /// Its place in `ring`.
     at: u32,
     /// `Unit::ram` when last counted.
-    ram: u32,
+    pub(crate) ram: u32,
     /// The CLOCK reference bit.
     refd: bool,
 }
@@ -392,6 +392,11 @@ pub(crate) struct Cache {
     base: Option<u32>,
     /// Sum of `Res::ram`.
     pub(crate) bytes: usize,
+    /// Units a waiting step reads (in RAM or being read): they stay in
+    /// RAM until it runs. Counted per waiting step.
+    pub(crate) pins: FastMap<Key, u32>,
+    /// Bytes the waiting steps hold (`Units::pin`).
+    pub(crate) pinned_bytes: usize,
     /// Bytes of units in RAM the hand keeps below (0: none).
     pub(crate) budget: usize,
     /// Steps that touched a unit out of RAM (a bug; the node stops on it).
@@ -595,7 +600,8 @@ impl Cache {
 
     /// The next unit the CLOCK hand drops while over the budget, looking
     /// at most `*steps` more units: one with its bit set loses the bit,
-    /// one that is clean (`clean(k)`, and its file complete) is returned
+    /// one that is clean (`clean(k)`, its file complete, no waiting step
+    /// pinned it) is returned
     /// with its file. The caller removes it (`gone_from_ram`).
     pub(crate) fn victim(&mut self, steps: &mut usize, mut clean: impl FnMut(Key) -> bool) -> Option<(Key, u32)> {
         while self.budget > 0 && self.bytes > self.budget && *steps > 0 && !self.ring.is_empty() {
@@ -611,7 +617,7 @@ impl Cache {
                 continue;
             }
             let file = r.file;
-            if file != NO_FILE && self.durable(file) && clean(k) {
+            if file != NO_FILE && self.durable(file) && !self.pins.contains_key(&k) && clean(k) {
                 // `gone_from_ram` moves the last key into this place.
                 return Some((k, file));
             }

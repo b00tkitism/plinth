@@ -454,19 +454,19 @@ pub(crate) struct Leader<E: NodeEngine> {
     touch_buf: Vec<plinth_state::store::BKey>,
     /// Units of a move out of RAM (reused).
     move_buf: Vec<(plinth_state::store::BKey, plinth_state::cache::SpanRead)>,
-    /// Apply waits for this unit to be read back...
-    apply_wait: Option<plinth_state::store::BKey>,
+    /// Apply waits for these units to be read back...
+    apply_wait: Option<units::Pinned>,
     /// ...up to this index (the last `apply` limit): it goes on as soon as
-    /// the unit is in, before anything can evict it again.
+    /// they are in (pinned meanwhile).
     apply_limit: u64,
     /// Apply waits for every unit of this vshard to be in RAM (a release).
     apply_wait_vshard: Option<VShardId>,
     /// An export waiting for every unit of its unit to be in RAM.
     export_wait: Option<Admin>,
     /// Requests and steps waiting for a unit to be read back.
-    unit_waiters: Vec<(plinth_state::store::BKey, UnitWaiter<E>)>,
+    unit_waiters: Vec<(units::Pinned, UnitWaiter<E>)>,
     /// Leader jobs (timers, repairs, cold jobs) waiting for a unit.
-    job_waits: Vec<(plinth_state::store::BKey, units::Job)>,
+    job_waits: Vec<(units::Pinned, units::Job)>,
     /// Delivery streams whose next entry waits for a unit.
     unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
     /// A RAM cache's restore: the snapshot files fed, newest first, and
@@ -675,6 +675,7 @@ impl<E: NodeEngine> Leader<E> {
     /// now, and say the RAM cache's (loads, evictions, violations) so far.
     pub fn debug_evict(&mut self) -> (u64, u64, u64) {
         self.state.sh.units.set_strict(true);
+        self.check_pins();
         self.state.evict_all_clean();
         self.state.sh.units.cache_counts()
     }
@@ -703,9 +704,10 @@ impl<E: NodeEngine> Leader<E> {
         )];
         if Self::evicting() {
             out.push(format!(
-                "units out of RAM: apply waits for {:?}, {} requests and {} streams wait, writer waits for reads {}, cache {:?}",
-                self.apply_wait,
+                "units out of RAM: apply waits {}, {} requests, {} jobs and {} streams wait, writer waits for reads {}, cache {:?}",
+                self.apply_wait.is_some(),
                 self.unit_waiters.len(),
+                self.job_waits.len(),
                 self.unit_streams.len(),
                 self.writer.waits_source(),
                 self.state.sh.units.cache_counts()
@@ -1020,9 +1022,9 @@ impl<E: NodeEngine> Leader<E> {
                             }
                             return false;
                         }
-                        if let Some(k) = self.batch_units(&batch.cmds, env.disk, sink) {
+                        if let Some(p) = self.batch_units(&batch.cmds, env.disk, sink) {
                             // Applied again once its units are back.
-                            self.apply_wait = Some(k);
+                            self.apply_wait = Some(p);
                             if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
                                 p.batch = Some(batch);
                             }
@@ -1282,8 +1284,8 @@ impl<E: NodeEngine> Leader<E> {
         if Self::evicting() {
             match self.request_units(&req, env.disk, sink) {
                 Missing::None => {}
-                Missing::Wait(k) => return self.unit_waiters.push((k, UnitWaiter::Write(c, at, req))),
-                Missing::Refused => return self.units_refused(c, sink),
+                Missing::Wait(p) => return self.unit_waiters.push((p, UnitWaiter::Write(c, at, req))),
+                Missing::Refused(why) => return self.units_refused(c, why, sink),
             }
         }
         let p = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
@@ -1524,8 +1526,8 @@ impl<E: NodeEngine> Leader<E> {
         if Self::evicting() {
             match self.request_units(&req, env.disk, sink) {
                 Missing::None => {}
-                Missing::Wait(k) => return self.unit_waiters.push((k, UnitWaiter::Read(c, req))),
-                Missing::Refused => return self.units_refused(c, sink),
+                Missing::Wait(p) => return self.unit_waiters.push((p, UnitWaiter::Read(c, req))),
+                Missing::Refused(why) => return self.units_refused(c, why, sink),
             }
         }
         let now = self.batcher.stamp(sink.wall_ms);
@@ -1654,8 +1656,8 @@ impl<E: NodeEngine> Leader<E> {
     /// in RAM (`Unit::EVICT`; else it waits for them and runs here again).
     pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, data: Vec<Vec<u8>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if Self::evicting() {
-            if let Some(k) = self.cont_units(&cont, env.disk, sink) {
-                self.unit_waiters.push((k, UnitWaiter::Cont(purpose, cont, data)));
+            if let Some(p) = self.cont_units(&cont, env.disk, sink) {
+                self.unit_waiters.push((p, UnitWaiter::Cont(purpose, cont, data)));
                 return;
             }
         }
@@ -2094,6 +2096,12 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Count `bytes` more (or, negative, fewer) as proposed and not applied
     /// (tests: the pipeline's hold at its limit).
+    /// Bound a RAM cache's units to `bytes` (tests: `units_ram_mib` to the byte).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn set_units_budget(&mut self, bytes: usize) {
+        self.state.sh.units.set_cache_budget(bytes);
+    }
+
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn add_unapplied(&mut self, bytes: isize) {
         self.unapplied_bytes = self.unapplied_bytes.saturating_add_signed(bytes);

@@ -452,3 +452,65 @@ fn a_files_index_built_by_reading_it_finds_every_key_as_the_writers_does() {
     let bytes = crate::cache::encode_sidecar(&pages, &filter);
     assert_eq!(crate::cache::decode_sidecar(&bytes).unwrap(), (pages, filter));
 }
+
+#[test]
+fn a_pinned_unit_stays_in_ram_until_its_step_unpins_it() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=3 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        // Two steps wait on unit 1; one of them also on unit 2.
+        let one = [bk(1)];
+        let both = [bk(1), bk(2)];
+        let (b1, b2) = (s.pin(&one), s.pin(&both));
+        assert!(b1 > 0 && b2 > b1, "mode {M}: a unit in RAM holds its bytes");
+        assert_eq!(s.pin_count(), 3);
+        s.evict_all_clean();
+        s.set_cache_budget(1);
+        s.evict(64);
+        assert!(s.map.contains_key(&bk(1).1) && s.map.contains_key(&bk(2).1), "mode {M}: pinned units stay");
+        assert!(!s.map.contains_key(&bk(3).1), "mode {M}: the unpinned one left");
+        s.unpin(&both, b2);
+        s.evict_all_clean();
+        assert!(s.map.contains_key(&bk(1).1) && !s.map.contains_key(&bk(2).1), "mode {M}: unit 1 is still pinned once");
+        s.unpin(&one, b1);
+        assert_eq!(s.pin_count(), 0);
+        s.evict(64);
+        assert!(!s.map.contains_key(&bk(1).1), "mode {M}: no pin left");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+#[test]
+fn a_step_that_would_pin_past_the_budget_does_not_fit() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=2 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, false);
+        s.evict_all_clean();
+        let one = [bk(1)];
+        let need = s.need(&one);
+        assert!(need > 0, "mode {M}: a unit out of RAM needs its record's bytes");
+        s.set_cache_budget(0);
+        assert!(s.pin_fits(usize::MAX), "mode {M}: no bound");
+        s.set_cache_budget(need);
+        assert!(s.pin_fits(need), "mode {M}");
+        let held = s.pin(&one);
+        assert_eq!(held, need);
+        assert!(!s.pin_fits(1), "mode {M}: the budget is held by the waiting step");
+        s.unpin(&one, held);
+        assert!(s.pin_fits(need), "mode {M}: given back");
+        s.unpin_all();
+        assert_eq!(s.pin_count(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}

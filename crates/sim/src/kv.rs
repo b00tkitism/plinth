@@ -421,6 +421,35 @@ mod tests {
         assert!(acked > 20 && read > 5, "seed {seed} paths {PATHS}: {acked} acked writes, {read} reads in {} events", r.events);
     }
 
+    /// One run of the sweep's setup (moves, members, faults, every clean
+    /// unit dropped after each event): failures as text, none if it passed.
+    fn sweep_run<E: plinth_node::NodeEngine>(seed: u64, name: &str) -> Option<String> {
+        let disk_files = vec![(plinth_kvtest::PROBE_PATH.to_string(), vec![0])];
+        let cfg = SimConfig { seed, moves: true, members: true, faults: true, evict_stress: true, disk_files, ..SimConfig::default() };
+        let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<E>::new);
+        let (loads, violations) = r.cache;
+        (violations > 0 || !r.violations.is_empty() || loads == 0).then(|| format!("seed {seed} {name}: cache violations {violations}, loads {loads}, checker {:?}", r.violations))
+    }
+
+    /// Seed 21 of the sweep: a timer reads several units out of RAM; each
+    /// one left again while it waited for the next, and the timer never
+    /// ran (no final read). The units a waiting step reads stay in RAM.
+    #[test]
+    fn evict_stress_seed_21_steps_on_several_units_run() {
+        use plinth_kvtest::{KvProbe, ALL, COLD, CONT, DUE};
+        let failed: Vec<String> = [
+            sweep_run::<KvProbe<true, CONT>>(21, "PerKey cont"),
+            sweep_run::<KvProbe<true, DUE>>(21, "PerKey due"),
+            sweep_run::<KvProbe<true, COLD>>(21, "PerKey cold"),
+            sweep_run::<KvProbe<true, ALL>>(21, "PerKey probe"),
+            sweep_run::<KvProbe<false, ALL>>(21, "IndexOnly probe"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     /// The RAM cache's seed sweep, run by hand: `SWEEP_SEEDS` seeds (50 by
     /// default, from `SWEEP_FROM`, 1) of both levels, and both in probe
     /// mode, with moves, members and faults, every clean unit dropped after
@@ -429,13 +458,8 @@ mod tests {
     #[ignore]
     fn evict_stress_seed_sweep() {
         fn one<E: plinth_node::NodeEngine>(seed: u64, name: &str, failed: &mut Vec<String>) {
-            let disk_files = vec![(plinth_kvtest::PROBE_PATH.to_string(), vec![0])];
-            let cfg = SimConfig { seed, moves: true, members: true, faults: true, evict_stress: true, disk_files, ..SimConfig::default() };
-            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<E>::new);
-            let (loads, violations) = r.cache;
-            if violations > 0 || !r.violations.is_empty() || loads == 0 {
-                let line = format!("SWEEP FAIL seed {seed} {name}: cache violations {violations}, loads {loads}, checker {:?}", r.violations);
-                println!("{line}");
+            if let Some(line) = sweep_run::<E>(seed, name) {
+                println!("SWEEP FAIL {line}");
                 failed.push(line);
             }
         }

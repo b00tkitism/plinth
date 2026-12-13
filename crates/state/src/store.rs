@@ -726,6 +726,69 @@ impl<U: Unit> Units<U> {
         self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
     }
 
+    /// A step reading `keys` waits for some of them: each stays in RAM
+    /// until `unpin` (it runs then, or is dropped), so the units that came
+    /// back first do not leave while it waits for the rest. Returns the
+    /// bytes it holds, counted against the budget (`pin_fits`): a unit in
+    /// RAM its own, a unit out of it the bytes of its record. O(keys).
+    pub fn pin(&mut self, keys: &[BKey]) -> usize {
+        if U::EVICT == Evict::Off {
+            return 0;
+        }
+        let bytes = self.need(keys);
+        for k in keys {
+            *self.cache.pins.entry(k.1).or_insert(0) += 1;
+        }
+        self.cache.pinned_bytes = self.cache.pinned_bytes.saturating_add(bytes);
+        bytes
+    }
+
+    /// The step that pinned `keys` (holding `bytes`) ran or was dropped.
+    pub fn unpin(&mut self, keys: &[BKey], bytes: usize) {
+        for k in keys {
+            if let Some(n) = self.cache.pins.get_mut(&k.1) {
+                *n -= 1;
+                if *n == 0 {
+                    self.cache.pins.remove(&k.1);
+                }
+            }
+        }
+        self.cache.pinned_bytes = self.cache.pinned_bytes.saturating_sub(bytes);
+    }
+
+    /// Every waiting step was dropped (the leadership ended).
+    pub fn unpin_all(&mut self) {
+        self.cache.pins.clear();
+        self.cache.pinned_bytes = 0;
+    }
+
+    /// Pins held, summed over the waiting steps (the simulator checks it
+    /// against the steps it knows wait: a pin never leaks).
+    pub fn pin_count(&self) -> usize {
+        self.cache.pins.values().map(|n| *n as usize).sum()
+    }
+
+    /// The bytes a step reading `keys` holds in RAM while it waits: a unit
+    /// in RAM its own, a unit out of it the bytes of its record on disk.
+    pub fn need(&self, keys: &[BKey]) -> usize {
+        let one = |k: &BKey| match self.cache.res.get(&k.1) {
+            Some(r) => r.ram as usize,
+            None => self.read_of(*k).map_or(0, |r| r.len as usize),
+        };
+        keys.iter().map(one).fold(0, usize::saturating_add)
+    }
+
+    /// True if a new waiting step holding `bytes` fits in the budget beside
+    /// the steps waiting already. Always true with no bound.
+    pub fn pin_fits(&self, bytes: usize) -> bool {
+        self.cache.budget == 0 || self.cache.pinned_bytes.saturating_add(bytes) <= self.cache.budget
+    }
+
+    /// Count a broken rule of the cache (the simulator's checks).
+    pub fn count_violation(&self) {
+        self.cache.violations.set(self.cache.violations.get() + 1);
+    }
+
     /// Bytes of units in RAM the cache keeps below (0: no bound).
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.cache.budget = bytes;
@@ -956,7 +1019,8 @@ impl<U: Unit> Units<U> {
         }
     }
 
-    /// Drop every clean unit now (tests and the simulator's stress knob).
+    /// Drop every clean unit now but the pinned ones (tests and the
+    /// simulator's stress knob).
     pub fn evict_all_clean(&mut self) {
         self.evict_all_clean_keep(|_| false);
     }
@@ -966,7 +1030,7 @@ impl<U: Unit> Units<U> {
         let keys: Vec<(Key, u32)> = self.cache.res.iter().map(|(k, r)| (*k, r.file)).collect();
         for (k, file) in keys {
             let b = bkey(k);
-            let idle = !keep(b) && self.map.get(&k).is_some_and(|u| !u.has_pending() && u.status() == UnitStatus::Active);
+            let idle = !keep(b) && !self.cache.pins.contains_key(&k) && self.map.get(&k).is_some_and(|u| !u.has_pending() && u.status() == UnitStatus::Active);
             if file != NO_FILE && idle && self.cache.durable(file) && !self.snap.dirty.contains(&b) && !self.snap.snap_pending.contains(&b) {
                 self.evict_one(b, file);
             }
