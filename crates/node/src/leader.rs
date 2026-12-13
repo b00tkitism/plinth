@@ -469,6 +469,12 @@ pub(crate) struct Leader<E: NodeEngine> {
     job_waits: Vec<(units::Pinned, units::Job)>,
     /// Delivery streams whose next entry waits for a unit.
     unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
+    /// The newest base the helper merged whose sidecar is not read yet
+    /// (told while loading, or while another sidecar was read).
+    base_next: Option<LogIndex>,
+    /// A base's sidecar read while a snapshot was being written: adopted
+    /// on a tick once it is not (`Units::adopt_base`).
+    base_wait: Option<(LogIndex, Vec<u8>)>,
     /// A RAM cache's restore: the snapshot files fed, newest first, and
     /// how many the state was told of (`State::restore_open`).
     restore_files: Vec<plinth_state::cache::SnapFileId>,
@@ -546,6 +552,8 @@ impl<E: NodeEngine> Leader<E> {
             unit_waiters: Vec::new(),
             job_waits: Vec::new(),
             unit_streams: Vec::new(),
+            base_next: None,
+            base_wait: None,
             restore_files: Vec::new(),
             restore_opened: 0,
         }
@@ -1894,6 +1902,7 @@ impl<E: NodeEngine> Leader<E> {
         self.fire_timers(raw, env, sink);
         self.repair(raw, env, sink);
         self.maybe_snapshot(raw, env, sink);
+        self.adopt_waiting(sink);
         self.slices(raw, env, sink);
         if trim_due {
             self.trim_check(raw, env, sink);

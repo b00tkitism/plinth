@@ -101,6 +101,16 @@ pub(crate) fn parse_snap_name(name: &str) -> Option<(LogIndex, bool)> {
     digits.parse().ok().map(|i| (LogIndex(i), base))
 }
 
+/// The group and index of a base at `path` (`snap/<group>/<index:020>.base`).
+pub(crate) fn merged_base_of(path: &str) -> Option<(GroupId, LogIndex)> {
+    let (group, name) = path.strip_prefix("snap/")?.split_once('/')?;
+    let group = GroupId(group.parse().ok()?);
+    match parse_snap_name(name)? {
+        (index, true) => Some((group, index)),
+        (_, false) => None,
+    }
+}
+
 /// The files to restore, oldest first, from a directory listing: the newest
 /// base and every delta after it (or every delta if there is no base).
 /// Returns the paths and the index the last one covers.
@@ -1613,6 +1623,10 @@ mod tests {
         assert!(!is_block_path("runs/3/u5-0000abcd-12.run") && !is_block_path("warm/3/x.blk"));
         assert_eq!(parse_snap_name("00000000000000000005.base"), Some((LogIndex(5), true)));
         assert_eq!(parse_snap_name("00000000000000000005.snap.tmp"), None);
+        assert_eq!(merged_base_of("snap/3/00000000000000000042.base"), Some((GroupId(3), LogIndex(42))));
+        assert_eq!(merged_base_of("snap/3/00000000000000000042.snap"), None);
+        assert_eq!(merged_base_of("snap/3/00000000000000000042.base.pidx"), None);
+        assert_eq!(merged_base_of("warm/3/00000000000000000042.base"), None);
     }
 
     #[test]

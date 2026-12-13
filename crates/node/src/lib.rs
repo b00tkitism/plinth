@@ -1113,7 +1113,15 @@ impl<E: NodeEngine> Node<E> {
             }
             ToEngine::Admin(admin) => self.admin(admin, sink),
             // The helper replaced or removed it: never read the old file.
-            ToEngine::FileChanged { path } => self.disk.invalidate(&path, &mut sink.out),
+            ToEngine::FileChanged { path } => {
+                self.disk.invalidate(&path, &mut sink.out);
+                // A base the helper merged: a RAM cache's leader adopts it.
+                if let Some((group, index)) = files::merged_base_of(&path) {
+                    if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
+                        l.base_merged(index, sink);
+                    }
+                }
+            }
         }
     }
 

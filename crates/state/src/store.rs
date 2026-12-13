@@ -730,7 +730,8 @@ impl<U: Unit> Units<U> {
     /// until `unpin` (it runs then, or is dropped), so the units that came
     /// back first do not leave while it waits for the rest. Returns the
     /// bytes it holds, counted against the budget (`pin_fits`): a unit in
-    /// RAM its own, a unit out of it the bytes of its record. O(keys).
+    /// RAM its own, a unit out of it the bytes of its page span on disk
+    /// (its size in RAM is not known before it is read). O(keys).
     pub fn pin(&mut self, keys: &[BKey]) -> usize {
         if U::EVICT == Evict::Off {
             return 0;
@@ -769,7 +770,7 @@ impl<U: Unit> Units<U> {
     }
 
     /// The bytes a step reading `keys` holds in RAM while it waits: a unit
-    /// in RAM its own, a unit out of it the bytes of its record on disk.
+    /// in RAM its own, a unit out of it the bytes of its page span on disk.
     pub fn need(&self, keys: &[BKey]) -> usize {
         let one = |k: &BKey| match self.cache.res.get(&k.1) {
             Some(r) => r.ram as usize,
@@ -1063,14 +1064,30 @@ impl<U: Unit> Units<U> {
 
     /// Adopt the whole file `file` (a base the helper merged, with its page
     /// index and key filter) once it is on disk: older files alias to it.
-    pub fn adopt_base(&mut self, file: SnapFileId, pages: crate::cache::Pages, filter: crate::cache::KeyFilter) {
+    /// False while a snapshot is being written (a whole one reads its
+    /// sources through the old aliases): adopt it after. A base at or
+    /// below the adopted one changes nothing. O(slots + out).
+    pub fn adopt_base(&mut self, file: SnapFileId, pages: crate::cache::Pages, filter: crate::cache::KeyFilter) -> bool {
+        if U::EVICT == Evict::Off || self.base_index().is_some_and(|b| file.index <= b) {
+            return true;
+        }
         if self.writing.is_some() {
-            // A whole snapshot reads its sources through the old aliases.
-            return;
+            return false;
         }
         let slot = self.cache.open(file, true);
         self.cache.set_index(slot, pages, filter);
         self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
+        true
+    }
+
+    /// True while a snapshot file is being written (`adopt_base` waits).
+    pub fn snapshot_writing(&self) -> bool {
+        self.writing.is_some()
+    }
+
+    /// The index of the adopted base (the newest whole file).
+    pub fn base_index(&self) -> Option<LogIndex> {
+        self.cache.base().and_then(|b| self.cache.file_of(b)).map(|f| f.index)
     }
 
     /// Steps that touched a unit out of RAM (a bug; the node stops on it).

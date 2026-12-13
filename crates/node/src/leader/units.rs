@@ -285,6 +285,60 @@ impl<E: NodeEngine> Leader<E> {
         snaps
     }
 
+    /// The helper merged the base at `index` (`ToEngine::FileChanged`):
+    /// read its sidecar, then adopt it, so the older files may go.
+    /// A base at or below the adopted one (a removal) is ignored. While
+    /// the leader loads (a restore adopts its own chain's base), or reads
+    /// another sidecar, the newest one told waits for a tick.
+    pub fn base_merged(&mut self, index: LogIndex, sink: &mut Sink<E>) {
+        if !Self::evicting() || self.state.sh.units.base_index().is_some_and(|b| index <= b) {
+            return;
+        }
+        self.base_next = self.base_next.max(Some(index));
+        if self.phase == Phase::Serving {
+            self.next_sidecar(sink);
+        }
+    }
+
+    /// Read the sidecar of the newest base told, unless one is being read.
+    fn next_sidecar(&mut self, sink: &mut Sink<E>) {
+        if let Some(index) = self.base_next.take() {
+            if !self.loads.sidecar(index, sink) {
+                self.base_next = Some(index);
+            }
+        }
+    }
+
+    /// Adopt the base at `index` with its sidecar `bytes`; a bad sidecar
+    /// is dropped (the older files then stay: disk, never a unit), and
+    /// while a snapshot is being written it waits for a tick.
+    fn adopt(&mut self, index: LogIndex, bytes: Vec<u8>) {
+        match plinth_state::cache::decode_sidecar(&bytes) {
+            Ok((pages, filter)) => {
+                if !self.state.sh.units.adopt_base(SnapFileId { index, base: true }, pages, filter) {
+                    self.base_wait = Some((index, bytes));
+                }
+            }
+            Err(e) => warn!(self.log, "base not adopted: bad sidecar"; "group" => self.group.0, "base" => index.0, "why" => format!("{e:?}")),
+        }
+    }
+
+    /// True if a base waits for the snapshot being written (tests).
+    #[cfg(test)]
+    pub(crate) fn base_waits(&self) -> bool {
+        self.base_wait.is_some()
+    }
+
+    /// On a tick of a serving leader: a base waiting for the snapshot
+    /// being written is adopted once it is not, and a base told while
+    /// loading has its sidecar read.
+    pub(super) fn adopt_waiting(&mut self, sink: &mut Sink<E>) {
+        if let Some((index, bytes)) = self.base_wait.take() {
+            self.adopt(index, bytes);
+        }
+        self.next_sidecar(sink);
+    }
+
     /// The oldest local snapshot file a unit read may still need
     /// (`GroupStatus::snap_floor`): the helper prunes none at or above it.
     pub fn snap_floor(&self) -> Option<LogIndex> {
@@ -338,6 +392,14 @@ impl<E: NodeEngine> Leader<E> {
                         continue;
                     }
                     self.move_loads_in(v, raw, env, sink);
+                }
+                Loaded::Sidecar(index, bytes) => {
+                    self.adopt(index, bytes);
+                    self.next_sidecar(sink);
+                }
+                Loaded::NoSidecar(index, why) => {
+                    warn!(self.log, "base not adopted: no sidecar"; "group" => self.group.0, "base" => index.0, "why" => why);
+                    self.next_sidecar(sink);
                 }
                 Loaded::Failed(what, why) => sink.fail(format!("group {}: reading {:?} back from its snapshot file failed: {}", self.group.0, what, why)),
             }

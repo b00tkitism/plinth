@@ -514,3 +514,58 @@ fn a_step_that_would_pin_past_the_budget_does_not_fit() {
     run::<1>();
     run::<2>();
 }
+
+/// The base the helper merges from `disk`'s files up to `index`: the
+/// newest record of every key, tombstones dropped, in key order.
+fn merged(disk: &Disk, index: u64) -> Vec<u8> {
+    let mut newest = BTreeMap::new();
+    for (_, f) in disk.0.range(..=SnapFileId { index: LogIndex(index), base: false }) {
+        newest.extend(records(f));
+    }
+    let mut f = Vec::new();
+    put_record(&mut f, b"header and global");
+    for rec in newest.values().filter(|r| r.first() == Some(&REC_KEY)) {
+        put_record(&mut f, rec);
+    }
+    put_record(&mut f, b"end");
+    f
+}
+
+#[test]
+fn a_merged_base_is_adopted_once_no_snapshot_is_written_and_older_files_alias_to_it() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=4 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, true);
+        s.edit(bk(2), |u| u.n = 20);
+        s.remove(bk(3));
+        snapshot(&mut s, &mut disk, 20, false);
+        assert_eq!(s.cache_floor(), Some(LogIndex(10)), "mode {M}: the whole file");
+        let base = merged(&disk, 20);
+        let file = SnapFileId { index: LogIndex(20), base: true };
+        let (pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+        disk.0.insert(file, base);
+        // A snapshot being written: not now.
+        s.snapshot_start(LogIndex(30));
+        s.file_writing(SnapFileId { index: LogIndex(30), base: false }, false);
+        assert!(!s.adopt_base(file, pages.clone(), filter.clone()), "mode {M}: a snapshot is being written");
+        s.snapshot_abort();
+        assert!(s.adopt_base(file, pages.clone(), filter.clone()), "mode {M}");
+        assert_eq!((s.base_index(), s.cache_floor()), (Some(LogIndex(20)), Some(LogIndex(20))), "mode {M}: the floor moves up");
+        assert!(s.adopt_base(SnapFileId { index: LogIndex(10), base: true }, pages, filter), "mode {M}: an older base changes nothing");
+        assert_eq!(s.base_index(), Some(LogIndex(20)));
+        // The older files go: every unit reads from the base.
+        disk.0.retain(|f, _| f.base);
+        s.evict_all_clean();
+        for (id, n) in [(1, Some(1)), (2, Some(20)), (3, None), (4, Some(4))] {
+            ready(&mut s, &disk, bk(id));
+            assert_eq!(s.get(&bk(id)).map(|u| u.n), n, "mode {M} key {id}");
+        }
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}

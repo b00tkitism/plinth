@@ -5,13 +5,14 @@
 use crate::testkit::*;
 use crate::NodeEngine;
 use plinth_core::config::Tune;
-use plinth_core::control::{Admin, ToEngine};
+use plinth_core::control::{Admin, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::Listener;
-use plinth_core::{Key, MoveUnit};
+use plinth_core::{Key, LogIndex, MoveUnit, NodeId};
 use plinth_kvtest::{key, KvCache, KvIndexed, KvReply, KvRequest};
 use plinth_state::store::bkey;
 use plinth_wire::{to_bytes, ClientFrame};
+use std::collections::BTreeMap;
 
 /// An engine of kvtest's requests and replies.
 trait KvEngine: NodeEngine<Request = KvRequest, Reply = KvReply> {}
@@ -103,6 +104,189 @@ fn a_client_miss_is_refused_while_waiting_steps_hold_the_budget() {
         assert!(stats.as_deref().is_some_and(|s| s.contains("units_full=1")), "{stats:?}");
         assert!(matches!(ask(&mut w, client, 12, KvRequest::Get { key: key(2) }), KvReply::Value { .. }));
         assert_eq!(w.nodes[l].leader_state(GROUP).map(|st| st.sh.units.pin_count()), Some(0));
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}
+
+/// The leader's snapshot files on its disk, by index (deltas; the first
+/// holds every key).
+fn snap_files<E: KvEngine>(w: &World<E>, l: usize) -> BTreeMap<u64, Vec<u8>> {
+    let name = |p: &str| p.strip_prefix("snap/1/")?.strip_suffix(".snap")?.parse().ok();
+    w.disks[l].files.iter().filter_map(|(p, b)| name(p).map(|i| (i, b.clone()))).collect()
+}
+
+/// The leader's snapshot floor (`GroupStatus::snap_floor`).
+fn floor<E: KvEngine>(w: &World<E>, l: usize) -> Option<LogIndex> {
+    w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).and_then(|x| x.snap_floor())
+}
+
+/// The test plays the helper: it merges the leader's snapshot files into
+/// a base and says so (`FileChanged`). With a bad sidecar, then none,
+/// the leader keeps its files (the floor stays); with a good one it
+/// adopts the base, the floor moves up to it, and every unit out of RAM
+/// is read back from the base alone.
+/// A cluster of `E` with keys 1..=`n` written and two snapshot files on
+/// the leader; the test, playing the helper, merged them into a base on
+/// the leader's disk (no sidecar yet). World, helpers, leader, client,
+/// the base's index and path, the floor before.
+fn merged<E: KvEngine>(n: u64) -> (World<E>, Vec<u64>, usize, u64, u64, String, Option<LogIndex>) {
+    let (mut w, helpers, l, client) = written::<E>(n);
+    // A second snapshot file (a delta) after more writes.
+    let first = snap_files(&w, l).len().max(1);
+    for id in 100..120 {
+        let put = KvRequest::Put { key: key(1), value: id, if_version: None };
+        assert!(matches!(ask(&mut w, client, id, put), KvReply::Done { .. }));
+        // The helper stores every upload: no snapshot waits for one.
+        if w.run_until(1_500, |w| {
+            serve(w, l, helpers[l], true, &BTreeMap::new(), l);
+            snap_files(w, l).len() > first
+        }) {
+            break;
+        }
+    }
+    let chain = snap_files(&w, l);
+    assert!(chain.len() > first, "no second snapshot: floor {:?}", floor(&w, l));
+    let last = *chain.keys().last().expect("a snapshot");
+    let before = floor(&w, l);
+    assert!(before.is_some_and(|f| f.0 < last), "{before:?} {last}");
+    let base = merged_base(&chain, last).expect("the chain merges");
+    let path = format!("snap/1/{last:020}.base");
+    w.disks[l].files.insert(path.clone(), base);
+    (w, helpers, l, client, last, path, before)
+}
+
+/// Write the base's sidecar as the helper's merge does.
+fn put_sidecar<E: KvEngine>(w: &mut World<E>, l: usize, path: &str) {
+    let base = w.disks[l].files[path].clone();
+    let (pages, filter) = plinth_state::cache::index_file(&mut base.as_slice()).expect("index");
+    w.disks[l].files.insert(format!("{path}.pidx"), plinth_state::cache::encode_sidecar(&pages, &filter));
+}
+
+/// The test plays the helper: it merges the leader's snapshot files into
+/// a base and says so (`FileChanged`). With no sidecar, then a bad one,
+/// the leader keeps its files (the floor stays); with a good one it
+/// adopts the base, the floor moves up to it, and every unit out of RAM
+/// is read back from the base alone.
+#[test]
+fn a_merged_base_with_its_sidecar_is_adopted_and_moves_the_floor() {
+    fn run<E: KvEngine>() {
+        let n = 6;
+        let (mut w, helpers, l, client, last, path, before) = merged::<E>(n);
+        let told = |w: &mut World<E>| {
+            w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+            w.run_until(2_000, |_| false);
+        };
+        told(&mut w);
+        assert_eq!(floor(&w, l), before, "no sidecar: not adopted");
+        w.disks[l].files.insert(format!("{path}.pidx"), b"not a sidecar".to_vec());
+        told(&mut w);
+        assert_eq!(floor(&w, l), before, "a bad sidecar: not adopted");
+        put_sidecar(&mut w, l, &path);
+        told(&mut w);
+        assert_eq!(floor(&w, l), Some(LogIndex(last)), "adopted");
+        // The older files go; units are read from the base.
+        let older = |p: &str| p.strip_prefix("snap/1/").and_then(|n| n.strip_suffix(".snap")).and_then(|i| i.parse::<u64>().ok()).is_some_and(|i| i <= last);
+        w.disks[l].files.retain(|p, _| !older(p));
+        all_out(&mut w, l, n);
+        for k in 2..=n {
+            let r = ask(&mut w, client, 1_000 + k, KvRequest::Get { key: key(k) });
+            assert!(matches!(r, KvReply::Value { value, .. } if value == k), "key {k}: {r:?}");
+        }
+        assert!(w.nodes[l].leader_state(GROUP).is_some_and(|st| st.sh.units.cache_violations() == 0));
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}
+
+/// A base told while the leader writes a snapshot waits for it, and is
+/// adopted on a tick after.
+#[test]
+fn a_merged_base_told_while_a_snapshot_is_written_is_adopted_after_it() {
+    fn run<E: KvEngine>() {
+        let (mut w, helpers, l, client, last, path, before) = merged::<E>(2);
+        put_sidecar(&mut w, l, &path);
+        let writing = |w: &World<E>| w.nodes[l].leader_state(GROUP).is_some_and(|st| st.sh.units.snapshot_writing());
+        let mut seen = false;
+        for id in 200..260 {
+            let put = KvRequest::Put { key: key(2), value: id, if_version: None };
+            w.send_test(client, &to_bytes(&ClientFrame::<KvRequest, KvReply, ()>::Request { id, request: put }));
+            for _ in 0..5_000 {
+                serve(&mut w, l, helpers[l], true, &BTreeMap::new(), l);
+                seen = writing(&w);
+                if seen || !w.step() {
+                    break;
+                }
+            }
+            if seen {
+                break;
+            }
+        }
+        assert!(seen, "no snapshot was written");
+        // The snapshot's IO is held back (stashed) while the leader is told
+        // and reads the sidecar.
+        let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut w.queue).into_iter().partition(|(i, _)| *i == l);
+        w.queue = rest.into();
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        let waits = |w: &World<E>| w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).is_some_and(|x| x.base_waits());
+        let mut waited = false;
+        for _ in 0..100 {
+            if waited || !w.step() {
+                break;
+            }
+            waited = waits(&w);
+        }
+        assert!(writing(&w), "the snapshot is still being written");
+        w.queue.extend(held);
+        assert!(waited, "the sidecar was read only after the snapshot");
+        assert_eq!(floor(&w, l), before, "not while the snapshot is written");
+        assert!(w.run_until(5_000, |w| floor(w, l) == Some(LogIndex(last))), "adopted on a tick: {:?}", floor(&w, l));
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}
+
+/// A base told while a new leader loads (its restore adopts its own
+/// chain's base) waits until it serves, then is adopted on a tick.
+#[test]
+fn a_merged_base_told_while_the_leader_loads_is_adopted_once_it_serves() {
+    fn run<E: KvEngine>() {
+        let (mut w, helpers, l, _, last, path, _) = merged::<E>(2);
+        let base = w.disks[l].files.remove(&path).expect("the base");
+        // Leadership moves to a voter and back: the leader builds again.
+        let voter = |w: &World<E>, i: usize| w.nodes[i].group_status(GROUP).is_some_and(|s| s.role == Role::Keeper);
+        let f = (0..3).find(|i| *i != l && voter(&w, *i)).expect("a follower");
+        for to in [f, l] {
+            let from = w.leader().expect("a leader");
+            w.control(helpers[from], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(to as u64 + 1) }));
+            if to == l {
+                break;
+            }
+            let mut r = None;
+            assert!(w.run_until(2_000, |w| {
+                r = admin_results(w, helpers[from]).into_iter().find(|(a, _)| matches!(a, Admin::TransferLeader { .. })).map(|(_, x)| x).or(r.take());
+                r.is_some()
+            }), "transfer not answered");
+            assert_eq!(r, Some(Ok(())), "transfer to {to}");
+            // The new leader fetches the state the old one uploaded.
+            let chain = snap_files(&w, l);
+            assert!(w.run_until(10_000, |w| {
+                for (i, h) in helpers.iter().enumerate() {
+                    serve(w, i, *h, true, &chain, l);
+                }
+                w.leader() == Some(to) && w.serving(to)
+            }), "no move: {}", w.describe());
+        }
+        let building = |w: &World<E>| w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).is_some() && !w.serving(l);
+        assert!(w.run_until(10_000, |w| building(w)), "no new leadership: {}", w.describe());
+        // Listed already: the restore does not see the base.
+        w.disks[l].files.insert(path.clone(), base);
+        put_sidecar(&mut w, l, &path);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        let told = w.queue.pop_back().expect("queued");
+        w.queue.push_front(told);
+        assert!(w.run_until(10_000, |w| w.serving(l)), "never served: {}", w.describe());
+        assert!(w.run_until(500, |w| floor(w, l) == Some(LogIndex(last))), "adopted once serving: {:?}", floor(&w, l));
     }
     run::<KvCache>();
     run::<KvIndexed>();
