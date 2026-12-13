@@ -78,6 +78,7 @@ impl<E: ShellEngine> State<E> {
                 Ok(())
             }
             CoreCmdRef::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }) => self.sh.rebase_inbound(*stream, *epoch, *base),
+            CoreCmdRef::StreamEpoch(StreamEpoch::Raise { stream, applied }) => self.sh.raise_inbound(*stream, *applied),
         }
     }
 

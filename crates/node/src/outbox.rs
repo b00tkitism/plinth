@@ -733,6 +733,15 @@ pub enum InAction<T: DeliveryTarget> {
         /// Highest sequence held here (applied or proposed).
         applied: StreamSeq,
     },
+    /// Propose `StreamEpoch::Raise` (the source recorded a mark above
+    /// ours: this group lost a window); its waiter calls
+    /// [`Inbound::raised`].
+    Raise {
+        /// Stream.
+        stream: StreamKey,
+        /// The source's recorded mark.
+        applied: StreamSeq,
+    },
     /// Propose `StreamEpoch::Rebase` (the source started a newer epoch);
     /// its waiter calls [`Inbound::rebased`].
     Rebase {
@@ -802,6 +811,8 @@ pub struct InStream<I> {
     /// The source epoch a `Rebase` was proposed for (0: none in flight):
     /// frames wait (are dropped) until it settles.
     rebasing: u64,
+    /// A `Raise` is in flight: frames are dropped until it settles.
+    raising: bool,
     /// The disk read in flight (`reading`) is for an entry of an epoch
     /// before a rebase: its result is dropped.
     stale_read: bool,
@@ -823,6 +834,8 @@ struct InCounts {
     stale: u32,
     /// Rebases proposed.
     rebases: u32,
+    /// Raises proposed.
+    raises: u32,
 }
 
 /// Destination side of every stream into one group leader.
@@ -959,6 +972,7 @@ impl<I: Item> Inbound<I> {
                     held: false,
                     resume_due: false,
                     rebasing: 0,
+                    raising: false,
                     stale_read: false,
                     counts: InCounts::default(),
                 };
@@ -987,6 +1001,20 @@ impl<I: Item> Inbound<I> {
                 let base = bases.iter().find(|(e, _)| *e > current).map(|(_, b)| *b);
                 acts.push(InAction::Rebase { stream, epoch, base });
             }
+            return;
+        }
+        if s.raising {
+            return;
+        }
+        if acked.0 > applied {
+            // The source dropped entries up to its mark, which this group
+            // acknowledged and then lost (a lost window): catch up to it,
+            // then resume there. Old queued entries and reads go.
+            s.raising = true;
+            s.queue.clear();
+            s.stale_read |= s.reading;
+            s.counts.raises = s.counts.raises.saturating_add(1);
+            acts.push(InAction::Raise { stream, applied: acked });
             return;
         }
         s.src_acked = s.src_acked.max(acked.0);
@@ -1202,6 +1230,22 @@ impl<I: Item> Inbound<I> {
         Some(s.from)
     }
 
+    /// The `Raise` proposed for `stream` settled; the stream's mark is now
+    /// `applied`. The queue starts again from it and the source is asked to
+    /// resume there: returns the node to ask (none if no raise was in
+    /// flight). Were the proposal dropped, the mark is still below the
+    /// source's, and the next frame raises again.
+    pub fn raised(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<NodeId> {
+        let s = self.get_mut(stream)?;
+        if !std::mem::take(&mut s.raising) {
+            return None;
+        }
+        s.queue.clear();
+        s.proposed = applied.0;
+        s.counts.resumes = s.counts.resumes.saturating_add(1);
+        Some(s.from)
+    }
+
     /// Receiver state of every stream this leader has heard from, in stream
     /// order (for traces).
     pub fn describe<T: DeliveryTarget<Item = I>>(&self, target: &T) -> Vec<String> {
@@ -1213,7 +1257,7 @@ impl<I: Item> Inbound<I> {
                 let c = &s.counts;
                 format!(
                     "in {:?}: from {} applied {} epoch {} rebasing {} proposed {} reading {} held {} queued {:?}; \
-                     frames {} acks {} resumes {} not_here {} paused {} refused {} stale {} rebases {}",
+                     frames {} acks {} resumes {} not_here {} paused {} refused {} stale {} rebases {} raises {}",
                     k,
                     s.from.0,
                     target.applied(*k).0,
@@ -1230,7 +1274,8 @@ impl<I: Item> Inbound<I> {
                     c.paused,
                     c.refused,
                     c.stale,
-                    c.rebases
+                    c.rebases,
+                    c.raises
                 )
             })
             .collect()
@@ -1290,7 +1335,7 @@ impl<I: Item> Inbound<I> {
                 break;
             };
             seen += 1;
-            if !(s.queue.is_empty() && !s.reading && !s.held && !s.resume_due && s.rebasing == 0 && s.proposed <= s.acked) {
+            if !(s.queue.is_empty() && !s.reading && !s.held && !s.resume_due && s.rebasing == 0 && !s.raising && s.proposed <= s.acked) {
                 self.sweep += 1;
                 continue;
             }
@@ -2072,6 +2117,30 @@ mod tests {
         assert_eq!(i.rebased(StreamKey { src_group: GroupId(42), ..SK }, 6, StreamSeq(0)), None);
     }
 
+    /// A source mark above ours (this group lost a window the source
+    /// dropped) raises the mark first: frames are dropped until the raise
+    /// settles, then the source is asked to resume from it.
+    #[test]
+    fn a_source_mark_above_ours_raises_ours_first() {
+        let mut i = Inbound::new();
+        let d = Dst::new(0);
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        assert!(matches!(acts[..], [InAction::Raise { applied: StreamSeq(5), .. }]));
+        // In flight: frames wait, and the stream is kept.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        i.forget_idle();
+        assert!(acts.is_empty() && i.source(SK) == Some(NodeId(7)));
+        *d.applied.borrow_mut() = 5;
+        assert_eq!(i.raised(SK, StreamSeq(5)), Some(NodeId(7)));
+        assert_eq!(i.raised(SK, StreamSeq(5)), None, "settled once");
+        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        assert_eq!(proposed(&acts), vec![6]);
+        // A stream not known: nothing to settle.
+        assert_eq!(i.raised(StreamKey { src_group: GroupId(42), ..SK }, StreamSeq(0)), None);
+    }
+
     /// A read in flight when a rebase starts is for an old entry: its
     /// result is dropped, and the stream drains on.
     #[test]
@@ -2155,6 +2224,7 @@ mod tests {
                     held: false,
                     resume_due: false,
                     rebasing: 0,
+                    raising: false,
                     stale_read: false,
                     counts: InCounts::default(),
                 },

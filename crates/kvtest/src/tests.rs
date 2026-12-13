@@ -233,6 +233,26 @@ fn a_rebase_lowers_the_mark_to_the_base_and_renumbered_entries_apply() {
     assert_eq!((h.s.inbound_applied(fresh), h.s.inbound_epoch(fresh)), (StreamSeq(0), 2));
 }
 
+/// A raise lifts the mark to the source's recorded one if below it (this
+/// group lost a window the source dropped) and drops the bounces up to
+/// it; never lowers it; a stream into another group is refused.
+#[test]
+fn a_raise_lifts_the_mark_to_the_sources_and_never_lowers_it() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(D { unresolved: true, ..d(1, 2, 1) }.cmd());
+    h.one(D { unresolved: true, ..d(2, 3, 1) }.cmd());
+    let raise = |to| KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Raise { stream: inbound(), applied: StreamSeq(to) }));
+    assert_eq!(h.one(raise(1)).0, KvReply::Done { version: 0 });
+    assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (2, 2), "below the mark: nothing");
+    h.one(raise(4));
+    assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (4, 0));
+    h.one(credit(5, 2, 1));
+    assert_eq!(applied(&h), 5, "the next entry applies");
+    let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Raise { stream: StreamKey { dst_group: OTHER, ..inbound() }, applied: StreamSeq(9) }));
+    assert!(matches!(h.one(wrong).0, KvReply::Err(CoreError::Invalid(_))));
+}
+
 /// The source's epoch starts with a core command; only an ack of it counts.
 #[test]
 fn an_ack_of_another_epoch_than_the_sources_changes_nothing() {

@@ -214,7 +214,8 @@ pub struct ForgetStreams {
 /// Each new leader of such a group starts an epoch before anything it
 /// sequences, and a destination rebases into it before taking its
 /// entries: its mark goes down to the stream's last sequence at the
-/// epoch's start, so renumbered entries apply.
+/// epoch's start, so renumbered entries apply. A destination that lost
+/// its window instead catches up to the source's recorded mark (`Raise`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamEpoch {
     /// Source: epoch `epoch` (the leader's term) starts. Every outbox
@@ -236,6 +237,16 @@ pub enum StreamEpoch {
         /// The stream's last sequence when the first epoch after the
         /// destination's began, if the source sent one.
         base: Option<StreamSeq>,
+    },
+    /// Destination: inbound `stream`'s applied mark goes up to `applied`,
+    /// the source's recorded acknowledgement mark, if below it: the
+    /// destination lost a window of entries it had acknowledged, and the
+    /// source dropped them. Bounced entries up to the new mark go.
+    Raise {
+        /// The stream.
+        stream: StreamKey,
+        /// The source's recorded mark.
+        applied: StreamSeq,
     },
 }
 

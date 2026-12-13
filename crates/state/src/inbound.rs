@@ -141,4 +141,22 @@ impl<E: ShellEngine> Shell<E> {
         }
         Ok(())
     }
+
+    /// `StreamEpoch::Raise`: inbound `stream`'s mark goes up to the
+    /// source's recorded mark `applied` if below it. Only a lost window
+    /// here puts it below (the source records only marks this group
+    /// acknowledged, so applied): the entries up to it were applied in that
+    /// window, and the source dropped them, so they are lost with it.
+    /// Bounced entries up to the new mark go (the source recorded them).
+    pub(crate) fn raise_inbound(&mut self, stream: StreamKey, applied: StreamSeq) -> Result<(), CoreError> {
+        if stream.dst_dc != self.dc || stream.dst_group != self.group {
+            return Err(CoreError::Invalid("stream into another group".into()));
+        }
+        let s = self.outbox.streams.inbound.entry(stream).or_default();
+        if applied > s.applied {
+            s.applied = applied;
+            s.bounced.retain(|e| e.seq > applied);
+        }
+        Ok(())
+    }
 }

@@ -73,6 +73,8 @@ pub(crate) enum Waiter {
     Invalidate(String),
     /// A `StreamEpoch::Rebase` of an inbound stream (`Inbound::rebased`).
     Rebase(StreamKey),
+    /// A `StreamEpoch::Raise` of an inbound stream (`Inbound::raised`).
+    Raise(StreamKey),
     /// Nobody waits (delivery acks).
     Nobody,
 }

@@ -1,12 +1,12 @@
-//! A source group that loses its last sync window (periodic sync, two
-//! voters power cut together) after the window's outbox entries were
-//! applied at the destination: every transfer acknowledged after the loss
-//! must still land, once.
+//! A source or destination group that loses its last sync window
+//! (periodic sync, two voters power cut together) after the window's
+//! outbox entries were applied at the destination: every transfer
+//! acknowledged after the loss must still land, once.
 //!
 //! Scripted on the sim: DC1's group sends to DC2's group (other machines,
-//! so the destination's log survives). DC1's third voter is cut off, the
-//! other two hold their syncfs while transfers commit and apply in DC2,
-//! then both lose power keeping nothing unsynced.
+//! so the other group's log survives). The losing group's third voter is
+//! cut off, the other two hold their syncfs while transfers commit and
+//! apply in DC2, then both lose power keeping nothing unsynced.
 
 use super::*;
 use crate::kv::KvWorld;
@@ -152,6 +152,14 @@ impl Script {
         Some(st.sh.outbox.streams.inbound.get(&STREAM).map_or(0, |s| s.applied.0))
     }
 
+    /// The source's recorded acknowledgement mark on the stream (entries up
+    /// to it are dropped), at its leader.
+    fn src_acked(w: &KvWorld) -> Option<u64> {
+        let l = Self::leader(w, SRC)?;
+        let st = w.nodes[l].machine.as_ref()?.leader_state(SRC)?;
+        Some(st.outbox_acked(STREAM).0)
+    }
+
     /// The source's last sequence on the stream, at its leader.
     fn src_last(w: &KvWorld) -> Option<u64> {
         let l = Self::leader(w, SRC)?;
@@ -180,8 +188,10 @@ impl Script {
 
 /// What a run of the script saw.
 struct Outcome {
-    /// Destination mark when the source lost power.
+    /// Destination mark when the group lost power.
     mark: u64,
+    /// The destination's mark once a leader served again.
+    mark_after: u64,
     /// The source's last sequence once a new leader served.
     last_after: u64,
     /// The source key's balance spent, read after the power cut.
@@ -193,9 +203,10 @@ struct Outcome {
 }
 
 /// `window` transfers commit (in RAM only, in periodic mode) on two of
-/// the source's voters and apply at the destination; both voters lose
-/// power; `after` more transfers are acknowledged.
-fn lose_the_window(sync_on_commit: bool, window: u64, after: u64) -> Outcome {
+/// group `lose`'s voters and apply at the destination (if `lose` is the
+/// destination: and the source recorded their acknowledgement, dropping
+/// them); both voters lose power; `after` more transfers are acknowledged.
+fn lose_the_window(sync_on_commit: bool, lose: GroupId, window: u64, after: u64) -> Outcome {
     let mut s = Script::new(sync_on_commit);
     assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some() && Script::leader(w, DST).is_some()), "no cluster");
     let keys = s.w.keys();
@@ -209,8 +220,8 @@ fn lose_the_window(sync_on_commit: bool, window: u64, after: u64) -> Outcome {
     // Everything so far is synced.
     s.run_ms(1_000);
 
-    let l = Script::leader(&s.w, SRC).expect("a source leader");
-    let voters = s.w.groups[&SRC].clone();
+    let l = Script::leader(&s.w, lose).expect("a leader");
+    let voters = s.w.groups[&lose].clone();
     let away = *voters.iter().find(|i| **i != l).expect("a follower");
     let pair: Vec<usize> = voters.iter().copied().filter(|i| *i != away).collect();
     s.isolate(away);
@@ -219,16 +230,22 @@ fn lose_the_window(sync_on_commit: bool, window: u64, after: u64) -> Outcome {
         s.transfer(from, to);
     }
     assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(window)), "the window's credits did not apply");
+    if lose == DST {
+        assert!(s.until(10_000, |w| Script::src_acked(w) == Some(window)), "the source did not record the acknowledgement");
+    }
     let mark = window;
     for i in &pair {
         s.power_cut(*i);
     }
     s.release();
     s.heal();
-    assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no source leader after the power cut");
+    assert!(s.until(60_000, |w| Script::leader(w, lose).is_some()), "no leader after the power cut");
     // A read is answered once the leader caught up.
     let spent_before = from0 - s.balance(from);
+    let gained_before = s.balance(to) - to0;
     let last_after = Script::src_last(&s.w).expect("a leader");
+    let mark_after = Script::dst_mark(&s.w).expect("a leader");
+    assert_eq!(gained_before, mark_after, "credits and mark go together");
 
     for _ in 0..after {
         s.transfer(from, to);
@@ -236,7 +253,7 @@ fn lose_the_window(sync_on_commit: bool, window: u64, after: u64) -> Outcome {
     // Deliveries and their retries settle.
     s.run_ms(10_000);
     let (from1, to1) = (s.balance(from), s.balance(to));
-    Outcome { mark, last_after, spent_before, gained: to1 - to0, spent: from0 - from1 }
+    Outcome { mark, mark_after, last_after, spent_before, gained: to1 - to0, spent: from0 - from1 }
 }
 
 /// Periodic sync: the source loses the window (its stream restarts below
@@ -246,7 +263,7 @@ fn lose_the_window(sync_on_commit: bool, window: u64, after: u64) -> Outcome {
 #[test]
 fn transfers_acknowledged_after_a_lost_window_all_land_once() {
     let (window, after) = (5, 12);
-    let o = lose_the_window(false, window, after);
+    let o = lose_the_window(false, SRC, window, after);
     assert_eq!(o.mark, window);
     assert_eq!((o.last_after, o.spent_before), (0, 0), "precondition: the source lost the window's sequences and debits");
     assert_eq!(o.spent, after, "the window's debits went with the window");
@@ -257,7 +274,23 @@ fn transfers_acknowledged_after_a_lost_window_all_land_once() {
 #[test]
 fn sync_on_commit_loses_no_window_and_every_credit_lands_once() {
     let (window, after) = (5, 12);
-    let o = lose_the_window(true, window, after);
+    let o = lose_the_window(true, SRC, window, after);
     assert_eq!((o.last_after, o.spent_before), (o.mark, window), "nothing lost");
     assert_eq!((o.spent, o.gained), (window + after, window + after));
+    let o = lose_the_window(true, DST, window, after);
+    assert_eq!((o.mark_after, o.spent, o.gained), (window, window + after, window + after), "nothing lost");
+}
+
+/// Periodic sync: the destination loses the window after the source
+/// recorded its acknowledgement and dropped the entries. The window's
+/// credits go with the window (the documented rule: the source cannot
+/// send them again); the stream must not stick, and every transfer
+/// acknowledged after the loss lands once.
+#[test]
+fn a_destination_that_lost_a_window_the_source_dropped_still_takes_later_credits() {
+    let (window, after) = (5, 12);
+    let o = lose_the_window(false, DST, window, after);
+    assert_eq!((o.mark_after, o.last_after, o.spent_before), (0, window, window), "precondition: only the destination lost the window");
+    assert_eq!(o.spent, window + after);
+    assert_eq!(o.gained, after, "credits acknowledged after the loss did not all land once");
 }

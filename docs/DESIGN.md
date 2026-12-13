@@ -323,6 +323,15 @@ source to resume there. Without a loss the mark is never above the base, so
 nothing changes; after one, the renumbered entries apply once, and the lost
 ones applied before stay applied. Sync-on-commit mode starts no epochs.
 
+A destination can lose its window too, after the source recorded its
+acknowledgement and dropped the entries. Its mark is then below the
+source's recorded mark, which every frame carries (and only a lost window
+puts it there: the source records only marks the destination acknowledged).
+It proposes `StreamEpoch::Raise` to that mark before taking anything, then
+asks the source to resume there. The entries up to the source's mark were
+applied in the lost window and went with it (the source cannot send them
+again); entries the source had not yet dropped are sent again and apply once.
+
 **Bounces.** A destination consumes a sequence without applying it when the
 key is not served there, its unit is frozen, or the entry was prepared while
 the key was not served. Bounced sequences go back in every acknowledgement

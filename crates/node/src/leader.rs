@@ -1099,6 +1099,12 @@ impl<E: NodeEngine> Leader<E> {
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
+            Waiter::Raise(stream) => {
+                let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
+                if let Some(to) = self.inbound.raised(stream, applied) {
+                    sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
+                }
+            }
             Waiter::Nobody => {}
         }
     }
@@ -1694,6 +1700,10 @@ impl<E: NodeEngine> Leader<E> {
                 InAction::Rebase { stream, epoch, base } => {
                     let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }));
                     self.propose(cmd, Waiter::Rebase(stream), raw, env, sink);
+                }
+                InAction::Raise { stream, applied } => {
+                    let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Raise { stream, applied }));
+                    self.propose(cmd, Waiter::Raise(stream), raw, env, sink);
                 }
                 InAction::NotHere { to, stream } => sink.peer.push((to, PeerMsg::NotHere { stream })),
                 InAction::Paused { to, stream, ms } => sink.peer.push((to, PeerMsg::Paused { stream, ms })),
