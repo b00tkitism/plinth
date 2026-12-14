@@ -440,3 +440,17 @@ fn a_snapshot_taken_inside_a_lost_window_never_outlives_its_log() {
     assert!(v >= 2, "the put acknowledged before the window is gone: version {v}");
 }
 
+/// Periodic sync with a snapshot every 2 s: the reader passed closing
+/// records before the window and in it, and the window's segment was
+/// closed (synced) in it, so it outlives the loss. The rewind goes back to
+/// a checkpoint the group still holds, not to the start, and the lost
+/// segment is never served again (it was, and every read of it was
+/// rewound again: 414 rewinds, the reader never caught up).
+#[test]
+fn a_feed_reader_rewound_by_a_lost_window_goes_back_to_a_held_checkpoint() {
+    let o = feed_loses_the_window(false, 2_000);
+    assert!(o.violations.is_empty(), "{:?}", o.violations);
+    assert!(o.stats.rewinds >= 1, "no rewind: {:?}", o.stats);
+    let (after, through) = *o.lost.first().expect("a lost range");
+    assert!(after.0 > 0 && through.0 == o.read_in_window, "not rewound to a checkpoint: {:?}", o.lost);
+}

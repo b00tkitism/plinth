@@ -536,7 +536,13 @@ from the position, through the same bounded disk reads as everything else
   closed, one not uploaded yet);
 - a restored group serves its old group's segments only up to the restore
   point S: listing stops below S + 1, a record past S ends the old group,
-  and the reader goes on at the start of the next group of the history.
+  and the reader goes on at the start of the next group of the history;
+- a record whose `(index, term)` the history does not hold is never sent.
+  A segment closed inside a window that a power loss took (periodic sync)
+  is synced on its own, so it outlives the loss, locally and in S3, under
+  a name the history may pass later. A lost window is the log's tail, so
+  such a segment is lost from that record on: reading goes on in the
+  segment after it.
 
 Only feed records and their attachments are sent; a scan passes other
 records by their frame headers. Every answer moves the reader on or says

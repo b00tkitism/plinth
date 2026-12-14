@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::feed::{scan, waits, Outside, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
-use plinth_core::feed::{FeedChunk, FeedFrom, FeedPos, FeedRecord};
+use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecord};
 use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_state::feed::FeedCheck;
 use plinth_state::warm::segment_path;
@@ -259,7 +259,12 @@ impl<E: NodeEngine> Leader<E> {
         let bytes = data.pop().unwrap_or_default();
         // A window shorter than asked: the file ends there (at its trailer).
         let whole = job.whole || bytes.len() < job.asked as usize;
-        let scanned = scan(&bytes, job.pos, job.src.restore.map(|(s, _)| s), job.budget);
+        // A segment a lost window left closed may still be on disk or in
+        // S3 under a name this history reuses later: its records are not
+        // in the history (raft's log matching), so they are never served.
+        let history = self.state.feed_history();
+        let held = |m: FeedMark| history.term_at(m.index) == Some(m.term);
+        let scanned = scan(&bytes, job.pos, job.src.restore.map(|(s, _)| s), job.budget, &held);
         plinth_core::buf::recycle(bytes);
         match scanned.stop {
             Stop::Big { .. } if job.reread => {
@@ -303,7 +308,8 @@ impl<E: NodeEngine> Leader<E> {
         let group = job.pos.group;
         let chunk = |records, next, at_end| Some(PartOut::Chunk(FeedChunk { group, records, next, at_end }));
         match stop {
-            Stop::Trailer => {
+            // Read on in the segment after this one.
+            Stop::Trailer | Stop::Stale => {
                 self.feed_lookup(job.part, next, job.src, records, sink);
                 None
             }

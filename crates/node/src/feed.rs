@@ -115,6 +115,10 @@ pub(crate) enum Stop {
     },
     /// A frame failed its checks.
     Damaged,
+    /// A feed record the group's history does not hold (`held`): the
+    /// segment was written in a window a power loss took, and closed there.
+    /// It is read no further; reading goes on in the segment after it.
+    Stale,
 }
 
 /// An attachment outside the bytes scanned (it names an earlier step's
@@ -146,9 +150,10 @@ pub(crate) struct Scanned {
 /// Scan `bytes`, segment `pos.seg` of `pos.group` from file offset
 /// `pos.offset`, for feed records, spending at most `budget` reply bytes
 /// (the first record always fits). `limit`: records past this index are
-/// not this history's (a restored group's old group). Records' positions
-/// say where the reader goes on after each.
-pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize) -> Scanned {
+/// not this history's (a restored group's old group); `held`: whether the
+/// history holds a record's `(index, term)`. Records' positions say where
+/// the reader goes on after each.
+pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Scanned {
     let mut out = Scanned { records: Vec::new(), next: pos, stop: Stop::WindowEnd, outside: Vec::new() };
     let start = pos.offset;
     let mut at = 0usize;
@@ -179,6 +184,10 @@ pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: 
                 };
                 if limit.is_some_and(|s| feed.head.index > s) {
                     out.stop = Stop::Restore;
+                    return out;
+                }
+                if !held(FeedMark { index: feed.head.index, term: feed.head.term }) {
+                    out.stop = Stop::Stale;
                     return out;
                 }
                 let size = RECORD_OVERHEAD + feed.entries.iter().map(|e| item_size(e.bytes.len(), e.attach.iter().map(|a| a.1 as usize))).sum::<usize>();
@@ -553,7 +562,7 @@ mod tests {
         let end1 = s.feed(5, 2, false, &[(&[a, b], b"one"), (&[], b"two")]);
         s.unit(b"not attached");
         let end2 = s.feed(7, 2, true, &[(&[b], b"three")]);
-        let out = scan(&s.bytes, pos(100), None, usize::MAX);
+        let out = scan(&s.bytes, pos(100), None, usize::MAX, &|_| true);
         assert_eq!(out.stop, Stop::WindowEnd);
         assert!(out.outside.is_empty());
         let frame = |r: (u64, u32)| s.bytes[(r.0 - 100) as usize..(r.0 - 100) as usize + r.1 as usize].to_vec();
@@ -573,12 +582,12 @@ mod tests {
         );
         assert_eq!(out.next, out.records[1].after);
         // Records after the scanned bytes only: nothing, and the reader stays.
-        let none = scan(&[], pos(end2), None, usize::MAX);
+        let none = scan(&[], pos(end2), None, usize::MAX, &|_| true);
         assert_eq!((none.records.len(), none.next, none.stop), (0, pos(end2), Stop::WindowEnd));
         // Engine records after the last feed record move the reader past them.
         let mut t = Seg::new(100);
         t.unit(b"x");
-        let out = scan(&t.bytes, pos(100), None, usize::MAX);
+        let out = scan(&t.bytes, pos(100), None, usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.next.offset), (0, t.at()));
     }
 
@@ -587,9 +596,9 @@ mod tests {
         let mut s = Seg::new(0);
         let end1 = s.feed(5, 2, false, &[(&[], &[7; 100])]);
         s.feed(6, 2, false, &[(&[], &[7; 100])]);
-        let out = scan(&s.bytes, pos(0), None, 1);
+        let out = scan(&s.bytes, pos(0), None, 1, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Budget, end1));
-        let both = scan(&s.bytes, pos(0), None, 2 * (RECORD_OVERHEAD + ITEM_OVERHEAD + 100));
+        let both = scan(&s.bytes, pos(0), None, 2 * (RECORD_OVERHEAD + ITEM_OVERHEAD + 100), &|_| true);
         assert_eq!((both.records.len(), both.stop), (2, Stop::WindowEnd));
     }
 
@@ -598,15 +607,30 @@ mod tests {
         let mut s = Seg::new(0);
         let end1 = s.feed(5, 2, false, &[(&[], b"a")]);
         let trailer = s.trailer();
-        let out = scan(&s.bytes, pos(0), None, usize::MAX);
+        let out = scan(&s.bytes, pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Trailer, end1));
         assert_eq!(end1, trailer, "the reader stays before the trailer");
         let mut r = Seg::new(0);
         let end1 = r.feed(5, 2, false, &[(&[], b"a")]);
         r.feed(6, 2, false, &[(&[], b"b")]);
-        let out = scan(&r.bytes, pos(0), Some(LogIndex(5)), usize::MAX);
+        let out = scan(&r.bytes, pos(0), Some(LogIndex(5)), usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Restore, end1));
-        assert_eq!(scan(&r.bytes, pos(0), Some(LogIndex(6)), usize::MAX).stop, Stop::WindowEnd, "at the restore point: kept");
+        assert_eq!(scan(&r.bytes, pos(0), Some(LogIndex(6)), usize::MAX, &|_| true).stop, Stop::WindowEnd, "at the restore point: kept");
+    }
+
+    /// A record the history does not hold stops the scan before it: the
+    /// records before it are kept and the reader stays after them.
+    #[test]
+    fn a_scan_stops_at_a_record_the_history_does_not_hold() {
+        let mut s = Seg::new(0);
+        let end1 = s.feed(5, 2, false, &[(&[], b"a")]);
+        s.feed(6, 3, false, &[(&[], b"b")]);
+        s.feed(7, 3, false, &[(&[], b"c")]);
+        let held = |m: FeedMark| m.term == 2;
+        let out = scan(&s.bytes, pos(0), None, usize::MAX, &held);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Stale, end1));
+        let first = scan(&s.bytes, pos(0), None, usize::MAX, &|_| false);
+        assert_eq!((first.records.len(), first.stop, first.next), (0, Stop::Stale, pos(0)), "the first: nothing, the reader stays");
     }
 
     #[test]
@@ -614,19 +638,19 @@ mod tests {
         let mut s = Seg::new(0);
         let u = s.unit(&[1; 50]);
         let cut = &s.bytes[..20];
-        let out = scan(cut, pos(0), None, usize::MAX);
+        let out = scan(cut, pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.stop, out.next.offset), (Stop::WindowEnd, u.0 + u64::from(u.1)), "an engine record is passed by its header");
         let mut f = Seg::new(0);
         let end = f.feed(5, 2, false, &[(&[], &[1; 50])]);
-        let out = scan(&f.bytes[..20], pos(0), None, usize::MAX);
+        let out = scan(&f.bytes[..20], pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.stop, out.next.offset), (Stop::Big { frame: end }, 0), "the first feed record cut: read it whole");
         let mut two = Seg::new(0);
         let end1 = two.feed(5, 2, false, &[(&[], b"a")]);
         two.feed(6, 2, false, &[(&[], &[1; 50])]);
-        let out = scan(&two.bytes[..end1 as usize + 20], pos(0), None, usize::MAX);
+        let out = scan(&two.bytes[..end1 as usize + 20], pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::WindowEnd, end1), "a later one waits");
         // Fewer bytes than a frame header: nothing to tell.
-        let out = scan(&two.bytes[end1 as usize..end1 as usize + 4], pos(end1), None, usize::MAX);
+        let out = scan(&two.bytes[end1 as usize..end1 as usize + 4], pos(end1), None, usize::MAX, &|_| true);
         assert_eq!((out.stop, out.next.offset), (Stop::WindowEnd, end1));
     }
 
@@ -637,11 +661,11 @@ mod tests {
         let mut bad = s.bytes.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
-        assert_eq!(scan(&bad, pos(0), None, usize::MAX).stop, Stop::Damaged, "crc");
+        assert_eq!(scan(&bad, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged, "crc");
         // A feed record naming bytes after itself.
         let mut t = Seg::new(0);
         t.feed(5, 2, false, &[(&[(0, 1_000)], b"a")]);
-        assert_eq!(scan(&t.bytes, pos(0), None, usize::MAX).stop, Stop::Damaged);
+        assert_eq!(scan(&t.bytes, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged);
     }
 
     #[test]
@@ -651,7 +675,7 @@ mod tests {
         let from = s.at();
         let b = s.unit(b"this step");
         s.feed(5, 2, false, &[(&[a, b], b"x")]);
-        let out = scan(&s.bytes[from as usize..], pos(from), None, usize::MAX);
+        let out = scan(&s.bytes[from as usize..], pos(from), None, usize::MAX, &|_| true);
         assert_eq!(out.outside, vec![Outside { record: 0, item: 0, attach: 0, offset: a.0, len: a.1 }]);
         assert!(out.records[0].items[0].attached[0].is_empty());
         assert!(!out.records[0].items[0].attached[1].is_empty());
@@ -889,7 +913,7 @@ mod tests {
         let mut a = FeedAsks::default();
         loop {
             let window = &bytes[pos.offset as usize..];
-            let out = scan(window, pos, None, FEED_REPLY_MAX);
+            let out = scan(window, pos, None, FEED_REPLY_MAX, &|_| true);
             a.closed(C);
             a.begin(c(1), &[from(1)], vec![Some(G)], 0, FEED_REPLY_MAX as u32, Mono(0)).unwrap();
             let ask = a.parts(C, None)[0].0.ask;
