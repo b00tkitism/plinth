@@ -429,7 +429,9 @@ mod tests {
     /// lose nothing.
     #[test]
     fn a_lone_voters_power_loss_loses_only_its_sync_window() {
-        for seed in [6, 45] {
+        // Seeds whose power loss falls inside an unsynced window (seed 6
+        // no longer does since kvtest writes feed records at slices).
+        for seed in [7, 45] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);

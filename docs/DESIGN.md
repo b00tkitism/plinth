@@ -451,6 +451,53 @@ move's `Freeze`, or past 256 MiB, by appending a trailer with its length,
 record count and CRC32C. Closed segments are immutable; a file without a valid
 trailer is never uploaded or served as closed.
 
+**Feed records.** While a slice step writes (a `Slice`, a `Freeze`, the
+closing slice before a snapshot), the engine may also call
+`SegmentWriter::feed(attach, bytes)`: opaque bytes for readers outside the
+group, with `attach` naming byte ranges of records the step or an earlier
+step already wrote to this segment. The writer checks that each range is
+non-empty and ends inside the segment. At the end of the step the shell
+appends one framed record, `REC_FEED`, holding every entry of the step, after
+everything else the step wrote:
+
+```
+[u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
+  per entry: [u32 attachments][(u64 offset, u32 len)...][u32 n][n bytes]
+```
+
+`index` and `term` are the log entry whose apply wrote the step (`Ctx::term`
+comes from the raft entry). Flag `FEED_CLOSING` marks a step that closed the
+segment, and readers keep the position after such a record as a checkpoint.
+A step without `feed` calls writes no record, so a close with nothing
+waiting writes the trailer alone. The record is part of the step's append:
+it is durable exactly when the step's other records are, a replay writes it
+byte for byte, and it adds no crash point of its own. The entries of a step
+gather in one buffer the shell lends each step's writer, so a step reuses
+the buffer's capacity. The engine's apply path does no feed work: an
+engine builds its entries at the slice from what it already keeps for it.
+
+The group setting `GroupTune::feed` (`[tune] feed`, default on, set through
+`SetGroupTune` so every replica writes the same bytes) turns the records
+off: `feed` calls are dropped and `SegmentWriter::feed_on` tells the engine
+to skip building them. A reader of a group that had the feed off for a while
+reindexes it. Feed records live in the warm segments, so they are kept as
+long as the segments are: on the leader's disk for `warm_window_ms`, then in
+S3 for good. There is no trim point to fall behind.
+
+**Feed history.** Each group keeps, as replicated state carried in its
+snapshots, the term of each run of applied batches (one entry per new term)
+and the groups it was restored from, each with its restore point
+(`FeedHistory`). A reader's position names the `(index, term)` of the last
+record it read. The position is still in the group's history if the term
+applied at that index is the same (raft's log matching: two histories that
+agree on an entry agree on everything before it). It is lost if not: after a
+lone voter's restore, every position of the old group past the restore
+point, and after a sync window lost by a power loss, every position written
+in the lost window, whose index now holds a batch of a later term. A lost
+position goes back to the reader's newest checkpoint still in the history,
+or to the start of the history (the oldest group it was restored from) if
+none is. A position past the applied end is checked against the raft log.
+
 **Cold pages.** Over time an engine folds a unit's warm records into page
 files. The leader asks the engine which units are due (`cold_jobs_due`) and
 hands the jobs to the helper. The helper runs the engine's file code
@@ -689,6 +736,7 @@ tests: a `RestoreGroup` crashed before or after its log's first write, and a
 again.
 
 **Fuzzing.** Every decoder that reads bytes from disk or the network has a
-cargo-fuzz target: log records and file names, client and peer framing,
+cargo-fuzz target: log records and file names, client and peer framing, feed
+records and the `ReadFeed` answer,
 admin frames, the S3 objects and etcd values the helper reads, and the
 config. Snapshot and warm segment decoders are fuzzed through an engine.
