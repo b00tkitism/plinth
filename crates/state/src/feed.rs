@@ -20,10 +20,11 @@
 //! The record is part of the step's append, so it is durable exactly when
 //! the step's other records are, and a replay writes it byte for byte.
 
-use plinth_core::LogIndex;
+use plinth_core::feed::{FeedFrom, FeedPos};
+use plinth_core::{GroupId, LogIndex};
 use plinth_wire::DecodeError;
 
-use crate::codec::{one_record, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
+use crate::codec::{one_record, put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
 
 /// Tag of a feed record in a warm segment.
 pub const REC_FEED: u8 = 24;
@@ -223,6 +224,127 @@ pub fn next_frame(bytes: &[u8], at: usize) -> Option<Result<Frame<'_>, DecodeErr
     Some(one_record(frame).map(|payload| Frame { at, frame, payload }))
 }
 
+/// What a group knows of its own history, to tell a reader's position
+/// still in it from one a lost write left behind (`check`). Group state:
+/// replicated and carried by snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedHistory {
+    /// The raft term of each run of applied batches: (first index, term),
+    /// in index order. Grows by one entry per new term.
+    terms: Vec<(LogIndex, u64)>,
+    /// The groups this one was restored from, oldest first, each with the
+    /// snapshot index it was restored at.
+    from: Vec<(GroupId, LogIndex)>,
+}
+
+/// Whether a reader's position is still in the group's history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedCheck {
+    /// It is: read on from it.
+    Holds,
+    /// Its last record is past the applied end: the node asks its log.
+    Ahead,
+    /// It is not: the records after some point were lost.
+    Lost,
+    /// It names a group this group's history does not hold.
+    Foreign,
+}
+
+impl FeedHistory {
+    /// A batch at `index` under `term` applied. O(1).
+    #[inline]
+    pub(crate) fn note(&mut self, index: LogIndex, term: u64) {
+        if self.terms.last().is_none_or(|&(_, t)| t != term) {
+            self.terms.push((index, term));
+        }
+    }
+
+    /// The group was restored from `group`'s snapshot at `index`.
+    pub(crate) fn restored_from(&mut self, group: GroupId, index: LogIndex) {
+        if !self.from.contains(&(group, index)) {
+            self.from.push((group, index));
+        }
+    }
+
+    /// The term the batch at `index` was applied under, if one was.
+    pub fn term_at(&self, index: LogIndex) -> Option<u64> {
+        let after = self.terms.partition_point(|&(first, _)| first <= index);
+        after.checked_sub(1).map(|i| self.terms[i].1)
+    }
+
+    /// The groups this one was restored from, oldest first.
+    pub fn restored(&self) -> &[(GroupId, LogIndex)] {
+        &self.from
+    }
+
+    /// Whether `pos`, a position in group `me`'s feed (or in a group it
+    /// was restored from) at applied index `applied`, is still in the
+    /// history. A record's `(index, term)` decides (raft's log matching).
+    pub fn check(&self, me: GroupId, applied: LogIndex, pos: &FeedPos) -> FeedCheck {
+        let end = if pos.group == me {
+            applied
+        } else {
+            match self.from.iter().find(|(g, _)| *g == pos.group) {
+                Some(&(_, at)) => at,
+                None => return FeedCheck::Foreign,
+            }
+        };
+        let last = pos.last;
+        if last.index == LogIndex(0) {
+            return FeedCheck::Holds;
+        }
+        if last.index > end {
+            // Past a restore point: written after the snapshot it was made from.
+            return if pos.group == me { FeedCheck::Ahead } else { FeedCheck::Lost };
+        }
+        if self.term_at(last.index) == Some(last.term) {
+            FeedCheck::Holds
+        } else {
+            FeedCheck::Lost
+        }
+    }
+
+    /// Where a reader whose position was lost reads on: its newest
+    /// checkpoint still in the history, else the history's start.
+    pub fn rewind_to(&self, me: GroupId, applied: LogIndex, from: &FeedFrom) -> FeedPos {
+        let held = from.checkpoints.iter().rev().find(|c| self.check(me, applied, c) == FeedCheck::Holds);
+        held.copied().unwrap_or_else(|| FeedPos::start(self.from.first().map_or(me, |&(g, _)| g)))
+    }
+
+    /// Append the history (the snapshot's global record).
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        put_len(out, self.terms.len());
+        for &(first, term) in &self.terms {
+            put_u64(out, first.0);
+            put_u64(out, term);
+        }
+        put_len(out, self.from.len());
+        for &(g, at) in &self.from {
+            put_u32(out, g.0);
+            put_u64(out, at.0);
+        }
+    }
+
+    /// Read a history (`encode`). Terms and their first indexes must grow.
+    pub(crate) fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        let n = d.len("feed terms", 16)?;
+        let mut terms: Vec<(LogIndex, u64)> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = (LogIndex(d.u64()?), d.u64()?);
+            if terms.last().is_some_and(|&(first, _)| first >= t.0) {
+                return Err(DecodeError::Invalid("feed terms out of order"));
+            }
+            terms.push(t);
+        }
+        let n = d.len("feed restores", 12)?;
+        let mut from = Vec::with_capacity(n);
+        for _ in 0..n {
+            from.push((GroupId(d.u32()?), LogIndex(d.u64()?)));
+        }
+        Ok(Self { terms, from })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +449,88 @@ mod tests {
                 .collect();
             crate::fuzz::both(&data, crate::fuzz::feed_frames);
         }
+    }
+
+    use plinth_core::feed::FeedMark;
+
+    fn at(group: u32, index: u64, term: u64) -> FeedPos {
+        FeedPos { group: GroupId(group), seg: LogIndex(1), offset: 9, last: FeedMark { index: LogIndex(index), term } }
+    }
+
+    /// Group 2: terms 1 from 1, 3 from 10, 4 from 20.
+    fn history() -> FeedHistory {
+        let mut h = FeedHistory::default();
+        for (i, t) in [(1, 1), (5, 1), (10, 3), (11, 3), (20, 4)] {
+            h.note(LogIndex(i), t);
+        }
+        h
+    }
+
+    #[test]
+    fn terms_are_kept_per_run_and_looked_up_by_index() {
+        let h = history();
+        assert_eq!(h.terms, vec![(LogIndex(1), 1), (LogIndex(10), 3), (LogIndex(20), 4)]);
+        assert_eq!(h.term_at(LogIndex(0)), None);
+        assert_eq!([1, 9, 10, 19, 20, 99].map(|i| h.term_at(LogIndex(i))), [Some(1), Some(1), Some(3), Some(3), Some(4), Some(4)]);
+    }
+
+    #[test]
+    fn a_position_holds_only_with_its_terms() {
+        let h = history();
+        let me = GroupId(2);
+        let applied = LogIndex(30);
+        assert_eq!(h.check(me, applied, &FeedPos::start(me)), FeedCheck::Holds, "the start");
+        assert_eq!(h.check(me, applied, &at(2, 12, 3)), FeedCheck::Holds);
+        assert_eq!(h.check(me, applied, &at(2, 12, 2)), FeedCheck::Lost, "a record of a lost history");
+        assert_eq!(h.check(me, applied, &at(2, 31, 4)), FeedCheck::Ahead, "past the applied end");
+        assert_eq!(h.check(me, applied, &at(7, 3, 1)), FeedCheck::Foreign);
+    }
+
+    #[test]
+    fn a_restored_group_holds_its_old_groups_positions_up_to_the_restore_point() {
+        // The old group's history up to the restore point at 15.
+        let mut h = FeedHistory::default();
+        h.note(LogIndex(1), 1);
+        h.note(LogIndex(10), 3);
+        h.restored_from(GroupId(1), LogIndex(15));
+        h.restored_from(GroupId(1), LogIndex(15));
+        assert_eq!(h.restored(), &[(GroupId(1), LogIndex(15))], "loading again adds nothing");
+        // The restored group's own batches: term 1 again, a new run.
+        h.note(LogIndex(16), 1);
+        let (me, applied) = (GroupId(2), LogIndex(30));
+        assert_eq!(h.check(me, applied, &at(1, 15, 3)), FeedCheck::Holds);
+        assert_eq!(h.check(me, applied, &at(1, 16, 1)), FeedCheck::Lost, "after the restore point, whatever its term");
+        assert_eq!(h.check(me, applied, &at(1, 9, 3)), FeedCheck::Lost);
+        assert_eq!(h.check(me, applied, &at(2, 16, 1)), FeedCheck::Holds);
+        assert_eq!(h.check(me, applied, &FeedPos::start(GroupId(1))), FeedCheck::Holds);
+    }
+
+    #[test]
+    fn a_lost_position_goes_back_to_its_newest_held_checkpoint_or_the_start() {
+        let mut h = history();
+        let (me, applied) = (GroupId(2), LogIndex(30));
+        let from = FeedFrom { pos: at(2, 25, 5), checkpoints: vec![at(2, 5, 1), at(2, 12, 3), at(2, 22, 5)] };
+        assert_eq!(h.rewind_to(me, applied, &from), at(2, 12, 3));
+        let none = FeedFrom { pos: at(2, 25, 5), checkpoints: vec![at(2, 5, 2)] };
+        assert_eq!(h.rewind_to(me, applied, &none), FeedPos::start(me));
+        h.restored_from(GroupId(1), LogIndex(15));
+        assert_eq!(h.rewind_to(me, applied, &none), FeedPos::start(GroupId(1)), "the history starts in the old group");
+    }
+
+    #[test]
+    fn a_history_round_trips_and_damage_is_refused() {
+        let mut h = history();
+        h.restored_from(GroupId(1), LogIndex(15));
+        let mut out = Vec::new();
+        h.encode(&mut out);
+        let mut d = Dec::new(&out);
+        assert_eq!(FeedHistory::decode(&mut d), Ok(h));
+        assert!(d.finish().is_ok());
+        for cut in 0..out.len() {
+            assert!(FeedHistory::decode(&mut Dec::new(&out[..cut])).is_err(), "cut at {cut}");
+        }
+        let mut swapped = Vec::new();
+        FeedHistory { terms: vec![(LogIndex(5), 1), (LogIndex(5), 2)], from: vec![] }.encode(&mut swapped);
+        assert_eq!(FeedHistory::decode(&mut Dec::new(&swapped)), Err(DecodeError::Invalid("feed terms out of order")));
     }
 }

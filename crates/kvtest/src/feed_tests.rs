@@ -278,3 +278,39 @@ fn the_side_part_carries_the_waiting_states_and_refuses_a_bad_count() {
     s.restore_chunk(&file).unwrap();
     assert!(s.restore_chunk(&fixed).is_err());
 }
+
+/// A restored group's history begins with its old group's, up to the
+/// restore point, and survives the new group's own snapshots.
+#[test]
+fn a_restored_group_keeps_its_old_groups_history() {
+    use plinth_core::feed::{FeedMark, FeedPos};
+    use plinth_state::feed::FeedCheck;
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 1);
+    h.apply_at(3, vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
+    let (base, side) = snapshot(&mut h);
+    let at = h.s.applied();
+    let mut moved = Vec::new();
+    plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
+    let mut s = State::new(NEW, DC, &Tune::default());
+    s.restore_chunk(&moved).unwrap();
+    s.restore_chunk(&side).unwrap();
+    s.restore_finish(at).unwrap();
+    let hist = &s.sh.feed_history;
+    assert_eq!(hist.restored(), &[(G, at)]);
+    let old = |index: LogIndex, term| FeedPos { group: G, seg: LogIndex(1), offset: 0, last: FeedMark { index, term } };
+    assert_eq!(hist.check(NEW, at, &old(at, 3)), FeedCheck::Holds);
+    assert_eq!(hist.check(NEW, at, &old(LogIndex(at.0 + 1), 3)), FeedCheck::Lost);
+    // The new group's own snapshot keeps the history.
+    let mut r = H { s, index: at.0, files: BTreeMap::new() };
+    r.s.set_map(MapEpoch(1), &vshards());
+    r.put(2, 2);
+    let (whole, side2) = snapshot(&mut r);
+    let mut t = State::new(NEW, DC, &Tune::default());
+    t.restore_chunk(&whole).unwrap();
+    t.restore_chunk(&side2).unwrap();
+    t.restore_finish(r.s.applied()).unwrap();
+    assert_eq!(t.sh.feed_history, r.s.sh.feed_history);
+    assert_eq!(t.sh.feed_history.restored(), &[(G, at)]);
+}

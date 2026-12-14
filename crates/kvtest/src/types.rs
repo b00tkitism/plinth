@@ -91,6 +91,15 @@ pub enum KvReply {
         /// The log was trimmed past `from`.
         trimmed: bool,
     },
+    /// A `ReadFeed` answer (`CoreAnswer::Feed`).
+    Feed {
+        /// Groups led here, with their records.
+        chunks: Vec<plinth_core::feed::FeedChunk>,
+        /// Groups not led here.
+        not_leader: Vec<(GroupId, Option<NodeId>)>,
+        /// Groups whose feed went back.
+        rewound: Vec<plinth_core::feed::FeedRewound>,
+    },
 }
 
 /// What one transfer sends to the credited key.
@@ -298,6 +307,10 @@ impl Wire for KvReply {
                 next.encode(out);
                 trimmed.encode(out);
             }
+            KvReply::Feed { chunks, not_leader, rewound } => {
+                put_tag(out, 6);
+                plinth_wire::put_feed_answer(out, chunks, not_leader, rewound);
+            }
         }
     }
 
@@ -309,6 +322,10 @@ impl Wire for KvReply {
             3 => KvReply::Err(get_error(r)?),
             4 => KvReply::Subscribed { not_leader: r.vec("KvReply.not_leader", GROUPS_MAX)? },
             5 => KvReply::Log { entries: r.vec("KvReply.entries", LOG_ENTRIES_MAX)?, next: LogIndex::decode(r)?, trimmed: r.bool()? },
+            6 => {
+                let (chunks, not_leader, rewound) = plinth_wire::get_feed_answer(r)?;
+                KvReply::Feed { chunks, not_leader, rewound }
+            }
             _ => return Err(DecodeError::Invalid("KvReply tag")),
         })
     }
@@ -443,5 +460,6 @@ fn request_ref(r: &CoreRequest) -> CoreRequestRef<'_> {
         CoreRequest::ReadLog { group, from, max_bytes } => CoreRequestRef::ReadLog { group: *group, from: *from, max_bytes: *max_bytes },
         CoreRequest::Subscribe { groups, replace } => CoreRequestRef::Subscribe { groups, replace: *replace },
         CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
+        CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },
     }
 }

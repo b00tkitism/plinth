@@ -2,6 +2,7 @@
 //! without the engine. An engine's request type carries
 //! them as its own arms, with these tags.
 
+use crate::feed::FeedFrom;
 use crate::{GroupId, LogIndex};
 
 /// A client request the node answers itself.
@@ -30,6 +31,18 @@ pub enum CoreRequest {
         /// Groups, at most `limits::SUBSCRIBE_GROUPS_MAX`.
         groups: Vec<GroupId>,
     },
+    /// The feed records after each position (`crate::feed`), answered by
+    /// the groups' leader on this engine. If none has a record yet, the
+    /// answer waits until one is written or `wait_ms` passes. Connection
+    /// state, not routed to a group.
+    ReadFeed {
+        /// Positions, at most `limits::SUBSCRIBE_GROUPS_MAX`, one per group.
+        from: Vec<FeedFrom>,
+        /// Longest wait, at most `feed::FEED_WAIT_MS_MAX` (0: answer at once).
+        wait_ms: u32,
+        /// Reply size cap (capped by `limits::CLIENT_FRAME_MAX`).
+        max_bytes: u32,
+    },
 }
 
 impl CoreRequest {
@@ -39,6 +52,8 @@ impl CoreRequest {
     pub const SUBSCRIBE: u8 = 26;
     /// Tag of `Unsubscribe`.
     pub const UNSUBSCRIBE: u8 = 27;
+    /// Tag of `ReadFeed`.
+    pub const READ_FEED: u8 = 28;
 }
 
 /// A core request inside an engine's request, borrowed.
@@ -64,6 +79,15 @@ pub enum CoreRequestRef<'a> {
     Unsubscribe {
         /// Groups.
         groups: &'a [GroupId],
+    },
+    /// See [`CoreRequest::ReadFeed`].
+    ReadFeed {
+        /// Positions.
+        from: &'a [FeedFrom],
+        /// Longest wait.
+        wait_ms: u32,
+        /// Reply size cap.
+        max_bytes: u32,
     },
 }
 

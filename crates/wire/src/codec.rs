@@ -11,12 +11,14 @@
 
 mod cmd;
 mod control;
+mod feed;
 mod ids;
 mod peer;
 mod prim;
 mod request;
 
 pub use cmd::{get_core_cmd, put_core_cmd};
+pub use feed::{get_feed_answer, put_feed_answer, FeedAnswer};
 pub use request::{get_core_request, put_core_request};
 
 

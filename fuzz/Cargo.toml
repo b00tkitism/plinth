@@ -20,6 +20,8 @@ plinth-log = { path = "../crates/log" }
 plinth-node = { path = "../crates/node" }
 plinth-helper = { path = "../crates/helper" }
 plinth-kvtest = { path = "../crates/kvtest" }
+plinth-state = { path = "../crates/state" }
+plinth-wire = { path = "../crates/wire" }
 
 [workspace]
 
@@ -67,6 +69,13 @@ bench = false
 [[bin]]
 name = "wire"
 path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "feed"
+path = "fuzz_targets/feed.rs"
 test = false
 doc = false
 bench = false

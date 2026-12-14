@@ -195,6 +195,15 @@ pub enum CoreAnswer<C> {
         /// True if `from` was already trimmed; the consumer restarts from a snapshot.
         trimmed: bool,
     },
+    /// `ReadFeed`: per group, its records, a redirect or a rewind.
+    Feed {
+        /// Groups led here with their records (possibly none).
+        chunks: Vec<crate::feed::FeedChunk>,
+        /// Groups not led here, with a likely leader.
+        not_leader: Vec<(GroupId, Option<NodeId>)>,
+        /// Groups whose feed went back (`crate::feed::FeedRewound`).
+        rewound: Vec<crate::feed::FeedRewound>,
+    },
 }
 
 /// A block build that finished (`EngineFiles::build`): where its head

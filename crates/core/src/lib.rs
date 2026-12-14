@@ -14,6 +14,7 @@ pub mod config;
 pub mod control;
 pub mod engine;
 pub mod fast;
+pub mod feed;
 pub mod hist;
 pub mod ids;
 pub mod io;

@@ -2,6 +2,7 @@
 //! request encoding: the tag, then the fields in declaration order.
 
 use super::{put_slice, put_tag, DecodeError, Reader, Wire};
+use plinth_core::feed::FEED_WAIT_MS_MAX;
 use plinth_core::limits::SUBSCRIBE_GROUPS_MAX;
 use plinth_core::request::{CoreRequest, CoreRequestRef};
 use plinth_core::{GroupId, LogIndex};
@@ -25,6 +26,12 @@ pub fn put_core_request(out: &mut Vec<u8>, req: CoreRequestRef<'_>) {
             put_tag(out, CoreRequest::UNSUBSCRIBE);
             put_slice(out, groups);
         }
+        CoreRequestRef::ReadFeed { from, wait_ms, max_bytes } => {
+            put_tag(out, CoreRequest::READ_FEED);
+            put_slice(out, from);
+            wait_ms.encode(out);
+            max_bytes.encode(out);
+        }
     }
 }
 
@@ -36,6 +43,7 @@ pub fn get_core_request(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreReques
         CoreRequest::READ_LOG => read_log(r),
         CoreRequest::SUBSCRIBE => subscribe(r),
         CoreRequest::UNSUBSCRIBE => r.vec("Request.groups", SUBSCRIBE_GROUPS_MAX).map(|groups| CoreRequest::Unsubscribe { groups }),
+        CoreRequest::READ_FEED => read_feed(r),
         _ => return None,
     };
     Some(req)
@@ -45,6 +53,15 @@ fn read_log(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
     Ok(CoreRequest::ReadLog { group: GroupId::decode(r)?, from: LogIndex::decode(r)?, max_bytes: r.u32()? })
 }
 
+fn read_feed(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
+    let from = r.vec("Request.from", SUBSCRIBE_GROUPS_MAX)?;
+    let wait_ms = r.u32()?;
+    if wait_ms > FEED_WAIT_MS_MAX {
+        return Err(DecodeError::Invalid("ReadFeed.wait_ms"));
+    }
+    Ok(CoreRequest::ReadFeed { from, wait_ms, max_bytes: r.u32()? })
+}
+
 fn subscribe(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
     Ok(CoreRequest::Subscribe { groups: r.vec("Request.groups", SUBSCRIBE_GROUPS_MAX)?, replace: r.bool()? })
 }
@@ -52,12 +69,14 @@ fn subscribe(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_core::feed::{FeedFrom, FeedMark, FeedPos};
 
     fn every_core_request() -> Vec<CoreRequest> {
         vec![
             CoreRequest::ReadLog { group: GroupId(3), from: LogIndex(9), max_bytes: 700 },
             CoreRequest::Subscribe { groups: vec![GroupId(1), GroupId(2)], replace: true },
             CoreRequest::Unsubscribe { groups: vec![GroupId(4)] },
+            CoreRequest::ReadFeed { from: vec![feed_from()], wait_ms: FEED_WAIT_MS_MAX, max_bytes: 9 },
         ]
     }
 
@@ -66,7 +85,22 @@ mod tests {
             CoreRequest::ReadLog { group, from, max_bytes } => CoreRequestRef::ReadLog { group: *group, from: *from, max_bytes: *max_bytes },
             CoreRequest::Subscribe { groups, replace } => CoreRequestRef::Subscribe { groups, replace: *replace },
             CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
+            CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },
         }
+    }
+
+    fn feed_from() -> FeedFrom {
+        let pos = FeedPos { group: GroupId(3), seg: LogIndex(5), offset: 77, last: FeedMark { index: LogIndex(6), term: 2 } };
+        FeedFrom { pos, checkpoints: vec![FeedPos::start(GroupId(3)), pos] }
+    }
+
+    #[test]
+    fn a_feed_wait_over_the_cap_is_refused() {
+        let from = [feed_from()];
+        let mut out = Vec::new();
+        put_core_request(&mut out, CoreRequestRef::ReadFeed { from: &from, wait_ms: FEED_WAIT_MS_MAX + 1, max_bytes: 1 });
+        let got = get_core_request(out[0], &mut Reader::new(&out[1..]));
+        assert_eq!(got, Some(Err(DecodeError::Invalid("ReadFeed.wait_ms"))));
     }
 
     #[test]
@@ -82,7 +116,7 @@ mod tests {
 
     #[test]
     fn other_tags_are_left_to_the_engine() {
-        for tag in (0..=u8::MAX).filter(|t| ![CoreRequest::READ_LOG, CoreRequest::SUBSCRIBE, CoreRequest::UNSUBSCRIBE].contains(t)) {
+        for tag in (0..=u8::MAX).filter(|t| ![CoreRequest::READ_LOG, CoreRequest::SUBSCRIBE, CoreRequest::UNSUBSCRIBE, CoreRequest::READ_FEED].contains(t)) {
             assert_eq!(get_core_request(tag, &mut Reader::new(&[])), None);
         }
     }

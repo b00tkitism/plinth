@@ -288,6 +288,7 @@ impl<E: ShellEngine> State<E> {
             put_bool(&mut out, c.invalid);
         }
         self.sh.units.cold.encode_dead(&mut out);
+        self.sh.feed_history.encode(&mut out);
         out
     }
 
@@ -318,7 +319,9 @@ impl<E: ShellEngine> State<E> {
             let c = CursorState { index: get_index(d)?, advanced_at: get_time(d)?, invalid: d.bool()? };
             self.sh.cursors.insert(name, c);
         }
-        self.sh.units.cold.decode_dead(d)
+        self.sh.units.cold.decode_dead(d)?;
+        self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
+        Ok(())
     }
 
     /// `snapshot_begin` without its open-segment check.
@@ -624,6 +627,10 @@ impl<E: ShellEngine> State<E> {
             return Err(format!("snapshot covers {:?}, expected {}", self.sh.restore.last_end, index.0));
         }
         self.sh.applied = index;
+        if let Some(from) = self.sh.restore.side_from.filter(|g| *g != self.sh.group) {
+            // A restored base: its history is the old group's up to here.
+            self.sh.feed_history.restored_from(from, index);
+        }
         self.eng.restored(&mut self.sh);
         self.sh.outbox.adopt();
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
