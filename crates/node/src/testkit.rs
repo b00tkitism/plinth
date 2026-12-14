@@ -69,6 +69,13 @@ impl<E: NodeEngine> Node<E> {
         self.disk = crate::fds::DiskReads::with_bounds(handles, reads);
     }
 
+    /// Replace the disk read slots with ones of these bounds: reads in
+    /// flight, and jobs waiting for them (a small queue refuses new jobs
+    /// sooner, `ReadFail::Busy`).
+    pub fn set_read_slots(&mut self, reads: usize, queue: usize) {
+        self.disk.slots = crate::fds::ReadSlots::new(reads, queue);
+    }
+
     /// Take `units` disk read slots; false when they are not free.
     pub fn take_read_slots(&mut self, units: usize) -> bool {
         self.disk.slots.take(units)

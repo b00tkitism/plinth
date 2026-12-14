@@ -2,9 +2,11 @@
 //! follows the group from its start, from the local disk and from S3,
 //! waits at its end until a write lands or its wait ends, is redirected or
 //! rewound, and follows a restored group through its old group's segments
-//! up to the restore point.
+//! up to the restore point. One test runs on a three-voter group, whose
+//! leadership moves while a read is in flight.
 
 use super::*;
+use plinth_core::control::FromEngine;
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRewound};
 use plinth_core::io::{ConnId, Input};
 use plinth_core::request::CoreRequest;
@@ -408,8 +410,17 @@ fn a_feed_read_that_waited_too_long_for_a_disk_slot_is_answered_retry_later() {
     assert!(late.as_ref().is_some_and(retry_later), "{late:?}");
 }
 
+/// The `ReadFeed` refusals group `g` of node `i` counted since the last
+/// call (`Refusal::ReadFeed`, its leader's included).
+fn feed_refusals(c: &mut Lone, i: usize, g: GroupId) -> u64 {
+    let refused = c.w.nodes[i].groups.get_mut(&g).map(|grp| grp.take_stats().refused.describe()).unwrap_or_default();
+    refused.split(' ').find_map(|w| w.strip_prefix("read_feed=")?.parse().ok()).unwrap_or(0)
+}
+
+/// Past `FEED_JOBS_MAX` reads in flight an ask is answered "retry later"
+/// at once, and the leader counts it (`Refusal::ReadFeed`).
 #[test]
-fn feed_reads_past_the_leaders_job_cap_are_refused() {
+fn feed_reads_past_the_leaders_job_cap_are_refused_and_counted() {
     let (mut c, _) = lone_with_snapshot(&[key(42)]);
     let mut r = Reader::default();
     follow(&mut c, 0, FeedPos::start(G1), &mut r);
@@ -417,10 +428,12 @@ fn feed_reads_past_the_leaders_job_cap_are_refused() {
     // No read starts: every ask's read waits in the queue.
     c.w.nodes[0].set_disk_bounds(64, 1);
     assert!(c.w.nodes[0].take_read_slots(1));
+    feed_refusals(&mut c, 0, G1);
     let cap = crate::leader::feed::FEED_JOBS_MAX;
     let waiting: Vec<u64> = (0..cap).map(|n| send_on_new(&mut c, 0, 1 + n as u64, read_feed(vec![at(p0)], 0))).collect();
     c.run_until(50, |_, _| false);
     assert!(waiting.iter().all(|w| client_replies(&mut c.w, *w).is_empty()), "the cap's reads wait");
+    assert_eq!(feed_refusals(&mut c, 0, G1), 0, "none refused below the cap");
     let over = send_on_new(&mut c, 0, 9_999, read_feed(vec![at(p0)], 0));
     let mut got = None;
     c.run_until(50, |w, _| {
@@ -428,5 +441,211 @@ fn feed_reads_past_the_leaders_job_cap_are_refused() {
         got.is_some()
     });
     assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
+    assert_eq!(feed_refusals(&mut c, 0, G1), 1, "the ask past the cap is counted");
     c.w.nodes[0].release_read_slots(1);
+}
+
+/// A feed read the engine's read queue has no room for (`ReadFail::Busy`;
+/// the queue is one job long here) is answered "retry later" at once and
+/// counted, while the read queued before it still waits.
+#[test]
+fn a_feed_read_the_read_queue_has_no_room_for_is_answered_retry_later() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    c.w.nodes[0].set_read_slots(1, 1);
+    assert!(c.w.nodes[0].take_read_slots(1));
+    feed_refusals(&mut c, 0, G1);
+    let queued = send_on_new(&mut c, 0, 1, read_feed(vec![at(p0)], 0));
+    c.run_until(50, |_, _| false);
+    assert_eq!(c.w.nodes[0].read_jobs(), (1, 1), "the slot taken, the first read queued");
+    let over = send_on_new(&mut c, 0, 2, read_feed(vec![at(p0)], 0));
+    let mut got = None;
+    c.run_until(50, |w, _| {
+        got = client_replies(w, over).into_iter().next().map(|(_, r)| r);
+        got.is_some()
+    });
+    assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
+    assert_eq!(feed_refusals(&mut c, 0, G1), 1, "counted");
+    assert!(client_replies(&mut c.w, queued).is_empty(), "the queued read still waits");
+    assert_eq!(c.w.nodes[0].read_jobs(), (1, 1));
+    c.w.nodes[0].release_read_slots(1);
+}
+
+/// The helper cannot name the segment after a closed one (its listing
+/// failed): the reader gets the records read up to the trailer, stays
+/// after the last of them, at the end for now, and reads on to the same
+/// end once the helper answers again.
+#[test]
+fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    let in_first: Vec<FeedPos> = r.afters.iter().filter(|a| a.seg == p0.seg).copied().collect();
+    let last = *in_first.last().expect("records in the first segment");
+    let client = send_on_new(&mut c, 0, 1, read_feed(vec![at(p0)], 0));
+    // Run without the helper stand-ins: the lookup at the trailer waits.
+    let h = c.helpers[0];
+    let mut request = None;
+    let asked = c.w.run_until(5_000, |w| {
+        let found = w.take_frames(h).iter().find_map(|f| match plinth_wire::from_bytes::<FromEngine>(f) {
+            Ok(FromEngine::NextSegment { request: id, group, after, .. }) if group == G1 && after == p0.seg => Some(id),
+            _ => None,
+        });
+        request = request.or(found);
+        request.is_some()
+    });
+    assert!(asked, "no lookup after the first segment: {}", c.w.describe());
+    assert!(client_replies(&mut c.w, client).is_empty(), "waits for the lookup");
+    c.w.control(h, &ToEngine::NextSegment { request: request.unwrap_or(0), result: Err("listing failed".into()) });
+    let mut got = None;
+    let answered = c.w.run_until(1_000, |w| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().next().map(|(_, r)| r));
+        got.is_some()
+    });
+    assert!(answered, "not answered: {}", c.w.describe());
+    let chunk = one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)));
+    assert_eq!(chunk.records.iter().map(|x| x.after).collect::<Vec<_>>(), in_first, "the records up to the trailer");
+    assert!(chunk.at_end, "at the end for now");
+    assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && chunk.next.last == last.last, "after the last record read: {:?}", chunk.next);
+    let mut again = Reader::default();
+    assert_eq!(follow(&mut c, 0, chunk.next, &mut again), end, "read on once the helper answers");
+}
+
+/// A position whose last record is past the applied end, at an index the
+/// raft log holds under the same term (a record a new leader will write
+/// again once it applies it), waits: it is neither answered nor rewound
+/// before that index applied, and then reads on.
+#[test]
+fn a_position_ahead_of_the_applied_end_waits_until_its_index_applied() {
+    let k = key(42);
+    let (mut c, _) = lone_with_snapshot(&[k]);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let feed = c.w.connect_test(0, Listener::Client);
+    let writer = c.w.connect_test(0, Listener::Client);
+    c.run_until(10, |_, _| false);
+    let applied = |w: &World| w.nodes[0].leader_state(G1).map_or(0, |st| st.applied().0);
+    let last = |w: &World| w.nodes[0].debug_raft().into_iter().find(|(g, _)| *g == G1).map_or(0, |(_, v)| v.last_index);
+    // Step by step until the log holds an entry not applied yet.
+    c.w.send_test(writer, &to_bytes(&ClientFrame::Request { id: 1, request: send(k, 4) }));
+    let mut proposed = false;
+    for _ in 0..100_000 {
+        proposed = last(&c.w) > applied(&c.w);
+        if proposed || !c.w.step() {
+            break;
+        }
+    }
+    assert!(proposed, "nothing proposed: {}", c.w.describe());
+    let index = last(&c.w);
+    let term = c.w.nodes[0].debug_term(G1, index).expect("the entry in the log");
+    let ahead = FeedPos { last: FeedMark { index: LogIndex(index), term }, ..end };
+    // Handled next, before the entry's write lands.
+    let mut data = Vec::new();
+    plinth_wire::frame_into(&to_bytes(&ClientFrame::Request { id: 2, request: read_feed(vec![at(ahead)], 5_000) }), &mut data);
+    c.w.queue.push_front((0, Input::Received { conn: ConnId(feed - 1), data }));
+    assert!(c.w.step());
+    assert!(applied(&c.w) < index, "applied already");
+    assert!(client_replies(&mut c.w, feed).is_empty(), "answered before its index applied");
+    assert_eq!(c.w.nodes[0].feed_asks(), 1, "the ask waits");
+    let (mut got, mut applied_then) = (None, 0);
+    let answered = c.run_until(5_000, |w, _| {
+        if got.is_none() {
+            got = client_replies(w, feed).into_iter().find(|(id, _)| *id == 2).map(|(_, r)| r);
+            applied_then = applied(w);
+        }
+        got.is_some()
+    });
+    assert!(answered, "never answered: {}", c.w.describe());
+    assert!(applied_then >= index, "answered at applied {applied_then}, before {index}");
+    let chunk = one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)));
+    assert!(!chunk.records.is_empty() || chunk.next != ahead, "woken with news, not by its wait");
+    r.take(&chunk);
+    // The write applied and sliced.
+    c.run_until(1_000, |_, _| false);
+    follow(&mut c, 0, chunk.next, &mut r);
+    assert_eq!(r.states[&k].value, 4, "the write past the position read");
+}
+
+/// A three-voter group's leader with a feed read in flight (a lookup the
+/// helper has not answered) loses its leadership to an append of the new
+/// leader's term: the read is redirected with the new leader as the hint
+/// (`Leader::feed_abandon`). The leader was paused while the other two
+/// elected it, and took their votes only after, inside its lease, which
+/// ignores them: so the append, not a vote, ended its leadership, and it
+/// knew the new leader then.
+#[test]
+fn a_feed_read_in_flight_when_the_leadership_moves_is_redirected_to_the_new_leader() {
+    let (mut w, helpers, l) = crate::testkit::serving_cluster::<Kv>();
+    let g = crate::testkit::GROUP;
+    let client = w.connect_test(l, Listener::Client);
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(FeedPos::start(g))], 0) }));
+    let mut asked = false;
+    let looked_up = w.run_until(2_000, |w| {
+        asked |= w.take_frames(helpers[l]).iter().any(|f| matches!(plinth_wire::from_bytes::<FromEngine>(f), Ok(FromEngine::NextSegment { group, .. }) if group == g));
+        asked
+    });
+    assert!(looked_up, "no lookup: {}", w.describe());
+    assert!(client_replies(&mut w, client).is_empty(), "the lookup is in flight");
+    w.frozen = Some(l);
+    let new = |w: &World| (0..3).find(|i| *i != l && w.nodes[*i].group_status(g).is_some_and(|st| st.role == Role::Leader));
+    assert!(w.run_until(10_000, |w| new(w).is_some()), "no new leader: {}", w.describe());
+    let n = new(&w).unwrap_or(l);
+    w.thaw();
+    let mut got = None;
+    let answered = w.run_until(5_000, |w| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().find(|(id, _)| *id == 1).map(|(_, r)| r));
+        got.is_some()
+    });
+    assert!(answered, "never redirected: {}", w.describe());
+    let hint = Some(NodeId(n as u64 + 1));
+    assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, hint)], rewound: vec![] }));
+}
+
+/// SUSPECTED BUG (reported, not fixed here). A reader at the old group's
+/// last segment end is moved on, before it reads anything there, to a
+/// segment the old group opened after the restore point S: the old leader
+/// names it at the trailer (`NextSegment`). Its last record is at or
+/// below S, so its position holds in the restored group; but that segment
+/// was never closed, so never uploaded, and the restored group's read of
+/// it fails at every ask ("retry later" for good). It should go on at the
+/// restored group's start, as from the end of the old group's last
+/// segment at or below S (`Source::below` bounds the listing, not the
+/// position).
+#[test]
+fn a_position_in_a_segment_the_old_group_opened_after_the_restore_point_goes_on_in_the_restored_group() {
+    let keys = [key(42)];
+    let (mut c, s0) = lone_with_snapshot(&keys);
+    // Just after a snapshot S: the next one is a snapshot interval away.
+    assert!(matches!(c.ask(0, 10, send(keys[0], 4)), KvReply::Done { .. }));
+    let written = c.status(0, G1).applied.0;
+    for _ in 0..30 {
+        if c.newest_snapshot(G1).is_some_and(|s| s >= written) {
+            break;
+        }
+        c.run_until(100, |_, _| false);
+    }
+    let s = c.newest_snapshot(G1).filter(|s| *s >= written && *s > s0).expect("a snapshot after the write");
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    assert!(end.last.index.0 <= s && end.seg.0 <= s, "{end:?}");
+    // A write past S opens a segment on the old group's engine only.
+    assert!(matches!(c.ask(0, 11, send(keys[0], 5)), KvReply::Done { .. }));
+    let open = |w: &World| w.nodes[0].leader_state(G1).and_then(|st| st.open_segment()).map(|o| o.index.0);
+    assert!(c.run_until(1_000, |w, _| open(w).is_some_and(|i| i > s)), "no segment past S: {}", c.w.describe());
+    let moved = one_chunk(c.ask(0, 12, read_feed(vec![at(end)], 0)));
+    let pos = moved.next;
+    assert!(moved.records.is_empty() && pos.seg.0 > s && pos.offset == 0 && pos.last == end.last, "not moved on to the new segment: {moved:?}");
+    assert!(!c.s3.contains_key(&format!("warm/{}/{:020}", G1.0, pos.seg.0)), "never closed, never uploaded");
+    assert_eq!(c.newest_snapshot(G1), Some(s), "S is still the newest snapshot");
+    c.w.frozen = Some(0);
+    store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    serve_restored(&mut c, 1, &keys);
+    let reply = c.ask(1, 13, read_feed(vec![at(pos)], 0));
+    assert!(!retry_later(&reply), "the restored group refuses the position for good: {reply:?}");
+    let chunk = one_chunk(reply);
+    assert_eq!(chunk.next.group, G3, "it goes on in the restored group: {chunk:?}");
 }
