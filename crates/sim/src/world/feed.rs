@@ -8,7 +8,8 @@
 //! are. It keeps one *document* per unit: the engine's view of the unit's
 //! newest state (`SimEngine::feed_entry`), with the order value that says
 //! which state is newer and the `(group, index)` of the record that wrote
-//! it.
+//! it. A group restored as another is asked of that group with the same
+//! position, and read on there past the restore point (`restored_as`).
 //!
 //! A `rewound` answer means records the reader saw were lost (design
 //! §3.3): the reader notes the lost range of indexes, lets any later
@@ -125,6 +126,19 @@ impl<F> FeedReader<F> {
         self.lost.get(&group).map_or(&[], Vec::as_slice)
     }
 
+    /// Where the reader reads followed group `group` on, with its
+    /// checkpoints.
+    #[cfg(test)]
+    pub(crate) fn position(&self, group: GroupId) -> Option<&FeedFrom> {
+        self.groups.get(&group).map(|f| &f.from)
+    }
+
+    /// The record that wrote `key`'s document: its group and index.
+    #[cfg(test)]
+    pub(crate) fn doc_src(&self, key: Key) -> Option<(GroupId, LogIndex)> {
+        self.docs.get(&key).map(|d| d.src)
+    }
+
     /// True if `(group, index)` lies in a range a rewind reported lost.
     fn in_lost(&self, group: GroupId, index: LogIndex) -> bool {
         self.lost.get(&group).is_some_and(|r| r.iter().any(|&(after, through)| index > after && index <= through))
@@ -161,9 +175,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// Ask for group `g`'s next records (`ask`: the asks sent so far, so a
-    /// stale timer does nothing).
+    /// stale timer does nothing). The asks of a group restored elsewhere go
+    /// to the group it was restored as, with the same position.
     pub(crate) fn feed_ask(&mut self, g: GroupId, ask: u64) {
-        let voters = self.groups.get(&g).cloned().unwrap_or_default();
+        let voters = self.groups.get(&self.restored_as(g)).cloned().unwrap_or_default();
         let Some(r) = self.feed.as_mut() else { return };
         let Some(f) = r.groups.get_mut(&g) else { return };
         if f.asks != ask || voters.is_empty() {
@@ -263,19 +278,22 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// The answer to group `g`'s ask in flight, from `node`.
+    /// The answer to group `g`'s ask in flight, from `node`. The ask holds
+    /// `g`'s one position, so every part of the answer is `g`'s, whatever
+    /// group the position names (the group `g` was restored as, once the
+    /// reader went on there).
     fn feed_reply(&mut self, g: GroupId, node: Option<usize>, reply: E::Reply) {
         let delay = match E::feed_answer(reply) {
             Ok((chunks, not_leader, rewound)) => {
-                for (group, hint) in not_leader {
-                    self.feed_redirect(group, node, hint);
+                for (_, hint) in not_leader {
+                    self.feed_redirect(g, node, hint);
                 }
                 for w in rewound {
-                    self.feed_rewound(w);
+                    self.feed_rewound(g, w);
                 }
                 let mut news = false;
                 for c in chunks {
-                    news |= self.feed_chunk(c);
+                    news |= self.feed_chunk(g, c);
                 }
                 if news { 0 } else { 100 * MS }
             }
@@ -304,12 +322,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         f.leader = hint.and_then(|h| usize::try_from(h.0).ok()?.checked_sub(1)).filter(|h| Some(*h) != node);
     }
 
-    /// A rewind: the indexes after the point it goes back to, up to the
-    /// last one read, were lost.
-    fn feed_rewound(&mut self, w: FeedRewound) {
+    /// A rewind of followed group `g`: the indexes of the group its
+    /// position names after the point it goes back to, up to the last one
+    /// read, were lost.
+    fn feed_rewound(&mut self, g: GroupId, w: FeedRewound) {
         let three_synced = self.sync_on_commit && self.cfg.voters.get() == 3;
         let Some(r) = self.feed.as_mut() else { return };
-        let Some(f) = r.groups.get_mut(&w.group) else { return };
+        let Some(f) = r.groups.get_mut(&g) else { return };
         let old = f.from.pos.last.index;
         r.lost.entry(w.group).or_default().push((w.to.last.index, old));
         f.from.pos = w.to;
@@ -320,8 +339,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// Take a chunk's records; true if it had any.
-    fn feed_chunk(&mut self, c: FeedChunk) -> bool {
+    /// Take a chunk of followed group `g`; true if it had records.
+    fn feed_chunk(&mut self, g: GroupId, c: FeedChunk) -> bool {
         let commit = self.committed_index(c.group);
         let now = self.now;
         let Some(r) = self.feed.as_mut() else { return false };
@@ -339,7 +358,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     None => r.violations.push(Violation(format!("feed: group {} record at {:?} holds an entry the engine cannot read", c.group.0, rec.mark))),
                 }
             }
-            if let Some(f) = r.groups.get_mut(&c.group) {
+            if let Some(f) = r.groups.get_mut(&g) {
                 if rec.closing {
                     if f.from.checkpoints.len() == FEED_CHECKPOINTS_MAX {
                         f.from.checkpoints.remove(0);
@@ -349,7 +368,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             r.last_record = now;
         }
-        if let Some(f) = r.groups.get_mut(&c.group) {
+        if let Some(f) = r.groups.get_mut(&g) {
             f.from.pos = c.next;
         }
         news

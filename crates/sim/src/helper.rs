@@ -1,5 +1,6 @@
 //! The fake helper of each simulated node, the simulated S3 and etcd map,
-//! bootstrap admin steps, and the simulated shard mover.
+//! bootstrap admin steps, the simulated shard mover, and the restore of a
+//! 1-voter group as a new group on another engine.
 //!
 //! The mover moves vshards between groups of one DC and key homes between
 //! DCs (the steps of `plinth-helper`'s `Mover` and
@@ -169,6 +170,44 @@ enum MemberStage {
     AddBack,
 }
 
+/// The restore of a 1-voter group as a new group on another engine, the
+/// steps of `plinth-helper`'s `restore` after its claim: the new group's
+/// base, the fence, its start on the new engine, then its vshards.
+pub(crate) struct SimRestore {
+    from: GroupId,
+    to: GroupId,
+    /// The new group's engine.
+    node: usize,
+    stage: RestoreStage,
+    /// The admin steps of the stage.
+    tasks: Vec<usize>,
+}
+
+/// Steps of a restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreStage {
+    /// Store the new group's base at the old group's newest snapshot in
+    /// S3, then fence the old group.
+    Base,
+    /// `RestoreGroup` on the new engine.
+    Start,
+    /// The old group's vshards at the next epoch in the new group, each
+    /// served from its `Unfreeze`.
+    Serve,
+}
+
+/// True if warm segment `bytes` hold a feed record.
+fn holds_feed(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(Ok(f)) = plinth_state::feed::next_frame(bytes, at) {
+        if f.payload.first() == Some(&plinth_state::feed::REC_FEED) {
+            return true;
+        }
+        at += f.frame.len();
+    }
+    false
+}
+
 /// Node ids of node indexes.
 fn node_ids(nodes: &[usize]) -> Vec<NodeId> {
     nodes.iter().map(|n| NodeId(*n as u64 + 1)).collect()
@@ -289,6 +328,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         match msg {
             FromEngine::Hello { .. } => {
                 self.helpers[i].ready = true;
+                // Before the map, as the real helper: a restored group's
+                // old member drops it before it serves anything.
+                let drops: Vec<ToEngine> = self.restored.iter().map(|(g, to)| ToEngine::Admin(Admin::DropGroup { group: *g, to: *to })).collect();
+                for d in &drops {
+                    self.helper_send(i, d);
+                }
                 let dcs: Vec<DcId> = self.maps.keys().copied().collect();
                 for dc in dcs {
                     let map = self.map_message(dc);
@@ -682,6 +727,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     fn on_upload(&mut self, i: usize, group: GroupId, object: Uploaded, path: &str, len: u64, crc: u32) {
+        // As the real helper: nothing of a restored group is uploaded (its
+        // old member may come back before it drops it).
+        if self.restored.contains_key(&group) {
+            self.note(format!("helper {}: upload of {path} refused: group {} was restored", i + 1, group.0));
+            return;
+        }
         let Some(bytes) = self.nodes[i].disk.read_path(path) else {
             self.note(format!("helper {}: upload of missing file {path}", i + 1));
             return;
@@ -712,6 +763,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // under its own key (the mover tells them apart by key).
             key = format!("{key}-{crc:08x}");
         }
+        // Which reach of the upload's crash point holds feed records (the
+        // feed's crash cases aim at one).
+        let fed = matches!(object, Uploaded::Warm { .. }) && holds_feed(&bytes);
+        let nth = self.points.counts.get(&Point::S3Upload).copied().unwrap_or(0) + 1;
+        let fed = fed.then(|| format!("helper {}: {key} holds feed records (S3Upload #{nth})", i + 1));
         // Segments and snapshots are create-only: an existing object must be
         // identical (exports may be rewritten by a retried export).
         let create_only = !matches!(object, Uploaded::Export { .. });
@@ -724,6 +780,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             _ => {
                 self.s3.insert(key, bytes.clone());
             }
+        }
+        if let Some(line) = fed {
+            self.note(line);
         }
         if self.reach(i, Point::S3Upload) {
             return;
@@ -934,6 +993,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         self.drive_move();
         self.drive_members();
+        self.drive_restore();
         if !self.finished {
             self.schedule_in(300 * MS, Event::AdminTick);
         }
@@ -1425,6 +1485,129 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
         }
+    }
+
+    // ----- restores of 1-voter groups -----------------------------------------
+
+    /// Restore 1-voter group `from` as a new group on node `node`, as the
+    /// planner does once its voter is gone (the caller says when: the
+    /// detector is not simulated). The admin ticks run its steps. The new
+    /// group's id, the first free one of `from`'s DC; `None` while another
+    /// restore runs.
+    pub fn restore_group(&mut self, from: GroupId, node: usize) -> Option<GroupId> {
+        if self.restoring.is_some() {
+            return None;
+        }
+        let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
+        let to = (1..=GroupId::IN_DC_MAX).filter_map(|n| GroupId::in_dc(dc, n)).find(|g| !self.groups.contains_key(g))?;
+        self.note(format!("restore of group {} as group {} on node {}", from.0, to.0, node + 1));
+        self.restoring = Some(SimRestore { from, to, node, stage: RestoreStage::Base, tasks: Vec::new() });
+        Some(to)
+    }
+
+    /// The group that serves `g` now: `g`, or the last group of its
+    /// restores.
+    pub(crate) fn restored_as(&self, mut g: GroupId) -> GroupId {
+        while let Some(to) = self.restored.get(&g) {
+            g = *to;
+        }
+        g
+    }
+
+    /// The newest snapshot index of `group` in S3.
+    pub(crate) fn newest_snapshot(&self, group: GroupId) -> Option<LogIndex> {
+        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
+        let prefix = format!("{}/{}/snap/", dc.0, group.0);
+        self.s3.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).filter_map(|(k, _)| k[prefix.len()..].parse::<u64>().ok()).max().map(LogIndex)
+    }
+
+    /// Drive the restore: its steps in order, each once the one before is
+    /// done.
+    fn drive_restore(&mut self) {
+        let Some(r) = self.restoring.as_ref() else { return };
+        let (from, to, node, stage) = (r.from, r.to, r.node, r.stage);
+        let done = r.tasks.iter().all(|t| self.task_done(*t));
+        match stage {
+            RestoreStage::Base => match self.store_restored_base(from, to) {
+                Ok(index) => {
+                    self.restore_fence(from, to, node);
+                    let t = self.add_task(Admin::RestoreGroup { group: to, from, index }, vec![node], false, false);
+                    self.set_restore(RestoreStage::Start, vec![t]);
+                }
+                Err(e) => {
+                    self.note(format!("restore of group {} stopped: {e}", from.0));
+                    self.restoring = None;
+                }
+            },
+            RestoreStage::Start if done => {
+                let tasks = self.restore_map(from, to, node);
+                self.set_restore(RestoreStage::Serve, tasks);
+            }
+            RestoreStage::Serve if done => {
+                self.note(format!("restore of group {} as group {} finished", from.0, to.0));
+                self.restoring = None;
+            }
+            RestoreStage::Start | RestoreStage::Serve => {}
+        }
+    }
+
+    fn set_restore(&mut self, stage: RestoreStage, tasks: Vec<usize>) {
+        if let Some(r) = self.restoring.as_mut() {
+            r.stage = stage;
+            r.tasks = tasks;
+        }
+    }
+
+    /// The real helper's `restore::store_base`: `from`'s chain in S3 merged
+    /// up to its newest snapshot S, stored as `to`'s base at S, and `from`'s
+    /// side part at S copied under `to`. Returns S.
+    fn store_restored_base(&mut self, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
+        let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
+        let newest = self.newest_snapshot(from).ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
+        let (index, merged) = self.base_at(from, newest)?;
+        let mut base = Vec::new();
+        plinth_state::snapfile::regroup(&mut merged.as_slice(), to, &mut base).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
+        self.s3.insert(object_key::<E>(dc, to, &Uploaded::Snapshot { index }, 0), base);
+        let side = side_prefix(dc, from, index);
+        let part = self.s3.range(side.clone()..).next().filter(|(k, _)| k.starts_with(&side)).map(|(k, v)| (k[side.len()..].to_string(), v.clone()));
+        if let Some((time, bytes)) = part {
+            self.s3.insert(format!("{}{time}", side_prefix(dc, to, index)), bytes);
+        }
+        Ok(index)
+    }
+
+    /// The fence: `from` loses its voter and names `to`, every engine
+    /// hears `DropGroup { from, to }`, and `to` gets `node` as its voter.
+    fn restore_fence(&mut self, from: GroupId, to: GroupId, node: usize) {
+        let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
+        self.groups.insert(from, Vec::new());
+        self.restored.insert(from, to);
+        self.broadcast_members(from);
+        self.broadcast(&ToEngine::Admin(Admin::DropGroup { group: from, to }));
+        self.groups.insert(to, vec![node]);
+        self.group_dc.insert(to, dc);
+        self.broadcast_members(to);
+        self.note(format!("group {} fenced, restored as group {}", from.0, to.0));
+    }
+
+    /// Each vshard `from` serves goes to `to` at the next epoch (the map's
+    /// compare-and-swap) and is served from its `Unfreeze` there: the
+    /// tasks of those steps.
+    fn restore_map(&mut self, from: GroupId, to: GroupId, node: usize) -> Vec<usize> {
+        let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
+        let moved: Vec<(plinth_core::VShardId, u64)> =
+            self.maps.get(&dc).map(|m| m.iter().filter(|(_, (g, _))| *g == from).map(|(v, (_, e))| (*v, e.0 + 1)).collect()).unwrap_or_default();
+        let map = self.maps.entry(dc).or_default();
+        for (v, e) in &moved {
+            map.insert(*v, (to, MapEpoch(*e)));
+        }
+        self.note(format!("map DC{}: the {} vshards of group {} -> group {}", dc.0, moved.len(), from.0, to.0));
+        self.broadcast_map(dc);
+        let mut tasks = Vec::new();
+        for (v, e) in moved {
+            tasks.push(self.add_task(Admin::Unfreeze { group: to, unit: MoveUnit::VShard(v), epoch: e }, vec![node], false, false));
+        }
+        tasks
     }
 }
 
