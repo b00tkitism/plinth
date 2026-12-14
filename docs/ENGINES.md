@@ -26,7 +26,12 @@ implement `LogCmd`: the core's own requests (subscriptions, change-stream
 reads) and commands (`Slice`, moves, cursors, `SetGroupTune`, `Requeue`,
 `ForgetStreams`, `StreamEpoch`) ride inside the engine's enums under frozen tags. kvtest's
 `KvRequest::Core` and `KvCmd::Core` show the shape. The shell applies core
-commands itself; the engine only sees its own.
+commands itself; the engine only sees its own. The engine's own requests
+and commands must not use the core's tags: requests 13, 26, 27 and 240
+(`CoreRequest::READ_LOG` and the constants next to it), commands 11, 12, 13,
+15, 19, 20, 32 and 240 (`CoreCmd::SLICE` and the constants next to it; 15
+is plinth 1.1's `SetGroupTune`, still read). A core
+tag is decoded as the core's.
 
 ## The write path
 

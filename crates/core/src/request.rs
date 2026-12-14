@@ -45,6 +45,9 @@ pub enum CoreRequest {
     },
 }
 
+/// The core requests' tags inside every engine's request encoding
+/// (`plinth_wire::put_core_request`). An engine's own requests must use
+/// other tags: a core tag is decoded as the core request.
 impl CoreRequest {
     /// Tag of `ReadLog` in every engine's request encoding.
     pub const READ_LOG: u8 = 13;
@@ -52,8 +55,9 @@ impl CoreRequest {
     pub const SUBSCRIBE: u8 = 26;
     /// Tag of `Unsubscribe`.
     pub const UNSUBSCRIBE: u8 = 27;
-    /// Tag of `ReadFeed`.
-    pub const READ_FEED: u8 = 28;
+    /// Tag of `ReadFeed`: far above an engine's own tags, which are
+    /// usually numbered from 0.
+    pub const READ_FEED: u8 = 240;
 }
 
 /// A core request inside an engine's request, borrowed.
