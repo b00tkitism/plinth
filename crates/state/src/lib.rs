@@ -144,6 +144,9 @@ pub struct FileWrite {
     /// CRC32C of the whole file after this write. The state computes it
     /// once (for the segment's trailer); the node does not again.
     pub crc: u32,
+    /// The bytes hold a feed record (`feed`): readers of the group's feed
+    /// waiting for one wake once the write is done.
+    pub fed: bool,
 }
 
 /// What applying one batch produced, besides the state change. The
@@ -526,6 +529,18 @@ impl<E: ShellEngine> State<E> {
     /// True while a warm segment is open (slices append to it).
     pub fn segment_open(&self) -> bool {
         self.sh.seg.is_some()
+    }
+
+    /// The warm segment slices append to, as applied so far (`None`
+    /// between a close and the next slice).
+    pub fn open_segment(&self) -> Option<warm::OpenSeg> {
+        self.sh.seg
+    }
+
+    /// The terms applied and the groups restored from: tells a feed
+    /// reader's position still in the history from a lost one.
+    pub fn feed_history(&self) -> &feed::FeedHistory {
+        &self.sh.feed_history
     }
 
     // CONTRACT: added (GroupStatus.load / .hot).
@@ -1149,6 +1164,9 @@ fn spill_read<I>(s: &streams::OutStream<I>, from: StreamSeq) -> Option<FileRead>
 pub mod segment {
     pub use crate::warm::{SegmentEnd, TRAILER_BYTES};
 
+    /// Tag of the trailer record that ends a closed segment.
+    pub const REC_SEG_TRAILER: u8 = crate::warm::REC_SEG_TRAILER;
+
     /// The trailer of a whole segment file if it is a complete closed
     /// segment (trailer valid, its length and the CRC of all bytes before
     /// it match); `None` for an open, partial, grown or changed file.
@@ -1161,6 +1179,14 @@ pub mod segment {
     /// the CRC of the rest; use `closed` (or the stated `crc`) for that.
     pub fn trailer(tail: &[u8], file_len: u64) -> Option<SegmentEnd> {
         crate::warm::SegmentEnd::from_tail(tail, file_len)
+    }
+
+    /// The framed trailer record stating `end` (`TRAILER_BYTES` long), as a
+    /// close appends it: for readers' tests.
+    pub fn trailer_record(end: &SegmentEnd) -> Vec<u8> {
+        let mut out = Vec::with_capacity(TRAILER_BYTES);
+        crate::codec::put_record(&mut out, &end.payload());
+        out
     }
 }
 

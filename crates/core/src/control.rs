@@ -76,6 +76,15 @@ pub enum ToEngine {
     },
     /// An operator or orchestration step.
     Admin(Admin),
+    // CONTRACT: added (the applied-change feed).
+    /// The answer to `FromEngine::NextSegment`: the segment's index, `None`
+    /// if there is none (yet), or why it could not be looked up.
+    NextSegment {
+        /// From `FromEngine::NextSegment`.
+        request: u64,
+        /// The next segment, or the error.
+        result: Result<Option<LogIndex>, String>,
+    },
     // CONTRACT: added (fd cache). Sent by the helper after it creates,
     // replaces (rename over) or removes a file in the engine's data
     // directory: uploads installed on other voters, keeper downloads,
@@ -415,6 +424,23 @@ pub enum FromEngine {
         /// Only keys after this one in unit order (vshard, key): the last
         /// key of a full answer before (`None`: from the first).
         after: Option<crate::Key>,
+    },
+    // CONTRACT: added (the applied-change feed).
+    /// Leader: please name the first warm segment of `group` after `after`
+    /// (exclusive), looking in the local `warm/<group>/` folder and in S3,
+    /// and answer `ToEngine::NextSegment` with the lower of the two (the
+    /// local folder may lack segments another leader closed). With `below`,
+    /// only segments named below it (exclusive) count: a restored group
+    /// reads its old group's segments only up to its restore point.
+    NextSegment {
+        /// Echoed in `ToEngine::NextSegment`.
+        request: u64,
+        /// Whose segments.
+        group: GroupId,
+        /// Only segments named after this index (0: the first).
+        after: LogIndex,
+        /// Only segments named below this index.
+        below: Option<LogIndex>,
     },
     /// An admin step finished.
     AdminDone {

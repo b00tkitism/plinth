@@ -92,7 +92,9 @@ impl Uploads {
                 self.sent.insert((group, obj), (self.order, msg.clone()));
                 Some(msg)
             }
-            FromEngine::Fetch { request, group, .. } => {
+            // A segment lookup is tracked like a fetch: routed back by
+            // request, and sent again after the helper's link comes back.
+            FromEngine::Fetch { request, group, .. } | FromEngine::NextSegment { request, group, .. } => {
                 self.make_room();
                 self.fetches.insert(*request, (*group, msg.clone()));
                 Some(msg)

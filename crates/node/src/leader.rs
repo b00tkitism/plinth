@@ -35,6 +35,7 @@ use raft::{ReadState, StateRole, Storage};
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 
+mod feed;
 mod units;
 use crate::unitload::UnitLoads;
 use units::{Missing, UnitWaiter};
@@ -377,6 +378,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     writes: Reads<ReadFor<E::Then>, Continuation<E>>,
     /// Reads of spilled outbox records: `(stream, from)`.
     spill_reads: Reads<(StreamKey, StreamSeq), ()>,
+    /// Feed reads and segment lookups (`CoreRequest::ReadFeed`).
+    feed: feed::FeedServe,
     reads: ReadQueue<E::Request>,
     /// Read lease: until this time no other leader can have been
     /// elected, so reads are answered without a ReadIndex round. `Mono(0)`
@@ -541,6 +544,7 @@ impl<E: NodeEngine> Leader<E> {
             prepares: Reads::new(group, Lane::Prepares),
             writes: Reads::new(group, Lane::Writes),
             spill_reads: Reads::new(group, Lane::Spill),
+            feed: feed::FeedServe::new(group),
             reads: ReadQueue::new(),
             lease_until: Mono(0),
             lease_ns: crate::group::lease_ns(tune),
@@ -671,6 +675,7 @@ impl<E: NodeEngine> Leader<E> {
             + self.prepares.ram_bytes()
             + self.writes.ram_bytes()
             + self.spill_reads.ram_bytes()
+            + self.feed_ram()
             + self.handed.bytes()
     }
 
@@ -684,7 +689,7 @@ impl<E: NodeEngine> Leader<E> {
         r.add("inbound deliveries (est.)", self.inbound.ram_bytes());
         r.add("read queue (est.)", self.reads.len() * std::mem::size_of::<(ClientRef, E::Request)>());
         r.add("file writes queued", self.writer.queued_bytes());
-        r.add("read job buffers", self.prepares.ram_bytes() + self.writes.ram_bytes() + self.spill_reads.ram_bytes());
+        r.add("read job buffers", self.prepares.ram_bytes() + self.writes.ram_bytes() + self.spill_reads.ram_bytes() + self.feed_ram());
         r.add("committed entries held for apply", self.handed.bytes());
     }
 
@@ -716,6 +721,7 @@ impl<E: NodeEngine> Leader<E> {
                 None => false,
             },
             Lane::Units => self.loads.start_next(env.disk, sink),
+            Lane::Feed => self.feed_start_next(env, sink),
         }
     }
 
@@ -2056,6 +2062,7 @@ impl<E: NodeEngine> Leader<E> {
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
         self.spill_reads.retry_opens(&self.writer, env.disk, sink);
+        self.feed_tick(env, sink);
         if self.phase != Phase::Serving {
             return;
         }
@@ -2609,6 +2616,10 @@ impl<E: NodeEngine> Leader<E> {
             }
             return true;
         }
+        if self.feed_owns(seq) {
+            self.feed_io(seq, input, env, sink);
+            return true;
+        }
         if self.spill_reads.owns(seq) {
             let done = match input {
                 Input::Opened { result, .. } => self.spill_reads.on_opened(seq, result, env.disk, sink),
@@ -2653,8 +2664,12 @@ impl<E: NodeEngine> Leader<E> {
     /// other write to it is queued), or fail with it.
     fn write_result(&mut self, res: Result<Written, WriteFailed>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let (failed, spill_failed) = match &res {
-            Ok(w) if self.writer.writing(&w.path) => (Vec::new(), Vec::new()),
+            Ok(w) if self.writer.writing(&w.path) => {
+                self.feed_written(w, sink);
+                (Vec::new(), Vec::new())
+            }
             Ok(w) => {
+                self.feed_written(w, sink);
                 self.prepares.on_file_written(&w.path, env.disk, sink);
                 self.writes.on_file_written(&w.path, env.disk, sink);
                 self.spill_reads.on_file_written(&w.path, env.disk, sink);
@@ -2813,7 +2828,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             return true;
         }
-        false
+        self.feed_fetched(request, result, env, sink)
     }
 
     // ----- import staging -----------------------------------------------
@@ -3014,6 +3029,7 @@ impl<E: NodeEngine> Leader<E> {
         let proposed: Vec<Waiter> = self.pending.drain().flat_map(|p| p.waiters).collect();
         // Outbox reads need no answer: the next leader sends from its state.
         self.spill_reads.cancel_all(env.disk, sink);
+        self.feed_abandon(hint, env, sink);
         if let Some(sw) = self.sweep.take() {
             sw.cancel(sink);
         }
@@ -3220,7 +3236,7 @@ mod tests {
         fx.results.push(KvReply::Done { version: 1 });
         fx.outbox.push((stream, StreamSeq(1)));
         fx.applied.push((stream, StreamSeq(1)));
-        fx.files.push(plinth_state::FileWrite { path: "warm/1/x.seg".into(), offset: 0, bytes: vec![1], close: false, crc: crc32c::crc32c(&[1]) });
+        fx.files.push(plinth_state::FileWrite { path: "warm/1/x.seg".into(), offset: 0, bytes: vec![1], close: false, crc: crc32c::crc32c(&[1]), fed: false });
         fx.moves.push(MoveEvent::Frozen(MoveUnit::VShard(VShardId(2))));
         fx.cache.push(());
         fx.subscribed = true;

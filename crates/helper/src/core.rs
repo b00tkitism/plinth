@@ -6,7 +6,7 @@
 //! Keeping this pure means every branch is unit-tested without sockets or
 //! S3.
 
-use crate::files::{export_prefix, local_path, object_key, safe_relative, side_key, Kind};
+use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
 use crate::proto::{AdminCall, AdminReply, AdminRequest};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
@@ -195,6 +195,21 @@ pub enum Action {
         max: u32,
         /// Only keys after this one.
         after: Option<Key>,
+    },
+    /// Name the group's first warm segment after `after` and below `below`
+    /// (`jobs::next_segment`), from the local folder and the S3 listing
+    /// under `prefix`, and answer `ToEngine::NextSegment`.
+    NextSegment {
+        /// Echoed.
+        request: u64,
+        /// Whose segments.
+        group: GroupId,
+        /// S3 prefix of the group's warm segments.
+        prefix: String,
+        /// Only after this index.
+        after: LogIndex,
+        /// Only below this index.
+        below: Option<LogIndex>,
     },
     /// Start an upload.
     Upload(UploadJob),
@@ -447,6 +462,9 @@ impl Core {
             FromEngine::Hello { .. } => vec![],
             FromEngine::Upload { group, object, path, len, crc } => self.on_upload(group, object, path, len, crc),
             FromEngine::Fetch { request, group, object, key } => vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))],
+            FromEngine::NextSegment { request, group, after, below } => {
+                vec![Action::NextSegment { request, group, prefix: object_prefix(self.dc, group, Kind::Warm), after, below }]
+            }
             FromEngine::Status(mut list) => {
                 carry_dead_lists(&self.statuses, &mut list);
                 let mut out = self.export_gc_due(&list);
@@ -1001,6 +1019,14 @@ mod tests {
         );
         let e = c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Err("bad".into()) });
         assert!(matches!(e.as_slice(), [Action::Log(_)]));
+    }
+
+    #[test]
+    fn a_segment_lookup_lists_the_groups_warm_prefix() {
+        let mut c = core();
+        let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), below: Some(LogIndex(20)) }));
+        let prefix = object_prefix(c.dc, GroupId(2), Kind::Warm);
+        assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), below: Some(LogIndex(20)) }]);
     }
 
     #[test]

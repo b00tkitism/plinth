@@ -1,0 +1,363 @@
+//! A leader's part of the applied-change feed (`crate::feed`): one group's
+//! records after a reader's position, read from its warm segments.
+//!
+//! - The open segment is read up to what the writer has written
+//!   (`Writer::warm_written`), never past it, and never waits for a write
+//!   in flight.
+//! - A closed segment is read in windows; a short read that ends at the
+//!   segment's trailer is its end. A segment gone from the local disk is
+//!   fetched from S3 by the read path (`Reads`), under the group that wrote
+//!   it: a restored group serves its old group's segments up to its
+//!   restore point.
+//! - The next segment after a closed one, or a group's first, is named by
+//!   the helper (`FromEngine::NextSegment`).
+//!
+//! A reader at the end of what this leader has written gets an empty
+//! answer at once, without a read: the end of the last landed write that
+//! held a feed record (`fed_to`) says there is nothing newer.
+
+use super::*;
+use crate::feed::{scan, waits, Outside, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
+use plinth_core::feed::{FeedChunk, FeedFrom, FeedPos, FeedRecord};
+use plinth_state::feed::FeedCheck;
+use plinth_state::warm::segment_path;
+use plinth_state::FileRead;
+
+/// Most feed read jobs and lookups in flight per group: more is refused
+/// ("retry later", `Refusal::ReadFeed`).
+const FEED_JOBS_MAX: usize = 1_024;
+/// A lookup the helper never answered (its link went) is forgotten after
+/// this long; the ask it was for is answered by its own timeout.
+const LOOKUP_FORGET_MS: u64 = 60_000;
+
+/// The feed side of one leader.
+pub(crate) struct FeedServe {
+    reads: Reads<FeedJob, ()>,
+    /// `NextSegment` requests in flight.
+    lookups: FastMap<u64, Lookup>,
+    /// Where the last landed write that held a feed record ended: its
+    /// segment and the segment's length after it.
+    fed_to: Option<(LogIndex, u64)>,
+}
+
+/// Whose segments a part reads, and up to where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source {
+    /// The group that wrote the segments.
+    owner: GroupId,
+    /// For a group this one was restored from: the restore point, and the
+    /// group whose history goes on after it.
+    restore: Option<(LogIndex, GroupId)>,
+}
+
+impl Source {
+    fn below(&self) -> Option<LogIndex> {
+        self.restore.map(|(s, _)| LogIndex(s.0 + 1))
+    }
+
+    /// The reader's position once this source has nothing more: the start
+    /// of the next group of the history.
+    fn hop(&self, pos: FeedPos) -> Option<FeedPos> {
+        self.restore.map(|(_, next)| FeedPos { group: next, seg: LogIndex(0), offset: 0, last: pos.last })
+    }
+}
+
+struct FeedJob {
+    part: PartOf,
+    pos: FeedPos,
+    src: Source,
+    budget: usize,
+    /// Bytes asked for.
+    asked: u32,
+    /// The window reaches the end of what is written (the open segment).
+    whole: bool,
+    /// The records scanned, waiting for attachments outside their window.
+    scanned: Option<Scanned>,
+}
+
+struct Lookup {
+    part: PartOf,
+    /// The position whose segment ended (or the start, at segment 0).
+    pos: FeedPos,
+    src: Source,
+    /// Records read before the segment's end, sent with the answer.
+    records: Vec<FeedRecord>,
+    at: Mono,
+}
+
+impl FeedServe {
+    pub fn new(group: GroupId) -> Self {
+        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None }
+    }
+
+    /// Jobs and lookups in flight.
+    fn busy(&self) -> usize {
+        self.reads.len() + self.lookups.len()
+    }
+}
+
+impl<E: NodeEngine> Leader<E> {
+    /// One group's part of a `ReadFeed`: the position checked against the
+    /// group's history first (`FeedHistory::check`). A position past the
+    /// applied end is settled by the raft log (`term_at`): the same term at
+    /// its index will be applied here, so it waits; another term, or none,
+    /// means its records were lost. `Some` if answered at once, else the
+    /// answer ends in `sink.feed_done`.
+    pub(crate) fn feed_ask(&mut self, part: PartOf, from: &FeedFrom, budget: usize, term_at: impl Fn(LogIndex) -> Option<u64>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        let pos = from.pos;
+        // Loading or replaying: the history is not all here yet.
+        if self.phase != Phase::Serving {
+            return Some(waits(pos));
+        }
+        let (me, applied) = (self.group, self.state.applied());
+        let history = self.state.feed_history();
+        let holds = match history.check(me, applied, &pos) {
+            FeedCheck::Holds => true,
+            FeedCheck::Ahead if term_at(pos.last.index) == Some(pos.last.term) => return Some(waits(pos)),
+            FeedCheck::Ahead | FeedCheck::Lost | FeedCheck::Foreign => false,
+        };
+        if !holds {
+            return Some(PartOut::Rewound(history.rewind_to(me, applied, from)));
+        }
+        self.feed_part(part, pos, budget, env, sink)
+    }
+
+    /// True if this leader serves `group`'s positions.
+    pub(crate) fn feed_serves(&self, group: GroupId) -> bool {
+        self.feed_source(group).is_some()
+    }
+
+    /// One group's part of a `ReadFeed`, after its position was found in
+    /// the history.
+    fn feed_part(&mut self, part: PartOf, pos: FeedPos, budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        let src = match self.feed_source(pos.group) {
+            Some(s) => s,
+            None => return Some(PartOut::NotLeader(None)),
+        };
+        if self.feed.busy() >= FEED_JOBS_MAX {
+            self.stats.refused.add(Refusal::ReadFeed);
+            return Some(PartOut::Busy);
+        }
+        if pos.seg == LogIndex(0) {
+            self.feed_lookup(part, pos, src, Vec::new(), sink);
+            return None;
+        }
+        let (asked, whole) = if src.owner == self.group {
+            if pos.seg > self.state.applied() {
+                return Some(waits(pos));
+            }
+            match self.state.open_segment().filter(|o| o.index == pos.seg) {
+                Some(open) => {
+                    let end = self.writer.warm_written(pos.seg).unwrap_or(open.len);
+                    // Past the last landed feed record: nothing newer to read.
+                    let caught_up = self.feed.fed_to.is_some_and(|(seg, e)| seg == pos.seg && pos.offset >= e);
+                    if pos.offset >= end || caught_up {
+                        return Some(waits(pos));
+                    }
+                    let left = end - pos.offset;
+                    let window = left.min(budget.min(FEED_REPLY_MAX) as u64);
+                    (window as u32, window == left)
+                }
+                None => (budget.min(FEED_REPLY_MAX) as u32, false),
+            }
+        } else {
+            (budget.min(FEED_REPLY_MAX) as u32, false)
+        };
+        self.feed_read(FeedJob { part, pos, src, budget, asked, whole, scanned: None }, Round::First, env, sink)
+    }
+
+    /// Where `group`'s segments come from for this leader: its own, or a
+    /// group it was restored from. `None` if neither.
+    fn feed_source(&self, group: GroupId) -> Option<Source> {
+        if group == self.group {
+            return Some(Source { owner: group, restore: None });
+        }
+        let from = self.state.feed_history().restored();
+        let i = from.iter().position(|(g, _)| *g == group)?;
+        let next = from.get(i + 1).map_or(self.group, |(g, _)| *g);
+        Some(Source { owner: group, restore: Some((from[i].1, next)) })
+    }
+
+    fn feed_read(&mut self, job: FeedJob, round: Round, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        let read = FileRead { path: segment_path(job.src.owner, job.pos.seg), offset: job.pos.offset, len: job.asked, keep: false };
+        let done = self.feed.reads.start(vec![read], (), job, round, &self.writer, env.disk, sink)?;
+        self.feed_read_done(done, env, sink)
+    }
+
+    /// A feed read finished (or was refused): answer its part, or read on.
+    fn feed_read_done(&mut self, done: ReadDone<FeedJob, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        let ReadDone { purpose: mut job, result, .. } = done;
+        let mut data = match result {
+            Ok(data) => data,
+            Err(ReadFail::Busy | ReadFail::Expired) => {
+                self.stats.refused.add(Refusal::ReadFeed);
+                return Some(PartOut::Busy);
+            }
+            Err(ReadFail::Io(why)) => {
+                warn!(self.log, "feed read failed"; "group" => self.group.0, "segment" => job.pos.seg.0, "error" => why);
+                return Some(PartOut::Busy);
+            }
+        };
+        if let Some(mut scanned) = job.scanned.take() {
+            // The attachments outside the window, in `outside` order.
+            for (o, bytes) in scanned.outside.iter().zip(data.drain(..)) {
+                scanned.records[o.record].items[o.item].attached[o.attach] = bytes;
+            }
+            return self.feed_answer(job, scanned, sink);
+        }
+        let bytes = data.pop().unwrap_or_default();
+        // A window shorter than asked: the file ends there (at its trailer).
+        let whole = job.whole || bytes.len() < job.asked as usize;
+        let scanned = scan(&bytes, job.pos, job.src.restore.map(|(s, _)| s), job.budget);
+        plinth_core::buf::recycle(bytes);
+        match scanned.stop {
+            Stop::Big { frame } if frame <= FEED_REPLY_MAX as u64 => {
+                job.asked = frame as u32;
+                job.whole = false;
+                self.feed_read(job, Round::Later, env, sink)
+            }
+            Stop::Big { .. } => Some(PartOut::Busy),
+            Stop::Damaged => {
+                warn!(self.log, "feed record damaged"; "group" => self.group.0, "segment" => job.pos.seg.0, "offset" => scanned.next.offset);
+                Some(PartOut::Busy)
+            }
+            _ if !scanned.outside.is_empty() => {
+                let reads = scanned.outside.iter().map(|o: &Outside| FileRead { path: segment_path(job.src.owner, job.pos.seg), offset: o.offset, len: o.len, keep: false }).collect();
+                job.scanned = Some(scanned);
+                job.whole = whole;
+                let done = self.feed.reads.start(reads, (), job, Round::Later, &self.writer, env.disk, sink)?;
+                self.feed_read_done(done, env, sink)
+            }
+            _ => {
+                job.whole = whole;
+                self.feed_answer(job, scanned, sink)
+            }
+        }
+    }
+
+    /// The part's answer from a scan: records and where to go on, or a
+    /// lookup of the next segment first.
+    fn feed_answer(&mut self, job: FeedJob, scanned: Scanned, sink: &mut Sink<E>) -> Option<PartOut> {
+        let Scanned { records, next, stop, .. } = scanned;
+        let group = job.pos.group;
+        let chunk = |records, next, at_end| Some(PartOut::Chunk(FeedChunk { group, records, next, at_end }));
+        match stop {
+            Stop::Trailer => {
+                self.feed_lookup(job.part, next, job.src, records, sink);
+                None
+            }
+            Stop::Restore => match job.src.hop(next) {
+                Some(hop) => chunk(records, hop, false),
+                None => chunk(records, next, true),
+            },
+            // Everything written was read: nothing more yet.
+            Stop::WindowEnd => chunk(records, next, job.whole),
+            _ => chunk(records, next, false),
+        }
+    }
+
+    /// Ask the helper for the segment after `pos.seg` (the first at 0).
+    fn feed_lookup(&mut self, part: PartOf, pos: FeedPos, src: Source, records: Vec<FeedRecord>, sink: &mut Sink<E>) {
+        let request = sink.next_segment(self.group, src.owner, pos.seg, src.below());
+        self.feed.lookups.insert(request, Lookup { part, pos, src, records, at: sink.now });
+    }
+
+    /// `ToEngine::NextSegment`. True if the request was ours.
+    pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, sink: &mut Sink<E>) -> bool {
+        let Some(l) = self.feed.lookups.remove(&request) else { return false };
+        let group = l.pos.group;
+        let (next, at_end) = match result {
+            Ok(Some(seg)) => (FeedPos { group: l.src.owner, seg, offset: 0, last: l.pos.last }, false),
+            Ok(None) => match l.src.hop(l.pos) {
+                Some(hop) => (hop, false),
+                // Nothing after it yet.
+                None => (l.pos, true),
+            },
+            Err(why) => {
+                warn!(self.log, "next feed segment unknown"; "group" => self.group.0, "of" => l.src.owner.0, "error" => why);
+                (l.pos, true)
+            }
+        };
+        let out = PartOut::Chunk(FeedChunk { group, records: l.records, next, at_end });
+        sink.feed_done.push(PartDone { of: l.part, out });
+        true
+    }
+
+    /// True if IO token `seq` is a feed read's.
+    pub(crate) fn feed_owns(&self, seq: u64) -> bool {
+        self.feed.reads.owns(seq)
+    }
+
+    /// IO for a feed read (`feed_owns`).
+    pub(crate) fn feed_io(&mut self, seq: u64, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let done = match input {
+            Input::Opened { result, .. } => self.feed.reads.on_opened(seq, result, env.disk, sink),
+            Input::Read { result, .. } => self.feed.reads.on_read(seq, result, env.disk, sink).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        for d in done {
+            self.feed_finished(d, env, sink);
+        }
+    }
+
+    /// A fetch for a feed read came back. True if it was ours.
+    pub(crate) fn feed_fetched(&mut self, request: u64, result: Result<String, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        if !self.feed.reads.owns_fetch(request) {
+            return false;
+        }
+        if let Some(d) = self.feed.reads.on_fetched(request, result, env.disk, sink) {
+            self.feed_finished(d, env, sink);
+        }
+        true
+    }
+
+    /// Reads came free: start the next queued feed read. True if one was
+    /// answered.
+    pub(crate) fn feed_start_next(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        match self.feed.reads.start_next(&self.writer, env.disk, sink) {
+            Some(d) => {
+                self.feed_finished(d, env, sink);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn feed_finished(&mut self, done: ReadDone<FeedJob, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let part = done.purpose.part;
+        if let Some(out) = self.feed_read_done(done, env, sink) {
+            sink.feed_done.push(PartDone { of: part, out });
+        }
+    }
+
+    /// Our writer finished a write of `path`; `fed`: it held a feed record.
+    pub(crate) fn feed_written(&mut self, w: &Written, sink: &mut Sink<E>) {
+        if let (WriteKind::Warm(seg), true) = (&w.kind, w.fed) {
+            self.feed.fed_to = Some((*seg, w.len));
+            sink.feed_landed.push(self.group);
+        }
+    }
+
+    /// Every tick: opens to send again, lookups the helper lost.
+    pub(crate) fn feed_tick(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.feed.reads.retry_opens(&self.writer, env.disk, sink);
+        let now = sink.now;
+        self.feed.lookups.retain(|_, l| now.since(l.at) < LOOKUP_FORGET_MS.saturating_mul(1_000_000));
+    }
+
+    /// Leadership is over: every part in flight is redirected.
+    pub(crate) fn feed_abandon(&mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut parts: Vec<PartOf> = self.feed.reads.cancel_all(env.disk, sink).into_iter().map(|j| j.part).collect();
+        let mut lookups: Vec<(u64, PartOf)> = self.feed.lookups.drain().map(|(r, l)| (r, l.part)).collect();
+        lookups.sort_unstable_by_key(|(r, _)| *r);
+        parts.extend(lookups.into_iter().map(|(_, p)| p));
+        for of in parts {
+            sink.feed_done.push(PartDone { of, out: PartOut::NotLeader(hint) });
+        }
+    }
+
+    /// Bytes the feed holds (reads in flight), for the RAM report.
+    pub(crate) fn feed_ram(&self) -> usize {
+        self.feed.reads.ram_bytes()
+    }
+}

@@ -1,0 +1,757 @@
+//! Serving the applied-change feed (`CoreRequest::ReadFeed`).
+//!
+//! A reader asks for several groups at once. Each group's *part* is
+//! answered by the group's leader on this engine (`Leader::feed_part`):
+//! from its warm segments, local or fetched from S3, after checking the
+//! reader's position against the group's history. This module holds what
+//! is not per group:
+//! - [`scan`]: the feed records in a window of segment bytes;
+//! - [`FeedAsks`]: the asks of the connections, one per connection, each
+//!   waiting for its parts, then answered or *parked* until a group writes
+//!   a feed record or the ask's wait runs out.
+//!
+//! The engine keeps no state per reader beyond its one ask in flight: the
+//! positions belong to the reader.
+
+use crate::sink::ClientRef;
+use plinth_core::feed::{FeedChunk, FeedFrom, FeedItem, FeedMark, FeedPos, FeedRecord, FeedRewound, FEED_WAIT_MS_MAX};
+use plinth_core::io::ConnId;
+use plinth_core::limits::CLIENT_FRAME_MAX;
+use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
+use plinth_state::codec::FRAME_HEADER;
+use plinth_state::feed::{decode_feed, next_frame, REC_FEED};
+use plinth_state::segment::REC_SEG_TRAILER;
+
+/// Smallest read window of one group's part: enough for a usual step's
+/// records, however many groups share the reply.
+pub(crate) const FEED_PART_MIN: usize = 64 << 10;
+/// Bytes kept free in a reply frame for its envelope.
+pub(crate) const FEED_SLACK: usize = 64 << 10;
+/// Largest reply a reader can ask for.
+pub(crate) const FEED_REPLY_MAX: usize = CLIENT_FRAME_MAX - FEED_SLACK;
+/// An ask still reading this long after its wait ended (a helper lookup or
+/// an S3 fetch that does not come back) is answered "retry later".
+pub(crate) const FEED_STUCK_MS: u64 = 30_000;
+/// Bytes counted per record and per entry besides their bytes, for the
+/// reply budget (their encoded fields).
+const RECORD_OVERHEAD: usize = 64;
+const ITEM_OVERHEAD: usize = 8;
+
+/// Where one group's part of an ask goes back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartOf {
+    /// The asking connection.
+    pub conn: ConnId,
+    /// The ask (a connection's later ask has a new id).
+    pub ask: u64,
+    /// The part's place in the ask's `from`.
+    pub idx: u32,
+}
+
+/// One group's answer within an ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PartOut {
+    /// Its records (possibly none) and where to go on.
+    Chunk(FeedChunk),
+    /// Not led here.
+    NotLeader(Option<NodeId>),
+    /// The position was lost: read on from here.
+    Rewound(FeedPos),
+    /// The disk reads are at their cap: the whole ask is answered "retry
+    /// later".
+    Busy,
+}
+
+/// A part answered after its reads (`Sink::feed_done`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartDone {
+    /// Whose.
+    pub of: PartOf,
+    /// The answer.
+    pub out: PartOut,
+}
+
+/// The answer to an ask: what `CoreAnswer::Feed` holds, or "retry later".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FeedReply {
+    /// `CoreAnswer::Feed`.
+    Feed { chunks: Vec<FeedChunk>, not_leader: Vec<(GroupId, Option<NodeId>)>, rewound: Vec<FeedRewound> },
+    /// A part found the disk reads at their cap, or the ask was stuck.
+    Retry,
+    /// A record does not fit a reply frame.
+    TooLarge,
+}
+
+/// A part with nothing new: the reader waits at `pos`.
+pub(crate) fn waits(pos: FeedPos) -> PartOut {
+    PartOut::Chunk(FeedChunk { group: pos.group, records: Vec::new(), next: pos, at_end: true })
+}
+
+// ----- scanning segment bytes ---------------------------------------------
+
+/// Why a scan stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The bytes ended (before the segment, if the window was cut).
+    WindowEnd,
+    /// The reply budget is spent.
+    Budget,
+    /// The segment's trailer: the segment is closed, read on in the next.
+    Trailer,
+    /// A record past the restore point of the group the reader follows
+    /// (`limit`): this group's history goes on in the restored group.
+    Restore,
+    /// The first feed record is longer than the window: read it whole.
+    Big {
+        /// Its frame's length.
+        frame: u64,
+    },
+    /// A frame failed its checks.
+    Damaged,
+}
+
+/// An attachment outside the bytes scanned (it names an earlier step's
+/// record): read it before answering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Outside {
+    /// Which record, entry and attachment of the scan.
+    pub record: usize,
+    pub item: usize,
+    pub attach: usize,
+    /// The range in the segment.
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// What a scan found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Scanned {
+    /// The feed records, in order (attachments in `outside` still empty).
+    pub records: Vec<FeedRecord>,
+    /// Where the reader goes on.
+    pub next: FeedPos,
+    /// Why it stopped.
+    pub stop: Stop,
+    /// Attachments to read.
+    pub outside: Vec<Outside>,
+}
+
+/// Scan `bytes`, segment `pos.seg` of `pos.group` from file offset
+/// `pos.offset`, for feed records, spending at most `budget` reply bytes
+/// (the first record always fits). `limit`: records past this index are
+/// not this history's (a restored group's old group). Records' positions
+/// say where the reader goes on after each.
+pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize) -> Scanned {
+    let mut out = Scanned { records: Vec::new(), next: pos, stop: Stop::WindowEnd, outside: Vec::new() };
+    let start = pos.offset;
+    let mut at = 0usize;
+    let mut used = 0usize;
+    loop {
+        let frame = match next_frame(bytes, at) {
+            Some(Ok(f)) => f,
+            Some(Err(_)) => {
+                out.stop = Stop::Damaged;
+                return out;
+            }
+            None => {
+                skip_cut_frame(bytes, at, &mut out);
+                return out;
+            }
+        };
+        let offset = start + at as u64;
+        let end = at + frame.frame.len();
+        match frame.payload.first().copied() {
+            Some(REC_SEG_TRAILER) => {
+                out.stop = Stop::Trailer;
+                return out;
+            }
+            Some(REC_FEED) => {
+                let Ok(feed) = decode_feed(frame.payload, offset) else {
+                    out.stop = Stop::Damaged;
+                    return out;
+                };
+                if limit.is_some_and(|s| feed.head.index > s) {
+                    out.stop = Stop::Restore;
+                    return out;
+                }
+                let size = RECORD_OVERHEAD + feed.entries.iter().map(|e| ITEM_OVERHEAD + e.bytes.len() + e.attach.iter().map(|a| a.1 as usize).sum::<usize>()).sum::<usize>();
+                if !out.records.is_empty() && used + size > budget {
+                    out.stop = Stop::Budget;
+                    return out;
+                }
+                used += size;
+                let mark = FeedMark { index: feed.head.index, term: feed.head.term };
+                let after = FeedPos { group: pos.group, seg: pos.seg, offset: start + end as u64, last: mark };
+                let record = out.records.len();
+                let mut items = Vec::with_capacity(feed.entries.len());
+                for (item, e) in feed.entries.iter().enumerate() {
+                    let mut attached = Vec::with_capacity(e.attach.len());
+                    for (attach, &(off, len)) in e.attach.iter().enumerate() {
+                        match off.checked_sub(start).map(|from| from as usize..from as usize + len as usize) {
+                            Some(r) if r.end <= bytes.len() => attached.push(bytes[r].to_vec()),
+                            _ => {
+                                out.outside.push(Outside { record, item, attach, offset: off, len });
+                                attached.push(Vec::new());
+                            }
+                        }
+                    }
+                    items.push(FeedItem { bytes: e.bytes.to_vec(), attached });
+                }
+                out.records.push(FeedRecord { mark, closing: feed.head.closing, after, items });
+                out.next = after;
+            }
+            // Unit, run and outbox records are not the feed's.
+            _ => out.next.offset = start + end as u64,
+        }
+        at = end;
+    }
+}
+
+/// The bytes end inside the frame at `at` (where `out.next` points). A
+/// frame other than a feed record is passed by its header alone; the first
+/// feed record, if it is the cut one, is `Big`; anything else waits for the
+/// next window.
+fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
+    out.stop = Stop::WindowEnd;
+    let Some(head) = bytes.get(at..at + FRAME_HEADER + 1) else { return };
+    let frame = FRAME_HEADER as u64 + u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
+    match head[FRAME_HEADER] {
+        REC_FEED if out.records.is_empty() => out.stop = Stop::Big { frame },
+        REC_FEED | REC_SEG_TRAILER => {}
+        _ => out.next.offset += frame,
+    }
+}
+
+// ----- asks -----------------------------------------------------------------
+
+/// The asks of the connections: at most one each.
+#[derive(Default)]
+pub(crate) struct FeedAsks {
+    asks: FastMap<ConnId, Ask>,
+    next_id: u64,
+}
+
+struct Ask {
+    id: u64,
+    c: ClientRef,
+    from: Vec<FeedFrom>,
+    /// The group whose leader answers each part (`None`: not led here).
+    targets: Vec<Option<GroupId>>,
+    /// The parts each target group answers, for wake-ups.
+    by_target: FastMap<GroupId, Vec<u32>>,
+    max_bytes: usize,
+    /// When the wait ends.
+    until: Mono,
+    outs: Vec<Option<PartOut>>,
+    left: usize,
+    parked: bool,
+}
+
+/// A new ask, to start (`FeedAsks::begin`).
+pub(crate) struct Begun {
+    /// The parked ask of the connection it replaces, answered now.
+    pub replaced: Option<(ClientRef, FeedReply)>,
+}
+
+impl FeedAsks {
+    /// Asks held (in flight or parked).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn len(&self) -> usize {
+        self.asks.len()
+    }
+
+    /// True if no ask is parked or in flight.
+    pub fn is_empty(&self) -> bool {
+        self.asks.is_empty()
+    }
+
+    /// A new ask of `c.conn`. A parked ask of the connection is answered
+    /// now (with what it has: nothing new) and replaced; an ask still
+    /// reading is not (`None`: answer the new one "retry later").
+    /// `targets` names the group that answers each position.
+    pub fn begin(&mut self, c: ClientRef, from: &[FeedFrom], targets: Vec<Option<GroupId>>, wait_ms: u32, max_bytes: u32, now: Mono) -> Option<Begun> {
+        let replaced = match self.asks.get(&c.conn) {
+            Some(a) if !a.parked => return None,
+            Some(_) => self.asks.remove(&c.conn).map(|a| (a.c, a.reply())),
+            None => None,
+        };
+        self.next_id += 1;
+        let mut by_target: FastMap<GroupId, Vec<u32>> = FastMap::default();
+        for (i, t) in targets.iter().enumerate() {
+            if let Some(g) = t {
+                by_target.entry(*g).or_default().push(i as u32);
+            }
+        }
+        let n = from.len();
+        let ask = Ask {
+            id: self.next_id,
+            c,
+            from: from.to_vec(),
+            targets,
+            by_target,
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX).min(FEED_REPLY_MAX),
+            until: now.plus_ms(u64::from(wait_ms.min(FEED_WAIT_MS_MAX))),
+            outs: vec![None; n],
+            left: n,
+            parked: false,
+        };
+        self.asks.insert(c.conn, ask);
+        Some(Begun { replaced })
+    }
+
+    /// The parts of `conn`'s ask to start: (part, its position, its group, its
+    /// share of the reply).
+    pub fn parts(&self, conn: ConnId, idxs: Option<&[u32]>) -> Vec<(PartOf, FeedFrom, Option<GroupId>, usize)> {
+        let Some(a) = self.asks.get(&conn) else { return Vec::new() };
+        let share = (a.max_bytes / a.from.len().max(1)).max(FEED_PART_MIN).min(a.max_bytes.max(1));
+        let all: Vec<u32> = match idxs {
+            Some(i) => i.to_vec(),
+            None => (0..a.from.len() as u32).collect(),
+        };
+        all.into_iter().map(|idx| (PartOf { conn, ask: a.id, idx }, a.from[idx as usize].clone(), a.targets[idx as usize], share)).collect()
+    }
+
+    /// A part's answer. Returns the ask's answer once every part is in and
+    /// the ask is not to wait (something new, a redirect, a rewind, its
+    /// wait over), else parks it.
+    pub fn part_done(&mut self, done: PartDone, now: Mono) -> Option<(ClientRef, FeedReply)> {
+        let a = self.asks.get_mut(&done.of.conn).filter(|a| a.id == done.of.ask && !a.parked)?;
+        let slot = a.outs.get_mut(done.of.idx as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(done.out);
+        a.left -= 1;
+        if a.left > 0 {
+            return None;
+        }
+        if a.news() || now >= a.until {
+            return self.asks.remove(&done.of.conn).map(|a| (a.c, a.reply()));
+        }
+        // Nothing new: wait at the same positions.
+        a.parked = true;
+        None
+    }
+
+    /// `group` wrote a feed record: the parked asks' parts it answers, to
+    /// start again. O(parked asks).
+    pub fn landed(&mut self, group: GroupId) -> Vec<(ConnId, Vec<u32>)> {
+        let mut again = Vec::new();
+        for (conn, a) in self.asks.iter_mut().filter(|(_, a)| a.parked) {
+            let Some(idxs) = a.by_target.get(&group) else { continue };
+            for &i in idxs {
+                a.outs[i as usize] = None;
+            }
+            a.left = idxs.len();
+            a.parked = false;
+            again.push((*conn, idxs.clone()));
+        }
+        // Token order of connections, so the outputs do not depend on hash order.
+        again.sort_unstable_by_key(|(c, _)| *c);
+        again
+    }
+
+    /// Asks whose wait is over (parked) or that are stuck (still reading
+    /// `FEED_STUCK_MS` after it), with their answers.
+    pub fn expire(&mut self, now: Mono) -> Vec<(ClientRef, FeedReply)> {
+        let mut over: Vec<ConnId> = self.asks.iter().filter(|(_, a)| if a.parked { now >= a.until } else { now >= a.until.plus_ms(FEED_STUCK_MS) }).map(|(c, _)| *c).collect();
+        over.sort_unstable();
+        over.into_iter()
+            .filter_map(|c| self.asks.remove(&c))
+            .map(|a| {
+                let c = a.c;
+                (c, if a.parked { a.reply() } else { FeedReply::Retry })
+            })
+            .collect()
+    }
+
+    /// The connection closed: its ask goes unanswered.
+    pub fn closed(&mut self, conn: ConnId) {
+        self.asks.remove(&conn);
+    }
+}
+
+impl Ask {
+    /// True if an answer is worth sending before the wait ends.
+    fn news(&self) -> bool {
+        self.outs.iter().zip(&self.from).any(|(o, f)| match o {
+            Some(PartOut::Chunk(c)) => !c.records.is_empty() || !c.at_end || c.next != f.pos,
+            Some(PartOut::NotLeader(_) | PartOut::Rewound(_) | PartOut::Busy) => true,
+            None => false,
+        })
+    }
+
+    /// The answer from the parts, cut to `max_bytes`: a chunk past the
+    /// budget keeps its first records and goes on after the last kept one.
+    /// The first record is always sent, if it fits a frame.
+    fn reply(self) -> FeedReply {
+        let (mut chunks, mut not_leader, mut rewound) = (Vec::new(), Vec::new(), Vec::new());
+        let mut used = 0usize;
+        for (out, from) in self.outs.into_iter().zip(self.from) {
+            let group = from.pos.group;
+            match out {
+                // A parked ask's part answered by nothing yet: unchanged.
+                None => chunks.push(FeedChunk { group, records: Vec::new(), next: from.pos, at_end: true }),
+                Some(PartOut::Busy) => return FeedReply::Retry,
+                Some(PartOut::NotLeader(hint)) => not_leader.push((group, hint)),
+                Some(PartOut::Rewound(to)) => rewound.push(FeedRewound { group, to }),
+                Some(PartOut::Chunk(mut c)) => {
+                    let mut keep = 0;
+                    for r in &c.records {
+                        let size = record_size(r);
+                        if used + size > self.max_bytes && !(used == 0 && keep == 0) {
+                            break;
+                        }
+                        if size > FEED_REPLY_MAX {
+                            return FeedReply::TooLarge;
+                        }
+                        used += size;
+                        keep += 1;
+                    }
+                    if keep < c.records.len() {
+                        c.records.truncate(keep);
+                        c.next = c.records.last().map_or(from.pos, |r| r.after);
+                        c.at_end = false;
+                    }
+                    chunks.push(c);
+                }
+            }
+        }
+        FeedReply::Feed { chunks, not_leader, rewound }
+    }
+}
+
+/// Reply bytes one record counts for (as `scan` counts them).
+pub(crate) fn record_size(r: &FeedRecord) -> usize {
+    RECORD_OVERHEAD + r.items.iter().map(|i| ITEM_OVERHEAD + i.bytes.len() + i.attached.iter().map(Vec::len).sum::<usize>()).sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::feed::FeedItem;
+    use plinth_state::codec::put_record;
+    use plinth_state::segment::{trailer_record, SegmentEnd};
+
+    const G: GroupId = GroupId(4);
+
+    fn pos(offset: u64) -> FeedPos {
+        FeedPos { group: G, seg: LogIndex(10), offset, last: FeedMark::default() }
+    }
+
+    /// One entry of a test feed record: its attachments and its bytes.
+    type Entry<'a> = (&'a [(u64, u32)], &'a [u8]);
+
+    /// A feed record's payload.
+    fn feed_payload(index: u64, term: u64, closing: bool, entries: &[Entry<'_>]) -> Vec<u8> {
+        let mut p = vec![REC_FEED, u8::from(closing)];
+        p.extend_from_slice(&index.to_le_bytes());
+        p.extend_from_slice(&term.to_le_bytes());
+        p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (attach, bytes) in entries {
+            p.extend_from_slice(&(attach.len() as u32).to_le_bytes());
+            for (off, len) in *attach {
+                p.extend_from_slice(&off.to_le_bytes());
+                p.extend_from_slice(&len.to_le_bytes());
+            }
+            p.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            p.extend_from_slice(bytes);
+        }
+        p
+    }
+
+    /// Segment bytes from offset `base`: frames appended, each returning
+    /// its file offset.
+    struct Seg {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl Seg {
+        fn new(base: u64) -> Self {
+            Self { base, bytes: Vec::new() }
+        }
+        fn at(&self) -> u64 {
+            self.base + self.bytes.len() as u64
+        }
+        /// An engine record (tag 1): its whole frame's range.
+        fn unit(&mut self, body: &[u8]) -> (u64, u32) {
+            let at = self.at();
+            let mut p = vec![1];
+            p.extend_from_slice(body);
+            put_record(&mut self.bytes, &p);
+            (at, (self.at() - at) as u32)
+        }
+        fn feed(&mut self, index: u64, term: u64, closing: bool, entries: &[Entry<'_>]) -> u64 {
+            put_record(&mut self.bytes, &feed_payload(index, term, closing, entries));
+            self.at()
+        }
+        fn trailer(&mut self) -> u64 {
+            let at = self.at();
+            self.bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: at, records: 1, crc: 0 }));
+            at
+        }
+    }
+
+    #[test]
+    fn a_scan_returns_feed_records_with_their_attachments_and_skips_the_rest() {
+        let mut s = Seg::new(100);
+        let a = s.unit(b"first");
+        let b = s.unit(b"second");
+        let end1 = s.feed(5, 2, false, &[(&[a, b], b"one"), (&[], b"two")]);
+        s.unit(b"not attached");
+        let end2 = s.feed(7, 2, true, &[(&[b], b"three")]);
+        let out = scan(&s.bytes, pos(100), None, usize::MAX);
+        assert_eq!(out.stop, Stop::WindowEnd);
+        assert!(out.outside.is_empty());
+        let frame = |r: (u64, u32)| s.bytes[(r.0 - 100) as usize..(r.0 - 100) as usize + r.1 as usize].to_vec();
+        let mark1 = FeedMark { index: LogIndex(5), term: 2 };
+        let mark2 = FeedMark { index: LogIndex(7), term: 2 };
+        assert_eq!(
+            out.records,
+            vec![
+                FeedRecord {
+                    mark: mark1,
+                    closing: false,
+                    after: FeedPos { offset: end1, last: mark1, ..pos(0) },
+                    items: vec![FeedItem { bytes: b"one".to_vec(), attached: vec![frame(a), frame(b)] }, FeedItem { bytes: b"two".to_vec(), attached: vec![] }],
+                },
+                FeedRecord { mark: mark2, closing: true, after: FeedPos { offset: end2, last: mark2, ..pos(0) }, items: vec![FeedItem { bytes: b"three".to_vec(), attached: vec![frame(b)] }] },
+            ]
+        );
+        assert_eq!(out.next, out.records[1].after);
+        // Records after the scanned bytes only: nothing, and the reader stays.
+        let none = scan(&[], pos(end2), None, usize::MAX);
+        assert_eq!((none.records.len(), none.next, none.stop), (0, pos(end2), Stop::WindowEnd));
+        // Engine records after the last feed record move the reader past them.
+        let mut t = Seg::new(100);
+        t.unit(b"x");
+        let out = scan(&t.bytes, pos(100), None, usize::MAX);
+        assert_eq!((out.records.len(), out.next.offset), (0, t.at()));
+    }
+
+    #[test]
+    fn a_scan_stops_at_the_budget_but_always_returns_one_record() {
+        let mut s = Seg::new(0);
+        let end1 = s.feed(5, 2, false, &[(&[], &[7; 100])]);
+        s.feed(6, 2, false, &[(&[], &[7; 100])]);
+        let out = scan(&s.bytes, pos(0), None, 1);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Budget, end1));
+        let both = scan(&s.bytes, pos(0), None, 2 * (RECORD_OVERHEAD + ITEM_OVERHEAD + 100));
+        assert_eq!((both.records.len(), both.stop), (2, Stop::WindowEnd));
+    }
+
+    #[test]
+    fn a_scan_stops_at_the_trailer_and_past_a_restore_point() {
+        let mut s = Seg::new(0);
+        let end1 = s.feed(5, 2, false, &[(&[], b"a")]);
+        let trailer = s.trailer();
+        let out = scan(&s.bytes, pos(0), None, usize::MAX);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Trailer, end1));
+        assert_eq!(end1, trailer, "the reader stays before the trailer");
+        let mut r = Seg::new(0);
+        let end1 = r.feed(5, 2, false, &[(&[], b"a")]);
+        r.feed(6, 2, false, &[(&[], b"b")]);
+        let out = scan(&r.bytes, pos(0), Some(LogIndex(5)), usize::MAX);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Restore, end1));
+        assert_eq!(scan(&r.bytes, pos(0), Some(LogIndex(6)), usize::MAX).stop, Stop::WindowEnd, "at the restore point: kept");
+    }
+
+    #[test]
+    fn a_cut_frame_is_passed_waited_for_or_read_whole() {
+        let mut s = Seg::new(0);
+        let u = s.unit(&[1; 50]);
+        let cut = &s.bytes[..20];
+        let out = scan(cut, pos(0), None, usize::MAX);
+        assert_eq!((out.stop, out.next.offset), (Stop::WindowEnd, u.0 + u64::from(u.1)), "an engine record is passed by its header");
+        let mut f = Seg::new(0);
+        let end = f.feed(5, 2, false, &[(&[], &[1; 50])]);
+        let out = scan(&f.bytes[..20], pos(0), None, usize::MAX);
+        assert_eq!((out.stop, out.next.offset), (Stop::Big { frame: end }, 0), "the first feed record cut: read it whole");
+        let mut two = Seg::new(0);
+        let end1 = two.feed(5, 2, false, &[(&[], b"a")]);
+        two.feed(6, 2, false, &[(&[], &[1; 50])]);
+        let out = scan(&two.bytes[..end1 as usize + 20], pos(0), None, usize::MAX);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::WindowEnd, end1), "a later one waits");
+        // Fewer bytes than a frame header: nothing to tell.
+        let out = scan(&two.bytes[end1 as usize..end1 as usize + 4], pos(end1), None, usize::MAX);
+        assert_eq!((out.stop, out.next.offset), (Stop::WindowEnd, end1));
+    }
+
+    #[test]
+    fn a_damaged_frame_or_record_stops_the_scan() {
+        let mut s = Seg::new(0);
+        s.feed(5, 2, false, &[(&[], b"a")]);
+        let mut bad = s.bytes.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(scan(&bad, pos(0), None, usize::MAX).stop, Stop::Damaged, "crc");
+        // A feed record naming bytes after itself.
+        let mut t = Seg::new(0);
+        t.feed(5, 2, false, &[(&[(0, 1_000)], b"a")]);
+        assert_eq!(scan(&t.bytes, pos(0), None, usize::MAX).stop, Stop::Damaged);
+    }
+
+    #[test]
+    fn attachments_before_the_scanned_bytes_are_listed_to_read() {
+        let mut s = Seg::new(0);
+        let a = s.unit(b"earlier step");
+        let from = s.at();
+        let b = s.unit(b"this step");
+        s.feed(5, 2, false, &[(&[a, b], b"x")]);
+        let out = scan(&s.bytes[from as usize..], pos(from), None, usize::MAX);
+        assert_eq!(out.outside, vec![Outside { record: 0, item: 0, attach: 0, offset: a.0, len: a.1 }]);
+        assert!(out.records[0].items[0].attached[0].is_empty());
+        assert!(!out.records[0].items[0].attached[1].is_empty());
+    }
+
+    // ----- asks -----
+
+    const C: ConnId = ConnId(9);
+
+    fn from(g: u32) -> FeedFrom {
+        FeedFrom { pos: FeedPos::start(GroupId(g)), checkpoints: Vec::new() }
+    }
+
+    fn c(id: u64) -> ClientRef {
+        ClientRef { conn: C, id }
+    }
+
+    fn record(index: u64, bytes: usize) -> FeedRecord {
+        let mark = FeedMark { index: LogIndex(index), term: 1 };
+        FeedRecord { mark, closing: false, after: FeedPos { group: GroupId(1), seg: LogIndex(1), offset: index * 100, last: mark }, items: vec![FeedItem { bytes: vec![0; bytes], attached: vec![] }] }
+    }
+
+    fn chunk(g: u32, records: Vec<FeedRecord>) -> PartOut {
+        let start = FeedPos::start(GroupId(g));
+        let next = records.last().map_or(start, |r| r.after);
+        PartOut::Chunk(FeedChunk { group: GroupId(g), at_end: records.is_empty(), records, next })
+    }
+
+    fn done(ask: u64, idx: u32, out: PartOut) -> PartDone {
+        PartDone { of: PartOf { conn: C, ask, idx }, out }
+    }
+
+    #[test]
+    fn an_ask_with_nothing_new_parks_until_its_group_lands_or_its_wait_ends() {
+        let mut a = FeedAsks::default();
+        let t0 = Mono(0);
+        let targets = vec![Some(GroupId(1)), Some(GroupId(2))];
+        assert!(a.begin(c(1), &[from(1), from(2)], targets, 5_000, 1 << 20, t0).is_some());
+        let parts = a.parts(C, None);
+        assert_eq!(parts.len(), 2);
+        let ask = parts[0].0.ask;
+        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0), None);
+        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0), None, "a repeat is ignored");
+        assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), t0), None, "parked");
+        assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), t0), None, "parked asks take no answers");
+        assert_eq!(a.landed(GroupId(3)), vec![], "another group");
+        assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])]);
+        assert_eq!(a.landed(GroupId(2)), vec![], "not parked any more");
+        let (to, reply) = a.part_done(done(ask, 1, chunk(2, vec![record(3, 10)])), t0).unwrap();
+        assert_eq!(to, c(1));
+        let FeedReply::Feed { chunks, not_leader, rewound } = reply else { panic!("{reply:?}") };
+        assert_eq!((chunks.len(), chunks[1].records.len(), not_leader, rewound), (2, 1, vec![], vec![]));
+        assert!(a.is_empty());
+        // The wait ends: answered with nothing new.
+        a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, t0).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0), None);
+        assert_eq!(a.expire(t0.plus_ms(4_999)), vec![]);
+        let out = a.expire(t0.plus_ms(5_000));
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0].1, FeedReply::Feed { chunks, .. } if chunks[0].at_end && chunks[0].records.is_empty()));
+    }
+
+    #[test]
+    fn an_answer_goes_at_once_with_news_or_without_a_wait() {
+        let mut a = FeedAsks::default();
+        for (wait, out, answered) in [
+            (5_000, waits(FeedPos::start(GroupId(1))), false),
+            (0, waits(FeedPos::start(GroupId(1))), true),
+            (5_000, PartOut::NotLeader(Some(NodeId(2))), true),
+            (5_000, PartOut::Rewound(FeedPos::start(GroupId(1))), true),
+            (5_000, chunk(1, vec![record(3, 1)]), true),
+        ] {
+            a.closed(C);
+            a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], wait, 1 << 20, Mono(0)).unwrap();
+            let ask = a.parts(C, None)[0].0.ask;
+            assert_eq!(a.part_done(done(ask, 0, out.clone()), Mono(0)).is_some(), answered, "{out:?}");
+        }
+        a.closed(C);
+        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), None], 5_000, 1 << 20, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        a.part_done(done(ask, 0, PartOut::Rewound(FeedPos::start(GroupId(7)))), Mono(0));
+        let (_, reply) = a.part_done(done(ask, 1, PartOut::NotLeader(None)), Mono(0)).unwrap();
+        let FeedReply::Feed { chunks, not_leader, rewound } = reply else { panic!() };
+        assert_eq!(chunks, vec![]);
+        assert_eq!(not_leader, vec![(GroupId(2), None)]);
+        assert_eq!(rewound, vec![FeedRewound { group: GroupId(1), to: FeedPos::start(GroupId(7)) }]);
+    }
+
+    #[test]
+    fn a_second_ask_replaces_a_parked_one_and_is_refused_while_one_reads() {
+        let mut a = FeedAsks::default();
+        a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, Mono(0)).unwrap();
+        assert!(a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, Mono(0)).is_none(), "still reading");
+        let ask = a.parts(C, None)[0].0.ask;
+        a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0));
+        let b = a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, Mono(0)).unwrap();
+        let (old, reply) = b.replaced.unwrap();
+        assert_eq!(old, c(1));
+        assert!(matches!(reply, FeedReply::Feed { chunks, .. } if chunks[0].at_end));
+        // The old ask's late answers are not the new one's.
+        assert_eq!(a.part_done(done(ask, 0, chunk(1, vec![record(3, 1)])), Mono(0)), None);
+        assert!(a.parts(C, None)[0].0.ask > ask);
+    }
+
+    #[test]
+    fn a_stuck_ask_is_answered_retry_and_a_closed_one_is_dropped() {
+        let mut a = FeedAsks::default();
+        a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 1_000, 1 << 20, Mono(0)).unwrap();
+        assert_eq!(a.expire(Mono(0).plus_ms(1_000)), vec![], "reading, not stuck yet");
+        assert_eq!(a.expire(Mono(0).plus_ms(1_000 + FEED_STUCK_MS)), vec![(c(1), FeedReply::Retry)]);
+        a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 1_000, 1 << 20, Mono(0)).unwrap();
+        a.closed(C);
+        assert!(a.is_empty());
+        assert_eq!(a.expire(Mono(u64::MAX)), vec![]);
+        // A busy part answers the whole ask "retry later".
+        a.begin(c(3), &[from(1)], vec![Some(GroupId(1))], 1_000, 1 << 20, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        assert_eq!(a.part_done(done(ask, 0, PartOut::Busy), Mono(0)), Some((c(3), FeedReply::Retry)));
+    }
+
+    #[test]
+    fn a_reply_is_cut_to_its_size_and_goes_on_after_the_last_record_kept() {
+        let size = record_size(&record(1, 1_000));
+        let mut a = FeedAsks::default();
+        // Each part reads its share, at least the smallest window, never more than asked.
+        let many: Vec<FeedFrom> = (1..=100).map(from).collect();
+        a.begin(c(1), &many, vec![Some(GroupId(1)); 100], 0, 1 << 20, Mono(0)).unwrap();
+        assert_eq!(a.parts(C, None)[0].3, FEED_PART_MIN);
+        a.closed(C);
+        a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 0, 1 << 22, Mono(0)).unwrap();
+        assert_eq!(a.parts(C, None)[0].3, 1 << 22);
+        a.closed(C);
+        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 0, (size * 2) as u32, Mono(0)).unwrap();
+        let parts = a.parts(C, None);
+        assert_eq!(parts[0].3, size * 2);
+        let ask = parts[0].0.ask;
+        a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000)])), Mono(0));
+        let (_, reply) = a.part_done(done(ask, 1, chunk(2, vec![record(2, 1_000), record(3, 1_000)])), Mono(0)).unwrap();
+        let FeedReply::Feed { chunks, .. } = reply else { panic!() };
+        assert_eq!(chunks[0].records.len(), 1);
+        assert_eq!(chunks[1].records.len(), 1, "cut");
+        assert_eq!((chunks[1].next, chunks[1].at_end), (record(2, 1_000).after, false));
+        // The first record goes whatever the size asked for.
+        a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 0, 1, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        let (_, reply) = a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000), record(2, 1_000)])), Mono(0)).unwrap();
+        assert!(matches!(reply, FeedReply::Feed { chunks, .. } if chunks[0].records.len() == 1));
+        // Unless it does not fit a frame.
+        a.begin(c(3), &[from(1)], vec![Some(GroupId(1))], 0, 1, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        let (_, reply) = a.part_done(done(ask, 0, chunk(1, vec![record(1, FEED_REPLY_MAX)])), Mono(0)).unwrap();
+        assert_eq!(reply, FeedReply::TooLarge);
+    }
+}

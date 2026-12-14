@@ -313,6 +313,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             FromEngine::Upload { group, object, path, len, crc } => self.on_upload(i, group, object, &path, len, crc),
             FromEngine::Fetch { request, group, object, key } => self.on_fetch(i, request, group, &object, key),
+            FromEngine::NextSegment { request, group, after, below } => {
+                let result = Ok(self.next_segment(i, group, after, below));
+                self.helper_send(i, &ToEngine::NextSegment { request, result });
+            }
             FromEngine::Status(list) => {
                 for s in list.iter().filter(|s| s.role == Role::Leader) {
                     self.collect(i, s);
@@ -734,6 +738,30 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         self.helper_send(i, &ToEngine::Verified { group, object, dc });
+    }
+
+    /// As the real helper (`jobs::next_segment`): the lower of the node's
+    /// local folder's and S3's first segment of `group` after `after` and
+    /// below `below`.
+    pub(crate) fn next_segment(&self, i: usize, group: GroupId, after: LogIndex, below: Option<LogIndex>) -> Option<LogIndex> {
+        let counts = |x: &LogIndex| *x > after && below.is_none_or(|b| *x < b);
+        let names = self.nodes[i].disk.list(&format!("warm/{}", group.0)).unwrap_or_default();
+        let index = |n: &String| n.strip_suffix(".seg").filter(|d| d.len() == 20).and_then(|d| d.parse().ok()).map(LogIndex);
+        let local = names.iter().filter_map(index).filter(counts).min();
+        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
+        let prefix = format!("{}/{}/warm/", dc.0, group.0);
+        let start = object_key::<E>(dc, group, &Uploaded::Warm { index: after }, 0);
+        let stored = self
+            .s3
+            .range(start..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(k, _)| k[prefix.len()..].parse::<u64>().ok().map(LogIndex))
+            .find(|x| *x > after)
+            .filter(counts);
+        match (local, stored) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn on_fetch(&mut self, i: usize, request: u64, group: GroupId, object: &Uploaded, exact: Option<ObjectRef>) {

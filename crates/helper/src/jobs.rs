@@ -1273,6 +1273,26 @@ fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime)
     young.or(newest)
 }
 
+/// The first warm segment of `group` named after `after` and below
+/// `below` (both exclusive), for a feed reader (`FromEngine::NextSegment`):
+/// the lower of the local folder's first and the S3 listing's first under
+/// `prefix`. Both are asked: the local folder lacks segments another
+/// leader closed while this node did not lead, and S3 lacks segments not
+/// uploaded yet.
+pub async fn next_segment<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, prefix: &str, after: LogIndex, below: Option<LogIndex>) -> Result<Option<LogIndex>, String> {
+    let counts = |i: &LogIndex| *i > after && below.is_none_or(|b| *i < b);
+    let local = std::fs::read_dir(Path::new(data_dir).join(format!("warm/{}", group.0)))
+        .map(|entries| entries.flatten().filter_map(|e| e.file_name().to_str().and_then(parse_warm_name)).filter(counts).min())
+        .unwrap_or(None);
+    let start = format!("{prefix}{:020}", after.0);
+    let listed = store.list(prefix, Some(&start), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
+    let stored = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts);
+    Ok(match (local, stored) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
 /// Key of the group's newest local block file (by `gen`), if any.
 fn newest_block(data_dir: &str, group: GroupId) -> Option<String> {
     let entries = std::fs::read_dir(Path::new(data_dir).join(format!("runs/{}", group.0))).ok()?;
@@ -3152,6 +3172,36 @@ mod tests {
         }
         assert_eq!(Floor::Unknown.encode(), None, "never written");
         assert_eq!((Floor::decode(b"junk"), Floor::decode(&[0xff])), (Floor::Unknown, Floor::Unknown));
+    }
+
+    #[tokio::test]
+    async fn next_segment_is_the_lower_of_the_local_folder_and_s3() {
+        let (_d, data) = data("next-seg").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        let prefix = object_prefix(DcId(1), g, Kind::Warm);
+        std::fs::create_dir_all(Path::new(&data).join("warm/1")).unwrap();
+        for i in [5u64, 20] {
+            std::fs::write(Path::new(&data).join(format!("warm/1/{i:020}.seg")), b"x").unwrap();
+        }
+        std::fs::write(Path::new(&data).join("warm/1/junk"), b"x").unwrap();
+        for i in [10u64, 30] {
+            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), b"x".to_vec());
+        }
+        s.insert(&object_key(DcId(1), GroupId(2), Kind::Warm, LogIndex(7)), b"other group".to_vec());
+        let next = |after: u64, below: Option<u64>| next_segment(&s, &data, g, &prefix, LogIndex(after), below.map(LogIndex));
+        assert_eq!(next(0, None).await, Ok(Some(LogIndex(5))), "the first, local");
+        assert_eq!(next(5, None).await, Ok(Some(LogIndex(10))), "a segment only S3 has: another leader closed it");
+        assert_eq!(next(10, None).await, Ok(Some(LogIndex(20))), "a segment only the disk has: not uploaded yet");
+        assert_eq!(next(20, None).await, Ok(Some(LogIndex(30))));
+        assert_eq!(next(30, None).await, Ok(None), "nothing after the newest");
+        assert_eq!(next(10, Some(20)).await, Ok(None), "below is exclusive");
+        assert_eq!(next(10, Some(21)).await, Ok(Some(LogIndex(20))));
+        assert_eq!(next(0, Some(5)).await, Ok(None));
+        let none = next_segment(&s, &data, GroupId(3), &object_prefix(DcId(1), GroupId(3), Kind::Warm), LogIndex(0), None).await;
+        assert_eq!(none, Ok(None), "no folder, no objects");
+        *lock(&s.fail_lists) = 1;
+        assert!(next(0, None).await.unwrap_err().contains("injected"), "the local folder alone may skip segments");
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use plinth_core::control::{Admin, AdminError, FromEngine, Uploaded};
 use plinth_core::io::{ConnId, Output, Token};
 use plinth_core::peer::PeerMsg;
 use plinth_core::engine::{Engine, TimerId};
-use plinth_core::{GroupId, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_core::{GroupId, LogIndex, Mono, NodeId, StreamKey, StreamSeq};
 use crate::stats::DiskBytes;
 use raft::eraftpb::Message as RaftMessage;
 
@@ -143,6 +143,11 @@ pub(crate) struct IoSink {
     /// Fetches asked for an object of another group (`fetch_for`): request
     /// -> the group that asked, which gets the `Fetched` reply.
     pub fetch_requesters: Vec<(u64, GroupId)>,
+    /// Feed parts answered after their reads (`crate::feed`).
+    pub feed_done: Vec<crate::feed::PartDone>,
+    /// Groups whose writer landed a write holding a feed record: parked
+    /// feed asks on them wake.
+    pub feed_landed: Vec<GroupId>,
     /// Some subsystem stopped early to keep the loop short and wants to be
     /// called again soon (an immediate timer is set).
     pub wake: bool,
@@ -169,6 +174,8 @@ impl IoSink {
             raft: Vec::new(),
             helper: Vec::new(),
             fetch_requesters: Vec::new(),
+            feed_done: Vec::new(),
+            feed_landed: Vec::new(),
             wake: false,
             fatal: None,
             seq,
@@ -189,6 +196,8 @@ impl IoSink {
         self.raft.clear();
         self.helper.clear();
         self.fetch_requesters.clear();
+        self.feed_done.clear();
+        self.feed_landed.clear();
         self.sends.clear();
     }
 
@@ -295,6 +304,18 @@ impl IoSink {
     /// for warm segments of keys imported from another group.
     pub fn fetch_for(&mut self, requester: GroupId, owner: GroupId, object: Uploaded) -> u64 {
         let request = self.fetch(owner, object, None);
+        if requester != owner {
+            self.fetch_requesters.push((request, requester));
+        }
+        request
+    }
+
+    /// Ask the helper for `owner`'s first warm segment after `after`
+    /// (`FromEngine::NextSegment`) on behalf of `requester`, which gets the
+    /// answer.
+    pub fn next_segment(&mut self, requester: GroupId, owner: GroupId, after: LogIndex, below: Option<LogIndex>) -> u64 {
+        let request = self.next_id();
+        self.helper.push(FromEngine::NextSegment { request, group: owner, after, below });
         if requester != owner {
             self.fetch_requesters.push((request, requester));
         }

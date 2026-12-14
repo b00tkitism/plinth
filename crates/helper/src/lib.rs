@@ -330,6 +330,17 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }
+            Action::NextSegment { request, group, prefix, after, below } => {
+                let (cfg, out, stores) = (self.cfg.clone(), self.out.clone(), self.stores.clone());
+                tokio::spawn(async move {
+                    let result = match stores.first() {
+                        Some(store) => jobs::next_segment(store.as_ref(), &cfg.data_dir, group, &prefix, after, below).await,
+                        None => Err("no store".into()),
+                    };
+                    // Closed link: the engine asks again once it is back.
+                    let _ = out.send(ToEngine::NextSegment { request, result }).await;
+                });
+            }
             Action::DrainKeys { group, files, max, after } => {
                 let (cfg, events) = (self.cfg.clone(), self.events.clone());
                 tokio::spawn(async move {

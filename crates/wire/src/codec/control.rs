@@ -63,6 +63,11 @@ impl Wire for ToEngine {
                 put_tag(out, 9);
                 silence_ms.encode(out);
             }
+            ToEngine::NextSegment { request, result } => {
+                put_tag(out, 11);
+                request.encode(out);
+                result.encode(out);
+            }
             ToEngine::DrainKeys { group, keys } => {
                 put_tag(out, 10);
                 group.encode(out);
@@ -105,6 +110,7 @@ impl Wire for ToEngine {
             9 => Ok(ToEngine::KeepAlive { silence_ms: r.u64()? }),
             // At most the `max` the engine asked for: bounded by the frame.
             10 => Ok(ToEngine::DrainKeys { group: GroupId::decode(r)?, keys: r.vec("ToEngine.keys", usize::MAX)? }),
+            11 => Ok(ToEngine::NextSegment { request: r.u64()?, result: Result::<Option<LogIndex>, String>::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -350,6 +356,13 @@ impl Wire for FromEngine {
                 admin.encode(out);
                 result.encode(out);
             }
+            FromEngine::NextSegment { request, group, after, below } => {
+                put_tag(out, 7);
+                request.encode(out);
+                group.encode(out);
+                after.encode(out);
+                below.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -389,6 +402,12 @@ impl Wire for FromEngine {
                 files: r.vec("FromEngine.files", DRAIN_ASK_FILES)?,
                 max: r.u32()?,
                 after: Option::<Key>::decode(r)?,
+            }),
+            7 => Ok(FromEngine::NextSegment {
+                request: r.u64()?,
+                group: GroupId::decode(r)?,
+                after: LogIndex::decode(r)?,
+                below: Option::<LogIndex>::decode(r)?,
             }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
@@ -535,6 +554,20 @@ mod tests {
         round(FromEngine::DrainKeys { group: GroupId(3), files: vec![], max: 0, after: Some(Key::new(1, 9)) });
         round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![Key::new(1, 2), Key::new(1, 5)] });
         round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![] });
+    }
+
+    #[test]
+    fn next_segment_round_trip() {
+        round(FromEngine::NextSegment { request: 9, group: GroupId(3), after: LogIndex(0), below: None });
+        round(FromEngine::NextSegment { request: u64::MAX, group: GroupId(3), after: LogIndex(41), below: Some(LogIndex(100)) });
+        round(ToEngine::NextSegment { request: 9, result: Ok(Some(LogIndex(42))) });
+        round(ToEngine::NextSegment { request: 9, result: Ok(None) });
+        round(ToEngine::NextSegment { request: 9, result: Err("s3 down".into()) });
+        // Cut anywhere, it does not decode.
+        let bytes = to_bytes(&FromEngine::NextSegment { request: 9, group: GroupId(3), after: LogIndex(41), below: Some(LogIndex(100)) });
+        for cut in 0..bytes.len() {
+            assert!(from_bytes::<FromEngine>(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
     }
 
     #[test]

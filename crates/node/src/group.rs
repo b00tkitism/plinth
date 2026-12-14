@@ -994,6 +994,30 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// One part of a `ReadFeed` (`crate::feed`) for this group's leader:
+    /// `Some` if answered at once, else it ends in `sink.feed_done`.
+    pub fn feed_part(&mut self, part: crate::feed::PartOf, from: &plinth_core::feed::FeedFrom, budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<crate::feed::PartOut> {
+        let hint = self.leader_hint();
+        let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &self.store) else { return Some(crate::feed::PartOut::NotLeader(hint)) };
+        if raw.raft.state != StateRole::Leader {
+            return Some(crate::feed::PartOut::NotLeader(hint));
+        }
+        // Out of the log's range it answers 0, which no record holds.
+        let log = &raw.raft.raft_log;
+        leader.feed_ask(part, from, budget, |i| log.term(i.0).ok(), env, sink)
+    }
+
+    /// True if this group's leader serves the feed positions of `group`:
+    /// its own, or those of a group it was restored from.
+    pub fn feeds_for(&self, group: GroupId) -> bool {
+        self.leader.as_ref().is_some_and(|l| l.feed_serves(group))
+    }
+
+    /// `ToEngine::NextSegment` for this group's leader. True if it was ours.
+    pub fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, sink: &mut Sink<E>) -> bool {
+        self.leader.as_mut().is_some_and(|l| l.on_next_segment(request, result, sink))
+    }
+
     /// A client write or read for this group.
     pub fn client_request(&mut self, c: ClientRef, req: E::Request, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if let Some(CoreRequestRef::ReadLog { from, max_bytes, .. }) = req.core() {

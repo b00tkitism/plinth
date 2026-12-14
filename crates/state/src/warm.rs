@@ -55,7 +55,7 @@ const SPILL_RECORD_BYTES: usize = 4 << 20;
 
 const REC_SEG_HEADER: u8 = 20;
 const REC_SEG_OUTBOX: u8 = 22;
-const REC_SEG_TRAILER: u8 = 23;
+pub(crate) const REC_SEG_TRAILER: u8 = 23;
 const SEG_MAGIC: &[u8; 4] = b"MSWS";
 const TRAILER_MAGIC: &[u8; 4] = b"MSWE";
 const SEG_VERSION: u8 = 6;
@@ -76,7 +76,7 @@ pub struct SegmentEnd {
 }
 
 impl SegmentEnd {
-    fn payload(&self) -> Vec<u8> {
+    pub(crate) fn payload(&self) -> Vec<u8> {
         let mut p = Vec::with_capacity(TRAILER_PAYLOAD);
         put_u8(&mut p, REC_SEG_TRAILER);
         p.extend_from_slice(TRAILER_MAGIC);
@@ -223,6 +223,8 @@ pub struct SegmentWriter {
     records: usize,
     /// The step's feed entries (`feed`), lent by the group's shell.
     feed: FeedBuf,
+    /// A feed record is among `bytes` (`FileWrite::fed`).
+    fed: bool,
 }
 
 impl SegmentWriter {
@@ -237,7 +239,7 @@ impl SegmentWriter {
         put_time(&mut payload, time);
         let mut bytes = Vec::new();
         put_record(&mut bytes, &payload);
-        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default() }
+        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default(), fed: false }
     }
 
     /// Continue the open segment `seg`.
@@ -252,6 +254,7 @@ impl SegmentWriter {
             frames: 0,
             records: 0,
             feed: FeedBuf::default(),
+            fed: false,
         }
     }
 
@@ -304,6 +307,7 @@ impl SegmentWriter {
         let mut feed = std::mem::take(&mut self.feed);
         self.add_with(|out| feed.drain_into(out, index, term, closing));
         self.feed = feed;
+        self.fed = true;
     }
 
     /// Make room for `n` more bytes at once (a slice knows about how much
@@ -380,7 +384,7 @@ impl SegmentWriter {
         debug_assert!(open.len >= self.base && open.len - self.base <= self.bytes.len() as u64, "open_seg of this writer");
         let body = usize::try_from(open.len - self.base).unwrap_or(self.bytes.len()).min(self.bytes.len());
         let crc = crc32c::crc32c_append(open.crc, &self.bytes[body..]);
-        FileWrite { path: segment_path(self.group, self.index), offset: self.base, bytes: self.bytes, close: false, crc }
+        FileWrite { path: segment_path(self.group, self.index), offset: self.base, bytes: self.bytes, close: false, crc, fed: self.fed }
     }
 }
 
@@ -721,6 +725,30 @@ mod tests {
             assert_eq!(w.open_seg(), before, "feed on: {on}");
             assert!(!w.take_feed().has_entries());
         }
+    }
+
+    #[test]
+    fn the_trailer_record_states_its_end() {
+        let end = SegmentEnd { len: 100, records: 3, crc: 9 };
+        let rec = crate::segment::trailer_record(&end);
+        assert_eq!(rec.len(), TRAILER_BYTES);
+        assert_eq!(crate::segment::trailer(&rec, 100 + TRAILER_BYTES as u64), Some(end));
+        assert_eq!(crate::segment::trailer(&rec, 101 + TRAILER_BYTES as u64), None, "another length");
+    }
+
+    #[test]
+    fn a_write_says_whether_it_holds_a_feed_record() {
+        let mut w = feeding(true);
+        w.add(&Blob(vec![1]));
+        w.end_step(LogIndex(12), 4, false);
+        let open = w.open_seg();
+        assert!(!w.finish(open).fed, "a step without feed calls");
+        let mut w = feeding(true);
+        let a2 = w.add(&Blob(vec![1]));
+        w.feed(&[(a2.offset, a2.len)], b"x").unwrap();
+        w.end_step(LogIndex(12), 4, false);
+        let open = w.open_seg();
+        assert!(w.finish(open).fed);
     }
 
     #[test]

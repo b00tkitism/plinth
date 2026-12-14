@@ -396,6 +396,8 @@ pub(crate) enum Lane {
     Spill,
     /// A RAM cache's units read back (`Unit::EVICT`).
     Units,
+    /// Feed reads (`CoreRequest::ReadFeed`).
+    Feed,
 }
 
 /// Most smaller jobs that may go ahead of a waiting job too big for the

@@ -41,9 +41,12 @@ pub(crate) enum Refusal {
     /// The engine's client writes queue (`WriteGate`): even the fastest
     /// of an interval waited longer than the admission target.
     Queue,
+    /// Feed reads at their cap (`CoreRequest::ReadFeed`), or a second
+    /// `ReadFeed` on a connection whose first is still reading.
+    ReadFeed,
 }
 
-const REFUSALS: usize = 14;
+const REFUSALS: usize = 15;
 
 impl Refusal {
     const ALL: [Refusal; REFUSALS] = [
@@ -61,6 +64,7 @@ impl Refusal {
         Refusal::ReadLogs,
         Refusal::ClientInflight,
         Refusal::Queue,
+        Refusal::ReadFeed,
     ];
 
     fn name(self) -> &'static str {
@@ -79,6 +83,7 @@ impl Refusal {
             Refusal::ReadLogs => "read_logs",
             Refusal::ClientInflight => "client_inflight",
             Refusal::Queue => "queue",
+            Refusal::ReadFeed => "read_feed",
         }
     }
 }

@@ -23,6 +23,7 @@ mod conns;
 mod dirty;
 mod env;
 mod fds;
+mod feed;
 mod files;
 mod framing;
 mod group;
@@ -86,6 +87,7 @@ use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
 use plinth_core::peer::PeerMsg;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
+use plinth_core::feed::FeedFrom;
 use plinth_wire::{from_bytes, ClientFrame, Wire};
 use prost::Message as _;
 use raft::eraftpb::{ConfState, Message as RaftMessage, MessageType};
@@ -165,6 +167,8 @@ pub struct Node<E: NodeEngine> {
     disk: DiskReads,
     /// Client push subscriptions.
     subs: Subs<E::Push>,
+    /// The connections' feed asks (`CoreRequest::ReadFeed`).
+    feeds: feed::FeedAsks,
     groups: Groups<Group<E>>,
     dirty: Dirty,
     /// The groups a settle round steps (reused).
@@ -272,6 +276,7 @@ impl<E: NodeEngine> Node<E> {
             cache,
             disk: DiskReads { index: IndexCache::new(cache_bytes / INDEX_SHARE), ..DiskReads::new() },
             subs: Subs::default(),
+            feeds: feed::FeedAsks::default(),
             groups: Groups::new(),
             dirty: Dirty::default(),
             dirty_scratch: Vec::new(),
@@ -496,6 +501,7 @@ impl<E: NodeEngine> Node<E> {
             Input::Closed { conn } => {
                 self.conns.remove(conn);
                 self.subs.closed(conn);
+                self.feeds.closed(conn);
                 if let Some(node) = self.peers.on_closed(conn, sink.now) {
                     self.unreachable(node);
                 }
@@ -658,6 +664,7 @@ impl<E: NodeEngine> Node<E> {
         // `Closed` follows; until then ignore anything else from it.
         self.conns.remove(conn);
         self.subs.closed(conn);
+        self.feeds.closed(conn);
     }
 
     fn io(&mut self, input: Input, sink: &mut Sink<E>) {
@@ -769,6 +776,7 @@ impl<E: NodeEngine> Node<E> {
         }
         if self.tick_seq == Some(token.seq) {
             self.periodic(sink);
+            self.feed_expire(sink);
             self.arm_tick(sink);
         }
     }
@@ -933,6 +941,7 @@ impl<E: NodeEngine> Node<E> {
                 let done = self.subs.unsubscribe(conn, groups).map(|()| CoreAnswer::Subscribed { not_leader: Vec::new() });
                 sink.replies.push((c, answer_reply::<E>(done)));
             }
+            Some(CoreRequestRef::ReadFeed { from, wait_ms, max_bytes }) => self.read_feed(c, from, wait_ms, max_bytes, sink),
             _ => self.client_request(c, request, sink),
         }
         true
@@ -946,6 +955,93 @@ impl<E: NodeEngine> Node<E> {
         let leads = |g: GroupId| local.get(&g).map_or(Err(None), |group| group.leads());
         let done = self.subs.subscribe(conn, groups, replace, leads).map(|not_leader| CoreAnswer::Subscribed { not_leader });
         answer_reply::<E>(done)
+    }
+
+    // ----- the feed ---------------------------------------------------
+
+    /// `Request::ReadFeed` of `c.conn`: each position goes to the leader
+    /// here that serves it; the answer comes once every part is in, or the
+    /// ask parks until a group writes a feed record or its wait ends.
+    fn read_feed(&mut self, c: ClientRef, from: &[FeedFrom], wait_ms: u32, max_bytes: u32, sink: &mut Sink<E>) {
+        let groups = &self.groups;
+        let target = |g: GroupId| match groups.get(&g) {
+            Some(_) => Some(g),
+            // A group restored here from `g` serves `g`'s old positions.
+            None => groups.iter().find(|(_, grp)| grp.feeds_for(g)).map(|(id, _)| *id),
+        };
+        let targets: Vec<Option<GroupId>> = from.iter().map(|f| target(f.pos.group)).collect();
+        let Some(begun) = self.feeds.begin(c, from, targets, wait_ms, max_bytes, sink.now) else {
+            self.stats.refused.add(Refusal::ReadFeed);
+            sink.replies.push((c, error_reply::<E>(admission::retry(self.cfg.tune.admission_budget_ms))));
+            return;
+        };
+        if let Some((old, reply)) = begun.replaced {
+            sink.replies.push((old, self.feed_reply(reply)));
+        }
+        self.feed_parts(c.conn, None, sink);
+    }
+
+    /// Start parts of `conn`'s ask (`None`: all of them).
+    fn feed_parts(&mut self, conn: ConnId, idxs: Option<&[u32]>, sink: &mut Sink<E>) {
+        for (part, from, target, share) in self.feeds.parts(conn, idxs) {
+            let out = match target {
+                None => Some(feed::PartOut::NotLeader(None)),
+                Some(g) => {
+                    let (mut env, groups) = self.env();
+                    groups.get_mut(&g).and_then(|grp| grp.feed_part(part, &from, share, &mut env, sink))
+                }
+            };
+            if let Some(out) = out {
+                sink.feed_done.push(feed::PartDone { of: part, out });
+            }
+        }
+    }
+
+    /// Answer the parts that finished, and wake the parked asks of groups
+    /// that wrote feed records.
+    fn feed_flush(&mut self, sink: &mut Sink<E>) {
+        if sink.feed_done.is_empty() && sink.feed_landed.is_empty() {
+            return;
+        }
+        // Parts answered at once while waking push more: drain until none.
+        loop {
+            let done = std::mem::take(&mut sink.feed_done);
+            let landed = std::mem::take(&mut sink.feed_landed);
+            if done.is_empty() && landed.is_empty() {
+                return;
+            }
+            for d in done {
+                if let Some((c, reply)) = self.feeds.part_done(d, sink.now) {
+                    sink.replies.push((c, self.feed_reply(reply)));
+                }
+            }
+            if self.feeds.is_empty() {
+                continue;
+            }
+            for g in landed {
+                for (conn, idxs) in self.feeds.landed(g) {
+                    self.feed_parts(conn, Some(&idxs), sink);
+                }
+            }
+        }
+    }
+
+    /// Answer the asks whose wait ended, and the stuck ones.
+    fn feed_expire(&mut self, sink: &mut Sink<E>) {
+        if self.feeds.is_empty() {
+            return;
+        }
+        for (c, reply) in self.feeds.expire(sink.now) {
+            sink.replies.push((c, self.feed_reply(reply)));
+        }
+    }
+
+    fn feed_reply(&mut self, reply: feed::FeedReply) -> E::Reply {
+        match reply {
+            feed::FeedReply::Feed { chunks, not_leader, rewound } => answer_reply::<E>(Ok(CoreAnswer::Feed { chunks, not_leader, rewound })),
+            feed::FeedReply::Retry => error_reply::<E>(admission::retry(self.cfg.tune.admission_budget_ms)),
+            feed::FeedReply::TooLarge => error_reply::<E>(CoreError::Invalid("a feed record is larger than a reply frame".into())),
+        }
     }
 
     fn client_request(&mut self, c: ClientRef, req: E::Request, sink: &mut Sink<E>) {
@@ -1170,6 +1266,12 @@ impl<E: NodeEngine> Node<E> {
                 let (mut env, groups) = self.env();
                 if let Some(g) = groups.get_mut(&id) {
                     g.on_fetched(request, result, covers, &mut env, sink);
+                }
+            }
+            ToEngine::NextSegment { request, result } => {
+                let Some(id) = self.uploads.fetched(request) else { return };
+                if let Some(g) = self.groups.get_mut(&id) {
+                    g.on_next_segment(request, result, sink);
                 }
             }
             ToEngine::Admin(admin) => self.admin(admin, sink),
@@ -1463,6 +1565,7 @@ impl<E: NodeEngine> Node<E> {
 
     /// Route everything the groups produced.
     fn flush(&mut self, sink: &mut Sink<E>) {
+        self.feed_flush(sink);
         // Each list is swapped with an emptied one and drained, so both keep
         // their capacity across calls.
         let mut raft = std::mem::take(&mut self.raft_scratch);

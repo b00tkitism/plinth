@@ -118,6 +118,11 @@ impl<E: NodeEngine> Node<E> {
     pub fn has_subscribers(&self, g: GroupId) -> bool {
         self.subs.wants(g)
     }
+
+    /// Feed asks held (in flight or parked).
+    pub fn feed_asks(&self) -> usize {
+        self.feeds.len()
+    }
 }
 
 /// The delivery streams' source and destination sides.

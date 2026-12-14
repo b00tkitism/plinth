@@ -274,6 +274,9 @@ pub(crate) struct Reads<P, C> {
     waiting_later: VecDeque<u64>,
     /// Opens to send again at the next tick.
     retry: Vec<Retry>,
+    /// Feed reads (`reading_written`): never wait for our writer, and take a
+    /// short read of a warm segment that ends at its trailer as its end.
+    feed: bool,
 }
 
 impl<P, C> Reads<P, C> {
@@ -290,7 +293,18 @@ impl<P, C> Reads<P, C> {
             waiting: VecDeque::new(),
             waiting_later: VecDeque::new(),
             retry: Vec::new(),
+            feed: false,
         }
+    }
+
+    /// Reads of bytes known written (a feed reader's: the open segment up
+    /// to `Writer::warm_written`, closed segments to their end): they do not
+    /// wait for a write of their file in flight, and a short read of a warm
+    /// segment that ends at the segment's trailer is the segment's end, not
+    /// a partial copy.
+    pub fn reading_written(mut self) -> Self {
+        self.feed = true;
+        self
     }
 
     /// Jobs running or waiting for a slot.
@@ -412,7 +426,7 @@ impl<P, C> Reads<P, C> {
                 continue;
             }
             let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { return };
-            if writer.writing(path) {
+            if !self.feed && writer.writing(path) {
                 self.parked.entry(path.clone()).or_default().push((job, idx));
             } else {
                 self.open(job, idx, disk, sink);
@@ -567,7 +581,7 @@ impl<P, C> Reads<P, C> {
             let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { continue };
             match at {
                 Some(at) => self.open_fetched(job, idx, at, disk, sink),
-                None if writer.writing(path) => self.parked.entry(path.clone()).or_default().push((job, idx)),
+                None if !self.feed && writer.writing(path) => self.parked.entry(path.clone()).or_default().push((job, idx)),
                 None => self.open(job, idx, disk, sink),
             }
         }
@@ -617,7 +631,8 @@ impl<P, C> Reads<P, C> {
             Ok(bytes)
                 if !fetched
                     && (bytes.len() as u64) < u64::from(self.jobs.get(&job)?.reads[idx].len)
-                    && warm_location(&self.jobs.get(&job)?.reads[idx].path).is_some() =>
+                    && warm_location(&self.jobs.get(&job)?.reads[idx].path).is_some()
+                    && !(self.feed && ends_at_trailer(self.jobs.get(&job)?.reads[idx].offset, &bytes)) =>
             {
                 if let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) {
                     disk.invalidate(&path, &mut sink.out);
@@ -725,6 +740,14 @@ impl<P, C> Reads<P, C> {
     }
 }
 
+/// True if `bytes`, read at `offset` up to the file's end, end with a
+/// closed segment's trailer stating that length.
+fn ends_at_trailer(offset: u64, bytes: &[u8]) -> bool {
+    use plinth_state::segment::{trailer, TRAILER_BYTES};
+    let Some(tail) = bytes.len().checked_sub(TRAILER_BYTES).map(|at| &bytes[at..]) else { return false };
+    trailer(tail, offset + bytes.len() as u64).is_some()
+}
+
 // ----- file writes ------------------------------------------------------
 
 /// What a file is.
@@ -800,6 +823,8 @@ pub(crate) struct Written {
     pub crc: u32,
     /// The file is complete and synced: upload it.
     pub closed: bool,
+    /// A warm append that held a feed record (`FileWrite::fed`).
+    pub fed: bool,
 }
 
 /// A file write that failed; the job is dropped.
@@ -853,6 +878,8 @@ struct Append {
     /// Length of the file found when the segment was opened at offset 0
     /// (a copy from an earlier leadership or a keeper download).
     found: u64,
+    /// The bytes hold a feed record (`FileWrite::fed`).
+    fed: bool,
 }
 
 /// The warm segment open for appends: written up to `len`.
@@ -1121,7 +1148,7 @@ impl Writer {
     fn start_append(&mut self, w: FileWrite, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let index = warm_location(&w.path).map_or(LogIndex(0), |(_, i)| i);
         let kind = WriteKind::Warm(index);
-        let append = Some(Append { close: w.close, found: 0 });
+        let append = Some(Append { close: w.close, found: 0, fed: w.fed });
         let token = sink.token(tag::WARM, self.group);
         if w.offset == 0 {
             if let Some(old) = self.seg.take() {
@@ -1234,9 +1261,9 @@ impl Writer {
     fn append_done(&mut self) -> Option<Result<Written, WriteFailed>> {
         let job = self.append.take()?;
         let file = job.file?;
-        let found = job.append.map_or(0, |a| a.found);
+        let (found, fed) = job.append.map_or((0, false), |a| (a.found, a.fed));
         self.seg = Some(OpenSeg { index: job.index, path: job.path.clone(), file, len: job.offset, found });
-        Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: false }))
+        Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: false, fed }))
     }
 
     /// `Synced` for token `seq` of a job being written.
@@ -1289,7 +1316,8 @@ impl Writer {
             }
             (Stage::SyncDir(_), Ok(())) => {
                 let job = self.slot(lane).take()?;
-                Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: true }))
+                let fed = job.append.is_some_and(|a| a.fed);
+                Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: true, fed }))
             }
             (_, Err(e)) => self.fail(lane, io_text(&e), sink),
             (_, Ok(())) => None,
@@ -1589,7 +1617,7 @@ mod tests {
     fn append(offset: u64, bytes: &[u8], close: bool) -> FileWrite {
         let before: &[u8] = if offset == 2 { b"ab" } else { b"" };
         let crc = crc32c::crc32c_append(crc32c::crc32c(before), bytes);
-        FileWrite { path: SEG.into(), offset, bytes: bytes.to_vec(), close, crc }
+        FileWrite { path: SEG.into(), offset, bytes: bytes.to_vec(), close, crc, fed: false }
     }
 
     fn last_token(s: &IoSink) -> u64 {

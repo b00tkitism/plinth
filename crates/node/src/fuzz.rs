@@ -104,5 +104,20 @@ mod tests {
             // With the test engine: its own types are all in `stream` already.
             stream::<plinth_kvtest::Kv>(&data, |_| {});
         }
+
+        #[test]
+        fn next_segment_messages_take_damage(at in 0usize..64, byte in any::<u8>(), cut in 0usize..64) {
+            // A valid `NextSegment` either way, one byte changed and cut short.
+            let msgs = [
+                plinth_wire::to_bytes(&FromEngine::NextSegment { request: 7, group: plinth_core::GroupId(3), after: plinth_core::LogIndex(9), below: Some(plinth_core::LogIndex(20)) }),
+                plinth_wire::to_bytes(&ToEngine::NextSegment { request: 7, result: Ok(Some(plinth_core::LogIndex(10))) }),
+            ];
+            for mut m in msgs {
+                let i = at % m.len();
+                m[i] ^= byte;
+                m.truncate(cut.min(m.len()).max(1));
+                payload::<plinth_kvtest::Kv>(&m);
+            }
+        }
     }
 }

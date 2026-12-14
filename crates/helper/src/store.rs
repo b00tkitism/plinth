@@ -108,12 +108,14 @@ pub struct MemStore {
     pub corrupt_next: Mutex<bool>,
     /// Fail this many downloads before succeeding.
     pub fail_gets: Mutex<u32>,
+    /// Fail this many listings before succeeding.
+    pub fail_lists: Mutex<u32>,
 }
 
 impl MemStore {
     /// An empty store in `dc`.
     pub fn new(dc: DcId) -> Self {
-        Self { dc, objects: Mutex::new(BTreeMap::new()), fail_puts: Mutex::new(0), corrupt_next: Mutex::new(false), fail_gets: Mutex::new(0) }
+        Self { dc, objects: Mutex::new(BTreeMap::new()), fail_puts: Mutex::new(0), corrupt_next: Mutex::new(false), fail_gets: Mutex::new(0), fail_lists: Mutex::new(0) }
     }
 
     /// Put bytes directly (test setup).
@@ -188,6 +190,13 @@ impl ObjectStore for MemStore {
     }
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        {
+            let mut f = lock(&self.fail_lists);
+            if *f > 0 {
+                *f -= 1;
+                return Err(StoreError("injected list failure".into()));
+            }
+        }
         let objects = lock(&self.objects);
         Ok(objects
             .keys()

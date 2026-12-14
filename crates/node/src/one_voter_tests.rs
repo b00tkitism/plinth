@@ -183,6 +183,16 @@ fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTr
                     };
                     w.control(*h, &ToEngine::Fetched { request, result, covers });
                 }
+                // As the helper: the lower of the local folder's and S3's.
+                Ok(FromEngine::NextSegment { request, group, after, below }) => {
+                    let counts = |x: &u64| *x > after.0 && below.is_none_or(|b| *x < b.0);
+                    let local = w.disks[i].list(&format!("warm/{}", group.0)).unwrap_or_default();
+                    let local = local.iter().filter_map(|n| n.strip_suffix(".seg")?.parse::<u64>().ok()).filter(counts).min();
+                    let prefix = format!("warm/{}/", group.0);
+                    let stored = s3.keys().filter_map(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok()).filter(counts).min();
+                    let next = local.into_iter().chain(stored).min().map(LogIndex);
+                    w.control(*h, &ToEngine::NextSegment { request, result: Ok(next) });
+                }
                 _ => {}
             }
         }
@@ -1086,3 +1096,6 @@ fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
     let (got, want): (Vec<u64>, Vec<u64>) = cases.into_iter().map(|(lost, again)| lost_window_sender(lost, again)).unzip();
     assert_eq!(got, want, "every credit group 1 did not acknowledge lands once on group 3 (lost, again: {cases:?})");
 }
+
+/// The applied-change feed of a lone voter's group, and of a restored one.
+mod feed_reads;
