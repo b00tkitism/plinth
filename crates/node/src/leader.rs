@@ -35,7 +35,7 @@ use raft::{ReadState, StateRole, Storage};
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 
-mod feed;
+pub(crate) mod feed;
 mod units;
 use crate::unitload::UnitLoads;
 use units::{Missing, UnitWaiter};

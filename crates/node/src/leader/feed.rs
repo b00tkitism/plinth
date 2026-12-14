@@ -26,7 +26,7 @@ use plinth_state::FileRead;
 
 /// Most feed read jobs and lookups in flight per group: more is refused
 /// ("retry later", `Refusal::ReadFeed`).
-const FEED_JOBS_MAX: usize = 1_024;
+pub(crate) const FEED_JOBS_MAX: usize = 1_024;
 /// A lookup the helper never answered (its link went) is forgotten after
 /// this long; the ask it was for is answered by its own timeout.
 const LOOKUP_FORGET_MS: u64 = 60_000;

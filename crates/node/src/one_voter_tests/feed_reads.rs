@@ -347,3 +347,86 @@ fn a_record_its_file_ends_inside_is_answered_retry_later() {
     }
     panic!("never refused");
 }
+
+/// True if `r` is the "retry later" a refused or failed feed read gets.
+fn retry_later(r: &KvReply) -> bool {
+    matches!(r, KvReply::Err(CoreError::RetryLater { .. }))
+}
+
+/// Send `request` on a new client connection of node `i` without waiting:
+/// the connection.
+/// The position of the group's first segment's start (a position at no
+/// segment is a lookup, not a disk read).
+fn first_segment(c: &mut Lone) -> FeedPos {
+    let pos = one_chunk(c.ask(0, 900, read_feed(vec![at(FeedPos::start(G1))], 0))).next;
+    assert_ne!(pos.seg, LogIndex(0), "moved on to a segment");
+    pos
+}
+
+fn send_on_new(c: &mut Lone, i: usize, id: u64, request: Request) -> u64 {
+    let client = c.w.connect_test(i, Listener::Client);
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id, request }));
+    client
+}
+
+#[test]
+fn a_segment_read_that_fails_is_answered_retry_later() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    let first = r.afters[0];
+    // Every read of the group's segments fails (EIO).
+    c.w.disks[0].bad_under = Some(format!("warm/{}/", G1.0));
+    assert!(retry_later(&c.ask(0, 1, read_feed(vec![at(p0)], 0))));
+    c.w.disks[0].bad_under = None;
+    let again = one_chunk(c.ask(0, 2, read_feed(vec![at(p0)], 0)));
+    assert_eq!(again.records.first().map(|r| r.after), Some(first), "read again once the disk is good");
+}
+
+#[test]
+fn a_feed_read_that_waited_too_long_for_a_disk_slot_is_answered_retry_later() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    c.w.nodes[0].set_disk_bounds(64, 1);
+    assert!(c.w.nodes[0].take_read_slots(1));
+    let queued = send_on_new(&mut c, 0, 1, read_feed(vec![at(p0)], 0));
+    c.run_until(500, |_, _| false);
+    assert!(client_replies(&mut c.w, queued).is_empty(), "waits for a slot");
+    // A slot comes free past `READ_QUEUE_WAIT_MS`: the next read to finish
+    // drops the waiting one unread.
+    c.w.nodes[0].release_read_slots(1);
+    let fresh = one_chunk(c.ask(0, 2, read_feed(vec![at(p0)], 0)));
+    assert!(!fresh.records.is_empty());
+    let mut late = None;
+    c.run_until(1_000, |w, _| {
+        late = client_replies(w, queued).into_iter().next().map(|(_, r)| r);
+        late.is_some()
+    });
+    assert!(late.as_ref().is_some_and(retry_later), "{late:?}");
+}
+
+#[test]
+fn feed_reads_past_the_leaders_job_cap_are_refused() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    // No read starts: every ask's read waits in the queue.
+    c.w.nodes[0].set_disk_bounds(64, 1);
+    assert!(c.w.nodes[0].take_read_slots(1));
+    let cap = crate::leader::feed::FEED_JOBS_MAX;
+    let waiting: Vec<u64> = (0..cap).map(|n| send_on_new(&mut c, 0, 1 + n as u64, read_feed(vec![at(p0)], 0))).collect();
+    c.run_until(50, |_, _| false);
+    assert!(waiting.iter().all(|w| client_replies(&mut c.w, *w).is_empty()), "the cap's reads wait");
+    let over = send_on_new(&mut c, 0, 9_999, read_feed(vec![at(p0)], 0));
+    let mut got = None;
+    c.run_until(50, |w, _| {
+        got = client_replies(w, over).into_iter().next().map(|(_, r)| r);
+        got.is_some()
+    });
+    assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
+    c.w.nodes[0].release_read_slots(1);
+}
