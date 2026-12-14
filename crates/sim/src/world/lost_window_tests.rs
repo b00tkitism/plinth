@@ -322,21 +322,26 @@ struct FeedOutcome {
     read_in_window: u64,
 }
 
-/// `again` is put (synced, sliced, read); then, with two voters' syncfs
-/// held, `again` is put 3 more times and `only` for the first time, the
-/// reader reads their records, and both voters lose power. After a leader
-/// serves, `filler` is put until the log passes the reader's old position,
-/// then `again` once: its new record counts fewer changes than the lost
-/// one. Then the final reads run and the reader drains.
+/// `again` is put 20 times over 6 s (synced, sliced, read); then, with
+/// two voters' syncfs held, `again` is put 3 more times and `only` for the
+/// first time, the reader reads their records, and both voters lose
+/// power. After a leader serves, `filler` is put until the log passes the
+/// reader's old position, then `again` once: its new record counts fewer
+/// changes than the lost one. Then the final reads run and the reader
+/// drains.
 fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome {
     let mut s = Script::build(sync_on_commit, 8, true, snapshot_ms);
     assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
     let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
     let [again, only, filler] = dc1[..3] else { panic!("fewer than 3 DC1 keys: {dc1:?}") };
     let put = |s: &mut Script, k: Key| assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
-    put(&mut s, again);
-    // Synced, sliced and read.
-    s.run_ms(3_000);
+    // Puts all along, so closing slices carry changes and the reader
+    // passes checkpoints (with snapshots); then all synced, sliced and read.
+    for _ in 0..20 {
+        put(&mut s, again);
+        s.run_ms(300);
+    }
+    s.run_ms(2_000);
     let before = feed_last(&s.w, SRC);
     assert!(before > 0, "the reader read nothing before the window");
 
@@ -394,5 +399,44 @@ fn a_feed_reader_is_never_rewound_when_its_group_syncs_on_commit() {
     assert!(o.violations.is_empty(), "{:?}", o.violations);
     assert_eq!((o.stats.rewinds, o.stats.reloaded), (0, 0), "{:?}", o.lost);
     assert!(o.stats.records > 0);
+}
+
+
+/// Periodic sync with a snapshot every 2 s: snapshots are taken inside a
+/// window that two voters then lose. A snapshot made durable before the
+/// log entries it holds would come back past the end of its log, and its
+/// leader would never serve again (plinth 1.1.1: still loading 120 s
+/// later). A snapshot waits for a syncfs issued after its writes, so the
+/// group serves again, and every acknowledged put is still there.
+#[test]
+fn a_snapshot_taken_inside_a_lost_window_never_outlives_its_log() {
+    let mut s = Script::build(false, 8, false, 2_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    let put = |s: &mut Script| match s.ask(KvRequest::Put { key: k, value: 1, if_version: None }) {
+        Some(KvReply::Done { version }) => version,
+        other => panic!("put: {other:?}"),
+    };
+    put(&mut s);
+    s.run_ms(3_000);
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let voters = s.w.groups[&SRC].clone();
+    let away = *voters.iter().find(|i| **i != l).expect("a follower");
+    let pair: Vec<usize> = voters.iter().copied().filter(|i| *i != away).collect();
+    s.isolate(away);
+    s.hold = pair.iter().copied().collect();
+    for _ in 0..4 {
+        put(&mut s);
+    }
+    // Long enough for a snapshot to be taken and written in the window.
+    s.run_ms(3_000);
+    for i in &pair {
+        s.power_cut(*i);
+    }
+    s.release();
+    s.heal();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some()), "no serving leader 120 s after the power cut");
+    let v = put(&mut s);
+    assert!(v >= 2, "the put acknowledged before the window is gone: version {v}");
 }
 

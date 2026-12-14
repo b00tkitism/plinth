@@ -173,6 +173,14 @@ stuck. Outbox entries of a lost window may already have been applied at their
 destinations: those stay applied (the source no longer has the writes that
 made them), and the stream epochs below keep every later entry exactly once.
 
+A snapshot holds the state up to its index, so in this mode it must not
+be durable before the log entries it holds. Its file is not synced on its
+own: once written, it waits for a `syncfs` issued after its writes, which
+makes the snapshot and every entry it holds durable together, and only
+then is renamed into place. Its side part still syncs on its own, as it is
+used only with its snapshot file. A snapshot so ends up to one sync period
+later, and nothing on the write path changes.
+
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
 

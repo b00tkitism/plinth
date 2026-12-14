@@ -846,6 +846,9 @@ enum Stage {
     Source,
     Write(u64),
     Sync(u64),
+    /// Periodic sync: a written snapshot waits for a syncfs issued after
+    /// its writes (`Writer::syncfs_landed`) instead of its own sync.
+    SyncFs,
     Rename(u64),
     SyncDir(u64),
 }
@@ -937,6 +940,11 @@ pub(crate) struct Writer {
     appends_ended: u64,
     /// The snapshot being written is whole (else a delta): for `DiskBytes`.
     snapshot_whole: bool,
+    /// Periodic sync (`sync_on_commit = false`): log writes are durable
+    /// only at the engine's next syncfs, so a snapshot is made durable by
+    /// one issued after its writes, which covers the entries it holds too.
+    /// With its own sync it could outlive them at a power loss.
+    periodic: bool,
 }
 
 impl Writer {
@@ -952,7 +960,13 @@ impl Writer {
             appends_queued: 0,
             appends_ended: 0,
             snapshot_whole: false,
+            periodic: false,
         }
+    }
+
+    /// Idle, for an engine syncing periodically if `periodic`.
+    pub fn with_sync(group: GroupId, periodic: bool) -> Self {
+        Self { periodic, ..Self::new(group) }
     }
 
     /// Queue a warm segment write (`FileWrite`: offset 0 starts the file
@@ -1273,6 +1287,26 @@ impl Writer {
             let res = self.fail(lane, io_text(&e), sink);
             return self.ended(lane, res);
         }
+        self.synced(lane, sink)
+    }
+
+    /// True if the snapshot being written waits for a syncfs.
+    pub fn waits_syncfs(&self) -> bool {
+        self.active.as_ref().is_some_and(|j| j.stage == Stage::SyncFs)
+    }
+
+    /// A syncfs issued after the waiting snapshot's writes ended: go on
+    /// as after its own sync.
+    pub fn syncfs_landed(&mut self, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        if !self.waits_syncfs() {
+            return None;
+        }
+        self.synced(WriteLane::File, sink)
+    }
+
+    /// `lane`'s file is durable: close it, then rename it into place (or
+    /// sync the directory of a segment written in place).
+    fn synced(&mut self, lane: WriteLane, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let tag = Self::token_tag(&self.job(lane)?.kind);
         let token = sink.token(tag, self.group);
         let job = self.slot(lane).as_mut()?;
@@ -1344,7 +1378,7 @@ impl Writer {
     fn write_next(&mut self, lane: WriteLane, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let tag = Self::token_tag(&self.job(lane)?.kind);
         let token = sink.token(tag, self.group);
-        let whole = self.snapshot_whole;
+        let (whole, periodic) = (self.snapshot_whole, self.periodic);
         let job = self.slot(lane).as_mut()?;
         let file = job.file?;
         let chunk = loop {
@@ -1397,6 +1431,10 @@ impl Writer {
                 let why = format!("segment closes at {} bytes but its file held {} before: stale bytes", job.offset, found);
                 self.fail(lane, why, sink)
             }
+            None if periodic && job.kind == WriteKind::Snapshot => {
+                job.stage = Stage::SyncFs;
+                None
+            }
             None => {
                 sink.out.push(Output::Sync { token, file });
                 job.stage = Stage::Sync(token.seq);
@@ -1419,7 +1457,7 @@ impl Writer {
     fn seq(&self) -> u64 {
         let seq = |j: &Job| match j.stage {
             Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) => s,
-            Stage::Source => panic!("waiting for the state, not for an IO"),
+            Stage::Source | Stage::SyncFs => panic!("waiting for the state or a syncfs, not for an IO"),
         };
         match (&self.append, &self.active) {
             (Some(j), None) | (None, Some(j)) => seq(j),
@@ -2267,6 +2305,50 @@ mod tests {
         assert_eq!(done.len, 4);
         assert_eq!(done.crc, crc32c::crc32c(b"abcd"));
         assert!(!w.has_snapshot());
+    }
+
+    /// Periodic sync: a written snapshot issues no sync of its own and is
+    /// not renamed until a syncfs landed (`syncfs_landed`), which closes
+    /// it and goes on as its sync would. A landing while nothing waits
+    /// does nothing.
+    #[test]
+    fn a_periodic_snapshot_waits_for_a_syncfs_instead_of_its_own_sync() {
+        let mut w = Writer::with_sync(GroupId(4), true);
+        let mut src = Chunks { snap: vec![b"ab".to_vec()] };
+        let mut s = sink();
+        assert!(w.syncfs_landed(&mut s).is_none() && s.out.is_empty(), "nothing waits");
+        w.push_snapshot(LogIndex(12), true);
+        w.kick(&mut src, &mut s);
+        assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
+        assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+        assert!(!w.waits_syncfs(), "still writing");
+        let before = s.out.len();
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+        assert!(w.waits_syncfs());
+        assert_eq!(s.out.len(), before, "no sync, no rename: {:?}", &s.out[before..]);
+        assert!(w.syncfs_landed(&mut s).is_none());
+        assert!(!w.waits_syncfs());
+        assert!(matches!(&s.out[before..], [Output::CloseFile { file: FileId(8) }, Output::Rename { to, .. }] if to == "snap/4/00000000000000000012.snap"));
+        assert!(w.on_done(w.seq(), Ok(()), &mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::SyncDir { path, .. }) if path == "snap/4"));
+        let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert_eq!((done.index, done.len), (LogIndex(12), 2));
+    }
+
+    /// Periodic sync: only the snapshot waits. Its side part, written
+    /// first and used only with the snapshot file, still syncs on its own.
+    #[test]
+    fn a_periodic_side_part_syncs_on_its_own() {
+        let mut w = Writer::with_sync(GroupId(4), true);
+        let mut src = Chunks { snap: vec![b"sec".to_vec()] };
+        let mut s = sink();
+        w.push_side(LogIndex(12), LogTime(7));
+        w.kick(&mut src, &mut s);
+        assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
+        assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+        assert!(!w.waits_syncfs());
+        assert!(matches!(s.out.last(), Some(Output::Sync { file: FileId(8), .. })));
     }
 
     /// Write the active whole-file job to its end (every step succeeds).

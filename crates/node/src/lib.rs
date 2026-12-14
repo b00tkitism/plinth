@@ -67,7 +67,7 @@ use crate::admission::{cache_target, memory_level, MemoryLevel, WriteGate, CLIEN
 use crate::cache::{IndexCache, INDEX_SHARE};
 use crate::conns::{Conns, Kind};
 use crate::dirty::Dirty;
-use crate::env::Env;
+use crate::env::{Env, SyncFsMarks};
 use crate::fds::{fd_budget, DiskReads};
 use crate::group::{conf_state, tick_ms, Group};
 use crate::groups::Groups;
@@ -195,6 +195,9 @@ pub struct Node<E: NodeEngine> {
     /// The sync timer fired while a syncfs ran: issue the next one as soon
     /// as it ends.
     sync_again: bool,
+    /// The syncfs calls issued and landed, for leaders whose snapshot
+    /// waits for one.
+    syncfs_marks: SyncFsMarks,
     /// Disk write bytes by stage since the last `take_stats`, and before.
     disk_period: DiskBytes,
     disk_total: DiskBytes,
@@ -295,6 +298,7 @@ impl<E: NodeEngine> Node<E> {
             sync_seq: None,
             syncfs_seq: None,
             sync_again: false,
+            syncfs_marks: SyncFsMarks::default(),
             disk_period: DiskBytes::default(),
             disk_total: DiskBytes::default(),
             wake_seq: None,
@@ -478,6 +482,7 @@ impl<E: NodeEngine> Node<E> {
             disk: &mut self.disk,
             subs: &mut self.subs,
             sync_wanted: &mut self.sync_wanted,
+            syncfs: &mut self.syncfs_marks,
             fenced: self.fenced,
         };
         (env, &mut self.groups)
@@ -796,6 +801,7 @@ impl<E: NodeEngine> Node<E> {
         }
         let token = sink.token(tag::LOG, GroupId(0));
         self.syncfs_seq = Some(token.seq);
+        self.syncfs_marks.issued += 1;
         self.stats.syncfs += 1;
         sink.out.push(Output::SyncFs { token });
     }
@@ -808,6 +814,11 @@ impl<E: NodeEngine> Node<E> {
         if let Err(e) = result {
             sink.fail(format!("periodic syncfs failed: {e:?}"));
             return;
+        }
+        // One runs at a time: the one ending is the last issued.
+        self.syncfs_marks.landed = self.syncfs_marks.issued;
+        for g in self.syncfs_marks.waiting.drain(..) {
+            self.dirty.insert(g);
         }
         if std::mem::take(&mut self.sync_again) {
             self.start_syncfs(sink);
@@ -2733,6 +2744,27 @@ mod tests {
         assert!(!n.should_exit());
         run(&mut n, Input::Synced { token, result: Err(IoError::Os(5)) });
         assert!(n.should_exit());
+    }
+
+    /// Each syncfs is numbered as it is issued; one that lands records its
+    /// number and steps the groups whose snapshot waits for one. One that
+    /// fails records nothing.
+    #[test]
+    fn a_landed_syncfs_is_numbered_and_steps_the_waiting_groups() {
+        let mut n = periodic_node();
+        log_wrote(&mut n);
+        let token = syncfs_of(&fire_sync_timer(&mut n))[0];
+        n.syncfs_marks.waiting.push(GroupId(7));
+        assert_eq!((n.syncfs_marks.issued, n.syncfs_marks.landed), (1, 0));
+        run(&mut n, Input::Synced { token, result: Ok(()) });
+        assert_eq!((n.syncfs_marks.issued, n.syncfs_marks.landed), (1, 1));
+        assert!(n.syncfs_marks.waiting.is_empty());
+        let mut f = periodic_node();
+        log_wrote(&mut f);
+        let token = syncfs_of(&fire_sync_timer(&mut f))[0];
+        f.syncfs_marks.waiting.push(GroupId(7));
+        run(&mut f, Input::Synced { token, result: Err(IoError::Os(5)) });
+        assert_eq!((f.syncfs_marks.landed, f.syncfs_marks.waiting.len()), (0, 1));
     }
 
     /// A stale completion (not the running syncfs) is ignored.

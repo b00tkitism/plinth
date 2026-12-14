@@ -411,6 +411,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// from batch to batch (`clear_effects`); empty between uses.
     fx: Effects<E>,
     writer: files::Writer,
+    /// Periodic sync: the syncfs calls issued when the written snapshot
+    /// began waiting for one (`snapshot_syncfs`).
+    syncfs_after: Option<u64>,
     /// Repeats of the running `Export` step, answered with its result.
     export_also: Vec<Admin>,
     /// The base of a live vshard move exported in this leadership (item
@@ -557,7 +560,8 @@ impl<E: NodeEngine> Leader<E> {
             requeue_now: true,
             absent: FastMap::default(),
             fx: Effects::default(),
-            writer: files::Writer::new(group),
+            writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
+            syncfs_after: None,
             export_also: Vec::new(),
             precopy: None,
             trim: TrimTracker::new(),
@@ -2648,6 +2652,25 @@ impl<E: NodeEngine> Leader<E> {
             return true;
         }
         false
+    }
+
+    /// Periodic sync: a written snapshot is made durable by a syncfs issued
+    /// after its writes (`files::Writer::waits_syncfs`), which makes the
+    /// entries it holds durable too. Ask for one, note the calls issued so
+    /// far, and go on once a later one landed.
+    pub(crate) fn snapshot_syncfs(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.writer.waits_syncfs() {
+            self.syncfs_after = None;
+            return;
+        }
+        if !env.syncfs.landed_since(&mut self.syncfs_after, self.group) {
+            *env.sync_wanted = true;
+            return;
+        }
+        if let Some(res) = self.writer.syncfs_landed(sink) {
+            self.write_result(res, raw, env, sink);
+        }
+        self.kick_writer(raw, env, sink);
     }
 
     /// Start the writer's next job; an append that fails at once is

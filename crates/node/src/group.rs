@@ -653,6 +653,9 @@ impl<E: NodeEngine> Group<E> {
         if !env.fenced {
             self.drive_leader(env, sink);
         }
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            leader.snapshot_syncfs(raw, env, sink);
+        }
         // Async fetches raft started inside `&self` storage calls are only
         // issued by the next `&mut` log call with an output vector.
         let now = sink.now;
