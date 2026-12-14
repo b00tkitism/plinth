@@ -92,7 +92,8 @@ fn deliver<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, entry: StreamE
 
 /// An entry this group takes: a credit to an existing key (one put at
 /// least once) adds to its balance, to a missing one goes back as a
-/// refund to the group that sent it; a refund adds.
+/// refund to the group that sent it; a refund adds; a stamp sets an
+/// existing key's value.
 fn take<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, key: Key, item: &KvItem, fx: &mut Effects<KvOf<M>>) -> KvReply {
     match item {
         KvItem::Credit { from, amount } => {
@@ -114,5 +115,14 @@ fn take<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, key: Key, item: &
             u.balance += amount;
             KvReply::Done { version: u.version }
         }),
+        KvItem::Stamp { value } => {
+            if sh.units.get(&bkey(key)).is_none_or(|u| u.version == 0) {
+                return KvReply::Done { version: 0 };
+            }
+            sh.units.edit(bkey(key), |u| {
+                u.value = *value;
+                KvReply::Done { version: u.version }
+            })
+        }
     }
 }

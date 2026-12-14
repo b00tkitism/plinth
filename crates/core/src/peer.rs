@@ -36,8 +36,15 @@ pub enum PeerMsg<I> {
         /// a destination still at an older epoch lowers its mark to the
         /// base of the first one after it. Empty once acknowledged.
         bases: Vec<(u64, StreamSeq)>,
-        /// Consecutive sequences, ascending.
+        /// Ascending sequences: with `skipped`, consecutive.
         entries: Vec<StreamEntry<I>>,
+        // CONTRACT: added (merged sends; encoded under its own tag when
+        // not empty).
+        /// Sequences of the frame whose items a newer entry of the frame
+        /// replaced (`Item::merge_key`), ascending, none of `entries`':
+        /// the destination consumes them with no item. Empty for most
+        /// frames.
+        skipped: Vec<StreamSeq>,
     },
     /// Destination -> source: acknowledgement marks.
     Ack {

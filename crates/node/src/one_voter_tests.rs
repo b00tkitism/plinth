@@ -650,7 +650,7 @@ fn deliver(c: &mut Lone, at: usize, seq: u64) {
     c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(9) }));
     let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(9), dst_dc: DcId(1), dst_group: G1 };
     let entry = StreamEntry { seq: StreamSeq(seq), key: key(42), item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
-    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry] }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new() }));
     c.w.run_until(300, |_| false);
 }
 
@@ -964,7 +964,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     let old = StreamKey { src_dc: DcId(1), src_group: G1, dst_dc: DcId(1), dst_group: G2 };
     let item = plinth_kvtest::KvItem::Credit { from: plinth_core::KeyAt { key: a, dc: DcId(1) }, amount: 1 };
     let entries = (1..=20).map(|seq| StreamEntry { seq: StreamSeq(seq), key: b, item: item.clone(), unblocks: false }).collect();
-    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream: old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream: old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries, skipped: Vec::new() }));
     c.run_until(2_000, |_, _| false);
     assert_eq!(balance(&mut c, 1, 71, b), before, "nothing of the old group applied");
     assert!(!c.w.nodes[1].leader_state(G2).expect("leads").has_inbound(old), "no stream from the old group");
@@ -973,7 +973,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     let q = c.w.connect_test(2, Listener::Peer);
     c.w.send_test(q, &to_bytes(&PeerMsg::Hello { node: NodeId(2) }));
     let to_old = StreamKey { src_dc: DcId(1), src_group: G2, dst_dc: DcId(1), dst_group: G1 };
-    c.w.send_test(q, &to_bytes(&PeerMsg::Deliveries { stream: to_old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries: vec![] }));
+    c.w.send_test(q, &to_bytes(&PeerMsg::Deliveries { stream: to_old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries: vec![], skipped: Vec::new() }));
     c.run_until(500, |_, _| false);
     let g3 = c.w.nodes[2].leader_state(G3).expect("leads");
     assert!(c.w.nodes[2].groups.get(&G1).is_none() && !g3.names_group(G1));

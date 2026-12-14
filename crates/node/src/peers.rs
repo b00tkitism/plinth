@@ -614,7 +614,7 @@ mod tests {
         }
         use plinth_core::{MoveUnit, StreamSeq, VShardId};
         let stream = SK;
-        assert_eq!(peer_class(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new() }), Class::Bulk);
+        assert_eq!(peer_class(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new() }), Class::Bulk);
         assert_eq!(peer_class(&PeerMsg::Raft { group: GroupId(1), msg: Vec::new() }), Class::Bulk);
         assert_eq!(peer_class(&PeerMsg::Ack { stream, applied: StreamSeq(1), epoch: 0, bounced: Vec::new(), moved: Vec::new() }), Class::Control);
         let bounced = vec![plinth_core::engine::StreamEntry {
@@ -642,7 +642,7 @@ mod tests {
         up(&mut p);
         let mut s = IoSink::new(Mono(0), 0, 20);
         let (a1, a2, hb) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgHeartbeat, 0));
-        let run = PeerMsg::Deliveries { stream: SK, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new() };
+        let run = PeerMsg::Deliveries { stream: SK, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new() };
         assert!(p.send_raft(NodeId(2), GroupId(1), &a1, &mut s));
         assert!(p.send_raft(NodeId(2), GroupId(1), &hb, &mut s));
         assert!(p.send(NodeId(2), &run, &mut s));

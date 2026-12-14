@@ -86,6 +86,9 @@ impl<E: ShellEngine> State<E> {
                 let cap = self.sh.group_tune.outbox_cap_per_dst as usize;
                 self.sh.outbox.retarget(*from, *to, cap, &mut fx.outbox).map_err(|why| CoreError::Invalid(why.into()))
             }
+            CoreCmdRef::StreamEpoch(StreamEpoch::Skip { stream, first, last, acked }) => {
+                self.sh.skip_inbound(*stream, *first, *last, *acked, fx).map_err(|why| CoreError::Invalid(why.into()))
+            }
         }
     }
 

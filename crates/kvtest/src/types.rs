@@ -118,6 +118,13 @@ pub enum KvItem {
         /// How much.
         amount: u64,
     },
+    /// Set an existing key's value to `value` (a missing key drops it):
+    /// the newest one replaces the others (`Item::merge_key`), so the
+    /// outbox's merged sends are tested on it.
+    Stamp {
+        /// The value.
+        value: u64,
+    },
 }
 
 /// A log command.
@@ -234,6 +241,11 @@ impl Item for KvItem {
 
     fn queue_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+    }
+
+    /// Stamps only: one key for all of them.
+    fn merge_key(&self) -> Option<u64> {
+        matches!(self, KvItem::Stamp { .. }).then_some(0)
     }
 }
 
@@ -380,6 +392,10 @@ impl Wire for KvItem {
                 put_tag(out, 1);
                 amount.encode(out);
             }
+            KvItem::Stamp { value } => {
+                put_tag(out, 2);
+                value.encode(out);
+            }
         }
     }
 
@@ -387,6 +403,7 @@ impl Wire for KvItem {
         Ok(match r.u8()? {
             0 => KvItem::Credit { from: KeyAt::decode(r)?, amount: r.u64()? },
             1 => KvItem::Refund { amount: r.u64()? },
+            2 => KvItem::Stamp { value: r.u64()? },
             _ => return Err(DecodeError::Invalid("KvItem tag")),
         })
     }

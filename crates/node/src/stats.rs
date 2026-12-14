@@ -150,6 +150,9 @@ pub(crate) struct GroupStats {
     pub delivers: u64,
     /// Deliveries in them (a run counts its items).
     pub delivered: u64,
+    /// Outbox entries sent as skipped sequences: a newer entry of their
+    /// frame replaced them (`Item::merge_key`).
+    pub skipped: u64,
     /// Disk reads asked to resolve inbound deliveries (the copies an edit
     /// or delete names, once they left RAM).
     pub delivery_reads: u64,
@@ -190,6 +193,7 @@ impl GroupStats {
         self.batch_cmds = self.batch_cmds.saturating_add(o.batch_cmds);
         self.delivers = self.delivers.saturating_add(o.delivers);
         self.delivered = self.delivered.saturating_add(o.delivered);
+        self.skipped = self.skipped.saturating_add(o.skipped);
         self.delivery_reads = self.delivery_reads.saturating_add(o.delivery_reads);
         self.cold_reads = self.cold_reads.saturating_add(o.cold_reads);
         self.cold_disk_reads = self.cold_disk_reads.saturating_add(o.cold_disk_reads);
@@ -259,6 +263,9 @@ impl GroupStats {
                 self.reindex_in_flight,
                 self.reindex_keys,
             );
+        }
+        if self.skipped > 0 {
+            let _ = write!(line, " skipped sends {}", self.skipped);
         }
         let _ = write!(line, " refused {}", self.refused.describe());
         Some(line)
@@ -509,6 +516,16 @@ mod tests {
         assert!(line.contains("9+: 2) delivery reads 15 reindex"), "{}", line);
         assert!(line.contains("cold reads 6 (10.7 disk reads and 2.2 rounds each, max 40 reads; by reads 1: 1 2: 1 3-4: 1 5-8: 1 9+: 2)"), "{}", line);
         assert!(line.contains("reindex jobs in flight 1 (7 keys) refused none"), "{}", line);
+    }
+
+    /// Skipped sends show only once there are some, and merge.
+    #[test]
+    fn skipped_sends_show_once_counted() {
+        let mut a = GroupStats { batches: 1, ..Default::default() };
+        assert!(!a.line().expect("activity").contains("skipped"));
+        a.merge(&GroupStats { skipped: 3, ..Default::default() });
+        a.merge(&GroupStats { skipped: 2, ..Default::default() });
+        assert!(a.line().expect("activity").contains(" skipped sends 5 refused"));
     }
 
     #[test]

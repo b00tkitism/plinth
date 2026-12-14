@@ -118,6 +118,20 @@ pub trait Item: Clone + Debug + Eq {
     /// Payload bytes a node keeps for it in a send or receive queue (the
     /// queue's byte limits and RAM line). O(1).
     fn queue_bytes(&self) -> usize;
+    // CONTRACT: added (merged sends).
+    /// A key for items that only the newest one counts of: within one
+    /// frame to one destination stream, of the entries for the same
+    /// destination key with the same `Some(key)`, only the newest carries
+    /// its item; the older ones go as skipped sequences, which the
+    /// destination consumes without its engine (`StreamEpoch::Skip`).
+    /// Only for items whose effect a newer one with the same key fully
+    /// replaces: a merge is not replicated, and a frame sent again after
+    /// a leader change may carry them all. `None` (the default): never
+    /// merged; a frame with no keyed entry costs one call per entry. O(1).
+    #[inline]
+    fn merge_key(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// One outbox entry of a delivery stream: its place, its destination key

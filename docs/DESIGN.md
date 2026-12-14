@@ -740,6 +740,24 @@ destination answers `Paused` and the source resends later; a slow one holds
 back only its own streams. Marks of a group absent from every map for 7 days
 are dropped with `ForgetStreams`.
 
+**Merged sends.** An engine may give items a merge key (`Item::merge_key`)
+when a newer item with the same key replaces an older one's whole effect.
+When the source leader builds a frame, of the entries for one destination key
+with the same merge key only the newest carries its item; the older ones go
+in the frame's `skipped` list (wire tag 9 instead of 2; a frame without skips
+is unchanged). The state keeps every entry, so nothing replicated changes:
+the sequence numbers stay, a resend after a timeout merges again, and a new
+leader may send the old items unmerged, which is allowed. The destination
+proposes each run of consecutive skipped sequences, in its place among the
+entries, as `StreamEpoch::Skip`: apply moves the applied mark over them as for
+a delivery (the same order check, the same pruning of recorded bounces) but
+calls no engine and bounces nothing. A blocked key stays blocked: the newer
+entry bounces in its own place if it must and is held and requeued as usual,
+so it still arrives last. An entry marked `unblocks` is never skipped. The
+merge is O(entries) per frame with a reused map, and with no keyed entry it
+is one `None` per entry and no allocation. Skips count in the leader's
+`skipped sends` stat.
+
 ## Admission
 
 Every queue is bounded: requests in flight per connection, unapplied bytes and
