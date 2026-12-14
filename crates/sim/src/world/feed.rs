@@ -1,0 +1,419 @@
+//! A reader of the applied-change feed (`CoreRequest::ReadFeed`), one per
+//! run when `SimConfig::feed` is on, and its checkers.
+//!
+//! The reader follows every group from its start. It routes each group's
+//! asks by its own leader guess (the hints `not_leader` gives), keeps one
+//! ask in flight per group on its own connections, and draws its delays
+//! and reply sizes from its own rng, so the workload's draws stay as they
+//! are. It keeps one *document* per unit: the engine's view of the unit's
+//! newest state (`SimEngine::feed_entry`), with the order value that says
+//! which state is newer and the `(group, index)` of the record that wrote
+//! it.
+//!
+//! A `rewound` answer means records the reader saw were lost (design
+//! §3.3): the reader notes the lost range of indexes, lets any later
+//! record overwrite a document written from inside it whatever its order,
+//! and at the end reloads every document still written from a lost range
+//! from the unit's final read.
+//!
+//! Checkers, never excused by an allowed loss:
+//! - **feed exact**: after the run quiesces (no record for a while once
+//!   the final reads are done), each document equals the unit's final
+//!   read, and a unit with no document was never changed;
+//! - **no record without commit**: a record read is at or below the commit
+//!   the group's leaders reported, and at the end its `(index, term)` is
+//!   in the group's log, or in a range a rewind reported lost;
+//! - a group that syncs on commit with 3 voters is never rewound.
+
+use std::collections::BTreeMap;
+
+use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRewound, FEED_CHECKPOINTS_MAX};
+use plinth_core::io::{ConnId, Input, Listener};
+use plinth_core::limits::CLIENT_FRAME_MAX;
+use plinth_core::request::CoreRequest;
+use plinth_core::{GroupId, Key, LogIndex, NodeId};
+use plinth_wire::{frame_into, ClientFrame, FrameReader};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use crate::history::Violation;
+use super::{End, Event, Retry, SimEngine, SimMachine, World};
+
+const MS: u64 = 1_000_000;
+/// An ask with no answer this long is asked again elsewhere.
+const ASK_TIMEOUT: u64 = 2_000 * MS;
+/// Once the final reads are done: the reader has caught up when no group
+/// gave a record for this long (a few slice intervals)...
+const QUIET_MS: u64 = 3_000;
+/// ...and gives up (a violation) after this long.
+const DRAIN_MAX_MS: u64 = 120_000;
+
+/// One group as the reader follows it.
+struct Follow {
+    from: FeedFrom,
+    /// The node the reader thinks leads the group.
+    leader: Option<usize>,
+    /// The ask in flight: its connection and frame id.
+    asking: Option<(u64, u64)>,
+    /// Asks sent, to tell a late timeout from the current ask's.
+    asks: u64,
+}
+
+/// A unit's newest state as the feed told it.
+struct Doc<F> {
+    order: u64,
+    state: F,
+    /// The record that wrote it.
+    src: (GroupId, LogIndex),
+}
+
+/// A record the reader took: its group and mark, for the end check.
+type Seen = (GroupId, FeedMark);
+
+/// The reader of one run.
+pub(crate) struct FeedReader<F> {
+    rng: ChaCha8Rng,
+    groups: BTreeMap<GroupId, Follow>,
+    conns: BTreeMap<(usize, GroupId), u64>,
+    frames: BTreeMap<u64, FrameReader>,
+    docs: BTreeMap<Key, Doc<F>>,
+    /// Ranges of indexes `(after, through]` a rewind said were lost.
+    lost: BTreeMap<GroupId, Vec<(LogIndex, LogIndex)>>,
+    seen: Vec<Seen>,
+    /// Draining since (the final reads are done), and the last record.
+    drain: Option<u64>,
+    last_record: u64,
+    /// Rewinds answered.
+    pub rewinds: u64,
+    /// Documents reloaded from the final reads after a rewind.
+    pub reloaded: u64,
+    /// Records read.
+    pub records: u64,
+    pub(crate) violations: Vec<Violation>,
+}
+
+impl<F> FeedReader<F> {
+    /// The reader of the run of `seed`, following `groups`.
+    pub(crate) fn new(seed: u64, groups: impl Iterator<Item = GroupId>) -> Self {
+        let follow = |g| Follow { from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() }, leader: None, asking: None, asks: 0 };
+        FeedReader {
+            rng: ChaCha8Rng::seed_from_u64(seed ^ 0xfeed_feed_feed_feed),
+            groups: groups.map(|g| (g, follow(g))).collect(),
+            conns: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            docs: BTreeMap::new(),
+            lost: BTreeMap::new(),
+            seen: Vec::new(),
+            drain: None,
+            last_record: 0,
+            rewinds: 0,
+            reloaded: 0,
+            records: 0,
+            violations: Vec::new(),
+        }
+    }
+
+    /// True if `(group, index)` lies in a range a rewind reported lost.
+    fn in_lost(&self, group: GroupId, index: LogIndex) -> bool {
+        self.lost.get(&group).is_some_and(|r| r.iter().any(|&(after, through)| index > after && index <= through))
+    }
+
+    /// Take one entry's state: it replaces the document if it is newer, or
+    /// if the document came from a lost range.
+    fn take(&mut self, key: Key, order: u64, state: F, src: (GroupId, LogIndex)) {
+        let stale = |d: &Doc<F>, lost: bool| order > d.order || lost;
+        let lost = self.docs.get(&key).is_some_and(|d| self.in_lost(d.src.0, d.src.1));
+        match self.docs.get(&key) {
+            Some(d) if !stale(d, lost) => {}
+            _ => {
+                self.docs.insert(key, Doc { order, state, src });
+            }
+        }
+    }
+}
+
+/// One ask's frame on the wire.
+type Frame<E> = ClientFrame<<E as SimEngine>::Request, <E as SimEngine>::Reply, ()>;
+
+impl<M: SimMachine, E: SimEngine> World<M, E> {
+    /// Start the reader, if the run has one and the engine serves the feed.
+    pub(crate) fn feed_start(&mut self) {
+        if !self.cfg.feed || E::core_request(CoreRequest::ReadFeed { from: Vec::new(), wait_ms: 0, max_bytes: 0 }).is_none() {
+            return;
+        }
+        let groups: Vec<GroupId> = self.groups.keys().copied().collect();
+        self.feed = Some(FeedReader::new(self.cfg.seed, groups.iter().copied()));
+        for g in groups {
+            self.schedule_in(2_000 * MS, Event::FeedAsk { group: g, ask: 0 });
+        }
+    }
+
+    /// Ask for group `g`'s next records (`ask`: the asks sent so far, so a
+    /// stale timer does nothing).
+    pub(crate) fn feed_ask(&mut self, g: GroupId, ask: u64) {
+        let voters = self.groups.get(&g).cloned().unwrap_or_default();
+        let Some(r) = self.feed.as_mut() else { return };
+        let Some(f) = r.groups.get_mut(&g) else { return };
+        if f.asks != ask || voters.is_empty() {
+            return;
+        }
+        f.asks += 1;
+        let next = f.asks;
+        let node = match f.leader {
+            Some(n) if voters.contains(&n) => n,
+            _ => voters[r.rng.gen_range(0..voters.len())],
+        };
+        let max_bytes = [4 << 10, 64 << 10, 1 << 20][r.rng.gen_range(0..3)];
+        let wait_ms = [0, 300][r.rng.gen_range(0..2)];
+        let from = vec![r.groups[&g].from.clone()];
+        if !self.node_up(node) {
+            if let Some(f) = self.feed.as_mut().and_then(|r| r.groups.get_mut(&g)) {
+                f.leader = None;
+            }
+            self.schedule_in(50 * MS, Event::FeedAsk { group: g, ask: next });
+            return;
+        }
+        let Some(request) = E::core_request(CoreRequest::ReadFeed { from, wait_ms, max_bytes }) else { return };
+        let conn = self.feed_conn(node, g);
+        let mut bytes = Vec::new();
+        frame_into(&plinth_wire::to_bytes(&Frame::<E>::Request { id: next, request }), &mut bytes);
+        if let Some(f) = self.feed.as_mut().and_then(|r| r.groups.get_mut(&g)) {
+            f.asking = Some((conn, next));
+        }
+        self.send(conn, bytes);
+        self.schedule_in(ASK_TIMEOUT + u64::from(wait_ms) * MS, Event::FeedTimeout { group: g, ask: next });
+    }
+
+    /// The reader's connection to `node` for group `g`, opened if needed
+    /// (one per group: the engine keeps one ask per connection).
+    fn feed_conn(&mut self, node: usize, g: GroupId) -> u64 {
+        if let Some(conn) = self.feed.as_ref().and_then(|r| r.conns.get(&(node, g))) {
+            if self.links.get(conn).is_some_and(|l| l.open) {
+                return *conn;
+            }
+        }
+        let (mine, theirs) = self.new_link(End::Feed(g), End::Node(node));
+        let at = self.now + self.net_delay(node);
+        self.input_at(node, at, Input::Accepted { conn: ConnId(theirs), listener: Listener::Client });
+        self.set_next_at(mine, at);
+        self.set_next_at(theirs, at);
+        if let Some(r) = self.feed.as_mut() {
+            r.conns.insert((node, g), mine);
+            r.frames.insert(mine, FrameReader::new(CLIENT_FRAME_MAX));
+        }
+        mine
+    }
+
+    /// An ask got no answer in time: the guess of its leader goes.
+    pub(crate) fn feed_timeout(&mut self, g: GroupId, ask: u64) {
+        let Some(f) = self.feed.as_mut().and_then(|r| r.groups.get_mut(&g)) else { return };
+        if f.asks != ask {
+            return;
+        }
+        f.leader = None;
+        f.asking = None;
+        self.feed_ask(g, ask);
+    }
+
+    /// Bytes (or a close) on the reader's connection of group `g`.
+    pub(crate) fn feed_net(&mut self, g: GroupId, conn: u64, data: Option<Vec<u8>>) {
+        let Some(r) = self.feed.as_mut() else { return };
+        let node = r.conns.iter().find(|(_, c)| **c == conn).map(|((n, _), _)| *n);
+        let Some(data) = data else {
+            r.conns.retain(|_, c| *c != conn);
+            r.frames.remove(&conn);
+            if let Some(f) = r.groups.get_mut(&g).filter(|f| f.asking.is_some_and(|(c, _)| c == conn)) {
+                f.asking = None;
+                let ask = f.asks;
+                self.schedule_in(20 * MS, Event::FeedAsk { group: g, ask });
+            }
+            return;
+        };
+        let mut replies = Vec::new();
+        if let Some(frames) = r.frames.get_mut(&conn) {
+            frames.push(&data);
+            while let Ok(Some(p)) = frames.next_payload() {
+                match plinth_wire::from_bytes::<Frame<E>>(p) {
+                    Ok(ClientFrame::Reply { id, reply }) => replies.push((id, reply)),
+                    other => {
+                        let what = format!("feed reader: bad frame from the engine: {:?}", other.err());
+                        r.violations.push(Violation(what));
+                        break;
+                    }
+                }
+            }
+        }
+        for (id, reply) in replies {
+            let current = self.feed.as_ref().and_then(|r| r.groups.get(&g)).is_some_and(|f| f.asking == Some((conn, id)));
+            if current {
+                self.feed_reply(g, node, reply);
+            }
+        }
+    }
+
+    /// The answer to group `g`'s ask in flight, from `node`.
+    fn feed_reply(&mut self, g: GroupId, node: Option<usize>, reply: E::Reply) {
+        let delay = match E::feed_answer(reply) {
+            Ok((chunks, not_leader, rewound)) => {
+                for (group, hint) in not_leader {
+                    self.feed_redirect(group, node, hint);
+                }
+                for w in rewound {
+                    self.feed_rewound(w);
+                }
+                let mut news = false;
+                for c in chunks {
+                    news |= self.feed_chunk(c);
+                }
+                if news { 0 } else { 100 * MS }
+            }
+            Err(Retry::NotLeader { hint }) => {
+                self.feed_redirect(g, node, hint);
+                20 * MS
+            }
+            Err(Retry::After(ms)) => ms * MS,
+            Err(Retry::No) => {
+                if let Some(r) = self.feed.as_mut() {
+                    r.violations.push(Violation(format!("feed reader: group {} refused for good", g.0)));
+                }
+                return;
+            }
+        };
+        let Some(r) = self.feed.as_mut() else { return };
+        let Some(f) = r.groups.get_mut(&g) else { return };
+        f.asking = None;
+        let ask = f.asks;
+        let think = r.rng.gen_range(0..50) * MS;
+        self.schedule_in(delay + think, Event::FeedAsk { group: g, ask });
+    }
+
+    fn feed_redirect(&mut self, g: GroupId, node: Option<usize>, hint: Option<NodeId>) {
+        let Some(f) = self.feed.as_mut().and_then(|r| r.groups.get_mut(&g)) else { return };
+        f.leader = hint.and_then(|h| usize::try_from(h.0).ok()?.checked_sub(1)).filter(|h| Some(*h) != node);
+    }
+
+    /// A rewind: the indexes after the point it goes back to, up to the
+    /// last one read, were lost.
+    fn feed_rewound(&mut self, w: FeedRewound) {
+        let three_synced = self.sync_on_commit && self.cfg.voters.get() == 3;
+        let Some(r) = self.feed.as_mut() else { return };
+        let Some(f) = r.groups.get_mut(&w.group) else { return };
+        let old = f.from.pos.last.index;
+        r.lost.entry(w.group).or_default().push((w.to.last.index, old));
+        f.from.pos = w.to;
+        f.from.checkpoints.retain(|c| c.last.index <= w.to.last.index);
+        r.rewinds += 1;
+        if three_synced {
+            r.violations.push(Violation(format!("feed: group {} of 3 voters syncing on commit rewound to {:?}", w.group.0, w.to)));
+        }
+    }
+
+    /// Take a chunk's records; true if it had any.
+    fn feed_chunk(&mut self, c: FeedChunk) -> bool {
+        let commit = self.committed_index(c.group);
+        let now = self.now;
+        let Some(r) = self.feed.as_mut() else { return false };
+        let news = !c.records.is_empty();
+        for rec in c.records {
+            r.records += 1;
+            if commit.is_some_and(|k| rec.mark.index.0 > k) {
+                r.violations.push(Violation(format!("feed: group {} record at {:?} past the commit {commit:?} its leaders reported", c.group.0, rec.mark)));
+            }
+            r.seen.push((c.group, rec.mark));
+            for item in &rec.items {
+                let attached: Vec<&[u8]> = item.attached.iter().map(Vec::as_slice).collect();
+                match E::feed_entry(&item.bytes, &attached) {
+                    Some((key, order, state)) => r.take(key, order, state, (c.group, rec.mark.index)),
+                    None => r.violations.push(Violation(format!("feed: group {} record at {:?} holds an entry the engine cannot read", c.group.0, rec.mark))),
+                }
+            }
+            if let Some(f) = r.groups.get_mut(&c.group) {
+                if rec.closing {
+                    if f.from.checkpoints.len() == FEED_CHECKPOINTS_MAX {
+                        f.from.checkpoints.remove(0);
+                    }
+                    f.from.checkpoints.push(rec.after);
+                }
+            }
+            r.last_record = now;
+        }
+        if let Some(f) = r.groups.get_mut(&c.group) {
+            f.from.pos = c.next;
+        }
+        news
+    }
+
+    /// What the reader did and found (`crate::run`).
+    pub(crate) fn feed_result(&mut self) -> (crate::FeedStats, Vec<Violation>) {
+        match self.feed.take() {
+            Some(r) => (crate::FeedStats { on: true, records: r.records, rewinds: r.rewinds, reloaded: r.reloaded }, r.violations),
+            None => (crate::FeedStats::default(), Vec::new()),
+        }
+    }
+
+    /// The final reads are done: read on until the feed is quiet, then end
+    /// the run.
+    pub(crate) fn feed_drain(&mut self) {
+        let now = self.now;
+        let Some(r) = self.feed.as_mut() else {
+            self.finished = true;
+            return;
+        };
+        let since = *r.drain.get_or_insert(now);
+        let quiet = now.saturating_sub(r.last_record.max(since)) >= QUIET_MS * MS;
+        if quiet {
+            self.feed_check();
+            self.finished = true;
+        } else if now - since >= DRAIN_MAX_MS * MS {
+            r.violations.push(Violation(format!("feed: still not quiet {DRAIN_MAX_MS} ms after the final reads")));
+            self.finished = true;
+        } else {
+            self.schedule_in(500 * MS, Event::FeedDrain);
+        }
+    }
+
+    /// The end checks: "feed exact" against the final reads, and every
+    /// record read in its group's log or in a lost range.
+    fn feed_check(&mut self) {
+        let lines: Vec<String> = self.feed.iter().flat_map(|r| r.groups.iter()).map(|(g, f)| format!("feed reader: group {} at {:?}, {} asks, leader {:?}, asking {:?}", g.0, f.from.pos, f.asks, f.leader, f.asking)).collect();
+        for line in lines {
+            self.note(line);
+        }
+        let terms: Vec<Option<u64>> = {
+            let Some(r) = self.feed.as_ref() else { return };
+            r.seen.iter().map(|(g, m)| self.final_term(*g, m.index.0)).collect()
+        };
+        let finals = &self.history.finals;
+        let Some(r) = self.feed.as_mut() else { return };
+        let mut found = Vec::new();
+        for ((g, mark), term) in r.seen.iter().zip(terms) {
+            if term.is_some_and(|t| t != mark.term) && !r.in_lost(*g, mark.index) {
+                found.push(format!("feed: group {} record at {mark:?} is not in its log (term {term:?} there) and no rewind said so", g.0));
+            }
+        }
+        let mut reloaded = 0;
+        for (key, fin) in finals {
+            match r.docs.get(key) {
+                Some(d) if r.in_lost(d.src.0, d.src.1) => reloaded += 1,
+                Some(d) if !E::feed_matches(&d.state, fin) => found.push(format!("feed exact: {key:?}: the feed's newest state (order {}, record {:?}) is not its final read", d.order, d.src)),
+                Some(_) => {}
+                None if !E::feed_untouched(fin) => found.push(format!("feed exact: {key:?}: changed but never in the feed")),
+                None => {}
+            }
+        }
+        for key in r.docs.keys().filter(|k| !finals.contains_key(k)) {
+            found.push(format!("feed exact: {key:?} is in the feed but has no final read"));
+        }
+        r.reloaded = reloaded;
+        r.violations.extend(found.into_iter().map(Violation));
+    }
+
+    /// The term of group `g`'s entry at `index` in its leader's log, if
+    /// a running leader still holds it (a follower may hold entries of a
+    /// lost term it has not replaced yet).
+    fn final_term(&self, g: GroupId, index: u64) -> Option<u64> {
+        let voters = self.groups.get(&g)?;
+        let leads = |m: &M| m.debug_raft().iter().any(|(x, v)| *x == g && v.leader);
+        voters.iter().find_map(|n| self.nodes[*n].machine.as_ref().filter(|m| leads(m)).and_then(|m| m.debug_term(g, index)))
+    }
+}

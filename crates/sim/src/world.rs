@@ -11,7 +11,8 @@ use plinth_core::engine::EngineFiles;
 use plinth_core::config::{EngineConfig, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, NodeId, VShardId};
-use plinth_wire::Wire;
+use plinth_core::request::CoreRequest;
+use plinth_wire::{FeedAnswer, Wire};
 use std::fmt::Debug;
 pub use crate::clients::{Client, Op, Retry};
 use rand::{Rng, SeedableRng};
@@ -76,6 +77,31 @@ pub trait SimEngine: Sized {
     /// The letter export object keys give a key of `kind` (`None`: the
     /// kind's number).
     fn kind_letter(kind: u8) -> Option<char>;
+    /// A core request as the engine's request; `None` (the default): the
+    /// engine does not take them, and the run has no feed reader.
+    fn core_request(_request: CoreRequest) -> Option<Self::Request> {
+        None
+    }
+    /// A `ReadFeed` reply: its chunks, redirects and rewinds, or what to
+    /// do about a refusal.
+    fn feed_answer(_reply: Self::Reply) -> Result<FeedAnswer, Retry> {
+        Err(Retry::No)
+    }
+    /// One feed entry (its bytes and attachments): the unit it is about,
+    /// the value that orders the unit's states (higher is newer) and the
+    /// state, as its final read would show it. `None`: not readable.
+    fn feed_entry(_bytes: &[u8], _attached: &[&[u8]]) -> Option<(Key, u64, Self::Final)> {
+        None
+    }
+    /// True if a unit's state from the feed equals its final read.
+    fn feed_matches(_state: &Self::Final, _read: &Self::Final) -> bool {
+        false
+    }
+    /// True if a final read shows a unit no change ever reached (so the
+    /// feed has nothing of it).
+    fn feed_untouched(_read: &Self::Final) -> bool {
+        true
+    }
 }
 
 /// What the simulator needs from an engine besides `Machine`.
@@ -195,6 +221,9 @@ pub struct SimConfig {
     pub evict_stress: bool,
     /// Files put on every node's disk before the run (path, bytes).
     pub disk_files: Vec<(String, Vec<u8>)>,
+    /// Follow every group's applied-change feed with a reader and check
+    /// it (`world::feed`), if the engine serves it.
+    pub feed: bool,
 }
 
 impl Default for SimConfig {
@@ -243,6 +272,7 @@ impl Default for SimConfig {
             crash_at: Vec::new(),
             evict_stress: false,
             disk_files: Vec::new(),
+            feed: false,
         }
     }
 }
@@ -285,6 +315,8 @@ pub(crate) enum End {
     Helper(usize),
     /// A simulated client.
     Client(usize),
+    /// The feed reader's connection for a group.
+    Feed(GroupId),
 }
 
 /// One direction-owner of a connection. Each connection is two links.
@@ -339,6 +371,12 @@ pub(crate) enum Event {
     /// A syncfs of a node was issued (disk operation `id`): while it is
     /// still in flight, its crash point (`Point::LogSyncFsInFlight`).
     SyncFsIssued { node: usize, inc: u64, id: u64 },
+    /// The feed reader asks for a group's next records (its `ask`-th).
+    FeedAsk { group: GroupId, ask: u64 },
+    /// The feed reader's ask got no answer in time.
+    FeedTimeout { group: GroupId, ask: u64 },
+    /// The feed reader drains after the final reads.
+    FeedDrain,
 }
 
 /// A fault to undo.
@@ -497,6 +535,8 @@ pub struct World<M, E: SimEngine> {
     pub(crate) maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
     /// group -> voter node indexes (all in the group's DC).
     pub(crate) groups: BTreeMap<GroupId, Vec<usize>>,
+    /// The feed reader (`SimConfig::feed`).
+    feed: Option<feed::FeedReader<E::Final>>,
     /// group -> its DC.
     pub(crate) group_dc: BTreeMap<GroupId, DcId>,
     /// The directory: each key's home DC and entry epoch.
@@ -601,6 +641,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             s3: BTreeMap::new(),
             maps: BTreeMap::new(),
             groups,
+            feed: None,
             group_dc,
             homes: BTreeMap::new(),
             sync_on_commit,
@@ -687,6 +728,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         self.schedule(MS, Event::AdminTick);
         self.schedule(MS, Event::Sample);
+        self.feed_start();
         self.schedule(2_000 * MS, Event::ClientNext { client: 0 });
         for c in 1..self.cfg.clients {
             self.schedule(2_000 * MS + c as u64 * MS, Event::ClientNext { client: c });
@@ -806,6 +848,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::AdminTick => self.admin_tick(),
             Event::EndFaults => self.end_faults(),
             Event::FinalReads => self.final_reads(),
+            Event::FeedAsk { group, ask } => self.feed_ask(group, ask),
+            Event::FeedTimeout { group, ask } => self.feed_timeout(group, ask),
+            Event::FeedDrain => self.feed_drain(),
             Event::SyncFsIssued { node, inc, id } => {
                 if self.nodes[node].inc == inc && self.nodes[node].pending.contains_key(&id) {
                     self.reach(node, crate::crash::Point::LogSyncFsInFlight);
@@ -1081,7 +1126,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     pub(crate) fn new_link(&mut self, a: End, b: End) -> (u64, u64) {
         let inc_of = |w: &Self, e: End| match e {
             End::Node(i) | End::Helper(i) => w.nodes[i].inc,
-            End::Client(_) => 0,
+            End::Client(_) | End::Feed(_) => 0,
         };
         let (ia, ib) = (inc_of(self, a), inc_of(self, b));
         self.next_conn += 2;
@@ -1124,7 +1169,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let from = match owner {
             End::Node(i) | End::Helper(i) => i,
-            End::Client(_) => usize::MAX,
+            End::Client(_) | End::Feed(_) => usize::MAX,
         };
         let wan = match nodes {
             (Some(a), Some(b)) => self.wan_delay(a, b),
@@ -1198,6 +1243,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // not its current one.
             End::Helper(i) => self.helper_net(i, conn, data),
             End::Client(c) => self.client_net(c, conn, data),
+            End::Feed(g) => self.feed_net(g, conn, data),
         }
     }
 
@@ -1388,9 +1434,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// End the run (the engine's last final read is done).
+    /// End the run (the engine's last final read is done), once the
+    /// feed reader, if there is one, has read everything.
     pub fn finish(&mut self) {
-        self.finished = true;
+        self.feed_drain();
+    }
+
+    /// The highest index group `g`'s leaders reported committed.
+    fn committed_index(&self, g: GroupId) -> Option<u64> {
+        self.committed.get(&g).map(|c| c.index)
     }
 
     /// Leader completeness: an entry a leader reported committed is in
@@ -1540,6 +1592,8 @@ fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_m
         load: None,
     }
 }
+
+mod feed;
 
 #[cfg(test)]
 mod lost_window_tests;

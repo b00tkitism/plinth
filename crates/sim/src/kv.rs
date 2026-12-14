@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use plinth_core::engine::CoreError;
 use plinth_core::{KeyAt, Key};
-use plinth_kvtest::{Kv, KvReply, KvRequest, INITIAL_BALANCE, KV_KIND};
+use plinth_core::request::CoreRequest;
+use plinth_kvtest::{Kv, KvReply, KvRequest, KvState, INITIAL_BALANCE, KV_KIND};
+use plinth_wire::FeedAnswer;
 use rand::Rng;
 
 use crate::clients::{Op, Retry, FINAL_DEADLINE};
@@ -206,6 +208,26 @@ impl SimEngine for KvSim {
     }
     fn kind_letter(kind: u8) -> Option<char> {
         (kind == KV_KIND).then_some('k')
+    }
+    fn core_request(request: CoreRequest) -> Option<KvRequest> {
+        Some(KvRequest::Core(request))
+    }
+    fn feed_answer(reply: KvReply) -> Result<FeedAnswer, Retry> {
+        match reply {
+            KvReply::Feed { chunks, not_leader, rewound } => Ok((chunks, not_leader, rewound)),
+            other => Err(Self::refused(&other).map_or(Retry::No, |(_, retry)| retry)),
+        }
+    }
+    /// A key's state, ordered by its `changes` (the kv feed's rule).
+    fn feed_entry(bytes: &[u8], attached: &[&[u8]]) -> Option<(Key, u64, KvFinal)> {
+        let s = KvState::from_entry(bytes, attached).ok()?;
+        Some((s.key, s.changes, KvFinal { version: s.version, value: s.value, balance: s.balance }))
+    }
+    fn feed_matches(state: &KvFinal, read: &KvFinal) -> bool {
+        state == read
+    }
+    fn feed_untouched(read: &KvFinal) -> bool {
+        *read == KvFinal { version: 0, value: 0, balance: INITIAL_BALANCE }
     }
 }
 

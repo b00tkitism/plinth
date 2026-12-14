@@ -73,6 +73,9 @@ pub struct Args {
     /// Run without member changes.
     #[arg(long)]
     pub no_members: bool,
+    /// Follow every group's feed with a reader and check it.
+    #[arg(long)]
+    pub feed: bool,
     /// Voters per group, 1 or 3 (every engine's `voters`; 1 makes no
     /// member changes).
     #[arg(long, value_parser = parse_voters)]
@@ -165,6 +168,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         max_events: args.max_events.unwrap_or(base.max_events),
         crash_at: args.crash_at.clone(),
         voters: args.voters.unwrap_or(base.voters),
+        feed: args.feed,
         ..base
     }
 }
@@ -176,6 +180,16 @@ fn sync_of(notes: &[String]) -> &str {
         Some("true") => "sync",
         Some("false") => "periodic",
         _ => "unknown",
+    }
+}
+
+/// The feed reader's part of a seed's line: its records, and any rewinds
+/// with the units reloaded after them.
+fn feed_note(f: &plinth_sim::FeedStats) -> String {
+    match (f.on, f.rewinds) {
+        (false, _) => String::new(),
+        (true, 0) => format!(", feed {} records", f.records),
+        (true, n) => format!(", feed {} records, {n} rewinds, {} reloaded", f.records, f.reloaded),
     }
 }
 
@@ -201,11 +215,12 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events)",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
-            r.events
+            r.events,
+            feed_note(&r.feed)
         )?;
         return Ok(true);
     }
@@ -287,6 +302,8 @@ mod tests {
         let args = Args::try_parse_from(["plinth-sim", "--seed", "7"]).expect("parses");
         let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, ..SimConfig::default() });
         assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
+        let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
+        assert!(config(&args, 1).feed);
         let args = Args::try_parse_from(["plinth-sim", "--sync", "off", "--no-moves", "--nodes", "5", "--voters", "1"]).expect("parses");
         let cfg = config(&args, 1);
         assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(false), false, 5, true, Voters::ONE));
@@ -315,6 +332,7 @@ mod tests {
             points: Default::default(),
             files: Default::default(),
             cache: (0, 0),
+            feed: Default::default(),
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));
