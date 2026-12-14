@@ -27,6 +27,8 @@ pub fn check_cursor_name(name: &str) -> CoreReply {
 pub struct Ctx {
     /// Log index of the batch.
     pub index: LogIndex,
+    /// Raft term of the log entry holding the batch.
+    pub term: u64,
     /// Batch time (clamped to never go back).
     pub time: LogTime,
     /// Position of the command in the batch.
@@ -36,7 +38,7 @@ pub struct Ctx {
 impl<E: ShellEngine> State<E> {
     /// Apply the batch at log `index`: the shared commands here, the
     /// engine's through its view.
-    pub(crate) fn apply_batch(&mut self, index: LogIndex, time: LogTime, cmds: &[E::Cmd], fx: &mut Effects<E>) {
+    pub(crate) fn apply_batch(&mut self, index: LogIndex, term: u64, time: LogTime, cmds: &[E::Cmd], fx: &mut Effects<E>) {
         fx.results.reserve(cmds.len());
         if index <= self.sh.applied {
             // Replaying an applied entry would apply it twice; the node never
@@ -53,7 +55,7 @@ impl<E: ShellEngine> State<E> {
         let time = self.sh.time;
         for (pos, cmd) in cmds.iter().enumerate() {
             self.eng.count_load(&mut self.sh, cmd);
-            let ctx = Ctx { index, time, pos };
+            let ctx = Ctx { index, term, time, pos };
             let r = match cmd.core() {
                 Some(core) => E::core_reply(self.apply_core(ctx, core, fx)),
                 None => self.eng.apply_cmd(&mut self.sh, ctx, cmd, fx),

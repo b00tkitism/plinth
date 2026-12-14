@@ -86,3 +86,21 @@ mod tests {
         assert_eq!(fix_crcs(&bad), want);
     }
 }
+
+/// Feed records (`feed`): the head, the whole record and a walk over
+/// framed records decoding each as one.
+pub fn feed_frames(data: &[u8]) {
+    let _ = crate::feed::feed_head(data);
+    let _ = crate::feed::decode_feed(data, u64::MAX);
+    let _ = crate::feed::decode_feed(data, 64);
+    let mut at = 0;
+    let mut seen = 0;
+    while let Some(Ok(f)) = crate::feed::next_frame(data, at) {
+        let _ = crate::feed::decode_feed(f.payload, at as u64);
+        at += f.frame.len();
+        seen += 1;
+        if seen > 256 {
+            break;
+        }
+    }
+}

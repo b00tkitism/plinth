@@ -32,6 +32,7 @@ pub mod cache;
 pub mod codec;
 pub mod core_apply;
 pub mod gc;
+pub mod feed;
 pub mod hooks;
 pub mod moves;
 mod outbox;
@@ -323,6 +324,9 @@ pub struct Shell<E: ShellEngine> {
     /// One batch opens at most one segment, so a name has one content.
     /// Not encoded: batches after a restore have higher indexes.
     pub(crate) opened_at: LogIndex,
+    /// The feed buffer each slice step lends its writer (`feed`): kept so
+    /// steps reuse its capacity. Empty between steps; not encoded.
+    pub(crate) feed: feed::FeedBuf,
     /// Estimated RAM of the vshards (`VShard::fixed_ram`), kept so the RAM
     /// total is O(1).
     pub meta_bytes: usize,
@@ -363,6 +367,7 @@ impl<E: ShellEngine> State<E> {
             slice_at: LogTime(0),
             data_gen: 0,
             opened_at: LogIndex(0),
+            feed: feed::FeedBuf::new(true),
             meta_bytes: 0,
             load: FastMap::default(),
             load_total: 0,
@@ -403,8 +408,9 @@ impl<E: ShellEngine> State<E> {
     /// Apply one committed batch. Never fails as a whole: an invalid command
     /// gets an error result and changes nothing. Panics only on a broken
     /// internal invariant (a bug), never on input.
-    pub fn apply(&mut self, index: LogIndex, time: LogTime, cmds: &[E::Cmd], fx: &mut Effects<E>) {
-        self.apply_batch(index, time, cmds, fx);
+    /// `term` is the raft term of the entry: feed records carry it.
+    pub fn apply(&mut self, index: LogIndex, term: u64, time: LogTime, cmds: &[E::Cmd], fx: &mut Effects<E>) {
+        self.apply_batch(index, term, time, cmds, fx);
     }
 
     /// The vshards the commands drop whole (`Release`, `DropImport`):

@@ -212,6 +212,9 @@ pub struct Tune {
     pub hot_read_keys_max: u32,
     /// Dedup window (retries within it get the first reply).
     pub dedup_window_ms: u64,
+    /// Slices write the engine's feed records (`ReadFeed`). A group
+    /// setting (`GroupTune::feed`), so every replica writes the same bytes.
+    pub feed: bool,
     /// Update window served at all.
     pub update_window_ms: u64,
     /// Snapshot interval. A new leader replays the log since the last
@@ -337,6 +340,7 @@ impl Default for Tune {
             hot_read_keys_max: 65_536,
             // CONTRACT: 1 h.
             dedup_window_ms: 60 * 60_000,
+            feed: true,
             update_window_ms: 7 * limits::DAY_MS,
             snapshot_interval_ms: 60_000,
             units_ram_mib: 0,
@@ -378,6 +382,8 @@ pub struct GroupTune {
     pub outbox_cap_per_dst: u32,
     /// `Tune::outbox_disk_cap_per_dst`.
     pub outbox_disk_cap_per_dst: u64,
+    /// `Tune::feed`.
+    pub feed: bool,
 }
 
 impl GroupTune {
@@ -387,6 +393,7 @@ impl GroupTune {
             dedup_window_ms: t.dedup_window_ms,
             outbox_cap_per_dst: t.outbox_cap_per_dst,
             outbox_disk_cap_per_dst: t.outbox_disk_cap_per_dst,
+            feed: t.feed,
         }
     }
 

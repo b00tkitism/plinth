@@ -1,0 +1,280 @@
+//! The feed kvtest writes at slices: exact, deterministic, switchable,
+//! carried by snapshots and written at every closing step.
+
+use std::collections::BTreeMap;
+
+use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
+use plinth_core::config::GroupTune;
+use plinth_core::{DcId, GroupId, KeyAt, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
+use plinth_state::feed::{decode_feed, next_frame, FeedHead, REC_FEED};
+use plinth_state::{Effects, FileWrite};
+
+use super::*;
+
+const DC: DcId = DcId(1);
+const G: GroupId = GroupId(1);
+
+struct H {
+    s: State,
+    index: u64,
+    /// Every segment write so far, by path.
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl H {
+    fn new() -> Self {
+        Self::of(State::new(G, DC, &Tune::default()), 0)
+    }
+
+    fn of(s: State, index: u64) -> Self {
+        let mut h = H { s, index, files: BTreeMap::new() };
+        if index == 0 {
+            let vs = vshards();
+            let cmds = vs.iter().map(|v| KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(*v), epoch: 1 }))).collect();
+            h.apply(cmds);
+        }
+        h.s.set_map(MapEpoch(1), &vshards());
+        h
+    }
+
+    fn apply_at(&mut self, term: u64, cmds: Vec<KvCmd>) -> Vec<KvReply> {
+        self.index += 1;
+        let mut fx: Effects<Kv> = Effects::default();
+        self.s.apply(LogIndex(self.index), term, LogTime(1_000 + self.index), &cmds, &mut fx);
+        for f in fx.files.drain(..) {
+            write(&mut self.files, f);
+        }
+        fx.results
+    }
+
+    fn apply(&mut self, cmds: Vec<KvCmd>) -> Vec<KvReply> {
+        self.apply_at(1, cmds)
+    }
+
+    fn put(&mut self, id: u64, value: u64) {
+        self.apply(vec![KvCmd::Put { key: key(id), value, if_version: None }]);
+    }
+
+    fn slice(&mut self, close: bool) {
+        self.apply(vec![KvCmd::Core(CoreCmd::Slice(Slice { close }))]);
+    }
+
+    /// Every key's state as the group holds it.
+    fn applied(&self) -> BTreeMap<Key, (u64, u64, u64, u64)> {
+        self.s.sh.units.iter().filter(|(_, u)| u.changes > 0).map(|(k, u)| (k.1, (u.version, u.value, u.balance, u.changes))).collect()
+    }
+}
+
+fn vshards() -> Vec<VShardId> {
+    let mut vs: Vec<VShardId> = (1..=8).map(|i| key(i).vshard()).collect();
+    vs.sort();
+    vs.dedup();
+    vs
+}
+
+fn write(files: &mut BTreeMap<String, Vec<u8>>, f: FileWrite) {
+    let file = files.entry(f.path).or_default();
+    file.truncate(f.offset as usize);
+    assert_eq!(file.len() as u64, f.offset, "writes follow each other");
+    file.extend_from_slice(&f.bytes);
+}
+
+/// Every feed record of every segment, in segment order, with its states.
+fn feed(files: &BTreeMap<String, Vec<u8>>) -> Vec<(FeedHead, Vec<KvState>)> {
+    let mut out = Vec::new();
+    for bytes in files.values() {
+        let mut at = 0;
+        while let Some(frame) = next_frame(bytes, at) {
+            let frame = frame.unwrap();
+            if frame.payload.first() == Some(&REC_FEED) {
+                let rec = decode_feed(frame.payload, at as u64).unwrap();
+                let states = rec
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let attached: Vec<&[u8]> = e.attach.iter().map(|&(o, l)| &bytes[o as usize..o as usize + l as usize]).collect();
+                        KvState::from_entry(e.bytes, &attached).unwrap()
+                    })
+                    .collect();
+                out.push((rec.head, states));
+            }
+            at += frame.frame.len();
+        }
+    }
+    out
+}
+
+/// The newest state of each key in the feed (highest `changes`).
+fn newest(feed: &[(FeedHead, Vec<KvState>)]) -> BTreeMap<Key, (u64, u64, u64, u64)> {
+    let mut out: BTreeMap<Key, (u64, u64, u64, u64)> = BTreeMap::new();
+    for s in feed.iter().flat_map(|(_, s)| s) {
+        let e = out.entry(s.key).or_insert((0, 0, 0, 0));
+        if s.changes > e.3 {
+            *e = (s.version, s.value, s.balance, s.changes);
+        }
+    }
+    out
+}
+
+fn some_work(h: &mut H) {
+    h.put(1, 10);
+    h.put(2, 20);
+    h.put(1, 11);
+    // A debit of key 2 to key 3 in this group: the credit stays in the
+    // outbox (no stream runs here), the debit is a change.
+    h.put(3, 30);
+    h.apply(vec![KvCmd::Debit { from: key(2), to: KeyAt { key: key(3), dc: DC }, group: Some(G), amount: 7 }]);
+    // A conflict changes nothing.
+    h.apply(vec![KvCmd::Put { key: key(1), value: 99, if_version: Some(1) }]);
+}
+
+#[test]
+fn the_feed_holds_every_change_and_ends_at_the_applied_state() {
+    let mut h = H::new();
+    some_work(&mut h);
+    assert!(h.s.eng.slice_pending(&h.s.sh).0);
+    h.slice(false);
+    let fed = feed(&h.files);
+    assert_eq!(fed.len(), 1, "one record per step");
+    let changes: Vec<(u64, u64)> = fed[0].1.iter().map(|s| (s.key.id, s.changes)).collect();
+    let k = |i: u64| key(i).id;
+    assert_eq!(changes, vec![(k(1), 1), (k(2), 1), (k(1), 2), (k(3), 1), (k(2), 2)], "apply order, the conflict left out");
+    assert_eq!(newest(&fed), h.applied());
+    assert_eq!(fed[0].0, FeedHead { index: LogIndex(h.index), term: 1, closing: false });
+    assert!(!h.s.eng.slice_pending(&h.s.sh).0, "the slice took every state");
+}
+
+#[test]
+fn a_step_without_changes_writes_no_feed_record() {
+    let mut h = H::new();
+    h.put(1, 1);
+    h.slice(false);
+    let before = h.files.clone();
+    h.slice(false);
+    assert_eq!(h.files, before, "nothing pending: nothing written");
+    // A close with nothing pending writes the trailer only.
+    h.slice(true);
+    assert_eq!(feed(&h.files).len(), 1);
+    assert!(plinth_state::segment::closed(h.files.values().next().unwrap()).is_some());
+}
+
+#[test]
+fn the_record_names_the_entry_term_and_marks_closing_steps() {
+    let mut h = H::new();
+    h.put(1, 1);
+    h.apply_at(7, vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
+    let fed = feed(&h.files);
+    assert_eq!(fed[0].0, FeedHead { index: LogIndex(h.index), term: 7, closing: true });
+    assert!(plinth_state::segment::closed(h.files.values().next().unwrap()).is_some(), "the trailer follows the feed record");
+}
+
+#[test]
+fn a_freeze_writes_the_waiting_states_as_a_closing_step() {
+    for unit in [MoveUnit::VShard(key(1).vshard()), MoveUnit::Key(key(1))] {
+        let mut h = H::new();
+        h.put(1, 5);
+        let r = h.apply(vec![KvCmd::Core(CoreCmd::Move(MoveCmd::Freeze { unit, epoch: 2 }))]);
+        assert_eq!(r, vec![KvReply::Done { version: 0 }], "{unit:?}");
+        let fed = feed(&h.files);
+        assert_eq!(fed.len(), 1, "{unit:?}");
+        assert!(fed[0].0.closing);
+        assert_eq!(newest(&fed), h.applied());
+    }
+}
+
+#[test]
+fn the_switch_off_writes_no_feed_and_snapshots_keep_it() {
+    let mut h = H::new();
+    let off = GroupTune { feed: false, ..GroupTune::default() };
+    assert_eq!(h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(off))]), vec![KvReply::Done { version: 0 }]);
+    h.put(1, 1);
+    assert!(!h.s.eng.slice_pending(&h.s.sh).0, "no state kept while off");
+    h.slice(false);
+    assert!(feed(&h.files).is_empty());
+    let (file, side) = snapshot(&mut h);
+    let s = load(&[&file, &side], h.s.applied());
+    assert!(!s.group_tune().feed, "the switch is group state");
+    // Back on: the next change is fed again.
+    h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(GroupTune::default()))]);
+    h.put(2, 2);
+    h.slice(false);
+    assert_eq!(feed(&h.files).len(), 1);
+}
+
+#[test]
+fn states_switched_off_before_their_slice_are_dropped() {
+    let mut h = H::new();
+    h.put(1, 1);
+    h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(GroupTune { feed: false, ..GroupTune::default() }))]);
+    h.slice(false);
+    assert!(feed(&h.files).is_empty());
+    assert!(!h.s.eng.slice_pending(&h.s.sh).0);
+}
+
+fn snapshot(h: &mut H) -> (Vec<u8>, Vec<u8>) {
+    h.s.snapshot_whole();
+    h.s.snapshot_begin().unwrap();
+    let mut file = Vec::new();
+    while let Some(chunk) = h.s.snapshot_next(1 << 20) {
+        file.extend_from_slice(&chunk);
+    }
+    Kv::side_begin(&mut h.s);
+    let side = Kv::side_next(&mut h.s, 1 << 20).unwrap();
+    (file, side)
+}
+
+fn load(files: &[&[u8]], at: LogIndex) -> State {
+    let mut s = State::new(G, DC, &Tune::default());
+    for f in files {
+        s.restore_chunk(f).unwrap();
+    }
+    s.restore_finish(at).unwrap();
+    s
+}
+
+/// A replay from a snapshot taken while states waited writes the same
+/// segment bytes, feed records included, as the first run.
+#[test]
+fn a_replay_from_a_snapshot_writes_the_same_feed_bytes() {
+    let mut h = H::new();
+    h.put(5, 50);
+    h.slice(true);
+    some_work(&mut h);
+    assert!(h.s.eng.slice_pending(&h.s.sh).0, "states wait at the snapshot");
+    let (file, side) = snapshot(&mut h);
+    let at = h.s.applied();
+    let first_files = h.files.clone();
+    let later = |h: &mut H| {
+        h.put(4, 40);
+        h.slice(false);
+        h.put(1, 12);
+        h.apply_at(2, vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
+    };
+    later(&mut h);
+    let mut r = H::of(load(&[&file, &side], at), at.0);
+    r.files = first_files;
+    later(&mut r);
+    assert_eq!(r.files, h.files, "the same bytes at the same offsets");
+    assert_eq!(newest(&feed(&r.files)), r.applied());
+    assert_eq!(r.applied(), h.applied());
+}
+
+#[test]
+fn the_side_part_carries_the_waiting_states_and_refuses_a_bad_count() {
+    let mut h = H::new();
+    h.put(1, 1);
+    h.put(2, 2);
+    let (file, side) = snapshot(&mut h);
+    assert!(<Kv as plinth_core::engine::EngineFiles>::verify_side(&mut &side[..]).is_ok());
+    let s = load(&[&file, &side], h.s.applied());
+    assert_eq!(s.eng.fed, h.s.eng.fed);
+    // A part whose end counts another number of states is refused.
+    let mut bad = side.clone();
+    let n = bad.len();
+    bad[n - 8..].copy_from_slice(&5u64.to_le_bytes());
+    let fixed = plinth_state::fuzz::fix_crcs(&bad);
+    assert!(<Kv as plinth_core::engine::EngineFiles>::verify_side(&mut &fixed[..]).is_err());
+    let mut s = State::new(G, DC, &Tune::default());
+    s.restore_chunk(&file).unwrap();
+    assert!(s.restore_chunk(&fixed).is_err());
+}

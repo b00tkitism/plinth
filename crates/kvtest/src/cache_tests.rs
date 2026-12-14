@@ -65,7 +65,7 @@ impl<M: KvMode> C<M> {
         }
         self.index += 1;
         let mut fx: Effects<KvOf<M>> = Effects::default();
-        self.s.apply(LogIndex(self.index), LogTime(1_000 + self.index), &cmds, &mut fx);
+        self.s.apply(LogIndex(self.index), 1, LogTime(1_000 + self.index), &cmds, &mut fx);
         self.s.sh.units.evict_all_clean();
         assert_eq!(self.s.sh.units.cache_violations(), 0, "{:?}: apply touched a unit out of RAM", M::EVICT);
         fx.results

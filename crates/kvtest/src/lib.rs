@@ -17,11 +17,13 @@
 #![forbid(unsafe_code)]
 
 mod apply;
+mod feed;
 mod files;
 mod load;
 mod probe;
 mod types;
 
+pub use feed::{KvState, REC_KV_STATE};
 pub use load::KvLoad;
 pub use probe::{KvCont, ALL, COLD, CONT, DUE, PROBE_PATH, WATCH_MAX};
 pub use types::{key, KvCmd, KvItem, KvReply, KvRequest, KV_KIND};
@@ -115,6 +117,8 @@ const REC_SIDE_END: u8 = 201;
 #[derive(Debug, Default)]
 pub struct KvOf<M: KvMode> {
     side: Option<Vec<u8>>,
+    /// States changed since the last slice, in apply order (`feed`).
+    fed: Vec<KvState>,
     watch: Vec<Key>,
     mode: PhantomData<M>,
 }
@@ -128,6 +132,9 @@ pub struct KvUnitOf<M: KvMode> {
     pub value: u64,
     /// The balance transfers move.
     pub balance: u64,
+    /// Changes so far (puts, debits, credits, refunds): orders the key's
+    /// feed states.
+    pub changes: u64,
     status: UnitStatus,
     epoch: u64,
     mode: PhantomData<M>,
@@ -139,7 +146,7 @@ impl<M: KvMode> Unit for KvUnitOf<M> {
     type Marks = ();
 
     fn created() -> Self {
-        KvUnitOf { version: 0, value: 0, balance: 0, status: UnitStatus::Active, epoch: 0, mode: PhantomData }
+        KvUnitOf { version: 0, value: 0, balance: 0, changes: 0, status: UnitStatus::Active, epoch: 0, mode: PhantomData }
     }
 
     fn tidy(&mut self) {}
@@ -148,12 +155,13 @@ impl<M: KvMode> Unit for KvUnitOf<M> {
         put_u64(out, self.version);
         put_u64(out, self.value);
         put_u64(out, self.balance);
+        put_u64(out, self.changes);
         self.status.encode(out);
         put_u64(out, self.epoch);
     }
 
     fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
-        Ok(KvUnitOf { version: d.u64()?, value: d.u64()?, balance: d.u64()?, status: UnitStatus::decode(d)?, epoch: d.u64()?, mode: PhantomData })
+        Ok(KvUnitOf { version: d.u64()?, value: d.u64()?, balance: d.u64()?, changes: d.u64()?, status: UnitStatus::decode(d)?, epoch: d.u64()?, mode: PhantomData })
     }
 
     fn ram(&self) -> usize {
@@ -312,7 +320,17 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
         if let (true, KvCmd::Put { key, .. } | KvCmd::Deliver { key, .. }) = (M::PROBE & (DUE | COLD) != 0, cmd) {
             probe::watch(self, *key);
         }
-        apply::apply(sh, ctx, cmd, fx)
+        let key = match cmd {
+            KvCmd::Put { key, .. } | KvCmd::Deliver { key, .. } => Some(*key),
+            KvCmd::Debit { from, .. } => Some(*from),
+            KvCmd::Ack(_) | KvCmd::Merge(_) | KvCmd::Core(_) => None,
+        };
+        let before = key.and_then(|k| sh.units.get(&bkey(k)).map(|u| (u.version, u.value, u.balance)));
+        let reply = apply::apply(sh, ctx, cmd, fx);
+        if let Some(k) = key {
+            self.note_change(sh, k, before);
+        }
+        reply
     }
 
     fn cmd_touches(cmd: &KvCmd, mut f: impl FnMut(Key)) {
@@ -332,14 +350,24 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
     }
 
     fn slice_pending(&self, _sh: &Shell<Self>) -> (bool, usize) {
-        (false, 0)
+        (!self.fed.is_empty(), self.fed.len().saturating_mul(feed::STATE_SEGMENT_BYTES))
     }
 
     fn slice_timers_due(&self, _sh: &Shell<Self>, _now: LogTime) -> bool {
         false
     }
 
-    fn slice_units(&mut self, _sh: &mut Shell<Self>, _time: LogTime, _seg: &mut SegmentWriter) {}
+    /// Each pending state: its record, then a feed entry attaching it.
+    fn slice_units(&mut self, _sh: &mut Shell<Self>, _time: LogTime, seg: &mut SegmentWriter) {
+        if seg.feed_on() {
+            for state in &self.fed {
+                let at = seg.add(state);
+                let fed = seg.feed(&[(at.offset, at.len)], &state.entry_bytes());
+                debug_assert_eq!(fed, Ok(()), "the record was just written");
+            }
+        }
+        self.fed.clear();
+    }
 
     fn slice_after(&mut self, _sh: &mut Shell<Self>, _time: LogTime) {}
 
@@ -347,6 +375,7 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
         match tag {
             REC_SIDE_HEADER => Some(SideTag::Header),
             REC_SIDE_END => Some(SideTag::End),
+            feed::REC_SIDE_FED => Some(SideTag::Body),
             _ => None,
         }
     }
@@ -358,14 +387,20 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
         Ok((group, index))
     }
 
-    /// A kv part has no body records.
-    fn side_restore(&mut self, _sh: &mut Shell<Self>, tag: u8, _d: &mut Dec<'_>) -> Result<(), DecodeError> {
-        Err(DecodeError::BadTag { what: "kv side record", tag })
+    /// A body record is a state waiting for the next slice (`feed`).
+    fn side_restore(&mut self, _sh: &mut Shell<Self>, tag: u8, d: &mut Dec<'_>) -> Result<(), DecodeError> {
+        if tag != feed::REC_SIDE_FED {
+            return Err(DecodeError::BadTag { what: "kv side record", tag });
+        }
+        let state = KvState::get(d)?;
+        d.finish()?;
+        self.fed.push(state);
+        Ok(())
     }
 
-    /// The end names the header's index; it holds no body records.
+    /// The end names the header's index and the body records before it.
     fn side_end(d: &mut Dec<'_>) -> Result<(LogIndex, u64), DecodeError> {
-        Ok((LogIndex(d.u64()?), 0))
+        Ok((LogIndex(d.u64()?), d.u64()?))
     }
 
     fn side_drop(&mut self) {
@@ -657,7 +692,14 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         let time = state.last_time();
         let mut part = Vec::new();
         put_record(&mut part, &side_header(state.sh.group, index, time));
-        put_record(&mut part, &side_end(index));
+        let mut body = Vec::new();
+        for s in &state.eng.fed {
+            body.clear();
+            put_u8(&mut body, feed::REC_SIDE_FED);
+            s.put(&mut body);
+            put_record(&mut part, &body);
+        }
+        put_record(&mut part, &side_end(index, state.eng.fed.len() as u64));
         state.eng.side = Some(part);
         (index, time)
     }
@@ -686,11 +728,33 @@ fn side_header(group: GroupId, index: LogIndex, time: LogTime) -> Vec<u8> {
 }
 
 /// The side part's end record.
-fn side_end(index: LogIndex) -> Vec<u8> {
+fn side_end(index: LogIndex, body: u64) -> Vec<u8> {
     let mut out = Vec::new();
     put_u8(&mut out, REC_SIDE_END);
     put_u64(&mut out, index.0);
+    put_u64(&mut out, body);
     out
+}
+
+impl<M: KvMode> KvOf<M> {
+    /// After a command touched `key` (whose state was `before`): if its
+    /// state changed and the group's feed is on, count the change and keep
+    /// the new state for the next slice.
+    fn note_change(&mut self, sh: &mut Shell<Self>, key: Key, before: Option<(u64, u64, u64)>) {
+        if !sh.group_tune.feed {
+            return;
+        }
+        let Some(u) = sh.units.get(&bkey(key)) else { return };
+        if before == Some((u.version, u.value, u.balance)) || (before.is_none() && u.is_blank()) {
+            return;
+        }
+        let changes = sh.units.edit(bkey(key), |u| {
+            u.changes += 1;
+            u.changes
+        });
+        let Some(u) = sh.units.get(&bkey(key)) else { return };
+        self.fed.push(KvState { key, version: u.version, value: u.value, balance: u.balance, changes });
+    }
 }
 
 #[cfg(test)]
@@ -698,3 +762,6 @@ mod tests;
 
 #[cfg(test)]
 mod cache_tests;
+
+#[cfg(test)]
+mod feed_tests;

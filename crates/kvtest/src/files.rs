@@ -72,8 +72,8 @@ impl<M: KvMode> EngineFiles for KvOf<M> {
     }
 }
 
-/// Check a side part: a header, then an end naming the header's index, then
-/// nothing.
+/// Check a side part: a header, the pending feed states, then an end
+/// naming the header's index and the states' count, then nothing.
 pub(crate) fn verify_side(file: &mut dyn Read) -> io::Result<(LogIndex, LogTime)> {
     let bad = |why: &'static str| io::Error::new(io::ErrorKind::InvalidData, why);
     let head = read_record_io(file)?.ok_or_else(|| bad("empty side part"))?;
@@ -83,10 +83,18 @@ pub(crate) fn verify_side(file: &mut dyn Read) -> io::Result<(LogIndex, LogTime)
     }
     let (_group, index, time) = (d.u32(), d.u64(), d.u64());
     let (index, time) = (LogIndex(index.map_err(|_| bad("side header"))?), LogTime(time.map_err(|_| bad("side header"))?));
-    let end = read_record_io(file)?.ok_or_else(|| bad("side part without its end"))?;
-    let mut d = Dec::new(&end);
-    if d.u8().ok() != Some(REC_SIDE_END) || d.u64().ok() != Some(index.0) {
-        return Err(bad("side part end"));
+    let mut body = 0u64;
+    loop {
+        let rec = read_record_io(file)?.ok_or_else(|| bad("side part without its end"))?;
+        let mut d = Dec::new(&rec);
+        match d.u8().ok() {
+            Some(crate::feed::REC_SIDE_FED) => {
+                crate::feed::KvState::get(&mut d).and_then(|_| d.finish()).map_err(|_| bad("side feed state"))?;
+                body += 1;
+            }
+            Some(REC_SIDE_END) if d.u64().ok() == Some(index.0) && d.u64().ok() == Some(body) && d.finish().is_ok() => break,
+            _ => return Err(bad("side part end")),
+        }
     }
     if read_record_io(file)?.is_some() {
         return Err(bad("records after the side end"));

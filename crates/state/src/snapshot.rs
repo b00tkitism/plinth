@@ -53,7 +53,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // Version 15: the engines' unit encodings it was last raised for.
-const SNAP_VERSION: u8 = 15;
+const SNAP_VERSION: u8 = 16;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -267,6 +267,7 @@ impl<E: ShellEngine> State<E> {
         put_u64(&mut out, self.sh.group_tune.dedup_window_ms);
         put_u32(&mut out, self.sh.group_tune.outbox_cap_per_dst);
         put_u64(&mut out, self.sh.group_tune.outbox_disk_cap_per_dst);
+        put_bool(&mut out, self.sh.group_tune.feed);
         put_len(&mut out, self.sh.seen.len());
         for v in &self.sh.seen {
             put_u16(&mut out, v.0);
@@ -296,6 +297,7 @@ impl<E: ShellEngine> State<E> {
             dedup_window_ms: d.u64()?,
             outbox_cap_per_dst: d.u32()?,
             outbox_disk_cap_per_dst: d.u64()?,
+            feed: d.bool()?,
         };
         if !tune.valid() {
             return Err(DecodeError::Invalid("group settings"));

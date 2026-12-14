@@ -38,6 +38,7 @@ use plinth_wire::DecodeError;
 use crate::core_apply::Ctx;
 
 use crate::codec::*;
+use crate::feed::{FeedBuf, FeedError};
 use crate::hooks::ShellEngine;
 use crate::streams::{entry_ram, SpillRef};
 use crate::{Effects, FileWrite, State};
@@ -220,6 +221,8 @@ pub struct SegmentWriter {
     frames: u64,
     /// Key records, runs and outbox records added (the header not).
     records: usize,
+    /// The step's feed entries (`feed`), lent by the group's shell.
+    feed: FeedBuf,
 }
 
 impl SegmentWriter {
@@ -234,7 +237,7 @@ impl SegmentWriter {
         put_time(&mut payload, time);
         let mut bytes = Vec::new();
         put_record(&mut bytes, &payload);
-        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0 }
+        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default() }
     }
 
     /// Continue the open segment `seg`.
@@ -248,7 +251,59 @@ impl SegmentWriter {
             bytes: Vec::new(),
             frames: 0,
             records: 0,
+            feed: FeedBuf::default(),
         }
+    }
+
+    /// Lend the step its feed buffer (`State::slice_now`); `take_feed`
+    /// gives it back.
+    pub(crate) fn lend_feed(&mut self, buf: FeedBuf) {
+        self.feed = buf;
+    }
+
+    /// The feed buffer, back to the shell.
+    pub(crate) fn take_feed(&mut self) -> FeedBuf {
+        std::mem::take(&mut self.feed)
+    }
+
+    /// True if the group's feed is on: an engine skips building its feed
+    /// entries when it is off.
+    pub fn feed_on(&self) -> bool {
+        self.feed.on
+    }
+
+    /// Add one feed entry for this step: the engine's `bytes`, opaque to
+    /// plinth, and `attach`, byte ranges (file offset, length) of records
+    /// already written to this segment. The step's entries go into one
+    /// feed record after everything else the step writes (`crate::feed`).
+    /// Does nothing if the feed is off. Refused if a range is empty or does
+    /// not end inside the segment as it stands.
+    pub fn feed(&mut self, attach: &[(u64, u32)], bytes: &[u8]) -> Result<(), FeedError> {
+        let end = self.len();
+        self.feed.push(end, attach, bytes)
+    }
+
+    /// The segment's length after this writer's bytes.
+    fn len(&self) -> u64 {
+        self.base.saturating_add(self.bytes.len() as u64)
+    }
+
+    /// The length the segment would have once the step's feed record is
+    /// written (`end_step`).
+    pub(crate) fn len_after_feed(&self) -> u64 {
+        let feed = if self.feed.has_entries() { (FRAME_HEADER + self.feed.payload_len()) as u64 } else { 0 };
+        self.len().saturating_add(feed)
+    }
+
+    /// End the step: append its feed record, if `feed` was called, for the
+    /// log entry `(index, term)`; `closing` if the step closes the segment.
+    pub(crate) fn end_step(&mut self, index: LogIndex, term: u64, closing: bool) {
+        if !self.feed.has_entries() {
+            return;
+        }
+        let mut feed = std::mem::take(&mut self.feed);
+        self.add_with(|out| feed.drain_into(out, index, term, closing));
+        self.feed = feed;
     }
 
     /// Make room for `n` more bytes at once (a slice knows about how much
@@ -380,9 +435,15 @@ impl<E: ShellEngine> State<E> {
             None => SegmentWriter::new(self.sh.group, ctx.index, ctx.time),
         };
         seg.reserve(self.eng.slice_pending(&self.sh).1);
+        let mut feed = std::mem::take(&mut self.sh.feed);
+        feed.on = self.sh.group_tune.feed;
+        seg.lend_feed(feed);
         self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
         self.spill_outbox(&mut seg);
         self.eng.slice_after(&mut self.sh, ctx.time);
+        let close = close || seg.len_after_feed() >= SEGMENT_CLOSE_BYTES;
+        seg.end_step(ctx.index, ctx.term, close);
+        self.sh.feed = seg.take_feed();
         // Index walks of the keys sliced start over: `add_run` bumped their
         // `walk_gen`; other keys' walks go on.
         self.sh.slice_at = ctx.time;
@@ -404,7 +465,6 @@ impl<E: ShellEngine> State<E> {
             self.sh.opened_at = ctx.index;
         }
         let open = seg.open_seg();
-        let close = close || open.len >= SEGMENT_CLOSE_BYTES;
         if close {
             seg.close(open);
         }
@@ -607,6 +667,77 @@ mod tests {
         assert_eq!(segment_closed(&[]), None);
         // The trailer is not an engine or outbox record.
         assert!(blob_of(tail).is_err() && outbox_from_frame::<Notes>(tail).is_err());
+    }
+
+    /// A writer of segment 9 with the feed on.
+    fn feeding(on: bool) -> SegmentWriter {
+        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
+        w.lend_feed(FeedBuf::new(on));
+        w
+    }
+
+    #[test]
+    fn a_step_writes_its_feed_record_last_and_counts_it() {
+        use crate::feed::{decode_feed, next_frame, FeedHead, REC_FEED};
+        let mut w = feeding(true);
+        assert!(w.feed_on());
+        let a = w.add(&Blob(b"first".to_vec()));
+        let b = w.add(&Blob(b"second".to_vec()));
+        w.feed(&[(a.offset, a.len), (b.offset + 2, 3)], b"entry one").unwrap();
+        w.feed(&[], b"entry two").unwrap();
+        let predicted = w.len_after_feed();
+        w.end_step(LogIndex(12), 4, true);
+        let open = w.open_seg();
+        assert_eq!(open.len, predicted, "the size check before the record is exact");
+        assert_eq!(open.records, 4, "header, two records, the feed record");
+        let file = w.finish(open);
+        let at = (b.offset + b.len as u64) as usize;
+        let f = next_frame(&file.bytes, at).unwrap().unwrap();
+        assert_eq!(f.at + f.frame.len(), file.bytes.len(), "the feed record is the step's last");
+        assert_eq!(f.payload[0], REC_FEED);
+        let frame = decode_feed(f.payload, at as u64).unwrap();
+        assert_eq!(frame.head, FeedHead { index: LogIndex(12), term: 4, closing: true });
+        assert_eq!(frame.entries.len(), 2);
+        let (off, len) = frame.entries[0].attach[1];
+        assert_eq!(&file.bytes[off as usize..off as usize + len as usize], &file.bytes[b.offset as usize + 2..b.offset as usize + 5]);
+        assert_eq!((frame.entries[0].bytes, frame.entries[1].bytes), (&b"entry one"[..], &b"entry two"[..]));
+        // The engine's record is not mistaken for a feed record, nor the reverse.
+        assert!(blob_of(f.frame).is_err());
+        assert!(decode_feed(one_record(&file.bytes[a.offset as usize..(a.offset + a.len as u64) as usize]).unwrap(), a.offset).is_err());
+    }
+
+    #[test]
+    fn a_step_without_feed_calls_or_with_the_feed_off_writes_no_feed_record() {
+        for on in [true, false] {
+            let mut w = feeding(on);
+            assert_eq!(w.feed_on(), on);
+            let a = w.add(&Blob(vec![1]));
+            if !on {
+                w.feed(&[(a.offset, a.len)], b"dropped").unwrap();
+            }
+            let before = w.open_seg();
+            assert_eq!(w.len_after_feed(), before.len);
+            w.end_step(LogIndex(12), 4, false);
+            assert_eq!(w.open_seg(), before, "feed on: {on}");
+            assert!(!w.take_feed().has_entries());
+        }
+    }
+
+    #[test]
+    fn feed_attachments_outside_the_segment_are_refused() {
+        let mut w = feeding(true);
+        let a = w.add(&Blob(vec![1, 2]));
+        let end = a.offset + a.len as u64;
+        assert_eq!(w.feed(&[(end, 1)], b"x"), Err(FeedError::OutOfSegment { offset: end, len: 1 }));
+        assert_eq!(w.feed(&[(a.offset, 0)], b"x"), Err(FeedError::OutOfSegment { offset: a.offset, len: 0 }));
+        let before = w.open_seg();
+        w.end_step(LogIndex(12), 4, false);
+        assert_eq!(w.open_seg(), before, "refused calls add no entry");
+        // A resumed segment's ranges are file offsets: earlier steps' bytes count.
+        let mut r = SegmentWriter::resume(GroupId(7), OpenSeg { index: LogIndex(9), len: 100, records: 3, crc: 0 });
+        r.lend_feed(FeedBuf::new(true));
+        assert_eq!(r.feed(&[(0, 100)], b"older records"), Ok(()));
+        assert_eq!(r.feed(&[(0, 101)], b"x"), Err(FeedError::OutOfSegment { offset: 0, len: 101 }));
     }
 
     #[test]

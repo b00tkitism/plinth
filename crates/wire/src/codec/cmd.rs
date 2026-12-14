@@ -141,12 +141,14 @@ impl Wire for GroupTune {
         self.dedup_window_ms.encode(out);
         self.outbox_cap_per_dst.encode(out);
         self.outbox_disk_cap_per_dst.encode(out);
+        self.feed.encode(out);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupTune {
             dedup_window_ms: u64::decode(r)?,
             outbox_cap_per_dst: u32::decode(r)?,
             outbox_disk_cap_per_dst: u64::decode(r)?,
+            feed: bool::decode(r)?,
         })
     }
 }

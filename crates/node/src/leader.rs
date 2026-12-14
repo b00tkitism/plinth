@@ -1084,7 +1084,7 @@ impl<E: NodeEngine> Leader<E> {
                     // replayed before were the last leader's to push
                     //, and nobody subscribed costs nothing.
                     fx.subscribed = self.phase == Phase::Serving && env.subs.wants(self.group);
-                    self.state.apply(LogIndex(e.index), batch.time, &batch.cmds, &mut fx);
+                    self.state.apply(LogIndex(e.index), e.term, batch.time, &batch.cmds, &mut fx);
                     self.batcher.observe_time(batch.time);
                     retries = conflict_retries::<E>(&batch.cmds, &fx.results);
                     results = Some(std::mem::take(&mut fx.results));
