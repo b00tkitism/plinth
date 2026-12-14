@@ -1580,6 +1580,18 @@ mod tests {
     use plinth_kvtest::{key, Kv};
 
     #[test]
+    fn a_short_read_ends_a_segment_only_at_its_trailer() {
+        use plinth_state::segment::{trailer_record, SegmentEnd, TRAILER_BYTES};
+        let mut bytes = vec![7u8; 40];
+        bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: 100, records: 2, crc: 1 }));
+        assert!(ends_at_trailer(60, &bytes), "read from 60: the file is 100 + trailer long");
+        assert!(!ends_at_trailer(61, &bytes), "another length");
+        assert!(!ends_at_trailer(60, &bytes[..bytes.len() - 1]), "cut");
+        assert!(!ends_at_trailer(0, &[1; TRAILER_BYTES - 1]), "shorter than a trailer");
+        assert!(!ends_at_trailer(0, &[7u8; 64]), "no trailer");
+    }
+
+    #[test]
     fn unit_names_keep_the_engines_kind_words_and_name_any_other() {
         let name = |key| unit_name::<Kv>(MoveUnit::Key(key));
         assert_eq!(name(key(1)), "kv-1");

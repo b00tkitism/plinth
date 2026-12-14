@@ -498,6 +498,38 @@ position goes back to the reader's newest checkpoint still in the history,
 or to the start of the history (the oldest group it was restored from) if
 none is. A position past the applied end is checked against the raft log.
 
+**Serving the feed.** `CoreRequest::ReadFeed` names positions in several
+groups. The engine sends each to the leader here that serves it: the
+group's own, or the group restored from it (whose history lists it). The
+leader checks the position against its history first (`FeedHistory::check`);
+a position past the applied end waits if the raft log holds its index under
+its term, and is lost otherwise. A lost position is answered `rewound`; a
+group not led here, `not_leader`. Then the leader reads its warm segments
+from the position, through the same bounded disk reads as everything else
+(their own lane; past the cap the ask is answered "retry later",
+`Refusal::ReadFeed`):
+- the open segment up to what the writer has written (`warm_written`),
+  never waiting for a write in flight;
+- a closed segment in windows of the reply's share; a short read that ends
+  at the segment's trailer is its end, and a segment gone from the local
+  disk is fetched from S3 under the group that wrote it;
+- at a trailer, or at segment 0, the helper names the next segment
+  (`FromEngine::NextSegment`): the lower of the local folder's and S3's
+  first after it, since either may lack one (a segment another leader
+  closed, one not uploaded yet);
+- a restored group serves its old group's segments only up to the restore
+  point S: listing stops below S + 1, a record past S ends the old group,
+  and the reader goes on at the start of the next group of the history.
+
+Only feed records and their attachments are sent; a scan passes other
+records by their frame headers. Every answer moves the reader on or says
+it is at the end. With nothing new in any group, the engine keeps the ask
+(one per connection) until a write that holds a feed record lands in one
+of its groups (`FileWrite::fed`) or the wait (`wait_ms`, at most 10 s)
+ends; a reader at the end of the last landed feed record is answered
+without a disk read. A new ask on the connection answers a kept one; a
+closed connection drops it. The engine keeps nothing else per reader.
+
 **Cold pages.** Over time an engine folds a unit's warm records into page
 files. The leader asks the engine which units are due (`cold_jobs_due`) and
 hands the jobs to the helper. The helper runs the engine's file code
