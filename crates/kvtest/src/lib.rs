@@ -399,9 +399,12 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
         Ok(())
     }
 
-    /// The end names the header's index and the body records before it.
+    /// The end names the header's index and the body records before it
+    /// (plinth 1.1's part had no body records and its end only the index).
     fn side_end(d: &mut Dec<'_>) -> Result<(LogIndex, u64), DecodeError> {
-        Ok((LogIndex(d.u64()?), d.u64()?))
+        let index = LogIndex(d.u64()?);
+        let bodies = if d.remaining() == 0 { 0 } else { d.u64()? };
+        Ok((index, bodies))
     }
 
     fn side_drop(&mut self) {

@@ -50,6 +50,7 @@ pub fn get_core_cmd(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreCmd, Decod
         CoreCmd::MOVE => MoveCmd::decode(r).map(CoreCmd::Move),
         CoreCmd::CURSOR => CursorCmd::decode(r).map(CoreCmd::Cursor),
         CoreCmd::SET_GROUP_TUNE => GroupTune::decode(r).map(CoreCmd::SetGroupTune),
+        CoreCmd::SET_GROUP_TUNE_1_1 => group_tune_1_1(r).map(CoreCmd::SetGroupTune),
         CoreCmd::REQUEUE => Requeue::decode(r).map(CoreCmd::Requeue),
         CoreCmd::FORGET_STREAMS => ForgetStreams::decode(r).map(CoreCmd::ForgetStreams),
         CoreCmd::STREAM_EPOCH => StreamEpoch::decode(r).map(CoreCmd::StreamEpoch),
@@ -151,6 +152,12 @@ impl Wire for GroupTune {
             feed: bool::decode(r)?,
         })
     }
+}
+
+/// Plinth 1.1's `GroupTune`, which had no feed switch: the switch is on,
+/// as in a group that never set it.
+fn group_tune_1_1(r: &mut Reader<'_>) -> Result<GroupTune, DecodeError> {
+    Ok(GroupTune { dedup_window_ms: u64::decode(r)?, outbox_cap_per_dst: u32::decode(r)?, outbox_disk_cap_per_dst: u64::decode(r)?, feed: true })
 }
 
 impl Wire for Slice {
@@ -482,8 +489,8 @@ mod tests {
     #[test]
     fn the_core_owns_exactly_its_frozen_tags() {
         let owned: Vec<u8> = (0..=u8::MAX).filter(|t| CoreCmd::owns(*t)).collect();
-        assert_eq!(owned, vec![11, 12, 13, 15, 19, 20, 32]);
-        let written: Vec<u8> = every_core_cmd()
+        assert_eq!(owned, vec![11, 12, 13, 15, 19, 20, 32, 240]);
+        let mut written: Vec<u8> = every_core_cmd()
             .iter()
             .map(|c| {
                 let mut out = Vec::new();
@@ -491,7 +498,8 @@ mod tests {
                 out[0]
             })
             .collect();
-        assert_eq!(written, owned);
+        written.sort_unstable();
+        assert_eq!(written, vec![11, 12, 13, 19, 20, 32, 240], "15, plinth 1.1's SetGroupTune, is only read");
     }
 
     #[test]

@@ -439,6 +439,17 @@ points at a segment that lived only on a dead leader's disk. The helper merges
 a base and its deltas into a new base, streaming, after 60 deltas or once the
 deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`).
 
+**Older formats.** Plinth 1.2 reads what 1.1 stored, so engines upgrade in
+place (all stopped, then started on 1.2). A snapshot file's header names
+its format version: 1.1 wrote 15, whose global record has no feed switch
+(read as on) and no feed history (read as empty); 1.2 writes 16. A chain
+may mix them, and a merge keeps its newest file's version, so a global
+record is always read under the version it was written in. In the log,
+1.1's `SetGroupTune` (tag 15, no switch) is still decoded, as the switch
+on; 1.2 writes it under tag 240. An engine's own unit and side-part
+encodings are its own to keep readable (kvtest reads its 1.1 side part,
+not its 1.1 units).
+
 ## Warm and cold tiers
 
 The core keeps every unit in RAM. What an engine wants out of RAM it writes
