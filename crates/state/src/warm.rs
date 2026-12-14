@@ -303,6 +303,11 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// Bytes this writer added (its step, header included).
+    pub(crate) fn step_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// The segment's length after this writer's bytes.
     fn len(&self) -> u64 {
         self.base.saturating_add(self.bytes.len() as u64)
@@ -335,8 +340,17 @@ impl SegmentWriter {
 
     /// Make room for `n` more bytes at once (a slice knows about how much
     /// it writes), so the buffer does not grow step by step.
+    /// Room for `n` more bytes. The step's buffer comes from the buffer
+    /// pool (the runtime gives it back once written), so a busy group's
+    /// slices reuse one allocation instead of growing and faulting in a
+    /// new one every step.
     pub(crate) fn reserve(&mut self, n: usize) {
-        self.bytes.reserve(n);
+        let want = self.bytes.len() + n;
+        if self.bytes.capacity() < want {
+            let mut b = plinth_core::buf::take(want);
+            b.extend_from_slice(&self.bytes);
+            plinth_core::buf::recycle(std::mem::replace(&mut self.bytes, b));
+        }
     }
 
     /// The segment as it stands after this writer's bytes.
@@ -466,7 +480,9 @@ impl<E: ShellEngine> State<E> {
         // The step's feed records land in the same buffer: room for as
         // much as the last step's, so the buffer does not grow (a copy of
         // the whole step so far) inside the slice.
-        seg.reserve(self.eng.slice_pending(&self.sh).1 + feed.room_hint());
+        // At least as much as the last step wrote: the engine's estimate
+        // may be short, and a step that outgrows its buffer copies itself.
+        seg.reserve((self.eng.slice_pending(&self.sh).1 + feed.room_hint()).max(self.sh.step_bytes));
         seg.lend_feed(feed, ctx.index, ctx.term);
         self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
         self.spill_outbox(&mut seg);
@@ -474,6 +490,7 @@ impl<E: ShellEngine> State<E> {
         let close = close || seg.len_after_feed() >= SEGMENT_CLOSE_BYTES;
         seg.end_step(close);
         self.sh.feed = seg.take_feed();
+        self.sh.step_bytes = seg.step_len();
         // Index walks of the keys sliced start over: `add_run` bumped their
         // `walk_gen`; other keys' walks go on.
         self.sh.slice_at = ctx.time;
@@ -595,6 +612,28 @@ mod tests {
         let longest = segment_path(GroupId(u32::MAX), LogIndex(u64::MAX));
         assert_eq!(longest.len(), SEGMENT_PATH_MAX);
         assert_eq!(longest.capacity(), SEGMENT_PATH_MAX);
+    }
+
+    /// A step's room comes from the buffer pool: a written step's buffer,
+    /// given back, is the next step's (no new allocation), and what was
+    /// written before the reserve stays.
+    #[test]
+    fn a_step_reserves_from_the_buffer_pool_and_keeps_its_bytes() {
+        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
+        let head = w.bytes.clone();
+        w.reserve(100_000);
+        assert_eq!(w.bytes, head);
+        assert_eq!(w.bytes.capacity(), 128 << 10, "a pooled size");
+        let ptr = w.bytes.as_ptr();
+        w.add(&Blob(vec![1; 1_000]));
+        let open = w.open_seg();
+        plinth_core::buf::recycle(w.finish(open).bytes);
+        let mut next = SegmentWriter::new(GroupId(7), LogIndex(20), LogTime(30));
+        next.reserve(100_000);
+        assert_eq!(next.bytes.as_ptr(), ptr, "the written step's buffer again");
+        // Room already there: nothing changes.
+        next.reserve(10);
+        assert_eq!(next.bytes.as_ptr(), ptr);
     }
 
     #[test]

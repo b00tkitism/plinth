@@ -330,6 +330,9 @@ pub struct Shell<E: ShellEngine> {
     /// The feed buffer each slice step lends its writer (`feed`): kept so
     /// steps reuse its capacity. Empty between steps; not encoded.
     pub(crate) feed: feed::FeedBuf,
+    /// Bytes the last slice step wrote: the next one reserves at least as
+    /// much (the engine's estimate may be short). Not encoded.
+    pub(crate) step_bytes: usize,
     /// The terms applied and the groups restored from (`feed::FeedHistory`):
     /// tells a feed reader's position still in the history from a lost one.
     pub feed_history: feed::FeedHistory,
@@ -374,6 +377,7 @@ impl<E: ShellEngine> State<E> {
             data_gen: 0,
             opened_at: LogIndex(0),
             feed: feed::FeedBuf::new(true),
+            step_bytes: 0,
             feed_history: feed::FeedHistory::default(),
             meta_bytes: 0,
             load: FastMap::default(),

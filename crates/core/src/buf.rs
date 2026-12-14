@@ -1,18 +1,19 @@
 //! Bounded per-thread pool of cleared `Vec<u8>` buffers bucketed by
 //! power-of-two capacity, so runtime IO reads (`Output::Read`), socket
-//! receives (`RecvOne` / `RecvRing`) and sends (taken by the node, given
-//! back by the runtime once sent) reuse existing allocations without
-//! churning the allocator or tripping page faults.
+//! receives (`RecvOne` / `RecvRing`), sends (taken by the node, given
+//! back by the runtime once sent) and warm segment appends (a slice's step,
+//! given back once written) reuse existing allocations without churning
+//! the allocator or tripping page faults.
 
 use std::cell::RefCell;
 
 /// Smallest pooled capacity (256 B: a node's first send buffer).
 pub const MIN_BYTES: usize = 1 << MIN_SHIFT;
-/// Largest pooled capacity (1 MiB).
+/// Largest pooled capacity (8 MiB: a busy group's slice step).
 pub const MAX_BYTES: usize = 1 << MAX_SHIFT;
 
 const MIN_SHIFT: u32 = 8;
-const MAX_SHIFT: u32 = 20;
+const MAX_SHIFT: u32 = 23;
 const BUCKETS: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
 /// Cap per bucket in bytes (4 MiB, clamped to 4..=128 buffers per bucket).
 const BUCKET_BYTES_CAP: usize = 4 << 20;
@@ -126,11 +127,11 @@ mod tests {
         clear_pool();
         recycle(Vec::with_capacity(12_345));
         recycle(Vec::with_capacity(128));
-        recycle(Vec::with_capacity(2 << 20));
+        recycle(Vec::with_capacity(2 * MAX_BYTES));
         let bytes = POOL.with(|p| p.borrow().bytes);
         assert_eq!(bytes, 0);
         assert_eq!(take(200).capacity(), 200);
-        assert_eq!(take(2 << 20).capacity(), 2 << 20);
+        assert_eq!(take(2 * MAX_BYTES).capacity(), 2 * MAX_BYTES);
         clear_pool();
     }
 
