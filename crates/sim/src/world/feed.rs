@@ -113,6 +113,18 @@ impl<F> FeedReader<F> {
         }
     }
 
+    /// The last record read of `group` (index 0 before any).
+    #[cfg(test)]
+    pub(crate) fn last(&self, group: GroupId) -> Option<FeedMark> {
+        self.groups.get(&group).map(|f| f.from.pos.last)
+    }
+
+    /// The ranges a rewind reported lost in `group`.
+    #[cfg(test)]
+    pub(crate) fn lost_ranges(&self, group: GroupId) -> &[(LogIndex, LogIndex)] {
+        self.lost.get(&group).map_or(&[], Vec::as_slice)
+    }
+
     /// True if `(group, index)` lies in a range a rewind reported lost.
     fn in_lost(&self, group: GroupId, index: LogIndex) -> bool {
         self.lost.get(&group).is_some_and(|r| r.iter().any(|&(after, through)| index > after && index <= through))

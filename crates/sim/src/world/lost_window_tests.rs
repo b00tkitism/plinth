@@ -7,10 +7,13 @@
 //! so the other group's log survives). The losing group's third voter is
 //! cut off, the other two hold their syncfs while transfers commit and
 //! apply in DC2, then both lose power keeping nothing unsynced.
+//!
+//! The same loss with a feed reader that read the window's records: it
+//! is told its group rewound, and its documents end as the final reads.
 
 use super::*;
 use crate::kv::KvWorld;
-use plinth_core::StreamKey;
+use plinth_core::{LogIndex, StreamKey};
 use plinth_kvtest::{KvReply, KvRequest, INITIAL_BALANCE};
 
 const SRC: GroupId = GroupId(1);
@@ -48,20 +51,27 @@ struct Script {
 
 impl Script {
     fn new(sync_on_commit: bool) -> Self {
+        Self::build(sync_on_commit, 2, false, 3_600_000)
+    }
+
+    /// A script of `keys` keys, with a feed reader following every group
+    /// if `feed`, and a snapshot every `snapshot_ms`.
+    fn build(sync_on_commit: bool, keys: u64, feed: bool, snapshot_ms: u64) -> Self {
         let cfg = SimConfig {
             dcs: 2,
             nodes: 3,
             groups: 1,
-            keys: 2,
+            keys,
             second_keys: 0,
             clients: 0,
             faults: false,
             moves: false,
             members: false,
             sync_on_commit: Some(sync_on_commit),
-            // No snapshot or warm segment syncs inside the window: only
-            // the log holds it.
-            tune: Tune { snapshot_interval_ms: 3_600_000, lost_tail_grace_ms: 4_000, ..Tune::default() },
+            // No snapshot or warm segment syncs inside the window (unless
+            // asked for): only the log holds it.
+            tune: Tune { snapshot_interval_ms: snapshot_ms, lost_tail_grace_ms: 4_000, ..Tune::default() },
+            feed,
             ..SimConfig::default()
         };
         let mut w = crate::kv::world(cfg);
@@ -70,6 +80,7 @@ impl Script {
         }
         w.schedule(MS, Event::AdminTick);
         w.schedule(MS, Event::Sample);
+        w.feed_start();
         Script { w, hold: BTreeSet::new(), held: Vec::new() }
     }
 
@@ -295,3 +306,93 @@ fn a_destination_that_lost_a_window_the_source_dropped_still_takes_later_credits
     assert_eq!(o.spent, window + after);
     assert_eq!(o.gained, after, "credits acknowledged after the loss did not all land once");
 }
+
+/// The feed reader's last record of `g` (index 0 before any).
+fn feed_last(w: &KvWorld, g: GroupId) -> u64 {
+    w.feed.as_ref().and_then(|r| r.last(g)).map_or(0, |m| m.index.0)
+}
+
+/// What the reader saw of a window `SRC` lost after the reader read it.
+struct FeedOutcome {
+    stats: crate::FeedStats,
+    violations: Vec<crate::history::Violation>,
+    /// The ranges the rewinds reported lost in `SRC`.
+    lost: Vec<(LogIndex, LogIndex)>,
+    /// The reader's last record of `SRC` when the window was lost.
+    read_in_window: u64,
+}
+
+/// `again` is put (synced, sliced, read); then, with two voters' syncfs
+/// held, `again` is put 3 more times and `only` for the first time, the
+/// reader reads their records, and both voters lose power. After a leader
+/// serves, `filler` is put until the log passes the reader's old position,
+/// then `again` once: its new record counts fewer changes than the lost
+/// one. Then the final reads run and the reader drains.
+fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome {
+    let mut s = Script::build(sync_on_commit, 8, true, snapshot_ms);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    let [again, only, filler] = dc1[..3] else { panic!("fewer than 3 DC1 keys: {dc1:?}") };
+    let put = |s: &mut Script, k: Key| assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    put(&mut s, again);
+    // Synced, sliced and read.
+    s.run_ms(3_000);
+    let before = feed_last(&s.w, SRC);
+    assert!(before > 0, "the reader read nothing before the window");
+
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let voters = s.w.groups[&SRC].clone();
+    let away = *voters.iter().find(|i| **i != l).expect("a follower");
+    let pair: Vec<usize> = voters.iter().copied().filter(|i| *i != away).collect();
+    s.isolate(away);
+    s.hold = pair.iter().copied().collect();
+    for _ in 0..3 {
+        put(&mut s, again);
+    }
+    put(&mut s, only);
+    assert!(s.until(10_000, |w| feed_last(w, SRC) > before), "the reader read nothing of the window");
+    // Every record of the window read.
+    s.run_ms(2_000);
+    let read_in_window = feed_last(&s.w, SRC);
+    for i in &pair {
+        s.power_cut(*i);
+    }
+    s.release();
+    s.heal();
+    assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no leader after the power cut");
+    for _ in 0..read_in_window {
+        put(&mut s, filler);
+    }
+    put(&mut s, again);
+    s.run_ms(5_000);
+    s.w.final_reads();
+    assert!(s.until(200_000, |w| w.finished), "the run did not finish");
+    let lost = s.w.feed.as_ref().map(|r| r.lost_ranges(SRC).to_vec()).unwrap_or_default();
+    let (stats, violations) = s.w.feed_result();
+    FeedOutcome { stats, violations, lost, read_in_window }
+}
+
+/// Periodic sync: the reader is told its group rewound and the window it
+/// read is reported lost. The key put again after the loss ends as its
+/// final read through its new record, although that record counts fewer
+/// changes than the lost one; only the key put just in the window is
+/// reloaded.
+#[test]
+fn a_feed_reader_that_read_a_lost_window_is_rewound_and_repaired() {
+    let o = feed_loses_the_window(false, 3_600_000);
+    assert!(o.violations.is_empty(), "{:?}", o.violations);
+    assert!(o.stats.rewinds >= 1, "no rewind: {:?}", o.stats);
+    let covers = o.lost.iter().any(|&(after, through)| after.0 < o.read_in_window && through.0 >= o.read_in_window);
+    assert!(covers, "the window read up to {} is not in a lost range: {:?}", o.read_in_window, o.lost);
+    assert_eq!(o.stats.reloaded, 1, "only the key put just in the window is reloaded: {:?}", o.stats);
+}
+
+/// Sync on commit: the same power cut loses nothing, so no rewind.
+#[test]
+fn a_feed_reader_is_never_rewound_when_its_group_syncs_on_commit() {
+    let o = feed_loses_the_window(true, 3_600_000);
+    assert!(o.violations.is_empty(), "{:?}", o.violations);
+    assert_eq!((o.stats.rewinds, o.stats.reloaded), (0, 0), "{:?}", o.lost);
+    assert!(o.stats.records > 0);
+}
+
