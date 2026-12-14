@@ -1,4 +1,5 @@
-//! RAM-cache mode of the units map (`Unit::EVICT`, docs/RAMCACHE.md).
+//! RAM-cache mode of the units map (`Unit::EVICT`, docs/DESIGN.md, "The RAM
+//! cache").
 //!
 //! With `Evict::Off` (the default) nothing here is used: the map keeps
 //! every unit and every `if U::EVICT != Evict::Off` compiles out.

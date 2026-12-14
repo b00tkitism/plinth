@@ -51,8 +51,8 @@ before the command applies, so `apply_cmd` checks again. If it refuses for
 that reason, `retry_request` hands the leader the request to prepare again.
 
 `apply_cmd(sh, ctx, cmd, fx)` gets the shell (`Shell<E>`: units, vshards,
-outbox, `group_tune`), the command's place in the log (`Ctx { index, time,
-pos }`) and the effects buffer, and returns the command's reply.
+outbox, `group_tune`), the command's place in the log (`Ctx { index, term,
+time, pos }`) and the effects buffer, and returns the command's reply.
 
 ### What apply must guarantee
 
@@ -202,10 +202,11 @@ Keep three things in mind:
 
 ## Warm and cold data
 
-An engine whose units are small can keep everything in RAM, as kvtest does:
-`slice_pending` returns `(false, 0)`, `cold_jobs_due` returns nothing,
-`warm_floor` returns the open segment's index, and its `EngineFiles` refuses
-every build.
+An engine whose units are small can keep everything in RAM: `slice_pending`
+returns `(false, 0)`, `cold_jobs_due` returns nothing, `warm_floor` returns
+the open segment's index, and its `EngineFiles` refuses every build. kvtest
+is that, except that it writes a small record of each changed key at the
+next slice, for its feed (below).
 
 Otherwise `slice_units` writes each waiting unit's records through the
 `SegmentWriter`, in key order, and the unit keeps references to them. Later,
@@ -213,6 +214,25 @@ Otherwise `slice_units` writes each waiting unit's records through the
 with `EngineFiles::build`. `Unit::cold_refs` reports the files a unit refers
 to, which drives garbage collection, and `warm_floor` tells the core which
 warm segments are still needed. The page format is entirely the engine's.
+
+### The applied-change feed
+
+An engine may add feed entries to what it writes at a slice, a `Freeze` or
+the closing slice before a snapshot: `SegmentWriter::feed(attach, bytes)`,
+after the records the entry describes. `bytes` is opaque to plinth;
+`attach` names byte ranges (file offset, length) of records already in this
+segment, so a reader gets the bytes without the engine copying them. Check
+`SegmentWriter::feed_on` first and build nothing when the group's switch
+(`GroupTune::feed`) is off. An entry with what it attaches must fit in
+`FEED_RECORD_MAX` (1 MiB) or `feed` refuses it (`FeedError::TooLarge`), so
+split a large change set into several entries. Build entries only from
+replicated state: a replay must write the same bytes. kvtest's
+`slice_units` is the worked example.
+
+Readers ask the group's leader with `CoreRequest::ReadFeed` and get each
+record with its `(index, term)`; how they follow groups, keep positions
+and handle a rewind is in docs/DESIGN.md, from "Feed records" on, under
+"Warm and cold tiers".
 
 ## Running it in the simulator
 
@@ -226,7 +246,11 @@ Implement `SimEngine` for a marker type. It supplies:
 - recording: `record` per finished operation, `start_final_reads` and
   `final_step` to read every key at the end, and `finish` to order the
   history;
-- `check`, which returns the `Violation`s of a finished history.
+- `check`, which returns the `Violation`s of a finished history;
+- for a feed reader (`SimConfig::feed`): `core_request` and `feed_answer`
+  to wrap `ReadFeed` and unwrap its answer, `feed_entry` to read one entry
+  as a key's state with an order value, and `feed_matches` and
+  `feed_untouched` to compare it with the key's final read.
 
 `World::new` takes the config and the real node's constructor for your
 engine, and the harness adds faults, crashes, power losses and vshard moves

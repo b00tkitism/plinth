@@ -24,7 +24,8 @@ the reason it can be fast.
 - One single-threaded loop per CPU core, built on io_uring for network and disk.
   Nothing is shared between cores, so there are no locks on the request path.
 - Data is split into 16,384 virtual shards. Each shard belongs to a raft group of
-  three replicas, and a write is committed when two of them have it.
+  three replicas, and a write is committed when two of them have it. Groups of
+  one replica are a config setting, for data that can be rebuilt.
 - Two durability modes, chosen per engine: sync to disk before every
   acknowledgement, or acknowledge from RAM on two replicas and sync every 10 ms.
 - Snapshots are written as a base plus deltas and uploaded to S3 compatible
@@ -35,6 +36,12 @@ the reason it can be fast.
   and acknowledged, and survives crashes, failover and moves.
 - A warm tier on local disk and a cold tier of sealed page files on S3, with garbage collection of files nothing refers to any more. The page
   layout, and any compression, belongs to the engine.
+- An applied-change feed: engines may add records to what they write at each
+  slice, and readers follow every group from its first change, from local disk
+  or S3, resuming from positions they keep themselves. Writes that a power loss
+  takes back are reported to the reader, never served as if they stood.
+- An optional RAM cache for engines whose keys do not all fit in memory: clean
+  units leave RAM under a budget and are read back from the snapshot files.
 - Admission control that refuses work early when a node is overloaded instead
   of letting queues grow.
 - A deterministic simulator that runs whole clusters in one process, with fake
@@ -82,8 +89,10 @@ They are generic, not trait objects, so the compiler produces one copy of the
 core specialised for your engine. There is no dynamic dispatch on the request
 path and the hooks are expected not to allocate.
 
-The core keeps every key's state in RAM. Whatever the engine keeps inside its
-per-key unit stays there. Whatever it writes out through warm slices and cold
+By default the core keeps every key's state in RAM. Whatever the engine keeps
+inside its per-key unit stays there, unless the engine turns on the RAM cache
+(`Unit::EVICT`): then units already in a snapshot file may leave RAM under a
+budget (`units_ram_mib`) and are read back when a step needs them. Whatever it writes out through warm slices and cold
 pages leaves RAM and is read back on demand. A typical engine keeps small headers and
 indexes in RAM and pushes large values out to disk. An engine whose keys are all small can keep everything in memory and use
 only the log and snapshots.
@@ -132,7 +141,6 @@ complete engine, tests included, that you can read in one sitting.
 ```rust
 impl Engine for Counters {
     const NAME: &'static str = "counters";
-    const MAP_PREFIX: &'static str = "counters";
 
     type Request = CounterRequest; // Get, Add
     type Reply = CounterReply;
@@ -253,8 +261,8 @@ may not be more than 2% slower in throughput or p99.
 
 ## Project status and roadmap
 
-The core is at version 1.0. Each release candidate
-passes the full test suite (about 1,700 tests), 1,600 simulator seeds with
+The core is at version 1.2. Each release candidate
+passes the full test suite (about 1,100 tests in this repository), 1,600 simulator seeds with
 faults, a crash-point sweep over all durable steps with process crash and power
 loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
 live shard move, push delivery, killing a leader, cutting the network between
@@ -265,8 +273,6 @@ Planned, in rough order:
 - Raft entries that share their bytes instead of copying them. Today an entry's
   payload is copied several times between the log, the send path and the
   follower, which is a large part of the remaining allocations.
-- A mode for engines whose keys do not all fit in RAM. Today every unit is in
-  memory and only what the engine pushes out lives on disk.
 
 The `Engine` interface was designed against two engines: that one and the
 test engine. Expect small additions to it while the next engines are written; each

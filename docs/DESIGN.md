@@ -450,6 +450,33 @@ on; 1.2 writes it under tag 240. An engine's own unit and side-part
 encodings are its own to keep readable (kvtest reads its 1.1 side part,
 not its 1.1 units).
 
+## The RAM cache
+
+By default every unit stays in RAM. An engine whose keys do not all fit
+sets `Unit::EVICT`, and RAM becomes a cache of units bounded per group by
+`units_ram_mib`. A unit is clean when its exact bytes are in a snapshot
+file this leader wrote or restored and that is complete on disk. Only a
+clean unit may leave RAM, and it is read back before any step reads or
+changes it, so eviction never changes a value: replies, the log and
+snapshot bytes do not depend on it. Which clean units leave is chosen by a
+CLOCK hand per group, O(1) amortised per unit dropped. When the units left
+in RAM are still past the budget, they are changed since the last snapshot,
+so the next snapshot becomes due at once and makes them clean.
+
+The two levels differ only in what RAM keeps for a unit that left:
+- `PerKey`: a small entry per evicted key (the file holding it), so whether
+  a key exists is known without a read;
+- `IndexOnly`: nothing for a key whose bytes are in the adopted base file,
+  only for keys changed (or removed) after it. A key in neither RAM nor
+  that set is in the base or absent: the base's key filter (a bloom filter,
+  about 1 % false positives) and then one read of its page tell which.
+
+Every snapshot file has a page index: the first key at or after each 4 KiB
+boundary, with its offset. Files are sorted by key, so a key's record is
+inside one page span and takes one read. A base's page index and key
+filter are kept beside it (the `.pidx` sidecar). An import that would not
+fit in the budget beside the changed units is refused and aborts the move.
+
 ## Warm and cold tiers
 
 The core keeps every unit in RAM. What an engine wants out of RAM it writes
