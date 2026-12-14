@@ -604,16 +604,14 @@ fn a_feed_read_in_flight_when_the_leadership_moves_is_redirected_to_the_new_lead
     assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, hint)], rewound: vec![] }));
 }
 
-/// SUSPECTED BUG (reported, not fixed here). A reader at the old group's
-/// last segment end is moved on, before it reads anything there, to a
-/// segment the old group opened after the restore point S: the old leader
-/// names it at the trailer (`NextSegment`). Its last record is at or
-/// below S, so its position holds in the restored group; but that segment
-/// was never closed, so never uploaded, and the restored group's read of
-/// it fails at every ask ("retry later" for good). It should go on at the
-/// restored group's start, as from the end of the old group's last
-/// segment at or below S (`Source::below` bounds the listing, not the
-/// position).
+/// A reader at the old group's last segment end is moved on, before it
+/// reads anything there, to a segment the old group opened after the
+/// restore point S: the old leader names it at the trailer
+/// (`NextSegment`). Its last record is at or below S, so its position
+/// holds in the restored group, but that segment was never closed, so
+/// never uploaded: reading it failed at every ask ("retry later" for
+/// good). It goes on at the restored group's start, as from the end of the
+/// old group's last segment at or below S.
 #[test]
 fn a_position_in_a_segment_the_old_group_opened_after_the_restore_point_goes_on_in_the_restored_group() {
     let keys = [key(42)];

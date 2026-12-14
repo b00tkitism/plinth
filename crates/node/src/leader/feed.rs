@@ -169,6 +169,14 @@ impl<E: NodeEngine> Leader<E> {
             Some(s) => s,
             None => return Some(PartOut::NotLeader(None)),
         };
+        // A segment is named by its first index: one the old group opened
+        // past the restore point holds nothing of this history (and was
+        // perhaps never closed, so never uploaded).
+        if let (Some(hop), Some(below)) = (src.hop(pos), src.below()) {
+            if pos.seg >= below {
+                return Some(PartOut::Chunk(FeedChunk { group: pos.group, records: Vec::new(), next: hop, at_end: false }));
+            }
+        }
         if self.feed.busy() >= FEED_JOBS_MAX {
             self.stats.refused.add(Refusal::ReadFeed);
             return Some(PartOut::Busy);
