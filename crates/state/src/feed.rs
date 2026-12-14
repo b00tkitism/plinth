@@ -350,7 +350,10 @@ mod tests {
     use super::*;
     use crate::codec::put_record;
 
-    fn buf_with(entries: &[(&[(u64, u32)], &[u8])], end: u64) -> FeedBuf {
+    /// An entry as a test writes it: attachments and bytes.
+    type Entry<'a> = (&'a [(u64, u32)], &'a [u8]);
+
+    fn buf_with(entries: &[Entry<'_>], end: u64) -> FeedBuf {
         let mut b = FeedBuf::new(true);
         for (attach, bytes) in entries {
             b.push(end, attach, bytes).unwrap();
@@ -368,8 +371,10 @@ mod tests {
         let f = decode_feed(&payload, 40).unwrap();
         assert_eq!(f.head, FeedHead { index: LogIndex(7), term: 3, closing: true });
         assert_eq!(feed_head(&payload).unwrap(), f.head);
-        let got: Vec<(Vec<(u64, u32)>, &[u8])> = f.entries.iter().map(|e| (e.attach.clone(), e.bytes)).collect();
-        assert_eq!(got, vec![(vec![(10, 4), (20, 2)], &b"one"[..]), (vec![], &b""[..]), (vec![(30, 1)], &b"three"[..])]);
+        let attach: Vec<&[(u64, u32)]> = f.entries.iter().map(|e| e.attach.as_slice()).collect();
+        let bytes: Vec<&[u8]> = f.entries.iter().map(|e| e.bytes).collect();
+        assert_eq!(attach, vec![&[(10, 4), (20, 2)][..], &[], &[(30, 1)]]);
+        assert_eq!(bytes, vec![&b"one"[..], b"", b"three"]);
     }
 
     #[test]
