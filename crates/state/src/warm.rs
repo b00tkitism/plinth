@@ -461,9 +461,12 @@ impl<E: ShellEngine> State<E> {
             Some(open) => SegmentWriter::resume(self.sh.group, open),
             None => SegmentWriter::new(self.sh.group, ctx.index, ctx.time),
         };
-        seg.reserve(self.eng.slice_pending(&self.sh).1);
         let mut feed = std::mem::take(&mut self.sh.feed);
         feed.on = self.sh.group_tune.feed;
+        // The step's feed records land in the same buffer: room for as
+        // much as the last step's, so the buffer does not grow (a copy of
+        // the whole step so far) inside the slice.
+        seg.reserve(self.eng.slice_pending(&self.sh).1 + feed.room_hint());
         seg.lend_feed(feed, ctx.index, ctx.term);
         self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
         self.spill_outbox(&mut seg);

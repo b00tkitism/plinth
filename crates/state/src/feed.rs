@@ -152,6 +152,17 @@ impl FeedBuf {
         self.entries > 0
     }
 
+    /// Room a step's feed record may need in its segment: as much as the
+    /// largest step's entries so far (the buffer keeps its capacity), and
+    /// none while the feed is off.
+    pub(crate) fn room_hint(&self) -> usize {
+        if self.on && self.bytes.capacity() > 0 {
+            FRAME_HEADER + FEED_HEAD_BYTES + self.bytes.capacity()
+        } else {
+            0
+        }
+    }
+
     /// Bytes the gathered entries' record payload would take.
     pub(crate) fn payload_len(&self) -> usize {
         FEED_HEAD_BYTES + self.bytes.len()
@@ -474,6 +485,19 @@ mod tests {
         b.push(half, &[], b"x");
         b.clear();
         assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST) && !b.has_entries());
+    }
+
+    /// No room is asked for while the feed is off or never held an entry;
+    /// after a step, at least that step's record.
+    #[test]
+    fn a_step_asks_room_for_a_record_as_large_as_the_last() {
+        assert_eq!(FeedBuf::new(true).room_hint(), 0);
+        let mut b = buf_with(&[(&[(1, 1)], &[7; 300])], 9);
+        let mut payload = Vec::new();
+        b.drain_into(&mut payload, LogIndex(2), 1, false);
+        assert!(b.room_hint() >= FRAME_HEADER + payload.len(), "{} < {}", b.room_hint(), payload.len());
+        b.on = false;
+        assert_eq!(b.room_hint(), 0);
     }
 
     #[test]
