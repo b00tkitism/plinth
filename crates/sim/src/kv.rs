@@ -226,8 +226,9 @@ impl SimEngine for KvSim {
     fn feed_matches(state: &KvFinal, read: &KvFinal) -> bool {
         state == read
     }
+    /// The engine's read of a key it does not hold (a put creates one).
     fn feed_untouched(read: &KvFinal) -> bool {
-        *read == KvFinal { version: 0, value: 0, balance: INITIAL_BALANCE }
+        *read == KvFinal { version: 0, value: 0, balance: 0 }
     }
 }
 
@@ -348,6 +349,16 @@ mod tests {
 
     const fn fin(version: u64, value: u64, balance: u64) -> KvFinal {
         KvFinal { version, value, balance }
+    }
+
+    /// A key never created reads as version 0, value 0 and balance 0 (the
+    /// engine's answer for a key it does not hold): the feed has nothing
+    /// to say about it. A key that was put once has changed.
+    #[test]
+    fn only_a_never_created_key_is_untouched() {
+        assert!(KvSim::feed_untouched(&fin(0, 0, 0)));
+        assert!(!KvSim::feed_untouched(&fin(1, 0, INITIAL_BALANCE)));
+        assert!(!KvSim::feed_untouched(&fin(0, 0, INITIAL_BALANCE + 5)));
     }
 
     #[test]
