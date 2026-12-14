@@ -96,6 +96,15 @@ impl<E: ShellEngine> Shell<E> {
             }
             last = seq;
         }
+        self.consumed(stream, acked, applied, last, bounced, fx);
+        Ok(result)
+    }
+
+    /// Inbound `stream` consumed sequences up to `last` (from `applied`),
+    /// bouncing `bounced`; bounced entries the source recorded (up to
+    /// `acked`) go.
+    #[inline]
+    fn consumed(&mut self, stream: StreamKey, acked: StreamSeq, applied: u64, last: u64, bounced: Vec<StreamEntry<<E as Engine>::Item>>, fx: &mut Effects<E>) {
         if let Some(s) = self.outbox.streams.inbound.get_mut(&stream) {
             // The source recorded every bounce up to its `acked` mark.
             if s.bounced.first().is_some_and(|e| e.seq <= acked) {
@@ -114,7 +123,28 @@ impl<E: ShellEngine> Shell<E> {
                 None => fx.applied.push((stream, StreamSeq(last))),
             }
         }
-        Ok(result)
+    }
+
+    /// `StreamEpoch::Skip`: sequences `first..=last` of inbound `stream`
+    /// were merged away at the source (`Item::merge_key`): consumed with
+    /// no item and no engine call. Never bounced, and a blocked key stays
+    /// blocked: the newer entry that replaced each is a later sequence,
+    /// and bounces itself if it must. As a delivery, refused unless
+    /// `first` is at most the mark plus one (`Err`: why); the part at or
+    /// below the mark was consumed already.
+    pub fn skip_inbound(&mut self, stream: StreamKey, first: StreamSeq, last: StreamSeq, acked: StreamSeq, fx: &mut Effects<E>) -> Result<(), &'static str> {
+        if stream.dst_dc != self.dc || stream.dst_group != self.group {
+            return Err("stream into another group");
+        }
+        if first.0 == 0 || last < first {
+            return Err("empty skip");
+        }
+        let applied = self.outbox.streams.inbound.get(&stream).map_or(0, |s| s.applied.0);
+        if first.0 > applied.saturating_add(1) {
+            return Err("delivery out of order");
+        }
+        self.consumed(stream, acked, applied, last.0, Vec::new(), fx);
+        Ok(())
     }
 
     /// `StreamEpoch::Rebase`: inbound `stream` takes source epoch `epoch`.

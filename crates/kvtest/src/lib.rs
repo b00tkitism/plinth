@@ -265,6 +265,10 @@ impl<M: KvMode> ItemCodec for KvOf<M> {
                 put_u8(out, 1);
                 put_u64(out, *amount);
             }
+            KvItem::Stamp { value } => {
+                put_u8(out, 2);
+                put_u64(out, *value);
+            }
         }
     }
 
@@ -272,6 +276,7 @@ impl<M: KvMode> ItemCodec for KvOf<M> {
         Ok(match d.u8()? {
             0 => KvItem::Credit { from: get_key_at(d)?, amount: d.u64()? },
             1 => KvItem::Refund { amount: d.u64()? },
+            2 => KvItem::Stamp { value: d.u64()? },
             _ => return Err(DecodeError::Invalid("KvItem tag")),
         })
     }

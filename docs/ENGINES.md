@@ -153,7 +153,27 @@ the node can judge it by the applied mark.
 proposed: `Duplicate`, `Gap`, `NotHere`, `Later` (still loading) or a command.
 `deliver_cmd` may fold consecutive entries of one stream into one command when
 they need nothing from the state; kvtest declines and sends every entry
-through `prepare_delivery`.
+through `prepare_delivery`. The node never hands it an entry across a
+skipped sequence (below), but checking the sequence yourself costs nothing.
+
+**Merged sends.** `Item::merge_key` (default `None`) marks items of which
+only the newest counts: a notice whose newer one replaces the older one's
+whole effect. When the source leader builds a frame, of the entries for the
+same key with the same `Some(merge_key)` only the newest carries its item;
+the older ones go as skipped sequences, which the destination consumes with
+`StreamEpoch::Skip` without calling the engine. So:
+
+- Return a key only for items that a newer one with the same key fully
+  replaces, including when the newer one bounces and arrives later (it is
+  held and requeued like any entry).
+- Expect every one of them anyway: a merge is not replicated, and a frame
+  sent again after a timeout or a leader change may carry them all.
+- An entry marked `unblocks` is never skipped.
+- Keep it O(1) and allocation-free: it runs for every entry of every frame.
+  A frame with no keyed entry costs one `None` per entry and nothing else.
+
+kvtest's `KvItem::Stamp` (set an existing key's value) has one merge key for
+all stamps.
 
 ## Snapshot side parts
 

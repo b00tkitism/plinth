@@ -264,6 +264,24 @@ pub enum StreamEpoch {
         /// The group it was restored as.
         to: GroupId,
     },
+    // CONTRACT: added (merged sends; sub-tag 4).
+    /// Destination: sequences `first..=last` of inbound `stream` were
+    /// merged away at the source (`Item::merge_key`: a newer entry of
+    /// their frame replaced each): consumed with no item and no engine
+    /// call, never bounced. Like a delivery, refused unless `first` is at
+    /// most the applied mark plus one; sequences at or below the mark are
+    /// left as they are. Bounced entries up to `acked` go, as with a
+    /// delivery (`Deliveries::acked`).
+    Skip {
+        /// The stream.
+        stream: StreamKey,
+        /// First sequence skipped.
+        first: StreamSeq,
+        /// Last sequence skipped.
+        last: StreamSeq,
+        /// The source's recorded mark when the frame came.
+        acked: StreamSeq,
+    },
 }
 
 // CONTRACT: replaces `WarmCut` (RAM model).

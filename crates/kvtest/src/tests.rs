@@ -193,6 +193,79 @@ fn deliveries_skip_duplicates_and_refuse_gaps() {
     assert_eq!(h.one(wrong).0, KvReply::Err(CoreError::Invalid("stream into another group".into())));
 }
 
+/// A stamp of `value` to key `to`, entry `seq` of the inbound stream.
+fn stamp(seq: u64, to: u64, value: u64) -> KvCmd {
+    D { item: KvItem::Stamp { value }, ..d(seq, to, 0) }.cmd()
+}
+
+fn skip(first: u64, last: u64, acked: u64) -> KvCmd {
+    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: inbound(), first: StreamSeq(first), last: StreamSeq(last), acked: StreamSeq(acked) }))
+}
+
+/// Only stamps have a merge key, all the same one; a stamp sets an
+/// existing key's value (its version and balance stay) and a missing
+/// key drops it.
+#[test]
+fn a_stamp_sets_an_existing_keys_value_and_merges() {
+    use plinth_core::engine::Item;
+    assert_eq!(KvItem::Stamp { value: 1 }.merge_key(), Some(0));
+    assert_eq!(KvItem::Stamp { value: 2 }.merge_key(), Some(0));
+    assert_eq!(KvItem::Refund { amount: 1 }.merge_key(), None);
+    assert_eq!(KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 1 }.merge_key(), None);
+    let mut h = H::new();
+    h.put(2, 1, None);
+    let (r, fx) = h.one(stamp(1, 2, 9));
+    assert_eq!(r, KvReply::Done { version: 1 });
+    assert!(fx.outbox.is_empty());
+    assert_eq!(h.get(2), value(1, 9, INITIAL_BALANCE));
+    let (r, fx) = h.one(stamp(2, 3, 9));
+    assert_eq!((r, fx.outbox.len()), (KvReply::Done { version: 0 }, 0), "a missing key drops it, nothing goes back");
+    assert_eq!((h.get(3), applied(&h)), (value(0, 0, 0), 2));
+}
+
+/// A skip consumes its sequences with no item and no engine call: the
+/// mark moves to its last, the leader hears of it (`applied`), a blocked
+/// key stays blocked and nothing bounces; the next entry applies after
+/// it. One past the mark plus one is refused; one at or below the mark
+/// changes nothing; an empty one or one into another group is refused.
+/// The bounces the source recorded (up to `acked`) go, as for a delivery.
+#[test]
+fn a_skip_consumes_its_sequences_without_the_engine() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    // Entry 1 bounces and blocks key 3.
+    h.one(D { unresolved: true, ..d(1, 3, 1) }.cmd());
+    let (r, fx) = h.one(skip(2, 4, 0));
+    assert_eq!(r, KvReply::Done { version: 0 });
+    assert_eq!(fx.applied, vec![(inbound(), StreamSeq(4))]);
+    let s = &h.s.sh.outbox.streams.inbound[&inbound()];
+    assert_eq!((s.applied, s.bounced.len()), (StreamSeq(4), 1), "nothing bounced");
+    assert!(s.blocked.contains(&key(3)), "a blocked key stays blocked");
+    assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE), "no engine call");
+    h.one(stamp(5, 2, 7));
+    assert_eq!((applied(&h), h.get(2)), (5, value(1, 7, INITIAL_BALANCE)));
+    let gap = KvReply::Err(CoreError::Invalid("delivery out of order".into()));
+    assert_eq!(h.one(skip(7, 7, 0)).0, gap);
+    let (r, fx) = h.one(skip(3, 5, 0));
+    assert_eq!((r, applied(&h)), (KvReply::Done { version: 0 }, 5), "at or below the mark: nothing");
+    assert!(fx.applied.is_empty());
+    // Partly below: the rest is consumed.
+    h.one(skip(5, 6, 0));
+    assert_eq!(applied(&h), 6);
+    assert_eq!(h.one(skip(8, 7, 0)).0, KvReply::Err(CoreError::Invalid("empty skip".into())));
+    assert_eq!(h.one(skip(0, 7, 0)).0, KvReply::Err(CoreError::Invalid("empty skip".into())));
+    let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: StreamKey { dst_group: OTHER, ..inbound() }, first: StreamSeq(7), last: StreamSeq(7), acked: StreamSeq(0) }));
+    assert_eq!(h.one(wrong).0, KvReply::Err(CoreError::Invalid("stream into another group".into())));
+    assert_eq!(applied(&h), 6);
+    // The source recorded the bounce of entry 1: it goes.
+    h.one(skip(7, 7, 1));
+    assert!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.is_empty());
+    // A skip that opens a stream (its first sequence 1) makes it.
+    let fresh = StreamKey { src_group: GroupId(5), ..inbound() };
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: fresh, first: StreamSeq(1), last: StreamSeq(2), acked: StreamSeq(0) })));
+    assert_eq!(h.s.inbound_applied(fresh), StreamSeq(2));
+}
+
 fn rebase(epoch: u64, base: Option<u64>) -> KvCmd {
     KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: inbound(), epoch, base: base.map(StreamSeq) }))
 }
@@ -400,6 +473,8 @@ fn encodings_round_trip() {
     round(KvCmd::Debit { from: key(1), to, group: Some(G), amount: 4 });
     round(credit(1, 2, 3));
     round(D { item: KvItem::Refund { amount: 1 }, unresolved: true, unblocks: true, ..d(1, 2, 3) }.cmd());
+    round(D { item: KvItem::Stamp { value: 5 }, ..d(1, 2, 3) }.cmd());
+    round(skip(2, 4, 1));
     round(KvCmd::Ack(DeliveryAck { stream: inbound(), applied: StreamSeq(1), epoch: 0, bounced: Vec::new(), moved: Vec::new() }));
     round(KvCmd::Merge(merge()));
     round(KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::Key(key(1)), epoch: 1 })));
@@ -417,7 +492,7 @@ fn units_and_items_encode_as_the_shell_stores_them() {
     u.encode(&mut out);
     assert_eq!(KvUnit::decode(&mut Dec::new(&out)).unwrap(), u);
     assert!(KvUnit::created().is_blank() && !u.is_blank());
-    for item in [KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 2 }, KvItem::Refund { amount: 3 }] {
+    for item in [KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 2 }, KvItem::Refund { amount: 3 }, KvItem::Stamp { value: 4 }] {
         let mut out = Vec::new();
         <Kv as ItemCodec>::put(&item, &mut out);
         assert!(out.len() >= <Kv as ItemCodec>::MIN_BYTES);

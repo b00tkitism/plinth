@@ -16,7 +16,8 @@ use plinth_core::cmd::{DeliveryAck, LogCmd};
 use plinth_core::peer::MovedUnit;
 use plinth_core::engine::{Engine, Item, StreamEntry};
 use crate::NodeEngine;
-use plinth_core::{FastMap, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_core::cmd::{CoreCmd, StreamEpoch};
+use plinth_core::{FastMap, Key, Mono, NodeId, StreamKey, StreamSeq};
 use plinth_state::store::BKey;
 use plinth_state::{FileRead, OutboxNext};
 use std::collections::hash_map::Entry;
@@ -253,6 +254,9 @@ pub struct Outbox<I> {
     /// Body bytes kept in every stream's `tail` (at most
     /// `SPILL_TAIL_BYTES_MAX`).
     tail_bytes: usize,
+    /// Scratch of `merge`: the newest sequence per (key, merge key) in
+    /// the frame. Empty between calls; its room is kept.
+    newest: FastMap<(Key, u64), u64>,
 }
 
 /// Send `s` again from its acknowledged mark: entries after it may be
@@ -299,7 +303,46 @@ impl<I: Item> Default for Outbox<I> {
 impl<I: Item> Outbox<I> {
     /// No streams.
     pub fn new() -> Self {
-        Self { streams: FastMap::default(), ready: VecDeque::new(), checks: Checks::new(), reads: Vec::new(), due: Vec::new(), tail_bytes: 0 }
+        Self {
+            streams: FastMap::default(),
+            ready: VecDeque::new(),
+            checks: Checks::new(),
+            reads: Vec::new(),
+            due: Vec::new(),
+            tail_bytes: 0,
+            newest: FastMap::default(),
+        }
+    }
+
+    /// Merge the frame `entries` before it goes out (`Item::merge_key`):
+    /// of the entries for one key with the same merge key, only the
+    /// newest stays; the older ones leave the frame and their sequences
+    /// are returned (ascending), to go as `Deliveries::skipped`. An entry
+    /// marked `unblocks` always stays: the destination's block of its key
+    /// ends only on it. Nothing is replicated: the state keeps every
+    /// entry, so a frame sent again (a timeout, a new leader) is merged
+    /// again or not at all. O(entries), no allocation unless something
+    /// is skipped; a frame with no keyed entry is one pass of `None`s.
+    pub fn merge(&mut self, entries: &mut Vec<StreamEntry<I>>) -> Vec<StreamSeq> {
+        if !entries.iter().any(|e| e.item.merge_key().is_some()) {
+            return Vec::new();
+        }
+        let newest = &mut self.newest;
+        for e in entries.iter() {
+            if let Some(k) = e.item.merge_key() {
+                newest.insert((e.key, k), e.seq.0);
+            }
+        }
+        let mut skipped = Vec::new();
+        entries.retain(|e| {
+            let older = !e.unblocks && e.item.merge_key().is_some_and(|k| newest.get(&(e.key, k)).is_some_and(|n| *n != e.seq.0));
+            if older {
+                skipped.push(e.seq);
+            }
+            !older
+        });
+        newest.clear();
+        skipped
     }
 
     /// Track `stream` (new outbox entries, or every pending stream when the
@@ -341,7 +384,8 @@ impl<I: Item> Outbox<I> {
         // Per item about its own size (hash table overhead not counted).
         let stream = std::mem::size_of::<StreamKey>() + std::mem::size_of::<OutStream<I>>();
         let key = std::mem::size_of::<StreamKey>();
-        self.streams.len() * stream + self.ready.len() * key + self.checks.len() * (key + 8) + self.tail_bytes
+        let newest = self.newest.capacity() * std::mem::size_of::<((Key, u64), u64)>();
+        self.streams.len() * stream + self.ready.len() * key + self.checks.len() * (key + 8) + self.tail_bytes + newest
     }
 
     /// True if some stream may have something to send.
@@ -810,8 +854,14 @@ pub struct InStream<I> {
     from: NodeId,
     /// Highest sequence proposed (0 = none beyond applied).
     pub proposed: u64,
-    /// Received, not yet proposed, consecutive after `proposed`/applied.
+    /// Received, not yet proposed, consecutive after `proposed`/applied
+    /// together with `skips`.
     pub queue: VecDeque<StreamEntry<I>>,
+    /// Received skipped sequences (`Deliveries::skipped`), not yet
+    /// proposed, ascending: each is proposed as a `StreamEpoch::Skip`
+    /// when it is next, consecutive ones together. Empty (no room held)
+    /// while the source merges nothing.
+    pub skips: VecDeque<u64>,
     /// A delivery of this stream waits for a disk read.
     reading: bool,
     /// Marks last acknowledged.
@@ -948,13 +998,15 @@ impl<I: Item> Inbound<I> {
             + self
                 .streams
                 .iter()
-                .map(|(_, s)| s.queue.capacity() * per_entry + s.queue.iter().map(|e| e.item.queue_bytes()).sum::<usize>())
+                .map(|(_, s)| s.queue.capacity() * per_entry + s.skips.capacity() * 8 + s.queue.iter().map(|e| e.item.queue_bytes()).sum::<usize>())
                 .sum::<usize>()
     }
 
     /// A `Deliveries` frame arrived from `from`; `acked` is the source's
     /// recorded acknowledgement mark, `epoch` and `bases` its epoch and the
-    /// bases of the epochs we have not acknowledged. A frame of an epoch
+    /// bases of the epochs we have not acknowledged, `skipped` the
+    /// sequences merged away at the source (consumed with no item, in
+    /// order with the entries). A frame of an epoch
     /// before the stream's is dropped (its entries may be from a lost
     /// window); one of a newer epoch is dropped too, and the stream
     /// rebases first (`InAction::Rebase`), then asks the source to resume.
@@ -966,6 +1018,7 @@ impl<I: Item> Inbound<I> {
         epoch: u64,
         bases: &[(u64, StreamSeq)],
         mut entries: Vec<StreamEntry<I>>,
+        skipped: Vec<StreamSeq>,
         from: NodeId,
         target: &T,
         acts: &mut Vec<InAction<T>>,
@@ -981,6 +1034,7 @@ impl<I: Item> Inbound<I> {
                     from,
                     proposed: 0,
                     queue: VecDeque::new(),
+                    skips: VecDeque::new(),
                     reading: false,
                     acked: 0,
                     src_acked: 0,
@@ -1010,7 +1064,7 @@ impl<I: Item> Inbound<I> {
                 // The queue and a read in flight hold entries of the old
                 // epoch: none may be proposed after the rebase.
                 s.rebasing = epoch;
-                s.queue.clear();
+                clear_queue(s);
                 s.stale_read |= s.reading;
                 s.counts.rebases = s.counts.rebases.saturating_add(1);
                 let base = rebase_to(bases, current, acked);
@@ -1026,37 +1080,40 @@ impl<I: Item> Inbound<I> {
             // acknowledged and then lost (a lost window): catch up to it,
             // then resume there. Old queued entries and reads go.
             s.raising = true;
-            s.queue.clear();
+            clear_queue(s);
             s.stale_read |= s.reading;
             s.counts.raises = s.counts.raises.saturating_add(1);
             acts.push(InAction::Raise { stream, applied: acked });
             return;
         }
         s.src_acked = s.src_acked.max(acked.0);
-        let held = s.queue.back().map_or(applied.max(s.proposed), |e| e.seq.0);
-        let room = INBOUND_QUEUE_MAX.saturating_sub(s.queue.len());
-        let mut expected = held + 1;
-        let (mut kept, mut duplicate, mut gap, mut stop) = (0, false, false, false);
-        // Keep, in place and in order, the entries that continue the queue.
-        entries.retain(|e| {
-            if stop {
-                return false;
+        let queued = s.queue.back().map(|e| e.seq.0).max(s.skips.back().copied());
+        let held = queued.unwrap_or(applied.max(s.proposed));
+        let room = INBOUND_QUEUE_MAX.saturating_sub(s.queue.len() + s.skips.len());
+        let mut take = Take { expected: held + 1, applied, room, kept: 0, duplicate: false, gap: false, stop: false };
+        if skipped.is_empty() {
+            // Keep, in place and in order, the entries that continue the queue.
+            entries.retain(|e| take.next(e.seq.0));
+        } else {
+            // Skipped sequences sit between the entries: each is taken in
+            // its place, so a gap or a full queue stops at the right one.
+            let mut skips = skipped.into_iter().peekable();
+            let queued_skips = &mut s.skips;
+            entries.retain(|e| {
+                while let Some(k) = skips.next_if(|k| *k < e.seq) {
+                    if take.next(k.0) {
+                        queued_skips.push_back(k.0);
+                    }
+                }
+                take.next(e.seq.0)
+            });
+            for k in skips {
+                if take.next(k.0) {
+                    s.skips.push_back(k.0);
+                }
             }
-            if e.seq.0 < expected {
-                duplicate |= e.seq.0 <= applied;
-                return false;
-            }
-            // A gap, or a full queue: the rest arrives again after the
-            // source's resend timeout.
-            gap = e.seq.0 > expected;
-            stop = gap || kept == room;
-            if stop {
-                return false;
-            }
-            kept += 1;
-            expected += 1;
-            true
-        });
+        }
+        let Take { expected, duplicate, gap, .. } = take;
         if gap {
             s.counts.resumes = s.counts.resumes.saturating_add(1);
             acts.push(InAction::Resume { to: from, stream, applied: StreamSeq(expected - 1) });
@@ -1100,6 +1157,34 @@ impl<I: Item> Inbound<I> {
             s.proposed = applied;
         }
         while !s.reading {
+            if let Some(&k) = s.skips.front() {
+                if k <= s.proposed {
+                    s.skips.pop_front();
+                    continue;
+                }
+                if k == s.proposed + 1 {
+                    if hold {
+                        if !s.held {
+                            s.held = true;
+                            held.push(stream);
+                        }
+                        break;
+                    }
+                    // Consecutive skips go as one command; it resolves
+                    // nothing, so it may follow an in-flight delivery
+                    // (apply checks the sequence).
+                    let mut last = k;
+                    s.skips.pop_front();
+                    while s.skips.front() == Some(&(last + 1)) {
+                        last += 1;
+                        s.skips.pop_front();
+                    }
+                    let skip = StreamEpoch::Skip { stream, first: StreamSeq(k), last: StreamSeq(last), acked: StreamSeq(s.src_acked) };
+                    s.proposed = last;
+                    acts.push(InAction::Propose { stream, seq: StreamSeq(last), cmd: T::Cmd::from(CoreCmd::StreamEpoch(skip)) });
+                    continue;
+                }
+            }
             let Some(head) = s.queue.front() else { break };
             if head.seq.0 <= s.proposed {
                 s.queue.pop_front();
@@ -1159,19 +1244,19 @@ impl<I: Item> Inbound<I> {
             }
             Prep::Gap => {
                 s.counts.resumes = s.counts.resumes.saturating_add(1);
-                s.queue.clear();
+                clear_queue(s);
                 acts.push(InAction::Resume { to, stream, applied: StreamSeq(applied) });
                 false
             }
             Prep::NotHere => {
                 s.counts.not_here = s.counts.not_here.saturating_add(1);
-                s.queue.clear();
+                clear_queue(s);
                 acts.push(InAction::NotHere { to, stream });
                 false
             }
             Prep::Later => {
                 s.counts.paused = s.counts.paused.saturating_add(1);
-                s.queue.clear();
+                clear_queue(s);
                 s.proposed = applied;
                 acts.push(InAction::Paused { to, stream, ms: LATER_PAUSE_MS });
                 false
@@ -1213,6 +1298,11 @@ impl<I: Item> Inbound<I> {
     fn propose_run<T: DeliveryTarget<Item = I>>(s: &mut InStream<I>, stream: StreamKey, cmd: T::Cmd, acts: &mut Vec<InAction<T>>) {
         let mut run = Some(cmd);
         while let Some(e) = s.queue.pop_front() {
+            // A skipped sequence before it: the run ends there.
+            if s.skips.front().is_some_and(|k| *k < e.seq.0) {
+                s.queue.push_front(e);
+                break;
+            }
             if let Err(back) = T::deliver_cmd(stream, e, StreamSeq(s.src_acked), &mut run) {
                 s.queue.push_front(back);
                 break;
@@ -1261,7 +1351,7 @@ impl<I: Item> Inbound<I> {
         if wanted == 0 || epoch < wanted {
             return None;
         }
-        s.queue.clear();
+        clear_queue(s);
         s.proposed = applied.0;
         settled(s, applied.0);
         Some(s.from)
@@ -1277,7 +1367,7 @@ impl<I: Item> Inbound<I> {
         if !std::mem::take(&mut s.raising) {
             return None;
         }
-        s.queue.clear();
+        clear_queue(s);
         s.proposed = applied.0;
         settled(s, applied.0);
         Some(s.from)
@@ -1324,7 +1414,7 @@ impl<I: Item> Inbound<I> {
         let s = self.get_mut(stream)?;
         s.reading = false;
         s.stale_read = false;
-        s.queue.clear();
+        clear_queue(s);
         s.proposed = applied.0;
         s.counts.resumes = s.counts.resumes.saturating_add(1);
         Some((s.from, applied))
@@ -1342,7 +1432,7 @@ impl<I: Item> Inbound<I> {
             return false;
         }
         s.counts.refused = s.counts.refused.saturating_add(1);
-        s.queue.clear();
+        clear_queue(s);
         s.proposed = applied.0;
         if !s.resume_due {
             s.resume_due = true;
@@ -1372,7 +1462,7 @@ impl<I: Item> Inbound<I> {
                 break;
             };
             seen += 1;
-            if !(s.queue.is_empty() && !s.reading && !s.held && !s.resume_due && s.rebasing == 0 && !s.raising && s.proposed <= s.acked) {
+            if !(s.queue.is_empty() && s.skips.is_empty() && !s.reading && !s.held && !s.resume_due && s.rebasing == 0 && !s.raising && s.proposed <= s.acked) {
                 self.sweep += 1;
                 continue;
             }
@@ -1402,6 +1492,50 @@ fn rebase_to(bases: &[(u64, StreamSeq)], current: u64, acked: StreamSeq) -> Opti
         return Some(acked);
     }
     bases.iter().find(|(e, _)| *e > current).map(|(_, b)| *b)
+}
+
+/// Drop what stream `s` holds unproposed: entries and skipped sequences.
+fn clear_queue<I>(s: &mut InStream<I>) {
+    s.queue.clear();
+    s.skips.clear();
+}
+
+/// Which sequences of a frame continue a stream's queue (`on_deliveries`):
+/// each must be the next expected; one below is a duplicate, one above
+/// a gap, and the queue takes at most `room`. After a gap or a full
+/// queue nothing more is taken.
+struct Take {
+    expected: u64,
+    applied: u64,
+    room: usize,
+    kept: usize,
+    duplicate: bool,
+    gap: bool,
+    stop: bool,
+}
+
+impl Take {
+    /// Whether sequence `seq` is taken.
+    #[inline]
+    fn next(&mut self, seq: u64) -> bool {
+        if self.stop {
+            return false;
+        }
+        if seq < self.expected {
+            self.duplicate |= seq <= self.applied;
+            return false;
+        }
+        // A gap, or a full queue: the rest arrives again after the
+        // source's resend timeout.
+        self.gap = seq > self.expected;
+        self.stop = self.gap || self.kept == self.room;
+        if self.stop {
+            return false;
+        }
+        self.kept += 1;
+        self.expected += 1;
+        true
+    }
 }
 
 fn settled<I>(s: &mut InStream<I>, applied: u64) {
@@ -2074,7 +2208,7 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(5);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], (3..=5).map(credit).collect(), NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], (3..=5).map(credit).collect(), Vec::new(), NodeId(7), &d, &mut acts);
         assert!(proposed(&acts).is_empty());
         assert!(matches!(acts[0], InAction::Ack { applied: StreamSeq(5), to: NodeId(7), .. }));
     }
@@ -2084,7 +2218,7 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(2);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(5)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(5)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[0], InAction::Resume { applied: StreamSeq(2), .. }));
     }
 
@@ -2094,7 +2228,7 @@ mod tests {
         let d = Dst::new(0);
         d.script.borrow_mut().push(Prep::Gap);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1), credit(2)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1), credit(2)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(proposed(&acts).is_empty());
         assert!(matches!(acts[0], InAction::Resume { applied: StreamSeq(0), .. }));
     }
@@ -2105,7 +2239,7 @@ mod tests {
         let d = Dst::new(0);
         d.script.borrow_mut().push(Prep::NotHere);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[0], InAction::NotHere { to: NodeId(7), .. }));
     }
 
@@ -2115,7 +2249,7 @@ mod tests {
         let d = Dst::new(0);
         d.script.borrow_mut().push(Prep::Later);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1), credit(2)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1), credit(2)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Paused { to: NodeId(7), ms: LATER_PAUSE_MS, .. }]));
         assert!(i.get(SK).is_some_and(|s| s.queue.is_empty()));
     }
@@ -2126,7 +2260,7 @@ mod tests {
         let d = Dst::new(0);
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(i.read_failed(SK, StreamSeq(0)), Some((NodeId(7), StreamSeq(0))));
     }
 
@@ -2152,12 +2286,12 @@ mod tests {
         *d.epoch.borrow_mut() = 2;
         let mut acts = Vec::new();
         let bases = [(2, StreamSeq(9)), (4, StreamSeq(3)), (6, StreamSeq(4))];
-        i.on_deliveries(SK, StreamSeq(0), 6, &bases, vec![credit(4)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 6, &bases, vec![credit(4)], Vec::new(), NodeId(8), &d, &mut acts);
         assert_eq!((rebases(&acts), proposed(&acts)), (vec![(6, Some(3))], vec![]), "the first base after epoch 2");
         // While it is in flight: the same epoch waits, an older one is stale.
         acts.clear();
-        i.on_deliveries(SK, StreamSeq(0), 6, &bases, vec![credit(4)], NodeId(8), &d, &mut acts);
-        i.on_deliveries(SK, StreamSeq(0), 2, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 6, &bases, vec![credit(4)], Vec::new(), NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 2, &[], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(acts.is_empty());
         assert_eq!(i.source(SK), Some(NodeId(8)), "a stale frame does not move the source");
         // Kept while the rebase is in flight.
@@ -2165,7 +2299,7 @@ mod tests {
         assert_eq!(i.source(SK), Some(NodeId(8)));
         // Dropped (the epoch did not change): nothing; the next frame asks again.
         assert_eq!(i.rebased(SK, 2, StreamSeq(5)), None);
-        i.on_deliveries(SK, StreamSeq(0), 6, &bases[..1], vec![credit(4)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 6, &bases[..1], vec![credit(4)], Vec::new(), NodeId(8), &d, &mut acts);
         assert_eq!(rebases(&acts), vec![(6, None)], "no base after epoch 2: none");
         // Applied: resume from the (lowered) mark; the queue starts there.
         *d.epoch.borrow_mut() = 6;
@@ -2173,7 +2307,7 @@ mod tests {
         assert_eq!(i.rebased(SK, 6, StreamSeq(3)), Some(NodeId(8)));
         assert_eq!(i.rebased(SK, 6, StreamSeq(3)), None, "settled once");
         acts.clear();
-        i.on_deliveries(SK, StreamSeq(0), 6, &[], vec![credit(4), credit(5)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 6, &[], vec![credit(4), credit(5)], Vec::new(), NodeId(8), &d, &mut acts);
         assert_eq!(proposed(&acts), vec![4], "renumbered entries from the mark");
         // A stream not known: nothing to settle.
         assert_eq!(i.rebased(StreamKey { src_group: GroupId(42), ..SK }, 6, StreamSeq(0)), None);
@@ -2197,7 +2331,7 @@ mod tests {
         let d = Dst::new(9);
         *d.epoch.borrow_mut() = 1;
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(6), 5, &[], vec![credit(7)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(6), 5, &[], vec![credit(7)], Vec::new(), NodeId(8), &d, &mut acts);
         assert_eq!((rebases(&acts), proposed(&acts)), (vec![(5, Some(6))], vec![]));
     }
 
@@ -2209,14 +2343,14 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(7);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 2, &[(2, StreamSeq(7))], vec![credit(5)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 2, &[(2, StreamSeq(7))], vec![credit(5)], Vec::new(), NodeId(8), &d, &mut acts);
         assert_eq!(rebases(&acts), vec![(2, Some(7))]);
         *d.epoch.borrow_mut() = 2;
         assert_eq!(i.rebased(SK, 2, StreamSeq(7)), Some(NodeId(8)));
         i.forget_idle();
         assert_eq!(i.source(SK), None, "acked at its mark: idle");
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(9), 2, &[], vec![credit(10)], NodeId(8), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(9), 2, &[], vec![credit(10)], Vec::new(), NodeId(8), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Raise { applied: StreamSeq(9), .. }]));
         *d.applied.borrow_mut() = 9;
         assert_eq!(i.raised(SK, StreamSeq(9)), Some(NodeId(8)));
@@ -2232,17 +2366,17 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(0);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Raise { applied: StreamSeq(5), .. }]));
         // In flight: frames wait, and the stream is kept.
         acts.clear();
-        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
         i.forget_idle();
         assert!(acts.is_empty() && i.source(SK) == Some(NodeId(7)));
         *d.applied.borrow_mut() = 5;
         assert_eq!(i.raised(SK, StreamSeq(5)), Some(NodeId(7)));
         assert_eq!(i.raised(SK, StreamSeq(5)), None, "settled once");
-        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(5), 0, &[], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(proposed(&acts), vec![6]);
         // A stream not known: nothing to settle.
         assert_eq!(i.raised(StreamKey { src_group: GroupId(42), ..SK }, StreamSeq(0)), None);
@@ -2256,9 +2390,9 @@ mod tests {
         let d = Dst::new(0);
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Read { .. }]));
-        i.on_deliveries(SK, StreamSeq(0), 3, &[(3, StreamSeq(0))], vec![credit(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 3, &[(3, StreamSeq(0))], vec![credit(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(rebases(&acts), vec![(3, Some(0))]);
         *d.epoch.borrow_mut() = 3;
         assert_eq!(i.rebased(SK, 3, StreamSeq(0)), Some(NodeId(7)));
@@ -2268,13 +2402,13 @@ mod tests {
         i.resolved(SK, StreamSeq(1), Prep::Command(cmd.clone()), &d, &mut acts);
         assert!(proposed(&acts).is_empty());
         // The stream goes on: a new entry of the epoch is proposed.
-        i.on_deliveries(SK, StreamSeq(0), 3, &[], vec![credit(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 3, &[], vec![credit(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(proposed(&acts), vec![1]);
         // A read failure clears the mark too.
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 2));
         let mut j = Inbound::new();
-        j.on_deliveries(SK, StreamSeq(0), 3, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
-        j.on_deliveries(SK, StreamSeq(0), 5, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        j.on_deliveries(SK, StreamSeq(0), 3, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
+        j.on_deliveries(SK, StreamSeq(0), 5, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(j.read_failed(SK, StreamSeq(0)).is_some());
         *d.epoch.borrow_mut() = 5;
         j.rebased(SK, 5, StreamSeq(0));
@@ -2292,9 +2426,9 @@ mod tests {
         let d = Dst::new(0);
         d.script.borrow_mut().push(Prep::Load(plinth_state::store::bkey(key(9)), refund(1)));
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Load { .. }]));
-        i.on_deliveries(SK, StreamSeq(0), 3, &[(3, StreamSeq(0))], vec![credit(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 3, &[(3, StreamSeq(0))], vec![credit(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(rebases(&acts), vec![(3, Some(0))]);
         *d.epoch.borrow_mut() = 3;
         assert_eq!(i.rebased(SK, 3, StreamSeq(0)), Some(NodeId(7)));
@@ -2302,7 +2436,7 @@ mod tests {
         acts.clear();
         // An entry of the new epoch needs a read; its result is proposed.
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
-        i.on_deliveries(SK, StreamSeq(0), 3, &[], vec![refund(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 3, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Read { .. }]));
         acts.clear();
         let cmd = KvCmd::Deliver { stream: SK, seq: StreamSeq(1), key: key(9), item: KvItem::Refund { amount: 1 }, unblocks: false, acked: StreamSeq(0), unresolved: false };
@@ -2315,7 +2449,7 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(0);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], (1..=3).map(credit).collect(), NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], (1..=3).map(credit).collect(), Vec::new(), NodeId(7), &d, &mut acts);
         assert!(!i.settled(SK, StreamSeq(1), StreamSeq(1)));
         assert!(i.settled(SK, StreamSeq(2), StreamSeq(1)));
         // Twice before the tick: one `Resume`, at the tick, not at once.
@@ -2336,7 +2470,7 @@ mod tests {
         // An edit at 1 blocks everything behind it in the queue.
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 0));
         let entries: Vec<_> = std::iter::once(refund(1)).chain((2..=3_000).map(credit)).collect();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], entries, NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], entries, Vec::new(), NodeId(7), &d, &mut acts);
         assert!(i.get(SK).map_or(0, |s| s.queue.len()) <= INBOUND_QUEUE_MAX);
     }
 
@@ -2401,14 +2535,14 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(0);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1)], NodeId(7), &d, &mut acts);
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(2)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1)], Vec::new(), NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(2)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(i.streams.len(), 1);
         // Forgotten, then heard from again: listed again, once.
         i.on_applied(SK, StreamSeq(2), &Dst::new(2), &mut acts);
         i.forget_idle();
         assert!(i.streams.is_empty() && i.index.is_empty());
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(3)], NodeId(7), &Dst::new(2), &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(3)], Vec::new(), NodeId(7), &Dst::new(2), &mut acts);
         assert_eq!(i.streams.len(), 1);
         assert_eq!(i.index.get(&SK), Some(&0));
     }
@@ -2426,7 +2560,7 @@ mod tests {
         let mut i = Inbound::new();
         let d = Dst::new(0);
         let mut acts = Vec::new();
-        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1)], NodeId(7), &d, &mut acts);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert_eq!(i.source(SK), Some(NodeId(7)));
         i.forget_idle();
         assert_eq!(i.source(SK), Some(NodeId(7)), "proposed but not acknowledged: kept");
@@ -2439,5 +2573,227 @@ mod tests {
         // A stream not heard from: nothing to acknowledge.
         i.on_applied(SK, StreamSeq(2), &Dst::new(2), &mut acts);
         assert_eq!(acts.len(), 1);
+    }
+
+    // ----- merged sends (`Item::merge_key`) ---------------------------------
+
+    fn stamp(seq: u64, k: u64) -> DeliveryEntry {
+        DeliveryEntry { seq: StreamSeq(seq), key: key(k), item: KvItem::Stamp { value: seq }, unblocks: false }
+    }
+
+    fn frame_seqs(entries: &[DeliveryEntry]) -> Vec<u64> {
+        entries.iter().map(|e| e.seq.0).collect()
+    }
+
+    /// Of the keyed entries for one key, only the newest stays in the
+    /// frame; the older ones come back as skipped sequences, ascending.
+    /// Unkeyed entries and other keys are left alone, and the scratch map
+    /// is empty after each call.
+    #[test]
+    fn a_frame_keeps_only_the_newest_keyed_entry_per_key() {
+        let mut o: Outbox<KvItem> = Outbox::new();
+        let mut entries = vec![stamp(1, 9), credit(2), stamp(3, 9), stamp(4, 8), stamp(5, 9), refund(6)];
+        let skipped = o.merge(&mut entries);
+        assert_eq!(skipped, vec![StreamSeq(1), StreamSeq(3)]);
+        assert_eq!(frame_seqs(&entries), vec![2, 4, 5, 6]);
+        assert!(o.newest.is_empty());
+        // Once more on a frame with one stamp per key: nothing to skip.
+        let mut again = vec![stamp(7, 9), stamp(8, 8)];
+        assert!(o.merge(&mut again).is_empty());
+        assert_eq!(frame_seqs(&again), vec![7, 8]);
+    }
+
+    /// A frame with no keyed entry is untouched and allocates nothing.
+    #[test]
+    fn a_frame_without_keyed_entries_is_left_as_it_is() {
+        let mut o: Outbox<KvItem> = Outbox::new();
+        let mut entries: Vec<DeliveryEntry> = (1..=4).map(credit).collect();
+        let want = entries.clone();
+        let skipped = o.merge(&mut entries);
+        assert_eq!((skipped.capacity(), entries), (0, want));
+        assert_eq!(o.newest.capacity(), 0, "the scratch map was never used");
+    }
+
+    /// An entry marked `unblocks` is never skipped (its key's block ends
+    /// only on it), though a newer one still replaces the others.
+    #[test]
+    fn an_unblocking_entry_is_never_skipped() {
+        let mut o: Outbox<KvItem> = Outbox::new();
+        let mut entries = vec![DeliveryEntry { unblocks: true, ..stamp(1, 9) }, stamp(2, 9), stamp(3, 9)];
+        assert_eq!(o.merge(&mut entries), vec![StreamSeq(2)]);
+        assert_eq!(frame_seqs(&entries), vec![1, 3]);
+    }
+
+    /// The skip commands proposed, as (first, last).
+    fn skips(acts: &[InAction<Dst>]) -> Vec<(u64, u64)> {
+        acts.iter()
+            .filter_map(|a| match a {
+                InAction::Propose { cmd: KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { first, last, .. })), .. } => Some((first.0, last.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Skipped sequences are proposed in their place among the entries,
+    /// consecutive ones as one skip with the source's mark; a skip may
+    /// follow an in-flight delivery (it resolves nothing), while an entry
+    /// behind an in-flight skip goes only if the engine lets it follow
+    /// (`deliver_cmd`; kv lets none).
+    #[test]
+    fn skipped_sequences_are_proposed_in_their_place() {
+        let mut i = Inbound::new();
+        let mut acts = Vec::new();
+        let skipped = vec![StreamSeq(1), StreamSeq(3), StreamSeq(4)];
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(2), credit(5)], skipped, NodeId(7), &Dst::new(0), &mut acts);
+        assert_eq!((proposed(&acts), skips(&acts)), (vec![1], vec![(1, 1)]));
+        assert!(matches!(&acts[0], InAction::Propose { seq: StreamSeq(1), cmd: KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { acked: StreamSeq(0), .. })), .. }));
+        // The skip applied: entry 2, then the skip of 3 and 4 behind it.
+        let mut acts = Vec::new();
+        i.on_applied(SK, StreamSeq(1), &Dst::new(1), &mut acts);
+        assert!(matches!(acts[0], InAction::Ack { applied: StreamSeq(1), .. }));
+        assert_eq!((proposed(&acts), skips(&acts)), (vec![2, 4], vec![(3, 4)]));
+        // Applied up to 4: entry 5 goes.
+        let mut acts = Vec::new();
+        i.on_applied(SK, StreamSeq(4), &Dst::new(4), &mut acts);
+        assert_eq!(proposed(&acts), vec![5]);
+    }
+
+    /// A frame of skipped sequences only: one skip; a later frame's
+    /// entries go after it.
+    #[test]
+    fn a_frame_of_skips_only_is_one_skip() {
+        let mut i = Inbound::new();
+        let d = Dst::new(2);
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(2), 0, &[], Vec::new(), vec![StreamSeq(3), StreamSeq(4)], NodeId(7), &d, &mut acts);
+        assert_eq!(skips(&acts), vec![(3, 4)]);
+        assert!(matches!(&acts[0], InAction::Propose { cmd: KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { acked: StreamSeq(2), .. })), .. }));
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(2), 0, &[], vec![credit(5)], Vec::new(), NodeId(7), &Dst::new(4), &mut acts);
+        assert_eq!(proposed(&acts), vec![5]);
+    }
+
+    /// Skipped sequences at or below the mark are duplicates (acknowledged
+    /// again); one past the next expected is a gap (resume), and what
+    /// follows it is not taken.
+    #[test]
+    fn skipped_duplicates_are_acked_and_gaps_resumed() {
+        let mut i = Inbound::new();
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], Vec::new(), vec![StreamSeq(3), StreamSeq(4)], NodeId(7), &Dst::new(5), &mut acts);
+        assert!(proposed(&acts).is_empty());
+        assert!(matches!(acts[0], InAction::Ack { applied: StreamSeq(5), .. }));
+        let mut j = Inbound::new();
+        let mut acts = Vec::new();
+        j.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(4)], vec![StreamSeq(2)], NodeId(7), &Dst::new(0), &mut acts);
+        assert!(matches!(acts[..], [InAction::Resume { applied: StreamSeq(0), .. }]), "a gap at the skip: nothing taken");
+        assert!(j.get(SK).is_some_and(|s| s.queue.is_empty() && s.skips.is_empty()));
+    }
+
+    /// Under hold a skip waits like an entry; `release` proposes it.
+    #[test]
+    fn a_skip_waits_under_hold() {
+        let mut i = Inbound::new();
+        let d = Dst::new(0);
+        let mut acts = Vec::new();
+        i.set_hold(true);
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], Vec::new(), vec![StreamSeq(1)], NodeId(7), &d, &mut acts);
+        assert!(proposed(&acts).is_empty());
+        assert_eq!(i.held, vec![SK]);
+        i.forget_idle();
+        assert!(i.get(SK).is_some(), "a held skip keeps its stream");
+        i.set_hold(false);
+        i.release(&d, &mut acts);
+        assert_eq!(skips(&acts), vec![(1, 1)]);
+    }
+
+    /// A skip or delivery that did not apply restarts the stream: queued
+    /// entries and skips both go.
+    #[test]
+    fn a_failed_proposal_drops_the_queued_skips() {
+        let mut i = Inbound::new();
+        let d = Dst::new(0);
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1), credit(3)], vec![StreamSeq(2), StreamSeq(4)], NodeId(7), &d, &mut acts);
+        assert_eq!(proposed(&acts), vec![1, 2]);
+        assert!(i.get(SK).is_some_and(|s| s.queue.len() == 1 && s.skips.len() == 1));
+        assert!(i.settled(SK, StreamSeq(2), StreamSeq(0)));
+        assert!(i.get(SK).is_some_and(|s| s.queue.is_empty() && s.skips.is_empty() && s.proposed == 0));
+    }
+
+    /// A target whose `deliver_cmd` joins any entry to a run (no sequence
+    /// check of its own): the inbound side alone must end a run at a
+    /// skipped sequence.
+    struct RunDst(Dst);
+    impl DeliveryTarget for RunDst {
+        type Cont = u32;
+        type Item = KvItem;
+        type Cmd = Command;
+        fn applied(&self, s: StreamKey) -> StreamSeq {
+            self.0.applied(s)
+        }
+        fn epoch(&self, s: StreamKey) -> u64 {
+            self.0.epoch(s)
+        }
+        fn deliver_cmd(_: StreamKey, entry: DeliveryEntry, _: StreamSeq, run: &mut Option<Command>) -> Result<(), DeliveryEntry> {
+            match run {
+                Some(KvCmd::Deliver { seq, .. }) => {
+                    *seq = entry.seq;
+                    Ok(())
+                }
+                _ => Err(entry),
+            }
+        }
+        fn prepare(&self, stream: StreamKey, e: DeliveryEntry) -> Prep<RunDst> {
+            Prep::Command(KvCmd::Deliver { stream, seq: e.seq, key: e.key, item: e.item, unblocks: e.unblocks, acked: StreamSeq(0), unresolved: false })
+        }
+    }
+
+    #[test]
+    fn a_run_ends_at_a_skipped_sequence() {
+        let mut i = Inbound::new();
+        let d = RunDst(Dst::new(0));
+        let mut acts: Vec<InAction<RunDst>> = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1), credit(3), credit(4)], vec![StreamSeq(2)], NodeId(7), &d, &mut acts);
+        let seqs: Vec<u64> = acts
+            .iter()
+            .filter_map(|a| match a {
+                InAction::Propose { seq, .. } => Some(seq.0),
+                _ => None,
+            })
+            .collect();
+        // Entry 1 alone (3 may not join it across the skip), then the skip.
+        assert_eq!(seqs, vec![1, 2]);
+        // Once they applied, 3 and 4 go as one run.
+        let mut acts: Vec<InAction<RunDst>> = Vec::new();
+        i.on_applied(SK, StreamSeq(2), &RunDst(Dst::new(2)), &mut acts);
+        let seqs: Vec<u64> = acts
+            .iter()
+            .filter_map(|a| match a {
+                InAction::Propose { seq, .. } => Some(seq.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, vec![4]);
+    }
+
+    /// End to end: a source frame merged, then taken by the destination,
+    /// proposes every sequence once, the skipped ones as skips.
+    #[test]
+    fn a_merged_frame_is_proposed_whole_at_the_destination() {
+        let mut o: Outbox<KvItem> = Outbox::new();
+        let mut entries = vec![stamp(1, 9), stamp(2, 9), credit(3), stamp(4, 9)];
+        let skipped = o.merge(&mut entries);
+        let mut i = Inbound::new();
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], entries, skipped, NodeId(7), &Dst::new(0), &mut acts);
+        assert_eq!((skips(&acts), proposed(&acts)), (vec![(1, 2)], vec![2]));
+        let mut acts = Vec::new();
+        i.on_applied(SK, StreamSeq(2), &Dst::new(2), &mut acts);
+        assert_eq!(proposed(&acts), vec![3]);
+        let mut acts = Vec::new();
+        i.on_applied(SK, StreamSeq(3), &Dst::new(3), &mut acts);
+        assert_eq!(proposed(&acts), vec![4]);
+        assert!(matches!(&acts[1], InAction::Propose { cmd: KvCmd::Deliver { item: KvItem::Stamp { value: 4 }, .. }, .. }));
     }
 }

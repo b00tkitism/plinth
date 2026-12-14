@@ -124,6 +124,13 @@ impl Wire for StreamEpoch {
                 from.encode(out);
                 to.encode(out);
             }
+            StreamEpoch::Skip { stream, first, last, acked } => {
+                put_tag(out, 4);
+                stream.encode(out);
+                first.encode(out);
+                last.encode(out);
+                acked.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -132,6 +139,12 @@ impl Wire for StreamEpoch {
             1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u64()?, base: Option::decode(r)? }),
             2 => Ok(StreamEpoch::Raise { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)? }),
             3 => Ok(StreamEpoch::Retarget { from: GroupId::decode(r)?, to: GroupId::decode(r)? }),
+            4 => Ok(StreamEpoch::Skip {
+                stream: StreamKey::decode(r)?,
+                first: StreamSeq::decode(r)?,
+                last: StreamSeq::decode(r)?,
+                acked: StreamSeq::decode(r)?,
+            }),
             tag => Err(DecodeError::BadTag { what: "StreamEpoch", tag }),
         }
     }
@@ -540,12 +553,31 @@ mod tests {
             StreamEpoch::Rebase { stream, epoch: 10, base: None },
             StreamEpoch::Raise { stream, applied: StreamSeq(7) },
             StreamEpoch::Retarget { from: GroupId(3), to: GroupId(7) },
+            StreamEpoch::Skip { stream, first: StreamSeq(3), last: StreamSeq(5), acked: StreamSeq(1) },
         ] {
             let mut out = Vec::new();
             step.encode(&mut out);
             assert_eq!(StreamEpoch::decode(&mut Reader::new(&out)), Ok(step));
         }
-        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[4])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 4 }));
+        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[5])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 5 }));
+    }
+
+    /// A skip is step 4 under the core's `StreamEpoch` tag: stream, first,
+    /// last, then the source's mark, each fixed-size.
+    #[test]
+    fn a_skip_is_stream_epoch_step_4() {
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
+        let skip = CoreCmd::StreamEpoch(StreamEpoch::Skip { stream, first: StreamSeq(3), last: StreamSeq(5), acked: StreamSeq(1) });
+        let mut out = Vec::new();
+        put_core_cmd(&mut out, as_ref(&skip));
+        let mut want = vec![CoreCmd::STREAM_EPOCH, 4];
+        stream.encode(&mut want);
+        for s in [3u64, 5, 1] {
+            StreamSeq(s).encode(&mut want);
+        }
+        assert_eq!(out, want);
+        let mut r = Reader::new(&out[1..]);
+        assert_eq!(get_core_cmd(out[0], &mut r), Some(Ok(skip)));
     }
 
     /// An acknowledgement around any engine's items: stream, mark, then

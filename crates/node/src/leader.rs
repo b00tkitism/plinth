@@ -1793,7 +1793,9 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         match msg {
-            PeerMsg::Deliveries { stream, acked, epoch, bases, entries } => self.on_deliveries(from, stream, (acked, epoch, &bases), entries, raw, env, sink),
+            PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped } => {
+                self.on_deliveries(from, stream, (acked, epoch, &bases), (entries, skipped), raw, env, sink)
+            }
             PeerMsg::Ack { stream, applied, epoch, bounced, moved } => {
                 let current = self.source_epoch(raw, env, sink);
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
@@ -1933,7 +1935,7 @@ impl<E: NodeEngine> Leader<E> {
         from: NodeId,
         stream: StreamKey,
         (acked, epoch, bases): (StreamSeq, u64, &[(u64, StreamSeq)]),
-        entries: Vec<StreamEntry<<E as Engine>::Item>>,
+        (entries, skipped): (Vec<StreamEntry<<E as Engine>::Item>>, Vec<StreamSeq>),
         raw: &mut Raw,
         env: &mut Env<'_, E>,
         sink: &mut Sink<E>,
@@ -1949,7 +1951,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mut acts = std::mem::take(&mut self.in_acts);
         self.inbound.set_hold(admission::hold_background(&self.load(env)));
-        self.inbound.on_deliveries(stream, acked, epoch, bases, entries, from, &self.state, &mut acts);
+        self.inbound.on_deliveries(stream, acked, epoch, bases, entries, skipped, from, &self.state, &mut acts);
         self.in_actions(&mut acts, None, raw, env, sink);
         self.in_acts = acts;
     }
@@ -2020,7 +2022,7 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    fn send_frame(&mut self, stream: StreamKey, entries: Vec<StreamEntry<<E as Engine>::Item>>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    fn send_frame(&mut self, stream: StreamKey, mut entries: Vec<StreamEntry<<E as Engine>::Item>>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         // The destination group's members: engines of other
         // DCs are reached by node id like local ones.
         let target = env.routing.target(stream.dst_group);
@@ -2028,8 +2030,12 @@ impl<E: NodeEngine> Leader<E> {
         // No route yet: the resend timer retries once the members are
         // known.
         if let Some(to) = target {
+            // Older entries a newer one of the frame replaces go as
+            // skipped sequences (`Item::merge_key`).
+            let skipped = self.outbox.merge(&mut entries);
+            self.stats.skipped += skipped.len() as u64;
             let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
-            sink.peer.push((to, PeerMsg::Deliveries { stream, acked, epoch, bases, entries }));
+            sink.peer.push((to, PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped }));
         }
     }
 
