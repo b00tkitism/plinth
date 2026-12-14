@@ -60,6 +60,8 @@ pub(crate) enum PartOut {
     /// The disk reads are at their cap: the whole ask is answered "retry
     /// later".
     Busy,
+    /// A record does not fit a reply frame.
+    TooLarge,
 }
 
 /// A part answered after its reads (`Sink::feed_done`).
@@ -245,6 +247,20 @@ struct Ask {
     outs: Vec<Option<PartOut>>,
     left: usize,
     parked: bool,
+    /// Groups that landed a feed record while the ask was reading: their
+    /// parts run again before it parks.
+    woken: Vec<GroupId>,
+}
+
+/// What a part's answer leads to (`FeedAsks::part_done`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Answer the ask.
+    Answer(ClientRef, FeedReply),
+    /// Run these parts of the connection's ask again.
+    Again(ConnId, Vec<u32>),
+    /// Wait for more parts, or parked.
+    Wait,
 }
 
 /// A new ask, to start (`FeedAsks::begin`).
@@ -294,6 +310,7 @@ impl FeedAsks {
             outs: vec![None; n],
             left: n,
             parked: false,
+            woken: Vec::new(),
         };
         self.asks.insert(c.conn, ask);
         Some(Begun { replaced })
@@ -313,32 +330,51 @@ impl FeedAsks {
 
     /// A part's answer. Returns the ask's answer once every part is in and
     /// the ask is not to wait (something new, a redirect, a rewind, its
-    /// wait over), else parks it.
-    pub fn part_done(&mut self, done: PartDone, now: Mono) -> Option<(ClientRef, FeedReply)> {
-        let a = self.asks.get_mut(&done.of.conn).filter(|a| a.id == done.of.ask && !a.parked)?;
-        let slot = a.outs.get_mut(done.of.idx as usize)?;
-        if slot.is_some() {
-            return None;
-        }
+    /// wait over); else the parts of groups that landed a record while it
+    /// read run again (`Next::Again`), or it parks.
+    pub fn part_done(&mut self, done: PartDone, now: Mono) -> Next {
+        let Some(a) = self.asks.get_mut(&done.of.conn).filter(|a| a.id == done.of.ask && !a.parked) else { return Next::Wait };
+        let Some(slot) = a.outs.get_mut(done.of.idx as usize).filter(|o| o.is_none()) else { return Next::Wait };
         *slot = Some(done.out);
         a.left -= 1;
         if a.left > 0 {
-            return None;
+            return Next::Wait;
         }
         if a.news() || now >= a.until {
-            return self.asks.remove(&done.of.conn).map(|a| (a.c, a.reply()));
+            return match self.asks.remove(&done.of.conn) {
+                Some(a) => Next::Answer(a.c, a.reply()),
+                None => Next::Wait,
+            };
+        }
+        if !a.woken.is_empty() {
+            let mut again: Vec<u32> = a.woken.drain(..).filter_map(|g| a.by_target.get(&g)).flatten().copied().collect();
+            again.sort_unstable();
+            again.dedup();
+            for &i in &again {
+                a.outs[i as usize] = None;
+            }
+            a.left = again.len();
+            return Next::Again(done.of.conn, again);
         }
         // Nothing new: wait at the same positions.
         a.parked = true;
-        None
+        Next::Wait
     }
 
     /// `group` wrote a feed record: the parked asks' parts it answers, to
     /// start again. O(parked asks).
     pub fn landed(&mut self, group: GroupId) -> Vec<(ConnId, Vec<u32>)> {
         let mut again = Vec::new();
-        for (conn, a) in self.asks.iter_mut().filter(|(_, a)| a.parked) {
+        for (conn, a) in self.asks.iter_mut() {
             let Some(idxs) = a.by_target.get(&group) else { continue };
+            if !a.parked {
+                // Reading: its parts of the group may have read before the
+                // record landed.
+                if !a.woken.contains(&group) {
+                    a.woken.push(group);
+                }
+                continue;
+            }
             for &i in idxs {
                 a.outs[i as usize] = None;
             }
@@ -376,7 +412,7 @@ impl Ask {
     fn news(&self) -> bool {
         self.outs.iter().zip(&self.from).any(|(o, f)| match o {
             Some(PartOut::Chunk(c)) => !c.records.is_empty() || !c.at_end || c.next != f.pos,
-            Some(PartOut::NotLeader(_) | PartOut::Rewound(_) | PartOut::Busy) => true,
+            Some(PartOut::NotLeader(_) | PartOut::Rewound(_) | PartOut::Busy | PartOut::TooLarge) => true,
             None => false,
         })
     }
@@ -393,6 +429,7 @@ impl Ask {
                 // A parked ask's part answered by nothing yet: unchanged.
                 None => chunks.push(FeedChunk { group, records: Vec::new(), next: from.pos, at_end: true }),
                 Some(PartOut::Busy) => return FeedReply::Retry,
+                Some(PartOut::TooLarge) => return FeedReply::TooLarge,
                 Some(PartOut::NotLeader(hint)) => not_leader.push((group, hint)),
                 Some(PartOut::Rewound(to)) => rewound.push(FeedRewound { group, to }),
                 Some(PartOut::Chunk(mut c)) => {
@@ -628,6 +665,15 @@ mod tests {
         PartOut::Chunk(FeedChunk { group: GroupId(g), at_end: records.is_empty(), records, next })
     }
 
+    /// An answer, or `None` for `Next::Wait`.
+    fn answer(n: Next) -> Option<(ClientRef, FeedReply)> {
+        match n {
+            Next::Answer(c, r) => Some((c, r)),
+            Next::Wait => None,
+            Next::Again(..) => panic!("{n:?}"),
+        }
+    }
+
     fn done(ask: u64, idx: u32, out: PartOut) -> PartDone {
         PartDone { of: PartOf { conn: C, ask, idx }, out }
     }
@@ -641,14 +687,14 @@ mod tests {
         let parts = a.parts(C, None);
         assert_eq!(parts.len(), 2);
         let ask = parts[0].0.ask;
-        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0), None);
-        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0), None, "a repeat is ignored");
-        assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), t0), None, "parked");
-        assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), t0), None, "parked asks take no answers");
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0)), None);
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0)), None, "a repeat is ignored");
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), t0)), None, "parked");
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), t0)), None, "parked asks take no answers");
         assert_eq!(a.landed(GroupId(3)), vec![], "another group");
         assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])]);
         assert_eq!(a.landed(GroupId(2)), vec![], "not parked any more");
-        let (to, reply) = a.part_done(done(ask, 1, chunk(2, vec![record(3, 10)])), t0).unwrap();
+        let (to, reply) = answer(a.part_done(done(ask, 1, chunk(2, vec![record(3, 10)])), t0)).unwrap();
         assert_eq!(to, c(1));
         let FeedReply::Feed { chunks, not_leader, rewound } = reply else { panic!("{reply:?}") };
         assert_eq!((chunks.len(), chunks[1].records.len(), not_leader, rewound), (2, 1, vec![], vec![]));
@@ -656,7 +702,7 @@ mod tests {
         // The wait ends: answered with nothing new.
         a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, t0).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
-        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0), None);
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), t0)), None);
         assert_eq!(a.expire(t0.plus_ms(4_999)), vec![]);
         let out = a.expire(t0.plus_ms(5_000));
         assert_eq!(out.len(), 1);
@@ -676,13 +722,13 @@ mod tests {
             a.closed(C);
             a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], wait, 1 << 20, Mono(0)).unwrap();
             let ask = a.parts(C, None)[0].0.ask;
-            assert_eq!(a.part_done(done(ask, 0, out.clone()), Mono(0)).is_some(), answered, "{out:?}");
+            assert_eq!(answer(a.part_done(done(ask, 0, out.clone()), Mono(0))).is_some(), answered, "{out:?}");
         }
         a.closed(C);
         a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), None], 5_000, 1 << 20, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
-        a.part_done(done(ask, 0, PartOut::Rewound(FeedPos::start(GroupId(7)))), Mono(0));
-        let (_, reply) = a.part_done(done(ask, 1, PartOut::NotLeader(None)), Mono(0)).unwrap();
+        answer(a.part_done(done(ask, 0, PartOut::Rewound(FeedPos::start(GroupId(7)))), Mono(0)));
+        let (_, reply) = answer(a.part_done(done(ask, 1, PartOut::NotLeader(None)), Mono(0))).unwrap();
         let FeedReply::Feed { chunks, not_leader, rewound } = reply else { panic!() };
         assert_eq!(chunks, vec![]);
         assert_eq!(not_leader, vec![(GroupId(2), None)]);
@@ -695,13 +741,13 @@ mod tests {
         a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, Mono(0)).unwrap();
         assert!(a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, Mono(0)).is_none(), "still reading");
         let ask = a.parts(C, None)[0].0.ask;
-        a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0));
+        answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0)));
         let b = a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 5_000, 1 << 20, Mono(0)).unwrap();
         let (old, reply) = b.replaced.unwrap();
         assert_eq!(old, c(1));
         assert!(matches!(reply, FeedReply::Feed { chunks, .. } if chunks[0].at_end));
         // The old ask's late answers are not the new one's.
-        assert_eq!(a.part_done(done(ask, 0, chunk(1, vec![record(3, 1)])), Mono(0)), None);
+        assert_eq!(answer(a.part_done(done(ask, 0, chunk(1, vec![record(3, 1)])), Mono(0))), None);
         assert!(a.parts(C, None)[0].0.ask > ask);
     }
 
@@ -718,7 +764,23 @@ mod tests {
         // A busy part answers the whole ask "retry later".
         a.begin(c(3), &[from(1)], vec![Some(GroupId(1))], 1_000, 1 << 20, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
-        assert_eq!(a.part_done(done(ask, 0, PartOut::Busy), Mono(0)), Some((c(3), FeedReply::Retry)));
+        assert_eq!(answer(a.part_done(done(ask, 0, PartOut::Busy), Mono(0))), Some((c(3), FeedReply::Retry)));
+    }
+
+    #[test]
+    fn a_group_that_lands_while_an_ask_reads_runs_its_parts_again() {
+        let mut a = FeedAsks::default();
+        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 5_000, 1 << 20, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None);
+        assert_eq!(a.landed(GroupId(1)), vec![], "still reading: noted, not run yet");
+        assert_eq!(a.landed(GroupId(1)), vec![]);
+        assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0)), Next::Again(C, vec![0]));
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None, "nothing after all: parked");
+        assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])], "parked now");
+        // A record too large for a frame ends the ask.
+        let (_, reply) = answer(a.part_done(done(ask, 1, PartOut::TooLarge), Mono(0))).unwrap();
+        assert_eq!(reply, FeedReply::TooLarge);
     }
 
     #[test]
@@ -737,8 +799,8 @@ mod tests {
         let parts = a.parts(C, None);
         assert_eq!(parts[0].3, size * 2);
         let ask = parts[0].0.ask;
-        a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000)])), Mono(0));
-        let (_, reply) = a.part_done(done(ask, 1, chunk(2, vec![record(2, 1_000), record(3, 1_000)])), Mono(0)).unwrap();
+        answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000)])), Mono(0)));
+        let (_, reply) = answer(a.part_done(done(ask, 1, chunk(2, vec![record(2, 1_000), record(3, 1_000)])), Mono(0))).unwrap();
         let FeedReply::Feed { chunks, .. } = reply else { panic!() };
         assert_eq!(chunks[0].records.len(), 1);
         assert_eq!(chunks[1].records.len(), 1, "cut");
@@ -746,12 +808,12 @@ mod tests {
         // The first record goes whatever the size asked for.
         a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 0, 1, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
-        let (_, reply) = a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000), record(2, 1_000)])), Mono(0)).unwrap();
+        let (_, reply) = answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000), record(2, 1_000)])), Mono(0))).unwrap();
         assert!(matches!(reply, FeedReply::Feed { chunks, .. } if chunks[0].records.len() == 1));
         // Unless it does not fit a frame.
         a.begin(c(3), &[from(1)], vec![Some(GroupId(1))], 0, 1, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
-        let (_, reply) = a.part_done(done(ask, 0, chunk(1, vec![record(1, FEED_REPLY_MAX)])), Mono(0)).unwrap();
+        let (_, reply) = answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, FEED_REPLY_MAX)])), Mono(0))).unwrap();
         assert_eq!(reply, FeedReply::TooLarge);
     }
 }

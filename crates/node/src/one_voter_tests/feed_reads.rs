@@ -154,6 +154,8 @@ fn positions_not_led_here_are_redirected_and_lost_ones_rewound() {
     let (mut c, _) = lone_with_snapshot(&[key(42)]);
     let mut r = Reader::default();
     let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let nothing = c.ask(0, 9, read_feed(vec![], 5_000));
+    assert_eq!(nothing, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![] }, "no positions: answered at once");
     let elsewhere = c.ask(0, 1, read_feed(vec![at(FeedPos::start(GroupId(9)))], 5_000));
     assert_eq!(elsewhere, KvReply::Feed { chunks: vec![], not_leader: vec![(GroupId(9), None)], rewound: vec![] });
     // A record of another term at a written index: lost.

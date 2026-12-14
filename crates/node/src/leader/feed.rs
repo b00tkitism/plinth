@@ -146,9 +146,11 @@ impl<E: NodeEngine> Leader<E> {
             if pos.seg > self.state.applied() {
                 return Some(waits(pos));
             }
-            match self.state.open_segment().filter(|o| o.index == pos.seg) {
-                Some(open) => {
-                    let end = self.writer.warm_written(pos.seg).unwrap_or(open.len);
+            // Held by the writer, or open in the state: bounded by what is
+            // written. Neither: closed, complete on disk or in S3.
+            let open = self.state.open_segment().filter(|o| o.index == pos.seg).map(|o| o.len);
+            match self.writer.warm_written(pos.seg).or(open) {
+                Some(end) => {
                     // Past the last landed feed record: nothing newer to read.
                     let caught_up = self.feed.fed_to.is_some_and(|(seg, e)| seg == pos.seg && pos.offset >= e);
                     if pos.offset >= end || caught_up {
@@ -216,7 +218,7 @@ impl<E: NodeEngine> Leader<E> {
                 job.whole = false;
                 self.feed_read(job, Round::Later, env, sink)
             }
-            Stop::Big { .. } => Some(PartOut::Busy),
+            Stop::Big { .. } => Some(PartOut::TooLarge),
             Stop::Damaged => {
                 warn!(self.log, "feed record damaged"; "group" => self.group.0, "segment" => job.pos.seg.0, "offset" => scanned.next.offset);
                 Some(PartOut::Busy)
@@ -266,7 +268,11 @@ impl<E: NodeEngine> Leader<E> {
     pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, sink: &mut Sink<E>) -> bool {
         let Some(l) = self.feed.lookups.remove(&request) else { return false };
         let group = l.pos.group;
+        // A name this history has not written yet (a stale local file a
+        // lost window left), or not after the position: nothing yet.
+        let unwritten = |seg: LogIndex| seg <= l.pos.seg || (l.src.owner == self.group && seg > self.state.applied());
         let (next, at_end) = match result {
+            Ok(Some(seg)) if unwritten(seg) => (l.pos, true),
             Ok(Some(seg)) => (FeedPos { group: l.src.owner, seg, offset: 0, last: l.pos.last }, false),
             Ok(None) => match l.src.hop(l.pos) {
                 Some(hop) => (hop, false),
@@ -354,6 +360,8 @@ impl<E: NodeEngine> Leader<E> {
         for of in parts {
             sink.feed_done.push(PartDone { of, out: PartOut::NotLeader(hint) });
         }
+        // Parked asks on this group run again and are redirected.
+        sink.feed_landed.push(self.group);
     }
 
     /// Bytes the feed holds (reads in flight), for the RAM report.

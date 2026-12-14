@@ -530,6 +530,12 @@ fn lone_group_comes_back<E: LoneEngine>() {
     assert_eq!(c.ask(0, 50, send(keys[0], 9)), KvReply::Err(CoreError::NotReady), "no map yet");
     let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, from: LogIndex(1), max_bytes: 1 << 20 });
     assert_eq!(c.ask(0, 51, read_log), KvReply::Err(CoreError::NotReady), "nothing at all before the map");
+    let read_feed = Request::Core(plinth_core::request::CoreRequest::ReadFeed {
+        from: vec![plinth_core::feed::FeedFrom { pos: plinth_core::feed::FeedPos::start(G1), checkpoints: Vec::new() }],
+        wait_ms: 0,
+        max_bytes: 1 << 20,
+    });
+    assert_eq!(c.ask(0, 151, read_feed), KvReply::Err(CoreError::NotReady), "no feed either");
     // Its helper drops the restored group before it sends the map.
     let h = c.w.connect_test(0, Listener::Control);
     c.helpers[0] = h;

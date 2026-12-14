@@ -169,6 +169,9 @@ pub struct Node<E: NodeEngine> {
     subs: Subs<E::Push>,
     /// The connections' feed asks (`CoreRequest::ReadFeed`).
     feeds: feed::FeedAsks,
+    /// Spare lists `feed_flush` swaps with the sink's.
+    feed_done_scratch: Vec<feed::PartDone>,
+    feed_landed_scratch: Vec<GroupId>,
     groups: Groups<Group<E>>,
     dirty: Dirty,
     /// The groups a settle round steps (reused).
@@ -277,6 +280,8 @@ impl<E: NodeEngine> Node<E> {
             disk: DiskReads { index: IndexCache::new(cache_bytes / INDEX_SHARE), ..DiskReads::new() },
             subs: Subs::default(),
             feeds: feed::FeedAsks::default(),
+            feed_done_scratch: Vec::new(),
+            feed_landed_scratch: Vec::new(),
             groups: Groups::new(),
             dirty: Dirty::default(),
             dirty_scratch: Vec::new(),
@@ -963,6 +968,16 @@ impl<E: NodeEngine> Node<E> {
     /// here that serves it; the answer comes once every part is in, or the
     /// ask parks until a group writes a feed record or its wait ends.
     fn read_feed(&mut self, c: ClientRef, from: &[FeedFrom], wait_ms: u32, max_bytes: u32, sink: &mut Sink<E>) {
+        // As every request: nothing before the helper's first map, nor
+        // while fenced (a group restored elsewhere may still be here).
+        if !self.routing.known() || self.fenced {
+            sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+            return;
+        }
+        if from.is_empty() {
+            sink.replies.push((c, self.feed_reply(feed::FeedReply::Feed { chunks: Vec::new(), not_leader: Vec::new(), rewound: Vec::new() })));
+            return;
+        }
         let groups = &self.groups;
         let target = |g: GroupId| match groups.get(&g) {
             Some(_) => Some(g),
@@ -1004,26 +1019,30 @@ impl<E: NodeEngine> Node<E> {
             return;
         }
         // Parts answered at once while waking push more: drain until none.
-        loop {
-            let done = std::mem::take(&mut sink.feed_done);
-            let landed = std::mem::take(&mut sink.feed_landed);
-            if done.is_empty() && landed.is_empty() {
-                return;
-            }
-            for d in done {
-                if let Some((c, reply)) = self.feeds.part_done(d, sink.now) {
-                    sink.replies.push((c, self.feed_reply(reply)));
+        // Each list is swapped with an emptied one, so both keep their
+        // capacity across calls.
+        let (mut done, mut landed) = (std::mem::take(&mut self.feed_done_scratch), std::mem::take(&mut self.feed_landed_scratch));
+        while !sink.feed_done.is_empty() || !sink.feed_landed.is_empty() {
+            std::mem::swap(&mut done, &mut sink.feed_done);
+            std::mem::swap(&mut landed, &mut sink.feed_landed);
+            for d in done.drain(..) {
+                match self.feeds.part_done(d, sink.now) {
+                    feed::Next::Answer(c, reply) => sink.replies.push((c, self.feed_reply(reply))),
+                    feed::Next::Again(conn, idxs) => self.feed_parts(conn, Some(&idxs), sink),
+                    feed::Next::Wait => {}
                 }
             }
-            if self.feeds.is_empty() {
-                continue;
-            }
-            for g in landed {
+            for g in landed.drain(..) {
+                if self.feeds.is_empty() {
+                    continue;
+                }
                 for (conn, idxs) in self.feeds.landed(g) {
                     self.feed_parts(conn, Some(&idxs), sink);
                 }
             }
         }
+        self.feed_done_scratch = done;
+        self.feed_landed_scratch = landed;
     }
 
     /// Answer the asks whose wait ended, and the stuck ones.
