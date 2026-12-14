@@ -32,9 +32,11 @@ const FREEZES: [Point; 2] = [Point::VShardFreeze, Point::KeyFreeze];
 
 /// A run with a reader: no faults and no member changes, so the armed
 /// crash is its only one, and sync on commit, so the crash takes nothing
-/// acknowledged.
+/// acknowledged. With moves the run is the default length: moves start
+/// late, and a short one often has none of a kind.
 fn cfg(seed: u64, moves: bool) -> SimConfig {
-    SimConfig { seed, faults: false, moves, members: false, sync_on_commit: Some(true), duration_ms: 20_000, feed: true, ..SimConfig::default() }
+    let duration_ms = if moves { SimConfig::default().duration_ms } else { 20_000 };
+    SimConfig { seed, faults: false, moves, members: false, sync_on_commit: Some(true), duration_ms, feed: true, ..SimConfig::default() }
 }
 
 /// A seed's run without a crash: how often it reached each point, and the
@@ -50,7 +52,7 @@ struct Dry {
 /// of `points`, and, if `uploads`, an upload of a segment with feed
 /// records.
 fn find(moves: bool, points: &[Point], uploads: bool) -> Dry {
-    for seed in 1..=8 {
+    for seed in 1..=SEEDS {
         let r = crate::kv::run(cfg(seed, moves));
         assert!(r.violations.is_empty(), "seed {seed} without a crash: {:?}", r.violations);
         let feed_uploads: Vec<u64> = r.history.notes.iter().filter_map(|n| n.split_once("holds feed records (S3Upload #")?.1.strip_suffix(')')?.parse().ok()).collect();
@@ -59,7 +61,7 @@ fn find(moves: bool, points: &[Point], uploads: bool) -> Dry {
             return Dry { seed, counts: r.points.counts, feed_uploads };
         }
     }
-    panic!("no seed of 1..=8 reaches {points:?}");
+    panic!("no seed of 1..={SEEDS} reaches {points:?}");
 }
 
 /// The dry run of the cases without moves.
@@ -68,10 +70,12 @@ fn plain() -> &'static Dry {
     DRY.get_or_init(|| find(false, &STEPS, true))
 }
 
-/// The dry run of the cases with moves.
-fn moving() -> &'static Dry {
-    static DRY: OnceLock<Dry> = OnceLock::new();
-    DRY.get_or_init(|| find(true, &FREEZES, false))
+/// Seeds searched for a dry run.
+const SEEDS: u64 = 16;
+
+/// The dry run of a case with moves that reaches `point`.
+fn moving(point: Point) -> Dry {
+    find(true, &[point], false)
 }
 
 /// The middle reach of `point` in `dry`'s run.
@@ -151,10 +155,10 @@ fn the_feed_stays_exact_through_a_crash_at_the_upload_of_a_segment_with_feed_rec
 /// records with them.
 #[test]
 fn the_feed_stays_exact_through_a_crash_at_a_freeze() {
-    let d = moving();
     for point in FREEZES {
+        let d = moving(point);
         for power in [true, false] {
-            crashed(d, true, point, middle(d, point), power);
+            crashed(&d, true, point, middle(&d, point), power);
         }
     }
 }
