@@ -2486,6 +2486,7 @@ mod tests {
                     from: NodeId(7),
                     proposed,
                     queue: VecDeque::new(),
+                    skips: VecDeque::new(),
                     reading: false,
                     acked: 0,
                     src_acked: 0,
