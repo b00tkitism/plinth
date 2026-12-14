@@ -19,6 +19,7 @@
 use super::*;
 use crate::feed::{scan, waits, Outside, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedPos, FeedRecord};
+use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_state::feed::FeedCheck;
 use plinth_state::warm::segment_path;
 use plinth_state::FileRead;
@@ -73,6 +74,28 @@ struct FeedJob {
     whole: bool,
     /// The records scanned, waiting for attachments outside their window.
     scanned: Option<Scanned>,
+    /// The file offset of the one read that covers every attachment
+    /// outside the window (`cover`); `None`: one read each.
+    cover: Option<u64>,
+    /// The window was a record's whole frame (`Stop::Big`).
+    reread: bool,
+}
+
+/// Widest span of segment bytes read at once for the attachments outside
+/// a window: a record's attachments usually lie just before it, so one
+/// read takes them all and holds one read slot, not one per attachment.
+const COVER_SPAN_MAX: u64 = 4 * FEED_RECORD_MAX as u64;
+
+/// The reads for the attachments `outside` a window of segment `path`:
+/// one covering them all if they span at most `COVER_SPAN_MAX` bytes
+/// (and its offset), else one each.
+fn outside_reads(path: &str, outside: &[Outside]) -> (Vec<FileRead>, Option<u64>) {
+    let lo = outside.iter().map(|o| o.offset).min().unwrap_or(0);
+    let hi = outside.iter().map(|o| o.offset + u64::from(o.len)).max().unwrap_or(0);
+    if hi - lo <= COVER_SPAN_MAX {
+        return (vec![FileRead { path: path.to_string(), offset: lo, len: (hi - lo) as u32, keep: false }], Some(lo));
+    }
+    (outside.iter().map(|o| FileRead { path: path.to_string(), offset: o.offset, len: o.len, keep: false }).collect(), None)
 }
 
 struct Lookup {
@@ -94,6 +117,18 @@ impl FeedServe {
     fn busy(&self) -> usize {
         self.reads.len() + self.lookups.len()
     }
+}
+
+/// Fill the attachments `scanned` lists as outside its window from
+/// `span`, the segment's bytes from offset `lo` (`outside_reads`). False
+/// if the span ends before one of them.
+fn fill_from_span(scanned: &mut Scanned, lo: u64, span: &[u8]) -> bool {
+    for o in &scanned.outside {
+        let from = (o.offset - lo) as usize;
+        let Some(bytes) = span.get(from..from + o.len as usize) else { return false };
+        scanned.records[o.record].items[o.item].attached[o.attach] = bytes.to_vec();
+    }
+    true
 }
 
 impl<E: NodeEngine> Leader<E> {
@@ -165,7 +200,7 @@ impl<E: NodeEngine> Leader<E> {
         } else {
             (budget.min(FEED_REPLY_MAX) as u32, false)
         };
-        self.feed_read(FeedJob { part, pos, src, budget, asked, whole, scanned: None }, Round::First, env, sink)
+        self.feed_read(FeedJob { part, pos, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
     }
 
     /// Where `group`'s segments come from for this leader: its own, or a
@@ -202,8 +237,22 @@ impl<E: NodeEngine> Leader<E> {
         };
         if let Some(mut scanned) = job.scanned.take() {
             // The attachments outside the window, in `outside` order.
-            for (o, bytes) in scanned.outside.iter().zip(data.drain(..)) {
-                scanned.records[o.record].items[o.item].attached[o.attach] = bytes;
+            match job.cover {
+                Some(lo) => {
+                    let span = data.pop().unwrap_or_default();
+                    let filled = fill_from_span(&mut scanned, lo, &span);
+                    plinth_core::buf::recycle(span);
+                    if !filled {
+                        // The segment is shorter than its records say.
+                        warn!(self.log, "feed attachment past its segment's end"; "group" => self.group.0, "segment" => job.pos.seg.0);
+                        return Some(PartOut::Busy);
+                    }
+                }
+                None => {
+                    for (o, bytes) in scanned.outside.iter().zip(data.drain(..)) {
+                        scanned.records[o.record].items[o.item].attached[o.attach] = bytes;
+                    }
+                }
             }
             return self.feed_answer(job, scanned, sink);
         }
@@ -213,8 +262,17 @@ impl<E: NodeEngine> Leader<E> {
         let scanned = scan(&bytes, job.pos, job.src.restore.map(|(s, _)| s), job.budget);
         plinth_core::buf::recycle(bytes);
         match scanned.stop {
+            Stop::Big { .. } if job.reread => {
+                // Read whole and still cut: the file ends inside it.
+                warn!(self.log, "feed record past its segment's end"; "group" => self.group.0, "segment" => job.pos.seg.0, "offset" => scanned.next.offset);
+                Some(PartOut::Busy)
+            }
             Stop::Big { frame } if frame <= FEED_REPLY_MAX as u64 => {
+                // Read the record whole, from where it starts (the scan
+                // passed the records before it).
+                job.pos = scanned.next;
                 job.asked = frame as u32;
+                job.reread = true;
                 job.whole = false;
                 self.feed_read(job, Round::Later, env, sink)
             }
@@ -224,7 +282,8 @@ impl<E: NodeEngine> Leader<E> {
                 Some(PartOut::Busy)
             }
             _ if !scanned.outside.is_empty() => {
-                let reads = scanned.outside.iter().map(|o: &Outside| FileRead { path: segment_path(job.src.owner, job.pos.seg), offset: o.offset, len: o.len, keep: false }).collect();
+                let (reads, cover) = outside_reads(&segment_path(job.src.owner, job.pos.seg), &scanned.outside);
+                job.cover = cover;
                 job.scanned = Some(scanned);
                 job.whole = whole;
                 let done = self.feed.reads.start(reads, (), job, Round::Later, &self.writer, env.disk, sink)?;
@@ -367,5 +426,41 @@ impl<E: NodeEngine> Leader<E> {
     /// Bytes the feed holds (reads in flight), for the RAM report.
     pub(crate) fn feed_ram(&self) -> usize {
         self.feed.reads.ram_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::feed::{FeedItem, FeedMark};
+    use plinth_core::GroupId;
+
+    fn outside(offset: u64, len: u32, attach: usize) -> Outside {
+        Outside { record: 0, item: 0, attach, offset, len }
+    }
+
+    #[test]
+    fn attachments_close_together_are_read_at_once_and_far_apart_one_by_one() {
+        let near = [outside(100, 10, 0), outside(50, 5, 1)];
+        let (reads, cover) = outside_reads("s", &near);
+        assert_eq!(cover, Some(50));
+        assert_eq!(reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>(), vec![(50, 60)]);
+        let far = [outside(0, 10, 0), outside(COVER_SPAN_MAX, 5, 1)];
+        let (reads, cover) = outside_reads("s", &far);
+        assert_eq!(cover, None);
+        assert_eq!(reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>(), vec![(0, 10), (COVER_SPAN_MAX, 5)]);
+        // Exactly the widest span: still one read.
+        assert_eq!(outside_reads("s", &[outside(0, 10, 0), outside(COVER_SPAN_MAX - 5, 5, 1)]).1, Some(0));
+    }
+
+    #[test]
+    fn a_span_fills_each_attachment_or_says_it_is_short() {
+        let pos = FeedPos::start(GroupId(1));
+        let record = FeedRecord { mark: FeedMark::default(), closing: false, after: pos, items: vec![FeedItem { bytes: vec![], attached: vec![vec![], vec![]] }] };
+        let mut scanned = Scanned { records: vec![record], next: pos, stop: Stop::WindowEnd, outside: vec![outside(12, 2, 0), outside(10, 3, 1)] };
+        let span: Vec<u8> = (10..20).collect();
+        assert!(fill_from_span(&mut scanned, 10, &span));
+        assert_eq!(scanned.records[0].items[0].attached, vec![vec![12, 13], vec![10, 11, 12]]);
+        assert!(!fill_from_span(&mut scanned, 10, &span[..3]), "a span cut short");
     }
 }

@@ -456,9 +456,16 @@ closing slice before a snapshot), the engine may also call
 `SegmentWriter::feed(attach, bytes)`: opaque bytes for readers outside the
 group, with `attach` naming byte ranges of records the step or an earlier
 step already wrote to this segment. The writer checks that each range is
-non-empty and ends inside the segment. At the end of the step the shell
-appends one framed record, `REC_FEED`, holding every entry of the step, after
-everything else the step wrote:
+non-empty and ends inside the segment. The entries go into framed records,
+`REC_FEED`, after the records they attach. Each record costs a reader at
+most `FEED_RECORD_MAX` (1 MiB) with every byte it attaches, so any record
+fits a reply frame (8 MiB) beside the envelope of every group a reply can
+name: an entry that would take the gathered ones past it first writes them
+as a record, and the step's end writes the rest. An entry over the cap on
+its own is the engine's error (`FeedError::TooLarge`); 1 MiB is far above
+any single change and an eighth of a frame, so a record cut by a read
+window is read again in one bounded read, and the split costs a 30-byte
+head per MiB of feed:
 
 ```
 [u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
@@ -466,12 +473,14 @@ everything else the step wrote:
 ```
 
 `index` and `term` are the log entry whose apply wrote the step (`Ctx::term`
-comes from the raft entry). Flag `FEED_CLOSING` marks a step that closed the
-segment, and readers keep the position after such a record as a checkpoint.
-A step without `feed` calls writes no record, so a close with nothing
-waiting writes the trailer alone. The record is part of the step's append:
-it is durable exactly when the step's other records are, a replay writes it
-byte for byte, and it adds no crash point of its own. The entries of a step
+comes from the raft entry), the same for every record of the step, so a
+reader never keys on them alone. Flag `FEED_CLOSING` marks the last record
+of a step that closed the segment, and readers keep the position after it
+as a checkpoint. A step without `feed` calls writes no record, so a close
+with nothing waiting writes the trailer alone. The records are part of the
+step's append: they are durable exactly when the step's other records are,
+a replay writes them byte for byte, and they add no crash point of their
+own. The entries of a step
 gather in one buffer the shell lends each step's writer, so a step reuses
 the buffer's capacity. The engine's apply path does no feed work: an
 engine builds its entries at the slice from what it already keeps for it.

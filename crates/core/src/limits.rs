@@ -6,6 +6,17 @@
 pub const DAY_MS: u64 = 86_400_000;
 /// Largest client or control frame: an engine's largest reply page fits.
 pub const CLIENT_FRAME_MAX: usize = 8 << 20;
+/// Most bytes one feed record costs a reply: its frame and every byte its
+/// entries attach. A step's feed entries are split into records under it,
+/// so any record fits a reply frame with room for the reply's other
+/// groups; one entry over it is refused (`FeedError::TooLarge`).
+///
+/// 1 MiB: an eighth of `CLIENT_FRAME_MAX`, so a reply holding the largest
+/// record also holds the envelope of `SUBSCRIBE_GROUPS_MAX` groups; a
+/// record cut by a read window is read again in one bounded read; a
+/// reply overshoots a reader's `max_bytes` by at most this; and the
+/// split costs a record head (30 bytes) per MiB of feed.
+pub const FEED_RECORD_MAX: usize = 1 << 20;
 /// Largest peer frame (Raft messages carry batches of up to `batch_close_bytes`).
 pub const PEER_FRAME_MAX: usize = 8 << 20;
 /// Most bytes queued for sending on one connection. Past it, `Send` bytes

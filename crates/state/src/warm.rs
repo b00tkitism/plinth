@@ -221,8 +221,12 @@ pub struct SegmentWriter {
     frames: u64,
     /// Key records, runs and outbox records added (the header not).
     records: usize,
-    /// The step's feed entries (`feed`), lent by the group's shell.
+    /// The step's feed entries not yet in a record (`feed`), lent by the
+    /// group's shell.
     feed: FeedBuf,
+    /// The log entry whose apply writes the step: its index and term, for
+    /// its feed records.
+    step: (LogIndex, u64),
     /// A feed record is among `bytes` (`FileWrite::fed`).
     fed: bool,
 }
@@ -239,7 +243,7 @@ impl SegmentWriter {
         put_time(&mut payload, time);
         let mut bytes = Vec::new();
         put_record(&mut bytes, &payload);
-        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default(), fed: false }
+        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default(), step: (index, 0), fed: false }
     }
 
     /// Continue the open segment `seg`.
@@ -254,14 +258,17 @@ impl SegmentWriter {
             frames: 0,
             records: 0,
             feed: FeedBuf::default(),
+            step: (seg.index, 0),
             fed: false,
         }
     }
 
-    /// Lend the step its feed buffer (`State::slice_now`); `take_feed`
-    /// gives it back.
-    pub(crate) fn lend_feed(&mut self, buf: FeedBuf) {
+    /// Lend the step its feed buffer (`State::slice_now`), for the log
+    /// entry `(index, term)` whose apply writes the step; `take_feed` gives
+    /// it back.
+    pub(crate) fn lend_feed(&mut self, buf: FeedBuf, index: LogIndex, term: u64) {
         self.feed = buf;
+        self.step = (index, term);
     }
 
     /// The feed buffer, back to the shell.
@@ -277,13 +284,23 @@ impl SegmentWriter {
 
     /// Add one feed entry for this step: the engine's `bytes`, opaque to
     /// plinth, and `attach`, byte ranges (file offset, length) of records
-    /// already written to this segment. The step's entries go into one
-    /// feed record after everything else the step writes (`crate::feed`).
-    /// Does nothing if the feed is off. Refused if a range is empty or does
-    /// not end inside the segment as it stands.
+    /// already written to this segment. The step's entries go into feed
+    /// records after the records they attach, each record costing a reader
+    /// at most `FEED_RECORD_MAX` bytes with what it attaches: an entry that
+    /// does not fit beside the entries gathered so far first writes them
+    /// as a record (`crate::feed`). Does nothing if the feed is off.
+    /// Refused if a range is empty or does not end inside the segment as it
+    /// stands, or if the entry alone is over the cap (`FeedError`).
     pub fn feed(&mut self, attach: &[(u64, u32)], bytes: &[u8]) -> Result<(), FeedError> {
-        let end = self.len();
-        self.feed.push(end, attach, bytes)
+        if !self.feed.on {
+            return Ok(());
+        }
+        let cost = FeedBuf::check(self.len(), attach, bytes)?;
+        if !self.feed.room_for(cost) {
+            self.write_feed(false);
+        }
+        self.feed.push(cost, attach, bytes);
+        Ok(())
     }
 
     /// The segment's length after this writer's bytes.
@@ -291,19 +308,25 @@ impl SegmentWriter {
         self.base.saturating_add(self.bytes.len() as u64)
     }
 
-    /// The length the segment would have once the step's feed record is
-    /// written (`end_step`).
+    /// The length the segment would have once the step's last feed record
+    /// is written (`end_step`).
     pub(crate) fn len_after_feed(&self) -> u64 {
         let feed = if self.feed.has_entries() { (FRAME_HEADER + self.feed.payload_len()) as u64 } else { 0 };
         self.len().saturating_add(feed)
     }
 
-    /// End the step: append its feed record, if `feed` was called, for the
-    /// log entry `(index, term)`; `closing` if the step closes the segment.
-    pub(crate) fn end_step(&mut self, index: LogIndex, term: u64, closing: bool) {
+    /// End the step: write the feed entries not yet in a record, if any;
+    /// `closing` if the step closes the segment.
+    pub(crate) fn end_step(&mut self, closing: bool) {
+        self.write_feed(closing);
+    }
+
+    /// Write the gathered feed entries as one record, if there are any.
+    fn write_feed(&mut self, closing: bool) {
         if !self.feed.has_entries() {
             return;
         }
+        let (index, term) = self.step;
         let mut feed = std::mem::take(&mut self.feed);
         self.add_with(|out| feed.drain_into(out, index, term, closing));
         self.feed = feed;
@@ -441,12 +464,12 @@ impl<E: ShellEngine> State<E> {
         seg.reserve(self.eng.slice_pending(&self.sh).1);
         let mut feed = std::mem::take(&mut self.sh.feed);
         feed.on = self.sh.group_tune.feed;
-        seg.lend_feed(feed);
+        seg.lend_feed(feed, ctx.index, ctx.term);
         self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
         self.spill_outbox(&mut seg);
         self.eng.slice_after(&mut self.sh, ctx.time);
         let close = close || seg.len_after_feed() >= SEGMENT_CLOSE_BYTES;
-        seg.end_step(ctx.index, ctx.term, close);
+        seg.end_step(close);
         self.sh.feed = seg.take_feed();
         // Index walks of the keys sliced start over: `add_run` bumped their
         // `walk_gen`; other keys' walks go on.
@@ -676,7 +699,7 @@ mod tests {
     /// A writer of segment 9 with the feed on.
     fn feeding(on: bool) -> SegmentWriter {
         let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
-        w.lend_feed(FeedBuf::new(on));
+        w.lend_feed(FeedBuf::new(on), LogIndex(12), 4);
         w
     }
 
@@ -690,7 +713,7 @@ mod tests {
         w.feed(&[(a.offset, a.len), (b.offset + 2, 3)], b"entry one").unwrap();
         w.feed(&[], b"entry two").unwrap();
         let predicted = w.len_after_feed();
-        w.end_step(LogIndex(12), 4, true);
+        w.end_step(true);
         let open = w.open_seg();
         assert_eq!(open.len, predicted, "the size check before the record is exact");
         assert_eq!(open.records, 4, "header, two records, the feed record");
@@ -711,6 +734,67 @@ mod tests {
     }
 
     #[test]
+    fn a_step_past_the_record_cap_writes_several_records_and_only_the_last_closes() {
+        use crate::feed::{decode_feed, next_frame, FeedHead, REC_FEED};
+        use plinth_core::limits::FEED_RECORD_MAX;
+        let mut w = feeding(true);
+        // Each entry attaches a record of about a quarter of the cap.
+        let quarter = vec![7; FEED_RECORD_MAX / 4];
+        let mut attached = Vec::new();
+        for i in 0..9u32 {
+            let a = w.add(&Blob(quarter.clone()));
+            attached.push((a.offset, a.len));
+            w.feed(&[(a.offset, a.len)], &i.to_le_bytes()).unwrap();
+        }
+        let predicted = w.len_after_feed();
+        w.end_step(true);
+        let open = w.open_seg();
+        assert_eq!(open.len, predicted, "the size check before the last record is exact");
+        assert!(w.take_feed().bytes.capacity() > 0, "the buffer keeps its capacity");
+        let file = w.finish(open);
+        let mut at = 0;
+        let mut records = Vec::new();
+        while let Some(f) = next_frame(&file.bytes, at) {
+            let f = f.unwrap();
+            if f.payload[0] == REC_FEED {
+                let frame = decode_feed(f.payload, f.at as u64).unwrap();
+                let cost = f.frame.len() + frame.entries.iter().flat_map(|e| &e.attach).map(|a| a.1 as usize).sum::<usize>();
+                assert!(cost <= FEED_RECORD_MAX, "record at {at} costs {cost}");
+                let entries: Vec<(u32, (u64, u32))> =
+                    frame.entries.iter().map(|e| (u32::from_le_bytes(e.bytes.try_into().unwrap()), e.attach[0])).collect();
+                records.push((frame.head, entries));
+            }
+            at = f.at + f.frame.len();
+        }
+        assert_eq!(at, file.bytes.len());
+        // Three entries fit a record beside its head; the fourth starts the next.
+        let sizes: Vec<usize> = records.iter().map(|r| r.1.len()).collect();
+        assert_eq!(sizes, vec![3, 3, 3]);
+        let heads: Vec<FeedHead> = records.iter().map(|r| r.0).collect();
+        let head = |closing| FeedHead { index: LogIndex(12), term: 4, closing };
+        assert_eq!(heads, vec![head(false), head(false), head(true)], "one (index, term); only the last closes");
+        let all: Vec<(u32, (u64, u32))> = records.into_iter().flat_map(|r| r.1).collect();
+        let expect: Vec<(u32, (u64, u32))> = (0..9).zip(attached).collect();
+        assert_eq!(all, expect, "every entry once, in order, with its attachment");
+    }
+
+    #[test]
+    fn an_entry_over_the_record_cap_is_refused_and_leaves_the_step_as_it_was() {
+        use plinth_core::limits::FEED_RECORD_MAX;
+        let mut w = feeding(true);
+        let a = w.add(&Blob(vec![1; FEED_RECORD_MAX]));
+        let before = w.open_seg();
+        let cost = FRAME_HEADER + crate::feed::FEED_HEAD_BYTES + 8 + 12 + a.len as usize;
+        assert_eq!(w.feed(&[(a.offset, a.len)], b""), Err(FeedError::TooLarge { cost }));
+        assert_eq!(w.feed(&[], &vec![0; FEED_RECORD_MAX]), Err(FeedError::TooLarge { cost: FRAME_HEADER + crate::feed::FEED_HEAD_BYTES + 8 + FEED_RECORD_MAX }));
+        w.end_step(false);
+        assert_eq!(w.open_seg(), before, "nothing written");
+        // With the feed off, nothing is checked.
+        let mut off = feeding(false);
+        assert_eq!(off.feed(&[], &vec![0; FEED_RECORD_MAX]), Ok(()));
+    }
+
+    #[test]
     fn a_step_without_feed_calls_or_with_the_feed_off_writes_no_feed_record() {
         for on in [true, false] {
             let mut w = feeding(on);
@@ -721,7 +805,7 @@ mod tests {
             }
             let before = w.open_seg();
             assert_eq!(w.len_after_feed(), before.len);
-            w.end_step(LogIndex(12), 4, false);
+            w.end_step(false);
             assert_eq!(w.open_seg(), before, "feed on: {on}");
             assert!(!w.take_feed().has_entries());
         }
@@ -740,13 +824,13 @@ mod tests {
     fn a_write_says_whether_it_holds_a_feed_record() {
         let mut w = feeding(true);
         w.add(&Blob(vec![1]));
-        w.end_step(LogIndex(12), 4, false);
+        w.end_step(false);
         let open = w.open_seg();
         assert!(!w.finish(open).fed, "a step without feed calls");
         let mut w = feeding(true);
         let a2 = w.add(&Blob(vec![1]));
         w.feed(&[(a2.offset, a2.len)], b"x").unwrap();
-        w.end_step(LogIndex(12), 4, false);
+        w.end_step(false);
         let open = w.open_seg();
         assert!(w.finish(open).fed);
     }
@@ -759,11 +843,11 @@ mod tests {
         assert_eq!(w.feed(&[(end, 1)], b"x"), Err(FeedError::OutOfSegment { offset: end, len: 1 }));
         assert_eq!(w.feed(&[(a.offset, 0)], b"x"), Err(FeedError::OutOfSegment { offset: a.offset, len: 0 }));
         let before = w.open_seg();
-        w.end_step(LogIndex(12), 4, false);
+        w.end_step(false);
         assert_eq!(w.open_seg(), before, "refused calls add no entry");
         // A resumed segment's ranges are file offsets: earlier steps' bytes count.
         let mut r = SegmentWriter::resume(GroupId(7), OpenSeg { index: LogIndex(9), len: 100, records: 3, crc: 0 });
-        r.lend_feed(FeedBuf::new(true));
+        r.lend_feed(FeedBuf::new(true), LogIndex(12), 4);
         assert_eq!(r.feed(&[(0, 100)], b"older records"), Ok(()));
         assert_eq!(r.feed(&[(0, 101)], b"x"), Err(FeedError::OutOfSegment { offset: 0, len: 101 }));
     }

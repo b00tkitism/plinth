@@ -5,8 +5,10 @@
 //! During a step the engine calls `SegmentWriter::feed` any number of
 //! times, after the records it wants to point at. Each call is one *entry*:
 //! opaque engine bytes and a list of *attachments*, byte ranges of records
-//! already in the segment. At the end of the step the shell appends one
-//! framed record holding every entry of the step:
+//! already in the segment. The entries of a step go into framed records,
+//! each costing a reply at most `FEED_RECORD_MAX` bytes (its frame and the
+//! bytes it attaches): an entry that would take the gathered ones past it
+//! first writes them as a record, and the step's end writes the rest.
 //!
 //! ```text
 //! [u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
@@ -14,13 +16,16 @@
 //! ```
 //!
 //! `index` and `term` are those of the log entry whose apply wrote the
-//! step. `FEED_CLOSING` marks a step that closed the segment: readers keep
-//! such records as checkpoints. A step without entries writes no record.
+//! step, so every record of a step carries the same pair. `FEED_CLOSING`
+//! marks the last record of a step that closed the segment: readers keep
+//! the position after it as a checkpoint. A step without entries writes no
+//! record.
 //!
 //! The record is part of the step's append, so it is durable exactly when
 //! the step's other records are, and a replay writes it byte for byte.
 
 use plinth_core::feed::{FeedFrom, FeedPos};
+use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_core::{GroupId, LogIndex};
 use plinth_wire::DecodeError;
 
@@ -48,36 +53,76 @@ pub enum FeedError {
         /// Its length.
         len: u32,
     },
+    /// The entry alone, with the bytes it attaches, costs a reply more
+    /// than `FEED_RECORD_MAX` (`cost`, the frame of a record holding only
+    /// it included): no reader could be sent it.
+    TooLarge {
+        /// What it would cost.
+        cost: usize,
+    },
 }
 
-/// The entries of one step, gathered until the step ends. The buffer is
+/// The entries of one step not yet written as a record. The buffer is
 /// lent by the group's shell to each step's writer, so a step allocates
 /// nothing once the buffer has grown to its working size.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FeedBuf {
     /// The encoded entries.
     pub(crate) bytes: Vec<u8>,
     /// Entries in `bytes`.
     pub(crate) entries: u32,
+    /// What the record holding them would cost a reply (`entry_cost`).
+    cost: usize,
     /// False: the group's feed is off and `feed` calls are dropped.
     pub(crate) on: bool,
+}
+
+/// What a record costs a reply besides its entries: its frame header and
+/// fixed part.
+const RECORD_COST: usize = FRAME_HEADER + FEED_HEAD_BYTES;
+
+/// What one entry costs a reply: its encoded size in the record and every
+/// byte it attaches. Counted the same way as the reader's reply budget
+/// counts it, or more.
+fn entry_cost(attach: &[(u64, u32)], bytes: &[u8]) -> usize {
+    let attached: usize = attach.iter().map(|&(_, len)| len as usize).sum();
+    ENTRY_MIN_BYTES + ATTACH_BYTES * attach.len() + bytes.len() + attached
+}
+
+impl Default for FeedBuf {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl FeedBuf {
     /// An empty buffer, on or off.
     pub(crate) fn new(on: bool) -> Self {
-        Self { bytes: Vec::new(), entries: 0, on }
+        Self { bytes: Vec::new(), entries: 0, cost: RECORD_COST, on }
     }
 
-    /// Append one entry. `end` is the segment's length as it stands: every
-    /// attachment must lie before it.
-    pub(crate) fn push(&mut self, end: u64, attach: &[(u64, u32)], bytes: &[u8]) -> Result<(), FeedError> {
-        if !self.on {
-            return Ok(());
-        }
+    /// Check one entry against the segment's length as it stands (`end`:
+    /// every attachment must lie before it) and the record cap; returns
+    /// its cost.
+    pub(crate) fn check(end: u64, attach: &[(u64, u32)], bytes: &[u8]) -> Result<usize, FeedError> {
         if let Some(&(offset, len)) = attach.iter().find(|&&(offset, len)| !fits(offset, len, end)) {
             return Err(FeedError::OutOfSegment { offset, len });
         }
+        let cost = entry_cost(attach, bytes);
+        if RECORD_COST + cost > FEED_RECORD_MAX {
+            return Err(FeedError::TooLarge { cost: RECORD_COST + cost });
+        }
+        Ok(cost)
+    }
+
+    /// True if an entry of `cost` (`check`) joins the gathered ones
+    /// without taking their record past the cap.
+    pub(crate) fn room_for(&self, cost: usize) -> bool {
+        self.cost + cost <= FEED_RECORD_MAX
+    }
+
+    /// Append one entry `check` passed.
+    pub(crate) fn push(&mut self, cost: usize, attach: &[(u64, u32)], bytes: &[u8]) {
         let out = &mut self.bytes;
         put_u32(out, count(attach.len()));
         for &(offset, len) in attach {
@@ -87,11 +132,11 @@ impl FeedBuf {
         put_u32(out, count(bytes.len()));
         out.extend_from_slice(bytes);
         self.entries = self.entries.saturating_add(1);
-        Ok(())
+        self.cost += cost;
     }
 
-    /// Write the step's record payload into `out` (tag first) and empty
-    /// the buffer, keeping its capacity.
+    /// Write the gathered entries' record payload into `out` (tag first)
+    /// and empty the buffer, keeping its capacity.
     pub(crate) fn drain_into(&mut self, out: &mut Vec<u8>, index: LogIndex, term: u64, closing: bool) {
         put_u8(out, REC_FEED);
         put_u8(out, if closing { FEED_CLOSING } else { 0 });
@@ -107,7 +152,7 @@ impl FeedBuf {
         self.entries > 0
     }
 
-    /// Bytes the step's record payload would take.
+    /// Bytes the gathered entries' record payload would take.
     pub(crate) fn payload_len(&self) -> usize {
         FEED_HEAD_BYTES + self.bytes.len()
     }
@@ -116,6 +161,7 @@ impl FeedBuf {
     pub(crate) fn clear(&mut self) {
         self.bytes.clear();
         self.entries = 0;
+        self.cost = RECORD_COST;
     }
 }
 
@@ -353,10 +399,17 @@ mod tests {
     /// An entry as a test writes it: attachments and bytes.
     type Entry<'a> = (&'a [(u64, u32)], &'a [u8]);
 
+    /// Add one entry as `SegmentWriter::feed` does, without the cut.
+    fn put(b: &mut FeedBuf, end: u64, attach: &[(u64, u32)], bytes: &[u8]) -> Result<(), FeedError> {
+        let cost = FeedBuf::check(end, attach, bytes)?;
+        b.push(cost, attach, bytes);
+        Ok(())
+    }
+
     fn buf_with(entries: &[Entry<'_>], end: u64) -> FeedBuf {
         let mut b = FeedBuf::new(true);
         for (attach, bytes) in entries {
-            b.push(end, attach, bytes).unwrap();
+            put(&mut b, end, attach, bytes).unwrap();
         }
         b
     }
@@ -380,10 +433,10 @@ mod tests {
     #[test]
     fn attachments_must_lie_inside_the_segment_before_the_record() {
         let mut b = FeedBuf::new(true);
-        assert_eq!(b.push(40, &[(36, 4)], b"x"), Ok(()), "ends at the segment's end");
-        assert_eq!(b.push(40, &[(36, 5)], b"x"), Err(FeedError::OutOfSegment { offset: 36, len: 5 }), "past the end");
-        assert_eq!(b.push(40, &[(1, 0)], b"x"), Err(FeedError::OutOfSegment { offset: 1, len: 0 }), "empty");
-        assert_eq!(b.push(40, &[(u64::MAX, 2)], b"x"), Err(FeedError::OutOfSegment { offset: u64::MAX, len: 2 }), "overflow");
+        assert_eq!(put(&mut b, 40, &[(36, 4)], b"x"), Ok(()), "ends at the segment's end");
+        assert_eq!(put(&mut b, 40, &[(36, 5)], b"x"), Err(FeedError::OutOfSegment { offset: 36, len: 5 }), "past the end");
+        assert_eq!(put(&mut b, 40, &[(1, 0)], b"x"), Err(FeedError::OutOfSegment { offset: 1, len: 0 }), "empty");
+        assert_eq!(put(&mut b, 40, &[(u64::MAX, 2)], b"x"), Err(FeedError::OutOfSegment { offset: u64::MAX, len: 2 }), "overflow");
         assert_eq!(b.entries, 1, "a refused call adds nothing");
         // A reader refuses an attachment past the record's own offset.
         let mut payload = Vec::new();
@@ -393,10 +446,34 @@ mod tests {
     }
 
     #[test]
-    fn a_feed_that_is_off_keeps_nothing() {
-        let mut b = FeedBuf::new(false);
-        assert_eq!(b.push(0, &[(99, 9)], b"dropped, unchecked"), Ok(()));
-        assert!(!b.has_entries() && b.bytes.is_empty());
+    fn an_entry_costs_its_encoding_and_what_it_attaches_and_one_over_the_cap_is_refused() {
+        let end = 1 << 40;
+        assert_eq!(FeedBuf::check(end, &[(0, 100), (200, 50)], b"abc"), Ok(8 + 2 * 12 + 3 + 150));
+        // The largest entry alone fills a record exactly.
+        let most = FEED_RECORD_MAX - RECORD_COST - 8 - 12;
+        assert_eq!(FeedBuf::check(end, &[(0, most as u32)], b""), Ok(most + 20));
+        assert_eq!(FeedBuf::check(end, &[(0, most as u32 + 1)], b""), Err(FeedError::TooLarge { cost: FEED_RECORD_MAX + 1 }));
+        let big = vec![0; FEED_RECORD_MAX];
+        assert_eq!(FeedBuf::check(end, &[], &big), Err(FeedError::TooLarge { cost: RECORD_COST + 8 + FEED_RECORD_MAX }));
+        // A range outside the segment is told first.
+        assert_eq!(FeedBuf::check(10, &[(20, 1)], &big), Err(FeedError::OutOfSegment { offset: 20, len: 1 }));
+    }
+
+    #[test]
+    fn a_record_has_room_while_its_cost_stays_under_the_cap() {
+        let mut b = FeedBuf::default();
+        assert!(!b.on, "off unless the shell turns it on");
+        let half = FEED_RECORD_MAX / 2;
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST) && !b.room_for(FEED_RECORD_MAX - RECORD_COST + 1));
+        b.push(half, &[], b"x");
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST - half));
+        assert!(!b.room_for(FEED_RECORD_MAX - RECORD_COST - half + 1));
+        // Drained or cleared: the whole record is free again.
+        b.drain_into(&mut Vec::new(), LogIndex(1), 1, false);
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST));
+        b.push(half, &[], b"x");
+        b.clear();
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST) && !b.has_entries());
     }
 
     #[test]

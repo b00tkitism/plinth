@@ -32,10 +32,15 @@ pub(crate) const FEED_REPLY_MAX: usize = CLIENT_FRAME_MAX - FEED_SLACK;
 /// An ask still reading this long after its wait ended (a helper lookup or
 /// an S3 fetch that does not come back) is answered "retry later".
 pub(crate) const FEED_STUCK_MS: u64 = 30_000;
-/// Bytes counted per record and per entry besides their bytes, for the
-/// reply budget (their encoded fields).
+/// Bytes counted besides their bytes, for the reply budget: at least
+/// their encoded fields. A record (mark, flag, position, item count), an
+/// entry (byte and attachment counts), an attachment (its length), and a
+/// group's part of the reply (a chunk's group, count, position and flag; a
+/// redirect; a rewind).
 const RECORD_OVERHEAD: usize = 64;
 const ITEM_OVERHEAD: usize = 8;
+const ATTACH_OVERHEAD: usize = 4;
+const PART_OVERHEAD: usize = 64;
 
 /// Where one group's part of an ask goes back to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +181,7 @@ pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: 
                     out.stop = Stop::Restore;
                     return out;
                 }
-                let size = RECORD_OVERHEAD + feed.entries.iter().map(|e| ITEM_OVERHEAD + e.bytes.len() + e.attach.iter().map(|a| a.1 as usize).sum::<usize>()).sum::<usize>();
+                let size = RECORD_OVERHEAD + feed.entries.iter().map(|e| item_size(e.bytes.len(), e.attach.iter().map(|a| a.1 as usize))).sum::<usize>();
                 if !out.records.is_empty() && used + size > budget {
                     out.stop = Stop::Budget;
                     return out;
@@ -417,12 +422,15 @@ impl Ask {
         })
     }
 
-    /// The answer from the parts, cut to `max_bytes`: a chunk past the
-    /// budget keeps its first records and goes on after the last kept one.
-    /// The first record is always sent, if it fits a frame.
+    /// The answer from the parts, cut to `max_bytes` (each part's
+    /// envelope counted): a chunk past the budget keeps its first records
+    /// and goes on after the last kept one. The first record is always
+    /// sent, if it fits a frame.
     fn reply(self) -> FeedReply {
         let (mut chunks, mut not_leader, mut rewound) = (Vec::new(), Vec::new(), Vec::new());
-        let mut used = 0usize;
+        // Every part's envelope first: records fill what is left.
+        let mut used = PART_OVERHEAD * self.outs.len();
+        let mut sent = false;
         for (out, from) in self.outs.into_iter().zip(self.from) {
             let group = from.pos.group;
             match out {
@@ -436,7 +444,7 @@ impl Ask {
                     let mut keep = 0;
                     for r in &c.records {
                         let size = record_size(r);
-                        if used + size > self.max_bytes && !(used == 0 && keep == 0) {
+                        if used + size > self.max_bytes && sent {
                             break;
                         }
                         if size > FEED_REPLY_MAX {
@@ -444,6 +452,7 @@ impl Ask {
                         }
                         used += size;
                         keep += 1;
+                        sent = true;
                     }
                     if keep < c.records.len() {
                         c.records.truncate(keep);
@@ -460,7 +469,13 @@ impl Ask {
 
 /// Reply bytes one record counts for (as `scan` counts them).
 pub(crate) fn record_size(r: &FeedRecord) -> usize {
-    RECORD_OVERHEAD + r.items.iter().map(|i| ITEM_OVERHEAD + i.bytes.len() + i.attached.iter().map(Vec::len).sum::<usize>()).sum::<usize>()
+    RECORD_OVERHEAD + r.items.iter().map(|i| item_size(i.bytes.len(), i.attached.iter().map(Vec::len))).sum::<usize>()
+}
+
+/// Reply bytes one entry counts for: `bytes` of its own and attachments
+/// of `attached` lengths.
+fn item_size(bytes: usize, attached: impl Iterator<Item = usize>) -> usize {
+    ITEM_OVERHEAD + bytes + attached.map(|len| ATTACH_OVERHEAD + len).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -795,9 +810,10 @@ mod tests {
         a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 0, 1 << 22, Mono(0)).unwrap();
         assert_eq!(a.parts(C, None)[0].3, 1 << 22);
         a.closed(C);
-        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 0, (size * 2) as u32, Mono(0)).unwrap();
+        let budget = size * 2 + PART_OVERHEAD * 2;
+        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 0, budget as u32, Mono(0)).unwrap();
         let parts = a.parts(C, None);
-        assert_eq!(parts[0].3, size * 2);
+        assert_eq!(parts[0].3, budget);
         let ask = parts[0].0.ask;
         answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000)])), Mono(0)));
         let (_, reply) = answer(a.part_done(done(ask, 1, chunk(2, vec![record(2, 1_000), record(3, 1_000)])), Mono(0))).unwrap();
@@ -815,5 +831,86 @@ mod tests {
         let ask = a.parts(C, None)[0].0.ask;
         let (_, reply) = answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, FEED_REPLY_MAX)])), Mono(0))).unwrap();
         assert_eq!(reply, FeedReply::TooLarge);
+    }
+
+    #[test]
+    fn a_full_reply_of_many_groups_and_tiny_items_fits_its_frame() {
+        use plinth_core::limits::SUBSCRIBE_GROUPS_MAX;
+        // Items of one 1-byte attachment: their encoding is mostly overhead.
+        let tiny = FeedItem { bytes: vec![], attached: vec![vec![1]] };
+        let rec = |i: u64| FeedRecord { items: vec![tiny.clone(); 1_000], ..record(i, 0) };
+        let records: Vec<FeedRecord> = (1..=(FEED_REPLY_MAX / record_size(&rec(1)) + 2) as u64).map(rec).collect();
+        let groups = SUBSCRIBE_GROUPS_MAX as u32;
+        let many: Vec<FeedFrom> = (1..=groups).map(from).collect();
+        let mut a = FeedAsks::default();
+        a.begin(c(1), &many, many.iter().map(|f| Some(f.pos.group)).collect(), 0, FEED_REPLY_MAX as u32, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        let mut reply = answer(a.part_done(done(ask, 0, chunk(1, records)), Mono(0)));
+        for g in 2..=groups {
+            reply = reply.or(answer(a.part_done(done(ask, g - 1, waits(FeedPos::start(GroupId(g)))), Mono(0))));
+        }
+        let Some((_, FeedReply::Feed { chunks, not_leader, rewound })) = reply else { panic!("{reply:?}") };
+        assert!(!chunks[0].records.is_empty() && !chunks[0].at_end, "cut to the budget");
+        let mut out = Vec::new();
+        plinth_wire::put_feed_answer(&mut out, &chunks, &not_leader, &rewound);
+        assert!(out.len() <= FEED_REPLY_MAX, "{} bytes encoded, {FEED_REPLY_MAX} allowed", out.len());
+    }
+
+    /// The segment bytes a group of the kv engine writes for `changes`
+    /// puts of one key applied in one entry, then a closing slice.
+    fn burst_segment(changes: u64) -> Vec<u8> {
+        use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
+        use plinth_core::config::Tune;
+        use plinth_core::{DcId, LogTime, MapEpoch, MoveUnit};
+        use plinth_kvtest::{key, KvCmd, State};
+        let k = key(1);
+        let mut s = State::new(G, DcId(1), &Tune::default());
+        let mut fx = plinth_state::Effects::default();
+        s.apply(LogIndex(1), 1, LogTime(1), &[KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(k.vshard()), epoch: 1 }))], &mut fx);
+        s.set_map(MapEpoch(1), &[k.vshard()]);
+        let puts: Vec<KvCmd> = (1..=changes).map(|v| KvCmd::Put { key: k, value: v, if_version: None }).collect();
+        s.apply(LogIndex(2), 1, LogTime(2), &puts, &mut fx);
+        s.apply(LogIndex(3), 1, LogTime(3), &[KvCmd::Core(CoreCmd::Slice(Slice { close: true }))], &mut fx);
+        let mut bytes = Vec::new();
+        for f in fx.files.drain(..) {
+            assert_eq!(f.offset, bytes.len() as u64, "one segment, written in order");
+            bytes.extend_from_slice(&f.bytes);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_step_whose_feed_passes_a_reply_frame_is_read_record_by_record() {
+        // About 70 reply bytes per change: one step past a reply frame.
+        let changes = (FEED_REPLY_MAX / 60) as u64;
+        let bytes = burst_segment(changes);
+        let mut pos = FeedPos { seg: LogIndex(1), ..FeedPos::start(G) };
+        let (mut read, mut closing, mut records) = (0usize, Vec::new(), 0);
+        let mut a = FeedAsks::default();
+        loop {
+            let window = &bytes[pos.offset as usize..];
+            let out = scan(window, pos, None, FEED_REPLY_MAX);
+            a.closed(C);
+            a.begin(c(1), &[from(1)], vec![Some(G)], 0, FEED_REPLY_MAX as u32, Mono(0)).unwrap();
+            let ask = a.parts(C, None)[0].0.ask;
+            let part = PartOut::Chunk(FeedChunk { group: G, records: out.records, next: out.next, at_end: out.stop == Stop::WindowEnd });
+            let (_, reply) = answer(a.part_done(done(ask, 0, part), Mono(0))).unwrap();
+            let FeedReply::Feed { chunks, .. } = reply else { panic!("{reply:?}") };
+            let chunk = &chunks[0];
+            for r in &chunk.records {
+                assert!(record_size(r) <= plinth_core::limits::FEED_RECORD_MAX + RECORD_OVERHEAD, "{}", record_size(r));
+                read += r.items.len();
+                closing.push(r.closing);
+                records += 1;
+            }
+            if out.stop == Stop::Trailer || chunk.records.is_empty() {
+                break;
+            }
+            pos = chunk.next;
+        }
+        assert_eq!(read as u64, changes, "every change, once");
+        assert!(records > 8, "{records} records");
+        assert_eq!(closing.iter().filter(|c| **c).count(), 1);
+        assert_eq!(closing.last(), Some(&true), "only the step's last record closes");
     }
 }
