@@ -140,10 +140,10 @@ const FAILED_NOTES: usize = 30;
 /// Violations printed per failing seed.
 const SHOWN_VIOLATIONS: usize = 20;
 
-/// The simulator config of `seed` under `args`.
 /// Share of uploads refused in runs with faults.
 const UPLOAD_REFUSALS: f64 = 0.02;
 
+/// The simulator config of `seed` under `args`.
 pub fn config(args: &Args, seed: u64) -> SimConfig {
     let base = SimConfig::default();
     SimConfig {
