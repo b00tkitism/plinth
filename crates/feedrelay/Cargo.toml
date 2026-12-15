@@ -1,0 +1,23 @@
+[package]
+name = "plinth-feedrelay"
+version = "1.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Feed relay: one process per DC that reads each group's feed from its leader once and serves every consumer, from RAM, S3 or the leader."
+
+[dependencies]
+plinth-core.workspace = true
+plinth-wire.workspace = true
+plinth-state.workspace = true
+plinth-node.workspace = true
+plinth-helper.workspace = true
+plinth-directory.workspace = true
+plinth-kvtest.workspace = true
+tokio.workspace = true
+clap.workspace = true
+toml.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+plinth-node = { workspace = true, features = ["testkit"] }

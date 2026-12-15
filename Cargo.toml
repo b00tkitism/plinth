@@ -12,6 +12,7 @@ members = [
     "crates/simrun",
     "crates/kvtest",
     "crates/directory",
+    "crates/feedrelay",
 ]
 # The fuzz workspace is its own; vendored raft is a dependency, not a member.
 exclude = ["fuzz", "vendor/raft"]

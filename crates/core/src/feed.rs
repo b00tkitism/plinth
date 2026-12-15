@@ -164,6 +164,17 @@ impl FeedRecords {
         self.records.push(RecordBytes { buf: buf.clone(), start: range.start, len: range.end - range.start, after });
     }
 
+    /// Add record `i` of `other`, sharing its buffer: no record is
+    /// copied. Panics if there is no such record.
+    pub fn push_from(&mut self, other: &FeedRecords, i: usize) {
+        self.records.push(other.records[i].clone());
+    }
+
+    /// Room for `n` more records, so pushing them does not allocate.
+    pub fn reserve(&mut self, n: usize) {
+        self.records.reserve(n);
+    }
+
     /// Records held.
     pub fn len(&self) -> usize {
         self.records.len()
@@ -286,6 +297,10 @@ mod tests {
         let mut same = FeedRecords::new();
         same.push(&other, 1..3, pos(10));
         assert_ne!(r, same, "another length");
+        let mut shared = FeedRecords::new();
+        shared.reserve(1);
+        shared.push_from(&r, 1);
+        assert_eq!((shared.wire_len(), shared.last_after()), (3, Some(pos(20))), "the second record, its buffer shared");
         r.truncate(1);
         assert_eq!(r, same, "equal by their bytes and positions, whatever buffer holds them");
         assert_eq!(format!("{buf:?}"), "FeedBytes(5 bytes)");
