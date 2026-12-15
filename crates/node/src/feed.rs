@@ -5,7 +5,9 @@
 //! from its warm segments, local or fetched from S3, after checking the
 //! reader's position against the group's history. This module holds what
 //! is not per group:
-//! - [`scan`]: the feed records in a window of segment bytes;
+//! - [`scan`]: the feed records in a window of segment bytes, encoded in
+//!   the wire form readers are sent; [`scan_tail`]: the same records of a
+//!   step kept in RAM in that form, as ranges of its bytes;
 //! - [`FeedAsks`]: the asks of the connections, one per connection, each
 //!   waiting for its parts, then answered or *parked* until a group writes
 //!   a feed record or the ask's wait runs out.

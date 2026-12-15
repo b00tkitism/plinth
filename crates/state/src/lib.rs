@@ -147,8 +147,9 @@ pub struct FileWrite {
     /// The bytes hold a feed record (`feed`): readers of the group's feed
     /// waiting for one wake once the write is done.
     pub fed: bool,
-    /// The feed records among `bytes` and what they attach, kept in RAM
-    /// for the readers at the group's end (`State::keep_feed_tails`).
+    /// The feed records among `bytes` in the wire form readers are sent,
+    /// kept in RAM for the readers at the group's end
+    /// (`State::keep_feed_tails`).
     pub tail: Option<feed::FeedTail>,
 }
 

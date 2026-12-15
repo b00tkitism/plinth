@@ -6,9 +6,10 @@
 //! times, after the records it wants to point at. Each call is one *entry*:
 //! opaque engine bytes and a list of *attachments*, byte ranges of records
 //! already in the segment. The entries of a step go into framed records,
-//! each costing a reply at most `FEED_RECORD_MAX` bytes (its frame and the
-//! bytes it attaches): an entry that would take the gathered ones past it
-//! first writes them as a record, and the step's end writes the rest.
+//! each at most `FEED_RECORD_MAX` bytes in the wire form readers are sent
+//! (`put_wire_record`: the record with every byte it attaches): an entry
+//! that would take the gathered ones past it first writes them as a
+//! record, and the step's end writes the rest.
 //!
 //! ```text
 //! [u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
@@ -23,6 +24,9 @@
 //!
 //! The record is part of the step's append, so it is durable exactly when
 //! the step's other records are, and a replay writes it byte for byte.
+//! Readers are sent it in its wire form, encoded once per answer from the
+//! segment, or once per step for the readers at the group's end
+//! (`FeedTail`).
 
 use plinth_core::feed::{FeedBytes, FeedFrom, FeedMark, FeedPos};
 use plinth_core::limits::FEED_RECORD_MAX;

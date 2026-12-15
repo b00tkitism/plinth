@@ -510,15 +510,16 @@ closing slice before a snapshot), the engine may also call
 group, with `attach` naming byte ranges of records the step or an earlier
 step already wrote to this segment. The writer checks that each range is
 non-empty and ends inside the segment. The entries go into framed records,
-`REC_FEED`, after the records they attach. Each record costs a reader at
-most `FEED_RECORD_MAX` (1 MiB) with every byte it attaches, so any record
-fits a reply frame (8 MiB) beside the envelope of every group a reply can
-name: an entry that would take the gathered ones past it first writes them
-as a record, and the step's end writes the rest. An entry over the cap on
-its own is the engine's error (`FeedError::TooLarge`); 1 MiB is far above
-any single change and an eighth of a frame, so a record cut by a read
-window is read again in one bounded read, and the split costs a 30-byte
-head per MiB of feed:
+`REC_FEED`, after the records they attach. A record's wire form (what a
+reader is sent, below) is at most `FEED_RECORD_MAX` (1 MiB) with every
+byte it attaches, counted exactly, so any record fits a reply frame (8 MiB)
+beside the envelope of every group a reply can name: an entry that would
+take the gathered ones past it first writes them as a record, and the
+step's end writes the rest. An entry over the cap on its own is the
+engine's error (`FeedError::TooLarge`); 1 MiB is far above any single
+change and an eighth of a frame, so a record cut by a read window is read
+again in one bounded read, and the split costs a 57-byte head per MiB of
+feed. On disk a record names its attachments by range:
 
 ```
 [u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
@@ -595,8 +596,27 @@ from the position, through the same bounded disk reads as everything else
   segment after it.
 
 Only feed records and their attachments are sent; a scan passes other
-records by their frame headers. Every answer moves the reader on or says
-it is at the end. With nothing new in any group, the engine keeps the ask
+records by their frame headers. A record is sent in its wire form: its
+mark, closing flag and the position after it, then each entry's bytes
+with the bytes it attaches. An answer holds its records as ranges of
+buffers in that form and is sent by appending them. A scan of a segment
+encodes each record it sends into that form once (`put_wire_record`); an
+attachment outside the read window is left as a hole that its own read
+fills. Every answer moves the reader on or says it is at the end.
+
+While a reader waits at the group's end, each slice keeps its feed records
+in that form in RAM (`FeedTail`, at most 4 MiB a step, 2 written and 1
+landed kept): they are encoded once, as the step writes them, and once
+the step's write lands every reader at the end is answered with ranges of
+that one buffer, as a scan of the segment would answer it, with no read,
+decode, copy or encode per reader. A step whose record attaches an earlier
+step's bytes is not kept. With no reader at the end for 20 s (twice the
+longest wait), slices keep nothing.
+
+The answers one turn of the engine's loop sends hold at most 2 MiB of
+records; the rest wait for the next turn (the loop's wake, which steps no
+group), and an ask's answer is cut to 2 MiB, so a write that lands for many
+readers never holds the loop for long. With nothing new in any group, the engine keeps the ask
 (one per connection) until a write that holds a feed record lands in one
 of its groups (`FileWrite::fed`) or the wait (`wait_ms`, at most 10 s)
 ends; a reader at the end of the last landed feed record is answered

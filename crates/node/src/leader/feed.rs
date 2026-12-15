@@ -22,11 +22,12 @@
 //! held a feed record (`fed_to`) says there is nothing newer.
 //!
 //! While a reader waits there, the group's slices keep their feed records
-//! and what those attach in RAM (`FeedTail`, `State::keep_feed_tails`):
-//! once the step's write lands, the readers at the group's end are
-//! answered from it, as a scan of the segment would answer them, with no
-//! read of the step's other records. A reader anywhere else, or a step
-//! not kept, is read from the segment as before.
+//! in RAM in the wire form readers are sent (`FeedTail`,
+//! `State::keep_feed_tails`): once the step's write lands, every reader at
+//! the group's end is answered with ranges of those bytes, as a scan of
+//! the segment would answer it, with nothing read, decoded or encoded per
+//! reader. A reader anywhere else, or a step not kept, is answered from the
+//! segment: its scan encodes the records it sends (`crate::feed::scan`).
 
 use super::*;
 use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
