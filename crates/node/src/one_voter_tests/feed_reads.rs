@@ -883,3 +883,61 @@ fn a_missing_segment_of_the_old_group_goes_on_in_the_restored_group() {
     let chunk = one_chunk(reply);
     assert_eq!(chunk.next, FeedPos { group: G3, seg: LogIndex(0), offset: 0, last: end.last }, "the restored group's start: {chunk:?}");
 }
+
+/// Many readers at the end, one step landing for all of them: their
+/// answers, from RAM, go out over several turns of the loop, each turn
+/// sending at most `FEED_TURN_BYTES` of records past its first answer, and
+/// every reader gets the step's records.
+#[test]
+fn answers_to_many_readers_at_the_end_go_out_over_bounded_turns() {
+    use crate::feed::FEED_TURN_BYTES;
+    let k = key(42);
+    // Slices often, no snapshot to close the segment under the readers.
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 3_600_000, ..Tune::default() };
+    let mut c = Lone::new(1, |cfg| EngineConfig { voters: Voters::ONE, tune: tune.clone(), ..cfg });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    c.run_until(1_000, |_, _| false);
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut Reader::default());
+    const READERS: u64 = 64;
+    let clients: Vec<u64> = (0..READERS).map(|_| c.w.connect_test(0, Listener::Client)).collect();
+    for (n, &client) in clients.iter().enumerate() {
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1 + n as u64, request: read_feed(vec![at(end)], 10_000) }));
+    }
+    c.run_until(100, |_, _| false);
+    assert_eq!(c.w.nodes[0].feed_asks(), READERS as usize, "every reader parked");
+    let writer = c.w.connect_test(0, Listener::Client);
+    let items: Vec<(u64, Request)> = (0..1024).map(|i| (i + 1, send(k, 100 + i))).collect();
+    c.w.send_test(writer, &to_bytes(&ClientFrame::RequestBatch { items }));
+    // Step the loop one input at a time: the record bytes each turn sends.
+    let mut turns: Vec<(usize, usize)> = Vec::new();
+    let mut answered = 0;
+    for _ in 0..200_000 {
+        if !c.w.step() {
+            c.run_until(10, |_, _| false);
+        }
+        let (mut n, mut bytes) = (0, 0);
+        for &client in &clients {
+            for (_, r) in client_replies(&mut c.w, client) {
+                let chunk = one_chunk(r);
+                assert!(!chunk.records.is_empty(), "woken with the step's records");
+                n += 1;
+                bytes += chunk.records.wire_len();
+            }
+        }
+        if n > 0 {
+            turns.push((n, bytes));
+            answered += n;
+        }
+        if answered == READERS as usize {
+            break;
+        }
+    }
+    assert_eq!(answered, READERS as usize, "{turns:?}");
+    assert!(turns.len() > 1, "in more than one turn: {turns:?}");
+    for &(n, bytes) in &turns {
+        assert!(bytes <= FEED_TURN_BYTES || n == 1, "a turn sent {n} answers of {bytes} bytes");
+    }
+}
