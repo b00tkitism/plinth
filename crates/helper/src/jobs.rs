@@ -1301,10 +1301,16 @@ fn first_local_segment(data_dir: &str, group: GroupId, counts: impl Fn(&LogIndex
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("listing {}: {e}", dir.display())),
     };
+    let names = entries.map(|entry| entry.map(|e| e.file_name()));
+    first_segment_named(names, counts).map_err(|e| format!("listing {}: {e}", dir.display()))
+}
+
+/// The lowest segment name among a folder's entry `names` that `counts`.
+/// An entry that fails to list fails it all: it may be the lowest.
+fn first_segment_named(names: impl Iterator<Item = std::io::Result<std::ffi::OsString>>, counts: impl Fn(&LogIndex) -> bool) -> std::io::Result<Option<LogIndex>> {
     let mut first = None;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("listing {}: {e}", dir.display()))?;
-        if let Some(i) = entry.file_name().to_str().and_then(parse_warm_name).filter(&counts) {
+    for name in names {
+        if let Some(i) = name?.to_str().and_then(parse_warm_name).filter(&counts) {
             first = Some(first.map_or(i, |f: LogIndex| f.min(i)));
         }
     }
@@ -2182,6 +2188,21 @@ async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], dcs: &[DcId], group: Grou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lowest counted segment name of a listing; an entry that fails
+    /// to list fails the listing, whatever the others are.
+    #[test]
+    fn a_listing_entry_that_fails_fails_the_first_local_segment() {
+        let name = |i: u64| Ok(std::ffi::OsString::from(format!("{i:020}.seg")));
+        let all = |_: &LogIndex| true;
+        let names = vec![name(9), Ok("other".into()), name(5), name(7)];
+        assert_eq!(first_segment_named(names.into_iter(), all).unwrap(), Some(LogIndex(5)));
+        let below_6 = |i: &LogIndex| i.0 < 6;
+        assert_eq!(first_segment_named(vec![name(9), name(5)].into_iter(), below_6).unwrap(), Some(LogIndex(5)));
+        assert_eq!(first_segment_named(vec![name(9)].into_iter(), below_6).unwrap(), None);
+        let failing = vec![name(9), Err(std::io::Error::other("entry unreadable")), name(5)];
+        assert_eq!(first_segment_named(failing.into_iter(), all).map_err(|e| e.to_string()), Err("entry unreadable".to_string()));
+    }
     use crate::core::UploadWhat;
     use crate::files::{reset_tmp, sealed};
     use crate::store::{lock, MemStore};

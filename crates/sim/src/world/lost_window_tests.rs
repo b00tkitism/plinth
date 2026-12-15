@@ -524,6 +524,7 @@ fn a_reader_moved_to_a_segment_a_lost_window_opened_reads_what_the_new_history_w
     let at = pos(&s.w);
     let moved = hopped && at.offset == 0 && records(&s.w) == read_records;
     assert!(moved, "precondition: no record-less move to the next segment: {read:?} -> {at:?}, records {read_records} -> {}", records(&s.w));
+    assert!(at.last.index > read.last.index, "the hop takes the closing entry as its mark: {read:?} -> {at:?}");
     for i in &pair {
         s.power_cut(*i);
     }
@@ -539,6 +540,7 @@ fn a_reader_moved_to_a_segment_a_lost_window_opened_reads_what_the_new_history_w
     s.run_ms(5_000);
     s.w.final_reads();
     assert!(s.until(200_000, |w| w.finished), "the run did not finish");
-    let (_, violations) = s.w.feed_result();
+    let (stats, violations) = s.w.feed_result();
     assert!(violations.is_empty(), "{violations:?}");
+    assert!(stats.rewinds >= 1, "the reader was rewound past the lost close: {stats:?}");
 }

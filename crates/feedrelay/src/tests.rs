@@ -305,6 +305,55 @@ fn a_consumer_through_the_relay_reads_what_the_leader_serves_old_segments_from_s
     assert_eq!(r.stats().back_positions, backs, "the leader was not asked again");
 }
 
+/// A segment closed by a step with nothing waiting (the trailer alone),
+/// then one with records. A reader at the trailer takes the entry that
+/// closed the segment as its mark, though it read no record of it: the
+/// relay, reading the segment from S3, asks the leader on (the next
+/// segment is above `stored`) from that mark, and the leader's own read
+/// gives the same position. Under a history that does not hold the
+/// closing entry (another term at its index), the mark stays.
+#[test]
+fn past_a_trailer_from_s3_the_relay_takes_the_closing_entry_as_the_mark() {
+    let writer = |close_term: u64| {
+        let mut wr = Writer::new(G1);
+        wr.step(1, 3, false);
+        wr.step(close_term, 0, true);
+        wr.step(close_term, 4, false);
+        wr
+    };
+    let (a, b) = (writer(1), writer(2));
+    let seg = *a.segs.keys().next().expect("a segment");
+    let end = plinth_state::segment::closed(&a.segs[&seg]).expect("closed");
+    let closed_by = end.closed_by.expect("the trailer names its close");
+    for (wr, held) in [(&a, true), (&b, false)] {
+        let mut w = World::of(wr, seg.0);
+        // The segment as A closed it: under B's history its close is not held.
+        w.s3.insert((G1, seg), a.segs[&seg].clone());
+        w.leader.insert((G1, seg), a.segs[&seg].clone());
+        let (records, _) = direct(&World::of(&a, seg.0), FeedPos::start(G1));
+        let read = records.iter().map(|r| r.0).take_while(|m| m.index < closed_by.index).last().expect("records before the close");
+        let at_trailer = FeedPos { group: G1, seg, offset: end.len, last: read };
+        let mut r = relay(&[(G1, None)]);
+        let Answer::Feed((first, _, rewound)) = ask(&mut w, &mut r, 1, at(at_trailer)) else { panic!("retry") };
+        assert!(rewound.is_empty());
+        // Held: S3's trailer moves the reader to the closing entry's mark,
+        // answered first; from there the leader is asked.
+        let from = if held {
+            let moved = FeedPos { last: closed_by, ..at_trailer };
+            assert_eq!((first[0].records.len(), first[0].next, first[0].at_end), (0, moved, false), "the mark taken from S3");
+            let Answer::Feed((then, _, _)) = ask(&mut w, &mut r, 1, at(moved)) else { panic!("retry") };
+            assert_eq!(then[0].next, w.leader_answer(&[at(moved)]).0[0].next, "the leader's position");
+            moved
+        } else {
+            assert_eq!(first[0].next, w.leader_answer(&[at(at_trailer)]).0[0].next, "the leader's position");
+            at_trailer
+        };
+        let back: Vec<FeedPos> = w.reads.iter().filter(|(l, _)| *l == Lane::Back).flat_map(|(_, p)| p.clone()).collect();
+        assert_eq!(back, vec![from], "held {held}: the leader is asked once, from the trailer's mark");
+        assert!(!w.fetches.is_empty() && w.fetches.iter().all(|f| *f == (G1, seg)), "the trailer read from S3, once an ask: {:?}", w.fetches);
+    }
+}
+
 #[test]
 fn red_a_segment_only_the_leader_has_is_never_skipped_for_a_later_one_in_s3() {
     let wr = three_closed();

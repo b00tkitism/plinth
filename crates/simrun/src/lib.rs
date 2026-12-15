@@ -417,6 +417,19 @@ mod tests {
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
     }
 
+    /// Sim seed 156 (lone voters, periodic sync, feed readers through the
+    /// relay): a power loss took group 2's entry 106 (term 1) and the new
+    /// leader's empty entry of term 2 took that index. Before every applied
+    /// entry noted its term, the readers' records there still held: no
+    /// rewind, and a read of the rewritten segment found "feed record
+    /// damaged" for good.
+    #[test]
+    fn seed_156_through_the_relay_rewinds_past_a_lost_entry_a_new_terms_empty_entry_took() {
+        let mut out = Vec::new();
+        let status = cli(["plinth-sim", "--seed", "156", "--feed", "--relay", "--voters", "1", "--sync", "off"], &mut out);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
     /// The same seed prints the same output (every note too) and exit
     /// status twice.
     #[test]

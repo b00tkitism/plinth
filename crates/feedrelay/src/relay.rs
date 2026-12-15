@@ -778,8 +778,17 @@ impl Relay {
         }
     }
 
+    /// The leader serves the part from `job.pos`. If S3 already moved the
+    /// reader on from the position it asked at, without a record (past a
+    /// trailer, which may change its mark), the consumer is answered that
+    /// position first: the leader's answer is kept for the position it was
+    /// asked at, and only the consumer's next ask, from there, finds it.
     fn back_job(&mut self, job: Job) {
         let from = match self.part(job.part) {
+            Some((f, _)) if f.pos != job.pos => {
+                let moved = FeedChunk { group: f.pos.group, records: FeedRecords::new(), next: job.pos, at_end: false };
+                return self.done(job.part, PartOut::Chunk(moved));
+            }
             Some((f, _)) => FeedFrom { pos: job.pos, checkpoints: f.checkpoints },
             None => return,
         };
