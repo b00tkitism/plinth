@@ -131,6 +131,19 @@ fn fill_from_span(scanned: &mut Scanned, lo: u64, span: &[u8]) -> bool {
     true
 }
 
+/// `stop`'s slot in `FeedStats::stops` (`stats::STOPS` order).
+fn stop_slot(stop: Stop) -> usize {
+    match stop {
+        Stop::WindowEnd => 0,
+        Stop::Budget => 1,
+        Stop::Trailer => 2,
+        Stop::Restore => 3,
+        Stop::Big { .. } => 4,
+        Stop::Damaged => 5,
+        Stop::Stale => 6,
+    }
+}
+
 impl<E: NodeEngine> Leader<E> {
     /// One group's part of a `ReadFeed`: the position checked against the
     /// group's history first (`FeedHistory::check`). A position past the
@@ -140,7 +153,7 @@ impl<E: NodeEngine> Leader<E> {
     /// answer ends in `sink.feed_done`.
     pub(crate) fn feed_ask(&mut self, part: PartOf, from: &FeedFrom, budget: usize, term_at: impl Fn(LogIndex) -> Option<u64>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let pos = from.pos;
-        self.stats.feed_parts += 1;
+        self.stats.feed.parts += 1;
         // Loading or replaying: the history is not all here yet.
         if self.phase != Phase::Serving {
             return Some(waits(pos));
@@ -188,7 +201,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let (asked, whole) = if src.owner == self.group {
             if pos.seg > self.state.applied() {
-                self.stats.feed_waits += 1;
+                self.stats.feed.waits += 1;
                 return Some(waits(pos));
             }
             // Held by the writer, or open in the state: bounded by what is
@@ -199,7 +212,7 @@ impl<E: NodeEngine> Leader<E> {
                     // Past the last landed feed record: nothing newer to read.
                     let caught_up = self.feed.fed_to.is_some_and(|(seg, e)| seg == pos.seg && pos.offset >= e);
                     if pos.offset >= end || caught_up {
-                        self.stats.feed_waits += 1;
+                        self.stats.feed.waits += 1;
                         return Some(waits(pos));
                     }
                     let left = end - pos.offset;
@@ -228,7 +241,7 @@ impl<E: NodeEngine> Leader<E> {
 
     fn feed_read(&mut self, job: FeedJob, round: Round, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let read = FileRead { path: segment_path(job.src.owner, job.pos.seg), offset: job.pos.offset, len: job.asked, keep: false };
-        self.stats.feed_reads += 1;
+        self.stats.feed.reads += 1;
         let done = self.feed.reads.start(vec![read], (), job, round, &self.writer, env.disk, sink)?;
         self.feed_read_done(done, env, sink)
     }
@@ -269,7 +282,7 @@ impl<E: NodeEngine> Leader<E> {
             return self.feed_answer(job, scanned, sink);
         }
         let bytes = data.pop().unwrap_or_default();
-        self.stats.feed_read_bytes += bytes.len() as u64;
+        self.stats.feed.read_bytes += bytes.len() as u64;
         // A window shorter than asked: the file ends there (at its trailer).
         let whole = job.whole || bytes.len() < job.asked as usize;
         // A segment a lost window left closed may still be on disk or in
@@ -279,6 +292,7 @@ impl<E: NodeEngine> Leader<E> {
         let held = |m: FeedMark| history.term_at(m.index) == Some(m.term);
         let scanned = scan(&bytes, job.pos, job.src.restore.map(|(s, _)| s), job.budget, &held);
         plinth_core::buf::recycle(bytes);
+        self.stats.feed.stops[stop_slot(scanned.stop)] += 1;
         match scanned.stop {
             Stop::Big { .. } if job.reread => {
                 // Read whole and still cut: the file ends inside it.
@@ -301,6 +315,8 @@ impl<E: NodeEngine> Leader<E> {
             }
             _ if !scanned.outside.is_empty() => {
                 let (reads, cover) = outside_reads(&segment_path(job.src.owner, job.pos.seg), &scanned.outside);
+                self.stats.feed.attach_reads += reads.len() as u64;
+                self.stats.feed.attach_bytes += reads.iter().map(|r| u64::from(r.len)).sum::<u64>();
                 job.cover = cover;
                 job.scanned = Some(scanned);
                 job.whole = whole;
@@ -319,7 +335,10 @@ impl<E: NodeEngine> Leader<E> {
     fn feed_answer(&mut self, job: FeedJob, scanned: Scanned, sink: &mut Sink<E>) -> Option<PartOut> {
         let Scanned { records, next, stop, .. } = scanned;
         let sent: usize = records.iter().flat_map(|r| &r.items).map(|i| i.bytes.len() + i.attached.iter().map(Vec::len).sum::<usize>()).sum();
-        self.stats.feed_sent_bytes += sent as u64;
+        self.stats.feed.sent_bytes += sent as u64;
+        if records.is_empty() && next != job.pos && !matches!(stop, Stop::Trailer | Stop::Stale) {
+            self.stats.feed.moved += 1;
+        }
         let group = job.pos.group;
         let chunk = |records, next, at_end| Some(PartOut::Chunk(FeedChunk { group, records, next, at_end }));
         match stop {
@@ -364,6 +383,9 @@ impl<E: NodeEngine> Leader<E> {
                 (l.pos, true)
             }
         };
+        if l.records.is_empty() && next != l.pos {
+            self.stats.feed.moved += 1;
+        }
         let out = PartOut::Chunk(FeedChunk { group, records: l.records, next, at_end });
         sink.feed_done.push(PartDone { of: l.part, out });
         true

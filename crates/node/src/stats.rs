@@ -171,15 +171,8 @@ pub(crate) struct GroupStats {
     pub reindex_in_flight: u64,
     /// Keys in those jobs.
     pub reindex_keys: u64,
-    /// Feed parts asked of this leader (`CoreRequest::ReadFeed`, one per
-    /// position), and those answered at once with nothing new.
-    pub feed_parts: u64,
-    pub feed_waits: u64,
-    /// Segment windows the feed read, their bytes, and the record bytes
-    /// the parts answered with.
-    pub feed_reads: u64,
-    pub feed_read_bytes: u64,
-    pub feed_sent_bytes: u64,
+    /// What the leader's feed reads did.
+    pub feed: FeedStats,
     /// Requests refused.
     pub refused: Refusals,
     /// Where the leader's client writes spent their time (summed over
@@ -213,11 +206,7 @@ impl GroupStats {
         }
         self.reindex_in_flight = self.reindex_in_flight.saturating_add(o.reindex_in_flight);
         self.reindex_keys = self.reindex_keys.saturating_add(o.reindex_keys);
-        self.feed_parts = self.feed_parts.saturating_add(o.feed_parts);
-        self.feed_waits = self.feed_waits.saturating_add(o.feed_waits);
-        self.feed_reads = self.feed_reads.saturating_add(o.feed_reads);
-        self.feed_read_bytes = self.feed_read_bytes.saturating_add(o.feed_read_bytes);
-        self.feed_sent_bytes = self.feed_sent_bytes.saturating_add(o.feed_sent_bytes);
+        self.feed.merge(&o.feed);
         self.refused.merge(&o.refused);
         self.writes.merge(&o.writes);
         self.leader |= o.leader;
@@ -278,13 +267,7 @@ impl GroupStats {
                 self.reindex_keys,
             );
         }
-        if self.feed_parts > 0 {
-            let _ = write!(
-                line,
-                " feed parts {} ({} with nothing new) reads {} ({} bytes read, {} sent)",
-                self.feed_parts, self.feed_waits, self.feed_reads, self.feed_read_bytes, self.feed_sent_bytes
-            );
-        }
+        self.feed.line(&mut line);
         if self.skipped > 0 {
             let _ = write!(line, " skipped sends {}", self.skipped);
         }
@@ -487,6 +470,67 @@ fn ratio(a: u64, b: u64) -> f64 {
         0.0
     } else {
         a as f64 / b as f64
+    }
+}
+
+/// Counters of a leader's feed reads (`leader/feed.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FeedStats {
+    /// Parts asked (`CoreRequest::ReadFeed`, one per position), and those
+    /// answered at once with nothing new.
+    pub parts: u64,
+    pub waits: u64,
+    /// Answers with no record that still moved the reader's position.
+    pub moved: u64,
+    /// Segment windows read, and their bytes.
+    pub reads: u64,
+    pub read_bytes: u64,
+    /// Reads of attachments outside their window, and their bytes.
+    pub attach_reads: u64,
+    pub attach_bytes: u64,
+    /// Record bytes the parts answered with (entries and attachments).
+    pub sent_bytes: u64,
+    /// Scans by why they stopped, in `STOPS` order.
+    pub stops: [u64; STOPS.len()],
+}
+
+/// The names of `Stop`'s kinds, in `FeedStats::stops` order.
+pub(crate) const STOPS: [&str; 7] = ["window end", "budget", "trailer", "restore", "big", "damaged", "stale"];
+
+impl FeedStats {
+    fn merge(&mut self, o: &FeedStats) {
+        let pairs = [
+            (&mut self.parts, o.parts),
+            (&mut self.waits, o.waits),
+            (&mut self.moved, o.moved),
+            (&mut self.reads, o.reads),
+            (&mut self.read_bytes, o.read_bytes),
+            (&mut self.attach_reads, o.attach_reads),
+            (&mut self.attach_bytes, o.attach_bytes),
+            (&mut self.sent_bytes, o.sent_bytes),
+        ];
+        for (mine, theirs) in pairs {
+            *mine = mine.saturating_add(theirs);
+        }
+        for (mine, theirs) in self.stops.iter_mut().zip(o.stops) {
+            *mine = mine.saturating_add(theirs);
+        }
+    }
+
+    /// Append the feed's part of a group's stats line, if it was asked.
+    fn line(&self, line: &mut String) {
+        if self.parts == 0 {
+            return;
+        }
+        // Writing into a String cannot fail.
+        let _ = write!(
+            line,
+            " feed parts {} ({} with nothing new, {} moved without a record) reads {} ({} bytes) attachment reads {} ({} bytes) sent {} bytes, scans stopped at",
+            self.parts, self.waits, self.moved, self.reads, self.read_bytes, self.attach_reads, self.attach_bytes, self.sent_bytes
+        );
+        for (name, n) in STOPS.iter().zip(self.stops) {
+            let _ = write!(line, " {name} {n}");
+        }
     }
 }
 
