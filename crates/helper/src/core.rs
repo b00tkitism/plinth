@@ -585,7 +585,9 @@ impl Core {
             // The engine sends it again on its timer.
             out.push(Action::Log(format!("upload queue full for stores {refused:?}, refusing {path} there for now")));
         }
-        let home = !refused.contains(&0);
+        // The home store's bookkeeping is done once, when its job is
+        // queued (a duplicate keeps the first one's).
+        let home = out.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 0));
         match object {
             Uploaded::Warm { index } if home => {
                 self.home_warm.insert((group, index));
@@ -989,6 +991,17 @@ mod tests {
         c.handle(CoreEvent::UploadDone { job: home.clone(), result: Err("x".into()) });
         let again = c.handle(CoreEvent::Engine(up));
         assert!(matches!(again.as_slice(), [Action::Upload(j)] if j.store == 0), "{again:?}");
+        // An export sent again while its home job runs keeps the segments
+        // it waited for when first queued.
+        let export = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v.exp".into(), len: 1, crc: 1 };
+        c.handle(CoreEvent::Engine(export.clone()));
+        let waits = c.export_waits.clone();
+        assert_eq!(waits.get(&(GroupId(1), V)).map(|w| w.len()), Some(1), "waits for segment 4: {waits:?}");
+        // Another segment starts uploading: an export queued now would
+        // wait for it, the one already queued does not.
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(9) }, path: "warm/1/9.seg".into(), len: 1, crc: 1 }));
+        assert!(c.handle(CoreEvent::Engine(export)).is_empty(), "both export jobs still run");
+        assert_eq!(c.export_waits, waits, "a duplicate does not recompute the wait");
         // A fetch asked again while it runs is not run twice; once it
         // ended, or the engine went away, it runs again.
         let f = FromEngine::Fetch { request: 7, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, key: None };

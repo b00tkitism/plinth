@@ -604,3 +604,99 @@ fn an_upload_refused_for_a_full_queue_is_sent_again_without_a_reconnect() {
         assert!(s.until(60_000, |w| trimmed_at(w, SRC) > first), "{voters:?}: the log is never trimmed again (first index {first}, {refused} refused)");
     }
 }
+
+/// Group `SRC`'s warm segment keys in S3 with their bytes.
+fn src_segment_bytes(w: &KvWorld) -> BTreeMap<String, Vec<u8>> {
+    let prefix = format!("1/{}/warm/", SRC.0);
+    w.s3.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// What `lost_history_run` saw.
+struct LostHistory {
+    script: Script,
+    /// The old leader, whose history the group gave up.
+    old: usize,
+    /// Segments its helper uploaded in the window, with their bytes.
+    uploaded: BTreeMap<String, Vec<u8>>,
+}
+
+/// Periodic sync, snapshot (and warm close) every 2 s: the leader's
+/// syncfs lands, so its segments of the window close and are uploaded;
+/// both followers hold theirs and lose power together, and the leader is
+/// cut off. The followers' lost-tail guards give up (`tail_unguarded`)
+/// and they elect each other: the group's history after the loss writes
+/// other entries at the window's indexes. Then the old leader comes back.
+fn lost_history_run(feed: bool) -> LostHistory {
+    let mut s = Script::build(false, 8, feed, 2_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    let put = |s: &mut Script, key: Key, value: u64| match s.ask(KvRequest::Put { key, value, if_version: None }) {
+        Some(KvReply::Done { .. }) => {}
+        other => panic!("put: {other:?}"),
+    };
+    put(&mut s, dc1[0], 1);
+    s.run_ms(3_000);
+    let old = Script::leader(&s.w, SRC).expect("a leader");
+    let followers: Vec<usize> = s.w.groups[&SRC].iter().copied().filter(|i| *i != old).collect();
+    s.hold = followers.iter().copied().collect();
+    let before = src_segment_bytes(&s.w);
+    for (n, k) in dc1.iter().enumerate() {
+        put(&mut s, *k, 10 + n as u64);
+        s.run_ms(700);
+    }
+    s.run_ms(5_000);
+    let uploaded: BTreeMap<String, Vec<u8>> = src_segment_bytes(&s.w).into_iter().filter(|(k, _)| !before.contains_key(k)).collect();
+    s.isolate(old);
+    for i in &followers {
+        s.power_cut(*i);
+    }
+    let local: Vec<_> = followers.iter().map(|i| s.w.nodes[*i].disk.list("snap/1").unwrap_or_default()).collect();
+    s.release();
+    let status = |w: &KvWorld| followers.iter().map(|i| w.nodes[*i].machine.as_ref().and_then(|m| m.group_status(SRC))).collect::<Vec<_>>();
+    assert!(
+        s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)),
+        "the followers never served: {:?}; their snapshots after the cut: {local:?}",
+        status(&s.w)
+    );
+    // The history after the loss writes over the window's indexes and
+    // closes its segments, some under the names of the uploaded ones.
+    for (n, k) in dc1.iter().enumerate() {
+        put(&mut s, *k, 100 + n as u64);
+        s.run_ms(700);
+    }
+    s.run_ms(5_000);
+    s.heal();
+    LostHistory { script: s, old, uploaded }
+}
+
+/// The 3-voter `tail_unguarded` case: the old leader's segments of the
+/// lost window are in S3 when the group's history after the loss closes
+/// segments of the same names. Self-healing: no create-only alarm, the
+/// log is trimmed again, the old leader rejoins without stopping again
+/// and again, and S3 serves the group's current history under each name.
+#[test]
+#[ignore = "red: the window's snapshots reach S3 and the followers' disks (keeper copies), and the group never serves again; fix pending"]
+fn a_segment_of_a_lost_history_in_s3_never_stops_the_trims() {
+    let LostHistory { script: mut s, old, uploaded } = lost_history_run(false);
+    let first = trimmed_at(&s.w, SRC);
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 7, if_version: None }), Some(KvReply::Done { .. })));
+    assert!(s.until(60_000, |w| trimmed_at(w, SRC) > first), "the log is never trimmed again (first index {first})");
+    s.run_ms(10_000);
+    let alarms: Vec<&String> = s.w.history.notes.iter().filter(|n| n.contains("ALARM")).collect();
+    assert!(alarms.is_empty(), "{alarms:?}");
+    let stops = s.w.history.notes.iter().filter(|n| n.contains("fatal error")).count();
+    assert!(stops <= 1, "{stops} stops");
+    assert!(s.w.nodes[old].machine.as_ref().is_some_and(|m| m.group_status(SRC).is_some()), "the old leader never rejoined");
+    // S3 serves no segment of the lost history, and reads give the
+    // history after the loss.
+    let lost: Vec<&String> = uploaded.iter().filter(|(k, v)| s.w.s3.get(*k) == Some(*v)).map(|(k, _)| k).collect();
+    assert!(lost.is_empty(), "segments of the lost history still in S3: {lost:?}");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    for (n, key) in dc1.iter().enumerate().skip(1) {
+        match s.ask(KvRequest::Get { key: *key }) {
+            Some(KvReply::Value { value, .. }) => assert_eq!(value, 100 + n as u64, "{key:?}"),
+            other => panic!("read of {key:?}: {other:?}"),
+        }
+    }
+}
