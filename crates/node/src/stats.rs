@@ -490,6 +490,8 @@ pub(crate) struct FeedStats {
     pub attach_bytes: u64,
     /// Record bytes the parts answered with (entries and attachments).
     pub sent_bytes: u64,
+    /// Parts answered from a step kept in RAM, without a read.
+    pub tail_answers: u64,
     /// Scans by why they stopped, in `STOPS` order.
     pub stops: [u64; STOPS.len()],
 }
@@ -508,6 +510,7 @@ impl FeedStats {
             (&mut self.attach_reads, o.attach_reads),
             (&mut self.attach_bytes, o.attach_bytes),
             (&mut self.sent_bytes, o.sent_bytes),
+            (&mut self.tail_answers, o.tail_answers),
         ];
         for (mine, theirs) in pairs {
             *mine = mine.saturating_add(theirs);
@@ -525,8 +528,8 @@ impl FeedStats {
         // Writing into a String cannot fail.
         let _ = write!(
             line,
-            " feed parts {} ({} with nothing new, {} moved without a record) reads {} ({} bytes) attachment reads {} ({} bytes) sent {} bytes, scans stopped at",
-            self.parts, self.waits, self.moved, self.reads, self.read_bytes, self.attach_reads, self.attach_bytes, self.sent_bytes
+            " feed parts {} ({} with nothing new, {} moved without a record) answered from RAM {} reads {} ({} bytes) attachment reads {} ({} bytes) sent {} bytes, scans stopped at",
+            self.parts, self.waits, self.moved, self.tail_answers, self.reads, self.read_bytes, self.attach_reads, self.attach_bytes, self.sent_bytes
         );
         for (name, n) in STOPS.iter().zip(self.stops) {
             let _ = write!(line, " {name} {n}");

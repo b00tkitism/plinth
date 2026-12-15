@@ -147,6 +147,9 @@ pub struct FileWrite {
     /// The bytes hold a feed record (`feed`): readers of the group's feed
     /// waiting for one wake once the write is done.
     pub fed: bool,
+    /// The feed records among `bytes` and what they attach, kept in RAM
+    /// for the readers at the group's end (`State::keep_feed_tails`).
+    pub tail: Option<feed::FeedTail>,
 }
 
 /// What applying one batch produced, besides the state change. The
@@ -333,6 +336,11 @@ pub struct Shell<E: ShellEngine> {
     /// Bytes the last slice step wrote: the next one reserves at least as
     /// much (the engine's estimate may be short). Not encoded.
     pub(crate) step_bytes: usize,
+    /// Slices keep their feed records in RAM (`State::keep_feed_tails`).
+    pub(crate) feed_tails: bool,
+    /// The end of the last feed record this replica wrote: its segment and
+    /// offset.
+    pub(crate) feed_end: Option<(LogIndex, u64)>,
     /// The terms applied and the groups restored from (`feed::FeedHistory`):
     /// tells a feed reader's position still in the history from a lost one.
     pub feed_history: feed::FeedHistory,
@@ -378,6 +386,8 @@ impl<E: ShellEngine> State<E> {
             opened_at: LogIndex(0),
             feed: feed::FeedBuf::new(true),
             step_bytes: 0,
+            feed_tails: false,
+            feed_end: None,
             feed_history: feed::FeedHistory::default(),
             meta_bytes: 0,
             load: FastMap::default(),
@@ -539,6 +549,18 @@ impl<E: ShellEngine> State<E> {
     /// between a close and the next slice).
     pub fn open_segment(&self) -> Option<warm::OpenSeg> {
         self.sh.seg
+    }
+
+    /// Keep each slice's feed records and what they attach in RAM
+    /// (`FileWrite::tail`), or stop: a leader keeps them only while a
+    /// reader waits at the group's end. Changes no bytes written.
+    pub fn keep_feed_tails(&mut self, on: bool) {
+        self.sh.feed_tails = on;
+    }
+
+    /// True if slices keep their feed records in RAM (`keep_feed_tails`).
+    pub fn keeps_feed_tails(&self) -> bool {
+        self.sh.feed_tails
     }
 
     /// The terms applied and the groups restored from: tells a feed

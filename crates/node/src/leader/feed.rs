@@ -15,12 +15,19 @@
 //! A reader at the end of what this leader has written gets an empty
 //! answer at once, without a read: the end of the last landed write that
 //! held a feed record (`fed_to`) says there is nothing newer.
+//!
+//! While a reader waits there, the group's slices keep their feed records
+//! and what those attach in RAM (`FeedTail`, `State::keep_feed_tails`):
+//! once the step's write lands, the readers at the group's end are
+//! answered from it, as a scan of the segment would answer them, with no
+//! read of the step's other records. A reader anywhere else, or a step
+//! not kept, is read from the segment as before.
 
 use super::*;
-use crate::feed::{scan, waits, Outside, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
-use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecord};
+use crate::feed::{scan, scan_tail, waits, Outside, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
+use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecord, FEED_WAIT_MS_MAX};
 use plinth_core::limits::FEED_RECORD_MAX;
-use plinth_state::feed::FeedCheck;
+use plinth_state::feed::{FeedCheck, FeedTail};
 use plinth_state::warm::segment_path;
 use plinth_state::FileRead;
 
@@ -30,6 +37,13 @@ pub(crate) const FEED_JOBS_MAX: usize = 1_024;
 /// A lookup the helper never answered (its link went) is forgotten after
 /// this long; the ask it was for is answered by its own timeout.
 const LOOKUP_FORGET_MS: u64 = 60_000;
+/// Slices keep their feed records in RAM this long after a reader last
+/// asked at the group's end: past the longest wait, a reader still there
+/// has asked again.
+const TAIL_WATCH_MS: u64 = 2 * FEED_WAIT_MS_MAX as u64;
+/// Most kept steps whose writes have not landed: more are dropped, oldest
+/// first (their readers read the segment).
+const TAILS_IN_FLIGHT_MAX: usize = 2;
 
 /// The feed side of one leader.
 pub(crate) struct FeedServe {
@@ -39,6 +53,14 @@ pub(crate) struct FeedServe {
     /// Where the last landed write that held a feed record ended: its
     /// segment and the segment's length after it.
     fed_to: Option<(LogIndex, u64)>,
+    /// The newest landed step's feed records, kept in RAM while a reader
+    /// waits at the group's end.
+    tail: Option<FeedTail>,
+    /// Kept steps whose writes have not landed, oldest first.
+    tails_written: VecDeque<FeedTail>,
+    /// Until when slices keep their feed records (`TAIL_WATCH_MS` after a
+    /// reader last asked at the end); `None`: they do not.
+    watch_until: Option<Mono>,
 }
 
 /// Whose segments a part reads, and up to where.
@@ -110,7 +132,7 @@ struct Lookup {
 
 impl FeedServe {
     pub fn new(group: GroupId) -> Self {
-        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None }
+        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None }
     }
 
     /// Jobs and lookups in flight.
@@ -213,7 +235,11 @@ impl<E: NodeEngine> Leader<E> {
                     let caught_up = self.feed.fed_to.is_some_and(|(seg, e)| seg == pos.seg && pos.offset >= e);
                     if pos.offset >= end || caught_up {
                         self.stats.feed.waits += 1;
+                        self.feed_watch(sink.now);
                         return Some(waits(pos));
+                    }
+                    if let Some(out) = self.feed_from_tail(part, pos, budget, end, sink) {
+                        return Some(out);
                     }
                     let left = end - pos.offset;
                     let window = left.min(budget.min(FEED_REPLY_MAX) as u64);
@@ -225,6 +251,37 @@ impl<E: NodeEngine> Leader<E> {
             (budget.min(FEED_REPLY_MAX) as u32, false)
         };
         self.feed_read(FeedJob { part, pos, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
+    }
+
+    /// A reader waits at the group's end: keep the slices' feed records in
+    /// RAM for a while (`TAIL_WATCH_MS`).
+    fn feed_watch(&mut self, now: Mono) {
+        if self.feed.watch_until.is_none() {
+            self.state.keep_feed_tails(true);
+        }
+        self.feed.watch_until = Some(now.plus_ms(TAIL_WATCH_MS));
+    }
+
+    /// Answer a part of this leader's own group at `pos` from the newest
+    /// landed step kept in RAM, if it holds the position (`scan_tail`);
+    /// `end` is how far the segment is written.
+    fn feed_from_tail(&mut self, part: PartOf, pos: FeedPos, budget: usize, end: u64, sink: &mut Sink<E>) -> Option<PartOut> {
+        let tail = self.feed.tail.as_ref()?;
+        let history = self.state.feed_history();
+        let held = |m: FeedMark| history.term_at(m.index) == Some(m.term);
+        let scanned = scan_tail(tail, pos, budget.min(FEED_REPLY_MAX), &held)?;
+        // A record the history does not hold: the segment's next one is
+        // looked up, as a read of it would.
+        if scanned.stop == Stop::Stale {
+            return None;
+        }
+        self.stats.feed.tail_answers += 1;
+        self.stats.feed.stops[stop_slot(scanned.stop)] += 1;
+        self.feed_watch(sink.now);
+        let src = Source { owner: self.group, restore: None };
+        let whole = scanned.next.offset >= end;
+        let job = FeedJob { part, pos, src, budget, asked: 0, whole, scanned: None, cover: None, reread: false };
+        self.feed_answer(job, scanned, sink)
     }
 
     /// Where `group`'s segments come from for this leader: its own, or a
@@ -442,8 +499,48 @@ impl<E: NodeEngine> Leader<E> {
     pub(crate) fn feed_written(&mut self, w: &Written, sink: &mut Sink<E>) {
         if let (WriteKind::Warm(seg), true) = (&w.kind, w.fed) {
             self.feed.fed_to = Some((*seg, w.len));
+            self.feed_tail_landed(*seg, w.len);
             sink.feed_landed.push(self.group);
         }
+    }
+
+    /// A slice's write is handed to the writer with its feed records kept
+    /// in RAM (`FileWrite::tail`): it serves readers once the write lands.
+    pub(crate) fn feed_tail_written(&mut self, tail: FeedTail) {
+        let kept = &mut self.feed.tails_written;
+        if kept.len() >= TAILS_IN_FLIGHT_MAX {
+            kept.pop_front();
+        }
+        kept.push_back(tail);
+    }
+
+    /// The write of segment `seg` up to `len` landed: the newest kept step
+    /// it holds serves readers, older ones go. A step not kept leaves none:
+    /// its readers read the segment.
+    fn feed_tail_landed(&mut self, seg: LogIndex, len: u64) {
+        let mut landed = None;
+        while let Some(t) = self.feed.tails_written.front() {
+            if t.seg > seg || (t.seg == seg && t.end() > len) {
+                break;
+            }
+            landed = self.feed.tails_written.pop_front();
+        }
+        self.feed.tail = landed.filter(|t| t.seg == seg);
+    }
+
+    /// Stop keeping slices' feed records once no reader asked at the end
+    /// for `TAIL_WATCH_MS`.
+    fn feed_unwatch_idle(&mut self, now: Mono) {
+        if self.feed.watch_until.is_some_and(|until| now >= until) {
+            self.feed_unwatch();
+        }
+    }
+
+    fn feed_unwatch(&mut self) {
+        self.feed.watch_until = None;
+        self.state.keep_feed_tails(false);
+        self.feed.tail = None;
+        self.feed.tails_written.clear();
     }
 
     /// Every tick: opens to send again, lookups the helper lost.
@@ -451,6 +548,7 @@ impl<E: NodeEngine> Leader<E> {
         self.feed.reads.retry_opens(&self.writer, env.disk, sink);
         let now = sink.now;
         self.feed.lookups.retain(|_, l| now.since(l.at) < LOOKUP_FORGET_MS.saturating_mul(1_000_000));
+        self.feed_unwatch_idle(now);
     }
 
     /// Leadership is over: every part in flight is redirected.
@@ -464,11 +562,13 @@ impl<E: NodeEngine> Leader<E> {
         }
         // Parked asks on this group run again and are redirected.
         sink.feed_landed.push(self.group);
+        self.feed_unwatch();
     }
 
     /// Bytes the feed holds (reads in flight), for the RAM report.
     pub(crate) fn feed_ram(&self) -> usize {
-        self.feed.reads.ram_bytes()
+        let tails = self.feed.tail.iter().chain(&self.feed.tails_written).map(FeedTail::ram_bytes).sum::<usize>();
+        self.feed.reads.ram_bytes() + tails
     }
 }
 

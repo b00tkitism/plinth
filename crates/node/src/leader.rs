@@ -1287,7 +1287,10 @@ impl<E: NodeEngine> Leader<E> {
     /// Act on what applying a batch produced (besides results).
     fn effects(&mut self, fx: &mut Effects<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.outbox.track_new(&fx.outbox);
-        for f in fx.files.drain(..) {
+        for mut f in fx.files.drain(..) {
+            if let Some(tail) = f.tail.take() {
+                self.feed_tail_written(tail);
+            }
             if f.offset == 0 {
                 // A new segment: it must be verified before a trim past it.
                 if let Some((_, first)) = files::warm_location(&f.path) {
@@ -3265,7 +3268,7 @@ mod tests {
         fx.results.push(KvReply::Done { version: 1 });
         fx.outbox.push((stream, StreamSeq(1)));
         fx.applied.push((stream, StreamSeq(1)));
-        fx.files.push(plinth_state::FileWrite { path: "warm/1/x.seg".into(), offset: 0, bytes: vec![1], close: false, crc: crc32c::crc32c(&[1]), fed: false });
+        fx.files.push(plinth_state::FileWrite { path: "warm/1/x.seg".into(), offset: 0, bytes: vec![1], close: false, crc: crc32c::crc32c(&[1]), fed: false, tail: None });
         fx.moves.push(MoveEvent::Frozen(MoveUnit::VShard(VShardId(2))));
         fx.cache.push(());
         fx.subscribed = true;

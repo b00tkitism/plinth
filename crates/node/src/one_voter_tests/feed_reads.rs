@@ -647,3 +647,67 @@ fn a_position_in_a_segment_the_old_group_opened_after_the_restore_point_goes_on_
     let chunk = one_chunk(reply);
     assert_eq!(chunk.next.group, G3, "it goes on in the restored group: {chunk:?}");
 }
+
+fn feed_stats(c: &mut Lone, g: GroupId) -> crate::stats::FeedStats {
+    c.w.nodes[0].groups.get_mut(&g).map(|grp| grp.take_stats().feed).unwrap_or_default()
+}
+
+fn keeps_tails(c: &Lone) -> bool {
+    c.w.nodes[0].leader_state(G1).is_some_and(|st| st.keeps_feed_tails())
+}
+
+/// The ask parked on `client` with frame id `id`, once answered.
+fn parked_answer(c: &mut Lone, client: u64, id: u64) -> FeedChunk {
+    let mut got = None;
+    let answered = c.run_until(5_000, |w, _| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().find(|(i, _)| *i == id).map(|(_, r)| r));
+        got.is_some()
+    });
+    assert!(answered, "never answered: {}", c.w.describe());
+    one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)))
+}
+
+#[test]
+fn a_reader_waiting_at_the_end_is_answered_from_ram_and_slices_keep_nothing_without_one() {
+    let k = key(42);
+    let (mut c, _) = lone_with_snapshot(&[k]);
+    for n in 4..8 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }));
+    }
+    c.run_until(1_000, |_, _| false);
+    assert!(!keeps_tails(&c), "no reader: slices keep nothing");
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    assert!(keeps_tails(&c), "a reader asked at the end");
+    let client = c.w.connect_test(0, Listener::Client);
+    let mut pos = end;
+    let mut from_ram = 0;
+    for n in 0..4u64 {
+        feed_stats(&mut c, G1);
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 100 + n, request: read_feed(vec![at(pos)], 5_000) }));
+        c.run_until(300, |_, _| false);
+        assert!(matches!(c.ask(0, 200 + n, send(k, 10 + n)), KvReply::Done { .. }));
+        let chunk = parked_answer(&mut c, client, 100 + n);
+        r.take(&chunk);
+        pos = follow(&mut c, 0, chunk.next, &mut r);
+        let s = feed_stats(&mut c, G1);
+        // A slice that closed its segment moves the reader on to the next
+        // one first (its trailer is read); else the record comes from RAM.
+        if chunk.records.is_empty() {
+            assert_eq!(chunk.next.offset, 0, "moved to the next segment: {chunk:?}");
+            continue;
+        }
+        assert_eq!((s.reads, s.attach_reads), (0, 0), "answered without a read: {s:?}");
+        assert!(s.tail_answers >= 1, "{s:?}");
+        from_ram += 1;
+    }
+    assert!(from_ram >= 2, "{from_ram} answers from RAM");
+    assert_eq!(r.states[&k].value, 13);
+    // The same records at the same positions as a reader of the segments.
+    let mut disk = Reader::default();
+    assert_eq!(follow(&mut c, 0, FeedPos::start(G1), &mut disk), pos);
+    assert_eq!((disk.afters, disk.states, disk.entries), (r.afters, r.states, r.entries));
+    // No reader asks at the end any more: slices stop keeping their records.
+    c.run_until(2 * plinth_core::feed::FEED_WAIT_MS_MAX as u64 + 1_000, |_, _| false);
+    assert!(!keeps_tails(&c), "the readers left");
+}

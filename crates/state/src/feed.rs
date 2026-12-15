@@ -176,6 +176,88 @@ impl FeedBuf {
     }
 }
 
+/// Most bytes a step's feed records and their attachments may take to be
+/// kept in RAM (`FeedTail`): a larger step's readers read it from the disk.
+pub const FEED_TAIL_MAX: usize = 4 * FEED_RECORD_MAX;
+
+/// One step's feed records and the bytes they attach, copied out of the
+/// step's buffer as it was written, so a leader answers the readers at its
+/// group's end from RAM, without reading the step back from its segment.
+/// Only a leader with a reader waiting asks for it (`State::keep_feed_tails`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedTail {
+    /// The segment the step wrote to.
+    pub seg: LogIndex,
+    /// The earliest reader position it answers: the end of the segment's
+    /// last feed record before the step (no feed record lies between it and
+    /// the step's first), or the step's start.
+    pub from: u64,
+    /// The feed records' frames: file offset and length, in file order.
+    records: Vec<(u64, u32)>,
+    /// The file ranges copied (the frames and every attachment), merged
+    /// where they touch or overlap, in file order: offset, length, and
+    /// where they start in `bytes`.
+    spans: Vec<(u64, u32, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl FeedTail {
+    /// The tail of a step: `step` holds the segment's bytes from file
+    /// offset `base`; `records` are its feed records' frames and `ranges`
+    /// every range to copy (frames and attachments). `None` if a range
+    /// lies outside the step's bytes, or if they take more than
+    /// `FEED_TAIL_MAX` bytes.
+    pub fn copy(seg: LogIndex, from: u64, step: &[u8], base: u64, records: Vec<(u64, u32)>, ranges: &mut [(u64, u32)]) -> Option<Self> {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for &(offset, len) in ranges.iter() {
+            let end = offset + u64::from(len);
+            match merged.last_mut() {
+                Some(last) if offset <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((offset, end)),
+            }
+        }
+        let total: u64 = merged.iter().map(|(start, end)| end - start).sum();
+        if total > FEED_TAIL_MAX as u64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(total as usize);
+        let mut spans = Vec::with_capacity(merged.len());
+        for (start, end) in merged {
+            let from_step = usize::try_from(start.checked_sub(base)?).ok()?;
+            let copied = step.get(from_step..from_step + (end - start) as usize)?;
+            spans.push((start, (end - start) as u32, bytes.len()));
+            bytes.extend_from_slice(copied);
+        }
+        Some(Self { seg, from, records, spans, bytes })
+    }
+
+    /// The feed records' frames, with their file offsets, in file order.
+    pub fn records(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.records.iter().filter_map(|&(offset, len)| Some((offset, self.bytes_at(offset, len)?)))
+    }
+
+    /// The file offset after the last feed record.
+    pub fn end(&self) -> u64 {
+        self.records.last().map_or(self.from, |&(offset, len)| offset + u64::from(len))
+    }
+
+    /// The copied bytes of file range `offset`, `len`, if they were copied.
+    pub fn bytes_at(&self, offset: u64, len: u32) -> Option<&[u8]> {
+        // The last span starting at or before `offset`.
+        let i = self.spans.partition_point(|s| s.0 <= offset).checked_sub(1)?;
+        let (start, span, at) = self.spans[i];
+        let from = at + (offset - start) as usize;
+        let end = (offset - start).checked_add(u64::from(len))?;
+        (end <= u64::from(span)).then(|| &self.bytes[from..from + len as usize])
+    }
+
+    /// Bytes held, for the RAM report.
+    pub fn ram_bytes(&self) -> usize {
+        self.bytes.capacity() + self.spans.capacity() * 24 + self.records.capacity() * 16
+    }
+}
+
 /// True if `len` bytes at `offset` are not empty and end at or before `end`.
 fn fits(offset: u64, len: u32, end: u64) -> bool {
     len > 0 && offset.checked_add(u64::from(len)).is_some_and(|stop| stop <= end)

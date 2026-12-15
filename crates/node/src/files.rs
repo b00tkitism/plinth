@@ -1667,7 +1667,7 @@ mod tests {
     fn append(offset: u64, bytes: &[u8], close: bool) -> FileWrite {
         let before: &[u8] = if offset == 2 { b"ab" } else { b"" };
         let crc = crc32c::crc32c_append(crc32c::crc32c(before), bytes);
-        FileWrite { path: SEG.into(), offset, bytes: bytes.to_vec(), close, crc, fed: false }
+        FileWrite { path: SEG.into(), offset, bytes: bytes.to_vec(), close, crc, fed: false, tail: None }
     }
 
     fn last_token(s: &IoSink) -> u64 {
