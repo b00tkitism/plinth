@@ -520,8 +520,10 @@ impl<E: ShellEngine> State<E> {
         // may be short, and a step that outgrows its buffer copies itself.
         seg.reserve((self.eng.slice_pending(&self.sh).1 + feed.room_hint()).max(self.sh.step_bytes));
         if self.sh.feed_tails && feed.on {
-            // No feed record lies between the segment's last one and the step.
+            // No feed record lies between the segment's last one and the
+            // step; in a segment the step opens, none lies before it.
             let from = match self.sh.feed_end {
+                _ if seg.base == 0 => 0,
                 Some((s, end)) if s == seg.index => end,
                 _ => seg.len(),
             };

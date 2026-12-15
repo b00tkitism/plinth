@@ -692,16 +692,19 @@ fn a_reader_waiting_at_the_end_is_answered_from_ram_and_slices_keep_nothing_with
         pos = follow(&mut c, 0, chunk.next, &mut r);
         let s = feed_stats(&mut c, G1);
         // A slice that closed its segment moves the reader on to the next
-        // one first (its trailer is read); else the record comes from RAM.
-        if chunk.records.is_empty() {
+        // one first (its trailer is read), where the step that opened it is
+        // in RAM too; else the record comes from RAM at once.
+        let trailer_reads = if chunk.records.is_empty() {
             assert_eq!(chunk.next.offset, 0, "moved to the next segment: {chunk:?}");
-            continue;
-        }
-        assert_eq!((s.reads, s.attach_reads), (0, 0), "answered without a read: {s:?}");
+            1
+        } else {
+            0
+        };
+        assert_eq!((s.reads, s.attach_reads), (trailer_reads, 0), "answered without reading the step: {s:?}");
         assert!(s.tail_answers >= 1, "{s:?}");
-        from_ram += 1;
+        from_ram += 1 - trailer_reads;
     }
-    assert!(from_ram >= 2, "{from_ram} answers from RAM");
+    assert!(from_ram >= 2, "{from_ram} answers at once from RAM");
     assert_eq!(r.states[&k].value, 13);
     // The same records at the same positions as a reader of the segments.
     let mut disk = Reader::default();

@@ -221,7 +221,9 @@ impl FeedTail {
         if total > FEED_TAIL_MAX as u64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(total as usize);
+        // From the buffer pool, and back to it when the tail goes: a busy
+        // group's steps reuse one buffer instead of faulting in a new one.
+        let mut bytes = plinth_core::buf::take(total as usize);
         let mut spans = Vec::with_capacity(merged.len());
         for (start, end) in merged {
             let from_step = usize::try_from(start.checked_sub(base)?).ok()?;
@@ -255,6 +257,12 @@ impl FeedTail {
     /// Bytes held, for the RAM report.
     pub fn ram_bytes(&self) -> usize {
         self.bytes.capacity() + self.spans.capacity() * 24 + self.records.capacity() * 16
+    }
+}
+
+impl Drop for FeedTail {
+    fn drop(&mut self) {
+        plinth_core::buf::recycle(std::mem::take(&mut self.bytes));
     }
 }
 
