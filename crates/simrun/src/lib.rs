@@ -397,6 +397,18 @@ mod tests {
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
     }
 
+    /// Sim seed 253 (lone voters, periodic sync, a feed reader): the reader
+    /// read group 1's record at index 43 (term 1) 9 ms before a power loss
+    /// took that entry. The new leader's empty entry of term 2 took index
+    /// 43, but only batches noted their term in the feed history, so it
+    /// still said term 1 there: the lost record held, and no rewind came.
+    #[test]
+    fn seed_253_rewinds_a_reader_past_a_lost_entry_a_new_terms_empty_entry_took() {
+        let mut out = Vec::new();
+        let status = cli(["plinth-sim", "--seed", "253", "--feed", "--voters", "1", "--sync", "off"], &mut out);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
     /// The same seed prints the same output (every note too) and exit
     /// status twice.
     #[test]

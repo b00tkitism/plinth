@@ -1941,6 +1941,8 @@ dependencies = [
  "plinth-kvtest",
  "plinth-log",
  "plinth-node",
+ "plinth-state",
+ "plinth-wire",
 ]
 
 [[package]]

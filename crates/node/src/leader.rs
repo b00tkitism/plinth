@@ -1106,12 +1106,14 @@ impl<E: NodeEngine> Leader<E> {
                     clear_effects(&mut fx);
                     self.fx = fx;
                 }
-                Ok(EntryData::Trim { .. }) => {}
+                Ok(EntryData::Trim { .. }) => self.state.note_entry(LogIndex(e.index), e.term),
                 Err(err) => {
                     sink.fail(format!("group {}: committed entry {} does not decode: {:?}", self.group.0, e.index, err));
                     return false;
                 }
             }
+        } else {
+            self.state.note_entry(LogIndex(e.index), e.term);
         }
         self.next_apply = e.index + 1;
         self.settle(e.index, e.term, results, retries, raw, env, sink);

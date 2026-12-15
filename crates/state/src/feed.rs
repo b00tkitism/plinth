@@ -352,6 +352,7 @@ fn put_wire_record_inner<'b>(
     holes: &mut Vec<Hole>,
 ) -> Result<FeedHead, DecodeError> {
     let head = feed_head(payload)?;
+    let start = out.len();
     let mut d = Dec::new(&payload[FEED_HEAD_BYTES - 4..]);
     let n = d.len("feed entries", ENTRY_MIN_BYTES)?;
     let mark = FeedMark { index: head.index, term: head.term };
@@ -369,6 +370,11 @@ fn put_wire_record_inner<'b>(
             let (offset, len) = (r.u64()?, r.u32()?);
             if !fits(offset, len, at) {
                 return Err(DecodeError::Invalid("feed attachment out of its segment"));
+            }
+            // A writer keeps every record within the cap (`FeedBuf`): one
+            // past it is damaged, refused before it grows the answer.
+            if (out.len() - start) as u64 + 4 + u64::from(len) > FEED_RECORD_MAX as u64 {
+                return Err(DecodeError::Invalid("feed record over its cap"));
             }
             put_u32(out, len);
             match attached(offset, len) {
@@ -433,9 +439,16 @@ pub enum FeedCheck {
 }
 
 impl FeedHistory {
-    /// A batch at `index` under `term` applied. O(1).
+    /// An entry at `index` under `term` applied (a batch or an empty one).
+    /// A run that starts at or past `index` under another term is gone: a
+    /// snapshot taken at its last batch may carry the run an empty entry
+    /// after it began, and a lost tail then wrote that index again under a
+    /// newer term. O(1) amortized.
     #[inline]
     pub(crate) fn note(&mut self, index: LogIndex, term: u64) {
+        while self.terms.last().is_some_and(|&(first, t)| first >= index && t != term) {
+            self.terms.pop();
+        }
         if self.terms.last().is_none_or(|&(_, t)| t != term) {
             self.terms.push((index, term));
         }
@@ -628,6 +641,59 @@ pub(crate) mod tests {
         assert_eq!(put_wire_record(&mut out, &payload, seg, (21, 80), |_, _| None, &mut holes), Err(DecodeError::Invalid("feed attachment out of its segment")));
         assert!(put_wire_record(&mut out, &payload[..payload.len() - 1], seg, (40, 80), |_, _| None, &mut holes).is_err());
         assert_eq!((out, holes), before);
+    }
+
+    /// A run an empty entry began past a snapshot's last batch, then that
+    /// index written again under a newer term: the newer run replaces it,
+    /// and the history still encodes and decodes.
+    #[test]
+    fn a_term_run_written_again_from_its_start_replaces_the_old_one() {
+        let mut h = FeedHistory::default();
+        h.note(LogIndex(1), 1);
+        h.note(LogIndex(50), 2);
+        h.note(LogIndex(50), 3);
+        assert_eq!(h.terms, vec![(LogIndex(1), 1), (LogIndex(50), 3)]);
+        h.note(LogIndex(49), 4);
+        assert_eq!(h.terms, vec![(LogIndex(1), 1), (LogIndex(49), 4)]);
+        h.note(LogIndex(60), 4);
+        assert_eq!(h.terms, vec![(LogIndex(1), 1), (LogIndex(49), 4)], "the same term goes on");
+        let mut out = Vec::new();
+        h.encode(&mut out);
+        assert_eq!(FeedHistory::decode(&mut Dec::new(&out)), Ok(h));
+    }
+
+    /// A damaged record naming an attachment of 800 MB (the fuzzer's): its
+    /// wire form would pass `FEED_RECORD_MAX`, so it is refused before
+    /// anything is added, hole or bytes; one exactly at the cap is taken.
+    #[test]
+    fn a_record_whose_wire_form_passes_the_cap_is_refused_before_it_grows() {
+        let record = |len: u32| {
+            let mut p = vec![REC_FEED, 0];
+            p.extend_from_slice(&3u64.to_le_bytes());
+            p.extend_from_slice(&2u64.to_le_bytes());
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&0u64.to_le_bytes());
+            p.extend_from_slice(&len.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        };
+        let seg = (GroupId(1), LogIndex(2));
+        let far = (1u64 << 40, (1u64 << 40) + 9);
+        // Head, the entry's empty bytes, the attachment count and length.
+        let at_cap = (FEED_RECORD_MAX - RECORD_COST - 12) as u32;
+        let (mut out, mut holes) = (Vec::new(), Vec::new());
+        put_wire_record(&mut out, &record(at_cap), seg, far, |_, _| None, &mut holes).unwrap();
+        assert_eq!((out.len(), holes.len()), (FEED_RECORD_MAX, 1));
+        for len in [at_cap + 1, 800 << 20] {
+            let (mut out, mut holes) = (vec![1], Vec::new());
+            let got = put_wire_record(&mut out, &record(len), seg, far, |_, _| None, &mut holes);
+            assert_eq!(got, Err(DecodeError::Invalid("feed record over its cap")), "{len}");
+            assert_eq!((out, holes, len), (vec![1], Vec::new(), len));
+            let mut out = Vec::new();
+            let some = put_wire_record(&mut out, &record(len), seg, far, |_, _| Some(&[]), &mut Vec::new());
+            assert_eq!(some, Err(DecodeError::Invalid("feed record over its cap")), "with the bytes at hand too");
+        }
     }
 
     /// The cost a writer counts is the record's wire size, exactly: the
