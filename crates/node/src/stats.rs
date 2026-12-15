@@ -171,6 +171,15 @@ pub(crate) struct GroupStats {
     pub reindex_in_flight: u64,
     /// Keys in those jobs.
     pub reindex_keys: u64,
+    /// Feed parts asked of this leader (`CoreRequest::ReadFeed`, one per
+    /// position), and those answered at once with nothing new.
+    pub feed_parts: u64,
+    pub feed_waits: u64,
+    /// Segment windows the feed read, their bytes, and the record bytes
+    /// the parts answered with.
+    pub feed_reads: u64,
+    pub feed_read_bytes: u64,
+    pub feed_sent_bytes: u64,
     /// Requests refused.
     pub refused: Refusals,
     /// Where the leader's client writes spent their time (summed over
@@ -204,6 +213,11 @@ impl GroupStats {
         }
         self.reindex_in_flight = self.reindex_in_flight.saturating_add(o.reindex_in_flight);
         self.reindex_keys = self.reindex_keys.saturating_add(o.reindex_keys);
+        self.feed_parts = self.feed_parts.saturating_add(o.feed_parts);
+        self.feed_waits = self.feed_waits.saturating_add(o.feed_waits);
+        self.feed_reads = self.feed_reads.saturating_add(o.feed_reads);
+        self.feed_read_bytes = self.feed_read_bytes.saturating_add(o.feed_read_bytes);
+        self.feed_sent_bytes = self.feed_sent_bytes.saturating_add(o.feed_sent_bytes);
         self.refused.merge(&o.refused);
         self.writes.merge(&o.writes);
         self.leader |= o.leader;
@@ -262,6 +276,13 @@ impl GroupStats {
                 self.delivery_reads,
                 self.reindex_in_flight,
                 self.reindex_keys,
+            );
+        }
+        if self.feed_parts > 0 {
+            let _ = write!(
+                line,
+                " feed parts {} ({} with nothing new) reads {} ({} bytes read, {} sent)",
+                self.feed_parts, self.feed_waits, self.feed_reads, self.feed_read_bytes, self.feed_sent_bytes
             );
         }
         if self.skipped > 0 {
