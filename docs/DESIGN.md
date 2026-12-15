@@ -181,6 +181,19 @@ then is renamed into place. Its side part still syncs on its own, as it is
 used only with its snapshot file. A snapshot so ends up to one sync period
 later, and nothing on the write path changes.
 
+A warm segment's close waits the same way: its last append (with the
+trailer) is written only once a `syncfs` issued after the close was
+applied has landed, then synced on its own. A segment is so closed, on
+disk or in S3, only once its leader holds its entries durably; closed
+before, it could outlive them at a power loss, and the history after the
+loss would write another segment under its name, refused as stale on the
+members (below) and by S3 (uploads are create-only: never verified, no
+trim again). Only a leader whose durable entries the group then gave up
+(a guard that gave up, counted in `tail_unguarded`) can hold such a
+segment, an operator case of that alarm. The appends after a close wait
+with it, so feed readers see the next records up to one sync period
+later.
+
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
 
@@ -502,7 +515,11 @@ partial segment of an earlier leader rather than trusting it.
 A segment closes after a `Slice` with `close` set (before each snapshot), at a
 move's `Freeze`, or past 256 MiB, by appending a trailer with its length,
 record count and CRC32C. Closed segments are immutable; a file without a valid
-trailer is never uploaded or served as closed.
+trailer is never uploaded or served as closed. A file found longer than
+the segment at its close holds bytes of a history a power loss took
+(unsynced appends the file system kept, periodic sync): it is removed and
+the engine stops once, and its next start replays the segment into a new
+file.
 
 **Feed records.** While a slice step writes (a `Slice`, a `Freeze`, the
 closing slice before a snapshot), the engine may also call
@@ -589,9 +606,10 @@ from the position, through the same bounded disk reads as everything else
   point S: listing stops below S + 1, a record past S ends the old group,
   and the reader goes on at the start of the next group of the history;
 - a record whose `(index, term)` the history does not hold is never sent.
-  A segment closed inside a window that a power loss took (periodic sync)
-  is synced on its own, so it outlives the loss, locally and in S3, under
-  a name the history may pass later. A lost window is the log's tail, so
+  A power loss never keeps a segment closed in its lost window (a close
+  waits for a `syncfs`), but a member whose lost-tail guard gave up
+  (`tail_unguarded`) may hold one of a history the group lost, under a
+  name the history may pass later. A lost window is the log's tail, so
   such a segment is lost from that record on: reading goes on in the
   segment after it.
 

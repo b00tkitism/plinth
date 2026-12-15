@@ -846,9 +846,14 @@ enum Stage {
     Source,
     Write(u64),
     Sync(u64),
-    /// Periodic sync: a written snapshot waits for a syncfs issued after
-    /// its writes (`Writer::syncfs_landed`) instead of its own sync.
+    /// Periodic sync: waiting for a syncfs (`Writer::syncfs_landed`). A
+    /// written snapshot waits for one issued after its writes, instead of
+    /// its own sync; a closing segment append waits for one issued after
+    /// the close was applied, before it writes anything.
     SyncFs,
+    /// Removing a segment file found longer than the segment at its close
+    /// (stale bytes); the write then fails.
+    RemoveStale(u64),
     Rename(u64),
     SyncDir(u64),
 }
@@ -906,7 +911,7 @@ enum Queued {
 
 /// Which of the writer's two jobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WriteLane {
+pub(crate) enum WriteLane {
     /// Warm segment appends.
     Append,
     /// Snapshots and exports.
@@ -943,7 +948,11 @@ pub(crate) struct Writer {
     /// Periodic sync (`sync_on_commit = false`): log writes are durable
     /// only at the engine's next syncfs, so a snapshot is made durable by
     /// one issued after its writes, which covers the entries it holds too.
-    /// With its own sync it could outlive them at a power loss.
+    /// With its own sync it could outlive them at a power loss. A segment
+    /// is closed only after one issued after its close was applied: a
+    /// close synced before its entries could outlive them, and the history
+    /// after the loss would write another segment under its name, refused
+    /// as stale here and, uploaded already, never verified in S3.
     periodic: bool,
 }
 
@@ -1076,7 +1085,7 @@ impl Writer {
     fn lane_of(&self, seq: u64) -> Option<WriteLane> {
         let waits = |j: &Option<Job>| {
             j.as_ref().is_some_and(|j| {
-                matches!(j.stage, Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) if s == seq)
+                matches!(j.stage, Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveStale(s) if s == seq)
             })
         };
         if waits(&self.append) {
@@ -1162,39 +1171,56 @@ impl Writer {
     fn start_append(&mut self, w: FileWrite, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let index = warm_location(&w.path).map_or(LogIndex(0), |(_, i)| i);
         let kind = WriteKind::Warm(index);
+        let waits = self.periodic && w.close;
         let append = Some(Append { close: w.close, found: 0, fed: w.fed });
-        let token = sink.token(tag::WARM, self.group);
+        // Every append starts as waiting for a syncfs; only a periodic-sync
+        // close stays so (`periodic`), the others issue their first IO below.
+        let stage = Stage::SyncFs;
         if w.offset == 0 {
             if let Some(old) = self.seg.take() {
                 // Left open by an earlier segment that never closed.
                 sink.out.push(Output::CloseFile { file: old.file });
             }
-            sink.out.push(Output::Open { token, path: w.path.clone(), create: true });
-            let stage = Stage::Open(token.seq);
             // The file's CRC comes from the state: not computed here.
             self.append = Some(Job { kind, index, path: w.path, bytes: Some(w.bytes), file: None, offset: 0, done: 0, crc: w.crc, stage, append, fd_retries: 0, reopen: false });
+        } else {
+            let Some(seg) = self.seg.take_if(|s| s.path == w.path && s.len == w.offset) else {
+                let had = self.seg.as_ref().map(|s| (s.path.clone(), s.len));
+                let why = format!("append at {} to {} does not continue the open segment {:?}", w.offset, w.path, had);
+                return Some(Err(WriteFailed { kind, path: w.path, why }));
+            };
+            self.append = Some(Job {
+                kind,
+                index,
+                path: seg.path,
+                bytes: Some(w.bytes),
+                file: Some(seg.file),
+                offset: seg.len,
+                done: seg.len,
+                crc: w.crc,
+                stage,
+                append: append.map(|a| Append { found: seg.found, ..a }),
+                fd_retries: 0,
+                reopen: false,
+            });
+        }
+        if waits {
             return None;
         }
-        let Some(seg) = self.seg.take_if(|s| s.path == w.path && s.len == w.offset) else {
-            let had = self.seg.as_ref().map(|s| (s.path.clone(), s.len));
-            let why = format!("append at {} to {} does not continue the open segment {:?}", w.offset, w.path, had);
-            return Some(Err(WriteFailed { kind, path: w.path, why }));
-        };
-        self.append = Some(Job {
-            kind,
-            index,
-            path: seg.path,
-            bytes: Some(w.bytes),
-            file: Some(seg.file),
-            offset: seg.len,
-            done: seg.len,
-            crc: w.crc,
-            stage: Stage::Open(token.seq),
-            append: append.map(|a| Append { found: seg.found, ..a }),
-            fd_retries: 0,
-            reopen: false,
-        });
-        self.write_next(WriteLane::Append, src, sink)
+        self.append_io(src, sink)
+    }
+
+    /// The append's first IO: open the segment (offset 0), or write to the
+    /// open one.
+    fn append_io(&mut self, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let job = self.append.as_mut()?;
+        if job.file.is_some() {
+            return self.write_next(WriteLane::Append, src, sink);
+        }
+        let token = sink.token(tag::WARM, self.group);
+        sink.out.push(Output::Open { token, path: job.path.clone(), create: true });
+        job.stage = Stage::Open(token.seq);
+        None
     }
 
     fn token_tag(kind: &WriteKind) -> u16 {
@@ -1290,18 +1316,25 @@ impl Writer {
         self.synced(lane, sink)
     }
 
-    /// True if the snapshot being written waits for a syncfs.
-    pub fn waits_syncfs(&self) -> bool {
-        self.active.as_ref().is_some_and(|j| j.stage == Stage::SyncFs)
+    /// True if `lane`'s job waits for a syncfs: the snapshot written, or
+    /// the closing append not started.
+    pub fn waits_syncfs(&self, lane: WriteLane) -> bool {
+        self.job(lane).is_some_and(|j| j.stage == Stage::SyncFs)
     }
 
-    /// A syncfs issued after the waiting snapshot's writes ended: go on
-    /// as after its own sync.
-    pub fn syncfs_landed(&mut self, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
-        if !self.waits_syncfs() {
+    /// A syncfs issued after `lane`'s job began waiting landed: the
+    /// snapshot goes on as after its own sync, the closing append starts.
+    pub fn syncfs_landed(&mut self, lane: WriteLane, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        if !self.waits_syncfs(lane) {
             return None;
         }
-        self.synced(WriteLane::File, sink)
+        match lane {
+            WriteLane::File => self.synced(WriteLane::File, sink),
+            WriteLane::Append => {
+                let res = self.append_io(src, sink);
+                self.ended(WriteLane::Append, res)
+            }
+        }
     }
 
     /// `lane`'s file is durable: close it, then rename it into place (or
@@ -1352,6 +1385,13 @@ impl Writer {
                 let job = self.slot(lane).take()?;
                 let fed = job.append.is_some_and(|a| a.fed);
                 Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: true, fed }))
+            }
+            (Stage::RemoveStale(_), result) => {
+                let job = self.job(lane)?;
+                let found = job.append.map_or(0, |a| a.found);
+                let removed = result.map_or_else(|e| format!("removing it failed: {}", io_text(&e)), |()| "removed".to_string());
+                let why = format!("segment closes at {} bytes but its file held {found} before: stale bytes ({removed})", job.offset);
+                self.fail(lane, why, sink)
             }
             (_, Err(e)) => self.fail(lane, io_text(&e), sink),
             (_, Ok(())) => None,
@@ -1426,10 +1466,17 @@ impl Writer {
                 None
             }
             None if job.append.is_some_and(|a| !a.close) => self.append_done(),
+            // Bytes past the segment's end: of a history a power loss
+            // took (periodic sync keeps unsynced appends or not). The file
+            // goes, and the write fails: the engine stops, and replay
+            // writes the segment into a new file at its next start.
             None if job.append.is_some_and(|a| a.found > job.offset) => {
-                let found = job.append.map_or(0, |a| a.found);
-                let why = format!("segment closes at {} bytes but its file held {} before: stale bytes", job.offset, found);
-                self.fail(lane, why, sink)
+                if let Some(file) = job.file.take() {
+                    sink.out.push(Output::CloseFile { file });
+                }
+                sink.out.push(Output::Remove { token, path: job.path.clone() });
+                job.stage = Stage::RemoveStale(token.seq);
+                None
             }
             None if periodic && job.kind == WriteKind::Snapshot => {
                 job.stage = Stage::SyncFs;
@@ -1456,7 +1503,7 @@ impl Writer {
     #[cfg(test)]
     fn seq(&self) -> u64 {
         let seq = |j: &Job| match j.stage {
-            Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) => s,
+            Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveStale(s) => s,
             Stage::Source | Stage::SyncFs => panic!("waiting for the state or a syncfs, not for an IO"),
         };
         match (&self.append, &self.active) {
@@ -2316,18 +2363,18 @@ mod tests {
         let mut w = Writer::with_sync(GroupId(4), true);
         let mut src = Chunks { snap: vec![b"ab".to_vec()] };
         let mut s = sink();
-        assert!(w.syncfs_landed(&mut s).is_none() && s.out.is_empty(), "nothing waits");
+        assert!(w.syncfs_landed(WriteLane::File, &mut src, &mut s).is_none() && s.out.is_empty(), "nothing waits");
         w.push_snapshot(LogIndex(12), true);
         w.kick(&mut src, &mut s);
         assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
         assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
-        assert!(!w.waits_syncfs(), "still writing");
+        assert!(!w.waits_syncfs(WriteLane::File), "still writing");
         let before = s.out.len();
         assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
-        assert!(w.waits_syncfs());
+        assert!(w.waits_syncfs(WriteLane::File));
         assert_eq!(s.out.len(), before, "no sync, no rename: {:?}", &s.out[before..]);
-        assert!(w.syncfs_landed(&mut s).is_none());
-        assert!(!w.waits_syncfs());
+        assert!(w.syncfs_landed(WriteLane::File, &mut src, &mut s).is_none());
+        assert!(!w.waits_syncfs(WriteLane::File));
         assert!(matches!(&s.out[before..], [Output::CloseFile { file: FileId(8) }, Output::Rename { to, .. }] if to == "snap/4/00000000000000000012.snap"));
         assert!(w.on_done(w.seq(), Ok(()), &mut s).is_none());
         assert!(matches!(s.out.last(), Some(Output::SyncDir { path, .. }) if path == "snap/4"));
@@ -2347,7 +2394,7 @@ mod tests {
         assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
         assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
         assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
-        assert!(!w.waits_syncfs());
+        assert!(!w.waits_syncfs(WriteLane::File));
         assert!(matches!(s.out.last(), Some(Output::Sync { file: FileId(8), .. })));
     }
 
@@ -2617,9 +2664,71 @@ mod tests {
         // 9 bytes were there: 7 would stay past the segment's end.
         w.on_opened(w.seq(), Ok((FileId(3), 9)), &mut src, &mut s);
         s.out.clear();
-        let failed = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("result").expect_err("stale bytes");
-        assert!(failed.why.contains("stale"), "{}", failed.why);
-        assert_eq!(s.out, vec![Output::CloseFile { file: FileId(3) }], "not synced or uploaded");
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none(), "the file is removed first");
+        assert!(matches!(&s.out[..], [Output::CloseFile { file: FileId(3) }, Output::Remove { path, .. }] if path == SEG), "not synced or uploaded: {:?}", s.out);
+        let failed = w.on_done(w.seq(), Ok(()), &mut s).expect("result").expect_err("stale bytes");
+        assert!(failed.why.contains("stale") && failed.why.contains("(removed)"), "{}", failed.why);
+        assert!(!w.writing(SEG));
+    }
+
+    /// Stale bytes whose file cannot be removed: the write fails all the
+    /// same, saying so.
+    #[test]
+    fn a_stale_segment_that_cannot_be_removed_fails_its_write() {
+        let mut w = Writer::new(GroupId(1));
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", true));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 9)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        let failed = w.on_done(w.seq(), Err(IoError::Os(13)), &mut s).expect("result").expect_err("stale bytes");
+        assert!(failed.why.contains("stale") && failed.why.contains("removing it failed"), "{}", failed.why);
+    }
+
+    /// Periodic sync: a closing append writes nothing until a syncfs
+    /// landed, issued after it began waiting (`syncfs_landed`), so a
+    /// segment is never closed on disk before the log entries it covers
+    /// are; it then writes and syncs as usual. Appends that leave the
+    /// segment open do not wait, and a writer syncing on commit never does.
+    #[test]
+    fn a_periodic_close_writes_only_after_a_syncfs() {
+        let mut w = Writer::with_sync(GroupId(1), true);
+        let mut src = Chunks { snap: vec![] };
+        let mut s = sink();
+        w.push_append(append(0, b"ab", false));
+        w.kick(&mut src, &mut s);
+        assert!(!w.waits_syncfs(WriteLane::Append), "an open segment's append does not wait");
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").is_ok());
+        s.out.clear();
+        w.push_append(append(2, b"cd", true));
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(w.waits_syncfs(WriteLane::Append) && !w.waits_syncfs(WriteLane::File));
+        assert!(s.out.is_empty(), "nothing written before the syncfs: {:?}", s.out);
+        assert!(w.writing(SEG), "a read of it waits");
+        assert!(w.syncfs_landed(WriteLane::Append, &mut src, &mut s).is_none());
+        assert!(!w.waits_syncfs(WriteLane::Append));
+        assert!(matches!(&s.out[..], [Output::Write { offset: 2, file: FileId(3), .. }]), "{:?}", s.out);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        assert!(matches!(s.out.last(), Some(Output::Sync { file: FileId(3), .. })));
+        w.on_synced(w.seq(), Ok(()), &mut s);
+        let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
+        assert_eq!((done.len, done.closed), (4, true));
+
+        // A segment closed by its first append waits before its open.
+        let mut s = sink();
+        w.push_append(FileWrite { path: "warm/1/00000000000000000009.seg".into(), ..append(0, b"ef", true) });
+        assert!(w.kick(&mut src, &mut s).is_none() && s.out.is_empty() && w.waits_syncfs(WriteLane::Append));
+        assert!(w.syncfs_landed(WriteLane::Append, &mut src, &mut s).is_none());
+        assert!(matches!(&s.out[..], [Output::Open { path, create: true, .. }] if path.ends_with("9.seg")), "{:?}", s.out);
+
+        // Syncing on commit: the close is written at once.
+        let mut w = Writer::new(GroupId(1));
+        let mut s = sink();
+        w.push_append(append(0, b"ab", true));
+        w.kick(&mut src, &mut s);
+        assert!(!w.waits_syncfs(WriteLane::Append) && matches!(s.out.last(), Some(Output::Open { .. })));
     }
 
     #[test]

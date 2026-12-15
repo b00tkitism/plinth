@@ -11,7 +11,7 @@ use crate::batch::{Batcher, Push};
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
 use crate::handed::Handed;
-use crate::files::{self, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
+use crate::files::{self, WriteLane, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
 use crate::outbox::{self, InAction, Inbound, Outbox};
 use crate::sink::{ClientRef, Sink, Waiter};
 use crate::stats::{GroupStats, RamReport, Refusal};
@@ -411,9 +411,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// from batch to batch (`clear_effects`); empty between uses.
     fx: Effects<E>,
     writer: files::Writer,
-    /// Periodic sync: the syncfs calls issued when the written snapshot
-    /// began waiting for one (`snapshot_syncfs`).
-    syncfs_after: Option<u64>,
+    /// Periodic sync: the syncfs calls issued when each writer lane's job
+    /// began waiting for one, appends then files (`writer_syncfs`).
+    syncfs_after: [Option<u64>; 2],
     /// Periodic sync: admin steps applied whose "done" waits until their
     /// entries are durable (`answer_admin`).
     held: Option<HeldAnswers>,
@@ -564,7 +564,7 @@ impl<E: NodeEngine> Leader<E> {
             absent: FastMap::default(),
             fx: Effects::default(),
             writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
-            syncfs_after: None,
+            syncfs_after: [None, None],
             held: (!env.cfg.sync_on_commit).then(HeldAnswers::default),
             export_also: Vec::new(),
             precopy: None,
@@ -2673,22 +2673,30 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Periodic sync: a written snapshot is made durable by a syncfs issued
-    /// after its writes (`files::Writer::waits_syncfs`), which makes the
-    /// entries it holds durable too. Ask for one, note the calls issued so
-    /// far, and go on once a later one landed.
-    pub(crate) fn snapshot_syncfs(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if !self.writer.waits_syncfs() {
-            self.syncfs_after = None;
-            return;
+    /// after its writes, which makes the entries it holds durable too, and
+    /// a segment is closed only after one issued after its close was
+    /// applied (`files::Writer::waits_syncfs`). For each lane that waits,
+    /// ask for one, note the calls issued so far, and go on once a later
+    /// one landed.
+    pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut landed = false;
+        for (lane, after) in [(WriteLane::Append, 0), (WriteLane::File, 1)] {
+            if !self.writer.waits_syncfs(lane) {
+                self.syncfs_after[after] = None;
+                continue;
+            }
+            if !env.syncfs.landed_since(&mut self.syncfs_after[after], self.group) {
+                *env.sync_wanted = true;
+                continue;
+            }
+            landed = true;
+            if let Some(res) = self.writer.syncfs_landed(lane, &mut self.state, sink) {
+                self.write_result(res, raw, env, sink);
+            }
         }
-        if !env.syncfs.landed_since(&mut self.syncfs_after, self.group) {
-            *env.sync_wanted = true;
-            return;
+        if landed {
+            self.kick_writer(raw, env, sink);
         }
-        if let Some(res) = self.writer.syncfs_landed(sink) {
-            self.write_result(res, raw, env, sink);
-        }
-        self.kick_writer(raw, env, sink);
     }
 
     /// Answer "done" to `admin`, applied: at once when the log syncs on

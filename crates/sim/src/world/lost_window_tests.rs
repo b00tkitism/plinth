@@ -57,7 +57,12 @@ impl Script {
     /// A script of `keys` keys, with a feed reader following every group
     /// if `feed`, and a snapshot every `snapshot_ms`.
     fn build(sync_on_commit: bool, keys: u64, feed: bool, snapshot_ms: u64) -> Self {
-        let cfg = SimConfig {
+        Self::start(Self::config(sync_on_commit, keys, feed, snapshot_ms))
+    }
+
+    /// The config of `build`.
+    fn config(sync_on_commit: bool, keys: u64, feed: bool, snapshot_ms: u64) -> SimConfig {
+        SimConfig {
             dcs: 2,
             nodes: 3,
             groups: 1,
@@ -73,7 +78,11 @@ impl Script {
             tune: Tune { snapshot_interval_ms: snapshot_ms, lost_tail_grace_ms: 4_000, ..Tune::default() },
             feed,
             ..SimConfig::default()
-        };
+        }
+    }
+
+    /// The scripted world of `cfg`, started.
+    fn start(cfg: SimConfig) -> Self {
         let mut w = crate::kv::world(cfg);
         for i in 0..w.nodes.len() {
             w.start_node(i);
@@ -342,6 +351,15 @@ fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome 
         s.run_ms(300);
     }
     s.run_ms(2_000);
+    if snapshot_ms < 60_000 {
+        // The window starts just after a snapshot: its records are read
+        // from slices before the next close, which waits for a syncfs
+        // the window holds back (and every append after it with it).
+        let snaps = |w: &KvWorld| w.s3.keys().filter(|k| k.starts_with("1/1/snap/")).count();
+        let n = snaps(&s.w);
+        put(&mut s, again);
+        assert!(s.until(10_000, |w| snaps(w) > n), "no snapshot");
+    }
     let before = feed_last(&s.w, SRC);
     assert!(before > 0, "the reader read nothing before the window");
 
@@ -441,11 +459,11 @@ fn a_snapshot_taken_inside_a_lost_window_never_outlives_its_log() {
 }
 
 /// Periodic sync with a snapshot every 2 s: the reader passed closing
-/// records before the window and in it, and the window's segment was
-/// closed (synced) in it, so it outlives the loss. The rewind goes back to
-/// a checkpoint the group still holds, not to the start, and the lost
-/// segment is never served again (it was, and every read of it was
-/// rewound again: 414 rewinds, the reader never caught up).
+/// records before the window and read records of it. The rewind goes back
+/// to a checkpoint the group still holds, not to the start. (Before a
+/// close waited for a syncfs, the window's segment was closed, synced, in
+/// it and outlived the loss; every read of it was rewound again: 414
+/// rewinds, the reader never caught up.)
 #[test]
 fn a_feed_reader_rewound_by_a_lost_window_goes_back_to_a_held_checkpoint() {
     let o = feed_loses_the_window(false, 2_000);
@@ -453,4 +471,103 @@ fn a_feed_reader_rewound_by_a_lost_window_goes_back_to_a_held_checkpoint() {
     assert!(o.stats.rewinds >= 1, "no rewind: {:?}", o.stats);
     let (after, through) = *o.lost.first().expect("a lost range");
     assert!(after.0 > 0 && through.0 == o.read_in_window, "not rewound to a checkpoint: {:?}", o.lost);
+}
+
+/// Group `SRC`'s warm segments in S3 (keys under the home DC).
+fn src_segments(w: &KvWorld) -> BTreeSet<String> {
+    let prefix = format!("1/{}/warm/", SRC.0);
+    w.s3.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.clone()).collect()
+}
+
+/// Periodic sync with a snapshot every 2 s: each snapshot first closes the
+/// open warm segment, and two voters then lose the window those closes
+/// are in. A close written with its own sync before a syncfs made its log
+/// entries durable outlived them, and was uploaded and fetched by the
+/// third member: the history after the loss closed a shorter segment
+/// under the same name, refused as stale on every member, which then
+/// stopped at each start (before closes waited: the group never served
+/// again). A longer one would have been refused by S3 (uploads are
+/// create-only: an alarm, never verified, no trim again). A close now
+/// waits for a syncfs issued after it was applied, so no segment of the
+/// window is closed or reaches S3, and after the loss the group serves
+/// and trims its log.
+#[test]
+fn a_warm_segment_closed_in_a_lost_window_never_reaches_s3() {
+    let mut s = Script::build(false, 8, false, 2_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    let put = |s: &mut Script, value: u64| match s.ask(KvRequest::Put { key: k, value, if_version: None }) {
+        Some(KvReply::Done { version }) => version,
+        other => panic!("put: {other:?}"),
+    };
+    put(&mut s, 1);
+    s.run_ms(3_000);
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let voters = s.w.groups[&SRC].clone();
+    let away = *voters.iter().find(|i| **i != l).expect("a follower");
+    let pair: Vec<usize> = voters.iter().copied().filter(|i| *i != away).collect();
+    s.isolate(away);
+    s.hold = pair.iter().copied().collect();
+    let before = src_segments(&s.w);
+    for _ in 0..2 {
+        put(&mut s, 1);
+    }
+    // Long enough for snapshots, and their closes, in the window.
+    s.run_ms(5_000);
+    let uploaded: Vec<String> = src_segments(&s.w).difference(&before).cloned().collect();
+    assert!(uploaded.is_empty(), "segments of the window reached S3: {uploaded:?}");
+    for i in &pair {
+        s.power_cut(*i);
+    }
+    s.release();
+    s.heal();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some()), "no serving leader after the power cut");
+    let trimmed_at = |w: &KvWorld| Script::leader(w, SRC).and_then(|l| w.nodes[l].machine.as_ref()?.group_status(SRC)).map_or(0, |st| st.first_index.0);
+    let first = trimmed_at(&s.w);
+    put(&mut s, 2);
+    assert!(s.until(60_000, |w| trimmed_at(w) > first), "the log is never trimmed again (first index {first})");
+    let alarms: Vec<&String> = s.w.history.notes.iter().filter(|n| n.contains("ALARM") || n.contains("fatal error")).collect();
+    assert!(alarms.is_empty(), "{alarms:?}");
+}
+
+/// Periodic sync: two voters lose a window in which slices were appended
+/// to the open warm segment, and the page cache had written those appends
+/// back but not the log's. The history after the loss closes that segment
+/// shorter than its file: the file holds bytes of the lost history past
+/// its end. It is removed and the member stops once; its next start
+/// replays the segment into a new file (before, it was refused as stale
+/// at every start and the log never trimmed again). The group serves and
+/// trims.
+#[test]
+fn a_segment_file_longer_than_its_close_is_rewritten_after_one_stop() {
+    let mut s = Script::start(SimConfig { voters: plinth_core::config::Voters::ONE, ..Script::config(false, 8, false, 5_000) });
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    let put = |s: &mut Script, key: Key| assert!(matches!(s.ask(KvRequest::Put { key, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    put(&mut s, dc1[0]);
+    // Just after a snapshot, a slice opens a segment and a syncfs makes
+    // it durable; the window's slices go to it before the next close.
+    let snaps = |w: &KvWorld| w.s3.keys().filter(|k| k.starts_with("1/1/snap/")).count();
+    let n = snaps(&s.w);
+    assert!(s.until(10_000, |w| snaps(w) > n), "no snapshot");
+    put(&mut s, dc1[1]);
+    s.run_ms(2_500);
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    s.hold = [l].into();
+    for k in &dc1 {
+        put(&mut s, *k);
+    }
+    s.run_ms(1_500);
+    s.w.nodes[l].disk.power_loss_keeping(|p| p.starts_with("warm/"), &mut Zeros);
+    s.w.crash(l, true);
+    s.release();
+    s.heal();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some()), "no serving leader after the power cut");
+    let trimmed_at = |w: &KvWorld| Script::leader(w, SRC).and_then(|l| w.nodes[l].machine.as_ref()?.group_status(SRC)).map_or(0, |st| st.first_index.0);
+    let first = trimmed_at(&s.w);
+    put(&mut s, dc1[0]);
+    assert!(s.until(60_000, |w| trimmed_at(w) > first), "the log is never trimmed again (first index {first})");
+    let stops = s.w.history.notes.iter().filter(|n| n.contains("fatal error")).count();
+    assert!(stops >= 1, "the window's appends were not past the close: no stale file");
+    assert!(Script::leader(&s.w, SRC).is_some(), "{:?}", s.w.history.notes.iter().rev().take(8).collect::<Vec<_>>());
 }
