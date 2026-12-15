@@ -121,6 +121,17 @@ mod tests {
         FeedPos { group: GroupId(g), seg: LogIndex(seg), offset: 40, last: FeedMark { index: LogIndex(seg + 2), term: 3 } }
     }
 
+    /// `answer()` as the answer encoding of plinth 1.2.0 wrote it.
+    const GOLDEN: &str = concat!(
+        "0100000001000000010000000900000000000000020000000000000001010000",
+        "0007000000000000002800000000000000090000000000000003000000000000",
+        "0002000000020000000102020000000100000003000000000000000000000000",
+        "0100000007000000000000002800000000000000090000000000000003000000",
+        "0000000000020000000200000001040000000000000003000000000100000005",
+        "0000000500000000000000000000000000000000000000000000000000000000",
+        "00000000000000",
+    );
+
     fn answer() -> FeedAnswer {
         let record = FeedRecord {
             mark: FeedMark { index: LogIndex(9), term: 2 },
@@ -144,6 +155,16 @@ mod tests {
         for cut in 0..out.len() {
             assert!(get_feed_answer(&mut Reader::new(&out[..cut])).is_err(), "cut at {cut}");
         }
+    }
+
+    /// The answer's bytes, pinned: readers decode exactly these.
+    #[test]
+    fn a_feed_answer_keeps_its_wire_bytes() {
+        let (c, n, w) = answer();
+        let mut out = Vec::new();
+        put_feed_answer(&mut out, &c, &n, &w);
+        let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, GOLDEN);
     }
 
     #[test]
