@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn other_tags_are_left_to_the_engine() {
-        for tag in (0..=u8::MAX).filter(|t| ![CoreRequest::READ_LOG, CoreRequest::SUBSCRIBE, CoreRequest::UNSUBSCRIBE, CoreRequest::READ_FEED].contains(t)) {
+        for tag in (0..=u8::MAX).filter(|t| ![CoreRequest::READ_LOG, CoreRequest::SUBSCRIBE, CoreRequest::UNSUBSCRIBE, CoreRequest::READ_FEED, CoreRequest::FEED_INFO].contains(t)) {
             assert_eq!(get_core_request(tag, &mut Reader::new(&[])), None);
         }
     }
