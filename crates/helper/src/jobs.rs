@@ -1281,9 +1281,7 @@ fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime)
 /// uploaded yet.
 pub async fn next_segment<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, prefix: &str, after: LogIndex, below: Option<LogIndex>) -> Result<Option<LogIndex>, String> {
     let counts = |i: &LogIndex| *i > after && below.is_none_or(|b| *i < b);
-    let local = std::fs::read_dir(Path::new(data_dir).join(format!("warm/{}", group.0)))
-        .map(|entries| entries.flatten().filter_map(|e| e.file_name().to_str().and_then(parse_warm_name)).filter(counts).min())
-        .unwrap_or(None);
+    let local = first_local_segment(data_dir, group, counts)?;
     let start = format!("{prefix}{:020}", after.0);
     let listed = store.list(prefix, Some(&start), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
     let stored = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts);
@@ -1291,6 +1289,26 @@ pub async fn next_segment<S: ObjectStore>(store: &S, data_dir: &str, group: Grou
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     })
+}
+
+/// The first local warm segment of `group` that `counts`. No folder means
+/// none; a folder or entry that cannot be read is an error, since the
+/// segment it hides may be one S3 lacks.
+fn first_local_segment(data_dir: &str, group: GroupId, counts: impl Fn(&LogIndex) -> bool) -> Result<Option<LogIndex>, String> {
+    let dir = Path::new(data_dir).join(format!("warm/{}", group.0));
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("listing {}: {e}", dir.display())),
+    };
+    let mut first = None;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("listing {}: {e}", dir.display()))?;
+        if let Some(i) = entry.file_name().to_str().and_then(parse_warm_name).filter(&counts) {
+            first = Some(first.map_or(i, |f: LogIndex| f.min(i)));
+        }
+    }
+    Ok(first)
 }
 
 /// Key of the group's newest local block file (by `gen`), if any.
@@ -3202,6 +3220,23 @@ mod tests {
         assert_eq!(none, Ok(None), "no folder, no objects");
         *lock(&s.fail_lists) = 1;
         assert!(next(0, None).await.unwrap_err().contains("injected"), "the local folder alone may skip segments");
+    }
+
+    /// A local folder that cannot be listed is an error, not "no local
+    /// segment": S3 alone may lack segments not uploaded yet.
+    #[tokio::test]
+    async fn next_segment_fails_if_the_local_folder_cannot_be_listed() {
+        let (_d, data) = data("next-seg-unlisted").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(4);
+        let prefix = object_prefix(DcId(1), g, Kind::Warm);
+        s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(30)), b"x".to_vec());
+        // A plain file where the folder goes: listing it fails (ENOTDIR),
+        // whoever runs the test (root reads any folder).
+        std::fs::create_dir_all(Path::new(&data).join("warm")).unwrap();
+        std::fs::write(Path::new(&data).join("warm/4"), b"not a folder").unwrap();
+        let got = next_segment(&s, &data, g, &prefix, LogIndex(0), None).await;
+        assert!(got.as_ref().is_err_and(|e| e.contains("warm/4")), "{got:?}");
     }
 
     #[tokio::test]
