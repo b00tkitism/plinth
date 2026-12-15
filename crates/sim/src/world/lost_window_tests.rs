@@ -320,6 +320,8 @@ struct FeedOutcome {
     lost: Vec<(LogIndex, LogIndex)>,
     /// The reader's last record of `SRC` when the window was lost.
     read_in_window: u64,
+    /// The run's notes.
+    notes: Vec<String>,
 }
 
 /// `again` is put 20 times over 6 s (synced, sliced, read); then, with
@@ -329,7 +331,7 @@ struct FeedOutcome {
 /// reader's old position, then `again` once: its new record counts fewer
 /// changes than the lost one. Then the final reads run and the reader
 /// drains.
-fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome {
+fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64, window_ms: u64) -> FeedOutcome {
     let mut s = Script::build(sync_on_commit, 8, true, snapshot_ms);
     assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
     let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
@@ -356,6 +358,12 @@ fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome 
     }
     put(&mut s, only);
     assert!(s.until(10_000, |w| feed_last(w, SRC) > before), "the reader read nothing of the window");
+    // A longer window: puts all along it, so snapshots close segments in
+    // it (and the helper uploads them).
+    for _ in 0..window_ms.saturating_sub(2_000) / 500 {
+        put(&mut s, again);
+        s.run_ms(500);
+    }
     // Every record of the window read.
     s.run_ms(2_000);
     let read_in_window = feed_last(&s.w, SRC);
@@ -374,7 +382,7 @@ fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome 
     assert!(s.until(200_000, |w| w.finished), "the run did not finish");
     let lost = s.w.feeds.first().map(|r| r.lost_ranges(SRC).to_vec()).unwrap_or_default();
     let (stats, violations) = s.w.feed_result();
-    FeedOutcome { stats, violations, lost, read_in_window }
+    FeedOutcome { stats, violations, lost, read_in_window, notes: s.w.history.notes.clone() }
 }
 
 /// Periodic sync: the reader is told its group rewound and the window it
@@ -384,7 +392,7 @@ fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome 
 /// reloaded.
 #[test]
 fn a_feed_reader_that_read_a_lost_window_is_rewound_and_repaired() {
-    let o = feed_loses_the_window(false, 3_600_000);
+    let o = feed_loses_the_window(false, 3_600_000, 2_000);
     assert!(o.violations.is_empty(), "{:?}", o.violations);
     assert!(o.stats.rewinds >= 1, "no rewind: {:?}", o.stats);
     let covers = o.lost.iter().any(|&(after, through)| after.0 < o.read_in_window && through.0 >= o.read_in_window);
@@ -395,7 +403,7 @@ fn a_feed_reader_that_read_a_lost_window_is_rewound_and_repaired() {
 /// Sync on commit: the same power cut loses nothing, so no rewind.
 #[test]
 fn a_feed_reader_is_never_rewound_when_its_group_syncs_on_commit() {
-    let o = feed_loses_the_window(true, 3_600_000);
+    let o = feed_loses_the_window(true, 3_600_000, 2_000);
     assert!(o.violations.is_empty(), "{:?}", o.violations);
     assert_eq!((o.stats.rewinds, o.stats.reloaded), (0, 0), "{:?}", o.lost);
     assert!(o.stats.records > 0);
@@ -448,9 +456,24 @@ fn a_snapshot_taken_inside_a_lost_window_never_outlives_its_log() {
 /// rewound again: 414 rewinds, the reader never caught up).
 #[test]
 fn a_feed_reader_rewound_by_a_lost_window_goes_back_to_a_held_checkpoint() {
-    let o = feed_loses_the_window(false, 2_000);
+    let o = feed_loses_the_window(false, 2_000, 2_000);
     assert!(o.violations.is_empty(), "{:?}", o.violations);
     assert!(o.stats.rewinds >= 1, "no rewind: {:?}", o.stats);
     let (after, through) = *o.lost.first().expect("a lost range");
     assert!(after.0 > 0 && through.0 == o.read_in_window, "not rewound to a checkpoint: {:?}", o.lost);
+}
+
+/// The hazard of a segment closed and uploaded inside a lost window: the
+/// later history would write a segment of the same name (the same first
+/// slice) and other bytes, S3 objects are create-only, so it would never
+/// be verified, no snapshot past it uploaded, the log never trimmed. A
+/// window of 6 s with puts all along it and snapshots every 2 s: no
+/// segment is closed while the log's syncfs is held, so S3 never holds
+/// another history's segment under a later one's name.
+#[test]
+fn a_segment_name_in_s3_is_never_another_historys_after_a_lost_window() {
+    let o = feed_loses_the_window(false, 2_000, 6_000);
+    assert!(o.stats.rewinds >= 1, "the window was lost: {:?}", o.stats);
+    let conflicts: Vec<&String> = o.notes.iter().filter(|n| n.contains("exists with other contents")).collect();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
 }
