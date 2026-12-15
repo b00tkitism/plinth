@@ -21,9 +21,10 @@
 
 pub mod cache;
 mod relay;
+#[cfg(feature = "shell")]
 pub mod shell;
 
-pub use relay::{Answer, Config, GroupView, In, Lane, Out, Relay, Stats, Upstream};
+pub use relay::{Answer, Config, GroupView, In, Lane, Out, Relay, Stats, Upstream, REPLY_MAX};
 
 #[cfg(test)]
 mod tests;

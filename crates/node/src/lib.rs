@@ -441,6 +441,11 @@ impl<E: NodeEngine> Node<E> {
         self.groups.values_mut().map(|g| g.debug_evict()).fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
     }
 
+    /// For simulation checkers: feed asks held (in flight or parked).
+    pub fn debug_feed_asks(&self) -> usize {
+        self.feeds.len()
+    }
+
     /// For simulation checkers: every running group's Raft view.
     pub fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
         self.groups.iter().filter_map(|(g, grp)| grp.debug_raft().map(|v| (*g, v))).collect()

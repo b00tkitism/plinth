@@ -380,7 +380,6 @@ pub(crate) struct Begun {
 
 impl FeedAsks {
     /// Asks held (in flight or parked).
-    #[cfg(any(test, feature = "testkit"))]
     pub fn len(&self) -> usize {
         self.asks.len()
     }

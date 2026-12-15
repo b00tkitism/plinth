@@ -6,18 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 description = "Feed relay: one process per DC that reads each group's feed from its leader once and serves every consumer, from RAM, S3 or the leader."
 
+[[bin]]
+name = "plinth-feedrelay"
+required-features = ["shell"]
+
 [dependencies]
 plinth-core.workspace = true
 plinth-wire.workspace = true
 plinth-state.workspace = true
 plinth-node.workspace = true
-plinth-helper.workspace = true
-plinth-directory.workspace = true
-plinth-kvtest.workspace = true
-tokio.workspace = true
-clap.workspace = true
-toml.workspace = true
-serde.workspace = true
+# The process (`shell` and the binary): tokio, S3, etcd and the config.
+# Off for the simulation, which drives `Relay` itself.
+plinth-helper = { workspace = true, optional = true }
+plinth-directory = { workspace = true, optional = true }
+plinth-kvtest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["shell"]
+shell = ["dep:plinth-helper", "dep:plinth-directory", "dep:plinth-kvtest", "dep:tokio", "dep:clap", "dep:toml", "dep:serde"]
 
 [dev-dependencies]
+plinth-kvtest.workspace = true
 plinth-node = { workspace = true, features = ["testkit"] }

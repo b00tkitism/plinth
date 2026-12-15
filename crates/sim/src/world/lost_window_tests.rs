@@ -309,7 +309,7 @@ fn a_destination_that_lost_a_window_the_source_dropped_still_takes_later_credits
 
 /// The feed reader's last record of `g` (index 0 before any).
 fn feed_last(w: &KvWorld, g: GroupId) -> u64 {
-    w.feed.as_ref().and_then(|r| r.last(g)).map_or(0, |m| m.index.0)
+    w.feeds.first().and_then(|r| r.last(g)).map_or(0, |m| m.index.0)
 }
 
 /// What the reader saw of a window `SRC` lost after the reader read it.
@@ -372,7 +372,7 @@ fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64) -> FeedOutcome 
     s.run_ms(5_000);
     s.w.final_reads();
     assert!(s.until(200_000, |w| w.finished), "the run did not finish");
-    let lost = s.w.feed.as_ref().map(|r| r.lost_ranges(SRC).to_vec()).unwrap_or_default();
+    let lost = s.w.feeds.first().map(|r| r.lost_ranges(SRC).to_vec()).unwrap_or_default();
     let (stats, violations) = s.w.feed_result();
     FeedOutcome { stats, violations, lost, read_in_window }
 }
