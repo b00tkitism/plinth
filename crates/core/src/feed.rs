@@ -164,6 +164,17 @@ impl FeedRecords {
         self.records.push(RecordBytes { buf: buf.clone(), start: range.start, len: range.end - range.start, after });
     }
 
+    /// Add record `i` of `other`, sharing its buffer: no record is
+    /// copied. Panics if there is no such record.
+    pub fn push_from(&mut self, other: &FeedRecords, i: usize) {
+        self.records.push(other.records[i].clone());
+    }
+
+    /// Room for `n` more records, so pushing them does not allocate.
+    pub fn reserve(&mut self, n: usize) {
+        self.records.reserve(n);
+    }
+
     /// Records held.
     pub fn len(&self) -> usize {
         self.records.len()
@@ -182,6 +193,11 @@ impl FeedRecords {
     /// Each record's wire bytes and the position after it, in order.
     pub fn with_after(&self) -> impl ExactSizeIterator<Item = (&[u8], FeedPos)> + '_ {
         self.records.iter().map(|r| (r.bytes(), r.after))
+    }
+
+    /// The position after record `i`, if there is one.
+    pub fn after(&self, i: usize) -> Option<FeedPos> {
+        self.records.get(i).map(|r| r.after)
     }
 
     /// The position after the last record.
@@ -239,6 +255,32 @@ pub struct FeedRewound {
     pub to: FeedPos,
 }
 
+/// What a group's leader tells a feed relay (`CoreRequest::FeedInfo`), so
+/// the relay serves positions from S3 under the same rules as the leader:
+/// the group's history (`plinth_state::feed::FeedHistory`), how far it is
+/// applied, and below which segment name S3 holds every segment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedInfo {
+    /// The group.
+    pub group: GroupId,
+    /// The leader's raft term: a later info of another term replaces this.
+    pub term: u64,
+    /// The leader's applied index.
+    pub applied: LogIndex,
+    /// The newest snapshot of this leadership verified in the leader's
+    /// DC's S3 (0: none yet). A snapshot is uploaded only once every warm
+    /// segment at or below its index is verified, so S3 holds every
+    /// segment of the history named at or below it: a listing there
+    /// misses none.
+    pub stored: LogIndex,
+    /// The raft term of each run of applied batches: (first index, term),
+    /// in index order (`FeedHistory`).
+    pub terms: Vec<(LogIndex, u64)>,
+    /// The groups this one was restored from, oldest first, each with its
+    /// restore point.
+    pub restored: Vec<(GroupId, LogIndex)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +302,10 @@ mod tests {
         let mut same = FeedRecords::new();
         same.push(&other, 1..3, pos(10));
         assert_ne!(r, same, "another length");
+        let mut shared = FeedRecords::new();
+        shared.reserve(1);
+        shared.push_from(&r, 1);
+        assert_eq!((shared.wire_len(), shared.last_after()), (3, Some(pos(20))), "the second record, its buffer shared");
         r.truncate(1);
         assert_eq!(r, same, "equal by their bytes and positions, whatever buffer holds them");
         assert_eq!(format!("{buf:?}"), "FeedBytes(5 bytes)");

@@ -120,4 +120,7 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     fn debug_evict(&mut self) -> (u64, u64, u64) {
         plinth_node::Node::<E>::debug_evict(self)
     }
+    fn debug_feed_asks(&self) -> usize {
+        plinth_node::Node::<E>::debug_feed_asks(self)
+    }
 }

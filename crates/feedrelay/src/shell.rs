@@ -1,0 +1,521 @@
+//! The relay's process: a tokio shell around `Relay`.
+//!
+//! - **Consumers** connect to `listen` and speak the engine's client
+//!   framing (`ClientFrame`). A `ReadFeed` goes to the relay; any other
+//!   request is answered "retry later" (the relay serves only the feed).
+//! - **Leaders** are reached at their engines' client addresses from the
+//!   cluster view, on three connections per engine: the tail lane, the
+//!   back lane and info asks. A connection that fails is `NodeLost`.
+//! - **S3**: a segment is downloaded whole into `cache_dir` once, and its
+//!   windows are read from that file; at most `files_max` are kept (the
+//!   oldest go). Closed segments never change, so a kept file stays good.
+//!
+//! One task owns the `Relay`; the others send it events.
+
+use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
+use plinth_core::request::{ClientRequest, CoreRequest, CoreRequestRef};
+use plinth_core::{DcId, GroupId, LogIndex, NodeId};
+use plinth_directory::ClusterView;
+use plinth_helper::files::{object_key, object_prefix, parse_object_key, Kind};
+use plinth_helper::store::ObjectStore;
+use plinth_wire::{frame_into, from_bytes, to_bytes, ClientFrame, FeedAnswer, FeedInfoAnswer, FrameReader, Wire};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch, Mutex};
+
+/// How an engine's requests and replies carry the feed: its reply arms
+/// for `ReadFeed` and `FeedInfo`, and its "retry later".
+pub trait FeedCodec: Send + Sync + 'static {
+    /// The engine's client requests.
+    type Request: Wire + ClientRequest + Send + 'static;
+    /// Its replies.
+    type Reply: Wire + Send + 'static;
+    /// Its pushes (never sent by the relay; part of the framing's type).
+    type Push: Wire + Send + 'static;
+    /// The reply carrying a `ReadFeed` answer.
+    fn feed_reply(answer: FeedAnswer) -> Self::Reply;
+    /// "Retry later".
+    fn retry_reply() -> Self::Reply;
+    /// A `ReadFeed` answer out of a reply (`Err`: "retry later" or not ready).
+    fn feed_answer(reply: Self::Reply) -> Result<FeedAnswer, Upstream>;
+    /// A `FeedInfo` answer out of a reply.
+    fn info_answer(reply: Self::Reply) -> Result<FeedInfoAnswer, Upstream>;
+}
+
+/// The kv test engine's framing (`plinth_kvtest`), the binary's.
+pub struct KvCodec;
+
+impl FeedCodec for KvCodec {
+    type Request = plinth_kvtest::KvRequest;
+    type Reply = plinth_kvtest::KvReply;
+    type Push = ();
+
+    fn feed_reply((chunks, not_leader, rewound): FeedAnswer) -> plinth_kvtest::KvReply {
+        plinth_kvtest::KvReply::Feed { chunks, not_leader, rewound }
+    }
+
+    fn retry_reply() -> plinth_kvtest::KvReply {
+        plinth_kvtest::KvReply::Err(plinth_core::engine::CoreError::RetryLater { ms: 100 })
+    }
+
+    fn feed_answer(reply: plinth_kvtest::KvReply) -> Result<FeedAnswer, Upstream> {
+        match reply {
+            plinth_kvtest::KvReply::Feed { chunks, not_leader, rewound } => Ok((chunks, not_leader, rewound)),
+            _ => Err(Upstream::Retry),
+        }
+    }
+
+    fn info_answer(reply: plinth_kvtest::KvReply) -> Result<FeedInfoAnswer, Upstream> {
+        match reply {
+            plinth_kvtest::KvReply::FeedInfo { infos, not_leader } => Ok((infos, not_leader)),
+            _ => Err(Upstream::Retry),
+        }
+    }
+}
+
+/// The process's settings.
+#[derive(Clone, Debug)]
+pub struct ShellConfig {
+    /// Where consumers connect.
+    pub listen: String,
+    /// This DC (its S3 holds the segments).
+    pub dc: DcId,
+    /// The relay's own settings.
+    pub relay: Config,
+    /// Where downloaded segments are kept.
+    pub cache_dir: PathBuf,
+    /// Most segments kept there.
+    pub files_max: usize,
+}
+
+type Frame<C> = ClientFrame<<C as FeedCodec>::Request, <C as FeedCodec>::Reply, <C as FeedCodec>::Push>;
+type Writer = mpsc::UnboundedSender<Vec<u8>>;
+
+/// An upstream connection: the node, and the lane (`None`: info asks).
+type Link = (NodeId, Option<Lane>);
+
+enum Ev<C: FeedCodec> {
+    Conn(u64, Writer),
+    Frame(u64, Frame<C>),
+    Closed(u64),
+    Reply(Link, u64, C::Reply),
+    Lost(Link),
+    Done(In),
+}
+
+/// Run the relay until its event channel closes or the view ends.
+pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch::Receiver<Arc<ClusterView>>, store: Arc<S>) -> Result<(), String> {
+    let listener = TcpListener::bind(&cfg.listen).await.map_err(|e| format!("listen {}: {e}", cfg.listen))?;
+    std::fs::create_dir_all(&cfg.cache_dir).map_err(|e| format!("{}: {e}", cfg.cache_dir.display()))?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<Ev<C>>();
+    tokio::spawn(accept::<C>(listener, tx.clone()));
+    let start = Instant::now();
+    let mut relay = Relay::new(cfg.relay.clone());
+    let mut consumers: HashMap<u64, Writer> = HashMap::new();
+    let mut links: HashMap<Link, Writer> = HashMap::new();
+    let files = Arc::new(Kept::default());
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let mut out = Vec::new();
+    let mut clients: Arc<ClusterView> = view.borrow().clone();
+    relay.handle(In::Groups(groups_of(&clients)), 0, &mut out);
+    loop {
+        let input = tokio::select! {
+            ev = rx.recv() => match ev {
+                None => return Ok(()),
+                Some(Ev::Conn(c, w)) => { consumers.insert(c, w); continue; }
+                Some(Ev::Closed(c)) => { consumers.remove(&c); In::Closed { conn: c } }
+                Some(Ev::Frame(c, f)) => match consumer_ask::<C>(c, f, &consumers) { Some(i) => i, None => continue },
+                Some(Ev::Reply(link, id, reply)) => match link.1 {
+                    None => In::Info { ask: id, result: C::info_answer(reply) },
+                    Some(_) => In::Read { ask: id, result: C::feed_answer(reply) },
+                },
+                Some(Ev::Lost(link)) => { links.remove(&link); In::NodeLost { node: link.0 } }
+                Some(Ev::Done(i)) => i,
+            },
+            changed = view.changed() => {
+                if changed.is_err() { return Ok(()); }
+                clients = view.borrow_and_update().clone();
+                In::Groups(groups_of(&clients))
+            }
+            _ = tick.tick() => In::Tick,
+        };
+        relay.handle(input, start.elapsed().as_millis() as u64, &mut out);
+        for o in out.drain(..) {
+            match o {
+                Out::Answer { conn, id, answer } => {
+                    let reply = match answer {
+                        Answer::Feed(a) => C::feed_reply(a),
+                        Answer::Retry => C::retry_reply(),
+                    };
+                    if let Some(w) = consumers.get(&conn) {
+                        let _ = w.send(framed::<C>(&ClientFrame::Reply { id, reply }));
+                    }
+                }
+                Out::Read { ask, node, lane, from, wait_ms } => {
+                    let req = C::Request::from(CoreRequest::ReadFeed { from, wait_ms, max_bytes: crate::relay::REPLY_MAX as u32 });
+                    send_up::<C>((node, Some(lane)), ask, req, &clients, &mut links, &tx);
+                }
+                Out::Info { ask, node, groups } => {
+                    send_up::<C>((node, None), ask, C::Request::from(CoreRequest::FeedInfo { groups }), &clients, &mut links, &tx);
+                }
+                Out::Fetch { req, owner, seg, offset, len } => {
+                    let (store, tx, files, max) = (store.clone(), tx.clone(), files.clone(), cfg.files_max);
+                    let key = object_key(cfg.dc, owner, Kind::Warm, seg);
+                    let path = cfg.cache_dir.join(format!("{}-{:020}.seg", owner.0, seg.0));
+                    tokio::spawn(async move {
+                        let result = fetch(store.as_ref(), &key, path, (offset, len), &files, max).await;
+                        let _ = tx.send(Ev::Done(In::Fetched { req, result }));
+                    });
+                }
+                Out::List { req, owner, after, inclusive, below } => {
+                    let (store, tx, dc) = (store.clone(), tx.clone(), cfg.dc);
+                    tokio::spawn(async move {
+                        let result = list(store.as_ref(), dc, owner, (after, inclusive), below).await;
+                        let _ = tx.send(Ev::Done(In::Listed { req, result }));
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// The groups of a cluster view, as the relay wants them.
+pub fn groups_of(view: &ClusterView) -> Vec<GroupView> {
+    view.groups.iter().map(|(g, m)| GroupView { group: *g, voters: m.voters.clone(), restored_as: m.restored }).collect()
+}
+
+fn framed<C: FeedCodec>(f: &Frame<C>) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame_into(&to_bytes(f), &mut out);
+    out
+}
+
+/// A consumer's frame: its `ReadFeed`, or "retry later" to anything else.
+fn consumer_ask<C: FeedCodec>(conn: u64, f: Frame<C>, consumers: &HashMap<u64, Writer>) -> Option<In> {
+    let ClientFrame::Request { id, request } = f else { return None };
+    if let Some(CoreRequestRef::ReadFeed { from, wait_ms, max_bytes }) = request.core() {
+        return Some(In::Ask { conn, id, from: from.to_vec(), wait_ms, max_bytes });
+    }
+    if let Some(w) = consumers.get(&conn) {
+        let _ = w.send(framed::<C>(&ClientFrame::Reply { id, reply: C::retry_reply() }));
+    }
+    None
+}
+
+async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<Ev<C>>) {
+    let mut next = 0u64;
+    while let Ok((sock, _)) = listener.accept().await {
+        next += 1;
+        let conn = next;
+        let (w, r) = mpsc::unbounded_channel();
+        if tx.send(Ev::Conn(conn, w)).is_err() {
+            return;
+        }
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            pipe::<C>(sock, r, |f| tx.send(Ev::Frame(conn, f)).is_ok()).await;
+            let _ = tx.send(Ev::Closed(conn));
+        });
+    }
+}
+
+/// Write what comes on `out` to `sock`, and hand each frame read to
+/// `got`, until either side ends.
+async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Vec<u8>>, mut got: impl FnMut(Frame<C>) -> bool) {
+    let (mut rd, mut wr) = sock.into_split();
+    let writer = tokio::spawn(async move {
+        while let Some(bytes) = out.recv().await {
+            if wr.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+    let mut buf = vec![0u8; 64 << 10];
+    'read: loop {
+        let n = match rd.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        frames.push(&buf[..n]);
+        loop {
+            match frames.next_payload() {
+                Ok(Some(p)) => match from_bytes::<Frame<C>>(p) {
+                    Ok(f) => {
+                        if !got(f) {
+                            break 'read;
+                        }
+                    }
+                    Err(_) => break 'read,
+                },
+                Ok(None) => break,
+                Err(_) => break 'read,
+            }
+        }
+    }
+    writer.abort();
+}
+
+/// Send a request on an upstream link, connecting it first if needed.
+fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut HashMap<Link, Writer>, tx: &mpsc::UnboundedSender<Ev<C>>) {
+    let bytes = framed::<C>(&ClientFrame::Request { id, request });
+    if let Some(w) = links.get(&link) {
+        if w.send(bytes.clone()).is_ok() {
+            return;
+        }
+    }
+    let Some(addr) = view.clients.get(&link.0).cloned() else {
+        let _ = tx.send(Ev::Lost(link));
+        return;
+    };
+    let (w, r) = mpsc::unbounded_channel();
+    let _ = w.send(bytes);
+    links.insert(link, w);
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(sock) = TcpStream::connect(&addr).await {
+            pipe::<C>(sock, r, |f| match f {
+                ClientFrame::Reply { id, reply } => tx.send(Ev::Reply(link, id, reply)).is_ok(),
+                _ => true,
+            })
+            .await;
+        }
+        let _ = tx.send(Ev::Lost(link));
+    });
+}
+
+/// The downloaded segments: the copies kept, oldest first, and a lock per
+/// segment being downloaded.
+#[derive(Default)]
+struct Kept {
+    files: Mutex<VecDeque<PathBuf>>,
+    loading: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+}
+
+/// `len` bytes at `offset` of a segment (fewer at its end), from its copy
+/// at `path`, downloaded first if not kept; `None` if S3 has no such
+/// object. Fetches of one segment download it once: the others wait for
+/// that download and read its copy.
+async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64, u32), kept: &Kept, max: usize) -> Result<Option<Vec<u8>>, String> {
+    let gate = kept.loading.lock().await.entry(path.clone()).or_default().clone();
+    let result = {
+        let _one = gate.lock().await;
+        fetch_one(store, key, &path, window, &kept.files, max).await
+    };
+    let mut loading = kept.loading.lock().await;
+    // Nobody else holds or waits for the lock: forget it.
+    if Arc::strong_count(&gate) == 2 {
+        loading.remove(&path);
+    }
+    result
+}
+
+async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &std::path::Path, (offset, len): (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
+    let path = path.to_path_buf();
+    if tokio::fs::metadata(&path).await.is_err() {
+        let tmp = path.with_extension("part");
+        let Some(got) = store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(None) };
+        if got.meta_crc.is_some_and(|c| c != got.crc) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!("{key}: checksum mismatch"));
+        }
+        tokio::fs::rename(&tmp, &path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut kept = files.lock().await;
+        kept.push_back(path.clone());
+        while kept.len() > max {
+            if let Some(old) = kept.pop_front() {
+                let _ = tokio::fs::remove_file(old).await;
+            }
+        }
+    }
+    let mut f = tokio::fs::File::open(&path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = f.metadata().await.map_err(|e| e.to_string())?.len();
+    let from = offset.min(size);
+    let mut out = vec![0u8; u64::from(len).min(size - from) as usize];
+    f.seek(std::io::SeekFrom::Start(from)).await.map_err(|e| e.to_string())?;
+    f.read_exact(&mut out).await.map_err(|e| e.to_string())?;
+    Ok(Some(out))
+}
+
+/// The first warm segment of `owner` in S3 after `after` (or at it, with
+/// `inclusive`), below `below`.
+async fn list<S: ObjectStore>(store: &S, dc: DcId, owner: GroupId, (after, inclusive): (LogIndex, bool), below: LogIndex) -> Result<Option<LogIndex>, String> {
+    let prefix = object_prefix(dc, owner, Kind::Warm);
+    let start = match (inclusive, after.0.checked_sub(1)) {
+        (true, Some(before)) => Some(object_key(dc, owner, Kind::Warm, LogIndex(before))),
+        (true, None) => None,
+        (false, _) => Some(object_key(dc, owner, Kind::Warm, after)),
+    };
+    let keys = store.list(&prefix, start.as_deref(), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
+    Ok(keys.first().and_then(|k| parse_object_key(&prefix, k)).filter(|s| *s < below))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_helper::store::MemStore;
+
+    #[tokio::test]
+    async fn segments_are_listed_below_the_bound_and_read_in_windows_from_a_kept_copy() {
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(4);
+        for i in [3u64, 9, 20] {
+            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), (0..100u8).collect());
+        }
+        let l = |after, inclusive, below| list(&s, DcId(1), g, (LogIndex(after), inclusive), LogIndex(below));
+        assert_eq!(l(0, false, 100).await, Ok(Some(LogIndex(3))));
+        assert_eq!(l(3, false, 100).await, Ok(Some(LogIndex(9))));
+        assert_eq!(l(9, true, 100).await, Ok(Some(LogIndex(9))), "at it");
+        assert_eq!(l(0, true, 100).await, Ok(Some(LogIndex(3))));
+        assert_eq!(l(9, false, 20).await, Ok(None), "below is exclusive");
+        let dir = std::env::temp_dir().join(format!("feedrelay-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = Kept::default();
+        let key = |i| object_key(DcId(1), g, Kind::Warm, LogIndex(i));
+        let at = |i: u64| dir.join(format!("{i}.seg"));
+        assert_eq!(fetch(&s, &key(3), at(3), (10, 5), &files, 1).await, Ok(Some(vec![10, 11, 12, 13, 14])));
+        assert_eq!(fetch(&s, &key(3), at(3), (98, 5), &files, 1).await, Ok(Some(vec![98, 99])), "fewer at the end");
+        assert_eq!(fetch(&s, &key(3), at(3), (200, 5), &files, 1).await, Ok(Some(vec![])));
+        assert_eq!(fetch(&s, &key(7), at(7), (0, 5), &files, 1).await, Ok(None), "no such object");
+        assert_eq!(fetch(&s, &key(9), at(9), (0, 1), &files, 1).await, Ok(Some(vec![0])));
+        assert!(!at(3).exists() && at(9).exists(), "the oldest copy goes past files_max");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn red_fetches_of_one_segment_at_once_download_it_once() {
+        let s = MemStore::new(DcId(1));
+        let key = object_key(DcId(1), GroupId(4), Kind::Warm, LogIndex(3));
+        s.insert(&key, (0..100u8).collect());
+        let dir = std::env::temp_dir().join(format!("feedrelay-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = Kept::default();
+        let path = dir.join("3.seg");
+        let reads = (0..8u64).map(|i| fetch(&s, &key, path.clone(), (i, 2), &kept, 4));
+        let got = futures_join(reads).await;
+        for (i, r) in got.into_iter().enumerate() {
+            assert_eq!(r, Ok(Some(vec![i as u8, i as u8 + 1])));
+        }
+        assert_eq!(kept.files.lock().await.len(), 1, "one copy, downloaded once");
+        assert!(kept.loading.lock().await.is_empty(), "no lock kept after the downloads");
+        assert!(!path.with_extension("part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    type KvFrame = Frame<KvCodec>;
+
+    /// Read one frame from `sock`.
+    async fn read_frame(sock: &mut TcpStream, frames: &mut FrameReader) -> Option<KvFrame> {
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            if let Ok(Some(p)) = frames.next_payload() {
+                return from_bytes(p).ok();
+            }
+            let n = sock.read(&mut buf).await.ok().filter(|n| *n > 0)?;
+            frames.push(&buf[..n]);
+        }
+    }
+
+    /// A leader of group 4 with nothing written: its info, and every
+    /// position at its end. Counts its connections; drops every one when
+    /// `cut` says so.
+    async fn leader(listener: TcpListener, accepted: Arc<std::sync::atomic::AtomicUsize>, cut: watch::Receiver<u32>) {
+        use plinth_core::feed::FeedInfo;
+        use plinth_kvtest::{KvReply, KvRequest};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut cut = cut.clone();
+            cut.borrow_and_update();
+            tokio::spawn(async move {
+                let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+                loop {
+                    let f = tokio::select! {
+                        f = read_frame(&mut sock, &mut frames) => f,
+                        _ = cut.changed() => return,
+                    };
+                    let Some(ClientFrame::Request { id, request: KvRequest::Core(request) }) = f else { return };
+                    let reply = match request {
+                        CoreRequest::FeedInfo { groups } => KvReply::FeedInfo { infos: groups.iter().map(|g| FeedInfo { group: *g, term: 1, ..FeedInfo::default() }).collect(), not_leader: vec![] },
+                        CoreRequest::ReadFeed { from, .. } => KvReply::Feed {
+                            chunks: from.iter().map(|f| plinth_core::feed::FeedChunk { group: f.pos.group, records: plinth_core::feed::FeedRecords::new(), next: f.pos, at_end: true }).collect(),
+                            not_leader: vec![],
+                            rewound: vec![],
+                        },
+                        _ => return,
+                    };
+                    if sock.write_all(&framed::<KvCodec>(&ClientFrame::Reply { id, reply })).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn the_process_serves_consumers_through_a_leader_it_reconnects_to() {
+        use plinth_core::feed::{FeedFrom, FeedPos};
+        use plinth_directory::keys::GroupMembers;
+        use plinth_kvtest::{KvReply, KvRequest};
+        let g = GroupId(4);
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut view = ClusterView::default();
+        view.groups.insert(g, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (cut_tx, cut_rx) = watch::channel(0u32);
+        tokio::spawn(leader(up, accepted.clone(), cut_rx));
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("feedrelay-run-{}", std::process::id()));
+        let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
+        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+        let relay = tokio::spawn(run::<KvCodec, _>(cfg, view_rx, Arc::new(plinth_helper::store::MemStore::new(DcId(1)))));
+        let mut consumer = loop {
+            match TcpStream::connect(&listen).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        let read_feed = KvRequest::Core(CoreRequest::ReadFeed { from: vec![FeedFrom { pos: FeedPos::start(g), checkpoints: vec![] }], wait_ms: 0, max_bytes: 1 << 20 });
+        for round in 0..2u64 {
+            consumer.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: round, request: read_feed.clone() })).await.unwrap();
+            let Some(ClientFrame::Reply { id, reply: KvReply::Feed { chunks, .. } }) = read_frame(&mut consumer, &mut frames).await else { panic!("round {round}: no feed answer") };
+            assert_eq!(id, round);
+            assert!(chunks[0].at_end && chunks[0].next == FeedPos::start(g), "{chunks:?}");
+            // The leader's connections go: the next ask connects again.
+            cut_tx.send(round as u32 + 1).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(accepted.load(std::sync::atomic::Ordering::SeqCst) >= 3, "the info and back lanes, then again after the cut");
+        // Anything but a feed read is answered "retry later".
+        let other = KvRequest::Core(CoreRequest::FeedInfo { groups: vec![g] });
+        consumer.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 9, request: other })).await.unwrap();
+        let Some(ClientFrame::Reply { id: 9, reply: KvReply::Err(_) }) = read_frame(&mut consumer, &mut frames).await else { panic!("not retry") };
+        relay.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run the futures at once on this task, results in order.
+    async fn futures_join<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
+        let mut set = Vec::new();
+        for f in fs {
+            set.push(Box::pin(f));
+        }
+        let mut out: Vec<Option<F::Output>> = set.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            for (f, o) in set.iter_mut().zip(out.iter_mut()).filter(|(_, o)| o.is_none()) {
+                if let std::task::Poll::Ready(v) = f.as_mut().poll(cx) {
+                    *o = Some(v);
+                }
+            }
+            if out.iter().all(Option::is_some) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        out.into_iter().map(|o| o.expect("done")).collect()
+    }
+}

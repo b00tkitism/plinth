@@ -1014,6 +1014,14 @@ impl<E: NodeEngine> Group<E> {
         leader.feed_ask(part, from, budget, |i| log.term(i.0).ok(), env, sink)
     }
 
+    /// `CoreRequest::FeedInfo` for this group: its leader's info, or the
+    /// leader known here if this replica does not lead (or is not serving
+    /// yet).
+    pub fn feed_info(&self, dc: plinth_core::DcId) -> Result<plinth_core::feed::FeedInfo, Option<NodeId>> {
+        self.leads()?;
+        self.leader.as_ref().and_then(|l| l.feed_info(dc)).ok_or(None)
+    }
+
     /// True if this group's leader serves the feed positions of `group`:
     /// its own, or those of a group it was restored from.
     pub fn feeds_for(&self, group: GroupId) -> bool {

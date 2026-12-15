@@ -623,6 +623,56 @@ ends; a reader at the end of the last landed feed record is answered
 without a disk read. A new ask on the connection answers a kept one; a
 closed connection drops it. The engine keeps nothing else per reader.
 
+**The feed relay.** `plinth-feedrelay` is one small process per DC
+between the leaders and every feed consumer, so a leader's feed cost stays
+flat whatever the number of readers. Consumers send it the `ReadFeed` they
+would send a leader and get a leader's answer: the same records in the
+same order, the same rewinds; only where an answer is cut may differ. It
+finds the groups, their voters and restores in the cluster view (etcd),
+the leader by asking a voter and following `not_leader` hints. Each
+position of an ask is served, in this order:
+- **from RAM**: the relay keeps each group's recent leader answers as the
+  leader sent them (ranges of the answers' buffers, 8 MiB a group), and
+  serves a position from them only if the leader gave it (an answer's
+  position, the position after one of its records, or its `next`). A
+  consumer at the end waits there; the relay then keeps one parked ask
+  per leader at the followed groups' ends (its *tail* connection), and
+  one leader answer wakes every consumer waiting there;
+- **from S3**: the relay asks each group's leader once for its history
+  (`CoreRequest::FeedInfo`: the terms and restores of `FeedHistory`, the
+  applied end, and `stored`, the newest snapshot of this leadership
+  verified in S3). It checks a position as the leader does
+  (`FeedHistory::check`, `rewind_to`, a position past the applied end
+  goes to the leader) and keeps the restore limit (`FeedSource`: an old
+  group's segments only up to S, then the next group). It reads from S3
+  only segments named at or below `stored` (an old group's: at or below
+  S): a snapshot is uploaded only once every segment at or below it is
+  verified, so S3 misses none there, and the next segment is the first S3
+  lists below that bound. Past it a segment may exist only on the
+  leader's disk, not uploaded yet, so the relay never lists past it. A
+  segment is scanned by the leader's own scan (`plinth_node::scan`) with
+  the history's terms, so a record a lost window wrote is never sent;
+  only closed segments are in S3, so only landed writes are;
+- **from the leader**, as the last resort: one position per group at a
+  time on its *back* connection, asked at once, and its answer kept for
+  every consumer at that position.
+A group's info and RAM hold while its leader leads in the same term and
+the connection to it lives (a leader's applied entries are never lost
+while its process runs): `not_leader`, a rewind of the relay's own ask, a
+lost connection, a record of a newer term or info of another term drops
+both, and every position in flight starts again. The relay keeps a bounded
+number of asks (one per connection; past it "retry later"), downloads a
+segment from S3 once into a bounded file cache and reads its windows
+there. A group's info is asked again when a position needs more than its
+`stored` and the info is a second old, so `stored` follows the leader's
+uploads. An answer is cut as the leader cuts it (the parts' envelopes
+first, records to the consumer's cap). Asks to a node hold at most
+`SUBSCRIBE_GROUPS_MAX` groups (more followed ends: more tail
+connections). A failed upstream ask (no leader found, a lost node, a
+leader not serving yet, "retry later") makes the group's next ask wait,
+10 ms doubling to 1 s; an ask still held 30 s after its wait ends is
+answered "retry later".
+
 **Cold pages.** Over time an engine folds a unit's warm records into page
 files. The leader asks the engine which units are due (`cold_jobs_due`) and
 hands the jobs to the helper. The helper runs the engine's file code
@@ -880,6 +930,6 @@ again.
 
 **Fuzzing.** Every decoder that reads bytes from disk or the network has a
 cargo-fuzz target: log records and file names, client and peer framing, feed
-records and the `ReadFeed` answer,
+records and the `ReadFeed` and `FeedInfo` answers,
 admin frames, the S3 objects and etcd values the helper reads, and the
 config. Snapshot and warm segment decoders are fuzzed through an engine.

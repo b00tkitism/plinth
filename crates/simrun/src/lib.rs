@@ -76,6 +76,9 @@ pub struct Args {
     /// Follow every group's feed with a reader and check it.
     #[arg(long)]
     pub feed: bool,
+    /// With `--feed`: several readers, all through one feed relay.
+    #[arg(long, requires = "feed")]
+    pub relay: bool,
     /// Voters per group, 1 or 3 (every engine's `voters`; 1 makes no
     /// member changes).
     #[arg(long, value_parser = parse_voters)]
@@ -169,6 +172,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         crash_at: args.crash_at.clone(),
         voters: args.voters.unwrap_or(base.voters),
         feed: args.feed,
+        relay: args.relay,
         ..base
     }
 }
@@ -304,6 +308,10 @@ mod tests {
         assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
         assert!(config(&args, 1).feed);
+        assert!(!config(&args, 1).relay);
+        let args = Args::try_parse_from(["plinth-sim", "--feed", "--relay"]).expect("parses");
+        assert!(config(&args, 1).relay);
+        assert!(Args::try_parse_from(["plinth-sim", "--relay"]).is_err(), "the relay serves the feed readers");
         let args = Args::try_parse_from(["plinth-sim", "--sync", "off", "--no-moves", "--nodes", "5", "--voters", "1"]).expect("parses");
         let cfg = config(&args, 1);
         assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(false), false, 5, true, Voters::ONE));

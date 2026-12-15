@@ -43,6 +43,13 @@ pub enum CoreRequest {
         /// Reply size cap (capped by `limits::CLIENT_FRAME_MAX`).
         max_bytes: u32,
     },
+    /// What a feed relay needs to serve these groups' feeds from S3
+    /// (`crate::feed::FeedInfo`), answered by their leader on this engine.
+    /// Connection state, not routed to a group.
+    FeedInfo {
+        /// Groups, at most `limits::SUBSCRIBE_GROUPS_MAX`.
+        groups: Vec<GroupId>,
+    },
 }
 
 /// The core requests' tags inside every engine's request encoding
@@ -58,6 +65,8 @@ impl CoreRequest {
     /// Tag of `ReadFeed`: far above an engine's own tags, which are
     /// usually numbered from 0.
     pub const READ_FEED: u8 = 240;
+    /// Tag of `FeedInfo`.
+    pub const FEED_INFO: u8 = 241;
 }
 
 /// A core request inside an engine's request, borrowed.
@@ -92,6 +101,11 @@ pub enum CoreRequestRef<'a> {
         wait_ms: u32,
         /// Reply size cap.
         max_bytes: u32,
+    },
+    /// See [`CoreRequest::FeedInfo`].
+    FeedInfo {
+        /// Groups.
+        groups: &'a [GroupId],
     },
 }
 

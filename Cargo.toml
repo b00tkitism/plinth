@@ -12,6 +12,7 @@ members = [
     "crates/simrun",
     "crates/kvtest",
     "crates/directory",
+    "crates/feedrelay",
 ]
 # The fuzz workspace is its own; vendored raft is a dependency, not a member.
 exclude = ["fuzz", "vendor/raft"]
@@ -32,6 +33,7 @@ plinth-helper = { path = "crates/helper", version = "1.2.0" }
 plinth-sim = { path = "crates/sim", version = "1.2.0" }
 plinth-kvtest = { path = "crates/kvtest", version = "1.2.0" }
 plinth-directory = { path = "crates/directory", version = "1.2.0" }
+plinth-feedrelay = { path = "crates/feedrelay", version = "1.2.0", default-features = false }
 
 # Engine process: no async runtime, no threads.
 # Vendored with seeded election timeouts and other fixes (vendor/raft-*.md).

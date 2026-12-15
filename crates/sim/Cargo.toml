@@ -11,6 +11,9 @@ plinth-core.workspace = true
 plinth-wire.workspace = true
 plinth-node.workspace = true
 plinth-state.workspace = true
+# The feed relay's state machine (no shell: no tokio, no S3 client), for
+# `SimConfig::relay`.
+plinth-feedrelay.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 crc32c.workspace = true

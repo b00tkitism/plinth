@@ -87,6 +87,10 @@ pub trait SimEngine: Sized {
     fn feed_answer(_reply: Self::Reply) -> Result<FeedAnswer, Retry> {
         Err(Retry::No)
     }
+    /// A `FeedInfo` reply (the feed relay's ask), or what to do instead.
+    fn feed_info_answer(_reply: Self::Reply) -> Result<plinth_wire::FeedInfoAnswer, Retry> {
+        Err(Retry::No)
+    }
     /// One feed entry (its bytes and attachments): the unit it is about,
     /// the value that orders the unit's states (higher is newer) and the
     /// state, as its final read would show it. `None`: not readable.
@@ -125,6 +129,10 @@ pub trait SimMachine: Machine {
     /// RAM cache's (loads, evictions, violations) so far.
     fn debug_evict(&mut self) -> (u64, u64, u64) {
         (0, 0, 0)
+    }
+    /// Feed asks held (in flight or parked), for the feed relay's check.
+    fn debug_feed_asks(&self) -> usize {
+        0
     }
 }
 
@@ -224,6 +232,10 @@ pub struct SimConfig {
     /// Follow every group's applied-change feed with a reader and check
     /// it (`world::feed`), if the engine serves it.
     pub feed: bool,
+    /// With `feed`: several readers, all through one feed relay
+    /// (`plinth_feedrelay`, `world::relay`), which reads each group from
+    /// its leader once and old positions from S3.
+    pub relay: bool,
 }
 
 impl Default for SimConfig {
@@ -273,6 +285,7 @@ impl Default for SimConfig {
             evict_stress: false,
             disk_files: Vec::new(),
             feed: false,
+            relay: false,
         }
     }
 }
@@ -317,6 +330,8 @@ pub(crate) enum End {
     Client(usize),
     /// The feed reader's connection for a group.
     Feed(GroupId),
+    /// One of the feed relay's connections to a node.
+    Relay,
 }
 
 /// One direction-owner of a connection. Each connection is two links.
@@ -372,9 +387,13 @@ pub(crate) enum Event {
     /// still in flight, its crash point (`Point::LogSyncFsInFlight`).
     SyncFsIssued { node: usize, inc: u64, id: u64 },
     /// The feed reader asks for a group's next records (its `ask`-th).
-    FeedAsk { group: GroupId, ask: u64 },
+    FeedAsk { reader: usize, group: GroupId, ask: u64 },
     /// The feed reader's ask got no answer in time.
-    FeedTimeout { group: GroupId, ask: u64 },
+    FeedTimeout { reader: usize, group: GroupId, ask: u64 },
+    /// An S3 answer reaches the feed relay.
+    RelayIn(Box<plinth_feedrelay::In>),
+    /// The feed relay's clock ticks (its waits end).
+    RelayTick,
     /// The feed reader drains after the final reads.
     FeedDrain,
 }
@@ -535,8 +554,13 @@ pub struct World<M, E: SimEngine> {
     pub(crate) maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
     /// group -> voter node indexes (all in the group's DC).
     pub(crate) groups: BTreeMap<GroupId, Vec<usize>>,
-    /// The feed reader (`SimConfig::feed`).
-    feed: Option<feed::FeedReader<E::Final>>,
+    /// The feed readers (`SimConfig::feed`): one, or `relay::READERS`
+    /// through the relay.
+    pub(crate) feeds: Vec<feed::FeedReader<E::Final>>,
+    /// The readers drain since (the final reads are done).
+    feed_drain_since: Option<u64>,
+    /// The feed relay the readers ask (`SimConfig::relay`).
+    relay: Option<relay::SimRelay>,
     /// group -> its DC.
     pub(crate) group_dc: BTreeMap<GroupId, DcId>,
     /// The directory: each key's home DC and entry epoch.
@@ -646,7 +670,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             s3: BTreeMap::new(),
             maps: BTreeMap::new(),
             groups,
-            feed: None,
+            feeds: Vec::new(),
+            feed_drain_since: None,
+            relay: None,
             group_dc,
             homes: BTreeMap::new(),
             sync_on_commit,
@@ -855,8 +881,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::AdminTick => self.admin_tick(),
             Event::EndFaults => self.end_faults(),
             Event::FinalReads => self.final_reads(),
-            Event::FeedAsk { group, ask } => self.feed_ask(group, ask),
-            Event::FeedTimeout { group, ask } => self.feed_timeout(group, ask),
+            Event::FeedAsk { reader, group, ask } => self.feed_ask(reader, group, ask),
+            Event::FeedTimeout { reader, group, ask } => self.feed_timeout(reader, group, ask),
+            Event::RelayIn(input) => self.relay_in(*input),
+            Event::RelayTick => self.relay_tick(),
             Event::FeedDrain => self.feed_drain(),
             Event::SyncFsIssued { node, inc, id } => {
                 if self.nodes[node].inc == inc && self.nodes[node].pending.contains_key(&id) {
@@ -1133,7 +1161,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     pub(crate) fn new_link(&mut self, a: End, b: End) -> (u64, u64) {
         let inc_of = |w: &Self, e: End| match e {
             End::Node(i) | End::Helper(i) => w.nodes[i].inc,
-            End::Client(_) | End::Feed(_) => 0,
+            End::Client(_) | End::Feed(_) | End::Relay => 0,
         };
         let (ia, ib) = (inc_of(self, a), inc_of(self, b));
         self.next_conn += 2;
@@ -1176,7 +1204,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let from = match owner {
             End::Node(i) | End::Helper(i) => i,
-            End::Client(_) | End::Feed(_) => usize::MAX,
+            End::Client(_) | End::Feed(_) | End::Relay => usize::MAX,
         };
         let wan = match nodes {
             (Some(a), Some(b)) => self.wan_delay(a, b),
@@ -1251,6 +1279,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             End::Helper(i) => self.helper_net(i, conn, data),
             End::Client(c) => self.client_net(c, conn, data),
             End::Feed(g) => self.feed_net(g, conn, data),
+            End::Relay => self.relay_net(conn, data),
         }
     }
 
@@ -1601,6 +1630,7 @@ fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_m
 }
 
 mod feed;
+mod relay;
 
 #[cfg(test)]
 mod lost_window_tests;

@@ -100,6 +100,13 @@ pub enum KvReply {
         /// Groups whose feed went back.
         rewound: Vec<plinth_core::feed::FeedRewound>,
     },
+    /// A `FeedInfo` answer (`CoreAnswer::FeedInfo`).
+    FeedInfo {
+        /// Groups led here.
+        infos: Vec<plinth_core::feed::FeedInfo>,
+        /// Groups not led here.
+        not_leader: Vec<(GroupId, Option<NodeId>)>,
+    },
 }
 
 /// What one transfer sends to the credited key.
@@ -323,6 +330,10 @@ impl Wire for KvReply {
                 put_tag(out, 6);
                 plinth_wire::put_feed_answer(out, chunks, not_leader, rewound);
             }
+            KvReply::FeedInfo { infos, not_leader } => {
+                put_tag(out, 7);
+                plinth_wire::put_feed_info_answer(out, infos, not_leader);
+            }
         }
     }
 
@@ -337,6 +348,10 @@ impl Wire for KvReply {
             6 => {
                 let (chunks, not_leader, rewound) = plinth_wire::get_feed_answer(r)?;
                 KvReply::Feed { chunks, not_leader, rewound }
+            }
+            7 => {
+                let (infos, not_leader) = plinth_wire::get_feed_info_answer(r)?;
+                KvReply::FeedInfo { infos, not_leader }
             }
             _ => return Err(DecodeError::Invalid("KvReply tag")),
         })
@@ -478,5 +493,6 @@ fn request_ref(r: &CoreRequest) -> CoreRequestRef<'_> {
         CoreRequest::Subscribe { groups, replace } => CoreRequestRef::Subscribe { groups, replace: *replace },
         CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
         CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },
+        CoreRequest::FeedInfo { groups } => CoreRequestRef::FeedInfo { groups },
     }
 }

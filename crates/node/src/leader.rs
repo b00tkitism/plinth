@@ -36,6 +36,7 @@ use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 
 pub(crate) mod feed;
+mod feed_info;
 mod units;
 use crate::unitload::UnitLoads;
 use units::{Missing, UnitWaiter};

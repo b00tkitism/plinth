@@ -2012,6 +2012,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "plinth-feedrelay"
+version = "1.2.0"
+dependencies = [
+ "clap",
+ "plinth-core",
+ "plinth-directory",
+ "plinth-helper",
+ "plinth-kvtest",
+ "plinth-node",
+ "plinth-state",
+ "plinth-wire",
+ "serde",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "plinth-helper"
 version = "1.2.0"
 dependencies = [
@@ -2090,6 +2107,7 @@ version = "1.2.0"
 dependencies = [
  "crc32c",
  "plinth-core",
+ "plinth-feedrelay",
  "plinth-kvtest",
  "plinth-node",
  "plinth-state",

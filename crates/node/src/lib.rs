@@ -24,6 +24,9 @@ mod dirty;
 mod env;
 mod fds;
 mod feed;
+/// The segment scan a leader answers `ReadFeed` with, for a feed relay
+/// that reads the same segments from S3 (`plinth-feedrelay`).
+pub use feed::{scan, Scanned, Stop};
 mod files;
 mod framing;
 mod group;
@@ -436,6 +439,11 @@ impl<E: NodeEngine> Node<E> {
     /// violations).
     pub fn debug_evict(&mut self) -> (u64, u64, u64) {
         self.groups.values_mut().map(|g| g.debug_evict()).fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+    }
+
+    /// For simulation checkers: feed asks held (in flight or parked).
+    pub fn debug_feed_asks(&self) -> usize {
+        self.feeds.len()
     }
 
     /// For simulation checkers: every running group's Raft view.
@@ -958,6 +966,10 @@ impl<E: NodeEngine> Node<E> {
                 sink.replies.push((c, answer_reply::<E>(done)));
             }
             Some(CoreRequestRef::ReadFeed { from, wait_ms, max_bytes }) => self.read_feed(c, from, wait_ms, max_bytes, sink),
+            Some(CoreRequestRef::FeedInfo { groups }) => {
+                let reply = self.feed_info(groups);
+                sink.replies.push((c, reply));
+            }
             _ => self.client_request(c, request, sink),
         }
         true
@@ -1005,6 +1017,23 @@ impl<E: NodeEngine> Node<E> {
             self.feeds.answer(old, reply);
         }
         self.feed_parts(c.conn, None, sink);
+    }
+
+    /// `Request::FeedInfo`: each group led here with its info, the others
+    /// with the leader known here. As every request: nothing before the
+    /// helper's first map, nor while fenced.
+    fn feed_info(&self, groups: &[GroupId]) -> E::Reply {
+        if !self.routing.known() || self.fenced {
+            return error_reply::<E>(CoreError::NotReady);
+        }
+        let (mut infos, mut not_leader) = (Vec::new(), Vec::new());
+        for &g in groups {
+            match self.groups.get(&g).map_or(Err(None), |grp| grp.feed_info(self.cfg.dc)) {
+                Ok(info) => infos.push(info),
+                Err(hint) => not_leader.push((g, hint)),
+            }
+        }
+        answer_reply::<E>(Ok(CoreAnswer::FeedInfo { infos, not_leader }))
     }
 
     /// Start parts of `conn`'s ask (`None`: all of them).

@@ -1134,4 +1134,5 @@ fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
 }
 
 /// The applied-change feed of a lone voter's group, and of a restored one.
+mod feed_info;
 mod feed_reads;

@@ -141,7 +141,7 @@ fn snapshot(w: &KvWorld) -> u64 {
 
 /// Where the reader reads G on, with its checkpoints.
 fn reading(w: &KvWorld) -> FeedFrom {
-    w.feed.as_ref().and_then(|r| r.position(G)).cloned().expect("a reader following G")
+    w.feeds.first().and_then(|r| r.position(G)).cloned().expect("a reader following G")
 }
 
 /// The reader's newest checkpoint at or below `index`.
@@ -298,7 +298,7 @@ fn restore_with_reader(at: At, arm: Option<(Point, bool)>) -> Outcome {
 
     s.w.final_reads();
     assert!(s.until(300_000, |w| w.finished), "the run did not finish");
-    let reader = s.w.feed.as_ref().expect("a reader");
+    let reader = s.w.feeds.first().expect("a reader");
     let (lost, end) = (reader.lost_ranges(G).to_vec(), reader.position(G).map(|f| f.pos).expect("G followed"));
     let (mid, again, fresh) = (reader.doc_src(mid), reader.doc_src(again), reader.doc_src(fresh));
     let fired = s.w.points.fired;

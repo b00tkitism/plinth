@@ -218,6 +218,12 @@ impl SimEngine for KvSim {
             other => Err(Self::refused(&other).map_or(Retry::No, |(_, retry)| retry)),
         }
     }
+    fn feed_info_answer(reply: KvReply) -> Result<plinth_wire::FeedInfoAnswer, Retry> {
+        match reply {
+            KvReply::FeedInfo { infos, not_leader } => Ok((infos, not_leader)),
+            other => Err(Self::refused(&other).map_or(Retry::No, |(_, retry)| retry)),
+        }
+    }
     /// A key's state, ordered by its `changes` (the kv feed's rule).
     fn feed_entry(bytes: &[u8], attached: &[&[u8]]) -> Option<(Key, u64, KvFinal)> {
         let s = KvState::from_entry(bytes, attached).ok()?;
