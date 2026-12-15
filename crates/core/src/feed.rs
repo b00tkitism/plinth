@@ -273,8 +273,8 @@ pub struct FeedInfo {
     /// segment of the history named at or below it: a listing there
     /// misses none.
     pub stored: LogIndex,
-    /// The raft term of each run of applied batches: (first index, term),
-    /// in index order (`FeedHistory`).
+    /// The raft term of each run of applied entries (batches and empty
+    /// ones): (first index, term), in index order (`FeedHistory`).
     pub terms: Vec<(LogIndex, u64)>,
     /// The groups this one was restored from, oldest first, each with its
     /// restore point.
