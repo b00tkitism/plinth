@@ -42,6 +42,9 @@ struct LoneOf<E: NodeEngine> {
     /// Admin answers since the last step.
     done: Vec<Done>,
     exports: Vec<ObjectRef>,
+    /// The helpers take warm segment uploads but neither store nor
+    /// verify them (a helper whose uploads are slow).
+    hold_warm: bool,
 }
 
 /// The 1-voter world of the key-value test engine.
@@ -53,7 +56,7 @@ impl<E: LoneEngine> LoneOf<E> {
     fn new(n: usize, f: impl Fn(EngineConfig) -> EngineConfig) -> Self {
         let w = TestWorld::<E>::with_config(n, |c| f(EngineConfig { voters: Voters::ONE, ..c }));
         let map = (0..VSHARDS as u16).map(|v| (VShardId(v), G1, MapEpoch(1))).collect();
-        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new() };
+        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false };
         for i in 0..n {
             let h = l.connect_helper(i);
             l.helpers.push(h);
@@ -82,9 +85,9 @@ impl<E: LoneEngine> LoneOf<E> {
     /// Run until `cond` holds, the helpers answering all along; `cond`
     /// also sees the admin answers so far.
     fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut TestWorld<E>, &[Done]) -> bool) -> bool {
-        let LoneOf { w, helpers, s3, done, exports, .. } = self;
+        let LoneOf { w, helpers, s3, done, exports, hold_warm, .. } = self;
         w.run_until(ms, |w| {
-            let f = serve_lone(w, helpers, s3);
+            let f = serve_lone(w, helpers, s3, *hold_warm);
             done.extend(f.done);
             exports.extend(f.exports.into_iter().map(|(_, o)| o));
             cond(w, done)
@@ -139,13 +142,14 @@ impl<E: LoneEngine> LoneOf<E> {
 /// snapshots, side parts and warm segments, and serves them: a snapshot
 /// fetch gets the group's chain merged up to the first snapshot at or
 /// after the index asked for, as the helper's `fetch_base` does.
-fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>) -> crate::cluster_tests::MoveFrames {
+fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, hold_warm: bool) -> crate::cluster_tests::MoveFrames {
     use plinth_core::control::{FromEngine, Uploaded};
     let mut out = crate::cluster_tests::MoveFrames::default();
     for (i, h) in helpers.iter().enumerate() {
         for f in w.take_frames(*h) {
             match plinth_wire::from_bytes::<FromEngine>(&f) {
                 Ok(FromEngine::AdminDone { admin, result }) => out.done.push((i, admin, result)),
+                Ok(FromEngine::Upload { object: Uploaded::Warm { .. }, .. }) if hold_warm => {}
                 Ok(FromEngine::Upload { group, object, path, len, crc }) => {
                     let bytes = w.disks[i].files.get(&path).cloned().unwrap_or_default();
                     let key = match &object {
@@ -1135,3 +1139,48 @@ fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
 
 /// The applied-change feed of a lone voter's group, and of a restored one.
 mod feed_reads;
+
+/// Closed warm segments of group `g` on node `i`'s disk, by first index.
+fn local_segments(c: &Lone, i: usize, g: GroupId) -> Vec<u64> {
+    let prefix = format!("warm/{}/", g.0);
+    let closed = |b: &Vec<u8>| plinth_state::segment::closed(b).is_some();
+    c.w.disks[i].files.iter().filter(|(p, b)| p.starts_with(&prefix) && closed(b)).filter_map(|(p, _)| p[prefix.len()..].strip_suffix(".seg")?.parse().ok()).collect()
+}
+
+/// A lone voter's process restarts after a snapshot S1 was written here
+/// while the segments below it were still not verified (so S1 was not
+/// uploaded either). The new process loads S1 and replays only past it,
+/// so it never writes those segments again; uploads waiting for the helper
+/// are kept in RAM only. Its stale-segment sweep announces every closed
+/// segment the log still covers and tracks it for trims: neither its log
+/// is trimmed, nor a snapshot is uploaded, past a segment S3 lacks (a
+/// restore from S3 would miss it, and the feed reads it from S3).
+#[test]
+fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
+    let mut c = Lone::new(1, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.hold_warm = true;
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    let snapshot_here = |w: &TestWorld<Kv>| w.disks[0].files.keys().any(|p| p.starts_with("snap/1/") && p.ends_with(".snap"));
+    assert!(c.run_until(10_000, |w, _| snapshot_here(w)), "no local snapshot: {}", c.w.describe());
+    let held = local_segments(&c, 0, G1);
+    assert!(!held.is_empty() && c.newest_snapshot(G1).is_none(), "segments {held:?}, nothing in S3");
+
+    // A new process; the helper verifies everything from now on.
+    c.hold_warm = false;
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    assert!(matches!(c.ask(0, 4, send(k, 4)), KvReply::Done { .. }));
+    let first = |c: &Lone| c.status(0, G1).first_index.0;
+    assert!(c.run_until(30_000, |w, _| w.nodes[0].groups.get(&G1).is_some_and(|g| g.status().first_index.0 > held[0])), "no trim: {}", c.w.describe());
+    let lacking = |c: &Lone, below: u64| local_segments(c, 0, G1).into_iter().filter(|i| *i < below && !c.s3.contains_key(&format!("warm/1/{i:020}"))).collect::<Vec<u64>>();
+    let trimmed = first(&c);
+    assert_eq!(lacking(&c, trimmed), Vec::<u64>::new(), "the log is trimmed below {trimmed} past segments S3 lacks");
+    let stored = c.newest_snapshot(G1).expect("a snapshot in S3");
+    assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
+}

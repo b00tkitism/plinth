@@ -34,6 +34,7 @@ use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 
 pub(crate) mod feed;
 mod units;
@@ -461,6 +462,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     dead_blocks: Cadence,
     /// The stale-segment sweep run once before serving.
     sweep: Option<SegSweep>,
+    /// First indexes of the closed local segments the sweep announces
+    /// again: from the log's first index up to the snapshot restored from
+    /// local files (`sweep` module).
+    announce: Option<RangeInclusive<LogIndex>>,
     /// Periodic-sync mode: the source epoch (this term) to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
@@ -586,6 +591,7 @@ impl<E: NodeEngine> Leader<E> {
             merges: MergeJob::default(),
             dead_blocks: Cadence::default(),
             sweep: None,
+            announce: None,
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
@@ -929,6 +935,9 @@ impl<E: NodeEngine> Leader<E> {
                 },
                 FeedEvent::Done => match self.state.restore_finish(index) {
                     Ok(()) => {
+                        if let Chain::Local { needed } = chain {
+                            self.announce = Some(LogIndex(needed.0 + 1)..=index);
+                        }
                         self.load = LoadStep::Done;
                         self.restored(index, sink);
                         return;
@@ -1133,7 +1142,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Caught up: remove stale local segments first (`sweep`), then serve.
     fn start_serving(&mut self, sink: &mut Sink<E>) {
         if self.sweep.is_none() {
-            self.sweep = Some(SegSweep::start(self.group, sink));
+            self.sweep = Some(SegSweep::start(self.group, self.announce.take(), sink));
         }
     }
 
@@ -1149,12 +1158,23 @@ impl<E: NodeEngine> Leader<E> {
             Input::Done { token, .. } => sw.on_done(token.seq, &busy, sink),
             _ => {}
         }
-        if sw.done() && self.phase != Phase::Serving {
-            if !sw.removed().is_empty() {
-                warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
-            }
-            self.serve(sink);
+        if !sw.done() || self.phase == Phase::Serving {
+            return;
         }
+        if !sw.removed().is_empty() {
+            warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
+        }
+        let closed = sw.closed().to_vec();
+        // Closed here before this process, maybe never verified: tracked,
+        // so no trim and no snapshot upload passes them before they are.
+        for seg in closed {
+            if self.trim.wrote_warm(seg.index) {
+                self.trim_tracker_full();
+            }
+            let object = Uploaded::Warm { index: seg.index };
+            sink.helper.push(FromEngine::Upload { group: self.group, object, path: seg.path, len: seg.len, crc: seg.crc });
+        }
+        self.serve(sink);
     }
 
     fn serve(&mut self, sink: &mut Sink<E>) {

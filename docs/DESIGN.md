@@ -854,7 +854,14 @@ DC's group, whose members it would replace): the helper logs an alarm once
 and an operator removes it.
 
 The engine keeps every upload pending until it is verified and resends it
-after a helper reconnect; the helper deduplicates. The helper's decisions are
+after a helper reconnect; the helper deduplicates. Pending uploads live in
+RAM, so a leader that restored from its own snapshot S announces again
+every closed local segment from its log's first index up to S before it
+serves, and tracks each for trims: replay rewrites only the segments after
+S, and an earlier process may have closed those below it unverified (its
+snapshots then not uploaded either). Below the first index all were
+verified before the trim; a snapshot fetched from S3 was uploaded only
+after the segments below it were. The helper's decisions are
 IO-free code, with etcd and S3 behind traits (`Coord`, `ObjectStore`), which
 is what lets the simulator run a fake helper against a simulated S3.
 
