@@ -11,10 +11,11 @@
 //! held when it answered; the relay drops a group's spans whenever that
 //! may have changed (`Cache::clear`).
 
-use plinth_core::feed::{FeedPos, FeedRecords};
-use std::collections::VecDeque;
+use plinth_core::feed::{FeedMark, FeedPos, FeedRecords};
+use plinth_core::{GroupId, LogIndex};
+use std::collections::{BTreeMap, VecDeque};
 
-/// Most spans one group keeps: lookups walk them.
+/// Most spans one group keeps.
 pub const SPANS_MAX: usize = 256;
 
 /// One leader answer for a position.
@@ -41,9 +42,23 @@ pub enum Hit {
     AtEnd,
 }
 
-/// One group's spans, oldest first, at most `limit` bytes of records.
+/// A position as the index orders it: by group, segment and offset (the
+/// order of the records' positions in a span), then mark.
+type Key = (GroupId, LogIndex, u64, FeedMark);
+
+fn key(p: &FeedPos) -> Key {
+    (p.group, p.seg, p.offset, p.last)
+}
+
+/// One group's spans, oldest first, at most `limit` bytes of records,
+/// indexed by the position each was asked at.
 pub struct Cache {
     spans: VecDeque<Span>,
+    /// The number of the first span (spans are numbered as they come).
+    first: u64,
+    /// The live spans by position asked; a span replaced by a newer one
+    /// at its position is out of the index, its records dropped.
+    by_from: BTreeMap<Key, u64>,
     bytes: usize,
     limit: usize,
 }
@@ -51,7 +66,7 @@ pub struct Cache {
 impl Cache {
     /// An empty cache that keeps at most `limit` bytes of records.
     pub fn new(limit: usize) -> Self {
-        Self { spans: VecDeque::new(), bytes: 0, limit }
+        Self { spans: VecDeque::new(), first: 0, by_from: BTreeMap::new(), bytes: 0, limit }
     }
 
     /// Bytes of records held.
@@ -59,7 +74,7 @@ impl Cache {
         self.bytes
     }
 
-    /// Spans held.
+    /// Spans held (replaced ones too, until they are the oldest).
     pub fn len(&self) -> usize {
         self.spans.len()
     }
@@ -71,44 +86,61 @@ impl Cache {
 
     /// Forget everything (the history may have changed).
     pub fn clear(&mut self) {
+        self.first += self.spans.len() as u64;
         self.spans.clear();
+        self.by_from.clear();
         self.bytes = 0;
     }
 
     /// Keep a leader answer. A span for the same position replaces the
     /// older one (a later answer at the end may hold more). The oldest
-    /// spans go first past the byte limit or `SPANS_MAX`.
+    /// spans go first past the byte limit or `SPANS_MAX`, but never the
+    /// newest: the parts waiting for this answer are served from it (the
+    /// limit is passed by at most one answer).
     pub fn insert(&mut self, span: Span) {
-        if let Some(i) = self.spans.iter().position(|s| s.from == span.from) {
-            let old = self.spans.remove(i).expect("found");
+        let n = self.first + self.spans.len() as u64;
+        if let Some(old) = self.by_from.insert(key(&span.from), n) {
+            let old = &mut self.spans[(old - self.first) as usize];
             self.bytes -= old.records.wire_len();
+            old.records = FeedRecords::new();
         }
         self.bytes += span.records.wire_len();
         self.spans.push_back(span);
-        while self.bytes > self.limit || self.spans.len() > SPANS_MAX {
+        while (self.bytes > self.limit || self.spans.len() > SPANS_MAX) && self.spans.len() > 1 {
             let Some(old) = self.spans.pop_front() else { break };
+            let k = key(&old.from);
+            if self.by_from.get(&k) == Some(&self.first) {
+                self.by_from.remove(&k);
+            }
+            self.first += 1;
             self.bytes -= old.records.wire_len();
         }
     }
 
     /// The span and record index where `pos` stands: before record `i` of
-    /// the span (`i == len`: at its end).
+    /// the span (`i == len`: at its end). A span asked at `pos` first;
+    /// else the spans asked before it in its group, nearest first, each
+    /// searched by position (its records' positions rise).
     fn find(&self, pos: &FeedPos) -> Option<(usize, usize)> {
-        // Newest first: the newest answer at a position knows most.
-        for (s, span) in self.spans.iter().enumerate().rev() {
-            if span.from == *pos {
-                return Some((s, 0));
-            }
-            if let Some(i) = span.records.with_after().position(|(_, after)| after == *pos) {
+        let at = key(pos);
+        if let Some(n) = self.by_from.get(&at) {
+            return Some(((n - self.first) as usize, 0));
+        }
+        let lower = (pos.group, LogIndex(0), 0, FeedMark::default());
+        for (_, n) in self.by_from.range(lower..at).rev() {
+            let s = (n - self.first) as usize;
+            let records = &self.spans[s].records;
+            let i = partition_point(records.len(), |i| records.after(i).is_some_and(|a| (a.seg, a.offset) < (pos.seg, pos.offset)));
+            if records.after(i) == Some(*pos) {
                 return Some((s, i + 1));
             }
         }
         None
     }
 
-    /// The span asked at `pos`, if any.
+    /// The live span asked at `pos`, if any.
     fn span_at(&self, pos: &FeedPos) -> Option<usize> {
-        self.spans.iter().rposition(|s| s.from == *pos)
+        self.by_from.get(&key(pos)).map(|n| (n - self.first) as usize)
     }
 
     /// The records after `pos`, at most `budget` bytes of them (the first
@@ -141,6 +173,21 @@ impl Cache {
             }
         }
     }
+}
+
+/// The first index in `0..len` for which `before` is false (`before` is
+/// true for a prefix).
+fn partition_point(len: usize, before: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 #[cfg(test)]
@@ -206,14 +253,38 @@ mod tests {
     }
 
     #[test]
+    fn a_position_inside_any_of_many_spans_is_found_by_the_index() {
+        let mut c = Cache::new(usize::MAX);
+        // A chain of spans, each of three records 10 apart.
+        for i in 0..SPANS_MAX as u64 {
+            c.insert(span(i * 30, &[1, 1, 1], i * 30 + 30, false));
+        }
+        for at in [0, 10, 20, 30, 1_000 * 3 / 10 * 10, 30 * 255 + 20] {
+            let hit = c.after(&pos(at), 1).unwrap();
+            assert_eq!(afters(&hit), vec![at + 10], "at {at}");
+        }
+        assert_eq!(c.after(&pos(5), 1), None, "between records");
+        assert_eq!(c.after(&pos(30 * 256 + 10), 1), None, "past every span");
+        // One more: the oldest goes, and its positions with it.
+        c.insert(span(30 * 256, &[1], 30 * 256 + 10, true));
+        assert_eq!(c.after(&pos(10), 1), None);
+        assert_eq!(afters(&c.after(&pos(40), 1).unwrap()), vec![50]);
+        c.clear();
+        assert_eq!(c.after(&pos(40), 1), None);
+    }
+
+    #[test]
     fn spans_are_bounded_by_bytes_and_count_and_replaced_by_position() {
         let mut c = Cache::new(10);
         c.insert(span(0, &[6], 10, false));
         c.insert(span(0, &[4], 10, false));
-        assert_eq!((c.len(), c.bytes()), (1, 4), "the newer answer at a position replaces the older");
+        assert_eq!((c.len(), c.bytes()), (2, 4), "the newer answer at a position replaces the older (its records go at once)");
+        assert_eq!(afters(&c.after(&pos(0), 100).unwrap()), vec![10]);
         c.insert(span(10, &[6], 20, false));
         c.insert(span(20, &[5], 30, false));
         assert_eq!((c.len(), c.bytes()), (1, 5), "the oldest go first");
+        c.insert(span(30, &[20], 40, false));
+        assert_eq!((c.len(), c.bytes()), (1, 20), "the newest stays, even past the limit");
         let mut many = Cache::new(usize::MAX);
         for i in 0..SPANS_MAX as u64 + 5 {
             many.insert(span(i * 100, &[1], i * 100 + 10, false));

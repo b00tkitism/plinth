@@ -52,7 +52,7 @@ const CLOSE_SETTLE_MS: u64 = 1_000;
 /// Which of the relay's connections to a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Link {
-    Tail,
+    Tail(u32),
     Back,
     Info,
 }
@@ -60,7 +60,7 @@ enum Link {
 impl Link {
     fn of(lane: Lane) -> Self {
         match lane {
-            Lane::Tail => Link::Tail,
+            Lane::Tail(k) => Link::Tail(k),
             Lane::Back => Link::Back,
         }
     }

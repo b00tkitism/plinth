@@ -195,6 +195,11 @@ impl FeedRecords {
         self.records.iter().map(|r| (r.bytes(), r.after))
     }
 
+    /// The position after record `i`, if there is one.
+    pub fn after(&self, i: usize) -> Option<FeedPos> {
+        self.records.get(i).map(|r| r.after)
+    }
+
     /// The position after the last record.
     pub fn last_after(&self) -> Option<FeedPos> {
         self.records.last().map(|r| r.after)

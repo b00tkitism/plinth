@@ -663,7 +663,15 @@ lost connection, a record of a newer term or info of another term drops
 both, and every position in flight starts again. The relay keeps a bounded
 number of asks (one per connection; past it "retry later"), downloads a
 segment from S3 once into a bounded file cache and reads its windows
-there.
+there. A group's info is asked again when a position needs more than its
+`stored` and the info is a second old, so `stored` follows the leader's
+uploads. An answer is cut as the leader cuts it (the parts' envelopes
+first, records to the consumer's cap). Asks to a node hold at most
+`SUBSCRIBE_GROUPS_MAX` groups (more followed ends: more tail
+connections). A failed upstream ask (no leader found, a lost node, a
+leader not serving yet, "retry later") makes the group's next ask wait,
+10 ms doubling to 1 s; an ask still held 30 s after its wait ends is
+answered "retry later".
 
 **Cold pages.** Over time an engine folds a unit's warm records into page
 files. The leader asks the engine which units are due (`cold_jobs_due`) and

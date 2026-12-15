@@ -9,6 +9,7 @@
 //! segments read past the restore point, a segment only the leader has
 //! skipped, unlanded bytes read.
 
+use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, STUCK_MS};
 use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::Tune;
@@ -93,6 +94,8 @@ struct World {
     lists: Vec<(LogIndex, LogIndex)>,
     /// Tail asks, held as a leader parks them.
     held: Vec<(u64, Vec<FeedFrom>)>,
+    /// The time the relay is told (ms).
+    now: u64,
 }
 
 impl World {
@@ -112,6 +115,7 @@ impl World {
             fetches: Vec::new(),
             lists: Vec::new(),
             held: Vec::new(),
+            now: 0,
         }
     }
 
@@ -179,7 +183,7 @@ impl World {
                     }
                     Out::Read { ask, lane, from, .. } => {
                         self.reads.push((lane, from.iter().map(|f| f.pos).collect()));
-                        if lane == Lane::Tail {
+                        if matches!(lane, Lane::Tail(_)) {
                             self.held.push((ask, from));
                             continue;
                         }
@@ -197,7 +201,7 @@ impl World {
                         In::Listed { req, result: Ok(found) }
                     }
                 };
-                r.handle(input, 0, &mut next);
+                r.handle(input, self.now, &mut next);
             }
             queue = next;
         }
@@ -208,7 +212,7 @@ impl World {
     fn release_tails(&mut self, r: &mut Relay) -> Vec<(u64, Answer)> {
         let mut out = Vec::new();
         for (ask, from) in std::mem::take(&mut self.held) {
-            r.handle(In::Read { ask, result: Ok(self.leader_answer(&from)) }, 0, &mut out);
+            r.handle(In::Read { ask, result: Ok(self.leader_answer(&from)) }, self.now, &mut out);
         }
         self.run(r, out)
     }
@@ -234,7 +238,7 @@ fn relay(groups: &[(GroupId, Option<GroupId>)]) -> Relay {
 
 fn ask(w: &mut World, r: &mut Relay, conn: u64, from: FeedFrom) -> Answer {
     let mut out = Vec::new();
-    r.handle(In::Ask { conn, id: 1, from: vec![from], wait_ms: 0, max_bytes: 1 << 20 }, 0, &mut out);
+    r.handle(In::Ask { conn, id: 1, from: vec![from], wait_ms: 0, max_bytes: 1 << 20 }, w.now, &mut out);
     let answers = w.run(r, out);
     assert_eq!(answers.len(), 1, "{answers:?}");
     answers.into_iter().next().unwrap().1
@@ -374,6 +378,8 @@ fn red_an_upstream_lost_while_a_window_was_lost_drops_the_old_history() {
     r.handle(In::NodeLost { node: N1 }, 0, &mut out);
     let mut w = world_after_loss(&a, &b);
     w.run(&mut r, out);
+    // The lost node's groups wait out their backoff first.
+    w.now = BACKOFF_MAX_MS;
     let infos = r.stats().infos;
     let leader = direct(&w, FeedPos::start(G1));
     assert_eq!(follow(|f| ask(&mut w, &mut r, 2, f), FeedPos::start(G1)), leader, "read again under B's history");
@@ -438,7 +444,7 @@ fn many_consumers_at_the_end_cost_the_leader_one_parked_ask() {
     }
     assert!(w.run(&mut r, out).is_empty(), "all wait at the end");
     assert_eq!(r.stats().back_positions, backs, "answered from the cache's end");
-    let tails = w.reads.iter().filter(|(l, _)| *l == Lane::Tail).count();
+    let tails = w.reads.iter().filter(|(l, _)| matches!(l, Lane::Tail(_))).count();
     assert_eq!(tails, 1, "one parked ask for 50 consumers");
     // The leader writes: its one answer wakes every consumer.
     wr.step(1, 2, true);
@@ -488,9 +494,10 @@ fn unknown_groups_moved_leaders_and_busy_leaders_are_answered_as_a_leader_would(
     let mut out = Vec::new();
     r.handle(In::Info { ask, result: Err(Upstream::Retry) }, 0, &mut out);
     assert_eq!(out, vec![Out::Answer { conn: 2, id: 1, answer: Answer::Retry }], "not ready: retry later");
-    // A busy leader on the back lane: retry later too.
+    // A busy leader on the back lane: retry later too (once the group's
+    // backoff after the "retry later" passed).
     let mut out = Vec::new();
-    r.handle(start(3), 0, &mut out);
+    r.handle(start(3), BACKOFF_MAX_MS, &mut out);
     let Some(Out::Info { ask, .. }) = out.pop() else { panic!("{out:?}") };
     let mut out = Vec::new();
     r.handle(In::Info { ask, result: Ok((vec![w.info.clone()], vec![])) }, 0, &mut out);
@@ -524,4 +531,193 @@ fn a_new_ask_on_a_connection_answers_the_held_one_and_too_many_asks_retry() {
     r.handle(park(1, 3), 0, &mut Vec::new());
     r.handle(In::Closed { conn: 1 }, 0, &mut Vec::new());
     assert_eq!(r.asks(), 0);
+}
+
+// ----- the known bugs ------------------------------------------------------
+
+/// Positions the leader gave in `w` (the start, then after each record),
+/// read through `r` so its cache holds them.
+fn given_positions(w: &mut World, r: &mut Relay) -> Vec<FeedPos> {
+    follow(|f| ask(w, r, 1, f), FeedPos::start(G1));
+    let Answer::Feed((chunks, _, _)) = ask(w, r, 1, at(FeedPos::start(G1))) else { panic!() };
+    let mut at_ = vec![FeedPos::start(G1)];
+    at_.extend(chunks[0].records.with_after().map(|(_, after)| after));
+    at_
+}
+
+#[test]
+fn red_an_answer_of_many_parts_is_cut_to_its_size_in_total() {
+    let mut w = World::of(&three_closed(), 0);
+    let mut r = relay(&[(G1, None)]);
+    let given = given_positions(&mut w, &mut r);
+    assert!(given.len() >= 4);
+    // Four parts whose first records each pass their share of the cap.
+    let from: Vec<FeedFrom> = given[..4].iter().map(|p| at(*p)).collect();
+    let mut out = Vec::new();
+    r.handle(In::Ask { conn: 2, id: 1, from: from.clone(), wait_ms: 0, max_bytes: 300 }, 0, &mut out);
+    let answers = w.run(&mut r, out);
+    let Answer::Feed((chunks, _, _)) = &answers[0].1 else { panic!("{answers:?}") };
+    let records: usize = chunks.iter().map(|c| c.records.len()).sum();
+    assert_eq!(records, 1, "the first record only: the others pass the cap");
+    for (c, f) in chunks.iter().zip(&from).skip(1) {
+        assert_eq!((c.next, c.at_end), (f.pos, false), "a cut part goes on where it was asked, not at its end");
+    }
+}
+
+#[test]
+fn red_parts_no_ask_holds_leave_the_lists_and_the_end_is_followed_no_longer() {
+    let mut w = World::of(&three_closed(), 0);
+    let mut r = relay(&[(G1, None)]);
+    let (_, end_pos) = follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1));
+    // One connection waits at the end again and again (each ask answers
+    // the one before), then closes.
+    for id in 0..200 {
+        let mut out = Vec::new();
+        r.handle(In::Ask { conn: 7, id, from: vec![at(end_pos)], wait_ms: 300, max_bytes: 1 << 20 }, 0, &mut out);
+        w.run(&mut r, out);
+    }
+    r.handle(In::Closed { conn: 7 }, 0, &mut Vec::new());
+    assert!(r.waiting() <= 32, "{} parts kept for one closed connection", r.waiting());
+    // Once nobody waits there, the leader's answer ends the following.
+    w.now = 2 * u64::from(plinth_core::feed::FEED_WAIT_MS_MAX);
+    let mut out = Vec::new();
+    r.handle(In::Tick, w.now, &mut out);
+    w.run(&mut r, out);
+    w.release_tails(&mut r);
+    assert!(w.held.is_empty(), "no new tail ask");
+    assert_eq!(r.waiting(), 0);
+}
+
+#[test]
+fn red_stored_advances_under_a_stable_leader() {
+    let wr = three_closed();
+    let segs: Vec<LogIndex> = wr.segs.keys().copied().collect();
+    let mut w = World::of(&wr, segs[0].0);
+    // No cache: every position is S3's or the leader's.
+    let mut r = Relay::new(Config { cache_bytes: 0, ..Config::default() });
+    r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2], restored_as: None }]), 0, &mut Vec::new());
+    let leader = follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1));
+    // The leader verified a newer snapshot: S3 holds up to the third
+    // closed segment.
+    for s in &segs[1..3] {
+        w.s3.insert((G1, *s), wr.segs[s].clone());
+    }
+    w.info.stored = segs[2];
+    w.now = INFO_REFRESH_MS;
+    w.fetches.clear();
+    let backs = r.stats().back_positions;
+    assert_eq!(follow(|f| ask(&mut w, &mut r, 2, f), FeedPos::start(G1)), leader);
+    assert!(w.fetches.contains(&(G1, segs[2])), "read from S3 once the info said so: {:?}", w.fetches);
+    let back: Vec<FeedPos> = w.reads.iter().filter(|(l, _)| *l == Lane::Back).flat_map(|(_, p)| p.clone()).skip(backs as usize).collect();
+    assert!(back.iter().all(|p| p.seg >= segs[2]), "the leader asked only past it: {back:?}");
+}
+
+/// Drive `r` at time `now` with node answers from `answer` until it asks
+/// nothing more (or 1000 asks): the asks sent.
+fn asks_until_quiet(r: &mut Relay, now: u64, out: Vec<Out>, answer: &dyn Fn(&Out) -> Option<In>) -> usize {
+    let (mut queue, mut asked) = (out, 0);
+    while asked < 1000 {
+        let Some(o) = queue.pop() else { break };
+        if let Some(input) = answer(&o) {
+            asked += 1;
+            r.handle(input, now, &mut queue);
+        }
+    }
+    asked
+}
+
+#[test]
+fn red_a_group_whose_leader_is_not_found_is_asked_again_only_after_a_backoff() {
+    // Each voter, in turn: no hint, itself (not serving yet), the
+    // connection lost.
+    let cases: [&dyn Fn(&Out) -> Option<In>; 3] = [
+        &|o| match o {
+            Out::Info { ask, groups, .. } => Some(In::Info { ask: *ask, result: Ok((vec![], groups.iter().map(|g| (*g, None)).collect())) }),
+            _ => None,
+        },
+        &|o| match o {
+            Out::Info { ask, node, groups } => Some(In::Info { ask: *ask, result: Ok((vec![], groups.iter().map(|g| (*g, Some(*node))).collect())) }),
+            _ => None,
+        },
+        &|o| match o {
+            Out::Info { node, .. } => Some(In::NodeLost { node: *node }),
+            _ => None,
+        },
+    ];
+    for (i, answer) in cases.into_iter().enumerate() {
+        let mut r = relay(&[(G1, None)]);
+        let mut out = Vec::new();
+        r.handle(In::Ask { conn: 1, id: 1, from: vec![at(FeedPos::start(G1))], wait_ms: 0, max_bytes: 1 << 20 }, 0, &mut out);
+        assert_eq!(asks_until_quiet(&mut r, 0, out, answer), 1, "case {i}: one ask, then the backoff");
+        // Ticks for a second: the waits double, up to the longest.
+        let mut asked = 0;
+        for now in (BACKOFF_MIN_MS..=1_000).step_by(BACKOFF_MIN_MS as usize) {
+            let mut out = Vec::new();
+            r.handle(In::Tick, now, &mut out);
+            asked += asks_until_quiet(&mut r, now, out, answer);
+        }
+        assert!((5..=8).contains(&asked), "case {i}: {asked} asks in a second");
+        let mut out = Vec::new();
+        r.handle(In::Tick, 1_000 + BACKOFF_MAX_MS, &mut out);
+        assert_eq!(asks_until_quiet(&mut r, 1_000 + BACKOFF_MAX_MS, out, answer), 1, "case {i}: at most a second apart");
+        assert!(r.stats().failures >= 7);
+    }
+}
+
+#[test]
+fn an_ask_no_leader_answers_is_answered_retry_once_stuck() {
+    let mut r = relay(&[(G1, None)]);
+    let mut out = Vec::new();
+    r.handle(In::Ask { conn: 1, id: 4, from: vec![at(FeedPos::start(G1))], wait_ms: 100, max_bytes: 1 << 20 }, 0, &mut out);
+    assert!(matches!(out[..], [Out::Info { .. }]), "{out:?}");
+    let mut out = Vec::new();
+    r.handle(In::Tick, 100 + STUCK_MS - 1, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    r.handle(In::Tick, 100 + STUCK_MS, &mut out);
+    assert_eq!(out, vec![Out::Answer { conn: 1, id: 4, answer: Answer::Retry }]);
+    assert_eq!((r.asks(), r.stats().stuck), (0, 1));
+}
+
+#[test]
+fn asks_to_a_node_hold_at_most_its_limit_of_groups() {
+    use plinth_core::limits::SUBSCRIBE_GROUPS_MAX;
+    let n = SUBSCRIBE_GROUPS_MAX + 10;
+    let groups: Vec<GroupId> = (1..=n as u32).map(GroupId).collect();
+    let mut r = Relay::new(Config::default());
+    r.handle(In::Groups(groups.iter().map(|g| GroupView { group: *g, voters: vec![N1], restored_as: None }).collect()), 0, &mut Vec::new());
+    let mut out = Vec::new();
+    for (conn, part) in groups.chunks(SUBSCRIBE_GROUPS_MAX).enumerate() {
+        let from = part.iter().map(|g| at(FeedPos::start(*g))).collect();
+        r.handle(In::Ask { conn: conn as u64, id: 1, from, wait_ms: 5_000, max_bytes: 1 << 20 }, 0, &mut out);
+    }
+    // Every group's leader: an empty history at its start, nothing in S3,
+    // nothing written; tail asks held.
+    let (mut sizes, mut tails) = (Vec::new(), BTreeMap::new());
+    let mut queue = std::collections::VecDeque::from(out);
+    while let Some(o) = queue.pop_front() {
+        let input = match o {
+            Out::Info { ask, groups, .. } => {
+                sizes.push(("info", groups.len()));
+                let infos = groups.iter().map(|g| FeedInfo { group: *g, term: 1, ..FeedInfo::default() }).collect();
+                In::Info { ask, result: Ok((infos, vec![])) }
+            }
+            Out::List { req, .. } => In::Listed { req, result: Ok(None) },
+            Out::Read { ask, lane: Lane::Back, from, .. } => {
+                sizes.push(("back", from.len()));
+                let chunks = from.iter().map(|f| end(f.pos.group, f.pos)).collect();
+                In::Read { ask, result: Ok((chunks, vec![], vec![])) }
+            }
+            Out::Read { lane: Lane::Tail(k), from, .. } => {
+                tails.insert(k, from.len());
+                continue;
+            }
+            other => panic!("{other:?}"),
+        };
+        let mut out = Vec::new();
+        r.handle(input, 0, &mut out);
+        queue.extend(out);
+    }
+    assert!(sizes.iter().all(|(_, s)| *s <= SUBSCRIBE_GROUPS_MAX), "{sizes:?}");
+    assert_eq!(sizes.iter().filter(|(k, _)| *k == "info").map(|(_, s)| s).sum::<usize>(), n, "every group's info, in rounds");
+    assert_eq!(tails, BTreeMap::from([(0, SUBSCRIBE_GROUPS_MAX), (1, 10)]), "two tail asks");
 }

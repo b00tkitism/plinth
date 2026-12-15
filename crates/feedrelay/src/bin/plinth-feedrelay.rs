@@ -14,45 +14,12 @@
 //! ```
 
 use clap::Parser;
-use plinth_core::engine::CoreError;
-use plinth_feedrelay::shell::{run, FeedCodec, ShellConfig};
-use plinth_feedrelay::{Config, Upstream};
+use plinth_feedrelay::shell::{run, KvCodec, ShellConfig};
+use plinth_feedrelay::Config;
 use plinth_helper::config::S3Config;
 use plinth_helper::store::S3Store;
-use plinth_kvtest::{KvReply, KvRequest};
-use plinth_wire::{FeedAnswer, FeedInfoAnswer};
 use std::sync::Arc;
 use std::time::Duration;
-
-struct Kv;
-
-impl FeedCodec for Kv {
-    type Request = KvRequest;
-    type Reply = KvReply;
-    type Push = ();
-
-    fn feed_reply((chunks, not_leader, rewound): FeedAnswer) -> KvReply {
-        KvReply::Feed { chunks, not_leader, rewound }
-    }
-
-    fn retry_reply() -> KvReply {
-        KvReply::Err(CoreError::RetryLater { ms: 100 })
-    }
-
-    fn feed_answer(reply: KvReply) -> Result<FeedAnswer, Upstream> {
-        match reply {
-            KvReply::Feed { chunks, not_leader, rewound } => Ok((chunks, not_leader, rewound)),
-            _ => Err(Upstream::Retry),
-        }
-    }
-
-    fn info_answer(reply: KvReply) -> Result<FeedInfoAnswer, Upstream> {
-        match reply {
-            KvReply::FeedInfo { infos, not_leader } => Ok((infos, not_leader)),
-            _ => Err(Upstream::Retry),
-        }
-    }
-}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,5 +60,5 @@ async fn main() -> Result<(), String> {
     let view = plinth_directory::spawn_etcd_view(file.etcd, plinth_directory::keys::EtcdKeys::new(&file.etcd_root), Duration::from_secs(1));
     let relay = Config { cache_bytes: file.cache_bytes, ..Config::default() };
     let cfg = ShellConfig { listen: file.listen, dc, relay, cache_dir: file.cache_dir.into(), files_max: file.files_max };
-    run::<Kv, _>(cfg, view, store).await
+    run::<KvCodec, _>(cfg, view, store).await
 }
