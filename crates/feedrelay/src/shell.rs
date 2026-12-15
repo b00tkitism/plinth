@@ -314,8 +314,8 @@ async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64
     result
 }
 
-async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &PathBuf, (offset, len): (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
-    let path = path.clone();
+async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &std::path::Path, (offset, len): (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
+    let path = path.to_path_buf();
     if tokio::fs::metadata(&path).await.is_err() {
         let tmp = path.with_extension("part");
         let Some(got) = store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(None) };

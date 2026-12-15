@@ -612,9 +612,12 @@ fn red_stored_advances_under_a_stable_leader() {
     assert!(back.iter().all(|p| p.seg >= segs[2]), "the leader asked only past it: {back:?}");
 }
 
+/// How a scripted node answers an ask (`None`: not an ask of its).
+type NodeAnswer<'a> = &'a dyn Fn(&Out) -> Option<In>;
+
 /// Drive `r` at time `now` with node answers from `answer` until it asks
 /// nothing more (or 1000 asks): the asks sent.
-fn asks_until_quiet(r: &mut Relay, now: u64, out: Vec<Out>, answer: &dyn Fn(&Out) -> Option<In>) -> usize {
+fn asks_until_quiet(r: &mut Relay, now: u64, out: Vec<Out>, answer: NodeAnswer) -> usize {
     let (mut queue, mut asked) = (out, 0);
     while asked < 1000 {
         let Some(o) = queue.pop() else { break };
@@ -630,7 +633,7 @@ fn asks_until_quiet(r: &mut Relay, now: u64, out: Vec<Out>, answer: &dyn Fn(&Out
 fn red_a_group_whose_leader_is_not_found_is_asked_again_only_after_a_backoff() {
     // Each voter, in turn: no hint, itself (not serving yet), the
     // connection lost.
-    let cases: [&dyn Fn(&Out) -> Option<In>; 3] = [
+    let cases: [NodeAnswer; 3] = [
         &|o| match o {
             Out::Info { ask, groups, .. } => Some(In::Info { ask: *ask, result: Ok((vec![], groups.iter().map(|g| (*g, None)).collect())) }),
             _ => None,

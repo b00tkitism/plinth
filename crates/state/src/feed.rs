@@ -351,6 +351,7 @@ fn put_wire_record_inner<'b>(
     attached: impl Fn(u64, u32) -> Option<&'b [u8]>,
     holes: &mut Vec<Hole>,
 ) -> Result<FeedHead, DecodeError> {
+    let start = out.len();
     let head = feed_head(payload)?;
     let mut d = Dec::new(&payload[FEED_HEAD_BYTES - 4..]);
     let n = d.len("feed entries", ENTRY_MIN_BYTES)?;
@@ -369,6 +370,11 @@ fn put_wire_record_inner<'b>(
             let (offset, len) = (r.u64()?, r.u32()?);
             if !fits(offset, len, at) {
                 return Err(DecodeError::Invalid("feed attachment out of its segment"));
+            }
+            // A writer never makes a record past the cap (`FeedBuf::check`):
+            // a damaged frame's length allocates nothing.
+            if out.len() - start + 4 + len as usize > FEED_RECORD_MAX {
+                return Err(DecodeError::Invalid("feed record past its size cap"));
             }
             put_u32(out, len);
             match attached(offset, len) {
@@ -679,6 +685,23 @@ pub(crate) mod tests {
         assert_eq!(put_wire_record(&mut out, &payload, seg, (21, 80), |_, _| None, &mut holes), Err(DecodeError::Invalid("feed attachment out of its segment")));
         assert!(put_wire_record(&mut out, &payload[..payload.len() - 1], seg, (40, 80), |_, _| None, &mut holes).is_err());
         assert_eq!((out, holes), before);
+    }
+
+    /// An attachment whose length passes the record cap (a damaged frame
+    /// with a good checksum) is refused before anything is allocated
+    /// (the `feed` fuzz target: an allocation of 4 GiB).
+    #[test]
+    fn red_an_attachment_past_the_record_cap_is_refused_unallocated() {
+        let mut b = buf_with(&[(&[(5, 3)], b"e")], 40);
+        let mut payload = Vec::new();
+        b.drain_into(&mut payload, LogIndex(3), 2, false);
+        let range: Vec<u8> = [5u64.to_le_bytes().as_slice(), 3u32.to_le_bytes().as_slice()].concat();
+        let at = payload.windows(range.len()).position(|w| w == range).expect("the range");
+        payload[at + 8..at + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (mut out, mut holes) = (Vec::new(), Vec::new());
+        let r = put_wire_record(&mut out, &payload, (GroupId(1), LogIndex(2)), (u64::MAX, u64::MAX), |_, _| None, &mut holes);
+        assert_eq!(r, Err(DecodeError::Invalid("feed record past its size cap")));
+        assert!(out.is_empty() && out.capacity() < 1 << 20 && holes.is_empty());
     }
 
     /// The cost a writer counts is the record's wire size, exactly: the

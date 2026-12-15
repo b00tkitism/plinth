@@ -297,8 +297,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             while let Ok(Some(p)) = frames.next_payload() {
                 match plinth_wire::from_bytes::<Frame<E>>(p) {
                     Ok(ClientFrame::Reply { id, reply }) => replies.push((id, reply)),
-                    other => {
-                        sr.violations.push(Violation(format!("feed relay: bad frame from node {}: {:?}", i + 1, other.err())));
+                    // Pushes are not the relay's (its shell drops them too).
+                    Ok(_) => {}
+                    Err(e) => {
+                        sr.violations.push(Violation(format!("feed relay: bad frame from node {}: {e:?}", i + 1)));
                         break;
                     }
                 }
