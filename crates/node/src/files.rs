@@ -743,9 +743,8 @@ impl<P, C> Reads<P, C> {
 /// True if `bytes`, read at `offset` up to the file's end, end with a
 /// closed segment's trailer stating that length.
 fn ends_at_trailer(offset: u64, bytes: &[u8]) -> bool {
-    use plinth_state::segment::{trailer, TRAILER_BYTES};
-    let Some(tail) = bytes.len().checked_sub(TRAILER_BYTES).map(|at| &bytes[at..]) else { return false };
-    trailer(tail, offset + bytes.len() as u64).is_some()
+    use plinth_state::segment::{trailer, trailer_tail};
+    trailer(trailer_tail(bytes), offset + bytes.len() as u64).is_some()
 }
 
 // ----- file writes ------------------------------------------------------
@@ -1619,13 +1618,21 @@ mod tests {
 
     #[test]
     fn a_short_read_ends_a_segment_only_at_its_trailer() {
-        use plinth_state::segment::{trailer_record, SegmentEnd, TRAILER_BYTES};
-        let mut bytes = vec![7u8; 40];
-        bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: 100, records: 2, crc: 1 }));
-        assert!(ends_at_trailer(60, &bytes), "read from 60: the file is 100 + trailer long");
-        assert!(!ends_at_trailer(61, &bytes), "another length");
-        assert!(!ends_at_trailer(60, &bytes[..bytes.len() - 1]), "cut");
-        assert!(!ends_at_trailer(0, &[1; TRAILER_BYTES - 1]), "shorter than a trailer");
+        use plinth_core::feed::FeedMark;
+        use plinth_state::segment::{trailer_record, SegmentEnd, TRAILER_BYTES_1_1};
+        let by = Some(FeedMark { index: LogIndex(3), term: 1 });
+        // This version's trailer and plinth 1.1's.
+        for closed_by in [by, None] {
+            let end = SegmentEnd { len: 100, records: 2, crc: 1, closed_by };
+            let mut bytes = vec![7u8; 40];
+            bytes.extend_from_slice(&trailer_record(&end));
+            assert!(ends_at_trailer(60, &bytes), "read from 60: the file is 100 + trailer long");
+            assert!(!ends_at_trailer(61, &bytes), "another length");
+            assert!(!ends_at_trailer(60, &bytes[..bytes.len() - 1]), "cut");
+            let alone = trailer_record(&end);
+            assert!(ends_at_trailer(100, &alone), "the trailer alone, read from its start");
+        }
+        assert!(!ends_at_trailer(0, &[1; TRAILER_BYTES_1_1 - 1]), "shorter than a trailer");
         assert!(!ends_at_trailer(0, &[7u8; 64]), "no trailer");
     }
 

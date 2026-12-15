@@ -8,7 +8,7 @@
 
 use plinth_directory::keys::unit_name;
 use plinth_core::{DcId, GroupId, LogIndex, LogTime, MoveUnit};
-use plinth_state::segment::{SegmentEnd, TRAILER_BYTES};
+use plinth_state::segment::{SegmentEnd, TRAILER_BYTES, TRAILER_BYTES_1_1};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
@@ -179,11 +179,16 @@ pub async fn closed_segment(path: &Path) -> std::io::Result<Option<ClosedSegment
     use tokio::io::AsyncSeekExt;
     let mut f = tokio::fs::File::open(path).await?;
     let len = f.metadata().await?.len();
-    let Some(body) = len.checked_sub(TRAILER_BYTES as u64) else { return Ok(None) };
-    f.seek(std::io::SeekFrom::Start(body)).await?;
-    let mut tail = vec![0u8; TRAILER_BYTES];
+    if len < TRAILER_BYTES_1_1 as u64 {
+        return Ok(None);
+    }
+    // Either version's trailer is in the last TRAILER_BYTES.
+    let tail_len = len.min(TRAILER_BYTES as u64);
+    f.seek(std::io::SeekFrom::Start(len - tail_len)).await?;
+    let mut tail = vec![0u8; tail_len as usize];
     f.read_exact(&mut tail).await?;
     let Some(end) = plinth_state::segment::trailer(&tail, len) else { return Ok(None) };
+    let body = end.len;
     f.seek(std::io::SeekFrom::Start(0)).await?;
     let mut buf = vec![0u8; 1 << 20];
     let (mut left, mut crc) = (body, 0u32);
@@ -197,7 +202,9 @@ pub async fn closed_segment(path: &Path) -> std::io::Result<Option<ClosedSegment
         left -= n as u64;
     }
     // Same rule as `segment::closed`: a segment holds at least its header.
-    let whole = crc32c::crc32c_append(crc, &tail);
+    // The tail read may begin before a 1.1 trailer: only the trailer is
+    // past the body.
+    let whole = crc32c::crc32c_append(crc, &tail[tail.len() - end.size()..]);
     Ok((crc == end.crc && end.records >= 1).then_some(ClosedSegment { end, len, crc: whole }))
 }
 
@@ -235,16 +242,28 @@ pub async fn reset_tmp(data_dir: &str) -> std::io::Result<()> {
 
 /// Test support: `body` closed with a valid segment trailer, built as
 /// `plinth_state::warm` does (a framed record: length, CRC32C, payload of
-/// tag 23, `MSWE`, version 6, body length, records, body CRC; all little
-/// endian). A format change shows up as a failing `closed_segment` test.
+/// tag 23, `MSWE`, version 7, body length, records, body CRC, the closing
+/// entry's index and term; all little endian). A format change shows up
+/// as a failing `closed_segment` test.
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) fn sealed(body: &[u8]) -> Vec<u8> {
+    sealed_as(body, Some((1, 1)))
+}
+
+/// `sealed`, with the closing entry `closed_by` (index, term), or in
+/// plinth 1.1's form (version 6, no entry) if `None`.
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) fn sealed_as(body: &[u8], closed_by: Option<(u64, u64)>) -> Vec<u8> {
     let mut payload = vec![23u8];
     payload.extend_from_slice(b"MSWE");
-    payload.push(6);
+    payload.push(if closed_by.is_some() { 7 } else { 6 });
     payload.extend_from_slice(&(body.len() as u64).to_le_bytes());
     payload.extend_from_slice(&1u64.to_le_bytes());
     payload.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
+    if let Some((index, term)) = closed_by {
+        payload.extend_from_slice(&index.to_le_bytes());
+        payload.extend_from_slice(&term.to_le_bytes());
+    }
     let mut out = body.to_vec();
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
@@ -286,6 +305,16 @@ mod tests {
         assert_eq!(closed_segment(&file("changed", &changed)).await.unwrap(), None);
         assert_eq!(closed_segment(&file("tiny", b"x")).await.unwrap(), None);
         assert!(closed_segment(&dir.join("missing")).await.is_err());
+        assert_eq!(c.end.closed_by.map(|m| (m.index.0, m.term)), Some((1, 1)));
+        // Plinth 1.1's trailer, 16 bytes shorter: closed too, with no
+        // closing entry; the whole file's CRC ends with that trailer.
+        let old = sealed_as(&body, None);
+        assert_eq!(old.len(), body.len() + TRAILER_BYTES_1_1);
+        let c = closed_segment(&file("old", &old)).await.unwrap().unwrap();
+        assert_eq!((c.end.len, c.end.closed_by, c.len, c.crc), (body.len() as u64, None, old.len() as u64, crc32c::crc32c(&old)));
+        assert_eq!(plinth_state::segment::closed(&old), Some(c.end));
+        let short = sealed_as(b"", None);
+        assert_eq!(closed_segment(&file("short", &short)).await.unwrap().map(|c| c.len), Some(TRAILER_BYTES_1_1 as u64), "shorter than this version's trailer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -501,8 +501,11 @@ partial segment of an earlier leader rather than trusting it.
 
 A segment closes after a `Slice` with `close` set (before each snapshot), at a
 move's `Freeze`, or past 256 MiB, by appending a trailer with its length,
-record count and CRC32C. Closed segments are immutable; a file without a valid
-trailer is never uploaded or served as closed.
+record count and CRC32C, and the `(index, term)` of the log entry whose apply
+closed it. Closed segments are immutable; a file without a valid trailer is
+never uploaded or served as closed. Plinth 1.1's trailers (version 6, 16
+bytes shorter, no closing entry) are still read: a trailer is looked for in
+a file's last 50 bytes, this version's first.
 
 **Feed records.** While a slice step writes (a `Slice`, a `Freeze`, the
 closing slice before a snapshot), the engine may also call
@@ -576,6 +579,16 @@ from the position, through the same bounded disk reads as everything else
 - a closed segment in windows of the reply's share; a short read that ends
   at the segment's trailer is its end, and a segment gone from the local
   disk is fetched from S3 under the group that wrote it;
+- at a trailer the reader takes the entry that closed the segment as
+  its mark, if the history holds it (and, in an old group, it is not past
+  the restore point), though it read no record of that entry: it has
+  passed every record of the entry and before it. A lost window that took
+  the close then rewinds a reader that moved on from the trailer without
+  a record, as it rewinds one that read a record of the window; the new
+  history may write other records into the segment before it. A 1.1
+  trailer names no entry, and the mark stays: such a segment was closed
+  before the 1.2 start, so its close is in a snapshot or in the log the
+  start replays, which writes it again with a 1.2 trailer;
 - at a trailer, or at segment 0, the helper names the next segment
   (`FromEngine::NextSegment`): the lower of the local folder's and S3's
   first after it, since either may lack one (a segment another leader

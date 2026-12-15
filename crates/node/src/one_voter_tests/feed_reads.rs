@@ -154,9 +154,18 @@ fn a_reader_at_the_end_waits_for_a_landed_record_or_its_wait() {
     assert!(ended);
     let chunk = one_chunk(late.map(|(_, r)| r).unwrap_or(KvReply::Err(CoreError::NotReady)));
     assert!(chunk.records.is_empty() && chunk.at_end);
-    // A closed connection's parked ask is dropped.
+    // A closed connection's parked ask is dropped. The segment may have
+    // closed meanwhile (the snapshot's slice): then the first ask passes
+    // its trailer, takes the closing entry as its mark and is answered.
     c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 5, request: read_feed(vec![at(chunk.next)], 5_000) }));
     c.run_until(300, |_, _| false);
+    if let Some((_, reply)) = client_replies(&mut c.w, client).into_iter().next() {
+        let moved = one_chunk(reply);
+        assert!(moved.records.is_empty() && moved.at_end && moved.next.offset == chunk.next.offset, "{moved:?}");
+        assert!(moved.next.last.index > chunk.next.last.index, "only the mark moved: {moved:?}");
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 6, request: read_feed(vec![at(moved.next)], 5_000) }));
+        c.run_until(300, |_, _| false);
+    }
     assert_eq!(c.w.nodes[0].feed_asks(), 1);
     c.w.queue.push_back((0, Input::Closed { conn: ConnId(client - 1) }));
     c.run_until(100, |_, _| false);
@@ -478,8 +487,9 @@ fn a_feed_read_the_read_queue_has_no_room_for_is_answered_retry_later() {
 
 /// The helper cannot name the segment after a closed one (its listing
 /// failed): the reader gets the records read up to the trailer, stays
-/// after the last of them, at the end for now, and reads on to the same
-/// end once the helper answers again.
+/// after the last of them (at the trailer, marked with the entry that
+/// closed the segment), at the end for now, and reads on to the same end
+/// once the helper answers again.
 #[test]
 fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
     let (mut c, _) = lone_with_snapshot(&[key(42)]);
@@ -512,7 +522,9 @@ fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
     let chunk = one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)));
     assert_eq!(chunk.records.with_after().map(|x| x.1).collect::<Vec<_>>(), in_first, "the records up to the trailer");
     assert!(chunk.at_end, "at the end for now");
-    assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && chunk.next.last == last.last, "after the last record read: {:?}", chunk.next);
+    // At the trailer, marked with the entry that closed the segment.
+    let closed_by = chunk.next.last;
+    assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && closed_by.index >= last.last.index, "after the last record read: {:?}", chunk.next);
     let mut again = Reader::default();
     assert_eq!(follow(&mut c, 0, chunk.next, &mut again), end, "read on once the helper answers");
 }

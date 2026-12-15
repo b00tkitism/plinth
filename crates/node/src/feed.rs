@@ -23,8 +23,8 @@ use plinth_core::io::ConnId;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
 use plinth_state::codec::FRAME_HEADER;
-use plinth_state::feed::{feed_head, next_frame, put_wire_record, FeedHead, FeedTail, Hole, REC_FEED};
-use plinth_state::segment::REC_SEG_TRAILER;
+use plinth_state::feed::{feed_head, next_frame, put_wire_record, FeedTail, Hole, REC_FEED};
+use plinth_state::segment::{trailer_of_payload, REC_SEG_TRAILER};
 
 /// Smallest read window of one group's part: enough for a usual step's
 /// records, however many groups share the reply.
@@ -216,6 +216,16 @@ pub fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, 
         let end = start + (at + frame.frame.len()) as u64;
         match frame.payload.first().copied() {
             Some(REC_SEG_TRAILER) => {
+                // Past the trailer the reader has passed every record of
+                // the entry that closed the segment and before it: that
+                // entry is its mark, so a lost window that took the close
+                // rewinds it (`FeedHistory::check`). A mark the history
+                // does not hold, or past `limit`, is not taken; a 1.1
+                // trailer names none, and the mark stays.
+                let closed_by = trailer_of_payload(frame.payload).and_then(|end| end.closed_by);
+                if let Some(mark) = closed_by.filter(|m| admit(*m, limit, held).is_ok()) {
+                    out.next.last = mark;
+                }
                 out.stop = Stop::Trailer;
                 return out;
             }
@@ -227,7 +237,7 @@ pub fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, 
                         return out;
                     }
                 };
-                if let Err(stop) = admit(head, limit, held) {
+                if let Err(stop) = admit(FeedMark { index: head.index, term: head.term }, limit, held) {
                     out.stop = stop;
                     return out;
                 }
@@ -259,13 +269,14 @@ pub fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, 
     }
 }
 
-/// Whether a record whose fixed part is `head` is sent: not past `limit`
-/// (a restored group's old group) and held by the history.
-fn admit(head: FeedHead, limit: Option<LogIndex>, held: &dyn Fn(FeedMark) -> bool) -> Result<(), Stop> {
-    if limit.is_some_and(|s| head.index > s) {
+/// Whether a record (or a trailer's closing entry) of entry `mark` is
+/// read: not past `limit` (a restored group's old group) and held by the
+/// history.
+fn admit(mark: FeedMark, limit: Option<LogIndex>, held: &dyn Fn(FeedMark) -> bool) -> Result<(), Stop> {
+    if limit.is_some_and(|s| mark.index > s) {
         return Err(Stop::Restore);
     }
-    if !held(FeedMark { index: head.index, term: head.term }) {
+    if !held(mark) {
         return Err(Stop::Stale);
     }
     Ok(())
@@ -665,9 +676,14 @@ mod tests {
             put_record(&mut self.bytes, &feed_payload(index, term, closing, entries));
             self.at()
         }
+        /// Plinth 1.1's trailer: no closing entry.
         fn trailer(&mut self) -> u64 {
+            self.trailer_by(None)
+        }
+        /// A trailer naming the entry that closed the segment, if any.
+        fn trailer_by(&mut self, closed_by: Option<FeedMark>) -> u64 {
             let at = self.at();
-            self.bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: at, records: 1, crc: 0 }));
+            self.bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: at, records: 1, crc: 0, closed_by }));
             at
         }
     }
@@ -781,6 +797,37 @@ mod tests {
         let out = scan(&r.bytes, pos(0), Some(LogIndex(5)), usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Restore, end1));
         assert_eq!(scan(&r.bytes, pos(0), Some(LogIndex(6)), usize::MAX, &|_| true).stop, Stop::WindowEnd, "at the restore point: kept");
+    }
+
+    /// Past a trailer naming the entry that closed the segment, the reader
+    /// takes that entry as its mark, though no record of it was read: a
+    /// lost window that took the close then rewinds it. Not if the history
+    /// does not hold the entry, nor past a restore point; a 1.1 trailer
+    /// names none. Records before the trailer are sent either way.
+    #[test]
+    fn past_a_trailer_the_reader_takes_the_entry_that_closed_the_segment_as_its_mark() {
+        let read = FeedMark { index: LogIndex(5), term: 2 };
+        let closed_by = FeedMark { index: LogIndex(9), term: 3 };
+        let mut s = Seg::new(0);
+        let end1 = s.feed(5, 2, false, &[(&[], b"a")]);
+        s.unit(b"passed");
+        let at = s.trailer_by(Some(closed_by));
+        let scanned = |s: &Seg, from: FeedPos, limit, held: &dyn Fn(FeedMark) -> bool| {
+            let out = scan(&s.bytes[from.offset as usize..], from, limit, usize::MAX, held);
+            (out.records.len(), out.stop, out.next)
+        };
+        let after = |last| FeedPos { offset: at, last, ..pos(0) };
+        assert_eq!(scanned(&s, pos(0), None, &|_| true), (1, Stop::Trailer, after(closed_by)), "held");
+        let from = FeedPos { offset: end1, last: read, ..pos(0) };
+        assert_eq!(scanned(&s, from, None, &|_| true), (0, Stop::Trailer, after(closed_by)), "no record read: the mark moves still");
+        assert_eq!(scanned(&s, from, None, &|m| m != closed_by), (0, Stop::Trailer, after(read)), "not held: the mark stays");
+        assert_eq!(scanned(&s, from, Some(LogIndex(8)), &|_| true), (0, Stop::Trailer, after(read)), "past the restore point: the mark stays");
+        assert_eq!(scanned(&s, from, Some(LogIndex(9)), &|_| true), (0, Stop::Trailer, after(closed_by)), "at the restore point: taken");
+        let mut old = Seg::new(0);
+        old.feed(5, 2, false, &[(&[], b"a")]);
+        old.unit(b"passed");
+        let at = old.trailer();
+        assert_eq!(scanned(&old, from, None, &|_| true), (0, Stop::Trailer, FeedPos { offset: at, last: read, ..pos(0) }), "a 1.1 trailer: the mark stays");
     }
 
     /// A record the history does not hold stops the scan before it: the

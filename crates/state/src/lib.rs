@@ -1197,7 +1197,7 @@ fn spill_read<I>(s: &streams::OutStream<I>, from: StreamSeq) -> Option<FileRead>
 /// trailer. Never upload, overwrite with, or serve as closed a file
 /// without one: it is an open or partial segment (a crashed leader's).
 pub mod segment {
-    pub use crate::warm::{SegmentEnd, TRAILER_BYTES};
+    pub use crate::warm::{SegmentEnd, TRAILER_BYTES, TRAILER_BYTES_1_1};
 
     /// Tag of the trailer record that ends a closed segment.
     pub const REC_SEG_TRAILER: u8 = crate::warm::REC_SEG_TRAILER;
@@ -1209,15 +1209,29 @@ pub mod segment {
         crate::warm::segment_closed(file)
     }
 
-    /// Cheap check from the file's last `TRAILER_BYTES` (`tail`) and its
-    /// length: the trailer is valid and states that length. Does not check
-    /// the CRC of the rest; use `closed` (or the stated `crc`) for that.
+    /// Cheap check from the file's last `TRAILER_BYTES` (`tail`; all of a
+    /// shorter file) and its length: the trailer, of this version or plinth
+    /// 1.1's, is valid and states that length. Does not check the CRC of
+    /// the rest; use `closed` (or the stated `crc`) for that.
     pub fn trailer(tail: &[u8], file_len: u64) -> Option<SegmentEnd> {
         crate::warm::SegmentEnd::from_tail(tail, file_len)
     }
 
-    /// The framed trailer record stating `end` (`TRAILER_BYTES` long), as a
-    /// close appends it: for readers' tests.
+    /// Where `trailer` looks in `file`: its last `TRAILER_BYTES`, or all of
+    /// it if shorter.
+    pub fn trailer_tail(file: &[u8]) -> &[u8] {
+        crate::warm::trailer_tail(file)
+    }
+
+    /// The trailer a trailer record's payload (tag `REC_SEG_TRAILER` first)
+    /// states, of either version; `None` if it is not one.
+    pub fn trailer_of_payload(payload: &[u8]) -> Option<SegmentEnd> {
+        crate::warm::SegmentEnd::from_payload(payload)
+    }
+
+    /// The framed trailer record stating `end` (`end.size()` long), as a
+    /// close appends it (plinth 1.1's form without `closed_by`): for
+    /// readers' tests.
     pub fn trailer_record(end: &SegmentEnd) -> Vec<u8> {
         let mut out = Vec::with_capacity(TRAILER_BYTES);
         crate::codec::put_record(&mut out, &end.payload());
