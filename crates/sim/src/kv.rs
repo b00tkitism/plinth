@@ -465,8 +465,9 @@ mod tests {
         // Seeds whose power loss falls inside an unsynced window (seed 6
         // no longer does since kvtest writes feed records at slices, seed
         // 45 since a snapshot waits for a syncfs: 53 of 300 seeds still
-        // lose one, 58 before).
-        for seed in [7, 12] {
+        // lose one, 58 before; seeds 7 and 12 since an admin step's answer
+        // waits for one: 7 of seeds 1-40 lose one now).
+        for seed in [1, 13] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);

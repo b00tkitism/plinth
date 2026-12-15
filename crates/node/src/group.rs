@@ -655,6 +655,7 @@ impl<E: NodeEngine> Group<E> {
         }
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
             leader.snapshot_syncfs(raw, env, sink);
+            leader.release_answers(env, sink);
         }
         // Async fetches raft started inside `&self` storage calls are only
         // issued by the next `&mut` log call with an output vector.
@@ -777,7 +778,10 @@ impl<E: NodeEngine> Group<E> {
                     self.raft_applied = index;
                 }
                 if let Some(admin) = self.conf_waiters.remove(&index) {
-                    sink.admin_done(admin, Ok(()));
+                    match self.leader.as_mut() {
+                        Some(leader) => leader.answer_admin(admin, sink),
+                        None => sink.admin_done(admin, Ok(())),
+                    }
                 }
             }
             Err(e) => {

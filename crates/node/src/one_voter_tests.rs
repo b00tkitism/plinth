@@ -355,6 +355,36 @@ fn a_lone_voter_rebooted_in_periodic_sync_leads_again_at_once_and_counts_it() {
     assert_eq!(history_len(&c.ask(0, 4, history(k))), 2);
 }
 
+/// In periodic-sync mode an applied admin step is answered only once a
+/// syncfs issued after it landed: a power loss in its sync window would
+/// take the step back after the helper was told it is done (a home move
+/// that ends with the key frozen at its source, read as moved forever).
+#[test]
+fn a_periodic_admin_step_is_answered_only_once_a_later_syncfs_landed() {
+    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..cfg };
+    let mut c = Lone::new(1, periodic);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let syncfs_steps = |w: &TestWorld<Kv>| w.log_syncs.iter().filter(|(n, _, g, _)| *n == 0 && *g == 0).map(|(_, s, _, _)| *s).collect::<Vec<u64>>();
+    let k: Key = key(42);
+    for (i, admin) in [
+        Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 },
+        Admin::Freeze { group: G1, unit: MoveUnit::Key(k), epoch: 1 },
+        Admin::Unfreeze { group: G1, unit: MoveUnit::Key(k), epoch: 1 },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sent = c.w.steps;
+        assert_eq!(c.step(0, admin.clone()), Ok(()), "{admin:?}");
+        let answered = c.w.steps;
+        let issued: Vec<u64> = syncfs_steps(&c.w).into_iter().filter(|s| *s > sent && *s < answered).collect();
+        assert!(!issued.is_empty(), "step {i}: {admin:?} answered at step {answered} with no syncfs issued since it was sent at {sent}");
+    }
+    // Answered, the key reads as active again.
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }), "{}", c.w.describe());
+}
+
 /// An engine refuses to start a group whose log was written under the
 /// other `voters`, and stops with the reason: a 1-voter group on a
 /// `voters = 3` engine, and a 3-voter group's member on a `voters = 1` one.

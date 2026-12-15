@@ -227,7 +227,14 @@ What can be lost, and to what:
 | Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk); counted in `tail_unguarded` |
 | Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) | the same |
 
-A lost sync window loses whatever its entries did, core commands included.
+A lost sync window loses whatever its entries did, core commands included,
+but never an admin step the helper was told is done: in this mode a leader
+answers an applied step (and a member change) only once a `syncfs` issued
+after it landed, up to one sync period later. Otherwise a lost step would
+stay lost after the helper went on with the next one; a home move would end
+with the key still frozen at its source, refused as moved forever. A
+leadership that ends first answers it as of unknown outcome, and the helper
+repeats it (every step is idempotent).
 Outbox items they sent may already be applied at their destinations, and
 stay applied. The group numbers its next items on those streams again from
 where its log ends, under a new stream epoch, so each destination rebases

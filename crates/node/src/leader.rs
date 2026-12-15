@@ -8,7 +8,7 @@
 
 use crate::admission::{self, Load};
 use crate::batch::{Batcher, Push};
-use crate::env::{Env, Raw};
+use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
 use crate::handed::Handed;
 use crate::files::{self, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
@@ -414,6 +414,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Periodic sync: the syncfs calls issued when the written snapshot
     /// began waiting for one (`snapshot_syncfs`).
     syncfs_after: Option<u64>,
+    /// Periodic sync: admin steps applied whose "done" waits until their
+    /// entries are durable (`answer_admin`).
+    held: Option<HeldAnswers>,
     /// Repeats of the running `Export` step, answered with its result.
     export_also: Vec<Admin>,
     /// The base of a live vshard move exported in this leadership (item
@@ -562,6 +565,7 @@ impl<E: NodeEngine> Leader<E> {
             fx: Effects::default(),
             writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
             syncfs_after: None,
+            held: (!env.cfg.sync_on_commit).then(HeldAnswers::default),
             export_also: Vec::new(),
             precopy: None,
             trim: TrimTracker::new(),
@@ -1213,7 +1217,10 @@ impl<E: NodeEngine> Leader<E> {
                     // Answered: the next job may go out.
                     self.merges.answered();
                 }
-                sink.admin_done(a, E::reply_error(&reply).map_or(Ok(()), Err));
+                match E::reply_error(&reply) {
+                    Some(why) => sink.admin_done(a, Err(why)),
+                    None => self.answer_admin(a, sink),
+                }
             }
             Waiter::Deliver { stream, seq } => {
                 // A failed one is resumed at the next tick.
@@ -2682,6 +2689,31 @@ impl<E: NodeEngine> Leader<E> {
         self.kick_writer(raw, env, sink);
     }
 
+    /// Answer "done" to `admin`, applied: at once when the log syncs on
+    /// commit; in periodic mode once its entry is durable, as a power loss
+    /// would take back the step with its sync window after the helper
+    /// went on with the next one (`release_answers`).
+    pub(crate) fn answer_admin(&mut self, admin: Admin, sink: &mut Sink<E>) {
+        match self.held.as_mut() {
+            Some(held) => held.hold(admin),
+            None => sink.admin_done(admin, Ok(())),
+        }
+    }
+
+    /// Periodic sync: send the held answers a landed syncfs made durable,
+    /// and ask for one while any waits.
+    pub(crate) fn release_answers(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Some(held) = self.held.as_mut().filter(|h| !h.is_empty()) else { return };
+        let mut done = Vec::new();
+        held.release(env.syncfs, self.group, &mut done);
+        if !held.is_empty() {
+            *env.sync_wanted = true;
+        }
+        for admin in done {
+            sink.admin_done(admin, Ok(()));
+        }
+    }
+
     /// Start the writer's next job; an append that fails at once is
     /// handled like any failed write.
     fn kick_writer(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
@@ -3095,6 +3127,10 @@ impl<E: NodeEngine> Leader<E> {
                 Waiter::Admin(a) => sink.admin_unknown(a),
                 _ => {}
             }
+        }
+        // Applied, but not yet durable: the step may still be lost.
+        for a in self.held.iter_mut().flat_map(HeldAnswers::drain) {
+            sink.admin_unknown(a);
         }
         for a in self.writer.cancel_all(sink).into_iter().chain(std::mem::take(&mut self.export_also)) {
             sink.admin_done(a, Err("leadership lost".into()));
