@@ -988,9 +988,18 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     };
     write(&mut w);
     // The first snapshot (whole): announced, not verified.
+    // Snapshots announced, each once: an unverified one is sent again
+    // on the engine's retry timer.
+    let add_new = |announced: &mut Vec<u64>, new: Vec<u64>| {
+        for i in new {
+            if !announced.contains(&i) {
+                announced.push(i);
+            }
+        }
+    };
     let mut announced = Vec::new();
     assert!(w.run_until(10_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         !announced.is_empty()
     }), "no snapshot: {}", w.describe());
     let first = announced[0];
@@ -999,7 +1008,7 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     for _ in 0..3 {
         write(&mut w);
         w.run_until(2_500, |w| {
-            announced.extend(verify_warm_only(w, helpers[l]));
+            add_new(&mut announced, verify_warm_only(w, helpers[l]));
             false
         });
     }
@@ -1008,7 +1017,7 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     w.control(helpers[l], &ToEngine::Verified { group: GROUP, object: Uploaded::Snapshot { index: LogIndex(first) }, dc: DcId(1) });
     write(&mut w);
     assert!(w.run_until(10_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         announced.len() > 1
     }), "no snapshot after the verify: {}", w.describe());
     let second = announced[1];
@@ -1016,12 +1025,12 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     // Never verified: whole again once the wait is over, not before.
     write(&mut w);
     w.run_until(55_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         false
     });
     assert_eq!(announced.len(), 2, "still waiting within the bound");
     assert!(w.run_until(15_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         announced.len() > 2
     }), "no snapshot after the wait: {}", w.describe());
     assert_eq!(since_of(&w, announced[2]), 0, "past the wait: whole");
