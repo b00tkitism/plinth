@@ -854,7 +854,14 @@ DC's group, whose members it would replace): the helper logs an alarm once
 and an operator removes it.
 
 The engine keeps every upload pending until it is verified and resends it
-after a helper reconnect; the helper deduplicates. Pending uploads live in
+after a helper reconnect. It also resends it on its own timer (10 s, doubling
+up to 2 min, at most 256 a tick), as the helper refuses an upload while its
+queue is full, a failed job ends without an answer and an answer is dropped
+when the link's backlog is full; the helper skips one already queued or
+running for the same store and key. A leader with learners keeps sending an
+upload verified in its DC until another DC verified it too, while its trims
+wait for that copy. Fetches and segment lookups are asked again the same
+way; the helper runs one request at a time. Pending uploads live in
 RAM, so a leader that restored from its own snapshot S announces again
 every closed local segment from its log's first index up to S before it
 serves, and tracks each for trims: replay rewrites only the segments after

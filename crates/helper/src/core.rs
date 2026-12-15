@@ -342,6 +342,13 @@ pub struct Core {
     /// Uploads waiting or running, per store (index as `store_dcs`): one
     /// store's backlog never refuses another store's uploads.
     uploads_in_flight: Vec<usize>,
+    /// Engine uploads waiting or running, by store and key: the engine
+    /// sends an unanswered upload again on a timer, and one still here is
+    /// not queued twice.
+    uploading: BTreeSet<(usize, String)>,
+    /// Fetches waiting or running, by request: one the engine asks again
+    /// meanwhile is not run twice (both would write the same file).
+    fetching: BTreeSet<u64>,
     merging: BTreeMap<GroupId, ()>,
     base_verified: BTreeMap<(GroupId, LogIndex), usize>,
     /// Groups with a reindex job running or waiting for the engine.
@@ -379,6 +386,8 @@ impl Core {
             export_gc: BTreeMap::new(),
             statuses: Vec::new(),
             uploads_in_flight: vec![0; stores],
+            uploading: BTreeSet::new(),
+            fetching: BTreeSet::new(),
             merging: BTreeMap::new(),
             base_verified: BTreeMap::new(),
             reindexing: BTreeSet::new(),
@@ -402,6 +411,7 @@ impl Core {
             CoreEvent::Admin((request, reply)) => self.on_admin(request, reply),
             CoreEvent::UploadDone { job, result } => self.on_upload_done(job, result),
             CoreEvent::FetchDone { request, result } => {
+                self.fetching.remove(&request);
                 let covers = result.as_ref().ok().and_then(|(_, covers)| *covers);
                 vec![Action::ToEngine(ToEngine::Fetched { request, result: result.map(|(path, _)| path), covers })]
             }
@@ -448,6 +458,9 @@ impl Core {
         // Running jobs still report; their answer is then dropped. The
         // engine asks again after it reconnects.
         self.reindexing.clear();
+        // The next engine numbers its requests afresh: a running fetch
+        // never stands for one of them.
+        self.fetching.clear();
         for (_, p) in self.pending.drain(..) {
             p.fail("engine disconnected");
         }
@@ -461,7 +474,10 @@ impl Core {
             // The link consumed the first hello; a repeat changes nothing.
             FromEngine::Hello { .. } => vec![],
             FromEngine::Upload { group, object, path, len, crc } => self.on_upload(group, object, path, len, crc),
-            FromEngine::Fetch { request, group, object, key } => vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))],
+            FromEngine::Fetch { request, group, object, key } => match self.fetching.insert(request) {
+                true => vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))],
+                false => vec![],
+            },
             FromEngine::NextSegment { request, group, after, below } => {
                 vec![Action::NextSegment { request, group, prefix: object_prefix(self.dc, group, Kind::Warm), after, below }]
             }
@@ -553,16 +569,21 @@ impl Core {
         let share = self.store_queue_max();
         let (mut out, mut refused) = (Vec::new(), Vec::new());
         for (store, queued) in self.uploads_in_flight.iter_mut().enumerate() {
+            if self.uploading.contains(&(store, key.clone())) {
+                continue;
+            }
             if *queued >= share {
                 refused.push(store);
                 continue;
             }
             *queued += 1;
+            self.uploading.insert((store, key.clone()));
             let what = UploadWhat::Engine(object.clone());
             out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: Some((len, crc)), key: key.clone(), store }));
         }
         if !refused.is_empty() {
-            out.push(Action::Log(format!("upload queue full for stores {refused:?}, refusing {path} there")));
+            // The engine sends it again on its timer.
+            out.push(Action::Log(format!("upload queue full for stores {refused:?}, refusing {path} there for now")));
         }
         let home = !refused.contains(&0);
         match object {
@@ -587,6 +608,9 @@ impl Core {
     fn on_upload_done(&mut self, job: UploadJob, result: Result<(u64, u32), String>) -> Vec<Action> {
         if let Some(queued) = self.uploads_in_flight.get_mut(job.store) {
             *queued = queued.saturating_sub(1);
+        }
+        if matches!(job.what, UploadWhat::Engine(_)) {
+            self.uploading.remove(&(job.store, job.key.clone()));
         }
         if job.store == 0 {
             // Ended either way: a failed segment never comes, and a mover
@@ -937,18 +961,43 @@ mod tests {
     #[test]
     fn unsafe_paths_and_full_queue_are_refused() {
         let mut c = core();
-        let up = |path: &str| FromEngine::Upload {
+        let up = |i: u64, path: &str| FromEngine::Upload {
             group: GroupId(1),
-            object: Uploaded::Snapshot { index: LogIndex(1) },
+            object: Uploaded::Snapshot { index: LogIndex(i) },
             path: path.into(),
             len: 1,
             crc: 1,
         };
-        assert!(matches!(c.handle(CoreEvent::Engine(up("../x"))).as_slice(), [Action::Log(_)]));
-        for _ in 0..5 {
-            assert_eq!(c.handle(CoreEvent::Engine(up("snap/1/a.snap"))).len(), 2);
+        assert!(matches!(c.handle(CoreEvent::Engine(up(1, "../x"))).as_slice(), [Action::Log(_)]));
+        for i in 1..=5 {
+            assert_eq!(c.handle(CoreEvent::Engine(up(i, "snap/1/a.snap"))).len(), 2);
         }
-        assert!(matches!(c.handle(CoreEvent::Engine(up("snap/1/a.snap"))).as_slice(), [Action::Log(_)]));
+        assert!(matches!(c.handle(CoreEvent::Engine(up(6, "snap/1/a.snap"))).as_slice(), [Action::Log(_)]));
+    }
+
+    #[test]
+    fn an_upload_or_fetch_sent_again_while_in_flight_is_not_queued_twice() {
+        // The engine sends an unanswered upload or fetch again on a timer.
+        let mut c = core();
+        let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: "warm/1/4.seg".into(), len: 1, crc: 1 };
+        let a = c.handle(CoreEvent::Engine(up.clone()));
+        assert_eq!(a.iter().filter(|x| matches!(x, Action::Upload(_))).count(), 2);
+        assert!(c.handle(CoreEvent::Engine(up.clone())).is_empty(), "both stores' jobs still run");
+        assert_eq!(c.uploads_in_flight(), 2);
+        // The home job ended: sent again, it goes to that store only.
+        let Action::Upload(home) = &a[0] else { panic!("{a:?}") };
+        c.handle(CoreEvent::UploadDone { job: home.clone(), result: Err("x".into()) });
+        let again = c.handle(CoreEvent::Engine(up));
+        assert!(matches!(again.as_slice(), [Action::Upload(j)] if j.store == 0), "{again:?}");
+        // A fetch asked again while it runs is not run twice; once it
+        // ended, or the engine went away, it runs again.
+        let f = FromEngine::Fetch { request: 7, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, key: None };
+        assert!(matches!(c.handle(CoreEvent::Engine(f.clone())).as_slice(), [Action::Fetch(_)]));
+        assert!(c.handle(CoreEvent::Engine(f.clone())).is_empty());
+        c.handle(CoreEvent::FetchDone { request: 7, result: Err("no".into()) });
+        assert!(matches!(c.handle(CoreEvent::Engine(f.clone())).as_slice(), [Action::Fetch(_)]));
+        c.handle(CoreEvent::EngineDown);
+        assert!(matches!(c.handle(CoreEvent::Engine(f)).as_slice(), [Action::Fetch(_)]));
     }
 
     #[test]

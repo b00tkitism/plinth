@@ -587,7 +587,7 @@ impl<E: NodeEngine> Node<E> {
                 // announce unverified files and ask pending fetches again
                 // (a fenced engine does once its fence ends).
                 if !self.fenced {
-                    for m in self.uploads.resend() {
+                    for m in self.uploads.resend(sink.now) {
                         self.send_helper(m, sink);
                     }
                 }
@@ -861,6 +861,7 @@ impl<E: NodeEngine> Node<E> {
         }
         self.last_tick = Some(sink.now);
         self.fence_if_silent(sink);
+        self.retry_helper_asks(sink);
         if let Some(started) = self.load.as_ref().map(|l| l.started()) {
             let ready = started || self.load_ready();
             let serving: Vec<VShardId> = self.debug_active().into_iter().map(|(_, v)| v).collect();
@@ -1295,7 +1296,9 @@ impl<E: NodeEngine> Node<E> {
             ToEngine::PeerGone { node } => self.peers.remove(node, sink),
             ToEngine::Members { group, voters, .. } => self.routing.set_members(group, voters),
             ToEngine::Verified { group, object, dc } => {
-                for m in self.uploads.verified(group, &object, dc) {
+                let home = self.cfg.dc;
+                let elsewhere = self.groups.get(&group).is_some_and(|g| g.wants_copy_elsewhere(&object, home));
+                for m in self.uploads.verified(group, &object, dc, elsewhere, sink.now) {
                     self.send_helper(m, sink);
                 }
                 if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
@@ -1433,7 +1436,7 @@ impl<E: NodeEngine> Node<E> {
         info!(self.log, "fence ended by a new map");
         self.fenced = false;
         self.dirty.insert_all();
-        for m in self.uploads.resend() {
+        for m in self.uploads.resend(sink.now) {
             self.send_helper(m, sink);
         }
     }
@@ -1493,6 +1496,17 @@ impl<E: NodeEngine> Node<E> {
                 sink.admin_done(admin, Ok(()));
                 sink.fail("a group restored on another engine was dropped: restarting to close its files".into());
             }
+        }
+    }
+
+    /// Uploads and fetches the helper has not answered in time, sent
+    /// again (`Uploads::due`): refused for a full queue, failed, or with
+    /// the answer dropped, they never wait for a reconnect.
+    fn retry_helper_asks(&mut self, sink: &mut Sink<E>) {
+        let (groups, home) = (&self.groups, self.cfg.dc);
+        let again = self.uploads.due(sink.now, |g, object| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home)));
+        for m in again {
+            self.send_helper(m, sink);
         }
     }
 
@@ -1648,7 +1662,7 @@ impl<E: NodeEngine> Node<E> {
         self.reply_scratch = replies;
         for msg in std::mem::take(&mut sink.helper) {
             // Uploads and fetches are tracked; a snapshot may be held back.
-            if let Some(m) = self.uploads.outgoing(msg) {
+            if let Some(m) = self.uploads.outgoing(msg, sink.now) {
                 self.send_helper(m, sink);
             }
         }

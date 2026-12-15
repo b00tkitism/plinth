@@ -21,12 +21,12 @@ use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
 use plinth_core::config::{Tune, Voters};
-use plinth_core::control::{Admin, GroupStatus, Role};
+use plinth_core::control::{Admin, GroupStatus, Role, Uploaded};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
-use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
+use plinth_core::{DcId, FastMap, GroupId, LogIndex, Mono, NodeId};
 use plinth_log::{LogEvent, RaftLog, SnapshotMarker};
 use plinth_wire::{from_bytes, to_bytes, Wire};
 use prost::Message as _;
@@ -412,6 +412,14 @@ impl<E: NodeEngine> Group<E> {
     /// The leader we know of.
     pub fn leader_hint(&self) -> Option<NodeId> {
         (self.leader_id != 0).then_some(NodeId(self.leader_id))
+    }
+
+    /// True if this member leads with learners (a copy in another DC is
+    /// needed for trims) and its trims still wait for `object`'s copy
+    /// there.
+    pub fn wants_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
+        let Store::Running(raw) = &self.store else { return false };
+        learner_match(raw).is_some() && self.leader.as_ref().is_some_and(|l| l.awaits_copy_elsewhere(object, home))
     }
 
     /// The leader role, if this member is leader.

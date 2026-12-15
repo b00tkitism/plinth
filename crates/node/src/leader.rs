@@ -2864,6 +2864,12 @@ impl<E: NodeEngine> Leader<E> {
         self.trim.verified(object, dc);
     }
 
+    /// True if the trims wait for `object`'s copy in a DC other than
+    /// `home` (see `TrimTracker::awaits_elsewhere`).
+    pub fn awaits_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
+        self.trim.awaits_elsewhere(object, home)
+    }
+
     /// A helper fetch finished. Returns false if not ours.
     pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, covers: Option<LogIndex>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         if matches!(self.load, LoadStep::FetchingSide { request: r, .. } if r == request) {

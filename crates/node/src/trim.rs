@@ -79,6 +79,18 @@ impl TrimTracker {
         }
     }
 
+    /// True if this leader wrote `object`, it is still tracked (not
+    /// trimmed away) and no DC other than `home` verified it yet.
+    pub fn awaits_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
+        let (map, index) = match object {
+            Uploaded::Snapshot { index } => (&self.snapshots, *index),
+            Uploaded::Side { index, .. } => (&self.sides, *index),
+            Uploaded::Warm { index } => (&self.warm, *index),
+            Uploaded::Export { .. } => return false,
+        };
+        map.get(&index).is_some_and(|dcs| !dcs.iter().any(|d| *d != home))
+    }
+
     /// True if this leader wrote the snapshot at `index` and it is
     /// verified in `home` (and in another DC when `need_backup`): a delta
     /// may then start after it (the stores' chains have it).
@@ -178,6 +190,24 @@ mod tests {
         assert_eq!(t.safe_snapshot(HOME, true), Some(LogIndex(10)));
         t.proposed(LogIndex(11));
         assert_eq!(t.safe_snapshot(HOME, false), Some(LogIndex(10)), "the part is kept with its snapshot");
+    }
+
+    #[test]
+    fn a_copy_is_awaited_elsewhere_until_another_dc_verifies_it() {
+        let mut t = TrimTracker::new();
+        let (snap, warm) = (Uploaded::Snapshot { index: LogIndex(10) }, Uploaded::Warm { index: LogIndex(3) });
+        let side = Uploaded::Side { index: LogIndex(10), time: plinth_core::LogTime(1) };
+        assert!(!t.awaits_elsewhere(&warm, HOME), "not written by this leader");
+        t.wrote_snapshot(LogIndex(10));
+        t.wrote_side(LogIndex(10));
+        t.wrote_warm(LogIndex(3));
+        for o in [&snap, &side, &warm] {
+            t.verified(o, HOME);
+            assert!(t.awaits_elsewhere(o, HOME), "{o:?}: home only");
+            t.verified(o, STANDBY);
+            assert!(!t.awaits_elsewhere(o, HOME), "{o:?}: stored elsewhere");
+        }
+        assert!(!t.awaits_elsewhere(&Uploaded::Export { unit: plinth_core::MoveUnit::VShard(plinth_core::VShardId(1)) }, HOME));
     }
 
     #[test]

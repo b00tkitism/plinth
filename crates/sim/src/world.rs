@@ -224,6 +224,9 @@ pub struct SimConfig {
     /// Follow every group's applied-change feed with a reader and check
     /// it (`world::feed`), if the engine serves it.
     pub feed: bool,
+    /// Share of engine uploads the fake helper refuses as its queue were
+    /// full (the engine sends them again).
+    pub upload_refusals: f64,
 }
 
 impl Default for SimConfig {
@@ -273,6 +276,7 @@ impl Default for SimConfig {
             evict_stress: false,
             disk_files: Vec::new(),
             feed: false,
+            upload_refusals: 0.0,
         }
     }
 }

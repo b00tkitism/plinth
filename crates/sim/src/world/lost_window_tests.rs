@@ -571,3 +571,36 @@ fn a_segment_file_longer_than_its_close_is_rewritten_after_one_stop() {
     assert!(stops >= 1, "the window's appends were not past the close: no stale file");
     assert!(Script::leader(&s.w, SRC).is_some(), "{:?}", s.w.history.notes.iter().rev().take(8).collect::<Vec<_>>());
 }
+
+/// The leader's log first index of `g` (where it trimmed to), 0 if none.
+fn trimmed_at(w: &KvWorld, g: GroupId) -> u64 {
+    Script::leader(w, g).and_then(|l| w.nodes[l].machine.as_ref()?.group_status(g)).map_or(0, |st| st.first_index.0)
+}
+
+/// The helper refuses every upload for a while, as with its queue full
+/// (an engine restart re-announcing many groups' segments, say). Nothing
+/// reconnects the helper's link. The refused segments and snapshots are
+/// sent again on the engine's timer, so once the queue has room the log
+/// is trimmed again (before, they were sent again only after the next
+/// helper hello, and the log was never trimmed until a reconnect).
+#[test]
+fn an_upload_refused_for_a_full_queue_is_sent_again_without_a_reconnect() {
+    for voters in [plinth_core::config::Voters::ONE, plinth_core::config::Voters::THREE] {
+        let mut s = Script::start(SimConfig { voters, ..Script::config(true, 8, false, 2_000) });
+        assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+        let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+        let put = |s: &mut Script| assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+        put(&mut s);
+        s.w.cfg.upload_refusals = 1.0;
+        for _ in 0..4 {
+            put(&mut s);
+            s.run_ms(1_500);
+        }
+        let refused = s.w.history.notes.iter().filter(|n| n.contains("upload queue full")).count();
+        assert!(refused > 0, "nothing was refused");
+        s.w.cfg.upload_refusals = 0.0;
+        let first = trimmed_at(&s.w, SRC);
+        put(&mut s);
+        assert!(s.until(60_000, |w| trimmed_at(w, SRC) > first), "{voters:?}: the log is never trimmed again (first index {first}, {refused} refused)");
+    }
+}
