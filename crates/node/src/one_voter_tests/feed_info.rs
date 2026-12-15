@@ -11,7 +11,7 @@ fn a_leader_tells_its_history_applied_end_and_stored_segments() {
     let KvReply::FeedInfo { infos, not_leader } = reply else { panic!("{reply:?}") };
     assert_eq!(not_leader, vec![(GroupId(9), None)], "a group not here");
     let [info] = &infos[..] else { panic!("{infos:?}") };
-    assert_eq!((info.group, info.terms[0].0, info.restored.as_slice()), (G1, LogIndex(2), &[][..]), "the first batch: {info:?}");
+    assert_eq!((info.group, info.terms[0].0, info.restored.as_slice()), (G1, LogIndex(1), &[][..]), "the first entry, the leader's empty one: {info:?}");
     assert!(info.term >= 1 && info.terms.last().map(|t| t.1) == Some(info.term), "{info:?}");
     assert!(info.stored > LogIndex(0) && info.stored <= info.applied, "the verified snapshot is stored: {info:?}");
 }
