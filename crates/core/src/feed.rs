@@ -8,6 +8,7 @@
 //! reader.
 
 use crate::{GroupId, LogIndex};
+use std::sync::Arc;
 
 /// Most checkpoints one position travels with.
 pub const FEED_CHECKPOINTS_MAX: usize = 8;
@@ -80,13 +81,146 @@ pub struct FeedRecord {
     pub items: Vec<FeedItem>,
 }
 
+/// Bytes that several answers share: a record encoded once is sent to
+/// every reader from the same buffer. The buffer goes back to the buffer
+/// pool of the thread that drops the last share.
+#[derive(Clone)]
+pub struct FeedBytes(Arc<Pooled>);
+
+struct Pooled(Vec<u8>);
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        crate::buf::recycle(std::mem::take(&mut self.0));
+    }
+}
+
+impl PartialEq for FeedBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for FeedBytes {}
+
+impl std::fmt::Debug for FeedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FeedBytes({} bytes)", self.as_slice().len())
+    }
+}
+
+impl FeedBytes {
+    /// Share `bytes`.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Pooled(bytes)))
+    }
+
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0 .0
+    }
+
+    /// Bytes held (the buffer's capacity), for RAM reports.
+    pub fn capacity(&self) -> usize {
+        self.0 .0.capacity()
+    }
+}
+
+/// One record of a chunk: a range of a shared buffer holding its wire
+/// encoding (a `FeedRecord`'s), and the position after it.
+#[derive(Clone)]
+struct RecordBytes {
+    buf: FeedBytes,
+    start: usize,
+    len: usize,
+    after: FeedPos,
+}
+
+impl RecordBytes {
+    fn bytes(&self) -> &[u8] {
+        &self.buf.as_slice()[self.start..self.start + self.len]
+    }
+}
+
+/// A chunk's records, each kept as its wire encoding: an answer is sent
+/// by appending those bytes, and a reader decodes them
+/// (`plinth_wire::FeedRecordRef`). The ranges name shared buffers, so
+/// building or cutting a list copies no record.
+#[derive(Clone, Default)]
+pub struct FeedRecords {
+    records: Vec<RecordBytes>,
+}
+
+impl FeedRecords {
+    /// No records.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add the record encoded at `range` of `buf`, with the position after
+    /// it. Panics if the range is not inside the buffer.
+    pub fn push(&mut self, buf: &FeedBytes, range: std::ops::Range<usize>, after: FeedPos) {
+        assert!(range.start <= range.end && range.end <= buf.as_slice().len(), "a record inside its buffer");
+        self.records.push(RecordBytes { buf: buf.clone(), start: range.start, len: range.end - range.start, after });
+    }
+
+    /// Records held.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// True if there is none.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Each record's wire bytes, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
+        self.records.iter().map(RecordBytes::bytes)
+    }
+
+    /// Each record's wire bytes and the position after it, in order.
+    pub fn with_after(&self) -> impl ExactSizeIterator<Item = (&[u8], FeedPos)> + '_ {
+        self.records.iter().map(|r| (r.bytes(), r.after))
+    }
+
+    /// The position after the last record.
+    pub fn last_after(&self) -> Option<FeedPos> {
+        self.records.last().map(|r| r.after)
+    }
+
+    /// Keep the first `n` records.
+    pub fn truncate(&mut self, n: usize) {
+        self.records.truncate(n);
+    }
+
+    /// Bytes of every record's encoding.
+    pub fn wire_len(&self) -> usize {
+        self.records.iter().map(|r| r.len).sum()
+    }
+}
+
+impl PartialEq for FeedRecords {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.with_after().zip(other.with_after()).all(|(a, b)| a == b)
+    }
+}
+
+impl Eq for FeedRecords {}
+
+impl std::fmt::Debug for FeedRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.records.iter().map(|r| (r.after, r.len))).finish()
+    }
+}
+
 /// What one group's feed answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedChunk {
     /// The group asked for (`FeedPos::group` of the request).
     pub group: GroupId,
     /// Records after the position, in order.
-    pub records: Vec<FeedRecord>,
+    pub records: FeedRecords,
     /// Where to go on: after the last record, or later (records' segments
     /// may end without a record after the last one).
     pub next: FeedPos,
@@ -103,4 +237,38 @@ pub struct FeedRewound {
     /// Where to read on: the newest checkpoint still in the history, or the
     /// group's start (`FeedPos::start`) if none is.
     pub to: FeedPos,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos(offset: u64) -> FeedPos {
+        FeedPos { offset, ..FeedPos::start(GroupId(1)) }
+    }
+
+    #[test]
+    fn records_are_ranges_of_shared_bytes_cut_without_a_copy() {
+        let buf = FeedBytes::new(vec![1, 2, 3, 4, 5]);
+        let mut r = FeedRecords::new();
+        assert!(r.is_empty() && r.last_after().is_none());
+        r.push(&buf, 0..2, pos(10));
+        r.push(&buf, 2..5, pos(20));
+        assert_eq!((r.len(), r.wire_len(), r.last_after()), (2, 5, Some(pos(20))));
+        assert_eq!(r.iter().collect::<Vec<_>>(), vec![&[1u8, 2][..], &[3, 4, 5][..]]);
+        let other = FeedBytes::new(vec![9, 1, 2]);
+        let mut same = FeedRecords::new();
+        same.push(&other, 1..3, pos(10));
+        assert_ne!(r, same, "another length");
+        r.truncate(1);
+        assert_eq!(r, same, "equal by their bytes and positions, whatever buffer holds them");
+        assert_eq!(format!("{buf:?}"), "FeedBytes(5 bytes)");
+        assert!(buf.capacity() >= 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "a record inside its buffer")]
+    fn a_record_past_its_buffer_is_refused() {
+        FeedRecords::new().push(&FeedBytes::new(vec![1]), 0..2, pos(0));
+    }
 }

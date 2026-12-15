@@ -44,7 +44,7 @@ struct Reader {
 
 impl Reader {
     fn take(&mut self, chunk: &FeedChunk) {
-        for r in &chunk.records {
+        for r in plinth_wire::decode_records(&chunk.records).expect("records decode") {
             for item in &r.items {
                 let attached: Vec<&[u8]> = item.attached.iter().map(Vec::as_slice).collect();
                 let s = KvState::from_entry(&item.bytes, &attached).expect("a kv feed entry");
@@ -281,7 +281,7 @@ fn a_step_whose_feed_passes_a_reply_frame_is_read_in_records_under_the_cap() {
     for n in 0..1_000 {
         let chunk = one_chunk(c.ask(0, 10_000 + n, read_feed(vec![at(pos)], 0)));
         r.take(&chunk);
-        records.extend(chunk.records.iter().map(|rec| (rec.mark, rec.closing, crate::feed::record_size(rec))));
+        records.extend(chunk.records.iter().map(|b| plinth_wire::FeedRecordRef::parse(b).map(|rec| (rec.mark, rec.closing, b.len())).expect("decodes")));
         if chunk.at_end && chunk.records.is_empty() {
             break;
         }
@@ -292,7 +292,7 @@ fn a_step_whose_feed_passes_a_reply_frame_is_read_in_records_under_the_cap() {
     let step = records.last().map(|x| x.0).expect("records");
     let of_step: Vec<_> = records.iter().filter(|x| x.0 == step).collect();
     assert!(of_step.len() > 8, "the step's feed in several records: {}", of_step.len());
-    assert!(of_step.iter().all(|x| x.2 <= plinth_core::limits::FEED_RECORD_MAX + 64), "each under the cap");
+    assert!(of_step.iter().all(|x| x.2 <= plinth_core::limits::FEED_RECORD_MAX), "each under the cap");
     let closing: Vec<bool> = of_step.iter().map(|x| x.1).collect();
     assert_eq!(closing.iter().filter(|x| **x).count(), 1, "one closing record");
     assert_eq!(closing.last(), Some(&true), "the step's last");
@@ -386,7 +386,7 @@ fn a_segment_read_that_fails_is_answered_retry_later() {
     assert!(retry_later(&c.ask(0, 1, read_feed(vec![at(p0)], 0))));
     c.w.disks[0].bad_under = None;
     let again = one_chunk(c.ask(0, 2, read_feed(vec![at(p0)], 0)));
-    assert_eq!(again.records.first().map(|r| r.after), Some(first), "read again once the disk is good");
+    assert_eq!(again.records.with_after().next().map(|x| x.1), Some(first), "read again once the disk is good");
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
     });
     assert!(answered, "not answered: {}", c.w.describe());
     let chunk = one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)));
-    assert_eq!(chunk.records.iter().map(|x| x.after).collect::<Vec<_>>(), in_first, "the records up to the trailer");
+    assert_eq!(chunk.records.with_after().map(|x| x.1).collect::<Vec<_>>(), in_first, "the records up to the trailer");
     assert!(chunk.at_end, "at the end for now");
     assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && chunk.next.last == last.last, "after the last record read: {:?}", chunk.next);
     let mut again = Reader::default();
@@ -756,7 +756,7 @@ fn lost_open_segment() -> (Lone, Key, FeedPos, FeedPos, FeedPos) {
     let start = one_chunk(c.ask(0, 5, read_feed(vec![at(end)], 0))).next;
     assert!(start.seg > end.seg && start.offset == 0 && start.last == end.last, "not moved on to the new segment: {start:?}");
     let fourth = one_chunk(c.ask(0, 6, read_feed(vec![at(start)], 0)));
-    let record = fourth.records.last().map(|x| x.after).expect("the 4th write's record");
+    let record = fourth.records.last_after().expect("the 4th write's record");
     assert_eq!(record.seg, start.seg);
     // The power loss: the window's writes go, the machine boots again.
     c.w.disks[0].files = files;
@@ -855,7 +855,7 @@ fn a_failed_segment_read_whose_listing_fails_is_answered_retry_later() {
     assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
     c.w.disks[0].bad_under = None;
     let again = one_chunk(c.ask(0, 2, read_feed(vec![at(p0)], 0)));
-    assert_eq!(again.records.first().map(|x| x.after), Some(r.afters[0]), "read once the disk is good");
+    assert_eq!(again.records.with_after().next().map(|x| x.1), Some(r.afters[0]), "read once the disk is good");
 }
 
 /// A restored group serves its old group's segments up to the restore

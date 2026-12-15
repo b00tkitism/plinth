@@ -20,7 +20,7 @@ mod frame;
 
 pub use client::ClientFrame;
 pub use codec::{
-    get_core_cmd, get_core_request, get_feed_answer, put_bytes, put_feed_answer, FeedAnswer, put_core_cmd, put_core_request, put_len, put_slice, put_tag, DecodeError, Reader, Wire,
+    decode_records, feed_records, get_core_cmd, get_core_request, get_feed_answer, FeedItemRef, FeedRecordRef, RECORD_HEAD_BYTES, put_bytes, put_feed_answer, FeedAnswer, put_core_cmd, put_core_request, put_len, put_slice, put_tag, DecodeError, Reader, Wire,
 };
 pub use frame::{frame_into, FrameError, FrameReader};
 

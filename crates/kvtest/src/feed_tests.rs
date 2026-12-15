@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::GroupTune;
 use plinth_core::{DcId, GroupId, KeyAt, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
-use plinth_state::feed::{decode_feed, next_frame, FeedHead, REC_FEED};
+use plinth_state::feed::{next_frame, put_wire_record, FeedHead, REC_FEED};
 use plinth_state::{Effects, FileWrite};
 
 use super::*;
@@ -87,16 +87,21 @@ fn feed(files: &BTreeMap<String, Vec<u8>>) -> Vec<(FeedHead, Vec<KvState>)> {
         while let Some(frame) = next_frame(bytes, at) {
             let frame = frame.unwrap();
             if frame.payload.first() == Some(&REC_FEED) {
-                let rec = decode_feed(frame.payload, at as u64).unwrap();
+                // As a reader is sent it: attachments from the file.
+                let (mut wire, mut holes) = (Vec::new(), Vec::new());
+                let span = (at as u64, (at + frame.frame.len()) as u64);
+                let in_file = |o: u64, l: u32| bytes.get(o as usize..o as usize + l as usize);
+                let head = put_wire_record(&mut wire, frame.payload, (GroupId(1), LogIndex(1)), span, in_file, &mut holes).unwrap();
+                assert!(holes.is_empty(), "every attachment is in its file");
+                let rec = plinth_wire::FeedRecordRef::parse(&wire).unwrap();
                 let states = rec
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        let attached: Vec<&[u8]> = e.attach.iter().map(|&(o, l)| &bytes[o as usize..o as usize + l as usize]).collect();
-                        KvState::from_entry(e.bytes, &attached).unwrap()
+                    .items()
+                    .map(|i| {
+                        let attached: Vec<&[u8]> = i.attached().collect();
+                        KvState::from_entry(i.bytes, &attached).unwrap()
                     })
                     .collect();
-                out.push((rec.head, states));
+                out.push((head, states));
             }
             at += frame.frame.len();
         }

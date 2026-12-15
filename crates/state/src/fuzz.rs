@@ -68,16 +68,23 @@ pub fn snapshot_frame(data: &[u8]) {
     let _ = crate::snapfile::merge(&mut &data[..], &mut [&mut &data[..]], &mut Vec::new());
 }
 
-/// Feed records (`feed`): the head, the whole record and a walk over
-/// framed records decoding each as one.
+/// Feed records (`feed`): the head, the whole record in the wire form
+/// readers are sent (attachments at hand or left as holes), and a walk
+/// over framed records encoding each as one.
 pub fn feed_frames(data: &[u8]) {
     let _ = crate::feed::feed_head(data);
-    let _ = crate::feed::decode_feed(data, u64::MAX);
-    let _ = crate::feed::decode_feed(data, 64);
+    let wire = |payload: &[u8], at: u64| {
+        let (mut out, mut holes) = (Vec::new(), Vec::new());
+        let seg = (plinth_core::GroupId(1), plinth_core::LogIndex(1));
+        let _ = crate::feed::put_wire_record(&mut out, payload, seg, (at, at.saturating_add(1)), |_, len| data.get(..len as usize), &mut holes);
+        let _ = crate::feed::put_wire_record(&mut out, payload, seg, (at, at.saturating_add(1)), |_, _| None, &mut holes);
+    };
+    wire(data, u64::MAX);
+    wire(data, 64);
     let mut at = 0;
     let mut seen = 0;
     while let Some(Ok(f)) = crate::feed::next_frame(data, at) {
-        let _ = crate::feed::decode_feed(f.payload, at as u64);
+        wire(f.payload, at as u64);
         at += f.frame.len();
         seen += 1;
         if seen > 256 {

@@ -134,6 +134,10 @@ impl<'a> Dec<'a> {
         let n = self.len(what, 1)?;
         Ok(self.r.take(n)?.to_vec())
     }
+    /// The next `n` bytes, borrowed from the input.
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        self.r.take(n)
+    }
     /// A length-prefixed byte string, borrowed from the input (same bytes
     /// as `bytes`).
     pub fn slice(&mut self, what: &'static str) -> Result<&'a [u8], DecodeError> {

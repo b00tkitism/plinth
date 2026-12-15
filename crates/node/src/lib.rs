@@ -1002,7 +1002,7 @@ impl<E: NodeEngine> Node<E> {
             return;
         };
         if let Some((old, reply)) = begun.replaced {
-            sink.replies.push((old, self.feed_reply(reply)));
+            self.feeds.answer(old, reply);
         }
         self.feed_parts(c.conn, None, sink);
     }
@@ -1027,6 +1027,7 @@ impl<E: NodeEngine> Node<E> {
     /// that wrote feed records.
     fn feed_flush(&mut self, sink: &mut Sink<E>) {
         if sink.feed_done.is_empty() && sink.feed_landed.is_empty() {
+            self.feed_release(sink);
             return;
         }
         // Parts answered at once while waking push more: drain until none.
@@ -1038,7 +1039,7 @@ impl<E: NodeEngine> Node<E> {
             std::mem::swap(&mut landed, &mut sink.feed_landed);
             for d in done.drain(..) {
                 match self.feeds.part_done(d, sink.now) {
-                    feed::Next::Answer(c, reply) => sink.replies.push((c, self.feed_reply(reply))),
+                    feed::Next::Answer(c, reply) => self.feeds.answer(c, reply),
                     feed::Next::Again(conn, idxs) => self.feed_parts(conn, Some(&idxs), sink),
                     feed::Next::Wait => {}
                 }
@@ -1054,6 +1055,16 @@ impl<E: NodeEngine> Node<E> {
         }
         self.feed_done_scratch = done;
         self.feed_landed_scratch = landed;
+        self.feed_release(sink);
+    }
+
+    /// Send the feed answers this turn has room for (`FeedAsks::release`);
+    /// the rest wait for the wake timer (`arm_wake`), which steps no group
+    /// for them.
+    fn feed_release(&mut self, sink: &mut Sink<E>) {
+        for (c, reply) in self.feeds.release() {
+            sink.replies.push((c, self.feed_reply(reply)));
+        }
     }
 
     /// Answer the asks whose wait ended, and the stuck ones.
@@ -1062,8 +1073,9 @@ impl<E: NodeEngine> Node<E> {
             return;
         }
         for (c, reply) in self.feeds.expire(sink.now) {
-            sink.replies.push((c, self.feed_reply(reply)));
+            self.feeds.answer(c, reply);
         }
+        self.feed_release(sink);
     }
 
     fn feed_reply(&mut self, reply: feed::FeedReply) -> E::Reply {
@@ -1528,7 +1540,7 @@ impl<E: NodeEngine> Node<E> {
             self.wake_all = true;
         }
         let load = self.load.as_ref().is_some_and(|l| l.wants_more(sink.now));
-        let pending = self.wake_all || load || !self.dirty.is_empty() || !self.loopback.is_empty();
+        let pending = self.wake_all || load || !self.dirty.is_empty() || !self.loopback.is_empty() || self.feeds.answers_wait();
         if pending && self.wake_seq.is_none() {
             let token = sink.token(tag::TIMER, GroupId(0));
             self.wake_seq = Some(token.seq);
@@ -1792,6 +1804,7 @@ impl<E: NodeEngine> Machine for Node<E> {
             None => Sink::new(now, wall_ms, self.seq),
         };
         let wake = matches!(&input, Input::Timer { token } if token.group == 0 && self.wake_seq == Some(token.seq));
+        self.feeds.new_turn();
         if !wake {
             self.stats.inputs += 1;
         }

@@ -345,15 +345,19 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let now = self.now;
         let Some(r) = self.feed.as_mut() else { return false };
         let news = !c.records.is_empty();
-        for rec in c.records {
+        for bytes in c.records.iter() {
+            let Ok(rec) = plinth_wire::FeedRecordRef::parse(bytes) else {
+                r.violations.push(Violation(format!("feed: group {} sent a record that does not decode", c.group.0)));
+                break;
+            };
             r.records += 1;
             if commit.is_some_and(|k| rec.mark.index.0 > k) {
                 r.violations.push(Violation(format!("feed: group {} record at {:?} past the commit {commit:?} its leaders reported", c.group.0, rec.mark)));
             }
             r.seen.push((c.group, rec.mark));
-            for item in &rec.items {
-                let attached: Vec<&[u8]> = item.attached.iter().map(Vec::as_slice).collect();
-                match E::feed_entry(&item.bytes, &attached) {
+            for item in rec.items() {
+                let attached: Vec<&[u8]> = item.attached().collect();
+                match E::feed_entry(item.bytes, &attached) {
                     Some((key, order, state)) => r.take(key, order, state, (c.group, rec.mark.index)),
                     None => r.violations.push(Violation(format!("feed: group {} record at {:?} holds an entry the engine cannot read", c.group.0, rec.mark))),
                 }

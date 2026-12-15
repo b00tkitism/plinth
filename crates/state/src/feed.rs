@@ -24,12 +24,12 @@
 //! The record is part of the step's append, so it is durable exactly when
 //! the step's other records are, and a replay writes it byte for byte.
 
-use plinth_core::feed::{FeedFrom, FeedPos};
+use plinth_core::feed::{FeedBytes, FeedFrom, FeedMark, FeedPos};
 use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_core::{GroupId, LogIndex};
-use plinth_wire::DecodeError;
+use plinth_wire::{DecodeError, Wire};
 
-use crate::codec::{one_record, put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
+use crate::codec::{one_record, put_bytes, put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
 
 /// Tag of a feed record in a warm segment.
 pub const REC_FEED: u8 = 24;
@@ -77,16 +77,15 @@ pub struct FeedBuf {
     pub(crate) on: bool,
 }
 
-/// What a record costs a reply besides its entries: its frame header and
-/// fixed part.
-const RECORD_COST: usize = FRAME_HEADER + FEED_HEAD_BYTES;
+/// What a record costs a reply besides its entries: its fixed part in the
+/// wire form readers are sent (`put_wire_record`).
+const RECORD_COST: usize = plinth_wire::RECORD_HEAD_BYTES;
 
-/// What one entry costs a reply: its encoded size in the record and every
-/// byte it attaches. Counted the same way as the reader's reply budget
-/// counts it, or more.
+/// What one entry costs a reply: its size in the record's wire form, the
+/// bytes it attaches included (`put_wire_record`), exactly.
 fn entry_cost(attach: &[(u64, u32)], bytes: &[u8]) -> usize {
-    let attached: usize = attach.iter().map(|&(_, len)| len as usize).sum();
-    ENTRY_MIN_BYTES + ATTACH_BYTES * attach.len() + bytes.len() + attached
+    let attached: usize = attach.iter().map(|&(_, len)| 4 + len as usize).sum();
+    4 + bytes.len() + 4 + attached
 }
 
 impl Default for FeedBuf {
@@ -176,93 +175,97 @@ impl FeedBuf {
     }
 }
 
-/// Most bytes a step's feed records and their attachments may take to be
-/// kept in RAM (`FeedTail`): a larger step's readers read it from the disk.
+/// Most wire bytes a step's feed records may take to be kept in RAM
+/// (`FeedTail`): a larger step's readers read it from the disk.
 pub const FEED_TAIL_MAX: usize = 4 * FEED_RECORD_MAX;
 
-/// One step's feed records and the bytes they attach, copied out of the
-/// step's buffer as it was written, so a leader answers the readers at its
-/// group's end from RAM, without reading the step back from its segment.
-/// Only a leader with a reader waiting asks for it (`State::keep_feed_tails`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One step's feed records in the wire form readers are sent, built as the
+/// step wrote them (`put_wire_record`), so a leader answers the readers at
+/// its group's end by sending these bytes, without reading the step back,
+/// decoding or encoding anything per reader. Only a leader with a reader
+/// waiting asks for it (`State::keep_feed_tails`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedTail {
-    /// The segment the step wrote to.
+    /// The group the step wrote for.
+    pub group: GroupId,
+    /// The segment it wrote to.
     pub seg: LogIndex,
     /// The earliest reader position it answers: the end of the segment's
     /// last feed record before the step (no feed record lies between it and
     /// the step's first), or the step's start.
     pub from: u64,
-    /// The feed records' frames: file offset and length, in file order.
-    records: Vec<(u64, u32)>,
-    /// The file ranges copied (the frames and every attachment), merged
-    /// where they touch or overlap, in file order: offset, length, and
-    /// where they start in `bytes`.
-    spans: Vec<(u64, u32, usize)>,
-    bytes: Vec<u8>,
+    /// The records, in file order.
+    pub records: Vec<TailRecord>,
+    /// Their wire bytes, back to back.
+    pub bytes: FeedBytes,
+}
+
+/// One record of a `FeedTail`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailRecord {
+    /// Its frame's file offset.
+    pub at: u64,
+    /// The file offset after its frame.
+    pub end: u64,
+    /// The log entry whose apply wrote it.
+    pub mark: FeedMark,
+    /// Its wire bytes in `FeedTail::bytes`.
+    pub wire: (usize, usize),
 }
 
 impl FeedTail {
-    /// The tail of a step: `step` holds the segment's bytes from file
-    /// offset `base`; `records` are its feed records' frames and `ranges`
-    /// every range to copy (frames and attachments). `None` if a range
-    /// lies outside the step's bytes, or if they take more than
-    /// `FEED_TAIL_MAX` bytes.
-    pub fn copy(seg: LogIndex, from: u64, step: &[u8], base: u64, records: Vec<(u64, u32)>, ranges: &mut [(u64, u32)]) -> Option<Self> {
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for &(offset, len) in ranges.iter() {
-            let end = offset + u64::from(len);
-            match merged.last_mut() {
-                Some(last) if offset <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((offset, end)),
-            }
-        }
-        let total: u64 = merged.iter().map(|(start, end)| end - start).sum();
-        if total > FEED_TAIL_MAX as u64 {
-            return None;
-        }
+    /// The tail of a step of segment `seg` of `group`: `step` holds the
+    /// segment's bytes from file offset `base`, `frames` are its feed
+    /// records' frames (file offset, length) and `from` is
+    /// `FeedTail::from`. `None` if there is none, if a record attaches
+    /// bytes outside the step or does not encode, or if they take more
+    /// than `FEED_TAIL_MAX` bytes.
+    pub fn of_step(group: GroupId, seg: LogIndex, from: u64, step: &[u8], base: u64, frames: &[(u64, u32)]) -> Option<Self> {
+        let in_step = |offset: u64, len: u32| {
+            let at = usize::try_from(offset.checked_sub(base)?).ok()?;
+            step.get(at..at.checked_add(len as usize)?)
+        };
         // From the buffer pool, and back to it when the tail goes: a busy
         // group's steps reuse one buffer instead of faulting in a new one.
-        let mut bytes = plinth_core::buf::take(total as usize);
-        let mut spans = Vec::with_capacity(merged.len());
-        for (start, end) in merged {
-            let from_step = usize::try_from(start.checked_sub(base)?).ok()?;
-            let copied = step.get(from_step..from_step + (end - start) as usize)?;
-            spans.push((start, (end - start) as u32, bytes.len()));
-            bytes.extend_from_slice(copied);
+        let mut bytes = plinth_core::buf::take((2 * frames.iter().map(|f| f.1 as usize).sum::<usize>()).min(FEED_TAIL_MAX));
+        let mut records = Vec::with_capacity(frames.len());
+        let mut holes = Vec::new();
+        for &(at, len) in frames {
+            let end = at + u64::from(len);
+            let head = in_step(at, len)
+                .and_then(|frame| one_record(frame).ok())
+                .and_then(|payload| put_wire_record(&mut bytes, payload, (group, seg), (at, end), in_step, &mut holes).ok());
+            let start = records.last().map_or(0, |r: &TailRecord| r.wire.1);
+            match head {
+                Some(h) if holes.is_empty() && bytes.len() <= FEED_TAIL_MAX => {
+                    records.push(TailRecord { at, end, mark: FeedMark { index: h.index, term: h.term }, wire: (start, bytes.len()) });
+                }
+                _ => {
+                    plinth_core::buf::recycle(bytes);
+                    return None;
+                }
+            }
         }
-        Some(Self { seg, from, records, spans, bytes })
+        if records.is_empty() {
+            plinth_core::buf::recycle(bytes);
+            return None;
+        }
+        Some(Self { group, seg, from, records, bytes: FeedBytes::new(bytes) })
     }
 
-    /// The feed records' frames, with their file offsets, in file order.
-    pub fn records(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
-        self.records.iter().filter_map(|&(offset, len)| Some((offset, self.bytes_at(offset, len)?)))
-    }
-
-    /// The file offset after the last feed record.
+    /// The file offset after the last record.
     pub fn end(&self) -> u64 {
-        self.records.last().map_or(self.from, |&(offset, len)| offset + u64::from(len))
+        self.records.last().map_or(self.from, |r| r.end)
     }
 
-    /// The copied bytes of file range `offset`, `len`, if they were copied.
-    pub fn bytes_at(&self, offset: u64, len: u32) -> Option<&[u8]> {
-        // The last span starting at or before `offset`.
-        let i = self.spans.partition_point(|s| s.0 <= offset).checked_sub(1)?;
-        let (start, span, at) = self.spans[i];
-        let from = at + (offset - start) as usize;
-        let end = (offset - start).checked_add(u64::from(len))?;
-        (end <= u64::from(span)).then(|| &self.bytes[from..from + len as usize])
+    /// The position after `r`, one of its records.
+    pub fn after(&self, r: &TailRecord) -> FeedPos {
+        FeedPos { group: self.group, seg: self.seg, offset: r.end, last: r.mark }
     }
 
     /// Bytes held, for the RAM report.
     pub fn ram_bytes(&self) -> usize {
-        self.bytes.capacity() + self.spans.capacity() * 24 + self.records.capacity() * 16
-    }
-}
-
-impl Drop for FeedTail {
-    fn drop(&mut self) {
-        plinth_core::buf::recycle(std::mem::take(&mut self.bytes));
+        self.bytes.capacity() + self.records.capacity() * std::mem::size_of::<TailRecord>()
     }
 }
 
@@ -286,55 +289,6 @@ pub struct FeedHead {
     pub closing: bool,
 }
 
-/// One entry of a feed record, borrowed from the record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FeedEntry<'a> {
-    /// Byte ranges (file offset, length) of earlier records of the segment.
-    pub attach: Vec<(u64, u32)>,
-    /// The engine's bytes.
-    pub bytes: &'a [u8],
-}
-
-/// A decoded feed record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FeedFrame<'a> {
-    /// Its fixed part.
-    pub head: FeedHead,
-    /// Its entries, in the order the engine wrote them.
-    pub entries: Vec<FeedEntry<'a>>,
-}
-
-/// Decode a feed record's payload (tag first). `at` is the record frame's
-/// file offset: every attachment must end at or before it.
-pub fn decode_feed(payload: &[u8], at: u64) -> Result<FeedFrame<'_>, DecodeError> {
-    let mut d = Dec::new(payload);
-    if d.u8()? != REC_FEED {
-        return Err(DecodeError::Invalid("not a feed record"));
-    }
-    let flags = d.u8()?;
-    if flags & !FEED_CLOSING != 0 {
-        return Err(DecodeError::Invalid("feed record flags"));
-    }
-    let head = FeedHead { index: LogIndex(d.u64()?), term: d.u64()?, closing: flags & FEED_CLOSING != 0 };
-    let n = d.len("feed entries", ENTRY_MIN_BYTES)?;
-    let mut entries = Vec::with_capacity(n);
-    for _ in 0..n {
-        let k = d.len("feed attachments", ATTACH_BYTES)?;
-        let mut attach = Vec::with_capacity(k);
-        for _ in 0..k {
-            let (offset, len) = (d.u64()?, d.u32()?);
-            if !fits(offset, len, at) {
-                return Err(DecodeError::Invalid("feed attachment out of its segment"));
-            }
-            attach.push((offset, len));
-        }
-        let bytes = d.slice("feed entry")?;
-        entries.push(FeedEntry { attach, bytes });
-    }
-    d.finish()?;
-    Ok(FeedFrame { head, entries })
-}
-
 /// The fixed part of a feed record's payload, without the entries.
 pub fn feed_head(payload: &[u8]) -> Result<FeedHead, DecodeError> {
     let head = payload.get(..FEED_HEAD_BYTES).ok_or(DecodeError::Truncated)?;
@@ -347,6 +301,83 @@ pub fn feed_head(payload: &[u8]) -> Result<FeedHead, DecodeError> {
         return Err(DecodeError::Invalid("feed record flags"));
     }
     Ok(FeedHead { index: LogIndex(d.u64()?), term: d.u64()?, closing: flags & FEED_CLOSING != 0 })
+}
+
+/// An attachment `put_wire_record` had no bytes for: `len` bytes of the
+/// output at `at` wait for the segment's bytes at file offset `offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hole {
+    /// Where in the output.
+    pub at: usize,
+    /// Where in the segment.
+    pub offset: u64,
+    /// How many bytes.
+    pub len: u32,
+}
+
+/// Append to `out` the wire form of a feed record (`FeedRecord`'s
+/// encoding, as readers are sent it) from its payload in segment `seg` of
+/// `group` (`payload`, tag first, of the frame at file offset `at` ending
+/// at `end`). `attached` gives the bytes of an attachment at hand; one it
+/// does not is left as zeros and listed in `holes`, to fill from a read.
+/// Returns the record's fixed part; on an error `out` and `holes` are as
+/// they were.
+pub fn put_wire_record<'b>(
+    out: &mut Vec<u8>,
+    payload: &[u8],
+    (group, seg): (GroupId, LogIndex),
+    (at, end): (u64, u64),
+    attached: impl Fn(u64, u32) -> Option<&'b [u8]>,
+    holes: &mut Vec<Hole>,
+) -> Result<FeedHead, DecodeError> {
+    let (out_len, holes_len) = (out.len(), holes.len());
+    let done = put_wire_record_inner(out, payload, (group, seg), (at, end), attached, holes);
+    if done.is_err() {
+        out.truncate(out_len);
+        holes.truncate(holes_len);
+    }
+    done
+}
+
+fn put_wire_record_inner<'b>(
+    out: &mut Vec<u8>,
+    payload: &[u8],
+    (group, seg): (GroupId, LogIndex),
+    (at, end): (u64, u64),
+    attached: impl Fn(u64, u32) -> Option<&'b [u8]>,
+    holes: &mut Vec<Hole>,
+) -> Result<FeedHead, DecodeError> {
+    let head = feed_head(payload)?;
+    let mut d = Dec::new(&payload[FEED_HEAD_BYTES - 4..]);
+    let n = d.len("feed entries", ENTRY_MIN_BYTES)?;
+    let mark = FeedMark { index: head.index, term: head.term };
+    mark.encode(out);
+    head.closing.encode(out);
+    FeedPos { group, seg, offset: end, last: mark }.encode(out);
+    put_u32(out, count(n));
+    for _ in 0..n {
+        let k = d.len("feed attachments", ATTACH_BYTES)?;
+        let ranges = d.take(k * ATTACH_BYTES)?;
+        put_bytes(out, d.slice("feed entry")?);
+        put_u32(out, count(k));
+        for range in ranges.chunks_exact(ATTACH_BYTES) {
+            let mut r = Dec::new(range);
+            let (offset, len) = (r.u64()?, r.u32()?);
+            if !fits(offset, len, at) {
+                return Err(DecodeError::Invalid("feed attachment out of its segment"));
+            }
+            put_u32(out, len);
+            match attached(offset, len) {
+                Some(bytes) => out.extend_from_slice(bytes),
+                None => {
+                    holes.push(Hole { at: out.len(), offset, len });
+                    out.resize(out.len() + len as usize, 0);
+                }
+            }
+        }
+    }
+    d.finish()?;
+    Ok(head)
 }
 
 /// One framed record found by `next_frame`.
@@ -493,12 +524,25 @@ impl FeedHistory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::codec::put_record;
 
     /// An entry as a test writes it: attachments and bytes.
     type Entry<'a> = (&'a [(u64, u32)], &'a [u8]);
+
+    /// A read entry: its attachments' ranges and its bytes.
+    pub(crate) type ReadEntry = (Vec<(u64, u32)>, Vec<u8>);
+
+    /// A record's head and its entries as `put_wire_record` reads them
+    /// (`at`: the frame's offset).
+    pub(crate) fn read_record(payload: &[u8], at: u64) -> Result<(FeedHead, Vec<ReadEntry>), DecodeError> {
+        let (mut out, mut holes) = (Vec::new(), Vec::new());
+        let head = put_wire_record(&mut out, payload, (GroupId(1), LogIndex(1)), (at, at + 1), |_, _| None, &mut holes)?;
+        let rec = plinth_wire::FeedRecordRef::parse(&out).expect("a wire record");
+        let mut ranges = holes.iter().map(|h| (h.offset, h.len));
+        Ok((head, rec.items().map(|i| (ranges.by_ref().take(i.attached().len()).collect(), i.bytes.to_vec())).collect()))
+    }
 
     /// Add one entry as `SegmentWriter::feed` does, without the cut.
     fn put(b: &mut FeedBuf, end: u64, attach: &[(u64, u32)], bytes: &[u8]) -> Result<(), FeedError> {
@@ -522,13 +566,11 @@ mod tests {
         let mut payload = Vec::new();
         b.drain_into(&mut payload, LogIndex(7), 3, true);
         assert!(!b.has_entries() && b.bytes.is_empty(), "drained");
-        let f = decode_feed(&payload, 40).unwrap();
-        assert_eq!(f.head, FeedHead { index: LogIndex(7), term: 3, closing: true });
-        assert_eq!(feed_head(&payload).unwrap(), f.head);
-        let attach: Vec<&[(u64, u32)]> = f.entries.iter().map(|e| e.attach.as_slice()).collect();
-        let bytes: Vec<&[u8]> = f.entries.iter().map(|e| e.bytes).collect();
-        assert_eq!(attach, vec![&[(10, 4), (20, 2)][..], &[], &[(30, 1)]]);
-        assert_eq!(bytes, vec![&b"one"[..], b"", b"three"]);
+        let (head, entries) = read_record(&payload, 40).unwrap();
+        assert_eq!(head, FeedHead { index: LogIndex(7), term: 3, closing: true });
+        assert_eq!(feed_head(&payload).unwrap(), head);
+        let want: Vec<ReadEntry> = vec![(vec![(10, 4), (20, 2)], b"one".to_vec()), (vec![], vec![]), (vec![(30, 1)], b"three".to_vec())];
+        assert_eq!(entries, want);
     }
 
     #[test]
@@ -542,22 +584,66 @@ mod tests {
         // A reader refuses an attachment past the record's own offset.
         let mut payload = Vec::new();
         b.drain_into(&mut payload, LogIndex(1), 1, false);
-        assert!(decode_feed(&payload, 40).is_ok());
-        assert_eq!(decode_feed(&payload, 39), Err(DecodeError::Invalid("feed attachment out of its segment")));
+        assert!(read_record(&payload, 40).is_ok());
+        assert_eq!(read_record(&payload, 39), Err(DecodeError::Invalid("feed attachment out of its segment")));
     }
 
     #[test]
-    fn an_entry_costs_its_encoding_and_what_it_attaches_and_one_over_the_cap_is_refused() {
+    fn an_entry_costs_its_wire_bytes_and_one_over_the_cap_is_refused() {
         let end = 1 << 40;
-        assert_eq!(FeedBuf::check(end, &[(0, 100), (200, 50)], b"abc"), Ok(8 + 2 * 12 + 3 + 150));
+        assert_eq!(FeedBuf::check(end, &[(0, 100), (200, 50)], b"abc"), Ok(4 + 3 + 4 + (4 + 100) + (4 + 50)));
         // The largest entry alone fills a record exactly.
-        let most = FEED_RECORD_MAX - RECORD_COST - 8 - 12;
-        assert_eq!(FeedBuf::check(end, &[(0, most as u32)], b""), Ok(most + 20));
+        let most = FEED_RECORD_MAX - RECORD_COST - 12;
+        assert_eq!(FeedBuf::check(end, &[(0, most as u32)], b""), Ok(most + 12));
         assert_eq!(FeedBuf::check(end, &[(0, most as u32 + 1)], b""), Err(FeedError::TooLarge { cost: FEED_RECORD_MAX + 1 }));
         let big = vec![0; FEED_RECORD_MAX];
         assert_eq!(FeedBuf::check(end, &[], &big), Err(FeedError::TooLarge { cost: RECORD_COST + 8 + FEED_RECORD_MAX }));
         // A range outside the segment is told first.
         assert_eq!(FeedBuf::check(10, &[(20, 1)], &big), Err(FeedError::OutOfSegment { offset: 20, len: 1 }));
+    }
+
+    /// An attachment not at hand is a hole of zeros the caller fills; a
+    /// record that does not encode leaves the output as it was.
+    #[test]
+    fn a_wire_record_leaves_holes_and_refuses_bad_records_cleanly() {
+        let b = buf_with(&[(&[(5, 3), (20, 2)], b"e")], 40);
+        let mut payload = Vec::new();
+        let mut b = b;
+        b.drain_into(&mut payload, LogIndex(3), 2, false);
+        let (mut out, mut holes) = (vec![0xAA], Vec::new());
+        let seg = (GroupId(1), LogIndex(2));
+        let head = put_wire_record(&mut out, &payload, seg, (40, 80), |off, len| (off == 5).then_some(&b"xyz"[..len as usize]), &mut holes).unwrap();
+        assert_eq!((head.index, head.term, head.closing), (LogIndex(3), 2, false));
+        assert_eq!(holes, vec![Hole { at: out.len() - 2, offset: 20, len: 2 }]);
+        assert_eq!(&out[out.len() - 2..], &[0, 0]);
+        let rec = plinth_wire::FeedRecordRef::parse(&out[1..]).unwrap();
+        assert_eq!(rec.after, FeedPos { group: GroupId(1), seg: LogIndex(2), offset: 80, last: FeedMark { index: LogIndex(3), term: 2 } });
+        assert_eq!(rec.items().next().unwrap().attached().next(), Some(&b"xyz"[..]));
+        // An attachment past the frame's own offset, a cut payload: refused, nothing added.
+        let before = (out.clone(), holes.clone());
+        assert_eq!(put_wire_record(&mut out, &payload, seg, (21, 80), |_, _| None, &mut holes), Err(DecodeError::Invalid("feed attachment out of its segment")));
+        assert!(put_wire_record(&mut out, &payload[..payload.len() - 1], seg, (40, 80), |_, _| None, &mut holes).is_err());
+        assert_eq!((out, holes), before);
+    }
+
+    /// The cost a writer counts is the record's wire size, exactly: the
+    /// cap holds for what readers are sent.
+    #[test]
+    fn a_records_cost_is_its_wire_size() {
+        let entries: [Entry<'_>; 3] = [(&[(0, 100), (200, 50)], b"abc"), (&[], b""), (&[(10, 1)], &[9; 70])];
+        let mut b = FeedBuf::new(true);
+        let mut cost = RECORD_COST;
+        for (attach, bytes) in entries {
+            let c = FeedBuf::check(1 << 20, attach, bytes).unwrap();
+            b.push(c, attach, bytes);
+            cost += c;
+        }
+        let mut payload = Vec::new();
+        b.drain_into(&mut payload, LogIndex(3), 2, true);
+        let zeros = [0u8; 256];
+        let (mut out, mut holes) = (Vec::new(), Vec::new());
+        put_wire_record(&mut out, &payload, (GroupId(1), LogIndex(2)), (1 << 20, (1 << 20) + 9), |_, len| zeros.get(..len as usize), &mut holes).unwrap();
+        assert_eq!((out.len(), holes.len()), (cost, 0));
     }
 
     #[test]
@@ -595,22 +681,22 @@ mod tests {
         let mut payload = Vec::new();
         buf_with(&[(&[(1, 1)], b"ab")], 9).drain_into(&mut payload, LogIndex(2), 1, false);
         for cut in 0..payload.len() {
-            assert!(decode_feed(&payload[..cut], 9).is_err(), "cut at {cut}");
+            assert!(read_record(&payload[..cut], 9).is_err(), "cut at {cut}");
         }
         assert!(feed_head(&payload[..FEED_HEAD_BYTES - 1]).is_err());
         let mut longer = payload.clone();
         longer.push(0);
-        assert_eq!(decode_feed(&longer, 9), Err(DecodeError::Trailing));
+        assert_eq!(read_record(&longer, 9), Err(DecodeError::Trailing));
         let mut tag = payload.clone();
         tag[0] = 23;
-        assert!(decode_feed(&tag, 9).is_err() && feed_head(&tag).is_err());
+        assert!(read_record(&tag, 9).is_err() && feed_head(&tag).is_err());
         let mut flags = payload.clone();
         flags[1] = 2;
-        assert!(decode_feed(&flags, 9).is_err() && feed_head(&flags).is_err());
+        assert!(read_record(&flags, 9).is_err() && feed_head(&flags).is_err());
         // A huge count claims more than the bytes hold.
         let mut many = payload;
         many[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_feed(&many, 9).is_err());
+        assert!(read_record(&many, 9).is_err());
     }
 
     #[test]

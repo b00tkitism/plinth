@@ -14,13 +14,14 @@
 //! positions belong to the reader.
 
 use crate::sink::ClientRef;
-use plinth_core::feed::{FeedChunk, FeedFrom, FeedItem, FeedMark, FeedPos, FeedRecord, FeedRewound, FEED_WAIT_MS_MAX};
+use std::collections::VecDeque;
+use std::ops::Range;
+use plinth_core::feed::{FeedBytes, FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FeedRewound, FEED_WAIT_MS_MAX};
 use plinth_core::io::ConnId;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
 use plinth_state::codec::FRAME_HEADER;
-use plinth_state::codec::one_record;
-use plinth_state::feed::{decode_feed, next_frame, FeedFrame, FeedTail, REC_FEED};
+use plinth_state::feed::{feed_head, next_frame, put_wire_record, FeedHead, FeedTail, Hole, REC_FEED};
 use plinth_state::segment::REC_SEG_TRAILER;
 
 /// Smallest read window of one group's part: enough for a usual step's
@@ -30,17 +31,18 @@ pub(crate) const FEED_PART_MIN: usize = 64 << 10;
 pub(crate) const FEED_SLACK: usize = 64 << 10;
 /// Largest reply a reader can ask for.
 pub(crate) const FEED_REPLY_MAX: usize = CLIENT_FRAME_MAX - FEED_SLACK;
+/// Most record bytes the answers of one turn send (one call of the node's
+/// `handle`): the rest wait for the next turn, so a write that lands for
+/// many readers never holds the engine's loop for long. An ask's answer is
+/// cut to it (`FeedAsks::begin`), so one answer fits one turn.
+pub(crate) const FEED_TURN_BYTES: usize = 2 << 20;
 /// An ask still reading this long after its wait ended (a helper lookup or
 /// an S3 fetch that does not come back) is answered "retry later".
 pub(crate) const FEED_STUCK_MS: u64 = 30_000;
-/// Bytes counted besides their bytes, for the reply budget: at least
-/// their encoded fields. A record (mark, flag, position, item count), an
-/// entry (byte and attachment counts), an attachment (its length), and a
-/// group's part of the reply (a chunk's group, count, position and flag; a
-/// redirect; a rewind).
-const RECORD_OVERHEAD: usize = 64;
-const ITEM_OVERHEAD: usize = 8;
-const ATTACH_OVERHEAD: usize = 4;
+/// Bytes a group's part of the reply counts besides its records, for the
+/// reply budget: at least its encoded fields (a chunk's group, count,
+/// position and flag; a redirect; a rewind). Records count their wire
+/// bytes, exactly.
 const PART_OVERHEAD: usize = 64;
 
 /// Where one group's part of an ask goes back to.
@@ -90,9 +92,19 @@ pub(crate) enum FeedReply {
     TooLarge,
 }
 
+impl FeedReply {
+    /// Bytes of the records it sends.
+    fn record_bytes(&self) -> usize {
+        match self {
+            FeedReply::Feed { chunks, .. } => chunks.iter().map(|c| c.records.wire_len()).sum(),
+            FeedReply::Retry | FeedReply::TooLarge => 0,
+        }
+    }
+}
+
 /// A part with nothing new: the reader waits at `pos`.
 pub(crate) fn waits(pos: FeedPos) -> PartOut {
-    PartOut::Chunk(FeedChunk { group: pos.group, records: Vec::new(), next: pos, at_end: true })
+    PartOut::Chunk(FeedChunk { group: pos.group, records: FeedRecords::new(), next: pos, at_end: true })
 }
 
 // ----- scanning segment bytes ---------------------------------------------
@@ -122,43 +134,70 @@ pub(crate) enum Stop {
     Stale,
 }
 
-/// An attachment outside the bytes scanned (it names an earlier step's
-/// record): read it before answering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Outside {
-    /// Which record, entry and attachment of the scan.
-    pub record: usize,
-    pub item: usize,
-    pub attach: usize,
-    /// The range in the segment.
-    pub offset: u64,
-    pub len: u32,
-}
-
 /// What a scan found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Scanned {
-    /// The feed records, in order (attachments in `outside` still empty).
-    pub records: Vec<FeedRecord>,
+    /// The records' wire bytes, back to back (`put_wire_record`).
+    pub wire: Vec<u8>,
+    /// Each record's range in `wire` and the position after it.
+    pub records: Vec<(Range<usize>, FeedPos)>,
     /// Where the reader goes on.
     pub next: FeedPos,
     /// Why it stopped.
     pub stop: Stop,
-    /// Attachments to read.
-    pub outside: Vec<Outside>,
+    /// Attachments outside the bytes scanned (an earlier step's records):
+    /// read them into `wire` before answering.
+    pub holes: Vec<Hole>,
+}
+
+impl Scanned {
+    fn new(pos: FeedPos) -> Self {
+        Self { wire: Vec::new(), records: Vec::new(), next: pos, stop: Stop::WindowEnd, holes: Vec::new() }
+    }
+
+    /// Fill the holes from `span`, the segment's bytes from file offset
+    /// `lo`. False if the span ends before one of them.
+    pub fn fill(&mut self, lo: u64, span: &[u8]) -> bool {
+        for h in &self.holes {
+            let Some(from) = h.offset.checked_sub(lo).and_then(|f| usize::try_from(f).ok()) else { return false };
+            let Some(bytes) = span.get(from..from + h.len as usize) else { return false };
+            self.wire[h.at..h.at + h.len as usize].copy_from_slice(bytes);
+        }
+        true
+    }
+
+    /// Fill hole `i` with `bytes`, its read. False if they are not its
+    /// length.
+    pub fn fill_one(&mut self, i: usize, bytes: &[u8]) -> bool {
+        let Some(h) = self.holes.get(i) else { return false };
+        if bytes.len() != h.len as usize {
+            return false;
+        }
+        self.wire[h.at..h.at + bytes.len()].copy_from_slice(bytes);
+        true
+    }
+
+    /// The records, sharing one buffer (the holes filled).
+    pub fn into_records(self) -> FeedRecords {
+        let buf = FeedBytes::new(self.wire);
+        let mut out = FeedRecords::new();
+        for (range, after) in self.records {
+            out.push(&buf, range, after);
+        }
+        out
+    }
 }
 
 /// Scan `bytes`, segment `pos.seg` of `pos.group` from file offset
-/// `pos.offset`, for feed records, spending at most `budget` reply bytes
-/// (the first record always fits). `limit`: records past this index are
-/// not this history's (a restored group's old group); `held`: whether the
-/// history holds a record's `(index, term)`. Records' positions say where
-/// the reader goes on after each.
+/// `pos.offset`, for feed records, encoding each in the wire form readers
+/// are sent and spending at most `budget` of its bytes (the first record
+/// always fits). `limit`: records past this index are not this history's
+/// (a restored group's old group); `held`: whether the history holds a
+/// record's `(index, term)`.
 pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Scanned {
-    let mut out = Scanned { records: Vec::new(), next: pos, stop: Stop::WindowEnd, outside: Vec::new() };
+    let mut out = Scanned::new(pos);
     let start = pos.offset;
     let mut at = 0usize;
-    let mut used = 0usize;
     loop {
         let frame = match next_frame(bytes, at) {
             Some(Ok(f)) => f,
@@ -172,113 +211,105 @@ pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: 
             }
         };
         let offset = start + at as u64;
-        let end = at + frame.frame.len();
+        let end = start + (at + frame.frame.len()) as u64;
         match frame.payload.first().copied() {
             Some(REC_SEG_TRAILER) => {
                 out.stop = Stop::Trailer;
                 return out;
             }
             Some(REC_FEED) => {
-                let Ok(feed) = decode_feed(frame.payload, offset) else {
-                    out.stop = Stop::Damaged;
-                    return out;
+                let head = match feed_head(frame.payload) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        out.stop = Stop::Damaged;
+                        return out;
+                    }
                 };
+                if let Err(stop) = admit(head, limit, held) {
+                    out.stop = stop;
+                    return out;
+                }
                 let window = |off: u64, len: u32| {
                     let from = usize::try_from(off.checked_sub(start)?).ok()?;
                     bytes.get(from..from.checked_add(len as usize)?)
                 };
-                if let Err(stop) = take_record(&mut out, &feed, start + end as u64, Limits { limit, budget, held }, &mut used, window) {
-                    out.stop = stop;
+                if out.wire.capacity() == 0 {
+                    out.wire = plinth_core::buf::take(budget.min(bytes.len().max(frame.frame.len())));
+                }
+                let (from, holes) = (out.wire.len(), out.holes.len());
+                if put_wire_record(&mut out.wire, frame.payload, (pos.group, pos.seg), (offset, end), window, &mut out.holes).is_err() {
+                    out.stop = Stop::Damaged;
                     return out;
                 }
+                if !out.records.is_empty() && out.wire.len() > budget {
+                    out.wire.truncate(from);
+                    out.holes.truncate(holes);
+                    out.stop = Stop::Budget;
+                    return out;
+                }
+                out.next = FeedPos { offset: end, last: FeedMark { index: head.index, term: head.term }, ..out.next };
+                out.records.push((from..out.wire.len(), out.next));
             }
             // Unit, run and outbox records are not the feed's.
-            _ => out.next.offset = start + end as u64,
+            _ => out.next.offset = end,
         }
-        at = end;
+        at += frame.frame.len();
     }
 }
 
-/// What a scan may take: records up to `limit` (a restored group's old
-/// group), `budget` reply bytes, and records the history holds (`held`).
-#[derive(Clone, Copy)]
-struct Limits<'a> {
-    limit: Option<LogIndex>,
-    budget: usize,
-    held: &'a dyn Fn(FeedMark) -> bool,
-}
-
-/// Add the feed record `feed`, whose frame ends at file offset `end` of
-/// the scan's segment, to `out` (`used`: the reply bytes spent so far), or
-/// say why the scan stops before it. `attached` gives the bytes of an
-/// attachment at hand; one that is not is listed in `out.outside`, to read.
-fn take_record<'b>(out: &mut Scanned, feed: &FeedFrame<'_>, end: u64, lim: Limits<'_>, used: &mut usize, attached: impl Fn(u64, u32) -> Option<&'b [u8]>) -> Result<(), Stop> {
-    if lim.limit.is_some_and(|s| feed.head.index > s) {
+/// Whether a record whose fixed part is `head` is sent: not past `limit`
+/// (a restored group's old group) and held by the history.
+fn admit(head: FeedHead, limit: Option<LogIndex>, held: &dyn Fn(FeedMark) -> bool) -> Result<(), Stop> {
+    if limit.is_some_and(|s| head.index > s) {
         return Err(Stop::Restore);
     }
-    let mark = FeedMark { index: feed.head.index, term: feed.head.term };
-    if !(lim.held)(mark) {
+    if !held(FeedMark { index: head.index, term: head.term }) {
         return Err(Stop::Stale);
     }
-    let size = RECORD_OVERHEAD + feed.entries.iter().map(|e| item_size(e.bytes.len(), e.attach.iter().map(|a| a.1 as usize))).sum::<usize>();
-    if !out.records.is_empty() && *used + size > lim.budget {
-        return Err(Stop::Budget);
-    }
-    *used += size;
-    let after = FeedPos { offset: end, last: mark, ..out.next };
-    let record = out.records.len();
-    let mut items = Vec::with_capacity(feed.entries.len());
-    for (item, e) in feed.entries.iter().enumerate() {
-        let mut attach_bytes = Vec::with_capacity(e.attach.len());
-        for (attach, &(offset, len)) in e.attach.iter().enumerate() {
-            match attached(offset, len) {
-                Some(b) => attach_bytes.push(b.to_vec()),
-                None => {
-                    out.outside.push(Outside { record, item, attach, offset, len });
-                    attach_bytes.push(Vec::new());
-                }
-            }
-        }
-        items.push(FeedItem { bytes: e.bytes.to_vec(), attached: attach_bytes });
-    }
-    out.records.push(FeedRecord { mark, closing: feed.head.closing, after, items });
-    out.next = after;
     Ok(())
 }
 
 /// The records of `tail`, the feed records of a step this leader wrote,
 /// for a reader at `pos`, as `scan` would find them in the segment: `None`
 /// if the tail does not answer `pos` (another segment, before the tail's
-/// start, past its end, or inside a record's frame) or does not hold every
-/// byte of a record; the caller reads the segment instead. Every record of
-/// a tail is the leader's own group's, so there is no restore limit.
-pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Option<Scanned> {
+/// start, past its end, or inside a record's frame); the caller reads the
+/// segment instead. The records are ranges of the tail's own bytes: none
+/// is copied. Every record of a tail is the leader's own group's, so there
+/// is no restore limit.
+pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Option<(FeedRecords, FeedPos, Stop)> {
     if pos.seg != tail.seg || pos.offset < tail.from || pos.offset >= tail.end() {
         return None;
     }
-    let mut out = Scanned { records: Vec::new(), next: pos, stop: Stop::WindowEnd, outside: Vec::new() };
+    let mut records = FeedRecords::new();
+    let (mut next, mut stop) = (pos, Stop::WindowEnd);
     let mut used = 0usize;
     let mut prev_end = tail.from;
-    for (offset, frame) in tail.records() {
-        let end = offset + frame.len() as u64;
-        if end <= pos.offset {
-            prev_end = end;
+    for r in &tail.records {
+        if r.end <= pos.offset {
+            prev_end = r.end;
             continue;
         }
         // The reader stands between the record before and this one: no
         // feed record lies there. Anywhere else is inside a frame.
-        if out.records.is_empty() && (pos.offset < prev_end || pos.offset > offset) {
+        if records.is_empty() && (pos.offset < prev_end || pos.offset > r.at) {
             return None;
         }
-        let feed = one_record(frame).ok().and_then(|payload| decode_feed(payload, offset).ok())?;
         // What lies before the record is not the feed's: passed, as a scan passes it.
-        out.next.offset = offset;
-        if let Err(stop) = take_record(&mut out, &feed, end, Limits { limit: None, budget, held }, &mut used, |off, len| tail.bytes_at(off, len)) {
-            out.stop = stop;
+        next.offset = r.at;
+        if !held(r.mark) {
+            stop = Stop::Stale;
             break;
         }
+        let size = r.wire.1 - r.wire.0;
+        if !records.is_empty() && used + size > budget {
+            stop = Stop::Budget;
+            break;
+        }
+        used += size;
+        next = tail.after(r);
+        records.push(&tail.bytes, r.wire.0..r.wire.1, next);
     }
-    out.outside.is_empty().then_some(out)
+    Some((records, next, stop))
 }
 
 /// The bytes end inside the frame at `at` (where `out.next` points). A
@@ -303,6 +334,10 @@ fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
 pub(crate) struct FeedAsks {
     asks: FastMap<ConnId, Ask>,
     next_id: u64,
+    /// Answers waiting for a turn with room (`release`), oldest first.
+    ready: VecDeque<(ClientRef, FeedReply)>,
+    /// Record bytes this turn's answers sent.
+    turn_sent: usize,
 }
 
 struct Ask {
@@ -377,7 +412,7 @@ impl FeedAsks {
             from: from.to_vec(),
             targets,
             by_target,
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX).min(FEED_REPLY_MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX).min(FEED_REPLY_MAX).min(FEED_TURN_BYTES),
             until: now.plus_ms(u64::from(wait_ms.min(FEED_WAIT_MS_MAX))),
             outs: vec![None; n],
             left: n,
@@ -477,6 +512,39 @@ impl FeedAsks {
     pub fn closed(&mut self, conn: ConnId) {
         self.asks.remove(&conn);
     }
+
+    /// Queue an answer to send once a turn has room (`release`).
+    pub fn answer(&mut self, c: ClientRef, reply: FeedReply) {
+        self.ready.push_back((c, reply));
+    }
+
+    /// A new turn: its answers may send `FEED_TURN_BYTES` again.
+    pub fn new_turn(&mut self) {
+        self.turn_sent = 0;
+    }
+
+    /// The queued answers this turn has room for, oldest first: while
+    /// their records fit `FEED_TURN_BYTES`, and the first of a turn
+    /// whatever its size.
+    pub fn release(&mut self) -> Vec<(ClientRef, FeedReply)> {
+        let mut out = Vec::new();
+        while let Some((_, reply)) = self.ready.front() {
+            let size = reply.record_bytes();
+            if self.turn_sent > 0 && self.turn_sent + size > FEED_TURN_BYTES {
+                break;
+            }
+            // A reply of no records costs the turn something still, so a
+            // turn never sends an unbounded run of them.
+            self.turn_sent += size.max(1);
+            out.extend(self.ready.pop_front());
+        }
+        out
+    }
+
+    /// True if answers wait for a turn with room.
+    pub fn answers_wait(&self) -> bool {
+        !self.ready.is_empty()
+    }
 }
 
 impl Ask {
@@ -502,15 +570,15 @@ impl Ask {
             let group = from.pos.group;
             match out {
                 // A parked ask's part answered by nothing yet: unchanged.
-                None => chunks.push(FeedChunk { group, records: Vec::new(), next: from.pos, at_end: true }),
+                None => chunks.push(FeedChunk { group, records: FeedRecords::new(), next: from.pos, at_end: true }),
                 Some(PartOut::Busy) => return FeedReply::Retry,
                 Some(PartOut::TooLarge) => return FeedReply::TooLarge,
                 Some(PartOut::NotLeader(hint)) => not_leader.push((group, hint)),
                 Some(PartOut::Rewound(to)) => rewound.push(FeedRewound { group, to }),
                 Some(PartOut::Chunk(mut c)) => {
                     let mut keep = 0;
-                    for r in &c.records {
-                        let size = record_size(r);
+                    for r in c.records.iter() {
+                        let size = r.len();
                         if used + size > self.max_bytes && sent {
                             break;
                         }
@@ -523,7 +591,7 @@ impl Ask {
                     }
                     if keep < c.records.len() {
                         c.records.truncate(keep);
-                        c.next = c.records.last().map_or(from.pos, |r| r.after);
+                        c.next = c.records.last_after().unwrap_or(from.pos);
                         c.at_end = false;
                     }
                     chunks.push(c);
@@ -534,22 +602,13 @@ impl Ask {
     }
 }
 
-/// Reply bytes one record counts for (as `scan` counts them).
-pub(crate) fn record_size(r: &FeedRecord) -> usize {
-    RECORD_OVERHEAD + r.items.iter().map(|i| item_size(i.bytes.len(), i.attached.iter().map(Vec::len))).sum::<usize>()
-}
-
-/// Reply bytes one entry counts for: `bytes` of its own and attachments
-/// of `attached` lengths.
-fn item_size(bytes: usize, attached: impl Iterator<Item = usize>) -> usize {
-    ITEM_OVERHEAD + bytes + attached.map(|len| ATTACH_OVERHEAD + len).sum::<usize>()
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_core::feed::FeedItem;
+    use plinth_core::feed::{FeedItem, FeedRecord};
     use plinth_state::codec::put_record;
+    use plinth_wire::{decode_records, feed_records};
     use plinth_state::segment::{trailer_record, SegmentEnd};
 
     const G: GroupId = GroupId(4);
@@ -622,12 +681,13 @@ mod tests {
         let end2 = s.feed(7, 2, true, &[(&[b], b"three")]);
         let out = scan(&s.bytes, pos(100), None, usize::MAX, &|_| true);
         assert_eq!(out.stop, Stop::WindowEnd);
-        assert!(out.outside.is_empty());
+        assert!(out.holes.is_empty());
         let frame = |r: (u64, u32)| s.bytes[(r.0 - 100) as usize..(r.0 - 100) as usize + r.1 as usize].to_vec();
         let mark1 = FeedMark { index: LogIndex(5), term: 2 };
         let mark2 = FeedMark { index: LogIndex(7), term: 2 };
+        assert_eq!(out.next, out.records[1].1);
         assert_eq!(
-            out.records,
+            decoded(out),
             vec![
                 FeedRecord {
                     mark: mark1,
@@ -638,7 +698,6 @@ mod tests {
                 FeedRecord { mark: mark2, closing: true, after: FeedPos { offset: end2, last: mark2, ..pos(0) }, items: vec![FeedItem { bytes: b"three".to_vec(), attached: vec![frame(b)] }] },
             ]
         );
-        assert_eq!(out.next, out.records[1].after);
         // Records after the scanned bytes only: nothing, and the reader stays.
         let none = scan(&[], pos(end2), None, usize::MAX, &|_| true);
         assert_eq!((none.records.len(), none.next, none.stop), (0, pos(end2), Stop::WindowEnd));
@@ -662,8 +721,7 @@ mod tests {
         let r2 = s.at();
         let end2 = s.feed(5, 2, true, &[(&[c, d, a], b"three")]);
         let records = vec![(r1, (end1 - r1) as u32), (r2, (end2 - r2) as u32)];
-        let mut ranges = vec![records[0], records[1], a, (b.0 + 2, 3), c, d, a];
-        let tail = FeedTail::copy(LogIndex(10), 100, &s.bytes, 100, records.clone(), &mut ranges).expect("kept");
+        let tail = FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records).expect("kept");
         let all = |_: FeedMark| true;
         let first_only = |m: FeedMark| m.index == LogIndex(5) && m.term == 2;
         let not_the_second = |_: FeedMark| false;
@@ -675,10 +733,13 @@ mod tests {
                     // The scan of the rest of the segment, its attachments
                     // before the window filled as the leader fills them.
                     let mut read = scan(&s.bytes[(at - 100) as usize..], pos(at), None, budget, held);
-                    for o in std::mem::take(&mut read.outside) {
-                        read.records[o.record].items[o.item].attached[o.attach] = s.bytes[(o.offset - 100) as usize..][..o.len as usize].to_vec();
-                    }
-                    assert_eq!(scan_tail(&tail, pos(at), budget, held), Some(read), "at {at} budget {budget}");
+                    assert!(read.fill(100, &s.bytes), "the holes are in the step");
+                    let (next, stop) = (read.next, read.stop);
+                    let from_disk = read.into_records();
+                    let from_ram = scan_tail(&tail, pos(at), budget, held);
+                    assert_eq!(from_ram, Some((from_disk.clone(), next, stop)), "at {at} budget {budget}");
+                    // Byte for byte: what each reader is sent.
+                    assert!(from_ram.unwrap().0.iter().eq(from_disk.iter()));
                 }
             }
         }
@@ -688,10 +749,8 @@ mod tests {
             assert_eq!(scan_tail(&tail, pos(at), usize::MAX, &all), None, "at {at}");
         }
         assert_eq!(scan_tail(&tail, FeedPos { seg: LogIndex(11), ..pos(100) }, usize::MAX, &all), None);
-        // A step kept without an attachment's bytes: read from the segment.
-        let short = FeedTail::copy(LogIndex(10), 100, &s.bytes, 100, records.clone(), &mut [records[0], records[1], a, (b.0 + 2, 3), c]).expect("kept");
-        assert!(scan_tail(&short, pos(100), 1, &all).is_some(), "the first record has its attachments");
-        assert_eq!(scan_tail(&short, pos(end1), usize::MAX, &all), None);
+        // A step whose record attaches bytes before it is not kept.
+        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes[(c.0 - 100) as usize..], c.0, &records), None);
     }
 
     #[test]
@@ -701,8 +760,10 @@ mod tests {
         s.feed(6, 2, false, &[(&[], &[7; 100])]);
         let out = scan(&s.bytes, pos(0), None, 1, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Budget, end1));
-        let both = scan(&s.bytes, pos(0), None, 2 * (RECORD_OVERHEAD + ITEM_OVERHEAD + 100), &|_| true);
+        let one = out.wire.len();
+        let both = scan(&s.bytes, pos(0), None, 2 * one, &|_| true);
         assert_eq!((both.records.len(), both.stop), (2, Stop::WindowEnd));
+        assert_eq!(scan(&s.bytes, pos(0), None, 2 * one - 1, &|_| true).records.len(), 1, "a budget counts wire bytes exactly");
     }
 
     #[test]
@@ -778,10 +839,22 @@ mod tests {
         let from = s.at();
         let b = s.unit(b"this step");
         s.feed(5, 2, false, &[(&[a, b], b"x")]);
-        let out = scan(&s.bytes[from as usize..], pos(from), None, usize::MAX, &|_| true);
-        assert_eq!(out.outside, vec![Outside { record: 0, item: 0, attach: 0, offset: a.0, len: a.1 }]);
-        assert!(out.records[0].items[0].attached[0].is_empty());
-        assert!(!out.records[0].items[0].attached[1].is_empty());
+        let mut out = scan(&s.bytes[from as usize..], pos(from), None, usize::MAX, &|_| true);
+        assert_eq!(out.holes.len(), 1);
+        let h = out.holes[0];
+        assert_eq!((h.offset, h.len), (a.0, a.1));
+        assert!(out.wire[h.at..h.at + h.len as usize].iter().all(|&b| b == 0), "zeros until read");
+        // Filled from a read: one covering it, or its own; a short read is refused.
+        assert!(!out.fill(a.0, &s.bytes[a.0 as usize..][..a.1 as usize - 1]));
+        assert!(!out.fill(a.0 + 1, &s.bytes), "a span starting after the hole");
+        assert!(!out.fill_one(0, &s.bytes[..1]) && !out.fill_one(1, &s.bytes));
+        let mut each = Scanned { wire: out.wire.clone(), records: out.records.clone(), holes: out.holes.clone(), ..Scanned::new(pos(from)) };
+        assert!(out.fill(0, &s.bytes));
+        assert!(each.fill_one(0, &s.bytes[a.0 as usize..][..a.1 as usize]));
+        assert_eq!(out.wire, each.wire);
+        let rec = &decoded(out)[0];
+        let frame = |r: (u64, u32)| s.bytes[r.0 as usize..][..r.1 as usize].to_vec();
+        assert_eq!(rec.items[0].attached, vec![frame(a), frame(b)]);
     }
 
     // ----- asks -----
@@ -801,10 +874,20 @@ mod tests {
         FeedRecord { mark, closing: false, after: FeedPos { group: GroupId(1), seg: LogIndex(1), offset: index * 100, last: mark }, items: vec![FeedItem { bytes: vec![0; bytes], attached: vec![] }] }
     }
 
+    /// The records a scan found, decoded.
+    fn decoded(s: Scanned) -> Vec<FeedRecord> {
+        decode_records(&s.into_records()).expect("records decode")
+    }
+
+    /// Bytes a record is sent as.
+    fn record_size(r: &FeedRecord) -> usize {
+        feed_records(std::slice::from_ref(r)).wire_len()
+    }
+
     fn chunk(g: u32, records: Vec<FeedRecord>) -> PartOut {
         let start = FeedPos::start(GroupId(g));
         let next = records.last().map_or(start, |r| r.after);
-        PartOut::Chunk(FeedChunk { group: GroupId(g), at_end: records.is_empty(), records, next })
+        PartOut::Chunk(FeedChunk { group: GroupId(g), at_end: records.is_empty(), records: feed_records(&records), next })
     }
 
     /// An answer, or `None` for `Next::Wait`.
@@ -934,8 +1017,11 @@ mod tests {
         a.begin(c(1), &many, vec![Some(GroupId(1)); 100], 0, 1 << 20, Mono(0)).unwrap();
         assert_eq!(a.parts(C, None)[0].3, FEED_PART_MIN);
         a.closed(C);
+        a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 0, 1 << 20, Mono(0)).unwrap();
+        assert_eq!(a.parts(C, None)[0].3, 1 << 20);
+        a.closed(C);
         a.begin(c(1), &[from(1)], vec![Some(GroupId(1))], 0, 1 << 22, Mono(0)).unwrap();
-        assert_eq!(a.parts(C, None)[0].3, 1 << 22);
+        assert_eq!(a.parts(C, None)[0].3, FEED_TURN_BYTES, "an answer fits one turn");
         a.closed(C);
         let budget = size * 2 + PART_OVERHEAD * 2;
         a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 0, budget as u32, Mono(0)).unwrap();
@@ -958,6 +1044,39 @@ mod tests {
         let ask = a.parts(C, None)[0].0.ask;
         let (_, reply) = answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, FEED_REPLY_MAX)])), Mono(0))).unwrap();
         assert_eq!(reply, FeedReply::TooLarge);
+    }
+
+    /// A turn sends answers while their records fit `FEED_TURN_BYTES`, its
+    /// first whatever its size; the rest go in later turns, in order.
+    #[test]
+    fn answers_go_out_in_turns_of_bounded_bytes() {
+        let reply = |n: usize, bytes: usize| {
+            let records: Vec<FeedRecord> = (1..=n as u64).map(|i| record(i, bytes)).collect();
+            let PartOut::Chunk(chunk) = chunk(1, records) else { unreachable!() };
+            FeedReply::Feed { chunks: vec![chunk], not_leader: Vec::new(), rewound: Vec::new() }
+        };
+        let third = FEED_TURN_BYTES / 3;
+        let mut a = FeedAsks::default();
+        assert!(a.release().is_empty() && !a.answers_wait());
+        for id in 1..=4 {
+            a.answer(c(id), reply(1, third));
+        }
+        a.answer(c(5), FeedReply::Retry);
+        a.new_turn();
+        let ids = |v: Vec<(ClientRef, FeedReply)>| v.into_iter().map(|(c, _)| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(a.release()), vec![1, 2], "two thirds and their envelopes fit, a third does not");
+        assert!(a.answers_wait());
+        assert!(a.release().is_empty(), "nothing more in the same turn");
+        a.new_turn();
+        assert_eq!(ids(a.release()), vec![3, 4, 5], "a reply of no records goes beside them");
+        assert!(!a.answers_wait());
+        // An answer larger than a turn goes alone, first in its turn.
+        a.answer(c(6), reply(3, third + 100));
+        a.answer(c(7), reply(1, 10));
+        a.new_turn();
+        assert_eq!(ids(a.release()), vec![6]);
+        a.new_turn();
+        assert_eq!(ids(a.release()), vec![7]);
     }
 
     #[test]
@@ -1017,20 +1136,23 @@ mod tests {
         loop {
             let window = &bytes[pos.offset as usize..];
             let out = scan(window, pos, None, FEED_REPLY_MAX, &|_| true);
+            let (next, stop, scanned) = (out.next, out.stop, out.records.len());
             a.closed(C);
             a.begin(c(1), &[from(1)], vec![Some(G)], 0, FEED_REPLY_MAX as u32, Mono(0)).unwrap();
             let ask = a.parts(C, None)[0].0.ask;
-            let part = PartOut::Chunk(FeedChunk { group: G, records: out.records, next: out.next, at_end: out.stop == Stop::WindowEnd });
+            let part = PartOut::Chunk(FeedChunk { group: G, records: out.into_records(), next, at_end: stop == Stop::WindowEnd });
             let (_, reply) = answer(a.part_done(done(ask, 0, part), Mono(0))).unwrap();
             let FeedReply::Feed { chunks, .. } = reply else { panic!("{reply:?}") };
             let chunk = &chunks[0];
-            for r in &chunk.records {
-                assert!(record_size(r) <= plinth_core::limits::FEED_RECORD_MAX + RECORD_OVERHEAD, "{}", record_size(r));
+            for r in decode_records(&chunk.records).unwrap() {
+                assert!(record_size(&r) <= plinth_core::limits::FEED_RECORD_MAX, "{}", record_size(&r));
                 read += r.items.len();
                 closing.push(r.closing);
                 records += 1;
             }
-            if out.stop == Stop::Trailer || chunk.records.is_empty() {
+            // At the trailer with every scanned record sent (an answer is
+            // cut to a turn's bytes): the step is read.
+            if (stop == Stop::Trailer && chunk.records.len() == scanned) || chunk.records.is_empty() {
                 break;
             }
             pos = chunk.next;

@@ -18,7 +18,7 @@ mod prim;
 mod request;
 
 pub use cmd::{get_core_cmd, put_core_cmd};
-pub use feed::{get_feed_answer, put_feed_answer, FeedAnswer};
+pub use feed::{decode_records, feed_records, get_feed_answer, put_feed_answer, FeedAnswer, FeedItemRef, FeedRecordRef, RECORD_HEAD_BYTES};
 pub use request::{get_core_request, put_core_request};
 
 

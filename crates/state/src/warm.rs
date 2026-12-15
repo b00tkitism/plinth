@@ -231,19 +231,9 @@ pub struct SegmentWriter {
     fed: bool,
     /// Where the step's last feed record ends, if it wrote one.
     last_feed_end: Option<u64>,
-    /// The step's feed records to keep in RAM (`keep_tail`).
-    tail: Option<TailPlan>,
-}
-
-/// What a step keeps of its feed records in RAM (`FeedTail`), gathered as
-/// it writes them.
-struct TailPlan {
-    /// `FeedTail::from`.
-    from: u64,
-    /// The feed records' frames.
-    records: Vec<(u64, u32)>,
-    /// The frames and every range their entries attach.
-    ranges: Vec<(u64, u32)>,
+    /// The step's feed records to keep in RAM in their wire form
+    /// (`keep_tail`): `FeedTail::from`, and the records' frames.
+    tail: Option<(u64, Vec<(u64, u32)>)>,
 }
 
 impl SegmentWriter {
@@ -288,11 +278,11 @@ impl SegmentWriter {
         self.step = (index, term);
     }
 
-    /// Keep the step's feed records and what they attach in RAM, for the
-    /// readers at the group's end (`FileWrite::tail`); `from` is
-    /// `FeedTail::from`.
+    /// Keep the step's feed records in RAM in the wire form readers are
+    /// sent, for the readers at the group's end (`FileWrite::tail`); `from`
+    /// is `FeedTail::from`.
     pub(crate) fn keep_tail(&mut self, from: u64) {
-        self.tail = Some(TailPlan { from, records: Vec::new(), ranges: Vec::new() });
+        self.tail = Some((from, Vec::new()));
     }
 
     /// The feed buffer, back to the shell.
@@ -324,9 +314,6 @@ impl SegmentWriter {
             self.write_feed(false);
         }
         self.feed.push(cost, attach, bytes);
-        if let Some(t) = &mut self.tail {
-            t.ranges.extend_from_slice(attach);
-        }
         Ok(())
     }
 
@@ -364,9 +351,8 @@ impl SegmentWriter {
         self.feed = feed;
         self.fed = true;
         self.last_feed_end = Some(at.offset + u64::from(at.len));
-        if let Some(t) = &mut self.tail {
-            t.records.push((at.offset, at.len));
-            t.ranges.push((at.offset, at.len));
+        if let Some((_, frames)) = &mut self.tail {
+            frames.push((at.offset, at.len));
         }
     }
 
@@ -453,10 +439,7 @@ impl SegmentWriter {
         debug_assert!(open.len >= self.base && open.len - self.base <= self.bytes.len() as u64, "open_seg of this writer");
         let body = usize::try_from(open.len - self.base).unwrap_or(self.bytes.len()).min(self.bytes.len());
         let crc = crc32c::crc32c_append(open.crc, &self.bytes[body..]);
-        let tail = match self.tail {
-            Some(mut t) if !t.records.is_empty() => FeedTail::copy(self.index, t.from, &self.bytes, self.base, t.records, &mut t.ranges),
-            _ => None,
-        };
+        let tail = self.tail.and_then(|(from, frames)| FeedTail::of_step(self.group, self.index, from, &self.bytes, self.base, &frames));
         FileWrite { path: segment_path(self.group, self.index), offset: self.base, bytes: self.bytes, close: false, crc, fed: self.fed, tail }
     }
 }
@@ -788,8 +771,8 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_step_carries_its_feed_records_and_what_they_attach_in_ram() {
-        use crate::feed::next_frame;
+    fn a_kept_step_carries_its_feed_records_in_their_wire_form() {
+        use plinth_core::feed::{FeedItem, FeedMark, FeedPos, FeedRecord};
         let mut w = feeding(true);
         let header = w.len();
         w.keep_tail(header);
@@ -801,18 +784,26 @@ mod tests {
         let end = w.last_feed_end.expect("a feed record");
         let file = { let o = w.open_seg(); w.finish(o) };
         let tail = file.tail.as_ref().expect("kept");
-        assert_eq!((tail.seg, tail.from, tail.end()), (LogIndex(9), header, end));
-        let frames: Vec<(u64, &[u8])> = tail.records().collect();
-        let f = next_frame(&file.bytes, (b.offset + u64::from(b.len)) as usize).unwrap().unwrap();
-        assert_eq!(frames, vec![(f.at as u64, f.frame)], "the step's one feed record, byte for byte");
-        let at = |off: u64, len: u32| &file.bytes[off as usize..off as usize + len as usize];
-        for (off, len) in [(a.offset, a.len), (b.offset + 2, 3), (b.offset, b.len), (b.offset + 1, 1)] {
-            assert_eq!(tail.bytes_at(off, len), Some(at(off, len)), "{off} {len}");
-        }
-        // Nothing else was copied: not the header, not past a range.
-        assert_eq!(tail.bytes_at(0, 1), None);
-        assert_eq!(tail.bytes_at(a.offset, (end - a.offset) as u32 + 1), None, "past the step's last copied byte");
-        assert!(tail.ram_bytes() >= (a.len + b.len) as usize);
+        assert_eq!((tail.group, tail.seg, tail.from, tail.end()), (GroupId(7), LogIndex(9), header, end));
+        assert_eq!(tail.records.len(), 1, "the step's one feed record");
+        let r = tail.records[0];
+        assert_eq!((r.at, r.end), (b.offset + u64::from(b.len), end));
+        let at = |off: u64, len: u32| file.bytes[off as usize..off as usize + len as usize].to_vec();
+        let mark = FeedMark { index: LogIndex(12), term: 4 };
+        let after = FeedPos { group: GroupId(7), seg: LogIndex(9), offset: end, last: mark };
+        assert_eq!(tail.after(&r), after);
+        let want = FeedRecord {
+            mark,
+            closing: false,
+            after,
+            items: vec![
+                FeedItem { bytes: b"one".to_vec(), attached: vec![at(a.offset, a.len), at(b.offset + 2, 3)] },
+                FeedItem { bytes: b"two".to_vec(), attached: vec![at(b.offset, b.len)] },
+            ],
+        };
+        let bytes = &tail.bytes.as_slice()[r.wire.0..r.wire.1];
+        assert_eq!(plinth_wire::FeedRecordRef::parse(bytes).map(|r| r.to_record()), Ok(want), "what a reader is sent, byte for byte");
+        assert!(tail.ram_bytes() >= bytes.len());
     }
 
     #[test]
@@ -861,20 +852,6 @@ mod tests {
         assert!({ let o = quiet.open_seg(); quiet.finish(o) }.tail.is_none());
     }
 
-    #[test]
-    fn a_tails_ranges_merge_where_they_touch_or_overlap() {
-        let step: Vec<u8> = (0..100).collect();
-        let mut ranges = vec![(130, 10), (110, 10), (115, 10), (150, 5), (120, 5)];
-        let t = FeedTail::copy(LogIndex(1), 100, &step, 100, vec![(150, 5)], &mut ranges).expect("inside");
-        assert_eq!(t.bytes_at(110, 15), Some(&step[10..25]), "touching ranges merged");
-        assert_eq!(t.bytes_at(124, 7), None, "the gap at 125..130 was not copied");
-        assert_eq!(t.bytes_at(130, 10), Some(&step[30..40]));
-        assert_eq!(t.records().collect::<Vec<_>>(), vec![(150, &step[50..55])]);
-        assert_eq!(t.end(), 155);
-        assert_eq!(FeedTail::copy(LogIndex(1), 100, &step, 100, vec![], &mut [(99, 2)]), None, "before the step");
-        assert_eq!(FeedTail::copy(LogIndex(1), 100, &step, 100, vec![], &mut [(199, 2)]), None, "past it");
-    }
-
     /// A writer of segment 9 with the feed on.
     fn feeding(on: bool) -> SegmentWriter {
         let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
@@ -884,7 +861,8 @@ mod tests {
 
     #[test]
     fn a_step_writes_its_feed_record_last_and_counts_it() {
-        use crate::feed::{decode_feed, next_frame, FeedHead, REC_FEED};
+        use crate::feed::tests::read_record;
+        use crate::feed::{next_frame, FeedHead, REC_FEED};
         let mut w = feeding(true);
         assert!(w.feed_on());
         let a = w.add(&Blob(b"first".to_vec()));
@@ -901,20 +879,21 @@ mod tests {
         let f = next_frame(&file.bytes, at).unwrap().unwrap();
         assert_eq!(f.at + f.frame.len(), file.bytes.len(), "the feed record is the step's last");
         assert_eq!(f.payload[0], REC_FEED);
-        let frame = decode_feed(f.payload, at as u64).unwrap();
-        assert_eq!(frame.head, FeedHead { index: LogIndex(12), term: 4, closing: true });
-        assert_eq!(frame.entries.len(), 2);
-        let (off, len) = frame.entries[0].attach[1];
+        let (head, entries) = read_record(f.payload, at as u64).unwrap();
+        assert_eq!(head, FeedHead { index: LogIndex(12), term: 4, closing: true });
+        assert_eq!(entries.len(), 2);
+        let (off, len) = entries[0].0[1];
         assert_eq!(&file.bytes[off as usize..off as usize + len as usize], &file.bytes[b.offset as usize + 2..b.offset as usize + 5]);
-        assert_eq!((frame.entries[0].bytes, frame.entries[1].bytes), (&b"entry one"[..], &b"entry two"[..]));
+        assert_eq!((&entries[0].1[..], &entries[1].1[..]), (&b"entry one"[..], &b"entry two"[..]));
         // The engine's record is not mistaken for a feed record, nor the reverse.
         assert!(blob_of(f.frame).is_err());
-        assert!(decode_feed(one_record(&file.bytes[a.offset as usize..(a.offset + a.len as u64) as usize]).unwrap(), a.offset).is_err());
+        assert!(read_record(one_record(&file.bytes[a.offset as usize..(a.offset + a.len as u64) as usize]).unwrap(), a.offset).is_err());
     }
 
     #[test]
     fn a_step_past_the_record_cap_writes_several_records_and_only_the_last_closes() {
-        use crate::feed::{decode_feed, next_frame, FeedHead, REC_FEED};
+        use crate::feed::tests::read_record;
+        use crate::feed::{next_frame, put_wire_record, FeedHead, REC_FEED};
         use plinth_core::limits::FEED_RECORD_MAX;
         let mut w = feeding(true);
         // Each entry attaches a record of about a quarter of the cap.
@@ -936,12 +915,12 @@ mod tests {
         while let Some(f) = next_frame(&file.bytes, at) {
             let f = f.unwrap();
             if f.payload[0] == REC_FEED {
-                let frame = decode_feed(f.payload, f.at as u64).unwrap();
-                let cost = f.frame.len() + frame.entries.iter().flat_map(|e| &e.attach).map(|a| a.1 as usize).sum::<usize>();
-                assert!(cost <= FEED_RECORD_MAX, "record at {at} costs {cost}");
-                let entries: Vec<(u32, (u64, u32))> =
-                    frame.entries.iter().map(|e| (u32::from_le_bytes(e.bytes.try_into().unwrap()), e.attach[0])).collect();
-                records.push((frame.head, entries));
+                let (head, read) = read_record(f.payload, f.at as u64).unwrap();
+                let mut wire = Vec::new();
+                put_wire_record(&mut wire, f.payload, (GroupId(7), LogIndex(9)), (f.at as u64, (f.at + f.frame.len()) as u64), |_, _| None, &mut Vec::new()).unwrap();
+                assert!(wire.len() <= FEED_RECORD_MAX, "record at {at} is sent as {} bytes", wire.len());
+                let entries: Vec<(u32, (u64, u32))> = read.iter().map(|e| (u32::from_le_bytes(e.1[..].try_into().unwrap()), e.0[0])).collect();
+                records.push((head, entries));
             }
             at = f.at + f.frame.len();
         }
@@ -963,9 +942,12 @@ mod tests {
         let mut w = feeding(true);
         let a = w.add(&Blob(vec![1; FEED_RECORD_MAX]));
         let before = w.open_seg();
-        let cost = FRAME_HEADER + crate::feed::FEED_HEAD_BYTES + 8 + 12 + a.len as usize;
+        // What a reader is sent: the record's wire head, the entry's counts
+        // and lengths, and every byte it attaches.
+        let head = plinth_wire::RECORD_HEAD_BYTES;
+        let cost = head + 8 + 4 + a.len as usize;
         assert_eq!(w.feed(&[(a.offset, a.len)], b""), Err(FeedError::TooLarge { cost }));
-        assert_eq!(w.feed(&[], &vec![0; FEED_RECORD_MAX]), Err(FeedError::TooLarge { cost: FRAME_HEADER + crate::feed::FEED_HEAD_BYTES + 8 + FEED_RECORD_MAX }));
+        assert_eq!(w.feed(&[], &vec![0; FEED_RECORD_MAX]), Err(FeedError::TooLarge { cost: head + 8 + FEED_RECORD_MAX }));
         w.end_step(false);
         assert_eq!(w.open_seg(), before, "nothing written");
         // With the feed off, nothing is checked.
