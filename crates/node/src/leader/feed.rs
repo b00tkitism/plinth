@@ -33,7 +33,7 @@ use super::*;
 use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
 use plinth_core::limits::FEED_RECORD_MAX;
-use plinth_state::feed::{FeedCheck, FeedTail, Hole};
+use plinth_state::feed::{FeedCheck, FeedSource, FeedTail, Hole};
 use plinth_state::warm::segment_path;
 use plinth_state::FileRead;
 
@@ -69,32 +69,10 @@ pub(crate) struct FeedServe {
     watch_until: Option<Mono>,
 }
 
-/// Whose segments a part reads, and up to where.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Source {
-    /// The group that wrote the segments.
-    owner: GroupId,
-    /// For a group this one was restored from: the restore point, and the
-    /// group whose history goes on after it.
-    restore: Option<(LogIndex, GroupId)>,
-}
-
-impl Source {
-    fn below(&self) -> Option<LogIndex> {
-        self.restore.map(|(s, _)| LogIndex(s.0 + 1))
-    }
-
-    /// The reader's position once this source has nothing more: the start
-    /// of the next group of the history.
-    fn hop(&self, pos: FeedPos) -> Option<FeedPos> {
-        self.restore.map(|(_, next)| FeedPos { group: next, seg: LogIndex(0), offset: 0, last: pos.last })
-    }
-}
-
 struct FeedJob {
     part: PartOf,
     pos: FeedPos,
-    src: Source,
+    src: FeedSource,
     budget: usize,
     /// Bytes asked for.
     asked: u32,
@@ -143,7 +121,7 @@ struct Lookup {
     /// whose read failed.
     pos: FeedPos,
     ask: Ask,
-    src: Source,
+    src: FeedSource,
     /// Records read before the segment's end, sent with the answer.
     records: FeedRecords,
     at: Mono,
@@ -285,7 +263,7 @@ impl<E: NodeEngine> Leader<E> {
         self.stats.feed.tail_answers += 1;
         self.stats.feed.stops[stop_slot(stop)] += 1;
         self.feed_watch(sink.now);
-        let src = Source { owner: self.group, restore: None };
+        let src = FeedSource { owner: self.group, restore: None };
         let whole = next.offset >= end;
         let job = FeedJob { part, pos, src, budget, asked: 0, whole, scanned: None, cover: None, reread: false };
         self.feed_answer(job, records, next, stop, sink)
@@ -293,14 +271,8 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Where `group`'s segments come from for this leader: its own, or a
     /// group it was restored from. `None` if neither.
-    fn feed_source(&self, group: GroupId) -> Option<Source> {
-        if group == self.group {
-            return Some(Source { owner: group, restore: None });
-        }
-        let from = self.state.feed_history().restored();
-        let i = from.iter().position(|(g, _)| *g == group)?;
-        let next = from.get(i + 1).map_or(self.group, |(g, _)| *g);
-        Some(Source { owner: group, restore: Some((from[i].1, next)) })
+    fn feed_source(&self, group: GroupId) -> Option<FeedSource> {
+        self.state.feed_history().source_of(self.group, group)
     }
 
     fn feed_read(&mut self, job: FeedJob, round: Round, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
@@ -420,7 +392,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Ask the helper for the segment after `pos.seg` (the first at 0),
     /// or for the first at or after it (`Ask`).
-    fn feed_lookup(&mut self, part: PartOf, pos: FeedPos, src: Source, records: FeedRecords, ask: Ask, sink: &mut Sink<E>) {
+    fn feed_lookup(&mut self, part: PartOf, pos: FeedPos, src: FeedSource, records: FeedRecords, ask: Ask, sink: &mut Sink<E>) {
         let after = match ask {
             Ask::After => pos.seg,
             // A segment read is never of segment 0 (that is a lookup).
