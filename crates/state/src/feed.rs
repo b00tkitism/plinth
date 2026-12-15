@@ -417,8 +417,9 @@ pub fn next_frame(bytes: &[u8], at: usize) -> Option<Result<Frame<'_>, DecodeErr
 /// replicated and carried by snapshots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeedHistory {
-    /// The raft term of each run of applied batches: (first index, term),
-    /// in index order. Grows by one entry per new term.
+    /// The raft term of each run of applied entries (batches and empty
+    /// ones): (first index, term), in index order. Grows by one entry per
+    /// new term.
     terms: Vec<(LogIndex, u64)>,
     /// The groups this one was restored from, oldest first, each with the
     /// snapshot index it was restored at.

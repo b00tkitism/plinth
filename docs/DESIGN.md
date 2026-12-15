@@ -548,7 +548,7 @@ long as the segments are: on the leader's disk for `warm_window_ms`, then in
 S3 for good. There is no trim point to fall behind.
 
 **Feed history.** Each group keeps, as replicated state carried in its
-snapshots, the term of each run of applied batches (one entry per new term)
+snapshots, the term of each run of applied entries, empty ones too (one entry per new term)
 and the groups it was restored from, each with its restore point
 (`FeedHistory`). A reader's position names the `(index, term)` of the last
 record it read. The position is still in the group's history if the term
