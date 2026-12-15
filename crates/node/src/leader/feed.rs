@@ -11,6 +11,11 @@
 //!   restore point.
 //! - The next segment after a closed one, or a group's first, is named by
 //!   the helper (`FromEngine::NextSegment`).
+//! - A segment that fails to read is looked up the same way, as the first
+//!   at or after it: if the helper names a later one, a power loss took it
+//!   whole (it held nothing of the history) and the reader goes on there;
+//!   if it names the segment itself, the fault passes and the reader
+//!   retries later.
 //!
 //! A reader at the end of what this leader has written gets an empty
 //! answer at once, without a read: the end of the last landed write that
@@ -120,10 +125,22 @@ fn outside_reads(path: &str, outside: &[Outside]) -> (Vec<FileRead>, Option<u64>
     (outside.iter().map(|o| FileRead { path: path.to_string(), offset: o.offset, len: o.len, keep: false }).collect(), None)
 }
 
+/// What a lookup asks the helper about the position's segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// The segment after it: its end was read (or the start, at 0).
+    After,
+    /// The first segment at or after it: its read failed, and this says
+    /// whether it still exists.
+    From,
+}
+
 struct Lookup {
     part: PartOf,
-    /// The position whose segment ended (or the start, at segment 0).
+    /// The position whose segment ended (or the start, at segment 0), or
+    /// whose read failed.
     pos: FeedPos,
+    ask: Ask,
     src: Source,
     /// Records read before the segment's end, sent with the answer.
     records: Vec<FeedRecord>,
@@ -218,7 +235,7 @@ impl<E: NodeEngine> Leader<E> {
             return Some(PartOut::Busy);
         }
         if pos.seg == LogIndex(0) {
-            self.feed_lookup(part, pos, src, Vec::new(), sink);
+            self.feed_lookup(part, pos, src, Vec::new(), Ask::After, sink);
             return None;
         }
         let (asked, whole) = if src.owner == self.group {
@@ -314,7 +331,10 @@ impl<E: NodeEngine> Leader<E> {
             }
             Err(ReadFail::Io(why)) => {
                 warn!(self.log, "feed read failed"; "group" => self.group.0, "segment" => job.pos.seg.0, "error" => why);
-                return Some(PartOut::Busy);
+                // Gone for good, or a fault that passes: the helper's
+                // listing says which (`on_next_segment`).
+                self.feed_lookup(job.part, job.pos, job.src, Vec::new(), Ask::From, sink);
+                return None;
             }
         };
         if let Some(mut scanned) = job.scanned.take() {
@@ -401,7 +421,7 @@ impl<E: NodeEngine> Leader<E> {
         match stop {
             // Read on in the segment after this one.
             Stop::Trailer | Stop::Stale => {
-                self.feed_lookup(job.part, next, job.src, records, sink);
+                self.feed_lookup(job.part, next, job.src, records, Ask::After, sink);
                 None
             }
             Stop::Restore => match job.src.hop(next) {
@@ -414,16 +434,38 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Ask the helper for the segment after `pos.seg` (the first at 0).
-    fn feed_lookup(&mut self, part: PartOf, pos: FeedPos, src: Source, records: Vec<FeedRecord>, sink: &mut Sink<E>) {
-        let request = sink.next_segment(self.group, src.owner, pos.seg, src.below());
-        self.feed.lookups.insert(request, Lookup { part, pos, src, records, at: sink.now });
+    /// Ask the helper for the segment after `pos.seg` (the first at 0),
+    /// or for the first at or after it (`Ask`).
+    fn feed_lookup(&mut self, part: PartOf, pos: FeedPos, src: Source, records: Vec<FeedRecord>, ask: Ask, sink: &mut Sink<E>) {
+        let after = match ask {
+            Ask::After => pos.seg,
+            // A segment read is never of segment 0 (that is a lookup).
+            Ask::From => LogIndex(pos.seg.0 - 1),
+        };
+        let request = sink.next_segment(self.group, src.owner, after, src.below());
+        self.feed.lookups.insert(request, Lookup { part, pos, ask, src, records, at: sink.now });
     }
 
     /// `ToEngine::NextSegment`. True if the request was ours.
     pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, sink: &mut Sink<E>) -> bool {
         let Some(l) = self.feed.lookups.remove(&request) else { return false };
         let group = l.pos.group;
+        // The segment whose read failed still exists, or may: the fault
+        // (disk, S3, the listing) passes, so retry later. Else it is gone:
+        // read on in the next one, as after its end.
+        if l.ask == Ask::From {
+            let may_exist = match &result {
+                Ok(next) => *next == Some(l.pos.seg),
+                Err(why) => {
+                    warn!(self.log, "failed feed segment not listed"; "group" => self.group.0, "of" => l.src.owner.0, "error" => why);
+                    true
+                }
+            };
+            if may_exist {
+                sink.feed_done.push(PartDone { of: l.part, out: PartOut::Busy });
+                return true;
+            }
+        }
         // A name this history has not written yet (a stale local file a
         // lost window left), or not after the position: nothing yet.
         let unwritten = |seg: LogIndex| seg <= l.pos.seg || (l.src.owner == self.group && seg > self.state.applied());

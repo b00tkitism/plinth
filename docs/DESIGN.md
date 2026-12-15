@@ -579,6 +579,11 @@ from the position, through the same bounded disk reads as everything else
   (`FromEngine::NextSegment`): the lower of the local folder's and S3's
   first after it, since either may lack one (a segment another leader
   closed, one not uploaded yet);
+- a segment that fails to read is looked up the same way, as the first
+  at or after it. The segment itself, or a listing that fails: the fault
+  passes, and the ask is answered "retry later". A later one, or none:
+  the segment is gone for good (a power loss took it whole, so it held
+  nothing of the history), and the reader goes on as after its end;
 - a restored group serves its old group's segments only up to the restore
   point S: listing stops below S + 1, a record past S ends the old group,
   and the reader goes on at the start of the next group of the history;

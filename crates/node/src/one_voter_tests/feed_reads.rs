@@ -371,6 +371,9 @@ fn send_on_new(c: &mut Lone, i: usize, id: u64, request: Request) -> u64 {
     client
 }
 
+/// A segment read fails (EIO) while the helper still lists the segment
+/// (`NextSegment` from just before it): the fault passes, so "retry
+/// later", and the next ask reads it.
 #[test]
 fn a_segment_read_that_fails_is_answered_retry_later() {
     let (mut c, _) = lone_with_snapshot(&[key(42)]);
@@ -713,4 +716,170 @@ fn a_reader_waiting_at_the_end_is_answered_from_ram_and_slices_keep_nothing_with
     // No reader asks at the end any more: slices stop keeping their records.
     c.run_until(2 * plinth_core::feed::FEED_WAIT_MS_MAX as u64 + 1_000, |_, _| false);
     assert!(!keeps_tails(&c), "the readers left");
+}
+
+/// A lone voter in periodic sync whose group wrote key `k` 3 times, then
+/// once more after a snapshot closed every segment: the 4th write opened
+/// segment S, the only one it is in. A power loss then takes the sync
+/// window since the snapshot, so S is gone whole: neither the disk nor S3
+/// holds it, and the history goes on under a new term. Returns the world,
+/// the key, the feed's end before S and S's start (as the reader at that
+/// end is moved on to it, before the loss), and the record of the 4th
+/// write (read before the loss).
+fn lost_open_segment() -> (Lone, Key, FeedPos, FeedPos, FeedPos) {
+    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..restore_tune(cfg) };
+    let mut c = Lone::new(1, periodic);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    let written = c.status(0, G1).applied.0;
+    let open = |w: &World| w.nodes[0].leader_state(G1).and_then(|st| st.open_segment()).map(|o| o.index);
+    let mut closed = false;
+    for _ in 0..30 {
+        closed = c.newest_snapshot(G1).is_some_and(|s| s >= written) && open(&c.w).is_none();
+        if closed {
+            break;
+        }
+        c.run_until(1_000, |_, _| false);
+    }
+    assert!(closed, "no snapshot closing every segment: {}", c.w.describe());
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    // What the disk holds at the start of the lost window.
+    let (files, dirs) = (c.w.disks[0].files.clone(), c.w.disks[0].dirs.clone());
+    assert!(matches!(c.ask(0, 4, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
+    assert!(c.run_until(1_000, |w, _| open(w).is_some()), "no segment opened: {}", c.w.describe());
+    let start = one_chunk(c.ask(0, 5, read_feed(vec![at(end)], 0))).next;
+    assert!(start.seg > end.seg && start.offset == 0 && start.last == end.last, "not moved on to the new segment: {start:?}");
+    let fourth = one_chunk(c.ask(0, 6, read_feed(vec![at(start)], 0)));
+    let record = fourth.records.last().map(|x| x.after).expect("the 4th write's record");
+    assert_eq!(record.seg, start.seg);
+    // The power loss: the window's writes go, the machine boots again.
+    c.w.disks[0].files = files;
+    c.w.disks[0].dirs = dirs;
+    c.restart(0, periodic(EngineConfig { boot_id: 2, ..config(1) }));
+    c.wait_serving(0, G1, 5_000);
+    let path = plinth_state::warm::segment_path(G1, start.seg);
+    assert!(!c.w.disks[0].files.contains_key(&path), "S is gone from the disk");
+    assert!(!c.s3.contains_key(&format!("warm/{}/{:020}", G1.0, start.seg.0)), "S was never uploaded");
+    (c, k, end, start, record)
+}
+
+/// A reader at the start of a segment a power loss took whole, its last
+/// record before it (so its position holds): the segment cannot be read,
+/// locally or from S3, and no segment by that name follows it. It is
+/// answered at the end for now, not "retry later" for good, and once the
+/// group writes again it reads on to the same state as a reader from the
+/// group's start. A position further into that segment whose last record
+/// is still before it is answered the same way.
+#[test]
+fn a_reader_at_a_segment_a_power_loss_took_whole_goes_on_after_it() {
+    let (mut c, k, _, start, _) = lost_open_segment();
+    // Admin steps, which write no segment, apply the lost segment's index
+    // again: before that the position waits for it.
+    for epoch in 1..=start.seg.0 {
+        if c.status(0, G1).applied >= start.seg {
+            break;
+        }
+        let other = key(1_000 + epoch);
+        assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(other.vshard()), epoch: 1 }), Ok(()));
+    }
+    assert!(c.status(0, G1).applied >= start.seg);
+    let open = |w: &World| w.nodes[0].leader_state(G1).and_then(|st| st.open_segment()).map(|o| o.index);
+    assert_eq!(open(&c.w), None, "no segment written since");
+    let reply = c.ask(0, 10, read_feed(vec![at(start)], 0));
+    assert!(!retry_later(&reply), "the lost segment is refused for good: {reply:?}");
+    let chunk = one_chunk(reply);
+    assert_eq!((chunk.records.len(), chunk.next, chunk.at_end), (0, start, true), "nothing after it yet");
+    let inside = FeedPos { offset: 100, ..start };
+    let chunk = one_chunk(c.ask(0, 11, read_feed(vec![at(inside)], 0)));
+    assert_eq!((chunk.records.len(), chunk.next, chunk.at_end), (0, inside, true), "nothing of it was read");
+    assert!(matches!(c.ask(0, 12, send(k, 5)), KvReply::Done { .. }), "{}", c.w.describe());
+    assert!(c.run_until(1_000, |w, _| open(w).is_some()), "no segment opened: {}", c.w.describe());
+    let mut r = Reader::default();
+    let moved = one_chunk(c.ask(0, 13, read_feed(vec![at(start)], 0)));
+    assert!(moved.records.is_empty() && moved.next.seg > start.seg && moved.next.offset == 0 && moved.next.last == start.last, "moved on to the next segment: {moved:?}");
+    let to = follow(&mut c, 0, moved.next, &mut r);
+    let mut whole = Reader::default();
+    assert_eq!(follow(&mut c, 0, FeedPos::start(G1), &mut whole), to, "the same end");
+    assert_eq!(r.states.get(&k), whole.states.get(&k), "the same newest state");
+    assert!(r.states.get(&k).is_some_and(|s| s.value == 5), "{:?}", r.states);
+}
+
+/// Records of the lost segment were read: the reader's last record is in
+/// the lost window, so its position is rewound to its newest checkpoint
+/// still held (the feed's end before the segment).
+#[test]
+fn a_reader_that_read_records_of_a_lost_segment_is_rewound() {
+    let (mut c, _, end, _, record) = lost_open_segment();
+    let back = c.ask(0, 10, read_feed(vec![FeedFrom { pos: record, checkpoints: vec![end] }], 0));
+    assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: end }] });
+}
+
+/// A segment read fails (EIO) and the helper's listing of the segments
+/// from it fails too: whether the segment still exists is unknown, so the
+/// reader is answered "retry later" at its position, and reads it once the
+/// disk is good.
+#[test]
+fn a_failed_segment_read_whose_listing_fails_is_answered_retry_later() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    c.w.disks[0].bad_under = Some(format!("warm/{}/", G1.0));
+    let client = send_on_new(&mut c, 0, 1, read_feed(vec![at(p0)], 0));
+    // Run without the helper stand-ins: the lookup of the failed segment waits.
+    let h = c.helpers[0];
+    let mut request = None;
+    let asked = c.w.run_until(5_000, |w| {
+        let found = w.take_frames(h).iter().find_map(|f| match plinth_wire::from_bytes::<FromEngine>(f) {
+            Ok(FromEngine::NextSegment { request: id, group, after, .. }) if group == G1 && after.0 + 1 == p0.seg.0 => Some(id),
+            _ => None,
+        });
+        request = request.or(found);
+        request.is_some()
+    });
+    assert!(asked, "no lookup from the failed segment: {}", c.w.describe());
+    assert!(client_replies(&mut c.w, client).is_empty(), "waits for the lookup");
+    c.w.control(h, &ToEngine::NextSegment { request: request.unwrap_or(0), result: Err("listing failed".into()) });
+    let mut got = None;
+    let answered = c.w.run_until(1_000, |w| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().next().map(|(_, r)| r));
+        got.is_some()
+    });
+    assert!(answered, "not answered: {}", c.w.describe());
+    assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
+    c.w.disks[0].bad_under = None;
+    let again = one_chunk(c.ask(0, 2, read_feed(vec![at(p0)], 0)));
+    assert_eq!(again.records.first().map(|x| x.after), Some(r.afters[0]), "read once the disk is good");
+}
+
+/// A restored group serves its old group's segments up to the restore
+/// point S. A position there at a segment name the old group never wrote
+/// (below S + 1, after its last segment), whose last record is at or
+/// below S, fails to read from S3; the helper lists no segment from it
+/// below S + 1, so the reader goes on at the start of the restored group.
+#[test]
+fn a_missing_segment_of_the_old_group_goes_on_in_the_restored_group() {
+    let keys = [key(42)];
+    let (mut c, s) = lone_with_snapshot(&keys);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let missing = LogIndex(end.seg.0 + 1);
+    let prefix = format!("warm/{}/", G1.0);
+    let after_end = c.s3.keys().filter_map(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok()).filter(|x| *x > end.seg.0).count();
+    assert!(missing.0 <= s && after_end == 0, "{end:?} S {s}: no segment of G1 after the end's, and room below S");
+    c.w.frozen = Some(0);
+    store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    serve_restored(&mut c, 1, &keys);
+    let pos = FeedPos { seg: missing, offset: 0, ..end };
+    let reply = c.ask(1, 13, read_feed(vec![at(pos)], 0));
+    assert!(!retry_later(&reply), "refused for good: {reply:?}");
+    let chunk = one_chunk(reply);
+    assert_eq!(chunk.next, FeedPos { group: G3, seg: LogIndex(0), offset: 0, last: end.last }, "the restored group's start: {chunk:?}");
 }
