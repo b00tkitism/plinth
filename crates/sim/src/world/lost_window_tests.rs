@@ -477,3 +477,68 @@ fn a_segment_name_in_s3_is_never_another_historys_after_a_lost_window() {
     let conflicts: Vec<&String> = o.notes.iter().filter(|n| n.contains("exists with other contents")).collect();
     assert!(conflicts.is_empty(), "{conflicts:?}");
 }
+
+/// Periodic sync with a snapshot every 2 s. The reader read `again`'s
+/// record (synced); then, in a window two voters lose, the snapshot's
+/// closing slice closes the segment with its trailer alone (synced on its
+/// own) and a put opens the next segment. The reader passes the trailer
+/// to the next segment's start without a record, so its last record is
+/// still before the window, and both voters lose power right then. The
+/// new history writes into the earlier segment again (its replay ends
+/// before the close): `late`, put once after the loss, must reach the
+/// reader through that segment.
+#[test]
+fn a_reader_moved_to_a_segment_a_lost_window_opened_reads_what_the_new_history_writes_before_it() {
+    let mut s = Script::build(false, 8, true, 2_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    let [again, opener, late, filler] = dc1[..4] else { panic!("fewer than 4 DC1 keys: {dc1:?}") };
+    let put = |s: &mut Script, k: Key| assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    for _ in 0..10 {
+        put(&mut s, again);
+        s.run_ms(300);
+    }
+    // Read and synced; right after a snapshot, so the next one comes in the window.
+    let pos = |w: &KvWorld| w.feeds.first().and_then(|r| r.position(SRC)).map(|f| f.pos).expect("followed");
+    let snap = |w: &KvWorld| w.newest_snapshot(SRC);
+    let first = snap(&s.w);
+    assert!(s.until(5_000, |w| snap(w) > first), "no snapshot");
+    let records = |w: &KvWorld| w.feeds.first().map_or(0, |r| r.records_read());
+    let before = records(&s.w);
+    put(&mut s, again);
+    assert!(s.until(3_000, |w| records(w) > before), "the reader did not read the last put");
+    s.run_ms(50);
+    let read = pos(&s.w);
+    let read_records = records(&s.w);
+
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let voters = s.w.groups[&SRC].clone();
+    let away = *voters.iter().find(|i| **i != l).expect("a follower");
+    let pair: Vec<usize> = voters.iter().copied().filter(|i| *i != away).collect();
+    s.isolate(away);
+    s.hold = pair.iter().copied().collect();
+    // The snapshot's closing slice: nothing waits, so the trailer alone.
+    s.run_ms(2_500);
+    put(&mut s, opener);
+    let hopped = s.until(5_000, |w| pos(w).seg != read.seg);
+    let at = pos(&s.w);
+    let moved = hopped && at.offset == 0 && records(&s.w) == read_records;
+    assert!(moved, "precondition: no record-less move to the next segment: {read:?} -> {at:?}, records {read_records} -> {}", records(&s.w));
+    for i in &pair {
+        s.power_cut(*i);
+    }
+    s.release();
+    s.heal();
+    assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no leader after the power cut");
+    put(&mut s, late);
+    s.run_ms(3_000);
+    for _ in 0..5 {
+        put(&mut s, filler);
+        s.run_ms(500);
+    }
+    s.run_ms(5_000);
+    s.w.final_reads();
+    assert!(s.until(200_000, |w| w.finished), "the run did not finish");
+    let (_, violations) = s.w.feed_result();
+    assert!(violations.is_empty(), "{violations:?}");
+}

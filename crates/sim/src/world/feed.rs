@@ -120,6 +120,12 @@ impl<F> FeedReader<F> {
         self.groups.get(&group).map(|f| f.from.pos.last)
     }
 
+    /// Records read so far, of every group.
+    #[cfg(test)]
+    pub(crate) fn records_read(&self) -> u64 {
+        self.records
+    }
+
     /// The ranges a rewind reported lost in `group`.
     #[cfg(test)]
     pub(crate) fn lost_ranges(&self, group: GroupId) -> &[(LogIndex, LogIndex)] {
