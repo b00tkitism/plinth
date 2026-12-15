@@ -218,6 +218,13 @@ pub enum CoreAnswer<C> {
         /// Groups whose feed went back (`crate::feed::FeedRewound`).
         rewound: Vec<crate::feed::FeedRewound>,
     },
+    /// `FeedInfo`: per group led here, what a feed relay needs.
+    FeedInfo {
+        /// Groups led here.
+        infos: Vec<crate::feed::FeedInfo>,
+        /// Groups not led here, with a likely leader.
+        not_leader: Vec<(GroupId, Option<NodeId>)>,
+    },
 }
 
 /// A block build that finished (`EngineFiles::build`): where its head

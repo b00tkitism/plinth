@@ -880,6 +880,6 @@ again.
 
 **Fuzzing.** Every decoder that reads bytes from disk or the network has a
 cargo-fuzz target: log records and file names, client and peer framing, feed
-records and the `ReadFeed` answer,
+records and the `ReadFeed` and `FeedInfo` answers,
 admin frames, the S3 objects and etcd values the helper reads, and the
 config. Snapshot and warm segment decoders are fuzzed through an engine.

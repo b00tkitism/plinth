@@ -419,6 +419,29 @@ pub struct FeedHistory {
     from: Vec<(GroupId, LogIndex)>,
 }
 
+/// Where a history's positions in one group are read (`FeedHistory::source_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedSource {
+    /// The group that wrote the segments.
+    pub owner: GroupId,
+    /// For a group the history was restored from: the restore point, and
+    /// the group whose history goes on after it.
+    pub restore: Option<(LogIndex, GroupId)>,
+}
+
+impl FeedSource {
+    /// Segments named at or above this are not the history's.
+    pub fn below(&self) -> Option<LogIndex> {
+        self.restore.map(|(s, _)| LogIndex(s.0 + 1))
+    }
+
+    /// The reader's position once this source has nothing more: the start
+    /// of the next group of the history (`None` for the group's own).
+    pub fn hop(&self, pos: FeedPos) -> Option<FeedPos> {
+        self.restore.map(|(_, next)| FeedPos { group: next, seg: LogIndex(0), offset: 0, last: pos.last })
+    }
+}
+
 /// Whether a reader's position is still in the group's history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedCheck {
@@ -457,6 +480,34 @@ impl FeedHistory {
     /// The groups this one was restored from, oldest first.
     pub fn restored(&self) -> &[(GroupId, LogIndex)] {
         &self.from
+    }
+
+    /// The runs of terms: (first index, term), in index order.
+    pub fn terms(&self) -> &[(LogIndex, u64)] {
+        &self.terms
+    }
+
+    /// A history as a leader sent it (`plinth_core::feed::FeedInfo`).
+    /// Terms and their first indexes must grow, as `decode` checks.
+    pub fn from_parts(terms: Vec<(LogIndex, u64)>, from: Vec<(GroupId, LogIndex)>) -> Result<Self, DecodeError> {
+        if terms.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(DecodeError::Invalid("feed terms out of order"));
+        }
+        Ok(Self { terms, from })
+    }
+
+    /// Whose segments serve positions of `group` in group `me`'s history:
+    /// `me`'s own (no restore limit), or a group `me` was restored from,
+    /// with its restore point S (segments named above S, and records past
+    /// S, are not this history's) and the group whose history goes on
+    /// after it. `None` if the history does not hold `group`.
+    pub fn source_of(&self, me: GroupId, group: GroupId) -> Option<FeedSource> {
+        if group == me {
+            return Some(FeedSource { owner: me, restore: None });
+        }
+        let i = self.from.iter().position(|(g, _)| *g == group)?;
+        let next = self.from.get(i + 1).map_or(me, |(g, _)| *g);
+        Some(FeedSource { owner: group, restore: Some((self.from[i].1, next)) })
     }
 
     /// Whether `pos`, a position in group `me`'s feed (or in a group it
@@ -818,5 +869,21 @@ pub(crate) mod tests {
         let mut swapped = Vec::new();
         FeedHistory { terms: vec![(LogIndex(5), 1), (LogIndex(5), 2)], from: vec![] }.encode(&mut swapped);
         assert_eq!(FeedHistory::decode(&mut Dec::new(&swapped)), Err(DecodeError::Invalid("feed terms out of order")));
+    }
+
+    #[test]
+    fn a_history_from_its_parts_names_the_sources_of_each_group() {
+        let (g1, g2, g3) = (GroupId(1), GroupId(2), GroupId(3));
+        assert!(FeedHistory::from_parts(vec![(LogIndex(5), 1), (LogIndex(5), 2)], Vec::new()).is_err(), "first indexes must grow");
+        let h = FeedHistory::from_parts(vec![(LogIndex(1), 1), (LogIndex(9), 3)], vec![(g1, LogIndex(20)), (g2, LogIndex(40))]).unwrap();
+        assert_eq!((h.terms(), h.term_at(LogIndex(10))), (&[(LogIndex(1), 1), (LogIndex(9), 3)][..], Some(3)));
+        let own = h.source_of(g3, g3).unwrap();
+        assert_eq!((own.owner, own.below(), own.hop(FeedPos::start(g3))), (g3, None, None));
+        let old = h.source_of(g3, g1).unwrap();
+        let at = FeedPos { last: FeedMark { index: LogIndex(7), term: 1 }, ..FeedPos::start(g1) };
+        assert_eq!((old.owner, old.below()), (g1, Some(LogIndex(21))));
+        assert_eq!(old.hop(at), Some(FeedPos { group: g2, ..at }), "g1's history goes on in g2, the last mark kept");
+        assert_eq!(h.source_of(g3, g2).unwrap().restore, Some((LogIndex(40), g3)), "the newest goes on in the group itself");
+        assert_eq!(h.source_of(g3, GroupId(9)), None);
     }
 }

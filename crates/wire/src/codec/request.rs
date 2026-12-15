@@ -32,6 +32,10 @@ pub fn put_core_request(out: &mut Vec<u8>, req: CoreRequestRef<'_>) {
             wait_ms.encode(out);
             max_bytes.encode(out);
         }
+        CoreRequestRef::FeedInfo { groups } => {
+            put_tag(out, CoreRequest::FEED_INFO);
+            put_slice(out, groups);
+        }
     }
 }
 
@@ -44,6 +48,7 @@ pub fn get_core_request(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreReques
         CoreRequest::SUBSCRIBE => subscribe(r),
         CoreRequest::UNSUBSCRIBE => r.vec("Request.groups", SUBSCRIBE_GROUPS_MAX).map(|groups| CoreRequest::Unsubscribe { groups }),
         CoreRequest::READ_FEED => read_feed(r),
+        CoreRequest::FEED_INFO => r.vec("Request.groups", SUBSCRIBE_GROUPS_MAX).map(|groups| CoreRequest::FeedInfo { groups }),
         _ => return None,
     };
     Some(req)
@@ -77,6 +82,7 @@ mod tests {
             CoreRequest::Subscribe { groups: vec![GroupId(1), GroupId(2)], replace: true },
             CoreRequest::Unsubscribe { groups: vec![GroupId(4)] },
             CoreRequest::ReadFeed { from: vec![feed_from()], wait_ms: FEED_WAIT_MS_MAX, max_bytes: 9 },
+            CoreRequest::FeedInfo { groups: vec![GroupId(5), GroupId(6)] },
         ]
     }
 
@@ -86,6 +92,7 @@ mod tests {
             CoreRequest::Subscribe { groups, replace } => CoreRequestRef::Subscribe { groups, replace: *replace },
             CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
             CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },
+            CoreRequest::FeedInfo { groups } => CoreRequestRef::FeedInfo { groups },
         }
     }
 

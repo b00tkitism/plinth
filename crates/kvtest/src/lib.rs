@@ -308,6 +308,7 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
             CoreAnswer::Subscribed { not_leader } => KvReply::Subscribed { not_leader },
             CoreAnswer::Log { entries, next, trimmed } => KvReply::Log { entries, next, trimmed },
             CoreAnswer::Feed { chunks, not_leader, rewound } => KvReply::Feed { chunks, not_leader, rewound },
+            CoreAnswer::FeedInfo { infos, not_leader } => KvReply::FeedInfo { infos, not_leader },
         }
     }
 

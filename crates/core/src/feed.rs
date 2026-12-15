@@ -239,6 +239,32 @@ pub struct FeedRewound {
     pub to: FeedPos,
 }
 
+/// What a group's leader tells a feed relay (`CoreRequest::FeedInfo`), so
+/// the relay serves positions from S3 under the same rules as the leader:
+/// the group's history (`plinth_state::feed::FeedHistory`), how far it is
+/// applied, and below which segment name S3 holds every segment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedInfo {
+    /// The group.
+    pub group: GroupId,
+    /// The leader's raft term: a later info of another term replaces this.
+    pub term: u64,
+    /// The leader's applied index.
+    pub applied: LogIndex,
+    /// The newest snapshot of this leadership verified in the leader's
+    /// DC's S3 (0: none yet). A snapshot is uploaded only once every warm
+    /// segment at or below its index is verified, so S3 holds every
+    /// segment of the history named at or below it: a listing there
+    /// misses none.
+    pub stored: LogIndex,
+    /// The raft term of each run of applied batches: (first index, term),
+    /// in index order (`FeedHistory`).
+    pub terms: Vec<(LogIndex, u64)>,
+    /// The groups this one was restored from, oldest first, each with its
+    /// restore point.
+    pub restored: Vec<(GroupId, LogIndex)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

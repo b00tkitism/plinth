@@ -113,7 +113,7 @@ pub(crate) fn waits(pos: FeedPos) -> PartOut {
 
 /// Why a scan stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     /// The bytes ended (before the segment, if the window was cut).
     WindowEnd,
     /// The reply budget is spent.
@@ -138,7 +138,7 @@ pub(crate) enum Stop {
 
 /// What a scan found.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Scanned {
+pub struct Scanned {
     /// The records' wire bytes, back to back (`put_wire_record`).
     pub wire: Vec<u8>,
     /// Each record's range in `wire` and the position after it.
@@ -196,7 +196,7 @@ impl Scanned {
 /// always fits). `limit`: records past this index are not this history's
 /// (a restored group's old group); `held`: whether the history holds a
 /// record's `(index, term)`.
-pub(crate) fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Scanned {
+pub fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Scanned {
     let mut out = Scanned::new(pos);
     let start = pos.offset;
     let mut at = 0usize;

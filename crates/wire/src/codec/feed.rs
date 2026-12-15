@@ -3,7 +3,7 @@
 //! (`put_feed_answer`, `get_feed_answer`).
 
 use super::{put_bytes, put_len, put_slice, DecodeError, Reader, Wire};
-use plinth_core::feed::{FeedBytes, FeedChunk, FeedFrom, FeedItem, FeedMark, FeedPos, FeedRecord, FeedRecords, FeedRewound, FEED_CHECKPOINTS_MAX};
+use plinth_core::feed::{FeedBytes, FeedChunk, FeedFrom, FeedInfo, FeedItem, FeedMark, FeedPos, FeedRecord, FeedRecords, FeedRewound, FEED_CHECKPOINTS_MAX};
 use plinth_core::limits::{CLIENT_FRAME_MAX, SUBSCRIBE_GROUPS_MAX};
 use plinth_core::{GroupId, LogIndex, NodeId};
 
@@ -242,6 +242,46 @@ pub fn get_feed_answer(r: &mut Reader<'_>) -> Result<FeedAnswer, DecodeError> {
     ))
 }
 
+/// Most history entries (terms, restores) one `FeedInfo` carries: far
+/// above a group's elections and restores, and within a reply frame.
+pub const FEED_INFO_ENTRIES_MAX: usize = 1 << 18;
+
+impl Wire for FeedInfo {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group.encode(out);
+        self.term.encode(out);
+        self.applied.encode(out);
+        self.stored.encode(out);
+        put_slice(out, &self.terms);
+        put_slice(out, &self.restored);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(FeedInfo {
+            group: GroupId::decode(r)?,
+            term: r.u64()?,
+            applied: LogIndex::decode(r)?,
+            stored: LogIndex::decode(r)?,
+            terms: r.vec("FeedInfo.terms", FEED_INFO_ENTRIES_MAX)?,
+            restored: r.vec("FeedInfo.restored", FEED_INFO_ENTRIES_MAX)?,
+        })
+    }
+}
+
+/// The parts of a `CoreAnswer::FeedInfo`.
+pub type FeedInfoAnswer = (Vec<FeedInfo>, Vec<(GroupId, Option<NodeId>)>);
+
+/// Encode a `CoreAnswer::FeedInfo`'s fields (no tag: the engine's reply
+/// encoding puts its own first).
+pub fn put_feed_info_answer(out: &mut Vec<u8>, infos: &[FeedInfo], not_leader: &[(GroupId, Option<NodeId>)]) {
+    put_slice(out, infos);
+    put_slice(out, not_leader);
+}
+
+/// Decode a `CoreAnswer::FeedInfo`'s fields (`put_feed_info_answer`).
+pub fn get_feed_info_answer(r: &mut Reader<'_>) -> Result<FeedInfoAnswer, DecodeError> {
+    Ok((r.vec("FeedInfo.infos", SUBSCRIBE_GROUPS_MAX)?, r.vec("FeedInfo.not_leader", SUBSCRIBE_GROUPS_MAX)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +310,27 @@ mod tests {
         };
         let chunk = FeedChunk { group: GroupId(1), records: feed_records(&[record]), next: pos(1, 7), at_end: false };
         (vec![chunk], vec![(GroupId(2), Some(NodeId(4))), (GroupId(3), None)], vec![FeedRewound { group: GroupId(5), to: FeedPos::start(GroupId(5)) }])
+    }
+
+    #[test]
+    fn a_feed_info_answer_round_trips() {
+        let info = FeedInfo {
+            group: GroupId(2),
+            term: 7,
+            applied: LogIndex(90),
+            stored: LogIndex(60),
+            terms: vec![(LogIndex(1), 1), (LogIndex(40), 7)],
+            restored: vec![(GroupId(1), LogIndex(33))],
+        };
+        let not_leader = vec![(GroupId(3), Some(NodeId(1)))];
+        let mut out = Vec::new();
+        put_feed_info_answer(&mut out, std::slice::from_ref(&info), &not_leader);
+        let mut r = Reader::new(&out);
+        assert_eq!(get_feed_info_answer(&mut r), Ok((vec![info], not_leader)));
+        assert_eq!(r.remaining(), 0);
+        for cut in 0..out.len() {
+            assert!(get_feed_info_answer(&mut Reader::new(&out[..cut])).is_err(), "cut at {cut}");
+        }
     }
 
     #[test]
