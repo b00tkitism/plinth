@@ -864,6 +864,11 @@ pub async fn run<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
 
 #[cfg(test)]
 mod tests {
+    /// Group `n` of DC 1 (what `GroupId(n)` meant while group ids were u32).
+    const fn dc1(n: u64) -> GroupId {
+        GroupId((1 << GroupId::DC_SHIFT) | n)
+    }
+
     use super::*;
     use crate::cluster::fake::FakeCluster;
     use crate::coord::MemCoord;
@@ -881,9 +886,9 @@ mod tests {
         servers_of(&peers)
     }
 
-    fn status(g: u32, role: Role, term: u64, commit: u64) -> GroupStatus {
+    fn status(g: u64, role: Role, term: u64, commit: u64) -> GroupStatus {
         GroupStatus {
-            group: GroupId(g),
+            group: dc1(g),
             role,
             term,
             commit: LogIndex(commit),
@@ -925,11 +930,11 @@ mod tests {
 
     fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
         let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
-        Snapshot { servers: servers(n, hosts), groups: groups.into_iter().enumerate().map(|(i, g)| (GroupId(i as u32 + 1), g)).collect(), moving: BTreeSet::new() }
+        Snapshot { servers: servers(n, hosts), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new() }
     }
 
-    fn transfers(d: &[Decision]) -> Vec<(u32, u64)> {
-        d.iter().filter_map(|d| if let Decision::Transfer { group, to } = d { Some((group.0, to.0)) } else { None }).collect()
+    fn transfers(d: &[Decision]) -> Vec<(u64, u64)> {
+        d.iter().filter_map(|d| if let Decision::Transfer { group, to } = d { Some((group.number(), to.0)) } else { None }).collect()
     }
 
     #[test]
@@ -995,8 +1000,8 @@ mod tests {
         assert!(pairs.values().all(|n| *n <= 2), "{pairs:?}");
         // `pairs_of` counts the view's groups the same way.
         let mut view = ClusterView::default();
-        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(3), NodeId(1), NodeId(2)], learners: vec![], restored: None });
-        view.groups.insert(GroupId(2), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None });
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(3), NodeId(1), NodeId(2)], learners: vec![], restored: None });
+        view.groups.insert(dc1(2), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None });
         let p = pairs_of(&view);
         assert_eq!(p.get(&(NodeId(1), NodeId(2))), Some(&2));
         assert_eq!(p.get(&(NodeId(1), NodeId(3))), Some(&1));
@@ -1006,9 +1011,9 @@ mod tests {
     #[test]
     fn snapshot_reads_leaders_members_and_vshards() {
         let mut view = ClusterView::default();
-        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![], restored: None });
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![], restored: None });
         for v in 0..3u16 {
-            view.map.insert(VShardId(v), (GroupId(1), MapEpoch(1)));
+            view.map.insert(VShardId(v), (dc1(1), MapEpoch(1)));
         }
         for n in 1..=3 {
             view.peers.insert(NodeId(n), format!("h{n}:1"));
@@ -1026,8 +1031,8 @@ mod tests {
             (NodeId(2), vec![fresh]),
             (NodeId(3), vec![GroupStatus { loading: true, ..status(1, Role::Keeper, 4, 80) }]),
         ];
-        let s = snapshot(&view, &statuses, BTreeSet::from([GroupId(5)]));
-        let g = &s.groups[&GroupId(1)];
+        let s = snapshot(&view, &statuses, BTreeSet::from([dc1(5)]));
+        let g = &s.groups[&dc1(1)];
         assert_eq!(g.leader, Some(NodeId(2)), "highest term wins");
         assert_eq!((g.load, g.vshards), (7, 3));
         assert_eq!(g.hot, vec![(VShardId(2), 5)]);
@@ -1035,7 +1040,7 @@ mod tests {
         assert_eq!(g.members[&NodeId(3)], (LogIndex(80), true));
         assert_eq!(s.groups.len(), 1, "other DCs' groups are ignored");
         assert_eq!(s.servers.len(), 3);
-        assert!(s.moving.contains(&GroupId(5)));
+        assert!(s.moving.contains(&dc1(5)));
     }
 
     #[test]
@@ -1072,20 +1077,20 @@ mod tests {
         let mut s = snap(vec![g(1), g(1), g(1)], 3);
         assert_eq!(transfers(&p.round(&s, 100)), vec![(1, 2)], "one per round");
         // Group 1 again within the gap: no; group 2 is free.
-        s.groups.get_mut(&GroupId(1)).unwrap().leader = Some(NodeId(1));
+        s.groups.get_mut(&dc1(1)).unwrap().leader = Some(NodeId(1));
         assert_eq!(transfers(&p.round(&s, 150)), vec![(2, 2)]);
         // A group in a move is never touched; lagging or loading voters never lead.
         let mut p = Planner::new(cfg(), 0);
         let mut s = snap(vec![g(1), g(1), g(1)], 3);
-        s.moving.insert(GroupId(1));
-        for gr in [GroupId(2), GroupId(3)] {
+        s.moving.insert(dc1(1));
+        for gr in [dc1(2), dc1(3)] {
             let gv = s.groups.get_mut(&gr).unwrap();
             gv.members.insert(NodeId(2), (LogIndex(5_000 - 1_001), false));
             gv.members.insert(NodeId(3), (LogIndex(5_000), true));
         }
         assert!(transfers(&p.round(&s, 100)).is_empty(), "{:?}", s);
         // Exactly lag_max behind is still caught up.
-        s.groups.get_mut(&GroupId(2)).unwrap().members.insert(NodeId(2), (LogIndex(5_000 - 1_000), false));
+        s.groups.get_mut(&dc1(2)).unwrap().members.insert(NodeId(2), (LogIndex(5_000 - 1_000), false));
         assert_eq!(transfers(&p.round(&s, 200)), vec![(2, 2)]);
     }
 
@@ -1093,7 +1098,7 @@ mod tests {
     fn leaders_after(s: &Snapshot, d: &[Decision]) -> BTreeMap<NodeId, usize> {
         let mut leader: BTreeMap<GroupId, NodeId> = s.groups.iter().filter_map(|(id, g)| g.leader.map(|l| (*id, l))).collect();
         for (g, to) in transfers(d) {
-            leader.insert(GroupId(g), NodeId(to));
+            leader.insert(dc1(g), NodeId(to));
         }
         let mut per: BTreeMap<NodeId, usize> = s.servers.keys().map(|n| (*n, 0)).collect();
         for l in leader.values() {
@@ -1128,7 +1133,7 @@ mod tests {
         assert_eq!(transfers(&p.round(&s, 100)), vec![(1, 2), (3, 4)]);
         // Only the first transfer took effect.
         let mut half = s.clone();
-        half.groups.get_mut(&GroupId(1)).unwrap().leader = Some(NodeId(2));
+        half.groups.get_mut(&dc1(1)).unwrap().leader = Some(NodeId(2));
         // After the gap the second step is the best single transfer; handing
         // group 1 back (also lower than now) is not chosen.
         assert_eq!(transfers(&p.round(&half, 200)), vec![(3, 4)]);
@@ -1187,7 +1192,7 @@ mod tests {
         );
         let mut p = Planner::new(PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() }, 0);
         assert!(p.round(&s, 500).is_empty(), "takeover cooldown (hot round 1)");
-        assert_eq!(p.round(&s, 1_000), vec![Decision::Move { vshard: VShardId(7), from: GroupId(1), to: GroupId(3) }]);
+        assert_eq!(p.round(&s, 1_000), vec![Decision::Move { vshard: VShardId(7), from: dc1(1), to: dc1(3) }]);
         // The streak starts again after a move.
         assert!(p.round(&s, 2_000).is_empty(), "hot round 1 again");
         assert_eq!(p.round(&s, 2_100).len(), 1);
@@ -1199,7 +1204,7 @@ mod tests {
         // A recorded move blocks the source.
         let mut p = Planner::new(PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() }, 0);
         let mut busy = s.clone();
-        busy.moving.insert(GroupId(1));
+        busy.moving.insert(dc1(1));
         for t in [1_000, 1_100, 1_200] {
             assert!(p.round(&busy, t).is_empty());
         }
@@ -1240,7 +1245,7 @@ mod tests {
             3,
         );
         let mut p = Planner::new(c.clone(), 0);
-        let want = vec![Decision::Move { vshard: VShardId(1), from: GroupId(1), to: GroupId(3) }];
+        let want = vec![Decision::Move { vshard: VShardId(1), from: dc1(1), to: dc1(3) }];
         assert_eq!(p.round(&s, 1_000), want);
         assert_eq!(p.round(&s, 1_100), want, "no cooldown: again until it fits");
         // At the limit: nothing. Off: nothing. One vshard: cannot split.
@@ -1252,8 +1257,8 @@ mod tests {
         assert!(Planner::new(c.clone(), 0).round(&single, 1_000).is_empty());
         // A group in a move is neither source nor target.
         let mut busy = s.clone();
-        busy.moving.insert(GroupId(3));
-        assert_eq!(Planner::new(c, 0).round(&busy, 1_000), vec![Decision::Split { vshard: VShardId(1), from: GroupId(1) }]);
+        busy.moving.insert(dc1(3));
+        assert_eq!(Planner::new(c, 0).round(&busy, 1_000), vec![Decision::Split { vshard: VShardId(1), from: dc1(1) }]);
     }
 
     /// With no group that has room, the vshard goes to a new group.
@@ -1261,7 +1266,7 @@ mod tests {
     fn an_oversized_group_splits_when_no_group_has_room() {
         let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, ..cfg() };
         let s = snap(vec![sized(&[1, 2, 3], 1, &[], 2, 600), sized(&[1, 2, 3], 2, &[], 4, 500)], 3);
-        assert_eq!(Planner::new(c, 0).round(&s, 1_000), vec![Decision::Split { vshard: VShardId(0), from: GroupId(1) }]);
+        assert_eq!(Planner::new(c, 0).round(&s, 1_000), vec![Decision::Split { vshard: VShardId(0), from: dc1(1) }]);
     }
 
     /// B3 never moves a hot vshard into a group it would push past the
@@ -1270,14 +1275,14 @@ mod tests {
     fn hot_moves_respect_the_state_limit() {
         let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, hot_pct: 150, ..cfg() };
         let s = snap(vec![sized(&[1, 2, 3], 1, &[(7, 300)], 4, 400), sized(&[1, 2, 3], 2, &[], 4, 450)], 3);
-        let s = Snapshot { groups: s.groups.into_iter().map(|(id, g)| (id, GroupView { load: if id.0 == 1 { 900 } else { 10 }, ..g })).collect(), ..s };
+        let s = Snapshot { groups: s.groups.into_iter().map(|(id, g)| (id, GroupView { load: if id == dc1(1) { 900 } else { 10 }, ..g })).collect(), ..s };
         let mut p = Planner::new(c.clone(), 0);
         p.round(&s, 1_000);
         assert!(p.round(&s, 1_100).is_empty(), "450 + 100 > 512");
-        let roomy = Snapshot { groups: s.groups.iter().map(|(id, g)| (*id, GroupView { state_bytes: if id.0 == 2 { 0 } else { g.state_bytes }, ..g.clone() })).collect(), ..s.clone() };
+        let roomy = Snapshot { groups: s.groups.iter().map(|(id, g)| (*id, GroupView { state_bytes: if *id == dc1(2) { 0 } else { g.state_bytes }, ..g.clone() })).collect(), ..s.clone() };
         let mut p = Planner::new(c, 0);
         p.round(&roomy, 1_000);
-        assert_eq!(p.round(&roomy, 1_100), vec![Decision::Move { vshard: VShardId(7), from: GroupId(1), to: GroupId(2) }]);
+        assert_eq!(p.round(&roomy, 1_100), vec![Decision::Move { vshard: VShardId(7), from: dc1(1), to: dc1(2) }]);
     }
 
     #[test]
@@ -1286,7 +1291,7 @@ mod tests {
         let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 600), (8, 200)], 4), group(&[1, 2, 3], 2, 100, &[], 4), group(&[1, 2, 3], 3, 50, &[], 4)], 3);
         let mut p = Planner::new(c.clone(), 0);
         assert!(p.round(&s, 1_000).is_empty());
-        assert_eq!(p.round(&s, 1_100), vec![Decision::Dedicate { vshard: VShardId(7), from: GroupId(1) }]);
+        assert_eq!(p.round(&s, 1_100), vec![Decision::Dedicate { vshard: VShardId(7), from: dc1(1) }]);
         // Already alone in its group: nothing to do.
         let alone = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 900)], 1), group(&[1, 2, 3], 2, 10, &[], 4)], 3);
         let mut p = Planner::new(c, 0);
@@ -1304,22 +1309,22 @@ mod tests {
             view.peers.insert(NodeId(n), format!("h{n}:1"));
             view.helpers.insert(NodeId(n), format!("h{n}:2"));
         }
-        view.map.insert(VShardId(1), (GroupId(1), MapEpoch(1)));
-        view.map.insert(VShardId(2), (GroupId(1), MapEpoch(1)));
+        view.map.insert(VShardId(1), (dc1(1), MapEpoch(1)));
+        view.map.insert(VShardId(2), (dc1(1), MapEpoch(1)));
         view
     }
 
     fn fake() -> FakeCluster {
         let mut c = FakeCluster::default();
-        c.voters.insert(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
-        lock(&c.leader).insert(GroupId(1), NodeId(1));
+        c.voters.insert(dc1(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(1), NodeId(1));
         c
     }
 
     /// The map holding these `(vshard, group, epoch)` entries.
-    async fn put_map<C: Cluster>(m: &Mover<C, MemCoord>, entries: &[(u16, u32, u64)]) {
+    async fn put_map<C: Cluster>(m: &Mover<C, MemCoord>, entries: &[(u16, u64, u64)]) {
         for (v, g, e) in entries {
-            m.map.put(&m.keys.map_key(VShardId(*v)), &map_value(GroupId(*g), MapEpoch(*e))).await.unwrap();
+            m.map.put(&m.keys.map_key(VShardId(*v)), &map_value(dc1(*g), MapEpoch(*e))).await.unwrap();
         }
     }
 
@@ -1327,17 +1332,17 @@ mod tests {
     async fn dedicate_creates_a_group_then_moves() {
         let mut c = fake();
         // The new group 2 elects node 2 (the fake needs to know its voters).
-        c.voters.insert(GroupId(2), vec![NodeId(4), NodeId(1), NodeId(2)]);
-        lock(&c.leader).insert(GroupId(2), NodeId(2));
+        c.voters.insert(dc1(2), vec![NodeId(4), NodeId(1), NodeId(2)]);
+        lock(&c.leader).insert(dc1(2), NodeId(2));
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(1, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(dedicate(&m, &view, VShardId(1), Voters::THREE, deadline).await, Ok(GroupId(2)));
-        let rec = m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap().unwrap();
+        assert_eq!(dedicate(&m, &view, VShardId(1), Voters::THREE, deadline).await, Ok(dc1(2)));
+        let rec = m.map.get(&m.keys.group_key(dc1(2))).await.unwrap().unwrap();
         let members = parse_group_value(&rec).unwrap();
         assert!(members.voters.contains(&NodeId(4)), "the emptiest engine: {members:?}");
-        assert_eq!(m.read_table().await.unwrap().get(&VShardId(1)).copied(), Some((GroupId(2), MapEpoch(2))));
+        assert_eq!(m.read_table().await.unwrap().get(&VShardId(1)).copied(), Some((dc1(2), MapEpoch(2))));
         let creates = m.cluster.steps().iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).count();
         assert_eq!(creates, 3);
         // A vshard alone in its group, or unassigned: refused.
@@ -1351,80 +1356,80 @@ mod tests {
     #[tokio::test]
     async fn a_split_moves_the_vshard_to_a_new_group() {
         let mut c = fake();
-        c.voters.insert(GroupId(2), vec![NodeId(4), NodeId(1), NodeId(2)]);
-        lock(&c.leader).insert(GroupId(2), NodeId(2));
+        c.voters.insert(dc1(2), vec![NodeId(4), NodeId(1), NodeId(2)]);
+        lock(&c.leader).insert(dc1(2), NodeId(2));
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
         let (_tx, rx) = watch::channel(Arc::new(view.clone()));
         let d = Driver::new(m, rx, NodeId(7), cfg());
-        let r = d.execute(&Decision::Split { vshard: VShardId(1), from: GroupId(1) }, &view).await;
-        assert_eq!(r, Ok("moved to group 2".to_string()));
-        assert_eq!(d.mover.read_table().await.unwrap().get(&VShardId(1)).copied(), Some((GroupId(2), MapEpoch(2))));
+        let r = d.execute(&Decision::Split { vshard: VShardId(1), from: dc1(1) }, &view).await;
+        assert_eq!(r, Ok(format!("moved to group {}", dc1(2).0)));
+        assert_eq!(d.mover.read_table().await.unwrap().get(&VShardId(1)).copied(), Some((dc1(2), MapEpoch(2))));
     }
 
     #[tokio::test]
     async fn dedicate_reuses_an_empty_group() {
         let mut c = fake();
-        c.voters.insert(GroupId(5), vec![NodeId(2), NodeId(3), NodeId(4)]);
-        lock(&c.leader).insert(GroupId(5), NodeId(3));
+        c.voters.insert(dc1(5), vec![NodeId(2), NodeId(3), NodeId(4)]);
+        lock(&c.leader).insert(dc1(5), NodeId(3));
         let view = view_for(&c);
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(2, 1, 1)]).await;
-        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, Instant::now() + Duration::from_secs(1)).await, Ok(GroupId(5)));
-        assert_eq!(m.map.get(&m.keys.group_key(GroupId(6))).await.unwrap(), None, "no new group");
+        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, Instant::now() + Duration::from_secs(1)).await, Ok(dc1(5)));
+        assert_eq!(m.map.get(&m.keys.group_key(dc1(6))).await.unwrap(), None, "no new group");
     }
 
     #[tokio::test]
     async fn change_members_raft_first_then_etcd_and_says_when_they_differ() {
         let mut c = fake();
-        c.voters.insert(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        c.voters.insert(dc1(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
         let members = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None };
         m.map.set_down(true);
-        let e = change_members(&m, GroupId(1), &members, deadline).await.unwrap_err();
+        let e = change_members(&m, dc1(1), &members, deadline).await.unwrap_err();
         assert!(e.starts_with("ALARM") && e.contains("run the same change again"), "{e}");
-        let change = Admin::ChangeMembers { group: GroupId(1), voters: members.voters.clone(), learners: vec![] };
-        assert_eq!(m.cluster.steps(), vec![Admin::JoinGroup { group: GroupId(1) }, change.clone()], "only node 4 joins");
+        let change = Admin::ChangeMembers { group: dc1(1), voters: members.voters.clone(), learners: vec![] };
+        assert_eq!(m.cluster.steps(), vec![Admin::JoinGroup { group: dc1(1) }, change.clone()], "only node 4 joins");
         // Run again: done, and etcd follows.
         m.map.set_down(false);
-        change_members(&m, GroupId(1), &members, deadline).await.unwrap();
-        assert_eq!(m.map.get(&m.keys.group_key(GroupId(1))).await.unwrap(), Some(group_value(&members)));
+        change_members(&m, dc1(1), &members, deadline).await.unwrap();
+        assert_eq!(m.map.get(&m.keys.group_key(dc1(1))).await.unwrap(), Some(group_value(&members)));
     }
 
     #[tokio::test]
     async fn dedicate_skips_an_empty_group_that_cannot_start() {
         // An empty group left with a dead voter must not block B5.
         let mut c = fake();
-        c.voters.insert(GroupId(5), vec![NodeId(2), NodeId(3), NodeId(9)]);
-        c.voters.insert(GroupId(6), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        c.voters.insert(dc1(5), vec![NodeId(2), NodeId(3), NodeId(9)]);
+        c.voters.insert(dc1(6), vec![NodeId(1), NodeId(2), NodeId(3)]);
         let view = view_for(&c);
         // The new group 7 (the fake finds its leader among these).
-        c.voters.insert(GroupId(7), vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
-        lock(&c.leader).insert(GroupId(7), NodeId(1));
+        c.voters.insert(dc1(7), vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+        lock(&c.leader).insert(dc1(7), NodeId(1));
         // Group 5's node 9 has no helper; group 6's start is refused.
-        lock(&c.refuse).push(Admin::CreateGroup { group: GroupId(6), voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] });
+        lock(&c.refuse).push(Admin::CreateGroup { group: dc1(6), voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] });
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_millis(300);
-        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, deadline).await, Ok(GroupId(7)), "a new group");
+        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, deadline).await, Ok(dc1(7)), "a new group");
         let steps = m.cluster.steps();
-        assert!(!steps.iter().any(|a| matches!(a, Admin::CreateGroup { group: GroupId(5), .. })), "group 5 never tried");
+        assert!(!steps.iter().any(|a| matches!(a, Admin::CreateGroup { group, .. } if *group == dc1(5))), "group 5 never tried");
     }
 
     #[tokio::test]
     async fn create_groups_places_evenly_and_refuses_taken_ids() {
         let mut c = fake();
         for g in 2..=3 {
-            c.voters.insert(GroupId(g), vec![]);
+            c.voters.insert(dc1(g), vec![]);
         }
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(create_groups(&m, &view, 2, Voters::THREE, deadline).await, Ok(vec![GroupId(2), GroupId(3)]));
-        let g2 = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap().unwrap()).unwrap();
-        let g3 = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(3))).await.unwrap().unwrap()).unwrap();
+        assert_eq!(create_groups(&m, &view, 2, Voters::THREE, deadline).await, Ok(vec![dc1(2), dc1(3)]));
+        let g2 = parse_group_value(&m.map.get(&m.keys.group_key(dc1(2))).await.unwrap().unwrap()).unwrap();
+        let g3 = parse_group_value(&m.map.get(&m.keys.group_key(dc1(3))).await.unwrap().unwrap()).unwrap();
         assert_eq!(g2.voters[0], NodeId(4), "engine 4 had no voter");
         assert_ne!(g2.voters, g3.voters, "slots counted between groups");
         // Ids recorded meanwhile are refused, not overwritten.
@@ -1446,7 +1451,7 @@ mod tests {
         assert_eq!(create_groups(&m, &view, 2, Voters::ONE, deadline).await, Ok(vec![dc2(1), dc2(2)]));
         view.groups.insert(dc2(7), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         assert_eq!(create_groups(&m, &view, 1, Voters::ONE, deadline).await, Ok(vec![dc2(8)]));
-        for foreign in [GroupId(3), GroupId::in_dc(DcId(3), 1).unwrap()] {
+        for foreign in [dc1(3), GroupId::in_dc(DcId(3), 1).unwrap()] {
             let mut bad = view.clone();
             bad.groups.insert(foreign, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
             let e = create_groups(&m, &bad, 1, Voters::ONE, deadline).await.unwrap_err();
@@ -1463,17 +1468,17 @@ mod tests {
     #[tokio::test]
     async fn one_voter_groups_place_one_voter_each_evenly() {
         let mut view = ClusterView::default();
-        view.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         for n in 1..=2 {
             view.peers.insert(NodeId(n), format!("devbox:{n}"));
             view.helpers.insert(NodeId(n), format!("devbox:{}", 100 + n));
         }
         let m = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(create_groups(&m, &view, 3, Voters::ONE, deadline).await, Ok(vec![GroupId(2), GroupId(3), GroupId(4)]));
+        assert_eq!(create_groups(&m, &view, 3, Voters::ONE, deadline).await, Ok(vec![dc1(2), dc1(3), dc1(4)]));
         let mut per_engine: BTreeMap<NodeId, usize> = BTreeMap::from([(NodeId(1), 1)]);
         for g in 2..=4 {
-            let members = parse_group_value(&m.map.get(&m.keys.group_key(GroupId(g))).await.unwrap().unwrap()).unwrap();
+            let members = parse_group_value(&m.map.get(&m.keys.group_key(dc1(g))).await.unwrap().unwrap()).unwrap();
             assert_eq!(members.voters.len(), 1, "group {g}: {members:?}");
             assert!(members.learners.is_empty());
             *per_engine.entry(members.voters[0]).or_insert(0) += 1;
@@ -1492,12 +1497,12 @@ mod tests {
         let three = view_for(&fake());
         let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let e = create_groups(&m, &three, 1, Voters::ONE, deadline).await.unwrap_err();
-        assert!(e.contains("group 1 has 3 voters but [planner] voters = 1"), "{e}");
+        assert!(e.contains(&format!("group {} has 3 voters but [planner] voters = 1", dc1(1).0)), "{e}");
         let mut one = three.clone();
-        one.groups.insert(GroupId(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        one.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         let e = create_groups(&m, &one, 1, Voters::THREE, deadline).await.unwrap_err();
-        assert!(e.contains("group 1 has 1 voters but [planner] voters = 3"), "{e}");
-        assert_eq!(m.map.get(&m.keys.group_key(GroupId(2))).await.unwrap(), None, "no group recorded");
+        assert!(e.contains(&format!("group {} has 1 voters but [planner] voters = 3", dc1(1).0)), "{e}");
+        assert_eq!(m.map.get(&m.keys.group_key(dc1(2))).await.unwrap(), None, "no group recorded");
         assert!(m.cluster.steps().is_empty(), "no group started");
     }
 
@@ -1505,8 +1510,8 @@ mod tests {
     async fn driver_takes_the_lock_and_transfers() {
         let mut c = fake();
         for g in 2..=3 {
-            c.voters.insert(GroupId(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
-            lock(&c.leader).insert(GroupId(g), NodeId(1));
+            c.voters.insert(dc1(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(dc1(g), NodeId(1));
         }
         // Node 1 leads all three groups.
         for n in 1..=3 {
@@ -1523,7 +1528,7 @@ mod tests {
         let log = d.round(1_000).await.unwrap();
         assert_eq!(log.len(), 2, "{log:?}");
         let steps = d.mover.cluster.steps();
-        assert!(steps.contains(&Admin::TransferLeader { group: GroupId(1), to: NodeId(2) }), "{steps:?}");
+        assert!(steps.contains(&Admin::TransferLeader { group: dc1(1), to: NodeId(2) }), "{steps:?}");
         assert_eq!(d.mover.map.get(d.mover.keys.planner_lock()).await.unwrap(), Some(format!("7 {}", 1_000 + cfg().lock_ttl_ms)));
         // Another planner waits while the lock is held.
         let other = Mover { cluster: fake(), map: d.mover.map, keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
@@ -1538,8 +1543,8 @@ mod tests {
     async fn a_round_stops_when_the_lock_is_not_renewed() {
         let mut c = fake();
         for g in 2..=3 {
-            c.voters.insert(GroupId(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
-            lock(&c.leader).insert(GroupId(g), NodeId(1));
+            c.voters.insert(dc1(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(dc1(g), NodeId(1));
         }
         for n in 1..=3 {
             let role = if n == 1 { Role::Leader } else { Role::Keeper };

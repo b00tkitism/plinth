@@ -406,7 +406,7 @@ mod tests {
         for bad in ["/plinth/map/42", "/plinth/map/16384", "/plinth/map/+0042", "/plinth/map/000042", "/plinth/groups/00001", "/plinth/map/"] {
             assert_eq!(keys().parse_map_key(bad), None, "{bad}");
         }
-        let entry = (GroupId(u32::MAX), MapEpoch(u64::MAX));
+        let entry = (GroupId(u64::MAX), MapEpoch(u64::MAX));
         assert_eq!(parse_map_value(&map_value(entry.0, entry.1)), Some(entry));
         assert_eq!(map_value(GroupId(3), MapEpoch(9)), "3:9");
         for bad in ["3:0", "03:9", "3:09", "3:9:1", "3", ":9", "x:9", "3:-1", "", " 3:9"] {

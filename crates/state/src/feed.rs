@@ -573,7 +573,7 @@ impl FeedHistory {
         }
         put_len(out, self.from.len());
         for &(g, at) in &self.from {
-            put_u32(out, g.0);
+            put_u64(out, g.0);
             put_u64(out, at.0);
         }
     }
@@ -589,10 +589,10 @@ impl FeedHistory {
             }
             terms.push(t);
         }
-        let n = d.len("feed restores", 12)?;
+        let n = d.len("feed restores", 16)?;
         let mut from = Vec::with_capacity(n);
         for _ in 0..n {
-            from.push((GroupId(d.u32()?), LogIndex(d.u64()?)));
+            from.push((GroupId(d.u64()?), LogIndex(d.u64()?)));
         }
         Ok(Self { terms, from })
     }
@@ -880,7 +880,7 @@ pub(crate) mod tests {
 
     use plinth_core::feed::FeedMark;
 
-    fn at(group: u32, index: u64, term: u64) -> FeedPos {
+    fn at(group: u64, index: u64, term: u64) -> FeedPos {
         FeedPos { group: GroupId(group), seg: LogIndex(1), offset: 9, last: FeedMark { index: LogIndex(index), term } }
     }
 

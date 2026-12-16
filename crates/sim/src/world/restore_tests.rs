@@ -18,7 +18,7 @@ use plinth_core::feed::{FeedFrom, FeedMark, FeedPos};
 use plinth_core::LogIndex;
 use plinth_kvtest::{KvReply, KvRequest};
 
-const G: GroupId = GroupId(1);
+const G: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
 /// G's engine.
 const OLD: usize = 0;
 /// The engine G is restored on.

@@ -747,7 +747,7 @@ fn an_ask_no_leader_answers_is_answered_retry_once_stuck() {
 fn asks_to_a_node_hold_at_most_its_limit_of_groups() {
     use plinth_core::limits::SUBSCRIBE_GROUPS_MAX;
     let n = SUBSCRIBE_GROUPS_MAX + 10;
-    let groups: Vec<GroupId> = (1..=n as u32).map(GroupId).collect();
+    let groups: Vec<GroupId> = (1..=n as u64).map(GroupId).collect();
     let mut r = Relay::new(Config::default());
     r.handle(In::Groups(groups.iter().map(|g| GroupView { group: *g, voters: vec![N1], restored_as: None }).collect()), 0, &mut Vec::new());
     let mut out = Vec::new();

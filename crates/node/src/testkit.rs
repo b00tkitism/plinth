@@ -224,7 +224,7 @@ pub struct World<E: NodeEngine> {
     pub held: Vec<(usize, Input)>,
     /// Log syncs issued, as (node, step, group, the step was a node-wide
     /// timer); a syncfs is group 0. A step is one `handle` call.
-    pub log_syncs: Vec<(usize, u64, u32, bool)>,
+    pub log_syncs: Vec<(usize, u64, u64, bool)>,
     pub steps: u64,
 }
 

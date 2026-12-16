@@ -1170,7 +1170,7 @@ mod tests {
         s.marks().ram
     }
 
-    fn file(group: u32, gen: u64) -> FileId {
+    fn file(group: u64, gen: u64) -> FileId {
         FileId { group: GroupId(group), gen: LogIndex(gen), crc: 0, len: 1_000 }
     }
 

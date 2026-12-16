@@ -100,7 +100,7 @@ mod tests {
         for id in [9, 3, 5, 1] {
             b.insert(GroupId(id), id * 10);
         }
-        let ids: Vec<u32> = a.keys().map(|g| g.0).collect();
+        let ids: Vec<u64> = a.keys().map(|g| g.0).collect();
         assert_eq!(ids, vec![1, 3, 5, 9]);
         assert_eq!(a.iter().collect::<Vec<_>>(), b.iter().collect::<Vec<_>>());
         assert_eq!(a.values().copied().collect::<Vec<_>>(), vec![10, 30, 50, 90]);

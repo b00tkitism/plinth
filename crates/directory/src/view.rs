@@ -169,7 +169,7 @@ mod tests {
 
     static K: LazyLock<EtcdKeys> = LazyLock::new(EtcdKeys::default);
 
-    fn put_entry(v: &mut ClusterView, vshard: u16, g: u32, e: u64) -> bool {
+    fn put_entry(v: &mut ClusterView, vshard: u16, g: u64, e: u64) -> bool {
         v.apply(&K, &K.map_key(VShardId(vshard)), Some(&keys::map_value(GroupId(g), MapEpoch(e))))
     }
 

@@ -60,7 +60,7 @@ const REC_EXP_VSHARD: u8 = 11;
 const REC_EXP_DELTA: u8 = 12;
 const EXP_MAGIC: &[u8; 4] = b"MSEX";
 // Version 12: the engines' unit encodings it was last raised for.
-const EXP_VERSION: u8 = 12;
+const EXP_VERSION: u8 = 13;
 
 fn done0() -> CoreReply {
     Ok(())
@@ -154,7 +154,7 @@ impl<U: Unit> Staged<U> {
                 if get_unit(&mut d)? != self.unit {
                     return Err(DecodeError::Invalid("export of another unit"));
                 }
-                self.from = GroupId(d.u32()?);
+                self.from = GroupId(d.u64()?);
                 let _source_index = get_index(&mut d)?;
                 self.header = true;
             }
@@ -680,7 +680,7 @@ impl<E: ShellEngine> State<E> {
         payload.extend_from_slice(EXP_MAGIC);
         put_u8(&mut payload, EXP_VERSION);
         put_unit(&mut payload, unit);
-        put_u32(&mut payload, self.sh.group.0);
+        put_u64(&mut payload, self.sh.group.0);
         put_index(&mut payload, self.sh.applied);
         put_record(&mut head, &payload);
         let keys: VecDeque<BKey> = match unit {
@@ -716,7 +716,7 @@ impl<E: ShellEngine> State<E> {
         payload.extend_from_slice(EXP_MAGIC);
         put_u8(&mut payload, EXP_VERSION);
         put_unit(&mut payload, MoveUnit::VShard(v));
-        put_u32(&mut payload, self.sh.group.0);
+        put_u64(&mut payload, self.sh.group.0);
         put_index(&mut payload, self.sh.applied);
         put_record(&mut head, &payload);
         if let Some(base) = delta {
@@ -868,7 +868,7 @@ mod tests {
         header.extend_from_slice(EXP_MAGIC);
         put_u8(&mut header, EXP_VERSION);
         put_unit(&mut header, MoveUnit::Key(key));
-        put_u32(&mut header, 3);
+        put_u64(&mut header, 3);
         put_index(&mut header, LogIndex(8));
         put_record(&mut out, &header);
         put_record(&mut out, &key_record(bkey(key), Some(unit)));

@@ -25,7 +25,7 @@ pub use codec::{
 pub use frame::{frame_into, FrameError, FrameReader};
 
 /// Current format version.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// Encode with the version byte into a new buffer. Hot paths use
 /// [`encode_into`] with a buffer they reuse.

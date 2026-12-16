@@ -43,7 +43,7 @@ use crate::{btree_entry_bytes, hash_entry_bytes};
 pub(crate) type Dst = (DcId, GroupId);
 
 /// The tally slot of held entries whose group is not known yet.
-pub(crate) const UNKNOWN_GROUP: GroupId = GroupId(u32::MAX);
+pub(crate) const UNKNOWN_GROUP: GroupId = GroupId(0);
 
 /// A run of outbox entries moved to a warm segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +212,7 @@ impl OutboxTally {
 }
 
 /// Smallest encoded `SpillRef`.
-const SPILL_REF_MIN: usize = 8 + 8 + 24;
+const SPILL_REF_MIN: usize = 8 + 8 + 28;
 
 /// One outbox entry in RAM, with the key whose command made it (`None`:
 /// not known: the entry came back through a bounce from disk).
@@ -686,7 +686,7 @@ impl<I> Streams<I> {
         put_len(out, self.held.len());
         for (k, h) in &self.held {
             put_held_key(out, *k);
-            put_option(out, &h.from, |o, g| put_u32(o, g.0));
+            put_option(out, &h.from, |o, g| put_u64(o, g.0));
             put_len(out, h.bounced.len());
             for e in &h.bounced {
                 put_held_entry::<C>(out, e);
@@ -707,7 +707,7 @@ impl<I> Streams<I> {
         for ((dc, v), (g, seq)) in pending {
             put_u16(out, dc.0);
             put_u16(out, v.0);
-            put_u32(out, g.0);
+            put_u64(out, g.0);
             put_u64(out, seq.0);
         }
         put_len(out, self.marks.len());
@@ -744,16 +744,16 @@ impl<I> Streams<I> {
         let n = d.len("held", 14)?;
         for _ in 0..n {
             let k = get_held_key(d)?;
-            let from = d.option(|d| Ok(GroupId(d.u32()?)))?;
+            let from = d.option(|d| Ok(GroupId(d.u64()?)))?;
             let bounced = d.vec("held bounced", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
             let later = d.vec("held later", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
             s.held.insert(k, Held { from, bounced, later, wait });
         }
-        let n = d.len("pending", 16)?;
+        let n = d.len("pending", 20)?;
         for _ in 0..n {
             let key = (DcId(d.u16()?), VShardId(d.u16()?));
-            s.pending.insert(key, (GroupId(d.u32()?), StreamSeq(d.u64()?)));
+            s.pending.insert(key, (GroupId(d.u64()?), StreamSeq(d.u64()?)));
         }
         let n = d.len("marks", 7)?;
         for _ in 0..n {
@@ -791,7 +791,7 @@ fn get_held_key(d: &mut Dec<'_>) -> Result<HeldKey, DecodeError> {
 fn put_held_entry<C: ItemCodec>(out: &mut Vec<u8>, e: &HeldEntry<C::Item>) {
     put_option(out, &e.src, |o, k| put_key(o, *k));
     put_key_at(out, e.to);
-    put_option(out, &e.group, |o, g| put_u32(o, g.0));
+    put_option(out, &e.group, |o, g| put_u64(o, g.0));
     C::put(&e.item, out);
 }
 
@@ -799,7 +799,7 @@ fn get_held_entry<C: ItemCodec>(d: &mut Dec<'_>) -> Result<HeldEntry<C::Item>, D
     Ok(HeldEntry {
         src: d.option(get_key)?,
         to: get_key_at(d)?,
-        group: d.option(|d| Ok(GroupId(d.u32()?)))?,
+        group: d.option(|d| Ok(GroupId(d.u64()?)))?,
         item: C::get(d)?,
     })
 }
@@ -877,7 +877,7 @@ pub fn entry<I>(seq: u64, item: I) -> StreamEntry<I> {
 
 /// One held entry for key 9 in DC 2 (test samples).
 #[cfg(any(test, feature = "testkit"))]
-pub fn held<I>(src: Option<u64>, group: Option<u32>, item: I) -> HeldEntry<I> {
+pub fn held<I>(src: Option<u64>, group: Option<u64>, item: I) -> HeldEntry<I> {
     HeldEntry { src: src.map(|id| Key::new(0, id)), to: KeyAt { key: Key::new(0, 9), dc: DcId(2) }, group: group.map(GroupId), item }
 }
 
@@ -887,9 +887,9 @@ pub fn held<I>(src: Option<u64>, group: Option<u32>, item: I) -> HeldEntry<I> {
 #[cfg(any(test, feature = "testkit"))]
 pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     const ME: Dst = (DcId(1), GroupId(1));
-    let key = |dst: u32| stream_key(ME, DcId(2), GroupId(dst));
+    let key = |dst: u64| stream_key(ME, DcId(2), GroupId(dst));
     let receipt = |seq: u64| entry(seq, item.clone());
-    let held_entry = |src: Option<u64>, group: Option<u32>| held(src, group, item.clone());
+    let held_entry = |src: Option<u64>, group: Option<u64>| held(src, group, item.clone());
     let mut s = Streams::<I>::default();
     let e = OutEntry { src: Some(Key::new(0, 1)), entry: receipt(1) };
     s.out.insert(key(2), OutStream { last: StreamSeq(1), applied: StreamSeq(0), spilled: VecDeque::new(), entries: vec![e].into(), epochs: Vec::new() });
@@ -919,7 +919,7 @@ mod tests {
 
     const ME: Dst = (DcId(1), GroupId(1));
 
-    fn key(dst: u32) -> StreamKey {
+    fn key(dst: u64) -> StreamKey {
         stream_key(ME, DcId(2), GroupId(dst))
     }
 
@@ -927,7 +927,7 @@ mod tests {
         entry(seq, Note(1))
     }
 
-    fn held_entry(src: Option<u64>, group: Option<u32>) -> HeldEntry<Note> {
+    fn held_entry(src: Option<u64>, group: Option<u64>) -> HeldEntry<Note> {
         held(src, group, Note(1))
     }
 
@@ -991,7 +991,7 @@ mod tests {
         // One stream per destination group however many vshards and
         // keys the entries were for; a thousand groups stay a thousand.
         let mut s = Streams::<Note>::default();
-        for g in 1..=1000u32 {
+        for g in 1..=1000u64 {
             let seq = StreamSeq(u64::from(g) * 1000);
             s.out.insert(key(g), OutStream { last: seq, applied: seq, ..Default::default() });
             let inbound = StreamKey { src_dc: DcId(2), src_group: GroupId(g), dst_dc: DcId(1), dst_group: GroupId(1) };
@@ -999,14 +999,14 @@ mod tests {
         }
         let mut out = Vec::new();
         s.encode::<Notes>(ME, &mut out);
-        // Per group: an out stream (12 + 28) and an in stream (12 + 24).
-        assert!(out.len() <= 1000 * 76 + 64, "{} bytes", out.len());
+        // Per group: an out stream (20 + 28) and an in stream (20 + 24).
+        assert!(out.len() <= 1000 * 92 + 64, "{} bytes", out.len());
         assert!(s.fixed_ram() < 1000 * 512);
     }
 
     #[test]
     fn encoding_follows_key_order_not_insertion_order() {
-        let build = |order: Vec<u32>| {
+        let build = |order: Vec<u64>| {
             let mut s = Streams::<Note>::default();
             for g in order {
                 let seq = StreamSeq(u64::from(g));
@@ -1137,7 +1137,7 @@ mod tests {
         t.sub_disk(a, 9);
         t.sub_disk(b, 1);
         assert_eq!(t.disk(a), 0);
-        let r = |g: u32, seg: u64| SpillRef {
+        let r = |g: u64, seg: u64| SpillRef {
             first: StreamSeq(1),
             last: StreamSeq(1),
             at: WarmRef { group: GroupId(g), seg: LogIndex(seg), offset: 0, len: 1 },

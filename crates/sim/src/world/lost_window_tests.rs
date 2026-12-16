@@ -17,9 +17,9 @@ use plinth_core::feed::FeedPos;
 use plinth_core::{LogIndex, StreamKey};
 use plinth_kvtest::{KvReply, KvRequest, INITIAL_BALANCE};
 
-const SRC: GroupId = GroupId(1);
+const SRC: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
 /// DC 2's first group.
-const DST: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
+const DST: GroupId = GroupId((2 << GroupId::DC_SHIFT) | 1);
 const STREAM: StreamKey = StreamKey { src_dc: DcId(1), src_group: SRC, dst_dc: DcId(2), dst_group: DST };
 
 /// An rng of zeros: `power_loss` keeps no unsynced write and no unsynced
@@ -397,7 +397,7 @@ fn feed_loses_the_window(sync_on_commit: bool, snapshot_ms: u64, window_ms: u64)
         // The window starts just after a snapshot: its records are read
         // from slices before the next close, which waits for a syncfs
         // the window holds back (and every append after it with it).
-        let snaps = |w: &KvWorld| w.s3.keys().filter(|k| k.starts_with("1/1/snap/")).count();
+        let snaps = |w: &KvWorld| w.s3.keys().filter(|k| k.starts_with(&format!("1/{}/snap/", SRC.0))).count();
         let n = snaps(&s.w);
         put(&mut s, again);
         assert!(s.until(10_000, |w| snaps(w) > n), "no snapshot");
@@ -772,7 +772,7 @@ fn a_segment_file_longer_than_its_close_is_rewritten_after_one_stop() {
     put(&mut s, dc1[0]);
     // Just after a snapshot, a slice opens a segment and a syncfs makes
     // it durable; the window's slices go to it before the next close.
-    let snaps = |w: &KvWorld| w.s3.keys().filter(|k| k.starts_with("1/1/snap/")).count();
+    let snaps = |w: &KvWorld| w.s3.keys().filter(|k| k.starts_with(&format!("1/{}/snap/", SRC.0))).count();
     let n = snaps(&s.w);
     assert!(s.until(10_000, |w| snaps(w) > n), "no snapshot");
     put(&mut s, dc1[1]);

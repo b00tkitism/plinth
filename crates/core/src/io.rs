@@ -17,7 +17,7 @@ pub struct Token {
     /// Owning subsystem.
     pub tag: u16,
     /// Group, or 0.
-    pub group: u32,
+    pub group: u64,
     /// Unique sequence.
     pub seq: u64,
 }

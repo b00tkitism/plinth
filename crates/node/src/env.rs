@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn a_held_answer_goes_out_once_a_quorum_holds_its_entry() {
         let g = GroupId(3);
-        let step = |n: u32| Admin::DropGroup { group: GroupId(n), to: GroupId(0) };
+        let step = |n: u64| Admin::DropGroup { group: GroupId(n), to: GroupId(0) };
         let mut m = SyncFsMarks::default();
         let mut h = HeldAnswers::default();
         let mut out = Vec::new();

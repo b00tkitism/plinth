@@ -568,7 +568,7 @@ impl<E: NodeEngine> Node<E> {
             if dropped.contains(name.as_str()) || name.ends_with(DROPPED) {
                 continue;
             }
-            let Ok(id) = name.parse::<u32>() else {
+            let Ok(id) = name.parse::<u64>() else {
                 warn!(self.log, "ignoring unexpected entry in log/"; "name" => name);
                 continue;
             };
@@ -2072,16 +2072,16 @@ mod tests {
     }
 
     #[test]
-    fn a_dc_id_group_ids_cannot_hold_exits_at_start() {
-        for dc in [0, 256] {
-            let mut bad = config(1);
-            bad.dc = DcId(dc);
-            let why = config_error(&bad).expect("refused");
-            assert!(why.contains(&format!("DC id {dc} is out of range")), "{why}");
+    fn dc_id_zero_exits_at_start() {
+        let mut bad = config(1);
+        bad.dc = DcId(0);
+        let why = config_error(&bad).expect("refused");
+        assert!(why.contains("DC id 0 is out of range"), "{why}");
+        for dc in [DcId(256), DcId::MAX] {
+            let mut ok = config(1);
+            ok.dc = dc;
+            assert_eq!(config_error(&ok), None, "{dc:?}");
         }
-        let mut top = config(1);
-        top.dc = DcId::MAX;
-        assert_eq!(config_error(&top), None);
     }
 
     #[test]

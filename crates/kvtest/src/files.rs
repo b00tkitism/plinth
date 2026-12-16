@@ -81,7 +81,7 @@ pub(crate) fn verify_side(file: &mut dyn Read) -> io::Result<(LogIndex, LogTime)
     if d.u8().map_err(|_| bad("side header"))? != REC_SIDE_HEADER {
         return Err(bad("side part without its header"));
     }
-    let (_group, index, time) = (d.u32(), d.u64(), d.u64());
+    let (_group, index, time) = (d.u64(), d.u64(), d.u64());
     let (index, time) = (LogIndex(index.map_err(|_| bad("side header"))?), LogTime(time.map_err(|_| bad("side header"))?));
     let mut body = 0u64;
     loop {

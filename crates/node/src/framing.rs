@@ -15,8 +15,8 @@ const LEN_BYTES: usize = 4;
 /// The wire tag of `PeerMsg::Raft` (a test checks it against the codec).
 const RAFT_TAG: u8 = 1;
 /// Bytes of a raft frame before the message: frame length, version, tag,
-/// group id (u32) and message length.
-const RAFT_HEAD: usize = LEN_BYTES + 1 + 1 + 4 + LEN_BYTES;
+/// group id (u64) and message length.
+const RAFT_HEAD: usize = LEN_BYTES + 1 + 1 + 8 + LEN_BYTES;
 
 /// Write `len` as the u32 at `at` (lengths are bounded by the frame limits,
 /// far below 4 GiB; a saturated value makes the reader reject the frame).

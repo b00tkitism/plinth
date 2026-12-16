@@ -1052,7 +1052,7 @@ mod tests {
 
     const C: ConnId = ConnId(9);
 
-    fn from(g: u32) -> FeedFrom {
+    fn from(g: u64) -> FeedFrom {
         FeedFrom { pos: FeedPos::start(GroupId(g)), checkpoints: Vec::new() }
     }
 
@@ -1075,7 +1075,7 @@ mod tests {
         feed_records(std::slice::from_ref(r)).wire_len()
     }
 
-    fn chunk(g: u32, records: Vec<FeedRecord>) -> PartOut {
+    fn chunk(g: u64, records: Vec<FeedRecord>) -> PartOut {
         let start = FeedPos::start(GroupId(g));
         let next = records.last().map_or(start, |r| r.after);
         PartOut::Chunk(FeedChunk { group: GroupId(g), at_end: records.is_empty(), records: feed_records(&records), next })
@@ -1277,14 +1277,14 @@ mod tests {
         let tiny = FeedItem { bytes: vec![], attached: vec![vec![1]] };
         let rec = |i: u64| FeedRecord { items: vec![tiny.clone(); 1_000], ..record(i, 0) };
         let records: Vec<FeedRecord> = (1..=(FEED_REPLY_MAX / record_size(&rec(1)) + 2) as u64).map(rec).collect();
-        let groups = SUBSCRIBE_GROUPS_MAX as u32;
+        let groups = SUBSCRIBE_GROUPS_MAX as u64;
         let many: Vec<FeedFrom> = (1..=groups).map(from).collect();
         let mut a = FeedAsks::default();
         a.begin(c(1), &many, many.iter().map(|f| Some(f.pos.group)).collect(), 0, FEED_REPLY_MAX as u32, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
         let mut reply = answer(a.part_done(done(ask, 0, chunk(1, records)), Mono(0)));
         for g in 2..=groups {
-            reply = reply.or(answer(a.part_done(done(ask, g - 1, waits(FeedPos::start(GroupId(g)))), Mono(0))));
+            reply = reply.or(answer(a.part_done(done(ask, (g - 1) as u32, waits(FeedPos::start(GroupId(g)))), Mono(0))));
         }
         let Some((_, FeedReply::Feed { chunks, not_leader, rewound })) = reply else { panic!("{reply:?}") };
         assert!(!chunks[0].records.is_empty() && !chunks[0].at_end, "cut to the budget");

@@ -340,15 +340,15 @@ mod tests {
     #[test]
     fn too_many_groups_are_refused_and_change_nothing() {
         let mut s = Subs::default();
-        let all: Vec<GroupId> = (0..SUBSCRIBE_GROUPS_MAX as u32).map(GroupId).collect();
+        let all: Vec<GroupId> = (0..SUBSCRIBE_GROUPS_MAX as u64).map(GroupId).collect();
         assert!(s.subscribe(C1, &all, false, |_| Ok(())).is_ok());
-        assert!(matches!(s.subscribe(C1, &[GroupId(u32::MAX)], false, |_| Ok(())), Err(CoreError::Invalid(_))));
-        assert!(!s.wants(GroupId(u32::MAX)));
+        assert!(matches!(s.subscribe(C1, &[GroupId(u64::MAX)], false, |_| Ok(())), Err(CoreError::Invalid(_))));
+        assert!(!s.wants(GroupId(u64::MAX)));
         // Groups already held count once; a replace starts from none.
         assert!(s.subscribe(C1, &all[..1], false, |_| Ok(())).is_ok());
-        assert!(s.subscribe(C1, &[GroupId(u32::MAX)], true, |_| Ok(())).is_ok());
-        assert!(s.wants(GroupId(u32::MAX)) && !s.wants(GroupId(0)));
-        let over: Vec<GroupId> = (0..=SUBSCRIBE_GROUPS_MAX as u32).map(GroupId).collect();
+        assert!(s.subscribe(C1, &[GroupId(u64::MAX)], true, |_| Ok(())).is_ok());
+        assert!(s.wants(GroupId(u64::MAX)) && !s.wants(GroupId(0)));
+        let over: Vec<GroupId> = (0..=SUBSCRIBE_GROUPS_MAX as u64).map(GroupId).collect();
         assert!(matches!(s.subscribe(C2, &over, true, |_| Ok(())), Err(CoreError::Invalid(_))));
         assert!(matches!(s.unsubscribe(C2, &over), Err(CoreError::Invalid(_))));
     }

@@ -277,7 +277,7 @@ mod tests {
     }
 
     /// Write `v`'s entry `(g, e)` into the map as a test setup.
-    async fn put_entry(m: &Mover<FakeCluster, MemCoord>, v: VShardId, g: u32, e: u64) {
+    async fn put_entry(m: &Mover<FakeCluster, MemCoord>, v: VShardId, g: u64, e: u64) {
         m.map.put(&m.keys.map_key(v), &map_value(GroupId(g), MapEpoch(e))).await.unwrap();
     }
 
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(r, vec![(U, Ok(Outcome::Aborted(MapEpoch(6))))]);
     }
 
-    async fn crashed_at(m: &Mover<FakeCluster, MemCoord>, (g, e): (u32, u64)) {
+    async fn crashed_at(m: &Mover<FakeCluster, MemCoord>, (g, e): (u64, u64)) {
         put_entry(m, V, g, e).await;
         m.map.put(&m.keys.move_key(U), "from=1;to=2;epoch=5").await.unwrap();
     }

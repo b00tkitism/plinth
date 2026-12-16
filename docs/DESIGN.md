@@ -47,14 +47,14 @@ A key's vshard is a splitmix64 finaliser over `(kind, id)`, modulo 16,384. The
 function is frozen: every stored key was placed by it. Adding capacity means
 creating groups and moving whole vshards to them, so nothing is ever re-split.
 
-**Group ids hold their DC.** A group id is 32 bits: the top 8 are the DC id
-minus 1, the low 24 the group's number in its DC, from 1 (`GroupId::in_dc`).
-DC ids are 1 to 255, and each DC has 16,777,215 group ids; ids 0 and
-`u32::MAX` are in no DC's range. Every DC gives out ids from its own range
+**Group ids hold their DC.** A group id is 64 bits: the top 16 are the DC id,
+the low 48 the group's number in its DC, from 1 (`GroupId::in_dc`). DC ids
+are 1 to 65,535, and each DC has 2^48 - 1 group ids; id 0 is no group and in
+no DC's range. Every DC gives out ids from its own range
 only (new groups after the highest in its etcd, and restore claims the
 same way), so no two DCs ever pick the same id, and nothing is checked
-across DCs. Engines, helpers and the admin tool refuse a DC id outside 1 to
-255 at start; the planner, the admin tool and restores refuse to give out
+across DCs. Engines, helpers and the admin tool refuse DC id 0 at start;
+the planner, the admin tool and restores refuse to give out
 an id while this DC's etcd holds a group outside its range, and the helper
 never passes such a group to its engine (see [The helper](#the-helper)).
 Engines keep groups in maps, so sparse ids cost nothing.

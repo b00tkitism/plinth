@@ -290,10 +290,15 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
+    /// Group `n` of DC 1 (what `GroupId(n)` meant while group ids were u32).
+    const fn dc1(n: u64) -> GroupId {
+        GroupId((1 << GroupId::DC_SHIFT) | n)
+    }
+
     use super::*;
     use tokio::net::TcpListener;
 
-    fn view(epoch: u64, group: u32, node: u64) -> ClusterView {
+    fn view(epoch: u64, group: u64, node: u64) -> ClusterView {
         let mut v = ClusterView::default();
         v.map.insert(VShardId(1), (GroupId(group), MapEpoch(epoch)));
         v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![], restored: None });
@@ -302,10 +307,10 @@ mod tests {
     }
 
     /// DC 2's group 9.
-    const G9: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 9);
+    const G9: GroupId = GroupId((2 << GroupId::DC_SHIFT) | 9);
 
     fn views(epoch: u64) -> Views {
-        [(DcId(1), Arc::new(view(epoch, 2, 1))), (DcId(2), Arc::new(view(1, G9.0, 5)))].into()
+        [(DcId(1), Arc::new(view(epoch, dc1(2).0, 1))), (DcId(2), Arc::new(view(1, G9.0, 5)))].into()
     }
 
     #[test]
@@ -317,7 +322,7 @@ mod tests {
         assert!(first.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![NodeId(5)] }));
         assert!(s.diff(&views(1)).is_empty());
         let next = s.diff(&views(2));
-        assert_eq!(next, vec![ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(VShardId(1), GroupId(2), MapEpoch(2))] }]);
+        assert_eq!(next, vec![ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(VShardId(1), dc1(2), MapEpoch(2))] }]);
         let mut v = views(2);
         let mut d2 = view(1, G9.0, 5);
         d2.peers.insert(NodeId(5), "moved:2".into());
@@ -333,16 +338,16 @@ mod tests {
     /// map; its uploads stop at the link, other messages pass.
     #[test]
     fn a_restored_group_is_dropped_before_the_map_and_uploads_nothing() {
-        let mut v = view(1, 2, 1);
-        v.groups.insert(GroupId(3), plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(GroupId(2)) });
+        let mut v = view(1, dc1(2).0, 1);
+        v.groups.insert(dc1(3), plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(2)) });
         let views: Views = [(DcId(1), Arc::new(v))].into();
         let mut s = Sent::default();
         let first = s.diff(&views);
-        assert_eq!(first.first(), Some(&ToEngine::Admin(Admin::DropGroup { group: GroupId(3), to: GroupId(2) })), "{first:?}");
+        assert_eq!(first.first(), Some(&ToEngine::Admin(Admin::DropGroup { group: dc1(3), to: dc1(2) })), "{first:?}");
         assert!(matches!(first.get(1), Some(ToEngine::Map { .. })));
         assert!(s.diff(&views).is_empty(), "dropped once");
         assert_eq!(Sent::default().diff(&views).first(), first.first(), "again on a new connection");
-        let upload = |group| FromEngine::Upload { group: GroupId(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
+        let upload = |group| FromEngine::Upload { group: dc1(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
         assert!(!passed_on(&upload(3), &views));
         assert!(passed_on(&upload(2), &views));
         assert!(passed_on(&FromEngine::Hello { node: NodeId(1) }, &views));
@@ -355,14 +360,14 @@ mod tests {
         // DC 1 key went to DC 2's nodes. Group 2 is DC 1's: DC 2's is not
         // sent, nor is any id of DC 2's range in DC 1's view.
         let mut s = Sent::default();
-        let mut d1 = view(1, 2, 1);
+        let mut d1 = view(1, dc1(2).0, 1);
         d1.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
-        let v: Views = [(DcId(1), Arc::new(d1)), (DcId(2), Arc::new(view(1, 2, 5)))].into();
+        let v: Views = [(DcId(1), Arc::new(d1)), (DcId(2), Arc::new(view(1, dc1(2).0, 5)))].into();
         let first = s.diff(&v);
         let members: Vec<_> = first.iter().filter(|m| matches!(m, ToEngine::Members { .. })).collect();
-        assert_eq!(members, vec![&ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![NodeId(1)] }]);
+        assert_eq!(members, vec![&ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![NodeId(1)] }]);
         assert!(s.diff(&v).is_empty(), "alarmed once, no flip-flop between the DCs");
-        assert_eq!(s.refused, BTreeSet::from([(DcId(1), G9), (DcId(2), GroupId(2))]));
+        assert_eq!(s.refused, BTreeSet::from([(DcId(1), G9), (DcId(2), dc1(2))]));
     }
 
     #[test]
@@ -370,20 +375,20 @@ mod tests {
         // A changed entry goes alone; a removed entry resends the
         // whole map; removed groups and peers are dropped.
         let mut s = Sent::default();
-        let mut one = view(1, 2, 1);
+        let mut one = view(1, dc1(2).0, 1);
         for v in 2..100 {
-            one.map.insert(VShardId(v), (GroupId(2), MapEpoch(1)));
+            one.map.insert(VShardId(v), (dc1(2), MapEpoch(1)));
         }
         s.diff(&[(DcId(1), Arc::new(one.clone()))].into());
         let mut moved = one.clone();
-        moved.map.insert(VShardId(50), (GroupId(3), MapEpoch(2)));
-        moved.map.insert(VShardId(200), (GroupId(3), MapEpoch(1)));
+        moved.map.insert(VShardId(50), (dc1(3), MapEpoch(2)));
+        moved.map.insert(VShardId(200), (dc1(3), MapEpoch(1)));
         assert_eq!(
             s.diff(&[(DcId(1), Arc::new(moved.clone()))].into()),
             vec![ToEngine::MapChanges {
                 dc: DcId(1),
                 epoch: MapEpoch(2),
-                entries: vec![(VShardId(50), GroupId(3), MapEpoch(2)), (VShardId(200), GroupId(3), MapEpoch(1))]
+                entries: vec![(VShardId(50), dc1(3), MapEpoch(2)), (VShardId(200), dc1(3), MapEpoch(1))]
             }]
         );
         let mut less = moved.clone();
@@ -396,22 +401,22 @@ mod tests {
         gone.peers.clear();
         assert_eq!(
             s.diff(&[(DcId(1), Arc::new(gone.clone()))].into()),
-            vec![ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![] }, ToEngine::PeerGone { node: NodeId(1) }]
+            vec![ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![] }, ToEngine::PeerGone { node: NodeId(1) }]
         );
         assert!(s.diff(&[(DcId(1), Arc::new(gone))].into()).is_empty(), "removed once");
         // They come back: sent again.
         let back = s.diff(&[(DcId(1), Arc::new(less))].into());
-        assert!(back.contains(&ToEngine::Members { dc: DcId(1), group: GroupId(2), voters: vec![NodeId(1)] }));
+        assert!(back.contains(&ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![NodeId(1)] }));
         assert!(back.contains(&ToEngine::PeerAddr { node: NodeId(1), addr: "n1:1".into() }));
     }
 
     #[tokio::test]
     async fn merged_views_follow_each_dc() {
-        let (tx1, rx1) = watch::channel(Arc::new(view(1, 2, 1)));
+        let (tx1, rx1) = watch::channel(Arc::new(view(1, dc1(2).0, 1)));
         let (_tx2, rx2) = watch::channel(Arc::new(view(1, G9.0, 5)));
         let mut all = merge_views(vec![(DcId(1), rx1), (DcId(2), rx2)]);
         assert_eq!(all.borrow().len(), 2);
-        tx1.send_replace(Arc::new(view(3, 2, 1)));
+        tx1.send_replace(Arc::new(view(3, dc1(2).0, 1)));
         all.changed().await.unwrap();
         assert_eq!(all.borrow_and_update()[&DcId(1)].epoch(), MapEpoch(3));
     }
@@ -472,14 +477,14 @@ mod tests {
         assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineUp)));
         let early = tokio::time::timeout(Duration::from_millis(200), engine_read(&mut s, &mut frames)).await;
         assert!(early.is_err(), "sent before the view was loaded: {early:?}");
-        let mut one = view(1, 2, 1);
+        let mut one = view(1, dc1(2).0, 1);
         one.helpers.insert(NodeId(7), "h7:1".into());
         view_tx.send_replace(Arc::new([(DcId(1), Arc::new(one.clone()))].into()));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Members { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::PeerAddr { .. }));
 
-        let two: Views = [(DcId(1), Arc::new(ClusterView { map: view(2, 2, 1).map, ..one }))].into();
+        let two: Views = [(DcId(1), Arc::new(ClusterView { map: view(2, dc1(2).0, 1).map, ..one }))].into();
         view_tx.send_replace(Arc::new(two));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::MapChanges { epoch: MapEpoch(2), .. }));
 

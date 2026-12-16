@@ -53,7 +53,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 16;
+const SNAP_VERSION: u8 = 17;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -132,7 +132,7 @@ fn header_record(kind: u8, group: GroupId, since: LogIndex, index: LogIndex) -> 
     out.extend_from_slice(SNAP_MAGIC);
     put_u8(&mut out, SNAP_VERSION);
     put_u8(&mut out, kind);
-    put_u32(&mut out, group.0);
+    put_u64(&mut out, group.0);
     put_index(&mut out, since);
     put_index(&mut out, index);
     out
@@ -145,7 +145,7 @@ fn base_header_record(h: Header) -> Vec<u8> {
         None => header_record(KIND_BASE, h.group, LogIndex(0), h.index),
         Some(from) => {
             let mut out = header_record(KIND_RESTORED, h.group, LogIndex(0), h.index);
-            put_u32(&mut out, from.0);
+            put_u64(&mut out, from.0);
             out
         }
     }
@@ -189,9 +189,9 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
     if kind != KIND_DELTA && kind != KIND_BASE && kind != KIND_RESTORED {
         return Err(DecodeError::BadTag { what: "snapshot kind", tag: kind });
     }
-    let mut h = Header { group: GroupId(d.u32()?), since: get_index(d)?, index: get_index(d)?, from: None };
+    let mut h = Header { group: GroupId(d.u64()?), since: get_index(d)?, index: get_index(d)?, from: None };
     if kind == KIND_RESTORED {
-        h.from = Some(GroupId(d.u32()?));
+        h.from = Some(GroupId(d.u64()?));
         if h.since != LogIndex(0) {
             return Err(DecodeError::Invalid("a restored base must hold every key"));
         }

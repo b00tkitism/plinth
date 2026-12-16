@@ -1280,7 +1280,7 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Err("not frozen".into()))));
     }
 
-    fn group_status(group: u32, role: Role, applied: u64, first_index: u64) -> GroupStatus {
+    fn group_status(group: u64, role: Role, applied: u64, first_index: u64) -> GroupStatus {
         GroupStatus {
             group: GroupId(group),
             role,
@@ -1474,7 +1474,7 @@ mod tests {
 
     const LIMITS: BlockLimits = BlockLimits { head_max: 4096, page_max: 1024, pts_since: plinth_core::LogTime(1), rid_since: plinth_core::LogTime(2), act_since: plinth_core::LogTime(3), compress: true };
 
-    fn index_runs(g: u32, keys: &[u64]) -> CoreEvent {
+    fn index_runs(g: u64, keys: &[u64]) -> CoreEvent {
         let carry = vec![Key::new(0, 6)];
         CoreEvent::Engine(FromEngine::IndexRuns { group: GroupId(g), gen: LogIndex(40), limits: LIMITS, drain: vec![LogIndex(7)], jobs: jobs(keys), carry })
     }
@@ -1614,7 +1614,7 @@ mod tests {
     #[test]
     fn reindex_jobs_are_bounded() {
         let mut c = core();
-        for g in 1..=REINDEX_JOBS_MAX as u32 {
+        for g in 1..=REINDEX_JOBS_MAX as u64 {
             assert_eq!(c.handle(index_runs(g, &[1])).len(), 1);
         }
         assert!(c.handle(index_runs(9_999, &[1])).is_empty(), "the engine asks again later");

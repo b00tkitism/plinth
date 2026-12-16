@@ -37,7 +37,7 @@ use crate::store::BKey;
 
 /// A block file's id (snapshot, export and dead-list format).
 pub fn put_file_id(out: &mut Vec<u8>, f: &FileId) {
-    put_u32(out, f.group.0);
+    put_u64(out, f.group.0);
     put_index(out, f.gen);
     put_u32(out, f.crc);
     put_u64(out, f.len);
@@ -45,11 +45,11 @@ pub fn put_file_id(out: &mut Vec<u8>, f: &FileId) {
 
 /// Read a block file id (`put_file_id`).
 pub fn get_file_id(d: &mut Dec<'_>) -> Result<FileId, DecodeError> {
-    Ok(FileId { group: GroupId(d.u32()?), gen: get_index(d)?, crc: d.u32()?, len: d.u64()? })
+    Ok(FileId { group: GroupId(d.u64()?), gen: get_index(d)?, crc: d.u32()?, len: d.u64()? })
 }
 
 /// Encoded size of a `put_file_id`.
-pub const FILE_ID_BYTES: usize = 4 + 8 + 4 + 8;
+pub const FILE_ID_BYTES: usize = 8 + 8 + 4 + 8;
 
 /// How long a dead file stays listed after it died. `Tune::gc_grace_ms`
 /// must be shorter, or the file is never listed.
@@ -450,7 +450,7 @@ mod tests {
         let mut twice = Vec::new();
         put_len(&mut twice, 2);
         for _ in 0..2 {
-            put_u32(&mut twice, 1);
+            put_u64(&mut twice, 1);
             put_index(&mut twice, LogIndex(1));
             put_u32(&mut twice, 7);
             put_u64(&mut twice, 99);

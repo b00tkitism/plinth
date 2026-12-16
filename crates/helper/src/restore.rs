@@ -398,16 +398,21 @@ async fn put_everywhere<S: ObjectStore>(stores: &[Arc<S>], key: &str, path: &Pat
 
 #[cfg(test)]
 mod tests {
+    /// Group `n` of DC 1 (what `GroupId(n)` meant while group ids were u32).
+    const fn dc1(n: u64) -> GroupId {
+        GroupId((1 << GroupId::DC_SHIFT) | n)
+    }
+
     use super::*;
     use plinth_core::{MapEpoch, VShardId};
     use plinth_core::control::ToEngine;
     use plinth_directory::keys::GroupMembers;
 
-    fn view(groups: &[(u32, &[u64])], helpers: &[u64]) -> ClusterView {
+    fn view(groups: &[(u64, &[u64])], helpers: &[u64]) -> ClusterView {
         let mut v = ClusterView::default();
         for (g, voters) in groups {
-            v.groups.insert(GroupId(*g), GroupMembers { voters: voters.iter().map(|n| NodeId(*n)).collect(), learners: vec![], restored: None });
-            v.map.insert(VShardId(*g as u16), (GroupId(*g), MapEpoch(1)));
+            v.groups.insert(dc1(*g), GroupMembers { voters: voters.iter().map(|n| NodeId(*n)).collect(), learners: vec![], restored: None });
+            v.map.insert(VShardId(*g as u16), (dc1(*g), MapEpoch(1)));
         }
         for n in helpers {
             v.helpers.insert(NodeId(*n), format!("h{n}:1"));
@@ -423,11 +428,11 @@ mod tests {
         let gone = view(&[(1, &[1]), (2, &[2]), (3, &[1, 2, 3])], &[2, 3]);
         assert!(d.due(&gone, 1_000, 30_000).is_empty(), "missing since 1 s");
         assert!(d.due(&gone, 30_999, 30_000).is_empty());
-        assert_eq!(d.due(&gone, 31_000, 30_000), vec![(GroupId(1), NodeId(1))], "a 3-voter group is never due");
+        assert_eq!(d.due(&gone, 31_000, 30_000), vec![(dc1(1), NodeId(1))], "a 3-voter group is never due");
         // Back for a moment: the timeout starts over.
         assert!(d.due(&all, 32_000, 30_000).is_empty());
         assert!(d.due(&gone, 33_000, 30_000).is_empty());
-        assert_eq!(d.due(&gone, 63_000, 30_000), vec![(GroupId(1), NodeId(1))]);
+        assert_eq!(d.due(&gone, 63_000, 30_000), vec![(dc1(1), NodeId(1))]);
     }
 
     /// No group is due before its old engine is fenced. The last keep-alive
@@ -448,7 +453,7 @@ mod tests {
             for t in (0..r).step_by(250) {
                 assert!(d.due(&gone, t, r).is_empty(), "R = {r}: due at {t}");
             }
-            assert_eq!(d.due(&gone, r, r), vec![(GroupId(1), NodeId(1))]);
+            assert_eq!(d.due(&gone, r, r), vec![(dc1(1), NodeId(1))]);
         }
     }
 
@@ -458,7 +463,7 @@ mod tests {
         assert!(d.due(&view(&[(1, &[1])], &[]), 0, 10).is_empty());
         // Restored elsewhere meanwhile: a new voter, missing too, counts anew.
         assert!(d.due(&view(&[(1, &[4])], &[]), 20, 10).is_empty());
-        assert_eq!(d.due(&view(&[(1, &[4])], &[]), 30, 10), vec![(GroupId(1), NodeId(4))]);
+        assert_eq!(d.due(&view(&[(1, &[4])], &[]), 30, 10), vec![(dc1(1), NodeId(4))]);
         // A group the map gives nothing.
         let mut empty = view(&[(1, &[1])], &[]);
         empty.map.clear();
@@ -472,9 +477,9 @@ mod tests {
     use plinth_directory::keys::{map_value, parse_map_value, EtcdKeys};
     use std::time::Duration;
 
-    const G1: GroupId = GroupId(1);
-    const G2: GroupId = GroupId(2);
-    const G3: GroupId = GroupId(3);
+    const G1: GroupId = dc1(1);
+    const G2: GroupId = dc1(2);
+    const G3: GroupId = dc1(3);
     const VS: [u16; 3] = [1, 2, 3];
 
     /// Group 1 (voter 1, gone) owns vshards 1 and 2, group 2 (voter 2)
@@ -526,7 +531,7 @@ mod tests {
     async fn a_restore_claims_fences_starts_and_takes_every_vshard() {
         let (m, v) = cluster().await;
         let line = restore(&m, &v, G1, NodeId(1), 99).await.unwrap();
-        assert!(line.starts_with("ALARM: group 1 (voter 1 gone) restored as group 3 on engine 3 from its snapshot at 40"), "{line}");
+        assert!(line.starts_with(&format!("ALARM: group {} (voter 1 gone) restored as group {} on engine 3 from its snapshot at 40", G1.0, G3.0)), "{line}");
         let rec = RestoreRecord { to: G3, node: NodeId(3), voter: NodeId(1), at_ms: 99, index: Some(LogIndex(40)), done: true, replaces: None };
         assert_eq!(record(&m, G1).await, Some(rec));
         assert_eq!(members(&m, G1).await, Some(GroupMembers { voters: vec![], learners: vec![], restored: Some(G3) }));
@@ -593,7 +598,7 @@ mod tests {
         assert!(!d.round(1_000).await.unwrap().iter().any(|l| l.contains("ALARM")), "missing since now");
         lock(&d.mover.cluster.asked).clear();
         let lines = d.round(1_010).await.unwrap();
-        assert!(lines.iter().any(|l| l.starts_with("ALARM: group 1")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with(&format!("ALARM: group {} ", G1.0))), "{lines:?}");
         assert_eq!(d.restored, 1);
         assert_eq!(map_of(&d.mover, 1).await.0, G3);
         assert!(lock(&d.mover.cluster.asked).is_empty(), "the restoring round plans nothing more");
@@ -631,7 +636,7 @@ mod tests {
         lock(&d.mover.cluster.asked).clear();
         for now in [1_010, 1_020] {
             let lines = d.round(now).await.unwrap();
-            assert!(lines.iter().any(|l| l.starts_with("restore of group 1 failed")), "{lines:?}");
+            assert!(lines.iter().any(|l| l.starts_with(&format!("restore of group {} failed", G1.0))), "{lines:?}");
             assert!(!lock(&d.mover.cluster.asked).is_empty(), "the round went on to plan");
             lock(&d.mover.cluster.asked).clear();
         }
@@ -702,13 +707,16 @@ mod tests {
         let e = restore(&m, &v, G1, NodeId(1), 100).await.unwrap_err();
         assert_eq!(
             e,
-            "ALARM: restore of group 1 as group 3 is stuck: engine 3 has its base and is gone since the fence; \
-             bring engine 3 back, or move the restore to another engine (docs/DESIGN.md, \"Restore\")"
+            format!(
+                "ALARM: restore of group {} as group {} is stuck: engine 3 has its base and is gone since the fence; \
+                 bring engine 3 back, or move the restore to another engine (docs/DESIGN.md, \"Restore\")",
+                G1.0, G3.0
+            )
         );
         assert!(m.cluster.steps().is_empty(), "nothing asked of the gone engine");
         assert_eq!(record(&m, G1).await.map(|r| r.node), Some(NodeId(3)), "never moved by itself");
         v.helpers.insert(NodeId(3), "h3:1".into());
-        assert!(restore(&m, &v, G1, NodeId(1), 101).await.unwrap().starts_with("ALARM: group 1"));
+        assert!(restore(&m, &v, G1, NodeId(1), 101).await.unwrap().starts_with(&format!("ALARM: group {} ", G1.0)));
     }
 
     /// Two groups of the same gone voter restored in one round get two new
@@ -718,13 +726,13 @@ mod tests {
     async fn groups_restored_in_one_round_get_their_own_new_groups() {
         let (mut m, mut v) = cluster().await;
         let g5 = GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None };
-        m.map.put(&m.keys.group_key(GroupId(5)), &group_value(&g5)).await.unwrap();
-        m.map.put(&m.keys.map_key(VShardId(4)), &map_value(GroupId(5), MapEpoch(1))).await.unwrap();
-        v.groups.insert(GroupId(5), g5);
-        v.map.insert(VShardId(4), (GroupId(5), MapEpoch(1)));
-        m.cluster.snapshots.insert(GroupId(5), LogIndex(60));
-        lock(&m.cluster.leader).insert(GroupId(6), NodeId(3));
-        lock(&m.cluster.leader).insert(GroupId(7), NodeId(2));
+        m.map.put(&m.keys.group_key(dc1(5)), &group_value(&g5)).await.unwrap();
+        m.map.put(&m.keys.map_key(VShardId(4)), &map_value(dc1(5), MapEpoch(1))).await.unwrap();
+        v.groups.insert(dc1(5), g5);
+        v.map.insert(VShardId(4), (dc1(5), MapEpoch(1)));
+        m.cluster.snapshots.insert(dc1(5), LogIndex(60));
+        lock(&m.cluster.leader).insert(dc1(6), NodeId(3));
+        lock(&m.cluster.leader).insert(dc1(7), NodeId(2));
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
         let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
@@ -733,9 +741,9 @@ mod tests {
         d.round(1_000).await.unwrap();
         let lines = d.round(1_010).await.unwrap();
         assert_eq!(lines.iter().filter(|l| l.starts_with("ALARM")).count(), 2, "{lines:?}");
-        assert_eq!(lock(&d.mover.cluster.bases).clone(), vec![(NodeId(3), G1, GroupId(6)), (NodeId(2), GroupId(5), GroupId(7))]);
-        assert_eq!((map_of(&d.mover, 1).await.0, map_of(&d.mover, 4).await.0), (GroupId(6), GroupId(7)));
-        assert_eq!(record(&d.mover, GroupId(5)).await.map(|r| (r.to, r.index)), Some((GroupId(7), Some(LogIndex(60)))));
+        assert_eq!(lock(&d.mover.cluster.bases).clone(), vec![(NodeId(3), G1, dc1(6)), (NodeId(2), dc1(5), dc1(7))]);
+        assert_eq!((map_of(&d.mover, 1).await.0, map_of(&d.mover, 4).await.0), (dc1(6), dc1(7)));
+        assert_eq!(record(&d.mover, dc1(5)).await.map(|r| (r.to, r.index)), Some((dc1(7), Some(LogIndex(60)))));
     }
 
     /// A claim that stored a base but stopped before its fence (the voter
@@ -749,9 +757,9 @@ mod tests {
         let old = RestoreRecord { to: G3, node: NodeId(3), voter: NodeId(1), at_ms: 5, index: Some(LogIndex(30)), done: false, replaces: None };
         m.map.put(&m.keys.restore_key(G1), &restore_value(&old)).await.unwrap();
         m.map.put(&m.keys.group_key(G3), &group_value(&RESERVED)).await.unwrap();
-        lock(&m.cluster.leader).insert(GroupId(4), NodeId(3));
-        assert!(restore(&m, &v, G1, NodeId(1), 99).await.unwrap().contains("as group 4 on engine 3 from its snapshot at 40"));
-        assert_eq!(lock(&m.cluster.bases).clone(), vec![(NodeId(3), G1, GroupId(4))]);
+        lock(&m.cluster.leader).insert(dc1(4), NodeId(3));
+        assert!(restore(&m, &v, G1, NodeId(1), 99).await.unwrap().contains(&format!("as group {} on engine 3 from its snapshot at 40", dc1(4).0)));
+        assert_eq!(lock(&m.cluster.bases).clone(), vec![(NodeId(3), G1, dc1(4))]);
         assert_eq!(lock(&m.cluster.replaced).clone(), vec![G3], "the old base is deleted from S3");
         assert_eq!(members(&m, G3).await, None, "and its id released");
         assert_eq!(record(&m, G1).await.map(|r| (r.at_ms, r.replaces)), Some((99, Some(G3))));
@@ -786,11 +794,11 @@ mod tests {
         let mut foreign = v.clone();
         foreign.groups.insert(GroupId::in_dc(DcId(2), 1).unwrap(), one.clone());
         let e = restore(&m, &foreign, G1, NodeId(1), 99).await.unwrap_err();
-        assert!(e.contains("group 16777217 is not in DC 1's range"), "{e}");
+        assert!(e.contains(&format!("group {} is not in DC 1's range", GroupId::in_dc(DcId(2), 1).unwrap().0)), "{e}");
         let mut full = v.clone();
         full.groups.insert(GroupId::in_dc(DcId(1), GroupId::IN_DC_MAX).unwrap(), one);
         let e = restore(&m, &full, G1, NodeId(1), 99).await.unwrap_err();
-        assert!(e.contains("DC 1's group ids are exhausted: group 1 is not restored"), "{e}");
+        assert!(e.contains(&format!("DC 1's group ids are exhausted: group {} is not restored", G1.0)), "{e}");
         assert_eq!(record(&m, G1).await, None, "nothing claimed");
     }
 

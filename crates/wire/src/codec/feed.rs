@@ -111,7 +111,7 @@ impl Wire for FeedChunk {
 /// position after it and its item count.
 pub const RECORD_HEAD_BYTES: usize = 16 + 1 + POS_BYTES + 4;
 /// Bytes of a `FeedPos` on the wire.
-const POS_BYTES: usize = 4 + 8 + 8 + 16;
+const POS_BYTES: usize = 8 + 8 + 8 + 16;
 
 /// A feed record read in place from its wire bytes: its fixed part, and
 /// its items still in the buffer (`items`).
@@ -286,19 +286,21 @@ pub fn get_feed_info_answer(r: &mut Reader<'_>) -> Result<FeedInfoAnswer, Decode
 mod tests {
     use super::*;
 
-    fn pos(g: u32, seg: u64) -> FeedPos {
+    fn pos(g: u64, seg: u64) -> FeedPos {
         FeedPos { group: GroupId(g), seg: LogIndex(seg), offset: 40, last: FeedMark { index: LogIndex(seg + 2), term: 3 } }
     }
 
-    /// `answer()` as the answer encoding of plinth 1.2.0 wrote it.
+    /// `answer()` as the answer encoding wrote it since group ids became
+    /// u64 (plinth 1.2.0 wrote them as u32).
     const GOLDEN: &str = concat!(
-        "0100000001000000010000000900000000000000020000000000000001010000",
-        "0007000000000000002800000000000000090000000000000003000000000000",
-        "0002000000020000000102020000000100000003000000000000000000000000",
-        "0100000007000000000000002800000000000000090000000000000003000000",
-        "0000000000020000000200000001040000000000000003000000000100000005",
-        "0000000500000000000000000000000000000000000000000000000000000000",
-        "00000000000000",
+        "0100000001000000000000000100000009000000000000000200000000000000",
+        "0101000000000000000700000000000000280000000000000009000000000000",
+        "0003000000000000000200000002000000010202000000010000000300000000",
+        "0000000000000000010000000000000007000000000000002800000000000000",
+        "0900000000000000030000000000000000020000000200000000000000010400",
+        "0000000000000300000000000000000100000005000000000000000500000000",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "000000",
     );
 
     fn answer() -> FeedAnswer {

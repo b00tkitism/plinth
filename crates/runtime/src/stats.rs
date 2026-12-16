@@ -164,7 +164,7 @@ pub struct InputKey {
     /// Token tag (0 if the input has no token).
     pub tag: u16,
     /// Token group (0 if none).
-    pub group: u32,
+    pub group: u64,
 }
 
 impl InputKey {

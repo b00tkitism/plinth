@@ -58,7 +58,7 @@ const REC_SEG_OUTBOX: u8 = 22;
 pub(crate) const REC_SEG_TRAILER: u8 = 23;
 const SEG_MAGIC: &[u8; 4] = b"MSWS";
 const TRAILER_MAGIC: &[u8; 4] = b"MSWE";
-const SEG_VERSION: u8 = 6;
+const SEG_VERSION: u8 = 7;
 /// Trailer payload: tag, magic, version, length, records, CRC.
 const TRAILER_PAYLOAD: usize = 1 + 4 + 1 + 8 + 8 + 4;
 /// Size of the trailer that ends every closed segment (a framed record).
@@ -172,14 +172,14 @@ impl WarmRef {
 
     /// Append the location.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        put_u32(out, self.group.0);
+        put_u64(out, self.group.0);
         put_index(out, self.seg);
         put_u64(out, self.offset);
         put_u32(out, self.len);
     }
     /// Read a location (`encode`).
     pub fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
-        Ok(Self { group: GroupId(d.u32()?), seg: get_index(d)?, offset: d.u64()?, len: d.u32()? })
+        Ok(Self { group: GroupId(d.u64()?), seg: get_index(d)?, offset: d.u64()?, len: d.u32()? })
     }
 
     /// The record a carried run names (`cmd::CarriedFile::record`).
@@ -195,7 +195,7 @@ pub trait SegRecord {
 }
 
 /// Longest warm segment path: `warm/`, a u32 group, `/`, 20 digits, `.seg`.
-const SEGMENT_PATH_MAX: usize = 5 + 10 + 1 + 20 + 4;
+const SEGMENT_PATH_MAX: usize = 5 + 20 + 1 + 20 + 4;
 
 /// Relative path of a warm segment, in one allocation of its final size
 /// (`format!` guesses short and grows once).
@@ -243,7 +243,7 @@ impl SegmentWriter {
         put_u8(&mut payload, REC_SEG_HEADER);
         payload.extend_from_slice(SEG_MAGIC);
         put_u8(&mut payload, SEG_VERSION);
-        put_u32(&mut payload, group.0);
+        put_u64(&mut payload, group.0);
         put_index(&mut payload, index);
         put_time(&mut payload, time);
         let mut bytes = Vec::new();
@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn segment_paths_fit_their_first_allocation() {
         assert_eq!(segment_path(GroupId(3), LogIndex(42)), "warm/3/00000000000000000042.seg");
-        let longest = segment_path(GroupId(u32::MAX), LogIndex(u64::MAX));
+        let longest = segment_path(GroupId(u64::MAX), LogIndex(u64::MAX));
         assert_eq!(longest.len(), SEGMENT_PATH_MAX);
         assert_eq!(longest.capacity(), SEGMENT_PATH_MAX);
     }

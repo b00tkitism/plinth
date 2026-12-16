@@ -648,7 +648,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for d in 0..dcs {
             let base = usize::from(d) * per_dc;
             for g in 1..=per_group {
-                let id = GroupId::in_dc(DcId(d + 1), g).expect("a sim DC's group ids fit its range");
+                let id = GroupId::in_dc(DcId(d + 1), u64::from(g)).expect("a sim DC's group ids fit its range");
                 let voters: Vec<usize> = (0..per_dc.min(cfg.voters.get())).map(|k| base + (g as usize - 1 + k) % per_dc).collect();
                 groups.insert(id, voters);
                 group_dc.insert(id, DcId(d + 1));

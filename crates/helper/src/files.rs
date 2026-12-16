@@ -235,13 +235,13 @@ pub async fn reset_tmp(data_dir: &str) -> std::io::Result<()> {
 
 /// Test support: `body` closed with a valid segment trailer, built as
 /// `plinth_state::warm` does (a framed record: length, CRC32C, payload of
-/// tag 23, `MSWE`, version 6, body length, records, body CRC; all little
+/// tag 23, `MSWE`, version 7, body length, records, body CRC; all little
 /// endian). A format change shows up as a failing `closed_segment` test.
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) fn sealed(body: &[u8]) -> Vec<u8> {
     let mut payload = vec![23u8];
     payload.extend_from_slice(b"MSWE");
-    payload.push(6);
+    payload.push(7);
     payload.extend_from_slice(&(body.len() as u64).to_le_bytes());
     payload.extend_from_slice(&1u64.to_le_bytes());
     payload.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());

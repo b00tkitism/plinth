@@ -21,7 +21,7 @@ macro_rules! newtype_wire {
 }
 
 newtype_wire!(NodeId, u64);
-newtype_wire!(GroupId, u32);
+newtype_wire!(GroupId, u64);
 newtype_wire!(VShardId, u16);
 newtype_wire!(MapEpoch, u64);
 newtype_wire!(DirEpoch, u64);
@@ -90,5 +90,27 @@ impl Wire for MoveUnit {
             1 => Ok(MoveUnit::Key(Key::decode(r)?)),
             tag => Err(DecodeError::BadTag { what: "MoveUnit", tag }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The widest ids (DC 65,535, a group number past 2^32) keep every
+    /// bit on the wire: group ids are u64, DC ids u16.
+    #[test]
+    fn the_widest_group_and_dc_ids_round_trip() {
+        let g = GroupId::in_dc(DcId::MAX, (1 << 40) + 7).unwrap();
+        let other = GroupId::in_dc(DcId(300), GroupId::IN_DC_MAX).unwrap();
+        let key = StreamKey { src_dc: DcId::MAX, src_group: g, dst_dc: DcId(300), dst_group: other };
+        let mut out = Vec::new();
+        key.encode(&mut out);
+        assert_eq!(out.len(), 2 + 8 + 2 + 8);
+        assert_eq!(StreamKey::decode(&mut Reader::new(&out)), Ok(key));
+        let mut out = Vec::new();
+        g.encode(&mut out);
+        assert_eq!(GroupId::decode(&mut Reader::new(&out)), Ok(g));
+        assert_eq!(GroupId::decode(&mut Reader::new(&out[..7])), Err(DecodeError::Truncated));
     }
 }

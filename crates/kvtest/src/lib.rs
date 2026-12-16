@@ -35,7 +35,7 @@ use plinth_core::engine::{CoreAnswer, CoreError, CoreReply, Cost, Engine, Pace, 
 use plinth_core::cold::FileId;
 use plinth_core::peer::MovedUnit;
 use plinth_core::{KeyAt, Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
-use plinth_state::codec::{get_key_at, put_record, put_u32, put_u64, put_u8, Dec, ItemCodec};
+use plinth_state::codec::{get_key_at, put_record, put_u64, put_u8, Dec, ItemCodec};
 use plinth_state::core_apply::Ctx;
 use plinth_state::hooks::{CacheCounts, ColdJobs, Due, LeaderEngine, ReadStep, ShellEngine, SideTag};
 use plinth_state::store::{bkey, BKey, Unit, UnitStatus, Units};
@@ -390,7 +390,7 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
     /// The part follows the snapshot chain: its header names the chain's
     /// last index (the shell checks the part's place).
     fn side_header(d: &mut Dec<'_>) -> Result<(GroupId, LogIndex), DecodeError> {
-        let (group, index, _time) = (GroupId(d.u32()?), LogIndex(d.u64()?), d.u64()?);
+        let (group, index, _time) = (GroupId(d.u64()?), LogIndex(d.u64()?), d.u64()?);
         Ok((group, index))
     }
 
@@ -728,7 +728,7 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
 fn side_header(group: GroupId, index: LogIndex, time: LogTime) -> Vec<u8> {
     let mut out = Vec::new();
     put_u8(&mut out, REC_SIDE_HEADER);
-    put_u32(&mut out, group.0);
+    put_u64(&mut out, group.0);
     put_u64(&mut out, index.0);
     put_u64(&mut out, time.0);
     out

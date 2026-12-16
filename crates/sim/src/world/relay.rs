@@ -86,13 +86,17 @@ pub(crate) struct SimRelay {
     violations: Vec<Violation>,
 }
 
-/// The relay connection of reader `reader` for group `g`.
+/// The relay connection of reader `reader` for group `g`: the reader in
+/// the top 16 bits, then the group's DC in 16 and its number in 32 (sim
+/// readers and group numbers stay far below those).
 pub(crate) fn consumer_conn(reader: usize, g: GroupId) -> u64 {
-    ((reader as u64) << 32) | u64::from(g.0)
+    let dc = g.dc().map_or(0, |d| u64::from(d.0));
+    assert!(reader < 1 << 16 && g.number() < 1 << 32, "sim reader {reader} or group {g:?} out of the conn id's range");
+    ((reader as u64) << 48) | (dc << 32) | g.number()
 }
 
 fn consumer_of(conn: u64) -> (usize, GroupId) {
-    ((conn >> 32) as usize, GroupId(conn as u32))
+    ((conn >> 48) as usize, GroupId((((conn >> 32) & 0xFFFF) << GroupId::DC_SHIFT) | (conn & 0xFFFF_FFFF)))
 }
 
 fn node_id(i: usize) -> NodeId {

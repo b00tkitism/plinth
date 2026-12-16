@@ -1817,7 +1817,7 @@ mod tests {
     #[test]
     fn tick_looks_only_at_streams_whose_time_came() {
         let mut o = Outbox::new();
-        let keys: Vec<StreamKey> = (1..=100u32).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();
+        let keys: Vec<StreamKey> = (1..=100u64).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();
         let all = src(1..=5);
         keys.iter().for_each(|k| o.track(*k));
         assert_eq!(o.pump(&all, Mono(0)).len(), 100);
@@ -1899,7 +1899,7 @@ mod tests {
         let mut now = Mono(0);
         for round in 0..5u16 {
             for i in 0..2_000u16 {
-                let key = StreamKey { src_group: GroupId(u32::from(i)), dst_group: GroupId(u32::from(round) * 2_000 + u32::from(i)), ..SK };
+                let key = StreamKey { src_group: GroupId(u64::from(i)), dst_group: GroupId(u64::from(round) * 2_000 + u64::from(i)), ..SK };
                 o.track(key);
             }
             while o.has_ready() {
@@ -1936,7 +1936,7 @@ mod tests {
     #[test]
     fn pump_goes_round_the_ready_streams() {
         let mut o = Outbox::new();
-        let keys: Vec<StreamKey> = (0..=PUMP_STREAMS_MAX as u32).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();
+        let keys: Vec<StreamKey> = (0..=PUMP_STREAMS_MAX as u64).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();
         keys.iter().for_each(|k| o.track(*k));
         let all = src(1..=1_000);
         let first: Vec<StreamKey> = o.pump(&all, Mono(0)).into_iter().map(|(k, _)| k).collect();
@@ -1998,7 +1998,7 @@ mod tests {
 
     #[test]
     fn checks_hand_out_entries_when_due() {
-        let k = |v: u16| StreamKey { src_group: GroupId(u32::from(v)), ..SK };
+        let k = |v: u16| StreamKey { src_group: GroupId(u64::from(v)), ..SK };
         let mut c = Checks::new();
         let round = Mono(SLOT_NS * SLOTS);
         c.insert(Mono(5), k(1));
@@ -2478,7 +2478,7 @@ mod tests {
     fn inbound_streams(n: usize, proposed: u64) -> Inbound<KvItem> {
         let mut i = Inbound::new();
         for v in 0..n {
-            let key = StreamKey { src_group: GroupId(v as u32), ..SK };
+            let key = StreamKey { src_group: GroupId(v as u64), ..SK };
             i.index.insert(key, i.streams.len());
             i.streams.push((
                 key,
@@ -2552,7 +2552,7 @@ mod tests {
     fn describe_lists_inbound_streams_in_stream_order() {
         let i = inbound_streams(50, 0);
         let lines = i.describe(&Dst::new(0));
-        let want: Vec<String> = (0..50u32).map(|v| format!("in {:?}:", StreamKey { src_group: GroupId(v), ..SK })).collect();
+        let want: Vec<String> = (0..50u64).map(|v| format!("in {:?}:", StreamKey { src_group: GroupId(v), ..SK })).collect();
         assert!(lines.iter().zip(&want).all(|(l, w)| l.starts_with(w.as_str())) && lines.len() == 50);
     }
 

@@ -412,20 +412,20 @@ mod tests {
         assert_eq!(c.other_dcs[0].s3.as_ref().map(|s| (s.dc, s.endpoint.as_str())), Some((DcId(2), "http://rgw2:7480")));
     }
 
-    /// Group ids hold their DC, so a DC id they cannot hold is refused.
+    /// DC id 0 names no DC and is refused; every other u16 is a DC.
     #[test]
-    fn dc_ids_out_of_group_id_range_are_refused() {
-        for dc in ["0", "256"] {
-            let e = HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", &format!("node = 3\n        dc = {dc}"))).unwrap_err();
-            assert!(e.contains(&format!("DC id {dc} is out of range")), "dc = {dc}: {e}");
-            let e = HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = {dc}\netcd = []\n")).unwrap_err();
-            assert!(e.contains(&format!("DC id {dc} is out of range")), "other dc {dc}: {e}");
+    fn dc_id_zero_is_refused() {
+        let e = HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", "node = 3\n        dc = 0")).unwrap_err();
+        assert!(e.contains("DC id 0 is out of range"), "{e}");
+        let e = HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 0\netcd = []\n")).unwrap_err();
+        assert!(e.contains("DC id 0 is out of range"), "{e}");
+        for dc in ["256", "65535"] {
+            assert!(HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", &format!("node = 3\n        dc = {dc}"))).is_ok(), "dc = {dc}");
         }
-        assert!(HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 255\netcd = []\n")).is_ok());
         let admin = |dc: u32, id: u32| AdminConfig::parse(&format!("dc = {dc}\n[[dcs]]\nid = {id}\netcd = []\n[dcs.s3]\ndc = {id}\nendpoint = \"e\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n"));
-        assert!(admin(1, 1).is_ok());
+        assert!(admin(1, 1).is_ok() && admin(1, 65_535).is_ok());
         assert!(admin(0, 1).unwrap_err().contains("DC id 0 is out of range"));
-        assert!(admin(1, 256).unwrap_err().contains("DC id 256 is out of range"));
+        assert!(admin(1, 0).unwrap_err().contains("DC id 0 is out of range"));
     }
 
     #[test]

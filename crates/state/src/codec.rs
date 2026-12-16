@@ -218,22 +218,22 @@ pub fn get_time(d: &mut Dec<'_>) -> Result<LogTime, DecodeError> {
 
 
 /// Encoded size of a `StreamKey`.
-pub const STREAM_KEY_BYTES: usize = 12;
+pub const STREAM_KEY_BYTES: usize = 20;
 
 /// Append a stream key.
 pub fn put_stream_key(out: &mut Vec<u8>, s: StreamKey) {
     put_u16(out, s.src_dc.0);
-    put_u32(out, s.src_group.0);
+    put_u64(out, s.src_group.0);
     put_u16(out, s.dst_dc.0);
-    put_u32(out, s.dst_group.0);
+    put_u64(out, s.dst_group.0);
 }
 /// Read a stream key (`put_stream_key`).
 pub fn get_stream_key(d: &mut Dec<'_>) -> Result<StreamKey, DecodeError> {
     Ok(StreamKey {
         src_dc: DcId(d.u16()?),
-        src_group: GroupId(d.u32()?),
+        src_group: GroupId(d.u64()?),
         dst_dc: DcId(d.u16()?),
-        dst_group: GroupId(d.u32()?),
+        dst_group: GroupId(d.u64()?),
     })
 }
 
