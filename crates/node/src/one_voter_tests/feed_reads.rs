@@ -966,3 +966,134 @@ fn answers_to_many_readers_at_the_end_go_out_over_bounded_turns() {
         assert!(bytes <= FEED_TURN_BYTES || n == 1, "a turn sent {n} answers of {bytes} bytes");
     }
 }
+
+// ----- stretches written with the feed off ----------------------------------
+
+/// `restore_tune` with the feed switch `feed`, snapshots every
+/// `snapshot_ms`, and an outbox RAM cap of one entry a destination, so
+/// a slice spills what group 1 sends to group 2 into its segment: bytes
+/// that are not the feed's.
+fn feed_tune(cfg: EngineConfig, feed: bool, snapshot_ms: u64) -> EngineConfig {
+    let cfg = restore_tune(cfg);
+    EngineConfig { tune: Tune { feed, snapshot_interval_ms: snapshot_ms, outbox_cap_per_dst: 1, ..cfg.tune }, ..cfg }
+}
+
+/// Restart node 1 with the feed switch `feed` and wait until its leader
+/// applied it.
+fn restart_feed(c: &mut Lone, feed: bool, snapshot_ms: u64) {
+    c.restart(0, feed_tune(crate::testkit::config(1), feed, snapshot_ms));
+    c.wait_serving(0, G1, 5_000);
+    let applied = c.run_until(5_000, |w, _| w.nodes[0].leader_state(G1).is_some_and(|s| s.group_tune().feed == feed));
+    assert!(applied, "the switch never turned {feed}");
+}
+
+/// `n` transfers from `k` to `b` (group 2, cut off: they stay in the
+/// outbox), from id `id` on, each in a slice of its own.
+fn sends(c: &mut Lone, (k, b): (Key, Key), id: u64, n: u64) {
+    for i in 0..n {
+        assert!(matches!(c.ask(0, id + i, transfer(k, b)), KvReply::Done { .. }), "{}", c.w.describe());
+        c.run_until(250, |_, _| false);
+    }
+}
+
+/// Asks from `pos` (no wait) until one answers records or the end: the
+/// last answer, and the leader's feed reads and bytes read for them all.
+fn walk_cost(c: &mut Lone, id: u64, mut pos: FeedPos) -> (FeedChunk, u64, u64) {
+    feed_stats(c, G1);
+    for n in 0..100 {
+        let chunk = one_chunk(c.ask(0, id + n, read_feed(vec![at(pos)], 0)));
+        if !chunk.records.is_empty() || chunk.at_end {
+            let s = feed_stats(c, G1);
+            return (chunk, s.reads, s.read_bytes);
+        }
+        pos = chunk.next;
+    }
+    panic!("no record and no end from {pos:?}");
+}
+
+/// Wait until group 1 has more than `closed` closed segments.
+fn wait_closed(c: &mut Lone, closed: usize) {
+    for _ in 0..10 {
+        if local_segments(c, 0, G1).len() > closed {
+            return;
+        }
+        c.run_until(1_000, |_, _| false);
+    }
+    panic!("no segment closed: {}", c.w.describe());
+}
+
+/// Group 1 on node 1, feed on, sending from key 42 to key 7 of group 2
+/// on node 2, cut off; a reader followed group 1 to its end (the
+/// position returned).
+fn fed_group() -> (Lone, (Key, Key), FeedPos) {
+    let mut c = Lone::new(2, |cfg| feed_tune(cfg, true, 2_000));
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    let (k, b) = (key(42), key(7));
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    c.w.cut = Some(1);
+    sends(&mut c, (k, b), 10, 3);
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut Reader::default());
+    (c, (k, b), end)
+}
+
+/// A closed segment written with the feed off is scanned once per
+/// leader: a reader at a position before it reads on to the next record
+/// once; the same walk again reads only the open segment's new record.
+#[test]
+fn a_closed_stretch_without_feed_records_is_read_once() {
+    let (mut c, kb, before) = fed_group();
+    restart_feed(&mut c, false, 2_000);
+    let closed = local_segments(&c, 0, G1).len();
+    sends(&mut c, kb, 100, 40);
+    wait_closed(&mut c, closed);
+    restart_feed(&mut c, true, 600_000);
+    sends(&mut c, kb, 200, 1);
+    let (first, reads, bytes) = walk_cost(&mut c, 1_000, before);
+    eprintln!("closed stretch, first walk: {reads} reads, {bytes} bytes");
+    assert!(!first.records.is_empty(), "the record after the stretch: {first:?}");
+    let (again, reads2, bytes2) = walk_cost(&mut c, 2_000, before);
+    eprintln!("closed stretch, second walk: {reads2} reads, {bytes2} bytes");
+    assert_eq!(again, first, "the same answer");
+    assert!(bytes2 * 10 < bytes, "the stretch read again: {reads2} reads, {bytes2} bytes (first {reads}, {bytes})");
+}
+
+/// The open segment of a new leader of a group with the feed off (its
+/// snapshot taken with the switch off, so no feed record landed in its
+/// term) is read from a reader's position once: the next ask there reads
+/// nothing, and once written on, only the new bytes.
+#[test]
+fn an_open_stretch_without_feed_records_is_read_once() {
+    let (mut c, kb, end) = fed_group();
+    restart_feed(&mut c, false, 2_000);
+    let closed = local_segments(&c, 0, G1).len();
+    sends(&mut c, kb, 100, 5);
+    wait_closed(&mut c, closed);
+    sends(&mut c, kb, 200, 40);
+    restart_feed(&mut c, false, 600_000);
+    let (first, reads, bytes) = walk_cost(&mut c, 1_000, end);
+    eprintln!("open stretch, first walk: {reads} reads, {bytes} bytes, at {:?} from {end:?}", first.next);
+    assert!(first.at_end && first.records.is_empty(), "at the end: {first:?}");
+    assert!(bytes > 1_000, "the stretch was read: {reads} reads, {bytes} bytes");
+    let (again, reads2, bytes2) = walk_cost(&mut c, 2_000, end);
+    eprintln!("open stretch, second walk: {reads2} reads, {bytes2} bytes");
+    assert_eq!(again, first);
+    assert_eq!((reads2, bytes2), (0, 0), "read again");
+    // Written on: only the new bytes are read.
+    sends(&mut c, kb, 300, 5);
+    let (_, reads3, more) = walk_cost(&mut c, 3_000, end);
+    eprintln!("open stretch, after more writes: {reads3} reads, {more} bytes");
+    assert!(reads3 >= 1 && more < bytes, "only what was written since: {reads3} reads, {more} bytes");
+}
