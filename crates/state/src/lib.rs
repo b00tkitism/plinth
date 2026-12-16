@@ -504,8 +504,8 @@ impl<E: ShellEngine> State<E> {
         self.restore_open_impl(file);
     }
 
-    /// A committed entry without a batch (a new leader's empty entry, a
-    /// trim) at `index` under `term`: its term counts in the feed history
+    /// A committed entry without a batch (a new leader's empty entry) at
+    /// `index` under `term`: its term counts in the feed history
     /// from there, as a batch's does, so a record a lost window wrote at
     /// that index under an older term no longer holds (`FeedHistory::check`).
     pub fn note_entry(&mut self, index: LogIndex, term: u64) {

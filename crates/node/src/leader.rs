@@ -1107,7 +1107,9 @@ impl<E: NodeEngine> Leader<E> {
                     clear_effects(&mut fx);
                     self.fx = fx;
                 }
-                Ok(EntryData::Trim { .. }) => self.state.note_entry(LogIndex(e.index), e.term),
+                // A trim always follows its leader's empty entry, which
+                // noted the term.
+                Ok(EntryData::Trim { .. }) => {}
                 Err(err) => {
                     sink.fail(format!("group {}: committed entry {} does not decode: {:?}", self.group.0, e.index, err));
                     return false;
