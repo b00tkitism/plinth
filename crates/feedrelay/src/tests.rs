@@ -786,3 +786,52 @@ fn asks_to_a_node_hold_at_most_its_limit_of_groups() {
     assert_eq!(sizes.iter().filter(|(k, _)| *k == "info").map(|(_, s)| s).sum::<usize>(), n, "every group's info, in rounds");
     assert_eq!(tails, BTreeMap::from([(0, SUBSCRIBE_GROUPS_MAX), (1, 10)]), "two tail asks");
 }
+
+/// A writer whose step puts `keys` keys (their vshards served), so the
+/// step's unit records come before its one feed record.
+fn wide_writer(keys: u64) -> Writer {
+    let mut w = Writer::new(G1);
+    let vshards: Vec<_> = (1..=keys).map(|n| key(n).vshard()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    for v in &vshards {
+        w.apply(1, &[KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(*v), epoch: 1 }))]);
+    }
+    w.s.set_map(MapEpoch(1), &vshards);
+    let puts: Vec<KvCmd> = (1..=keys).map(|n| KvCmd::Put { key: key(n), value: n, if_version: None }).collect();
+    w.apply(1, &puts);
+    w.apply(1, &[KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
+    w.step(1, 1, false);
+    w
+}
+
+/// An ask of `max_bytes` through the relay.
+fn ask_max(w: &mut World, r: &mut Relay, from: FeedFrom, max_bytes: u32) -> Answer {
+    let mut out = Vec::new();
+    r.handle(In::Ask { conn: 1, id: 1, from: vec![from], wait_ms: 0, max_bytes }, w.now, &mut out);
+    let answers = w.run(r, out);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    answers.into_iter().next().unwrap().1
+}
+
+/// A consumer asks with replies of 1 KiB, and a closed segment in S3
+/// starts with a step whose unit records pass 1 KiB before its feed
+/// record: the first window holds no feed record, so the relay reads on
+/// from S3 past it (the consumer staying where it is) and serves the
+/// record the leader would, the leader asked for nothing before it.
+#[test]
+fn a_window_of_s3_without_a_feed_record_is_read_on() {
+    let wr = wide_writer(200);
+    let segs: Vec<LogIndex> = wr.segs.keys().copied().collect();
+    assert_eq!(segs.len(), 2, "the closed segment and the open one");
+    let first = &wr.segs[&segs[0]];
+    let (mark, closing_at) = closing_mark(first);
+    assert!(closing_at > 1 << 10, "precondition: the units pass 1 KiB before the feed record ({closing_at}, {mark:?})");
+    let mut w = World::of(&wr, segs[0].0);
+    let leader = direct(&w, FeedPos::start(G1));
+    let mut r = relay(&[(G1, None)]);
+    let through = follow(|f| ask_max(&mut w, &mut r, f, 1 << 10), FeedPos::start(G1));
+    assert_eq!(through, leader, "the same records in the same order, to the same end");
+    let windows = w.fetches.iter().filter(|(_, s)| *s == segs[0]).count();
+    assert!(windows >= 2, "read on in S3: {windows} windows of the segment");
+    let back: Vec<FeedPos> = w.reads.iter().filter(|(l, _)| *l == Lane::Back).flat_map(|(_, p)| p.clone()).collect();
+    assert!(back.iter().all(|p| p.seg > segs[0] || p.offset > closing_at), "the leader was asked inside the stretch S3 read on: {back:?}");
+}
