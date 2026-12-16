@@ -831,9 +831,9 @@ mod v1_1_1 {
 }
 
 /// The group settings of plinth 1.1.1's base (`dedup` 123 s) or delta
-/// (124 s), with the feed on.
+/// (124 s), with the feed off (1.1 had no feed).
 fn v1_1_1_tune(dedup_window_ms: u64) -> plinth_core::config::GroupTune {
-    plinth_core::config::GroupTune { dedup_window_ms, outbox_cap_per_dst: 77, outbox_disk_cap_per_dst: 9_999_999, feed: true }
+    plinth_core::config::GroupTune { dedup_window_ms, outbox_cap_per_dst: 77, outbox_disk_cap_per_dst: 9_999_999, feed: false }
 }
 
 /// Load `files` into group `G`, ending at `at`.
@@ -847,10 +847,10 @@ fn load_files(files: &[&[u8]], at: u64) -> Result<State, String> {
 }
 
 /// A snapshot chain plinth 1.1.1 wrote loads: its served vshards, its
-/// newest group settings with the feed switch on (1.1 had none), and an
+/// newest group settings with the feed switch off (1.1 had none), and an
 /// empty feed history (1.1 wrote no feed records). Its base alone too.
 #[test]
-fn a_snapshot_chain_plinth_1_1_1_wrote_loads_with_the_feed_on() {
+fn a_snapshot_chain_plinth_1_1_1_wrote_loads_with_the_feed_off() {
     let s = load_files(&[v1_1_1::BASE, v1_1_1::DELTA, v1_1_1::DELTA_SIDE], 3).unwrap();
     assert_eq!((s.sh.vshards.len(), s.sh.group_tune), (8, v1_1_1_tune(124_000)));
     assert_eq!(s.feed_history().term_at(LogIndex(3)), None);
@@ -870,8 +870,8 @@ fn a_plinth_1_1_1_chain_merges_and_takes_new_deltas() {
     let s = load_files(&[&merged, v1_1_1::DELTA_SIDE], 3).unwrap();
     assert_eq!(s.sh.group_tune, v1_1_1_tune(124_000));
     let mut h = H { s: load_files(&[v1_1_1::BASE, v1_1_1::DELTA, v1_1_1::DELTA_SIDE], 3).unwrap(), index: 3 };
-    let off = plinth_core::config::GroupTune { feed: false, ..v1_1_1_tune(124_000) };
-    h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(off))]);
+    let on = plinth_core::config::GroupTune { feed: true, ..v1_1_1_tune(124_000) };
+    h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(on))]);
     h.put(1, 55, None);
     h.s.snapshot_begin().unwrap();
     let mut delta = Vec::new();
@@ -882,12 +882,12 @@ fn a_plinth_1_1_1_chain_merges_and_takes_new_deltas() {
     let side = Kv::side_next(&mut h.s, 1 << 20).unwrap();
     let at = h.s.applied().0;
     let chained = load_files(&[v1_1_1::BASE, v1_1_1::DELTA, &delta, &side], at).unwrap();
-    assert_eq!((read(&chained, 1), chained.sh.group_tune), (value(1, 55, 100), off));
+    assert_eq!((read(&chained, 1), chained.sh.group_tune), (value(1, 55, 100), on));
     let mut both = Vec::new();
     let deltas: &mut [&mut dyn std::io::Read] = &mut [&mut &v1_1_1::DELTA[..], &mut &delta[..]];
     plinth_state::snapfile::merge(&mut &v1_1_1::BASE[..], deltas, &mut both).unwrap();
     let s = load_files(&[&both, &side], at).unwrap();
-    assert_eq!((read(&s, 1), s.sh.group_tune, s.sh.vshards.len()), (value(1, 55, 100), off, 8));
+    assert_eq!((read(&s, 1), s.sh.group_tune, s.sh.vshards.len()), (value(1, 55, 100), on, 8));
     assert_eq!(s.feed_history().term_at(LogIndex(at)), Some(1), "this version's history comes along");
 }
 
@@ -925,15 +925,15 @@ fn entries_plinth_1_1_1_logged_after_its_snapshot_replay_into_the_bytes_it_wrote
 }
 
 /// A batch plinth 1.1.1 logged decodes: its `SetGroupTune` (tag 15, no
-/// switch) as the switch on, and the command after it intact.
+/// switch) as the switch off, and the command after it intact.
 #[test]
-fn a_batch_plinth_1_1_1_logged_decodes_with_the_feed_on() {
+fn a_batch_plinth_1_1_1_logged_decodes_with_the_feed_off() {
     let b: plinth_core::cmd::Batch<KvCmd> = plinth_wire::from_bytes(v1_1_1::BATCH).unwrap();
     assert_eq!(b.time, LogTime(77));
     assert_eq!(b.cmds, vec![KvCmd::Core(CoreCmd::SetGroupTune(v1_1_1_tune(123_000))), KvCmd::Put { key: key(4), value: 4, if_version: None }]);
     // Written now under its own tag, with the switch.
-    let off = plinth_core::config::GroupTune { feed: false, ..v1_1_1_tune(123_000) };
-    let now = plinth_core::cmd::Batch { time: LogTime(78), cmds: vec![KvCmd::Core(CoreCmd::SetGroupTune(off))] };
+    let on = plinth_core::config::GroupTune { feed: true, ..v1_1_1_tune(123_000) };
+    let now = plinth_core::cmd::Batch { time: LogTime(78), cmds: vec![KvCmd::Core(CoreCmd::SetGroupTune(on))] };
     let bytes = plinth_wire::to_bytes(&now);
     assert_eq!(plinth_wire::from_bytes::<plinth_core::cmd::Batch<KvCmd>>(&bytes).unwrap().cmds, now.cmds);
 }

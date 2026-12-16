@@ -55,7 +55,8 @@ const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // Version 16: the group's feed switch and feed history in the global record.
 const SNAP_VERSION: u8 = 16;
 /// Version 15 (plinth 1.1), still read: its global record has no feed
-/// switch (read as on) and no feed history (read as empty). A merge keeps
+/// switch (read as off: 1.1 had no feed) and no feed history (read as
+/// empty). A merge keeps
 /// its newest file's version, so a global record is always read by the
 /// version it was written under.
 const SNAP_VERSION_1_1: u8 = 15;
@@ -311,7 +312,7 @@ impl<E: ShellEngine> State<E> {
             dedup_window_ms: d.u64()?,
             outbox_cap_per_dst: d.u32()?,
             outbox_disk_cap_per_dst: d.u64()?,
-            feed: self.sh.restore.version == SNAP_VERSION_1_1 || d.bool()?,
+            feed: self.sh.restore.version != SNAP_VERSION_1_1 && d.bool()?,
         };
         if !tune.valid() {
             return Err(DecodeError::Invalid("group settings"));

@@ -167,10 +167,10 @@ impl Wire for GroupTune {
     }
 }
 
-/// Plinth 1.1's `GroupTune`, which had no feed switch: the switch is on,
-/// as in a group that never set it.
+/// Plinth 1.1's `GroupTune`, which had no feed switch: the switch is off,
+/// as in a group that never set it (1.1 had no feed).
 fn group_tune_1_1(r: &mut Reader<'_>) -> Result<GroupTune, DecodeError> {
-    Ok(GroupTune { dedup_window_ms: u64::decode(r)?, outbox_cap_per_dst: u32::decode(r)?, outbox_disk_cap_per_dst: u64::decode(r)?, feed: true })
+    Ok(GroupTune { dedup_window_ms: u64::decode(r)?, outbox_cap_per_dst: u32::decode(r)?, outbox_disk_cap_per_dst: u64::decode(r)?, feed: false })
 }
 
 impl Wire for Slice {

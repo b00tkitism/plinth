@@ -45,7 +45,7 @@ impl CoreCmd {
     /// Tag of [`CoreCmd::SetGroupTune`].
     pub const SET_GROUP_TUNE: u8 = 240;
     /// Tag of plinth 1.1's `SetGroupTune`, without the feed switch: still
-    /// decoded (its logs may hold it), as the switch on; never written.
+    /// decoded (its logs may hold it), as the switch off; never written.
     pub const SET_GROUP_TUNE_1_1: u8 = 15;
     /// Tag of [`CoreCmd::Requeue`].
     pub const REQUEUE: u8 = 19;

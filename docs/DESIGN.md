@@ -449,11 +449,22 @@ deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`).
 **Older formats.** Plinth 1.2 reads what 1.1 stored, so engines upgrade in
 place (all stopped, then started on 1.2). A snapshot file's header names
 its format version: 1.1 wrote 15, whose global record has no feed switch
-(read as on) and no feed history (read as empty); 1.2 writes 16. A chain
+(read as off) and no feed history (read as empty); 1.2 writes 16. A chain
 may mix them, and a merge keeps its newest file's version, so a global
 record is always read under the version it was written in. In the log,
 1.1's `SetGroupTune` (tag 15, no switch) is still decoded, as the switch
-on; 1.2 writes it under tag 240. An engine's own unit and side-part
+off; 1.2 writes it under tag 240. So 1.2 replays the entries 1.1 logged
+after its newest snapshot with the feed off, into the bytes 1.1 wrote (no
+feed record, the same trailer): a segment 1.1 closed and uploaded is
+written again byte for byte and matches S3's copy, and uploads,
+snapshots and trims go on. The feed starts at the leader's first
+`SetGroupTune` (it proposes the node config's settings once it serves,
+feed on by default). Same history, same bytes: 1.2 never writes other
+bytes under a closed segment's name, and only a file that disagrees with
+the history (a lost window's) is ever replaced. A 1.1 group with no
+snapshot at all replays from its first entry with the feed on (a new
+group's default), so it must take a snapshot on 1.1 before the upgrade
+if it has closed a segment. An engine's own unit and side-part
 encodings are its own to keep readable (kvtest reads its 1.1 side part,
 not its 1.1 units).
 
