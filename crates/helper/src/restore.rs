@@ -42,7 +42,7 @@ use crate::mover::Mover;
 use crate::planner::{next_group_id, pairs_of, place_voters, servers_of, slots_of};
 use crate::store::ObjectStore;
 use plinth_core::control::Admin;
-use plinth_core::{DcId, GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
+use plinth_core::{GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
 use plinth_directory::keys::{group_value, parse_group_value, parse_restore_value, restore_value, GroupMembers, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::BTreeMap;
@@ -317,29 +317,29 @@ const NOT_HELD: &str = "needs a frozen or active unit";
 /// a base of `to` already stored fixes S (`from`'s chain up to it gives
 /// the same bytes). A group with no snapshot is refused: there is nothing
 /// to restore from.
-pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: DcId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
+pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
     let home = stores.first().ok_or("no store")?;
     if let Some(old) = replaces {
-        drop_group_objects(stores, dc, old).await?;
+        drop_group_objects(stores, old).await?;
     }
-    let index = match newest(home.as_ref(), dc, to, &[Kind::Base]).await? {
+    let index = match newest(home.as_ref(), to, &[Kind::Base]).await? {
         Some(i) => i,
-        None => newest(home.as_ref(), dc, from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?,
+        None => newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?,
     };
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
-        merge_chain(home.as_ref(), data_dir, dc, from, index, &merged).await?;
+        merge_chain(home.as_ref(), data_dir, from, index, &merged).await?;
         tokio::task::block_in_place(|| regroup(&merged, to, &base)).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
-        put_everywhere(stores, &object_key(dc, to, Kind::Base, index), &base).await?;
-        let prefix = side_index_prefix(dc, from, index);
+        put_everywhere(stores, &object_key(to, Kind::Base, index), &base).await?;
+        let prefix = side_index_prefix(from, index);
         let part = home.list(&prefix, None, 1).await.map_err(|e| format!("list {prefix}: {e}"))?.into_iter().next();
-        if let Some((key, (_, time))) = part.and_then(|k| parse_side_key(&object_prefix(dc, from, Kind::Sec), &k).map(|p| (k, p))) {
+        if let Some((key, (_, time))) = part.and_then(|k| parse_side_key(&object_prefix(from, Kind::Sec), &k).map(|p| (k, p))) {
             match home.get_to_file(&key, &side).await.map_err(|e| format!("{key}: {e}"))? {
                 Some(d) if d.intact() => {}
                 Some(d) => return Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
                 None => return Err(format!("{key} vanished")),
             }
-            put_everywhere(stores, &side_key(dc, to, index, time), &side).await?;
+            put_everywhere(stores, &side_key(to, index, time), &side).await?;
         }
         Ok(index)
     }
@@ -352,10 +352,10 @@ pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: D
 
 /// Delete every base and side part of `group` (a replaced claim's new
 /// group, which never ran: nothing else of it is in S3) from every store.
-async fn drop_group_objects<S: ObjectStore>(stores: &[Arc<S>], dc: DcId, group: GroupId) -> Result<(), String> {
+async fn drop_group_objects<S: ObjectStore>(stores: &[Arc<S>], group: GroupId) -> Result<(), String> {
     for store in stores {
         for kind in [Kind::Base, Kind::Sec] {
-            for key in list_all(store.as_ref(), &object_prefix(dc, group, kind), None).await? {
+            for key in list_all(store.as_ref(), &object_prefix(group, kind), None).await? {
                 store.delete(&key).await.map_err(|e| format!("delete {key}: {e}"))?;
             }
         }
@@ -364,10 +364,10 @@ async fn drop_group_objects<S: ObjectStore>(stores: &[Arc<S>], dc: DcId, group: 
 }
 
 /// The newest index of `group`'s objects of these kinds under `dc`.
-async fn newest<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, kinds: &[Kind]) -> Result<Option<LogIndex>, String> {
+async fn newest<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Result<Option<LogIndex>, String> {
     let mut best = None;
     for kind in kinds {
-        let prefix = object_prefix(dc, group, *kind);
+        let prefix = object_prefix(group, *kind);
         let keys = list_all(store, &prefix, None).await?;
         best = best.max(keys.iter().filter_map(|k| parse_object_key(&prefix, k)).max());
     }
@@ -404,7 +404,7 @@ mod tests {
     }
 
     use super::*;
-    use plinth_core::{MapEpoch, VShardId};
+    use plinth_core::{DcId, MapEpoch, VShardId};
     use plinth_core::control::ToEngine;
     use plinth_directory::keys::GroupMembers;
 
@@ -665,29 +665,29 @@ mod tests {
             out
         };
         let (base4, delta5) = (whole(&mut st), whole(&mut st));
-        let key = |g, kind, i| object_key(DcId(1), g, kind, LogIndex(i));
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
         home.insert(&key(G1, Kind::Base, 4), base4.clone());
         home.insert(&key(G1, Kind::Snap, 5), delta5.clone());
-        home.insert(&side_key(DcId(1), G1, LogIndex(5), plinth_core::LogTime(77)), b"side".to_vec());
-        assert_eq!(store_base(&stores, &data, DcId(1), G1, G3, None).await, Ok(LogIndex(5)));
+        home.insert(&side_key(G1, LogIndex(5), plinth_core::LogTime(77)), b"side".to_vec());
+        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok(LogIndex(5)));
         let mut merged = Vec::new();
         plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut merged).unwrap();
         let mut want = Vec::new();
         plinth_state::snapfile::regroup(&mut &merged[..], G3, &mut want).unwrap();
         for s in [&home, &backup] {
             assert_eq!(s.get(&key(G3, Kind::Base, 5)), Some(want.clone()));
-            assert_eq!(s.get(&side_key(DcId(1), G3, LogIndex(5), plinth_core::LogTime(77))), Some(b"side".to_vec()));
+            assert_eq!(s.get(&side_key(G3, LogIndex(5), plinth_core::LogTime(77))), Some(b"side".to_vec()));
         }
         home.insert(&key(G1, Kind::Snap, 6), whole(&mut st));
-        assert_eq!(store_base(&stores, &data, DcId(1), G1, G3, None).await, Ok(LogIndex(5)), "the stored base fixes the index");
-        backup.insert(&key(GroupId(4), Kind::Base, 6), b"other".to_vec());
-        assert!(store_base(&stores, &data, DcId(1), G1, GroupId(4), None).await.unwrap_err().contains("ALARM"));
-        assert!(store_base(&stores, &data, DcId(1), GroupId(9), GroupId(10), None).await.unwrap_err().contains("nothing to restore from"));
+        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok(LogIndex(5)), "the stored base fixes the index");
+        backup.insert(&key(dc1(4), Kind::Base, 6), b"other".to_vec());
+        assert!(store_base(&stores, &data, G1, dc1(4), None).await.unwrap_err().contains("ALARM"));
+        assert!(store_base(&stores, &data, dc1(9), dc1(10), None).await.unwrap_err().contains("nothing to restore from"));
         // A claim replacing group 3's deletes its base and side part first.
-        assert_eq!(store_base(&stores, &data, DcId(1), G1, GroupId(6), Some(G3)).await, Ok(LogIndex(6)));
+        assert_eq!(store_base(&stores, &data, G1, dc1(6), Some(G3)).await, Ok(LogIndex(6)));
         for s in [&home, &backup] {
-            assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(DcId(1), G3, Kind::Base)) && !k.starts_with(&object_prefix(DcId(1), G3, Kind::Sec))), "{:?}", s.keys());
-            assert!(s.get(&key(GroupId(6), Kind::Base, 6)).is_some());
+            assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(G3, Kind::Base)) && !k.starts_with(&object_prefix(G3, Kind::Sec))), "{:?}", s.keys());
+            assert!(s.get(&key(dc1(6), Kind::Base, 6)).is_some());
         }
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);

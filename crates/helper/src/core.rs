@@ -314,8 +314,6 @@ impl Pending {
 
 /// The helper core.
 pub struct Core {
-    dc: DcId,
-    search_dcs: Vec<DcId>,
     /// DC of each configured store, by index.
     store_dcs: Vec<DcId>,
     queue_max: usize,
@@ -366,12 +364,10 @@ fn file_changed(path: String) -> Action {
 }
 
 impl Core {
-    /// A core for a helper in `dc` with these stores (home first).
-    pub fn new(dc: DcId, search_dcs: Vec<DcId>, store_dcs: Vec<DcId>, queue_max: usize) -> Self {
+    /// A core with these stores (home first), by their DCs.
+    pub fn new(store_dcs: Vec<DcId>, queue_max: usize) -> Self {
         let stores = store_dcs.len();
         Self {
-            dc,
-            search_dcs,
             store_dcs,
             queue_max,
             engine_up: false,
@@ -479,7 +475,7 @@ impl Core {
                 false => vec![],
             },
             FromEngine::NextSegment { request, group, after, below } => {
-                vec![Action::NextSegment { request, group, prefix: object_prefix(self.dc, group, Kind::Warm), after, below }]
+                vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, below }]
             }
             FromEngine::Status(mut list) => {
                 carry_dead_lists(&self.statuses, &mut list);
@@ -547,9 +543,9 @@ impl Core {
     /// The S3 key of an engine upload.
     fn upload_key(&self, group: GroupId, object: &Uploaded, len: u64, crc: u32) -> String {
         match object {
-            Uploaded::Snapshot { index } => object_key(self.dc, group, Kind::Snap, *index),
-            Uploaded::Warm { index } => object_key(self.dc, group, Kind::Warm, *index),
-            Uploaded::Side { index, time } => side_key(self.dc, group, *index, *time),
+            Uploaded::Snapshot { index } => object_key(group, Kind::Snap, *index),
+            Uploaded::Warm { index } => object_key(group, Kind::Warm, *index),
+            Uploaded::Side { index, time } => side_key(group, *index, *time),
             // The mover names the key before asking for the export. An export
             // nobody asked for (engine resend after a helper restart) gets a
             // content-derived key, so it can never overwrite a named one.
@@ -669,7 +665,7 @@ impl Core {
             Ok(None) => vec![],
             Ok(Some(index)) => {
                 let path = local_path(group, Kind::Base, index);
-                let key = object_key(self.dc, group, Kind::Base, index);
+                let key = object_key(group, Kind::Base, index);
                 let jobs = self.store_dcs.len();
                 for queued in &mut self.uploads_in_flight {
                     *queued += 1;
@@ -702,9 +698,7 @@ impl Core {
                 return FetchJob { request, keys, latest_under, expect: None, base: None, side: Some((group, *index)) };
             }
             Uploaded::Warm { index } => {
-                for dc in &self.search_dcs {
-                    keys.push(object_key(*dc, group, Kind::Warm, *index));
-                }
+                keys.push(object_key(group, Kind::Warm, *index));
             }
             Uploaded::Export { unit } => match self.imports.get(unit) {
                 Some(o) => keys.push(o.key.clone()),
@@ -902,7 +896,7 @@ mod tests {
     use plinth_core::VShardId;
 
     fn core() -> Core {
-        let mut c = Core::new(DcId(1), vec![DcId(1), DcId(2)], vec![DcId(1), DcId(2)], 10);
+        let mut c = Core::new(vec![DcId(1), DcId(2)], 10);
         c.handle(CoreEvent::EngineUp);
         c
     }
@@ -1087,7 +1081,7 @@ mod tests {
     fn a_segment_lookup_lists_the_groups_warm_prefix() {
         let mut c = core();
         let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), below: Some(LogIndex(20)) }));
-        let prefix = object_prefix(c.dc, GroupId(2), Kind::Warm);
+        let prefix = object_prefix(GroupId(2), Kind::Warm);
         assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), below: Some(LogIndex(20)) }]);
     }
 
@@ -1153,7 +1147,7 @@ mod tests {
 
     #[test]
     fn admin_without_engine_fails_at_once() {
-        let mut c = Core::new(DcId(1), vec![DcId(1)], vec![DcId(1)], 10);
+        let mut c = Core::new(vec![DcId(1)], 10);
         let (a, mut rx) = call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) }));
         assert!(a.is_empty());
         assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Err("engine not connected".into()))));

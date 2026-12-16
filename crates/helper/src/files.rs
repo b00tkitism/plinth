@@ -7,7 +7,7 @@
 //! directory is synced.
 
 use plinth_directory::keys::unit_name;
-use plinth_core::{DcId, GroupId, LogIndex, LogTime, MoveUnit};
+use plinth_core::{GroupId, LogIndex, LogTime, MoveUnit};
 use plinth_state::segment::{SegmentEnd, TRAILER_BYTES};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
@@ -41,14 +41,15 @@ impl Kind {
     }
 }
 
-/// S3 key `<dc>/<group>/<kind>/<index:020>`.
-pub fn object_key(dc: DcId, group: GroupId, kind: Kind, index: LogIndex) -> String {
-    format!("{}{:020}", object_prefix(dc, group, kind), index.0)
+/// S3 key `<dc>/<group>/<kind>/<index:020>`, the DC the group's id
+/// names: one key per object, in whichever store holds it.
+pub fn object_key(group: GroupId, kind: Kind, index: LogIndex) -> String {
+    format!("{}{:020}", object_prefix(group, kind), index.0)
 }
 
 /// S3 prefix of one kind of a group's objects.
-pub fn object_prefix(dc: DcId, group: GroupId, kind: Kind) -> String {
-    format!("{}/{}/{}/", dc.0, group.0, kind.name())
+pub fn object_prefix(group: GroupId, kind: Kind) -> String {
+    format!("{}/{}/{}/", group.0 >> GroupId::DC_SHIFT, group.0, kind.name())
 }
 
 /// The index of an object key under `prefix`.
@@ -83,17 +84,17 @@ pub fn local_path(group: GroupId, kind: Kind, index: LogIndex) -> String {
 /// S3 key of the side part of the snapshot at `index` (log time
 /// `time`): `<dc>/<group>/sec/<index:020>-<time:020>`. The time lets the
 /// helper delete old parts by listing alone.
-pub fn side_key(dc: DcId, group: GroupId, index: LogIndex, time: LogTime) -> String {
-    format!("{}{:020}", side_index_prefix(dc, group, index), time.0)
+pub fn side_key(group: GroupId, index: LogIndex, time: LogTime) -> String {
+    format!("{}{:020}", side_index_prefix(group, index), time.0)
 }
 
 /// The prefix of the side part keys of the snapshot at `index`.
-pub fn side_index_prefix(dc: DcId, group: GroupId, index: LogIndex) -> String {
-    format!("{}{:020}-", object_prefix(dc, group, Kind::Sec), index.0)
+pub fn side_index_prefix(group: GroupId, index: LogIndex) -> String {
+    format!("{}{:020}-", object_prefix(group, Kind::Sec), index.0)
 }
 
 /// The index and log time of a side part key under `prefix`
-/// (`object_prefix(.., Kind::Sec)`).
+/// (`object_prefix(Kind::Sec)`).
 pub fn parse_side_key(prefix: &str, key: &str) -> Option<(LogIndex, LogTime)> {
     let (index, time) = key.strip_prefix(prefix)?.split_once('-')?;
     let digits = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
@@ -291,9 +292,9 @@ mod tests {
 
     #[test]
     fn object_keys_round_trip() {
-        let k = object_key(DcId(1), GroupId(7), Kind::Warm, LogIndex(42));
+        let k = object_key(GroupId(7), Kind::Warm, LogIndex(42));
         assert_eq!(k, "1/7/warm/00000000000000000042");
-        let p = object_prefix(DcId(1), GroupId(7), Kind::Warm);
+        let p = object_prefix(GroupId(7), Kind::Warm);
         assert_eq!(parse_object_key(&p, &k), Some(LogIndex(42)));
         assert_eq!(parse_object_key(&p, "1/7/warm/42"), None);
         assert_eq!(parse_object_key(&p, "1/7/warm/0000000000000000004x"), None);
@@ -315,10 +316,10 @@ mod tests {
         assert_eq!(parse_snap_name("00000000000000000005.base"), Some((Kind::Base, LogIndex(5))));
         assert_eq!(parse_snap_name("00000000000000000005.sec"), Some((Kind::Sec, LogIndex(5))));
         assert_eq!(local_path(GroupId(2), Kind::Sec, LogIndex(5)), "snap/2/00000000000000000005.sec");
-        let k = side_key(DcId(1), GroupId(7), LogIndex(5), LogTime(9));
+        let k = side_key(GroupId(7), LogIndex(5), LogTime(9));
         assert_eq!(k, "1/7/sec/00000000000000000005-00000000000000000009");
-        assert!(k.starts_with(&side_index_prefix(DcId(1), GroupId(7), LogIndex(5))));
-        let p = object_prefix(DcId(1), GroupId(7), Kind::Sec);
+        assert!(k.starts_with(&side_index_prefix(GroupId(7), LogIndex(5))));
+        let p = object_prefix(GroupId(7), Kind::Sec);
         assert_eq!(parse_side_key(&p, &k), Some((LogIndex(5), LogTime(9))));
         assert_eq!(parse_side_key(&p, "1/7/sec/00000000000000000005"), None);
         assert_eq!(parse_side_key(&p, "1/7/sec/0000000000000000000x-00000000000000000009"), None);

@@ -178,7 +178,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// when that DC's helper wrote it before an earlier move). A segment the
     /// source S3 lacks is fine only if the target already holds it.
     async fn copy_segment(&self, group: GroupId, seg: LogIndex) -> Result<(), String> {
-        let keys = [self.src_dc, self.dst_dc].map(|dc| object_key(dc, group, Kind::Warm, seg));
+        let keys = [object_key(group, Kind::Warm, seg)];
         for key in &keys {
             let Some(meta) = self.src_store.head(key).await.map_err(|e| e.to_string())? else { continue };
             let crc = meta.crc.ok_or_else(|| format!("{key} in S3 has no CRC"))?;
@@ -354,7 +354,7 @@ mod tests {
 
     /// Group A's warm segment `n` as the source DC's helper stored it.
     fn seg_key(n: u64) -> String {
-        object_key(DcId(1), A, Kind::Warm, LogIndex(n))
+        object_key(A, Kind::Warm, LogIndex(n))
     }
 
     /// A block file of group A in the source S3; its key.
@@ -513,12 +513,12 @@ mod tests {
         // earlier move), or the target DC's store was the source's backup.
         let m = mover("segthere");
         let seg = crate::files::sealed(b"slice");
-        m.dst_store.insert(&object_key(DcId(2), A, Kind::Warm, LogIndex(4)), seg.clone());
+        m.dst_store.insert(&object_key(A, Kind::Warm, LogIndex(4)), seg.clone());
         m.copy_blocks(U, &export_in_target(&m, b"seg4")).await.unwrap();
         // Found in the source under the target DC's prefix: copied as is.
-        m.src_store.insert(&object_key(DcId(2), A, Kind::Warm, LogIndex(5)), seg.clone());
+        m.src_store.insert(&object_key(A, Kind::Warm, LogIndex(5)), seg.clone());
         m.copy_blocks(U, &export_in_target(&m, b"seg5")).await.unwrap();
-        assert_eq!(m.dst_store.get(&object_key(DcId(2), A, Kind::Warm, LogIndex(5))).unwrap(), seg);
+        assert_eq!(m.dst_store.get(&object_key(A, Kind::Warm, LogIndex(5))).unwrap(), seg);
     }
 
     #[tokio::test]

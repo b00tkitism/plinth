@@ -128,7 +128,7 @@ pub(crate) fn raft_config(me: NodeId, group: GroupId, seed: u64, tune: &Tune, ap
         // broadcasts at once while a configuration change is pending).
         skip_bcast_commit: true,
         // CONTRACT: vendor/raft-seeded-rng.md adds this field.
-        election_seed: mix(seed ^ mix(u64::from(group.0))),
+        election_seed: mix(seed ^ mix(group.0)),
         ..raft::Config::default()
     }
 }

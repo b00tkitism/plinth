@@ -992,7 +992,7 @@ mod tests {
         // keys the entries were for; a thousand groups stay a thousand.
         let mut s = Streams::<Note>::default();
         for g in 1..=1000u64 {
-            let seq = StreamSeq(u64::from(g) * 1000);
+            let seq = StreamSeq(g * 1000);
             s.out.insert(key(g), OutStream { last: seq, applied: seq, ..Default::default() });
             let inbound = StreamKey { src_dc: DcId(2), src_group: GroupId(g), dst_dc: DcId(1), dst_group: GroupId(1) };
             s.inbound.insert(inbound, InStream { applied: seq, bounced: Vec::new(), ..Default::default() });
@@ -1009,7 +1009,7 @@ mod tests {
         let build = |order: Vec<u64>| {
             let mut s = Streams::<Note>::default();
             for g in order {
-                let seq = StreamSeq(u64::from(g));
+                let seq = StreamSeq(g);
                 s.out.insert(key(g * 7 % 51), OutStream { last: seq, applied: seq, ..Default::default() });
                 let inbound = StreamKey { src_dc: DcId(2), src_group: GroupId(g), dst_dc: DcId(1), dst_group: GroupId(1) };
                 s.inbound.insert(inbound, InStream { applied: seq, bounced: Vec::new(), ..Default::default() });

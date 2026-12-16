@@ -164,7 +164,7 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                 }
                 Out::Fetch { req, owner, seg, offset, len } => {
                     let (store, tx, files, max) = (store.clone(), tx.clone(), files.clone(), cfg.files_max);
-                    let key = object_key(cfg.dc, owner, Kind::Warm, seg);
+                    let key = object_key(owner, Kind::Warm, seg);
                     let path = cfg.cache_dir.join(format!("{}-{:020}.seg", owner.0, seg.0));
                     tokio::spawn(async move {
                         let result = fetch(store.as_ref(), &key, path, (offset, len), &files, max).await;
@@ -172,9 +172,9 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                     });
                 }
                 Out::List { req, owner, after, inclusive, below } => {
-                    let (store, tx, dc) = (store.clone(), tx.clone(), cfg.dc);
+                    let (store, tx) = (store.clone(), tx.clone());
                     tokio::spawn(async move {
-                        let result = list(store.as_ref(), dc, owner, (after, inclusive), below).await;
+                        let result = list(store.as_ref(), owner, (after, inclusive), below).await;
                         let _ = tx.send(Ev::Done(In::Listed { req, result }));
                     });
                 }
@@ -343,12 +343,12 @@ async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &std::path::Path,
 
 /// The first warm segment of `owner` in S3 after `after` (or at it, with
 /// `inclusive`), below `below`.
-async fn list<S: ObjectStore>(store: &S, dc: DcId, owner: GroupId, (after, inclusive): (LogIndex, bool), below: LogIndex) -> Result<Option<LogIndex>, String> {
-    let prefix = object_prefix(dc, owner, Kind::Warm);
+async fn list<S: ObjectStore>(store: &S, owner: GroupId, (after, inclusive): (LogIndex, bool), below: LogIndex) -> Result<Option<LogIndex>, String> {
+    let prefix = object_prefix(owner, Kind::Warm);
     let start = match (inclusive, after.0.checked_sub(1)) {
-        (true, Some(before)) => Some(object_key(dc, owner, Kind::Warm, LogIndex(before))),
+        (true, Some(before)) => Some(object_key(owner, Kind::Warm, LogIndex(before))),
         (true, None) => None,
-        (false, _) => Some(object_key(dc, owner, Kind::Warm, after)),
+        (false, _) => Some(object_key(owner, Kind::Warm, after)),
     };
     let keys = store.list(&prefix, start.as_deref(), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
     Ok(keys.first().and_then(|k| parse_object_key(&prefix, k)).filter(|s| *s < below))
@@ -364,9 +364,9 @@ mod tests {
         let s = MemStore::new(DcId(1));
         let g = GroupId(4);
         for i in [3u64, 9, 20] {
-            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), (0..100u8).collect());
+            s.insert(&object_key(g, Kind::Warm, LogIndex(i)), (0..100u8).collect());
         }
-        let l = |after, inclusive, below| list(&s, DcId(1), g, (LogIndex(after), inclusive), LogIndex(below));
+        let l = |after, inclusive, below| list(&s, g, (LogIndex(after), inclusive), LogIndex(below));
         assert_eq!(l(0, false, 100).await, Ok(Some(LogIndex(3))));
         assert_eq!(l(3, false, 100).await, Ok(Some(LogIndex(9))));
         assert_eq!(l(9, true, 100).await, Ok(Some(LogIndex(9))), "at it");
@@ -375,7 +375,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("feedrelay-shell-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let files = Kept::default();
-        let key = |i| object_key(DcId(1), g, Kind::Warm, LogIndex(i));
+        let key = |i| object_key(g, Kind::Warm, LogIndex(i));
         let at = |i: u64| dir.join(format!("{i}.seg"));
         assert_eq!(fetch(&s, &key(3), at(3), (10, 5), &files, 1).await, Ok(Some(vec![10, 11, 12, 13, 14])));
         assert_eq!(fetch(&s, &key(3), at(3), (98, 5), &files, 1).await, Ok(Some(vec![98, 99])), "fewer at the end");
@@ -389,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn red_fetches_of_one_segment_at_once_download_it_once() {
         let s = MemStore::new(DcId(1));
-        let key = object_key(DcId(1), GroupId(4), Kind::Warm, LogIndex(3));
+        let key = object_key(GroupId(4), Kind::Warm, LogIndex(3));
         s.insert(&key, (0..100u8).collect());
         let dir = std::env::temp_dir().join(format!("feedrelay-once-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

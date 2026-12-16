@@ -123,7 +123,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, events_tx.clone());
 
     let store_dcs = stores.iter().map(|s| s.dc()).collect();
-    let mut core = Core::new(cfg.dc, cfg.search_dcs(), store_dcs, cfg.upload.queue_max);
+    let mut core = Core::new(store_dcs, cfg.upload.queue_max);
     let rt = Runtime::<_, F> {
         cfg: Arc::new(cfg),
         stores: Arc::new(stores),
@@ -212,16 +212,16 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     statuses: watch::Receiver<Vec<GroupStatus>>,
     events: mpsc::Sender<CoreEvent>,
 ) {
-    let (data, dc, dcs, all) = (cfg.data_dir.clone(), cfg.dc, cfg.search_dcs(), stores.to_vec());
+    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
     let backoff = Backoff { min: Duration::from_millis(cfg.upload.retry_min_ms), max: Duration::from_millis(cfg.upload.retry_max_ms) };
     tokio::spawn(async move {
-        let n = jobs::upload_sweep::<F, S>(&all, &data, dc, &dcs, backoff, &upload_slots).await;
+        let n = jobs::upload_sweep::<F, S>(&all, &data, backoff, &upload_slots).await;
         if n > 0 {
             eprintln!("plinth-helper: start-up sweep uploaded {n} files");
         }
     });
 
-    let (data, dcs) = (cfg.data_dir.clone(), cfg.search_dcs());
+    let data = cfg.data_dir.clone();
     let home = stores[0].clone();
     let every = Duration::from_millis(cfg.upload.keeper_sync_ms.max(100));
     let gc_statuses = statuses.clone();
@@ -235,7 +235,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         loop {
             tokio::time::sleep(every).await;
             let list = statuses.borrow().clone();
-            if let Err(e) = keeper.sync(home.as_ref(), &data, &dcs, &list).await {
+            if let Err(e) = keeper.sync(home.as_ref(), &data, &list).await {
                 eprintln!("plinth-helper: keeper sync: {e}");
             }
             // Also after an error: files written before it count.
@@ -245,7 +245,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
 
     // GC runs on every helper in its own loop: keeper downloads (which
     // may take long) never delay it.
-    let (data, dcs, all) = (cfg.data_dir.clone(), cfg.search_dcs(), stores.to_vec());
+    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
     let every = Duration::from_millis(cfg.upload.archive_scan_ms.max(1_000));
     let window = Duration::from_millis(cfg.warm_window_ms);
     let gc_events = events.clone();
@@ -254,7 +254,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         loop {
             tokio::time::sleep(every).await;
             let list = gc_statuses.borrow().clone();
-            let (removed, lines) = jobs::gc_pass(&mut collector, &all, &data, &dcs, window, &list).await;
+            let (removed, lines) = jobs::gc_pass(&mut collector, &all, &data, window, &list).await;
             for line in lines {
                 eprintln!("plinth-helper: {line}");
             }
@@ -326,7 +326,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             Action::Fetch(job) => {
                 let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
                 tokio::spawn(async move {
-                    let result = jobs::fetch(&stores, &remote, &cfg.data_dir, &cfg.search_dcs(), &job).await;
+                    let result = jobs::fetch(&stores, &remote, &cfg.data_dir, &job).await;
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }
@@ -371,15 +371,14 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             Action::RestoreBase { from, to, replaces } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 tokio::spawn(async move {
-                    let result = restore::store_base(&stores, &cfg.data_dir, cfg.dc, from, to, replaces).await;
+                    let result = restore::store_base(&stores, &cfg.data_dir, from, to, replaces).await;
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
             Action::PruneSides { group, store, index, time } => {
                 let Some(s) = self.stores.get(store).cloned() else { return };
-                let dc = self.cfg.dc;
                 tokio::spawn(async move {
-                    if let Err(e) = jobs::prune_sides(s.as_ref(), dc, group, index, time).await {
+                    if let Err(e) = jobs::prune_sides(s.as_ref(), group, index, time).await {
                         eprintln!("plinth-helper: deleting old side parts of group {} in store {store}: {e}", group.0);
                     }
                 });
@@ -422,7 +421,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                         max: Duration::from_millis(cfg.upload.retry_max_ms),
                     };
                     let job = jobs::Reindex { group, gen, limits, drain: &drain, jobs: &work, carry: &carry };
-                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &cfg.search_dcs(), &job, b, &slots).await;
+                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, b, &slots).await;
                     let _ = events.send(CoreEvent::ReindexDone { group, result }).await;
                 });
             }

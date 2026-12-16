@@ -53,16 +53,6 @@ fn default_warm_window_ms() -> u64 {
 }
 
 impl HelperConfig {
-    /// DC prefixes to search in S3: objects are keyed by the uploader's DC,
-    /// and a learner here keeps groups of another DC.
-    pub fn search_dcs(&self) -> Vec<DcId> {
-        let mut d: Vec<DcId> = self.other_dcs.iter().map(|o| o.id).collect();
-        d.push(self.dc);
-        d.sort();
-        d.dedup();
-        d
-    }
-
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
@@ -351,7 +341,6 @@ mod tests {
         assert!(!c.home_s3.send_checksum);
         assert!(!c.home_s3.conditional_put);
         assert_eq!((c.home_s3.connect_timeout_ms, c.home_s3.read_timeout_ms), (10_000, 300_000));
-        assert_eq!(c.search_dcs(), vec![DcId(1)]);
     }
 
     /// The planner's `voters` is 3 unless set; only 1 and 3 load.
@@ -396,11 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn search_dcs_adds_own_dc_once() {
-        // Own DC listed by mistake is not searched twice.
+    fn other_dcs_parse_without_s3() {
         let text = format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = [\"http://e2:2379\"]\n[[other_dcs]]\nid = 1\netcd = []\n");
         let c = HelperConfig::parse(&text).unwrap();
-        assert_eq!(c.search_dcs(), vec![DcId(1), DcId(2)]);
         assert!(c.other_dcs.iter().all(|o| o.s3.is_none()), "no other DC's S3 unless given");
     }
 

@@ -12,7 +12,7 @@ use crate::store::{verifies, ObjectMeta, ObjectStore, StoreError};
 use plinth_core::cmd::{KeyMerge, ObjectRef, PagesFreed, RunFile, RunRef};
 use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
 use plinth_core::engine::{BlockDone, EngineFiles};
-use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime};
+use plinth_core::{Key, GroupId, LogIndex, LogTime};
 use plinth_core::cold::FileId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -202,12 +202,10 @@ fn local_files(data_dir: &str) -> Vec<(GroupId, Kind, LogIndex)> {
 
 /// True if `store` holds a verified copy under some DC's prefix. A store
 /// error counts as "not held": the upload then retries until it works.
-async fn held<S: ObjectStore>(store: &S, dcs: &[DcId], group: GroupId, kind: Kind, index: LogIndex, len: u64, crc: u32) -> bool {
-    for dc in dcs {
-        if let Ok(meta) = store.head(&object_key(*dc, group, kind, index)).await {
-            if verifies(meta, len, crc) {
-                return true;
-            }
+async fn held<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, index: LogIndex, len: u64, crc: u32) -> bool {
+    if let Ok(meta) = store.head(&object_key(group, kind, index)).await {
+        if verifies(meta, len, crc) {
+            return true;
         }
     }
     false
@@ -216,11 +214,9 @@ async fn held<S: ObjectStore>(store: &S, dcs: &[DcId], group: GroupId, kind: Kin
 /// True if `store` has an object for this segment under some DC's prefix.
 /// Only closed segments are uploaded and never overwritten, so any object
 /// there is the complete segment. A store error counts as "no".
-async fn present<S: ObjectStore>(store: &S, dcs: &[DcId], group: GroupId, index: LogIndex) -> bool {
-    for dc in dcs {
-        if let Ok(Some(_)) = store.head(&object_key(*dc, group, Kind::Warm, index)).await {
-            return true;
-        }
+async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> bool {
+    if let Ok(Some(_)) = store.head(&object_key(group, Kind::Warm, index)).await {
+        return true;
     }
     false
 }
@@ -239,7 +235,7 @@ async fn present<S: ObjectStore>(store: &S, dcs: &[DcId], group: GroupId, index:
 /// No `Verified` is sent: the engine re-announces unverified files after
 /// `Hello` and those uploads find the object already there. Returns how
 /// many uploads were made.
-pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, dc: DcId, dcs: &[DcId], backoff: Backoff, slots: &[Semaphore]) -> usize {
+pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> usize {
     let mut n = 0;
     let files = local_files(data_dir);
     let open = newest_warm(files.iter().copied());
@@ -249,10 +245,10 @@ pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], dat
         // The file is read once for every store.
         let mut sum = None;
         for (i, store) in stores.iter().enumerate() {
-            if open.get(&group) != Some(&index) && sweep_one::<F, S>(store.as_ref(), i, data_dir, dc, dcs, (group, Kind::Warm, index), &mut sum, backoff, slots).await == Swept::Uploaded {
+            if open.get(&group) != Some(&index) && sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, Kind::Warm, index), &mut sum, backoff, slots).await == Swept::Uploaded {
                 n += 1;
             }
-            if !present(store.as_ref(), dcs, group, index).await {
+            if !present(store.as_ref(), group, index).await {
                 lacking[i].insert((group, index));
             }
         }
@@ -278,7 +274,7 @@ pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], dat
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is not there", index.0, group.0);
                 continue;
             }
-            match sweep_one::<F, S>(store.as_ref(), i, data_dir, dc, dcs, (group, kind, index), &mut sum, backoff, slots).await {
+            match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
                 Swept::Uploaded => n += 1,
                 Swept::Held => {}
                 Swept::Failed if kind == Kind::Sec => {
@@ -311,8 +307,6 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
     store: &S,
     i: usize,
     data_dir: &str,
-    dc: DcId,
-    dcs: &[DcId],
     (group, kind, index): (GroupId, Kind, LogIndex),
     sum: &mut Option<(u64, u32)>,
     backoff: Backoff,
@@ -331,15 +325,15 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
         }
     };
     let (what, key) = match kind {
-        Kind::Snap => (UploadWhat::Engine(Uploaded::Snapshot { index }), object_key(dc, group, kind, index)),
-        Kind::Warm => (UploadWhat::Engine(Uploaded::Warm { index }), object_key(dc, group, kind, index)),
-        Kind::Base => (UploadWhat::Base(index), object_key(dc, group, kind, index)),
+        Kind::Snap => (UploadWhat::Engine(Uploaded::Snapshot { index }), object_key(group, kind, index)),
+        Kind::Warm => (UploadWhat::Engine(Uploaded::Warm { index }), object_key(group, kind, index)),
+        Kind::Base => (UploadWhat::Base(index), object_key(group, kind, index)),
         Kind::Sec => {
             let time = tokio::task::block_in_place(|| {
                 std::fs::File::open(&path).and_then(|f| F::verify_side(&mut std::io::BufReader::new(f)))
             });
             match time {
-                Ok((_, time)) => (UploadWhat::Engine(Uploaded::Side { index, time }), crate::files::side_key(dc, group, index, time)),
+                Ok((_, time)) => (UploadWhat::Engine(Uploaded::Side { index, time }), crate::files::side_key(group, index, time)),
                 Err(e) => {
                     eprintln!("plinth-helper: ALARM: side part {rel} is damaged, not uploaded: {e}");
                     return Swept::Failed;
@@ -350,7 +344,7 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
     let have = if kind == Kind::Sec {
         store.head(&key).await.is_ok_and(|m| verifies(m, len, crc))
     } else {
-        held(store, dcs, group, kind, index, len, crc).await
+        held(store, group, kind, index, len, crc).await
     };
     if have {
         return Swept::Held;
@@ -379,15 +373,14 @@ pub async fn fetch<S: ObjectStore>(
     stores: &[Arc<S>],
     remote: &[Arc<S>],
     data_dir: &str,
-    dcs: &[DcId],
     job: &FetchJob,
 ) -> Result<(String, Option<LogIndex>), String> {
     if let Some((group, needed)) = job.base {
-        let (rel, covers) = fetch_base(stores, data_dir, dcs, job.request, group, needed).await?;
+        let (rel, covers) = fetch_base(stores, data_dir, job.request, group, needed).await?;
         return Ok((rel, Some(covers)));
     }
     if let Some((group, index)) = job.side {
-        return fetch_side(stores, data_dir, dcs, job.request, group, index).await.map(|rel| (rel, None));
+        return fetch_side(stores, data_dir, job.request, group, index).await.map(|rel| (rel, None));
     }
     let mut keys = job.keys.clone();
     if let Some(prefix) = &job.latest_under {
@@ -426,7 +419,6 @@ pub const SIDE_PART_KEEP_MS: u64 = 8 * plinth_core::limits::DAY_MS;
 pub async fn fetch_side<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
-    dcs: &[DcId],
     request: u64,
     group: GroupId,
     index: LogIndex,
@@ -434,21 +426,19 @@ pub async fn fetch_side<S: ObjectStore>(
     let rel = format!("fetch/{request}");
     let mut failed = None;
     for store in stores {
-        for dc in dcs {
-            let prefix = side_index_prefix(*dc, group, index);
-            let key = match store.list(&prefix, None, 1).await {
-                Ok(keys) => keys.into_iter().next(),
-                Err(e) => {
-                    failed = Some(format!("list {prefix}: {e}"));
-                    continue;
-                }
-            };
-            let Some(key) = key else { continue };
-            match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
-                Ok(true) => return Ok(rel),
-                Ok(false) => failed = Some(format!("{key} vanished")),
-                Err(e) => failed = Some(e),
+        let prefix = side_index_prefix(group, index);
+        let key = match store.list(&prefix, None, 1).await {
+            Ok(keys) => keys.into_iter().next(),
+            Err(e) => {
+                failed = Some(format!("list {prefix}: {e}"));
+                continue;
             }
+        };
+        let Some(key) = key else { continue };
+        match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
+            Ok(true) => return Ok(rel),
+            Ok(false) => failed = Some(format!("{key} vanished")),
+            Err(e) => failed = Some(e),
         }
     }
     if let Some(e) = failed {
@@ -463,8 +453,8 @@ pub async fn fetch_side<S: ObjectStore>(
 /// Delete the side parts of `group` (under `dc`'s prefix) in `store`
 /// that the part at `index`, log time `time`, verified there, makes old:
 /// lower index and more than `SIDE_PART_KEEP_MS` older. Returns how many.
-pub async fn prune_sides<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, index: LogIndex, time: LogTime) -> Result<usize, String> {
-    let prefix = object_prefix(dc, group, Kind::Sec);
+pub async fn prune_sides<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex, time: LogTime) -> Result<usize, String> {
+    let prefix = object_prefix(group, Kind::Sec);
     let mut n = 0;
     for key in list_all(store, &prefix, None).await? {
         let Some((i, t)) = parse_side_key(&prefix, &key) else { continue };
@@ -490,28 +480,25 @@ pub async fn prune_sides<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, in
 pub async fn fetch_base<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
-    dcs: &[DcId],
     request: u64,
     group: GroupId,
     needed: LogIndex,
 ) -> Result<(String, LogIndex), String> {
     let mut last = format!("not yet: no snapshot of group {} at or after {}", group.0, needed.0);
     for store in stores {
-        for dc in dcs {
-            match base_from(store.as_ref(), data_dir, *dc, group, needed, request).await {
-                Ok(Some(found)) => return Ok(found),
-                Ok(None) => {}
-                Err(e) => last = e,
-            }
+        match base_from(store.as_ref(), data_dir, group, needed, request).await {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => {}
+            Err(e) => last = e,
         }
     }
     Err(last)
 }
 
 /// The first `kind` object index at or after `needed` under one prefix.
-async fn first_at<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
-    let prefix = object_prefix(dc, group, kind);
-    let after = needed.0.checked_sub(1).map(|i| object_key(dc, group, kind, LogIndex(i)));
+async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
+    let prefix = object_prefix(group, kind);
+    let after = needed.0.checked_sub(1).map(|i| object_key(group, kind, LogIndex(i)));
     let page = store.list(&prefix, after.as_deref(), 1).await.map_err(|e| format!("list {prefix}: {e}"))?;
     Ok(page.first().and_then(|k| parse_object_key(&prefix, k)))
 }
@@ -519,13 +506,13 @@ async fn first_at<S: ObjectStore>(store: &S, dc: DcId, group: GroupId, kind: Kin
 /// [`fetch_base`] from one store and DC prefix: the relative path written
 /// and the index it covers, or `None` if they hold no snapshot at or after
 /// `needed`.
-async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: GroupId, needed: LogIndex, request: u64) -> Result<Option<(String, LogIndex)>, String> {
-    let based = first_at(store, dc, group, Kind::Base, needed).await?;
-    let delta = first_at(store, dc, group, Kind::Snap, needed).await?;
+async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, needed: LogIndex, request: u64) -> Result<Option<(String, LogIndex)>, String> {
+    let based = first_at(store, group, Kind::Base, needed).await?;
+    let delta = first_at(store, group, Kind::Snap, needed).await?;
     let Some(index) = based.into_iter().chain(delta).min() else { return Ok(None) };
     let rel = format!("fetch/{request}");
     if based == Some(index) {
-        let key = object_key(dc, group, Kind::Base, index);
+        let key = object_key(group, Kind::Base, index);
         if download_verified(store, data_dir, &key, &rel, None).await? {
             return Ok(Some((rel, index)));
         }
@@ -533,7 +520,7 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: G
     }
     let out = tmp_path(data_dir, "base");
     let result = async {
-        merge_chain(store, data_dir, dc, group, index, &out).await?;
+        merge_chain(store, data_dir, group, index, &out).await?;
         publish(&out, data_dir, &rel).await
     }
     .await;
@@ -545,14 +532,14 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: G
 /// snapshot index there) into `out`, synced and verified: the newest base
 /// at or below `index` and every delta after it up to `index` (with no
 /// base, the group's deltas from its first, which holds every key).
-pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, dc: DcId, group: GroupId, index: LogIndex, out: &Path) -> Result<(), String> {
+pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, out: &Path) -> Result<(), String> {
     let next = LogIndex(index.0.saturating_add(1));
-    let base_prefix = object_prefix(dc, group, Kind::Base);
-    let bases = list_until(store, &base_prefix, None, Some(&object_key(dc, group, Kind::Base, next))).await?;
+    let base_prefix = object_prefix(group, Kind::Base);
+    let bases = list_until(store, &base_prefix, None, Some(&object_key(group, Kind::Base, next))).await?;
     let base = bases.last().filter(|k| parse_object_key(&base_prefix, k).is_some()).cloned();
-    let snap_prefix = object_prefix(dc, group, Kind::Snap);
-    let after = base.as_ref().and_then(|k| parse_object_key(&base_prefix, k)).map(|b| object_key(dc, group, Kind::Snap, b));
-    let deltas = list_until(store, &snap_prefix, after, Some(&object_key(dc, group, Kind::Snap, next))).await?;
+    let snap_prefix = object_prefix(group, Kind::Snap);
+    let after = base.as_ref().and_then(|k| parse_object_key(&base_prefix, k)).map(|b| object_key(group, Kind::Snap, b));
+    let deltas = list_until(store, &snap_prefix, after, Some(&object_key(group, Kind::Snap, next))).await?;
     let keys: Vec<String> = base.into_iter().chain(deltas).collect();
     let mut files = Vec::with_capacity(keys.len());
     let result = async {
@@ -718,12 +705,11 @@ pub struct Reindex<'a> {
 pub async fn reindex<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
-    dcs: &[DcId],
     job: &Reindex<'_>,
     backoff: Backoff,
     slots: &[Semaphore],
 ) -> Result<Reindexed, String> {
-    let mut files = Inputs { stores, data_dir, dcs, fetched: BTreeMap::new(), budget: 0 };
+    let mut files = Inputs { stores, data_dir, fetched: BTreeMap::new(), budget: 0 };
     let (mut out, mut keys, mut failed) = (Vec::new(), Vec::new(), Vec::new());
     for (key, runs) in job.jobs {
         let at = out.len();
@@ -851,16 +837,16 @@ fn run_path(run: &RunRef) -> String {
     }
 }
 
-/// The S3 keys a file under the data directory may be stored at: a block
-/// file's path is its key; a warm segment is under each DC's prefix.
-/// `None` for any other path.
-fn s3_keys(path: &str, dcs: &[DcId]) -> Option<Vec<String>> {
+/// The S3 key of a file under the data directory: a block file's path is
+/// its key; a warm segment is under its group's DC. `None` for any other
+/// path.
+fn s3_key(path: &str) -> Option<String> {
     if FileId::parse(path).is_some() {
-        return Some(vec![path.to_string()]);
+        return Some(path.to_string());
     }
     let (group, name) = path.strip_prefix("warm/")?.split_once('/')?;
     let (group, seg) = (GroupId(group.parse().ok()?), parse_warm_name(name)?);
-    (local_path(group, Kind::Warm, seg) == path).then(|| dcs.iter().map(|dc| object_key(*dc, group, Kind::Warm, seg)).collect())
+    (local_path(group, Kind::Warm, seg) == path).then(|| object_key(group, Kind::Warm, seg))
 }
 
 /// One read of a build: `len` bytes of the file at `path` (under the data
@@ -882,7 +868,6 @@ const READS_AT_ONCE: usize = 32;
 struct Inputs<'a, S> {
     stores: &'a [Arc<S>],
     data_dir: &'a str,
-    dcs: &'a [DcId],
     /// Downloaded copies, by path.
     fetched: BTreeMap<String, PathBuf>,
     /// Bytes the current key may still read.
@@ -943,22 +928,20 @@ impl<S: ObjectStore> Inputs<'_, S> {
 
     /// Download `path`'s file from the first store that has an intact copy.
     async fn fetch(&mut self, path: &str) -> Result<PathBuf, String> {
-        let keys = s3_keys(path, self.dcs).ok_or_else(|| format!("{path} is not a segment or block file"))?;
+        let key = s3_key(path).ok_or_else(|| format!("{path} is not a segment or block file"))?;
         let mut last = format!("{path} is not local and in no store");
-        for key in &keys {
-            for store in self.stores {
-                let tmp = tmp_path(self.data_dir, key);
-                match store.get_to_file(key, &tmp).await {
-                    Ok(Some(d)) if d.intact() => {
-                        self.fetched.insert(path.to_string(), tmp.clone());
-                        return Ok(tmp);
-                    }
-                    Ok(Some(d)) => last = format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
-                    Ok(None) => {}
-                    Err(e) => last = format!("{key}: {e}"),
+        for store in self.stores {
+            let tmp = tmp_path(self.data_dir, &key);
+            match store.get_to_file(&key, &tmp).await {
+                Ok(Some(d)) if d.intact() => {
+                    self.fetched.insert(path.to_string(), tmp.clone());
+                    return Ok(tmp);
                 }
-                let _ = tokio::fs::remove_file(&tmp).await;
+                Ok(Some(d)) => last = format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
+                Ok(None) => {}
+                Err(e) => last = format!("{key}: {e}"),
             }
+            let _ = tokio::fs::remove_file(&tmp).await;
         }
         Err(last)
     }
@@ -1611,7 +1594,6 @@ pub async fn gc_pass<S: ObjectStore>(
     collector: &mut Collector,
     stores: &[Arc<S>],
     data_dir: &str,
-    dcs: &[DcId],
     window: Duration,
     statuses: &[GroupStatus],
 ) -> (Vec<String>, Vec<String>) {
@@ -1624,7 +1606,7 @@ pub async fn gc_pass<S: ObjectStore>(
         Some(home) => warm_rules(home.as_ref(), data_dir, statuses).await,
         None => BTreeMap::new(),
     };
-    match archive(stores, data_dir, dcs, window, &rules).await {
+    match archive(stores, data_dir, window, &rules).await {
         Ok(segments) => removed.extend(segments),
         Err(e) => lines.push(format!("gc: archive: {e}")),
     }
@@ -1731,7 +1713,7 @@ async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<Strin
 pub struct Keeper {
     /// The archive window (`warm_window_ms`).
     window: Duration,
-    cursors: BTreeMap<(GroupId, DcId, Kind), String>,
+    cursors: BTreeMap<(GroupId, Kind), String>,
     /// Per group, where block file listing restarts (block keys have no DC).
     blocks: BTreeMap<GroupId, BlockCursor>,
     /// Per group, the dead list last applied (its length and CRC).
@@ -1801,10 +1783,10 @@ impl Keeper {
     /// One pass over the groups this node does not lead. Returns how many
     /// files were downloaded; a group's error does not stop the others (the
     /// first is returned after the pass).
-    pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, dcs: &[DcId], statuses: &[GroupStatus]) -> Result<usize, String> {
+    pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
         let (mut n, mut first_err) = (0, None);
         for s in statuses.iter().filter(|s| s.role != Role::Leader) {
-            match self.sync_group(store, data_dir, dcs, s.group).await {
+            match self.sync_group(store, data_dir, s.group).await {
                 Ok(k) => n += k,
                 Err(e) => {
                     first_err.get_or_insert(format!("group {}: {e}", s.group.0));
@@ -1814,7 +1796,7 @@ impl Keeper {
         first_err.map_or(Ok(n), Err)
     }
 
-    async fn sync_group<S: ObjectStore>(&mut self, store: &S, data_dir: &str, dcs: &[DcId], group: GroupId) -> Result<usize, String> {
+    async fn sync_group<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         let snap_dir = resolve(data_dir, &format!("snap/{}", group.0))?;
         // The newest local base or whole delta: nothing older is needed (a
         // pruned delta is never fetched again).
@@ -1829,20 +1811,18 @@ impl Keeper {
         // The newest base in any DC prefix after it; older ones are never needed.
         let mut floor = start.unwrap_or(LogIndex(0));
         let mut newest: Option<(LogIndex, String)> = None;
-        let mut listed = Vec::new();
-        for dc in dcs {
-            let prefix = object_prefix(*dc, group, Kind::Base);
-            let keys = list_all(store, &prefix, self.cursors.get(&(group, *dc, Kind::Base)).cloned()).await?;
-            for k in &keys {
-                if let Some(i) = parse_object_key(&prefix, k) {
-                    if i > floor && newest.as_ref().is_none_or(|(b, _)| i > *b) {
-                        newest = Some((i, k.clone()));
-                    }
+        let mut listed = None;
+        let prefix = object_prefix(group, Kind::Base);
+        let keys = list_all(store, &prefix, self.cursors.get(&(group, Kind::Base)).cloned()).await?;
+        for k in &keys {
+            if let Some(i) = parse_object_key(&prefix, k) {
+                if i > floor && newest.as_ref().is_none_or(|(b, _)| i > *b) {
+                    newest = Some((i, k.clone()));
                 }
             }
-            if let Some(last) = keys.last() {
-                listed.push((*dc, last.clone()));
-            }
+        }
+        if let Some(last) = keys.last() {
+            listed = Some(last.clone());
         }
         if let Some((index, key)) = newest {
             let rel = local_path(group, Kind::Base, index);
@@ -1850,9 +1830,7 @@ impl Keeper {
             // listed again next pass, never skipped.
             if !download_verified(store, data_dir, &key, &rel, None).await? {
                 // Listed but gone: list again next pass.
-                for dc in dcs {
-                    self.cursors.remove(&(group, *dc, Kind::Base));
-                }
+                self.cursors.remove(&(group, Kind::Base));
                 return Err(format!("{key} vanished"));
             }
             n += 1;
@@ -1871,17 +1849,15 @@ impl Keeper {
                 }
             }
         }
-        for (dc, last) in listed {
-            self.cursors.insert((group, dc, Kind::Base), last);
+        if let Some(last) = listed {
+            self.cursors.insert((group, Kind::Base), last);
         }
 
         // Every delta after the base that is not local.
-        for dc in dcs {
-            let start = object_key(*dc, group, Kind::Snap, floor);
-            let after = self.cursors.get(&(group, *dc, Kind::Snap)).filter(|c| **c > start).cloned().unwrap_or(start);
-            n += self.fetch_missing(store, data_dir, (group, *dc, Kind::Snap), after, |i| deltas.contains(&i)).await?;
-        }
-        n += self.newest_side(store, data_dir, dcs, group).await?;
+        let start = object_key(group, Kind::Snap, floor);
+        let after = self.cursors.get(&(group, Kind::Snap)).filter(|c| **c > start).cloned().unwrap_or(start);
+        n += self.fetch_missing(store, data_dir, (group, Kind::Snap), after, |i| deltas.contains(&i)).await?;
+        n += self.newest_side(store, data_dir, group).await?;
 
         // Every warm segment that is not local and not covered by the
         // leader's floor (a new keeper back-fills the rest; covered ones
@@ -1891,27 +1867,25 @@ impl Keeper {
         let window = self.window;
         let floor = self.floor(store, data_dir, group).await?;
         let mut start: Option<Option<LogIndex>> = None;
-        for dc in dcs {
-            let after = match self.cursors.get(&(group, *dc, Kind::Warm)) {
-                Some(c) => c.clone(),
-                None => {
-                    // No cursor (first pass or a restart): one directory
-                    // scan per group, then the cursor carries on.
-                    let s = *start.get_or_insert_with(|| tokio::task::block_in_place(|| warm_start(data_dir, group, window, SystemTime::now())));
-                    // Listing is "after a key": start one below, so the
-                    // start segment itself is checked (it may be partial).
-                    let after = s.and_then(|i| i.0.checked_sub(1)).map(|i| object_key(*dc, group, Kind::Warm, LogIndex(i))).unwrap_or_default();
-                    if !after.is_empty() {
-                        // Kept even if S3 has nothing yet: no rescan next pass.
-                        self.cursors.insert((group, *dc, Kind::Warm), after.clone());
-                    }
-                    after
+        let after = match self.cursors.get(&(group, Kind::Warm)) {
+            Some(c) => c.clone(),
+            None => {
+                // No cursor (first pass or a restart): one directory
+                // scan per group, then the cursor carries on.
+                let s = *start.get_or_insert_with(|| tokio::task::block_in_place(|| warm_start(data_dir, group, window, SystemTime::now())));
+                // Listing is "after a key": start one below, so the
+                // start segment itself is checked (it may be partial).
+                let after = s.and_then(|i| i.0.checked_sub(1)).map(|i| object_key(group, Kind::Warm, LogIndex(i))).unwrap_or_default();
+                if !after.is_empty() {
+                    // Kept even if S3 has nothing yet: no rescan next pass.
+                    self.cursors.insert((group, Kind::Warm), after.clone());
                 }
-            };
-            // Only a `Below` floor: a stale `All` would cover a segment
-            // written since, and the cursor would pass it for good.
-            n += self.fetch_missing(store, data_dir, (group, *dc, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
-        }
+                after
+            }
+        };
+        // Only a `Below` floor: a stale `All` would cover a segment
+        // written since, and the cursor would pass it for good.
+        n += self.fetch_missing(store, data_dir, (group, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
         self.drop_dead(store, data_dir, group).await?;
         n += self.mirror_blocks(store, data_dir, group).await?;
         Ok(n)
@@ -2002,23 +1976,21 @@ impl Keeper {
     /// Download the group's newest side part if it is newer than every
     /// local one (a takeover restores only its chain's last part; older
     /// local parts go at the next GC pass, `prune_snapshots`).
-    async fn newest_side<S: ObjectStore>(&mut self, store: &S, data_dir: &str, dcs: &[DcId], group: GroupId) -> Result<usize, String> {
+    async fn newest_side<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         let local = tokio::task::block_in_place(|| resolve(data_dir, &format!("snap/{}", group.0)).and_then(|d| scan_sides(&d)))?;
         let mut newest: Option<(LogIndex, String)> = None;
-        let mut listed = Vec::new();
-        for dc in dcs {
-            let prefix = object_prefix(*dc, group, Kind::Sec);
-            let keys = list_all(store, &prefix, self.cursors.get(&(group, *dc, Kind::Sec)).cloned()).await?;
-            for k in &keys {
-                if let Some((i, _)) = parse_side_key(&prefix, k) {
-                    if newest.as_ref().is_none_or(|(b, _)| i > *b) {
-                        newest = Some((i, k.clone()));
-                    }
+        let mut listed = None;
+        let prefix = object_prefix(group, Kind::Sec);
+        let keys = list_all(store, &prefix, self.cursors.get(&(group, Kind::Sec)).cloned()).await?;
+        for k in &keys {
+            if let Some((i, _)) = parse_side_key(&prefix, k) {
+                if newest.as_ref().is_none_or(|(b, _)| i > *b) {
+                    newest = Some((i, k.clone()));
                 }
             }
-            if let Some(last) = keys.last() {
-                listed.push((*dc, last.clone()));
-            }
+        }
+        if let Some(last) = keys.last() {
+            listed = Some(last.clone());
         }
         let mut n = 0;
         if let Some((index, key)) = newest.filter(|(i, _)| local.last().is_none_or(|l| i > l)) {
@@ -2030,8 +2002,8 @@ impl Keeper {
             self.changed.push(rel);
             n = 1;
         }
-        for (dc, last) in listed {
-            self.cursors.insert((group, dc, Kind::Sec), last);
+        if let Some(last) = listed {
+            self.cursors.insert((group, Kind::Sec), last);
         }
         Ok(n)
     }
@@ -2040,11 +2012,11 @@ impl Keeper {
         &mut self,
         store: &S,
         data_dir: &str,
-        (group, dc, kind): (GroupId, DcId, Kind),
+        (group, kind): (GroupId, Kind),
         after: String,
         have: impl Fn(LogIndex) -> bool,
     ) -> Result<usize, String> {
-        let prefix = &object_prefix(dc, group, kind);
+        let prefix = &object_prefix(group, kind);
         let after = if after.is_empty() { None } else { Some(after) };
         let mut n = 0;
         for key in list_all(store, prefix, after).await? {
@@ -2072,7 +2044,7 @@ impl Keeper {
                     self.changed.push(rel);
                 }
             }
-            self.cursors.insert((group, dc, kind), key);
+            self.cursors.insert((group, kind), key);
         }
         Ok(n)
     }
@@ -2126,7 +2098,6 @@ pub async fn warm_rules<S: ObjectStore>(store: &S, data_dir: &str, statuses: &[G
 pub async fn archive<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
-    dcs: &[DcId],
     window: Duration,
     rules: &BTreeMap<GroupId, WarmRule>,
 ) -> Result<Vec<String>, String> {
@@ -2158,7 +2129,7 @@ pub async fn archive<S: ObjectStore>(
             }
             let path = f.path();
             let Ok((len, crc)) = file_crc(&path).await else { continue };
-            if everywhere(stores, dcs, group, index, len, crc).await && tokio::fs::remove_file(&path).await.is_ok() {
+            if everywhere(stores, group, index, len, crc).await && tokio::fs::remove_file(&path).await.is_ok() {
                 removed.push(local_path(group, Kind::Warm, index));
             }
         }
@@ -2167,18 +2138,10 @@ pub async fn archive<S: ObjectStore>(
 }
 
 /// True if every store holds a verified copy under some DC's prefix.
-async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], dcs: &[DcId], group: GroupId, index: LogIndex, len: u64, crc: u32) -> bool {
+async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, index: LogIndex, len: u64, crc: u32) -> bool {
     for store in stores {
-        let mut found = false;
-        for dc in dcs {
-            if let Ok(meta) = store.head(&object_key(*dc, group, Kind::Warm, index)).await {
-                if verifies(meta, len, crc) {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !found {
+        let held = matches!(store.head(&object_key(group, Kind::Warm, index)).await, Ok(meta) if verifies(meta, len, crc));
+        if !held {
             return false;
         }
     }
@@ -2188,6 +2151,7 @@ async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], dcs: &[DcId], group: Grou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_core::DcId;
 
     /// The lowest counted segment name of a listing; an entry that fails
     /// to list fails the listing, whatever the others are.
@@ -2375,56 +2339,58 @@ mod tests {
         b.insert("k2", b"two".to_vec());
         let stores = vec![a.clone(), b.clone()];
         let j = FetchJob { request: 4, keys: vec!["k1".into(), "k2".into()], latest_under: None, expect: None, base: None, side: None };
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/4".into(), None)));
+        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/4".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/4")).unwrap(), b"two");
         let missing = FetchJob { request: 5, keys: vec!["k9".into()], latest_under: None, expect: None, base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &[DcId(1)], &missing).await.is_err());
+        assert!(fetch(&stores, &[], &data, &missing).await.is_err());
         // A corrupt copy in the first store is skipped for a good one.
         put(&data, "src", b"three");
         *lock(&a.corrupt_next) = true;
         a.put_file("k3", &Path::new(&data).join("src"), 5, crc32c::crc32c(b"three"), false).await.unwrap();
         b.insert("k3", b"three".to_vec());
         let j = FetchJob { request: 6, keys: vec!["k3".into()], latest_under: None, expect: None, base: None, side: None };
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/6".into(), None)));
+        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/6".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/6")).unwrap(), b"three");
         // A block file must be what its name states, or it is not handed over.
         let id = FileId::of(GroupId(1), LogIndex(5), b"block");
         b.insert(&id.key(), b"other".to_vec());
         let j = FetchJob { request: 7, keys: vec![id.key()], latest_under: None, expect: Some((id.len, id.crc)), base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &[DcId(1)], &j).await.unwrap_err().contains("not what its name states"));
+        assert!(fetch(&stores, &[], &data, &j).await.unwrap_err().contains("not what its name states"));
         assert!(!Path::new(&data).join("fetch/7").exists());
         assert_eq!(tmp_files(&data), 0);
         a.insert(&id.key(), b"block".to_vec());
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/7".into(), None)));
+        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/7")).unwrap(), b"block");
     }
 
     #[tokio::test]
     async fn fetch_falls_back_to_other_dcs_only_on_a_miss() {
         // A moved key's records may be in segments only another DC's
-        // S3 holds.
+        // S3 holds. Each object has one key (its group's DC): only the
+        // store differs.
         let (_d, data) = data("remote").await;
         let home = Arc::new(MemStore::new(DcId(2)));
         let other = Arc::new(MemStore::new(DcId(1)));
         let (stores, remote) = (vec![home.clone()], vec![other.clone()]);
-        let seg = |dc: u16| object_key(DcId(dc), GroupId(1), Kind::Warm, LogIndex(4));
-        let job = |request: u64| FetchJob { request, keys: vec![seg(1), seg(2)], latest_under: None, expect: None, base: None, side: None };
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let seg = |i: u64| object_key(g, Kind::Warm, LogIndex(i));
+        let job = |request: u64, i: u64| FetchJob { request, keys: vec![seg(i)], latest_under: None, expect: None, base: None, side: None };
         // A hit in this DC never touches the other DC's store (it would fail).
-        home.insert(&seg(2), b"here".to_vec());
+        home.insert(&seg(4), b"here".to_vec());
         *lock(&other.fail_gets) = 1;
-        assert_eq!(fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &job(1)).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(fetch(&stores, &remote, &data, &job(1, 4)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"here");
         assert_eq!(*lock(&other.fail_gets), 1, "the other DC's store was not asked");
         // Unreachable: an error (the engine answers RETRY_LATER and asks again).
-        let missing = FetchJob { request: 2, keys: vec![seg(1)], latest_under: None, expect: None, base: None, side: None };
-        let e = fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &missing).await.unwrap_err();
+        let missing = job(2, 5);
+        let e = fetch(&stores, &remote, &data, &missing).await.unwrap_err();
         assert!(e.contains("injected get failure"), "{e}");
-        // Missing in every DC: an error.
-        assert!(fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &missing).await.unwrap_err().contains("found"));
-        // Only the other DC holds it: served from there.
-        other.insert(&seg(1), b"there".to_vec());
+        // Missing in every store: an error.
+        assert!(fetch(&stores, &remote, &data, &missing).await.unwrap_err().contains("found"));
+        // Only the other DC's store holds it: served from there.
+        other.insert(&seg(5), b"there".to_vec());
         let only_there = FetchJob { request: 3, ..missing.clone() };
-        assert_eq!(fetch(&stores, &remote, &data, &[DcId(1), DcId(2)], &only_there).await, Ok(("fetch/3".into(), None)));
+        assert_eq!(fetch(&stores, &remote, &data, &only_there).await, Ok(("fetch/3".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"there");
         assert!(!Path::new(&data).join("fetch/2").exists());
         assert_eq!(tmp_files(&data), 0);
@@ -2439,10 +2405,10 @@ mod tests {
         a.insert("move/v4/x5-6", b"stray".to_vec());
         let stores = vec![a];
         let j = FetchJob { request: 1, keys: vec![], latest_under: Some("move/v4/".into()), expect: None, base: None, side: None };
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"new");
         let none = FetchJob { request: 2, keys: vec![], latest_under: Some("move/v9/".into()), expect: None, base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &[DcId(1)], &none).await.is_err());
+        assert!(fetch(&stores, &[], &data, &none).await.is_err());
     }
 
     #[tokio::test]
@@ -2506,9 +2472,9 @@ mod tests {
     async fn keeper_downloads_new_objects_of_non_leader_groups() {
         let (_d, data) = data("keeper").await;
         let s = MemStore::new(DcId(1));
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3)), sealed(b"w3"));
-        s.insert(&object_key(DcId(2), GroupId(1), Kind::Snap, LogIndex(4)), b"s4".to_vec());
-        s.insert(&object_key(DcId(1), GroupId(2), Kind::Warm, LogIndex(3)), b"leader".to_vec());
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), sealed(b"w3"));
+        s.insert(&object_key(GroupId(1), Kind::Snap, LogIndex(4)), b"s4".to_vec());
+        s.insert(&object_key(GroupId(2), Kind::Warm, LogIndex(3)), b"leader".to_vec());
         put(&data, "warm/1/00000000000000000001.seg", b"have");
         let st = |g, role| GroupStatus {
             group: GroupId(g),
@@ -2532,15 +2498,15 @@ mod tests {
         };
         let statuses = vec![st(1, Role::Keeper), st(2, Role::Leader)];
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1), DcId(2)], &statuses).await, Ok(2));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(2));
         assert_eq!(k.take_changed(), vec!["snap/1/00000000000000000004.snap".to_string(), "warm/1/00000000000000000003.seg".into()]);
         assert_eq!(std::fs::read(Path::new(&data).join("warm/1/00000000000000000003.seg")).unwrap(), sealed(b"w3"));
         assert_eq!(std::fs::read(Path::new(&data).join("snap/1/00000000000000000004.snap")).unwrap(), b"s4");
         assert!(!Path::new(&data).join("warm/2").exists());
-        assert_eq!(k.sync(&s, &data, &[DcId(1), DcId(2)], &statuses).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
         // Only block files are mirrored from `runs/`.
         s.insert("runs/1/5-3.run", b"run".to_vec());
-        assert_eq!(k.sync(&s, &data, &[DcId(1), DcId(2)], &statuses).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
         assert!(!Path::new(&data).join("runs").exists());
     }
 
@@ -2576,14 +2542,14 @@ mod tests {
     }
 
     #[test]
-    fn s3_keys_of_segments_and_block_files() {
-        let dcs = [DcId(1), DcId(2)];
-        let seg = |dc| object_key(DcId(dc), GroupId(1), Kind::Warm, LogIndex(3));
-        assert_eq!(s3_keys("warm/1/00000000000000000003.seg", &dcs), Some(vec![seg(1), seg(2)]));
+    fn s3_key_of_segments_and_block_files() {
+        let g = GroupId::in_dc(DcId(2), 1).unwrap();
+        let seg = format!("warm/{}/00000000000000000003.seg", g.0);
+        assert_eq!(s3_key(&seg), Some(format!("2/{}/warm/00000000000000000003", g.0)), "under the group's DC");
         let blk = FileId { group: GroupId(1), gen: LogIndex(4), crc: 1, len: 9 }.key();
-        assert_eq!(s3_keys(&blk, &dcs), Some(vec![blk.clone()]));
+        assert_eq!(s3_key(&blk), Some(blk.clone()));
         for other in ["warm/1/3.seg", "warm/x/00000000000000000003.seg", "warm/01/00000000000000000003.seg", "warm/1", "runs/1/a-1.run", "snap/1/x.snap"] {
-            assert_eq!(s3_keys(other, &dcs), None, "{other}");
+            assert_eq!(s3_key(other), None, "{other}");
         }
     }
 
@@ -2592,13 +2558,12 @@ mod tests {
         let (_d, data) = data("inputs").await;
         put(&data, "warm/1/00000000000000000002.seg", b"..AAAA..");
         let s = Arc::new(MemStore::new(DcId(1)));
-        // Warm segment 3 was archived: only S3 has it (under the backup DC's prefix).
-        s.insert(&object_key(DcId(2), GroupId(1), Kind::Warm, LogIndex(3)), b"BBBB".to_vec());
+        // Warm segment 3 was archived: only S3 has it.
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), b"BBBB".to_vec());
         let blk = FileId { group: GroupId(1), gen: LogIndex(4), crc: 1, len: 4 }.key();
         s.insert(&blk, b"xxCC".to_vec());
         let stores = vec![s.clone()];
-        let dcs = [DcId(1), DcId(2)];
-        let mut f = Inputs { stores: &stores, data_dir: &data, dcs: &dcs, fetched: BTreeMap::new(), budget: 100 };
+        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
         assert_eq!(f.read("warm/1/00000000000000000002.seg", 2, 4).await.unwrap(), b"AAAA");
         assert_eq!(f.read("warm/1/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert_eq!(f.read(&blk, 2, 2).await.unwrap(), b"CC");
@@ -2627,9 +2592,9 @@ mod tests {
         let broken = Arc::new(MemStore::new(DcId(1)));
         *lock(&broken.fail_gets) = 1;
         put(&data, "src", b"DDDD");
-        broken.put_file(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
+        broken.put_file(&object_key(GroupId(1), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
         let both = vec![broken.clone(), s.clone()];
-        let mut g = Inputs { stores: &both, data_dir: &data, dcs: &dcs, fetched: BTreeMap::new(), budget: 100 };
+        let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
         assert_eq!(g.read("warm/1/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert!(g.read("warm/1/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
         g.clear().await;
@@ -2649,10 +2614,9 @@ mod tests {
         let (_d, data) = data("read-all").await;
         put(&data, "warm/1/00000000000000000002.seg", b"0123456789");
         let s = Arc::new(MemStore::new(DcId(1)));
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3)), b"abcdef".to_vec());
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), b"abcdef".to_vec());
         let stores = vec![s.clone()];
-        let dcs = [DcId(1)];
-        let mut f = Inputs { stores: &stores, data_dir: &data, dcs: &dcs, fetched: BTreeMap::new(), budget: 100 };
+        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
         let (local, remote) = ("warm/1/00000000000000000002.seg".to_string(), "warm/1/00000000000000000003.seg".to_string());
         // More reads than run at once; two of a file only S3 has, among them.
         let mut wants: Vec<Want> = (0..READS_AT_ONCE as u64 + 5).map(|i| (local.clone(), i % 10, 1)).collect();
@@ -2710,34 +2674,34 @@ mod tests {
         s.insert("runs/1/5-3.run", b"not a block file".to_vec());
         let statuses = keeper_status();
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(2));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(2));
         assert_eq!(k.take_changed(), vec![k5.clone(), k9.clone()]);
         assert_eq!(std::fs::read(local(&k9)).unwrap(), b"nine");
         assert!(!local("runs/1/5-3.run").exists());
         // A deposed leader's late file (a gen behind the cursor) is not
         // fetched; a newer one is.
         let (k7, k12) = (file(7, b"seven"), file(12, b"twelve"));
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         assert_eq!(k.take_changed(), vec![k12.clone()]);
         assert!(!local(&k7).exists());
         // A copy that is not the file its name states is never kept.
         let bad = FileId { group: GroupId(1), gen: LogIndex(20), crc: 1, len: 4 }.key();
         s.insert(&bad, b"oops".to_vec());
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
         assert!(!local(&bad).exists());
         assert_eq!(tmp_files(&data), 0);
         // A store error ends the pass; the next pass retries.
         let k25 = file(25, b"twenty-five");
         *lock(&s.fail_gets) = 1;
-        assert!(k.sync(&s, &data, &[DcId(1)], &statuses).await.unwrap_err().contains("injected"));
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert!(k.sync(&s, &data, &statuses).await.unwrap_err().contains("injected"));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         assert!(local(&k25).exists());
         // A restarted keeper carries on after its newest local block file
         // (k7, behind it, is still not fetched).
         assert_eq!(newest_block(&data, GroupId(1)), Some(k25));
         let k30 = file(30, b"thirty");
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         assert_eq!(k.take_changed(), vec![k30.clone()]);
         assert!(!local(&k7).exists());
         assert_eq!(newest_block(&data, GroupId(1)), Some(k30.clone()));
@@ -2745,7 +2709,7 @@ mod tests {
         // A restart with nothing newer in S3 still sets the cursor (no
         // directory scan on every pass).
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
         assert_eq!(k.blocks.get(&GroupId(1)), BlockCursor::at(&k30).as_ref());
         // Listed, then gone before the download: not there, no error.
         let gone = FileId::of(GroupId(1), LogIndex(40), b"gone");
@@ -2769,19 +2733,19 @@ mod tests {
         s.insert(&first.0, first.1.to_vec());
         let statuses = keeper_status();
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         s.insert(&second.0, second.1.to_vec());
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1), "the cursor's gen is listed again");
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1), "the cursor's gen is listed again");
         assert_eq!(k.take_changed(), vec![first.0.clone(), second.0.clone()]);
         assert_eq!(std::fs::read(local(&second.0)).unwrap(), second.1);
         // Names handled already are not downloaded again (even if removed here).
         std::fs::remove_file(local(&first.0)).unwrap();
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
         assert!(!local(&first.0).exists());
         // A newer gen moves the cursor on; the older gen is not listed again.
         let k6 = FileId::of(GroupId(1), LogIndex(6), b"six").key();
         s.insert(&k6, b"six".to_vec());
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         assert_eq!(k.blocks.get(&GroupId(1)), BlockCursor::at(&k6).as_ref());
         // A restarted keeper lists its newest local file's gen again too.
         put(&data, &first.0, first.1);
@@ -2789,7 +2753,7 @@ mod tests {
         let k5b = name(b"third job at five").0;
         s.insert(&k5b, b"third job at five".to_vec());
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(2), "k6 and the gen-5 file it never saw");
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(2), "k6 and the gen-5 file it never saw");
         assert!(local(&k5b).exists() && local(&k6).exists());
     }
 
@@ -2855,7 +2819,7 @@ mod tests {
         let g = GroupId(1);
         let seg = |i: u64| sealed(format!("w{i}").as_bytes());
         for i in 1..=6 {
-            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), seg(i));
+            s.insert(&object_key(g, Kind::Warm, LogIndex(i)), seg(i));
         }
         // 1 and 2 were archived; 3 is local but past the window; 5 is a
         // gap inside it (a crash mid-download).
@@ -2863,26 +2827,25 @@ mod tests {
             put(&data, &format!("warm/1/{i:020}.seg"), &seg(i));
         }
         age(&data, &format!("warm/1/{:020}.seg", 3), 7200);
-        let dcs = [DcId(1)];
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![local_path(g, Kind::Warm, LogIndex(5))], "only the gap");
         assert_eq!(local_warm(&data, g), [3, 4, 5, 6].into_iter().map(LogIndex).collect(), "nothing past the window");
         // Another restart with every file local: nothing downloaded.
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert!(k.take_changed().is_empty());
         // Later segments still arrive past the restored cursor.
-        s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(7)), seg(7));
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        s.insert(&object_key(g, Kind::Warm, LogIndex(7)), seg(7));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         // Down longer than the window: start at the newest local segment.
         for i in [4, 5, 6, 7] {
             age(&data, &format!("warm/1/{i:020}.seg"), 7200);
         }
         std::fs::remove_file(Path::new(&data).join(local_path(g, Kind::Warm, LogIndex(4)))).unwrap();
-        s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(8)), seg(8));
+        s.insert(&object_key(g, Kind::Warm, LogIndex(8)), seg(8));
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![local_path(g, Kind::Warm, LogIndex(8))], "4 is past the window: not fetched");
     }
 
@@ -2892,17 +2855,16 @@ mod tests {
         let s = MemStore::new(DcId(2));
         let g = GroupId(1);
         for i in [5, 10] {
-            s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(i)), format!("b{i}").into_bytes());
+            s.insert(&object_key(g, Kind::Base, LogIndex(i)), format!("b{i}").into_bytes());
         }
         for i in [3, 7, 12, 14] {
-            s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
+            s.insert(&object_key(g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
         }
         for i in [1, 2] {
-            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), sealed(format!("w{i}").as_bytes()));
+            s.insert(&object_key(g, Kind::Warm, LogIndex(i)), sealed(format!("w{i}").as_bytes()));
         }
         let mut k = Keeper::new(HOUR);
-        let dcs = [DcId(1), DcId(2)];
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(5));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(5));
         let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert_eq!(bases, vec![LogIndex(10)], "only the newest base");
         assert_eq!(deltas, vec![LogIndex(12), LogIndex(14)], "only deltas after it");
@@ -2913,14 +2875,14 @@ mod tests {
             k.take_changed(),
             vec![lp(Kind::Base, 10), lp(Kind::Snap, 12), lp(Kind::Snap, 14), lp(Kind::Warm, 1), lp(Kind::Warm, 2)]
         );
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert!(k.take_changed().is_empty());
         // Later objects arrive incrementally; a newer base drops covered deltas.
-        s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(15)), b"s15".to_vec());
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        s.insert(&object_key(g, Kind::Snap, LogIndex(15)), b"s15".to_vec());
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![lp(Kind::Snap, 15)]);
-        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        s.insert(&object_key(g, Kind::Base, LogIndex(14)), b"b14".to_vec());
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         // The new base; the chain the pass began with (base 10 on) stays
         // (`a_new_base_keeps_the_chain_the_pass_began_with`).
         assert_eq!(k.take_changed(), vec![lp(Kind::Base, 14)]);
@@ -2928,8 +2890,8 @@ mod tests {
         assert_eq!(bases, vec![LogIndex(10), LogIndex(14)]);
         assert_eq!(deltas, vec![LogIndex(12), LogIndex(14), LogIndex(15)]);
         // The next newer base removes what is below base 14's chain.
-        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(16)), b"b16".to_vec());
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        s.insert(&object_key(g, Kind::Base, LogIndex(16)), b"b16".to_vec());
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![lp(Kind::Base, 16), lp(Kind::Base, 10), lp(Kind::Snap, 12)]);
     }
 
@@ -2938,13 +2900,13 @@ mod tests {
         let (d, data) = data(name).await;
         let s = MemStore::new(DcId(1));
         let g = GroupId(1);
-        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(10)), b"b10".to_vec());
+        s.insert(&object_key(g, Kind::Base, LogIndex(10)), b"b10".to_vec());
         for i in [12, 14] {
-            s.insert(&object_key(DcId(1), g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
+            s.insert(&object_key(g, Kind::Snap, LogIndex(i)), format!("s{i}").into_bytes());
         }
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(3));
-        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(14)), b"b14".to_vec());
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(3));
+        s.insert(&object_key(g, Kind::Base, LogIndex(14)), b"b14".to_vec());
         (d, data, s)
     }
 
@@ -2958,7 +2920,7 @@ mod tests {
         let (_d, data, s) = chain_and_newer_base("keepchain").await;
         let g = GroupId(1);
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(14))], "nothing removed");
         let (bases, deltas) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert_eq!(bases, vec![LogIndex(10), LogIndex(14)]);
@@ -2982,13 +2944,13 @@ mod tests {
         let led = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let now = led.clone();
         let mut k = Keeper::new(HOUR).with_leads(Arc::new(move |g| g == GroupId(1) && now.load(std::sync::atomic::Ordering::Relaxed)));
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert_eq!(bases, vec![LogIndex(3), LogIndex(10), LogIndex(14)], "led now: nothing removed");
         // Not led: the next newer base removes what is below the chain.
         led.store(false, std::sync::atomic::Ordering::Relaxed);
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Base, LogIndex(16)), b"b16".to_vec());
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        s.insert(&object_key(GroupId(1), Kind::Base, LogIndex(16)), b"b16".to_vec());
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert_eq!(bases, vec![LogIndex(14), LogIndex(16)], "not led: below the chain's start (14) removed");
     }
@@ -2999,16 +2961,16 @@ mod tests {
         let (_d, data) = data("basefail").await;
         let s = MemStore::new(DcId(1));
         let g = GroupId(1);
-        s.insert(&object_key(DcId(1), g, Kind::Base, LogIndex(10)), b"b10".to_vec());
+        s.insert(&object_key(g, Kind::Base, LogIndex(10)), b"b10".to_vec());
         let mut k = Keeper::new(HOUR);
         *lock(&s.fail_gets) = 1;
-        assert!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await.unwrap_err().contains("injected"));
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert!(k.sync(&s, &data, &keeper_status()).await.unwrap_err().contains("injected"));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(10))]);
         let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert_eq!(bases, vec![LogIndex(10)]);
         // Downloaded: the cursor is past it now, no second download.
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3017,17 +2979,17 @@ mod tests {
         let (_d, data) = data("keepergroups").await;
         let s = MemStore::new(DcId(1));
         for g in [1, 2] {
-            s.insert(&object_key(DcId(1), GroupId(g), Kind::Base, LogIndex(10)), format!("b{g}").into_bytes());
+            s.insert(&object_key(GroupId(g), Kind::Base, LogIndex(10)), format!("b{g}").into_bytes());
         }
         let two = GroupStatus { group: GroupId(2), ..keeper_status().remove(0) };
         let statuses = vec![keeper_status().remove(0), two];
         let mut k = Keeper::new(HOUR);
         *lock(&s.fail_gets) = 1;
-        let e = k.sync(&s, &data, &[DcId(1)], &statuses).await.unwrap_err();
+        let e = k.sync(&s, &data, &statuses).await.unwrap_err();
         assert!(e.contains("group 1") && e.contains("injected"), "{e}");
         assert_eq!(k.take_changed(), vec![local_path(GroupId(2), Kind::Base, LogIndex(10))]);
         // Group 1 next pass.
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &statuses).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         assert_eq!(k.take_changed(), vec![local_path(GroupId(1), Kind::Base, LogIndex(10))]);
     }
 
@@ -3056,7 +3018,7 @@ mod tests {
     const DAY: u64 = plinth_core::limits::DAY_MS;
 
     fn sec_key(index: u64, time: u64) -> String {
-        crate::files::side_key(DcId(1), GroupId(1), LogIndex(index), LogTime(time))
+        crate::files::side_key(GroupId(1), LogIndex(index), LogTime(time))
     }
 
     #[tokio::test]
@@ -3068,15 +3030,15 @@ mod tests {
         b.insert(&sec_key(6, 60), b"part6".to_vec());
         let stores = vec![a.clone(), b.clone()];
         let job = |request, index| FetchJob { request, keys: vec![], latest_under: None, expect: None, base: None, side: Some((GroupId(1), LogIndex(index))) };
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &job(1, 5)).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(fetch(&stores, &[], &data, &job(1, 5)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"part5");
         // None stored (deleted: old): an empty file.
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &job(2, 4)).await, Ok(("fetch/2".into(), None)));
+        assert_eq!(fetch(&stores, &[], &data, &job(2, 4)).await, Ok(("fetch/2".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/2")).unwrap(), b"");
         // A store error is an error, never "none".
         *lock(&b.fail_gets) = 1;
-        assert!(fetch(&stores, &[], &data, &[DcId(1)], &job(3, 6)).await.is_err());
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &job(3, 6)).await, Ok(("fetch/3".into(), None)));
+        assert!(fetch(&stores, &[], &data, &job(3, 6)).await.is_err());
+        assert_eq!(fetch(&stores, &[], &data, &job(3, 6)).await, Ok(("fetch/3".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"part6");
         assert_eq!(tmp_files(&data), 0);
     }
@@ -3090,10 +3052,10 @@ mod tests {
         s.insert("1/2/sec/00000000000000000001-00000000000000000000", vec![1]);
         // The part at 5 (day 9): 3 is more than 8 days older, 4 is not; 6 is
         // newer whatever its time; another group's are not looked at.
-        assert_eq!(prune_sides(&s, DcId(1), GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(1));
+        assert_eq!(prune_sides(&s, GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(1));
         let left: Vec<String> = s.keys();
         assert_eq!(left, vec![sec_key(4, DAY), sec_key(5, 9 * DAY), sec_key(6, 0), "1/2/sec/00000000000000000001-00000000000000000000".to_string()]);
-        assert_eq!(prune_sides(&s, DcId(1), GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(0));
+        assert_eq!(prune_sides(&s, GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(0));
     }
 
     #[tokio::test]
@@ -3117,16 +3079,15 @@ mod tests {
         s.insert(&sec_key(3, 30), b"p3".to_vec());
         s.insert(&sec_key(7, 70), b"p7".to_vec());
         let mut k = Keeper::new(HOUR);
-        let dcs = [DcId(1)];
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         let sec = |i| local_path(GroupId(1), Kind::Sec, LogIndex(i));
         assert_eq!(k.take_changed(), vec![sec(7)]);
         assert_eq!(std::fs::read(Path::new(&data).join(sec(7))).unwrap(), b"p7");
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         // An older one appearing later is not fetched; a newer one is.
         s.insert(&sec_key(5, 50), b"p5".to_vec());
         s.insert(&sec_key(9, 90), b"p9".to_vec());
-        assert_eq!(k.sync(&s, &data, &dcs, &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![sec(9)]);
     }
 
@@ -3148,26 +3109,26 @@ mod tests {
         put(&data, "warm/1/00000000000000000003.seg", b"old");
         let a = Arc::new(MemStore::new(DcId(1)));
         let b = Arc::new(MemStore::new(DcId(2)));
-        let key = object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3));
+        let key = object_key(GroupId(1), Kind::Warm, LogIndex(3));
         a.insert(&key, b"old".to_vec());
         // The newest segment may be open: kept even when both stores match.
         put(&data, "warm/1/00000000000000000009.seg", b"new");
         for s in [&a, &b] {
-            s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(9)), b"new".to_vec());
+            s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(9)), b"new".to_vec());
         }
         let stores = vec![a, b.clone()];
         let none = BTreeMap::new();
         let nothing: Result<Vec<String>, String> = Ok(vec![]);
-        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::from_secs(3_600), &none).await, nothing, "too young");
-        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &none).await, nothing, "missing in the backup DC");
+        assert_eq!(archive(&stores, &data, Duration::from_secs(3_600), &none).await, nothing, "too young");
+        assert_eq!(archive(&stores, &data, Duration::ZERO, &none).await, nothing, "missing in the backup DC");
         b.insert(&key, b"different".to_vec());
-        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &none).await, nothing, "backup copy differs");
+        assert_eq!(archive(&stores, &data, Duration::ZERO, &none).await, nothing, "backup copy differs");
         b.insert(&key, b"old".to_vec());
         let keep = BTreeMap::from([(GroupId(1), WarmRule { floor: Floor::All, keep: BTreeSet::from([LogIndex(3)]) })]);
-        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &keep).await, nothing, "kept for the outbox");
+        assert_eq!(archive(&stores, &data, Duration::ZERO, &keep).await, nothing, "kept for the outbox");
         // Block files are not the archive's (GC removes them).
         put(&data, "runs/1/u5-1-2.run", b"run");
-        assert_eq!(archive(&stores, &data, &[DcId(1)], Duration::ZERO, &none).await, Ok(vec!["warm/1/00000000000000000003.seg".to_string()]));
+        assert_eq!(archive(&stores, &data, Duration::ZERO, &none).await, Ok(vec!["warm/1/00000000000000000003.seg".to_string()]));
         assert!(Path::new(&data).join("runs/1/u5-1-2.run").exists());
         assert!(!Path::new(&data).join("warm/1/00000000000000000003.seg").exists());
         assert!(Path::new(&data).join("warm/1/00000000000000000009.seg").exists(), "possibly open");
@@ -3178,13 +3139,13 @@ mod tests {
         for i in [4, 6, 7] {
             put(&data, &seg(i), b"w");
             for s in &stores {
-                s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(i)), b"w".to_vec());
+                s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(i)), b"w".to_vec());
             }
         }
         let rule = |floor, keep: &[u64]| BTreeMap::from([(GroupId(1), WarmRule { floor, keep: keep.iter().map(|i| LogIndex(*i)).collect() })]);
-        assert_eq!(archive(&stores, &data, &[DcId(1)], HOUR, &rule(Floor::Unknown, &[])).await, nothing, "no floor: the window only");
-        assert_eq!(archive(&stores, &data, &[DcId(1)], HOUR, &rule(Floor::Below(LogIndex(7)), &[6])).await, Ok(vec![seg(4)]));
-        let mut all = archive(&stores, &data, &[DcId(1)], HOUR, &rule(Floor::All, &[])).await.unwrap();
+        assert_eq!(archive(&stores, &data, HOUR, &rule(Floor::Unknown, &[])).await, nothing, "no floor: the window only");
+        assert_eq!(archive(&stores, &data, HOUR, &rule(Floor::Below(LogIndex(7)), &[6])).await, Ok(vec![seg(4)]));
+        let mut all = archive(&stores, &data, HOUR, &rule(Floor::All, &[])).await.unwrap();
         all.sort();
         assert_eq!(all, vec![seg(6), seg(7)]);
         assert!(Path::new(&data).join(seg(9)).exists(), "the newest stays even when every segment is covered");
@@ -3218,16 +3179,16 @@ mod tests {
         let (_d, data) = data("next-seg").await;
         let s = MemStore::new(DcId(1));
         let g = GroupId(1);
-        let prefix = object_prefix(DcId(1), g, Kind::Warm);
+        let prefix = object_prefix(g, Kind::Warm);
         std::fs::create_dir_all(Path::new(&data).join("warm/1")).unwrap();
         for i in [5u64, 20] {
             std::fs::write(Path::new(&data).join(format!("warm/1/{i:020}.seg")), b"x").unwrap();
         }
         std::fs::write(Path::new(&data).join("warm/1/junk"), b"x").unwrap();
         for i in [10u64, 30] {
-            s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(i)), b"x".to_vec());
+            s.insert(&object_key(g, Kind::Warm, LogIndex(i)), b"x".to_vec());
         }
-        s.insert(&object_key(DcId(1), GroupId(2), Kind::Warm, LogIndex(7)), b"other group".to_vec());
+        s.insert(&object_key(GroupId(2), Kind::Warm, LogIndex(7)), b"other group".to_vec());
         let next = |after: u64, below: Option<u64>| next_segment(&s, &data, g, &prefix, LogIndex(after), below.map(LogIndex));
         assert_eq!(next(0, None).await, Ok(Some(LogIndex(5))), "the first, local");
         assert_eq!(next(5, None).await, Ok(Some(LogIndex(10))), "a segment only S3 has: another leader closed it");
@@ -3237,7 +3198,7 @@ mod tests {
         assert_eq!(next(10, Some(20)).await, Ok(None), "below is exclusive");
         assert_eq!(next(10, Some(21)).await, Ok(Some(LogIndex(20))));
         assert_eq!(next(0, Some(5)).await, Ok(None));
-        let none = next_segment(&s, &data, GroupId(3), &object_prefix(DcId(1), GroupId(3), Kind::Warm), LogIndex(0), None).await;
+        let none = next_segment(&s, &data, GroupId(3), &object_prefix(GroupId(3), Kind::Warm), LogIndex(0), None).await;
         assert_eq!(none, Ok(None), "no folder, no objects");
         *lock(&s.fail_lists) = 1;
         assert!(next(0, None).await.unwrap_err().contains("injected"), "the local folder alone may skip segments");
@@ -3250,8 +3211,8 @@ mod tests {
         let (_d, data) = data("next-seg-unlisted").await;
         let s = MemStore::new(DcId(1));
         let g = GroupId(4);
-        let prefix = object_prefix(DcId(1), g, Kind::Warm);
-        s.insert(&object_key(DcId(1), g, Kind::Warm, LogIndex(30)), b"x".to_vec());
+        let prefix = object_prefix(g, Kind::Warm);
+        s.insert(&object_key(g, Kind::Warm, LogIndex(30)), b"x".to_vec());
         // A plain file where the folder goes: listing it fails (ENOTDIR),
         // whoever runs the test (root reads any folder).
         std::fs::create_dir_all(Path::new(&data).join("warm")).unwrap();
@@ -3375,9 +3336,9 @@ mod tests {
         put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &whole);
         let status = |loading| GroupStatus { first_index: LogIndex(9), loading, ..keeper_status().remove(0) };
         let mut collector = Collector::default();
-        let (removed, _) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &[status(true)]).await;
+        let (removed, _) = gc_pass(&mut collector, &stores, &data, HOUR, &[status(true)]).await;
         assert!(removed.is_empty() && Path::new(&data).join(&old).exists(), "a loading engine reads its chain");
-        let (removed, lines) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &[status(false)]).await;
+        let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &[status(false)]).await;
         assert_eq!(removed, vec![old.clone()]);
         assert_eq!(lines, vec!["gc: no group led here (1 statuses)".to_string(), "gc: removed 1 copies of groups not led here".into()]);
     }
@@ -3388,12 +3349,12 @@ mod tests {
         let s = MemStore::new(DcId(1));
         let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
         put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &empty_snapshot(&mut st));
-        let key = |kind, i| object_key(DcId(1), GroupId(1), kind, LogIndex(i));
+        let key = |kind, i| object_key(GroupId(1), kind, LogIndex(i));
         s.insert(&key(Kind::Snap, 3), b"s3".to_vec());
         s.insert(&key(Kind::Base, 4), b"b4".to_vec());
         s.insert(&key(Kind::Snap, 6), b"s6".to_vec());
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![local_path(GroupId(1), Kind::Snap, LogIndex(6))]);
         assert!(!Path::new(&data).join(local_path(GroupId(1), Kind::Base, LogIndex(4))).exists());
     }
@@ -3405,15 +3366,14 @@ mod tests {
         let stores = vec![s.clone()];
         let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
         let (base4, delta5) = (empty_snapshot(&mut st), empty_snapshot(&mut st));
-        let key = |kind, i| object_key(DcId(1), GroupId(1), kind, LogIndex(i));
+        let key = |kind, i| object_key(GroupId(1), kind, LogIndex(i));
         // Delta 3 is not a whole state: any chain starting with it is refused.
         s.insert(&key(Kind::Snap, 3), b"not whole".to_vec());
         s.insert(&key(Kind::Base, 4), base4.clone());
         s.insert(&key(Kind::Snap, 5), delta5.clone());
         s.insert(&key(Kind::Base, 7), b"exact base".to_vec());
         let read = |rel: &str| std::fs::read(Path::new(&data).join(rel)).unwrap();
-        let dcs = [DcId(2), DcId(1)];
-        let fetch_at = |request, needed| fetch_base(&stores, &data, &dcs, request, GroupId(1), LogIndex(needed));
+        let fetch_at = |request, needed| fetch_base(&stores, &data, request, GroupId(1), LogIndex(needed));
         // A base stored at the first snapshot index at or after `needed` is
         // handed over as it is; the name tells the index.
         assert_eq!(fetch_at(1, 7).await, Ok(("fetch/1".into(), LogIndex(7))));
@@ -3434,7 +3394,7 @@ mod tests {
         assert!(!Path::new(&data).join("fetch/5").exists() && !Path::new(&data).join("fetch/6").exists());
         // Through `fetch`, as the core asks.
         let j = FetchJob { request: 7, keys: vec![], latest_under: None, expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
-        assert_eq!(fetch(&stores, &[], &data, &[DcId(1)], &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
+        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
         assert_eq!(tmp_files(&data), 0);
     }
 
@@ -3627,9 +3587,9 @@ mod tests {
         let seg = |i: u64| local_path(GroupId(1), Kind::Warm, LogIndex(i));
         for i in [3, 8, 9] {
             put(&data, &seg(i), b"w");
-            s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(i)), b"w".to_vec());
+            s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(i)), b"w".to_vec());
         }
-        let mut core = Core::new(DcId(1), vec![DcId(1)], vec![DcId(1)], 10);
+        let mut core = Core::new(vec![DcId(1)], 10);
         core.handle(CoreEvent::EngineUp);
         let mut status = |dead_blocks| {
             let st = GroupStatus { role: Role::Leader, warm_floor: Some(LogIndex(8)), dead_blocks, ..keeper_status().remove(0) };
@@ -3642,7 +3602,7 @@ mod tests {
         // The GC pass reads a status between two lists.
         let list = status(None);
         let mut collector = Collector::default();
-        let (removed, lines) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &list).await;
+        let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &list).await;
         assert_eq!(removed, vec![dead.key(), seg(3)]);
         assert!(!local(&dead.key()).exists() && !local(&seg(3)).exists());
         assert!(local(&live.key()).exists() && local(&seg(8)).exists() && local(&seg(9)).exists());
@@ -3650,7 +3610,7 @@ mod tests {
         assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"8".to_vec()));
         assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, 0 snapshots, floor 8".to_string()]);
         // The next pass has nothing to do and says so.
-        let (removed, lines) = gc_pass(&mut collector, &stores, &data, &[DcId(1)], HOUR, &list).await;
+        let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &list).await;
         assert!(removed.is_empty());
         assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 0 blocks, 0 segments, 0 snapshots, floor 8".to_string()]);
         assert_eq!(tmp_files(&data), 0);
@@ -3698,42 +3658,42 @@ mod tests {
         s.insert(&dead_list_key(GroupId(1)), format!("{}\n{}\n", old.key(), dead.key()).into_bytes());
         // Segment 3 is covered by blocks: not fetched; segment 8 (the floor's) is.
         let (w3, w8) = (local_path(GroupId(1), Kind::Warm, LogIndex(3)), local_path(GroupId(1), Kind::Warm, LogIndex(8)));
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(3)), sealed(b"w3"));
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(8)), sealed(b"w8"));
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), sealed(b"w3"));
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(8)), sealed(b"w8"));
         s.insert(&floor_key(GroupId(1)), b"8".to_vec());
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(2));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(2));
         assert_eq!(k.take_changed(), vec![w8.clone(), old.key(), live.key()]);
         assert!(!local(&old.key()).exists() && !local(&dead.key()).exists() && local(&live.key()).exists());
         assert!(!local(&w3).exists() && local(&w8).exists());
         // An unchanged list is not read again: a copy that came back (a
         // crash undid the delete) goes when the list next changes.
         put(&data, &old.key(), b"old");
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert!(local(&old.key()).exists());
         s.insert(&dead_list_key(GroupId(1)), format!("{}\n", old.key()).into_bytes());
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert_eq!(k.take_changed(), vec![old.key()]);
         assert!(!local(&old.key()).exists());
         // An unchanged floor is not read again (no GET to fail).
         *lock(&s.fail_gets) = 1;
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert_eq!(std::mem::take(&mut *lock(&s.fail_gets)), 1);
         // `all` never stops a download: it may be stale, and the cursor
         // would pass the segment for good.
         let w9 = local_path(GroupId(1), Kind::Warm, LogIndex(9));
         s.insert(&floor_key(GroupId(1)), b"all".to_vec());
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(9)), sealed(b"w9"));
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(9)), sealed(b"w9"));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![w9]);
         // A restarted keeper forgets the list it applied: it reads it again
         // (nothing left to remove) and still fetches no dead file.
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert!(k.take_changed().is_empty());
         let mut k = Keeper::new(HOUR);
         std::fs::remove_file(local(&live.key())).unwrap();
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1), "a back-fill skips dead files");
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1), "a back-fill skips dead files");
         assert_eq!(k.take_changed(), vec![live.key()]);
         assert!(!local(&old.key()).exists() && !local(&dead.key()).exists());
         // The block listing ends before the GC objects.
@@ -3749,13 +3709,13 @@ mod tests {
         put(&data, "warm/1/00000000000000000010.seg", &full[..6]);
         put(&data, "warm/1/00000000000000000020.seg", &sealed(b"local 20"));
         let s = MemStore::new(DcId(1));
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(10)), full.clone());
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(10)), full.clone());
         // A closed local copy is never replaced (by anything).
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(20)), sealed(b"other 20"));
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(20)), sealed(b"other 20"));
         // An S3 object without a trailer is never kept.
-        s.insert(&object_key(DcId(1), GroupId(1), Kind::Warm, LogIndex(30)), b"no trailer".to_vec());
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(30)), b"no trailer".to_vec());
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &[DcId(1)], &keeper_status()).await, Ok(1));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         // Only the replaced file is told; the kept and the refused ones are not.
         assert_eq!(k.take_changed(), vec!["warm/1/00000000000000000010.seg".to_string()]);
         let read = |i: u64| std::fs::read(Path::new(&data).join(format!("warm/1/{i:020}.seg"))).ok();
