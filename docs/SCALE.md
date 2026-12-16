@@ -46,8 +46,9 @@ simulator):
   creation of a DC, wait. Every DC already cached keeps working.
 - There is no list of other DCs in any config (`other_dcs` is gone).
 - The feed relay address (`[discovery] feed_relay`) is the one consumers
-  in other DCs connect to: the helper refuses a wildcard or loopback
-  address (the relay's own `listen = "0.0.0.0:..."` is not one).
+  in other DCs connect to: the helper refuses a wildcard address (the
+  relay's own `listen = "0.0.0.0:..."`). Consumers read it from the DC's
+  entry; plinth has no lookup call for them.
 
 ## Own DC only
 

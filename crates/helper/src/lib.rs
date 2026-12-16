@@ -358,16 +358,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
                 let (found, open) = (self.discovery.clone(), self.open_remote);
                 tokio::spawn(async move {
-                    // The stores of the other DCs the keys name, from their
-                    // discovery entries (a client held is used as it is).
-                    let mut others = Vec::new();
-                    for dc in remote::dcs_of_keys(&job.keys, cfg.dc) {
-                        let entry = match &found {
-                            Some(d) if !remote.holds(dc) => d.lookup(dc, false).await.and_then(|e| e.s3),
-                            _ => None,
-                        };
-                        others.extend(remote.get(dc, entry, open).await);
-                    }
+                    let others = remote::stores_for(&job.keys, cfg.dc, &remote, found.as_deref(), open).await;
                     let result = jobs::fetch(&stores, &others, &cfg.data_dir, &job).await;
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });

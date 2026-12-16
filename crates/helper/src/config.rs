@@ -71,20 +71,21 @@ impl HelperConfig {
 }
 
 /// Whether `addr` is one a process in another DC can connect to:
-/// `host:port`, the host neither empty nor a wildcard or loopback address
-/// (a listen address such as `0.0.0.0:7600` is not).
+/// `host:port`, the host neither empty nor a wildcard address (a listen
+/// address such as `0.0.0.0:7600` is not). Loopback is kept: a lab with
+/// every DC on one box reaches it.
 fn reachable_addr(addr: &str) -> Result<(), String> {
     let (host, port) = addr.rsplit_once(':').ok_or("not host:port")?;
     if port.parse::<u16>().map_or(true, |p| p == 0) {
         return Err("no port".into());
     }
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let local = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_unspecified() || ip.is_loopback(),
-        Err(_) => host.is_empty() || host.eq_ignore_ascii_case("localhost"),
+    let wildcard = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_unspecified(),
+        Err(_) => host.is_empty(),
     };
-    if local {
-        return Err("a listen or loopback address: consumers in other DCs cannot reach it".into());
+    if wildcard {
+        return Err("a listen address: consumers in other DCs cannot connect to it".into());
     }
     Ok(())
 }
@@ -434,10 +435,10 @@ mod tests {
     #[test]
     fn the_feed_relay_address_is_reachable_from_other_dcs() {
         let with = |relay: &str| HelperConfig::parse(&format!("{HELPER}\n[discovery]\netcd = []\nclaim = \"dc1\"\nfeed_relay = \"{relay}\"\n"));
-        for good in ["relay.dc1:7600", "10.1.0.9:7600", "[2001:db8::9]:7600"] {
+        for good in ["relay.dc1:7600", "10.1.0.9:7600", "[2001:db8::9]:7600", "127.0.0.1:7600"] {
             assert_eq!(with(good).unwrap().discovery.unwrap().feed_relay.as_deref(), Some(good));
         }
-        for bad in ["0.0.0.0:7600", "[::]:7600", "127.0.0.1:7600", "localhost:7600", ":7600", "relay.dc1", "relay.dc1:0", "relay.dc1:x"] {
+        for bad in ["0.0.0.0:7600", "[::]:7600", ":7600", "relay.dc1", "relay.dc1:0", "relay.dc1:x"] {
             let e = with(bad).unwrap_err();
             assert!(e.contains("feed_relay"), "{bad}: {e}");
         }
