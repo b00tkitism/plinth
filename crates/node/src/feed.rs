@@ -925,7 +925,7 @@ mod tests {
         let r2 = s.at();
         let end2 = s.feed(5, 2, true, &[(&[c, d, a], b"three")]);
         let records = vec![(r1, (end1 - r1) as u32), (end1, (mark - end1) as u32), (r2, (end2 - r2) as u32)];
-        let tail = FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records).expect("kept");
+        let tail = FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records, 0).expect("kept");
         let all = |_: FeedMark| true;
         let first_only = |m: FeedMark| m.index == LogIndex(5) && m.term == 2;
         let not_the_second = |_: FeedMark| false;
@@ -954,9 +954,9 @@ mod tests {
         }
         assert_eq!(scan_tail(&tail, FeedPos { seg: LogIndex(11), ..pos(100) }, usize::MAX, &all), None);
         // A step whose record attaches bytes before it is not kept.
-        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes[(c.0 - 100) as usize..], c.0, &records), None);
+        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes[(c.0 - 100) as usize..], c.0, &records, 0), None);
         // Nor a step of marks alone: nothing to send.
-        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records[1..2]), None);
+        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records[1..2], 0), None);
     }
 
     #[test]
