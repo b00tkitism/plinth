@@ -45,6 +45,9 @@ struct LoneOf<E: NodeEngine> {
     /// The helpers take warm segment uploads but neither store nor
     /// verify them (a helper whose uploads are slow).
     hold_warm: bool,
+    /// Uploads S3 refused: an object of that name with other bytes was
+    /// there (S3 objects are create-only).
+    conflicts: Vec<String>,
 }
 
 /// The 1-voter world of the key-value test engine.
@@ -56,7 +59,7 @@ impl<E: LoneEngine> LoneOf<E> {
     fn new(n: usize, f: impl Fn(EngineConfig) -> EngineConfig) -> Self {
         let w = TestWorld::<E>::with_config(n, |c| f(EngineConfig { voters: Voters::ONE, ..c }));
         let map = (0..VSHARDS as u16).map(|v| (VShardId(v), G1, MapEpoch(1))).collect();
-        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false };
+        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false, conflicts: Vec::new() };
         for i in 0..n {
             let h = l.connect_helper(i);
             l.helpers.push(h);
@@ -85,9 +88,9 @@ impl<E: LoneEngine> LoneOf<E> {
     /// Run until `cond` holds, the helpers answering all along; `cond`
     /// also sees the admin answers so far.
     fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut TestWorld<E>, &[Done]) -> bool) -> bool {
-        let LoneOf { w, helpers, s3, done, exports, hold_warm, .. } = self;
+        let LoneOf { w, helpers, s3, done, exports, hold_warm, conflicts, .. } = self;
         w.run_until(ms, |w| {
-            let f = serve_lone(w, helpers, s3, *hold_warm);
+            let f = serve_lone(w, helpers, s3, *hold_warm, conflicts);
             done.extend(f.done);
             exports.extend(f.exports.into_iter().map(|(_, o)| o));
             cond(w, done)
@@ -141,8 +144,10 @@ impl<E: LoneEngine> LoneOf<E> {
 /// upload verified, exports kept in S3), and S3 also keeps each group's
 /// snapshots, side parts and warm segments, and serves them: a snapshot
 /// fetch gets the group's chain merged up to the first snapshot at or
-/// after the index asked for, as the helper's `fetch_base` does.
-fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, hold_warm: bool) -> crate::cluster_tests::MoveFrames {
+/// after the index asked for, as the helper's `fetch_base` does. An upload
+/// of a name S3 holds with other bytes is noted in `conflicts` (S3 would
+/// refuse it).
+fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, hold_warm: bool, conflicts: &mut Vec<String>) -> crate::cluster_tests::MoveFrames {
     use plinth_core::control::{FromEngine, Uploaded};
     let mut out = crate::cluster_tests::MoveFrames::default();
     for (i, h) in helpers.iter().enumerate() {
@@ -158,6 +163,9 @@ fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTr
                     };
                     if let Uploaded::Export { .. } = object {
                         out.exports.push((i, ObjectRef { key: key.clone(), len, crc }));
+                    }
+                    if s3.get(&key).is_some_and(|had| *had != bytes) {
+                        conflicts.push(key.clone());
                     }
                     s3.insert(key, bytes);
                     w.control(*h, &ToEngine::Verified { group, object, dc: DcId(1) });
@@ -1140,6 +1148,7 @@ fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
 /// The applied-change feed of a lone voter's group, and of a restored one.
 mod feed_info;
 mod feed_reads;
+mod upgrade;
 
 /// Closed warm segments of group `g` on node `i`'s disk, by first index.
 fn local_segments(c: &Lone, i: usize, g: GroupId) -> Vec<u64> {

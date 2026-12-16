@@ -1080,8 +1080,9 @@ impl<E: NodeEngine> Leader<E> {
                 Some(batch) => Ok(EntryData::Batch(batch)),
                 None => from_bytes::<EntryData<E::Cmd>>(&e.data),
             };
+            let by_1_1 = matches!(decoded, Ok(EntryData::Batch1_1(_)));
             match decoded {
-                Ok(EntryData::Batch(batch)) => {
+                Ok(EntryData::Batch(batch) | EntryData::Batch1_1(batch)) => {
                     if let Some((unit, object)) = self.missing_import(&batch) {
                         self.start_staging(unit, object, AfterStage::Apply, sink);
                         // Applied again once staged: keep it undecoded.
@@ -1113,6 +1114,11 @@ impl<E: NodeEngine> Leader<E> {
                     // replayed before were the last leader's to push
                     //, and nobody subscribed costs nothing.
                     fx.subscribed = self.phase == Phase::Serving && env.subs.wants(self.group);
+                    #[cfg(test)]
+                    let by_1_1 = by_1_1 || as_plinth_1_1::on();
+                    if by_1_1 {
+                        self.state.logged_by_1_1();
+                    }
                     self.state.apply(LogIndex(e.index), e.term, batch.time, &batch.cmds, &mut fx);
                     self.batcher.observe_time(batch.time);
                     retries = conflict_retries::<E>(&batch.cmds, &fx.results);
@@ -1507,12 +1513,18 @@ impl<E: NodeEngine> Leader<E> {
         self.stats.batches += 1;
         self.stats.batch_cmds += batch.cmds.len() as u64;
         let entry = EntryData::Batch(batch);
+        // Logged as plinth 1.1 did.
+        #[cfg(test)]
+        let entry = match entry {
+            EntryData::Batch(b) if as_plinth_1_1::on() => EntryData::Batch1_1(b),
+            entry => entry,
+        };
         // As `to_bytes`, into a buffer of the estimated size.
         let mut data = Vec::with_capacity(estimate.saturating_add(ENTRY_HEADER_BYTES));
         encode_into(&entry, &mut data);
         let batch = match entry {
-            EntryData::Batch(b) => Some(b),
-            _ => None,
+            EntryData::Batch(b) | EntryData::Batch1_1(b) => Some(b),
+            EntryData::Trim { .. } => None,
         };
         let bytes = data.len();
         let before = raw.raft.raft_log.last_index();
@@ -3582,5 +3594,28 @@ mod tests {
         let mut elsewhere = debit(2);
         fill_groups(&state, &mut elsewhere, &routing, &[]);
         assert!(matches!(elsewhere, KvCmd::Debit { group: None, .. }), "{elsewhere:?}");
+    }
+}
+
+/// Tests: the leaders of this thread log and apply as plinth 1.1 did
+/// (batches under 1.1's tag, the feed switch off), so a test, its node
+/// config's feed off as well, makes the data directory and segments 1.1
+/// left and starts this version on them.
+#[cfg(test)]
+pub(crate) mod as_plinth_1_1 {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// True while the leaders act as plinth 1.1.
+    pub fn on() -> bool {
+        ON.with(Cell::get)
+    }
+
+    /// Act as plinth 1.1 (`true`) or as this version.
+    pub fn set(on: bool) {
+        ON.with(|c| c.set(on));
     }
 }

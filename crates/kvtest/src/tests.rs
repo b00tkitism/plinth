@@ -938,6 +938,29 @@ fn an_entry_plinth_1_1_1_logged_is_told_from_this_versions() {
     assert_ne!(old, now, "the entry 1.1 logged reads as this version's");
 }
 
+/// A log entry plinth 1.1.1 wrote decodes as 1.1's batch, and applying it
+/// on a group with no snapshot (the feed on, a new group's default) turns
+/// the feed off: the slice after it writes no feed record, as 1.1 wrote
+/// none. A new group applying this version's batches has the feed from
+/// its first write.
+#[test]
+fn an_entry_plinth_1_1_1_logged_applies_with_the_feed_off() {
+    let plinth_core::cmd::EntryData::Batch1_1(b) = plinth_wire::from_bytes::<plinth_core::cmd::EntryData<KvCmd>>(v1_1_1::ENTRY).unwrap() else { panic!("not 1.1's batch") };
+    assert_eq!(b, plinth_wire::from_bytes(v1_1_1::BATCH).unwrap());
+    let slice = || vec![KvCmd::Core(CoreCmd::Slice(plinth_core::cmd::Slice { close: false }))];
+    for by_1_1 in [true, false] {
+        let mut h = H::new();
+        assert!(h.s.group_tune().feed, "a new group's default");
+        if by_1_1 {
+            h.s.logged_by_1_1();
+        }
+        h.put(1, 55, None);
+        let fx = h.apply(slice());
+        let fed: usize = fx.files.iter().map(|f| feed_frames(&f.bytes)).sum();
+        assert_eq!((h.s.group_tune().feed, fed > 0), (!by_1_1, !by_1_1), "logged by 1.1: {by_1_1}");
+    }
+}
+
 /// A batch plinth 1.1.1 logged decodes: its `SetGroupTune` (tag 15, no
 /// switch) as the switch off, and the command after it intact.
 #[test]

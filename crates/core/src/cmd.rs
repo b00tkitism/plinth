@@ -166,6 +166,10 @@ pub enum EntryData<C> {
         /// Term at `snapshot_index`.
         snapshot_term: u64,
     },
+    /// A batch plinth 1.1 logged (its own tag): decoded, never written.
+    /// Plinth 1.1 had no feed, so it applies with the feed switch off
+    /// (`State::logged_by_1_1`) and writes the bytes 1.1 wrote.
+    Batch1_1(Batch<C>),
 }
 
 /// Commands of one Raft entry, of an engine's command type `C`.

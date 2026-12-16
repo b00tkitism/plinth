@@ -547,6 +547,15 @@ impl<E: ShellEngine> State<E> {
         (wanted != self.sh.group_tune && wanted.valid()).then(|| CoreCmd::SetGroupTune(wanted).into())
     }
 
+    // CONTRACT: added. Call before `apply` of a batch plinth 1.1 logged
+    // (`EntryData::Batch1_1`).
+    /// Plinth 1.1 had no feed: an entry it logged applies with the feed
+    /// switch off, as 1.1 applied it, so it writes the bytes 1.1 wrote. The
+    /// switch stays off until a `SetGroupTune` of this version turns it on.
+    pub fn logged_by_1_1(&mut self) {
+        self.sh.group_tune.feed = false;
+    }
+
     // CONTRACT: added. Propose `Slice { close: true }` while true before
     // taking a snapshot (`snapshot_begin` refuses while a segment is open).
     /// True while a warm segment is open (slices append to it).

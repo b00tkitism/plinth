@@ -412,25 +412,38 @@ impl<I: Wire> Wire for StreamEntry<I> {
     }
 }
 
+/// Tag of `EntryData::Batch1_1`: every batch plinth 1.1 logged.
+const ENTRY_BATCH_1_1: u8 = 0;
+/// Tag of `EntryData::Trim`.
+const ENTRY_TRIM: u8 = 1;
+/// Tag of `EntryData::Batch`: a batch of this version, so a replay tells
+/// it from one 1.1 logged.
+const ENTRY_BATCH: u8 = 2;
+
 impl<C: Wire> Wire for EntryData<C> {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             EntryData::Batch(batch) => {
-                put_tag(out, 0);
+                put_tag(out, ENTRY_BATCH);
                 batch.encode(out);
             }
             EntryData::Trim { below, snapshot_index, snapshot_term } => {
-                put_tag(out, 1);
+                put_tag(out, ENTRY_TRIM);
                 below.encode(out);
                 snapshot_index.encode(out);
                 snapshot_term.encode(out);
+            }
+            EntryData::Batch1_1(batch) => {
+                put_tag(out, ENTRY_BATCH_1_1);
+                batch.encode(out);
             }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
-            0 => Ok(EntryData::Batch(Batch::decode(r)?)),
-            1 => Ok(EntryData::Trim {
+            ENTRY_BATCH => Ok(EntryData::Batch(Batch::decode(r)?)),
+            ENTRY_BATCH_1_1 => Ok(EntryData::Batch1_1(Batch::decode(r)?)),
+            ENTRY_TRIM => Ok(EntryData::Trim {
                 below: LogIndex::decode(r)?,
                 snapshot_index: LogIndex::decode(r)?,
                 snapshot_term: r.u64()?,
@@ -533,14 +546,19 @@ mod tests {
         let batch = EntryData::Batch(Batch { time: LogTime(7), cmds: vec![5u32, 6] });
         let mut out = Vec::new();
         batch.encode(&mut out);
-        assert_eq!(out, [0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0]);
+        assert_eq!(out, [2, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0]);
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(batch));
         let trim = EntryData::<u32>::Trim { below: LogIndex(3), snapshot_index: LogIndex(2), snapshot_term: 1 };
         let mut out = Vec::new();
         trim.encode(&mut out);
         assert_eq!(out[0], 1);
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(trim));
-        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[2])), Err(DecodeError::BadTag { what: "EntryData", tag: 2 }));
+        let old = EntryData::Batch1_1(Batch { time: LogTime(7), cmds: vec![5u32] });
+        let mut out = Vec::new();
+        old.encode(&mut out);
+        assert_eq!(out[0], 0, "1.1's tag");
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(old));
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[3])), Err(DecodeError::BadTag { what: "EntryData", tag: 3 }));
     }
 
     /// Every stream epoch step round-trips; an unknown step tag is refused.
