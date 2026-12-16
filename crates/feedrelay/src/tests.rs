@@ -838,7 +838,7 @@ fn a_window_of_s3_without_a_feed_record_is_read_on() {
 
 /// The stretch of a_window_of_s3_without_a_feed_record_is_read_on, asked
 /// twice from the same position: the second ask reads on from where the
-/// first found the stretch to end, one fetch, not its windows again.
+/// first found the stretch to end, not through its windows again.
 #[test]
 fn a_stretch_of_s3_without_a_feed_record_is_read_once() {
     let wr = wide_writer(200);
@@ -854,5 +854,40 @@ fn a_stretch_of_s3_without_a_feed_record_is_read_once() {
     assert!(windows >= 2, "the stretch takes windows: {windows}");
     let again = ask_max(&mut w, &mut r, at(seg_start), 1 << 10);
     assert_eq!(again, first, "the same answer");
-    assert_eq!(fetched(&w) - before - windows, 1, "read on from the stretch's end");
+    // From the stretch's end: its window (the record cut), the record
+    // whole, and its attachments before it.
+    assert_eq!(fetched(&w) - before - windows, 3, "read on from the stretch's end");
+}
+
+/// A closed S3 segment without feed records (as the feed off leaves one:
+/// 40 frames of other records, then its trailer) between segments with
+/// feed records: a part at its start is fetched to its trailer once;
+/// asked again there, it goes to the next segment with a listing and no
+/// fetch.
+#[test]
+fn a_closed_s3_segment_without_feed_records_is_fetched_once() {
+    let mut wr = wide_writer(200);
+    wr.step(1, 1, true);
+    wr.step(1, 1, true);
+    let segs: Vec<LogIndex> = wr.segs.keys().copied().collect();
+    let (fed, after) = (segs[1], segs[2]);
+    let quiet = LogIndex(fed.0 + 1);
+    assert!(quiet < after, "a name between them: {segs:?}");
+    let mut bytes = Vec::new();
+    for _ in 0..40 {
+        plinth_state::codec::put_record(&mut bytes, &[1; 100]);
+    }
+    let trailer = &wr.segs[&fed][wr.segs[&fed].len() - plinth_state::warm::TRAILER_BYTES..];
+    bytes.extend_from_slice(trailer);
+    wr.segs.insert(quiet, bytes);
+    let mut w = World::of(&wr, after.0);
+    let mut r = relay(&[(G1, None)]);
+    let fetched = |w: &World| w.fetches.iter().filter(|(_, s)| *s == quiet).count();
+    let at_quiet = FeedPos { seg: quiet, ..FeedPos::start(G1) };
+    let first = ask_max(&mut w, &mut r, at(at_quiet), 1 << 10);
+    let windows = fetched(&w);
+    assert!(windows >= 2, "the segment takes windows: {windows}");
+    let again = ask_max(&mut w, &mut r, at(at_quiet), 1 << 10);
+    assert_eq!(again, first, "the same answer: on in the next segment");
+    assert_eq!(fetched(&w), windows, "fetched again");
 }

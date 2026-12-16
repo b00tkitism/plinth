@@ -18,7 +18,9 @@
 //!    scanned as the leader scans it (`plinth_node::scan`), sending only
 //!    records the history holds. The next segment is the first S3 lists
 //!    below that bound, where S3 misses none; past it, the next segment
-//!    may exist only on the leader's disk, not uploaded yet.
+//!    may exist only on the leader's disk, not uploaded yet. Bytes a scan
+//!    found no feed record in (a stretch written with the feed off) are
+//!    noted (`QuietSpans`) and fetched once, not at every ask.
 //! 5. **Leader.** Anything else is asked of the group's leader, at most
 //!    one position per group at a time (`Lane::Back`), and its answer is
 //!    kept for every part at that position.
@@ -38,7 +40,7 @@ use crate::cache::{Cache, Hit, Span};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedInfo, FeedPos, FeedRecords, FeedRewound, FEED_WAIT_MS_MAX};
 use plinth_core::limits::{CLIENT_FRAME_MAX, FEED_RECORD_MAX, SUBSCRIBE_GROUPS_MAX};
 use plinth_core::{GroupId, LogIndex, NodeId};
-use plinth_node::{scan, Scanned, Stop};
+use plinth_node::{scan, QuietSpans, Scanned, Stop};
 use plinth_state::feed::{FeedCheck, FeedHistory, FeedSource};
 use plinth_wire::{FeedAnswer, FeedInfoAnswer, FeedRecordRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -67,6 +69,9 @@ pub const STUCK_MS: u64 = 30_000;
 /// Bytes a group's part of a reply counts besides its records (the
 /// leader's own count).
 const PART_OVERHEAD: usize = 64;
+/// Most S3 segments the relay keeps a span without feed records of
+/// (`QuietSpans`).
+const QUIET_SEGMENTS_MAX: usize = 4_096;
 /// A list of waiting parts is checked for parts no ask holds any more
 /// whenever its length reaches a power of two from this one on.
 const COMPACT_FROM: usize = 16;
@@ -459,6 +464,10 @@ pub struct Relay {
     tails_changed: BTreeSet<NodeId>,
     /// Groups in their backoff, by when it ends.
     cooling: BTreeSet<(u64, GroupId)>,
+    /// Spans of S3 segments a scan found no feed record in: a part there
+    /// is fetched from the span's end. S3's segments never change, so a
+    /// span holds across leaders and resets.
+    quiet: QuietSpans,
     stats: Stats,
 }
 
@@ -483,6 +492,7 @@ impl Relay {
             tails: BTreeMap::new(),
             tails_changed: BTreeSet::new(),
             cooling: BTreeSet::new(),
+            quiet: QuietSpans::new(QUIET_SEGMENTS_MAX),
             stats: Stats::default(),
         }
     }
@@ -699,8 +709,10 @@ impl Relay {
         if pos.seg != LogIndex(0) && pos.seg >= below {
             return self.back(sg, from, p);
         }
-        let job = Job { part: p, group: sg, epoch: grp.epoch, pos, at: pos.offset, src, below, budget, step: Step::Window };
-        if pos.seg == LogIndex(0) {
+        let (at, trailer) = self.quiet.read_from(src.owner, pos);
+        let job = Job { part: p, group: sg, epoch: grp.epoch, pos, at, src, below, budget, step: Step::Window };
+        // The start, or nothing more in the segment: the next one.
+        if pos.seg == LogIndex(0) || trailer {
             self.list(Job { step: Step::Next, ..job }, out);
         } else {
             self.fetch(job, budget.min(REPLY_MAX) as u32, out);
@@ -825,6 +837,9 @@ impl Relay {
                 let held = |m: plinth_core::feed::FeedMark| history.term_at(m.index) == Some(m.term);
                 let limit = job.src.restore.map(|(s, _)| s);
                 let s = scan(&bytes, job.at, job.pos, limit, job.budget, &held);
+                if s.records.is_empty() && s.next == job.pos {
+                    self.quiet.note(job.src.owner, job.pos, s.passed, s.stop == Stop::Trailer);
+                }
                 if !s.holes.is_empty() {
                     let lo = s.holes.iter().map(|h| h.offset).min().expect("holes");
                     let hi = s.holes.iter().map(|h| h.offset + u64::from(h.len)).max().expect("holes");
