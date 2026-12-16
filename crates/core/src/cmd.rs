@@ -11,7 +11,7 @@
 use crate::config::GroupTune;
 use crate::engine::StreamEntry;
 use crate::peer::MovedUnit;
-use crate::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq};
+use crate::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 use serde::{Deserialize, Serialize};
 
 /// The log commands every engine shares. An
