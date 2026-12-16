@@ -937,7 +937,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     // ----- admin steps ----------------------------------------------------
 
-    fn add_task(&mut self, admin: Admin, nodes: Vec<usize>, every_node: bool, bootstrap: bool) -> usize {
+    pub(crate) fn add_task(&mut self, admin: Admin, nodes: Vec<usize>, every_node: bool, bootstrap: bool) -> usize {
         self.tasks.push(AdminTask { admin, nodes, every_node, bootstrap, done_nodes: BTreeSet::new(), done: false, last_err: None });
         self.tasks.len() - 1
     }
@@ -946,7 +946,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.activation_added && self.tasks.iter().filter(|t| t.bootstrap).all(|t| t.done)
     }
 
-    fn task_done(&self, t: usize) -> bool {
+    pub(crate) fn task_done(&self, t: usize) -> bool {
         self.tasks.get(t).is_some_and(|t| t.done)
     }
 

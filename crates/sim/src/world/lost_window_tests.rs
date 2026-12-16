@@ -1056,3 +1056,39 @@ fn the_old_leader_leads_again_without_its_lost_history() {
     assert!(kept.is_empty(), "its window's files kept: {kept:?}");
     assert!(newest_snapshot_in_s3(&s.w) > 0);
 }
+
+/// Periodic sync: an admin step the leader applied and synced, while both
+/// followers' syncfs are held, is not answered "done": a quorum does not
+/// hold it yet. Then the window is lost (the leader cut off, both
+/// followers lose power) and the followers go on without it. The helper,
+/// never told it was done, sends it again to the new leader: a home move
+/// aborted with this `Unfreeze` ends with the key served, not frozen at
+/// its source forever.
+#[test]
+fn an_admin_step_is_answered_only_once_a_quorum_holds_it() {
+    use plinth_core::control::Admin;
+    use plinth_core::MoveUnit;
+    let mut s = Script::build(false, 8, false, 3_600_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let voters = s.w.groups[&SRC].clone();
+    let followers: Vec<usize> = voters.iter().copied().filter(|i| *i != l).collect();
+    let freeze = s.w.add_task(Admin::Freeze { group: SRC, unit: MoveUnit::Key(k), epoch: 1 }, voters.clone(), false, false);
+    assert!(s.until(10_000, |w| w.task_done(freeze)), "the freeze was not done");
+    s.hold = followers.iter().copied().collect();
+    let synced = s.landed.get(&l).copied().unwrap_or(0);
+    let unfreeze = s.w.add_task(Admin::Unfreeze { group: SRC, unit: MoveUnit::Key(k), epoch: 1 }, voters.clone(), false, false);
+    let answered = s.until(3_000, |w| w.task_done(unfreeze));
+    assert!(s.landed.get(&l).copied().unwrap_or(0) > synced, "the leader's syncfs landed");
+    assert!(!answered, "answered done while only the leader held it");
+    s.isolate(l);
+    for f in &followers {
+        s.power_cut(*f);
+    }
+    s.release();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|n| n != l)), "no leader without the old one");
+    s.heal();
+    assert!(s.until(60_000, |w| w.task_done(unfreeze)), "the step was never done again");
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 9, if_version: None }), Some(KvReply::Done { .. })), "the key is not served");
+}
