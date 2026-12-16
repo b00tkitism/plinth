@@ -359,7 +359,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
                 let Some(local) = self.nodes[i].disk.read_path(&format!("{dir}/{name}")) else { continue };
                 let pos = FeedPos { group: info.group, seg, offset: 0, last: FeedMark::default() };
-                if plinth_node::scan(&local, pos, None, usize::MAX, &held).records.is_empty() {
+                if plinth_node::scan(&local, 0, pos, None, usize::MAX, &held).records.is_empty() {
                     continue;
                 }
                 match self.s3.get(&self.relay_key(info.group, seg)) {

@@ -501,11 +501,8 @@ partial segment of an earlier leader rather than trusting it.
 
 A segment closes after a `Slice` with `close` set (before each snapshot), at a
 move's `Freeze`, or past 256 MiB, by appending a trailer with its length,
-record count and CRC32C, and the `(index, term)` of the log entry whose apply
-closed it. Closed segments are immutable; a file without a valid trailer is
-never uploaded or served as closed. Plinth 1.1's trailers (version 6, 16
-bytes shorter, no closing entry) are still read: a trailer is looked for in
-a file's last 50 bytes, this version's first.
+record count and CRC32C. Closed segments are immutable; a file without a valid
+trailer is never uploaded or served as closed.
 
 **Feed records.** While a slice step writes (a `Slice`, a `Freeze`, the
 closing slice before a snapshot), the engine may also call
@@ -533,8 +530,13 @@ feed. On disk a record names its attachments by range:
 comes from the raft entry), the same for every record of the step, so a
 reader never keys on them alone. Flag `FEED_CLOSING` marks the last record
 of a step that closed the segment, and readers keep the position after it
-as a checkpoint. A step without `feed` calls writes no record, so a close
-with nothing waiting writes the trailer alone. The records are part of the
+as a checkpoint. With the feed on, every step that writes to a segment
+ends with a feed record, after all its other records: one with no entries
+(a *mark*, 30 bytes) if it has none, and a close with nothing waiting
+writes its mark before the trailer. So bytes of a step are always followed
+by a record of its entry, and a reader moves on only past a feed record
+(below): its position never lies past bytes of an entry it holds no mark
+of. A step that writes nothing writes no mark. The records are part of the
 step's append: they are durable exactly when the step's other records are,
 a replay writes them byte for byte, and they add no crash point of their
 own. The entries of a step
@@ -579,16 +581,6 @@ from the position, through the same bounded disk reads as everything else
 - a closed segment in windows of the reply's share; a short read that ends
   at the segment's trailer is its end, and a segment gone from the local
   disk is fetched from S3 under the group that wrote it;
-- at a trailer the reader takes the entry that closed the segment as
-  its mark, if the history holds it (and, in an old group, it is not past
-  the restore point), though it read no record of that entry: it has
-  passed every record of the entry and before it. A lost window that took
-  the close then rewinds a reader that moved on from the trailer without
-  a record, as it rewinds one that read a record of the window; the new
-  history may write other records into the segment before it. A 1.1
-  trailer names no entry, and the mark stays: such a segment was closed
-  before the 1.2 start, so its close is in a snapshot or in the log the
-  start replays, which writes it again with a 1.2 trailer;
 - at a trailer, or at segment 0, the helper names the next segment
   (`FromEngine::NextSegment`): the lower of the local folder's and S3's
   first after it, since either may lack one (a segment another leader
@@ -608,8 +600,16 @@ from the position, through the same bounded disk reads as everything else
   such a segment is lost from that record on: reading goes on in the
   segment after it.
 
-Only feed records and their attachments are sent; a scan passes other
-records by their frame headers. A record is sent in its wire form: its
+Only feed records with entries and their attachments are sent; a scan
+passes other records by their frame headers. The reader's position moves
+only past a feed record, to the position after it, a mark too (a mark is
+not sent: positions travel in the answer's `next`, so the relay keeps and
+the consumers see only records with entries). Past other records only the
+read goes on: a window that ends inside them, before any feed record, is
+read on from past them, the reader staying where it is. So a position is
+always the end of a record of its mark (or a segment's start), never
+inside a frame, and a lost window that wrote any byte before it rewinds
+it. A record is sent in its wire form: its
 mark, closing flag and the position after it, then each entry's bytes
 with the bytes it attaches. An answer holds its records as ranges of
 buffers in that form and is sent by appending them. A scan of a segment
@@ -630,7 +630,7 @@ The answers one turn of the engine's loop sends hold at most 2 MiB of
 records; the rest wait for the next turn (the loop's wake, which steps no
 group), and an ask's answer is cut to 2 MiB, so a write that lands for many
 readers never holds the loop for long. With nothing new in any group, the engine keeps the ask
-(one per connection) until a write that holds a feed record lands in one
+(one per connection) until a write that holds a feed record with entries lands in one
 of its groups (`FileWrite::fed`) or the wait (`wait_ms`, at most 10 s)
 ends; a reader at the end of the last landed feed record is answered
 without a disk read. A new ask on the connection answers a kept one; a

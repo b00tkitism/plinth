@@ -23,8 +23,8 @@ use plinth_core::io::ConnId;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
 use plinth_state::codec::FRAME_HEADER;
-use plinth_state::feed::{feed_head, next_frame, put_wire_record, FeedTail, Hole, REC_FEED};
-use plinth_state::segment::{trailer_of_payload, REC_SEG_TRAILER};
+use plinth_state::feed::{feed_head, next_frame, put_wire_record, FeedHead, FeedTail, Hole, FEED_HEAD_BYTES, REC_FEED};
+use plinth_state::segment::REC_SEG_TRAILER;
 
 /// Smallest read window of one group's part: enough for a usual step's
 /// records, however many groups share the reply.
@@ -145,6 +145,9 @@ pub struct Scanned {
     pub records: Vec<(Range<usize>, FeedPos)>,
     /// Where the reader goes on.
     pub next: FeedPos,
+    /// The file offset up to which every frame was passed: where a read
+    /// from `next` goes on, if the bytes held no feed record.
+    pub passed: u64,
     /// Why it stopped.
     pub stop: Stop,
     /// Attachments outside the bytes scanned (an earlier step's records):
@@ -153,8 +156,8 @@ pub struct Scanned {
 }
 
 impl Scanned {
-    fn new(pos: FeedPos) -> Self {
-        Self { wire: Vec::new(), records: Vec::new(), next: pos, stop: Stop::WindowEnd, holes: Vec::new() }
+    fn new(pos: FeedPos, at: u64) -> Self {
+        Self { wire: Vec::new(), records: Vec::new(), next: pos, passed: at, stop: Stop::WindowEnd, holes: Vec::new() }
     }
 
     /// Fill the holes from `span`, the segment's bytes from file offset
@@ -190,93 +193,94 @@ impl Scanned {
     }
 }
 
-/// Scan `bytes`, segment `pos.seg` of `pos.group` from file offset
-/// `pos.offset`, for feed records, encoding each in the wire form readers
-/// are sent and spending at most `budget` of its bytes (the first record
-/// always fits). `limit`: records past this index are not this history's
+/// Scan `bytes`, segment `pos.seg` of `pos.group` from file offset `at`,
+/// for the feed records of a reader at `pos`, encoding each in the wire
+/// form readers are sent and spending at most `budget` of its bytes (the
+/// first record always fits). Between `pos.offset` and `at` lie only
+/// frames that are not feed records (`Scanned::passed` of an earlier scan
+/// from `pos`). `limit`: records past this index are not this history's
 /// (a restored group's old group); `held`: whether the history holds a
 /// record's `(index, term)`.
-pub fn scan(bytes: &[u8], pos: FeedPos, limit: Option<LogIndex>, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Scanned {
-    let mut out = Scanned::new(pos);
-    let start = pos.offset;
-    let mut at = 0usize;
+///
+/// The reader moves on only past a feed record, to the position after it,
+/// marked with its entry: past a mark too (a record without entries,
+/// never sent). So a position never lies past bytes of an entry it holds
+/// no mark of, and a lost window that wrote them rewinds it
+/// (`FeedHistory::check`). Other frames move only `passed`.
+pub fn scan(bytes: &[u8], at: u64, pos: FeedPos, limit: Option<LogIndex>, budget: usize, held: &dyn Fn(FeedMark) -> bool) -> Scanned {
+    let mut out = Scanned::new(pos, at);
+    let start = at;
+    let mut in_bytes = 0usize;
     loop {
-        let frame = match next_frame(bytes, at) {
+        let frame = match next_frame(bytes, in_bytes) {
             Some(Ok(f)) => f,
             Some(Err(_)) => {
                 out.stop = Stop::Damaged;
                 return out;
             }
             None => {
-                skip_cut_frame(bytes, at, &mut out);
+                skip_cut_frame(bytes, in_bytes, &mut out);
                 return out;
             }
         };
-        let offset = start + at as u64;
-        let end = start + (at + frame.frame.len()) as u64;
+        let offset = start + in_bytes as u64;
+        let end = start + (in_bytes + frame.frame.len()) as u64;
         match frame.payload.first().copied() {
             Some(REC_SEG_TRAILER) => {
-                // Past the trailer the reader has passed every record of
-                // the entry that closed the segment and before it: that
-                // entry is its mark, so a lost window that took the close
-                // rewinds it (`FeedHistory::check`). A mark the history
-                // does not hold, or past `limit`, is not taken; a 1.1
-                // trailer names none, and the mark stays.
-                let closed_by = trailer_of_payload(frame.payload).and_then(|end| end.closed_by);
-                if let Some(mark) = closed_by.filter(|m| admit(*m, limit, held).is_ok()) {
-                    out.next.last = mark;
-                }
                 out.stop = Stop::Trailer;
                 return out;
             }
             Some(REC_FEED) => {
                 let head = match feed_head(frame.payload) {
-                    Ok(h) => h,
-                    Err(_) => {
+                    Ok(h) if h.entries > 0 || frame.payload.len() == FEED_HEAD_BYTES => h,
+                    _ => {
                         out.stop = Stop::Damaged;
                         return out;
                     }
                 };
-                if let Err(stop) = admit(FeedMark { index: head.index, term: head.term }, limit, held) {
+                if let Err(stop) = admit(head, limit, held) {
                     out.stop = stop;
                     return out;
                 }
-                let window = |off: u64, len: u32| {
-                    let from = usize::try_from(off.checked_sub(start)?).ok()?;
-                    bytes.get(from..from.checked_add(len as usize)?)
-                };
-                if out.wire.capacity() == 0 {
-                    out.wire = plinth_core::buf::take(budget.min(bytes.len().max(frame.frame.len())));
+                let after = FeedPos { offset: end, last: FeedMark { index: head.index, term: head.term }, ..out.next };
+                if head.entries > 0 {
+                    let window = |off: u64, len: u32| {
+                        let from = usize::try_from(off.checked_sub(start)?).ok()?;
+                        bytes.get(from..from.checked_add(len as usize)?)
+                    };
+                    if out.wire.capacity() == 0 {
+                        out.wire = plinth_core::buf::take(budget.min(bytes.len().max(frame.frame.len())));
+                    }
+                    let (from, holes) = (out.wire.len(), out.holes.len());
+                    if put_wire_record(&mut out.wire, frame.payload, (pos.group, pos.seg), (offset, end), window, &mut out.holes).is_err() {
+                        out.stop = Stop::Damaged;
+                        return out;
+                    }
+                    if !out.records.is_empty() && out.wire.len() > budget {
+                        out.wire.truncate(from);
+                        out.holes.truncate(holes);
+                        out.stop = Stop::Budget;
+                        return out;
+                    }
+                    out.records.push((from..out.wire.len(), after));
                 }
-                let (from, holes) = (out.wire.len(), out.holes.len());
-                if put_wire_record(&mut out.wire, frame.payload, (pos.group, pos.seg), (offset, end), window, &mut out.holes).is_err() {
-                    out.stop = Stop::Damaged;
-                    return out;
-                }
-                if !out.records.is_empty() && out.wire.len() > budget {
-                    out.wire.truncate(from);
-                    out.holes.truncate(holes);
-                    out.stop = Stop::Budget;
-                    return out;
-                }
-                out.next = FeedPos { offset: end, last: FeedMark { index: head.index, term: head.term }, ..out.next };
-                out.records.push((from..out.wire.len(), out.next));
+                out.next = after;
             }
             // Unit, run and outbox records are not the feed's.
-            _ => out.next.offset = end,
+            _ => {}
         }
-        at += frame.frame.len();
+        out.passed = end;
+        in_bytes += frame.frame.len();
     }
 }
 
-/// Whether a record (or a trailer's closing entry) of entry `mark` is
-/// read: not past `limit` (a restored group's old group) and held by the
-/// history.
-fn admit(mark: FeedMark, limit: Option<LogIndex>, held: &dyn Fn(FeedMark) -> bool) -> Result<(), Stop> {
-    if limit.is_some_and(|s| mark.index > s) {
+/// Whether a record whose fixed part is `head` is sent: not past `limit`
+/// (a restored group's old group) and held by the history.
+fn admit(head: FeedHead, limit: Option<LogIndex>, held: &dyn Fn(FeedMark) -> bool) -> Result<(), Stop> {
+    if limit.is_some_and(|s| head.index > s) {
         return Err(Stop::Restore);
     }
-    if !held(mark) {
+    if !held(FeedMark { index: head.index, term: head.term }) {
         return Err(Stop::Stale);
     }
     Ok(())
@@ -296,7 +300,7 @@ pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn
     let mut records = FeedRecords::new();
     let (mut next, mut stop) = (pos, Stop::WindowEnd);
     let mut used = 0usize;
-    let mut prev_end = tail.from;
+    let (mut prev_end, mut first) = (tail.from, true);
     for r in &tail.records {
         if r.end <= pos.offset {
             prev_end = r.end;
@@ -304,14 +308,18 @@ pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn
         }
         // The reader stands between the record before and this one: no
         // feed record lies there. Anywhere else is inside a frame.
-        if records.is_empty() && (pos.offset < prev_end || pos.offset > r.at) {
+        if first && (pos.offset < prev_end || pos.offset > r.at) {
             return None;
         }
-        // What lies before the record is not the feed's: passed, as a scan passes it.
-        next.offset = r.at;
+        first = false;
         if !held(r.mark) {
             stop = Stop::Stale;
             break;
+        }
+        // A mark moves the reader on and is not sent.
+        if r.empty {
+            next = tail.after(r);
+            continue;
         }
         let size = r.wire.1 - r.wire.0;
         if !records.is_empty() && used + size > budget {
@@ -325,10 +333,10 @@ pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn
     Some((records, next, stop))
 }
 
-/// The bytes end inside the frame at `at` (where `out.next` points). A
-/// frame other than a feed record is passed by its header alone; the first
-/// feed record, if it is the cut one, is `Big`; anything else waits for the
-/// next window.
+/// The bytes end inside the frame at `at` (at file offset `out.passed`).
+/// A frame other than a feed record is passed by its header alone; the
+/// first feed record, if it is the cut one, is `Big`; anything else waits
+/// for the next window.
 fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
     out.stop = Stop::WindowEnd;
     let Some(head) = bytes.get(at..at + FRAME_HEADER + 1) else { return };
@@ -336,7 +344,7 @@ fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
     match head[FRAME_HEADER] {
         REC_FEED if out.records.is_empty() => out.stop = Stop::Big { frame },
         REC_FEED | REC_SEG_TRAILER => {}
-        _ => out.next.offset += frame,
+        _ => out.passed += frame,
     }
 }
 
@@ -676,16 +684,59 @@ mod tests {
             put_record(&mut self.bytes, &feed_payload(index, term, closing, entries));
             self.at()
         }
-        /// Plinth 1.1's trailer: no closing entry.
         fn trailer(&mut self) -> u64 {
-            self.trailer_by(None)
-        }
-        /// A trailer naming the entry that closed the segment, if any.
-        fn trailer_by(&mut self, closed_by: Option<FeedMark>) -> u64 {
             let at = self.at();
-            self.bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: at, records: 1, crc: 0, closed_by }));
+            self.bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: at, records: 1, crc: 0 }));
             at
         }
+    }
+
+    /// A mark (a record without entries) moves the reader on, marked
+    /// with its entry, and is not sent; frames that are not the feed's move
+    /// only `passed`, so a window of them alone leaves the reader where it
+    /// is, and a read from `passed` goes on.
+    #[test]
+    fn a_reader_moves_only_past_feed_records_marks_included_and_marks_are_not_sent() {
+        let mut s = Seg::new(100);
+        s.unit(b"one step, no entries");
+        let m1 = s.feed(5, 2, false, &[]);
+        let u2 = s.unit(b"the next step's units, of another size");
+        let u3 = s.unit(b"more");
+        let end = s.feed(6, 2, false, &[(&[u2], b"one")]);
+        let out = scan(&s.bytes, 100, pos(100), None, usize::MAX, &|_| true);
+        assert_eq!(out.records.len(), 1, "the mark is not sent");
+        assert_eq!((out.next.offset, out.next.last), (end, FeedMark { index: LogIndex(6), term: 2 }));
+        // Units alone (a window that ends before the step's record).
+        let units = &s.bytes[(m1 - 100) as usize..(u3.0 + u64::from(u3.1) - 100) as usize];
+        let at_mark = FeedPos { offset: m1, last: FeedMark { index: LogIndex(5), term: 2 }, ..pos(m1) };
+        let out = scan(units, m1, at_mark, None, usize::MAX, &|_| true);
+        assert_eq!((out.records.len(), out.next, out.stop, out.passed), (0, at_mark, Stop::WindowEnd, u3.0 + u64::from(u3.1)));
+        // Cut inside the second unit: passed by its header.
+        let cut = &s.bytes[(m1 - 100) as usize..(u3.0 - 100) as usize + FRAME_HEADER + 1];
+        let out = scan(cut, m1, at_mark, None, usize::MAX, &|_| true);
+        assert_eq!((out.next, out.passed), (at_mark, u3.0 + u64::from(u3.1)));
+        // Read on from there: the step's record moves the reader.
+        let rest = &s.bytes[(out.passed - 100) as usize..];
+        let on = scan(rest, out.passed, at_mark, None, usize::MAX, &|_| true);
+        assert_eq!((on.records.len(), on.next.offset), (1, end));
+        assert_eq!(on.records[0].1, on.next);
+        // A window of a step's units and its mark: moved past the mark.
+        let to_mark = &s.bytes[..(m1 - 100) as usize];
+        let out = scan(to_mark, 100, pos(100), None, usize::MAX, &|_| true);
+        assert_eq!((out.records.len(), out.next, out.passed), (0, at_mark, m1));
+        // A mark the history does not hold stops the scan, as a record does.
+        let out = scan(&s.bytes, 100, pos(100), None, usize::MAX, &|m| m.index != LogIndex(5));
+        assert_eq!((out.records.len(), out.next, out.stop), (0, pos(100), Stop::Stale));
+    }
+
+    /// A record without entries that holds more than its head is damaged.
+    #[test]
+    fn a_mark_with_bytes_after_its_head_is_damaged() {
+        let mut s = Seg::new(0);
+        let mut p = feed_payload(5, 2, false, &[]);
+        p.push(0);
+        put_record(&mut s.bytes, &p);
+        assert_eq!(scan(&s.bytes, 0, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged);
     }
 
     #[test]
@@ -696,7 +747,7 @@ mod tests {
         let end1 = s.feed(5, 2, false, &[(&[a, b], b"one"), (&[], b"two")]);
         s.unit(b"not attached");
         let end2 = s.feed(7, 2, true, &[(&[b], b"three")]);
-        let out = scan(&s.bytes, pos(100), None, usize::MAX, &|_| true);
+        let out = scan(&s.bytes, 100, pos(100), None, usize::MAX, &|_| true);
         assert_eq!(out.stop, Stop::WindowEnd);
         assert!(out.holes.is_empty());
         let frame = |r: (u64, u32)| s.bytes[(r.0 - 100) as usize..(r.0 - 100) as usize + r.1 as usize].to_vec();
@@ -716,40 +767,42 @@ mod tests {
             ]
         );
         // Records after the scanned bytes only: nothing, and the reader stays.
-        let none = scan(&[], pos(end2), None, usize::MAX, &|_| true);
+        let none = scan(&[], end2, pos(end2), None, usize::MAX, &|_| true);
         assert_eq!((none.records.len(), none.next, none.stop), (0, pos(end2), Stop::WindowEnd));
-        // Engine records after the last feed record move the reader past them.
+        // Engine records after the last feed record move only the read on.
         let mut t = Seg::new(100);
         t.unit(b"x");
-        let out = scan(&t.bytes, pos(100), None, usize::MAX, &|_| true);
-        assert_eq!((out.records.len(), out.next.offset), (0, t.at()));
+        let out = scan(&t.bytes, 100, pos(100), None, usize::MAX, &|_| true);
+        assert_eq!((out.records.len(), out.next, out.passed), (0, pos(100), t.at()));
     }
 
     #[test]
     fn a_kept_step_answers_every_position_in_it_as_a_scan_of_its_segment_would() {
-        // A step from offset 100: units, a record, a unit, a record.
+        // A step from offset 100: units, a record, a mark (as of an
+        // earlier step), a unit, a record.
         let mut s = Seg::new(100);
         let a = s.unit(b"first");
         let b = s.unit(b"second");
         let c = s.unit(b"third");
         let r1 = s.at();
         let end1 = s.feed(5, 2, false, &[(&[a, (b.0 + 2, 3)], b"one"), (&[], b"two")]);
+        let mark = s.feed(5, 2, false, &[]);
         let d = s.unit(b"not attached by the first");
         let r2 = s.at();
         let end2 = s.feed(5, 2, true, &[(&[c, d, a], b"three")]);
-        let records = vec![(r1, (end1 - r1) as u32), (r2, (end2 - r2) as u32)];
+        let records = vec![(r1, (end1 - r1) as u32), (end1, (mark - end1) as u32), (r2, (end2 - r2) as u32)];
         let tail = FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records).expect("kept");
         let all = |_: FeedMark| true;
         let first_only = |m: FeedMark| m.index == LogIndex(5) && m.term == 2;
         let not_the_second = |_: FeedMark| false;
         // Where a reader may stand: the step's start, past units (a cut
         // window moved it), between the records.
-        for at in [100, a.0 + u64::from(a.1), c.0, r1, end1, d.0] {
+        for at in [100, r1, end1, mark] {
             for budget in [usize::MAX, 1] {
                 for held in [&all as &dyn Fn(FeedMark) -> bool, &first_only, &not_the_second] {
                     // The scan of the rest of the segment, its attachments
                     // before the window filled as the leader fills them.
-                    let mut read = scan(&s.bytes[(at - 100) as usize..], pos(at), None, budget, held);
+                    let mut read = scan(&s.bytes[(at - 100) as usize..], at, pos(at), None, budget, held);
                     assert!(read.fill(100, &s.bytes), "the holes are in the step");
                     let (next, stop) = (read.next, read.stop);
                     let from_disk = read.into_records();
@@ -762,12 +815,14 @@ mod tests {
         }
         // Not answered: past its end, before its start, inside a frame,
         // another segment.
-        for at in [end2, 99, r1 + 1, r2 + 3] {
+        for at in [end2, 99, r1 + 1, end1 + 2, r2 + 3] {
             assert_eq!(scan_tail(&tail, pos(at), usize::MAX, &all), None, "at {at}");
         }
         assert_eq!(scan_tail(&tail, FeedPos { seg: LogIndex(11), ..pos(100) }, usize::MAX, &all), None);
         // A step whose record attaches bytes before it is not kept.
         assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes[(c.0 - 100) as usize..], c.0, &records), None);
+        // Nor a step of marks alone: nothing to send.
+        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records[1..2]), None);
     }
 
     #[test]
@@ -775,12 +830,12 @@ mod tests {
         let mut s = Seg::new(0);
         let end1 = s.feed(5, 2, false, &[(&[], &[7; 100])]);
         s.feed(6, 2, false, &[(&[], &[7; 100])]);
-        let out = scan(&s.bytes, pos(0), None, 1, &|_| true);
+        let out = scan(&s.bytes, 0, pos(0), None, 1, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Budget, end1));
         let one = out.wire.len();
-        let both = scan(&s.bytes, pos(0), None, 2 * one, &|_| true);
+        let both = scan(&s.bytes, 0, pos(0), None, 2 * one, &|_| true);
         assert_eq!((both.records.len(), both.stop), (2, Stop::WindowEnd));
-        assert_eq!(scan(&s.bytes, pos(0), None, 2 * one - 1, &|_| true).records.len(), 1, "a budget counts wire bytes exactly");
+        assert_eq!(scan(&s.bytes, 0, pos(0), None, 2 * one - 1, &|_| true).records.len(), 1, "a budget counts wire bytes exactly");
     }
 
     #[test]
@@ -788,46 +843,15 @@ mod tests {
         let mut s = Seg::new(0);
         let end1 = s.feed(5, 2, false, &[(&[], b"a")]);
         let trailer = s.trailer();
-        let out = scan(&s.bytes, pos(0), None, usize::MAX, &|_| true);
+        let out = scan(&s.bytes, 0, pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Trailer, end1));
         assert_eq!(end1, trailer, "the reader stays before the trailer");
         let mut r = Seg::new(0);
         let end1 = r.feed(5, 2, false, &[(&[], b"a")]);
         r.feed(6, 2, false, &[(&[], b"b")]);
-        let out = scan(&r.bytes, pos(0), Some(LogIndex(5)), usize::MAX, &|_| true);
+        let out = scan(&r.bytes, 0, pos(0), Some(LogIndex(5)), usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Restore, end1));
-        assert_eq!(scan(&r.bytes, pos(0), Some(LogIndex(6)), usize::MAX, &|_| true).stop, Stop::WindowEnd, "at the restore point: kept");
-    }
-
-    /// Past a trailer naming the entry that closed the segment, the reader
-    /// takes that entry as its mark, though no record of it was read: a
-    /// lost window that took the close then rewinds it. Not if the history
-    /// does not hold the entry, nor past a restore point; a 1.1 trailer
-    /// names none. Records before the trailer are sent either way.
-    #[test]
-    fn past_a_trailer_the_reader_takes_the_entry_that_closed_the_segment_as_its_mark() {
-        let read = FeedMark { index: LogIndex(5), term: 2 };
-        let closed_by = FeedMark { index: LogIndex(9), term: 3 };
-        let mut s = Seg::new(0);
-        let end1 = s.feed(5, 2, false, &[(&[], b"a")]);
-        s.unit(b"passed");
-        let at = s.trailer_by(Some(closed_by));
-        let scanned = |s: &Seg, from: FeedPos, limit, held: &dyn Fn(FeedMark) -> bool| {
-            let out = scan(&s.bytes[from.offset as usize..], from, limit, usize::MAX, held);
-            (out.records.len(), out.stop, out.next)
-        };
-        let after = |last| FeedPos { offset: at, last, ..pos(0) };
-        assert_eq!(scanned(&s, pos(0), None, &|_| true), (1, Stop::Trailer, after(closed_by)), "held");
-        let from = FeedPos { offset: end1, last: read, ..pos(0) };
-        assert_eq!(scanned(&s, from, None, &|_| true), (0, Stop::Trailer, after(closed_by)), "no record read: the mark moves still");
-        assert_eq!(scanned(&s, from, None, &|m| m != closed_by), (0, Stop::Trailer, after(read)), "not held: the mark stays");
-        assert_eq!(scanned(&s, from, Some(LogIndex(8)), &|_| true), (0, Stop::Trailer, after(read)), "past the restore point: the mark stays");
-        assert_eq!(scanned(&s, from, Some(LogIndex(9)), &|_| true), (0, Stop::Trailer, after(closed_by)), "at the restore point: taken");
-        let mut old = Seg::new(0);
-        old.feed(5, 2, false, &[(&[], b"a")]);
-        old.unit(b"passed");
-        let at = old.trailer();
-        assert_eq!(scanned(&old, from, None, &|_| true), (0, Stop::Trailer, FeedPos { offset: at, last: read, ..pos(0) }), "a 1.1 trailer: the mark stays");
+        assert_eq!(scan(&r.bytes, 0, pos(0), Some(LogIndex(6)), usize::MAX, &|_| true).stop, Stop::WindowEnd, "at the restore point: kept");
     }
 
     /// A record the history does not hold stops the scan before it: the
@@ -839,9 +863,9 @@ mod tests {
         s.feed(6, 3, false, &[(&[], b"b")]);
         s.feed(7, 3, false, &[(&[], b"c")]);
         let held = |m: FeedMark| m.term == 2;
-        let out = scan(&s.bytes, pos(0), None, usize::MAX, &held);
+        let out = scan(&s.bytes, 0, pos(0), None, usize::MAX, &held);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Stale, end1));
-        let first = scan(&s.bytes, pos(0), None, usize::MAX, &|_| false);
+        let first = scan(&s.bytes, 0, pos(0), None, usize::MAX, &|_| false);
         assert_eq!((first.records.len(), first.stop, first.next), (0, Stop::Stale, pos(0)), "the first: nothing, the reader stays");
     }
 
@@ -850,19 +874,19 @@ mod tests {
         let mut s = Seg::new(0);
         let u = s.unit(&[1; 50]);
         let cut = &s.bytes[..20];
-        let out = scan(cut, pos(0), None, usize::MAX, &|_| true);
-        assert_eq!((out.stop, out.next.offset), (Stop::WindowEnd, u.0 + u64::from(u.1)), "an engine record is passed by its header");
+        let out = scan(cut, 0, pos(0), None, usize::MAX, &|_| true);
+        assert_eq!((out.stop, out.next, out.passed), (Stop::WindowEnd, pos(0), u.0 + u64::from(u.1)), "an engine record is passed by its header: the read goes on, the reader stays");
         let mut f = Seg::new(0);
         let end = f.feed(5, 2, false, &[(&[], &[1; 50])]);
-        let out = scan(&f.bytes[..20], pos(0), None, usize::MAX, &|_| true);
+        let out = scan(&f.bytes[..20], 0, pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.stop, out.next.offset), (Stop::Big { frame: end }, 0), "the first feed record cut: read it whole");
         let mut two = Seg::new(0);
         let end1 = two.feed(5, 2, false, &[(&[], b"a")]);
         two.feed(6, 2, false, &[(&[], &[1; 50])]);
-        let out = scan(&two.bytes[..end1 as usize + 20], pos(0), None, usize::MAX, &|_| true);
+        let out = scan(&two.bytes[..end1 as usize + 20], 0, pos(0), None, usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::WindowEnd, end1), "a later one waits");
         // Fewer bytes than a frame header: nothing to tell.
-        let out = scan(&two.bytes[end1 as usize..end1 as usize + 4], pos(end1), None, usize::MAX, &|_| true);
+        let out = scan(&two.bytes[end1 as usize..end1 as usize + 4], end1, pos(end1), None, usize::MAX, &|_| true);
         assert_eq!((out.stop, out.next.offset), (Stop::WindowEnd, end1));
     }
 
@@ -873,11 +897,11 @@ mod tests {
         let mut bad = s.bytes.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
-        assert_eq!(scan(&bad, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged, "crc");
+        assert_eq!(scan(&bad, 0, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged, "crc");
         // A feed record naming bytes after itself.
         let mut t = Seg::new(0);
         t.feed(5, 2, false, &[(&[(0, 1_000)], b"a")]);
-        assert_eq!(scan(&t.bytes, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged);
+        assert_eq!(scan(&t.bytes, 0, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged);
     }
 
     #[test]
@@ -887,7 +911,7 @@ mod tests {
         let from = s.at();
         let b = s.unit(b"this step");
         s.feed(5, 2, false, &[(&[a, b], b"x")]);
-        let mut out = scan(&s.bytes[from as usize..], pos(from), None, usize::MAX, &|_| true);
+        let mut out = scan(&s.bytes[from as usize..], from, pos(from), None, usize::MAX, &|_| true);
         assert_eq!(out.holes.len(), 1);
         let h = out.holes[0];
         assert_eq!((h.offset, h.len), (a.0, a.1));
@@ -896,7 +920,7 @@ mod tests {
         assert!(!out.fill(a.0, &s.bytes[a.0 as usize..][..a.1 as usize - 1]));
         assert!(!out.fill(a.0 + 1, &s.bytes), "a span starting after the hole");
         assert!(!out.fill_one(0, &s.bytes[..1]) && !out.fill_one(1, &s.bytes));
-        let mut each = Scanned { wire: out.wire.clone(), records: out.records.clone(), holes: out.holes.clone(), ..Scanned::new(pos(from)) };
+        let mut each = Scanned { wire: out.wire.clone(), records: out.records.clone(), holes: out.holes.clone(), ..Scanned::new(pos(from), from) };
         assert!(out.fill(0, &s.bytes));
         assert!(each.fill_one(0, &s.bytes[a.0 as usize..][..a.1 as usize]));
         assert_eq!(out.wire, each.wire);
@@ -1183,7 +1207,7 @@ mod tests {
         let mut a = FeedAsks::default();
         loop {
             let window = &bytes[pos.offset as usize..];
-            let out = scan(window, pos, None, FEED_REPLY_MAX, &|_| true);
+            let out = scan(window, pos.offset, pos, None, FEED_REPLY_MAX, &|_| true);
             let (next, stop, scanned) = (out.next, out.stop, out.records.len());
             a.closed(C);
             a.begin(c(1), &[from(1)], vec![Some(G)], 0, FEED_REPLY_MAX as u32, Mono(0)).unwrap();

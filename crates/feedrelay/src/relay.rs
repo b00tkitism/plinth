@@ -386,6 +386,10 @@ struct Job {
     group: GroupId,
     epoch: u64,
     pos: FeedPos,
+    /// The file offset the window is read from: `pos.offset`, or past the
+    /// frames an earlier window passed without a feed record
+    /// (`Scanned::passed`), the consumer staying at `pos`.
+    at: u64,
     src: FeedSource,
     /// Segments named below this are all in S3.
     below: LogIndex,
@@ -695,7 +699,7 @@ impl Relay {
         if pos.seg != LogIndex(0) && pos.seg >= below {
             return self.back(sg, from, p);
         }
-        let job = Job { part: p, group: sg, epoch: grp.epoch, pos, src, below, budget, step: Step::Window };
+        let job = Job { part: p, group: sg, epoch: grp.epoch, pos, at: pos.offset, src, below, budget, step: Step::Window };
         if pos.seg == LogIndex(0) {
             self.list(Job { step: Step::Next, ..job }, out);
         } else {
@@ -740,7 +744,7 @@ impl Relay {
         let req = self.req();
         let (offset, len) = match &job.step {
             Step::Holes(s, lo) => (*lo, (s.holes.iter().map(|h| h.offset + u64::from(h.len)).max().unwrap_or(*lo) - lo) as u32),
-            _ => (job.pos.offset, len),
+            _ => (job.at, len),
         };
         out.push(Out::Fetch { req, owner: job.src.owner, seg: job.pos.seg, offset, len });
         self.jobs.insert(req, job);
@@ -769,6 +773,7 @@ impl Relay {
             (Ok(Some(seg)), _) => {
                 // As after a segment's end: its records (if any) were read.
                 job.pos = FeedPos { seg, offset: 0, ..job.pos };
+                job.at = 0;
                 job.step = Step::Window;
                 let len = job.budget.min(REPLY_MAX) as u32;
                 self.fetch(job, len, out);
@@ -779,8 +784,8 @@ impl Relay {
     }
 
     /// The leader serves the part from `job.pos`. If S3 already moved the
-    /// reader on from the position it asked at, without a record (past a
-    /// trailer, which may change its mark), the consumer is answered that
+    /// reader on from the position it asked at, without a record (past
+    /// marks, or a trailer), the consumer is answered that
     /// position first: the leader's answer is kept for the position it was
     /// asked at, and only the consumer's next ask, from there, finds it.
     fn back_job(&mut self, job: Job) {
@@ -819,7 +824,7 @@ impl Relay {
                 let history = &self.groups[&job.group].info.as_ref().expect("valid").history;
                 let held = |m: plinth_core::feed::FeedMark| history.term_at(m.index) == Some(m.term);
                 let limit = job.src.restore.map(|(s, _)| s);
-                let s = scan(&bytes, job.pos, limit, job.budget, &held);
+                let s = scan(&bytes, job.at, job.pos, limit, job.budget, &held);
                 if !s.holes.is_empty() {
                     let lo = s.holes.iter().map(|h| h.offset).min().expect("holes");
                     let hi = s.holes.iter().map(|h| h.offset + u64::from(h.len)).max().expect("holes");
@@ -850,12 +855,22 @@ impl Relay {
                 self.list(job, out)
             }
             Stop::Big { frame } if empty => {
+                // Read the record whole, from where it starts.
+                job.pos = next;
+                job.at = s.passed;
                 job.step = Step::Window;
                 self.fetch(job, frame.min(u64::from(u32::MAX)) as u32, out)
             }
             // A damaged frame, or a closed segment that ends without its
             // trailer: the leader's copy decides.
             Stop::Damaged if empty => self.back_job(job),
+            // Only frames that are not the feed's: read on past them. The
+            // consumer stays where it is until a feed record moves it.
+            Stop::WindowEnd if empty && next == job.pos && read >= job.budget.min(REPLY_MAX) && s.passed > job.at => {
+                job.at = s.passed;
+                let len = job.budget.min(REPLY_MAX) as u32;
+                self.fetch(job, len, out)
+            }
             Stop::WindowEnd if empty && (next == job.pos || read < job.budget.min(REPLY_MAX)) => {
                 job.pos = next;
                 self.back_job(job)

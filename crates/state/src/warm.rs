@@ -21,9 +21,7 @@
 //! exported unit refers only to closed files) or once it passes
 //! `SEGMENT_CLOSE_BYTES`. Closing appends a **trailer** record of fixed
 //! size (`TRAILER_BYTES`): the length of everything before it, the number of
-//! records, their CRC32C, and the log entry (index, term) whose apply closed
-//! the segment. Plinth 1.1's trailers lack that entry
-//! (`TRAILER_BYTES_1_1`); both are read. A file without a valid trailer is open or
+//! records and their CRC32C. A file without a valid trailer is open or
 //! partial (a crashed leader's): never upload or serve it as closed
 //! (`crate::segment`). The node uploads closed segments.
 //!
@@ -34,7 +32,6 @@
 
 use plinth_core::cmd::{CoreCmd, RunFile, RunRef, Slice};
 use plinth_core::engine::{CoreReply, Engine, StreamEntry};
-use plinth_core::feed::FeedMark;
 use plinth_core::{GroupId, LogIndex, LogTime, StreamKey};
 use plinth_wire::DecodeError;
 
@@ -62,19 +59,10 @@ pub(crate) const REC_SEG_TRAILER: u8 = 23;
 const SEG_MAGIC: &[u8; 4] = b"MSWS";
 const TRAILER_MAGIC: &[u8; 4] = b"MSWE";
 const SEG_VERSION: u8 = 6;
-/// The trailer's own version: 7 names the entry that closed the segment;
-/// plinth 1.1 wrote 6 (the segment header's version), without it.
-const TRAILER_VERSION: u8 = 7;
-const TRAILER_VERSION_1_1: u8 = 6;
-/// Trailer payload: tag, magic, version, length, records, CRC, then the
-/// closing entry's index and term.
-const TRAILER_PAYLOAD: usize = TRAILER_PAYLOAD_1_1 + 8 + 8;
-const TRAILER_PAYLOAD_1_1: usize = 1 + 4 + 1 + 8 + 8 + 4;
+/// Trailer payload: tag, magic, version, length, records, CRC.
+const TRAILER_PAYLOAD: usize = 1 + 4 + 1 + 8 + 8 + 4;
 /// Size of the trailer that ends every closed segment (a framed record).
 pub const TRAILER_BYTES: usize = FRAME_HEADER + TRAILER_PAYLOAD;
-/// Size of a trailer plinth 1.1 wrote: the shortest a closed segment ends
-/// with.
-pub const TRAILER_BYTES_1_1: usize = FRAME_HEADER + TRAILER_PAYLOAD_1_1;
 
 /// What the trailer of a closed segment states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,80 +73,44 @@ pub struct SegmentEnd {
     pub records: u64,
     /// CRC32C of the bytes before the trailer.
     pub crc: u32,
-    /// The log entry whose apply closed the segment. A reader that passes
-    /// the trailer has passed every record of that entry and before it, so
-    /// this is its mark. `None` in a trailer plinth 1.1 wrote.
-    pub closed_by: Option<FeedMark>,
 }
 
 impl SegmentEnd {
-    /// The trailer record's payload: in plinth 1.1's form if `closed_by`
-    /// is `None` (for tests of old segments).
     pub(crate) fn payload(&self) -> Vec<u8> {
         let mut p = Vec::with_capacity(TRAILER_PAYLOAD);
         put_u8(&mut p, REC_SEG_TRAILER);
         p.extend_from_slice(TRAILER_MAGIC);
-        put_u8(&mut p, if self.closed_by.is_some() { TRAILER_VERSION } else { TRAILER_VERSION_1_1 });
+        put_u8(&mut p, SEG_VERSION);
         put_u64(&mut p, self.len);
         put_u64(&mut p, self.records);
         put_u32(&mut p, self.crc);
-        if let Some(by) = self.closed_by {
-            put_u64(&mut p, by.index.0);
-            put_u64(&mut p, by.term);
-        }
         p
     }
 
-    /// The trailer a trailer record's payload states, either version.
-    pub(crate) fn from_payload(payload: &[u8]) -> Option<Self> {
-        let mut d = Dec::new(payload);
-        if d.u8().ok()? != REC_SEG_TRAILER || &d.array::<4>().ok()? != TRAILER_MAGIC {
-            return None;
-        }
-        let version = d.u8().ok()?;
-        if version != TRAILER_VERSION && version != TRAILER_VERSION_1_1 {
-            return None;
-        }
-        let mut end = Self { len: d.u64().ok()?, records: d.u64().ok()?, crc: d.u32().ok()?, closed_by: None };
-        if version == TRAILER_VERSION {
-            end.closed_by = Some(FeedMark { index: LogIndex(d.u64().ok()?), term: d.u64().ok()? });
-        }
-        d.finish().ok()?;
-        Some(end)
-    }
-
-    /// The trailer record's size.
-    pub fn size(&self) -> usize {
-        if self.closed_by.is_some() {
-            TRAILER_BYTES
-        } else {
-            TRAILER_BYTES_1_1
-        }
-    }
-
-    /// The trailer that ends `tail` (the last `TRAILER_BYTES` of a file of
-    /// `file_len` bytes, or all of a shorter file), if it is one and states
-    /// that length: this version's, else plinth 1.1's. Does not check the
-    /// CRC of the rest (`segment_closed` does).
+    /// The trailer in `tail` (exactly the last `TRAILER_BYTES` of a file of
+    /// `file_len` bytes), if it is one and states that length. Does not
+    /// check the CRC of the rest (`segment_closed` does).
     pub(crate) fn from_tail(tail: &[u8], file_len: u64) -> Option<Self> {
-        let last = |n: usize| tail.len().checked_sub(n).map(|at| &tail[at..]);
-        let of_frame = |frame: &[u8]| one_record(frame).ok().and_then(Self::from_payload);
-        let end = last(TRAILER_BYTES).and_then(of_frame).or_else(|| last(TRAILER_BYTES_1_1).and_then(of_frame))?;
-        (end.len.checked_add(end.size() as u64) == Some(file_len)).then_some(end)
+        if tail.len() != TRAILER_BYTES {
+            return None;
+        }
+        let payload = one_record(tail).ok()?;
+        let mut d = Dec::new(payload);
+        if d.u8().ok()? != REC_SEG_TRAILER || &d.array::<4>().ok()? != TRAILER_MAGIC || d.u8().ok()? != SEG_VERSION {
+            return None;
+        }
+        let end = Self { len: d.u64().ok()?, records: d.u64().ok()?, crc: d.u32().ok()? };
+        d.finish().ok()?;
+        (end.len.checked_add(TRAILER_BYTES as u64) == Some(file_len)).then_some(end)
     }
-}
-
-/// The last `TRAILER_BYTES` of `file`, or all of it if shorter: where its
-/// trailer is, of either version (`SegmentEnd::from_tail`).
-pub(crate) fn trailer_tail(file: &[u8]) -> &[u8] {
-    &file[file.len().saturating_sub(TRAILER_BYTES)..]
 }
 
 /// The trailer of a whole segment file, if the file is a complete closed
 /// segment: a valid trailer whose length and CRC match the bytes before it.
 pub(crate) fn segment_closed(file: &[u8]) -> Option<SegmentEnd> {
-    let end = SegmentEnd::from_tail(trailer_tail(file), file.len() as u64)?;
-    let body = &file[..usize::try_from(end.len).ok()?];
+    let split = file.len().checked_sub(TRAILER_BYTES)?;
+    let (body, tail) = file.split_at(split);
+    let end = SegmentEnd::from_tail(tail, file.len() as u64)?;
     (crc32c::crc32c(body) == end.crc && end.records >= 1).then_some(end)
 }
 
@@ -275,9 +227,9 @@ pub struct SegmentWriter {
     /// The log entry whose apply writes the step: its index and term, for
     /// its feed records.
     step: (LogIndex, u64),
-    /// A feed record is among `bytes` (`FileWrite::fed`).
+    /// A feed record with entries is among `bytes` (`FileWrite::fed`).
     fed: bool,
-    /// Where the step's last feed record ends, if it wrote one.
+    /// Where the step's last feed record with entries ends, if it wrote one.
     last_feed_end: Option<u64>,
     /// The step's feed records to keep in RAM in their wire form
     /// (`keep_tail`): `FeedTail::from`, and the records' frames.
@@ -376,29 +328,41 @@ impl SegmentWriter {
     }
 
     /// The length the segment would have once the step's last feed record
-    /// is written (`end_step`).
+    /// is written (`end_step`, which writes one whenever the feed is on).
     pub(crate) fn len_after_feed(&self) -> u64 {
-        let feed = if self.feed.has_entries() { (FRAME_HEADER + self.feed.payload_len()) as u64 } else { 0 };
+        let feed = if self.feed.on { (FRAME_HEADER + self.feed.payload_len()) as u64 } else { 0 };
         self.len().saturating_add(feed)
     }
 
-    /// End the step: write the feed entries not yet in a record, if any;
-    /// `closing` if the step closes the segment.
-    pub(crate) fn end_step(&mut self, closing: bool) {
-        self.write_feed(closing);
+    /// True if the step wrote a record or gathered a feed entry.
+    pub(crate) fn step_wrote(&self) -> bool {
+        self.has_records() || self.feed.has_entries()
     }
 
-    /// Write the gathered feed entries as one record, if there are any.
-    fn write_feed(&mut self, closing: bool) {
-        if !self.feed.has_entries() {
-            return;
+    /// End the step: with the feed on, write its last feed record, the
+    /// entries not yet in one, or none (a *mark*); `closing` if the step
+    /// closes the segment. Every step that writes to a segment ends so
+    /// (`State::slice_now`), so a reader that passed the step's bytes has
+    /// passed a record of its entry: its position never lies past a step
+    /// it holds no mark of.
+    pub(crate) fn end_step(&mut self, closing: bool) {
+        if self.feed.on {
+            self.write_feed(closing);
         }
+    }
+
+    /// Write the gathered feed entries as one record (none: a mark).
+    fn write_feed(&mut self, closing: bool) {
         let (index, term) = self.step;
+        let entries = self.feed.has_entries();
         let mut feed = std::mem::take(&mut self.feed);
         let at = self.add_with(|out| feed.drain_into(out, index, term, closing));
         self.feed = feed;
-        self.fed = true;
-        self.last_feed_end = Some(at.offset + u64::from(at.len));
+        // A mark has nothing to send: it wakes no reader and starts no tail.
+        if entries {
+            self.fed = true;
+            self.last_feed_end = Some(at.offset + u64::from(at.len));
+        }
         if let Some((_, frames)) = &mut self.tail {
             frames.push((at.offset, at.len));
         }
@@ -429,13 +393,12 @@ impl SegmentWriter {
         }
     }
 
-    /// End the segment: append its trailer, naming `by`, the entry whose
-    /// apply closes it. Nothing may follow. `s` is `open_seg()` as the
-    /// caller already has it (the CRC of the slice's bytes is computed
-    /// once, not again here).
-    pub(crate) fn close(&mut self, s: OpenSeg, by: FeedMark) {
+    /// End the segment: append its trailer. Nothing may follow. `s` is
+    /// `open_seg()` as the caller already has it (the CRC of the
+    /// slice's bytes is computed once, not again here).
+    pub(crate) fn close(&mut self, s: OpenSeg) {
         debug_assert_eq!(s, self.open_seg(), "the segment as it stands");
-        let end = SegmentEnd { len: s.len, records: s.records, crc: s.crc, closed_by: Some(by) };
+        let end = SegmentEnd { len: s.len, records: s.records, crc: s.crc };
         put_record(&mut self.bytes, &end.payload());
     }
 
@@ -552,8 +515,9 @@ impl<E: ShellEngine> State<E> {
         // may be short, and a step that outgrows its buffer copies itself.
         seg.reserve((self.eng.slice_pending(&self.sh).1 + feed.room_hint()).max(self.sh.step_bytes));
         if self.sh.feed_tails && feed.on {
-            // No feed record lies between the segment's last one and the
-            // step; in a segment the step opens, none lies before it.
+            // No feed record with entries lies between the segment's last
+            // one and the step (marks may); in a segment the step opens,
+            // none lies before it.
             let from = match self.sh.feed_end {
                 _ if seg.base == 0 => 0,
                 Some((s, end)) if s == seg.index => end,
@@ -566,7 +530,11 @@ impl<E: ShellEngine> State<E> {
         self.spill_outbox(&mut seg);
         self.eng.slice_after(&mut self.sh, ctx.time);
         let close = close || seg.len_after_feed() >= SEGMENT_CLOSE_BYTES;
-        seg.end_step(close);
+        // A step that writes nothing ends without a record, unless it
+        // closes the open segment: then its mark precedes the trailer.
+        if seg.step_wrote() || (close && self.sh.seg.is_some()) {
+            seg.end_step(close);
+        }
         if let Some(end) = seg.last_feed_end {
             self.sh.feed_end = Some((seg.index, end));
         }
@@ -581,7 +549,7 @@ impl<E: ShellEngine> State<E> {
             if close {
                 if let Some(o) = self.sh.seg.take() {
                     let mut w = SegmentWriter::resume(self.sh.group, o);
-                    w.close(o, FeedMark { index: ctx.index, term: ctx.term });
+                    w.close(o);
                     let mut file = w.finish(o);
                     file.close = true;
                     fx.files.push(file);
@@ -594,7 +562,7 @@ impl<E: ShellEngine> State<E> {
         }
         let open = seg.open_seg();
         if close {
-            seg.close(open, FeedMark { index: ctx.index, term: ctx.term });
+            seg.close(open);
         }
         let mut file = seg.finish(open);
         file.close = close;
@@ -773,7 +741,7 @@ mod tests {
         let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
         let stale = w.open_seg();
         w.add(&Blob(vec![1]));
-        w.close(stale, FeedMark { index: LogIndex(9), term: 1 });
+        w.close(stale);
     }
 
     #[test]
@@ -793,14 +761,13 @@ mod tests {
         let mut w = SegmentWriter::resume(GroupId(7), open);
         w.add(&rec);
         let before = w.open_seg();
-        let by = FeedMark { index: LogIndex(12), term: 3 };
-        w.close(before, by);
+        w.close(before);
         let second = w.finish(before);
         file.extend_from_slice(&second.bytes);
         // Whole file, trailer included.
         assert_eq!(second.crc, crc32c::crc32c(&file));
         let end = segment_closed(&file).expect("closed");
-        assert_eq!(end, SegmentEnd { len: before.len, records: 3, crc: crc32c::crc32c(&file[..before.len as usize]), closed_by: Some(by) });
+        assert_eq!(end, SegmentEnd { len: before.len, records: 3, crc: crc32c::crc32c(&file[..before.len as usize]) });
         assert_eq!(file.len(), before.len as usize + TRAILER_BYTES);
         let tail = &file[file.len() - TRAILER_BYTES..];
         assert_eq!(SegmentEnd::from_tail(tail, file.len() as u64), Some(end));
@@ -930,7 +897,7 @@ mod tests {
         assert_eq!(f.at + f.frame.len(), file.bytes.len(), "the feed record is the step's last");
         assert_eq!(f.payload[0], REC_FEED);
         let (head, entries) = read_record(f.payload, at as u64).unwrap();
-        assert_eq!(head, FeedHead { index: LogIndex(12), term: 4, closing: true });
+        assert_eq!(head, FeedHead { index: LogIndex(12), term: 4, closing: true, entries: 2 });
         assert_eq!(entries.len(), 2);
         let (off, len) = entries[0].0[1];
         assert_eq!(&file.bytes[off as usize..off as usize + len as usize], &file.bytes[b.offset as usize + 2..b.offset as usize + 5]);
@@ -979,7 +946,7 @@ mod tests {
         let sizes: Vec<usize> = records.iter().map(|r| r.1.len()).collect();
         assert_eq!(sizes, vec![3, 3, 3]);
         let heads: Vec<FeedHead> = records.iter().map(|r| r.0).collect();
-        let head = |closing| FeedHead { index: LogIndex(12), term: 4, closing };
+        let head = |closing| FeedHead { index: LogIndex(12), term: 4, closing, entries: 3 };
         assert_eq!(heads, vec![head(false), head(false), head(true)], "one (index, term); only the last closes");
         let all: Vec<(u32, (u64, u32))> = records.into_iter().flat_map(|r| r.1).collect();
         let expect: Vec<(u32, (u64, u32))> = (0..9).zip(attached).collect();
@@ -999,75 +966,47 @@ mod tests {
         assert_eq!(w.feed(&[(a.offset, a.len)], b""), Err(FeedError::TooLarge { cost }));
         assert_eq!(w.feed(&[], &vec![0; FEED_RECORD_MAX]), Err(FeedError::TooLarge { cost: head + 8 + FEED_RECORD_MAX }));
         w.end_step(false);
-        assert_eq!(w.open_seg(), before, "nothing written");
+        let mark = (FRAME_HEADER + crate::feed::FEED_HEAD_BYTES) as u64;
+        assert_eq!((w.open_seg().len, w.open_seg().records), (before.len + mark, before.records + 1), "only the step's mark");
         // With the feed off, nothing is checked.
         let mut off = feeding(false);
         assert_eq!(off.feed(&[], &vec![0; FEED_RECORD_MAX]), Ok(()));
     }
 
     #[test]
-    fn a_step_without_feed_calls_or_with_the_feed_off_writes_no_feed_record() {
-        for on in [true, false] {
-            let mut w = feeding(on);
-            assert_eq!(w.feed_on(), on);
-            let a = w.add(&Blob(vec![1]));
-            if !on {
-                w.feed(&[(a.offset, a.len)], b"dropped").unwrap();
-            }
-            let before = w.open_seg();
-            assert_eq!(w.len_after_feed(), before.len);
-            w.end_step(false);
-            assert_eq!(w.open_seg(), before, "feed on: {on}");
-            assert!(!w.take_feed().has_entries());
-        }
-    }
-
-    #[test]
-    fn the_trailer_record_states_its_end_and_the_entry_that_closed_it() {
-        let by = FeedMark { index: LogIndex(40), term: 5 };
-        let end = SegmentEnd { len: 100, records: 3, crc: 9, closed_by: Some(by) };
-        let rec = crate::segment::trailer_record(&end);
-        assert_eq!((rec.len(), end.size()), (TRAILER_BYTES, TRAILER_BYTES));
-        assert_eq!(crate::segment::trailer(&rec, 100 + TRAILER_BYTES as u64), Some(end));
-        assert_eq!(crate::segment::trailer(&rec, 101 + TRAILER_BYTES as u64), None, "another length");
-        assert_eq!(crate::segment::trailer_of_payload(one_record(&rec).unwrap()), Some(end));
-        assert_eq!(crate::segment::trailer_of_payload(&[REC_SEG_TRAILER]), None, "cut");
-    }
-
-    /// Plinth 1.1's trailer (version 6, no closing entry, 16 bytes
-    /// shorter) still reads, alone and at the end of a file; a version
-    /// neither wrote does not.
-    #[test]
-    fn a_trailer_plinth_1_1_wrote_still_reads_without_its_closing_entry() {
-        let old = SegmentEnd { len: 100, records: 3, crc: 9, closed_by: None };
-        let rec = crate::segment::trailer_record(&old);
-        assert_eq!((rec.len(), old.size()), (TRAILER_BYTES_1_1, TRAILER_BYTES_1_1));
-        assert_eq!(TRAILER_BYTES - TRAILER_BYTES_1_1, 16);
-        assert_eq!(crate::segment::trailer(&rec, 100 + TRAILER_BYTES_1_1 as u64), Some(old));
-        assert_eq!(crate::segment::trailer(&rec, 100 + TRAILER_BYTES as u64), None, "the new size");
-        // In a file, behind the bytes before it.
-        let mut w = SegmentWriter::new(GroupId(7), LogIndex(9), LogTime(10));
-        w.add(&Blob(vec![1, 2, 3]));
+    fn a_step_without_feed_calls_writes_a_mark_and_with_the_feed_off_writes_no_feed_record() {
+        use crate::feed::{feed_head, next_frame, FeedHead, FEED_HEAD_BYTES};
+        // The feed off: dropped entries, no record.
+        let mut w = feeding(false);
+        assert!(!w.feed_on());
+        let a = w.add(&Blob(vec![1]));
+        w.feed(&[(a.offset, a.len)], b"dropped").unwrap();
+        let before = w.open_seg();
+        assert_eq!(w.len_after_feed(), before.len);
+        assert!(w.step_wrote());
+        w.end_step(false);
+        assert_eq!(w.open_seg(), before);
+        assert!(!w.take_feed().has_entries());
+        // The feed on: a mark, the step's entry and no entries, after the step's records.
+        let mut w = feeding(true);
+        assert!(!w.step_wrote(), "the header alone");
+        w.add(&Blob(vec![1]));
+        let before = w.open_seg();
+        let mark = (FRAME_HEADER + FEED_HEAD_BYTES) as u64;
+        assert_eq!(w.len_after_feed(), before.len + mark);
+        w.end_step(true);
+        assert_eq!(w.open_seg().len, before.len + mark);
+        let f = next_frame(&w.bytes, before.len as usize).unwrap().unwrap();
+        assert_eq!(f.payload.len(), FEED_HEAD_BYTES);
+        assert_eq!(feed_head(f.payload).unwrap(), FeedHead { index: LogIndex(12), term: 4, closing: true, entries: 0 });
         let open = w.open_seg();
-        let mut file = w.finish(open).bytes;
-        let end = SegmentEnd { len: open.len, records: open.records, crc: open.crc, closed_by: None };
-        file.extend_from_slice(&crate::segment::trailer_record(&end));
-        assert_eq!(segment_closed(&file), Some(end));
-        assert_eq!(SegmentEnd::from_tail(trailer_tail(&file), file.len() as u64), Some(end));
-        let mut other = one_record(&rec).unwrap().to_vec();
-        other[5] = 8;
-        assert_eq!(crate::segment::trailer_of_payload(&other), None, "version 8");
-        other[5] = TRAILER_VERSION;
-        assert_eq!(crate::segment::trailer_of_payload(&other), None, "version 7 without its entry");
+        let file = w.finish(open);
+        assert!(!file.fed, "a mark wakes no reader");
+        assert_eq!(file.tail, None);
     }
 
     #[test]
     fn a_write_says_whether_it_holds_a_feed_record() {
-        let mut w = feeding(true);
-        w.add(&Blob(vec![1]));
-        w.end_step(false);
-        let open = w.open_seg();
-        assert!(!w.finish(open).fed, "a step without feed calls");
         let mut w = feeding(true);
         let a2 = w.add(&Blob(vec![1]));
         w.feed(&[(a2.offset, a2.len)], b"x").unwrap();
@@ -1085,7 +1024,8 @@ mod tests {
         assert_eq!(w.feed(&[(a.offset, 0)], b"x"), Err(FeedError::OutOfSegment { offset: a.offset, len: 0 }));
         let before = w.open_seg();
         w.end_step(false);
-        assert_eq!(w.open_seg(), before, "refused calls add no entry");
+        let mark = (FRAME_HEADER + crate::feed::FEED_HEAD_BYTES) as u64;
+        assert_eq!((w.open_seg().len, w.open_seg().records), (before.len + mark, before.records + 1), "refused calls add no entry: the step's mark alone");
         // A resumed segment's ranges are file offsets: earlier steps' bytes count.
         let mut r = SegmentWriter::resume(GroupId(7), OpenSeg { index: LogIndex(9), len: 100, records: 3, crc: 0 });
         r.lend_feed(FeedBuf::new(true), LogIndex(12), 4);

@@ -55,7 +55,8 @@ pub fn both(data: &[u8], f: fn(&[u8])) {
 /// A warm segment's frame: the closed check and the trailer.
 pub fn warm_frame(data: &[u8]) {
     let _ = crate::segment::closed(data);
-    let _ = crate::segment::trailer(crate::segment::trailer_tail(data), data.len() as u64);
+    let tail = data.len().saturating_sub(crate::warm::TRAILER_BYTES);
+    let _ = crate::segment::trailer(&data[tail..], data.len() as u64);
 }
 
 /// A snapshot file's frame, as the helper reads it: verify, since and

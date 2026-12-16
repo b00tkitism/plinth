@@ -20,6 +20,20 @@ fn read_feed_in(from: Vec<FeedFrom>, wait_ms: u32, max_bytes: u32) -> Request {
     Request::Core(CoreRequest::ReadFeed { from, wait_ms, max_bytes })
 }
 
+/// The entry of the closed segment `file`'s closing feed record (a mark,
+/// if the closing step had no entries).
+fn closing_mark(file: &[u8]) -> FeedMark {
+    assert!(plinth_state::segment::closed(file).is_some(), "a closed segment");
+    let (mut at, mut mark) = (0, None);
+    while let Some(Ok(f)) = plinth_state::feed::next_frame(file, at) {
+        if let Ok(h) = plinth_state::feed::feed_head(f.payload) {
+            mark = h.closing.then_some(FeedMark { index: h.index, term: h.term });
+        }
+        at += f.frame.len();
+    }
+    mark.expect("the closing step's feed record")
+}
+
 fn at(pos: FeedPos) -> FeedFrom {
     FeedFrom { pos, checkpoints: Vec::new() }
 }
@@ -156,14 +170,14 @@ fn a_reader_at_the_end_waits_for_a_landed_record_or_its_wait() {
     assert!(chunk.records.is_empty() && chunk.at_end);
     // A closed connection's parked ask is dropped. The segment may have
     // closed meanwhile (the snapshot's slice): then the first ask passes
-    // its trailer, takes the closing entry as its mark and is answered.
+    // its closing mark and is answered.
     c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 5, request: read_feed(vec![at(chunk.next)], 5_000) }));
     c.run_until(300, |_, _| false);
-    let (_, reply) = client_replies(&mut c.w, client).into_iter().next().expect("the segment closed: answered with the trailer's mark");
+    let (_, reply) = client_replies(&mut c.w, client).into_iter().next().expect("the segment closed: answered with its closing mark");
     let moved = one_chunk(reply);
     let file = &c.w.disks[0].files[&plinth_state::warm::segment_path(G1, chunk.next.seg)];
-    let closed_by = plinth_state::segment::closed(file).and_then(|e| e.closed_by).expect("closed, naming its close");
-    assert_eq!((moved.records.len(), moved.at_end, moved.next), (0, true, FeedPos { last: closed_by, ..chunk.next }), "only the mark moved");
+    let closing = closing_mark(file);
+    assert_eq!((moved.records.len(), moved.at_end, moved.next.seg, moved.next.last), (0, true, chunk.next.seg, closing), "only the mark moved");
     c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 6, request: read_feed(vec![at(moved.next)], 5_000) }));
     c.run_until(300, |_, _| false);
     assert_eq!(c.w.nodes[0].feed_asks(), 1);
@@ -487,9 +501,8 @@ fn a_feed_read_the_read_queue_has_no_room_for_is_answered_retry_later() {
 
 /// The helper cannot name the segment after a closed one (its listing
 /// failed): the reader gets the records read up to the trailer, stays
-/// after the last of them (at the trailer, marked with the entry that
-/// closed the segment), at the end for now, and reads on to the same end
-/// once the helper answers again.
+/// after the last of them, at the end for now, and reads on to the same
+/// end once the helper answers again.
 #[test]
 fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
     let (mut c, _) = lone_with_snapshot(&[key(42)]);
@@ -522,10 +535,9 @@ fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
     let chunk = one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)));
     assert_eq!(chunk.records.with_after().map(|x| x.1).collect::<Vec<_>>(), in_first, "the records up to the trailer");
     assert!(chunk.at_end, "at the end for now");
-    // At the trailer, marked with the entry that closed the segment.
+    // At the trailer, after the closing step's mark.
     let file = &c.w.disks[0].files[&plinth_state::warm::segment_path(G1, p0.seg)];
-    let closed_by = plinth_state::segment::closed(file).and_then(|e| e.closed_by).expect("the trailer names its close");
-    assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && chunk.next.last == closed_by, "after the last record read: {:?}", chunk.next);
+    assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && chunk.next.last == closing_mark(file), "after the last record read: {:?}", chunk.next);
     let mut again = Reader::default();
     assert_eq!(follow(&mut c, 0, chunk.next, &mut again), end, "read on once the helper answers");
 }

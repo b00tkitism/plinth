@@ -145,21 +145,23 @@ fn the_feed_holds_every_change_and_ends_at_the_applied_state() {
     let k = |i: u64| key(i).id;
     assert_eq!(changes, vec![(k(1), 1), (k(2), 1), (k(1), 2), (k(3), 1), (k(2), 2)], "apply order, the conflict left out");
     assert_eq!(newest(&fed), h.applied());
-    assert_eq!(fed[0].0, FeedHead { index: LogIndex(h.index), term: 1, closing: false });
+    assert_eq!(fed[0].0, FeedHead { index: LogIndex(h.index), term: 1, closing: false, entries: 5 });
     assert!(!h.s.eng.slice_pending(&h.s.sh).0, "the slice took every state");
 }
 
 #[test]
-fn a_step_without_changes_writes_no_feed_record() {
+fn a_step_without_changes_writes_nothing_and_a_close_without_them_a_closing_mark() {
     let mut h = H::new();
     h.put(1, 1);
     h.slice(false);
     let before = h.files.clone();
     h.slice(false);
     assert_eq!(h.files, before, "nothing pending: nothing written");
-    // A close with nothing pending writes the trailer only.
+    // A close with nothing pending writes its mark, then the trailer.
     h.slice(true);
-    assert_eq!(feed(&h.files).len(), 1);
+    let fed = feed(&h.files);
+    assert_eq!(fed.len(), 2);
+    assert_eq!((fed[1].0.index, fed[1].0.closing, fed[1].1.len()), (LogIndex(h.index), true, 0));
     assert!(plinth_state::segment::closed(h.files.values().next().unwrap()).is_some());
 }
 
@@ -169,7 +171,7 @@ fn the_record_names_the_entry_term_and_marks_closing_steps() {
     h.put(1, 1);
     h.apply_at(7, vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
     let fed = feed(&h.files);
-    assert_eq!(fed[0].0, FeedHead { index: LogIndex(h.index), term: 7, closing: true });
+    assert_eq!(fed[0].0, FeedHead { index: LogIndex(h.index), term: 7, closing: true, entries: 1 });
     assert!(plinth_state::segment::closed(h.files.values().next().unwrap()).is_some(), "the trailer follows the feed record");
 }
 

@@ -195,8 +195,8 @@ pub struct FeedTail {
     /// The segment it wrote to.
     pub seg: LogIndex,
     /// The earliest reader position it answers: the end of the segment's
-    /// last feed record before the step (no feed record lies between it and
-    /// the step's first), or the step's start.
+    /// last feed record with entries before the step (only marks lie
+    /// between it and the step's first), or the step's start.
     pub from: u64,
     /// The records, in file order.
     pub records: Vec<TailRecord>,
@@ -213,6 +213,8 @@ pub struct TailRecord {
     pub end: u64,
     /// The log entry whose apply wrote it.
     pub mark: FeedMark,
+    /// A mark: no entries, never sent (only the position after it).
+    pub empty: bool,
     /// Its wire bytes in `FeedTail::bytes`.
     pub wire: (usize, usize),
 }
@@ -242,7 +244,7 @@ impl FeedTail {
             let start = records.last().map_or(0, |r: &TailRecord| r.wire.1);
             match head {
                 Some(h) if holes.is_empty() && bytes.len() <= FEED_TAIL_MAX => {
-                    records.push(TailRecord { at, end, mark: FeedMark { index: h.index, term: h.term }, wire: (start, bytes.len()) });
+                    records.push(TailRecord { at, end, mark: FeedMark { index: h.index, term: h.term }, empty: h.entries == 0, wire: (start, bytes.len()) });
                 }
                 _ => {
                     plinth_core::buf::recycle(bytes);
@@ -250,7 +252,8 @@ impl FeedTail {
                 }
             }
         }
-        if records.is_empty() {
+        // Marks alone: nothing to send.
+        if records.iter().all(|r| r.empty) {
             plinth_core::buf::recycle(bytes);
             return None;
         }
@@ -291,6 +294,9 @@ pub struct FeedHead {
     pub term: u64,
     /// The step closed its segment.
     pub closing: bool,
+    /// Its entries: none in a *mark*, the record a step writes to carry
+    /// its entry when it has no entries (`SegmentWriter::end_step`).
+    pub entries: u32,
 }
 
 /// The fixed part of a feed record's payload, without the entries.
@@ -304,7 +310,7 @@ pub fn feed_head(payload: &[u8]) -> Result<FeedHead, DecodeError> {
     if flags & !FEED_CLOSING != 0 {
         return Err(DecodeError::Invalid("feed record flags"));
     }
-    Ok(FeedHead { index: LogIndex(d.u64()?), term: d.u64()?, closing: flags & FEED_CLOSING != 0 })
+    Ok(FeedHead { index: LogIndex(d.u64()?), term: d.u64()?, closing: flags & FEED_CLOSING != 0, entries: d.u32()? })
 }
 
 /// An attachment `put_wire_record` had no bytes for: `len` bytes of the
@@ -636,7 +642,7 @@ pub(crate) mod tests {
         b.drain_into(&mut payload, LogIndex(7), 3, true);
         assert!(!b.has_entries() && b.bytes.is_empty(), "drained");
         let (head, entries) = read_record(&payload, 40).unwrap();
-        assert_eq!(head, FeedHead { index: LogIndex(7), term: 3, closing: true });
+        assert_eq!(head, FeedHead { index: LogIndex(7), term: 3, closing: true, entries: 3 });
         assert_eq!(feed_head(&payload).unwrap(), head);
         let want: Vec<ReadEntry> = vec![(vec![(10, 4), (20, 2)], b"one".to_vec()), (vec![], vec![]), (vec![(30, 1)], b"three".to_vec())];
         assert_eq!(entries, want);

@@ -15,7 +15,7 @@
 use crate::sink::IoSink;
 use plinth_core::io::{tag, FileId, IoError, Output};
 use plinth_core::GroupId;
-use plinth_state::segment::{trailer, TRAILER_BYTES, TRAILER_BYTES_1_1};
+use plinth_state::segment::{trailer, TRAILER_BYTES};
 use std::collections::BTreeMap;
 
 use crate::files::warm_location;
@@ -106,16 +106,14 @@ impl SegSweep {
     pub fn on_opened(&mut self, seq: u64, result: Result<(FileId, u64), IoError>, busy: &dyn Fn(&str) -> bool, sink: &mut IoSink) {
         let Some(Check::Open(path)) = self.checks.remove(&seq) else { return };
         match result {
-            Ok((file, len)) if len < TRAILER_BYTES_1_1 as u64 => {
+            Ok((file, len)) if len < TRAILER_BYTES as u64 => {
                 sink.out.push(Output::CloseFile { file });
                 self.remove(path, busy, sink);
             }
             Ok((file, len)) => {
                 let token = sink.token(tag::WARM, self.group);
-                // Either version's trailer is in the last TRAILER_BYTES (50:
-                // the cast cannot truncate), or in all of a shorter file.
-                let tail = len.min(TRAILER_BYTES as u64);
-                sink.out.push(Output::Read { token, file, offset: len - tail, len: tail as u32 });
+                // TRAILER_BYTES is 34: the cast cannot truncate.
+                sink.out.push(Output::Read { token, file, offset: len - TRAILER_BYTES as u64, len: TRAILER_BYTES as u32 });
                 self.checks.insert(token.seq, Check::Tail { path, file, len });
             }
             // Gone meanwhile, or unreadable: nothing to keep from serving
@@ -225,19 +223,6 @@ mod tests {
         let mut sw = SegSweep::start(G, &mut s);
         sw.on_listed(Err(IoError::NotFound), &none, &mut s);
         assert!(sw.done());
-    }
-
-    /// A file shorter than this version's trailer but not than plinth
-    /// 1.1's is read whole: it may end with a 1.1 trailer.
-    #[test]
-    fn a_file_shorter_than_a_trailer_of_this_version_is_read_whole() {
-        let mut s = IoSink::new(Mono(0), 0, 0);
-        let mut sw = SegSweep::start(G, &mut s);
-        let none = |_: &str| false;
-        sw.on_listed(Ok(vec!["00000000000000000005.seg".into()]), &none, &mut s);
-        let len = TRAILER_BYTES_1_1 as u64 + 4;
-        sw.on_opened(last_seq(&s), Ok((FileId(4), len)), &none, &mut s);
-        assert!(matches!(s.out.last(), Some(Output::Read { offset: 0, len: l, .. }) if u64::from(*l) == len));
     }
 
     #[test]

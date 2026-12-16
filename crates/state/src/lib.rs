@@ -144,8 +144,8 @@ pub struct FileWrite {
     /// CRC32C of the whole file after this write. The state computes it
     /// once (for the segment's trailer); the node does not again.
     pub crc: u32,
-    /// The bytes hold a feed record (`feed`): readers of the group's feed
-    /// waiting for one wake once the write is done.
+    /// The bytes hold a feed record with entries (not only marks): readers
+    /// of the group's feed waiting for one wake once the write is done.
     pub fed: bool,
     /// The feed records among `bytes` in the wire form readers are sent,
     /// kept in RAM for the readers at the group's end
@@ -339,8 +339,8 @@ pub struct Shell<E: ShellEngine> {
     pub(crate) step_bytes: usize,
     /// Slices keep their feed records in RAM (`State::keep_feed_tails`).
     pub(crate) feed_tails: bool,
-    /// The end of the last feed record this replica wrote: its segment and
-    /// offset.
+    /// The end of the last feed record with entries this replica wrote:
+    /// its segment and offset (only marks may lie after it).
     pub(crate) feed_end: Option<(LogIndex, u64)>,
     /// The terms applied and the groups restored from (`feed::FeedHistory`):
     /// tells a feed reader's position still in the history from a lost one.
@@ -1197,7 +1197,7 @@ fn spill_read<I>(s: &streams::OutStream<I>, from: StreamSeq) -> Option<FileRead>
 /// trailer. Never upload, overwrite with, or serve as closed a file
 /// without one: it is an open or partial segment (a crashed leader's).
 pub mod segment {
-    pub use crate::warm::{SegmentEnd, TRAILER_BYTES, TRAILER_BYTES_1_1};
+    pub use crate::warm::{SegmentEnd, TRAILER_BYTES};
 
     /// Tag of the trailer record that ends a closed segment.
     pub const REC_SEG_TRAILER: u8 = crate::warm::REC_SEG_TRAILER;
@@ -1209,29 +1209,15 @@ pub mod segment {
         crate::warm::segment_closed(file)
     }
 
-    /// Cheap check from the file's last `TRAILER_BYTES` (`tail`; all of a
-    /// shorter file) and its length: the trailer, of this version or plinth
-    /// 1.1's, is valid and states that length. Does not check the CRC of
-    /// the rest; use `closed` (or the stated `crc`) for that.
+    /// Cheap check from the file's last `TRAILER_BYTES` (`tail`) and its
+    /// length: the trailer is valid and states that length. Does not check
+    /// the CRC of the rest; use `closed` (or the stated `crc`) for that.
     pub fn trailer(tail: &[u8], file_len: u64) -> Option<SegmentEnd> {
         crate::warm::SegmentEnd::from_tail(tail, file_len)
     }
 
-    /// Where `trailer` looks in `file`: its last `TRAILER_BYTES`, or all of
-    /// it if shorter.
-    pub fn trailer_tail(file: &[u8]) -> &[u8] {
-        crate::warm::trailer_tail(file)
-    }
-
-    /// The trailer a trailer record's payload (tag `REC_SEG_TRAILER` first)
-    /// states, of either version; `None` if it is not one.
-    pub fn trailer_of_payload(payload: &[u8]) -> Option<SegmentEnd> {
-        crate::warm::SegmentEnd::from_payload(payload)
-    }
-
-    /// The framed trailer record stating `end` (`end.size()` long), as a
-    /// close appends it (plinth 1.1's form without `closed_by`): for
-    /// readers' tests.
+    /// The framed trailer record stating `end` (`TRAILER_BYTES` long), as a
+    /// close appends it: for readers' tests.
     pub fn trailer_record(end: &SegmentEnd) -> Vec<u8> {
         let mut out = Vec::with_capacity(TRAILER_BYTES);
         crate::codec::put_record(&mut out, &end.payload());
