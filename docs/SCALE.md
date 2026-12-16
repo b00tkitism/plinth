@@ -32,7 +32,7 @@ The helper reaches it through the `Coord` abstraction (`MemCoord` in the
 simulator):
 
 ```
-<root>/dc/<dc id>  ->  { front doors (node id, address), S3 store, feed relay }
+<root>/dc/<dc id>  ->  { front doors (node number, address), S3 store, feed relay }
 ```
 
 - A DC's entry is created and changed by compare-and-swap: create if
@@ -45,6 +45,9 @@ simulator):
 - If discovery is down, only a first contact with an unknown DC, and the
   creation of a DC, wait. Every DC already cached keeps working.
 - There is no list of other DCs in any config (`other_dcs` is gone).
+- The feed relay address (`[discovery] feed_relay`) is the one consumers
+  in other DCs connect to: the helper refuses a wildcard or loopback
+  address (the relay's own `listen = "0.0.0.0:..."` is not one).
 
 ## Own DC only
 

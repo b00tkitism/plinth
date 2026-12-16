@@ -63,8 +63,30 @@ impl HelperConfig {
         if r != 0 && r < RESTORE_AFTER_MIN_MS {
             return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
         }
+        if let Some(relay) = cfg.discovery.as_ref().and_then(|d| d.feed_relay.as_deref()) {
+            reachable_addr(relay).map_err(|e| format!("helper config: [discovery] feed_relay = {relay:?}: {e}"))?;
+        }
         Ok(cfg)
     }
+}
+
+/// Whether `addr` is one a process in another DC can connect to:
+/// `host:port`, the host neither empty nor a wildcard or loopback address
+/// (a listen address such as `0.0.0.0:7600` is not).
+fn reachable_addr(addr: &str) -> Result<(), String> {
+    let (host, port) = addr.rsplit_once(':').ok_or("not host:port")?;
+    if port.parse::<u16>().map_or(true, |p| p == 0) {
+        return Err("no port".into());
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let local = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_unspecified() || ip.is_loopback(),
+        Err(_) => host.is_empty() || host.eq_ignore_ascii_case("localhost"),
+    };
+    if local {
+        return Err("a listen or loopback address: consumers in other DCs cannot reach it".into());
+    }
+    Ok(())
 }
 
 /// The global discovery etcd.
@@ -83,7 +105,8 @@ pub struct DiscoveryConfig {
     /// The engine's `memory_mib`: caps the cache of other DCs' entries.
     #[serde(default = "default_memory_mib")]
     pub memory_mib: u64,
-    /// This DC's feed relay, published in its entry.
+    /// This DC's feed relay, published in its entry: an address consumers
+    /// in other DCs can connect to (not the relay's `listen` wildcard).
     #[serde(default)]
     pub feed_relay: Option<String>,
 }
@@ -405,6 +428,19 @@ mod tests {
         assert_eq!((d.root.as_str(), d.claim.as_str(), d.memory_mib, d.feed_relay), ("plinth", "dc1", 1024, None));
         assert!(HelperConfig::parse(&format!("{HELPER}\n[discovery]\netcd = []\n")).is_err(), "a claim is needed");
         assert!(HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = []\n")).is_err(), "no list of other DCs");
+    }
+
+    /// The published feed relay is an address consumers elsewhere reach.
+    #[test]
+    fn the_feed_relay_address_is_reachable_from_other_dcs() {
+        let with = |relay: &str| HelperConfig::parse(&format!("{HELPER}\n[discovery]\netcd = []\nclaim = \"dc1\"\nfeed_relay = \"{relay}\"\n"));
+        for good in ["relay.dc1:7600", "10.1.0.9:7600", "[2001:db8::9]:7600"] {
+            assert_eq!(with(good).unwrap().discovery.unwrap().feed_relay.as_deref(), Some(good));
+        }
+        for bad in ["0.0.0.0:7600", "[::]:7600", "127.0.0.1:7600", "localhost:7600", ":7600", "relay.dc1", "relay.dc1:0", "relay.dc1:x"] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains("feed_relay"), "{bad}: {e}");
+        }
     }
 
     /// DC id 0 names no DC and is refused; every other u16 is a DC.
