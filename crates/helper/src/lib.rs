@@ -34,6 +34,7 @@ pub mod link;
 pub mod mover;
 pub mod planner;
 pub mod proto;
+pub mod remote;
 pub mod restore;
 pub mod store;
 /// Internals for the tests of engine crates (feature `testkit`): not a
@@ -107,9 +108,6 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     if let Some(s) = &cfg.backup_s3 {
         stores.push(Arc::new(S3Store::new(s).await?));
     }
-    // Other DCs' S3 for fetches this DC's cannot serve: to come from
-    // their discovery entries (docs/SCALE.md); none yet.
-    let remote: Vec<Arc<S3Store>> = Vec::new();
     let keys = EtcdKeys::new(F::ETCD_ROOT);
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
     let began = tokio::time::Instant::now();
@@ -153,7 +151,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let rt = Runtime::<_, F> {
         cfg: Arc::new(cfg),
         stores: Arc::new(stores),
-        remote: Arc::new(remote),
+        remote: Arc::new(remote::RemoteStores::new(remote::REMOTE_STORES_MAX)),
+        open_remote: |c| Box::pin(async move { S3Store::new(&c).await }),
         discovery,
         events: events_tx,
         out: out_tx,
@@ -311,8 +310,11 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 struct Runtime<S, F> {
     cfg: Arc<HelperConfig>,
     stores: Arc<Vec<Arc<S>>>,
-    /// Other DCs' S3, read only: a fetch's fallback (`jobs::fetch`).
-    remote: Arc<Vec<Arc<S>>>,
+    /// Other DCs' S3, read only: a fetch's fallback (`jobs::fetch`), from
+    /// their discovery entries.
+    remote: Arc<remote::RemoteStores<S>>,
+    /// Makes the client of another DC's store from its entry's config.
+    open_remote: fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>,
     /// The global discovery etcd, if configured.
     discovery: Option<Arc<discovery::Discovery<EtcdCoord>>>,
     events: mpsc::Sender<CoreEvent>,
@@ -354,8 +356,19 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::Fetch(job) => {
                 let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
+                let (found, open) = (self.discovery.clone(), self.open_remote);
                 tokio::spawn(async move {
-                    let result = jobs::fetch(&stores, &remote, &cfg.data_dir, &job).await;
+                    // The stores of the other DCs the keys name, from their
+                    // discovery entries (a client held is used as it is).
+                    let mut others = Vec::new();
+                    for dc in remote::dcs_of_keys(&job.keys, cfg.dc) {
+                        let entry = match &found {
+                            Some(d) if !remote.holds(dc) => d.lookup(dc, false).await.and_then(|e| e.s3),
+                            _ => None,
+                        };
+                        others.extend(remote.get(dc, entry, open).await);
+                    }
+                    let result = jobs::fetch(&stores, &others, &cfg.data_dir, &job).await;
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }

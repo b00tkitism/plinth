@@ -1,0 +1,128 @@
+//! Other DCs' S3 stores, read only: the fallback of a fetch this DC's
+//! stores cannot serve (docs/SCALE.md, "S3 keys"). Every object key names
+//! its DC (`<dc>/<group>/...`), so the store to ask is that DC's, taken from
+//! its discovery entry. The clients are a small LRU: one per DC asked
+//! lately, at most `REMOTE_STORES_MAX`, never one per DC that exists.
+
+use crate::config::S3Config;
+use plinth_core::DcId;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+/// Most clients held. A fetch from another DC's store is rare (a key moved
+/// in from there, or a restore); the clients of the last few are kept.
+pub const REMOTE_STORES_MAX: usize = 16;
+
+/// The DCs other than `own` named by `keys` (the first part of an object
+/// key), in first-seen order, each once.
+pub fn dcs_of_keys(keys: &[String], own: DcId) -> Vec<DcId> {
+    let mut out = Vec::new();
+    for key in keys {
+        let dc = key.split('/').next().and_then(|d| d.parse::<u16>().ok()).map(DcId);
+        if let Some(dc) = dc.filter(|d| *d != own && d.check().is_ok() && !out.contains(d)) {
+            out.push(dc);
+        }
+    }
+    out
+}
+
+/// The clients of other DCs' stores, most recently used last.
+pub struct RemoteStores<S> {
+    held: Mutex<VecDeque<(DcId, Arc<S>)>>,
+    cap: usize,
+}
+
+impl<S> RemoteStores<S> {
+    pub fn new(cap: usize) -> Self {
+        Self { held: Mutex::new(VecDeque::new()), cap: cap.max(1) }
+    }
+
+    /// The client of `dc`'s store: the held one, else one made by `open`
+    /// from `config` (the DC's discovery entry; `None`: the entry names no
+    /// store, or discovery is down) and held, the least recently used one
+    /// going past the cap. `None` if there is none to ask.
+    pub async fn get<Fut>(&self, dc: DcId, config: Option<S3Config>, open: impl FnOnce(S3Config) -> Fut) -> Option<Arc<S>>
+    where
+        Fut: Future<Output = Result<S, String>>,
+    {
+        if let Some(s) = self.take(dc) {
+            self.put(dc, s.clone());
+            return Some(s);
+        }
+        let config = config.filter(|c| c.dc == dc)?;
+        let store = match open(config).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("plinth-helper: S3 store of DC {}: {e}", dc.0);
+                return None;
+            }
+        };
+        self.put(dc, store.clone());
+        Some(store)
+    }
+
+    /// Whether `dc`'s client is held (without using it).
+    pub fn holds(&self, dc: DcId) -> bool {
+        crate::store::lock(&self.held).iter().any(|(d, _)| *d == dc)
+    }
+
+    /// Clients held.
+    pub fn len(&self) -> usize {
+        crate::store::lock(&self.held).len()
+    }
+
+    fn take(&self, dc: DcId) -> Option<Arc<S>> {
+        let mut held = crate::store::lock(&self.held);
+        let at = held.iter().position(|(d, _)| *d == dc)?;
+        held.remove(at).map(|(_, s)| s)
+    }
+
+    fn put(&self, dc: DcId, store: Arc<S>) {
+        let mut held = crate::store::lock(&self.held);
+        held.retain(|(d, _)| *d != dc);
+        held.push_back((dc, store));
+        while held.len() > self.cap {
+            held.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{MemStore, ObjectStore};
+
+    fn s3(dc: u16) -> Option<S3Config> {
+        let text = format!("dc = {dc}\nendpoint = \"http://s3.{dc}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n");
+        Some(toml::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn the_dcs_of_keys_are_the_other_ones_each_once() {
+        let keys: Vec<String> = ["1/5/warm/1", "7/9/warm/2", "7/9/snap/3", "0/1/x", "x/1", "65535/2/warm/1"].iter().map(|k| k.to_string()).collect();
+        assert_eq!(dcs_of_keys(&keys, DcId(1)), vec![DcId(7), DcId(65_535)], "this DC, DC 0 and junk are left out");
+    }
+
+    #[tokio::test]
+    async fn clients_are_made_once_from_the_entry_and_the_least_recent_goes() {
+        let r: RemoteStores<MemStore> = RemoteStores::new(2);
+        let opened = std::cell::Cell::new(0);
+        let open = |c: S3Config| {
+            opened.set(opened.get() + 1);
+            async move { Ok::<_, String>(MemStore::new(c.dc)) }
+        };
+        assert_eq!(r.get(DcId(2), s3(2), open).await.map(|s| s.dc()), Some(DcId(2)));
+        assert!(r.get(DcId(2), None, open).await.is_some(), "held: no entry needed");
+        assert_eq!(opened.get(), 1);
+        assert!(r.get(DcId(3), None, open).await.is_none(), "no entry: nothing to ask");
+        assert!(r.get(DcId(3), s3(4), open).await.is_none(), "an entry naming another DC's store is not used");
+        assert!(r.get(DcId(3), s3(3), open).await.is_some());
+        // 2 was used before 3: it goes when 4 comes.
+        assert!(r.get(DcId(4), s3(4), open).await.is_some());
+        assert_eq!((r.len(), r.holds(DcId(2)), r.holds(DcId(3)), r.holds(DcId(4))), (2, false, true, true));
+        let failing = |_c: S3Config| async { Err::<MemStore, _>("unreachable".to_string()) };
+        assert!(r.get(DcId(5), s3(5), failing).await.is_none(), "a client that cannot be made is not held");
+        assert_eq!(r.len(), 2);
+    }
+}

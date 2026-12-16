@@ -168,9 +168,11 @@ uses.
 ## S3 keys
 
 Every object of a group is `<dc>/<group>/<kind>/<index>`, with the DC taken
-from the group id. A fetch reads one key, never a search over DCs. The S3
-store of another DC comes from its discovery entry, and the S3 clients are a
-small LRU cache.
+from the group id. A fetch reads one key, never a search over DCs. A fetch
+this DC's stores cannot serve falls back to the store of the DC its key
+names: the helper reads that DC's discovery entry (cached as every entry)
+and keeps the client in a small LRU (`remote::RemoteStores`, the 16 DCs
+asked last), never one client per DC that exists.
 
 ## What goes
 
