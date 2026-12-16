@@ -17,81 +17,76 @@ holds grows with the number of DCs unless it is a cache capped by
 
 ## Discovery
 
-One small global etcd, separate from every DC's etcd, holds one key per DC:
+One small global etcd, separate from every DC's etcd, holds one key per DC.
+The helper reaches it through the `Coord` abstraction (`MemCoord` in the
+simulator):
 
 ```
-<root>/dc/<dc id>  ->  { front doors, S3 store, feed relay }
+<root>/dc/<dc id>  ->  { front doors (node id, address), S3 store, feed relay }
 ```
 
-- A DC registers itself by compare-and-swap: create if absent, or replace
-  only the value it read. Two DCs can never claim one id.
-- A process reads an entry the first time it contacts that DC and caches
-  it. The cache is capped by `memory_mib`; a full cache drops its least
-  recently used entry. An entry is read again when every address in it
-  fails.
+- A DC's entry is created and changed by compare-and-swap: create if
+  absent, or replace only the value just read. Two DCs never claim one id.
+- The engine asks its helper for a DC's entry the first time it needs that
+  DC (`FromEngine::Discover`), and again when every front door in it
+  failed. The helper answers from its cache (`ToEngine::Dc`) or reads the
+  global etcd. Both caches are capped by `memory_mib`, drop their least
+  recently used entry when full, and are counted in the RAM report.
 - If discovery is down, only a first contact with an unknown DC, and the
-  creation of a DC, wait. Every DC already in the cache keeps working.
-- There is no static list of other DCs in any config.
+  creation of a DC, wait. Every DC already cached keeps working.
+- There is no list of other DCs in any config (`other_dcs` is gone).
+
+## Own DC only
+
+A process holds the map, members and addresses of its own DC only, and
+watches only its own DC's etcd. Nothing of another DC is watched.
 
 ## The front door
 
-A process holds the map and members of its own DC only. It never holds
-another DC's map.
+Every node of a DC is a front door, so there is no single machine.
 
-- Anything bound for another DC (delivery frames, home moves) is sent to
-  any front-door node of that DC, taken from its discovery entry.
-- Every node of a DC is a front door, so there is no single machine. A
-  sender that loses its front door picks another one and resends.
-- The front door routes each frame with its own DC's map to the leader of
-  the group that serves the frame's vshard. It forwards in memory and
-  writes nothing to disk. Frames for one group are sent together.
-- A process links only to the DCs it is talking to. A link closes when idle,
-  and the number of links is capped by `memory_mib`.
+- **Locate.** A frame needs a destination group. For a vshard of another
+  DC the leader asks a front door of that DC (`PeerMsg::Locate`, the
+  vshards in question). The front door answers from its own map
+  (`PeerMsg::Located`: vshard, group, entry epoch). It writes nothing.
+- **Forward.** A frame for a group of another DC whose leader the sender
+  does not know goes to a front door. The front door forwards it in
+  memory (`PeerMsg::Forward`, naming the origin node and its address) to
+  the leader of that group by its own members. Nothing is written to
+  disk. A front door that does not answer is replaced by the next one of
+  the entry; when none answers, the entry is read again.
+- **Replies go direct.** The destination answers the origin node itself
+  (`Ack`, `NotHere`, `Paused`, `Resume`): the forwarded frame and every
+  `Hello` carry the sender's address. The source learns the leader from
+  the answer and sends the next frames straight to it.
 
-## Cross-DC streams
+## Learned groups
 
-The source cannot name the destination group, because it has no map of the
-destination DC. So a cross-DC stream does not end at a group.
+- Per vshard of another DC the process uses, a leader keeps one entry
+  (DC, vshard) -> (group, entry epoch), about 16 B, and per such group the
+  node that led it last. Both tables are capped by `memory_mib` and evict
+  their least recently used entry (in a fixed order, so the simulator
+  replays).
+- A miss holds the entries (as today when the map names no group) and
+  sends a `Locate`; the answer fills the entry and requeues the held
+  entries at once. An evicted entry costs one `Locate` again; an evicted
+  leader one forwarded frame.
+- Entries only move forward: an answer with an older epoch is ignored.
+- **Moved bounces.** A destination that no longer serves a vshard bounces
+  its entries as today, and its `Ack` names, from its own map, the group
+  that serves each bounced vshard now (`owners`). The source updates that
+  one entry before the bounce is requeued, so the requeue goes to the new
+  group. (`Ack.moved` stays what it is: a key whose home moved to another
+  DC.)
+- **Streams stay as today.** A stream runs group to group, with its marks,
+  epochs, windows and acknowledgements. Exactly-once does not change; only
+  how the source finds the destination group does.
 
-- **Identity.** A cross-DC stream runs from one source group to one
-  destination DC. The source numbers its entries, as every stream does. The
-  source holds one stream per DC it sends to, so its state is bounded by the
-  DCs it talks to, not by their groups.
-- **Order per vshard.** All entries for one destination vshard reach one
-  group at a time, because the vshard has one owner. When the source builds
-  a frame, each entry carries `prev`: the sequence of the previous entry
-  of the stream for the same destination vshard that is not yet
-  acknowledged, or 0 if there is none. `prev` is worked out at send time
-  from the pending entries, so it is never stored.
-- **Marks.** The receiver keeps, per (source group, vshard), the highest
-  sequence it consumed. It takes an entry only if `prev <= mark < seq`. A
-  lower `seq` is a duplicate and is acknowledged again. A `prev` above the
-  mark is a gap: the entry is dropped and the source resends it. So each
-  vshard's entries apply once, in order, whatever path or front door they
-  took.
-- **Marks are units.** A mark is stored as a unit of a reserved key kind
-  whose key lies in the vshard it counts. It therefore moves with the vshard,
-  and a move inside the destination DC needs no handshake with the source.
-  The RAM cache can evict mark units like any other unit, so marks cost
-  RAM only while their streams are busy. The first frame of an idle stream
-  may cost one disk read.
-- **Acknowledgements** name the vshards they cover: (vshard, mark). The
-  source drops every pending entry for that vshard up to the mark. The
-  stream's acknowledged prefix advances over entries that are
-  acknowledged.
-- **Lost windows.** Sequences compare as (source epoch, number). A source
-  that lost its sync window starts a new epoch, so its renumbered entries
-  are newer than anything a receiver holds. A receiver that lost its window
-  has marks below entries the source already dropped. The source's next
-  entry for that vshard has `prev = 0`, so it is taken; the lost entries
-  went with the receiver's window.
-- **Moves and bounces.** A frozen or unknown vshard leaves the entry
-  unconsumed (`Paused`), and the source resends it later, through the front
-  door, which then routes it to the vshard's new owner. A key whose home
-  moved to another DC bounces as it does today, and is held and requeued
-  towards its new DC.
-- **Inside a DC** nothing changes: streams run group to group on the DC's
-  own map.
+## Links
+
+A process links only to the nodes of other DCs it talks to. A link closes
+when idle, and the number of links to other DCs is capped by
+`memory_mib`.
 
 ## S3 keys
 
@@ -103,17 +98,26 @@ small LRU cache.
 ## What goes
 
 - `DCS_MAX`, `DcId::MAX = 255` and the u32 group encodings.
-- The helper's `other_dcs` config, its reads and watches of other DCs' maps
-  and members, and the engine's maps of other DCs (`Routing.maps` beyond
-  its own DC).
-- `ForgetStreams` for groups of other DCs (mark units are evicted instead),
-  restore retargets of other DCs' groups (the destination DC's front door
-  routes to whichever group serves the vshard), and the drain handshake for
-  cross-DC streams.
+- The helper's `other_dcs` config and its views of other DCs.
+- In the engine: other DCs' maps (`Routing.maps` holds this DC only), and
+  members and leader guesses of other DCs' groups. `ToEngine::Map`,
+  `MapChanges` and `Members` carry this DC only.
+- Per-vshard marks for cross-DC streams (the earlier design): streams stay
+  group to group.
+
+## Open
+
+- Inbound marks of source groups of other DCs are replicated state, not a
+  cache. `ForgetStreams` forgets only groups of this DC (no other DC's
+  group list is known); a group of another DC that goes away needs its own
+  signal to be forgotten.
+- A 1-voter group of another DC restored as another group: the source
+  learns it from the destination's front door (`Restored`) instead of
+  that DC's map.
 
 ## Memory
 
-Each per-DC cache (discovery entries, links, S3 clients, cross-DC streams)
-is counted in the process's own RAM report and capped by its share of
+Each per-DC cache (discovery entries, learned groups and leaders, links,
+S3 clients) is counted in the process's own RAM report and capped by its share of
 `memory_mib`. The test: one process talking to 10, 1,000 and 10,000
 simulated DCs stays within 2 % of a 1 GB `memory_mib`, by that report.
