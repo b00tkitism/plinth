@@ -436,6 +436,14 @@ impl<E: NodeEngine> Node<E> {
         r
     }
 
+    /// For memory tests: what this process holds of other DCs: learned
+    /// (vshard owners, group leaders, DCs with front doors), links to
+    /// their nodes, and the bytes the RAM report counts for the tables.
+    pub fn debug_learned(&self) -> (usize, usize, usize, usize, usize) {
+        let (owners, leaders, dcs) = self.routing.learned.counts();
+        (owners, leaders, dcs, self.peers.learned_links(), self.routing.learned.ram_bytes())
+    }
+
     /// For simulation checkers: (group, vshard) pairs this node currently
     /// serves as leader with the vshard `Active` in that group's log.
     pub fn debug_active(&self) -> Vec<(GroupId, VShardId)> {

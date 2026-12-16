@@ -25,6 +25,7 @@
 pub mod cluster;
 pub mod config;
 pub mod coord;
+pub mod discovery;
 pub mod core;
 pub mod files;
 pub mod homemove;
@@ -78,6 +79,27 @@ const OUTGOING_MAX: usize = 65_536;
 /// Seconds a dead helper stays registered (its entry's etcd lease).
 const HELPER_LEASE_SECS: i64 = 10;
 
+/// How often a helper checks its DC's discovery entry.
+const PUBLISH_EVERY: Duration = Duration::from_secs(10);
+
+/// Keep this DC's discovery entry current: its front doors from its own
+/// view, its S3 and feed relay. Every helper of the DC does it, by
+/// compare-and-swap, so a lost race is simply retried next round.
+async fn publish_entry(found: Arc<discovery::Discovery<EtcdCoord>>, cfg: HelperConfig, mut view: watch::Receiver<Arc<plinth_directory::ClusterView>>) {
+    let Some(d) = cfg.discovery.clone() else { return };
+    let key = discovery::dc_key(&found.root, cfg.dc);
+    loop {
+        let v = view.borrow_and_update().clone();
+        let entry = discovery::DcEntry { claim: d.claim.clone(), doors: discovery::doors_of(&v.peers, &v.helpers), s3: Some(cfg.home_s3.clone()), feed_relay: d.feed_relay.clone() };
+        match discovery::publish(&found.coord, &key, &entry).await {
+            Ok(discovery::Published::Claimed(other)) => eprintln!("plinth-helper: DC {} is claimed by {other:?} in discovery: not published", cfg.dc.0),
+            Ok(_) => {}
+            Err(e) => eprintln!("plinth-helper: discovery publish: {e}"),
+        }
+        let _ = tokio::time::timeout(PUBLISH_EVERY, view.changed()).await;
+    }
+}
+
 /// Run the helper until a fatal error.
 pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     files::reset_tmp(&cfg.data_dir).await.map_err(|e| format!("temp dir in {}: {e}", cfg.data_dir))?;
@@ -85,23 +107,27 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     if let Some(s) = &cfg.backup_s3 {
         stores.push(Arc::new(S3Store::new(s).await?));
     }
-    // Other DCs' S3, for fetches this DC's cannot serve.
-    let mut remote = Vec::new();
-    for s in cfg.other_dcs.iter().filter(|o| o.id != cfg.dc).filter_map(|o| o.s3.as_ref()) {
-        remote.push(Arc::new(S3Store::new(s).await?));
-    }
+    // Other DCs' S3 for fetches this DC's cannot serve: to come from
+    // their discovery entries (docs/SCALE.md); none yet.
+    let remote: Vec<Arc<S3Store>> = Vec::new();
     let keys = EtcdKeys::new(F::ETCD_ROOT);
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
     let began = tokio::time::Instant::now();
     let lease = register(&etcd, &keys, &cfg).await.map_err(|e| e.to_string())?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
     tokio::spawn(keep_registered(etcd.clone(), node_key(keys.helpers_prefix(), cfg.node), cfg.admin_addr.clone(), lease, renewed_tx));
-    // This DC's view plus a read-only view of every other DC.
-    let mut views = vec![(cfg.dc, plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1)))];
-    for other in cfg.other_dcs.iter().filter(|o| o.id != cfg.dc) {
-        views.push((other.id, plinth_directory::spawn_etcd_view(other.etcd.clone(), keys.clone(), Duration::from_secs(1))));
-    }
-    let views = link::merge_views(views);
+    // This DC's view only: no other DC is watched (docs/SCALE.md).
+    let own = plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1));
+    let discovery = match &cfg.discovery {
+        Some(d) => {
+            let coord = EtcdCoord::connect(&d.etcd).await.map_err(|e| format!("discovery etcd: {e}"))?;
+            let found = Arc::new(discovery::Discovery::new(coord, d.root.clone(), d.memory_mib));
+            tokio::spawn(publish_entry(found.clone(), cfg.clone(), own.clone()));
+            Some(found)
+        }
+        None => None,
+    };
+    let views = link::merge_views(vec![(cfg.dc, own)]);
 
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
@@ -128,6 +154,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         cfg: Arc::new(cfg),
         stores: Arc::new(stores),
         remote: Arc::new(remote),
+        discovery,
         events: events_tx,
         out: out_tx,
         statuses: status_tx,
@@ -286,6 +313,8 @@ struct Runtime<S, F> {
     stores: Arc<Vec<Arc<S>>>,
     /// Other DCs' S3, read only: a fetch's fallback (`jobs::fetch`).
     remote: Arc<Vec<Arc<S>>>,
+    /// The global discovery etcd, if configured.
+    discovery: Option<Arc<discovery::Discovery<EtcdCoord>>>,
     events: mpsc::Sender<CoreEvent>,
     out: mpsc::Sender<ToEngine>,
     statuses: watch::Sender<Vec<GroupStatus>>,
@@ -328,6 +357,18 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 tokio::spawn(async move {
                     let result = jobs::fetch(&stores, &remote, &cfg.data_dir, &job).await;
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
+                });
+            }
+            Action::Discover { dc, fresh } => {
+                let (found, out) = (self.discovery.clone(), self.out.clone());
+                tokio::spawn(async move {
+                    let doors = match found {
+                        Some(d) => d.lookup(dc, fresh).await.map(|e| e.doors).unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    // Empty: not found or discovery down; the engine asks
+                    // again later and keeps any doors it holds.
+                    let _ = out.send(ToEngine::Dc { dc, doors }).await;
                 });
             }
             Action::NextSegment { request, group, prefix, after, below } => {

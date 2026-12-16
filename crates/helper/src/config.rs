@@ -5,7 +5,7 @@
 
 use plinth_core::config::Voters;
 use plinth_core::{DcId, NodeId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// One helper process (one per engine process).
 #[derive(Clone, Debug, Deserialize)]
@@ -27,10 +27,10 @@ pub struct HelperConfig {
     pub admin_addr: String,
     /// This DC's etcd endpoints.
     pub dc_etcd: Vec<String>,
-    /// Every other DC, read-only: the engine gets their maps and members
-    /// so its outbox can deliver to keys homed there.
+    /// The global discovery etcd (docs/SCALE.md). None: this DC neither
+    /// publishes its entry nor finds other DCs (a single-DC deployment).
     #[serde(default)]
-    pub other_dcs: Vec<OtherDc>,
+    pub discovery: Option<DiscoveryConfig>,
     /// S3 of this DC.
     pub home_s3: S3Config,
     /// S3 of the backup DC, if one is configured.
@@ -56,9 +56,7 @@ impl HelperConfig {
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
-        for dc in std::iter::once(cfg.dc).chain(cfg.other_dcs.iter().map(|o| o.id)) {
-            dc.check().map_err(|e| format!("helper config: {e}"))?;
-        }
+        cfg.dc.check().map_err(|e| format!("helper config: {e}"))?;
         let r = cfg.planner.restore_after_ms;
         if r != 0 && r < RESTORE_AFTER_MIN_MS {
             return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
@@ -67,23 +65,37 @@ impl HelperConfig {
     }
 }
 
-/// Another DC, as a helper sees it.
+/// The global discovery etcd.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OtherDc {
-    /// DC id.
-    pub id: DcId,
-    /// Its etcd endpoints (only read).
+pub struct DiscoveryConfig {
+    /// Its endpoints.
     pub etcd: Vec<String>,
-    /// Its S3, read only: a fetch this DC's S3 cannot serve is tried there
-    /// (a key moved home from that DC reads records in segments its
-    /// helper uploaded; a move copies none of them). None: never asked.
+    /// Key prefix of the entries (`<root>/dc/<id>`).
+    #[serde(default = "default_discovery_root")]
+    pub root: String,
+    /// Names this DC's ownership of its id: the entry is only ever
+    /// replaced under the same claim. Unique per DC (e.g. its etcd
+    /// cluster's name).
+    pub claim: String,
+    /// The engine's `memory_mib`: caps the cache of other DCs' entries.
+    #[serde(default = "default_memory_mib")]
+    pub memory_mib: u64,
+    /// This DC's feed relay, published in its entry.
     #[serde(default)]
-    pub s3: Option<S3Config>,
+    pub feed_relay: Option<String>,
+}
+
+fn default_discovery_root() -> String {
+    "plinth".into()
+}
+
+fn default_memory_mib() -> u64 {
+    plinth_core::config::MEMORY_MIB_MIN
 }
 
 /// One S3-compatible store (Ceph RGW).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
     /// The DC this store belongs to (reported in `Verified`).
@@ -332,7 +344,7 @@ mod tests {
     fn minimal_helper_config_gets_defaults() {
         let c = HelperConfig::parse(HELPER).unwrap();
         assert_eq!(c.node, NodeId(3));
-        assert!(c.other_dcs.is_empty());
+        assert!(c.discovery.is_none());
         assert!(c.backup_s3.is_none());
         assert_eq!(c.upload, UploadConfig::default());
         assert_eq!(c.planner, PlannerConfig::default());
@@ -385,26 +397,18 @@ mod tests {
     }
 
     #[test]
-    fn other_dcs_parse_without_s3() {
-        let text = format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = [\"http://e2:2379\"]\n[[other_dcs]]\nid = 1\netcd = []\n");
-        let c = HelperConfig::parse(&text).unwrap();
-        assert!(c.other_dcs.iter().all(|o| o.s3.is_none()), "no other DC's S3 unless given");
-    }
-
-    #[test]
-    fn other_dcs_may_name_their_s3_for_fetches() {
-        let s3 = "[other_dcs.s3]\ndc = 2\nendpoint = \"http://rgw2:7480\"\nbucket = \"bucket-2\"\naccess_key_env = \"K2\"\nsecret_key_env = \"S2\"\n";
-        let text = format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = []\n{s3}");
-        let c = HelperConfig::parse(&text).unwrap();
-        assert_eq!(c.other_dcs[0].s3.as_ref().map(|s| (s.dc, s.endpoint.as_str())), Some((DcId(2), "http://rgw2:7480")));
+    fn discovery_parses_with_defaults_and_other_dcs_are_gone() {
+        let c = HelperConfig::parse(&format!("{HELPER}\n[discovery]\netcd = [\"http://g:2379\"]\nclaim = \"dc1\"\n")).unwrap();
+        let d = c.discovery.unwrap();
+        assert_eq!((d.root.as_str(), d.claim.as_str(), d.memory_mib, d.feed_relay), ("plinth", "dc1", 1024, None));
+        assert!(HelperConfig::parse(&format!("{HELPER}\n[discovery]\netcd = []\n")).is_err(), "a claim is needed");
+        assert!(HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = []\n")).is_err(), "no list of other DCs");
     }
 
     /// DC id 0 names no DC and is refused; every other u16 is a DC.
     #[test]
     fn dc_id_zero_is_refused() {
         let e = HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", "node = 3\n        dc = 0")).unwrap_err();
-        assert!(e.contains("DC id 0 is out of range"), "{e}");
-        let e = HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 0\netcd = []\n")).unwrap_err();
         assert!(e.contains("DC id 0 is out of range"), "{e}");
         for dc in ["256", "65535"] {
             assert!(HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", &format!("node = 3\n        dc = {dc}"))).is_ok(), "dc = {dc}");

@@ -183,6 +183,14 @@ pub struct FetchJob {
 pub enum Action {
     /// Send to the engine.
     ToEngine(ToEngine),
+    /// Look up `dc`'s discovery entry and answer `ToEngine::Dc`
+    /// (`discovery::Discovery::lookup`).
+    Discover {
+        /// The DC.
+        dc: DcId,
+        /// Skip the cache.
+        fresh: bool,
+    },
     /// Scan the group's local snapshot files for the keys referring to
     /// draining `files`, after `after`, at most `max` (`jobs::drain_keys`),
     /// and answer `CoreEvent::DrainKeysDone`.
@@ -477,6 +485,7 @@ impl Core {
             FromEngine::NextSegment { request, group, after, below } => {
                 vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, below }]
             }
+            FromEngine::Discover { dc, fresh } => vec![Action::Discover { dc, fresh }],
             FromEngine::Status(mut list) => {
                 carry_dead_lists(&self.statuses, &mut list);
                 let mut out = self.export_gc_due(&list);
@@ -1083,6 +1092,8 @@ mod tests {
         let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), below: Some(LogIndex(20)) }));
         let prefix = object_prefix(GroupId(2), Kind::Warm);
         assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), below: Some(LogIndex(20)) }]);
+        let a = c.handle(CoreEvent::Engine(FromEngine::Discover { dc: DcId(9), fresh: true }));
+        assert_eq!(a, vec![Action::Discover { dc: DcId(9), fresh: true }]);
     }
 
     #[test]

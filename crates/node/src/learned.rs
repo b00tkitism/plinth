@@ -238,11 +238,6 @@ impl Learned {
         false
     }
 
-    /// The address of front door `node` of `dc`, if it is one.
-    pub fn door_addr(&self, dc: DcId, node: NodeId) -> Option<&str> {
-        self.dcs.get(&dc)?.doors.iter().find(|(n, _)| *n == node).map(|(_, a)| a.as_str())
-    }
-
     /// Entries held: (owners, leaders, DCs).
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.owners.len(), self.leaders.len(), self.dcs.len())
@@ -347,9 +342,8 @@ mod tests {
         assert_eq!(l.door(dc), None);
         assert!(!l.door_failed(dc, NodeId(1)), "unknown DC");
         l.set_doors(dc, (1..=6).map(|n| (NodeId(n), format!("h{n}:1"))).collect());
+        assert_eq!(l.dcs.get(&dc).map(|d| d.doors.len()), Some(DOORS_KEPT));
         assert_eq!(l.door(dc), Some(NodeId(1)));
-        assert_eq!(l.door_addr(dc, NodeId(4)), Some("h4:1"));
-        assert_eq!(l.door_addr(dc, NodeId(5)), None, "only DOORS_KEPT are kept");
         assert!(!l.door_failed(dc, NodeId(1)));
         assert!(!l.door_failed(dc, NodeId(1)), "stale: door 2 is used now");
         assert_eq!(l.door(dc), Some(NodeId(2)));
