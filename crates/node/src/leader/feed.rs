@@ -67,10 +67,6 @@ pub(crate) struct FeedServe {
     /// Until when slices keep their feed records (`TAIL_WATCH_MS` after a
     /// reader last asked at the end); `None`: they do not.
     watch_until: Option<Mono>,
-    /// A span of the open segment that a read found no feed record in
-    /// (segment, from, to): a reader in it is read from `to`, so a stretch
-    /// written with the feed off is not read again at every ask.
-    quiet: Option<(LogIndex, u64, u64)>,
 }
 
 struct FeedJob {
@@ -137,7 +133,7 @@ struct Lookup {
 
 impl FeedServe {
     pub fn new(group: GroupId) -> Self {
-        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None, quiet: None }
+        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None }
     }
 
     /// Jobs and lookups in flight.
@@ -222,7 +218,6 @@ impl<E: NodeEngine> Leader<E> {
             self.feed_lookup(part, pos, src, FeedRecords::new(), Ask::After, sink);
             return None;
         }
-        let mut at = pos.offset;
         let (asked, whole) = if src.owner == self.group {
             if pos.seg > self.state.applied() {
                 self.stats.feed.waits += 1;
@@ -243,22 +238,14 @@ impl<E: NodeEngine> Leader<E> {
                     if let Some(out) = self.feed_from_tail(part, pos, budget, end, sink) {
                         return Some(out);
                     }
-                    if let Some((_, _, to)) = self.feed.quiet.filter(|&(seg, from, to)| seg == pos.seg && (from..=to).contains(&pos.offset)) {
-                        at = to;
-                    }
-                    if at >= end {
-                        self.stats.feed.waits += 1;
-                        self.feed_watch(sink.now);
-                        return Some(waits(pos));
-                    }
-                    window_to(end, at, budget)
+                    window_to(end, pos.offset, budget)
                 }
                 None => (budget.min(FEED_REPLY_MAX) as u32, false),
             }
         } else {
             (budget.min(FEED_REPLY_MAX) as u32, false)
         };
-        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
+        self.feed_read(FeedJob { part, pos, at: pos.offset, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
     }
 
     /// The window of a part's next read, from file offset `at` of segment
@@ -404,9 +391,6 @@ impl<E: NodeEngine> Leader<E> {
             _ => {
                 job.whole = whole;
                 let (next, stop) = (scanned.next, scanned.stop);
-                if whole && stop == Stop::WindowEnd && next == job.pos && scanned.records.is_empty() && job.src.owner == self.group {
-                    self.feed.quiet = Some((job.pos.seg, job.pos.offset, scanned.passed));
-                }
                 self.feed_answer(job, scanned.into_records(), next, stop, sink)
             }
         }
