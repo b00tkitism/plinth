@@ -821,13 +821,15 @@ fn a_sender_behind_the_restored_mark_resends_and_each_entry_applies_once() {
 /// (the kv engine's own unit encoding changed since): a whole base at 2 (8
 /// vshards served, a `SetGroupTune`), a delta at 3 (another `SetGroupTune`),
 /// each with its side part, and a logged batch holding a `SetGroupTune`
-/// before a put.
+/// before a put, alone and as its log entry.
 mod v1_1_1 {
     pub const BASE: &[u8] = include_bytes!("../fixtures/v1.1.1/base.snap");
     pub const BASE_SIDE: &[u8] = include_bytes!("../fixtures/v1.1.1/base.sec");
     pub const DELTA: &[u8] = include_bytes!("../fixtures/v1.1.1/delta.snap");
     pub const DELTA_SIDE: &[u8] = include_bytes!("../fixtures/v1.1.1/delta.sec");
     pub const BATCH: &[u8] = include_bytes!("../fixtures/v1.1.1/batch.bin");
+    /// `BATCH` as plinth 1.1.1 logged it: a log entry's data.
+    pub const ENTRY: &[u8] = include_bytes!("../fixtures/v1.1.1/entry.bin");
 }
 
 /// The group settings of plinth 1.1.1's base (`dedup` 123 s) or delta
@@ -922,6 +924,18 @@ fn entries_plinth_1_1_1_logged_after_its_snapshot_replay_into_the_bytes_it_wrote
     let fx = h.apply(vec![KvCmd::Core(CoreCmd::Slice(plinth_core::cmd::Slice { close: false }))]);
     let fed: Vec<usize> = fx.files.iter().map(|f| feed_frames(&f.bytes)).collect();
     assert_eq!(fed, vec![1], "this version's step writes its feed record");
+}
+
+/// A log entry plinth 1.1.1 wrote is told from one of this version holding
+/// the same batch: a group with no snapshot replays every entry 1.1
+/// logged, and must apply them with the feed off, as 1.1 did.
+#[test]
+fn an_entry_plinth_1_1_1_logged_is_told_from_this_versions() {
+    use plinth_core::cmd::EntryData;
+    let old = plinth_wire::from_bytes::<EntryData<KvCmd>>(v1_1_1::ENTRY).unwrap();
+    let batch: plinth_core::cmd::Batch<KvCmd> = plinth_wire::from_bytes(v1_1_1::BATCH).unwrap();
+    let now = plinth_wire::from_bytes::<EntryData<KvCmd>>(&plinth_wire::to_bytes(&EntryData::Batch(batch))).unwrap();
+    assert_ne!(old, now, "the entry 1.1 logged reads as this version's");
 }
 
 /// A batch plinth 1.1.1 logged decodes: its `SetGroupTune` (tag 15, no
