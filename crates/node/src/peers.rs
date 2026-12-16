@@ -222,7 +222,11 @@ impl Peers {
         }
         self.set_addr(node, addr.to_string(), sink);
         if let Some(link) = self.links.get_mut(&node) {
-            link.learned = true;
+            // Frames queued before the address was known count from now.
+            if !link.learned {
+                link.learned = true;
+                self.learned_queued += link.queued();
+            }
         }
         self.learned.push_back(node);
         while self.learned.len() > self.learned_max {
@@ -574,6 +578,16 @@ mod tests {
         p.on_connected(t2.seq, ConnId(8), &mut s);
         p.remove(NodeId(3), &mut s);
         assert_eq!(p.learned_queued, 0, "a dropped link gives its bytes back");
+        // Frames queued for a node before its address was learned count in
+        // the share from then on, and come back when they go out.
+        assert!(p.send(NodeId(5), &ack(10), &mut s));
+        assert_eq!(p.learned_queued, 0);
+        s.out.clear();
+        p.learn_addr(NodeId(5), "far:5", &mut s);
+        assert_eq!(p.learned_queued, frame_len(10));
+        let t5 = connect_token(&s.out);
+        p.on_connected(t5.seq, ConnId(9), &mut s);
+        assert_eq!(p.learned_queued, 0);
 
         // Idle close: only after `LEARNED_IDLE_MS` without a send.
         let idle = LEARNED_IDLE_MS * 1_000_000;

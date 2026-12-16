@@ -70,8 +70,11 @@ fn plain() -> &'static Dry {
     DRY.get_or_init(|| find(false, &STEPS, true))
 }
 
-/// Seeds searched for a dry run.
-const SEEDS: u64 = 16;
+/// Seeds searched for a dry run. Without faults a vshard moves in few
+/// runs (moves start only while the workload runs): seeds 8 and 11 of
+/// 1-16 did until a Located answer was learned for the whole process,
+/// which moved the runs' draws; now seed 40 is the first.
+const SEEDS: u64 = 48;
 
 /// The dry run of a case with moves that reaches `point`.
 fn moving(point: Point) -> Dry {

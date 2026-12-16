@@ -489,6 +489,20 @@ mod tests {
         }
     }
 
+    /// Two DCs, one voter per group, periodic sync: seeds 8, 16 and 20 lost
+    /// balance (1991, 1865 and 1901 of 2000) when a key homed from the
+    /// other DC was never let go (its old group was never asked whether it
+    /// was drained: no member list of another DC is held). Clean now.
+    #[test]
+    fn keys_homed_across_dcs_keep_the_balance_with_lone_voters() {
+        for seed in [8, 16, 20] {
+            let cfg = SimConfig { seed, sync_on_commit: Some(false), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+            assert!(r.history.notes.iter().any(|n| n.contains("home move of")), "seed {seed}: no home move");
+        }
+    }
+
     /// Both levels of the RAM cache, every clean unit dropped after each
     /// event: the same checkers pass, every step found its unit in RAM, and
     /// units were read back from the snapshot files.

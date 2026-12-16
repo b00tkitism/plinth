@@ -100,10 +100,10 @@ Every node of a DC is a front door, so there is no single machine.
 A process links only to the nodes of other DCs it talks to. A link closes
 after 60 s with nothing sent (its address stays; the next send opens it
 again), and the number of links to other DCs is capped by `memory_mib`
-(4 per MiB: the oldest goes first). While such links are down, their
-queues share one cap of 8 KiB per MiB of `memory_mib` in all (8 MiB with
-1 GB): a frame past it is dropped, the link still opens, and the stream
-sends the frame again.
+(16 per MiB, four doors for each DC held: the oldest goes first). While
+such links are down, their queues share one cap of 8 KiB per MiB of
+`memory_mib` in all (8 MiB with 1 GB): a frame past it is dropped, the
+link still opens, and the stream sends the frame again.
 
 ## S3 keys
 

@@ -284,7 +284,8 @@ impl<E: NodeEngine> Node<E> {
             start_error,
             seq: 0,
             conns: Conns::new(),
-            peers: Peers::new(me, peer_addr, caps.dcs, caps.link_queue_bytes),
+            // Up to `DOORS_KEPT` doors per DC held, each with its link.
+            peers: Peers::new(me, peer_addr, caps.dcs.saturating_mul(learned::DOORS_KEPT), caps.link_queue_bytes),
             routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
             gate,
@@ -1309,7 +1310,25 @@ impl<E: NodeEngine> Node<E> {
                 let owners = vshards.iter().filter_map(|v| self.routing.owner_entry(*v)).collect();
                 sink.peer.push((from, PeerMsg::Located { asker, dc: self.cfg.dc, owners }));
             }
-            PeerMsg::Located { asker, .. } => self.group_peer_msg(asker, from, msg, sink),
+            // What a front door names is learned for the whole process:
+            // every leader here may hold entries for those vshards (the
+            // asker requeues at once, the others at their next tick). An
+            // answer naming none of them leaves the Locate in flight, so
+            // a door without a map is not asked again at every batch.
+            PeerMsg::Located { asker, dc, ref owners } => {
+                if !owners.is_empty() {
+                    self.routing.learned.located(dc, from);
+                }
+                if self.routing.learned.learn(dc, owners) {
+                    for (id, g) in self.groups.iter_mut() {
+                        if let Some(l) = g.leader_mut() {
+                            l.map_moved();
+                            self.dirty.insert(*id);
+                        }
+                    }
+                    self.group_peer_msg(asker, from, msg, sink);
+                }
+            }
             PeerMsg::Forward { origin, addr, hops, frame } => self.forwarded(from, (origin, addr, hops), *frame, sink),
             // A source unit's new group asks its old group.
             PeerMsg::DrainQuery { group, .. } => self.group_peer_msg(group, from, msg, sink),
@@ -2459,6 +2478,28 @@ mod tests {
         assert!(out.contains(&Output::Close { conn: ConnId(7) }));
     }
 
+    /// A `Located` is learned for the whole process. One naming no vshard
+    /// (a door without a map yet) leaves the `Locate` in flight: the next
+    /// waits its backoff instead of going at the next batch. One naming
+    /// owners lets the next go at once.
+    #[test]
+    fn an_empty_located_keeps_the_locate_in_flight() {
+        use crate::learned::LocateNow;
+        use plinth_core::peer::Owner;
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        let dc = DcId(7);
+        n.control(ToEngine::Dc { dc, doors: vec![(NodeId(71), "far:71".into())] }, &mut s);
+        let asker = GroupId::in_dc(DcId(1), 1).unwrap();
+        assert_eq!(n.routing.learned.locate(dc, Mono(0)), LocateNow::Ask { door: NodeId(71), rediscover: false });
+        n.peer_msg(NodeId(71), PeerMsg::Located { asker, dc, owners: Vec::new() }, &mut s);
+        assert_eq!(n.routing.learned.locate(dc, Mono(1)), LocateNow::Wait, "still in flight");
+        let owner = Owner { vshard: VShardId(3), group: GroupId::in_dc(dc, 2).unwrap(), epoch: MapEpoch(1) };
+        n.peer_msg(NodeId(71), PeerMsg::Located { asker, dc, owners: vec![owner] }, &mut s);
+        assert_eq!(n.routing.dest_group(dc, VShardId(3)), Some(owner.group), "learned with no group of the asker here");
+        assert_eq!(n.routing.learned.locate(dc, Mono(2)), LocateNow::Ask { door: NodeId(71), rediscover: false }, "answered");
+    }
+
     /// One process talking to 10, 1,000 and 10,000 other DCs on a 1 GiB
     /// budget (docs/SCALE.md, "Memory"): per DC four front doors, 16
     /// vshard owners, 4 group leaders and a frame queued to each door while
@@ -2489,7 +2530,7 @@ mod tests {
                 s.out.clear();
             }
             let (owners, leaders, held_dcs, links, bytes) = n.debug_learned();
-            assert!(owners <= caps.owners && leaders <= caps.leaders && held_dcs <= caps.dcs && links <= caps.dcs, "{dcs} DCs: {owners} {leaders} {held_dcs} {links}");
+            assert!(owners <= caps.owners && leaders <= caps.leaders && held_dcs <= caps.dcs && links <= caps.dcs * learned::DOORS_KEPT, "{dcs} DCs: {owners} {leaders} {held_dcs} {links}");
             assert!(bytes * 50 <= budget, "{dcs} DCs: {bytes} bytes held of other DCs");
             assert!(n.peers.pending_bytes() <= caps.link_queue_bytes, "{dcs} DCs: queues {}", n.peers.pending_bytes());
             if dcs == 10 {

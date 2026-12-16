@@ -1913,14 +1913,10 @@ impl<E: NodeEngine> Leader<E> {
                     self.requeue_now = true;
                 }
             }
-            // A front door named the groups serving the vshards asked:
-            // the entries held for them are requeued at once.
-            PeerMsg::Located { dc, owners, .. } => {
-                env.routing.learned.located(dc, from);
-                if env.routing.learned.learn(dc, &owners) {
-                    self.requeue(false, raw, env, sink);
-                }
-            }
+            // A front door named new groups for vshards held here (the
+            // node learned them, `Node::peer_msg`): the entries held for
+            // them are requeued at once.
+            PeerMsg::Located { .. } => self.requeue(false, raw, env, sink),
             // The node handles these (`Group::on_durable`, front doors).
             PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } | PeerMsg::Locate { .. } | PeerMsg::Forward { .. } => {}
         }
