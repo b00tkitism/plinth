@@ -670,6 +670,9 @@ struct LostHistory {
     old: usize,
     /// Segments its helper uploaded in the window, with their bytes.
     uploaded: BTreeMap<String, Vec<u8>>,
+    /// Its local snapshot files and warm segments written in the window,
+    /// with their bytes.
+    old_window: BTreeMap<String, Vec<u8>>,
 }
 
 /// Periodic sync, snapshot (and warm close) every 2 s: the leader's
@@ -693,6 +696,7 @@ fn lost_history_run(feed: bool) -> LostHistory {
     s.hold = followers.iter().copied().collect();
     let before = src_segment_bytes(&s.w);
     let (keys_before, local_before) = (src_keys(&s.w), followers.iter().map(|i| local_objects(&s.w, *i)).collect::<Vec<_>>());
+    let old_before = local_objects(&s.w, old);
     for (n, k) in dc1.iter().enumerate() {
         put(&mut s, *k, 10 + n as u64);
         s.run_ms(700);
@@ -707,6 +711,8 @@ fn lost_history_run(feed: bool) -> LostHistory {
     let uploaded: BTreeMap<String, Vec<u8>> = src_segment_bytes(&s.w).into_iter().filter(|(k, _)| !before.contains_key(k)).collect();
     let new_keys: Vec<String> = src_keys(&s.w).difference(&keys_before).cloned().collect();
     assert!(new_keys.is_empty(), "objects of the window reached S3: {new_keys:?}");
+    let old_window: BTreeMap<String, Vec<u8>> =
+        local_objects(&s.w, old).difference(&old_before).filter_map(|p| Some((p.clone(), s.w.nodes[old].disk.read_path(p)?))).collect();
     s.isolate(old);
     for i in &followers {
         s.power_cut(*i);
@@ -728,7 +734,7 @@ fn lost_history_run(feed: bool) -> LostHistory {
     }
     s.run_ms(5_000);
     s.heal();
-    LostHistory { script: s, old, uploaded }
+    LostHistory { script: s, old, uploaded, old_window }
 }
 
 /// The 3-voter `tail_unguarded` case: the old leader's segments of the
@@ -738,7 +744,7 @@ fn lost_history_run(feed: bool) -> LostHistory {
 /// and again, and S3 serves the group's current history under each name.
 #[test]
 fn a_segment_of_a_lost_history_in_s3_never_stops_the_trims() {
-    let LostHistory { script: mut s, old, uploaded } = lost_history_run(false);
+    let LostHistory { script: mut s, old, uploaded, .. } = lost_history_run(false);
     let first = trimmed_at(&s.w, SRC);
     let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
     assert!(matches!(s.ask(KvRequest::Put { key: k, value: 7, if_version: None }), Some(KvReply::Done { .. })));
@@ -814,4 +820,52 @@ fn a_report_lost_with_its_link_is_sent_again_and_an_idle_group_still_snapshots()
     assert!(s.until(30_000, |w| newest_snapshot_in_s3(w) >= applied), "no snapshot past {applied} in S3 (newest {})", newest_snapshot_in_s3(&s.w));
     assert_eq!(s.w.history.ops.len(), ops, "no client write meanwhile");
     assert_eq!(Script::leader(&s.w, SRC), Some(leader), "the same leadership");
+}
+
+/// The old leader of `lost_history_run` rejoins and then leads again,
+/// past the window: what it wrote of the lost history on its own disk
+/// (its open segment, a snapshot that never went in place) is never
+/// loaded or served. It reads the history after the loss, and every
+/// closed segment of `SRC` on its disk is the one S3 has.
+#[test]
+fn the_old_leader_leads_again_without_its_lost_history() {
+    let LostHistory { script: mut s, old, old_window, .. } = lost_history_run(false);
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    s.run_ms(5_000);
+    for _ in 0..6 {
+        match Script::leader(&s.w, SRC) {
+            Some(l) if l == old => break,
+            Some(l) => {
+                s.isolate(l);
+                assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some_and(|n| n != l)), "no leader without node {}", l + 1);
+                s.heal();
+                s.run_ms(3_000);
+            }
+            None => s.run_ms(1_000),
+        }
+    }
+    assert_eq!(Script::leader(&s.w, SRC), Some(old), "the old leader never led again");
+    for (n, key) in dc1.iter().enumerate().skip(1) {
+        match s.ask(KvRequest::Get { key: *key }) {
+            Some(KvReply::Value { value, .. }) => assert_eq!(value, 100 + n as u64, "{key:?}"),
+            other => panic!("read of {key:?}: {other:?}"),
+        }
+    }
+    let k = dc1[0];
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 7, if_version: None }), Some(KvReply::Done { .. })));
+    s.run_ms(10_000);
+    let stops = s.w.history.notes.iter().filter(|n| n.contains("fatal error")).count();
+    assert!(stops <= 1, "{stops} stops");
+    let alarms: Vec<&String> = s.w.history.notes.iter().filter(|n| n.contains("ALARM")).collect();
+    assert!(alarms.is_empty(), "{alarms:?}");
+    let disk = &s.w.nodes[old].disk;
+    let kept: Vec<&String> = old_window.iter().filter(|(p, v)| disk.read_path(p).as_ref() == Some(*v)).map(|(p, _)| p).collect();
+    let in_s3 = |p: &str| p.strip_prefix(&format!("warm/{}/", SRC.0)).map(|f| format!("1/{}/warm/{}", SRC.0, f.trim_end_matches(".seg")));
+    let differ: Vec<String> = local_objects(&s.w, old)
+        .into_iter()
+        .filter(|p| p.ends_with(".seg"))
+        .filter(|p| in_s3(p).and_then(|k| s.w.s3.get(&k)).is_some_and(|v| disk.read_path(p).as_ref() != Some(v)))
+        .collect();
+    assert!(differ.is_empty(), "closed segments on the old leader that S3 holds otherwise: {differ:?}; its window's files kept: {kept:?}");
+    assert!(newest_snapshot_in_s3(&s.w) > 0);
 }
