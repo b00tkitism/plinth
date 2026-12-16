@@ -8,10 +8,11 @@
 
 use crate::admission::{self, Load};
 use crate::batch::{Batcher, Push};
+use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
 use crate::handed::Handed;
-use crate::files::{self, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
+use crate::files::{self, WriteLane, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
 use crate::outbox::{self, InAction, Inbound, Outbox};
 use crate::sink::{ClientRef, Sink, Waiter};
 use crate::stats::{GroupStats, RamReport, Refusal};
@@ -34,6 +35,7 @@ use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 
 pub(crate) mod feed;
 mod feed_info;
@@ -412,9 +414,12 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// from batch to batch (`clear_effects`); empty between uses.
     fx: Effects<E>,
     writer: files::Writer,
-    /// Periodic sync: the syncfs calls issued when the written snapshot
-    /// began waiting for one (`snapshot_syncfs`).
-    syncfs_after: Option<u64>,
+    /// Periodic sync: the syncfs calls issued when each writer lane's job
+    /// began waiting for one, appends then files (`writer_syncfs`).
+    syncfs_after: [Option<u64>; 2],
+    /// Periodic sync: how far this term's followers reported their logs
+    /// durable (`on_durable`).
+    durable: DurableReports,
     /// Periodic sync: admin steps applied whose "done" waits until their
     /// entries are durable (`answer_admin`).
     held: Option<HeldAnswers>,
@@ -462,6 +467,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     dead_blocks: Cadence,
     /// The stale-segment sweep run once before serving.
     sweep: Option<SegSweep>,
+    /// First indexes of the closed local segments the sweep announces
+    /// again: from the log's first index up to the snapshot restored from
+    /// local files (`sweep` module).
+    announce: Option<RangeInclusive<LogIndex>>,
     /// Periodic-sync mode: the source epoch (this term) to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
@@ -565,7 +574,8 @@ impl<E: NodeEngine> Leader<E> {
             absent: FastMap::default(),
             fx: Effects::default(),
             writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
-            syncfs_after: None,
+            syncfs_after: [None, None],
+            durable: DurableReports::default(),
             held: (!env.cfg.sync_on_commit).then(HeldAnswers::default),
             export_also: Vec::new(),
             precopy: None,
@@ -587,6 +597,7 @@ impl<E: NodeEngine> Leader<E> {
             merges: MergeJob::default(),
             dead_blocks: Cadence::default(),
             sweep: None,
+            announce: None,
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
@@ -930,6 +941,9 @@ impl<E: NodeEngine> Leader<E> {
                 },
                 FeedEvent::Done => match self.state.restore_finish(index) {
                     Ok(()) => {
+                        if let Chain::Local { needed } = chain {
+                            self.announce = Some(LogIndex(needed.0 + 1)..=index);
+                        }
                         self.load = LoadStep::Done;
                         self.restored(index, sink);
                         return;
@@ -1136,7 +1150,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Caught up: remove stale local segments first (`sweep`), then serve.
     fn start_serving(&mut self, sink: &mut Sink<E>) {
         if self.sweep.is_none() {
-            self.sweep = Some(SegSweep::start(self.group, sink));
+            self.sweep = Some(SegSweep::start(self.group, self.announce.take(), sink));
         }
     }
 
@@ -1152,12 +1166,23 @@ impl<E: NodeEngine> Leader<E> {
             Input::Done { token, .. } => sw.on_done(token.seq, &busy, sink),
             _ => {}
         }
-        if sw.done() && self.phase != Phase::Serving {
-            if !sw.removed().is_empty() {
-                warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
-            }
-            self.serve(sink);
+        if !sw.done() || self.phase == Phase::Serving {
+            return;
         }
+        if !sw.removed().is_empty() {
+            warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
+        }
+        let closed = sw.closed().to_vec();
+        // Closed here before this process, maybe never verified: tracked,
+        // so no trim and no snapshot upload passes them before they are.
+        for seg in closed {
+            if self.trim.wrote_warm(seg.index) {
+                self.trim_tracker_full();
+            }
+            let object = Uploaded::Warm { index: seg.index };
+            sink.helper.push(FromEngine::Upload { group: self.group, object, path: seg.path, len: seg.len, crc: seg.crc });
+        }
+        self.serve(sink);
     }
 
     fn serve(&mut self, sink: &mut Sink<E>) {
@@ -1311,7 +1336,7 @@ impl<E: NodeEngine> Leader<E> {
                     }
                 }
             }
-            self.writer.push_append(f);
+            self.writer.push_append(f, self.state.applied());
         }
         // Read cache: changes in apply order, then units that moved.
         for ev in fx.cache.drain(..) {
@@ -1847,7 +1872,8 @@ impl<E: NodeEngine> Leader<E> {
                     self.requeue_now = true;
                 }
             }
-            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } => {}
+            // The node hands these to the group (`Group::on_durable`).
+            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } => {}
         }
     }
 
@@ -2676,22 +2702,62 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Periodic sync: a written snapshot is made durable by a syncfs issued
-    /// after its writes (`files::Writer::waits_syncfs`), which makes the
-    /// entries it holds durable too. Ask for one, note the calls issued so
-    /// far, and go on once a later one landed.
-    pub(crate) fn snapshot_syncfs(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if !self.writer.waits_syncfs() {
-            self.syncfs_after = None;
-            return;
+    /// after its writes, which makes the entries it holds durable too, and
+    /// a segment is closed only after one issued after its close was
+    /// applied (`files::Writer::waits_syncfs`). For each lane that waits,
+    /// ask for one, note the calls issued so far, and go on once a later
+    /// one landed.
+    ///
+    /// Then, in a group of any size, a closing segment or a whole file
+    /// goes on only once the quorum-durable index (`durable`; `own` is
+    /// this member's durable index and its entry's term) reaches the
+    /// entries it holds.
+    pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut went_on = false;
+        for (lane, after) in [(WriteLane::Append, 0), (WriteLane::File, 1)] {
+            if !self.writer.waits_syncfs(lane) {
+                self.syncfs_after[after] = None;
+                continue;
+            }
+            if !env.syncfs.landed_since(&mut self.syncfs_after[after], self.group) {
+                *env.sync_wanted = true;
+                continue;
+            }
+            went_on = true;
+            if let Some(res) = self.writer.syncfs_landed(lane, &mut self.state, sink) {
+                self.write_result(res, raw, env, sink);
+            }
         }
-        if !env.syncfs.landed_since(&mut self.syncfs_after, self.group) {
-            *env.sync_wanted = true;
-            return;
+        for lane in [WriteLane::Append, WriteLane::File] {
+            if !self.writer.waits_quorum(lane) {
+                continue;
+            }
+            let mark = self.quorum_durable(raw, own, env.cfg.node);
+            if let Some(res) = self.writer.set_durable(LogIndex(mark), lane, &mut self.state, sink) {
+                self.write_result(res, raw, env, sink);
+            }
+            went_on |= !self.writer.waits_quorum(lane);
         }
-        if let Some(res) = self.writer.syncfs_landed(sink) {
-            self.write_result(res, raw, env, sink);
+        if went_on {
+            self.kick_writer(raw, env, sink);
         }
-        self.kick_writer(raw, env, sink);
+    }
+
+    /// The highest index a quorum of the voters holds on disk: this
+    /// member's `own`, the followers' reports, each counted only as an
+    /// entry of this term. Its own durable index may be of a tail it held
+    /// as a follower and the log has since replaced; an entry of its own
+    /// term is in its log.
+    fn quorum_durable(&self, raw: &Raw, own: (u64, u64), me: NodeId) -> u64 {
+        let prs = raw.raft.prs();
+        let conf = prs.conf().to_conf_state();
+        self.durable.mark(me.0, own, self.term, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
+    }
+
+    /// Periodic sync: follower `from` holds its log up to `index`, an
+    /// entry of `term`, on disk (`PeerMsg::Durable`).
+    pub(crate) fn on_durable(&mut self, from: NodeId, index: u64, term: u64) {
+        self.durable.report(from.0, index, term, self.term);
     }
 
     /// Answer "done" to `admin`, applied: at once when the log syncs on
@@ -2837,6 +2903,12 @@ impl<E: NodeEngine> Leader<E> {
     /// The helper verified an upload.
     pub fn on_verified(&mut self, object: &Uploaded, dc: DcId) {
         self.trim.verified(object, dc);
+    }
+
+    /// True if the trims wait for `object`'s copy in a DC other than
+    /// `home` (see `TrimTracker::awaits_elsewhere`).
+    pub fn awaits_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
+        self.trim.awaits_elsewhere(object, home)
     }
 
     /// A helper fetch finished. Returns false if not ours.
@@ -3030,7 +3102,7 @@ impl<E: NodeEngine> Leader<E> {
                 } else {
                     match self.begin_export(&admin, *unit, sink.now) {
                         Ok(()) => {
-                            self.writer.push_export(*unit, admin.clone(), files::export_path::<E>(*unit));
+                            self.writer.push_export(*unit, admin.clone(), files::export_path::<E>(*unit), self.state.applied());
                             self.kick_writer(raw, env, sink);
                         }
                         Err(e) => sink.admin_done(admin.clone(), Err(e)),

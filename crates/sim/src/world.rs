@@ -236,6 +236,9 @@ pub struct SimConfig {
     /// (`plinth_feedrelay`, `world::relay`), which reads each group from
     /// its leader once and old positions from S3.
     pub relay: bool,
+    /// Share of engine uploads the fake helper refuses as its queue were
+    /// full (the engine sends them again).
+    pub upload_refusals: f64,
 }
 
 impl Default for SimConfig {
@@ -286,6 +289,7 @@ impl Default for SimConfig {
             disk_files: Vec::new(),
             feed: false,
             relay: false,
+            upload_refusals: 0.0,
         }
     }
 }

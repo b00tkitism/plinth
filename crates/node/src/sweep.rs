@@ -11,11 +11,22 @@
 //! after that close never rewrites it. Reads would find the short local
 //! file, so it is deleted: reads then fetch the closed segment from S3, and
 //! it is never announced.
+//!
+//! The sweep also finds the closed segments a leader restored from its own
+//! snapshot S must announce again. Replay rewrites (and announces) only
+//! the segments after S; one at or below S that an earlier process here
+//! closed may never have been verified, as pending uploads live in RAM and
+//! the helper uploads leftovers only when it starts itself. So every closed
+//! segment from the log's first index up to S is announced and tracked
+//! for trims (`SegSweep::closed`). Below the log's first index everything
+//! was verified before the trim; a snapshot fetched from S3 was uploaded
+//! only once the segments below it were verified, so none is needed then.
 
 use crate::sink::IoSink;
 use plinth_core::io::{tag, FileId, IoError, Output};
-use plinth_core::GroupId;
+use plinth_core::{GroupId, LogIndex};
 use plinth_state::segment::{trailer, TRAILER_BYTES};
+use std::ops::RangeInclusive;
 use std::collections::BTreeMap;
 
 use crate::files::warm_location;
@@ -49,14 +60,35 @@ pub(crate) struct SegSweep {
     checks: BTreeMap<u64, Check>,
     /// Stale files removed (for traces and tests).
     removed: Vec<String>,
+    /// First indexes of the closed segments to announce again.
+    announce: Option<RangeInclusive<LogIndex>>,
+    /// Closed segments found in `announce`.
+    closed: Vec<ClosedSeg>,
+}
+
+/// A closed local segment the sweep found: what its `Upload` states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClosedSeg {
+    pub path: String,
+    /// Its first index (its name).
+    pub index: LogIndex,
+    /// The whole file's length and CRC32C.
+    pub len: u64,
+    pub crc: u32,
 }
 
 impl SegSweep {
-    /// Start: list the group's warm directory.
-    pub fn start(group: GroupId, sink: &mut IoSink) -> Self {
+    /// Start: list the group's warm directory. Closed segments whose
+    /// first index is in `announce` are kept in `closed`.
+    pub fn start(group: GroupId, announce: Option<RangeInclusive<LogIndex>>, sink: &mut IoSink) -> Self {
         let token = sink.token(tag::WARM, group);
         sink.out.push(Output::List { token, path: warm_dir(group) });
-        Self { group, listing: Some(token.seq), todo: Vec::new(), checks: BTreeMap::new(), removed: Vec::new() }
+        Self { group, listing: Some(token.seq), todo: Vec::new(), checks: BTreeMap::new(), removed: Vec::new(), announce, closed: Vec::new() }
+    }
+
+    /// The closed segments to announce, found so far.
+    pub fn closed(&self) -> &[ClosedSeg] {
+        &self.closed
     }
 
     /// True if the token is one of ours.
@@ -127,14 +159,25 @@ impl SegSweep {
     pub fn on_read(&mut self, seq: u64, result: Result<Vec<u8>, IoError>, busy: &dyn Fn(&str) -> bool, sink: &mut IoSink) {
         let Some(Check::Tail { path, file, len }) = self.checks.remove(&seq) else { return };
         sink.out.push(Output::CloseFile { file });
-        match result {
-            // The cheap check: a partial file does not end with a trailer
-            // stating its own length.
-            Ok(tail) if trailer(&tail, len).is_some() => {}
-            Ok(_) => self.remove(path, busy, sink),
-            Err(_) => {}
+        // The cheap check: a partial file does not end with a trailer
+        // stating its own length. An unreadable one is kept (reads of it
+        // fail, then retry).
+        if let Ok(tail) = result {
+            match trailer(&tail, len) {
+                Some(end) => self.found_closed(path, len, end.crc, &tail),
+                None => self.remove(path, busy, sink),
+            }
         }
         self.next(busy, sink);
+    }
+
+    /// A closed segment: kept, and announced if its first index is in
+    /// range. `crc` is the trailer's (of the bytes before `tail`).
+    fn found_closed(&mut self, path: String, len: u64, crc: u32, tail: &[u8]) {
+        let Some((_, index)) = warm_location(&path) else { return };
+        if self.announce.as_ref().is_some_and(|r| r.contains(&index)) {
+            self.closed.push(ClosedSeg { path, index, len, crc: crc32c::crc32c_append(crc, tail) });
+        }
     }
 
     /// `Done` (a remove) for one of our tokens.
@@ -188,7 +231,7 @@ mod tests {
     #[test]
     fn a_segment_without_a_trailer_is_removed_and_busy_ones_are_skipped() {
         let mut s = IoSink::new(Mono(0), 0, 0);
-        let mut sw = SegSweep::start(G, &mut s);
+        let mut sw = SegSweep::start(G, None, &mut s);
         assert!(matches!(s.out.last(), Some(Output::List { path, .. }) if path == "warm/2"));
         let busy = |p: &str| p == B;
         let names = vec!["00000000000000000005.seg".to_string(), "00000000000000000009.seg".into(), "junk".into()];
@@ -209,7 +252,7 @@ mod tests {
     #[test]
     fn a_bad_trailer_is_stale_and_a_missing_directory_is_nothing() {
         let mut s = IoSink::new(Mono(0), 0, 0);
-        let mut sw = SegSweep::start(G, &mut s);
+        let mut sw = SegSweep::start(G, None, &mut s);
         let none = |_: &str| false;
         sw.on_listed(Ok(vec!["00000000000000000005.seg".into()]), &none, &mut s);
         let open = last_seq(&s);
@@ -220,7 +263,7 @@ mod tests {
         sw.on_read(last_seq(&s), Ok(vec![0; TRAILER_BYTES]), &none, &mut s);
         assert!(matches!(s.out.last(), Some(Output::Remove { path, .. }) if path == A));
         let mut s = IoSink::new(Mono(0), 0, 0);
-        let mut sw = SegSweep::start(G, &mut s);
+        let mut sw = SegSweep::start(G, None, &mut s);
         sw.on_listed(Err(IoError::NotFound), &none, &mut s);
         assert!(sw.done());
     }
@@ -228,12 +271,42 @@ mod tests {
     #[test]
     fn a_file_the_writer_took_meanwhile_is_kept() {
         let mut s = IoSink::new(Mono(0), 0, 0);
-        let mut sw = SegSweep::start(G, &mut s);
+        let mut sw = SegSweep::start(G, None, &mut s);
         sw.on_listed(Ok(vec!["00000000000000000005.seg".into()]), &|_| false, &mut s);
         let open = last_seq(&s);
         s.out.clear();
         sw.on_opened(open, Ok((FileId(1), 0)), &|p| p == A, &mut s);
         assert!(!s.out.iter().any(|o| matches!(o, Output::Remove { .. })));
         assert!(sw.done());
+    }
+
+    /// A leader restored from its own snapshot: the closed segments whose
+    /// first index is in range are kept to announce, with the whole file's
+    /// length and CRC; one outside it is only kept, and a partial one is
+    /// still removed.
+    #[test]
+    fn closed_segments_in_range_are_found_to_announce() {
+        use plinth_state::segment::{trailer_record, SegmentEnd};
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let mut sw = SegSweep::start(G, Some(LogIndex(2)..=LogIndex(6)), &mut s);
+        let none = |_: &str| false;
+        let names = vec!["00000000000000000001.seg".into(), "00000000000000000005.seg".into(), "00000000000000000009.seg".into(), "00000000000000000006.seg".into()];
+        sw.on_listed(Ok(names), &none, &mut s);
+        let body = b"0123456789".to_vec();
+        let tail = trailer_record(&SegmentEnd { len: 10, records: 1, crc: crc32c::crc32c(&body) });
+        let len = 10 + TRAILER_BYTES as u64;
+        for (seq, path) in opens(&s) {
+            let n = if path.ends_with("6.seg") { 3 } else { len };
+            sw.on_opened(seq, Ok((FileId(seq), n)), &none, &mut s);
+        }
+        let reads: Vec<u64> = s.out.iter().filter_map(|o| if let Output::Read { token, .. } = o { Some(token.seq) } else { None }).collect();
+        assert_eq!(reads.len(), 3, "the short file is removed unread");
+        for seq in reads {
+            sw.on_read(seq, Ok(tail.clone()), &none, &mut s);
+        }
+        let whole = [body.as_slice(), tail.as_slice()].concat();
+        assert_eq!(sw.closed(), &[ClosedSeg { path: A.to_string(), index: LogIndex(5), len, crc: crc32c::crc32c(&whole) }]);
+        let removes: Vec<&str> = s.out.iter().filter_map(|o| if let Output::Remove { path, .. } = o { Some(path.as_str()) } else { None }).collect();
+        assert_eq!(removes, vec!["warm/2/00000000000000000006.seg"]);
     }
 }

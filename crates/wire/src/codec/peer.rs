@@ -1,7 +1,7 @@
 //! Frames between engine processes (`plinth_core::peer`).
 
 use super::{put_bytes, put_slice, put_tag, DecodeError, Reader, Wire};
-use plinth_core::peer::{MovedUnit, PeerMsg};
+use plinth_core::peer::{DurableMark, MovedUnit, PeerMsg};
 use plinth_core::{Key, DcId, GroupId, MoveUnit, NodeId, StreamKey, StreamSeq};
 
 impl<I: Wire> Wire for PeerMsg<I> {
@@ -64,6 +64,10 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 unit.encode(out);
                 drained.encode(out);
             }
+            PeerMsg::Durable { marks } => {
+                put_tag(out, 10);
+                put_slice(out, marks);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -90,8 +94,20 @@ impl<I: Wire> Wire for PeerMsg<I> {
             6 => Ok(PeerMsg::Paused { stream: StreamKey::decode(r)?, ms: r.u32()? }),
             7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
             8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()? }),
+            10 => Ok(PeerMsg::Durable { marks: r.vec("PeerMsg.marks", usize::MAX)? }),
             tag => Err(DecodeError::BadTag { what: "PeerMsg", tag }),
         }
+    }
+}
+
+impl Wire for DurableMark {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group.encode(out);
+        self.index.encode(out);
+        self.term.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(DurableMark { group: GroupId::decode(r)?, index: r.u64()?, term: r.u64()? })
     }
 }
 
@@ -141,6 +157,21 @@ mod tests {
         let mut empty = with[..out.len()].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[10])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 10 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[11])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 11 }));
+    }
+
+    /// A durable report round-trips under tag 10: the count, then each
+    /// mark's group, index and term.
+    #[test]
+    fn a_durable_report_round_trips() {
+        let marks = vec![DurableMark { group: GroupId(3), index: 9, term: 2 }, DurableMark { group: GroupId(5), index: 1, term: 1 }];
+        let msg = PeerMsg::<u32>::Durable { marks };
+        let mut out = Vec::new();
+        msg.encode(&mut out);
+        assert_eq!(&out[..5], &[10, 2, 0, 0, 0]);
+        let mut r = Reader::new(&out);
+        assert_eq!(PeerMsg::<u32>::decode(&mut r), Ok(msg));
+        assert_eq!(r.finish(), Ok(()));
+        assert!(PeerMsg::<u32>::decode(&mut Reader::new(&out[..out.len() - 1])).is_err(), "a cut mark");
     }
 }

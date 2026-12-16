@@ -988,9 +988,18 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     };
     write(&mut w);
     // The first snapshot (whole): announced, not verified.
+    // Snapshots announced, each once: an unverified one is sent again
+    // on the engine's retry timer.
+    let add_new = |announced: &mut Vec<u64>, new: Vec<u64>| {
+        for i in new {
+            if !announced.contains(&i) {
+                announced.push(i);
+            }
+        }
+    };
     let mut announced = Vec::new();
     assert!(w.run_until(10_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         !announced.is_empty()
     }), "no snapshot: {}", w.describe());
     let first = announced[0];
@@ -999,7 +1008,7 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     for _ in 0..3 {
         write(&mut w);
         w.run_until(2_500, |w| {
-            announced.extend(verify_warm_only(w, helpers[l]));
+            add_new(&mut announced, verify_warm_only(w, helpers[l]));
             false
         });
     }
@@ -1008,7 +1017,7 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     w.control(helpers[l], &ToEngine::Verified { group: GROUP, object: Uploaded::Snapshot { index: LogIndex(first) }, dc: DcId(1) });
     write(&mut w);
     assert!(w.run_until(10_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         announced.len() > 1
     }), "no snapshot after the verify: {}", w.describe());
     let second = announced[1];
@@ -1016,12 +1025,12 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     // Never verified: whole again once the wait is over, not before.
     write(&mut w);
     w.run_until(55_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         false
     });
     assert_eq!(announced.len(), 2, "still waiting within the bound");
     assert!(w.run_until(15_000, |w| {
-        announced.extend(verify_warm_only(w, helpers[l]));
+        add_new(&mut announced, verify_warm_only(w, helpers[l]));
         announced.len() > 2
     }), "no snapshot after the wait: {}", w.describe());
     assert_eq!(since_of(&w, announced[2]), 0, "past the wait: whole");
@@ -1245,4 +1254,67 @@ fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
     let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: GROUP };
     let want = if sync_on_commit { 0 } else { term };
     assert_eq!((st.outbox_epoch(), st.inbound_epoch(stream), st.outbox_bases(stream)), (want, want, vec![]));
+}
+
+/// With a learner, trims need a copy of each file in another DC. An
+/// upload verified only here is sent again on its timer (the backup store
+/// refused it, or its job failed), and settles once another DC verified
+/// it (before, it was never sent again until a helper reconnect).
+#[test]
+fn an_upload_wanted_in_another_dc_is_sent_again_until_verified_there() {
+    use plinth_core::control::Uploaded;
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| NodeId(i as u64 + 1);
+    w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(a)], learners: vec![id(b)] }));
+    let mut changed = None;
+    assert!(w.run_until(5_000, |w| {
+        changed = admin_results(w, helpers[l]).into_iter().find(|(adm, _)| matches!(adm, Admin::ChangeMembers { .. })).map(|(_, r)| r).or(changed.take());
+        changed.is_some()
+    }));
+    assert_eq!(changed, Some(Ok(())));
+    let key = key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    // Every upload is verified here only; count the sends of each warm
+    // segment.
+    let mut sends: BTreeMap<LogIndex, usize> = BTreeMap::new();
+    let answer = |w: &mut World, sends: &mut BTreeMap<LogIndex, usize>, elsewhere: bool| {
+        for f in w.take_frames(helpers[l]) {
+            if let Ok(FromEngine::Upload { group, object, .. }) = from_bytes::<FromEngine>(&f) {
+                if let Uploaded::Warm { index } = object {
+                    *sends.entry(index).or_default() += 1;
+                }
+                w.control(helpers[l], &ToEngine::Verified { group, object: object.clone(), dc: DcId(1) });
+                if elsewhere {
+                    w.control(helpers[l], &ToEngine::Verified { group, object, dc: DcId(2) });
+                }
+            }
+        }
+    };
+    for n in 0..10 {
+        assert!(matches!(ask(&mut w, client, 100 + n, send(key, 1)), KvReply::Done { .. }));
+        w.run_until(500, |_| false);
+        answer(&mut w, &mut sends, false);
+    }
+    w.run_until(crate::uploads::RETRY_MIN_MS + 1_000, |w| {
+        answer(w, &mut sends, false);
+        false
+    });
+    let again: Vec<LogIndex> = sends.iter().filter(|(_, n)| **n >= 2).map(|(i, _)| *i).collect();
+    assert!(!again.is_empty(), "no segment sent again: {sends:?}");
+    // Verified in the other DC too: never sent again.
+    w.run_until(crate::uploads::RETRY_MAX_MS, |w| {
+        answer(w, &mut sends, true);
+        false
+    });
+    let settled = sends.clone();
+    w.run_until(2 * crate::uploads::RETRY_MAX_MS, |w| {
+        answer(w, &mut sends, true);
+        false
+    });
+    for i in &again {
+        assert_eq!(sends[i], settled[i], "segment {i:?} sent again after it was verified elsewhere");
+    }
 }

@@ -361,6 +361,26 @@ impl SimDisk {
         self.full = false;
     }
 
+    /// A power loss that keeps the creation of, and every unsynced write
+    /// to, the files whose path `keep` accepts, and of the rest what `rng`
+    /// picks (for scripted tests: a file system that wrote some files and
+    /// their names back and not others).
+    #[cfg(test)]
+    pub fn power_loss_keeping<R: Rng>(&mut self, keep: impl Fn(&str) -> bool, rng: &mut R) {
+        for (op, durable) in &mut self.journal {
+            if matches!(op, NsOp::Create { path, .. } if keep(path)) {
+                *durable = true;
+            }
+        }
+        let kept: BTreeSet<u64> = self.names.iter().filter(|(path, _)| keep(path)).map(|(_, inode)| *inode).collect();
+        for (_, node) in self.inodes.iter_mut().filter(|(inode, _)| kept.contains(inode)) {
+            for (_, offset, bytes) in node.unsynced.drain(..) {
+                write_at(&mut node.durable, offset, &bytes);
+            }
+        }
+        self.power_loss(rng, false);
+    }
+
     /// Lose power. Unsynced data and namespace changes survive only in part
     /// (see the module doc); `tear` allows torn last writes. Open files close.
     pub fn power_loss<R: Rng>(&mut self, rng: &mut R, tear: bool) {

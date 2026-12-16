@@ -21,6 +21,7 @@ mod batch;
 mod cache;
 mod conns;
 mod dirty;
+mod durable;
 mod env;
 mod fds;
 mod feed;
@@ -87,7 +88,7 @@ use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
-use plinth_core::peer::PeerMsg;
+use plinth_core::peer::{DurableMark, PeerMsg};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::feed::FeedFrom;
@@ -96,7 +97,7 @@ use prost::Message as _;
 use raft::eraftpb::{ConfState, Message as RaftMessage, MessageType};
 use raft::StateRole;
 use slog::{error, info, warn, Logger};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Rounds of "step groups, route their output" per settle. Loopback traffic
 /// (outbox frames to this same process) can create more work; anything
@@ -201,6 +202,9 @@ pub struct Node<E: NodeEngine> {
     /// The syncfs calls issued and landed, for leaders whose snapshot
     /// waits for one.
     syncfs_marks: SyncFsMarks,
+    /// The logs the syncfs in flight makes durable, each to the index it
+    /// had written when the call was issued.
+    syncfs_covers: Vec<DurableMark>,
     /// Disk write bytes by stage since the last `take_stats`, and before.
     disk_period: DiskBytes,
     disk_total: DiskBytes,
@@ -302,6 +306,7 @@ impl<E: NodeEngine> Node<E> {
             syncfs_seq: None,
             sync_again: false,
             syncfs_marks: SyncFsMarks::default(),
+            syncfs_covers: Vec::new(),
             disk_period: DiskBytes::default(),
             disk_total: DiskBytes::default(),
             wake_seq: None,
@@ -505,6 +510,7 @@ impl<E: NodeEngine> Node<E> {
             Input::Connected { token, conn } => {
                 if let Some(node) = self.peers.on_connected(token.seq, conn, sink) {
                     self.conns.add(conn, Kind::PeerOut { to: node });
+                    self.report_durable_again(node, sink);
                 }
             }
             Input::ConnectFailed { token } => {
@@ -595,7 +601,7 @@ impl<E: NodeEngine> Node<E> {
                 // announce unverified files and ask pending fetches again
                 // (a fenced engine does once its fence ends).
                 if !self.fenced {
-                    for m in self.uploads.resend() {
+                    for m in self.uploads.resend(sink.now) {
                         self.send_helper(m, sink);
                     }
                 }
@@ -812,6 +818,39 @@ impl<E: NodeEngine> Node<E> {
         self.syncfs_marks.issued += 1;
         self.stats.syncfs += 1;
         sink.out.push(Output::SyncFs { token });
+        self.syncfs_covers.clear();
+        for id in self.syncfs_marks.wrote.drain(..) {
+            if let Some(mark) = self.groups.get_mut(&id).and_then(Group::written_mark) {
+                self.syncfs_covers.push(mark);
+            }
+        }
+    }
+
+    /// The syncfs covering `syncfs_covers` landed: each log is durable to
+    /// its mark. A leader here goes on with what waited for it; every
+    /// other group's leader is told, in one frame per leader node.
+    fn report_durable(&mut self, sink: &mut Sink<E>) {
+        let mut to_nodes: BTreeMap<NodeId, Vec<DurableMark>> = BTreeMap::new();
+        for mark in self.syncfs_covers.drain(..) {
+            let Some(group) = self.groups.get_mut(&mark.group) else { continue };
+            match group.durable_landed(mark) {
+                Some(node) => to_nodes.entry(node).or_default().push(mark),
+                None => self.dirty.insert(mark.group),
+            }
+        }
+        for (node, marks) in to_nodes {
+            sink.peer.push((node, PeerMsg::Durable { marks }));
+        }
+    }
+
+    /// The link to `node` is up again: report again the durable index of
+    /// every group it leads (a report lost with the link would wait for
+    /// the group's next write).
+    fn report_durable_again(&mut self, node: NodeId, sink: &mut Sink<E>) {
+        let marks: Vec<DurableMark> = self.groups.values().filter_map(|g| g.durable_for(node)).collect();
+        if !marks.is_empty() {
+            sink.peer.push((node, PeerMsg::Durable { marks }));
+        }
     }
 
     /// The syncfs ended. An error is a writeback error somewhere on the
@@ -825,6 +864,7 @@ impl<E: NodeEngine> Node<E> {
         }
         // One runs at a time: the one ending is the last issued.
         self.syncfs_marks.landed = self.syncfs_marks.issued;
+        self.report_durable(sink);
         for g in self.syncfs_marks.waiting.drain(..) {
             self.dirty.insert(g);
         }
@@ -869,6 +909,7 @@ impl<E: NodeEngine> Node<E> {
         }
         self.last_tick = Some(sink.now);
         self.fence_if_silent(sink);
+        self.retry_helper_asks(sink);
         if let Some(started) = self.load.as_ref().map(|l| l.started()) {
             let ready = started || self.load_ready();
             let serving: Vec<VShardId> = self.debug_active().into_iter().map(|(_, v)| v).collect();
@@ -1240,6 +1281,16 @@ impl<E: NodeEngine> Node<E> {
             // A source unit's new group asks its old group.
             PeerMsg::DrainQuery { group, .. } => self.group_peer_msg(group, from, msg, sink),
             PeerMsg::Drained { asker, .. } => self.group_peer_msg(asker, from, msg, sink),
+            // Counted even while fenced: it only lets files already
+            // written go on.
+            PeerMsg::Durable { marks } => {
+                for m in marks {
+                    if let Some(g) = self.groups.get_mut(&m.group) {
+                        g.on_durable(from, m.index, m.term);
+                        self.dirty.insert(m.group);
+                    }
+                }
+            }
         }
     }
 
@@ -1324,7 +1375,9 @@ impl<E: NodeEngine> Node<E> {
             ToEngine::PeerGone { node } => self.peers.remove(node, sink),
             ToEngine::Members { group, voters, .. } => self.routing.set_members(group, voters),
             ToEngine::Verified { group, object, dc } => {
-                for m in self.uploads.verified(group, &object, dc) {
+                let home = self.cfg.dc;
+                let elsewhere = self.groups.get(&group).is_some_and(|g| g.wants_copy_elsewhere(&object, home));
+                for m in self.uploads.verified(group, &object, dc, elsewhere, sink.now) {
                     self.send_helper(m, sink);
                 }
                 if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
@@ -1462,7 +1515,7 @@ impl<E: NodeEngine> Node<E> {
         info!(self.log, "fence ended by a new map");
         self.fenced = false;
         self.dirty.insert_all();
-        for m in self.uploads.resend() {
+        for m in self.uploads.resend(sink.now) {
             self.send_helper(m, sink);
         }
     }
@@ -1522,6 +1575,17 @@ impl<E: NodeEngine> Node<E> {
                 sink.admin_done(admin, Ok(()));
                 sink.fail("a group restored on another engine was dropped: restarting to close its files".into());
             }
+        }
+    }
+
+    /// Uploads and fetches the helper has not answered in time, sent
+    /// again (`Uploads::due`): refused for a full queue, failed, or with
+    /// the answer dropped, they never wait for a reconnect.
+    fn retry_helper_asks(&mut self, sink: &mut Sink<E>) {
+        let (groups, home) = (&self.groups, self.cfg.dc);
+        let again = self.uploads.due(sink.now, |g, object| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home)));
+        for m in again {
+            self.send_helper(m, sink);
         }
     }
 
@@ -1677,7 +1741,7 @@ impl<E: NodeEngine> Node<E> {
         self.reply_scratch = replies;
         for msg in std::mem::take(&mut sink.helper) {
             // Uploads and fetches are tracked; a snapshot may be held back.
-            if let Some(m) = self.uploads.outgoing(msg) {
+            if let Some(m) = self.uploads.outgoing(msg, sink.now) {
                 self.send_helper(m, sink);
             }
         }
@@ -2353,6 +2417,26 @@ mod tests {
         let mut n = node_with_peer(&mut s);
         n.received(ConnId(7), &data, &mut s);
         assert_eq!(s.peer, want);
+    }
+
+    /// A durable report names groups this node does not have: nothing
+    /// happens, the link stays up, and a syncfs with no log written since
+    /// the last one reports nothing.
+    #[test]
+    fn a_durable_report_for_groups_not_here_is_ignored() {
+        let mut s = sink();
+        let mut n = node_with_peer(&mut s);
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2) }), &mut data);
+        let marks = vec![DurableMark { group: GroupId(9), index: 4, term: 1 }];
+        frame_into(&to_bytes(&PeerMsg::Durable { marks }), &mut data);
+        n.received(ConnId(7), &data, &mut s);
+        assert!(!s.out.contains(&Output::Close { conn: ConnId(7) }), "the link stays up");
+        assert!(s.peer.is_empty() && n.dirty.is_empty());
+        n.syncfs_covers.push(DurableMark { group: GroupId(9), index: 4, term: 1 });
+        n.report_durable(&mut s);
+        n.report_durable_again(NodeId(2), &mut s);
+        assert!(s.peer.is_empty() && n.syncfs_covers.is_empty());
     }
 
     #[test]

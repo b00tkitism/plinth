@@ -733,6 +733,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(format!("helper {}: upload of {path} refused: group {} was restored", i + 1, group.0));
             return;
         }
+        // As the real helper with its queue full: refused, the engine
+        // sends it again on its timer.
+        if self.cfg.upload_refusals > 0.0 && self.rng.gen_bool(self.cfg.upload_refusals.min(1.0)) {
+            self.note(format!("helper {}: upload queue full, refusing {path} for now", i + 1));
+            return;
+        }
         let Some(bytes) = self.nodes[i].disk.read_path(path) else {
             self.note(format!("helper {}: upload of missing file {path}", i + 1));
             return;

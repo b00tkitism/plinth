@@ -73,7 +73,8 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::Resume { .. }
         | PeerMsg::Paused { .. }
         | PeerMsg::DrainQuery { .. }
-        | PeerMsg::Drained { .. } => Class::Control,
+        | PeerMsg::Drained { .. }
+        | PeerMsg::Durable { .. } => Class::Control,
     }
 }
 
@@ -630,6 +631,7 @@ mod tests {
         let unit = MoveUnit::VShard(VShardId(1));
         assert_eq!(peer_class(&PeerMsg::DrainQuery { group: GroupId(1), unit, asker: GroupId(2) }), Class::Control);
         assert_eq!(peer_class(&PeerMsg::Drained { asker: GroupId(2), unit, drained: true }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::Durable { marks: Vec::new() }), Class::Control);
         assert_eq!(peer_class(&hello()), Class::Control);
     }
 

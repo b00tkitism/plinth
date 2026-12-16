@@ -143,6 +143,9 @@ const FAILED_NOTES: usize = 30;
 /// Violations printed per failing seed.
 const SHOWN_VIOLATIONS: usize = 20;
 
+/// Share of uploads refused in runs with faults.
+const UPLOAD_REFUSALS: f64 = 0.02;
+
 /// The simulator config of `seed` under `args`.
 pub fn config(args: &Args, seed: u64) -> SimConfig {
     let base = SimConfig::default();
@@ -173,6 +176,8 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         voters: args.voters.unwrap_or(base.voters),
         feed: args.feed,
         relay: args.relay,
+        // With faults, the helper refuses some uploads as with a full queue.
+        upload_refusals: if args.no_faults { 0.0 } else { UPLOAD_REFUSALS },
         ..base
     }
 }
@@ -304,8 +309,10 @@ mod tests {
     #[test]
     fn left_out_knobs_keep_the_default_config() {
         let args = Args::try_parse_from(["plinth-sim", "--seed", "7"]).expect("parses");
-        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, ..SimConfig::default() });
+        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, upload_refusals: UPLOAD_REFUSALS, ..SimConfig::default() });
         assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
+        let args = Args::try_parse_from(["plinth-sim", "--no-faults"]).expect("parses");
+        assert_eq!(config(&args, 1).upload_refusals, 0.0, "no refusals without faults");
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
         assert!(config(&args, 1).feed);
         assert!(!config(&args, 1).relay);
