@@ -471,7 +471,7 @@ fn a_feed_reader_is_never_rewound_when_its_group_syncs_on_commit() {
 /// Periodic sync with a snapshot every 2 s: snapshots are taken inside a
 /// window that two voters then lose. A snapshot made durable before the
 /// log entries it holds would come back past the end of its log, and its
-/// leader would never serve again (plinth 1.1.1: still loading 120 s
+/// leader would never serve again (without it: still loading 120 s
 /// later). A snapshot waits for a syncfs issued after its writes, so the
 /// group serves again, and every acknowledged put is still there.
 #[test]

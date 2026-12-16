@@ -217,9 +217,7 @@ only with another such voter: with three voters, one silent follower does
 not stall anything. Two do, by design: the leader alone would hold what
 it closes. Snapshots, uploads and trims then wait (the log grows) until
 one reports; no timeout counts a silent voter, which is the lost window
-again. Engines of one cluster run one version: they upgrade all stopped
-(see "Older formats"); a 1.1 engine drops a peer link on the unknown
-frame.
+again. Engines of one cluster run one version.
 
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
@@ -488,33 +486,10 @@ points at a segment that lived only on a dead leader's disk. The helper merges
 a base and its deltas into a new base, streaming, after 60 deltas or once the
 deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`).
 
-**Older formats.** Plinth 1.2 reads what 1.1 stored, so engines upgrade in
-place (all stopped, then started on 1.2; 1.2 sends a peer frame 1.1
-does not know, so a cluster never runs both). A snapshot file's header names
-its format version: 1.1 wrote 15, whose global record has no feed switch
-(read as off) and no feed history (read as empty); 1.2 writes 16. A chain
-may mix them, and a merge keeps its newest file's version, so a global
-record is always read under the version it was written in. In the log,
-1.1's `SetGroupTune` (tag 15, no switch) is still decoded, as the switch
-off; 1.2 writes it under tag 240. A log entry's batch tag tells who
-logged it: 1.1 wrote every batch under tag 0, 1.2 writes tag 2 (a trim
-is tag 1 in both). An entry 1.1 logged turns the feed switch off before
-it applies, as 1.1 had no feed (a group with no snapshot starts with the
-switch on, a new group's default). So 1.2
-replays every entry 1.1 logged, after its newest snapshot or from the
-group's first entry, into the bytes 1.1 wrote (no feed record, the same
-trailer): a segment 1.1 closed and uploaded is written again byte for
-byte and matches S3's copy, and uploads, snapshots and trims go on. The
-mark is in the entry itself, so a member that replays or receives it
-later (a restart, a new member, a restore) applies it the same way. The
-feed starts at the leader's first `SetGroupTune` (it proposes the node
-config's settings once it serves, feed on by default); a group created on
-1.2 logs no 1.1 entry and has the feed from its first write. Same
-history, same bytes: 1.2 never writes other bytes under a closed
-segment's name, and only a file that disagrees with the history (a lost
-window's) is ever replaced. An engine's own unit and side-part
-encodings are its own to keep readable (kvtest reads its 1.1 side part,
-not its 1.1 units).
+**Formats.** Plinth reads only the formats it writes: one snapshot
+format version (16) and one encoding of each log entry and command. It
+reads nothing an earlier version stored; a cluster is started empty on
+it.
 
 ## The RAM cache
 

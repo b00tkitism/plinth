@@ -50,7 +50,6 @@ pub fn get_core_cmd(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreCmd, Decod
         CoreCmd::MOVE => MoveCmd::decode(r).map(CoreCmd::Move),
         CoreCmd::CURSOR => CursorCmd::decode(r).map(CoreCmd::Cursor),
         CoreCmd::SET_GROUP_TUNE => GroupTune::decode(r).map(CoreCmd::SetGroupTune),
-        CoreCmd::SET_GROUP_TUNE_1_1 => group_tune_1_1(r).map(CoreCmd::SetGroupTune),
         CoreCmd::REQUEUE => Requeue::decode(r).map(CoreCmd::Requeue),
         CoreCmd::FORGET_STREAMS => ForgetStreams::decode(r).map(CoreCmd::ForgetStreams),
         CoreCmd::STREAM_EPOCH => StreamEpoch::decode(r).map(CoreCmd::StreamEpoch),
@@ -165,12 +164,6 @@ impl Wire for GroupTune {
             feed: bool::decode(r)?,
         })
     }
-}
-
-/// Plinth 1.1's `GroupTune`, which had no feed switch: the switch is off,
-/// as in a group that never set it (1.1 had no feed).
-fn group_tune_1_1(r: &mut Reader<'_>) -> Result<GroupTune, DecodeError> {
-    Ok(GroupTune { dedup_window_ms: u64::decode(r)?, outbox_cap_per_dst: u32::decode(r)?, outbox_disk_cap_per_dst: u64::decode(r)?, feed: false })
 }
 
 impl Wire for Slice {
@@ -412,12 +405,9 @@ impl<I: Wire> Wire for StreamEntry<I> {
     }
 }
 
-/// Tag of `EntryData::Batch1_1`: every batch plinth 1.1 logged.
-const ENTRY_BATCH_1_1: u8 = 0;
 /// Tag of `EntryData::Trim`.
 const ENTRY_TRIM: u8 = 1;
-/// Tag of `EntryData::Batch`: a batch of this version, so a replay tells
-/// it from one 1.1 logged.
+/// Tag of `EntryData::Batch`.
 const ENTRY_BATCH: u8 = 2;
 
 impl<C: Wire> Wire for EntryData<C> {
@@ -433,16 +423,11 @@ impl<C: Wire> Wire for EntryData<C> {
                 snapshot_index.encode(out);
                 snapshot_term.encode(out);
             }
-            EntryData::Batch1_1(batch) => {
-                put_tag(out, ENTRY_BATCH_1_1);
-                batch.encode(out);
-            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
             ENTRY_BATCH => Ok(EntryData::Batch(Batch::decode(r)?)),
-            ENTRY_BATCH_1_1 => Ok(EntryData::Batch1_1(Batch::decode(r)?)),
             ENTRY_TRIM => Ok(EntryData::Trim {
                 below: LogIndex::decode(r)?,
                 snapshot_index: LogIndex::decode(r)?,
@@ -515,7 +500,7 @@ mod tests {
     #[test]
     fn the_core_owns_exactly_its_frozen_tags() {
         let owned: Vec<u8> = (0..=u8::MAX).filter(|t| CoreCmd::owns(*t)).collect();
-        assert_eq!(owned, vec![11, 12, 13, 15, 19, 20, 32, 240]);
+        assert_eq!(owned, vec![11, 12, 13, 19, 20, 32, 240]);
         let mut written: Vec<u8> = every_core_cmd()
             .iter()
             .map(|c| {
@@ -525,7 +510,7 @@ mod tests {
             })
             .collect();
         written.sort_unstable();
-        assert_eq!(written, vec![11, 12, 13, 19, 20, 32, 240], "15, plinth 1.1's SetGroupTune, is only read");
+        assert_eq!(written, owned, "every owned tag is written");
     }
 
     #[test]
@@ -553,11 +538,7 @@ mod tests {
         trim.encode(&mut out);
         assert_eq!(out[0], 1);
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(trim));
-        let old = EntryData::Batch1_1(Batch { time: LogTime(7), cmds: vec![5u32] });
-        let mut out = Vec::new();
-        old.encode(&mut out);
-        assert_eq!(out[0], 0, "1.1's tag");
-        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(old));
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[0])), Err(DecodeError::BadTag { what: "EntryData", tag: 0 }));
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[3])), Err(DecodeError::BadTag { what: "EntryData", tag: 3 }));
     }
 

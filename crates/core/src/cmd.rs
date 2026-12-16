@@ -44,9 +44,6 @@ impl CoreCmd {
     pub const CURSOR: u8 = 13;
     /// Tag of [`CoreCmd::SetGroupTune`].
     pub const SET_GROUP_TUNE: u8 = 240;
-    /// Tag of plinth 1.1's `SetGroupTune`, without the feed switch: still
-    /// decoded (its logs may hold it), as the switch off; never written.
-    pub const SET_GROUP_TUNE_1_1: u8 = 15;
     /// Tag of [`CoreCmd::Requeue`].
     pub const REQUEUE: u8 = 19;
     /// Tag of [`CoreCmd::ForgetStreams`].
@@ -56,7 +53,7 @@ impl CoreCmd {
 
     /// True if `tag` is one of the core's.
     pub const fn owns(tag: u8) -> bool {
-        matches!(tag, Self::SLICE | Self::MOVE | Self::CURSOR | Self::SET_GROUP_TUNE | Self::SET_GROUP_TUNE_1_1 | Self::REQUEUE | Self::FORGET_STREAMS | Self::STREAM_EPOCH)
+        matches!(tag, Self::SLICE | Self::MOVE | Self::CURSOR | Self::SET_GROUP_TUNE | Self::REQUEUE | Self::FORGET_STREAMS | Self::STREAM_EPOCH)
     }
 
     /// The command, borrowed (what `LogCmd::core` returns).
@@ -166,10 +163,6 @@ pub enum EntryData<C> {
         /// Term at `snapshot_index`.
         snapshot_term: u64,
     },
-    /// A batch plinth 1.1 logged (its own tag): decoded, never written.
-    /// Plinth 1.1 had no feed, so it applies with the feed switch off
-    /// (`State::logged_by_1_1`) and writes the bytes 1.1 wrote.
-    Batch1_1(Batch<C>),
 }
 
 /// Commands of one Raft entry, of an engine's command type `C`.

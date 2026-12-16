@@ -52,14 +52,8 @@ pub(crate) const REC_TOMB: u8 = 4;
 pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
-// Version 16: the group's feed switch and feed history in the global record.
+// The format version, the only one read.
 const SNAP_VERSION: u8 = 16;
-/// Version 15 (plinth 1.1), still read: its global record has no feed
-/// switch (read as off: 1.1 had no feed) and no feed history (read as
-/// empty). A merge keeps
-/// its newest file's version, so a global record is always read by the
-/// version it was written under.
-const SNAP_VERSION_1_1: u8 = 15;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -133,14 +127,10 @@ pub(crate) fn test_file(group: GroupId, since: LogIndex, index: LogIndex, record
 }
 
 fn header_record(kind: u8, group: GroupId, since: LogIndex, index: LogIndex) -> Vec<u8> {
-    header_record_of(SNAP_VERSION, kind, group, since, index)
-}
-
-fn header_record_of(version: u8, kind: u8, group: GroupId, since: LogIndex, index: LogIndex) -> Vec<u8> {
     let mut out = Vec::new();
     put_u8(&mut out, REC_HEADER);
     out.extend_from_slice(SNAP_MAGIC);
-    put_u8(&mut out, version);
+    put_u8(&mut out, SNAP_VERSION);
     put_u8(&mut out, kind);
     put_u32(&mut out, group.0);
     put_index(&mut out, since);
@@ -152,9 +142,9 @@ fn header_record_of(version: u8, kind: u8, group: GroupId, since: LogIndex, inde
 /// the group it was restored from.
 fn base_header_record(h: Header) -> Vec<u8> {
     match h.from {
-        None => header_record_of(h.version, KIND_BASE, h.group, LogIndex(0), h.index),
+        None => header_record(KIND_BASE, h.group, LogIndex(0), h.index),
         Some(from) => {
-            let mut out = header_record_of(h.version, KIND_RESTORED, h.group, LogIndex(0), h.index);
+            let mut out = header_record(KIND_RESTORED, h.group, LogIndex(0), h.index);
             put_u32(&mut out, from.0);
             out
         }
@@ -170,8 +160,6 @@ struct Header {
     /// A restored base: the group whose chain it was made from (it wrote
     /// the side part at `index`).
     from: Option<GroupId>,
-    /// The format version it was written under (its global record's).
-    version: u8,
 }
 
 /// Refuse a file that would not continue a chain covering every change:
@@ -194,14 +182,14 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
         }
     }
     let version = d.u8()?;
-    if version != SNAP_VERSION && version != SNAP_VERSION_1_1 {
+    if version != SNAP_VERSION {
         return Err(DecodeError::Version(version));
     }
     let kind = d.u8()?;
     if kind != KIND_DELTA && kind != KIND_BASE && kind != KIND_RESTORED {
         return Err(DecodeError::BadTag { what: "snapshot kind", tag: kind });
     }
-    let mut h = Header { group: GroupId(d.u32()?), since: get_index(d)?, index: get_index(d)?, from: None, version };
+    let mut h = Header { group: GroupId(d.u32()?), since: get_index(d)?, index: get_index(d)?, from: None };
     if kind == KIND_RESTORED {
         h.from = Some(GroupId(d.u32()?));
         if h.since != LogIndex(0) {
@@ -248,8 +236,6 @@ pub struct RestoreRun {
     pub side_from: Option<GroupId>,
     /// `Unit::EVICT` on: files come newest first (`restore_open`).
     newest_first: NewestFirst,
-    /// The format version of the file being read.
-    version: u8,
 }
 
 /// A restore that reads the chain newest file first (`Unit::EVICT` on): the
@@ -312,7 +298,7 @@ impl<E: ShellEngine> State<E> {
             dedup_window_ms: d.u64()?,
             outbox_cap_per_dst: d.u32()?,
             outbox_disk_cap_per_dst: d.u64()?,
-            feed: self.sh.restore.version != SNAP_VERSION_1_1 && d.bool()?,
+            feed: d.bool()?,
         };
         if !tune.valid() {
             return Err(DecodeError::Invalid("group settings"));
@@ -334,9 +320,7 @@ impl<E: ShellEngine> State<E> {
             self.sh.cursors.insert(name, c);
         }
         self.sh.units.cold.decode_dead(d)?;
-        if self.sh.restore.version != SNAP_VERSION_1_1 {
-            self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
-        }
+        self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
         Ok(())
     }
 
@@ -461,7 +445,6 @@ impl<E: ShellEngine> State<E> {
                 if h.group != self.sh.group {
                     return Err(DecodeError::Invalid("snapshot of another group"));
                 }
-                r.version = h.version;
                 // Newer file n, then this one: n.since <= index <= n.index.
                 if let Some((since, index)) = nf.newer {
                     if h.index > index {
@@ -594,7 +577,6 @@ impl<E: ShellEngine> State<E> {
                         return Err(DecodeError::Invalid("snapshot of another group"));
                     }
                     chain_check(self.sh.restore.last_end, h)?;
-                    self.sh.restore.version = h.version;
                     if h.since == LogIndex(0) && self.sh.restore.last_end.is_some() {
                         // A file holding every key replaces the files before
                         // it: it has no tombstone for a key removed in between.
@@ -786,7 +768,6 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
     let mut global = Vec::new();
     let mut index = LogIndex(0);
     let mut from = None;
-    let mut version = SNAP_VERSION;
     // The last file holding every key: the files before it are not read
     // (it has no tombstone for a key removed after them).
     let mut start = 0;
@@ -804,7 +785,6 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
         group = Some(h.group);
         index = h.index;
         from = h.from;
-        version = h.version;
         global = glob;
         let mut src = Src { index: h.index, seen: 0, last: None, head: None };
         advance(r, &mut src)?;
@@ -815,7 +795,7 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
     }
     let group = group.ok_or_else(|| invalid("no snapshot"))?;
     // The side part at `index` is the last file's writer's.
-    each(Walk::Head(Header { group, since: LogIndex(0), index, from, version }, &global))?;
+    each(Walk::Head(Header { group, since: LogIndex(0), index, from }, &global))?;
     // The smallest next key; the newest file holding it wins.
     while let Some(key) = srcs.iter().filter_map(|s| s.head.as_ref().map(|(k, _)| *k)).min() {
         let winner = srcs.iter().rposition(|s| s.head.as_ref().is_some_and(|(k, _)| *k == key));
@@ -854,7 +834,7 @@ pub(crate) fn regroup_file(base: &mut dyn Read, to: GroupId, out: &mut dyn Write
     }
     let from = h.from.unwrap_or(h.group);
     let mut buf = Vec::new();
-    put_record(&mut buf, &base_header_record(Header { group: to, since: LogIndex(0), index: h.index, from: Some(from), version: h.version }));
+    put_record(&mut buf, &base_header_record(Header { group: to, since: LogIndex(0), index: h.index, from: Some(from) }));
     put_record(&mut buf, &global);
     out.write_all(&buf)?;
     let mut src = Src { index: h.index, seen: 0, last: None, head: None };
@@ -896,7 +876,7 @@ mod tests {
     use super::*;
 
     fn header(since: u64, index: u64) -> Header {
-        Header { group: GroupId(1), since: LogIndex(since), index: LogIndex(index), from: None, version: SNAP_VERSION }
+        Header { group: GroupId(1), since: LogIndex(since), index: LogIndex(index), from: None }
     }
 
     #[test]

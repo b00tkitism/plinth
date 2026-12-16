@@ -1566,7 +1566,7 @@ fn log_reply<C: LogCmd + Wire>(from: LogIndex, entries: Vec<Entry>) -> CoreAnswe
         if e.get_entry_type() != EntryType::EntryNormal || e.data.is_empty() {
             continue;
         }
-        if let Ok(EntryData::Batch(mut b) | EntryData::Batch1_1(mut b)) = from_bytes::<EntryData<C>>(&e.data) {
+        if let Ok(EntryData::Batch(mut b)) = from_bytes::<EntryData<C>>(&e.data) {
             // Commands the change stream hides (side data)
             // leave; the batch stays, so a consumer still sees every index.
             b.cmds.retain(|c| c.in_change_stream());

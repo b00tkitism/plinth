@@ -1148,7 +1148,6 @@ fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
 /// The applied-change feed of a lone voter's group, and of a restored one.
 mod feed_info;
 mod feed_reads;
-mod upgrade;
 
 /// Closed warm segments of group `g` on node `i`'s disk, by first index.
 fn local_segments(c: &Lone, i: usize, g: GroupId) -> Vec<u64> {

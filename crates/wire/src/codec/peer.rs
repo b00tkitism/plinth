@@ -17,8 +17,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 put_bytes(out, msg);
             }
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped } => {
-                // A frame with skipped sequences has its own tag; the rest
-                // keep plinth 1.1's.
+                // A frame with skipped sequences has its own tag.
                 put_tag(out, if skipped.is_empty() { 2 } else { 9 });
                 stream.encode(out);
                 acked.encode(out);

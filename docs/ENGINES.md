@@ -29,8 +29,7 @@ reads) and commands (`Slice`, moves, cursors, `SetGroupTune`, `Requeue`,
 commands itself; the engine only sees its own. The engine's own requests
 and commands must not use the core's tags: requests 13, 26, 27 and 240
 (`CoreRequest::READ_LOG` and the constants next to it), commands 11, 12, 13,
-15, 19, 20, 32 and 240 (`CoreCmd::SLICE` and the constants next to it; 15
-is plinth 1.1's `SetGroupTune`, still read). A core
+19, 20, 32 and 240 (`CoreCmd::SLICE` and the constants next to it). A core
 tag is decoded as the core's.
 
 ## The write path

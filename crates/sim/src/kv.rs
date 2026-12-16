@@ -463,7 +463,7 @@ mod tests {
     /// mode does lose its last sync window (seeds 6 and 45, found in a
     /// 300-seed sweep once group ids held their DC, which changed DC 2's
     /// ids and so its groups' election seeds: 48 such seeds, none
-    /// unallowed; 55 on plinth 1.1, with other seeds), and the run passes
+    /// unallowed), and the run passes
     /// only through the lone-voter rule. The same seeds with sync on commit
     /// lose nothing.
     #[test]
