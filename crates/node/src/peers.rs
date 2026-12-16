@@ -45,6 +45,9 @@ use std::collections::VecDeque;
 /// control frames.
 pub(crate) const PEER_PENDING_MAX: usize = 8 << 20;
 const BACKOFF_MIN_MS: u64 = 50;
+/// A link to a node of another DC with nothing sent for this long is
+/// closed (`close_idle`); the next send opens it again.
+pub(crate) const LEARNED_IDLE_MS: u64 = 60_000;
 const BACKOFF_MAX_MS: u64 = 5_000;
 
 /// The class of a Raft message. Appends (empty ones too) and snapshots are
@@ -124,6 +127,11 @@ struct Link {
     bulk: Pending,
     backoff_ms: u64,
     retry_at: Mono,
+    /// A node of another DC (`Peers::learn_addr`): its queues count
+    /// against `learned_queue_max` and it closes when idle.
+    learned: bool,
+    /// When a frame was last sent or queued on it.
+    used_at: Mono,
 }
 
 impl Link {
@@ -135,7 +143,13 @@ impl Link {
             bulk: Pending::default(),
             backoff_ms: BACKOFF_MIN_MS,
             retry_at: Mono(0),
+            learned: false,
+            used_at: Mono(0),
         }
+    }
+
+    fn queued(&self) -> usize {
+        self.control.bytes + self.bulk.bytes
     }
 
     fn pending(&mut self, class: Class) -> &mut Pending {
@@ -176,11 +190,16 @@ pub(crate) struct Peers {
     /// link is dropped.
     learned: VecDeque<NodeId>,
     learned_max: usize,
+    /// Bytes queued on links to nodes of other DCs while they are down,
+    /// and the most allowed in all (their share of `memory_mib`).
+    learned_queued: usize,
+    learned_queue_max: usize,
 }
 
 impl Peers {
-    /// No links yet. `learned_max`: most links to nodes of other DCs.
-    pub fn new(me: NodeId, my_addr: String, learned_max: usize) -> Self {
+    /// No links yet. `learned_max`: most links to nodes of other DCs;
+    /// `learned_queue_max`: most bytes queued on them in all while down.
+    pub fn new(me: NodeId, my_addr: String, learned_max: usize, learned_queue_max: usize) -> Self {
         Self {
             me,
             my_addr,
@@ -189,6 +208,8 @@ impl Peers {
             by_token: FastMap::default(),
             learned: VecDeque::new(),
             learned_max: learned_max.max(1),
+            learned_queued: 0,
+            learned_queue_max,
         }
     }
 
@@ -200,6 +221,9 @@ impl Peers {
             return;
         }
         self.set_addr(node, addr.to_string(), sink);
+        if let Some(link) = self.links.get_mut(&node) {
+            link.learned = true;
+        }
         self.learned.push_back(node);
         while self.learned.len() > self.learned_max {
             if let Some(old) = self.learned.pop_front() {
@@ -211,6 +235,18 @@ impl Peers {
     /// Links to nodes of other DCs held now.
     pub fn learned_links(&self) -> usize {
         self.learned.len()
+    }
+
+    /// Bytes of the link table (each link, its address, the learned
+    /// order), for the RAM report; queued frames are `pending_bytes`.
+    /// Walks the links: for the periodic report only.
+    pub fn table_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let addrs: usize = self.links.values().map(|l| l.addr.as_ref().map_or(0, String::capacity)).sum();
+        self.links.capacity() * (size_of::<(NodeId, Link)>() + 1)
+            + addrs
+            + self.learned.capacity() * size_of::<NodeId>()
+            + (self.by_conn.capacity() + self.by_token.capacity()) * (size_of::<(u64, NodeId)>() + 1)
     }
 
     /// Record a peer's address. A changed address takes effect on the next
@@ -237,6 +273,9 @@ impl Peers {
     /// later send to it queues on a new link with no address.
     pub fn remove(&mut self, node: NodeId, sink: &mut IoSink) {
         let Some(link) = self.links.remove(&node) else { return };
+        if link.learned {
+            self.learned_queued -= link.queued();
+        }
         match link.state {
             State::Up(conn) => {
                 self.by_conn.remove(&conn);
@@ -271,19 +310,45 @@ impl Peers {
     /// the link's queue of that class.
     fn send_encoded(&mut self, node: NodeId, class: Class, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
         let link = self.links.entry(node).or_insert_with(Link::new);
+        link.used_at = sink.now;
         if let State::Up(conn) = link.state {
             let mut ok = false;
             sink.send_class_with(conn, class, |out| ok = encode(out));
             return ok;
         }
         let mut frame = Vec::new();
-        if !encode(&mut frame) || !link.pending(class).push(frame) {
+        if !encode(&mut frame) {
             return false;
+        }
+        let len = frame.len();
+        // A link of another DC queues only within the share left for all
+        // of them; a frame refused still opens the link (later frames go
+        // straight out, and the stream sends the refused one again).
+        let room = !link.learned || self.learned_queued + len <= self.learned_queue_max;
+        let queued = room && link.pending(class).push(frame);
+        if queued && link.learned {
+            self.learned_queued += len;
         }
         if link.state == State::Idle && sink.now >= link.retry_at {
             self.connect(node, sink);
         }
-        true
+        queued
+    }
+
+    /// Close every link to a node of another DC that nothing was sent on
+    /// for `LEARNED_IDLE_MS`; its address stays, and the next send opens
+    /// it again. Called once a second; O(links to other DCs).
+    pub fn close_idle(&mut self, sink: &mut IoSink) {
+        for node in &self.learned {
+            let Some(link) = self.links.get_mut(node) else { continue };
+            if let State::Up(conn) = link.state {
+                if sink.now.since(link.used_at) >= LEARNED_IDLE_MS * 1_000_000 {
+                    link.state = State::Idle;
+                    self.by_conn.remove(&conn);
+                    sink.close(conn);
+                }
+            }
+        }
     }
 
     fn connect(&mut self, node: NodeId, sink: &mut IoSink) {
@@ -314,6 +379,9 @@ impl Peers {
         let link = self.links.get_mut(&node)?;
         link.state = State::Up(conn);
         link.backoff_ms = BACKOFF_MIN_MS;
+        if link.learned {
+            self.learned_queued -= link.queued();
+        }
         link.control.flush(conn, Class::Control, sink);
         link.bulk.flush(conn, Class::Bulk, sink);
         Some(node)
@@ -422,7 +490,7 @@ mod tests {
 
     #[test]
     fn queues_until_connected_then_flushes_after_hello() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         assert!(s.out.is_empty(), "no connect without traffic");
@@ -442,7 +510,7 @@ mod tests {
     /// and at the cap the oldest learned link goes with its queue.
     #[test]
     fn learned_addresses_never_override_and_are_capped() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 2);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 2, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         p.set_addr(NodeId(2), "own:2".into(), &mut s);
         p.learn_addr(NodeId(2), "far:2", &mut s);
@@ -463,10 +531,69 @@ mod tests {
         assert!(data.windows(4).any(|w| w == b"me:1"), "the hello carries my address");
     }
 
+    /// Links to nodes of other DCs queue, while down, only within one
+    /// share for all of them (a frame past it is dropped but still opens
+    /// the link); a flush or a dropped link gives its bytes back. A learned
+    /// link with nothing sent for `LEARNED_IDLE_MS` closes and keeps its
+    /// address: the next send opens it again. A link of this DC never
+    /// closes for idleness.
+    #[test]
+    fn learned_links_share_one_queue_cap_and_close_when_idle() {
+        let ack = |n: usize| PeerMsg::Raft { group: GroupId(1), msg: vec![0; n] };
+        let frame_len = |n: usize| {
+            let mut out = Vec::new();
+            frame_value(&ack(n), &mut out);
+            out.len()
+        };
+        let cap = 2 * frame_len(100);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 4, cap);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "own:2".into(), &mut s);
+        for n in [3, 4] {
+            p.learn_addr(NodeId(n), &format!("far:{n}"), &mut s);
+        }
+        assert!(p.send(NodeId(3), &ack(100), &mut s));
+        let t3 = connect_token(&s.out);
+        s.out.clear();
+        assert!(p.send(NodeId(4), &ack(100), &mut s));
+        let t4 = connect_token(&s.out);
+        assert!(!p.send(NodeId(3), &ack(100), &mut s), "the share is used up across both links");
+        s.out.clear();
+        assert!(p.send(NodeId(2), &ack(100), &mut s), "this DC's links are not in the share");
+        let t2 = connect_token(&s.out);
+        assert_eq!(p.learned_queued, cap);
+        // A refused frame still opens its link: node 3's connect failed,
+        // and once its backoff passed a refused send connects again.
+        p.on_connect_failed(t3.seq, Mono(0));
+        let mut s = IoSink::new(Mono(1_000_000_000), 0, 0);
+        assert!(!p.send(NodeId(3), &ack(100), &mut s));
+        assert!(s.out.iter().any(|o| matches!(o, Output::Connect { .. })), "refused, but connecting");
+        // Node 4's link comes up: its bytes come back.
+        p.on_connected(t4.seq, ConnId(7), &mut s);
+        assert_eq!(p.learned_queued, frame_len(100), "node 4's queue went out");
+        p.on_connected(t2.seq, ConnId(8), &mut s);
+        p.remove(NodeId(3), &mut s);
+        assert_eq!(p.learned_queued, 0, "a dropped link gives its bytes back");
+
+        // Idle close: only after `LEARNED_IDLE_MS` without a send.
+        let idle = LEARNED_IDLE_MS * 1_000_000;
+        let mut s = IoSink::new(Mono(idle - 1), 0, 0);
+        p.close_idle(&mut s);
+        assert!(s.out.is_empty() && p.is_up(NodeId(4)));
+        let mut s = IoSink::new(Mono(idle), 0, 0);
+        p.close_idle(&mut s);
+        assert_eq!(s.out, vec![Output::Close { conn: ConnId(7) }], "this DC's link 8 stays");
+        assert!(!p.is_up(NodeId(4)) && p.has_addr(NodeId(4)), "closed, address kept");
+        assert_eq!(p.on_closed(ConnId(7), Mono(idle)), None, "its close is not a failure");
+        s.out.clear();
+        assert!(p.send(NodeId(4), &hello(), &mut s));
+        assert!(s.out.iter().any(|o| matches!(o, Output::Connect { .. })), "the next send opens it again");
+    }
+
     #[test]
     fn a_gone_peer_is_dropped_with_its_queue() {
         // No link, queue or reconnect is kept for a removed peer.
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         // Up: closed and dropped.
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
@@ -502,7 +629,7 @@ mod tests {
         use plinth_wire::{from_bytes, FrameReader};
         use prost::Message as _;
         const SK: StreamKey = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
@@ -524,7 +651,7 @@ mod tests {
 
     #[test]
     fn backoff_after_failure() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
@@ -540,7 +667,7 @@ mod tests {
 
     #[test]
     fn closed_link_reconnects_on_traffic() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
@@ -553,7 +680,7 @@ mod tests {
 
     #[test]
     fn pending_is_bounded() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         let big = PeerMsg::Raft { group: GroupId(1), msg: vec![0; PEER_PENDING_MAX / 2] };
         assert!(p.send(NodeId(2), &big, &mut s));
@@ -563,7 +690,7 @@ mod tests {
     /// Nodes in the order `tick` connects them, after links to `nodes`
     /// (added in this order) failed their first connect.
     fn reconnect_order(nodes: &[u64]) -> Vec<String> {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         for &n in nodes {
             p.set_addr(NodeId(n), format!("n{}:1", n), &mut s);
@@ -602,7 +729,7 @@ mod tests {
 
     #[test]
     fn stale_connect_is_closed() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
@@ -711,7 +838,7 @@ mod tests {
     /// bytes it has not handed to the kernel).
     #[test]
     fn each_class_keeps_its_order_on_one_connection() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         up(&mut p);
         let mut s = IoSink::new(Mono(0), 0, 20);
         let (a1, a2, hb) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgHeartbeat, 0));
@@ -732,7 +859,7 @@ mod tests {
     /// first, each class in its order.
     #[test]
     fn reconnect_sends_queued_control_frames_first() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         up(&mut p);
         assert_eq!(p.on_closed(ConnId(5), Mono(0)), Some(NodeId(2)));
         let mut s = IoSink::new(Mono(0), 0, 20);
@@ -763,7 +890,7 @@ mod tests {
     /// control frames still queue, and go out first on connect.
     #[test]
     fn full_bulk_queue_leaves_room_for_control() {
-        let mut p = Peers::new(NodeId(1), "me:1".into(), 8);
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX);
         let mut s = IoSink::new(Mono(0), 0, 0);
         let big = PeerMsg::Raft { group: GroupId(1), msg: vec![0; PEER_PENDING_MAX / 2] };
         assert!(p.send(NodeId(2), &big, &mut s));

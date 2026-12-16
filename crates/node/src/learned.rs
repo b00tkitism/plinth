@@ -51,17 +51,20 @@ pub(crate) enum LocateNow {
 /// Table sizes for a `memory_mib` budget: per MiB, 64 vshard owners, 16
 /// group leaders and 4 DCs. With 1 GB that is 65,536 owners, 16,384
 /// leaders and 4,096 DCs, about 5 MB in all (under 1 % of the budget).
+/// Links to nodes of other DCs (one per DC) queue at most 8 KiB per MiB
+/// while down, all of them together: 8 MiB with 1 GB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Caps {
     pub owners: usize,
     pub leaders: usize,
     pub dcs: usize,
+    pub link_queue_bytes: usize,
 }
 
 impl Caps {
     pub fn of(memory_mib: u64) -> Self {
         let mib = usize::try_from(memory_mib).unwrap_or(usize::MAX).max(1);
-        Caps { owners: mib.saturating_mul(64), leaders: mib.saturating_mul(16), dcs: mib.saturating_mul(4) }
+        Caps { owners: mib.saturating_mul(64), leaders: mib.saturating_mul(16), dcs: mib.saturating_mul(4), link_queue_bytes: mib.saturating_mul(8 << 10) }
     }
 }
 
@@ -322,8 +325,8 @@ mod tests {
 
     #[test]
     fn caps_scale_with_the_budget() {
-        assert_eq!(Caps::of(1024), Caps { owners: 65_536, leaders: 16_384, dcs: 4_096 });
-        assert_eq!(Caps::of(0), Caps { owners: 64, leaders: 16, dcs: 4 }, "never empty");
+        assert_eq!(Caps::of(1024), Caps { owners: 65_536, leaders: 16_384, dcs: 4_096, link_queue_bytes: 8 << 20 });
+        assert_eq!(Caps::of(0), Caps { owners: 64, leaders: 16, dcs: 4, link_queue_bytes: 8 << 10 }, "never empty");
     }
 
     #[test]
@@ -366,7 +369,7 @@ mod tests {
 
     #[test]
     fn an_evicted_owner_is_a_miss_again() {
-        let mut l = Learned::new(Caps { owners: 2, leaders: 1, dcs: 1 });
+        let mut l = Learned::new(Caps { owners: 2, leaders: 1, dcs: 1, link_queue_bytes: 0 });
         l.learn(DcId(2), &[owner(1, 5, 1), owner(2, 5, 1), owner(3, 6, 1)]);
         assert_eq!(l.counts().0, 2);
         assert_eq!(l.owner(DcId(2), VShardId(1)), None, "the first went");

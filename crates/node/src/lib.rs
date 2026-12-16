@@ -284,7 +284,7 @@ impl<E: NodeEngine> Node<E> {
             start_error,
             seq: 0,
             conns: Conns::new(),
-            peers: Peers::new(me, peer_addr, caps.dcs),
+            peers: Peers::new(me, peer_addr, caps.dcs, caps.link_queue_bytes),
             routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
             gate,
@@ -421,6 +421,7 @@ impl<E: NodeEngine> Node<E> {
         r.add("conn partial frames", self.conns.partial_bytes());
         r.add("push queues", self.subs.ram_bytes());
         r.add("peer queues while down", self.peers.pending_bytes());
+        r.add("peer links", self.peers.table_bytes());
         r.add("learned other DCs (groups, leaders, front doors)", self.routing.learned.ram_bytes());
         r.add("replies of this call (est.)", self.conns.reply_room() * size_of::<(u64, E::Reply)>());
         r.add("helper queue (est.)", self.helper_pending.len() * size_of::<FromEngine>());
@@ -438,10 +439,12 @@ impl<E: NodeEngine> Node<E> {
 
     /// For memory tests: what this process holds of other DCs: learned
     /// (vshard owners, group leaders, DCs with front doors), links to
-    /// their nodes, and the bytes the RAM report counts for the tables.
+    /// their nodes, and the bytes the RAM report counts for the tables,
+    /// the links and their queues.
     pub fn debug_learned(&self) -> (usize, usize, usize, usize, usize) {
         let (owners, leaders, dcs) = self.routing.learned.counts();
-        (owners, leaders, dcs, self.peers.learned_links(), self.routing.learned.ram_bytes())
+        let bytes = self.routing.learned.ram_bytes() + self.peers.table_bytes() + self.peers.pending_bytes();
+        (owners, leaders, dcs, self.peers.learned_links(), bytes)
     }
 
     /// For simulation checkers: (group, vshard) pairs this node currently
@@ -934,6 +937,7 @@ impl<E: NodeEngine> Node<E> {
         let second = sink.now >= self.next_status;
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
+            self.peers.close_idle(sink);
             let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
             let budget = usize::try_from(self.cfg.memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
             let caches = E::cache_bytes(&self.cache).saturating_add(self.disk.index.bytes());
@@ -2453,6 +2457,45 @@ mod tests {
         frame_into(&to_bytes(&PeerMsg::Raft { group: GroupId(1), msg: vec![] }), &mut data);
         let out = run(&mut n, Input::Received { conn: ConnId(7), data });
         assert!(out.contains(&Output::Close { conn: ConnId(7) }));
+    }
+
+    /// One process talking to 10, 1,000 and 10,000 other DCs on a 1 GiB
+    /// budget (docs/SCALE.md, "Memory"): per DC four front doors, 16
+    /// vshard owners, 4 group leaders and a frame queued to each door while
+    /// its link is down. The tables stay within their caps and everything
+    /// held of other DCs (tables, links and their queues, as the RAM
+    /// report counts them) within 2 % of the budget.
+    #[test]
+    fn memory_held_of_other_dcs_stays_within_two_percent_of_the_budget() {
+        use plinth_core::peer::Owner;
+        let budget = 1usize << 30;
+        let caps = learned::Caps::of(1024);
+        for dcs in [10u64, 1_000, 10_000] {
+            let mut n = Node::new(EngineConfig { memory_mib: 1024, ..config(1) }, 1);
+            let mut s = sink();
+            let ask = PeerMsg::Locate { asker: GroupId::in_dc(DcId(1), 1).unwrap(), vshards: (0..16).map(VShardId).collect() };
+            for d in 2..dcs + 2 {
+                let dc = DcId(u16::try_from(d).unwrap());
+                let doors: Vec<(NodeId, String)> = (0..4).map(|i| (NodeId(d * 8 + i), format!("10.{}.{}.{i}:7000", d >> 8, d & 255))).collect();
+                n.control(ToEngine::Dc { dc, doors: doors.clone() }, &mut s);
+                let owners: Vec<Owner> = (0..16).map(|v| Owner { vshard: VShardId(v), group: GroupId::in_dc(dc, 1 + u64::from(v) / 4).unwrap(), epoch: MapEpoch(1) }).collect();
+                n.routing.learned.learn(dc, &owners);
+                for g in 1..=4 {
+                    n.routing.learned.set_leader(GroupId::in_dc(dc, g).unwrap(), doors[0].0);
+                }
+                for (node, _) in &doors {
+                    n.peers.send(*node, &ask, &mut s);
+                }
+                s.out.clear();
+            }
+            let (owners, leaders, held_dcs, links, bytes) = n.debug_learned();
+            assert!(owners <= caps.owners && leaders <= caps.leaders && held_dcs <= caps.dcs && links <= caps.dcs, "{dcs} DCs: {owners} {leaders} {held_dcs} {links}");
+            assert!(bytes * 50 <= budget, "{dcs} DCs: {bytes} bytes held of other DCs");
+            assert!(n.peers.pending_bytes() <= caps.link_queue_bytes, "{dcs} DCs: queues {}", n.peers.pending_bytes());
+            if dcs == 10 {
+                assert_eq!((owners, leaders, held_dcs, links), (160, 40, 10, 40), "nothing dropped under the caps");
+            }
+        }
     }
 
     /// A front door (docs/SCALE.md): `Locate` is answered from this DC's
