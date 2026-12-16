@@ -338,6 +338,11 @@ pub struct Tune {
     /// closed; its address stays, and the next send opens it again
     /// (docs/SCALE.md, "Links"). Simulated worlds set it short.
     pub learned_idle_ms: u64,
+    /// Most entries of each table of what this process learned about other
+    /// DCs (vshard owners, group leaders, DCs; links follow the DCs), below
+    /// what `memory_mib` gives; 0 (the default) = by `memory_mib` only.
+    /// Simulated worlds set it tiny, so evicted entries are exercised.
+    pub learned_cap: u64,
 }
 
 impl Default for Tune {
@@ -383,6 +388,7 @@ impl Default for Tune {
             gc_grace_ms: 10 * 60_000,
             warm_hold_ms: 10 * 60_000,
             learned_idle_ms: 60_000,
+            learned_cap: 0,
         }
     }
 }

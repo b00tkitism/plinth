@@ -239,6 +239,13 @@ pub struct SimConfig {
     /// Share of engine uploads the fake helper refuses as its queue were
     /// full (the engine sends them again).
     pub upload_refusals: f64,
+    /// With faults: a DC's first front door (its first node, which every
+    /// other DC asks first) crashes now and then, on top of the random
+    /// faults.
+    pub door_faults: bool,
+    /// With faults: global discovery goes down now and then for a few
+    /// seconds (`discovery_down`): DCs already known keep working.
+    pub discovery_outages: bool,
 }
 
 impl Default for SimConfig {
@@ -293,6 +300,8 @@ impl Default for SimConfig {
             feed: false,
             relay: false,
             upload_refusals: 0.0,
+            door_faults: false,
+            discovery_outages: false,
         }
     }
 }
@@ -382,6 +391,11 @@ pub(crate) enum Event {
     Fault,
     /// Undo a fault.
     Heal(Heal),
+    /// The next door fault or discovery outage (`SimConfig::door_faults`,
+    /// `discovery_outages`).
+    ScaleFault,
+    /// Global discovery comes back.
+    DiscoveryUp,
     /// Sample active vshards.
     Sample,
     /// Drive admin steps (bootstrap, moves).
@@ -795,6 +809,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if self.cfg.faults {
             self.faults_on = true;
             self.schedule(3_000 * MS, Event::Fault);
+            if self.cfg.door_faults || self.cfg.discovery_outages {
+                self.schedule(3_500 * MS, Event::ScaleFault);
+            }
         }
         self.schedule((2_000 + self.cfg.duration_ms) * MS, Event::EndFaults);
         let mut events = 0u64;
@@ -903,6 +920,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::OpTimeout { op, attempt } => self.op_timeout(op, attempt),
             Event::Fault => self.inject_fault(),
             Event::Heal(h) => self.heal(h),
+            Event::ScaleFault => self.scale_fault(),
+            Event::DiscoveryUp => {
+                self.discovery_down = false;
+                self.note("discovery is back".to_string());
+            }
             Event::Sample => self.sample(),
             Event::AdminTick => self.admin_tick(),
             Event::EndFaults => self.end_faults(),
@@ -1449,9 +1471,37 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
+    /// A door fault or a discovery outage, whichever are on, then the next
+    /// in 1 to 4 s. A door fault crashes the first node of a DC (every
+    /// other DC tries it first) within `max_out`; it restarts as any crash.
+    fn scale_fault(&mut self) {
+        if !self.faults_on {
+            return;
+        }
+        let per_dc = self.cfg.nodes.max(1);
+        if self.cfg.door_faults && self.rng.gen_bool(0.5) {
+            let door = self.rng.gen_range(0..usize::from(self.cfg.dcs.max(1))) * per_dc;
+            let out = self.out_nodes();
+            if !out.contains(&door) && out.len() < self.cfg.max_out {
+                self.note(format!("front door node {} of DC {} fails", door + 1, self.node_dc(door).0));
+                let power = self.rng.gen_bool(0.5);
+                self.crash(door, power);
+            }
+        }
+        if self.cfg.discovery_outages && !self.discovery_down && self.rng.gen_bool(0.5) {
+            self.discovery_down = true;
+            self.note("discovery goes down".to_string());
+            let d = self.rng.gen_range(1_000..6_000) * MS;
+            self.schedule_in(d, Event::DiscoveryUp);
+        }
+        let next = self.rng.gen_range(1_000..4_000) * MS;
+        self.schedule_in(next, Event::ScaleFault);
+    }
+
     fn end_faults(&mut self) {
         self.note("faults stop".to_string());
         self.faults_on = false;
+        self.discovery_down = false;
         self.closed = true;
         self.cuts.clear();
         self.cut_off.clear();

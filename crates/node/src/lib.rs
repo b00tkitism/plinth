@@ -277,7 +277,7 @@ impl<E: NodeEngine> Node<E> {
         let cache_bytes = usize::try_from(config.tune.cache_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
         let cache = E::cache_new(cache_bytes, &config.tune);
         let gate = WriteGate::new(config.tune.admission_target_ms, config.tune.admission_interval_ms);
-        let (caps, peer_addr) = (learned::Caps::of(config.memory_mib), config.peer_addr.clone());
+        let (caps, peer_addr) = (learned::Caps::of(config.memory_mib).at_most(config.tune.learned_cap), config.peer_addr.clone());
         Self {
             cfg: config,
             seed,

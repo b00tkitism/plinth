@@ -66,6 +66,16 @@ impl Caps {
         let mib = usize::try_from(memory_mib).unwrap_or(usize::MAX).max(1);
         Caps { owners: mib.saturating_mul(64), leaders: mib.saturating_mul(16), dcs: mib.saturating_mul(4), link_queue_bytes: mib.saturating_mul(8 << 10) }
     }
+
+    /// These caps with every table at most `cap` entries
+    /// (`Tune::learned_cap`; 0 changes nothing).
+    pub fn at_most(self, cap: u64) -> Self {
+        let Ok(cap) = usize::try_from(cap) else { return self };
+        if cap == 0 {
+            return self;
+        }
+        Caps { owners: self.owners.min(cap), leaders: self.leaders.min(cap), dcs: self.dcs.min(cap), ..self }
+    }
 }
 
 /// A capped map with second-chance eviction. Entries are never removed,
@@ -330,6 +340,9 @@ mod tests {
     fn caps_scale_with_the_budget() {
         assert_eq!(Caps::of(1024), Caps { owners: 65_536, leaders: 16_384, dcs: 4_096, link_queue_bytes: 8 << 20 });
         assert_eq!(Caps::of(0), Caps { owners: 64, leaders: 16, dcs: 4, link_queue_bytes: 8 << 10 }, "never empty");
+        assert_eq!(Caps::of(1024).at_most(0), Caps::of(1024), "0: by the budget");
+        assert_eq!(Caps::of(1024).at_most(8), Caps { owners: 8, leaders: 8, dcs: 8, link_queue_bytes: 8 << 20 });
+        assert_eq!(Caps::of(0).at_most(10), Caps { owners: 10, leaders: 10, dcs: 4, link_queue_bytes: 8 << 10 }, "only ever lower");
     }
 
     #[test]

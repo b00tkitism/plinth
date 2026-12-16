@@ -167,3 +167,30 @@ fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
     let violations = check_kv(&s.w.history);
     assert!(violations.is_empty(), "{violations:?}");
 }
+
+/// Multi-DC faults of `plinth-sim --door-faults --discovery-outages
+/// --learned-cap`: each DC's first front door fails now and then, global
+/// discovery goes down now and then (known DCs keep working), and every
+/// table learned about other DCs holds 3 entries, so entries are evicted
+/// all the time. Exactly-once holds through it, with the usual crashes,
+/// cuts and leader changes: three DCs, both voter counts.
+#[test]
+fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
+    for (seed, voters) in [(1, Voters::THREE), (2, Voters::ONE), (3, Voters::THREE)] {
+        let cfg = SimConfig {
+            seed,
+            dcs: 3,
+            voters,
+            door_faults: true,
+            discovery_outages: true,
+            tune: Tune { learned_cap: 3, ..SimConfig::default().tune },
+            ..SimConfig::default()
+        };
+        let r = crate::kv::run(cfg);
+        assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+        let saw = |what: &str| r.history.notes.iter().any(|n| n.contains(what));
+        assert!(saw("front door node") && saw("discovery goes down") && saw("discovery is back"), "seed {seed}: faults not injected");
+        let transfers = r.history.ops.iter().filter(|o| matches!(o.request, KvRequest::Transfer { to: KeyAt { dc, .. }, .. } if dc != DcId(1)) && matches!(o.reply, Some(KvReply::Done { .. }))).count();
+        assert!(transfers > 0, "seed {seed}: no transfer to another DC went through");
+    }
+}

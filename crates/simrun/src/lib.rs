@@ -14,7 +14,7 @@ use std::io::Write;
 
 use clap::Parser;
 use plinth_kvtest::{KvReply, KvRequest};
-use plinth_core::config::Voters;
+use plinth_core::config::{Tune, Voters};
 use plinth_sim::crash::{CrashAt, Point};
 use plinth_sim::kv::{KvFinal, KvRecord};
 use plinth_sim::{RunResult, SimConfig};
@@ -106,6 +106,16 @@ pub struct Args {
     /// faults; default 0.02). 0 runs as the library's own seed tests.
     #[arg(long)]
     pub upload_refusals: Option<f64>,
+    /// With faults: a DC's first front door crashes now and then.
+    #[arg(long)]
+    pub door_faults: bool,
+    /// With faults: global discovery goes down now and then.
+    #[arg(long)]
+    pub discovery_outages: bool,
+    /// Most entries of each table learned about other DCs
+    /// (`Tune::learned_cap`): small values evict all the time.
+    #[arg(long)]
+    pub learned_cap: Option<u64>,
 }
 
 /// `--sync` values.
@@ -180,6 +190,9 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         voters: args.voters.unwrap_or(base.voters),
         feed: args.feed,
         relay: args.relay,
+        door_faults: args.door_faults,
+        discovery_outages: args.discovery_outages,
+        tune: Tune { learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap), ..base.tune.clone() },
         // With faults, the helper refuses some uploads as with a full queue.
         upload_refusals: if args.no_faults { 0.0 } else { args.upload_refusals.unwrap_or(UPLOAD_REFUSALS) },
         ..base
@@ -319,6 +332,10 @@ mod tests {
         assert_eq!(config(&args, 1).upload_refusals, 0.0, "no refusals without faults");
         let args = Args::try_parse_from(["plinth-sim", "--upload-refusals", "0"]).expect("parses");
         assert_eq!(config(&args, 1).upload_refusals, 0.0, "as the library's seed tests");
+        let args = Args::try_parse_from(["plinth-sim", "--door-faults", "--discovery-outages", "--learned-cap", "3"]).expect("parses");
+        let cfg = config(&args, 1);
+        assert!(cfg.door_faults && cfg.discovery_outages);
+        assert_eq!(cfg.tune, Tune { learned_cap: 3, ..SimConfig::default().tune });
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
         assert!(config(&args, 1).feed);
         assert!(!config(&args, 1).relay);
