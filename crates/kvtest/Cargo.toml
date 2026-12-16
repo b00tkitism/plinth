@@ -15,3 +15,4 @@ plinth-state.workspace = true
 [dev-dependencies]
 # State internals its tests read (`State::outbox_from`).
 plinth-state = { workspace = true, features = ["testkit"] }
+crc32c.workspace = true

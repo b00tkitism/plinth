@@ -2052,6 +2052,7 @@ dependencies = [
 name = "plinth-kvtest"
 version = "1.2.0"
 dependencies = [
+ "crc32c",
  "plinth-core",
  "plinth-state",
  "plinth-wire",

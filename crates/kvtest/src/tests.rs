@@ -23,7 +23,12 @@ struct H {
 impl H {
     /// Group `G` serving every vshard of keys 1..=8.
     fn new() -> Self {
-        let mut h = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+        Self::of(G, DC)
+    }
+
+    /// Group `group` of `dc` serving every vshard of keys 1..=8.
+    fn of(group: GroupId, dc: DcId) -> Self {
+        let mut h = H { s: State::new(group, dc, &Tune::default()), index: 0 };
         let mut vs: Vec<VShardId> = (1..=8).map(|i| key(i).vshard()).collect();
         vs.sort();
         vs.dedup();
@@ -627,6 +632,60 @@ fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
     plinth_state::snapfile::merge(&mut &moved[..], &mut [], &mut alone).unwrap();
     assert!(load(NEW, &[&alone, &side], index).is_ok());
     assert!(plinth_state::snapfile::regroup(&mut &delta[..], GroupId(10), &mut Vec::new()).is_err(), "a delta is refused");
+}
+
+/// The widest ids survive the state's own encodings: a group of DC 65,535
+/// whose number is above 2^32 (a u32 anywhere would cut it to a different
+/// group), with an outbox stream to such a group of DC 65,534. Its
+/// snapshot loads under that group only, and the loaded state writes the
+/// same file again; the stream, a block file id, a warm record location
+/// and an export round-trip too.
+#[test]
+fn the_widest_group_and_dc_ids_round_trip_through_the_state() {
+    let me = GroupId::in_dc(DcId::MAX, (1 << 32) + 5).unwrap();
+    let far_dc = DcId(u16::MAX - 1);
+    let far = GroupId::in_dc(far_dc, (1 << 40) + 7).unwrap();
+    let mut h = H::of(me, DcId::MAX);
+    h.put(1, 11, None);
+    let debit = KvCmd::Debit { from: key(1), to: KeyAt { key: key(2), dc: far_dc }, group: Some(far), amount: 1 };
+    let (_, fx) = h.one(debit);
+    let stream = StreamKey { src_dc: DcId::MAX, src_group: me, dst_dc: far_dc, dst_group: far };
+    assert!(fx.outbox.iter().any(|(k, _)| *k == stream), "the debit's credit goes to the far group");
+    let (base, side) = whole_snapshot(&mut h);
+    let index = h.s.applied();
+    let load = |group: GroupId| -> Result<State, String> {
+        let mut s = State::new(group, DcId::MAX, &Tune::default());
+        s.restore_chunk(&base).map_err(|e| format!("{e:?}"))?;
+        s.restore_chunk(&side).map_err(|e| format!("{e:?}"))?;
+        s.restore_finish(index)?;
+        Ok(s)
+    };
+    // The same number in the low 32 bits names another group.
+    assert!(load(GroupId::in_dc(DcId::MAX, 5).unwrap()).is_err());
+    let mut back = H { s: load(me).unwrap(), index: index.0 };
+    assert_eq!(read(&back.s, 1), value(1, 11, 99), "key 1 after its debit of 1");
+    assert!(back.s.names_group(far), "the stream to the far group is kept");
+    assert_eq!(back.s.outbox_acked(stream), h.s.outbox_acked(stream));
+    assert_eq!(whole_snapshot(&mut back), (base.clone(), side.clone()), "the loaded state writes the same files");
+
+    let id = plinth_core::cold::FileId::of(me, LogIndex(u64::MAX - 1), b"block");
+    assert_eq!(plinth_core::cold::FileId::parse(&id.key()), Some(id));
+    assert_eq!(plinth_core::cold::FileId::group_of(&id.key()), Some(me));
+    let at = plinth_state::warm::WarmRef { group: far, seg: LogIndex(u64::MAX), offset: u64::MAX, len: u32::MAX };
+    let mut out = Vec::new();
+    at.encode(&mut out);
+    assert_eq!(plinth_state::warm::WarmRef::decode(&mut plinth_state::codec::Dec::new(&out)), Ok(at));
+
+    let unit = MoveUnit::VShard(key(1).vshard());
+    h.s.export_base_begin(unit).unwrap();
+    let mut export = Vec::new();
+    while let Some(chunk) = h.s.export_next(1 << 20) {
+        export.extend_from_slice(&chunk);
+    }
+    let mut to = State::new(GroupId::in_dc(DcId::MAX, (1 << 47) + 3).unwrap(), DcId::MAX, &Tune::default());
+    to.import_stage_begin(unit);
+    to.import_stage_chunk(unit, &export).unwrap();
+    to.import_stage_finish(unit, crc32c::crc32c(&export)).unwrap();
 }
 
 // ----- stream handover (a restored 1-voter group) ---------------------------
