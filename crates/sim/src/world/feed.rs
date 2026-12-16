@@ -90,6 +90,11 @@ pub(crate) struct FeedReader<F> {
     /// Records read.
     pub records: u64,
     pub(crate) violations: Vec<Violation>,
+    /// Scripts only: every ask's reply size (else drawn per ask).
+    pub(crate) max_bytes: Option<u32>,
+    /// Scripts only: asks each listed group may still send; a group not
+    /// listed asks freely (`World::feed_resume` sends a held one).
+    pub(crate) asks_left: BTreeMap<GroupId, u64>,
 }
 
 impl<F> FeedReader<F> {
@@ -111,6 +116,8 @@ impl<F> FeedReader<F> {
             reloaded: 0,
             records: 0,
             violations: Vec::new(),
+            max_bytes: None,
+            asks_left: BTreeMap::new(),
         }
     }
 
@@ -206,6 +213,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if f.asks != ask || voters.is_empty() {
             return;
         }
+        if let Some(left) = r.asks_left.get_mut(&g) {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
+        }
+        let Some(f) = r.groups.get_mut(&g) else { return };
         f.asks += 1;
         let next = f.asks;
         let relay = self.cfg.relay;
@@ -214,7 +228,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Some(n) if voters.contains(&n) => n,
             _ => voters[r.rng.gen_range(0..voters.len())],
         };
-        let max_bytes = [4 << 10, 64 << 10, 1 << 20][r.rng.gen_range(0..3)];
+        let drawn = [4 << 10, 64 << 10, 1 << 20][r.rng.gen_range(0..3)];
+        let max_bytes = r.max_bytes.unwrap_or(drawn);
         let wait_ms = [0, 300][r.rng.gen_range(0..2)];
         let from = vec![r.groups[&g].from.clone()];
         if relay {
@@ -262,6 +277,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             r.frames.insert(mine, FrameReader::new(CLIENT_FRAME_MAX));
         }
         mine
+    }
+
+    /// Scripts only: send group `g`'s ask that `asks_left` held back.
+    #[cfg(test)]
+    pub(crate) fn feed_resume(&mut self, reader: usize, g: GroupId) {
+        let Some(ask) = self.feeds.get(reader).and_then(|r| r.groups.get(&g)).map(|f| f.asks) else { return };
+        self.schedule_in(MS, Event::FeedAsk { reader, group: g, ask });
     }
 
     /// An ask got no answer in time: the guess of its leader goes.

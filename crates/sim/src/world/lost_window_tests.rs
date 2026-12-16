@@ -57,6 +57,11 @@ impl Script {
     /// A script of `keys` keys, with a feed reader following every group
     /// if `feed`, and a snapshot every `snapshot_ms`.
     fn build(sync_on_commit: bool, keys: u64, feed: bool, snapshot_ms: u64) -> Self {
+        Self::build_with(sync_on_commit, keys, feed, snapshot_ms, plinth_core::config::Voters::THREE)
+    }
+
+    /// `build`, with `voters` voters a group.
+    fn build_with(sync_on_commit: bool, keys: u64, feed: bool, snapshot_ms: u64, voters: plinth_core::config::Voters) -> Self {
         let cfg = SimConfig {
             dcs: 2,
             nodes: 3,
@@ -72,6 +77,7 @@ impl Script {
             // asked for): only the log holds it.
             tune: Tune { snapshot_interval_ms: snapshot_ms, lost_tail_grace_ms: 4_000, ..Tune::default() },
             feed,
+            voters,
             ..SimConfig::default()
         };
         let mut w = crate::kv::world(cfg);
@@ -543,4 +549,62 @@ fn a_reader_moved_to_a_segment_a_lost_window_opened_reads_what_the_new_history_w
     let (stats, violations) = s.w.feed_result();
     assert!(violations.is_empty(), "{violations:?}");
     assert!(stats.rewinds >= 1, "the reader was rewound past the lost close: {stats:?}");
+}
+
+/// A lone voter, periodic sync. The reader asks with replies of 1 KiB, so
+/// a window of the segment ends inside a step's unit records, before the
+/// step's feed record (read from the disk: no reader waited at the end for
+/// a while, so the leader keeps no step in RAM). Then the step's window is lost to a power cut, and the new
+/// history closes the segment shorter than where that read ended: `late`,
+/// put once after the loss and before the close, must reach the reader.
+#[test]
+fn a_reader_whose_window_ended_inside_a_lost_steps_units_reads_what_the_new_history_writes_there() {
+    let mut s = Script::build_with(false, 64, true, 60_000, plinth_core::config::Voters::ONE);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    assert!(dc1.len() > 24, "DC1 keys: {}", dc1.len());
+    let (late, burst) = (dc1[0], &dc1[1..]);
+    let put = |s: &mut Script, k: Key, value: u64| assert!(matches!(s.ask(KvRequest::Put { key: k, value, if_version: None }), Some(KvReply::Done { .. })));
+    s.w.feeds[0].max_bytes = Some(1 << 10);
+    let records = |w: &KvWorld| w.feeds.first().map_or(0, |r| r.records_read());
+    let snap = |w: &KvWorld| w.newest_snapshot(SRC);
+    // Right after a snapshot, so the segment stays open through the window.
+    let first = snap(&s.w);
+    assert!(s.until(70_000, |w| snap(w) > first), "no snapshot");
+    let before = records(&s.w);
+    put(&mut s, late, 1);
+    assert!(s.until(3_000, |w| records(w) > before), "the reader did not read the first put");
+    s.run_ms(300);
+    // Held: the reader's ask in flight comes back, and it asks no more.
+    s.w.feeds[0].asks_left.insert(SRC, 0);
+    assert!(s.until(2_000, |w| w.feeds[0].groups_asking(SRC).is_none()), "the reader's ask did not come back");
+    let read = s.w.feeds[0].position(SRC).expect("followed").pos;
+    // Past the leader's watch of the end (`TAIL_WATCH_MS`).
+    s.run_ms(21_000);
+
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    s.hold = [l].into_iter().collect();
+    // One step of many units, each of its own size.
+    for (i, k) in burst.iter().enumerate() {
+        put(&mut s, *k, 1 << (i % 40));
+    }
+    s.run_ms(1_500);
+    s.w.feeds[0].asks_left.insert(SRC, 1);
+    s.w.feed_resume(0, SRC);
+    assert!(s.until(3_000, |w| w.feeds[0].asks_left.get(&SRC) == Some(&0) && w.feeds[0].groups_asking(SRC).is_none()), "no answer");
+    let cut = s.w.feeds[0].position(SRC).expect("followed").pos;
+    eprintln!("read {read:?}, after one ask of 1 KiB {cut:?}, records {}", records(&s.w));
+    s.power_cut(l);
+    s.release();
+    assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no leader after the power cut");
+    put(&mut s, late, 2);
+    let first = snap(&s.w);
+    assert!(s.until(70_000, |w| snap(w) > first), "no snapshot (its slice closes the segment)");
+    s.w.feeds[0].asks_left.remove(&SRC);
+    s.w.feed_resume(0, SRC);
+    s.run_ms(5_000);
+    s.w.final_reads();
+    assert!(s.until(200_000, |w| w.finished), "the run did not finish");
+    let (_, violations) = s.w.feed_result();
+    assert!(violations.is_empty(), "{violations:?}");
 }
