@@ -686,6 +686,7 @@ impl<E: NodeEngine> Leader<E> {
     /// so the memory level missed them).
     pub fn ram_bytes(&self) -> usize {
         self.state.ram_bytes()
+            + self.state.sh.units.cache_ram()
             + self.batcher.bytes()
             + self.unapplied_bytes
             + self.outbox.ram_bytes()
@@ -704,6 +705,7 @@ impl<E: NodeEngine> Leader<E> {
         for (part, bytes) in self.state.ram_breakdown() {
             r.add(part, bytes);
         }
+        r.add("unit cache tables", self.state.sh.units.cache_ram());
         r.add("write batches not applied", self.batcher.bytes().saturating_add(self.unapplied_bytes));
         r.add("outbox streams (est.)", self.outbox.ram_bytes());
         r.add("inbound deliveries (est.)", self.inbound.ram_bytes());

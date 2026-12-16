@@ -448,6 +448,12 @@ impl RamReport {
         self.parts.iter().find(|(n, _)| *n == name).map_or(0, |(_, b)| *b)
     }
 
+    /// Bytes of every part.
+    #[cfg(test)]
+    pub fn total(&self) -> usize {
+        self.parts.iter().map(|(_, b)| b).sum()
+    }
+
     /// One line: the total, then each part.
     pub fn line(&self) -> String {
         let total = self.parts.iter().fold(0usize, |t, (_, b)| t.saturating_add(*b));

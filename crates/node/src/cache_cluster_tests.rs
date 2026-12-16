@@ -92,6 +92,20 @@ fn units_full(r: &KvReply) -> bool {
 /// Two reads of units out of RAM, in one turn, with a budget for the
 /// larger one only: the first waits for its unit and holds it, the second
 /// is refused early (`units_full`), and served once the first ran.
+/// The leader's RAM report names the cache's own tables, and its total
+/// counts them too.
+#[test]
+fn the_leader_reports_the_cache_tables_in_its_ram() {
+    let (w, _, l, _) = written::<KvCache>(20);
+    let leader = w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).expect("leader");
+    let tables = leader.state().sh.units.cache_ram();
+    assert!(tables > 0, "20 units in RAM");
+    let mut r = crate::stats::RamReport::default();
+    leader.ram_parts(&mut r);
+    assert_eq!(r.get("unit cache tables"), tables);
+    assert_eq!(leader.ram_bytes(), r.total(), "the total is the parts' sum");
+}
+
 #[test]
 fn a_client_miss_is_refused_while_waiting_steps_hold_the_budget() {
     fn run<E: KvEngine>() {
