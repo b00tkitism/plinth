@@ -76,33 +76,31 @@ impl SyncFsMarks {
     }
 }
 
-/// Periodic mode: a leader's admin answers held until the entries they
-/// answer are durable, oldest first. Each gets the syncfs calls issued
-/// when the leader first sees it held (its mark) and goes out once a
-/// later call landed, as a call issued before may not cover its write.
+/// Periodic mode: a leader's admin answers held until a quorum of the
+/// group's voters holds the entry each answers on disk (the
+/// quorum-durable index reached it), oldest first. A local syncfs is not
+/// enough: a window both followers lose takes the step back with the
+/// next leader, after the helper went on.
 #[derive(Debug, Default)]
 pub(crate) struct HeldAnswers {
-    held: VecDeque<(Option<u64>, Admin)>,
+    held: VecDeque<(u64, Admin)>,
 }
 
 impl HeldAnswers {
-    /// Hold the answer "done" to `admin`.
-    pub fn hold(&mut self, admin: Admin) {
-        self.held.push_back((None, admin));
+    /// Hold the answer "done" to `admin`, applied at log index `index`.
+    pub fn hold(&mut self, admin: Admin, index: u64) {
+        self.held.push_back((index, admin));
     }
 
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
 
-    /// Mark the new answers, and move those a landed call covers to
-    /// `out`, in order. While any waits, `group` waits to be stepped at
-    /// the next landing.
-    pub fn release(&mut self, marks: &mut SyncFsMarks, group: GroupId, out: &mut Vec<Admin>) {
-        for (mark, _) in self.held.iter_mut().filter(|(m, _)| m.is_none()) {
-            *mark = Some(marks.issued);
-        }
-        while self.held.front().is_some_and(|(m, _)| m.is_some_and(|m| marks.landed > m)) {
+    /// Move the answers the quorum-durable index `quorum` covers to `out`,
+    /// in order. While any waits, `group` waits to be stepped at the next
+    /// syncfs landing (its own durable index moves then).
+    pub fn release(&mut self, quorum: u64, marks: &mut SyncFsMarks, group: GroupId, out: &mut Vec<Admin>) {
+        while self.held.front().is_some_and(|(index, _)| *index <= quorum) {
             if let Some((_, admin)) = self.held.pop_front() {
                 out.push(admin);
             }
@@ -123,39 +121,28 @@ impl HeldAnswers {
 mod tests {
     use super::*;
 
-    /// An answer goes out only after a call issued after it was marked
-    /// landed; one held later waits for its own, and the group is stepped
-    /// at each landing while any waits.
+    /// An answer goes out once the quorum-durable index reaches its
+    /// entry, in order; while any waits the group is stepped at each
+    /// landing.
     #[test]
-    fn a_held_answer_goes_out_only_after_a_syncfs_issued_after_it_landed() {
+    fn a_held_answer_goes_out_once_a_quorum_holds_its_entry() {
         let g = GroupId(3);
         let step = |n: u32| Admin::DropGroup { group: GroupId(n), to: GroupId(0) };
-        let mut m = SyncFsMarks { issued: 4, landed: 3, ..SyncFsMarks::default() };
+        let mut m = SyncFsMarks::default();
         let mut h = HeldAnswers::default();
         let mut out = Vec::new();
-        h.hold(step(1));
-        h.release(&mut m, g, &mut out);
+        h.hold(step(1), 5);
+        h.hold(step(2), 7);
+        h.release(4, &mut m, g, &mut out);
         assert!(out.is_empty());
         assert_eq!(m.waiting, vec![g]);
-        // The call in flight when it was marked (4) lands: not enough.
-        m.landed = 4;
+        h.release(6, &mut m, g, &mut out);
+        assert_eq!(out, vec![step(1)]);
+        assert_eq!(m.waiting, vec![g], "the second waits, stepped once");
         m.waiting.clear();
-        h.hold(step(2));
-        h.release(&mut m, g, &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        // The next one lands: the first goes, the second (marked at 4) too.
-        m.issued = 5;
-        m.landed = 5;
-        h.hold(step(3));
-        h.release(&mut m, g, &mut out);
-        assert_eq!(out, vec![step(1), step(2)]);
-        assert_eq!(m.waiting, vec![g], "the third waits, stepped once");
-        m.issued = 6;
-        m.landed = 6;
         out.clear();
-        m.waiting.clear();
-        h.release(&mut m, g, &mut out);
-        assert_eq!((out, h.is_empty(), m.waiting.is_empty()), (vec![step(3)], true, true));
+        h.release(7, &mut m, g, &mut out);
+        assert_eq!((out, h.is_empty(), m.waiting.is_empty()), (vec![step(2)], true, true));
     }
 
     /// The leadership ends: every held answer is handed back, in order.
@@ -164,8 +151,8 @@ mod tests {
         let mut h = HeldAnswers::default();
         let a = Admin::DropGroup { group: GroupId(1), to: GroupId(0) };
         let b = Admin::DropGroup { group: GroupId(2), to: GroupId(0) };
-        h.hold(a.clone());
-        h.hold(b.clone());
+        h.hold(a.clone(), 1);
+        h.hold(b.clone(), 2);
         assert_eq!(h.drain().collect::<Vec<_>>(), vec![a, b]);
         assert!(h.is_empty());
     }

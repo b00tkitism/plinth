@@ -269,8 +269,10 @@ What can be lost, and to what:
 
 A lost sync window loses whatever its entries did, core commands included,
 but never an admin step the helper was told is done: in this mode a leader
-answers an applied step (and a member change) only once a `syncfs` issued
-after it landed, up to one sync period later. Otherwise a lost step would
+answers an applied step (and a member change) only once the quorum-durable
+index (below) reached its entry, so a quorum holds it on disk: its own
+`syncfs` is not enough, as a window both followers lose takes the step back
+with the next leader. That is up to one sync period later. Otherwise a lost step would
 stay lost after the helper went on with the next one; a home move would end
 with the key still frozen at its source, refused as moved forever. A
 leadership that ends first answers it as of unknown outcome, and the helper

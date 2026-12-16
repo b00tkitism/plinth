@@ -1255,7 +1255,9 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 match E::reply_error(&reply) {
                     Some(why) => sink.admin_done(a, Err(why)),
-                    None => self.answer_admin(a, sink),
+                    // A reply with no entry of its own answers the state
+                    // applied so far.
+                    None => self.answer_admin(a, self.state.applied().0, sink),
                 }
             }
             Waiter::Deliver { stream, seq } => {
@@ -2772,23 +2774,29 @@ impl<E: NodeEngine> Leader<E> {
         self.durable.report(from.0, index, term, self.term);
     }
 
-    /// Answer "done" to `admin`, applied: at once when the log syncs on
-    /// commit; in periodic mode once its entry is durable, as a power loss
-    /// would take back the step with its sync window after the helper
-    /// went on with the next one (`release_answers`).
-    pub(crate) fn answer_admin(&mut self, admin: Admin, sink: &mut Sink<E>) {
+    /// Answer "done" to `admin`, applied at log index `index`: at once
+    /// when the log syncs on commit; in periodic mode once a quorum holds
+    /// the entry on disk, as a power loss would take back the step with its
+    /// sync window after the helper went on with the next one
+    /// (`release_answers`).
+    pub(crate) fn answer_admin(&mut self, admin: Admin, index: u64, sink: &mut Sink<E>) {
         match self.held.as_mut() {
-            Some(held) => held.hold(admin),
+            Some(held) => held.hold(admin, index),
             None => sink.admin_done(admin, Ok(())),
         }
     }
 
-    /// Periodic sync: send the held answers a landed syncfs made durable,
-    /// and ask for one while any waits.
-    pub(crate) fn release_answers(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let Some(held) = self.held.as_mut().filter(|h| !h.is_empty()) else { return };
+    /// Periodic sync: send the held answers the quorum-durable index
+    /// covers (`own` is this member's durable index and its entry's term),
+    /// and ask for a syncfs while any waits.
+    pub(crate) fn release_answers(&mut self, raw: &Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.held.as_ref().is_none_or(HeldAnswers::is_empty) {
+            return;
+        }
+        let quorum = self.quorum_durable(raw, own, env.cfg.node);
+        let Some(held) = self.held.as_mut() else { return };
         let mut done = Vec::new();
-        held.release(env.syncfs, self.group, &mut done);
+        held.release(quorum, env.syncfs, self.group, &mut done);
         if !held.is_empty() {
             *env.sync_wanted = true;
         }
