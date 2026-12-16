@@ -34,13 +34,15 @@ impl DurableReports {
         *at = (*at).max(index);
     }
 
-    /// The quorum-durable index of configuration `conf`: the leader `me`
-    /// holds `own` on disk, every other voter what it reported, capped at
-    /// its `matched` index.
-    pub fn mark(&self, me: u64, own: u64, conf: &ConfState, matched: impl Fn(u64) -> u64) -> u64 {
+    /// The quorum-durable index of configuration `conf` for the leader
+    /// `me` of `term`: it holds `own` (an index and its entry's term) on
+    /// disk, counted only as an entry of `term` (else it may be of a tail
+    /// it held as a follower that its log has since replaced); every other
+    /// voter holds what it reported, capped at its `matched` index.
+    pub fn mark(&self, me: u64, own: (u64, u64), term: u64, conf: &ConfState, matched: impl Fn(u64) -> u64) -> u64 {
         let durable = |id: u64| {
             if id == me {
-                return own;
+                return if own.1 == term { own.0 } else { 0 };
             }
             self.by_member.get(&id).copied().unwrap_or(0).min(matched(id))
         };
@@ -101,17 +103,19 @@ mod tests {
     fn reports_count_in_the_leaders_term_up_to_the_match() {
         let mut r = DurableReports::default();
         r.report(2, 30, 1, 2);
-        assert_eq!(r.mark(1, 40, &conf(&[1, 2, 3], &[]), |_| 40), 0, "an older term's report");
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 0, "an older term's report");
         r.report(2, 20, 2, 2);
         r.report(2, 12, 2, 2);
-        assert_eq!(r.mark(1, 40, &conf(&[1, 2, 3], &[]), |_| 40), 20, "the highest report");
-        assert_eq!(r.mark(1, 40, &conf(&[1, 2, 3], &[]), |_| 15), 15, "capped at the match");
-        assert_eq!(r.mark(1, 10, &conf(&[1, 2, 3], &[]), |_| 40), 10, "the leader's own is lower");
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 20, "the highest report");
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 15), 15, "capped at the match");
+        assert_eq!(r.mark(1, (10, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 10, "the leader's own is lower");
         // One silent voter of three: the other two still make the mark.
         r.report(3, 25, 2, 2);
-        assert_eq!(r.mark(1, 40, &conf(&[1, 2, 3], &[]), |_| 40), 25);
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 25);
+        // The leader's own index counts only as an entry of its term.
+        assert_eq!(r.mark(1, (40, 1), 2, &conf(&[1, 2, 3], &[]), |_| 40), 20, "the leader's own of an older term");
         // A learner's report does not count: only voters make the mark.
         r.report(4, 99, 2, 2);
-        assert_eq!(r.mark(1, 40, &conf(&[1, 2, 3], &[]), |_| 99), 25);
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 99), 25);
     }
 }

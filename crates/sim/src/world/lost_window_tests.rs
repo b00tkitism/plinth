@@ -867,5 +867,6 @@ fn the_old_leader_leads_again_without_its_lost_history() {
         .filter(|p| in_s3(p).and_then(|k| s.w.s3.get(&k)).is_some_and(|v| disk.read_path(p).as_ref() != Some(v)))
         .collect();
     assert!(differ.is_empty(), "closed segments on the old leader that S3 holds otherwise: {differ:?}; its window's files kept: {kept:?}");
+    assert!(kept.is_empty(), "its window's files kept: {kept:?}");
     assert!(newest_snapshot_in_s3(&s.w) > 0);
 }

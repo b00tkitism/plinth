@@ -676,7 +676,7 @@ impl<E: NodeEngine> Group<E> {
             self.drive_leader(env, sink);
         }
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
-            leader.writer_syncfs(raw, self.durable.0, env, sink);
+            leader.writer_syncfs(raw, self.durable, env, sink);
             leader.release_answers(env, sink);
         }
         // Async fetches raft started inside `&self` storage calls are only

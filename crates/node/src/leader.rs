@@ -2707,8 +2707,9 @@ impl<E: NodeEngine> Leader<E> {
     ///
     /// Then, in a group of any size, a closing segment or a whole file
     /// goes on only once the quorum-durable index (`durable`; `own` is
-    /// this member's durable index) reaches the entries it holds.
-    pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, own: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// this member's durable index and its entry's term) reaches the
+    /// entries it holds.
+    pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let mut went_on = false;
         for (lane, after) in [(WriteLane::Append, 0), (WriteLane::File, 1)] {
             if !self.writer.waits_syncfs(lane) {
@@ -2740,11 +2741,14 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// The highest index a quorum of the voters holds on disk: this
-    /// member's `own`, the followers' reports of this term.
-    fn quorum_durable(&self, raw: &Raw, own: u64, me: NodeId) -> u64 {
+    /// member's `own`, the followers' reports, each counted only as an
+    /// entry of this term. Its own durable index may be of a tail it held
+    /// as a follower and the log has since replaced; an entry of its own
+    /// term is in its log.
+    fn quorum_durable(&self, raw: &Raw, own: (u64, u64), me: NodeId) -> u64 {
         let prs = raw.raft.prs();
         let conf = prs.conf().to_conf_state();
-        self.durable.mark(me.0, own, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
+        self.durable.mark(me.0, own, self.term, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
     }
 
     /// Periodic sync: follower `from` holds its log up to `index`, an
