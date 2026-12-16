@@ -1,5 +1,5 @@
 //! Costs of the many-DC paths (docs/SCALE.md), run by hand on a quiet
-//! machine: `cargo test --release -p plinth-node scale_bench -- --ignored
+//! machine: `cargo test --release --workspace scale_bench -- --ignored
 //! --nocapture`. Each prints one line `BENCH <name> <value> <unit>`.
 //!
 //! - `front_door_forward`: a front door's work per forwarded delivery frame

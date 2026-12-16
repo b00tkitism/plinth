@@ -195,8 +195,8 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
     }
 }
 
-/// The added cross-DC latency, run by hand: `cargo test --release -p
-/// plinth-sim cross_dc_latency -- --ignored --nocapture`. Simulated time
+/// The added cross-DC latency, run by hand: `cargo test --release
+/// --workspace cross_dc_latency -- --ignored --nocapture`. Simulated time
 /// from a transfer's answer (the debit) to its credit read at the other DC,
 /// for the first transfer (the source finds the destination group through
 /// a front door: `Locate`, then a forwarded frame) and for later ones (the
