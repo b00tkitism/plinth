@@ -474,8 +474,11 @@ mod tests {
         // lose one, 58 before; seeds 7 and 12 since an admin step's answer
         // waits for one: 7 of seeds 1-40 lose one now; seed 13 no longer
         // does since group ids are u64, which changed every group's
-        // election seed: 5 of seeds 1-40 lose one, 1 and 17 kept here).
-        for seed in [1, 17] {
+        // election seed: 5 of seeds 1-40 lose one, 1 and 17 kept here;
+        // seed 1 no longer does since a key homed from another DC asks
+        // its old group through the front door and Locate goes at once:
+        // 43 of seeds 1-200 lose one, 3 and 17 kept here).
+        for seed in [3, 17] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);

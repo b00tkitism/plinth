@@ -49,14 +49,26 @@ Every node of a DC is a front door, so there is no single machine.
   DC the leader asks a front door of that DC (`PeerMsg::Locate`, the
   vshards in question). The front door answers from its own map
   (`PeerMsg::Located`: vshard, group, entry epoch). It writes nothing.
+  The first `Locate` goes as soon as an entry for an unknown vshard is
+  held (right after the batch that held it applies), never on a timer, so
+  first contact costs one WAN round trip. One without an answer is sent
+  again after 200 ms, doubling up to 5 s, to the next front door; a full
+  round of doors without an answer also reads the DC's entry again.
 - **Forward.** A frame for a group of another DC whose leader the sender
   does not know goes to a front door. The front door forwards it in
   memory (`PeerMsg::Forward`, naming the origin node and its address) to
-  the leader of that group by its own members. Nothing is written to
-  disk. A front door that does not answer is replaced by the next one of
-  the entry; when none answers, the entry is read again.
+  the leader of that group by its own members, at most
+  `FORWARD_HOPS_MAX` (2) hops: a member that does not lead passes it on
+  to the leader it knows. Nothing is written to disk. Two kinds of frame
+  are forwarded: `Deliveries` and `DrainQuery` (the new home of a key
+  that moved in from another DC asks its old group whether every entry
+  for it was delivered; until then the key's entries are held). A
+  delivery frame that finds no leader is answered `NotHere`; a drain
+  question is dropped and asked again on the asker's next round. A front
+  door that does not answer is replaced by the next one of the entry;
+  when none answers, the entry is read again.
 - **Replies go direct.** The destination answers the origin node itself
-  (`Ack`, `NotHere`, `Paused`, `Resume`): the forwarded frame and every
+  (`Ack`, `NotHere`, `Paused`, `Resume`, `Drained`): the forwarded frame and every
   `Hello` carry the sender's address. The source learns the leader from
   the answer and sends the next frames straight to it.
 
@@ -65,8 +77,9 @@ Every node of a DC is a front door, so there is no single machine.
 - Per vshard of another DC the process uses, a leader keeps one entry
   (DC, vshard) -> (group, entry epoch), about 16 B, and per such group the
   node that led it last. Both tables are capped by `memory_mib` and evict
-  their least recently used entry (in a fixed order, so the simulator
-  replays).
+  an entry by second chance (in a fixed order, so the simulator replays):
+  the hand drops the first entry not used since it last passed, O(1)
+  amortized and with no allocation once full.
 - A miss holds the entries (as today when the map names no group) and
   sends a `Locate`; the answer fills the entry and requeues the held
   entries at once. An evicted entry costs one `Locate` again; an evicted

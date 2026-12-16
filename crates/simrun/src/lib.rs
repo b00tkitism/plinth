@@ -102,6 +102,10 @@ pub struct Args {
     /// Stop at the first failing seed.
     #[arg(long)]
     pub stop: bool,
+    /// Share of uploads the helper refuses as with a full queue (with
+    /// faults; default 0.02). 0 runs as the library's own seed tests.
+    #[arg(long)]
+    pub upload_refusals: Option<f64>,
 }
 
 /// `--sync` values.
@@ -177,7 +181,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         feed: args.feed,
         relay: args.relay,
         // With faults, the helper refuses some uploads as with a full queue.
-        upload_refusals: if args.no_faults { 0.0 } else { UPLOAD_REFUSALS },
+        upload_refusals: if args.no_faults { 0.0 } else { args.upload_refusals.unwrap_or(UPLOAD_REFUSALS) },
         ..base
     }
 }
@@ -313,6 +317,8 @@ mod tests {
         assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
         let args = Args::try_parse_from(["plinth-sim", "--no-faults"]).expect("parses");
         assert_eq!(config(&args, 1).upload_refusals, 0.0, "no refusals without faults");
+        let args = Args::try_parse_from(["plinth-sim", "--upload-refusals", "0"]).expect("parses");
+        assert_eq!(config(&args, 1).upload_refusals, 0.0, "as the library's seed tests");
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
         assert!(config(&args, 1).feed);
         assert!(!config(&args, 1).relay);
