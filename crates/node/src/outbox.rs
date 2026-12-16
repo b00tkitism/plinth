@@ -2058,7 +2058,7 @@ mod tests {
     fn streams_refused_together_move_to_the_next_member() {
         use plinth_core::MapEpoch;
         let g = SK.dst_group;
-        let mut r = crate::routing::Routing::new(DcId(2));
+        let mut r = crate::routing::Routing::new(DcId(2), crate::learned::Caps::of(1024));
         r.set_map(DcId(2), MapEpoch(1), &[(VShardId(2), g, MapEpoch(1))]).expect("valid map");
         r.set_members(g, vec![NodeId(6), NodeId(7), NodeId(8)]);
         let streams: Vec<StreamKey> = (1..=3).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();

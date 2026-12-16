@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn frame_value_matches_the_codec() {
         let mut out = b"xy".to_vec();
-        let msg = PeerMsg::Hello { node: NodeId(7) };
+        let msg = PeerMsg::Hello { node: NodeId(7), addr: String::new() };
         let len = frame_value(&msg, &mut out);
         assert_eq!(&out[2..], &framed(&msg)[..]);
         assert_eq!(len, to_bytes(&msg).len());
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn other_or_bad_payloads_are_not_read_in_place() {
-        assert_eq!(raft_in_place(&to_bytes(&PeerMsg::Hello { node: NodeId(1) })), None);
+        assert_eq!(raft_in_place(&to_bytes(&PeerMsg::Hello { node: NodeId(1), addr: String::new() })), None);
         let mut raft = to_bytes(&PeerMsg::Raft { group: GroupId(1), msg: vec![1, 2] });
         raft.push(0);
         assert_eq!(raft_in_place(&raft), None, "trailing byte");

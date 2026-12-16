@@ -1215,7 +1215,7 @@ impl<E: NodeEngine> Leader<E> {
         if p.term != term {
             // Our entry was replaced by another leader's; it never applied.
             for w in p.waiters {
-                self.finish(w, error_reply::<E>(CoreError::NotLeader { hint: None }), sink);
+                self.finish(w, error_reply::<E>(CoreError::NotLeader { hint: None }), env.routing, sink);
             }
             return;
         }
@@ -1236,12 +1236,12 @@ impl<E: NodeEngine> Leader<E> {
                 self.stats.writes.record(decoded, p.at, committed, sink.now);
                 env.gate.completed(decoded, sink.now);
             }
-            self.finish(w, r, sink);
+            self.finish(w, r, env.routing, sink);
         }
     }
 
     /// Deliver one command result.
-    fn finish(&mut self, waiter: Waiter, reply: E::Reply, sink: &mut Sink<E>) {
+    fn finish(&mut self, waiter: Waiter, reply: E::Reply, routing: &crate::routing::Routing, sink: &mut Sink<E>) {
         match waiter {
             Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, reply)),
             Waiter::Admin(a) => {
@@ -1286,14 +1286,14 @@ impl<E: NodeEngine> Leader<E> {
             Waiter::Rebase(stream) => {
                 let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
                 if let Some(to) = self.inbound.rebased(stream, epoch, applied) {
-                    sink.peer.push((to, self.ack_msg(stream)));
+                    sink.peer.push((to, self.ack_msg(stream, routing)));
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
             Waiter::Raise(stream) => {
                 let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
                 if let Some(to) = self.inbound.raised(stream, applied) {
-                    sink.peer.push((to, self.ack_msg(stream)));
+                    sink.peer.push((to, self.ack_msg(stream, routing)));
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
@@ -1452,12 +1452,12 @@ impl<E: NodeEngine> Leader<E> {
                 fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                 if let Err(e) = self.state.outbox_check(&cmd) {
                     self.stats.refused.add(Refusal::OutboxCap);
-                    self.finish(waiter, error_reply::<E>(e), sink);
+                    self.finish(waiter, error_reply::<E>(e), env.routing, sink);
                     return;
                 }
                 self.propose(cmd, waiter, raw, env, sink)
             }
-            Prepared::Reply(r) => self.finish(waiter, r, sink),
+            Prepared::Reply(r) => self.finish(waiter, r, env.routing, sink),
             Prepared::NeedRead { reads, cont } => {
                 if let Some(done) = self.writes.start(reads, cont, ReadFor::Prepare(waiter), round, &self.writer, env.disk, sink) {
                     self.read_done(done, raw, env, sink);
@@ -1533,7 +1533,7 @@ impl<E: NodeEngine> Leader<E> {
                 let budget = env.cfg.tune.admission_budget_ms;
                 self.stats.refused.add_n(Refusal::RaftDropped, waiters.len() as u64);
                 for w in waiters {
-                    self.finish(w, error_reply::<E>(admission::retry(budget)), sink);
+                    self.finish(w, error_reply::<E>(admission::retry(budget)), env.routing, sink);
                 }
             }
         }
@@ -1750,7 +1750,7 @@ impl<E: NodeEngine> Leader<E> {
                 match purpose {
                     ReadFor::Prepare(w) => {
                         self.stats.refused.add(refusal);
-                        self.finish(w, error_reply::<E>(retry), sink);
+                        self.finish(w, error_reply::<E>(retry), env.routing, sink);
                     }
                     ReadFor::Query(c, _, then) => {
                         E::read_dropped(env.cache, self.group, then);
@@ -1840,7 +1840,16 @@ impl<E: NodeEngine> Leader<E> {
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped } => {
                 self.on_deliveries(from, stream, (acked, epoch, &bases), (entries, skipped), raw, env, sink)
             }
-            PeerMsg::Ack { stream, applied, epoch, bounced, moved } => {
+            PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners } => {
+                // A destination of another DC: it leads the group, and names
+                // the groups serving its bounced vshards now, learned before
+                // the bounce is requeued.
+                if stream.dst_dc != env.routing.my_dc() {
+                    env.routing.learned.set_leader(stream.dst_group, from);
+                    if env.routing.learned.learn(stream.dst_dc, &owners) {
+                        self.requeue_now = true;
+                    }
+                }
                 let current = self.source_epoch(raw, env, sink);
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
                     self.propose(cmd, Waiter::Nobody, raw, env, sink);
@@ -1852,8 +1861,13 @@ impl<E: NodeEngine> Leader<E> {
                 // Only a refusal by the member we target moves the target,
                 // once (see `Routing::rotate_from`).
                 env.routing.rotate_from(stream.dst_group, from);
+                // Of another DC: the next frame goes through a front door.
+                env.routing.learned.leader_failed(stream.dst_group, from);
             }
             PeerMsg::Paused { stream, ms } => {
+                if stream.dst_dc != env.routing.my_dc() {
+                    env.routing.learned.set_leader(stream.dst_group, from);
+                }
                 // The leader is right but busy: same member later.
                 self.outbox.on_paused(stream, ms, sink.now);
             }
@@ -1876,18 +1890,39 @@ impl<E: NodeEngine> Leader<E> {
                     self.requeue_now = true;
                 }
             }
-            // The node hands these to the group (`Group::on_durable`).
-            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } => {}
+            // A front door named the groups serving the vshards asked:
+            // the entries held for them are requeued at once.
+            PeerMsg::Located { dc, owners, .. } => {
+                env.routing.learned.door_answered(dc, from);
+                if env.routing.learned.learn(dc, &owners) {
+                    self.requeue_now = true;
+                }
+            }
+            // The node handles these (`Group::on_durable`, front doors).
+            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } | PeerMsg::Locate { .. } | PeerMsg::Forward { .. } => {}
         }
     }
 
     /// The acknowledgement of inbound `stream`: its applied mark and epoch,
     /// with the entries bounced here that the source has not recorded.
-    fn ack_msg(&self, stream: StreamKey) -> PeerMsg<<E as Engine>::Item> {
+    /// A source of another DC also hears, for each bounced vshard
+    /// another group of this DC serves now, that group (`owners`): it holds
+    /// no map of this DC. Empty (no allocation) for most acks.
+    fn ack_msg(&self, stream: StreamKey, routing: &crate::routing::Routing) -> PeerMsg<<E as Engine>::Item> {
         let (applied, bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
         let moved = self.state.moved_units(&bounced);
         let epoch = self.state.inbound_epoch(stream);
-        PeerMsg::Ack { stream, applied, epoch, bounced, moved }
+        let mut owners: Vec<plinth_core::peer::Owner> = Vec::new();
+        if stream.src_dc != routing.my_dc() {
+            for e in &bounced {
+                let v = e.key.vshard();
+                if owners.iter().any(|o| o.vshard == v) {
+                    continue;
+                }
+                owners.extend(routing.owner_entry(v).filter(|o| o.group != stream.dst_group));
+            }
+        }
+        PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners }
     }
 
     /// Propose a `StreamEpoch::Retarget` for every group newly known as
@@ -1953,7 +1988,10 @@ impl<E: NodeEngine> Leader<E> {
         if self.state.has_inbound(stream) {
             return false;
         }
-        routing.target(src).is_none() || routing.restored_into(src).any(|g| self.state.names_group(g))
+        // A source of another DC has no members here: only this DC's are
+        // checked for a route.
+        let unknown = stream.src_dc == routing.my_dc() && routing.target(src).is_none();
+        unknown || routing.restored_into(src).any(|g| self.state.names_group(g))
     }
 
     /// The source epoch an ack or resume must be of: this leader's own
@@ -2024,7 +2062,7 @@ impl<E: NodeEngine> Leader<E> {
                 // Always sent: a duplicate's re-ack replaces an ack the
                 // source may have lost. The state's mark and bounced
                 // entries, not the action's: they are what was consumed.
-                InAction::Ack { to, stream, .. } => sink.peer.push((to, self.ack_msg(stream))),
+                InAction::Ack { to, stream, .. } => sink.peer.push((to, self.ack_msg(stream, env.routing))),
                 InAction::Resume { to, stream, applied } => {
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }));
                 }
@@ -2068,19 +2106,31 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn send_frame(&mut self, stream: StreamKey, mut entries: Vec<StreamEntry<<E as Engine>::Item>>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        // The destination group's members: engines of other
-        // DCs are reached by node id like local ones.
-        let target = env.routing.target(stream.dst_group);
+        // This DC's group: its members. Another DC's: the leader that
+        // answered last, else a front door, which forwards the frame.
+        let (target, via_door) = if stream.dst_dc == env.routing.my_dc() {
+            (env.routing.target(stream.dst_group), false)
+        } else {
+            match env.routing.learned.leader(stream.dst_group) {
+                Some(leader) => (Some(leader), false),
+                None => (env.routing.learned.door(stream.dst_dc), true),
+            }
+        };
+        if via_door && target.is_none() {
+            discover(stream.dst_dc, false, env, sink);
+        }
         self.outbox.sent_to(stream, target);
-        // No route yet: the resend timer retries once the members are
-        // known.
+        // No route yet: the resend timer retries once the members (or
+        // the DC's front doors) are known.
         if let Some(to) = target {
             // Older entries a newer one of the frame replaces go as
             // skipped sequences (`Item::merge_key`).
             let skipped = self.outbox.merge(&mut entries);
             self.stats.skipped += skipped.len() as u64;
             let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
-            sink.peer.push((to, PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped }));
+            let frame = PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped };
+            let msg = if via_door { PeerMsg::Forward { origin: env.cfg.node, addr: env.cfg.peer_addr.clone(), hops: 0, frame: Box::new(frame) } } else { frame };
+            sink.peer.push((to, msg));
         }
     }
 
@@ -2129,8 +2179,11 @@ impl<E: NodeEngine> Leader<E> {
         self.expire_rounds(raw, env, sink);
         self.retarget_tick(trim_due, raw, env, sink);
         for (stream, to) in self.outbox.tick(sink.now, &self.state) {
-            if let Some(to) = to {
+            let Some(to) = to else { continue };
+            if stream.dst_dc == env.routing.my_dc() {
                 env.routing.rotate_from(stream.dst_group, to);
+            } else {
+                remote_failed(stream, to, env, sink);
             }
         }
         self.inbound_tick(raw, env, sink);
@@ -2182,6 +2235,7 @@ impl<E: NodeEngine> Leader<E> {
         if !ask {
             return;
         }
+        self.locate(env, sink);
         for (_, group, node) in self.drain_asked.drain(..) {
             env.routing.rotate_from(group, node);
         }
@@ -2190,6 +2244,35 @@ impl<E: NodeEngine> Leader<E> {
             if let Some(to) = env.routing.target(group) {
                 sink.peer.push((to, PeerMsg::DrainQuery { group, unit, asker: self.group }));
                 self.drain_asked.push((unit, group, to));
+            }
+        }
+    }
+
+    /// Ask a front door of each other DC for the groups serving the
+    /// vshards whose entries are held here because no group is learned for
+    /// them (`PeerMsg::Locate`; the answer requeues them). Once a second,
+    /// with the drain questions; a DC with no front door known is looked
+    /// up (`FromEngine::Discover`).
+    fn locate(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let me = env.routing.my_dc();
+        let mut wanted: Vec<(DcId, VShardId)> = Vec::new();
+        for (key, _) in self.state.held_keys() {
+            let plinth_core::cmd::HeldKey::Dst(dc, unit) = key else { continue };
+            let v = match unit {
+                MoveUnit::VShard(v) => v,
+                MoveUnit::Key(k) => k.vshard(),
+            };
+            if dc != me && env.routing.dest_group(dc, v).is_none() {
+                wanted.push((dc, v));
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        for run in wanted.chunk_by(|a, b| a.0 == b.0) {
+            let dc = run[0].0;
+            match env.routing.learned.door(dc) {
+                Some(door) => sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: run.iter().map(|(_, v)| *v).collect() })),
+                None => discover(dc, false, env, sink),
             }
         }
     }
@@ -3365,6 +3448,27 @@ fn dest_group(routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupI
     (retargeting.is_empty() || !retargeting.iter().any(|(from, to)| g == *from || g == *to)).then_some(g)
 }
 
+/// Ask the helper for `dc`'s discovery entry (`FromEngine::Discover`), at
+/// most once a second per DC for the whole process.
+fn discover<E: NodeEngine>(dc: DcId, fresh: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    if env.routing.learned.may_discover(dc, sink.now) {
+        sink.helper.push(FromEngine::Discover { dc, fresh });
+    }
+}
+
+/// A frame to group `stream.dst_group` of another DC, sent to `to`, timed
+/// out: if `to` was its leader, the next frame goes through a front door;
+/// if it was a front door, the next door is used, and once every door
+/// failed the DC's entry is read again.
+fn remote_failed<E: NodeEngine>(stream: StreamKey, to: NodeId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    let learned = &mut env.routing.learned;
+    if learned.leader(stream.dst_group) == Some(to) {
+        learned.leader_failed(stream.dst_group, to);
+    } else if learned.door_failed(stream.dst_dc, to) {
+        discover(stream.dst_dc, true, env, sink);
+    }
+}
+
 /// Empty every list of `fx`, keeping its buffer for the next batch.
 fn clear_effects<E: NodeEngine>(fx: &mut Effects<E>) {
     let Effects { results, outbox, applied, files, moves, cache, subscribed, push } = fx;
@@ -3581,7 +3685,7 @@ mod tests {
     /// (`fill_groups`); a DC the map does not name stays `None`.
     #[test]
     fn destination_groups_are_filled_from_the_map() {
-        let mut routing = crate::routing::Routing::new(DcId(1));
+        let mut routing = crate::routing::Routing::new(DcId(1), crate::learned::Caps::of(1024));
         let epoch = plinth_core::MapEpoch(1);
         routing.set_map(DcId(1), epoch, &[(key(2).vshard(), GroupId(4), epoch)]).unwrap();
         let state = State::<Kv>::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());

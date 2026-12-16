@@ -2,7 +2,7 @@
 //! Encoded by `plinth-wire`.
 
 use crate::engine::StreamEntry;
-use crate::{Key, DcId, GroupId, MoveUnit, NodeId, StreamKey, StreamSeq};
+use crate::{Key, DcId, GroupId, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use serde::{Deserialize, Serialize};
 
 /// One frame between two engine processes.
@@ -12,6 +12,9 @@ pub enum PeerMsg<I> {
     Hello {
         /// Sender process.
         node: NodeId,
+        /// Its peer address: a process of another DC answers it there
+        /// (it holds no addresses of other DCs).
+        addr: String,
     },
     /// A Raft message for one group (raft-proto `Message`, prost-encoded).
     Raft {
@@ -65,6 +68,10 @@ pub enum PeerMsg<I> {
         /// The keys of `bounced` that live in another DC now, with it: the
         /// source sends their entries there.
         moved: Vec<MovedUnit>,
+        /// For each vshard of `bounced` that another group of the
+        /// destination's DC serves now, that group (from the destination's
+        /// own map): a source of another DC routes the requeue there.
+        owners: Vec<Owner>,
     },
     /// Destination -> source: this node does not lead the destination
     /// group (or does not have it). The source tries the next member.
@@ -113,6 +120,40 @@ pub enum PeerMsg<I> {
         drained: bool,
     },
     // CONTRACT: added (quorum-durable mark, plinth 1.2).
+    /// A leader -> a front door of another DC: which groups serve these
+    /// vshards there? Answered from the front door's own map.
+    Locate {
+        /// The asking group (the answer goes to it).
+        asker: GroupId,
+        /// The vshards, of the front door's DC.
+        vshards: Vec<VShardId>,
+    },
+    /// Front door -> the asking group: the owners its map names (a vshard
+    /// it has no owner for is left out).
+    Located {
+        /// The asking group.
+        asker: GroupId,
+        /// The front door's DC.
+        dc: DcId,
+        /// The owners.
+        owners: Vec<Owner>,
+    },
+    /// Origin -> a front door of the destination's DC -> the destination
+    /// group's leader: a `Deliveries` frame whose sender does not know that
+    /// leader. The front door forwards it in memory; the leader answers
+    /// `origin` at `addr` directly.
+    Forward {
+        /// The sending process.
+        origin: NodeId,
+        /// Its peer address.
+        addr: String,
+        /// Times it was forwarded inside the DC: a member that does not
+        /// lead the group forwards it to the leader it knows, up to
+        /// `FORWARD_HOPS_MAX` (so stale views never bounce it for ever).
+        hops: u8,
+        /// The frame: always `Deliveries`.
+        frame: Box<PeerMsg<I>>,
+    },
     /// Follower -> its groups' leader node, after each periodic `syncfs`
     /// that covered log writes of groups led there: how far each log is
     /// durable. One frame per leader node per `syncfs`, sent again when
@@ -135,6 +176,22 @@ pub struct DurableMark {
     pub index: u64,
     /// The term of the entry at `index`.
     pub term: u64,
+}
+
+/// Most times a front door's frame is passed on inside its DC: the front
+/// door, then a member that knows the leader.
+pub const FORWARD_HOPS_MAX: u8 = 2;
+
+/// The group that serves a vshard in its DC's map, and the epoch of that
+/// map entry (newer entries replace older ones, never the reverse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// The vshard.
+    pub vshard: VShardId,
+    /// Its group.
+    pub group: GroupId,
+    /// The map entry's epoch.
+    pub epoch: MapEpoch,
 }
 
 // CONTRACT: added (home move rules).

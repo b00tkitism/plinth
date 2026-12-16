@@ -689,7 +689,7 @@ fn deliver(c: &mut Lone, at: usize, seq: u64) {
     use plinth_core::{StreamKey, StreamSeq};
     type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
     let p = c.w.connect_test(at, Listener::Peer);
-    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(9) }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(9), addr: String::new() }));
     let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(9), dst_dc: DcId(1), dst_group: G1 };
     let entry = StreamEntry { seq: StreamSeq(seq), key: key(42), item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
     c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new() }));
@@ -1002,7 +1002,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     let (mut c, a, b, _, _) = handed_over(Ho { lag: false, restart: false, spill: false, periodic: false });
     let before = balance(&mut c, 1, 70, b);
     let p = c.w.connect_test(1, Listener::Peer);
-    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(1) }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(1), addr: String::new() }));
     let old = StreamKey { src_dc: DcId(1), src_group: G1, dst_dc: DcId(1), dst_group: G2 };
     let item = plinth_kvtest::KvItem::Credit { from: plinth_core::KeyAt { key: a, dc: DcId(1) }, amount: 1 };
     let entries = (1..=20).map(|seq| StreamEntry { seq: StreamSeq(seq), key: b, item: item.clone(), unblocks: false }).collect();
@@ -1013,7 +1013,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     // Addressed to the old group, on the restored group's engine: it has
     // no such group (the answer, `NotHere`, goes to the sender's node).
     let q = c.w.connect_test(2, Listener::Peer);
-    c.w.send_test(q, &to_bytes(&PeerMsg::Hello { node: NodeId(2) }));
+    c.w.send_test(q, &to_bytes(&PeerMsg::Hello { node: NodeId(2), addr: String::new() }));
     let to_old = StreamKey { src_dc: DcId(1), src_group: G2, dst_dc: DcId(1), dst_group: G1 };
     c.w.send_test(q, &to_bytes(&PeerMsg::Deliveries { stream: to_old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries: vec![], skipped: Vec::new() }));
     c.run_until(500, |_, _| false);

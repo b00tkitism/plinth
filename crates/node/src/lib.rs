@@ -38,6 +38,7 @@ mod leader;
 mod logging;
 mod outbox;
 mod peers;
+mod learned;
 mod routing;
 mod load;
 mod sink;
@@ -88,7 +89,7 @@ use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
-use plinth_core::peer::{DurableMark, PeerMsg};
+use plinth_core::peer::{DurableMark, PeerMsg, FORWARD_HOPS_MAX};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::feed::FeedFrom;
@@ -274,6 +275,7 @@ impl<E: NodeEngine> Node<E> {
         let cache_bytes = usize::try_from(config.tune.cache_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
         let cache = E::cache_new(cache_bytes, &config.tune);
         let gate = WriteGate::new(config.tune.admission_target_ms, config.tune.admission_interval_ms);
+        let (caps, peer_addr) = (learned::Caps::of(config.memory_mib), config.peer_addr.clone());
         Self {
             cfg: config,
             seed,
@@ -282,8 +284,8 @@ impl<E: NodeEngine> Node<E> {
             start_error,
             seq: 0,
             conns: Conns::new(),
-            peers: Peers::new(me),
-            routing: Routing::new(dc),
+            peers: Peers::new(me, peer_addr, caps.dcs),
+            routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
             gate,
             cache,
@@ -419,6 +421,7 @@ impl<E: NodeEngine> Node<E> {
         r.add("conn partial frames", self.conns.partial_bytes());
         r.add("push queues", self.subs.ram_bytes());
         r.add("peer queues while down", self.peers.pending_bytes());
+        r.add("learned other DCs (groups, leaders, front doors)", self.routing.learned.ram_bytes());
         r.add("replies of this call (est.)", self.conns.reply_room() * size_of::<(u64, E::Reply)>());
         r.add("helper queue (est.)", self.helper_pending.len() * size_of::<FromEngine>());
         // Uploads until verified and fetches until answered (up to
@@ -1204,10 +1207,12 @@ impl<E: NodeEngine> Node<E> {
         }
         let Ok(msg) = from_bytes::<PeerFrame<E>>(frame) else { return false };
         match (from, msg) {
-            (None, PeerMsg::Hello { node }) => {
+            (None, PeerMsg::Hello { node, addr }) => {
                 if let Some(c) = self.conns.get_mut(conn) {
                     c.kind = Kind::PeerIn { from: Some(node) };
                 }
+                // A node of another DC is answered at the address it gave.
+                self.peers.learn_addr(node, &addr, sink);
                 true
             }
             // Everything else needs a `Hello` first.
@@ -1246,7 +1251,15 @@ impl<E: NodeEngine> Node<E> {
             // Fenced: no delivery is taken (the source sends it again), and
             // no stream or drain message is acted on.
             PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
-            PeerMsg::Ack { .. } | PeerMsg::NotHere { .. } | PeerMsg::Resume { .. } | PeerMsg::Paused { .. } | PeerMsg::DrainQuery { .. } | PeerMsg::Drained { .. }
+            PeerMsg::Ack { .. }
+            | PeerMsg::NotHere { .. }
+            | PeerMsg::Resume { .. }
+            | PeerMsg::Paused { .. }
+            | PeerMsg::DrainQuery { .. }
+            | PeerMsg::Drained { .. }
+            | PeerMsg::Locate { .. }
+            | PeerMsg::Located { .. }
+            | PeerMsg::Forward { .. }
                 if self.fenced => {}
             PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped } => {
@@ -1278,6 +1291,14 @@ impl<E: NodeEngine> Node<E> {
                 }
                 self.group_peer_msg(stream.src_group, from, msg, sink);
             }
+            // A front door: answered from this DC's own map; nothing is
+            // written.
+            PeerMsg::Locate { asker, vshards } => {
+                let owners = vshards.iter().filter_map(|v| self.routing.owner_entry(*v)).collect();
+                sink.peer.push((from, PeerMsg::Located { asker, dc: self.cfg.dc, owners }));
+            }
+            PeerMsg::Located { asker, .. } => self.group_peer_msg(asker, from, msg, sink),
+            PeerMsg::Forward { origin, addr, hops, frame } => self.forwarded(from, (origin, addr, hops), *frame, sink),
             // A source unit's new group asks its old group.
             PeerMsg::DrainQuery { group, .. } => self.group_peer_msg(group, from, msg, sink),
             PeerMsg::Drained { asker, .. } => self.group_peer_msg(asker, from, msg, sink),
@@ -1291,6 +1312,31 @@ impl<E: NodeEngine> Node<E> {
                     }
                 }
             }
+        }
+    }
+
+    /// A delivery frame of another DC that came through a front door
+    /// (`PeerMsg::Forward`, docs/SCALE.md). The group's leader here takes
+    /// it as if `origin` sent it, so every answer goes to `origin` direct.
+    /// Anywhere else it is passed on in memory, nothing written, to the
+    /// leader this node knows, at most `FORWARD_HOPS_MAX` times; past
+    /// that, or with no leader known, `origin` hears `NotHere` and sends
+    /// through a front door again.
+    fn forwarded(&mut self, from: NodeId, (origin, addr, hops): (NodeId, String, u8), frame: PeerFrame<E>, sink: &mut Sink<E>) {
+        let PeerMsg::Deliveries { stream, .. } = &frame else { return };
+        let stream = *stream;
+        self.peers.learn_addr(origin, &addr, sink);
+        let here = stream.dst_dc == self.cfg.dc;
+        let leads = here && self.groups.get_mut(&stream.dst_group).is_some_and(|g| g.leader_mut().is_some());
+        if leads {
+            self.count_peer_rx(origin);
+            self.peer_msg(origin, frame, sink);
+            return;
+        }
+        let next = self.routing.target(stream.dst_group).filter(|to| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX);
+        match next {
+            Some(to) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
+            None => sink.peer.push((origin, PeerMsg::NotHere { stream })),
         }
     }
 
@@ -1373,7 +1419,18 @@ impl<E: NodeEngine> Node<E> {
             }
             ToEngine::PeerAddr { node, addr } => self.peers.set_addr(node, addr, sink),
             ToEngine::PeerGone { node } => self.peers.remove(node, sink),
-            ToEngine::Members { group, voters, .. } => self.routing.set_members(group, voters),
+            // Members of this DC's groups only: no other DC's are held.
+            ToEngine::Members { dc, group, voters } => {
+                if dc == self.cfg.dc {
+                    self.routing.set_members(group, voters);
+                }
+            }
+            ToEngine::Dc { dc, doors } => {
+                for (node, addr) in doors.iter().take(learned::DOORS_KEPT) {
+                    self.peers.learn_addr(*node, addr, sink);
+                }
+                self.routing.learned.set_doors(dc, doors);
+            }
             ToEngine::Verified { group, object, dc } => {
                 let home = self.cfg.dc;
                 let elsewhere = self.groups.get(&group).is_some_and(|g| g.wants_copy_elsewhere(&object, home));
@@ -2387,11 +2444,48 @@ mod tests {
         assert!(out.contains(&Output::Close { conn: ConnId(7) }));
     }
 
+    /// A front door (docs/SCALE.md): `Locate` is answered from this DC's
+    /// own map; a forwarded frame for a group not led here goes on in
+    /// memory to the leader this node knows, with one more hop; with no
+    /// leader known, back to itself or past `FORWARD_HOPS_MAX`, the origin
+    /// hears `NotHere`. Another DC's front doors are kept with their
+    /// addresses.
+    #[test]
+    fn a_front_door_locates_from_its_map_and_forwards_in_memory() {
+        use plinth_core::peer::Owner;
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(3), entries: vec![(VShardId(4), GroupId(8), MapEpoch(2))] }, &mut s);
+        n.control(ToEngine::Members { dc: DcId(1), group: GroupId(8), voters: vec![NodeId(5)] }, &mut s);
+        s.peer.clear();
+        n.peer_msg(NodeId(70), PeerMsg::Locate { asker: GroupId(77), vshards: vec![VShardId(4), VShardId(5)] }, &mut s);
+        let owner = Owner { vshard: VShardId(4), group: GroupId(8), epoch: MapEpoch(3) };
+        assert_eq!(s.peer, vec![(NodeId(70), PeerMsg::Located { asker: GroupId(77), dc: DcId(1), owners: vec![owner] })], "vshard 5 has no owner");
+        let stream = StreamKey { src_dc: DcId(7), src_group: GroupId(77), dst_dc: DcId(1), dst_group: GroupId(8) };
+        let frame = || Box::new(PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new() });
+        let fwd = |hops| PeerMsg::Forward { origin: NodeId(70), addr: "far:70".into(), hops, frame: frame() };
+        s.peer.clear();
+        n.peer_msg(NodeId(70), fwd(0), &mut s);
+        assert_eq!(s.peer, vec![(NodeId(5), fwd(1))]);
+        assert!(n.peers.has_addr(NodeId(70)), "the origin is answered at its address");
+        for (from, hops) in [(NodeId(60), FORWARD_HOPS_MAX), (NodeId(5), 1)] {
+            s.peer.clear();
+            n.peer_msg(from, fwd(hops), &mut s);
+            assert_eq!(s.peer, vec![(NodeId(70), PeerMsg::NotHere { stream })], "from {from:?} at hop {hops}");
+        }
+        s.peer.clear();
+        n.peer_msg(NodeId(70), PeerMsg::Forward { origin: NodeId(70), addr: "far:70".into(), hops: 0, frame: Box::new(PeerMsg::Deliveries { stream: StreamKey { dst_group: GroupId(9), ..stream }, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new() }) }, &mut s);
+        assert_eq!(s.peer, vec![(NodeId(70), PeerMsg::NotHere { stream: StreamKey { dst_group: GroupId(9), ..stream } })], "no leader known");
+        n.control(ToEngine::Dc { dc: DcId(7), doors: vec![(NodeId(71), "far:71".into())] }, &mut s);
+        assert_eq!(n.routing.learned.door(DcId(7)), Some(NodeId(71)));
+        assert!(n.peers.has_addr(NodeId(71)));
+    }
+
     /// A peer's `Hello` and deliveries to two streams this node does not
     /// serve, as one byte stream, with the answers they get.
     fn unserved_deliveries() -> (Vec<u8>, Vec<(NodeId, PeerMsg)>) {
         let mut data = Vec::new();
-        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2) }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2), addr: String::new() }), &mut data);
         let stream = StreamKey { src_dc: DcId(2), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
         let other_dc = StreamKey { dst_dc: DcId(3), ..stream };
         let entry = StreamEntry { seq: StreamSeq(1), key: key(3), item: KvItem::Refund { amount: 1 }, unblocks: false };
@@ -2427,7 +2521,7 @@ mod tests {
         let mut s = sink();
         let mut n = node_with_peer(&mut s);
         let mut data = Vec::new();
-        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2) }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2), addr: String::new() }), &mut data);
         let marks = vec![DurableMark { group: GroupId(9), index: 4, term: 1 }];
         frame_into(&to_bytes(&PeerMsg::Durable { marks }), &mut data);
         n.received(ConnId(7), &data, &mut s);
@@ -2556,8 +2650,11 @@ mod tests {
     fn peer_addr_and_members_are_recorded() {
         let mut n = Node::new(config(1), 1);
         let mut s = sink();
-        n.control(ToEngine::Members { dc: DcId(2), group: GroupId(8), voters: vec![NodeId(5)] }, &mut s);
+        n.control(ToEngine::Members { dc: DcId(1), group: GroupId(8), voters: vec![NodeId(5)] }, &mut s);
         assert_eq!(n.routing.target(GroupId(8)), Some(NodeId(5)));
+        // Another DC's members are not held.
+        n.control(ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(6)] }, &mut s);
+        assert_eq!(n.routing.target(GroupId(9)), None);
         n.control(ToEngine::PeerAddr { node: NodeId(2), addr: "h:1".into() }, &mut s);
         assert!(!n.peers.is_up(NodeId(2)));
         assert_eq!(n.peers.describe().len(), 1);
@@ -2572,10 +2669,10 @@ mod tests {
         let mut s = sink();
         n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(u16::MAX), GroupId(1), MapEpoch(1))] }, &mut s);
         assert!(!n.routing.known());
-        // Another DC's map routes streams only.
+        // Another DC's map is refused: none is held.
         n.control(ToEngine::Map { dc: DcId(2), epoch: MapEpoch(1), entries: vec![(VShardId(0), GroupId(1), MapEpoch(1))] }, &mut s);
         assert!(!n.routing.known());
-        assert_eq!(n.routing.group_in(DcId(2), VShardId(0)), Some(GroupId(1)));
+        assert_eq!(n.routing.dest_group(DcId(2), VShardId(0)), None);
     }
 
     #[test]

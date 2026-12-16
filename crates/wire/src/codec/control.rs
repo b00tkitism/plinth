@@ -8,6 +8,7 @@ use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, Nod
 
 /// Most vshards in a map message: the map lists every vshard once.
 const MAP_ENTRIES_MAX: usize = VSHARDS as usize;
+use plinth_core::control::FRONT_DOORS_MAX;
 
 impl Wire for ToEngine {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -73,6 +74,11 @@ impl Wire for ToEngine {
                 group.encode(out);
                 put_slice(out, keys);
             }
+            ToEngine::Dc { dc, doors } => {
+                put_tag(out, 12);
+                dc.encode(out);
+                put_slice(out, doors);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -111,6 +117,8 @@ impl Wire for ToEngine {
             // At most the `max` the engine asked for: bounded by the frame.
             10 => Ok(ToEngine::DrainKeys { group: GroupId::decode(r)?, keys: r.vec("ToEngine.keys", usize::MAX)? }),
             11 => Ok(ToEngine::NextSegment { request: r.u64()?, result: Result::<Option<LogIndex>, String>::decode(r)? }),
+            // A DC's front doors are bounded by its discovery entry.
+            12 => Ok(ToEngine::Dc { dc: DcId::decode(r)?, doors: r.vec("ToEngine.doors", FRONT_DOORS_MAX)? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -363,6 +371,11 @@ impl Wire for FromEngine {
                 after.encode(out);
                 below.encode(out);
             }
+            FromEngine::Discover { dc, fresh } => {
+                put_tag(out, 8);
+                dc.encode(out);
+                fresh.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -409,6 +422,7 @@ impl Wire for FromEngine {
                 after: LogIndex::decode(r)?,
                 below: Option::<LogIndex>::decode(r)?,
             }),
+            8 => Ok(FromEngine::Discover { dc: DcId::decode(r)?, fresh: r.bool()? }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
     }

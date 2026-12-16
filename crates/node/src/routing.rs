@@ -1,13 +1,13 @@
-//! Where requests and deliveries go: the vshard map of every DC (
-//! this DC's map routes requests, the others route delivery streams to
-//! keys homed there), the members of every group (for outbox traffic
-//! to groups this node is not in). A key whose home moved to another DC is
-//! its old group's own record (its `Release`), not this table's.
+//! Where requests and deliveries go: this DC's vshard map and the members
+//! of this DC's groups, and what was learned about the other DCs this
+//! process sends to (`Learned`: their groups, leaders and front doors). No
+//! map or member list of another DC is held (docs/SCALE.md). A key whose
+//! home moved to another DC is its old group's own record (its `Release`),
+//! not this table's.
 
+use crate::learned::{Caps, Learned};
+use plinth_core::peer::Owner;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, MapEpoch, NodeId, VShardId, VSHARDS};
-
-/// Most DCs whose maps are kept (each map is 16,384 entries).
-pub(crate) const DCS_MAX: usize = 64;
 
 /// One DC's map.
 struct DcMap {
@@ -36,7 +36,9 @@ impl DcMap {
 /// Routing tables of one process.
 pub(crate) struct Routing {
     my_dc: DcId,
-    maps: FastMap<DcId, DcMap>,
+    /// This DC's map.
+    map: Option<DcMap>,
+    /// Voters of this DC's groups.
     members: FastMap<GroupId, Vec<NodeId>>,
     /// Which member of a group the outbox tries first (index into members).
     guess: FastMap<GroupId, usize>,
@@ -46,18 +48,22 @@ pub(crate) struct Routing {
     /// Bumped by every new entry of `restored`: leaders look for streams to
     /// retarget when it changes.
     restored_gen: u64,
+    /// What was learned about other DCs.
+    pub learned: Learned,
 }
 
 impl Routing {
-    /// Empty tables for a process in `my_dc`: no map yet.
-    pub fn new(my_dc: DcId) -> Self {
+    /// Empty tables for a process in `my_dc`: no map yet; learned tables
+    /// sized by `caps`.
+    pub fn new(my_dc: DcId, caps: Caps) -> Self {
         Self {
             my_dc,
-            maps: FastMap::default(),
+            map: None,
             members: FastMap::default(),
             guess: FastMap::default(),
             restored: FastMap::default(),
             restored_gen: 0,
+            learned: Learned::new(caps),
         }
     }
 
@@ -109,13 +115,26 @@ impl Routing {
         out
     }
 
-    /// The group an outbox entry for `vshard` of `dc` goes to: the map's
-    /// owner, or the group that owner was restored as (the map names the
-    /// new group only after the restore's last step).
+    /// The group an outbox entry for `vshard` of `dc` goes to: in this DC
+    /// the map's owner, or the group that owner was restored as (the map
+    /// names the new group only after the restore's last step); in another
+    /// DC the learned owner (`None` until a front door named it).
     #[inline]
     pub fn dest_group(&self, dc: DcId, vshard: VShardId) -> Option<GroupId> {
-        let g = self.group_in(dc, vshard)?;
+        if dc != self.my_dc {
+            return self.learned.owner(dc, vshard);
+        }
+        let g = self.group_of(vshard)?;
         Some(if self.restored.is_empty() { g } else { self.successor(g) })
+    }
+
+    /// This DC's owner of `vshard` as a front door names it (`Located`, a
+    /// bounce's `owners`): the group, and the map's epoch (every entry is
+    /// at or below it, and it only grows).
+    pub fn owner_entry(&self, vshard: VShardId) -> Option<Owner> {
+        let map = self.map.as_ref()?;
+        let group = self.dest_group(self.my_dc, vshard)?;
+        Some(Owner { vshard, group, epoch: map.epoch })
     }
 
     /// This process's DC.
@@ -125,33 +144,41 @@ impl Routing {
 
     /// True once this DC's map arrived.
     pub fn known(&self) -> bool {
-        self.maps.contains_key(&self.my_dc)
+        self.map.is_some()
     }
 
     /// This DC's map version (0 before the first map).
     pub fn epoch(&self) -> MapEpoch {
-        self.maps.get(&self.my_dc).map_or(MapEpoch(0), |m| m.epoch)
+        self.map.as_ref().map_or(MapEpoch(0), |m| m.epoch)
     }
 
-    /// Install the full map of `dc`. Entries with a vshard out of range are
+    /// Refuse a map of another DC: none is held.
+    fn own(&self, dc: DcId) -> Result<(), String> {
+        if dc == self.my_dc {
+            Ok(())
+        } else {
+            Err(format!("map of dc {}: only this DC's ({}) is held", dc.0, self.my_dc.0))
+        }
+    }
+
+    /// Install this DC's full map. Entries with a vshard out of range are
     /// rejected as a whole (the helper sent garbage; keep the old map), and
-    /// so is a map older than the one held.
+    /// so is a map older than the one held or of another DC.
     pub fn set_map(&mut self, dc: DcId, epoch: MapEpoch, entries: &[(VShardId, GroupId, MapEpoch)]) -> Result<(), String> {
+        self.own(dc)?;
         if let Some((v, _, _)) = entries.iter().find(|(v, _, _)| u32::from(v.0) >= VSHARDS) {
             return Err(format!("map entry for vshard {} out of range", v.0));
         }
-        if let Some(old) = self.maps.get(&dc) {
+        if let Some(old) = &self.map {
             if epoch < old.epoch {
                 return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, old.epoch.0));
             }
-        } else if self.maps.len() >= DCS_MAX {
-            return Err(format!("more than {} DCs", DCS_MAX));
         }
         let mut owner = vec![None; VSHARDS as usize];
         for (v, g, _) in entries {
             owner[usize::from(v.0)] = Some(*g);
         }
-        self.maps.insert(dc, DcMap::new(epoch, owner));
+        self.map = Some(DcMap::new(epoch, owner));
         Ok(())
     }
 
@@ -159,10 +186,11 @@ impl Routing {
     /// as a whole, keeping the map, if `dc` has no map yet, an entry is out
     /// of range, or `epoch` is older than the map's.
     pub fn apply_changes(&mut self, dc: DcId, epoch: MapEpoch, entries: &[(VShardId, GroupId, MapEpoch)]) -> Result<(), String> {
+        self.own(dc)?;
         if let Some((v, _, _)) = entries.iter().find(|(v, _, _)| u32::from(v.0) >= VSHARDS) {
             return Err(format!("map entry for vshard {} out of range", v.0));
         }
-        let Some(map) = self.maps.get_mut(&dc) else { return Err(format!("map changes of dc {} before its map", dc.0)) };
+        let Some(map) = self.map.as_mut() else { return Err(format!("map changes of dc {} before its map", dc.0)) };
         if epoch < map.epoch {
             return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, map.epoch.0));
         }
@@ -180,7 +208,7 @@ impl Routing {
     /// map for all groups (not one per group).
     pub fn owned_all(&self) -> FastMap<GroupId, Vec<VShardId>> {
         let mut out: FastMap<GroupId, Vec<VShardId>> = FastMap::default();
-        let Some(map) = self.maps.get(&self.my_dc) else { return out };
+        let Some(map) = &self.map else { return out };
         for (v, g) in map.owner.iter().enumerate() {
             if let Some(g) = g {
                 // The index is below VSHARDS, which fits in u16.
@@ -192,29 +220,25 @@ impl Routing {
 
     /// True if this DC's map gives every vshard to a group.
     pub fn map_complete(&self) -> bool {
-        self.maps.get(&self.my_dc).is_some_and(|m| m.owner.iter().all(Option::is_some))
+        self.map.as_ref().is_some_and(|m| m.owner.iter().all(Option::is_some))
     }
 
-    /// Every group `dc`'s map names (`None` if that map is not known),
-    /// kept up to date as the map changes: no pass over the map here.
+    /// Every group `dc`'s map names: this DC's only (`None` for another
+    /// DC, or before the map), kept up to date as the map changes: no pass
+    /// over the map here.
     pub fn groups_in(&self, dc: DcId) -> Option<&FastSet<GroupId>> {
-        Some(&self.maps.get(&dc)?.groups)
+        self.map.as_ref().filter(|_| dc == self.my_dc).map(|m| &m.groups)
     }
 
     /// The group that owns `vshard` in this DC's map.
-    pub fn group_of(&self, vshard: VShardId) -> Option<GroupId> {
-        self.group_in(self.my_dc, vshard)
-    }
-
-    /// The group that owns `vshard` in `dc`'s map.
     #[inline]
-    pub fn group_in(&self, dc: DcId, vshard: VShardId) -> Option<GroupId> {
-        self.maps.get(&dc)?.owner.get(usize::from(vshard.0)).copied().flatten()
+    pub fn group_of(&self, vshard: VShardId) -> Option<GroupId> {
+        self.map.as_ref()?.owner.get(usize::from(vshard.0)).copied().flatten()
     }
 
     /// Every vshard this DC's map gives to `group`, ascending.
     pub fn owned_by(&self, group: GroupId) -> Vec<VShardId> {
-        let Some(map) = self.maps.get(&self.my_dc) else { return Vec::new() };
+        let Some(map) = &self.map else { return Vec::new() };
         map.owner
             .iter()
             .enumerate()
@@ -224,8 +248,7 @@ impl Routing {
             .collect()
     }
 
-    /// Set the voters of a group (`ToEngine::Members`; group ids are unique
-    /// across DCs, so they are keyed by group alone).
+    /// Set the voters of a group of this DC (`ToEngine::Members`).
     pub fn set_members(&mut self, group: GroupId, mut voters: Vec<NodeId>) {
         voters.sort();
         voters.dedup();
@@ -276,22 +299,27 @@ impl Routing {
 mod tests {
     use super::*;
 
+    fn routing(dc: u16) -> Routing {
+        Routing::new(DcId(dc), Caps::of(1024))
+    }
+
     #[test]
     fn unknown_until_map() {
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         assert!(!r.known());
         assert_eq!(r.group_of(VShardId(0)), None);
-        // Another DC's map does not make this DC's known.
-        r.set_map(DcId(2), MapEpoch(1), &[(VShardId(0), GroupId(9), MapEpoch(1))]).expect("valid");
+        // Another DC's map is refused: none is held.
+        assert!(r.set_map(DcId(2), MapEpoch(1), &[(VShardId(0), GroupId(9), MapEpoch(1))]).is_err());
+        assert!(r.apply_changes(DcId(2), MapEpoch(1), &[]).is_err());
         assert!(!r.known());
         assert_eq!(r.group_of(VShardId(0)), None);
-        assert_eq!(r.group_in(DcId(2), VShardId(0)), Some(GroupId(9)));
+        assert_eq!(r.dest_group(DcId(2), VShardId(0)), None);
         assert!(r.owned_by(GroupId(9)).is_empty());
     }
 
     #[test]
     fn groups_in_lists_a_dcs_groups_once() {
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(2);
         assert_eq!(r.groups_in(DcId(2)), None, "map not known");
         let entries = [(VShardId(0), GroupId(9), MapEpoch(1)), (VShardId(1), GroupId(9), MapEpoch(1)), (VShardId(2), GroupId(4), MapEpoch(1))];
         r.set_map(DcId(2), MapEpoch(1), &entries).expect("valid");
@@ -313,7 +341,7 @@ mod tests {
 
     #[test]
     fn map_routes_and_lists() {
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         let entries = vec![
             (VShardId(0), GroupId(1), MapEpoch(1)),
             (VShardId(1), GroupId(2), MapEpoch(3)),
@@ -329,19 +357,17 @@ mod tests {
 
     #[test]
     fn bad_map_is_rejected_and_old_kept() {
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         r.set_map(DcId(1), MapEpoch(2), &[(VShardId(0), GroupId(1), MapEpoch(2))]).expect("valid");
         assert!(r.set_map(DcId(1), MapEpoch(3), &[(VShardId(u16::MAX), GroupId(1), MapEpoch(3))]).is_err());
         assert!(r.set_map(DcId(1), MapEpoch(1), &[]).is_err());
-        // Epochs are per DC.
-        assert!(r.set_map(DcId(2), MapEpoch(1), &[]).is_ok());
         assert_eq!(r.group_of(VShardId(0)), Some(GroupId(1)));
     }
 
     #[test]
     fn map_changes_apply_to_a_known_map_only() {
         // Changed entries only, never before the DC's whole map.
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         let change = [(VShardId(5), GroupId(2), MapEpoch(4))];
         assert!(r.apply_changes(DcId(1), MapEpoch(4), &change).is_err());
         assert!(!r.known());
@@ -358,11 +384,10 @@ mod tests {
 
     #[test]
     fn owned_all_matches_owned_by() {
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         assert!(r.owned_all().is_empty());
         let entries = [(VShardId(0), GroupId(1), MapEpoch(1)), (VShardId(1), GroupId(2), MapEpoch(1)), (VShardId(7), GroupId(1), MapEpoch(1))];
         r.set_map(DcId(1), MapEpoch(1), &entries).expect("valid");
-        r.set_map(DcId(2), MapEpoch(1), &[(VShardId(3), GroupId(9), MapEpoch(1))]).expect("valid");
         let all = r.owned_all();
         assert_eq!(all.len(), 2, "this DC's groups only");
         for g in [GroupId(1), GroupId(2)] {
@@ -372,7 +397,7 @@ mod tests {
 
     #[test]
     fn targets_rotate_through_members() {
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         assert_eq!(r.target(GroupId(1)), None);
         r.set_members(GroupId(1), vec![NodeId(3), NodeId(1), NodeId(2)]);
         assert_eq!(r.target(GroupId(1)), Some(NodeId(1)));
@@ -392,7 +417,7 @@ mod tests {
         // Three streams to a three-member group were all sent to node 1, a
         // follower, and all three got NotHere. Moving once per refusal went
         // 1 -> 2 -> 3 -> 1: the next resend hit node 1 again, forever.
-        let mut r = Routing::new(DcId(1));
+        let mut r = routing(1);
         r.set_members(GroupId(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
         for _ in 0..3 {
             r.rotate_from(GroupId(1), NodeId(1));
@@ -409,12 +434,17 @@ mod tests {
     }
 
     #[test]
-    fn dc_count_is_capped() {
-        let mut r = Routing::new(DcId(0));
-        for dc in 0..DCS_MAX as u16 {
-            assert!(r.set_map(DcId(dc), MapEpoch(1), &[]).is_ok());
-        }
-        assert!(r.set_map(DcId(DCS_MAX as u16), MapEpoch(1), &[]).is_err());
-        assert!(r.set_map(DcId(3), MapEpoch(2), &[]).is_ok(), "known DCs still update");
+    fn other_dcs_route_by_learned_owners_and_this_dc_by_its_map() {
+        let mut r = routing(1);
+        r.set_map(DcId(1), MapEpoch(4), &[(VShardId(2), GroupId(5), MapEpoch(3))]).expect("valid");
+        assert_eq!(r.dest_group(DcId(1), VShardId(2)), Some(GroupId(5)));
+        assert_eq!(r.owner_entry(VShardId(2)), Some(Owner { vshard: VShardId(2), group: GroupId(5), epoch: MapEpoch(4) }));
+        assert_eq!(r.owner_entry(VShardId(3)), None, "no owner");
+        r.set_restored(GroupId(5), GroupId(6));
+        assert_eq!(r.owner_entry(VShardId(2)).map(|o| o.group), Some(GroupId(6)), "the group serving it now");
+        assert_eq!(r.dest_group(DcId(9), VShardId(2)), None, "not learned");
+        r.learned.learn(DcId(9), &[Owner { vshard: VShardId(2), group: GroupId(77), epoch: MapEpoch(1) }]);
+        assert_eq!(r.dest_group(DcId(9), VShardId(2)), Some(GroupId(77)));
+        assert_eq!(routing(1).owner_entry(VShardId(2)), None, "no map");
     }
 }

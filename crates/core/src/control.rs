@@ -9,6 +9,10 @@ use crate::{
     DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId,
 };
 
+/// Most front doors a DC's discovery entry lists: enough to survive many
+/// failed nodes, few enough that the entry stays small.
+pub const FRONT_DOORS_MAX: usize = 16;
+
 /// Helper -> engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToEngine {
@@ -124,6 +128,15 @@ pub enum ToEngine {
         group: GroupId,
         /// The keys found.
         keys: Vec<crate::Key>,
+    },
+    /// The answer to `FromEngine::Discover`: the front doors of `dc` from
+    /// its discovery entry (node, peer address). Empty: no entry, or
+    /// discovery could not be read; the engine asks again later.
+    Dc {
+        /// The DC.
+        dc: DcId,
+        /// Its front doors.
+        doors: Vec<(NodeId, String)>,
     },
 }
 
@@ -441,6 +454,15 @@ pub enum FromEngine {
         after: LogIndex,
         /// Only segments named below this index.
         below: Option<LogIndex>,
+    },
+    /// Look up another DC's discovery entry (`ToEngine::Dc`): asked the
+    /// first time the engine needs that DC, and again when every front
+    /// door it was given failed (`fresh`: read it again, not the cache).
+    Discover {
+        /// The DC.
+        dc: DcId,
+        /// Skip the helper's cache.
+        fresh: bool,
     },
     /// An admin step finished.
     AdminDone {

@@ -1,15 +1,16 @@
 //! Frames between engine processes (`plinth_core::peer`).
 
 use super::{put_bytes, put_slice, put_tag, DecodeError, Reader, Wire};
-use plinth_core::peer::{DurableMark, MovedUnit, PeerMsg};
-use plinth_core::{Key, DcId, GroupId, MoveUnit, NodeId, StreamKey, StreamSeq};
+use plinth_core::peer::{DurableMark, MovedUnit, Owner, PeerMsg};
+use plinth_core::{Key, DcId, GroupId, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 
 impl<I: Wire> Wire for PeerMsg<I> {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            PeerMsg::Hello { node } => {
+            PeerMsg::Hello { node, addr } => {
                 put_tag(out, 0);
                 node.encode(out);
+                addr.encode(out);
             }
             PeerMsg::Raft { group, msg } => {
                 put_tag(out, 1);
@@ -28,13 +29,14 @@ impl<I: Wire> Wire for PeerMsg<I> {
                     put_slice(out, skipped);
                 }
             }
-            PeerMsg::Ack { stream, applied, epoch, bounced, moved } => {
+            PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners } => {
                 put_tag(out, 3);
                 stream.encode(out);
                 applied.encode(out);
                 epoch.encode(out);
                 put_slice(out, bounced);
                 put_slice(out, moved);
+                put_slice(out, owners);
             }
             PeerMsg::NotHere { stream } => {
                 put_tag(out, 4);
@@ -67,11 +69,29 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 put_tag(out, 10);
                 put_slice(out, marks);
             }
+            PeerMsg::Locate { asker, vshards } => {
+                put_tag(out, 11);
+                asker.encode(out);
+                put_slice(out, vshards);
+            }
+            PeerMsg::Located { asker, dc, owners } => {
+                put_tag(out, 12);
+                asker.encode(out);
+                dc.encode(out);
+                put_slice(out, owners);
+            }
+            PeerMsg::Forward { origin, addr, hops, frame } => {
+                put_tag(out, 13);
+                origin.encode(out);
+                addr.encode(out);
+                hops.encode(out);
+                frame.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
-            0 => Ok(PeerMsg::Hello { node: NodeId::decode(r)? }),
+            0 => Ok(PeerMsg::Hello { node: NodeId::decode(r)?, addr: String::decode(r)? }),
             // A Raft message carries whole batches: bounded by the peer frame only.
             1 => Ok(PeerMsg::Raft { group: GroupId::decode(r)?, msg: r.bytes("PeerMsg.msg", usize::MAX)? }),
             tag @ (2 | 9) => {
@@ -87,6 +107,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 epoch: r.u64()?,
                 bounced: r.vec("PeerMsg.bounced", usize::MAX)?,
                 moved: r.vec("PeerMsg.moved", usize::MAX)?,
+                owners: r.vec("PeerMsg.owners", usize::MAX)?,
             }),
             4 => Ok(PeerMsg::NotHere { stream: StreamKey::decode(r)? }),
             5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)?, epoch: r.u64()? }),
@@ -94,6 +115,21 @@ impl<I: Wire> Wire for PeerMsg<I> {
             7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
             8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()? }),
             10 => Ok(PeerMsg::Durable { marks: r.vec("PeerMsg.marks", usize::MAX)? }),
+            // A vshard list is bounded by the vshards of one DC.
+            11 => Ok(PeerMsg::Locate { asker: GroupId::decode(r)?, vshards: r.vec("PeerMsg.vshards", plinth_core::VSHARDS as usize)? }),
+            12 => Ok(PeerMsg::Located {
+                asker: GroupId::decode(r)?,
+                dc: DcId::decode(r)?,
+                owners: r.vec("PeerMsg.owners", plinth_core::VSHARDS as usize)?,
+            }),
+            13 => {
+                let (origin, addr, hops) = (NodeId::decode(r)?, String::decode(r)?, r.u8()?);
+                // Only a delivery frame is forwarded, so there is no nesting.
+                match PeerMsg::decode(r)? {
+                    frame @ PeerMsg::Deliveries { .. } => Ok(PeerMsg::Forward { origin, addr, hops, frame: Box::new(frame) }),
+                    _ => Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }),
+                }
+            }
             tag => Err(DecodeError::BadTag { what: "PeerMsg", tag }),
         }
     }
@@ -107,6 +143,17 @@ impl Wire for DurableMark {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(DurableMark { group: GroupId::decode(r)?, index: r.u64()?, term: r.u64()? })
+    }
+}
+
+impl Wire for Owner {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.vshard.encode(out);
+        self.group.encode(out);
+        self.epoch.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Owner { vshard: VShardId::decode(r)?, group: GroupId::decode(r)?, epoch: MapEpoch::decode(r)? })
     }
 }
 
@@ -130,6 +177,33 @@ mod tests {
         let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
         let entry = StreamEntry { seq: StreamSeq(5), key: Key::new(0, 3), item: 7u32, unblocks: false };
         PeerMsg::Deliveries { stream, acked: StreamSeq(2), epoch: 4, bases: vec![(4, StreamSeq(1))], entries: vec![entry], skipped }
+    }
+
+    /// The front-door frames round-trip; a forwarded frame is a delivery
+    /// frame only (a `Forward` of anything else is refused, so there is no
+    /// nesting).
+    #[test]
+    fn front_door_frames_round_trip_and_forward_carries_deliveries_only() {
+        let far = GroupId::in_dc(DcId::MAX, (1 << 40) + 3).unwrap();
+        let owner = Owner { vshard: VShardId(16_383), group: far, epoch: MapEpoch(u64::MAX) };
+        let msgs: Vec<PeerMsg<u32>> = vec![
+            PeerMsg::Hello { node: NodeId(u64::MAX), addr: "10.0.0.1:7000".into() },
+            PeerMsg::Locate { asker: far, vshards: vec![VShardId(0), VShardId(16_383)] },
+            PeerMsg::Located { asker: far, dc: DcId::MAX, owners: vec![owner] },
+            PeerMsg::Forward { origin: NodeId(4), addr: "a:1".into(), hops: 2, frame: Box::new(frame(vec![StreamSeq(4)])) },
+            PeerMsg::Ack { stream: StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: far }, applied: StreamSeq(3), epoch: 1, bounced: vec![], moved: vec![], owners: vec![owner] },
+        ];
+        for m in msgs {
+            let bytes = crate::to_bytes(&m);
+            assert_eq!(crate::from_bytes::<PeerMsg<u32>>(&bytes), Ok(m));
+        }
+        let mut bad = Vec::new();
+        put_tag(&mut bad, 13);
+        NodeId(4).encode(&mut bad);
+        String::from("a:1").encode(&mut bad);
+        0u8.encode(&mut bad);
+        PeerMsg::<u32>::Locate { asker: far, vshards: vec![] }.encode(&mut bad);
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&bad)), Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }));
     }
 
     /// A frame without skipped sequences keeps tag 2 and its bytes; one
@@ -156,7 +230,7 @@ mod tests {
         let mut empty = with[..out.len()].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[11])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 11 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[14])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 14 }));
     }
 
     /// A durable report round-trips under tag 10: the count, then each
