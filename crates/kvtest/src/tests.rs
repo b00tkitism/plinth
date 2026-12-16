@@ -891,6 +891,39 @@ fn a_plinth_1_1_1_chain_merges_and_takes_new_deltas() {
     assert_eq!(s.feed_history().term_at(LogIndex(at)), Some(1), "this version's history comes along");
 }
 
+/// The feed records among segment bytes (frames from `at`).
+fn feed_frames(bytes: &[u8]) -> usize {
+    let mut at = 0;
+    let mut n = 0;
+    while let Some(Ok(f)) = plinth_state::feed::next_frame(bytes, at) {
+        n += usize::from(f.payload.first() == Some(&plinth_state::feed::REC_FEED));
+        at += f.frame.len();
+    }
+    n
+}
+
+/// Plinth 1.2 started on what 1.1.1 stored replays the entries 1.1 logged
+/// after its newest snapshot (a put, then the slice that closed a segment
+/// 1.1 had uploaded) with the feed off, as 1.1 applied them: no feed
+/// record, so a closed segment is the same file and its upload matches
+/// S3's. The feed starts at the leader's first `SetGroupTune`
+/// (`tune_change`, once it serves): the steps after it write feed records.
+#[test]
+fn entries_plinth_1_1_1_logged_after_its_snapshot_replay_into_the_bytes_it_wrote() {
+    let mut h = H { s: load_files(&[v1_1_1::BASE, v1_1_1::DELTA, v1_1_1::DELTA_SIDE], 3).unwrap(), index: 3 };
+    assert!(matches!(h.put(1, 55, None), KvReply::Done { .. }));
+    let fx = h.apply(vec![KvCmd::Core(CoreCmd::Slice(plinth_core::cmd::Slice { close: true }))]);
+    let fed: usize = fx.files.iter().map(|f| feed_frames(&f.bytes)).sum();
+    assert_eq!(fed, 0, "1.1 wrote no feed record");
+    let tune = h.s.tune_change().expect("the feed switch, on in the node's settings");
+    h.apply(vec![tune]);
+    assert!(h.s.group_tune().feed);
+    h.put(2, 7, None);
+    let fx = h.apply(vec![KvCmd::Core(CoreCmd::Slice(plinth_core::cmd::Slice { close: false }))]);
+    let fed: Vec<usize> = fx.files.iter().map(|f| feed_frames(&f.bytes)).collect();
+    assert_eq!(fed, vec![1], "this version's step writes its feed record");
+}
+
 /// A batch plinth 1.1.1 logged decodes: its `SetGroupTune` (tag 15, no
 /// switch) as the switch on, and the command after it intact.
 #[test]
