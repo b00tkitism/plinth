@@ -200,7 +200,7 @@ fn local_files(data_dir: &str) -> Vec<(GroupId, Kind, LogIndex)> {
     out
 }
 
-/// True if `store` holds a verified copy under some DC's prefix. A store
+/// True if `store` holds a verified copy under its key. A store
 /// error counts as "not held": the upload then retries until it works.
 async fn held<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, index: LogIndex, len: u64, crc: u32) -> bool {
     if let Ok(meta) = store.head(&object_key(group, kind, index)).await {
@@ -211,7 +211,7 @@ async fn held<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, index: LogI
     false
 }
 
-/// True if `store` has an object for this segment under some DC's prefix.
+/// True if `store` has an object for this segment under its key.
 /// Only closed segments are uploaded and never overwritten, so any object
 /// there is the complete segment. A store error counts as "no".
 async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> bool {
@@ -1808,7 +1808,7 @@ impl Keeper {
         })?;
         let mut n = 0;
 
-        // The newest base in any DC prefix after it; older ones are never needed.
+        // The newest base after it; older ones are never needed.
         let mut floor = start.unwrap_or(LogIndex(0));
         let mut newest: Option<(LogIndex, String)> = None;
         let mut listed = None;
@@ -2137,7 +2137,7 @@ pub async fn archive<S: ObjectStore>(
     Ok(removed)
 }
 
-/// True if every store holds a verified copy under some DC's prefix.
+/// True if every store holds a verified copy under its key.
 async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, index: LogIndex, len: u64, crc: u32) -> bool {
     for store in stores {
         let held = matches!(store.head(&object_key(group, Kind::Warm, index)).await, Ok(meta) if verifies(meta, len, crc));

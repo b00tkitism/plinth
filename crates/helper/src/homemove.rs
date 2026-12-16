@@ -173,9 +173,8 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     }
 
     /// Copy the closed warm segment `seg` of `group` to the target DC's S3
-    /// under its key in the source DC's S3 (a segment is stored under the
-    /// DC of the helper that uploaded it: the source DC, or the target DC
-    /// when that DC's helper wrote it before an earlier move). A segment the
+    /// under its key (the group's DC, whichever store holds it) in the
+    /// source DC's S3. A segment the
     /// source S3 lacks is fine only if the target already holds it.
     async fn copy_segment(&self, group: GroupId, seg: LogIndex) -> Result<(), String> {
         let keys = [object_key(group, Kind::Warm, seg)];
