@@ -765,6 +765,12 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Keys whose entries are held here (tests).
+    #[cfg(test)]
+    pub(crate) fn held_keys(&self) -> Vec<(plinth_core::cmd::HeldKey, Option<GroupId>)> {
+        self.state.held_keys()
+    }
+
     /// Delivery streams, one line each (for simulation traces): source
     /// streams with entries the destination has not applied, every
     /// destination stream heard from, and reads waiting for files.
@@ -795,6 +801,10 @@ impl<E: NodeEngine> Leader<E> {
                 OutboxNext::Entries(e) => (e.first().map(|e| e.seq.0), false),
             };
             out.push(format!("out {:?}: first unacked entry {:?} (spilled to disk: {}), {}", stream, first, spilled, self.outbox.describe(stream)));
+        }
+        let held = self.state.held_keys();
+        if !held.is_empty() {
+            out.push(format!("held {held:?}"));
         }
         out.extend(self.inbound.describe(&self.state));
         out
@@ -1884,6 +1894,12 @@ impl<E: NodeEngine> Leader<E> {
                 sink.peer.push((from, PeerMsg::Drained { asker, unit, drained }));
             }
             PeerMsg::Drained { unit, drained, .. } => {
+                // An old group of another DC answered from its leader: the
+                // next question goes there direct.
+                let me = env.routing.my_dc();
+                for (_, group, _) in self.drain_asked.iter().filter(|(u, g, _)| *u == unit && g.dc().is_some_and(|dc| dc != me)) {
+                    env.routing.learned.set_leader(*group, from);
+                }
                 self.drain_asked.retain(|(u, _, _)| *u != unit);
                 if drained && !self.drained.contains(&unit) {
                     self.drained.push(unit);
@@ -2106,19 +2122,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn send_frame(&mut self, stream: StreamKey, mut entries: Vec<StreamEntry<<E as Engine>::Item>>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        // This DC's group: its members. Another DC's: the leader that
-        // answered last, else a front door, which forwards the frame.
-        let (target, via_door) = if stream.dst_dc == env.routing.my_dc() {
-            (env.routing.target(stream.dst_group), false)
-        } else {
-            match env.routing.learned.leader(stream.dst_group) {
-                Some(leader) => (Some(leader), false),
-                None => (env.routing.learned.door(stream.dst_dc), true),
-            }
-        };
-        if via_door && target.is_none() {
-            discover(stream.dst_dc, false, env, sink);
-        }
+        let (target, via_door) = route(stream.dst_dc, stream.dst_group, env, sink);
         self.outbox.sent_to(stream, target);
         // No route yet: the resend timer retries once the members (or
         // the DC's front doors) are known.
@@ -2129,8 +2133,7 @@ impl<E: NodeEngine> Leader<E> {
             self.stats.skipped += skipped.len() as u64;
             let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
             let frame = PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped };
-            let msg = if via_door { PeerMsg::Forward { origin: env.cfg.node, addr: env.cfg.peer_addr.clone(), hops: 0, frame: Box::new(frame) } } else { frame };
-            sink.peer.push((to, msg));
+            sink.peer.push((to, through_door(via_door, frame, env)));
         }
     }
 
@@ -2183,7 +2186,7 @@ impl<E: NodeEngine> Leader<E> {
             if stream.dst_dc == env.routing.my_dc() {
                 env.routing.rotate_from(stream.dst_group, to);
             } else {
-                remote_failed(stream, to, env, sink);
+                remote_failed(stream.dst_dc, stream.dst_group, to, env, sink);
             }
         }
         self.inbound_tick(raw, env, sink);
@@ -2236,13 +2239,24 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         self.locate(env, sink);
+        // Unanswered since the last round: the next member, leader or
+        // front door is asked.
+        let me = env.routing.my_dc();
         for (_, group, node) in self.drain_asked.drain(..) {
-            env.routing.rotate_from(group, node);
+            match group.dc().filter(|dc| *dc != me) {
+                Some(dc) => remote_failed(dc, group, node, env, sink),
+                None => env.routing.rotate_from(group, node),
+            }
         }
         for (key, from) in self.state.held_keys() {
             let (plinth_core::cmd::HeldKey::Src(unit), Some(group)) = (key, from) else { continue };
-            if let Some(to) = env.routing.target(group) {
-                sink.peer.push((to, PeerMsg::DrainQuery { group, unit, asker: self.group }));
+            // An old group of another DC is asked as a stream's
+            // destination there is reached: its leader, else a front door.
+            let dc = group.dc().unwrap_or(me);
+            let (target, via_door) = route(dc, group, env, sink);
+            if let Some(to) = target {
+                let ask = PeerMsg::DrainQuery { group, unit, asker: self.group };
+                sink.peer.push((to, through_door(via_door, ask, env)));
                 self.drain_asked.push((unit, group, to));
             }
         }
@@ -3456,16 +3470,44 @@ fn discover<E: NodeEngine>(dc: DcId, fresh: bool, env: &mut Env<'_, E>, sink: &m
     }
 }
 
-/// A frame to group `stream.dst_group` of another DC, sent to `to`, timed
-/// out: if `to` was its leader, the next frame goes through a front door;
-/// if it was a front door, the next door is used, and once every door
-/// failed the DC's entry is read again.
-fn remote_failed<E: NodeEngine>(stream: StreamKey, to: NodeId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+/// Where a frame for `group` of `dc` goes, and whether through a front
+/// door: in this DC a member of the group; in another the leader that
+/// answered last, else a front door of that DC, which forwards it (with
+/// none known, the DC's entry is asked for).
+fn route<E: NodeEngine>(dc: DcId, group: GroupId, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> (Option<NodeId>, bool) {
+    if dc == env.routing.my_dc() {
+        return (env.routing.target(group), false);
+    }
+    if let Some(leader) = env.routing.learned.leader(group) {
+        return (Some(leader), false);
+    }
+    let door = env.routing.learned.door(dc);
+    if door.is_none() {
+        discover(dc, false, env, sink);
+    }
+    (door, true)
+}
+
+/// `frame` as sent: wrapped in a `Forward` naming this process if it goes
+/// through a front door.
+fn through_door<E: NodeEngine>(via_door: bool, frame: PeerMsg<<E as Engine>::Item>, env: &Env<'_, E>) -> PeerMsg<<E as Engine>::Item> {
+    if via_door {
+        PeerMsg::Forward { origin: env.cfg.node, addr: env.cfg.peer_addr.clone(), hops: 0, frame: Box::new(frame) }
+    } else {
+        frame
+    }
+}
+
+/// A frame to `group` of another DC `dc`, sent to `to`, was not answered:
+/// if `to` was its leader, the next frame goes through a front door; if it
+/// was a front door, the next door is used, and once every door failed the
+/// DC's entry is read again.
+fn remote_failed<E: NodeEngine>(dc: DcId, group: GroupId, to: NodeId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
     let learned = &mut env.routing.learned;
-    if learned.leader(stream.dst_group) == Some(to) {
-        learned.leader_failed(stream.dst_group, to);
-    } else if learned.door_failed(stream.dst_dc, to) {
-        discover(stream.dst_dc, true, env, sink);
+    if learned.leader(group) == Some(to) {
+        learned.leader_failed(group, to);
+    } else if learned.door_failed(dc, to) {
+        discover(dc, true, env, sink);
     }
 }
 

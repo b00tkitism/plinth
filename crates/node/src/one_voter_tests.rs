@@ -168,7 +168,7 @@ fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTr
                         conflicts.push(key.clone());
                     }
                     s3.insert(key, bytes);
-                    w.control(*h, &ToEngine::Verified { group, object, dc: DcId(1) });
+                    w.control(*h, &ToEngine::Verified { group, object, dc: group.dc().unwrap_or(DcId(1)) });
                 }
                 Ok(FromEngine::Fetch { request, group, object, key }) => {
                     let (bytes, covers) = match (key, &object) {
@@ -330,6 +330,59 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
     assert_eq!(history_len(&c.ask(1, 9, history(k))), 7, "every write moved: {}", c.w.describe());
     assert!(matches!(c.ask(1, 10, send(k, 10)), KvReply::Done { .. }));
     assert_eq!(history_len(&c.ask(1, 11, history(k))), 8);
+}
+
+/// A key's home moves from a group of DC 2 to a group of DC 1. The new
+/// group holds the key's entries until the old one says it is drained, and
+/// it holds no member list of DC 2: it asks through DC 2's front door
+/// (`Forward` of a `DrainQuery`; a door that does not answer is replaced by
+/// the next), which is the old group's leader here, and lets them go once
+/// answered.
+#[test]
+fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_front_door() {
+    let (dc1, dc2) = (DcId(1), DcId(2));
+    let in_dc2 = |cfg: EngineConfig| if cfg.node == NodeId(2) { EngineConfig { dc: dc2, ..cfg } } else { cfg };
+    let mut c = Lone::new(2, in_dc2);
+    let (ga, gb) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
+    assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(gb, &[2], &[])), Ok(()));
+    c.wait_serving(0, ga, 5_000);
+    c.wait_serving(1, gb, 5_000);
+    c.epoch = MapEpoch(2);
+    c.map = (0..VSHARDS as u16).map(|v| (VShardId(v), ga, MapEpoch(2))).collect();
+    let dc2_map: Vec<_> = (0..VSHARDS as u16).map(|v| (VShardId(v), gb, MapEpoch(2))).collect();
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: dc1, epoch: c.epoch, entries: c.map.clone() });
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map });
+    let k = key(42);
+    let unit = MoveUnit::Key(k);
+    let vshard = MoveUnit::VShard(k.vshard());
+    assert_eq!(c.step(0, Admin::Activate { group: ga, unit: vshard, epoch: 2 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
+    for n in 1..=3 {
+        let r = c.ask(1, n, send(k, n));
+        assert!(matches!(r, KvReply::Done { .. }), "{r:?}");
+    }
+    // DC 1 knows DC 2 only by its discovery entry: a dead door first (it
+    // is asked, gets no answer, and the next one is used), then node 2.
+    let door = ToEngine::Dc { dc: dc2, doors: vec![(NodeId(9), "dead:9".into()), (NodeId(2), c.w.addrs[1].clone())] };
+    c.w.control(c.helpers[0], &door);
+
+    // A key's home moves frozen: freeze, export, import, activate, release.
+    assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Export { group: gb, unit }), Ok(()));
+    // The export's upload follows its answer.
+    c.run_until(1_000, |_, _| false);
+    let object = c.exports.last().cloned().expect("an export uploaded");
+    assert_eq!(c.step(0, Admin::Import { group: ga, unit, object }), Ok(()));
+    assert_eq!(c.step(0, Admin::Activate { group: ga, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: dc1, epoch: 1 }), Ok(()));
+
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map(|l| l.held_keys());
+    assert!(held(&mut c.w).is_some_and(|h| !h.is_empty()), "the import holds the key until its old group answers");
+    let let_go = c.run_until(5_000, |w, _| held(w).is_some_and(|h| h.is_empty()));
+    assert!(let_go, "still held: {:?}\n{}", held(&mut c.w), c.w.describe());
+    assert_eq!(c.w.nodes[0].routing.learned.leader(gb), Some(NodeId(2)), "the answer names the old group's leader");
+    assert_eq!(history_len(&c.ask(0, 4, history(k))), 3, "every write moved: {}", c.w.describe());
 }
 
 /// In periodic-sync mode a lone voter whose machine rebooted may have lost

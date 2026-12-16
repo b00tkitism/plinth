@@ -124,10 +124,12 @@ impl<I: Wire> Wire for PeerMsg<I> {
             }),
             13 => {
                 let (origin, addr, hops) = (NodeId::decode(r)?, String::decode(r)?, r.u8()?);
-                // Only a delivery frame is forwarded, so there is no nesting.
-                match PeerMsg::decode(r)? {
-                    frame @ PeerMsg::Deliveries { .. } => Ok(PeerMsg::Forward { origin, addr, hops, frame: Box::new(frame) }),
-                    _ => Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }),
+                // Only a delivery frame or a drain question is forwarded,
+                // so there is no nesting.
+                let frame = PeerMsg::decode(r)?;
+                match frame.forwarded_to() {
+                    Some(_) => Ok(PeerMsg::Forward { origin, addr, hops, frame: Box::new(frame) }),
+                    None => Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }),
                 }
             }
             tag => Err(DecodeError::BadTag { what: "PeerMsg", tag }),
@@ -180,10 +182,10 @@ mod tests {
     }
 
     /// The front-door frames round-trip; a forwarded frame is a delivery
-    /// frame only (a `Forward` of anything else is refused, so there is no
-    /// nesting).
+    /// frame or a drain question only (a `Forward` of anything else is
+    /// refused, so there is no nesting).
     #[test]
-    fn front_door_frames_round_trip_and_forward_carries_deliveries_only() {
+    fn front_door_frames_round_trip_and_forward_carries_deliveries_and_drain_questions_only() {
         let far = GroupId::in_dc(DcId::MAX, (1 << 40) + 3).unwrap();
         let owner = Owner { vshard: VShardId(16_383), group: far, epoch: MapEpoch(u64::MAX) };
         let msgs: Vec<PeerMsg<u32>> = vec![
@@ -191,6 +193,12 @@ mod tests {
             PeerMsg::Locate { asker: far, vshards: vec![VShardId(0), VShardId(16_383)] },
             PeerMsg::Located { asker: far, dc: DcId::MAX, owners: vec![owner] },
             PeerMsg::Forward { origin: NodeId(4), addr: "a:1".into(), hops: 2, frame: Box::new(frame(vec![StreamSeq(4)])) },
+            PeerMsg::Forward {
+                origin: NodeId(4),
+                addr: "a:1".into(),
+                hops: 0,
+                frame: Box::new(PeerMsg::DrainQuery { group: far, unit: MoveUnit::VShard(VShardId(2)), asker: GroupId(1) }),
+            },
             PeerMsg::Ack { stream: StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: far }, applied: StreamSeq(3), epoch: 1, bounced: vec![], moved: vec![], owners: vec![owner] },
         ];
         for m in msgs {
