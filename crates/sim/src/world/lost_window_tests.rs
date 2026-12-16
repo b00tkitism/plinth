@@ -47,6 +47,28 @@ struct Script {
     /// Nodes whose syncfs does not land.
     hold: BTreeSet<usize>,
     held: Vec<Scheduled>,
+    /// Per node, the highest write mark a landed syncfs covered
+    /// (`Disk::syncfs_mark`).
+    landed: BTreeMap<usize, u64>,
+    /// Peer bytes to this node holding a durable report are lost, and
+    /// their link breaks (as when a TCP connection dies with them).
+    lose_reports_to: Option<usize>,
+    /// Durable reports lost so.
+    reports_lost: u64,
+}
+
+/// True if `data` (whole peer frames: length, version byte, message)
+/// holds a `PeerMsg::Durable` (tag 10).
+fn holds_durable_report(data: &[u8]) -> bool {
+    let mut at = 0;
+    while at + 6 <= data.len() {
+        let len = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+        if data[at + 5] == 10 {
+            return true;
+        }
+        at += 4 + len;
+    }
+    false
 }
 
 impl Script {
@@ -90,17 +112,34 @@ impl Script {
         w.schedule(MS, Event::AdminTick);
         w.schedule(MS, Event::Sample);
         w.feed_start();
-        Script { w, hold: BTreeSet::new(), held: Vec::new() }
+        Script { w, hold: BTreeSet::new(), held: Vec::new(), landed: BTreeMap::new(), lose_reports_to: None, reports_lost: 0 }
     }
 
     /// Handle the next event; false when none is left.
     fn step(&mut self) -> bool {
         let Some(Reverse(s)) = self.w.queue.pop() else { return false };
+        if let (Event::Net { conn, data: Some(data) }, Some(to)) = (&s.event, self.lose_reports_to) {
+            let owner = self.w.links.get(conn).map(|l| l.owner);
+            if matches!(owner, Some(End::Node(i)) if i == to) && holds_durable_report(data) {
+                self.reports_lost += 1;
+                let conn = *conn;
+                self.w.now = s.at;
+                self.w.close(conn);
+                return true;
+            }
+        }
         if let Event::Disk { node, id, .. } = &s.event {
-            let syncfs = self.w.nodes[*node].pending.get(id).is_some_and(|p| matches!(p.op, IoOp::SyncFs { .. }));
-            if syncfs && self.hold.contains(node) {
+            let syncfs = self.w.nodes[*node].pending.get(id).and_then(|p| match p.op {
+                IoOp::SyncFs { mark } => Some(mark),
+                _ => None,
+            });
+            if syncfs.is_some() && self.hold.contains(node) {
                 self.held.push(s);
                 return true;
+            }
+            if let Some(mark) = syncfs {
+                let at = self.landed.entry(*node).or_insert(0);
+                *at = (*at).max(mark);
             }
         }
         self.w.now = s.at;
@@ -605,6 +644,19 @@ fn an_upload_refused_for_a_full_queue_is_sent_again_without_a_reconnect() {
     }
 }
 
+/// Group `SRC`'s keys in S3 (snapshots, segments, exports).
+fn src_keys(w: &KvWorld) -> BTreeSet<String> {
+    let prefix = format!("1/{}/", SRC.0);
+    w.s3.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.clone()).collect()
+}
+
+/// Node `i`'s local snapshot files and warm segments of `SRC`.
+fn local_objects(w: &KvWorld, i: usize) -> BTreeSet<String> {
+    let disk = &w.nodes[i].disk;
+    let list = |dir: String| disk.list(&dir).unwrap_or_default().into_iter().map(move |f| format!("{dir}/{f}"));
+    list(format!("snap/{}", SRC.0)).chain(list(format!("warm/{}", SRC.0))).collect()
+}
+
 /// Group `SRC`'s warm segment keys in S3 with their bytes.
 fn src_segment_bytes(w: &KvWorld) -> BTreeMap<String, Vec<u8>> {
     let prefix = format!("1/{}/warm/", SRC.0);
@@ -640,24 +692,34 @@ fn lost_history_run(feed: bool) -> LostHistory {
     let followers: Vec<usize> = s.w.groups[&SRC].iter().copied().filter(|i| *i != old).collect();
     s.hold = followers.iter().copied().collect();
     let before = src_segment_bytes(&s.w);
+    let (keys_before, local_before) = (src_keys(&s.w), followers.iter().map(|i| local_objects(&s.w, *i)).collect::<Vec<_>>());
     for (n, k) in dc1.iter().enumerate() {
         put(&mut s, *k, 10 + n as u64);
         s.run_ms(700);
     }
+    // Every write of the window's log entries is done by now.
+    let written = s.w.nodes[old].disk.syncfs_mark();
     s.run_ms(5_000);
+    // The premise: the leader's syncfs landed after the window's writes,
+    // so the window is durable on it alone, and nothing of the window is
+    // in S3 or on the followers' disks.
+    assert!(s.landed.get(&old).copied().unwrap_or(0) >= written, "the leader's syncfs did not land after the window's writes");
     let uploaded: BTreeMap<String, Vec<u8>> = src_segment_bytes(&s.w).into_iter().filter(|(k, _)| !before.contains_key(k)).collect();
+    let new_keys: Vec<String> = src_keys(&s.w).difference(&keys_before).cloned().collect();
+    assert!(new_keys.is_empty(), "objects of the window reached S3: {new_keys:?}");
     s.isolate(old);
     for i in &followers {
         s.power_cut(*i);
     }
-    let local: Vec<_> = followers.iter().map(|i| s.w.nodes[*i].disk.list("snap/1").unwrap_or_default()).collect();
+    for (i, was) in followers.iter().zip(&local_before) {
+        let new: Vec<String> = local_objects(&s.w, *i).difference(was).cloned().collect();
+        assert!(new.is_empty(), "objects of the window on node {}'s disk: {new:?}", i + 1);
+    }
     s.release();
     let status = |w: &KvWorld| followers.iter().map(|i| w.nodes[*i].machine.as_ref().and_then(|m| m.group_status(SRC))).collect::<Vec<_>>();
-    assert!(
-        s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)),
-        "the followers never served: {:?}; their snapshots after the cut: {local:?}",
-        status(&s.w)
-    );
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)), "the followers never served: {:?}", status(&s.w));
+    let unguarded: u32 = status(&s.w).iter().flatten().map(|st| st.tail_unguarded).sum();
+    assert!(unguarded >= 1, "no lost-tail guard gave up: {:?}", status(&s.w));
     // The history after the loss writes over the window's indexes and
     // closes its segments, some under the names of the uploaded ones.
     for (n, k) in dc1.iter().enumerate() {
@@ -675,7 +737,6 @@ fn lost_history_run(feed: bool) -> LostHistory {
 /// log is trimmed again, the old leader rejoins without stopping again
 /// and again, and S3 serves the group's current history under each name.
 #[test]
-#[ignore = "red: the window's snapshots reach S3 and the followers' disks (keeper copies), and the group never serves again; fix pending"]
 fn a_segment_of_a_lost_history_in_s3_never_stops_the_trims() {
     let LostHistory { script: mut s, old, uploaded } = lost_history_run(false);
     let first = trimmed_at(&s.w, SRC);
@@ -699,4 +760,58 @@ fn a_segment_of_a_lost_history_in_s3_never_stops_the_trims() {
             other => panic!("read of {key:?}: {other:?}"),
         }
     }
+}
+
+/// The highest snapshot index of `SRC` in S3, 0 if none.
+fn newest_snapshot_in_s3(w: &KvWorld) -> u64 {
+    let prefix = format!("1/{}/snap/", SRC.0);
+    src_keys(w).iter().filter_map(|k| k.strip_prefix(&prefix)?.parse().ok()).max().unwrap_or(0)
+}
+
+/// Periodic sync, three voters: one follower's syncfs never lands, so
+/// it never reports its log durable. The leader and the other follower
+/// make a quorum: snapshots still reach S3 and the log is trimmed.
+#[test]
+fn one_voter_that_never_reports_does_not_stop_the_uploads() {
+    let mut s = Script::build(false, 8, false, 2_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let leader = Script::leader(&s.w, SRC).expect("a leader");
+    let silent = s.w.groups[&SRC].iter().copied().find(|i| *i != leader).expect("a follower");
+    s.hold = BTreeSet::from([silent]);
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    let applied = s.w.nodes[leader].machine.as_ref().and_then(|m| m.group_status(SRC)).map_or(0, |st| st.applied.0);
+    assert!(s.until(30_000, |w| newest_snapshot_in_s3(w) >= applied), "no snapshot past {applied} in S3");
+    let first = trimmed_at(&s.w, SRC);
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 2, if_version: None }), Some(KvReply::Done { .. })));
+    assert!(s.until(30_000, |w| trimmed_at(w, SRC) > first), "the log is never trimmed (first index {first})");
+    assert!(!s.held.is_empty(), "the follower's syncfs landed");
+    assert_eq!(Script::leader(&s.w, SRC), Some(leader));
+}
+
+/// Periodic sync, three voters: the durable reports of a write are lost
+/// with their links, and the group then stays idle. Each follower
+/// reports again once its link to the leader is up, so the snapshot
+/// that waited for them lands without another write.
+#[test]
+fn a_report_lost_with_its_link_is_sent_again_and_an_idle_group_still_snapshots() {
+    let mut s = Script::build(false, 8, false, 2_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let leader = Script::leader(&s.w, SRC).expect("a leader");
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    s.run_ms(3_000);
+    s.lose_reports_to = Some(leader);
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 2, if_version: None }), Some(KvReply::Done { .. })));
+    let applied = s.w.nodes[leader].machine.as_ref().and_then(|m| m.group_status(SRC)).map_or(0, |st| st.applied.0);
+    // Past a snapshot interval: its closing slice is written and
+    // reported, and those reports are lost too.
+    s.run_ms(5_000);
+    assert!(newest_snapshot_in_s3(&s.w) < applied, "a snapshot past {applied} reached S3 without the reports ({} lost): {:?}", s.reports_lost, src_keys(&s.w));
+    assert!(s.reports_lost >= 2, "{} reports lost", s.reports_lost);
+    s.lose_reports_to = None;
+    let ops = s.w.history.ops.len();
+    assert!(s.until(30_000, |w| newest_snapshot_in_s3(w) >= applied), "no snapshot past {applied} in S3 (newest {})", newest_snapshot_in_s3(&s.w));
+    assert_eq!(s.w.history.ops.len(), ops, "no client write meanwhile");
+    assert_eq!(Script::leader(&s.w, SRC), Some(leader), "the same leadership");
 }

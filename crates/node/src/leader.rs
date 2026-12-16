@@ -8,6 +8,7 @@
 
 use crate::admission::{self, Load};
 use crate::batch::{Batcher, Push};
+use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
 use crate::handed::Handed;
@@ -415,6 +416,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Periodic sync: the syncfs calls issued when each writer lane's job
     /// began waiting for one, appends then files (`writer_syncfs`).
     syncfs_after: [Option<u64>; 2],
+    /// Periodic sync: how far this term's followers reported their logs
+    /// durable (`on_durable`).
+    durable: DurableReports,
     /// Periodic sync: admin steps applied whose "done" waits until their
     /// entries are durable (`answer_admin`).
     held: Option<HeldAnswers>,
@@ -570,6 +574,7 @@ impl<E: NodeEngine> Leader<E> {
             fx: Effects::default(),
             writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
             syncfs_after: [None, None],
+            durable: DurableReports::default(),
             held: (!env.cfg.sync_on_commit).then(HeldAnswers::default),
             export_also: Vec::new(),
             precopy: None,
@@ -1328,7 +1333,7 @@ impl<E: NodeEngine> Leader<E> {
                     }
                 }
             }
-            self.writer.push_append(f);
+            self.writer.push_append(f, self.state.applied());
         }
         // Read cache: changes in apply order, then units that moved.
         for ev in fx.cache.drain(..) {
@@ -1864,7 +1869,8 @@ impl<E: NodeEngine> Leader<E> {
                     self.requeue_now = true;
                 }
             }
-            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } => {}
+            // The node hands these to the group (`Group::on_durable`).
+            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } => {}
         }
     }
 
@@ -2698,8 +2704,12 @@ impl<E: NodeEngine> Leader<E> {
     /// applied (`files::Writer::waits_syncfs`). For each lane that waits,
     /// ask for one, note the calls issued so far, and go on once a later
     /// one landed.
-    pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let mut landed = false;
+    ///
+    /// Then, in a group of any size, a closing segment or a whole file
+    /// goes on only once the quorum-durable index (`durable`; `own` is
+    /// this member's durable index) reaches the entries it holds.
+    pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, own: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut went_on = false;
         for (lane, after) in [(WriteLane::Append, 0), (WriteLane::File, 1)] {
             if !self.writer.waits_syncfs(lane) {
                 self.syncfs_after[after] = None;
@@ -2709,14 +2719,38 @@ impl<E: NodeEngine> Leader<E> {
                 *env.sync_wanted = true;
                 continue;
             }
-            landed = true;
+            went_on = true;
             if let Some(res) = self.writer.syncfs_landed(lane, &mut self.state, sink) {
                 self.write_result(res, raw, env, sink);
             }
         }
-        if landed {
+        for lane in [WriteLane::Append, WriteLane::File] {
+            if !self.writer.waits_quorum(lane) {
+                continue;
+            }
+            let mark = self.quorum_durable(raw, own, env.cfg.node);
+            if let Some(res) = self.writer.set_durable(LogIndex(mark), lane, &mut self.state, sink) {
+                self.write_result(res, raw, env, sink);
+            }
+            went_on |= !self.writer.waits_quorum(lane);
+        }
+        if went_on {
             self.kick_writer(raw, env, sink);
         }
+    }
+
+    /// The highest index a quorum of the voters holds on disk: this
+    /// member's `own`, the followers' reports of this term.
+    fn quorum_durable(&self, raw: &Raw, own: u64, me: NodeId) -> u64 {
+        let prs = raw.raft.prs();
+        let conf = prs.conf().to_conf_state();
+        self.durable.mark(me.0, own, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
+    }
+
+    /// Periodic sync: follower `from` holds its log up to `index`, an
+    /// entry of `term`, on disk (`PeerMsg::Durable`).
+    pub(crate) fn on_durable(&mut self, from: NodeId, index: u64, term: u64) {
+        self.durable.report(from.0, index, term, self.term);
     }
 
     /// Answer "done" to `admin`, applied: at once when the log syncs on
@@ -3061,7 +3095,7 @@ impl<E: NodeEngine> Leader<E> {
                 } else {
                     match self.begin_export(&admin, *unit, sink.now) {
                         Ok(()) => {
-                            self.writer.push_export(*unit, admin.clone(), files::export_path::<E>(*unit));
+                            self.writer.push_export(*unit, admin.clone(), files::export_path::<E>(*unit), self.state.applied());
                             self.kick_writer(raw, env, sink);
                         }
                         Err(e) => sink.admin_done(admin.clone(), Err(e)),

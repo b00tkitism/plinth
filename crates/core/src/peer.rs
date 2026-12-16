@@ -112,6 +112,29 @@ pub enum PeerMsg<I> {
         /// True: nothing for `unit` is left to deliver there.
         drained: bool,
     },
+    // CONTRACT: added (quorum-durable mark, plinth 1.2).
+    /// Follower -> its groups' leader node, after each periodic `syncfs`
+    /// that covered log writes of groups led there: how far each log is
+    /// durable. One frame per leader node per `syncfs`, sent again when
+    /// the link to it reconnects.
+    Durable {
+        /// One mark per group, ascending by group.
+        marks: Vec<DurableMark>,
+    },
+}
+
+// CONTRACT: added (quorum-durable mark, plinth 1.2).
+/// A member's log of `group` holds `index`, whose entry is of `term`,
+/// and every entry before it on disk (a `syncfs` issued after their
+/// writes landed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableMark {
+    /// The group.
+    pub group: GroupId,
+    /// The last durable log index.
+    pub index: u64,
+    /// The term of the entry at `index`.
+    pub term: u64,
 }
 
 // CONTRACT: added (home move rules).

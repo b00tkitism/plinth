@@ -851,6 +851,11 @@ enum Stage {
     /// its own sync; a closing segment append waits for one issued after
     /// the close was applied, before it writes anything.
     SyncFs,
+    /// Periodic sync: written (and a whole file synced), waiting for the
+    /// group's quorum-durable index to reach the log index the job's
+    /// bytes hold (`Writer::set_durable`): a closing append writes
+    /// nothing yet, a whole file is not renamed into place yet.
+    Quorum,
     /// Removing a segment file found longer than the segment at its close
     /// (stale bytes); the write then fails.
     RemoveStale(u64),
@@ -861,6 +866,8 @@ enum Stage {
 struct Job {
     kind: WriteKind,
     index: LogIndex,
+    /// The log index whose apply the bytes reflect (`Stage::Quorum`).
+    covers: LogIndex,
     path: String,
     bytes: Option<Vec<u8>>,
     file: Option<FileId>,
@@ -906,7 +913,7 @@ enum Queued {
     /// At this index; whole (not a delta).
     Snapshot(LogIndex, bool),
     Side(LogIndex, LogTime),
-    Export { unit: MoveUnit, admin: Admin, path: String },
+    Export { unit: MoveUnit, admin: Admin, path: String, covers: LogIndex },
 }
 
 /// Which of the writer's two jobs.
@@ -932,7 +939,8 @@ pub(crate) enum WriteLane {
 /// commit round.
 pub(crate) struct Writer {
     group: GroupId,
-    appends: VecDeque<FileWrite>,
+    /// Appends, each with the log index whose apply produced it.
+    appends: VecDeque<(FileWrite, LogIndex)>,
     /// Whole files, each with the count of appends queued before it.
     files: VecDeque<(Queued, u64)>,
     /// The append being written.
@@ -954,6 +962,12 @@ pub(crate) struct Writer {
     /// after the loss would write another segment under its name, refused
     /// as stale here and, uploaded already, never verified in S3.
     periodic: bool,
+    /// Periodic sync: the group's quorum-durable index, the highest log
+    /// index a quorum of its voters holds on disk (`set_durable`). No
+    /// segment closes, and no whole file is renamed into place (so none
+    /// is uploaded), above it: a pair of voters that can still elect a
+    /// leader always holds the entries of every closed object.
+    durable: LogIndex,
 }
 
 impl Writer {
@@ -970,6 +984,7 @@ impl Writer {
             appends_ended: 0,
             snapshot_whole: false,
             periodic: false,
+            durable: LogIndex(0),
         }
     }
 
@@ -979,9 +994,9 @@ impl Writer {
     }
 
     /// Queue a warm segment write (`FileWrite`: offset 0 starts the file
-    /// anew, `close` ends it).
-    pub fn push_append(&mut self, write: FileWrite) {
-        self.appends.push_back(write);
+    /// anew, `close` ends it) produced by applying log index `covers`.
+    pub fn push_append(&mut self, write: FileWrite, covers: LogIndex) {
+        self.appends.push_back((write, covers));
         self.appends_queued += 1;
     }
 
@@ -1006,9 +1021,10 @@ impl Writer {
         self.files.len() != before
     }
 
-    /// Queue an export whose `export_begin` already succeeded.
-    pub fn push_export(&mut self, unit: MoveUnit, admin: Admin, path: String) {
-        self.files.push_back((Queued::Export { unit, admin, path }, self.appends_queued));
+    /// Queue an export whose `export_begin` already succeeded, of the
+    /// state as of log index `covers`.
+    pub fn push_export(&mut self, unit: MoveUnit, admin: Admin, path: String, covers: LogIndex) {
+        self.files.push_back((Queued::Export { unit, admin, path, covers }, self.appends_queued));
     }
 
     /// True if a snapshot is queued or being written.
@@ -1047,7 +1063,7 @@ impl Writer {
     /// True if `path` is being written, or has a queued write (a read of
     /// it waits: it may want bytes not written yet).
     pub fn writing(&self, path: &str) -> bool {
-        self.append.iter().chain(&self.active).any(|j| j.path == path) || self.appends.iter().any(|w| w.path == path)
+        self.append.iter().chain(&self.active).any(|j| j.path == path) || self.appends.iter().any(|(w, _)| w.path == path)
     }
 
     /// Bytes of warm segment `seg` already written, if this writer still
@@ -1060,7 +1076,7 @@ impl Writer {
         if let Some(s) = self.seg.as_ref().filter(|s| s.index == seg) {
             return Some(s.len);
         }
-        let queued = self.appends.iter().any(|w| warm_location(&w.path).is_some_and(|(_, i)| i == seg));
+        let queued = self.appends.iter().any(|(w, _)| warm_location(&w.path).is_some_and(|(_, i)| i == seg));
         queued.then_some(0)
     }
 
@@ -1071,7 +1087,7 @@ impl Writer {
 
     /// Bytes queued for writing (capacities), for the RAM report.
     pub fn queued_bytes(&self) -> usize {
-        let queued: usize = self.appends.iter().map(|w| w.bytes.capacity()).sum();
+        let queued: usize = self.appends.iter().map(|(w, _)| w.bytes.capacity()).sum();
         let jobs: usize = self.append.iter().chain(&self.active).filter_map(|j| j.bytes.as_ref()).map(Vec::capacity).sum();
         queued + jobs
     }
@@ -1130,8 +1146,8 @@ impl Writer {
     /// open); call again until `None`.
     pub fn kick(&mut self, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         if self.append.is_none() {
-            if let Some(w) = self.appends.pop_front() {
-                let res = self.start_append(w, src, sink);
+            if let Some((w, covers)) = self.appends.pop_front() {
+                let res = self.start_append(w, covers, src, sink);
                 if res.is_some() {
                     return self.ended(WriteLane::Append, res);
                 }
@@ -1142,17 +1158,17 @@ impl Writer {
             return None;
         }
         let (next, _) = self.files.pop_front()?;
-        let (kind, index, path) = match next {
+        let (kind, index, covers, path) = match next {
             Queued::Snapshot(index, whole) => {
                 self.snapshot_whole = whole;
-                (WriteKind::Snapshot, index, snap_path(self.group, index))
+                (WriteKind::Snapshot, index, index, snap_path(self.group, index))
             }
-            Queued::Side(index, time) => (WriteKind::Side(time), index, side_path(self.group, index)),
-            Queued::Export { unit, admin, path } => (WriteKind::Export { unit, admin }, LogIndex(0), path),
+            Queued::Side(index, time) => (WriteKind::Side(time), index, index, side_path(self.group, index)),
+            Queued::Export { unit, admin, path, covers } => (WriteKind::Export { unit, admin }, LogIndex(0), covers, path),
         };
         let token = sink.token(Self::token_tag(&kind), self.group);
         sink.out.push(Output::Remove { token, path: tmp_path(&path) });
-        self.active = Some(Job { kind, index, path, bytes: None, file: None, offset: 0, done: 0, crc: 0, stage: Stage::RemoveTmp(token.seq), append: None, fd_retries: 0, reopen: false });
+        self.active = Some(Job { kind, index, covers, path, bytes: None, file: None, offset: 0, done: 0, crc: 0, stage: Stage::RemoveTmp(token.seq), append: None, fd_retries: 0, reopen: false });
         None
     }
 
@@ -1168,7 +1184,7 @@ impl Writer {
     /// would leave a truncated file for good if this leadership ended before
     /// the close. A file still longer than the segment at its close is
     /// refused (`found`), so stale bytes are never uploaded.
-    fn start_append(&mut self, w: FileWrite, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+    fn start_append(&mut self, w: FileWrite, covers: LogIndex, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let index = warm_location(&w.path).map_or(LogIndex(0), |(_, i)| i);
         let kind = WriteKind::Warm(index);
         let waits = self.periodic && w.close;
@@ -1182,7 +1198,7 @@ impl Writer {
                 sink.out.push(Output::CloseFile { file: old.file });
             }
             // The file's CRC comes from the state: not computed here.
-            self.append = Some(Job { kind, index, path: w.path, bytes: Some(w.bytes), file: None, offset: 0, done: 0, crc: w.crc, stage, append, fd_retries: 0, reopen: false });
+            self.append = Some(Job { kind, index, covers, path: w.path, bytes: Some(w.bytes), file: None, offset: 0, done: 0, crc: w.crc, stage, append, fd_retries: 0, reopen: false });
         } else {
             let Some(seg) = self.seg.take_if(|s| s.path == w.path && s.len == w.offset) else {
                 let had = self.seg.as_ref().map(|s| (s.path.clone(), s.len));
@@ -1192,6 +1208,7 @@ impl Writer {
             self.append = Some(Job {
                 kind,
                 index,
+                covers,
                 path: seg.path,
                 bytes: Some(w.bytes),
                 file: Some(seg.file),
@@ -1331,15 +1348,65 @@ impl Writer {
         match lane {
             WriteLane::File => self.synced(WriteLane::File, sink),
             WriteLane::Append => {
+                if self.below_quorum(WriteLane::Append) {
+                    return None;
+                }
                 let res = self.append_io(src, sink);
                 self.ended(WriteLane::Append, res)
             }
         }
     }
 
+    /// Periodic sync: true (and the job waits at `Stage::Quorum`) if
+    /// `lane`'s job holds entries above the quorum-durable index.
+    fn below_quorum(&mut self, lane: WriteLane) -> bool {
+        let durable = self.durable;
+        match self.slot(lane).as_mut() {
+            Some(job) if job.covers > durable => {
+                job.stage = Stage::Quorum;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The group's quorum-durable index is now `mark` (periodic sync:
+    /// see `durable`). Jobs waiting for it go on: a closing append
+    /// writes, a whole file is renamed into place. Call for each lane
+    /// until `None`.
+    pub fn set_durable(&mut self, mark: LogIndex, lane: WriteLane, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        self.durable = mark;
+        let job = self.job(lane)?;
+        if job.stage != Stage::Quorum || job.covers > mark {
+            return None;
+        }
+        match lane {
+            WriteLane::File => self.placed(WriteLane::File, sink),
+            WriteLane::Append => {
+                let res = self.append_io(src, sink);
+                self.ended(WriteLane::Append, res)
+            }
+        }
+    }
+
+    /// True if `lane`'s job waits for the quorum-durable index.
+    pub fn waits_quorum(&self, lane: WriteLane) -> bool {
+        self.job(lane).is_some_and(|j| j.stage == Stage::Quorum)
+    }
+
     /// `lane`'s file is durable: close it, then rename it into place (or
-    /// sync the directory of a segment written in place).
+    /// sync the directory of a segment written in place). In periodic
+    /// sync a whole file first waits for the quorum-durable index.
     fn synced(&mut self, lane: WriteLane, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let whole = self.job(lane)?.append.is_none();
+        if self.periodic && whole && self.below_quorum(lane) {
+            return None;
+        }
+        self.placed(lane, sink)
+    }
+
+    /// Close `lane`'s durable file and put it in place.
+    fn placed(&mut self, lane: WriteLane, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let tag = Self::token_tag(&self.job(lane)?.kind);
         let token = sink.token(tag, self.group);
         let job = self.slot(lane).as_mut()?;
@@ -1504,7 +1571,7 @@ impl Writer {
     fn seq(&self) -> u64 {
         let seq = |j: &Job| match j.stage {
             Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveStale(s) => s,
-            Stage::Source | Stage::SyncFs => panic!("waiting for the state or a syncfs, not for an IO"),
+            Stage::Source | Stage::SyncFs | Stage::Quorum => panic!("waiting for the state, a syncfs or the quorum, not for an IO"),
         };
         match (&self.append, &self.active) {
             (Some(j), None) | (None, Some(j)) => seq(j),
@@ -1701,7 +1768,7 @@ mod tests {
     /// A writer with `SEG` queued and a read of it parked behind it.
     fn parked_read(r: &mut Reads<u8, ()>, d: &mut DiskReads, s: &mut IoSink) -> Writer {
         let mut w = Writer::new(GroupId(1));
-        w.push_append(append(0, b"segment", true));
+        w.push_append(append(0, b"segment", true), LogIndex(0));
         assert!(w.writing(SEG));
         assert!(r.start(vec![read(SEG)], (), 7, Round::First, &w, d, s).is_none());
         assert!(!s.out.iter().any(|o| matches!(o, Output::Open { .. })), "no open before the write");
@@ -2355,9 +2422,10 @@ mod tests {
     }
 
     /// Periodic sync: a written snapshot issues no sync of its own and is
-    /// not renamed until a syncfs landed (`syncfs_landed`), which closes
-    /// it and goes on as its sync would. A landing while nothing waits
-    /// does nothing.
+    /// not renamed until a syncfs landed (`syncfs_landed`) and the
+    /// quorum-durable index reached it (`set_durable`), which closes it
+    /// and goes on as its sync would. A landing while nothing waits does
+    /// nothing.
     #[test]
     fn a_periodic_snapshot_waits_for_a_syncfs_instead_of_its_own_sync() {
         let mut w = Writer::with_sync(GroupId(4), true);
@@ -2374,7 +2442,12 @@ mod tests {
         assert!(w.waits_syncfs(WriteLane::File));
         assert_eq!(s.out.len(), before, "no sync, no rename: {:?}", &s.out[before..]);
         assert!(w.syncfs_landed(WriteLane::File, &mut src, &mut s).is_none());
-        assert!(!w.waits_syncfs(WriteLane::File));
+        assert!(!w.waits_syncfs(WriteLane::File) && w.waits_quorum(WriteLane::File));
+        assert!(w.set_durable(LogIndex(11), WriteLane::File, &mut src, &mut s).is_none());
+        assert!(w.waits_quorum(WriteLane::File) && s.out.len() == before, "renamed below the quorum: {:?}", &s.out[before..]);
+        assert!(w.set_durable(LogIndex(12), WriteLane::Append, &mut src, &mut s).is_none() && s.out.len() == before, "the other lane");
+        assert!(w.set_durable(LogIndex(12), WriteLane::File, &mut src, &mut s).is_none());
+        assert!(!w.waits_quorum(WriteLane::File));
         assert!(matches!(&s.out[before..], [Output::CloseFile { file: FileId(8) }, Output::Rename { to, .. }] if to == "snap/4/00000000000000000012.snap"));
         assert!(w.on_done(w.seq(), Ok(()), &mut s).is_none());
         assert!(matches!(s.out.last(), Some(Output::SyncDir { path, .. }) if path == "snap/4"));
@@ -2382,8 +2455,10 @@ mod tests {
         assert_eq!((done.index, done.len), (LogIndex(12), 2));
     }
 
-    /// Periodic sync: only the snapshot waits. Its side part, written
-    /// first and used only with the snapshot file, still syncs on its own.
+    /// Periodic sync: only the snapshot waits for a syncfs. Its side
+    /// part, written first and used only with the snapshot file, still
+    /// syncs on its own, and is renamed into place once the
+    /// quorum-durable index reached its snapshot's.
     #[test]
     fn a_periodic_side_part_syncs_on_its_own() {
         let mut w = Writer::with_sync(GroupId(4), true);
@@ -2396,6 +2471,36 @@ mod tests {
         assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
         assert!(!w.waits_syncfs(WriteLane::File));
         assert!(matches!(s.out.last(), Some(Output::Sync { file: FileId(8), .. })));
+        let before = s.out.len();
+        assert!(w.on_synced(w.seq(), Ok(()), &mut s).is_none());
+        assert!(w.waits_quorum(WriteLane::File) && s.out.len() == before, "renamed below the quorum");
+        assert!(w.set_durable(LogIndex(12), WriteLane::File, &mut src, &mut s).is_none());
+        assert!(matches!(&s.out[before..], [Output::CloseFile { .. }, Output::Rename { to, .. }] if to.starts_with("snap/4/")), "{:?}", &s.out[before..]);
+    }
+
+    /// Periodic sync: an export syncs on its own and is renamed into
+    /// place (and so uploaded) only once the quorum-durable index reached
+    /// the state it holds. Syncing on commit, it never waits.
+    #[test]
+    fn a_periodic_export_waits_for_the_quorum() {
+        for periodic in [true, false] {
+            let mut w = Writer::with_sync(GroupId(4), periodic);
+            let mut src = Chunks { snap: vec![b"ex".to_vec()] };
+            let mut s = sink();
+            let unit = MoveUnit::VShard(VShardId(1));
+            w.push_export(unit, Admin::Export { group: GroupId(4), unit }, export_path::<Kv>(unit), LogIndex(30));
+            w.kick(&mut src, &mut s);
+            assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
+            assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+            assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+            assert!(w.on_synced(w.seq(), Ok(()), &mut s).is_none());
+            assert_eq!(w.waits_quorum(WriteLane::File), periodic);
+            if periodic {
+                assert!(w.set_durable(LogIndex(29), WriteLane::File, &mut src, &mut s).is_none() && w.waits_quorum(WriteLane::File));
+                assert!(w.set_durable(LogIndex(31), WriteLane::File, &mut src, &mut s).is_none());
+            }
+            assert!(matches!(s.out.last(), Some(Output::Rename { .. })), "{periodic}: {:?}", s.out.last());
+        }
     }
 
     /// Write the active whole-file job to its end (every step succeeds).
@@ -2426,10 +2531,10 @@ mod tests {
         src.snap.push(b"de".to_vec());
         finish_file(&mut w, &mut src, &mut s);
         let unit = MoveUnit::VShard(VShardId(1));
-        w.push_export(unit, Admin::Export { group: GroupId(4), unit }, export_path::<Kv>(unit));
+        w.push_export(unit, Admin::Export { group: GroupId(4), unit }, export_path::<Kv>(unit), LogIndex(0));
         src.snap.push(b"export".to_vec());
         finish_file(&mut w, &mut src, &mut s);
-        w.push_append(append(0, b"xy", false));
+        w.push_append(append(0, b"xy", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
         let want = crate::stats::DiskBytes { log: 0, warm: 2, snapshot_full: 4, snapshot_delta: 2, snapshot_sec: 3, export: 6 };
@@ -2463,7 +2568,7 @@ mod tests {
         let mut w = Writer::new(GroupId(4));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"x", false));
+        w.push_append(append(0, b"x", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(1), 0)), &mut src, &mut s);
         s.out.clear();
@@ -2480,7 +2585,7 @@ mod tests {
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
         let mut d = DiskReads::new();
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         let mut open = last_token(&s);
         let emfile = IoError::Os(EMFILE);
@@ -2502,7 +2607,7 @@ mod tests {
         let failed = w.on_opened(open, Err(emfile.clone()), &mut src, &mut s).expect("failed").expect_err("err");
         assert_eq!(failed.path, SEG);
         // A new job starts with its own retries; one that opened goes on.
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         assert!(w.retry_open(last_token(&s), &IoError::Os(ENFILE), &mut d, &mut s));
         w.retry_opens(&mut s);
@@ -2520,7 +2625,7 @@ mod tests {
         // `warm_written` says how much of it is on disk at each step.
         let seg = LogIndex(3);
         assert_eq!(w.warm_written(seg), None, "not held");
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         assert_eq!(w.warm_written(seg), Some(0), "queued");
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(matches!(s.out.as_slice(), [Output::Open { path, create: true, .. }] if path == SEG));
@@ -2535,7 +2640,7 @@ mod tests {
         assert_eq!(w.warm_written(LogIndex(9)), None, "another segment");
         // The next slice continues at the end; a close syncs, then the
         // directory, and the segment is complete.
-        w.push_append(append(2, b"cd", true));
+        w.push_append(append(2, b"cd", true), LogIndex(0));
         s.out.clear();
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(matches!(s.out.as_slice(), [Output::Write { offset: 2, file: FileId(3), .. }]));
@@ -2559,12 +2664,12 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(FileWrite { crc: 7, ..append(0, b"ab", false) });
+        w.push_append(FileWrite { crc: 7, ..append(0, b"ab", false) }, LogIndex(0));
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s).is_none());
         let first = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
         assert_eq!((first.len, first.crc), (2, 7));
-        w.push_append(FileWrite { crc: 9, ..append(2, b"cd", false) });
+        w.push_append(FileWrite { crc: 9, ..append(2, b"cd", false) }, LogIndex(0));
         assert!(w.kick(&mut src, &mut s).is_none());
         let second = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
         assert_eq!((second.len, second.crc), (4, 9));
@@ -2575,11 +2680,11 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
-        w.push_append(append(2, b"", true));
+        w.push_append(append(2, b"", true), LogIndex(0));
         s.out.clear();
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(matches!(s.out.as_slice(), [Output::Sync { file: FileId(3), .. }]));
@@ -2591,15 +2696,15 @@ mod tests {
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
         // Nothing open (a new leader starts every segment at offset 0).
-        w.push_append(append(5, b"x", false));
+        w.push_append(append(5, b"x", false), LogIndex(0));
         let failed = w.kick(&mut src, &mut s).expect("result").expect_err("refused");
         assert_eq!(failed.path, SEG);
         // A wrong offset.
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
-        w.push_append(append(9, b"x", false));
+        w.push_append(append(9, b"x", false), LogIndex(0));
         assert!(w.kick(&mut src, &mut s).expect("result").is_err());
     }
 
@@ -2608,13 +2713,13 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
         // Offset 0 again (the state started the file anew): the old handle
         // closes and the file is opened again.
-        w.push_append(append(0, b"z", false));
+        w.push_append(append(0, b"z", false), LogIndex(0));
         s.out.clear();
         w.kick(&mut src, &mut s);
         assert_eq!(s.out.first(), Some(&Output::CloseFile { file: FileId(3) }));
@@ -2638,7 +2743,7 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         assert!(!s.out.iter().any(|o| matches!(o, Output::Remove { .. })), "never removed: {:?}", s.out);
         // The complete copy (4 bytes) is there; the same bytes go over it.
@@ -2646,7 +2751,7 @@ mod tests {
         assert!(matches!(s.out.last(), Some(Output::Write { offset: 0, file: FileId(3), .. })));
         assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").is_ok());
         // Closed at the same length: complete, uploaded as usual.
-        w.push_append(append(2, b"cd", true));
+        w.push_append(append(2, b"cd", true), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
         w.on_synced(w.seq(), Ok(()), &mut s);
@@ -2659,7 +2764,7 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", true));
+        w.push_append(append(0, b"ab", true), LogIndex(0));
         w.kick(&mut src, &mut s);
         // 9 bytes were there: 7 would stay past the segment's end.
         w.on_opened(w.seq(), Ok((FileId(3), 9)), &mut src, &mut s);
@@ -2678,7 +2783,7 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", true));
+        w.push_append(append(0, b"ab", true), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(3), 9)), &mut src, &mut s);
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
@@ -2696,13 +2801,13 @@ mod tests {
         let mut w = Writer::with_sync(GroupId(1), true);
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         assert!(!w.waits_syncfs(WriteLane::Append), "an open segment's append does not wait");
         w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
         assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").is_ok());
         s.out.clear();
-        w.push_append(append(2, b"cd", true));
+        w.push_append(append(2, b"cd", true), LogIndex(0));
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(w.waits_syncfs(WriteLane::Append) && !w.waits_syncfs(WriteLane::File));
         assert!(s.out.is_empty(), "nothing written before the syncfs: {:?}", s.out);
@@ -2716,9 +2821,30 @@ mod tests {
         let done = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
         assert_eq!((done.len, done.closed), (4, true));
 
+        // A close of entries above the quorum-durable index waits for it
+        // after its syncfs, then writes.
+        let mut s = sink();
+        w.push_append(append(0, b"gh", false), LogIndex(40));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(5), 0)), &mut src, &mut s);
+        assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").is_ok(), "an open segment's append never waits for the quorum");
+        s.out.clear();
+        w.push_append(append(2, b"ij", true), LogIndex(41));
+        assert!(w.kick(&mut src, &mut s).is_none());
+        assert!(w.syncfs_landed(WriteLane::Append, &mut src, &mut s).is_none());
+        assert!(w.waits_quorum(WriteLane::Append) && s.out.is_empty(), "written below the quorum: {:?}", s.out);
+        assert!(w.writing(SEG), "a read of it still waits");
+        assert!(w.set_durable(LogIndex(40), WriteLane::Append, &mut src, &mut s).is_none() && s.out.is_empty());
+        assert!(w.set_durable(LogIndex(41), WriteLane::Append, &mut src, &mut s).is_none());
+        assert!(!w.waits_quorum(WriteLane::Append));
+        assert!(matches!(&s.out[..], [Output::Write { offset: 2, file: FileId(5), .. }]), "{:?}", s.out);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        w.on_synced(w.seq(), Ok(()), &mut s);
+        assert!(w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok").closed);
+
         // A segment closed by its first append waits before its open.
         let mut s = sink();
-        w.push_append(FileWrite { path: "warm/1/00000000000000000009.seg".into(), ..append(0, b"ef", true) });
+        w.push_append(FileWrite { path: "warm/1/00000000000000000009.seg".into(), ..append(0, b"ef", true) }, LogIndex(0));
         assert!(w.kick(&mut src, &mut s).is_none() && s.out.is_empty() && w.waits_syncfs(WriteLane::Append));
         assert!(w.syncfs_landed(WriteLane::Append, &mut src, &mut s).is_none());
         assert!(matches!(&s.out[..], [Output::Open { path, create: true, .. }] if path.ends_with("9.seg")), "{:?}", s.out);
@@ -2726,7 +2852,7 @@ mod tests {
         // Syncing on commit: the close is written at once.
         let mut w = Writer::new(GroupId(1));
         let mut s = sink();
-        w.push_append(append(0, b"ab", true));
+        w.push_append(append(0, b"ab", true), LogIndex(0));
         w.kick(&mut src, &mut s);
         assert!(!w.waits_syncfs(WriteLane::Append) && matches!(s.out.last(), Some(Output::Open { .. })));
     }
@@ -2736,8 +2862,8 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
-        w.push_append(append(0, b"ab", false));
-        w.push_append(append(2, b"cd", false));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
+        w.push_append(append(2, b"cd", false), LogIndex(0));
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
         let first = w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
@@ -2759,7 +2885,7 @@ mod tests {
         assert!(w.on_opened(last_token(&s), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
         let snap = last_token(&s);
         // A slice comes: its append starts at once.
-        w.push_append(append(0, b"xy", false));
+        w.push_append(append(0, b"xy", false), LogIndex(0));
         s.out.clear();
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(matches!(s.out.as_slice(), [Output::Open { path, create: true, .. }] if path == SEG));
@@ -2782,7 +2908,7 @@ mod tests {
         let mut w = Writer::new(GroupId(1));
         let mut src = Chunks { snap: vec![b"ab".to_vec()] };
         let mut s = sink();
-        w.push_append(append(0, b"xy", true));
+        w.push_append(append(0, b"xy", true), LogIndex(0));
         w.push_snapshot(LogIndex(12), true);
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(matches!(s.out.as_slice(), [Output::Open { path, .. }] if path == SEG), "only the append starts: {:?}", s.out);
@@ -2804,14 +2930,14 @@ mod tests {
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
         // Fails at once (nothing open): it ended, the snapshot may start.
-        w.push_append(append(5, b"x", false));
+        w.push_append(append(5, b"x", false), LogIndex(0));
         w.push_snapshot(LogIndex(12), true);
         assert!(w.kick(&mut src, &mut s).expect("result").is_err());
         assert!(w.kick(&mut src, &mut s).is_none());
         assert!(matches!(s.out.last(), Some(Output::Remove { .. })));
         // Cancelled with an append queued and a snapshot behind it: the
         // next snapshot does not wait for appends that will never end.
-        w.push_append(append(0, b"x", false));
+        w.push_append(append(0, b"x", false), LogIndex(0));
         w.push_snapshot(LogIndex(13), true);
         w.cancel_all(&mut s);
         assert!(!w.has_snapshot() && !w.holds(SEG));
@@ -2825,7 +2951,7 @@ mod tests {
     fn cancel_returns_export_admins() {
         let mut w = Writer::new(GroupId(4));
         let admin = Admin::Export { group: GroupId(4), unit: MoveUnit::VShard(VShardId(1)) };
-        w.push_export(MoveUnit::VShard(VShardId(1)), admin.clone(), export_path::<Kv>(MoveUnit::VShard(VShardId(1))));
+        w.push_export(MoveUnit::VShard(VShardId(1)), admin.clone(), export_path::<Kv>(MoveUnit::VShard(VShardId(1))), LogIndex(0));
         assert!(w.has_export());
         assert_eq!(w.cancel_all(&mut sink()), vec![admin]);
     }

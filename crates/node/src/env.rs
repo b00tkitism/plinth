@@ -53,6 +53,9 @@ pub(crate) struct SyncFsMarks {
     pub landed: u64,
     /// Groups to step when the next call lands.
     pub waiting: Vec<GroupId>,
+    /// Groups whose log wrote since the last call was issued, each once
+    /// (`Group::written_mark` takes each off when the next is issued).
+    pub wrote: Vec<GroupId>,
 }
 
 impl SyncFsMarks {
@@ -127,7 +130,7 @@ mod tests {
     fn a_held_answer_goes_out_only_after_a_syncfs_issued_after_it_landed() {
         let g = GroupId(3);
         let step = |n: u32| Admin::DropGroup { group: GroupId(n), to: GroupId(0) };
-        let mut m = SyncFsMarks { issued: 4, landed: 3, waiting: Vec::new() };
+        let mut m = SyncFsMarks { issued: 4, landed: 3, ..SyncFsMarks::default() };
         let mut h = HeldAnswers::default();
         let mut out = Vec::new();
         h.hold(step(1));
@@ -172,7 +175,7 @@ mod tests {
     #[test]
     fn a_snapshot_goes_on_only_after_a_syncfs_issued_after_it_waited() {
         let g = GroupId(3);
-        let mut m = SyncFsMarks { issued: 4, landed: 3, waiting: Vec::new() };
+        let mut m = SyncFsMarks { issued: 4, landed: 3, ..SyncFsMarks::default() };
         let mut since = None;
         assert!(!m.landed_since(&mut since, g));
         assert_eq!((since, m.waiting.clone()), (Some(4), vec![g]));

@@ -73,7 +73,8 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::Resume { .. }
         | PeerMsg::Paused { .. }
         | PeerMsg::DrainQuery { .. }
-        | PeerMsg::Drained { .. } => Class::Control,
+        | PeerMsg::Drained { .. }
+        | PeerMsg::Durable { .. } => Class::Control,
     }
 }
 

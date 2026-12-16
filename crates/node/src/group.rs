@@ -24,6 +24,7 @@ use plinth_core::config::{Tune, Voters};
 use plinth_core::control::{Admin, GroupStatus, Role, Uploaded};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
+use plinth_core::peer::DurableMark;
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, Mono, NodeId};
@@ -291,6 +292,12 @@ pub(crate) struct Group<E: NodeEngine> {
     /// `!sync_on_commit`: power losses can take entries from the voters
     /// that only a removed member still holds (`removed_and_ahead`).
     periodic_sync: bool,
+    /// Periodic sync: the log wrote since the last syncfs was issued, and
+    /// the group is listed for it (`SyncFsMarks::wrote`).
+    sync_noted: bool,
+    /// Periodic sync: the last log index a landed syncfs covered, and its
+    /// entry's term (`durable_landed`).
+    durable: (u64, u64),
     engine: PhantomData<fn() -> E>,
 }
 
@@ -329,6 +336,8 @@ impl<E: NodeEngine> Group<E> {
             tail_alone_until: Mono(0),
             tail_unguarded: 0,
             periodic_sync: !env.cfg.sync_on_commit,
+            sync_noted: false,
+            durable: (0, 0),
             engine: PhantomData,
         }
     }
@@ -488,7 +497,12 @@ impl<E: NodeEngine> Group<E> {
             // The log's segment open found no descriptor: close idle
             // read handles; the log tries again at its next tick.
             LogEvent::FdShortage => env.disk.fds.shed(&mut sink.out),
-            LogEvent::SyncWanted => *env.sync_wanted = true,
+            LogEvent::SyncWanted => {
+                *env.sync_wanted = true;
+                if !std::mem::replace(&mut self.sync_noted, true) {
+                    env.syncfs.wrote.push(self.id);
+                }
+            }
             LogEvent::Fatal(why) => sink.fail(format!("group {}: {}", self.id.0, why)),
         }
     }
@@ -662,7 +676,7 @@ impl<E: NodeEngine> Group<E> {
             self.drive_leader(env, sink);
         }
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
-            leader.writer_syncfs(raw, env, sink);
+            leader.writer_syncfs(raw, self.durable.0, env, sink);
             leader.release_answers(env, sink);
         }
         // Async fetches raft started inside `&self` storage calls are only
@@ -1054,6 +1068,45 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// A delivery-stream frame for this group's leader.
+    /// Periodic sync: a syncfs is being issued after this log's writes.
+    /// The last index written, and its entry's term, are durable once it
+    /// lands (`durable_landed`).
+    pub fn written_mark(&mut self) -> Option<DurableMark> {
+        self.sync_noted = false;
+        let Store::Running(raw) = &self.store else { return None };
+        let index = raw.raft.raft_log.persisted;
+        let term = raw.raft.raft_log.term(index).ok()?;
+        Some(DurableMark { group: self.id, index, term })
+    }
+
+    /// The syncfs that covered `mark` (`written_mark`) landed. Returns the
+    /// node of the group's leader to report it to, if another node leads.
+    pub fn durable_landed(&mut self, mark: DurableMark) -> Option<NodeId> {
+        self.durable = (mark.index, mark.term);
+        self.report_to()
+    }
+
+    /// The node to report this member's durable index to: the group's
+    /// leader, if another node leads it.
+    fn report_to(&self) -> Option<NodeId> {
+        (self.leader_id != 0 && self.leader_id != self.me.0 && self.role == StateRole::Follower).then_some(NodeId(self.leader_id))
+    }
+
+    /// This member's durable index, for a report to `node` sent again
+    /// once the link to it reconnects (a report lost with the link would
+    /// otherwise wait for the group's next write).
+    pub fn durable_for(&self, node: NodeId) -> Option<DurableMark> {
+        let (index, term) = self.durable;
+        (index > 0 && self.report_to() == Some(node)).then_some(DurableMark { group: self.id, index, term })
+    }
+
+    /// Follower `from` reported its log durable up to `index` (of `term`).
+    pub fn on_durable(&mut self, from: NodeId, index: u64, term: u64) {
+        if let Some(leader) = self.leader.as_mut() {
+            leader.on_durable(from, index, term);
+        }
+    }
+
     pub fn on_peer(&mut self, from: NodeId, msg: PeerFrame<E>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         match (self.leader.as_mut(), &mut self.store) {
             (Some(leader), Store::Running(raw)) => {
