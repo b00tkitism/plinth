@@ -194,3 +194,37 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         assert!(transfers > 0, "seed {seed}: no transfer to another DC went through");
     }
 }
+
+/// The added cross-DC latency, run by hand: `cargo test --release -p
+/// plinth-sim cross_dc_latency -- --ignored --nocapture`. Simulated time
+/// from a transfer's answer (the debit) to its credit read at the other DC,
+/// for the first transfer (the source finds the destination group through
+/// a front door: `Locate`, then a forwarded frame) and for later ones (the
+/// leader learned from its answer: direct). Prints `BENCH` lines in ms of
+/// simulated time; the WAN delay of the world sets the scale.
+#[test]
+#[ignore]
+fn cross_dc_latency() {
+    let mut s = Script::new();
+    assert!(s.until(10_000, |w| (0..2).any(|i| serves(w, i, G)) && (2..4).any(|i| serves(w, i, D))), "both DCs serve");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    s.done(KvRequest::Put { key: a, value: 100, if_version: None });
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    let mut took = Vec::new();
+    for _ in 0..20 {
+        let before = s.balance(b);
+        s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+        let at = s.w.now;
+        while s.balance(b) == before {
+            s.run_ms(1);
+        }
+        took.push((s.w.now - at) / MS);
+    }
+    let warm = &took[1..];
+    let mean = warm.iter().sum::<u64>() as f64 / warm.len() as f64;
+    println!("BENCH cross_dc_first_contact {} ms", took[0]);
+    println!("BENCH cross_dc_warm_mean {mean:.1} ms");
+    println!("BENCH cross_dc_wan_delay {} ms", s.w.wan_delay(0, 2) / MS);
+}

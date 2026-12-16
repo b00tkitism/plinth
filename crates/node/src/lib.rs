@@ -57,6 +57,8 @@ mod cluster_tests;
 mod lost_tail_tests;
 #[cfg(test)]
 mod one_voter_tests;
+#[cfg(test)]
+mod scale_bench;
 
 // The readers of incoming byte streams, for `cargo
 // fuzz` and tests.
