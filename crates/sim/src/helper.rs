@@ -231,19 +231,27 @@ fn run_path(run: &RunRef) -> String {
     }
 }
 
-/// S3 key of an uploaded object (`<dc>/<group>/<kind>/<index:020>`).
-pub(crate) fn object_key<E: SimEngine>(dc: DcId, group: GroupId, object: &Uploaded, map_epoch: u64) -> String {
+/// The DC a group id names. Every group the simulator makes is in a DC's
+/// range, so a group outside every range is a bug of the test.
+pub(crate) fn dc_of(group: GroupId) -> DcId {
+    group.dc().unwrap_or_else(|| panic!("group {} is in no DC's range", group.0))
+}
+
+/// S3 key of an uploaded object (`<dc>/<group>/<kind>/<index:020>`), the
+/// DC taken from the group id.
+pub(crate) fn object_key<E: SimEngine>(group: GroupId, object: &Uploaded, map_epoch: u64) -> String {
+    let dc = dc_of(group);
     match object {
         Uploaded::Snapshot { index } => format!("{}/{}/snap/{:020}", dc.0, group.0, index.0),
         Uploaded::Warm { index } => format!("{}/{}/warm/{:020}", dc.0, group.0, index.0),
         Uploaded::Export { unit } => export_key::<E>(dc, *unit, map_epoch),
-        Uploaded::Side { index, time } => format!("{}{:020}", side_prefix(dc, group, *index), time.0),
+        Uploaded::Side { index, time } => format!("{}{:020}", side_prefix(group, *index), time.0),
     }
 }
 
 /// S3 key prefix of the side part of the snapshot at `index`.
-pub(crate) fn side_prefix(dc: DcId, group: GroupId, index: LogIndex) -> String {
-    format!("{}/{}/sec/{:020}-", dc.0, group.0, index.0)
+pub(crate) fn side_prefix(group: GroupId, index: LogIndex) -> String {
+    format!("{}/{}/sec/{:020}-", dc_of(group).0, group.0, index.0)
 }
 
 /// S3 key of an export (`move/<unit>/<epoch>`). Each DC has its
@@ -712,8 +720,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let (group, name) = path.strip_prefix("warm/")?.split_once('/')?;
         let group = GroupId(group.parse().ok()?);
         let seg = LogIndex(name.strip_suffix(".seg")?.parse().ok()?);
-        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
-        Some(object_key::<E>(dc, group, &Uploaded::Warm { index: seg }, 0))
+        Some(object_key::<E>(group, &Uploaded::Warm { index: seg }, 0))
     }
 
     /// Put a file on node `j`'s disk as the real helper does (a new file
@@ -763,7 +770,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Uploaded::Export { unit: MoveUnit::Key(b) } => self.homes.get(&b).map_or(0, |h| h.1 .0),
             _ => 0,
         };
-        let mut key = object_key::<E>(dc, group, &object, epoch);
+        let mut key = object_key::<E>(group, &object, epoch);
         if let Uploaded::Export { unit: MoveUnit::VShard(_) } = object {
             // A live move uploads a base and a delta at one epoch: each
             // under its own key (the mover tells them apart by key).
@@ -813,9 +820,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let names = self.nodes[i].disk.list(&format!("warm/{}", group.0)).unwrap_or_default();
         let index = |n: &String| n.strip_suffix(".seg").filter(|d| d.len() == 20).and_then(|d| d.parse().ok()).map(LogIndex);
         let local = names.iter().filter_map(index).filter(counts).min();
-        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
-        let prefix = format!("{}/{}/warm/", dc.0, group.0);
-        let start = object_key::<E>(dc, group, &Uploaded::Warm { index: after }, 0);
+        let prefix = format!("{}/{}/warm/", dc_of(group).0, group.0);
+        let start = object_key::<E>(group, &Uploaded::Warm { index: after }, 0);
         let stored = self
             .s3
             .range(start..)
@@ -849,7 +855,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if let Uploaded::Side { index, .. } = object {
             // As the real helper: the part at exactly `index`, or an empty
             // file when none is stored (deleted: older than 8 days).
-            let prefix = side_prefix(self.group_dc.get(&group).copied().unwrap_or(DcId(1)), group, *index);
+            let prefix = side_prefix(group, *index);
             let bytes = self.s3.range(prefix.clone()..).next().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v.clone());
             self.note(format!("helper {}: fetch {request} of {group:?} side part {index:?}: {}", i + 1, if bytes.is_some() { "ok" } else { "none" }));
             let path = format!("fetch/{request}");
@@ -869,7 +875,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     .max()
                     .map(|(_, k)| k)
             }
-            other => Some(object_key::<E>(self.group_dc.get(&group).copied().unwrap_or(DcId(1)), group, other, 0)),
+            other => Some(object_key::<E>(group, other, 0)),
         };
         let result = match key.and_then(|k| self.s3.get(&k).cloned()) {
             Some(bytes) => {
@@ -891,8 +897,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// snapshot before, sim seed 4302100), never one ending below `needed`:
     /// "not yet" if no snapshot reaches it (the engine asks again).
     pub(crate) fn base_at(&self, group: GroupId, needed: LogIndex) -> Result<(LogIndex, Vec<u8>), String> {
-        let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
-        let key = |index| object_key::<E>(dc, group, &Uploaded::Snapshot { index }, 0);
+        let key = |index| object_key::<E>(group, &Uploaded::Snapshot { index }, 0);
         let (first, from, end) = (key(LogIndex(0)), key(needed), key(LogIndex(u64::MAX)));
         let Some(last) = self.s3.range(from..=end).next().map(|(k, _)| k.clone()) else {
             return Err(format!("not yet: no snapshot at or after {}", needed.0));
@@ -1568,16 +1573,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// up to its newest snapshot S, stored as `to`'s base at S, and `from`'s
     /// side part at S copied under `to`. Returns S.
     fn store_restored_base(&mut self, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
-        let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
         let newest = self.newest_snapshot(from).ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
         let (index, merged) = self.base_at(from, newest)?;
         let mut base = Vec::new();
         plinth_state::snapfile::regroup(&mut merged.as_slice(), to, &mut base).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
-        self.s3.insert(object_key::<E>(dc, to, &Uploaded::Snapshot { index }, 0), base);
-        let side = side_prefix(dc, from, index);
+        self.s3.insert(object_key::<E>(to, &Uploaded::Snapshot { index }, 0), base);
+        let side = side_prefix(from, index);
         let part = self.s3.range(side.clone()..).next().filter(|(k, _)| k.starts_with(&side)).map(|(k, v)| (k[side.len()..].to_string(), v.clone()));
         if let Some((time, bytes)) = part {
-            self.s3.insert(format!("{}{time}", side_prefix(dc, to, index)), bytes);
+            self.s3.insert(format!("{}{time}", side_prefix(to, index)), bytes);
         }
         Ok(index)
     }
@@ -1620,6 +1624,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Groups 1 and 2 of DC 1, as the simulator names them (group 1 is
+    /// 281474976710657 = 1 << 48 | 1 in file names).
+    fn g1() -> GroupId {
+        GroupId::in_dc(DcId(1), 1).unwrap()
+    }
+    fn g2() -> GroupId {
+        GroupId::in_dc(DcId(1), 2).unwrap()
+    }
     use plinth_core::VShardId;
 
     use crate::kv::KvSim;
@@ -1636,12 +1649,12 @@ mod tests {
     #[test]
     fn gc_drops_dead_blocks_and_covered_segments_on_every_voter() {
         let mut w = crate::kv::two_dc_world();
-        let mut holders = w.groups.get(&GroupId(1)).cloned().unwrap_or_default();
+        let mut holders = w.groups.get(&g1()).cloned().unwrap_or_default();
         holders.push(0);
         holders.sort_unstable();
         holders.dedup();
-        let blk = |g, gen| FileId { group: GroupId(g), gen: LogIndex(gen), crc: 1, len: 4 }.key();
-        let seg = |i: u64| format!("warm/1/{i:020}.seg");
+        let blk = |g, gen| FileId { group: GroupId::in_dc(DcId(1), g).unwrap(), gen: LogIndex(gen), crc: 1, len: 4 }.key();
+        let seg = |i: u64| format!("warm/281474976710657/{i:020}.seg");
         for &j in &holders {
             for path in [blk(1, 5), blk(1, 6), blk(2, 5)] {
                 w.nodes[j].disk.put_durable(&path, b"blk".to_vec());
@@ -1653,10 +1666,10 @@ mod tests {
         for i in 1..=5 {
             // Segment 3's S3 copy is not this one: never removed.
             let bytes = if i == 3 { b"other".to_vec() } else { format!("s{i}").into_bytes() };
-            w.s3.insert(object_key::<KvSim>(DcId(1), GroupId(1), &Uploaded::Warm { index: LogIndex(i) }, 0), bytes);
+            w.s3.insert(object_key::<KvSim>(g1(), &Uploaded::Warm { index: LogIndex(i) }, 0), bytes);
         }
         let mut st = GroupStatus {
-            group: GroupId(1),
+            group: g1(),
             role: Role::Leader,
             term: 1,
             commit: LogIndex(1),
@@ -1705,7 +1718,7 @@ mod tests {
     #[test]
     fn snapshot_fetches_get_the_merged_chain_never_a_lone_delta() {
         let mut w = crate::kv::two_dc_world();
-        let mut st = plinth_kvtest::State::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let mut st = plinth_kvtest::State::new(g1(), DcId(1), &plinth_core::config::Tune::default());
         let mut snap = || {
             st.snapshot_begin().unwrap();
             let mut out = Vec::new();
@@ -1715,41 +1728,41 @@ mod tests {
             out
         };
         let (first, second) = (snap(), snap());
-        let key = |i| object_key::<KvSim>(DcId(1), GroupId(1), &Uploaded::Snapshot { index: LogIndex(i) }, 0);
+        let key = |i| object_key::<KvSim>(g1(), &Uploaded::Snapshot { index: LogIndex(i) }, 0);
         w.s3.insert(key(2), first.clone());
         w.s3.insert(key(5), second.clone());
         let mut want = Vec::new();
         plinth_state::snapfile::merge(&mut &first[..], &mut [&mut &second[..] as &mut dyn std::io::Read], &mut want).unwrap();
-        assert_eq!(w.base_at(GroupId(1), LogIndex(5)), Ok((LogIndex(5), want.clone())));
+        assert_eq!(w.base_at(g1(), LogIndex(5)), Ok((LogIndex(5), want.clone())));
         // The log may start below a snapshot index: the first one at or
         // after `needed` is served, never one ending below it.
-        assert_eq!(w.base_at(GroupId(1), LogIndex(3)), Ok((LogIndex(5), want)));
+        assert_eq!(w.base_at(g1(), LogIndex(3)), Ok((LogIndex(5), want)));
         let mut alone = Vec::new();
         plinth_state::snapfile::merge(&mut &first[..], &mut [], &mut alone).unwrap();
-        assert_eq!(w.base_at(GroupId(1), LogIndex(2)), Ok((LogIndex(2), alone)));
-        assert!(w.base_at(GroupId(1), LogIndex(6)).unwrap_err().starts_with("not yet"));
+        assert_eq!(w.base_at(g1(), LogIndex(2)), Ok((LogIndex(2), alone)));
+        assert!(w.base_at(g1(), LogIndex(6)).unwrap_err().starts_with("not yet"));
         // A chain that does not start whole is refused, never served.
         w.s3.insert(key(1), b"not whole".to_vec());
-        assert!(w.base_at(GroupId(1), LogIndex(5)).unwrap_err().contains("merge"));
+        assert!(w.base_at(g1(), LogIndex(5)).unwrap_err().contains("merge"));
     }
 
     #[test]
     fn snapshots_below_the_newest_trimmed_whole_file_are_pruned() {
         let mut w = crate::kv::two_dc_world();
-        let mut st = plinth_kvtest::State::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let mut st = plinth_kvtest::State::new(g1(), DcId(1), &plinth_core::config::Tune::default());
         st.snapshot_begin().unwrap();
         let mut whole = Vec::new();
         while let Some(chunk) = st.snapshot_next(1 << 20) {
             whole.extend_from_slice(&chunk);
         }
-        let path = |i: u64, ext| format!("snap/1/{i:020}.{ext}");
+        let path = |i: u64, ext| format!("snap/281474976710657/{i:020}.{ext}");
         // Not snapshot files: deltas that are not whole.
         w.nodes[0].disk.put_durable(&path(2, "base"), b"b2".to_vec());
         w.nodes[0].disk.put_durable(&path(3, "snap"), b"d3".to_vec());
         w.nodes[0].disk.put_durable(&path(5, "snap"), whole.clone());
         w.nodes[0].disk.put_durable(&path(6, "snap"), b"d6".to_vec());
         let status = |first, loading| GroupStatus {
-            group: GroupId(1),
+            group: g1(),
             role: Role::Keeper,
             term: 1,
             commit: LogIndex(9),
@@ -1771,7 +1784,7 @@ mod tests {
         assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");
         assert_eq!(w.prune_snapshots(0, &status(9, true)), 0, "loading");
         assert_eq!(w.prune_snapshots(0, &status(9, false)), 2);
-        let left: Vec<String> = w.nodes[0].disk.list("snap/1").unwrap();
+        let left: Vec<String> = w.nodes[0].disk.list("snap/281474976710657").unwrap();
         assert_eq!(left, vec![format!("{:020}.snap", 5), format!("{:020}.snap", 6)]);
         assert_eq!(w.prune_snapshots(0, &status(9, false)), 0);
     }
@@ -1779,13 +1792,13 @@ mod tests {
     #[test]
     fn a_refused_merge_drops_its_file_and_an_unknown_one_keeps_it() {
         let mut w = crate::kv::two_dc_world();
-        let mut holders = w.groups.get(&GroupId(1)).cloned().unwrap_or_default();
+        let mut holders = w.groups.get(&g1()).cloned().unwrap_or_default();
         holders.push(0);
         holders.sort_unstable();
         holders.dedup();
         let merge = |gen| {
-            let id = FileId { group: GroupId(1), gen: LogIndex(gen), crc: 1, len: 3 };
-            Admin::IndexMerge { group: GroupId(1), merged: ObjectRef { key: id.key(), len: 3, crc: 1 }, keys: vec![] }
+            let id = FileId { group: g1(), gen: LogIndex(gen), crc: 1, len: 3 };
+            Admin::IndexMerge { group: g1(), merged: ObjectRef { key: id.key(), len: 3, crc: 1 }, keys: vec![] }
         };
         let key = |a: &Admin| match a {
             Admin::IndexMerge { merged, .. } => merged.key.clone(),
@@ -1821,7 +1834,7 @@ mod tests {
     fn a_vshard_move_starts_with_a_live_base() {
         let mut w = crate::kv::two_dc_world();
         let unit = MoveUnit::VShard(VShardId(3));
-        w.begin_move(unit, (DcId(1), DcId(1)), (GroupId(1), GroupId(2)), 4, true);
+        w.begin_move(unit, (DcId(1), DcId(1)), (g1(), g2()), 4, true);
         assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Base);
         assert_eq!(w.uploaded_live(DcId(1), unit, 4, None), None);
         let key = |crc: u32| format!("{}-{crc:08x}", export_key::<KvSim>(DcId(1), unit, 4));
@@ -1834,10 +1847,10 @@ mod tests {
         assert_eq!(w.uploaded_live(DcId(1), unit, 5, None), None, "another epoch's");
         // A key's home still moves frozen first, even if asked live.
         let b = plinth_kvtest::key(1);
-        w.begin_move(MoveUnit::Key(b), (DcId(1), DcId(2)), (GroupId(1), GroupId(2)), 0, true);
+        w.begin_move(MoveUnit::Key(b), (DcId(1), DcId(2)), (g1(), g2()), 0, true);
         assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Freeze);
         // A frozen vshard move freezes first and finds its export by key.
-        w.begin_move(unit, (DcId(1), DcId(1)), (GroupId(1), GroupId(2)), 4, false);
+        w.begin_move(unit, (DcId(1), DcId(1)), (g1(), g2()), 4, false);
         assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Freeze);
     }
 
@@ -1945,19 +1958,19 @@ mod tests {
     #[test]
     fn unreadable_or_unbuildable_runs_store_nothing() {
         let mut w = crate::kv::two_dc_world();
-        let warm = |seg| RunRef { file: RunFile::Warm { group: GroupId(1), seg: LogIndex(seg) }, offset: 2, len: 4 };
+        let warm = |seg| RunRef { file: RunFile::Warm { group: g1(), seg: LogIndex(seg) }, offset: 2, len: 4 };
         // Segment 1 is local, segment 2 only in S3; neither holds a run.
-        w.nodes[0].disk.put_durable("warm/1/00000000000000000001.seg", b"..AAAA..".to_vec());
-        w.s3.insert(object_key::<KvSim>(DcId(1), GroupId(1), &Uploaded::Warm { index: LogIndex(2) }, 0), b"..BBBB".to_vec());
+        w.nodes[0].disk.put_durable("warm/281474976710657/00000000000000000001.seg", b"..AAAA..".to_vec());
+        w.s3.insert(object_key::<KvSim>(g1(), &Uploaded::Warm { index: LogIndex(2) }, 0), b"..BBBB".to_vec());
         let s3_before = w.s3.len();
-        w.on_index_runs(0, GroupId(1), LogIndex(9), LIMITS, &[], vec![(plinth_kvtest::key(5), vec![warm(1), warm(2)])], &[]);
+        w.on_index_runs(0, g1(), LogIndex(9), LIMITS, &[], vec![(plinth_kvtest::key(5), vec![warm(1), warm(2)])], &[]);
         assert!(w.history.notes.last().is_some_and(|n| n.contains("reindex of")), "{:?}", w.history.notes);
         // Past the end of the file, missing everywhere, or a first run that
         // is not in a block file: that key is left out.
         let not_block = RunRef { file: RunFile::Merged(ObjectRef { key: "runs/1/a-1.run".into(), len: 1, crc: 0 }), offset: 0, len: 1 };
         let bad = vec![(plinth_kvtest::key(6), vec![RunRef { offset: 6, ..warm(1) }]), (plinth_kvtest::key(7), vec![warm(3)]), (plinth_kvtest::key(8), vec![not_block])];
         let notes = w.history.notes.len();
-        w.on_index_runs(0, GroupId(1), LogIndex(9), LIMITS, &[], bad, &[]);
+        w.on_index_runs(0, g1(), LogIndex(9), LIMITS, &[], bad, &[]);
         assert_eq!(w.history.notes.len(), notes + 3);
         assert!(w.history.notes.iter().skip(notes).take(2).all(|n| n.contains("not readable")));
         assert!(w.history.notes.last().is_some_and(|n| n.contains("not a block file")));
@@ -1965,14 +1978,14 @@ mod tests {
         assert!(w.nodes[0].disk.list("runs").unwrap_or_default().is_empty());
         // The readable bytes come back from disk or S3 (a segment under its
         // group's DC, a block file under its path).
-        assert_eq!(w.file_range(0, "warm/1/00000000000000000002.seg", 2, 4), Some(b"BBBB".to_vec()));
-        assert_eq!(w.file_range(0, "warm/1/00000000000000000001.seg", 2, 4), Some(b"AAAA".to_vec()));
-        let blk = FileId { group: GroupId(1), gen: LogIndex(3), crc: 1, len: 4 }.key();
+        assert_eq!(w.file_range(0, "warm/281474976710657/00000000000000000002.seg", 2, 4), Some(b"BBBB".to_vec()));
+        assert_eq!(w.file_range(0, "warm/281474976710657/00000000000000000001.seg", 2, 4), Some(b"AAAA".to_vec()));
+        let blk = FileId { group: g1(), gen: LogIndex(3), crc: 1, len: 4 }.key();
         w.s3.insert(blk.clone(), b"HEAD".to_vec());
         assert_eq!(w.file_range(0, &blk, 1, 2), Some(b"EA".to_vec()));
         assert_eq!(w.s3_key("snap/1/x"), None);
         assert_eq!(w.s3_key("warm/1/x.seg"), None);
-        assert_eq!(run_path(&warm(2)), "warm/1/00000000000000000002.seg");
+        assert_eq!(run_path(&warm(2)), "warm/281474976710657/00000000000000000002.seg");
     }
 
     /// A closed segment: `body` and its trailer (format of `state::warm`).
@@ -1994,11 +2007,11 @@ mod tests {
     fn uploads_need_closed_segments_and_never_overwrite() {
         let mut w = crate::kv::two_dc_world();
         let warm = Uploaded::Warm { index: LogIndex(10) };
-        let key = object_key::<KvSim>(DcId(1), GroupId(1), &warm, 0);
-        let path = "warm/1/00000000000000000010.seg";
+        let key = object_key::<KvSim>(g1(), &warm, 0);
+        let path = "warm/281474976710657/00000000000000000010.seg";
         let up = |w: &mut crate::kv::KvWorld, bytes: &[u8]| {
             w.nodes[0].disk.put_durable(path, bytes.to_vec());
-            w.on_upload(0, GroupId(1), warm.clone(), path, bytes.len() as u64, crc32c::crc32c(bytes));
+            w.on_upload(0, g1(), warm.clone(), path, bytes.len() as u64, crc32c::crc32c(bytes));
         };
         let full = sealed(b"slices 10..19");
         // A partial segment (a crashed leader's) is refused.
@@ -2016,10 +2029,14 @@ mod tests {
 
     #[test]
     fn object_keys_follow_the_plan() {
-        let g = GroupId(7);
-        assert_eq!(object_key::<KvSim>(DcId(1), g, &Uploaded::Snapshot { index: LogIndex(5) }, 0), "1/7/snap/00000000000000000005");
-        assert_eq!(object_key::<KvSim>(DcId(2), g, &Uploaded::Warm { index: LogIndex(1) }, 0), "2/7/warm/00000000000000000001");
-        assert_eq!(object_key::<KvSim>(DcId(1), g, &Uploaded::Export { unit: MoveUnit::VShard(VShardId(3)) }, 9), "dc1:move/v3/9");
+        // The DC comes from the group id: group 7 of DC 1 and of DC 2.
+        let (g1, g2) = (GroupId::in_dc(DcId(1), 7).unwrap(), GroupId::in_dc(DcId(2), 7).unwrap());
+        assert_eq!(object_key::<KvSim>(g1, &Uploaded::Snapshot { index: LogIndex(5) }, 0), format!("1/{}/snap/00000000000000000005", g1.0));
+        assert_eq!(object_key::<KvSim>(g2, &Uploaded::Warm { index: LogIndex(1) }, 0), format!("2/{}/warm/00000000000000000001", g2.0));
+        assert_eq!(object_key::<KvSim>(g1, &Uploaded::Side { index: LogIndex(5), time: plinth_core::LogTime(3) }, 0), format!("{}00000000000000000003", side_prefix(g1, LogIndex(5))));
+        assert!(side_prefix(g2, LogIndex(5)).starts_with("2/"));
+        assert_eq!(object_key::<KvSim>(g1, &Uploaded::Export { unit: MoveUnit::VShard(VShardId(3)) }, 9), "dc1:move/v3/9");
+        assert_eq!(object_key::<KvSim>(g2, &Uploaded::Export { unit: MoveUnit::VShard(VShardId(3)) }, 9), "dc2:move/v3/9");
         assert_eq!(export_key::<KvSim>(DcId(2), MoveUnit::Key(plinth_kvtest::key(4)), 1), "dc2:move/k4/1");
         // The same vshard id in two DCs never shares an export key.
         assert_ne!(export_key::<KvSim>(DcId(1), MoveUnit::VShard(VShardId(3)), 1), export_key::<KvSim>(DcId(2), MoveUnit::VShard(VShardId(3)), 1));

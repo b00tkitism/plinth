@@ -29,7 +29,7 @@ use plinth_core::feed::{FeedFrom, FeedMark, FeedPos};
 use plinth_core::io::{ConnId, Input, Listener};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::request::CoreRequest;
-use plinth_core::{DcId, GroupId, LogIndex, NodeId};
+use plinth_core::{GroupId, LogIndex, NodeId};
 use plinth_feedrelay::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream, REPLY_MAX};
 use plinth_state::feed::FeedHistory;
 use plinth_wire::{frame_into, ClientFrame, FeedInfoAnswer, FrameReader};
@@ -228,8 +228,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The S3 key of `owner`'s warm segment `seg`, in its DC's S3.
     fn relay_key(&self, owner: GroupId, seg: LogIndex) -> String {
-        let dc = self.group_dc.get(&owner).copied().unwrap_or(DcId(1));
-        object_key::<E>(dc, owner, &Uploaded::Warm { index: seg }, 0)
+        object_key::<E>(owner, &Uploaded::Warm { index: seg }, 0)
     }
 
     /// The first warm segment of `owner` in S3 after `after` (or at it),
