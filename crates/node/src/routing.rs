@@ -5,6 +5,7 @@
 //! home moved to another DC is its old group's own record (its `Release`),
 //! not this table's.
 
+use std::collections::VecDeque;
 use crate::learned::{Caps, Learned};
 use plinth_core::peer::{Owner, Restore};
 use plinth_core::{DcId, FastMap, FastSet, GroupId, MapEpoch, NodeId, VShardId, VSHARDS};
@@ -45,6 +46,12 @@ pub(crate) struct Routing {
     /// 1-voter groups restored as another group (`Admin::DropGroup`), with
     /// that group: streams with them go to it (`StreamEpoch::Retarget`).
     restored: FastMap<GroupId, GroupId>,
+    /// The entries of `restored` learned from other DCs, oldest first: at
+    /// most `remote_restores_max`, the oldest dropped past it (each frame
+    /// that needs a pair carries it again, `PeerMsg::Restored`). This DC's
+    /// own come from its replicated state and are never dropped.
+    remote_restores: VecDeque<GroupId>,
+    remote_restores_max: usize,
     /// Bumped by every new entry of `restored`: leaders look for streams to
     /// retarget when it changes.
     restored_gen: u64,
@@ -62,6 +69,8 @@ impl Routing {
             members: FastMap::default(),
             guess: FastMap::default(),
             restored: FastMap::default(),
+            remote_restores: VecDeque::new(),
+            remote_restores_max: caps.leaders.max(1),
             restored_gen: 0,
             learned: Learned::new(caps),
         }
@@ -138,9 +147,18 @@ impl Routing {
     pub fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) -> bool {
         let before = self.restored_gen;
         for r in restores {
-            if dc != self.my_dc && r.from.is_in(dc) && r.to.is_in(dc) {
-                self.set_restored(r.from, r.to);
+            if dc == self.my_dc || !r.from.is_in(dc) || !r.to.is_in(dc) {
+                continue;
             }
+            if !self.restored.contains_key(&r.from) {
+                if self.remote_restores.len() >= self.remote_restores_max {
+                    if let Some(old) = self.remote_restores.pop_front() {
+                        self.restored.remove(&old);
+                    }
+                }
+                self.remote_restores.push_back(r.from);
+            }
+            self.set_restored(r.from, r.to);
         }
         self.restored_gen != before
     }
@@ -487,5 +505,23 @@ mod tests {
         r.learned.learn(DcId(9), &[Owner { vshard: VShardId(2), group: GroupId(77), epoch: MapEpoch(1) }]);
         assert_eq!(r.dest_group(DcId(9), VShardId(2)), Some(GroupId(77)));
         assert_eq!(routing(1).owner_entry(VShardId(2)), None, "no map");
+    }
+
+    /// Restores learned from other DCs are capped (`Caps::leaders`), the
+    /// oldest dropped first; this DC's own are never dropped.
+    #[test]
+    fn restores_of_other_dcs_are_capped_and_own_kept() {
+        let g = |dc: u16, n: u64| GroupId::in_dc(DcId(dc), n).unwrap();
+        let mut r = Routing::new(DcId(1), Caps::of(1024).at_most(2));
+        r.set_restored(g(1, 1), g(1, 2));
+        let far = |n: u64| Restore { from: g(9, n), to: g(9, n + 100) };
+        assert!(r.learn_restores(DcId(9), &[far(1), far(2)]));
+        assert!(!r.learn_restores(DcId(9), &[far(1)]), "known: nothing new, nothing dropped");
+        assert!(r.learn_restores(DcId(9), &[far(3)]));
+        assert_eq!(r.restores(), vec![(g(1, 1), g(1, 2)), (g(9, 2), g(9, 102)), (g(9, 3), g(9, 103))], "far 1 dropped, own kept");
+        assert!(r.learn_restores(DcId(9), &[far(1)]), "learned again from the next frame");
+        assert_eq!(r.successor(g(9, 1)), g(9, 101));
+        assert!(!r.learn_restores(DcId(9), &[Restore { from: g(1, 5), to: g(1, 6) }]), "never a pair of another DC than the sender's");
+        assert!(!r.learn_restores(DcId(1), &[Restore { from: g(1, 5), to: g(1, 6) }]), "never of this DC");
     }
 }
