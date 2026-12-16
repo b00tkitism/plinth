@@ -342,14 +342,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 for d in &drops {
                     self.helper_send(i, d);
                 }
-                let dcs: Vec<DcId> = self.maps.keys().copied().collect();
-                for dc in dcs {
-                    let map = self.map_message(dc);
-                    self.helper_send(i, &map);
-                }
+                // Its own DC only, as the real helper: no other DC's map,
+                // members or addresses (docs/SCALE.md).
+                let own = self.node_dc(i);
+                let map = self.map_message(own);
+                self.helper_send(i, &map);
                 let members: Vec<ToEngine> = self
                     .groups
                     .iter()
+                    .filter(|(g, _)| self.group_dc.get(g) == Some(&own))
                     .map(|(g, voters)| ToEngine::Members {
                         dc: self.group_dc.get(g).copied().unwrap_or(DcId(1)),
                         group: *g,
@@ -359,10 +360,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 for m in &members {
                     self.helper_send(i, m);
                 }
-                for j in 0..self.nodes.len() {
-                    let m = ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr: addr(j, "peer") };
-                    self.helper_send(i, &m);
+                let addrs: Vec<ToEngine> =
+                    (0..self.nodes.len()).filter(|j| self.node_dc(*j) == own).map(|j| ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr: addr(j, "peer") }).collect();
+                for m in &addrs {
+                    self.helper_send(i, m);
                 }
+            }
+            FromEngine::Discover { dc, .. } => {
+                let doors = self.discovery_entry(dc);
+                self.helper_send(i, &ToEngine::Dc { dc, doors });
             }
             FromEngine::Upload { group, object, path, len, crc } => self.on_upload(i, group, object, &path, len, crc),
             FromEngine::Fetch { request, group, object, key } => self.on_fetch(i, request, group, &object, key),
@@ -921,7 +927,30 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     fn broadcast_map(&mut self, dc: DcId) {
         let msg = self.map_message(dc);
-        self.broadcast(&msg);
+        self.broadcast_in(dc, &msg);
+    }
+
+    /// `dc`'s discovery entry: its first `FRONT_DOORS_MAX` nodes as front
+    /// doors. Empty while discovery is down (`discovery_down`), as the
+    /// real helper answers when the global etcd cannot be read.
+    pub(crate) fn discovery_entry(&self, dc: DcId) -> Vec<(NodeId, String)> {
+        if self.discovery_down {
+            return Vec::new();
+        }
+        (0..self.nodes.len())
+            .filter(|j| self.node_dc(*j) == dc)
+            .take(plinth_core::control::FRONT_DOORS_MAX)
+            .map(|j| (NodeId(j as u64 + 1), addr(j, "peer")))
+            .collect()
+    }
+
+    /// Send `msg` to every engine of `dc` whose helper is connected.
+    fn broadcast_in(&mut self, dc: DcId, msg: &ToEngine) {
+        for i in 0..self.nodes.len() {
+            if self.helpers[i].ready && self.node_dc(i) == dc {
+                self.helper_send(i, msg);
+            }
+        }
     }
 
     /// Send `msg` to every engine whose helper is connected.
@@ -937,7 +966,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     fn broadcast_members(&mut self, g: GroupId) {
         let voters = node_ids(&self.groups.get(&g).cloned().unwrap_or_default());
         let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(1));
-        self.broadcast(&ToEngine::Members { dc, group: g, voters });
+        self.broadcast_in(dc, &ToEngine::Members { dc, group: g, voters });
     }
 
     // ----- admin steps ----------------------------------------------------

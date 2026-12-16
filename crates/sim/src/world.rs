@@ -605,6 +605,8 @@ pub struct World<M, E: SimEngine> {
     pub(crate) tasks: Vec<crate::helper::AdminTask>,
     pub(crate) activation_added: bool,
     pub(crate) faults_on: bool,
+    /// The global discovery etcd cannot be read: lookups answer nothing.
+    pub(crate) discovery_down: bool,
     pub(crate) finished: bool,
     /// No new workload operations start (faults ended).
     pub(crate) closed: bool,
@@ -699,6 +701,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             final_due: None,
             tasks: Vec::new(),
             activation_added: false,
+            discovery_down: false,
             faults_on: false,
             finished: false,
             closed: false,
