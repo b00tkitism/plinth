@@ -1133,7 +1133,10 @@ impl<E: NodeEngine> Node<E> {
     /// for them.
     fn feed_release(&mut self, sink: &mut Sink<E>) {
         for (c, reply) in self.feeds.release() {
-            sink.replies.push((c, self.feed_reply(reply)));
+            // Its size is known: its send buffer is sized once.
+            let room = reply.frame_room();
+            let reply = self.feed_reply(reply);
+            self.reply(c, reply, room, sink);
         }
     }
 
@@ -1736,7 +1739,7 @@ impl<E: NodeEngine> Node<E> {
         let mut replies = std::mem::take(&mut self.reply_scratch);
         std::mem::swap(&mut replies, &mut sink.replies);
         for (c, reply) in replies.drain(..) {
-            self.reply(c, reply, sink);
+            self.reply(c, reply, 0, sink);
         }
         self.reply_scratch = replies;
         for msg in std::mem::take(&mut sink.helper) {
@@ -1754,7 +1757,9 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    fn reply(&mut self, c: ClientRef, reply: E::Reply, sink: &mut Sink<E>) {
+    /// Route a reply to its connection (or the load generator). `room`:
+    /// bytes its frame is known to need at least, 0 if not known.
+    fn reply(&mut self, c: ClientRef, reply: E::Reply, room: usize, sink: &mut Sink<E>) {
         if c.conn == load::LOAD_CONN {
             self.count_reply(&reply);
             if let Some(l) = self.load.as_mut() {
@@ -1768,7 +1773,7 @@ impl<E: NodeEngine> Node<E> {
         }
         conn.inflight = conn.inflight.saturating_sub(1);
         self.count_reply(&reply);
-        self.conns.queue_reply(c.conn, c.id, reply);
+        self.conns.queue_reply(c.conn, c.id, reply, room);
     }
 
     fn count_reply(&mut self, reply: &E::Reply) {
@@ -1815,7 +1820,7 @@ impl<E: NodeEngine> Node<E> {
     /// `Ended` frame on the reliable lane and one `Pushed` frame on the bulk
     /// lane, which the runtime drops whole for a client that stopped reading.
     fn send_replies(&mut self, sink: &mut Sink<E>) {
-        self.conns.take_replies(|conn, items| sink.send_with(conn, |out| push_replies(items, CLIENT_FRAME_MAX, out)));
+        self.conns.take_replies(|conn, items, room| sink.send_room_with(conn, room, |out| push_replies(items, CLIENT_FRAME_MAX, out)));
         self.subs.take_frames(|conn, frame, bulk| {
             let class = if bulk { Class::Bulk } else { Class::Control };
             sink.send_class_with(conn, class, |out| {
@@ -2172,6 +2177,36 @@ mod tests {
         assert!(ram.contains("; conn partial frames "), "{}", ram);
         assert!(n.ram_report().line().contains("reused call vectors"));
         assert!(n.conns.partial_bytes() >= 6);
+    }
+
+    /// A feed answer's `frame_room` holds its whole reply frame, so its
+    /// send buffer (`Sink::send_room_with`) never regrows: two groups'
+    /// chunks of large records, a redirect and a rewind.
+    #[test]
+    fn a_feed_answers_frame_fits_the_room_it_asks_for() {
+        use plinth_core::feed::{FeedBytes, FeedChunk, FeedMark, FeedPos, FeedRecords, FeedRewound};
+        let pos = |g: u32, offset: u64| FeedPos { group: GroupId(g), seg: LogIndex(u64::MAX), offset, last: FeedMark { index: LogIndex(u64::MAX), term: u64::MAX } };
+        let bytes = FeedBytes::new(vec![7; 370_000]);
+        let mut records = FeedRecords::new();
+        records.push(&bytes, 0..300_000, pos(4, 300_000));
+        records.push(&bytes, 300_000..370_000, pos(4, 370_000));
+        let mut other = FeedRecords::new();
+        other.push(&bytes, 0..10, pos(5, 10));
+        let chunks = vec![
+            FeedChunk { group: GroupId(4), records, next: pos(4, 370_000), at_end: false },
+            FeedChunk { group: GroupId(5), records: other, next: pos(5, 10), at_end: true },
+        ];
+        let reply = feed::FeedReply::Feed {
+            chunks,
+            not_leader: vec![(GroupId(6), Some(NodeId(u64::MAX)))],
+            rewound: vec![FeedRewound { group: GroupId(7), to: pos(7, u64::MAX) }],
+        };
+        let room = reply.frame_room();
+        let feed::FeedReply::Feed { chunks, not_leader, rewound } = reply else { unreachable!() };
+        let mut out = Vec::new();
+        push_replies(vec![(u64::MAX, answer_reply::<Kv>(Ok(CoreAnswer::Feed { chunks, not_leader, rewound })))], CLIENT_FRAME_MAX, &mut out);
+        assert!(out.len() > 370_000 && out.len() <= room, "frame {} bytes, room {room}", out.len());
+        assert!(room - out.len() < 1_024, "room {room} far above the frame's {} bytes", out.len());
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub(crate) const FEED_STUCK_MS: u64 = 30_000;
 /// position and flag; a redirect; a rewind). Records count their wire
 /// bytes, exactly.
 const PART_OVERHEAD: usize = 64;
+/// Bytes of a reply frame besides its parts: the frame header, the reply
+/// id and tags, an engine's own envelope, and the three list counts.
+const REPLY_HEAD_ROOM: usize = 256;
 
 /// Where one group's part of an ask goes back to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,18 @@ impl FeedReply {
         match self {
             FeedReply::Feed { chunks, .. } => chunks.iter().map(|c| c.records.wire_len()).sum(),
             FeedReply::Retry | FeedReply::TooLarge => 0,
+        }
+    }
+
+    /// Bytes its reply frame takes at most: its records, each part's
+    /// envelope and the frame's own head (`REPLY_HEAD_ROOM`). What the
+    /// node sizes the send buffer with, so the records are copied once.
+    pub(crate) fn frame_room(&self) -> usize {
+        match self {
+            FeedReply::Feed { chunks, not_leader, rewound } => {
+                self.record_bytes() + PART_OVERHEAD * (chunks.len() + not_leader.len() + rewound.len()) + REPLY_HEAD_ROOM
+            }
+            FeedReply::Retry | FeedReply::TooLarge => REPLY_HEAD_ROOM,
         }
     }
 }
