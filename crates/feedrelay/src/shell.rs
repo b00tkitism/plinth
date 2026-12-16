@@ -280,6 +280,10 @@ fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &Cluste
         if let Ok(sock) = TcpStream::connect(&addr).await {
             pipe::<C>(sock, r, |f| match f {
                 ClientFrame::Reply { id, reply } => tx.send(Ev::Reply(link, id, reply)).is_ok(),
+                // A leader sends the replies of one turn to a connection in
+                // one frame: an answer replaced on a lane, and the new
+                // ask's "retry later" or its answer, may come together.
+                ClientFrame::ReplyBatch { items } => items.into_iter().all(|(id, reply)| tx.send(Ev::Reply(link, id, reply)).is_ok()),
                 _ => true,
             })
             .await;
@@ -421,9 +425,10 @@ mod tests {
     }
 
     /// A leader of group 4 with nothing written: its info, and every
-    /// position at its end. Counts its connections; drops every one when
+    /// position at its end, each reply alone or (`batch`) in a
+    /// `ReplyBatch` frame. Counts its connections; drops every one when
     /// `cut` says so.
-    async fn leader(listener: TcpListener, accepted: Arc<std::sync::atomic::AtomicUsize>, cut: watch::Receiver<u32>) {
+    async fn leader(listener: TcpListener, accepted: Arc<std::sync::atomic::AtomicUsize>, cut: watch::Receiver<u32>, batch: bool) {
         use plinth_core::feed::FeedInfo;
         use plinth_kvtest::{KvReply, KvRequest};
         loop {
@@ -448,7 +453,8 @@ mod tests {
                         },
                         _ => return,
                     };
-                    if sock.write_all(&framed::<KvCodec>(&ClientFrame::Reply { id, reply })).await.is_err() {
+                    let frame = if batch { ClientFrame::ReplyBatch { items: vec![(id, reply)] } } else { ClientFrame::Reply { id, reply } };
+                    if sock.write_all(&framed::<KvCodec>(&frame)).await.is_err() {
                         return;
                     }
                 }
@@ -468,7 +474,7 @@ mod tests {
         view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (cut_tx, cut_rx) = watch::channel(0u32);
-        tokio::spawn(leader(up, accepted.clone(), cut_rx));
+        tokio::spawn(leader(up, accepted.clone(), cut_rx, false));
         let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let dir = std::env::temp_dir().join(format!("feedrelay-run-{}", std::process::id()));
         let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
@@ -496,6 +502,41 @@ mod tests {
         let other = KvRequest::Core(CoreRequest::FeedInfo { groups: vec![g] });
         consumer.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 9, request: other })).await.unwrap();
         let Some(ClientFrame::Reply { id: 9, reply: KvReply::Err(_) }) = read_frame(&mut consumer, &mut frames).await else { panic!("not retry") };
+        relay.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replies a leader batches into one frame are each taken: the
+    /// consumer is answered (it waited forever when they were dropped).
+    #[tokio::test]
+    async fn a_leaders_batched_replies_are_taken() {
+        use plinth_core::feed::{FeedFrom, FeedPos};
+        use plinth_directory::keys::GroupMembers;
+        use plinth_kvtest::{KvReply, KvRequest};
+        let g = GroupId(4);
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut view = ClusterView::default();
+        view.groups.insert(g, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
+        let (_cut_tx, cut_rx) = watch::channel(0u32);
+        tokio::spawn(leader(up, Arc::new(std::sync::atomic::AtomicUsize::new(0)), cut_rx, true));
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("feedrelay-batch-{}", std::process::id()));
+        let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
+        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+        let relay = tokio::spawn(run::<KvCodec, _>(cfg, view_rx, Arc::new(plinth_helper::store::MemStore::new(DcId(1)))));
+        let mut consumer = loop {
+            match TcpStream::connect(&listen).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        let read_feed = KvRequest::Core(CoreRequest::ReadFeed { from: vec![FeedFrom { pos: FeedPos::start(g), checkpoints: vec![] }], wait_ms: 0, max_bytes: 1 << 20 });
+        consumer.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 1, request: read_feed })).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut consumer, &mut frames)).await.expect("answered");
+        let Some(ClientFrame::Reply { id: 1, reply: KvReply::Feed { chunks, .. } }) = answer else { panic!("no feed answer: {answer:?}") };
+        assert!(chunks[0].at_end && chunks[0].next == FeedPos::start(g), "{chunks:?}");
         relay.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
