@@ -188,11 +188,38 @@ disk or in S3, only once its leader holds its entries durably; closed
 before, it could outlive them at a power loss, and the history after the
 loss would write another segment under its name, refused as stale on the
 members (below) and by S3 (uploads are create-only: never verified, no
-trim again). Only a leader whose durable entries the group then gave up
-(a guard that gave up, counted in `tail_unguarded`) can hold such a
-segment, an operator case of that alarm. The appends after a close wait
-with it, so feed readers see the next records up to one sync period
-later.
+trim again). The appends after a close wait with it, so feed readers
+see the next records up to one sync period later.
+
+**Quorum-durable index.** A leader's own syncfs is not enough: when both
+followers lose a window together and their guards give up, the window
+lived durably on the leader alone, and the group's history after the
+loss writes other entries at its indexes. So after each `syncfs` lands,
+each member reports to its groups' leader nodes how far every log that
+wrote is durable, with that entry's term (`PeerMsg::Durable`, one frame
+per leader node per sync, sent again when the link to the leader
+reconnects, as a report lost with its link would otherwise wait for the
+group's next write). The leader counts a report only of its own term
+(the entry is then its own, and every one before it) and only up to that
+member's matched index. With its own durable index it takes the highest
+index a majority of the voters holds, of both halves of a joint
+configuration. A closing segment append, a snapshot, its side part and
+an export wait for it, after their syncfs or their own sync, before they
+are written or renamed into place; so nothing above it is uploaded, and
+followers' keeper copies, which come only from S3, never are either. Any
+pair of voters that can still elect a leader then holds the entries of
+every closed object. With one voter the index is the voter's own syncfs;
+syncing on commit it is the commit index, which every such file is at
+or below already, so nothing waits.
+
+A voter that never reports (its syncfs never lands) holds the index back
+only with another such voter: with three voters, one silent follower does
+not stall anything. Two do, by design: the leader alone would hold what
+it closes. Snapshots, uploads and trims then wait (the log grows) until
+one reports; no timeout counts a silent voter, which is the lost window
+again. Engines of one cluster run one version: they upgrade all stopped
+(see "Older formats"); a 1.1 engine drops a peer link on the unknown
+frame.
 
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
@@ -460,7 +487,8 @@ a base and its deltas into a new base, streaming, after 60 deltas or once the
 deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`).
 
 **Older formats.** Plinth 1.2 reads what 1.1 stored, so engines upgrade in
-place (all stopped, then started on 1.2). A snapshot file's header names
+place (all stopped, then started on 1.2; 1.2 sends a peer frame 1.1
+does not know, so a cluster never runs both). A snapshot file's header names
 its format version: 1.1 wrote 15, whose global record has no feed switch
 (read as on) and no feed history (read as empty); 1.2 writes 16. A chain
 may mix them, and a merge keeps its newest file's version, so a global
@@ -606,12 +634,12 @@ from the position, through the same bounded disk reads as everything else
   point S: listing stops below S + 1, a record past S ends the old group,
   and the reader goes on at the start of the next group of the history;
 - a record whose `(index, term)` the history does not hold is never sent.
-  A power loss never keeps a segment closed in its lost window (a close
-  waits for a `syncfs`), but a member whose lost-tail guard gave up
-  (`tail_unguarded`) may hold one of a history the group lost, under a
-  name the history may pass later. A lost window is the log's tail, so
-  such a segment is lost from that record on: reading goes on in the
-  segment after it.
+  No segment closes in a lost window, even when lost-tail guards gave
+  up (a close waits for the quorum-durable index), but a leader of the
+  window may keep its open segment's file on disk, under a name the
+  history may pass later. A lost window is the log's tail, so such a
+  segment is lost from that record on: reading goes on in the segment
+  after it.
 
 Only feed records and their attachments are sent; a scan passes other
 records by their frame headers. A record is sent in its wire form: its
