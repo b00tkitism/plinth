@@ -17,6 +17,12 @@
 //!   if it names the segment itself, the fault passes and the reader
 //!   retries later.
 //!
+//! - Bytes a read found no feed record in (a stretch written with the
+//!   feed off) are noted (`QuietSpans`): a later read for a reader there
+//!   starts past them, and one at a closed segment's trailer goes to the
+//!   next segment unread, so the stretch is read once a term, whatever
+//!   refusals or readers come in between.
+//!
 //! A reader at the end of what this leader has written gets an empty
 //! answer at once, without a read: the end of the last landed write that
 //! held a feed record (`fed_to`) says there is nothing newer.
@@ -30,7 +36,7 @@
 //! segment: its scan encodes the records it sends (`crate::feed::scan`).
 
 use super::*;
-use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, Scanned, Stop, FEED_REPLY_MAX};
+use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, QuietSpans, Scanned, Stop, FEED_REPLY_MAX};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
 use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_state::feed::{FeedCheck, FeedSource, FeedTail, Hole};
@@ -47,6 +53,9 @@ const LOOKUP_FORGET_MS: u64 = 60_000;
 /// asked at the group's end: past the longest wait, a reader still there
 /// has asked again.
 const TAIL_WATCH_MS: u64 = 2 * FEED_WAIT_MS_MAX as u64;
+/// Most segments a leader keeps a span without feed records of
+/// (`QuietSpans`).
+const QUIET_SEGMENTS_MAX: usize = 64;
 /// Most kept steps whose writes have not landed: more are dropped, oldest
 /// first (their readers read the segment).
 const TAILS_IN_FLIGHT_MAX: usize = 2;
@@ -67,6 +76,10 @@ pub(crate) struct FeedServe {
     /// Until when slices keep their feed records (`TAIL_WATCH_MS` after a
     /// reader last asked at the end); `None`: they do not.
     watch_until: Option<Mono>,
+    /// Spans of segments a read found no feed record in: a reader there is
+    /// read on from the span's end (a stretch written with the feed off is
+    /// read once this term).
+    quiet: QuietSpans,
 }
 
 struct FeedJob {
@@ -133,7 +146,7 @@ struct Lookup {
 
 impl FeedServe {
     pub fn new(group: GroupId) -> Self {
-        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None }
+        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None, quiet: QuietSpans::new(QUIET_SEGMENTS_MAX) }
     }
 
     /// Jobs and lookups in flight.
@@ -218,6 +231,8 @@ impl<E: NodeEngine> Leader<E> {
             self.feed_lookup(part, pos, src, FeedRecords::new(), Ask::After, sink);
             return None;
         }
+        // Where reading starts: past bytes a read found no feed record in.
+        let (at, trailer) = self.feed.quiet.read_from(src.owner, pos);
         let (asked, whole) = if src.owner == self.group {
             if pos.seg > self.state.applied() {
                 self.stats.feed.waits += 1;
@@ -238,14 +253,24 @@ impl<E: NodeEngine> Leader<E> {
                     if let Some(out) = self.feed_from_tail(part, pos, budget, end, sink) {
                         return Some(out);
                     }
-                    window_to(end, pos.offset, budget)
+                    if at >= end {
+                        self.stats.feed.waits += 1;
+                        self.feed_watch(sink.now);
+                        return Some(waits(pos));
+                    }
+                    window_to(end, at, budget)
                 }
                 None => (budget.min(FEED_REPLY_MAX) as u32, false),
             }
         } else {
             (budget.min(FEED_REPLY_MAX) as u32, false)
         };
-        self.feed_read(FeedJob { part, pos, at: pos.offset, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
+        if trailer {
+            // Nothing more in the segment: on in the next.
+            self.feed_lookup(part, pos, src, FeedRecords::new(), Ask::After, sink);
+            return None;
+        }
+        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
     }
 
     /// The window of a part's next read, from file offset `at` of segment
@@ -348,6 +373,9 @@ impl<E: NodeEngine> Leader<E> {
         let scanned = scan(&bytes, job.at, job.pos, job.src.restore.map(|(s, _)| s), job.budget, &held);
         plinth_core::buf::recycle(bytes);
         self.stats.feed.stops[stop_slot(scanned.stop)] += 1;
+        if scanned.records.is_empty() && scanned.next == job.pos {
+            self.feed.quiet.note(job.src.owner, job.pos, scanned.passed, scanned.stop == Stop::Trailer);
+        }
         match scanned.stop {
             Stop::Big { .. } if job.reread => {
                 // Read whole and still cut: the file ends inside it.
@@ -597,7 +625,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Bytes the feed holds (reads in flight), for the RAM report.
     pub(crate) fn feed_ram(&self) -> usize {
         let tails = self.feed.tail.iter().chain(&self.feed.tails_written).map(FeedTail::ram_bytes).sum::<usize>();
-        self.feed.reads.ram_bytes() + tails
+        self.feed.reads.ram_bytes() + tails + self.feed.quiet.ram_bytes()
     }
 }
 

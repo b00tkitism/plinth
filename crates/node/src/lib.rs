@@ -27,7 +27,7 @@ mod fds;
 mod feed;
 /// The segment scan a leader answers `ReadFeed` with, for a feed relay
 /// that reads the same segments from S3 (`plinth-feedrelay`).
-pub use feed::{scan, Scanned, Stop};
+pub use feed::{scan, QuietSpans, Scanned, Stop};
 mod files;
 mod framing;
 mod group;

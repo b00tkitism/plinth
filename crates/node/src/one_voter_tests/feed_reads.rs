@@ -1051,7 +1051,8 @@ fn fed_group() -> (Lone, (Key, Key), FeedPos) {
 
 /// A closed segment written with the feed off is scanned once per
 /// leader: a reader at a position before it reads on to the next record
-/// once; the same walk again reads only the open segment's new record.
+/// once; the same walk again goes from segment to segment unread and
+/// reads only the segment holding that record.
 #[test]
 fn a_closed_stretch_without_feed_records_is_read_once() {
     let (mut c, kb, before) = fed_group();
@@ -1067,7 +1068,7 @@ fn a_closed_stretch_without_feed_records_is_read_once() {
     let (again, reads2, bytes2) = walk_cost(&mut c, 2_000, before);
     eprintln!("closed stretch, second walk: {reads2} reads, {bytes2} bytes");
     assert_eq!(again, first, "the same answer");
-    assert!(bytes2 * 10 < bytes, "the stretch read again: {reads2} reads, {bytes2} bytes (first {reads}, {bytes})");
+    assert!(reads2 == 1 && bytes2 < bytes, "the stretch read again: {reads2} reads, {bytes2} bytes (first {reads}, {bytes})");
 }
 
 /// The open segment of a new leader of a group with the feed off (its

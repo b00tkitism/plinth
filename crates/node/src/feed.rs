@@ -348,6 +348,125 @@ fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
     }
 }
 
+// ----- spans without feed records ---------------------------------------------
+
+/// Segment bytes a scan found no feed frame in, from a reader's position
+/// (`from`, where a feed record ended or the segment starts) to the frame
+/// boundary `to`; `trailer`: the segment's trailer starts at `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Quiet {
+    from: u64,
+    to: u64,
+    trailer: bool,
+}
+
+/// The spans without feed records scans found, at most one per segment
+/// (named by the group that wrote it and its first index) and at most
+/// `max` segments (past it, the lowest-named goes), so a reader in one is
+/// read on from its end, not again from its position: a stretch written
+/// with the feed off is read once, whatever the asks, refusals and
+/// readers in between. A reader still never holds a position inside the
+/// span; only where its reads start moves.
+///
+/// Valid while the bytes do not change: a leader keeps its spans for its
+/// term (its open segment only grows, a closed one never changes), a
+/// relay for the closed segments it reads from S3.
+pub struct QuietSpans {
+    spans: std::collections::BTreeMap<(GroupId, LogIndex), Quiet>,
+    max: usize,
+}
+
+impl QuietSpans {
+    /// No spans; at most `max` segments' at once.
+    pub fn new(max: usize) -> Self {
+        Self { spans: std::collections::BTreeMap::new(), max }
+    }
+
+    /// Where a read of segment `pos.seg` of group `owner` for a reader at
+    /// `pos` starts (past the span holding its offset, if one does), and
+    /// true if the segment's trailer starts there (nothing more to read
+    /// in it).
+    pub fn read_from(&self, owner: GroupId, pos: FeedPos) -> (u64, bool) {
+        match self.spans.get(&(owner, pos.seg)) {
+            Some(q) if (q.from..=q.to).contains(&pos.offset) => (q.to, q.trailer),
+            _ => (pos.offset, false),
+        }
+    }
+
+    /// A scan for a reader at `pos` found no feed frame up to file offset
+    /// `to`, and the trailer there if `trailer`. A span holding the
+    /// position grows; one elsewhere in the segment is replaced.
+    pub fn note(&mut self, owner: GroupId, pos: FeedPos, to: u64, trailer: bool) {
+        if to <= pos.offset && !trailer {
+            return;
+        }
+        let key = (owner, pos.seg);
+        let q = match self.spans.get(&key) {
+            Some(q) if (q.from..=q.to).contains(&pos.offset) => Quiet { from: q.from, to: to.max(q.to), trailer: trailer || q.trailer },
+            _ => Quiet { from: pos.offset, to, trailer },
+        };
+        if !self.spans.contains_key(&key) && self.spans.len() >= self.max {
+            self.spans.pop_first();
+        }
+        self.spans.insert(key, q);
+    }
+
+    /// Bytes held, for RAM reports.
+    pub fn ram_bytes(&self) -> usize {
+        self.spans.len() * (std::mem::size_of::<(GroupId, LogIndex)>() + std::mem::size_of::<Quiet>())
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+
+    fn at(seg: u64, offset: u64) -> FeedPos {
+        FeedPos { group: GroupId(1), seg: LogIndex(seg), offset, last: FeedMark { index: LogIndex(1), term: 1 } }
+    }
+
+    #[test]
+    fn a_reader_in_a_span_is_read_from_its_end_and_one_elsewhere_from_its_position() {
+        let g = GroupId(1);
+        let mut q = QuietSpans::new(8);
+        assert_eq!(q.read_from(g, at(5, 10)), (10, false), "nothing noted");
+        q.note(g, at(5, 10), 10, false);
+        assert_eq!(q.read_from(g, at(5, 10)), (10, false), "an empty span is not noted");
+        q.note(g, at(5, 10), 100, false);
+        assert_eq!(q.read_from(g, at(5, 10)), (100, false));
+        assert_eq!(q.read_from(g, at(5, 100)), (100, false), "its end is in it");
+        assert_eq!(q.read_from(g, at(5, 9)), (9, false), "before it");
+        assert_eq!(q.read_from(g, at(5, 101)), (101, false), "after it");
+        assert_eq!(q.read_from(GroupId(2), at(5, 10)), (10, false), "another group's segment");
+        assert_eq!(q.read_from(g, at(6, 10)), (10, false), "another segment");
+        // A later read from inside it grows it, to the trailer.
+        q.note(g, at(5, 50), 200, true);
+        assert_eq!(q.read_from(g, at(5, 10)), (200, true));
+        // A smaller later scan keeps what it knew.
+        q.note(g, at(5, 10), 150, false);
+        assert_eq!(q.read_from(g, at(5, 10)), (200, true));
+        // A span past the old one replaces it.
+        q.note(g, at(5, 300), 400, false);
+        assert_eq!((q.read_from(g, at(5, 10)), q.read_from(g, at(5, 300))), ((10, false), (400, false)));
+        // A trailer right at the position.
+        q.note(g, at(7, 30), 30, true);
+        assert_eq!(q.read_from(g, at(7, 30)), (30, true));
+    }
+
+    #[test]
+    fn past_its_cap_the_lowest_named_segment_goes() {
+        let g = GroupId(1);
+        let mut q = QuietSpans::new(2);
+        q.note(g, at(5, 0), 10, false);
+        q.note(g, at(9, 0), 10, false);
+        q.note(g, at(9, 0), 20, false);
+        assert_eq!(q.read_from(g, at(5, 0)), (10, false), "a span grown in place takes no room");
+        q.note(g, at(7, 0), 10, false);
+        assert_eq!([5, 7, 9].map(|s| q.read_from(g, at(s, 0)).0), [0, 10, 20]);
+        assert_eq!(q.ram_bytes(), 2 * (std::mem::size_of::<(GroupId, LogIndex)>() + std::mem::size_of::<Quiet>()));
+    }
+}
+
 // ----- asks -----------------------------------------------------------------
 
 /// The asks of the connections: at most one each.
