@@ -21,6 +21,33 @@ pub(crate) const DISCOVER_EVERY_MS: u64 = 1_000;
 /// Front doors kept per DC (the helper's discovery entry may list more).
 pub(crate) const DOORS_KEPT: usize = 4;
 
+/// Wait before a `Locate` without an answer is sent again: above a WAN
+/// round trip, so a slow answer is not taken for a dead door. It doubles
+/// per try up to `LOCATE_RETRY_MAX_MS`. A first `Locate` goes at once.
+pub(crate) const LOCATE_RETRY_MS: u64 = 200;
+pub(crate) const LOCATE_RETRY_MAX_MS: u64 = 5_000;
+
+/// An unanswered `Locate` to a DC: the door asked, when it may be asked
+/// again, and how many times it was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asking {
+    door: NodeId,
+    again: Mono,
+    tries: u32,
+}
+
+/// What to do about a `Locate` to a DC now (`Learned::locate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocateNow {
+    /// Send it to `door`; with `rediscover`, every door failed in a row:
+    /// also read the DC's entry again (`FromEngine::Discover { fresh }`).
+    Ask { door: NodeId, rediscover: bool },
+    /// One is on its way: wait.
+    Wait,
+    /// No door of the DC is known: look the DC up.
+    Discover,
+}
+
 /// Table sizes for a `memory_mib` budget: per MiB, 64 vshard owners, 16
 /// group leaders and 4 DCs. With 1 GB that is 65,536 owners, 16,384
 /// leaders and 4,096 DCs, about 5 MB in all (under 1 % of the budget).
@@ -129,11 +156,46 @@ pub(crate) struct Learned {
     dcs: Capped<DcId, Doors>,
     /// When each DC's entry was last asked for (`may_discover`).
     asked: Capped<DcId, Mono>,
+    /// Per DC, the `Locate` not answered yet (`locate`).
+    locating: Capped<DcId, Option<Asking>>,
 }
 
 impl Learned {
     pub fn new(caps: Caps) -> Self {
-        Self { owners: Capped::new(caps.owners), leaders: Capped::new(caps.leaders), dcs: Capped::new(caps.dcs), asked: Capped::new(caps.dcs) }
+        Self {
+            owners: Capped::new(caps.owners),
+            leaders: Capped::new(caps.leaders),
+            dcs: Capped::new(caps.dcs),
+            asked: Capped::new(caps.dcs),
+            locating: Capped::new(caps.dcs),
+        }
+    }
+
+    /// Whether a `Locate` to `dc` goes now, and to which door: at once if
+    /// none is on its way; else once `LOCATE_RETRY_MS` passed, doubling per
+    /// unanswered try up to `LOCATE_RETRY_MAX_MS`, to the next door (the
+    /// one that did not answer counts as failed: `door_failed`). The
+    /// caller sends what `Ask` names.
+    pub fn locate(&mut self, dc: DcId, now: Mono) -> LocateNow {
+        let asking = self.locating.get(&dc).copied().flatten();
+        let (tries, rediscover) = match asking {
+            Some(a) if now < a.again => return LocateNow::Wait,
+            Some(a) => (a.tries, self.door_failed(dc, a.door)),
+            None => (0, false),
+        };
+        let Some(door) = self.door(dc) else { return LocateNow::Discover };
+        let wait = LOCATE_RETRY_MS.saturating_mul(1 << tries.min(16)).min(LOCATE_RETRY_MAX_MS);
+        self.locating.insert(dc, Some(Asking { door, again: now.plus_ms(wait), tries: tries.saturating_add(1) }));
+        LocateNow::Ask { door, rediscover }
+    }
+
+    /// `dc` answered a `Locate`: the next one goes at once, and its doors
+    /// count failures again from none.
+    pub fn located(&mut self, dc: DcId, door: NodeId) {
+        self.door_answered(dc, door);
+        if self.locating.get(&dc).copied().flatten().is_some() {
+            self.locating.insert(dc, None);
+        }
     }
 
     /// True (and noted) if `dc`'s discovery entry may be asked for now: at
@@ -246,7 +308,7 @@ impl Learned {
     /// Bytes held by the three tables (door addresses included).
     pub fn ram_bytes(&self) -> usize {
         let addrs: usize = self.dcs.map.values().map(|(d, _)| d.doors.capacity() * std::mem::size_of::<(NodeId, String)>() + d.doors.iter().map(|(_, a)| a.capacity()).sum::<usize>()).sum();
-        self.owners.ram_bytes() + self.leaders.ram_bytes() + self.dcs.ram_bytes() + self.asked.ram_bytes() + addrs
+        self.owners.ram_bytes() + self.leaders.ram_bytes() + self.dcs.ram_bytes() + self.asked.ram_bytes() + self.locating.ram_bytes() + addrs
     }
 }
 
@@ -357,5 +419,40 @@ mod tests {
         assert_eq!(l.door(dc), Some(NodeId(2)));
         l.door_answered(dc, NodeId(9));
         assert!(l.ram_bytes() > 0);
+    }
+
+    /// A first `Locate` goes at once; one without an answer waits a short
+    /// backoff (doubling per try, capped) and goes to the next door; once
+    /// every door failed in a row the DC is also looked up afresh. An
+    /// answer lets the next one go at once. With no door known the DC is
+    /// looked up.
+    #[test]
+    fn locate_goes_at_once_and_retries_with_a_short_backoff_through_the_doors() {
+        let mut l = Learned::new(Caps::of(1));
+        let dc = DcId(3);
+        let ms = |n: u64| Mono(n * 1_000_000);
+        let ask = |n, rediscover| LocateNow::Ask { door: NodeId(n), rediscover };
+        assert_eq!(l.locate(dc, ms(0)), LocateNow::Discover, "no door known");
+        l.set_doors(dc, vec![(NodeId(1), "a".into()), (NodeId(2), "b".into())]);
+        assert_eq!(l.locate(dc, ms(0)), ask(1, false), "at once");
+        // Each unanswered try waits twice as long, up to the cap; the doors
+        // take turns, and each full round of failures looks the DC up.
+        let (mut at, mut waits, mut asked) = (0, Vec::new(), Vec::new());
+        for _ in 0..8 {
+            let before = at;
+            let got = loop {
+                match l.locate(dc, ms(at)) {
+                    LocateNow::Wait => at += 1,
+                    other => break other,
+                }
+            };
+            waits.push(at - before);
+            asked.push(got);
+        }
+        let r = LOCATE_RETRY_MS;
+        assert_eq!(waits, vec![r, 2 * r, 4 * r, 8 * r, 16 * r, LOCATE_RETRY_MAX_MS, LOCATE_RETRY_MAX_MS, LOCATE_RETRY_MAX_MS]);
+        assert_eq!(asked, vec![ask(2, false), ask(1, true), ask(2, false), ask(1, true), ask(2, false), ask(1, true), ask(2, false), ask(1, true)]);
+        l.located(dc, NodeId(1));
+        assert_eq!(l.locate(dc, ms(at)), ask(1, false), "answered: the next goes at once");
     }
 }

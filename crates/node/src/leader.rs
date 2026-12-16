@@ -12,6 +12,7 @@ use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
 use crate::handed::Handed;
+use crate::learned::LocateNow;
 use crate::files::{self, WriteLane, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
 use crate::outbox::{self, InAction, Inbound, Outbox};
 use crate::sink::{ClientRef, Sink, Waiter};
@@ -404,6 +405,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// unanswered at the next round, the node is likely not the group's
     /// leader: the target moves on (`Routing::rotate_from`).
     drain_asked: Vec<(MoveUnit, GroupId, NodeId)>,
+    /// `locate`'s buffer of (DC, vshard) to ask about, kept between calls.
+    locate_wanted: Vec<(DcId, VShardId)>,
     /// A map or a unit changed: look for held keys to requeue at the next
     /// tick, not only at the once-a-second one.
     requeue_now: bool,
@@ -570,6 +573,7 @@ impl<E: NodeEngine> Leader<E> {
             in_acts: Vec::new(),
             drained: Vec::new(),
             drain_asked: Vec::new(),
+            locate_wanted: Vec::new(),
             requeue_now: true,
             absent: FastMap::default(),
             fx: Effects::default(),
@@ -1378,6 +1382,9 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.in_actions(&mut acts, None, raw, env, sink);
         self.in_acts = acts;
+        // Entries for a vshard of another DC no group is learned for are
+        // held: its front door is asked now, not at the next tick.
+        self.locate(env, sink);
     }
 
     /// Work that follows applying: queued reads whose index is reached,
@@ -1909,9 +1916,9 @@ impl<E: NodeEngine> Leader<E> {
             // A front door named the groups serving the vshards asked:
             // the entries held for them are requeued at once.
             PeerMsg::Located { dc, owners, .. } => {
-                env.routing.learned.door_answered(dc, from);
+                env.routing.learned.located(dc, from);
                 if env.routing.learned.learn(dc, &owners) {
-                    self.requeue_now = true;
+                    self.requeue(false, raw, env, sink);
                 }
             }
             // The node handles these (`Group::on_durable`, front doors).
@@ -2193,6 +2200,7 @@ impl<E: NodeEngine> Leader<E> {
         if trim_due || self.requeue_now {
             self.requeue(trim_due, raw, env, sink);
         }
+        self.locate(env, sink);
         if trim_due {
             self.forget_streams(raw, env, sink);
         }
@@ -2238,7 +2246,6 @@ impl<E: NodeEngine> Leader<E> {
         if !ask {
             return;
         }
-        self.locate(env, sink);
         // Unanswered since the last round: the next member, leader or
         // front door is asked.
         let me = env.routing.my_dc();
@@ -2264,14 +2271,19 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Ask a front door of each other DC for the groups serving the
     /// vshards whose entries are held here because no group is learned for
-    /// them (`PeerMsg::Locate`; the answer requeues them). Once a second,
-    /// with the drain questions; a DC with no front door known is looked
-    /// up (`FromEngine::Discover`).
+    /// them (`PeerMsg::Locate`; the answer requeues them). Called after
+    /// every applied batch and every tick while anything is held: a first
+    /// `Locate` goes at once, one without an answer again after a short
+    /// backoff to the next door (`Learned::locate`); a DC with no front
+    /// door known is looked up (`FromEngine::Discover`).
     fn locate(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.state.has_held() {
+            return;
+        }
         let me = env.routing.my_dc();
-        let mut wanted: Vec<(DcId, VShardId)> = Vec::new();
-        for (key, _) in self.state.held_keys() {
-            let plinth_core::cmd::HeldKey::Dst(dc, unit) = key else { continue };
+        let mut wanted = std::mem::take(&mut self.locate_wanted);
+        wanted.clear();
+        for (dc, unit) in self.state.held_dsts() {
             let v = match unit {
                 MoveUnit::VShard(v) => v,
                 MoveUnit::Key(k) => k.vshard(),
@@ -2284,11 +2296,18 @@ impl<E: NodeEngine> Leader<E> {
         wanted.dedup();
         for run in wanted.chunk_by(|a, b| a.0 == b.0) {
             let dc = run[0].0;
-            match env.routing.learned.door(dc) {
-                Some(door) => sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: run.iter().map(|(_, v)| *v).collect() })),
-                None => discover(dc, false, env, sink),
+            match env.routing.learned.locate(dc, sink.now) {
+                LocateNow::Ask { door, rediscover } => {
+                    if rediscover {
+                        discover(dc, true, env, sink);
+                    }
+                    sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: run.iter().map(|(_, v)| *v).collect() }));
+                }
+                LocateNow::Wait => {}
+                LocateNow::Discover => discover(dc, false, env, sink),
             }
         }
+        self.locate_wanted = wanted;
     }
 
     /// Forget the inbound marks of source groups no map has listed for

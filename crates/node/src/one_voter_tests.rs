@@ -11,8 +11,8 @@ use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, GroupStatus, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{Listener, Machine as _};
-use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
-use plinth_kvtest::{key, KvReply};
+use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
+use plinth_kvtest::{key, KvReply, KvRequest};
 use plinth_wire::to_bytes;
 use crate::testkit::World as TestWorld;
 use crate::NodeEngine;
@@ -332,14 +332,10 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
     assert_eq!(history_len(&c.ask(1, 11, history(k))), 8);
 }
 
-/// A key's home moves from a group of DC 2 to a group of DC 1. The new
-/// group holds the key's entries until the old one says it is drained, and
-/// it holds no member list of DC 2: it asks through DC 2's front door
-/// (`Forward` of a `DrainQuery`; a door that does not answer is replaced by
-/// the next), which is the old group's leader here, and lets them go once
-/// answered.
-#[test]
-fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_front_door() {
+/// Two 1-voter engines, node 1 in DC 1 and node 2 in DC 2, each DC's
+/// group serving every vshard of its DC (`keys`' vshards active in both)
+/// and node 1 knowing DC 2 only by its discovery entry, `doors`.
+fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupId) {
     let (dc1, dc2) = (DcId(1), DcId(2));
     let in_dc2 = |cfg: EngineConfig| if cfg.node == NodeId(2) { EngineConfig { dc: dc2, ..cfg } } else { cfg };
     let mut c = Lone::new(2, in_dc2);
@@ -353,20 +349,33 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
     let dc2_map: Vec<_> = (0..VSHARDS as u16).map(|v| (VShardId(v), gb, MapEpoch(2))).collect();
     c.w.control(c.helpers[0], &ToEngine::Map { dc: dc1, epoch: c.epoch, entries: c.map.clone() });
     c.w.control(c.helpers[1], &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map });
+    for k in keys {
+        let vshard = MoveUnit::VShard(k.vshard());
+        assert_eq!(c.step(0, Admin::Activate { group: ga, unit: vshard, epoch: 2 }), Ok(()));
+        assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
+    }
+    let door = ToEngine::Dc { dc: dc2, doors };
+    c.w.control(c.helpers[0], &door);
+    (c, ga, gb)
+}
+
+/// A key's home moves from a group of DC 2 to a group of DC 1. The new
+/// group holds the key's entries until the old one says it is drained, and
+/// it holds no member list of DC 2: it asks through DC 2's front door
+/// (`Forward` of a `DrainQuery`; a door that does not answer is replaced by
+/// the next), which is the old group's leader here, and lets them go once
+/// answered.
+#[test]
+fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_front_door() {
     let k = key(42);
+    // A dead door first (it is asked, gets no answer, and the next one is
+    // used), then node 2.
+    let (mut c, ga, gb) = two_dcs(&[k], vec![(NodeId(9), "dead:9".into()), (NodeId(2), String::new())]);
     let unit = MoveUnit::Key(k);
-    let vshard = MoveUnit::VShard(k.vshard());
-    assert_eq!(c.step(0, Admin::Activate { group: ga, unit: vshard, epoch: 2 }), Ok(()));
-    assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
     for n in 1..=3 {
         let r = c.ask(1, n, send(k, n));
         assert!(matches!(r, KvReply::Done { .. }), "{r:?}");
     }
-    // DC 1 knows DC 2 only by its discovery entry: a dead door first (it
-    // is asked, gets no answer, and the next one is used), then node 2.
-    let door = ToEngine::Dc { dc: dc2, doors: vec![(NodeId(9), "dead:9".into()), (NodeId(2), c.w.addrs[1].clone())] };
-    c.w.control(c.helpers[0], &door);
-
     // A key's home moves frozen: freeze, export, import, activate, release.
     assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 1 }), Ok(()));
     assert_eq!(c.step(1, Admin::Export { group: gb, unit }), Ok(()));
@@ -375,7 +384,7 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
     let object = c.exports.last().cloned().expect("an export uploaded");
     assert_eq!(c.step(0, Admin::Import { group: ga, unit, object }), Ok(()));
     assert_eq!(c.step(0, Admin::Activate { group: ga, unit, epoch: 1 }), Ok(()));
-    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: dc1, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: DcId(1), epoch: 1 }), Ok(()));
 
     let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map(|l| l.held_keys());
     assert!(held(&mut c.w).is_some_and(|h| !h.is_empty()), "the import holds the key until its old group answers");
@@ -383,6 +392,34 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
     assert!(let_go, "still held: {:?}\n{}", held(&mut c.w), c.w.describe());
     assert_eq!(c.w.nodes[0].routing.learned.leader(gb), Some(NodeId(2)), "the answer names the old group's leader");
     assert_eq!(history_len(&c.ask(0, 4, history(k))), 3, "every write moved: {}", c.w.describe());
+}
+
+/// A first transfer to a key of another DC asks DC 2's front door for the
+/// key's group at once (`Locate`), not on a one-second tick: the group is
+/// learned within 50 ms of the debit's answer (925 ms with the old tick),
+/// and the credit lands.
+#[test]
+fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
+    let (a, b) = (key(42), key(43));
+    let (mut c, _, gb) = two_dcs(&[a, b], vec![(NodeId(2), String::new())]);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let balance = |c: &mut Lone, id| match c.ask(1, id, history(b)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    };
+    let before = balance(&mut c, 3);
+    // Past the first second, so a once-a-second ask would be due anywhere.
+    c.run_until(1_500, |_, _| false);
+    assert_eq!(c.w.nodes[0].routing.learned.owner(DcId(2), b.vshard()), None);
+    let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+    assert!(matches!(c.ask(0, 4, transfer), KvReply::Done { .. }));
+    let at = c.w.now;
+    let learned = c.run_until(1_000, |w, _| w.nodes[0].routing.learned.owner(DcId(2), b.vshard()) == Some(gb));
+    let took = c.w.now.since(at) / 1_000_000;
+    assert!(learned && took < 50, "the group was learned after {took} ms");
+    c.run_until(1_000, |_, _| false);
+    assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
 }
 
 /// In periodic-sync mode a lone voter whose machine rebooted may have lost

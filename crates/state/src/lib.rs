@@ -761,6 +761,19 @@ impl<E: ShellEngine> State<E> {
         self.sh.outbox.streams.held.iter().map(|(k, h)| (*k, h.from)).collect()
     }
 
+    /// True if any entry is held here. O(1).
+    pub fn has_held(&self) -> bool {
+        !self.sh.outbox.streams.held.is_empty()
+    }
+
+    /// The destination of every `Dst` key held, without allocating.
+    pub fn held_dsts(&self) -> impl Iterator<Item = (DcId, MoveUnit)> + '_ {
+        self.sh.outbox.streams.held.keys().filter_map(|k| match *k {
+            HeldKey::Dst(dc, unit) => Some((dc, unit)),
+            HeldKey::Src(_) => None,
+        })
+    }
+
     /// The `Requeue` the leader proposes now, if any: every `Dst` key whose
     /// vshard `group_of(dc, vshard)` finds in the leader's map, unless that
     /// vshard's entries are still pending on another group's stream (they
