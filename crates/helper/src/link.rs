@@ -1,10 +1,10 @@
 //! The control connection to the engine.
 //!
 //! The helper connects to the engine's loopback control port and keeps
-//! reconnecting. After the engine's `Hello` it sends the map and group
-//! members of every DC and every peer address, then keeps them current,
-//! and forwards whatever the core wants to send. The other DCs' maps let
-//! the engine's outbox deliver to keys homed there.
+//! reconnecting. After the engine's `Hello` it sends its DC's map, group
+//! members and peer addresses, then keeps them current, and forwards
+//! whatever the core wants to send. Other DCs are found through discovery
+//! and their front doors (docs/SCALE.md).
 //!
 //! A 1-voter group restored on another engine (its etcd record names the
 //! new group) is dropped here before anything else is sent: the engine
@@ -58,17 +58,19 @@ pub struct Sent {
     /// Groups found outside their view's DC range (a broken deployment),
     /// alarmed once.
     refused: BTreeSet<(DcId, GroupId)>,
+    /// Peers found outside their view's DC range, alarmed once.
+    refused_peers: BTreeSet<(DcId, NodeId)>,
     /// Restored groups told to drop.
     dropped: BTreeSet<GroupId>,
 }
 
 impl Sent {
     /// Messages that bring the engine from what it was told to `views`.
-    /// Node ids are unique across DCs and group ids hold their DC, so
-    /// peers and members of every DC share one table in the engine. A
-    /// DC's map goes whole the
-    /// first time and when an entry went away; otherwise only the changed
-    /// entries go. A group gone from every view is sent with no
+    /// Node ids and group ids hold their DC (`NodeId::in_dc`,
+    /// `GroupId::in_dc`), so no two DCs share one: a peer or group outside
+    /// its view's DC range is a broken deployment, alarmed once and not
+    /// sent. A DC's map goes whole the first time and when an entry went
+    /// away; otherwise only the changed entries go. A group gone from every view is sent with no
     /// voters, which the engine reads as removed.
     pub fn diff(&mut self, views: &Views) -> Vec<ToEngine> {
         // Drops go first: before the map that would let a dropped group
@@ -108,6 +110,12 @@ impl Sent {
                 }
             }
             for (node, addr) in &view.peers {
+                if !node.is_in(*dc) {
+                    if self.refused_peers.insert((*dc, *node)) {
+                        eprintln!("plinth-helper: ALARM: peer {} in DC {}'s etcd is not in DC {}'s range of node ids; it is ignored", node.0, dc.0, dc.0);
+                    }
+                    continue;
+                }
                 if self.peers.get(node) != Some(addr) {
                     out.push(ToEngine::PeerAddr { node: *node, addr: addr.clone() });
                     self.peers.insert(*node, addr.clone());
@@ -298,11 +306,19 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    /// DC 1's node 1, DC 2's nodes 5 and 6.
+    const N1: NodeId = NodeId((1 << GroupId::DC_SHIFT) | 1);
+    const N5: NodeId = NodeId((2 << GroupId::DC_SHIFT) | 5);
+    const N6: NodeId = NodeId((2 << GroupId::DC_SHIFT) | 6);
+
+    /// A view of `group`'s DC: its map entry, and `group` on that DC's
+    /// node `node`.
     fn view(epoch: u64, group: u64, node: u64) -> ClusterView {
+        let id = NodeId::in_dc(GroupId(group).dc().unwrap(), node).unwrap();
         let mut v = ClusterView::default();
         v.map.insert(VShardId(1), (GroupId(group), MapEpoch(epoch)));
-        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![NodeId(node)], learners: vec![], restored: None });
-        v.peers.insert(NodeId(node), format!("n{node}:1"));
+        v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![id], learners: vec![], restored: None });
+        v.peers.insert(id, format!("n{node}:1"));
         v
     }
 
@@ -319,19 +335,26 @@ mod tests {
         let first = s.diff(&views(1));
         assert_eq!(first.len(), 6, "map, members and peer of each DC: {first:?}");
         assert!(first.contains(&ToEngine::Map { dc: DcId(2), epoch: MapEpoch(1), entries: vec![(VShardId(1), G9, MapEpoch(1))] }));
-        assert!(first.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![NodeId(5)] }));
+        assert!(first.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![N5] }));
         assert!(s.diff(&views(1)).is_empty());
         let next = s.diff(&views(2));
         assert_eq!(next, vec![ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(VShardId(1), dc1(2), MapEpoch(2))] }]);
         let mut v = views(2);
         let mut d2 = view(1, G9.0, 5);
-        d2.peers.insert(NodeId(5), "moved:2".into());
-        d2.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![NodeId(5), NodeId(6)], learners: vec![], restored: None });
+        d2.peers.insert(N5, "moved:2".into());
+        d2.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![N5, N6], learners: vec![], restored: None });
         v.insert(DcId(2), Arc::new(d2));
         let changes = s.diff(&v);
         assert_eq!(changes.len(), 2);
-        assert!(changes.contains(&ToEngine::PeerAddr { node: NodeId(5), addr: "moved:2".into() }));
-        assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![NodeId(5), NodeId(6)] }));
+        assert!(changes.contains(&ToEngine::PeerAddr { node: N5, addr: "moved:2".into() }));
+        assert!(changes.contains(&ToEngine::Members { dc: DcId(2), group: G9, voters: vec![N5, N6] }));
+        // A peer outside its DC's range is not sent (alarmed once).
+        let mut bad = view(1, G9.0, 5);
+        bad.peers.insert(N1, "wrong:1".into());
+        v.insert(DcId(2), Arc::new(bad));
+        let changes = s.diff(&v);
+        assert!(!changes.iter().any(|m| matches!(m, ToEngine::PeerAddr { node, .. } if *node == N1)), "{changes:?}");
+        assert!(s.refused_peers.contains(&(DcId(2), N1)));
     }
 
     /// A restored group is dropped first, once per connection, before the
@@ -350,7 +373,7 @@ mod tests {
         let upload = |group| FromEngine::Upload { group: dc1(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
         assert!(!passed_on(&upload(3), &views));
         assert!(passed_on(&upload(2), &views));
-        assert!(passed_on(&FromEngine::Hello { node: NodeId(1) }, &views));
+        assert!(passed_on(&FromEngine::Hello { node: N1 }, &views));
     }
 
     #[test]
@@ -361,11 +384,11 @@ mod tests {
         // sent, nor is any id of DC 2's range in DC 1's view.
         let mut s = Sent::default();
         let mut d1 = view(1, dc1(2).0, 1);
-        d1.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        d1.groups.insert(G9, plinth_directory::keys::GroupMembers { voters: vec![N1], learners: vec![], restored: None });
         let v: Views = [(DcId(1), Arc::new(d1)), (DcId(2), Arc::new(view(1, dc1(2).0, 5)))].into();
         let first = s.diff(&v);
         let members: Vec<_> = first.iter().filter(|m| matches!(m, ToEngine::Members { .. })).collect();
-        assert_eq!(members, vec![&ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![NodeId(1)] }]);
+        assert_eq!(members, vec![&ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![N1] }]);
         assert!(s.diff(&v).is_empty(), "alarmed once, no flip-flop between the DCs");
         assert_eq!(s.refused, BTreeSet::from([(DcId(1), G9), (DcId(2), dc1(2))]));
     }
@@ -401,13 +424,13 @@ mod tests {
         gone.peers.clear();
         assert_eq!(
             s.diff(&[(DcId(1), Arc::new(gone.clone()))].into()),
-            vec![ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![] }, ToEngine::PeerGone { node: NodeId(1) }]
+            vec![ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![] }, ToEngine::PeerGone { node: N1 }]
         );
         assert!(s.diff(&[(DcId(1), Arc::new(gone))].into()).is_empty(), "removed once");
         // They come back: sent again.
         let back = s.diff(&[(DcId(1), Arc::new(less))].into());
-        assert!(back.contains(&ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![NodeId(1)] }));
-        assert!(back.contains(&ToEngine::PeerAddr { node: NodeId(1), addr: "n1:1".into() }));
+        assert!(back.contains(&ToEngine::Members { dc: DcId(1), group: dc1(2), voters: vec![N1] }));
+        assert!(back.contains(&ToEngine::PeerAddr { node: N1, addr: "n1:1".into() }));
     }
 
     #[tokio::test]

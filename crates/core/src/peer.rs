@@ -48,6 +48,12 @@ pub enum PeerMsg<I> {
         /// the destination consumes them with no item. Empty for most
         /// frames.
         skipped: Vec<StreamSeq>,
+        /// To a destination of another DC: the groups the source group was
+        /// restored from (every group whose chain of restores ends at it,
+        /// `Routing::restores_into`). The destination retargets its
+        /// streams with them before it takes an entry of this stream
+        /// (docs/SCALE.md, "Restores"). Empty for every other frame.
+        restores: Vec<Restore>,
     },
     /// Destination -> source: acknowledgement marks.
     Ack {
@@ -72,12 +78,25 @@ pub enum PeerMsg<I> {
         /// destination's DC serves now, that group (from the destination's
         /// own map): a source of another DC routes the requeue there.
         owners: Vec<Owner>,
+        /// The restores whose chain ends at a group of `owners`: the source
+        /// retargets with them before it sends to that group.
+        restores: Vec<Restore>,
     },
     /// Destination -> source: this node does not lead the destination
     /// group (or does not have it). The source tries the next member.
     NotHere {
         /// Stream.
         stream: StreamKey,
+    },
+    /// Destination's DC -> a source of another DC: the destination group
+    /// was restored as another group (the last of `restores`' chain). A
+    /// `NotHere` that also names the restores, so the source retargets its
+    /// stream (`StreamEpoch::Retarget`) instead of opening a new one.
+    Restored {
+        /// Stream.
+        stream: StreamKey,
+        /// Every restore whose chain ends where the destination's does.
+        restores: Vec<Restore>,
     },
     /// Destination -> source on (re)connect or leadership change: send from
     /// `applied + 1`.
@@ -137,6 +156,9 @@ pub enum PeerMsg<I> {
         dc: DcId,
         /// The owners.
         owners: Vec<Owner>,
+        /// The restores whose chain ends at a group of `owners` (see
+        /// `Ack::restores`).
+        restores: Vec<Restore>,
     },
     /// Origin -> a front door of the destination's DC -> the destination
     /// group's leader: a `Deliveries` or `DrainQuery` frame whose sender
@@ -176,6 +198,17 @@ pub struct DurableMark {
     pub index: u64,
     /// The term of the entry at `index`.
     pub term: u64,
+}
+
+/// Group `from` of the sender's DC was restored as group `to`
+/// (docs/DESIGN.md, "Restore"). Carried to other DCs, which hold no
+/// record of this DC's restores (docs/SCALE.md, "Restores").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restore {
+    /// The restored group.
+    pub from: GroupId,
+    /// The group it was restored as.
+    pub to: GroupId,
 }
 
 /// Most times a front door's frame is passed on inside its DC: the front

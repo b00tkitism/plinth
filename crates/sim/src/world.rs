@@ -277,6 +277,9 @@ impl Default for SimConfig {
                 // 10 min), and floor keys reindex soon after their runs.
                 gc_grace_ms: 2_000,
                 warm_hold_ms: 5_000,
+                // Links to other DCs close when idle within a run, so
+                // closing and opening them again is exercised.
+                learned_idle_ms: 1_500,
                 // Above the longest restart and partition (3 s each), so
                 // one power loss never lets a member vote before it caught
                 // up; short enough that a double power loss heals inside
@@ -631,7 +634,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 machine: None,
                 inc: 0,
                 disk: SimDisk::new(),
-                config: engine_config(i, dc_of_node(i, per_dc), &cfg.tune, sync_on_commit, memory_mib, cfg.voters),
+                config: engine_config(i, node_id_of(i, per_dc), &cfg.tune, sync_on_commit, memory_mib, cfg.voters),
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
                 slow_ns: 0,
@@ -750,6 +753,22 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// The DC of node `i`.
     pub(crate) fn node_dc(&self, i: usize) -> DcId {
         dc_of_node(i, self.cfg.nodes.max(1))
+    }
+
+    /// The node id of node `i`: its number inside its DC, from 1, in its
+    /// DC's range (`NodeId::in_dc`), so DCs reuse numbers.
+    pub(crate) fn node_id(&self, i: usize) -> NodeId {
+        node_id_of(i, self.cfg.nodes.max(1))
+    }
+
+    /// The node index of `n`, if it is one of this world's nodes.
+    pub(crate) fn node_index(&self, n: NodeId) -> Option<usize> {
+        (0..self.nodes.len()).find(|i| self.node_id(*i) == n)
+    }
+
+    /// Node ids of node indexes.
+    pub(crate) fn node_ids(&self, nodes: &[usize]) -> Vec<NodeId> {
+        nodes.iter().map(|n| self.node_id(*n)).collect()
     }
 
     /// Every key the workload touches.
@@ -1463,7 +1482,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 // does not count.
                 if self.has_quorum(i, g) {
                     let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(0));
-                    active.push((NodeId(i as u64 + 1), dc, g, v));
+                    active.push((self.node_id(i), dc, g, v));
                 }
             }
         }
@@ -1617,10 +1636,16 @@ pub(crate) fn dc_of_node(i: usize, per_dc: usize) -> DcId {
     DcId(u16::try_from(i / per_dc.max(1)).unwrap_or(u16::MAX - 1) + 1)
 }
 
-fn engine_config(i: usize, dc: DcId, tune: &Tune, sync_on_commit: bool, memory_mib: u64, voters: Voters) -> EngineConfig {
+/// Node `i`'s id with `per_dc` nodes per DC (`World::node_id`).
+pub(crate) fn node_id_of(i: usize, per_dc: usize) -> NodeId {
+    let per_dc = per_dc.max(1);
+    NodeId::in_dc(dc_of_node(i, per_dc), (i % per_dc) as u64 + 1).expect("a DC has fewer than 2^48 nodes")
+}
+
+fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memory_mib: u64, voters: Voters) -> EngineConfig {
     EngineConfig {
-        node: NodeId(i as u64 + 1),
-        dc,
+        node,
+        dc: node.dc().expect("a node id holds its DC"),
         data_dir: format!("/sim/n{}", i + 1),
         core: None,
         client_addr: addr(i, "client"),
@@ -1644,6 +1669,9 @@ mod lost_window_tests;
 
 #[cfg(test)]
 mod restore_tests;
+
+#[cfg(test)]
+mod cross_dc_restore_tests;
 
 #[cfg(test)]
 mod feed_crash_tests;
@@ -1672,8 +1700,8 @@ pub(crate) mod tests {
 
     #[test]
     fn engine_config_names_its_listeners() {
-        let c = engine_config(1, DcId(2), &Tune::default(), true, 1024, Voters::THREE);
-        assert_eq!(c.node, NodeId(2));
+        let c = engine_config(1, node_id_of(1, 1), &Tune::default(), true, 1024, Voters::THREE);
+        assert_eq!(c.node, NodeId::in_dc(DcId(2), 1).unwrap(), "the first node of DC 2");
         assert_eq!(c.dc, DcId(2));
         assert_eq!(c.peer_addr, "n2:peer");
         assert!(c.sync_on_commit);

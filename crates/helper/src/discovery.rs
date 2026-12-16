@@ -22,8 +22,10 @@ use std::sync::Mutex;
 pub struct DcEntry {
     /// Who owns the id: a DC publishes only over an entry of its own claim.
     pub claim: String,
-    /// Front doors: (node id, peer address), at most `FRONT_DOORS_MAX`.
-    pub doors: Vec<(NodeId, String)>,
+    /// Front doors: (node number inside the DC, peer address), at most
+    /// `FRONT_DOORS_MAX`. Numbers, not ids: TOML integers stop below 2^63
+    /// (`DcEntry::door_ids` gives the ids).
+    pub doors: Vec<(u64, String)>,
     /// Its S3 store, for reads of objects its groups wrote.
     pub s3: Option<S3Config>,
     /// Its feed relay's address.
@@ -36,9 +38,18 @@ pub fn dc_key(root: &str, dc: DcId) -> String {
 }
 
 /// The front doors of a DC from its view: the first `FRONT_DOORS_MAX`
-/// engines (by node id) whose helper is registered.
-pub fn doors_of(peers: &BTreeMap<NodeId, String>, helpers: &BTreeMap<NodeId, String>) -> Vec<(NodeId, String)> {
-    peers.iter().filter(|(n, _)| helpers.contains_key(n)).take(FRONT_DOORS_MAX).map(|(n, a)| (*n, a.clone())).collect()
+/// engines (by node id) whose helper is registered, by their number inside
+/// the DC.
+pub fn doors_of(peers: &BTreeMap<NodeId, String>, helpers: &BTreeMap<NodeId, String>) -> Vec<(u64, String)> {
+    peers.iter().filter(|(n, _)| helpers.contains_key(n)).take(FRONT_DOORS_MAX).map(|(n, a)| (n.number(), a.clone())).collect()
+}
+
+impl DcEntry {
+    /// The front doors as node ids of `dc`, the DC this entry is of (a
+    /// number out of range is left out).
+    pub fn door_ids(&self, dc: DcId) -> Vec<(NodeId, String)> {
+        self.doors.iter().filter_map(|(n, a)| Some((NodeId::in_dc(dc, *n)?, a.clone()))).collect()
+    }
 }
 
 /// What a publish did.
@@ -153,7 +164,7 @@ mod tests {
     use crate::coord::MemCoord;
 
     fn entry(claim: &str, door: u64) -> DcEntry {
-        DcEntry { claim: claim.into(), doors: vec![(NodeId(door), format!("h{door}:7000"))], s3: None, feed_relay: Some("relay:1".into()) }
+        DcEntry { claim: claim.into(), doors: vec![(door, format!("h{door}:7000"))], s3: None, feed_relay: Some("relay:1".into()) }
     }
 
     #[tokio::test]
@@ -167,16 +178,19 @@ mod tests {
         assert_eq!(publish(&c, &key, &entry("b", 3)).await, Ok(Published::Claimed("a".into())), "two DCs never claim one id");
         let held: DcEntry = toml::from_str(&c.get(&key).await.unwrap().unwrap()).unwrap();
         assert_eq!(held, entry("a", 2));
+        assert_eq!(held.door_ids(DcId(65_535)), vec![(NodeId(65_535 << 48 | 2), "h2:7000".to_string())], "an id past 2^63 from its number");
+        assert!(DcEntry { doors: vec![(0, "x".into())], ..entry("a", 1) }.door_ids(DcId(7)).is_empty(), "0 is no node");
     }
 
     #[test]
     fn doors_are_engines_with_a_helper_capped() {
-        let peers: BTreeMap<NodeId, String> = (1..=40).map(|n| (NodeId(n), format!("p{n}"))).collect();
-        let mut helpers: BTreeMap<NodeId, String> = (1..=40).map(|n| (NodeId(n), String::new())).collect();
-        helpers.remove(&NodeId(1));
+        let id = |n| NodeId::in_dc(DcId(3), n).unwrap();
+        let peers: BTreeMap<NodeId, String> = (1..=40).map(|n| (id(n), format!("p{n}"))).collect();
+        let mut helpers: BTreeMap<NodeId, String> = (1..=40).map(|n| (id(n), String::new())).collect();
+        helpers.remove(&id(1));
         let doors = doors_of(&peers, &helpers);
         assert_eq!(doors.len(), FRONT_DOORS_MAX);
-        assert_eq!(doors[0], (NodeId(2), "p2".to_string()), "node 1 has no helper");
+        assert_eq!(doors[0], (2, "p2".to_string()), "node 1 has no helper; doors by number");
     }
 
     #[tokio::test]

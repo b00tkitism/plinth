@@ -6,7 +6,7 @@
 //! not this table's.
 
 use crate::learned::{Caps, Learned};
-use plinth_core::peer::Owner;
+use plinth_core::peer::{Owner, Restore};
 use plinth_core::{DcId, FastMap, FastSet, GroupId, MapEpoch, NodeId, VShardId, VSHARDS};
 
 /// One DC's map.
@@ -74,6 +74,12 @@ impl Routing {
         }
     }
 
+    /// True if any group is known as restored (of this DC or another).
+    #[inline]
+    pub fn any_restored(&self) -> bool {
+        !self.restored.is_empty()
+    }
+
     /// Bumped by every group newly known as restored.
     pub fn restored_gen(&self) -> u64 {
         self.restored_gen
@@ -107,6 +113,38 @@ impl Routing {
         self.restored.keys().copied().filter(move |g| self.successor(*g) == group)
     }
 
+    /// Every restore of this DC whose chain ends at one of `groups`
+    /// (`successor`): what a node of another DC needs to retarget its
+    /// streams with them (`PeerMsg::Deliveries::restores`). Empty, with no
+    /// allocation, when no group of this DC was restored.
+    pub fn restores_into(&self, groups: &[GroupId]) -> Vec<Restore> {
+        if self.restored.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Restore> = self
+            .restored
+            .keys()
+            .filter(|g| g.is_in(self.my_dc))
+            .map(|g| Restore { from: *g, to: self.successor(*g) })
+            .filter(|r| groups.contains(&r.to))
+            .collect();
+        out.sort_unstable_by_key(|r| r.from);
+        out
+    }
+
+    /// Note `restores` of another DC `dc` (named by a node of `dc`, which
+    /// holds the record): only groups of `dc` itself are taken. Returns
+    /// true if one was new.
+    pub fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) -> bool {
+        let before = self.restored_gen;
+        for r in restores {
+            if dc != self.my_dc && r.from.is_in(dc) && r.to.is_in(dc) {
+                self.set_restored(r.from, r.to);
+            }
+        }
+        self.restored_gen != before
+    }
+
     /// Every restored group with the group that now serves what it served
     /// (`successor`), in group order.
     pub fn restores(&self) -> Vec<(GroupId, GroupId)> {
@@ -122,7 +160,10 @@ impl Routing {
     #[inline]
     pub fn dest_group(&self, dc: DcId, vshard: VShardId) -> Option<GroupId> {
         if dc != self.my_dc {
-            return self.learned.owner(dc, vshard);
+            // A learned owner restored as another group (`learn_restores`)
+            // is served by its successor.
+            let g = self.learned.owner(dc, vshard)?;
+            return Some(if self.restored.is_empty() { g } else { self.successor(g) });
         }
         let g = self.group_of(vshard)?;
         Some(if self.restored.is_empty() { g } else { self.successor(g) })

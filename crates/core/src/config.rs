@@ -12,7 +12,9 @@ pub const MEMORY_MIB_MIN: u64 = 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    /// This process.
+    /// This process. In the file, its number inside its DC (TOML integers
+    /// stop below 2^63, and a node id of DC 32,768 or above is past that);
+    /// `EngineConfig::with_node_id` makes it the id (`NodeId::in_dc`).
     pub node: NodeId,
     /// This DC.
     pub dc: DcId,
@@ -55,6 +57,16 @@ pub struct EngineConfig {
     /// In-process load mode (benchmarks only); absent = normal engine.
     #[serde(default)]
     pub load: Option<LoadConfig>,
+}
+
+impl EngineConfig {
+    /// The configuration as read from a file, with `node` (the node's
+    /// number inside `dc`) made the node's id; refused if out of range.
+    pub fn with_node_id(mut self) -> Result<Self, String> {
+        self.dc.check()?;
+        self.node = NodeId::in_dc(self.dc, self.node.0).ok_or_else(|| format!("node = {}: the node's number inside its DC, 1 to 2^48 - 1", self.node.0))?;
+        Ok(self)
+    }
 }
 
 /// Voters of every raft group in a cluster: 3 (the default), or 1 for no
@@ -322,6 +334,10 @@ pub struct Tune {
     /// (`State::warm_floor`) are due for a reindex once that run is this
     /// old, so old segments free in minutes, not after `reindex_ms`.
     pub warm_hold_ms: u64,
+    /// A link to a node of another DC with nothing sent for this long is
+    /// closed; its address stays, and the next send opens it again
+    /// (docs/SCALE.md, "Links"). Simulated worlds set it short.
+    pub learned_idle_ms: u64,
 }
 
 impl Default for Tune {
@@ -366,6 +382,7 @@ impl Default for Tune {
             block_compress: true,
             gc_grace_ms: 10 * 60_000,
             warm_hold_ms: 10 * 60_000,
+            learned_idle_ms: 60_000,
         }
     }
 }

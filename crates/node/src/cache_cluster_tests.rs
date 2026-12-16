@@ -9,7 +9,7 @@ use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine, Uploaded};
 use plinth_core::engine::CoreError;
 use plinth_core::io::Listener;
-use plinth_core::{DcId, GroupId, Key, LogIndex, MoveUnit, NodeId};
+use plinth_core::{DcId, GroupId, Key, LogIndex, MoveUnit};
 use plinth_kvtest::{key, KvCache, KvIndexed, KvReply, KvRequest};
 use plinth_state::store::bkey;
 use plinth_wire::{from_bytes, to_bytes, ClientFrame};
@@ -279,7 +279,7 @@ fn a_merged_base_told_while_the_leader_loads_is_adopted_once_it_serves() {
         let f = (0..3).find(|i| *i != l && voter(&w, *i)).expect("a follower");
         for to in [f, l] {
             let from = w.leader().expect("a leader");
-            w.control(helpers[from], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(to as u64 + 1) }));
+            w.control(helpers[from], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(to as u64 + 1) }));
             if to == l {
                 break;
             }
@@ -361,7 +361,7 @@ fn an_import_past_the_units_budget_aborts_the_move() {
         let (mut w, helpers, l, _) = written::<E>(3);
         let (g2, unit) = (GroupId(2), MoveUnit::VShard(key(1).vshard()));
         for h in &helpers {
-            w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g2, voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] }));
+            w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g2, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
         }
         let mut s3 = BTreeMap::new();
         let serves = |w: &World<E>, i: usize| w.nodes[i].groups.get(&g2).is_some_and(|x| x.status().role == Role::Leader && !x.status().loading);

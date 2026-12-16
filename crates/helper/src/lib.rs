@@ -363,7 +363,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let (found, out) = (self.discovery.clone(), self.out.clone());
                 tokio::spawn(async move {
                     let doors = match found {
-                        Some(d) => d.lookup(dc, fresh).await.map(|e| e.doors).unwrap_or_default(),
+                        Some(d) => d.lookup(dc, fresh).await.map(|e| e.door_ids(dc)).unwrap_or_default(),
                         None => Vec::new(),
                     };
                     // Empty: not found or discovery down; the engine asks
@@ -528,15 +528,15 @@ mod tests {
         assert_eq!(
             all,
             vec![
-                ("/plinth/clients/4".to_string(), "c:1".to_string()),
-                ("/plinth/helpers/4".to_string(), "a:1".to_string()),
-                ("/plinth/peers/4".to_string(), "p:1".to_string()),
+                ("/plinth/clients/281474976710660".to_string(), "c:1".to_string()),
+                ("/plinth/helpers/281474976710660".to_string(), "a:1".to_string()),
+                ("/plinth/peers/281474976710660".to_string(), "p:1".to_string()),
             ]
         );
         // Only the helper's entry is leased; it goes with its lease.
         c.expire_leases();
         let left: Vec<String> = c.get_prefix("/plinth/").await.unwrap().into_iter().map(|(k, _)| k).collect();
-        assert_eq!(left, vec!["/plinth/clients/4".to_string(), "/plinth/peers/4".to_string()]);
+        assert_eq!(left, vec!["/plinth/clients/281474976710660".to_string(), "/plinth/peers/281474976710660".to_string()]);
         c.set_down(true);
         assert!(register(&c, &EtcdKeys::default(), &cfg).await.is_err());
     }

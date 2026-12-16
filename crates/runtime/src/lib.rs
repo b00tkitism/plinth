@@ -62,7 +62,8 @@ fn parse_boot_id(text: &str) -> Option<u64> {
 
 /// Parse a configuration file's contents.
 fn parse_config(text: &str) -> Result<EngineConfig, String> {
-    toml::from_str(text).map_err(|e| format!("bad config: {}", e))
+    let cfg: EngineConfig = toml::from_str(text).map_err(|e| format!("bad config: {}", e))?;
+    cfg.with_node_id().map_err(|e| format!("bad config: {e}"))
 }
 
 fn run<E: NodeEngine>() -> Result<(), String> {
@@ -153,7 +154,10 @@ mod tests {
             [tune]
         "#;
         let cfg = parse_config(text).expect("parses");
-        assert_eq!(cfg.node.0, 1);
+        assert_eq!(cfg.node, plinth_core::NodeId::in_dc(plinth_core::DcId(1), 1).unwrap(), "node 1 of DC 1");
+        assert!(parse_config(&text.replace("node = 1", "node = 0")).unwrap_err().contains("number inside its DC"));
+        let far = parse_config(&text.replace("dc = 1", "dc = 65535")).expect("a DC past 2^15 parses");
+        assert_eq!(far.node.0, 65535 << 48 | 1);
         assert!(cfg.sync_on_commit);
         // The ring's io-wq bound leaves room for many groups' WAL syncs at
         // once (it was 8).

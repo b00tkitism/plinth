@@ -99,14 +99,6 @@ fn consumer_of(conn: u64) -> (usize, GroupId) {
     ((conn >> 48) as usize, GroupId((((conn >> 32) & 0xFFFF) << GroupId::DC_SHIFT) | (conn & 0xFFFF_FFFF)))
 }
 
-fn node_id(i: usize) -> NodeId {
-    NodeId(i as u64 + 1)
-}
-
-fn node_index(n: NodeId) -> Option<usize> {
-    usize::try_from(n.0).ok()?.checked_sub(1)
-}
-
 /// One upstream frame on the wire.
 type Frame<E> = ClientFrame<<E as SimEngine>::Request, <E as SimEngine>::Reply, ()>;
 
@@ -158,7 +150,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             .into_iter()
             .map(|group| GroupView {
                 group,
-                voters: self.groups.get(&group).map(|v| v.iter().map(|i| node_id(*i)).collect()).unwrap_or_default(),
+                voters: self.groups.get(&group).map(|v| v.iter().map(|i| self.node_id(*i)).collect()).unwrap_or_default(),
                 restored_as: self.restored.get(&group).copied(),
             })
             .collect();
@@ -257,7 +249,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// Send an ask to node `node` on `link`, opening the connection if
     /// needed; a node that is down is lost.
     fn relay_send(&mut self, ask: u64, node: NodeId, link: Link, request: CoreRequest) {
-        let Some(i) = node_index(node).filter(|i| self.node_up(*i)) else {
+        let Some(i) = self.node_index(node).filter(|i| self.node_up(*i)) else {
             return self.relay_later(In::NodeLost { node });
         };
         let Some(request) = E::core_request(request) else { return };
@@ -340,7 +332,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for c in gone {
             self.close(c);
         }
-        self.relay_in(In::NodeLost { node: node_id(i) });
+        self.relay_in(In::NodeLost { node: self.node_id(i) });
     }
 
     /// The stored bound of every info in `answer`, from node `i`: each

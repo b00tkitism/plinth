@@ -514,7 +514,7 @@ impl<E: NodeEngine> World<E> {
         self.links.iter().find_map(|((i, c), end)| {
             let linked = *i == at && matches!(end, End::Node(j, _) if *j == from);
             let kind = self.nodes[at].conns.get(ConnId(*c)).map(|conn| conn.kind);
-            (linked && kind == Some(Kind::PeerIn { from: Some(NodeId(from as u64 + 1)) })).then_some(ConnId(*c))
+            (linked && kind == Some(Kind::PeerIn { from: Some(self.nodes[from].cfg.node) })).then_some(ConnId(*c))
         })
     }
 
@@ -543,9 +543,15 @@ impl<E: NodeEngine> World<E> {
     }
 }
 
+/// Node `n` of DC 1, where every test world here runs (`n` = 0 is in no
+/// DC's range).
+pub fn nid(n: u64) -> NodeId {
+    NodeId(1 << GroupId::DC_SHIFT | n)
+}
+
 pub fn config(node: u64) -> EngineConfig {
     EngineConfig {
-        node: NodeId(node),
+        node: nid(node),
         dc: DcId(1),
         data_dir: "data".into(),
         core: None,
@@ -599,12 +605,12 @@ pub fn created_cluster_with<E: NodeEngine>(tune: Tune) -> (World<E>, Vec<u64>) {
 /// `created_cluster` on world `w` (its disks may hold files already).
 pub fn created_cluster_on<E: NodeEngine>(mut w: World<E>) -> (World<E>, Vec<u64>) {
     let helpers: Vec<u64> = (0..3).map(|i| w.connect_test(i, Listener::Control)).collect();
-    let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+    let voters = vec![nid(1), nid(2), nid(3)];
     let all: Vec<(VShardId, GroupId, MapEpoch)> = (0..VSHARDS as u16).map(|v| (VShardId(v), GROUP, MapEpoch(1))).collect();
     for (i, h) in helpers.iter().enumerate() {
         for (j, addr) in w.addrs.clone().into_iter().enumerate() {
             if i != j {
-                w.control(*h, &ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr });
+                w.control(*h, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
             }
         }
         w.control(*h, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: all.clone() });

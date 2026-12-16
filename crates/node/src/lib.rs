@@ -89,7 +89,7 @@ use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
-use plinth_core::peer::{DurableMark, PeerMsg, FORWARD_HOPS_MAX};
+use plinth_core::peer::{DurableMark, Owner, PeerMsg, Restore, FORWARD_HOPS_MAX};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::feed::FeedFrom;
@@ -252,10 +252,11 @@ pub struct Node<E: NodeEngine> {
 
 /// Why the node refuses to start with `config`, if it does.
 fn config_error(config: &EngineConfig) -> Option<String> {
-    if config.node.0 == 0 {
-        Some("node id 0 is reserved (raft uses it for 'none')".to_string())
-    } else if let Err(e) = config.dc.check() {
+    if let Err(e) = config.dc.check() {
         Some(e)
+    } else if !config.node.is_in(config.dc) {
+        // Raft's 'none' (0) is in no DC's range either.
+        Some(format!("node id {} is not in DC {}'s range: node ids are dc << 48 | n, n from 1 (NodeId::in_dc)", config.node.0, config.dc.0))
     } else if config.memory_mib < MEMORY_MIB_MIN {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
     } else {
@@ -271,6 +272,7 @@ impl<E: NodeEngine> Node<E> {
         let start_error = config_error(&config);
         let me = config.node;
         let dc = config.dc;
+        let learned_idle_ms = config.tune.learned_idle_ms;
         let load_cfg = config.load.clone();
         let cache_bytes = usize::try_from(config.tune.cache_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
         let cache = E::cache_new(cache_bytes, &config.tune);
@@ -285,7 +287,7 @@ impl<E: NodeEngine> Node<E> {
             seq: 0,
             conns: Conns::new(),
             // Up to `DOORS_KEPT` doors per DC held, each with its link.
-            peers: Peers::new(me, peer_addr, caps.dcs.saturating_mul(learned::DOORS_KEPT), caps.link_queue_bytes),
+            peers: Peers::new(me, peer_addr, caps.dcs.saturating_mul(learned::DOORS_KEPT), caps.link_queue_bytes, learned_idle_ms),
             routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
             gate,
@@ -1266,6 +1268,7 @@ impl<E: NodeEngine> Node<E> {
             PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
             PeerMsg::Ack { .. }
             | PeerMsg::NotHere { .. }
+            | PeerMsg::Restored { .. }
             | PeerMsg::Resume { .. }
             | PeerMsg::Paused { .. }
             | PeerMsg::DrainQuery { .. }
@@ -1275,7 +1278,12 @@ impl<E: NodeEngine> Node<E> {
             | PeerMsg::Forward { .. }
                 if self.fenced => {}
             PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
-            PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped } => {
+            PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped, restores } => {
+                // A restored source of another DC names what it replaces:
+                // noted before its entries are looked at, so the
+                // destination holds them until it retargeted
+                // (`Leader::delivery_waits`).
+                self.learn_restores(stream.src_dc, &restores);
                 // Streams go group to group: the destination
                 // group, if this node has it.
                 let here = stream.dst_dc == self.cfg.dc;
@@ -1284,7 +1292,7 @@ impl<E: NodeEngine> Node<E> {
                     Some(id) => {
                         self.dirty.insert(id);
                         let earlier = std::mem::take(&mut sink.wake);
-                        let msg = PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped };
+                        let msg = PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped, restores };
                         let (mut env, groups) = self.env();
                         let handled = groups.get_mut(&id).is_some_and(|g| g.on_peer(from, msg, &mut env, sink));
                         // Dirty already: its wake steps it alone.
@@ -1294,28 +1302,36 @@ impl<E: NodeEngine> Node<E> {
                     None => false,
                 };
                 if !handled {
-                    sink.peer.push((from, PeerMsg::NotHere { stream }));
+                    sink.peer.push((from, self.not_here(stream)));
                 }
             }
-            PeerMsg::Ack { stream, .. } | PeerMsg::NotHere { stream } | PeerMsg::Resume { stream, .. } | PeerMsg::Paused { stream, .. } => {
+            PeerMsg::Ack { stream, .. } | PeerMsg::NotHere { stream } | PeerMsg::Restored { stream, .. } | PeerMsg::Resume { stream, .. } | PeerMsg::Paused { stream, .. } => {
                 // These go to the source side: the source group.
                 if stream.src_dc != self.cfg.dc {
                     return;
+                }
+                if let PeerMsg::Ack { restores, .. } | PeerMsg::Restored { restores, .. } = &msg {
+                    self.learn_restores(stream.dst_dc, restores);
                 }
                 self.group_peer_msg(stream.src_group, from, msg, sink);
             }
             // A front door: answered from this DC's own map; nothing is
             // written.
             PeerMsg::Locate { asker, vshards } => {
-                let owners = vshards.iter().filter_map(|v| self.routing.owner_entry(*v)).collect();
-                sink.peer.push((from, PeerMsg::Located { asker, dc: self.cfg.dc, owners }));
+                let owners: Vec<Owner> = vshards.iter().filter_map(|v| self.routing.owner_entry(*v)).collect();
+                let groups: Vec<GroupId> = owners.iter().map(|o| o.group).collect();
+                let restores = self.routing.restores_into(&groups);
+                sink.peer.push((from, PeerMsg::Located { asker, dc: self.cfg.dc, owners, restores }));
             }
             // What a front door names is learned for the whole process:
             // every leader here may hold entries for those vshards (the
             // asker requeues at once, the others at their next tick). An
             // answer naming none of them leaves the Locate in flight, so
             // a door without a map is not asked again at every batch.
-            PeerMsg::Located { asker, dc, ref owners } => {
+            PeerMsg::Located { asker, dc, ref owners, ref restores } => {
+                // Restores first: an owner may be a group that replaced
+                // one this process still names.
+                self.learn_restores(dc, restores);
                 if !owners.is_empty() {
                     self.routing.learned.located(dc, from);
                 }
@@ -1367,10 +1383,35 @@ impl<E: NodeEngine> Node<E> {
         let next = self.routing.target(group).filter(|to| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX);
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
-            (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, PeerMsg::NotHere { stream: *stream })),
+            (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, self.not_here(*stream))),
             // A drain question is asked again on the asker's next round,
             // through the next front door.
             (None, _) => {}
+        }
+    }
+
+    /// The refusal of a delivery on `stream` that no group here takes:
+    /// `Restored` to a source of another DC if the destination was
+    /// restored as another group (it holds no record of this DC's
+    /// restores), else `NotHere`.
+    fn not_here(&self, stream: plinth_core::StreamKey) -> PeerFrame<E> {
+        if stream.src_dc != self.cfg.dc && self.routing.is_restored(stream.dst_group) {
+            let restores = self.routing.restores_into(&[self.routing.successor(stream.dst_group)]);
+            return PeerMsg::Restored { stream, restores };
+        }
+        PeerMsg::NotHere { stream }
+    }
+
+    /// Note restores of another DC `dc` that a node of it named; a new one
+    /// wakes every leader here, which retargets its streams with it
+    /// (`Leader::check_restores`) at its next step.
+    fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) {
+        if !restores.is_empty() && self.routing.learn_restores(dc, restores) {
+            for (id, g) in self.groups.iter_mut() {
+                if g.leader_mut().is_some() {
+                    self.dirty.insert(*id);
+                }
+            }
         }
     }
 
@@ -1451,7 +1492,10 @@ impl<E: NodeEngine> Node<E> {
                 }
                 self.map_changed(dc, epoch);
             }
-            ToEngine::PeerAddr { node, addr } => self.peers.set_addr(node, addr, sink),
+            // The helper names this DC's nodes only; node ids hold their
+            // DC, so one of another DC is a broken helper and is ignored.
+            ToEngine::PeerAddr { node, addr } if node.is_in(self.cfg.dc) => self.peers.set_addr(node, addr, sink),
+            ToEngine::PeerAddr { node, .. } => warn!(self.log, "peer address of a node outside this DC ignored"; "node" => node.0),
             ToEngine::PeerGone { node } => self.peers.remove(node, sink),
             // Members of this DC's groups only: no other DC's are held.
             ToEngine::Members { dc, group, voters } => {
@@ -1459,7 +1503,9 @@ impl<E: NodeEngine> Node<E> {
                     self.routing.set_members(group, voters);
                 }
             }
-            ToEngine::Dc { dc, doors } => {
+            ToEngine::Dc { dc, mut doors } => {
+                // A door outside its DC's range is a broken entry.
+                doors.retain(|(node, _)| node.is_in(dc) && dc != self.cfg.dc);
                 for (node, addr) in doors.iter().take(learned::DOORS_KEPT) {
                     self.peers.learn_addr(*node, addr, sink);
                 }
@@ -2072,15 +2118,26 @@ mod tests {
     use plinth_core::control::Uploaded;
     use plinth_core::io::FileId;
     use plinth_core::{DcId, LogIndex, MapEpoch, MoveUnit, StreamKey, StreamSeq};
+    use plinth_core::peer::Restore;
     use plinth_wire::{frame_into, to_bytes};
 
     /// The node with the test engine.
     type Node = crate::Node<Kv>;
 
     /// A test configuration for node `node`.
+    /// Node `n` of DC 1 (`n` = 0 is in no DC's range).
+    pub(crate) fn nid(n: u64) -> NodeId {
+        NodeId(1 << GroupId::DC_SHIFT | n)
+    }
+
+    /// Node `n` of another DC `dc`.
+    fn far(dc: DcId, n: u64) -> NodeId {
+        NodeId::in_dc(dc, n).unwrap()
+    }
+
     pub(crate) fn config(node: u64) -> EngineConfig {
         EngineConfig {
-            node: NodeId(node),
+            node: nid(node),
             dc: DcId(1),
             data_dir: "data".into(),
             core: None,
@@ -2171,6 +2228,8 @@ mod tests {
         for dc in [DcId(256), DcId::MAX] {
             let mut ok = config(1);
             ok.dc = dc;
+            assert!(config_error(&ok).unwrap().contains("not in DC"), "node 1 of DC 1 is not of {dc:?}");
+            ok.node = NodeId::in_dc(dc, 1).unwrap();
             assert_eq!(config_error(&ok), None, "{dc:?}");
         }
     }
@@ -2489,15 +2548,15 @@ mod tests {
         let mut n = Node::new(config(1), 1);
         let mut s = sink();
         let dc = DcId(7);
-        n.control(ToEngine::Dc { dc, doors: vec![(NodeId(71), "far:71".into())] }, &mut s);
+        n.control(ToEngine::Dc { dc, doors: vec![(far(dc, 71), "far:71".into())] }, &mut s);
         let asker = GroupId::in_dc(DcId(1), 1).unwrap();
-        assert_eq!(n.routing.learned.locate(dc, Mono(0)), LocateNow::Ask { door: NodeId(71), rediscover: false });
-        n.peer_msg(NodeId(71), PeerMsg::Located { asker, dc, owners: Vec::new() }, &mut s);
+        assert_eq!(n.routing.learned.locate(dc, Mono(0)), LocateNow::Ask { door: far(dc, 71), rediscover: false });
+        n.peer_msg(far(dc, 71), PeerMsg::Located { asker, dc, owners: Vec::new(), restores: Vec::new() }, &mut s);
         assert_eq!(n.routing.learned.locate(dc, Mono(1)), LocateNow::Wait, "still in flight");
         let owner = Owner { vshard: VShardId(3), group: GroupId::in_dc(dc, 2).unwrap(), epoch: MapEpoch(1) };
-        n.peer_msg(NodeId(71), PeerMsg::Located { asker, dc, owners: vec![owner] }, &mut s);
+        n.peer_msg(far(dc, 71), PeerMsg::Located { asker, dc, owners: vec![owner], restores: Vec::new() }, &mut s);
         assert_eq!(n.routing.dest_group(dc, VShardId(3)), Some(owner.group), "learned with no group of the asker here");
-        assert_eq!(n.routing.learned.locate(dc, Mono(2)), LocateNow::Ask { door: NodeId(71), rediscover: false }, "answered");
+        assert_eq!(n.routing.learned.locate(dc, Mono(2)), LocateNow::Ask { door: far(dc, 71), rediscover: false }, "answered");
     }
 
     /// One process talking to 10, 1,000 and 10,000 other DCs on a 1 GiB
@@ -2517,7 +2576,7 @@ mod tests {
             let ask = PeerMsg::Locate { asker: GroupId::in_dc(DcId(1), 1).unwrap(), vshards: (0..16).map(VShardId).collect() };
             for d in 2..dcs + 2 {
                 let dc = DcId(u16::try_from(d).unwrap());
-                let doors: Vec<(NodeId, String)> = (0..4).map(|i| (NodeId(d * 8 + i), format!("10.{}.{}.{i}:7000", d >> 8, d & 255))).collect();
+                let doors: Vec<(NodeId, String)> = (0..4).map(|i| (NodeId::in_dc(dc, i + 1).unwrap(), format!("10.{}.{}.{i}:7000", d >> 8, d & 255))).collect();
                 n.control(ToEngine::Dc { dc, doors: doors.clone() }, &mut s);
                 let owners: Vec<Owner> = (0..16).map(|v| Owner { vshard: VShardId(v), group: GroupId::in_dc(dc, 1 + u64::from(v) / 4).unwrap(), epoch: MapEpoch(1) }).collect();
                 n.routing.learned.learn(dc, &owners);
@@ -2553,52 +2612,102 @@ mod tests {
         let mut n = Node::new(config(1), 1);
         let mut s = sink();
         n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(3), entries: vec![(VShardId(4), g8, MapEpoch(2))] }, &mut s);
-        n.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![NodeId(5)] }, &mut s);
+        n.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(5)] }, &mut s);
         s.peer.clear();
-        n.peer_msg(NodeId(70), PeerMsg::Locate { asker: g77, vshards: vec![VShardId(4), VShardId(5)] }, &mut s);
+        n.peer_msg(far(DcId(7), 70), PeerMsg::Locate { asker: g77, vshards: vec![VShardId(4), VShardId(5)] }, &mut s);
         let owner = Owner { vshard: VShardId(4), group: g8, epoch: MapEpoch(3) };
-        assert_eq!(s.peer, vec![(NodeId(70), PeerMsg::Located { asker: g77, dc: DcId(1), owners: vec![owner] })], "vshard 5 has no owner");
+        assert_eq!(s.peer, vec![(far(DcId(7), 70), PeerMsg::Located { asker: g77, dc: DcId(1), owners: vec![owner], restores: Vec::new() })], "vshard 5 has no owner");
         let stream = StreamKey { src_dc: DcId(7), src_group: g77, dst_dc: DcId(1), dst_group: g8 };
-        let frame = || Box::new(PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new() });
-        let fwd = |hops| PeerMsg::Forward { origin: NodeId(70), addr: "far:70".into(), hops, frame: frame() };
+        let frame = || Box::new(PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() });
+        let fwd = |hops| PeerMsg::Forward { origin: far(DcId(7), 70), addr: "far:70".into(), hops, frame: frame() };
         s.peer.clear();
-        n.peer_msg(NodeId(70), fwd(0), &mut s);
-        assert_eq!(s.peer, vec![(NodeId(5), fwd(1))]);
-        assert!(n.peers.has_addr(NodeId(70)), "the origin is answered at its address");
-        for (from, hops) in [(NodeId(60), FORWARD_HOPS_MAX), (NodeId(5), 1)] {
+        n.peer_msg(far(DcId(7), 70), fwd(0), &mut s);
+        assert_eq!(s.peer, vec![(nid(5), fwd(1))]);
+        assert!(n.peers.has_addr(far(DcId(7), 70)), "the origin is answered at its address");
+        for (from, hops) in [(far(DcId(7), 60), FORWARD_HOPS_MAX), (nid(5), 1)] {
             s.peer.clear();
             n.peer_msg(from, fwd(hops), &mut s);
-            assert_eq!(s.peer, vec![(NodeId(70), PeerMsg::NotHere { stream })], "from {from:?} at hop {hops}");
+            assert_eq!(s.peer, vec![(far(DcId(7), 70), PeerMsg::NotHere { stream })], "from {from:?} at hop {hops}");
         }
         s.peer.clear();
-        n.peer_msg(NodeId(70), PeerMsg::Forward { origin: NodeId(70), addr: "far:70".into(), hops: 0, frame: Box::new(PeerMsg::Deliveries { stream: StreamKey { dst_group: g9, ..stream }, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new() }) }, &mut s);
-        assert_eq!(s.peer, vec![(NodeId(70), PeerMsg::NotHere { stream: StreamKey { dst_group: g9, ..stream } })], "no leader known");
+        n.peer_msg(far(DcId(7), 70), PeerMsg::Forward { origin: far(DcId(7), 70), addr: "far:70".into(), hops: 0, frame: Box::new(PeerMsg::Deliveries { stream: StreamKey { dst_group: g9, ..stream }, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() }) }, &mut s);
+        assert_eq!(s.peer, vec![(far(DcId(7), 70), PeerMsg::NotHere { stream: StreamKey { dst_group: g9, ..stream } })], "no leader known");
         // A drain question goes the same way; with no leader known it is
         // dropped (the asker asks again through the next door).
-        let ask = |group, hops| PeerMsg::Forward { origin: NodeId(70), addr: "far:70".into(), hops, frame: Box::new(PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker: g77 }) };
+        let ask = |group, hops| PeerMsg::Forward { origin: far(DcId(7), 70), addr: "far:70".into(), hops, frame: Box::new(PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker: g77 }) };
         s.peer.clear();
-        n.peer_msg(NodeId(70), ask(g8, 0), &mut s);
-        assert_eq!(s.peer, vec![(NodeId(5), ask(g8, 1))]);
+        n.peer_msg(far(DcId(7), 70), ask(g8, 0), &mut s);
+        assert_eq!(s.peer, vec![(nid(5), ask(g8, 1))]);
         s.peer.clear();
-        n.peer_msg(NodeId(70), ask(g9, 0), &mut s);
-        n.peer_msg(NodeId(70), ask(g78, 0), &mut s);
+        n.peer_msg(far(DcId(7), 70), ask(g9, 0), &mut s);
+        n.peer_msg(far(DcId(7), 70), ask(g78, 0), &mut s);
         assert_eq!(s.peer, vec![], "no leader known; a group of another DC");
-        n.control(ToEngine::Dc { dc: DcId(7), doors: vec![(NodeId(71), "far:71".into())] }, &mut s);
-        assert_eq!(n.routing.learned.door(DcId(7)), Some(NodeId(71)));
-        assert!(n.peers.has_addr(NodeId(71)));
+        n.control(ToEngine::Dc { dc: DcId(7), doors: vec![(far(DcId(7), 71), "far:71".into())] }, &mut s);
+        assert_eq!(n.routing.learned.door(DcId(7)), Some(far(DcId(7), 71)));
+        assert!(n.peers.has_addr(far(DcId(7), 71)));
+    }
+
+    /// Restores across DCs (docs/SCALE.md, "Restores"). As DC 1's front
+    /// door: a `Locate` names the group a restored one was restored as,
+    /// with the restore; a delivery from another DC to the restored group
+    /// is answered `Restored` (from this DC, `NotHere`). As a node hearing
+    /// DC 7: restores it names of its own groups are noted, and the owner
+    /// learned for a vshard is followed to its successor; restores naming
+    /// groups of another DC than the sender's are ignored.
+    #[test]
+    fn restores_reach_other_dcs_in_the_frames_that_need_them() {
+        use plinth_core::peer::Owner;
+        let (g1, g2) = (GroupId::in_dc(DcId(1), 1).unwrap(), GroupId::in_dc(DcId(1), 2).unwrap());
+        let (a7, b7) = (GroupId::in_dc(DcId(7), 1).unwrap(), GroupId::in_dc(DcId(7), 2).unwrap());
+        let door = far(DcId(7), 70);
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(3), entries: vec![(VShardId(4), g1, MapEpoch(2))] }, &mut s);
+        n.control(ToEngine::Admin(Admin::DropGroup { group: g1, to: g2 }), &mut s);
+        s.peer.clear();
+        let restored = vec![Restore { from: g1, to: g2 }];
+        n.peer_msg(door, PeerMsg::Locate { asker: a7, vshards: vec![VShardId(4)] }, &mut s);
+        let owner = Owner { vshard: VShardId(4), group: g2, epoch: MapEpoch(3) };
+        assert_eq!(s.peer, vec![(door, PeerMsg::Located { asker: a7, dc: DcId(1), owners: vec![owner], restores: restored.clone() })]);
+        s.peer.clear();
+        let deliveries = |stream| PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };
+        let from_far = StreamKey { src_dc: DcId(7), src_group: a7, dst_dc: DcId(1), dst_group: g1 };
+        let from_here = StreamKey { src_dc: DcId(1), src_group: GroupId::in_dc(DcId(1), 9).unwrap(), ..from_far };
+        n.peer_msg(door, deliveries(from_far), &mut s);
+        n.peer_msg(nid(2), deliveries(from_here), &mut s);
+        let not_restored = StreamKey { dst_group: GroupId::in_dc(DcId(1), 5).unwrap(), ..from_far };
+        n.peer_msg(door, deliveries(not_restored), &mut s);
+        assert_eq!(
+            s.peer,
+            vec![
+                (door, PeerMsg::Restored { stream: from_far, restores: restored.clone() }),
+                (nid(2), PeerMsg::NotHere { stream: from_here }),
+                (door, PeerMsg::NotHere { stream: not_restored }),
+            ]
+        );
+
+        // DC 7 names its restores.
+        let wrong_dc = Restore { from: GroupId::in_dc(DcId(8), 1).unwrap(), to: GroupId::in_dc(DcId(8), 2).unwrap() };
+        let mine = Restore { from: g1, to: GroupId::in_dc(DcId(1), 3).unwrap() };
+        let o7 = Owner { vshard: VShardId(4), group: a7, epoch: MapEpoch(1) };
+        n.peer_msg(door, PeerMsg::Located { asker: g2, dc: DcId(7), owners: vec![o7], restores: vec![Restore { from: a7, to: b7 }, wrong_dc, mine] }, &mut s);
+        assert!(n.routing.is_restored(a7) && !n.routing.is_restored(wrong_dc.from));
+        assert_eq!(n.routing.successor(g1), g2, "this DC's restores come from its helper only");
+        assert_eq!(n.routing.dest_group(DcId(7), VShardId(4)), Some(b7), "the learned owner is followed to its successor");
+        assert_eq!(n.routing.restores_into(&[b7]), Vec::new(), "another DC's restores are not passed on");
     }
 
     /// A peer's `Hello` and deliveries to two streams this node does not
     /// serve, as one byte stream, with the answers they get.
     fn unserved_deliveries() -> (Vec<u8>, Vec<(NodeId, PeerMsg)>) {
         let mut data = Vec::new();
-        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2), addr: String::new() }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }), &mut data);
         let stream = StreamKey { src_dc: DcId(2), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
         let other_dc = StreamKey { dst_dc: DcId(3), ..stream };
         let entry = StreamEntry { seq: StreamSeq(1), key: key(3), item: KvItem::Refund { amount: 1 }, unblocks: false };
-        frame_into(&to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry.clone()], skipped: Vec::new() }), &mut data);
-        frame_into(&to_bytes(&PeerMsg::Deliveries { stream: other_dc, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new() }), &mut data);
-        let want = vec![(NodeId(2), PeerMsg::NotHere { stream }), (NodeId(2), PeerMsg::NotHere { stream: other_dc })];
+        frame_into(&to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry.clone()], skipped: Vec::new(), restores: Vec::new() }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Deliveries { stream: other_dc, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() }), &mut data);
+        let want = vec![(nid(2), PeerMsg::NotHere { stream }), (nid(2), PeerMsg::NotHere { stream: other_dc })];
         (data, want)
     }
 
@@ -2628,7 +2737,7 @@ mod tests {
         let mut s = sink();
         let mut n = node_with_peer(&mut s);
         let mut data = Vec::new();
-        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2), addr: String::new() }), &mut data);
+        frame_into(&to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }), &mut data);
         let marks = vec![DurableMark { group: GroupId(9), index: 4, term: 1 }];
         frame_into(&to_bytes(&PeerMsg::Durable { marks }), &mut data);
         n.received(ConnId(7), &data, &mut s);
@@ -2636,7 +2745,7 @@ mod tests {
         assert!(s.peer.is_empty() && n.dirty.is_empty());
         n.syncfs_covers.push(DurableMark { group: GroupId(9), index: 4, term: 1 });
         n.report_durable(&mut s);
-        n.report_durable_again(NodeId(2), &mut s);
+        n.report_durable_again(nid(2), &mut s);
         assert!(s.peer.is_empty() && n.syncfs_covers.is_empty());
     }
 
@@ -2678,7 +2787,7 @@ mod tests {
         let mut n = Node::new(config(1), 1);
         let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(1), dst_group: GroupId(2) };
         let mut s = sink();
-        s.peer.push((NodeId(1), PeerMsg::Resume { stream, applied: StreamSeq(0), epoch: 0 }));
+        s.peer.push((nid(1), PeerMsg::Resume { stream, applied: StreamSeq(0), epoch: 0 }));
         n.flush(&mut s);
         assert_eq!(n.loopback.len(), 1);
         n.settle(&mut s);
@@ -2757,16 +2866,16 @@ mod tests {
     fn peer_addr_and_members_are_recorded() {
         let mut n = Node::new(config(1), 1);
         let mut s = sink();
-        n.control(ToEngine::Members { dc: DcId(1), group: GroupId(8), voters: vec![NodeId(5)] }, &mut s);
-        assert_eq!(n.routing.target(GroupId(8)), Some(NodeId(5)));
+        n.control(ToEngine::Members { dc: DcId(1), group: GroupId(8), voters: vec![nid(5)] }, &mut s);
+        assert_eq!(n.routing.target(GroupId(8)), Some(nid(5)));
         // Another DC's members are not held.
-        n.control(ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![NodeId(6)] }, &mut s);
+        n.control(ToEngine::Members { dc: DcId(2), group: GroupId(9), voters: vec![nid(6)] }, &mut s);
         assert_eq!(n.routing.target(GroupId(9)), None);
-        n.control(ToEngine::PeerAddr { node: NodeId(2), addr: "h:1".into() }, &mut s);
-        assert!(!n.peers.is_up(NodeId(2)));
+        n.control(ToEngine::PeerAddr { node: nid(2), addr: "h:1".into() }, &mut s);
+        assert!(!n.peers.is_up(nid(2)));
         assert_eq!(n.peers.describe().len(), 1);
         // A peer that left the view loses its link.
-        n.control(ToEngine::PeerGone { node: NodeId(2) }, &mut s);
+        n.control(ToEngine::PeerGone { node: nid(2) }, &mut s);
         assert!(n.peers.describe().is_empty());
     }
 
@@ -2786,7 +2895,7 @@ mod tests {
     fn admin_for_unknown_group_fails() {
         let mut n = Node::new(config(1), 1);
         let mut s = sink();
-        n.control(ToEngine::Admin(Admin::TransferLeader { group: GroupId(4), to: NodeId(2) }), &mut s);
+        n.control(ToEngine::Admin(Admin::TransferLeader { group: GroupId(4), to: nid(2) }), &mut s);
         assert!(matches!(s.helper.last(), Some(FromEngine::AdminDone { result: Err(_), .. })));
     }
 
@@ -2942,7 +3051,7 @@ mod tests {
         // The test engine's push is `()`: one event.
         let ev = ();
         n.subs.push(GroupId(4), &[ev]);
-        n.subs.ended(GroupId(4), Some(NodeId(2)));
+        n.subs.ended(GroupId(4), Some(nid(2)));
         // Any input's turn sends them.
         let out = run(&mut n, Input::Received { conn: ConnId(5), data: Vec::new() });
         let mut bulk = Vec::new();
@@ -2957,7 +3066,7 @@ mod tests {
         // Compared as bytes: a list of `()` events does not decode (its
         // count is bounded by the bytes left), and the test engine pushes `()`.
         assert_eq!(bulk, vec![to_bytes(&ClientFrame::Pushed { next: 1, events: vec![ev] })]);
-        assert_eq!(plain, vec![ClientFrame::Ended { groups: vec![(GroupId(4), Some(NodeId(2)))] }]);
+        assert_eq!(plain, vec![ClientFrame::Ended { groups: vec![(GroupId(4), Some(nid(2)))] }]);
         let ram = n.take_stats().last().cloned().unwrap_or_default();
         assert!(ram.contains("; pushes: 0 subscribed connections, events 1 in 1 frames, dropped 0"), "{}", ram);
         assert!(n.ram_report().line().contains("push queues"));

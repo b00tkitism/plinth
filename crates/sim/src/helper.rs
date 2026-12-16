@@ -208,11 +208,6 @@ fn holds_feed(bytes: &[u8]) -> bool {
     false
 }
 
-/// Node ids of node indexes.
-fn node_ids(nodes: &[usize]) -> Vec<NodeId> {
-    nodes.iter().map(|n| NodeId(*n as u64 + 1)).collect()
-}
-
 /// What every key of one reindex job is built with.
 #[derive(Clone, Copy)]
 pub(crate) struct Job<'a> {
@@ -336,15 +331,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         match msg {
             FromEngine::Hello { .. } => {
                 self.helpers[i].ready = true;
+                // Its own DC only, as the real helper: no other DC's map,
+                // members, addresses or restores (docs/SCALE.md).
+                let own = self.node_dc(i);
                 // Before the map, as the real helper: a restored group's
                 // old member drops it before it serves anything.
-                let drops: Vec<ToEngine> = self.restored.iter().map(|(g, to)| ToEngine::Admin(Admin::DropGroup { group: *g, to: *to })).collect();
+                let drops: Vec<ToEngine> =
+                    self.restored.iter().filter(|(g, _)| g.is_in(own)).map(|(g, to)| ToEngine::Admin(Admin::DropGroup { group: *g, to: *to })).collect();
                 for d in &drops {
                     self.helper_send(i, d);
                 }
-                // Its own DC only, as the real helper: no other DC's map,
-                // members or addresses (docs/SCALE.md).
-                let own = self.node_dc(i);
                 let map = self.map_message(own);
                 self.helper_send(i, &map);
                 let members: Vec<ToEngine> = self
@@ -354,14 +350,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     .map(|(g, voters)| ToEngine::Members {
                         dc: self.group_dc.get(g).copied().unwrap_or(DcId(1)),
                         group: *g,
-                        voters: voters.iter().map(|n| NodeId(*n as u64 + 1)).collect(),
+                        voters: self.node_ids(voters),
                     })
                     .collect();
                 for m in &members {
                     self.helper_send(i, m);
                 }
                 let addrs: Vec<ToEngine> =
-                    (0..self.nodes.len()).filter(|j| self.node_dc(*j) == own).map(|j| ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr: addr(j, "peer") }).collect();
+                    (0..self.nodes.len()).filter(|j| self.node_dc(*j) == own).map(|j| ToEngine::PeerAddr { node: self.node_id(j), addr: addr(j, "peer") }).collect();
                 for m in &addrs {
                     self.helper_send(i, m);
                 }
@@ -940,7 +936,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         (0..self.nodes.len())
             .filter(|j| self.node_dc(*j) == dc)
             .take(plinth_core::control::FRONT_DOORS_MAX)
-            .map(|j| (NodeId(j as u64 + 1), addr(j, "peer")))
+            .map(|j| (self.node_id(j), addr(j, "peer")))
             .collect()
     }
 
@@ -953,18 +949,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// Send `msg` to every engine whose helper is connected.
-    fn broadcast(&mut self, msg: &ToEngine) {
-        for i in 0..self.nodes.len() {
-            if self.helpers[i].ready {
-                self.helper_send(i, msg);
-            }
-        }
-    }
-
     /// Tell every engine the voters of `g` (after a member change).
     fn broadcast_members(&mut self, g: GroupId) {
-        let voters = node_ids(&self.groups.get(&g).cloned().unwrap_or_default());
+        let voters = self.node_ids(&self.groups.get(&g).cloned().unwrap_or_default());
         let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(1));
         self.broadcast_in(dc, &ToEngine::Members { dc, group: g, voters });
     }
@@ -1042,7 +1029,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     fn add_bootstrap_tasks(&mut self) {
         let groups: Vec<_> = self.groups.iter().map(|(g, v)| (*g, v.clone())).collect();
         for (g, voters) in groups {
-            let ids = voters.iter().map(|n| NodeId(*n as u64 + 1)).collect();
+            let ids = self.node_ids(&voters);
             self.add_task(Admin::CreateGroup { group: g, voters: ids, learners: vec![] }, voters, true, true);
         }
     }
@@ -1488,7 +1475,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let without: Vec<usize> = full.iter().copied().filter(|n| *n != victim).collect();
         match stage {
             MemberStage::Remove => {
-                let admin = Admin::ChangeMembers { group: g, voters: node_ids(&without), learners: vec![] };
+                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&without), learners: vec![] };
                 if self.member_step(admin, full.clone()) {
                     self.groups.insert(g, without);
                     self.broadcast_members(g);
@@ -1496,7 +1483,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     let until = self.now + self.rng.gen_range(2_000..8_000) * MS;
                     self.set_member_stage(MemberStage::Hold(until));
                 } else if self.now.saturating_sub(started) > TRANSFER_AFTER && self.helpers[victim].roles.get(&g) == Some(&Role::Leader) {
-                    let to = node_ids(&without)[self.rng.gen_range(0..without.len())];
+                    let to = self.node_ids(&without)[self.rng.gen_range(0..without.len())];
                     self.helper_send(victim, &ToEngine::Admin(Admin::TransferLeader { group: g, to }));
                 }
             }
@@ -1514,7 +1501,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 // Asked of every member: once the change applied, the node
                 // added back may lead, and only the leader answers (sim
                 // seed 5357 waited forever on the other two).
-                let admin = Admin::ChangeMembers { group: g, voters: node_ids(&full), learners: vec![] };
+                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&full), learners: vec![] };
                 if self.member_step(admin, full.clone()) {
                     self.groups.insert(g, full);
                     self.broadcast_members(g);
@@ -1615,14 +1602,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         Ok(index)
     }
 
-    /// The fence: `from` loses its voter and names `to`, every engine
-    /// hears `DropGroup { from, to }`, and `to` gets `node` as its voter.
+    /// The fence: `from` loses its voter and names `to`, every engine of
+    /// its DC hears `DropGroup { from, to }`, and `to` gets `node` as its voter.
     fn restore_fence(&mut self, from: GroupId, to: GroupId, node: usize) {
         let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
         self.groups.insert(from, Vec::new());
         self.restored.insert(from, to);
         self.broadcast_members(from);
-        self.broadcast(&ToEngine::Admin(Admin::DropGroup { group: from, to }));
+        // Its own DC only: other DCs learn it from the restored group's
+        // frames (docs/SCALE.md, "Restores").
+        self.broadcast_in(dc, &ToEngine::Admin(Admin::DropGroup { group: from, to }));
         self.groups.insert(to, vec![node]);
         self.group_dc.insert(to, dc);
         self.broadcast_members(to);
@@ -1948,7 +1937,7 @@ mod tests {
         w.member_change = Some(MemberChange { group: g, victim, full: full.clone(), stage: MemberStage::Remove, stage_started: 0, task: None });
         // Remove: the leader proposes; the groups follow once it is done.
         w.drive_members();
-        let remove = Admin::ChangeMembers { group: g, voters: node_ids(&without), learners: vec![] };
+        let remove = Admin::ChangeMembers { group: g, voters: w.node_ids(&without), learners: vec![] };
         assert_eq!(w.groups[&g], full, "unchanged until done");
         w.admin_done(full[1], &remove);
         w.drive_members();
@@ -1961,7 +1950,8 @@ mod tests {
         w.admin_done(victim, &Admin::JoinGroup { group: g });
         w.drive_members();
         w.drive_members();
-        w.admin_done(without[0], &Admin::ChangeMembers { group: g, voters: node_ids(&full), learners: vec![] });
+        let back = Admin::ChangeMembers { group: g, voters: w.node_ids(&full), learners: vec![] };
+        w.admin_done(without[0], &back);
         w.drive_members();
         assert_eq!(w.groups[&g], full);
         assert!(w.member_change.is_none());

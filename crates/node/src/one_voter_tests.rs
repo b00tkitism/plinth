@@ -5,7 +5,7 @@
 //! move between 1-voter groups, and groups of another size are refused.
 
 use crate::cluster_tests::{history, history_len, send, ClientFrame, Request, World};
-use crate::testkit::{client_replies, config};
+use crate::testkit::{client_replies, config, nid};
 use plinth_core::cmd::ObjectRef;
 use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, GroupStatus, Role, ToEngine};
@@ -70,9 +70,12 @@ impl<E: LoneEngine> LoneOf<E> {
     /// A new helper connection to node `i`, told the peers and the map.
     fn connect_helper(&mut self, i: usize) -> u64 {
         let h = self.w.connect_test(i, Listener::Control);
+        // This DC's peers only, as the real helper.
         for (j, addr) in self.w.addrs.clone().into_iter().enumerate() {
-            if i != j {
-                self.w.control(h, &ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr });
+            let (me, peer) = (&self.w.nodes[i].cfg, &self.w.nodes[j].cfg);
+            if i != j && me.dc == peer.dc {
+                let node = peer.node;
+                self.w.control(h, &ToEngine::PeerAddr { node, addr });
             }
         }
         self.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: self.epoch, entries: self.map.clone() });
@@ -242,7 +245,7 @@ fn refused(r: &Result<(), AdminError>, why: &str) -> bool {
 }
 
 fn create(g: GroupId, voters: &[u64], learners: &[u64]) -> Admin {
-    Admin::CreateGroup { group: g, voters: voters.iter().map(|n| NodeId(*n)).collect(), learners: learners.iter().map(|n| NodeId(*n)).collect() }
+    Admin::CreateGroup { group: g, voters: voters.iter().map(|n| nid(*n)).collect(), learners: learners.iter().map(|n| nid(*n)).collect() }
 }
 
 /// The lone voter of a group elects itself, commits on its own log write
@@ -273,10 +276,10 @@ fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() 
     assert_eq!(history_len(&c.ask(0, 3, history(k))), 1);
     // A member change keeps one voter and no learners.
     let change = |voters: Vec<NodeId>, learners: Vec<NodeId>| Admin::ChangeMembers { group: G1, voters, learners };
-    assert!(refused(&c.step(0, change(vec![NodeId(1), NodeId(2)], vec![])), "voters = 1"), "a second voter");
-    assert!(refused(&c.step(0, change(vec![NodeId(1)], vec![NodeId(2)])), "no learners"), "a learner");
-    assert!(refused(&c.step(0, change(vec![NodeId(2)], vec![])), "transfer leadership first"), "replacing the voter");
-    assert_eq!(c.step(0, change(vec![NodeId(1)], vec![])), Ok(()), "no change");
+    assert!(refused(&c.step(0, change(vec![nid(1), nid(2)], vec![])), "voters = 1"), "a second voter");
+    assert!(refused(&c.step(0, change(vec![nid(1)], vec![nid(2)])), "no learners"), "a learner");
+    assert!(refused(&c.step(0, change(vec![nid(2)], vec![])), "transfer leadership first"), "replacing the voter");
+    assert_eq!(c.step(0, change(vec![nid(1)], vec![])), Ok(()), "no change");
     assert!(serves(&c.w, 0, G1));
 }
 
@@ -335,13 +338,18 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
 /// Two 1-voter engines, node 1 in DC 1 and node 2 in DC 2, each DC's
 /// group serving every vshard of its DC (`keys`' vshards active in both)
 /// and node 1 knowing DC 2 only by its discovery entry, `doors`.
+/// Node `n` of DC 2.
+fn far(n: u64) -> NodeId {
+    NodeId::in_dc(DcId(2), n).unwrap()
+}
+
 fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupId) {
     let (dc1, dc2) = (DcId(1), DcId(2));
-    let in_dc2 = |cfg: EngineConfig| if cfg.node == NodeId(2) { EngineConfig { dc: dc2, ..cfg } } else { cfg };
+    let in_dc2 = |cfg: EngineConfig| if cfg.node == nid(2) { EngineConfig { node: far(2), dc: dc2, ..cfg } } else { cfg };
     let mut c = Lone::new(2, in_dc2);
     let (ga, gb) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
     assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
-    assert_eq!(c.step(1, create(gb, &[2], &[])), Ok(()));
+    assert_eq!(c.step(1, Admin::CreateGroup { group: gb, voters: vec![far(2)], learners: vec![] }), Ok(()));
     c.wait_serving(0, ga, 5_000);
     c.wait_serving(1, gb, 5_000);
     c.epoch = MapEpoch(2);
@@ -354,6 +362,8 @@ fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupI
         assert_eq!(c.step(0, Admin::Activate { group: ga, unit: vshard, epoch: 2 }), Ok(()));
         assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
     }
+    // A door named with no address is node 2, at its address.
+    let doors = doors.into_iter().map(|(n, a)| (n, if a.is_empty() { c.w.addrs[1].clone() } else { a })).collect();
     let door = ToEngine::Dc { dc: dc2, doors };
     c.w.control(c.helpers[0], &door);
     (c, ga, gb)
@@ -370,7 +380,7 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
     let k = key(42);
     // A dead door first (it is asked, gets no answer, and the next one is
     // used), then node 2.
-    let (mut c, ga, gb) = two_dcs(&[k], vec![(NodeId(9), "dead:9".into()), (NodeId(2), String::new())]);
+    let (mut c, ga, gb) = two_dcs(&[k], vec![(far(9), "dead:9".into()), (far(2), String::new())]);
     let unit = MoveUnit::Key(k);
     for n in 1..=3 {
         let r = c.ask(1, n, send(k, n));
@@ -390,7 +400,7 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
     assert!(held(&mut c.w).is_some_and(|h| !h.is_empty()), "the import holds the key until its old group answers");
     let let_go = c.run_until(5_000, |w, _| held(w).is_some_and(|h| h.is_empty()));
     assert!(let_go, "still held: {:?}\n{}", held(&mut c.w), c.w.describe());
-    assert_eq!(c.w.nodes[0].routing.learned.leader(gb), Some(NodeId(2)), "the answer names the old group's leader");
+    assert_eq!(c.w.nodes[0].routing.learned.leader(gb), Some(far(2)), "the answer names the old group's leader");
     assert_eq!(history_len(&c.ask(0, 4, history(k))), 3, "every write moved: {}", c.w.describe());
 }
 
@@ -401,7 +411,7 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
 #[test]
 fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     let (a, b) = (key(42), key(43));
-    let (mut c, _, gb) = two_dcs(&[a, b], vec![(NodeId(2), String::new())]);
+    let (mut c, _, gb) = two_dcs(&[a, b], vec![(far(2), String::new())]);
     assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
     assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
     let balance = |c: &mut Lone, id| match c.ask(1, id, history(b)) {
@@ -520,8 +530,8 @@ fn three_voter_engines_refuse_other_group_sizes() {
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "a refused restore made nothing");
 
     let (mut w, helpers, l) = crate::testkit::serving_cluster::<plinth_kvtest::Kv>();
-    let me = NodeId(l as u64 + 1);
-    let other = NodeId(((l + 1) % 3) as u64 + 1);
+    let me = nid(l as u64 + 1);
+    let other = nid(((l + 1) % 3) as u64 + 1);
     let mut change = |voters: Vec<NodeId>| {
         let admin = Admin::ChangeMembers { group: crate::testkit::GROUP, voters, learners: vec![] };
         w.control(helpers[l], &ToEngine::Admin(admin.clone()));
@@ -779,10 +789,10 @@ fn deliver(c: &mut Lone, at: usize, seq: u64) {
     use plinth_core::{StreamKey, StreamSeq};
     type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
     let p = c.w.connect_test(at, Listener::Peer);
-    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(9), addr: String::new() }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: nid(9), addr: String::new() }));
     let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(9), dst_dc: DcId(1), dst_group: G1 };
     let entry = StreamEntry { seq: StreamSeq(seq), key: key(42), item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
-    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new() }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() }));
     c.w.run_until(300, |_| false);
 }
 
@@ -821,7 +831,7 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
     let before = c.status(0, G1).applied;
     // The source group's voters are known: a 1-voter engine opens no
     // stream from a group it does not know.
-    c.w.control(c.helpers[0], &ToEngine::Members { dc: DcId(1), group: GroupId(9), voters: vec![NodeId(9)] });
+    c.w.control(c.helpers[0], &ToEngine::Members { dc: DcId(1), group: GroupId(9), voters: vec![nid(9)] });
     deliver(&mut c, 0, 1);
     assert!(c.status(0, G1).applied > before, "a delivery applies while not fenced");
     silent(&mut c);
@@ -901,7 +911,7 @@ fn balance(c: &mut Lone, at: usize, id: u64, k: Key) -> u64 {
 /// Every helper tells its engine `group`'s voters.
 fn members(c: &mut Lone, group: GroupId, voters: &[u64]) {
     for h in c.helpers.clone() {
-        c.w.control(h, &ToEngine::Members { dc: DcId(1), group, voters: voters.iter().map(|n| NodeId(*n)).collect() });
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group, voters: voters.iter().map(|n| nid(*n)).collect() });
     }
 }
 
@@ -1022,7 +1032,7 @@ fn handed_over(o: Ho) -> (Lone, Key, Key, u64, u64) {
         }
         c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G1, voters: vec![] });
         assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()), "done at once without the group");
-        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![NodeId(3)] });
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![nid(3)] });
     };
     for i in told {
         tell(&mut c, *i);
@@ -1041,7 +1051,7 @@ fn handed_over(o: Ho) -> (Lone, Key, Key, u64, u64) {
         for i in [1, 2] {
             // A new helper tells the restore first, as `link` does.
             c.restart(i, o.config(config(i as u64 + 1)));
-            for (g, v) in [(G2, vec![NodeId(2)]), (G3, vec![NodeId(3)]), (G1, vec![])] {
+            for (g, v) in [(G2, vec![nid(2)]), (G3, vec![nid(3)]), (G1, vec![])] {
                 c.w.control(c.helpers[i], &ToEngine::Members { dc: DcId(1), group: g, voters: v });
             }
             assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
@@ -1092,20 +1102,20 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     let (mut c, a, b, _, _) = handed_over(Ho { lag: false, restart: false, spill: false, periodic: false });
     let before = balance(&mut c, 1, 70, b);
     let p = c.w.connect_test(1, Listener::Peer);
-    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId(1), addr: String::new() }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: nid(1), addr: String::new() }));
     let old = StreamKey { src_dc: DcId(1), src_group: G1, dst_dc: DcId(1), dst_group: G2 };
     let item = plinth_kvtest::KvItem::Credit { from: plinth_core::KeyAt { key: a, dc: DcId(1) }, amount: 1 };
     let entries = (1..=20).map(|seq| StreamEntry { seq: StreamSeq(seq), key: b, item: item.clone(), unblocks: false }).collect();
-    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream: old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries, skipped: Vec::new() }));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream: old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries, skipped: Vec::new(), restores: Vec::new() }));
     c.run_until(2_000, |_, _| false);
     assert_eq!(balance(&mut c, 1, 71, b), before, "nothing of the old group applied");
     assert!(!c.w.nodes[1].leader_state(G2).expect("leads").has_inbound(old), "no stream from the old group");
     // Addressed to the old group, on the restored group's engine: it has
     // no such group (the answer, `NotHere`, goes to the sender's node).
     let q = c.w.connect_test(2, Listener::Peer);
-    c.w.send_test(q, &to_bytes(&PeerMsg::Hello { node: NodeId(2), addr: String::new() }));
+    c.w.send_test(q, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
     let to_old = StreamKey { src_dc: DcId(1), src_group: G2, dst_dc: DcId(1), dst_group: G1 };
-    c.w.send_test(q, &to_bytes(&PeerMsg::Deliveries { stream: to_old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries: vec![], skipped: Vec::new() }));
+    c.w.send_test(q, &to_bytes(&PeerMsg::Deliveries { stream: to_old, acked: StreamSeq(19), epoch: 99, bases: Vec::new(), entries: vec![], skipped: Vec::new(), restores: Vec::new() }));
     c.run_until(500, |_, _| false);
     let g3 = c.w.nodes[2].leader_state(G3).expect("leads");
     assert!(c.w.nodes[2].groups.get(&G1).is_none() && !g3.names_group(G1));
@@ -1211,7 +1221,7 @@ fn lost_window_sender(lost: bool, again: bool) -> (u64, u64) {
         let h = c.helpers[i];
         c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G1, voters: vec![] });
         assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
-        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![NodeId(3)] });
+        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![nid(3)] });
     }
     assert_eq!(c.step(2, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
     serve_restored(&mut c, 2, &[a]);

@@ -157,7 +157,7 @@ fn inputs_of_one_turn_make_one_ready() {
 fn periodic_sync_is_one_syncfs_per_engine_and_skips_idle_logs() {
     let w = World::with_config(3, |c| EngineConfig { sync_on_commit: false, ..c });
     let (mut w, helpers) = created_cluster_on(w);
-    let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+    let voters = vec![nid(1), nid(2), nid(3)];
     for h in &helpers {
         w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: GroupId(2), voters: voters.clone(), learners: vec![] }));
     }
@@ -231,15 +231,15 @@ fn transfer_leader_moves_to_a_caught_up_voter_only() {
         assert!(found, "transfer not answered");
         r
     };
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(9) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(9) }));
     assert!(matches!(result(&mut w, helpers[l]), Some(Err(_))));
-    w.control(helpers[f], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[f], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     assert_eq!(result(&mut w, helpers[f]), Some(Err(AdminError::Refused("not leader".into()))));
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     assert_eq!(result(&mut w, helpers[l]), Some(Ok(())));
     assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "leadership did not move: {}", w.describe());
     // The helper's retry reaches the new leader: already done.
-    w.control(helpers[f], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[f], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     assert_eq!(result(&mut w, helpers[f]), Some(Ok(())));
 }
 
@@ -249,8 +249,8 @@ fn transfer_leader_moves_to_a_caught_up_voter_only() {
 #[test]
 fn a_member_change_must_keep_the_leader_a_voter() {
     let (mut w, helpers, l) = serving_cluster();
-    let others: Vec<NodeId> = (0..3).filter(|i| *i != l).map(|i| NodeId(i as u64 + 1)).collect();
-    let me = NodeId(l as u64 + 1);
+    let others: Vec<NodeId> = (0..3).filter(|i| *i != l).map(|i| nid(i as u64 + 1)).collect();
+    let me = nid(l as u64 + 1);
     let change = |voters: Vec<NodeId>, learners: Vec<NodeId>| Admin::ChangeMembers { group: GROUP, voters, learners };
     let answer = |w: &mut World, admin: Admin| {
         w.control(helpers[l], &ToEngine::Admin(admin));
@@ -281,7 +281,7 @@ fn a_voter_added_back_after_a_trim_catches_up_from_the_marker() {
     let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
     let (mut w, helpers, l) = serving_cluster_with(tune);
     let (a, b) = ((l + 1) % 3, (l + 2) % 3);
-    let id = |i: usize| NodeId(i as u64 + 1);
+    let id = |i: usize| nid(i as u64 + 1);
     let status = |w: &World, i: usize| w.nodes[i].groups.get(&GROUP).map(|g| g.status()).expect("group on every node");
     let change = |w: &mut World, voters: Vec<NodeId>| {
         w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: vec![] }));
@@ -515,7 +515,7 @@ fn a_live_move_under_load_pauses_under_a_second_and_loses_nothing() {
     let (mut w, helpers, l, client, key) = leased_cluster();
     let (g2, unit) = (GroupId(2), MoveUnit::VShard(key.vshard()));
     for h in &helpers {
-        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g2, voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] }));
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g2, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
     }
     let mut s3 = BTreeMap::new();
     let mut load = Load { client, key, sent: 0, due: None, replied: 0, acked: Vec::new() };
@@ -663,7 +663,7 @@ fn a_leader_that_started_a_transfer_serves_no_lease_read() {
     // Cut off, so neither the transfer nor a ReadIndex round can end.
     w.cut = Some(l);
     let f = (l + 1) % 3;
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     let mut started = None;
     assert!(w.run_until(1_000, |w| {
         started = admin_results(w, helpers[l]).into_iter().find(|(a, _)| matches!(a, Admin::TransferLeader { .. })).map(|(_, r)| r).or(started.take());
@@ -734,10 +734,10 @@ fn same_seed_same_run() {
         for (i, h) in helpers.iter().enumerate() {
             for (j, addr) in w.addrs.clone().into_iter().enumerate() {
                 if i != j {
-                    w.control(*h, &ToEngine::PeerAddr { node: NodeId(j as u64 + 1), addr });
+                    w.control(*h, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
                 }
             }
-            let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+            let voters = vec![nid(1), nid(2), nid(3)];
             w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: GROUP, voters, learners: vec![] }));
         }
         assert!(w.run_until(20_000, |w| w.leader().is_some()));
@@ -788,9 +788,9 @@ fn a_failed_snapshot_write_is_retried_and_the_chain_keeps_every_message() {
     assert!(w.run_until(70_000, |w| snaps(w) > 0), "no retry: {}", w.describe());
     // Leadership away and back: the leader here restores from the chain.
     let f = (l + 1) % 3;
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "no move to {}: {}", f, w.describe());
-    w.control(helpers[f], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(l as u64 + 1) }));
+    w.control(helpers[f], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(l as u64 + 1) }));
     assert!(w.run_until(10_000, |w| w.leader() == Some(l) && w.serving(l)), "no move back: {}", w.describe());
     let read = history(key);
     assert_eq!(history_len(&ask(&mut w, client, 3, read)), 2);
@@ -1075,7 +1075,7 @@ fn a_new_leaders_first_snapshot_is_whole_so_the_stored_chain_restores_every_key(
         !announced.is_empty()
     }), "no snapshot announced: {}", w.describe());
     let transfer = |w: &mut World, from: usize, to: usize| {
-        w.control(helpers[from], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(to as u64 + 1) }));
+        w.control(helpers[from], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(to as u64 + 1) }));
         assert!(w.run_until(10_000, |w| w.leader() == Some(to) && w.serving(to)), "no move to {}: {}", to, w.describe());
     };
     transfer(&mut w, l, f);
@@ -1107,7 +1107,7 @@ fn a_new_leaders_first_snapshot_is_whole_so_the_stored_chain_restores_every_key(
         before.push(r);
     }
     // The voter's log starts after the trim: it loads from the stored chain.
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     assert!(w.run_until(20_000, |w| {
         serve(w, f, helpers[f], false, &stored, l);
         w.leader() == Some(f) && w.serving(f)
@@ -1141,7 +1141,7 @@ fn a_subscription_on_a_member_without_a_leader_side_ends_on_its_next_soft_state(
     assert!(w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.leads().is_err()));
     w.nodes[f].subs.subscribe(conn, &[GROUP], false, |_| Ok(())).expect("subscribed");
     // The leadership moves to the third node: f's soft state changes.
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(t as u64 + 1) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(t as u64 + 1) }));
     let mut ended = Vec::new();
     assert!(w.run_until(10_000, |w| {
         ended.extend(ended_in(&frames_of(w, client)));
@@ -1205,7 +1205,7 @@ fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
     let l = w.leader().unwrap_or(0);
     // The group's members, as the helper sends them: the outbox sends a
     // stream's frames to a member of the destination group.
-    let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+    let voters = vec![nid(1), nid(2), nid(3)];
     for h in &helpers {
         w.control(*h, &ToEngine::Members { dc: DcId(1), group: GROUP, voters: voters.clone() });
     }
@@ -1235,7 +1235,7 @@ fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
     // Move the leadership at once: credits of the first transfers may
     // still be queued or proposed.
     let f = (l + 1) % 3;
-    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: NodeId(f as u64 + 1) }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
     assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "leadership did not move: {}", w.describe());
     send_all(&mut w, f, 30..=49);
     let reader = w.connect_test(f, Listener::Client);
@@ -1266,7 +1266,7 @@ fn an_upload_wanted_in_another_dc_is_sent_again_until_verified_there() {
     let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
     let (mut w, helpers, l) = serving_cluster_with(tune);
     let (a, b) = ((l + 1) % 3, (l + 2) % 3);
-    let id = |i: usize| NodeId(i as u64 + 1);
+    let id = |i: usize| nid(i as u64 + 1);
     w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(a)], learners: vec![id(b)] }));
     let mut changed = None;
     assert!(w.run_until(5_000, |w| {

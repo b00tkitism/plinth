@@ -55,8 +55,10 @@ fn default_warm_window_ms() -> u64 {
 impl HelperConfig {
     /// Parse a TOML file's contents.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
+        let mut cfg: Self = toml::from_str(text).map_err(|e| format!("helper config: {e}"))?;
         cfg.dc.check().map_err(|e| format!("helper config: {e}"))?;
+        // The file names the node's number inside its DC (as the engine's).
+        cfg.node = NodeId::in_dc(cfg.dc, cfg.node.0).ok_or_else(|| format!("helper config: node = {}: the node's number inside its DC, 1 to 2^48 - 1", cfg.node.0))?;
         let r = cfg.planner.restore_after_ms;
         if r != 0 && r < RESTORE_AFTER_MIN_MS {
             return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
@@ -343,7 +345,7 @@ mod tests {
     #[test]
     fn minimal_helper_config_gets_defaults() {
         let c = HelperConfig::parse(HELPER).unwrap();
-        assert_eq!(c.node, NodeId(3));
+        assert_eq!(c.node, NodeId::in_dc(DcId(1), 3).unwrap());
         assert!(c.discovery.is_none());
         assert!(c.backup_s3.is_none());
         assert_eq!(c.upload, UploadConfig::default());
@@ -408,10 +410,18 @@ mod tests {
     /// DC id 0 names no DC and is refused; every other u16 is a DC.
     #[test]
     fn dc_id_zero_is_refused() {
-        let e = HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", "node = 3\n        dc = 0")).unwrap_err();
+        let node_dc = |node: u64, dc: u64| HELPER.replace("node = 3\n        dc = 1", &format!("node = {node}\n        dc = {dc}"));
+        let e = HelperConfig::parse(&node_dc(3, 0)).unwrap_err();
         assert!(e.contains("DC id 0 is out of range"), "{e}");
-        for dc in ["256", "65535"] {
-            assert!(HelperConfig::parse(&HELPER.replace("node = 3\n        dc = 1", &format!("node = 3\n        dc = {dc}"))).is_ok(), "dc = {dc}");
+        for dc in [256u64, 65535] {
+            let c = HelperConfig::parse(&node_dc(3, dc)).unwrap();
+            assert_eq!(c.node, NodeId(dc << 48 | 3), "node 3 of DC {dc}, its id in DC {dc}'s range");
+        }
+        // The file names the node's number inside its DC: 0 and numbers
+        // past 2^48 - 1 are refused.
+        for node in [0, 1 << 48] {
+            let e = HelperConfig::parse(&node_dc(node, 1)).unwrap_err();
+            assert!(e.contains("the node's number inside its DC"), "{e}");
         }
         let admin = |dc: u32, id: u32| AdminConfig::parse(&format!("dc = {dc}\n[[dcs]]\nid = {id}\netcd = []\n[dcs.s3]\ndc = {id}\nendpoint = \"e\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n"));
         assert!(admin(1, 1).is_ok() && admin(1, 65_535).is_ok());

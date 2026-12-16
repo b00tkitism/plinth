@@ -1854,10 +1854,10 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         match msg {
-            PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped } => {
+            PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped, .. } => {
                 self.on_deliveries(from, stream, (acked, epoch, &bases), (entries, skipped), raw, env, sink)
             }
-            PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners } => {
+            PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners, .. } => {
                 // A destination of another DC: it leads the group, and names
                 // the groups serving its bounced vshards now, learned before
                 // the bounce is requeued.
@@ -1873,7 +1873,10 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 self.pump(env, sink);
             }
-            PeerMsg::NotHere { stream } => {
+            // A `Restored`'s restores were noted by the node
+            // (`Node::learn_restores`): `check_restores` retargets the
+            // stream; until then it is refused as by `NotHere`.
+            PeerMsg::NotHere { stream } | PeerMsg::Restored { stream, .. } => {
                 self.outbox.on_not_here(stream, sink.now);
                 // Only a refusal by the member we target moves the target,
                 // once (see `Routing::rotate_from`).
@@ -1941,7 +1944,8 @@ impl<E: NodeEngine> Leader<E> {
                 owners.extend(routing.owner_entry(v).filter(|o| o.group != stream.dst_group));
             }
         }
-        PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners }
+        let restores = if owners.is_empty() { Vec::new() } else { routing.restores_into(&owners.iter().map(|o| o.group).collect::<Vec<_>>()) };
+        PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners, restores }
     }
 
     /// Propose a `StreamEpoch::Retarget` for every group newly known as
@@ -1994,12 +1998,16 @@ impl<E: NodeEngine> Leader<E> {
     /// knows under the group it was restored from (its `Retarget` has not
     /// applied: the frame would open the stream at 0 and apply again what
     /// the old stream applied). The source sends again after its timeout.
-    /// 1-voter engines only (no other group is restored).
+    /// Only 1-voter groups are restored.
+    ///
+    /// Restores of another DC (`Routing::learn_restores`) reach engines of
+    /// any voter count, so those are checked whenever one is known.
     fn delivery_waits(&self, stream: StreamKey, env: &Env<'_, E>) -> bool {
-        if env.cfg.voters != Voters::ONE {
+        let routing = &env.routing;
+        let lone = env.cfg.voters == Voters::ONE;
+        if !lone && !routing.any_restored() {
             return false;
         }
-        let routing = &env.routing;
         let src = stream.src_group;
         if routing.is_restored(src) {
             return true;
@@ -2009,7 +2017,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         // A source of another DC has no members here: only this DC's are
         // checked for a route.
-        let unknown = stream.src_dc == routing.my_dc() && routing.target(src).is_none();
+        let unknown = lone && stream.src_dc == routing.my_dc() && routing.target(src).is_none();
         unknown || routing.restored_into(src).any(|g| self.state.names_group(g))
     }
 
@@ -2135,7 +2143,10 @@ impl<E: NodeEngine> Leader<E> {
             let skipped = self.outbox.merge(&mut entries);
             self.stats.skipped += skipped.len() as u64;
             let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
-            let frame = PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped };
+            // To another DC a restored group names what it replaces
+            // (none of this DC's groups restored: no allocation).
+            let restores = if stream.dst_dc == env.routing.my_dc() { Vec::new() } else { env.routing.restores_into(&[self.group]) };
+            let frame = PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped, restores };
             sink.peer.push((to, through_door(via_door, frame, env)));
         }
     }

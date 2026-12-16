@@ -13,8 +13,9 @@
 //! - `<root>moves/<unit>` -> move intent (see [`MoveIntent`])
 //! - `<root>planner` -> the placement planner's lock
 //!
-//! Node ids are unique across DCs and group ids hold their DC
-//! (`GroupId::in_dc`); vshard ids repeat in every DC.
+//! Node ids and group ids hold their DC (`NodeId::in_dc`,
+//! `GroupId::in_dc`), so no two DCs share one; vshard ids repeat in every
+//! DC.
 
 use plinth_core::cmd::ObjectRef;
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};

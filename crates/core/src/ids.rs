@@ -12,7 +12,8 @@ macro_rules! id_type {
 
 id_type!(
     /// One engine process. Also its Raft id in every group it belongs to.
-    /// Unique across all DCs.
+    /// Holds its DC like a group id (`NodeId::in_dc`), so it is unique
+    /// across all DCs by construction.
     NodeId, u64
 );
 id_type!(
@@ -75,6 +76,31 @@ impl GroupId {
     /// The group's number inside its DC.
     pub fn number(self) -> u64 {
         self.0 & Self::IN_DC_MAX
+    }
+
+    /// Whether this id is in `dc`'s range.
+    pub fn is_in(self, dc: DcId) -> bool {
+        self.dc() == Some(dc)
+    }
+}
+
+/// Node ids carry their DC as group ids do: the top 16 bits are the DC id,
+/// the low [`GroupId::DC_SHIFT`] bits the node's number inside its DC, from
+/// 1. Two DCs never share a node id, whatever numbers they give out.
+impl NodeId {
+    /// Node number `n` (from 1) of `dc`; `None` if `dc` or `n` is out of range.
+    pub fn in_dc(dc: DcId, n: u64) -> Option<Self> {
+        GroupId::in_dc(dc, n).map(|g| Self(g.0))
+    }
+
+    /// The DC whose range holds this id; `None` for an id in no DC's range.
+    pub fn dc(self) -> Option<DcId> {
+        GroupId(self.0).dc()
+    }
+
+    /// The node's number inside its DC.
+    pub fn number(self) -> u64 {
+        self.0 & GroupId::IN_DC_MAX
     }
 
     /// Whether this id is in `dc`'s range.
@@ -195,6 +221,19 @@ mod tests {
         }
         assert!(DcId(0).check().unwrap_err().contains("1 to 65535"));
         assert!(DcId(256).check().is_ok() && DcId(u16::MAX).check().is_ok());
+    }
+
+    #[test]
+    fn node_ids_carry_their_dc() {
+        let (a, b) = (NodeId::in_dc(DcId(1), 7).unwrap(), NodeId::in_dc(DcId(2), 7).unwrap());
+        assert_ne!(a, b, "the same number in two DCs is two nodes");
+        assert_eq!((a.dc(), a.number(), b.dc(), b.number()), (Some(DcId(1)), 7, Some(DcId(2)), 7));
+        assert!(a.is_in(DcId(1)) && !a.is_in(DcId(2)));
+        assert_eq!(a.0, GroupId::in_dc(DcId(1), 7).unwrap().0, "one layout with group ids");
+        for bad in [(DcId(0), 1), (DcId(1), 0), (DcId(1), 1 << 48)] {
+            assert_eq!(NodeId::in_dc(bad.0, bad.1), None, "{bad:?}");
+        }
+        assert_eq!((NodeId(3).dc(), NodeId(0).dc()), (None, None), "a bare number is in no DC");
     }
 
     #[test]

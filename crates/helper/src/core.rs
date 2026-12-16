@@ -942,19 +942,19 @@ mod tests {
         let mut c = core();
         let obj = Uploaded::Warm { index: LogIndex(9) };
         let a = c.handle(CoreEvent::Engine(FromEngine::Upload {
-            group: GroupId(2),
+            group: GroupId(281474976710658),
             object: obj.clone(),
-            path: "warm/2/00000000000000000009.seg".into(),
+            path: "warm/281474976710658/00000000000000000009.seg".into(),
             len: 5,
             crc: 6,
         }));
         assert_eq!(a.len(), 2);
         let Action::Upload(job) = &a[1] else { panic!("{a:?}") };
-        assert_eq!(job.key, "1/2/warm/00000000000000000009");
+        assert_eq!(job.key, "1/281474976710658/warm/00000000000000000009");
         assert_eq!(job.store, 1);
         assert_eq!(c.uploads_in_flight(), 2);
         let done = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((5, 6)) });
-        assert_eq!(done, vec![Action::ToEngine(ToEngine::Verified { group: GroupId(2), object: obj, dc: DcId(2) })]);
+        assert_eq!(done, vec![Action::ToEngine(ToEngine::Verified { group: GroupId(281474976710658), object: obj, dc: DcId(2) })]);
         // Per-store slots: the other store's job is the one that fails.
         let Action::Upload(home) = &a[0] else { panic!("{a:?}") };
         assert_eq!(home.store, 0);
@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn merged_base_is_uploaded_and_cleaned_after_all_stores() {
         let mut c = core();
-        let a = c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Ok(Some(LogIndex(20))) });
+        let a = c.handle(CoreEvent::MergeDone { group: GroupId(281474976710659), result: Ok(Some(LogIndex(20))) });
         assert_eq!(a.len(), 3, "the new file's notice and two uploads");
         let jobs: Vec<UploadJob> = a
             .into_iter()
@@ -1075,14 +1075,14 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(jobs[0].key, "1/3/base/00000000000000000020");
-        assert_eq!(jobs[0].path, "snap/3/00000000000000000020.base");
+        assert_eq!(jobs[0].key, "1/281474976710659/base/00000000000000000020");
+        assert_eq!(jobs[0].path, "snap/281474976710659/00000000000000000020.base");
         assert!(c.handle(CoreEvent::UploadDone { job: jobs[0].clone(), result: Ok((1, 1)) }).is_empty());
         assert_eq!(
             c.handle(CoreEvent::UploadDone { job: jobs[1].clone(), result: Ok((1, 1)) }),
-            vec![Action::Cleanup { group: GroupId(3), base: LogIndex(20) }]
+            vec![Action::Cleanup { group: GroupId(281474976710659), base: LogIndex(20) }]
         );
-        let e = c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Err("bad".into()) });
+        let e = c.handle(CoreEvent::MergeDone { group: GroupId(281474976710659), result: Err("bad".into()) });
         assert!(matches!(e.as_slice(), [Action::Log(_)]));
     }
 
@@ -1312,17 +1312,17 @@ mod tests {
     fn a_verified_side_part_prunes_the_old_ones_of_its_store() {
         let mut c = core();
         let obj = Uploaded::Side { index: LogIndex(9), time: plinth_core::LogTime(77) };
-        let path = "snap/2/00000000000000000009.sec".to_string();
-        let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(2), object: obj.clone(), path, len: 5, crc: 6 }));
+        let path = "snap/281474976710658/00000000000000000009.sec".to_string();
+        let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(281474976710658), object: obj.clone(), path, len: 5, crc: 6 }));
         let Action::Upload(job) = &a[1] else { panic!("{a:?}") };
-        assert_eq!(job.key, "1/2/sec/00000000000000000009-00000000000000000077");
+        assert_eq!(job.key, "1/281474976710658/sec/00000000000000000009-00000000000000000077");
         assert_eq!(crate::jobs::put_rule(&job.what), crate::jobs::PutRule::CreateOnly);
         let done = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((5, 6)) });
         assert_eq!(
             done,
             vec![
-                Action::ToEngine(ToEngine::Verified { group: GroupId(2), object: obj, dc: DcId(2) }),
-                Action::PruneSides { group: GroupId(2), store: 1, index: LogIndex(9), time: plinth_core::LogTime(77) },
+                Action::ToEngine(ToEngine::Verified { group: GroupId(281474976710658), object: obj, dc: DcId(2) }),
+                Action::PruneSides { group: GroupId(281474976710658), store: 1, index: LogIndex(9), time: plinth_core::LogTime(77) },
             ]
         );
         // A failed upload prunes nothing.

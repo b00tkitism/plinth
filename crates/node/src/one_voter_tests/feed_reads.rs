@@ -628,7 +628,7 @@ fn a_feed_read_in_flight_when_the_leadership_moves_is_redirected_to_the_new_lead
         got.is_some()
     });
     assert!(answered, "never redirected: {}", w.describe());
-    let hint = Some(NodeId(n as u64 + 1));
+    let hint = Some(nid(n as u64 + 1));
     assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, hint)], rewound: vec![] }));
 }
 

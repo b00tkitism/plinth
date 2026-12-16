@@ -258,6 +258,10 @@ mod tests {
     use super::*;
     use plinth_core::{Key, VShardId};
 
+    /// Groups 7 and 2 of DC 1: keys and paths name the whole id.
+    const G7: GroupId = GroupId(1 << GroupId::DC_SHIFT | 7);
+    const G2: GroupId = GroupId(1 << GroupId::DC_SHIFT | 2);
+
     #[tokio::test]
     async fn closed_segments_need_a_valid_trailer_and_crc() {
         let dir = std::env::temp_dir().join(format!("plinth-files-seg-{}", std::process::id()));
@@ -292,13 +296,13 @@ mod tests {
 
     #[test]
     fn object_keys_round_trip() {
-        let k = object_key(GroupId(7), Kind::Warm, LogIndex(42));
-        assert_eq!(k, "1/7/warm/00000000000000000042");
-        let p = object_prefix(GroupId(7), Kind::Warm);
+        let k = object_key(G7, Kind::Warm, LogIndex(42));
+        assert_eq!(k, "1/281474976710663/warm/00000000000000000042");
+        let p = object_prefix(G7, Kind::Warm);
         assert_eq!(parse_object_key(&p, &k), Some(LogIndex(42)));
-        assert_eq!(parse_object_key(&p, "1/7/warm/42"), None);
-        assert_eq!(parse_object_key(&p, "1/7/warm/0000000000000000004x"), None);
-        assert_eq!(parse_object_key(&p, "1/8/warm/00000000000000000042"), None);
+        assert_eq!(parse_object_key(&p, "1/281474976710663/warm/42"), None);
+        assert_eq!(parse_object_key(&p, "1/281474976710663/warm/0000000000000000004x"), None);
+        assert_eq!(parse_object_key(&p, "1/281474976710664/warm/00000000000000000042"), None);
     }
 
     #[test]
@@ -309,20 +313,20 @@ mod tests {
 
     #[test]
     fn local_paths_and_names() {
-        assert_eq!(local_path(GroupId(2), Kind::Snap, LogIndex(5)), "snap/2/00000000000000000005.snap");
-        assert_eq!(local_path(GroupId(2), Kind::Base, LogIndex(5)), "snap/2/00000000000000000005.base");
-        assert_eq!(local_path(GroupId(2), Kind::Warm, LogIndex(5)), "warm/2/00000000000000000005.seg");
+        assert_eq!(local_path(G2, Kind::Snap, LogIndex(5)), "snap/281474976710658/00000000000000000005.snap");
+        assert_eq!(local_path(G2, Kind::Base, LogIndex(5)), "snap/281474976710658/00000000000000000005.base");
+        assert_eq!(local_path(G2, Kind::Warm, LogIndex(5)), "warm/281474976710658/00000000000000000005.seg");
         assert_eq!(parse_snap_name("00000000000000000005.snap"), Some((Kind::Snap, LogIndex(5))));
         assert_eq!(parse_snap_name("00000000000000000005.base"), Some((Kind::Base, LogIndex(5))));
         assert_eq!(parse_snap_name("00000000000000000005.sec"), Some((Kind::Sec, LogIndex(5))));
-        assert_eq!(local_path(GroupId(2), Kind::Sec, LogIndex(5)), "snap/2/00000000000000000005.sec");
-        let k = side_key(GroupId(7), LogIndex(5), LogTime(9));
-        assert_eq!(k, "1/7/sec/00000000000000000005-00000000000000000009");
-        assert!(k.starts_with(&side_index_prefix(GroupId(7), LogIndex(5))));
-        let p = object_prefix(GroupId(7), Kind::Sec);
+        assert_eq!(local_path(G2, Kind::Sec, LogIndex(5)), "snap/281474976710658/00000000000000000005.sec");
+        let k = side_key(G7, LogIndex(5), LogTime(9));
+        assert_eq!(k, "1/281474976710663/sec/00000000000000000005-00000000000000000009");
+        assert!(k.starts_with(&side_index_prefix(G7, LogIndex(5))));
+        let p = object_prefix(G7, Kind::Sec);
         assert_eq!(parse_side_key(&p, &k), Some((LogIndex(5), LogTime(9))));
-        assert_eq!(parse_side_key(&p, "1/7/sec/00000000000000000005"), None);
-        assert_eq!(parse_side_key(&p, "1/7/sec/0000000000000000000x-00000000000000000009"), None);
+        assert_eq!(parse_side_key(&p, "1/281474976710663/sec/00000000000000000005"), None);
+        assert_eq!(parse_side_key(&p, "1/281474976710663/sec/0000000000000000000x-00000000000000000009"), None);
         assert_eq!(parse_snap_name("5.snap"), None);
         assert_eq!(parse_snap_name("00000000000000000005.tmp"), None);
         assert_eq!(parse_snap_name("nodot"), None);

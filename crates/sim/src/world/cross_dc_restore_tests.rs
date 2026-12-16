@@ -1,0 +1,169 @@
+//! A lone voter's group G of DC 1 restored as G2 while a group D of DC 2
+//! streams with it both ways (docs/SCALE.md, "Restores"). DC 2 holds no
+//! record of DC 1's restores: it learns G -> G2 from G2's frames and from
+//! DC 1's answers, and retargets its streams before it takes or sends
+//! anything under G2's name.
+//!
+//! Scripted on the sim: two DCs of two engines, one group each.
+//! - G -> D: transfers from a key of G to a key of D while the DCs are
+//!   cut apart, so G's snapshot S still holds them unacknowledged. The cut
+//!   heals, D applies them and G records the acks after S. G2, restored
+//!   from S, sends them again: D must take them as duplicates.
+//! - D -> G: transfers from D's key to G's key while the DCs are cut
+//!   apart again; G's engine dies for good before they reach it. D must
+//!   send them to G2 on its renamed stream, not on a new one (G2's
+//!   adopted mark would take them as duplicates).
+//!
+//! No double apply and no loss: the balance is kept.
+
+use super::*;
+use crate::kv::{check_kv, KvWorld};
+use plinth_kvtest::{KvReply, KvRequest};
+use plinth_core::KeyAt;
+
+const G: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
+const D: GroupId = GroupId((2 << GroupId::DC_SHIFT) | 1);
+/// Far enough apart that the steps between S and G's death fit.
+const SNAPSHOT_MS: u64 = 8_000;
+
+struct Script {
+    w: KvWorld,
+}
+
+impl Script {
+    fn new() -> Self {
+        let cfg = SimConfig {
+            dcs: 2,
+            nodes: 2,
+            groups: 1,
+            keys: 8,
+            second_keys: 0,
+            clients: 0,
+            faults: false,
+            moves: false,
+            members: false,
+            sync_on_commit: Some(true),
+            voters: Voters::ONE,
+            tune: Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune },
+            ..SimConfig::default()
+        };
+        let mut w = crate::kv::world(cfg);
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+        }
+        w.schedule(MS, Event::AdminTick);
+        w.schedule(MS, Event::Sample);
+        Script { w }
+    }
+
+    fn until(&mut self, ms: u64, mut cond: impl FnMut(&KvWorld) -> bool) -> bool {
+        let end = self.w.now + ms * MS;
+        while self.w.now <= end {
+            if cond(&self.w) {
+                return true;
+            }
+            let Some(Reverse(s)) = self.w.queue.pop() else { return false };
+            self.w.now = s.at;
+            self.w.handle(s.event);
+        }
+        cond(&self.w)
+    }
+
+    fn run_ms(&mut self, ms: u64) {
+        self.until(ms, |_| false);
+    }
+
+    fn ask(&mut self, request: KvRequest) -> Option<KvReply> {
+        let before = self.w.history.ops.len();
+        self.w.start_op(0, request.clone(), false, crate::OP_DEADLINE);
+        assert!(self.until(30_000, |w| w.history.ops.len() > before), "{request:?}: no reply");
+        self.w.history.ops[before].reply.clone()
+    }
+
+    fn done(&mut self, request: KvRequest) {
+        let r = self.ask(request.clone());
+        assert!(matches!(r, Some(KvReply::Done { .. })), "{request:?}: {r:?}");
+    }
+
+    fn balance(&mut self, key: Key) -> u64 {
+        match self.ask(KvRequest::Get { key }) {
+            Some(KvReply::Value { balance, .. }) => balance,
+            other => panic!("get of {key:?}: {other:?}"),
+        }
+    }
+
+    /// Cut every link between the DCs until `heal`.
+    fn cut_dcs(&mut self) {
+        let pairs: Vec<(usize, usize)> = (0..2).flat_map(|a| (2..4).map(move |b| pair(a, b))).collect();
+        self.w.partition(pairs, Vec::new(), "DCs 1 and 2 cut apart".into());
+        self.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Heal(_)));
+    }
+
+    fn heal(&mut self) {
+        self.w.cuts.clear();
+        self.w.note("DCs 1 and 2 heal".into());
+    }
+}
+
+fn serves(w: &KvWorld, i: usize, g: GroupId) -> bool {
+    let leads = |m: &plinth_node::Node<plinth_kvtest::Kv>| {
+        m.leader_state(g).is_some() && m.group_status(g).is_some_and(|st| st.role == plinth_core::control::Role::Leader && !st.loading)
+    };
+    w.nodes[i].machine.as_ref().is_some_and(leads)
+}
+
+fn applied(w: &KvWorld, i: usize) -> u64 {
+    w.nodes[i].machine.as_ref().and_then(|m| m.leader_state(G)).map_or(0, |st| st.applied().0)
+}
+
+#[test]
+fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
+    let mut s = Script::new();
+    let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let new = 1 - old;
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    s.done(KvRequest::Put { key: a, value: 1, if_version: None });
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    let start = s.balance(a) + s.balance(b);
+
+    // G -> D, held at G by the cut; S covers them.
+    s.cut_dcs();
+    for _ in 0..3 {
+        s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+    }
+    let at = applied(&s.w, old);
+    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot S over the transfers");
+    let snap = s.w.newest_snapshot(G).unwrap();
+    s.heal();
+    // D applies them and G records the acks, after S.
+    let recorded = s.until(6_000, |w| applied(w, old) > snap.0 + 1);
+    assert!(recorded, "G recorded nothing after S {}: applied {}", snap.0, applied(&s.w, old));
+
+    // D -> G, held at D by a second cut; G's engine dies before they land.
+    s.cut_dcs();
+    for _ in 0..2 {
+        s.done(KvRequest::Transfer { from: b, to: KeyAt { key: a, dc: DcId(1) }, amount: 1 });
+    }
+    assert_eq!(s.w.newest_snapshot(G), Some(snap), "a newer snapshot landed: S would cover the acks");
+    s.w.crash(old, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == old));
+    let g2 = s.w.restore_group(G, new).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, new, g2)), "the restore did not end");
+    s.heal();
+    s.run_ms(15_000);
+    // G's engine comes back and drops G; late frames of G change nothing.
+    s.w.schedule_in(MS, Event::Restart { node: old });
+    s.run_ms(10_000);
+
+    let (left, right) = (s.balance(a), s.balance(b));
+    let tail = s.w.history.notes.iter().rev().take(60).rev().cloned().collect::<Vec<_>>().join("\n");
+    assert_eq!(left + right, start, "a {left} + b {right}: applied twice or lost\n{tail}");
+    assert_eq!(left, start / 2 - 3 + 2, "every transfer to G reached G2");
+    s.w.final_reads();
+    assert!(s.until(300_000, |w| w.finished), "the run did not finish");
+    let violations = check_kv(&s.w.history);
+    assert!(violations.is_empty(), "{violations:?}");
+}

@@ -2556,33 +2556,34 @@ mod tests {
     #[tokio::test]
     async fn inputs_are_read_locally_or_from_s3_once_per_job() {
         let (_d, data) = data("inputs").await;
-        put(&data, "warm/1/00000000000000000002.seg", b"..AAAA..");
+        put(&data, "warm/281474976710657/00000000000000000002.seg", b"..AAAA..");
         let s = Arc::new(MemStore::new(DcId(1)));
         // Warm segment 3 was archived: only S3 has it.
-        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), b"BBBB".to_vec());
-        let blk = FileId { group: GroupId(1), gen: LogIndex(4), crc: 1, len: 4 }.key();
+        s.insert(&object_key(GroupId(281474976710657), Kind::Warm, LogIndex(3)), b"BBBB".to_vec());
+        let blk = FileId { group: GroupId(281474976710657), gen: LogIndex(4), crc: 1, len: 4 }.key();
         s.insert(&blk, b"xxCC".to_vec());
         let stores = vec![s.clone()];
         let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
-        assert_eq!(f.read("warm/1/00000000000000000002.seg", 2, 4).await.unwrap(), b"AAAA");
-        assert_eq!(f.read("warm/1/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
+        assert_eq!(f.read("warm/281474976710657/00000000000000000002.seg", 2, 4).await.unwrap(), b"AAAA");
+        assert_eq!(f.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert_eq!(f.read(&blk, 2, 2).await.unwrap(), b"CC");
-        assert!(!Path::new(&data).join("warm/1/00000000000000000003.seg").exists(), "a download for a job is not published");
+        assert!(!Path::new(&data).join("warm/281474976710657/00000000000000000003.seg").exists(), "a download for a job is not published");
         // Downloaded once per job: the next read of it asks no store.
         *lock(&s.fail_gets) = 5;
-        assert_eq!(f.read("warm/1/00000000000000000003.seg", 1, 2).await.unwrap(), b"BB");
+        assert_eq!(f.read("warm/281474976710657/00000000000000000003.seg", 1, 2).await.unwrap(), b"BB");
         assert_eq!(f.budget, 100 - 12);
         // Past the budget or past the end of the file.
-        assert!(f.read("warm/1/00000000000000000002.seg", 0, 89).await.unwrap_err().contains("past the job's"));
-        assert!(f.read("warm/1/00000000000000000002.seg", 6, 10).await.is_err());
-        assert!(f.read("warm/1/00000000000000000003.seg", 2, 10).await.is_err(), "past the end of a downloaded copy");
+        assert!(f.read("warm/281474976710657/00000000000000000002.seg", 0, 89).await.unwrap_err().contains("past the job's"));
+        assert!(f.read("warm/281474976710657/00000000000000000002.seg", 6, 10).await.is_err());
+        assert!(f.read("warm/281474976710657/00000000000000000003.seg", 2, 10).await.is_err(), "past the end of a downloaded copy");
         // Missing everywhere, or every try failed: the last error.
         *lock(&s.fail_gets) = 0;
-        assert!(f.read("warm/1/00000000000000000009.seg", 0, 1).await.unwrap_err().contains("in no store"));
-        *lock(&s.fail_gets) = 2;
-        assert!(f.read("warm/1/00000000000000000009.seg", 0, 1).await.unwrap_err().contains("injected"));
+        assert!(f.read("warm/281474976710657/00000000000000000009.seg", 0, 1).await.unwrap_err().contains("in no store"));
+        *lock(&s.fail_gets) = 1;
+        assert!(f.read("warm/281474976710657/00000000000000000009.seg", 0, 1).await.unwrap_err().contains("injected"));
+        assert_eq!(*lock(&s.fail_gets), 0, "one store, one try");
         // Not a file a job reads, or not a safe path.
-        assert!(f.read("snap/1/x.snap", 0, 1).await.unwrap_err().contains("not a segment or block file"));
+        assert!(f.read("snap/281474976710657/x.snap", 0, 1).await.unwrap_err().contains("not a segment or block file"));
         assert!(f.read("../x", 0, 1).await.unwrap_err().contains("unsafe"));
         f.clear().await;
         assert_eq!(tmp_files(&data), 0, "copies are removed when the job ends");
@@ -2592,21 +2593,21 @@ mod tests {
         let broken = Arc::new(MemStore::new(DcId(1)));
         *lock(&broken.fail_gets) = 1;
         put(&data, "src", b"DDDD");
-        broken.put_file(&object_key(GroupId(1), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
+        broken.put_file(&object_key(GroupId(281474976710657), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
         let both = vec![broken.clone(), s.clone()];
         let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
-        assert_eq!(g.read("warm/1/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
-        assert!(g.read("warm/1/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
+        assert_eq!(g.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
+        assert!(g.read("warm/281474976710657/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
         g.clear().await;
         assert_eq!(tmp_files(&data), 0);
 
         // A failed download is an error, not "not there".
         *lock(&s.fail_gets) = 1;
-        assert!(download_verified(s.as_ref(), &data, &blk, "snap/1/x.snap", None).await.is_err());
-        assert_eq!(download_verified(s.as_ref(), &data, "nope", "snap/1/x.snap", None).await, Ok(false));
+        assert!(download_verified(s.as_ref(), &data, &blk, "snap/281474976710657/x.snap", None).await.is_err());
+        assert_eq!(download_verified(s.as_ref(), &data, "nope", "snap/281474976710657/x.snap", None).await, Ok(false));
         *lock(&s.fail_gets) = 1;
-        assert!(download_segment(s.as_ref(), &data, &blk, "warm/1/00000000000000000007.seg").await.is_err());
-        assert_eq!(download_segment(s.as_ref(), &data, "nope", "warm/1/00000000000000000007.seg").await, Ok(false));
+        assert!(download_segment(s.as_ref(), &data, &blk, "warm/281474976710657/00000000000000000007.seg").await.is_err());
+        assert_eq!(download_segment(s.as_ref(), &data, "nope", "warm/281474976710657/00000000000000000007.seg").await, Ok(false));
     }
 
     #[tokio::test]

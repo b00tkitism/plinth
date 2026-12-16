@@ -218,14 +218,17 @@ impl Learned {
     }
 
     /// Learn owners of `dc`'s vshards. An entry only moves forward: one of
-    /// an older epoch than the one held changes nothing. A changed owner
-    /// drops nothing else: the old group's leader stays until it is
-    /// evicted or refuses. Returns true if any entry changed.
+    /// the epoch held or an older one changes nothing. (A group restored
+    /// as another at the same epoch is not a new owner: the restore itself
+    /// reaches this process, `Routing::learn_restores`, and
+    /// `Routing::dest_group` follows it.) A changed owner drops nothing
+    /// else: the old group's leader stays until it is evicted or refuses.
+    /// Returns true if any entry changed.
     pub fn learn(&mut self, dc: DcId, owners: &[Owner]) -> bool {
         let mut changed = false;
         for o in owners {
             let key = (dc, o.vshard);
-            let newer = self.owners.get(&key).is_none_or(|(g, e)| o.epoch > *e || (o.epoch == *e && o.group != *g));
+            let newer = self.owners.get(&key).is_none_or(|(_, e)| o.epoch > *e);
             if newer {
                 self.owners.insert(key, (o.group, o.epoch));
                 changed = true;
@@ -362,6 +365,8 @@ mod tests {
         assert_eq!(l.owner(dc, VShardId(3)), Some(GroupId(9)));
         assert!(!l.learn(dc, &[owner(3, 8, 4)]), "older");
         assert!(!l.learn(dc, &[owner(3, 9, 5)]), "the same");
+        assert!(!l.learn(dc, &[owner(3, 7, 5)]), "another group at the same epoch");
+        assert_eq!(l.owner(dc, VShardId(3)), Some(GroupId(9)));
         assert!(l.learn(dc, &[owner(3, 8, 6)]), "a Moved bounce names the new group");
         assert_eq!(l.owner(dc, VShardId(3)), Some(GroupId(8)));
         assert_eq!(l.owner(DcId(8), VShardId(3)), None, "per DC");
