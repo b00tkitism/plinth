@@ -2390,6 +2390,26 @@ mod tests {
         assert_eq!(s.peer, want);
     }
 
+    /// A durable report names groups this node does not have: nothing
+    /// happens, the link stays up, and a syncfs with no log written since
+    /// the last one reports nothing.
+    #[test]
+    fn a_durable_report_for_groups_not_here_is_ignored() {
+        let mut s = sink();
+        let mut n = node_with_peer(&mut s);
+        let mut data = Vec::new();
+        frame_into(&to_bytes(&PeerMsg::Hello { node: NodeId(2) }), &mut data);
+        let marks = vec![DurableMark { group: GroupId(9), index: 4, term: 1 }];
+        frame_into(&to_bytes(&PeerMsg::Durable { marks }), &mut data);
+        n.received(ConnId(7), &data, &mut s);
+        assert!(!s.out.contains(&Output::Close { conn: ConnId(7) }), "the link stays up");
+        assert!(s.peer.is_empty() && n.dirty.is_empty());
+        n.syncfs_covers.push(DurableMark { group: GroupId(9), index: 4, term: 1 });
+        n.report_durable(&mut s);
+        n.report_durable_again(NodeId(2), &mut s);
+        assert!(s.peer.is_empty() && n.syncfs_covers.is_empty());
+    }
+
     #[test]
     fn frames_cut_anywhere_are_each_handled_once() {
         let (data, want) = unserved_deliveries();
