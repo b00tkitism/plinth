@@ -12,6 +12,16 @@ holds grows with the number of DCs unless it is a cache capped by
 - `GroupId` is u64: `dc << 48 | n`, with `n` from 1 to 2^48 - 1. 0 is no
   group. A group id names its DC (`GroupId::dc`), so no lookup is needed
   to find it.
+- `NodeId` is u64 in the same layout: `dc << 48 | n`, `n` from 1. A node
+  id names its DC (`NodeId::dc`), so two DCs never share one, whatever
+  numbers they give their nodes: node 3 of DC 1 and node 3 of DC 2 are two
+  nodes with two links. Raft's "none" (0) is in no DC's range.
+- Config files (engine and helper) name the node's number inside its DC,
+  `node = 3` with `dc = 2`; the process makes it the id. TOML integers
+  stop below 2^63, which every id of DC 32,768 and above passes. Discovery
+  entries list front doors by number too. A node id outside its DC's
+  range is refused wherever one comes in: the engine's config, a helper's
+  peer address, a discovery door, a peer in a DC's etcd (alarmed).
 - There is one format. Wire frames, log commands, snapshots, file names and
   S3 keys all carry the u64; nothing older is read.
 
@@ -84,7 +94,11 @@ Every node of a DC is a front door, so there is no single machine.
   sends a `Locate`; the answer fills the entry and requeues the held
   entries at once. An evicted entry costs one `Locate` again; an evicted
   leader one forwarded frame.
-- Entries only move forward: an answer with an older epoch is ignored.
+- Entries only move forward: an answer with an older epoch, or another
+  group at the epoch held, is ignored. (A group restored as another keeps
+  the map's epoch until the restore's last step: the restore reaches the
+  process by itself, see "Restores", and the owner is followed to its
+  successor.)
 - **Moved bounces.** A destination that no longer serves a vshard bounces
   its entries as today, and its `Ack` names, from its own map, the group
   that serves each bounced vshard now (`owners`). The source updates that
@@ -97,13 +111,59 @@ Every node of a DC is a front door, so there is no single machine.
 
 ## Links
 
-A process links only to the nodes of other DCs it talks to. A link closes
-after 60 s with nothing sent (its address stays; the next send opens it
-again), and the number of links to other DCs is capped by `memory_mib`
-(16 per MiB, four doors for each DC held: the oldest goes first). While
-such links are down, their queues share one cap of 8 KiB per MiB of
-`memory_mib` in all (8 MiB with 1 GB): a frame past it is dropped, the
-link still opens, and the stream sends the frame again.
+A process links only to the nodes of other DCs it talks to, and learns
+their addresses from them only: a `Hello`, a forwarded frame, a front door
+of a discovery entry. A node of this DC is never learned this way (its
+address comes from the helper), and the id says which is which.
+
+- A link closes after `Tune::learned_idle_ms` (60 s) with nothing sent;
+  its address stays and the next send opens it again. Sim worlds set it
+  to 1.5 s, so closing and opening again is exercised.
+- The number of links to other DCs is capped by `memory_mib` (16 per MiB,
+  four doors for each DC held): the oldest goes first, with its address.
+- While such links are down, their queues share one cap of 8 KiB per MiB
+  of `memory_mib` in all (8 MiB with 1 GB): a frame past it is dropped,
+  the link still opens, and the stream sends the frame again.
+- A send to a node of another DC whose address is not held (its link was
+  evicted, or it was never learned) is dropped and makes no link, so no
+  queue grows outside that cap. The stream's timeout counts it as an
+  unanswered frame: the next one goes through a front door, whose answer
+  teaches the address again.
+
+## Restores
+
+A 1-voter group G restored as G2 (docs/DESIGN.md, "Restore") is recorded
+in its own DC's etcd only, and only its own DC's helpers send
+`DropGroup { G, to: G2 }`. Other DCs learn it from the frames that need
+it, never from a record of their own, and retarget their streams with
+G (`StreamEpoch::Retarget`) before anything moves under G2's name. Nothing
+new is replicated: the retarget is the command a restore in the same DC
+uses.
+
+- **G2 as a source.** Every `Deliveries` frame G2 sends to another DC
+  names the groups it replaces (`restores`: each restore whose chain ends
+  at G2, `Routing::restores_into`; a frame of a group that replaced none
+  carries an empty list and allocates nothing). The destination's node
+  notes them before it looks at the frame (`Routing::learn_restores`, only
+  groups of the sender's DC). Its leader holds the frame while its state
+  still names G (`Leader::delivery_waits`), proposes the retarget at its
+  next step, and takes the entries once it applied: the renamed stream
+  keeps G's mark, so what G's destination applied after G's snapshot is
+  taken as a duplicate, not applied twice. Every frame carries the list,
+  not only the first, so a destination that restarted or changed leader
+  before its retarget applied learns it again.
+- **G2 as a destination.** A source of another DC still sending to G hears
+  `Restored` (a `NotHere` naming the restores) from any node of G's DC
+  that gets the frame, direct or through a front door. A front door's
+  `Located` and a destination's `Ack.owners` name the restores of the
+  groups they name too, so a source never learns G2 as an owner before it
+  learned that G2 replaced G (it would open a new stream that G2's adopted
+  mark swallows). The source retargets its stream to G (entries made for G
+  or G2 are held until then) and sends the same sequences to G2.
+- A chain of restores (G restored as G2, then G2 as G3) is passed whole:
+  every pair whose chain ends at the group named.
+- These records of other DCs' restores are held as this DC's are: one
+  entry per restore heard of. Restores are rare operator steps.
 
 ## S3 keys
 
@@ -128,9 +188,6 @@ small LRU cache.
   cache. `ForgetStreams` forgets only groups of this DC (no other DC's
   group list is known); a group of another DC that goes away needs its own
   signal to be forgotten.
-- A 1-voter group of another DC restored as another group: the source
-  learns it from the destination's front door (`Restored`) instead of
-  that DC's map.
 
 ## Memory
 
