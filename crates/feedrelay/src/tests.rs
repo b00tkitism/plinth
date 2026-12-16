@@ -835,3 +835,24 @@ fn a_window_of_s3_without_a_feed_record_is_read_on() {
     let back: Vec<FeedPos> = w.reads.iter().filter(|(l, _)| *l == Lane::Back).flat_map(|(_, p)| p.clone()).collect();
     assert!(back.iter().all(|p| p.seg > segs[0] || p.offset > closing_at), "the leader was asked inside the stretch S3 read on: {back:?}");
 }
+
+/// The stretch of a_window_of_s3_without_a_feed_record_is_read_on, asked
+/// twice from the same position: the second ask reads on from where the
+/// first found the stretch to end, one fetch, not its windows again.
+#[test]
+fn a_stretch_of_s3_without_a_feed_record_is_read_once() {
+    let wr = wide_writer(200);
+    let segs: Vec<LogIndex> = wr.segs.keys().copied().collect();
+    let mut w = World::of(&wr, segs[0].0);
+    let mut r = relay(&[(G1, None)]);
+    let fetched = |w: &World| w.fetches.iter().filter(|(_, s)| *s == segs[0]).count();
+    // Where a reader from the start goes on after the first lookup.
+    let seg_start = FeedPos { seg: segs[0], ..FeedPos::start(G1) };
+    let before = fetched(&w);
+    let first = ask_max(&mut w, &mut r, at(seg_start), 1 << 10);
+    let windows = fetched(&w) - before;
+    assert!(windows >= 2, "the stretch takes windows: {windows}");
+    let again = ask_max(&mut w, &mut r, at(seg_start), 1 << 10);
+    assert_eq!(again, first, "the same answer");
+    assert_eq!(fetched(&w) - before - windows, 1, "read on from the stretch's end");
+}
