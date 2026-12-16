@@ -527,9 +527,6 @@ pub enum CursorCmd {
     },
 }
 
-/// Map epoch alias used by move commands on vshards.
-pub type VShardEpoch = MapEpoch;
-
 #[cfg(test)]
 mod tests {
     use super::*;

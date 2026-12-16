@@ -586,7 +586,11 @@ The group setting `GroupTune::feed` (`[tune] feed`, default on, set through
 `SetGroupTune` so every replica writes the same bytes) turns the records
 off: `feed` calls are dropped and `SegmentWriter::feed_on` tells the engine
 to skip building them. A reader of a group that had the feed off for a while
-reindexes it. Feed records live in the warm segments, so they are kept as
+reindexes it. Its leader reads such a stretch once a term, and a feed
+relay once: a read that finds no feed record from a reader's position
+notes the span in a small bounded RAM map (`QuietSpans`), and later reads
+for a reader there start past it (at a closed segment's trailer, in the
+next segment). The reader's position never moves into the span. Feed records live in the warm segments, so they are kept as
 long as the segments are: on the leader's disk for `warm_window_ms`, then in
 S3 for good. There is no trim point to fall behind.
 

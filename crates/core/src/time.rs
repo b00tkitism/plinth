@@ -20,10 +20,6 @@ impl LogTime {
     pub fn plus_ms(self, ms: u64) -> Self {
         Self(self.0.saturating_add(ms))
     }
-    /// Seconds since the epoch.
-    pub fn unix_secs(self) -> u32 {
-        u32::try_from(self.0 / 1000).unwrap_or(u32::MAX)
-    }
 }
 
 /// Monotonic nanoseconds (CLOCK_MONOTONIC). Comparable across processes on
