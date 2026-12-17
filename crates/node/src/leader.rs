@@ -852,11 +852,10 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// The process's `Locate` to `dc` is free (`Node::pass_locate`): the
-    /// vshards of `dc` held here are asked for now, if any.
+    /// vshards of `dc` held here are asked for now, if any (a leader still
+    /// loading holds none).
     pub fn locate_turn(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if self.phase == Phase::Serving {
-            self.locate_in(Some(dc), env, sink);
-        }
+        self.locate_in(Some(dc), env, sink);
     }
 
     // ----- loading ------------------------------------------------------

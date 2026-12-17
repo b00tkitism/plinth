@@ -519,23 +519,15 @@ impl<E: NodeEngine> Node<E> {
     /// asks again at its next batch or tick. O(leaders here), once per
     /// answer.
     fn pass_locate(&mut self, dc: DcId, asker: GroupId, sink: &mut Sink<E>) {
-        if self.routing.learned.locating(dc) {
-            return;
-        }
         let (mut env, groups) = self.env();
-        let mut took = None;
-        'turns: for after in [true, false] {
-            for (id, g) in groups.iter_mut().filter(|(id, _)| **id != asker && (**id > asker) == after) {
-                let Some(l) = g.leader_mut() else { continue };
+        for after in [true, false] {
+            let turns = groups.iter_mut().filter(|(id, _)| **id != asker && (**id > asker) == after);
+            for l in turns.filter_map(|(_, g)| g.leader_mut()) {
                 l.locate_turn(dc, &mut env, sink);
                 if env.routing.learned.locating(dc) {
-                    took = Some(*id);
-                    break 'turns;
+                    return;
                 }
             }
-        }
-        if let Some(id) = took {
-            self.dirty.insert(id);
         }
     }
 

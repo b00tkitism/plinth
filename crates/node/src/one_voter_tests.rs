@@ -568,9 +568,17 @@ fn a_discovery_answer_is_used_when_it_arrives() {
 /// it holds entries again and asks again at its next applied batch. Leader
 /// B holds one transfer to DC 2. B must get a turn soon: each answer hands
 /// the next `Locate` to the leaders after the asker, before the asker's
-/// next batch.
+/// next batch, wrapping round: A is group 1 then group 2 (B reached
+/// after A, then before it).
 #[test]
 fn leaders_on_one_process_take_turns_at_locating() {
+    take_turns_at_locating(true);
+    take_turns_at_locating(false);
+}
+
+/// `leaders_on_one_process_take_turns_at_locating`, A being group 1 if
+/// `a_first`, else group 2.
+fn take_turns_at_locating(a_first: bool) {
     let (dc1, dc2) = (DcId(1), DcId(2));
     // A's sources (each holds INITIAL_BALANCE), B's source, and DC 2's
     // keys A and B send to.
@@ -589,9 +597,10 @@ fn leaders_on_one_process_take_turns_at_locating() {
         }
     };
     let mut c = Lone::new(2, in_dc2);
-    let (ga, gb, gc) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc1, 2).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
-    assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
-    assert_eq!(c.step(0, create(gb, &[1], &[])), Ok(()));
+    let (g1, g2, gc) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc1, 2).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
+    let (ga, gb) = if a_first { (g1, g2) } else { (g2, g1) };
+    assert_eq!(c.step(0, create(g1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(0, create(g2, &[1], &[])), Ok(()));
     assert_eq!(c.step(1, Admin::CreateGroup { group: gc, voters: vec![far(2)], learners: vec![] }), Ok(()));
     for (i, g) in [(0, ga), (0, gb), (1, gc)] {
         c.wait_serving(i, g, 5_000);
@@ -656,8 +665,8 @@ fn leaders_on_one_process_take_turns_at_locating() {
     c.w.thaw();
     assert!(b_held, "B's transfer was held (no owner of y's vshard learned)");
     assert!(a_held > 0, "A holds entries again and again: it keeps asking");
-    assert_eq!(held(&mut c, gb), 0, "B still holds its transfer after {answered} answers to A");
-    assert!(answered <= 3, "B's transfer was let go after {answered} answers");
+    assert_eq!(held(&mut c, gb), 0, "A first {a_first}: B still holds its transfer after {answered} answers to A");
+    assert!(answered <= 3, "A first {a_first}: B's transfer was let go after {answered} answers");
 }
 
 /// In periodic-sync mode a lone voter whose machine rebooted may have lost
