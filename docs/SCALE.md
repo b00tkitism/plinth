@@ -81,7 +81,8 @@ Every node of a DC is a front door, so there is no single machine.
   memory (`PeerMsg::Forward`, naming the origin node and its address) to
   the leader of that group by its own members, at most
   `FORWARD_HOPS_MAX` (2) hops: a member that does not lead passes it on
-  to the leader it knows. Nothing is written to disk. Two kinds of frame
+  to the leader its own Raft names (a node outside the group, to its
+  routing target). Nothing is written to disk. Two kinds of frame
   are forwarded: `Deliveries` and `DrainQuery` (the new home of a key
   that moved in from another DC asks its old group whether every entry
   for it was delivered; until then the key's entries are held). A

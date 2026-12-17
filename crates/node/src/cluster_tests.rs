@@ -1318,3 +1318,51 @@ fn an_upload_wanted_in_another_dc_is_sent_again_until_verified_there() {
         assert_eq!(sends[i], settled[i], "segment {i:?} sent again after it was verified elsewhere");
     }
 }
+
+/// A front door that follows a group but does not lead it passes a
+/// forwarded delivery on to the leader its own Raft names, whatever its
+/// routing target is. Members sorted [itself, x, leader]: a resend timeout
+/// on the leader moves the target past it, round to the node itself, and
+/// with no local frame to that group to be refused (an ack came late,
+/// nothing is resent) the target stays there. The door used to answer
+/// every forwarded frame `NotHere` then, for as long as the leader held.
+#[test]
+fn a_front_door_that_follows_the_group_forwards_to_its_raft_leader() {
+    let g = GroupId::in_dc(DcId(1), 7).unwrap();
+    let (mut w, helpers) = created_cluster();
+    for h in &helpers {
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
+    }
+    let leads = |w: &World, i: usize| w.nodes[i].groups.get(&g).is_some_and(|x| x.status().role == Role::Leader && !x.status().loading);
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| leads(w, i))), "no leader: {}", w.describe());
+    if let Some(l) = (0..2).find(|i| leads(&w, *i)) {
+        w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: g, to: nid(3) }));
+    }
+    assert!(w.run_until(10_000, |w| leads(w, 2) && w.nodes[0].groups.get(&g).is_some_and(|x| x.leader_hint() == Some(nid(3)))), "not led on node 3: {}", w.describe());
+    w.control(helpers[0], &ToEngine::Members { dc: DcId(1), group: g, voters: vec![nid(1), nid(2), nid(3)] });
+    let _ = w.run_until(100, |_| false);
+    assert_eq!(w.nodes[0].routing.target(g), Some(nid(3)));
+    w.nodes[0].routing.rotate_from(g, nid(3));
+    assert_eq!(w.nodes[0].routing.target(g), Some(nid(1)), "the member after the leader: the node itself");
+    let origin = NodeId::in_dc(DcId(7), 70).unwrap();
+    let stream = plinth_core::StreamKey { src_dc: DcId(7), src_group: GroupId::in_dc(DcId(7), 77).unwrap(), dst_dc: DcId(1), dst_group: g };
+    let fwd = |hops| PeerMsg::Forward {
+        origin,
+        addr: "far:70".into(),
+        hops,
+        frame: Box::new(PeerMsg::Deliveries { stream, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() }),
+    };
+    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
+    w.nodes[0].peer_msg(origin, fwd(0), &mut sink);
+    assert_eq!(sink.peer, vec![(nid(3), fwd(1))], "to the leader its Raft names, not NotHere to the origin");
+    // Sent back by that leader (it lost the lead, the door did not hear
+    // yet): the Raft leader is the sender, so the routing target is used,
+    // and when that is the node itself the origin hears NotHere.
+    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
+    w.nodes[0].peer_msg(nid(3), fwd(1), &mut sink);
+    assert_eq!(sink.peer, vec![(origin, PeerMsg::NotHere { stream })]);
+    w.nodes[0].routing.rotate_from(g, nid(1));
+    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
+    w.nodes[0].peer_msg(nid(3), fwd(1), &mut sink);
+    assert_eq!(sink.peer, vec![(nid(2), fwd(2))], "the routing target, the next member");
+}

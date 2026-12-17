@@ -1407,7 +1407,8 @@ impl<E: NodeEngine> Node<E> {
     /// (`PeerMsg::Forward`, docs/SCALE.md). The group's leader here takes
     /// it as if `origin` sent it, so every answer goes to `origin` direct.
     /// Anywhere else it is passed on in memory, nothing written, to the
-    /// leader this node knows, at most `FORWARD_HOPS_MAX` times; past
+    /// leader this node knows (its own Raft's, if it is a member, else its
+    /// routing target), at most `FORWARD_HOPS_MAX` times; past
     /// that, or with no leader known, `origin` hears `NotHere` for a
     /// delivery frame and sends through a front door again (a drain
     /// question is dropped: the asker asks again).
@@ -1421,7 +1422,13 @@ impl<E: NodeEngine> Node<E> {
             self.peer_msg(origin, frame, sink);
             return;
         }
-        let next = self.routing.target(group).filter(|to| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX);
+        // A member here that does not lead knows the leader from its own
+        // Raft: that is the next hop. The routing target may be this node
+        // itself (a resend timeout moves it past the leader, round to the
+        // first member), and nothing it forwards would move it.
+        let usable = |to: &NodeId| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX;
+        let raft_leader = self.groups.get(&group).and_then(|g| g.leads().err().flatten()).filter(usable);
+        let next = raft_leader.or_else(|| self.routing.target(group).filter(usable));
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
             (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, self.not_here(*stream))),
