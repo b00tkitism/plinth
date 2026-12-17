@@ -35,6 +35,8 @@ pub(crate) struct Conn<R> {
     pub inflight: usize,
     /// Replies of this `handle` call, sent at its end (`Conns::take_replies`).
     replies: Vec<(u64, R)>,
+    /// Bytes those replies are known to need at least (`queue_reply`).
+    reply_bytes: usize,
 }
 
 /// Every open connection of the process.
@@ -73,7 +75,7 @@ impl<R> Conns<R> {
             self.slots.resize_with(i + 1, || None);
         }
         if let Some(slot) = self.slots.get_mut(i) {
-            *slot = Some((conn, Conn { kind, partial: Vec::new(), max_frame: max, inflight: 0, replies: Vec::new() }));
+            *slot = Some((conn, Conn { kind, partial: Vec::new(), max_frame: max, inflight: 0, replies: Vec::new(), reply_bytes: 0 }));
         }
     }
 
@@ -128,23 +130,26 @@ impl<R> Conns<R> {
     }
 
     /// Queue a reply for `conn` (dropped if it is closed); sent by
-    /// `take_replies`.
-    pub fn queue_reply(&mut self, conn: ConnId, id: u64, reply: R) {
+    /// `take_replies`. `room`: bytes its frame is known to need at least
+    /// (0 if not known), to size the send buffer once.
+    pub fn queue_reply(&mut self, conn: ConnId, id: u64, reply: R, room: usize) {
         let Some(c) = find_mut(&mut self.slots, conn) else { return };
         if c.replies.is_empty() {
             self.replied.push(conn);
         }
         c.replies.push((id, reply));
+        c.reply_bytes = c.reply_bytes.saturating_add(room);
     }
 
     /// Hand the queued replies of each connection that is still open to
-    /// `send`, in the order the connections got their first reply.
-    pub fn take_replies(&mut self, mut send: impl FnMut(ConnId, Vec<(u64, R)>)) {
+    /// `send`, with the room they are known to need, in the order the
+    /// connections got their first reply.
+    pub fn take_replies(&mut self, mut send: impl FnMut(ConnId, Vec<(u64, R)>, usize)) {
         for conn in self.replied.drain(..) {
             let Some(c) = find_mut(&mut self.slots, conn) else { continue };
             // Empty if the id was listed again after a close and reopen.
             if !c.replies.is_empty() {
-                send(conn, std::mem::take(&mut c.replies));
+                send(conn, std::mem::take(&mut c.replies), std::mem::take(&mut c.reply_bytes));
             }
         }
     }
@@ -212,7 +217,7 @@ mod tests {
 
     fn taken(c: &mut Conns) -> Vec<(u64, Vec<u64>)> {
         let mut out = Vec::new();
-        c.take_replies(|conn, items| out.push((conn.0, items.into_iter().map(|(id, _)| id).collect())));
+        c.take_replies(|conn, items, _| out.push((conn.0, items.into_iter().map(|(id, _)| id).collect())));
         out
     }
 
@@ -222,15 +227,15 @@ mod tests {
         for id in [1, 2, 3] {
             c.add(ConnId(id), Kind::Client);
         }
-        c.queue_reply(ConnId(3), 10, KvReply::Err(CoreError::NotReady));
-        c.queue_reply(ConnId(1), 11, KvReply::Err(CoreError::NotReady));
-        c.queue_reply(ConnId(3), 12, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(ConnId(3), 10, KvReply::Err(CoreError::NotReady), 0);
+        c.queue_reply(ConnId(1), 11, KvReply::Err(CoreError::NotReady), 0);
+        c.queue_reply(ConnId(3), 12, KvReply::Err(CoreError::NotReady), 0);
         assert_eq!(c.replied.len(), 2, "a connection is listed once");
         assert!(c.reply_room() >= 3);
         assert_eq!(taken(&mut c), vec![(3, vec![10, 12]), (1, vec![11])]);
         assert!(taken(&mut c).is_empty(), "nothing is sent twice");
         // The next call lists the connection again.
-        c.queue_reply(ConnId(1), 13, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(ConnId(1), 13, KvReply::Err(CoreError::NotReady), 0);
         assert_eq!(taken(&mut c), vec![(1, vec![13])]);
     }
 
@@ -243,7 +248,7 @@ mod tests {
         c.add(new, Kind::Client);
         assert!(c.get(old).is_none() && c.get_mut(old).is_none() && c.take_partial(old).is_none());
         assert!(c.remove(old).is_none(), "the new connection stays");
-        c.queue_reply(old, 10, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(old, 10, KvReply::Err(CoreError::NotReady), 0);
         assert!(taken(&mut c).is_empty());
         assert_eq!(c.get(new).map(|n| n.kind), Some(Kind::Client));
         assert!(c.remove(new).is_some());
@@ -256,18 +261,36 @@ mod tests {
         let mut c = Conns::new();
         c.add(ConnId(1), Kind::Client);
         c.add(ConnId(2), Kind::Client);
-        c.queue_reply(ConnId(1), 10, KvReply::Err(CoreError::NotReady));
-        c.queue_reply(ConnId(2), 11, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(ConnId(1), 10, KvReply::Err(CoreError::NotReady), 0);
+        c.queue_reply(ConnId(2), 11, KvReply::Err(CoreError::NotReady), 0);
         c.remove(ConnId(1));
-        c.queue_reply(ConnId(1), 12, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(ConnId(1), 12, KvReply::Err(CoreError::NotReady), 0);
         assert_eq!(taken(&mut c), vec![(2, vec![11])]);
         // Closed and opened again under the same id within one call: listed
         // twice, sent once.
-        c.queue_reply(ConnId(2), 13, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(ConnId(2), 13, KvReply::Err(CoreError::NotReady), 0);
         c.remove(ConnId(2));
         c.add(ConnId(2), Kind::Client);
-        c.queue_reply(ConnId(2), 14, KvReply::Err(CoreError::NotReady));
+        c.queue_reply(ConnId(2), 14, KvReply::Err(CoreError::NotReady), 0);
         assert_eq!(c.replied.len(), 2);
         assert_eq!(taken(&mut c), vec![(2, vec![14])]);
+    }
+
+    #[test]
+    fn the_room_replies_need_is_summed_per_connection_and_taken_with_them() {
+        let mut c = Conns::new();
+        c.add(ConnId(1), Kind::Client);
+        c.add(ConnId(2), Kind::Client);
+        c.queue_reply(ConnId(1), 10, KvReply::Err(CoreError::NotReady), 300_000);
+        c.queue_reply(ConnId(2), 11, KvReply::Err(CoreError::NotReady), 0);
+        c.queue_reply(ConnId(1), 12, KvReply::Err(CoreError::NotReady), 1_000);
+        let mut rooms = Vec::new();
+        c.take_replies(|conn, _, room| rooms.push((conn.0, room)));
+        assert_eq!(rooms, vec![(1, 301_000), (2, 0)]);
+        // Taken: the next call's replies start from nothing.
+        c.queue_reply(ConnId(1), 13, KvReply::Err(CoreError::NotReady), 5);
+        rooms.clear();
+        c.take_replies(|conn, _, room| rooms.push((conn.0, room)));
+        assert_eq!(rooms, vec![(1, 5)]);
     }
 }

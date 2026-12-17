@@ -1,11 +1,15 @@
 //! The relay's process: a tokio shell around `Relay`.
 //!
 //! - **Consumers** connect to `listen` and speak the engine's client
-//!   framing (`ClientFrame`). A `ReadFeed` goes to the relay; any other
-//!   request is answered "retry later" (the relay serves only the feed).
+//!   framing (`ClientFrame`), requests alone or batched. A `ReadFeed`
+//!   goes to the relay; any other request is answered "retry later" (the
+//!   relay serves only the feed). A frame only an engine sends closes the
+//!   consumer's connection.
 //! - **Leaders** are reached at their engines' client addresses from the
 //!   cluster view, on three connections per engine: the tail lane, the
-//!   back lane and info asks. A connection that fails is `NodeLost`.
+//!   back lane and info asks. Their replies come alone or batched; any
+//!   other frame closes the connection. A connection that fails is
+//!   `NodeLost`.
 //! - **S3**: a segment is downloaded whole into `cache_dir` once, and its
 //!   windows are read from that file; at most `files_max` are kept (the
 //!   oldest go). Closed segments never change, so a kept file stays good.
@@ -100,7 +104,8 @@ type Link = (NodeId, Option<Lane>);
 
 enum Ev<C: FeedCodec> {
     Conn(u64, Writer),
-    Frame(u64, Frame<C>),
+    /// A consumer's request: its connection, the request's id, the request.
+    Ask(u64, u64, C::Request),
     Closed(u64),
     Reply(Link, u64, C::Reply),
     Lost(Link),
@@ -128,7 +133,7 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                 None => return Ok(()),
                 Some(Ev::Conn(c, w)) => { consumers.insert(c, w); continue; }
                 Some(Ev::Closed(c)) => { consumers.remove(&c); In::Closed { conn: c } }
-                Some(Ev::Frame(c, f)) => match consumer_ask::<C>(c, f, &consumers) { Some(i) => i, None => continue },
+                Some(Ev::Ask(c, id, request)) => match consumer_ask::<C>(c, id, request, &consumers) { Some(i) => i, None => continue },
                 Some(Ev::Reply(link, id, reply)) => match link.1 {
                     None => In::Info { ask: id, result: C::info_answer(reply) },
                     Some(_) => In::Read { ask: id, result: C::feed_answer(reply) },
@@ -194,9 +199,8 @@ fn framed<C: FeedCodec>(f: &Frame<C>) -> Vec<u8> {
     out
 }
 
-/// A consumer's frame: its `ReadFeed`, or "retry later" to anything else.
-fn consumer_ask<C: FeedCodec>(conn: u64, f: Frame<C>, consumers: &HashMap<u64, Writer>) -> Option<In> {
-    let ClientFrame::Request { id, request } = f else { return None };
+/// A consumer's request: its `ReadFeed`, or "retry later" to anything else.
+fn consumer_ask<C: FeedCodec>(conn: u64, id: u64, request: C::Request, consumers: &HashMap<u64, Writer>) -> Option<In> {
     if let Some(CoreRequestRef::ReadFeed { from, wait_ms, max_bytes }) = request.core() {
         return Some(In::Ask { conn, id, from: from.to_vec(), wait_ms, max_bytes });
     }
@@ -217,7 +221,15 @@ async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<E
         }
         let tx = tx.clone();
         tokio::spawn(async move {
-            pipe::<C>(sock, r, |f| tx.send(Ev::Frame(conn, f)).is_ok()).await;
+            pipe::<C>(sock, r, |f| match f {
+                ClientFrame::Request { id, request } => tx.send(Ev::Ask(conn, id, request)).is_ok(),
+                // Each request of a batch is taken like a lone one.
+                ClientFrame::RequestBatch { items } => items.into_iter().all(|(id, request)| tx.send(Ev::Ask(conn, id, request)).is_ok()),
+                // Replies and pushes come from engines, never from a
+                // consumer: its connection is closed, as an engine would.
+                ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } => false,
+            })
+            .await;
             let _ = tx.send(Ev::Closed(conn));
         });
     }
@@ -280,7 +292,14 @@ fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &Cluste
         if let Ok(sock) = TcpStream::connect(&addr).await {
             pipe::<C>(sock, r, |f| match f {
                 ClientFrame::Reply { id, reply } => tx.send(Ev::Reply(link, id, reply)).is_ok(),
-                _ => true,
+                // A leader sends the replies of one turn to a connection in
+                // one frame: an answer replaced on a lane, and the new
+                // ask's "retry later" or its answer, may come together.
+                ClientFrame::ReplyBatch { items } => items.into_iter().all(|(id, reply)| tx.send(Ev::Reply(link, id, reply)).is_ok()),
+                // A leader never asks, and the relay subscribes to nothing:
+                // anything else closes the link (its asks go again on a
+                // new one).
+                ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } => false,
             })
             .await;
         }
@@ -420,10 +439,22 @@ mod tests {
         }
     }
 
+    /// How the test leader answers.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answers {
+        /// Each reply in a `Reply` frame.
+        Alone,
+        /// Each reply in a `ReplyBatch` frame.
+        Batched,
+        /// An `Ended` frame first on each connection (the relay
+        /// subscribes to nothing: never asked for).
+        EndedFirst,
+    }
+
     /// A leader of group 4 with nothing written: its info, and every
-    /// position at its end. Counts its connections; drops every one when
-    /// `cut` says so.
-    async fn leader(listener: TcpListener, accepted: Arc<std::sync::atomic::AtomicUsize>, cut: watch::Receiver<u32>) {
+    /// position at its end. Counts its connections and the ones the relay
+    /// closed; drops every one when `cut` says so.
+    async fn leader(listener: TcpListener, accepted: Arc<std::sync::atomic::AtomicUsize>, closed: Arc<std::sync::atomic::AtomicUsize>, cut: watch::Receiver<u32>, answers: Answers) {
         use plinth_core::feed::FeedInfo;
         use plinth_kvtest::{KvReply, KvRequest};
         loop {
@@ -431,14 +462,22 @@ mod tests {
             accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut cut = cut.clone();
             cut.borrow_and_update();
+            let closed = closed.clone();
             tokio::spawn(async move {
                 let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+                if answers == Answers::EndedFirst && sock.write_all(&framed::<KvCodec>(&ClientFrame::Ended { groups: vec![(GroupId(4), None)] })).await.is_err() {
+                    return;
+                }
                 loop {
                     let f = tokio::select! {
                         f = read_frame(&mut sock, &mut frames) => f,
                         _ = cut.changed() => return,
                     };
-                    let Some(ClientFrame::Request { id, request: KvRequest::Core(request) }) = f else { return };
+                    let Some(f) = f else {
+                        closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    };
+                    let ClientFrame::Request { id, request: KvRequest::Core(request) } = f else { return };
                     let reply = match request {
                         CoreRequest::FeedInfo { groups } => KvReply::FeedInfo { infos: groups.iter().map(|g| FeedInfo { group: *g, term: 1, ..FeedInfo::default() }).collect(), not_leader: vec![] },
                         CoreRequest::ReadFeed { from, .. } => KvReply::Feed {
@@ -448,7 +487,8 @@ mod tests {
                         },
                         _ => return,
                     };
-                    if sock.write_all(&framed::<KvCodec>(&ClientFrame::Reply { id, reply })).await.is_err() {
+                    let frame = if answers == Answers::Batched { ClientFrame::ReplyBatch { items: vec![(id, reply)] } } else { ClientFrame::Reply { id, reply } };
+                    if sock.write_all(&framed::<KvCodec>(&frame)).await.is_err() {
                         return;
                     }
                 }
@@ -468,7 +508,7 @@ mod tests {
         view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (cut_tx, cut_rx) = watch::channel(0u32);
-        tokio::spawn(leader(up, accepted.clone(), cut_rx));
+        tokio::spawn(leader(up, accepted.clone(), Arc::default(), cut_rx, Answers::Alone));
         let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let dir = std::env::temp_dir().join(format!("feedrelay-run-{}", std::process::id()));
         let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
@@ -498,6 +538,139 @@ mod tests {
         let Some(ClientFrame::Reply { id: 9, reply: KvReply::Err(_) }) = read_frame(&mut consumer, &mut frames).await else { panic!("not retry") };
         relay.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relay process in front of one test leader of group 4.
+    struct Bench {
+        consumer: TcpStream,
+        frames: FrameReader,
+        relay: tokio::task::JoinHandle<Result<(), String>>,
+        dir: PathBuf,
+        /// Leader connections the relay closed.
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+        _cut: watch::Sender<u32>,
+        _view: watch::Sender<Arc<ClusterView>>,
+    }
+
+    impl Bench {
+        async fn start(name: &str, answers: Answers) -> Bench {
+            use plinth_directory::keys::GroupMembers;
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut view = ClusterView::default();
+            view.groups.insert(GroupId(4), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+            view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
+            let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (cut, cut_rx) = watch::channel(0u32);
+            tokio::spawn(leader(up, Arc::default(), closed.clone(), cut_rx, answers));
+            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+            let dir = std::env::temp_dir().join(format!("feedrelay-{name}-{}", std::process::id()));
+            let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
+            let (view_tx, view_rx) = watch::channel(Arc::new(view));
+            let relay = tokio::spawn(run::<KvCodec, _>(cfg, view_rx, Arc::new(plinth_helper::store::MemStore::new(DcId(1)))));
+            let consumer = loop {
+                match TcpStream::connect(&listen).await {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+            let frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+            Bench { consumer, frames, relay, dir, closed, _cut: cut, _view: view_tx }
+        }
+
+        async fn send(&mut self, frame: &KvFrame) {
+            self.consumer.write_all(&framed::<KvCodec>(frame)).await.unwrap();
+        }
+
+        /// The next frame to the consumer (`None`: the relay closed it);
+        /// fails the test after 10 s.
+        async fn next(&mut self) -> Option<KvFrame> {
+            tokio::time::timeout(Duration::from_secs(10), read_frame(&mut self.consumer, &mut self.frames)).await.expect("the relay answers or closes in time")
+        }
+
+        fn stop(self) {
+            self.relay.abort();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A feed read of group 4 from its start.
+    fn read_feed() -> plinth_kvtest::KvRequest {
+        use plinth_core::feed::{FeedFrom, FeedPos};
+        plinth_kvtest::KvRequest::Core(CoreRequest::ReadFeed { from: vec![FeedFrom { pos: FeedPos::start(GroupId(4)), checkpoints: vec![] }], wait_ms: 0, max_bytes: 1 << 20 })
+    }
+
+    /// Is `f` the answer to `id`: group 4 at its start, at its end?
+    fn is_feed_answer(f: &Option<KvFrame>, want: u64) -> bool {
+        use plinth_core::feed::FeedPos;
+        matches!(f, Some(ClientFrame::Reply { id, reply: plinth_kvtest::KvReply::Feed { chunks, .. } })
+            if *id == want && chunks[0].at_end && chunks[0].next == FeedPos::start(GroupId(4)))
+    }
+
+    /// Replies a leader batches into one frame are each taken: the
+    /// consumer is answered (it waited forever when they were dropped).
+    #[tokio::test]
+    async fn a_leaders_batched_replies_are_taken() {
+        let mut b = Bench::start("batch", Answers::Batched).await;
+        b.send(&ClientFrame::Request { id: 1, request: read_feed() }).await;
+        let answer = b.next().await;
+        assert!(is_feed_answer(&answer, 1), "{answer:?}");
+        b.stop();
+    }
+
+    /// Each request of a consumer's batch is taken like a lone one: feed
+    /// reads answered, anything else "retry later" (the whole batch was
+    /// dropped unanswered before).
+    #[tokio::test]
+    async fn a_consumers_batched_requests_are_each_answered() {
+        use plinth_kvtest::{KvReply, KvRequest};
+        let mut b = Bench::start("reqbatch", Answers::Alone).await;
+        let other = KvRequest::Core(CoreRequest::FeedInfo { groups: vec![GroupId(4)] });
+        b.send(&ClientFrame::RequestBatch { items: vec![(1, read_feed()), (2, other), (3, read_feed())] }).await;
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(b.next().await);
+        }
+        let id_of = |f: &Option<KvFrame>| if let Some(ClientFrame::Reply { id, .. }) = f { *id } else { u64::MAX };
+        got.sort_by_key(id_of);
+        assert!(is_feed_answer(&got[0], 1), "{:?}", got[0]);
+        assert!(matches!(got[1], Some(ClientFrame::Reply { id: 2, reply: KvReply::Err(_) })), "{:?}", got[1]);
+        assert!(is_feed_answer(&got[2], 3), "{:?}", got[2]);
+        b.stop();
+    }
+
+    /// A consumer sending what only an engine sends (a reply, a push)
+    /// loses its connection, as an engine's client would.
+    #[tokio::test]
+    async fn a_consumer_sending_engine_frames_is_cut() {
+        use plinth_kvtest::KvReply;
+        let frames: [KvFrame; 4] = [
+            ClientFrame::Reply { id: 1, reply: KvReply::Done { version: 0 } },
+            ClientFrame::ReplyBatch { items: vec![(1, KvReply::Done { version: 0 })] },
+            ClientFrame::Pushed { next: 1, events: vec![()] },
+            ClientFrame::Ended { groups: vec![(GroupId(4), None)] },
+        ];
+        for (i, frame) in frames.iter().enumerate() {
+            let mut b = Bench::start(&format!("cut{i}"), Answers::Alone).await;
+            b.send(frame).await;
+            let next = b.next().await;
+            assert!(next.is_none(), "frame {i}: not cut, got {next:?}");
+            b.stop();
+        }
+    }
+
+    /// A leader sending what it was never asked for (the end of a
+    /// subscription: the relay subscribes to nothing) has that connection
+    /// closed.
+    #[tokio::test]
+    async fn a_leader_sending_unasked_frames_is_cut() {
+        let mut b = Bench::start("unasked", Answers::EndedFirst).await;
+        b.send(&ClientFrame::Request { id: 1, request: read_feed() }).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while b.closed.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the relay kept a leader's connection that sent an unasked frame");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        b.stop();
     }
 
     /// Run the futures at once on this task, results in order.

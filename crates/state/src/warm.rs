@@ -232,8 +232,18 @@ pub struct SegmentWriter {
     /// Where the step's last feed record with entries ends, if it wrote one.
     last_feed_end: Option<u64>,
     /// The step's feed records to keep in RAM in their wire form
-    /// (`keep_tail`): `FeedTail::from`, and the records' frames.
-    tail: Option<(u64, Vec<(u64, u32)>)>,
+    /// (`keep_tail`).
+    tail: Option<KeptTail>,
+}
+
+/// What a writer gathers of a step's feed records for `FileWrite::tail`.
+struct KeptTail {
+    /// `FeedTail::from`.
+    from: u64,
+    /// The records' frames (file offset, length).
+    frames: Vec<(u64, u32)>,
+    /// The bytes their wire form takes (`FeedBuf::wire_len`).
+    wire_len: usize,
 }
 
 impl SegmentWriter {
@@ -282,7 +292,7 @@ impl SegmentWriter {
     /// sent, for the readers at the group's end (`FileWrite::tail`); `from`
     /// is `FeedTail::from`.
     pub(crate) fn keep_tail(&mut self, from: u64) {
-        self.tail = Some((from, Vec::new()));
+        self.tail = Some(KeptTail { from, frames: Vec::new(), wire_len: 0 });
     }
 
     /// The feed buffer, back to the shell.
@@ -356,6 +366,7 @@ impl SegmentWriter {
         let (index, term) = self.step;
         let entries = self.feed.has_entries();
         let mut feed = std::mem::take(&mut self.feed);
+        let wire = feed.wire_len();
         let at = self.add_with(|out| feed.drain_into(out, index, term, closing));
         self.feed = feed;
         // A mark has nothing to send: it wakes no reader and starts no tail.
@@ -363,8 +374,9 @@ impl SegmentWriter {
             self.fed = true;
             self.last_feed_end = Some(at.offset + u64::from(at.len));
         }
-        if let Some((_, frames)) = &mut self.tail {
-            frames.push((at.offset, at.len));
+        if let Some(t) = &mut self.tail {
+            t.frames.push((at.offset, at.len));
+            t.wire_len += wire;
         }
     }
 
@@ -451,7 +463,7 @@ impl SegmentWriter {
         debug_assert!(open.len >= self.base && open.len - self.base <= self.bytes.len() as u64, "open_seg of this writer");
         let body = usize::try_from(open.len - self.base).unwrap_or(self.bytes.len()).min(self.bytes.len());
         let crc = crc32c::crc32c_append(open.crc, &self.bytes[body..]);
-        let tail = self.tail.and_then(|(from, frames)| FeedTail::of_step(self.group, self.index, from, &self.bytes, self.base, &frames));
+        let tail = self.tail.and_then(|t| FeedTail::of_step(self.group, self.index, t.from, &self.bytes, self.base, &t.frames, t.wire_len));
         FileWrite { path: segment_path(self.group, self.index), offset: self.base, bytes: self.bytes, close: false, crc, fed: self.fed, tail }
     }
 }
@@ -821,6 +833,25 @@ mod tests {
         let bytes = &tail.bytes.as_slice()[r.wire.0..r.wire.1];
         assert_eq!(plinth_wire::FeedRecordRef::parse(bytes).map(|r| r.to_record()), Ok(want), "what a reader is sent, byte for byte");
         assert!(tail.ram_bytes() >= bytes.len());
+    }
+
+    /// Attachments larger than the record's frame: the kept bytes are
+    /// taken once at their wire size (the pool's bucket for it), not
+    /// regrown from a guess.
+    #[test]
+    fn a_kept_steps_buffer_is_sized_once_for_its_attachments() {
+        let mut w = feeding(true);
+        let header = w.len();
+        w.keep_tail(header);
+        let body = w.add(&Blob(vec![7; 300 << 10]));
+        w.feed(&[(body.offset, body.len)], b"one").unwrap();
+        w.feed(&[(body.offset, body.len)], b"two").unwrap();
+        w.end_step(false);
+        let file = { let o = w.open_seg(); w.finish(o) };
+        let tail = file.tail.as_ref().expect("kept");
+        let len = tail.bytes.as_slice().len();
+        assert!(len > 2 * (300 << 10), "both entries carry the body: {len}");
+        assert_eq!(tail.bytes.capacity(), len.next_power_of_two(), "one buffer of the pool, never regrown");
     }
 
     #[test]

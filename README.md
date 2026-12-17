@@ -39,7 +39,9 @@ the reason it can be fast.
 - An applied-change feed: engines may add records to what they write at each
   slice, and readers follow every group from its first change, from local disk
   or S3, resuming from positions they keep themselves. Writes that a power loss
-  takes back are reported to the reader, never served as if they stood.
+  takes back are reported to the reader, never served as if they stood. An
+  optional feed relay (`plinth-feedrelay`), one per datacenter, reads each
+  leader once and serves every reader, from S3 where it can.
 - An optional RAM cache for engines whose keys do not all fit in memory: clean
   units leave RAM under a budget and are read back from the snapshot files.
 - Admission control that refuses work early when a node is overloaded instead
@@ -80,6 +82,8 @@ The code is split into crates along the same lines.
 | `plinth-state` | The shell around an engine's state: the key map, snapshots, streams, moves, inbound delivery bookkeeping |
 | `plinth-node` | Raft groups, leaders, the outbox, the read cache budget, admission |
 | `plinth-helper` | A separate process, one per engine process, that does all etcd and S3 work: maps, moves, snapshot and page uploads, fetches, merges, GC |
+| `plinth-directory` | What clients and the helper share about a cluster: the etcd key formats, the view of the vshard map and members, the directory of key homes |
+| `plinth-feedrelay` | The feed relay: one process per datacenter that serves every feed reader |
 | `plinth-sim` | The deterministic simulator and its harness |
 | `simrun` | The `plinth-sim` command: seed sweeps of the simulator over the kv engine |
 | `kvtest` | A small key-value engine: the worked example, and the engine the core tests run on |
@@ -262,11 +266,11 @@ may not be more than 2% slower in throughput or p99.
 ## Project status and roadmap
 
 The core is at version 1.2. Each release candidate
-passes the full test suite (about 1,100 tests in this repository), 1,600 simulator seeds with
+passes the full test suite (about 1,250 tests in this repository), 1,600 simulator seeds with
 faults, a crash-point sweep over all durable steps with process crash and power
 loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
 live shard move, push delivery, killing a leader, cutting the network between
-datacenters, and a two-hour soak under mixed load.
+datacenters, and a one-hour soak under mixed load.
 
 Planned, in rough order:
 

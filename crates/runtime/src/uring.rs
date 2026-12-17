@@ -45,6 +45,12 @@ const RECV_GROUP: u16 = 0;
 const SEND_BATCH_BYTES: usize = 256 << 10;
 /// ...and this many buffers (iovecs).
 const SEND_IOVS_MAX: usize = 64;
+/// One `sendmsg` to a client gives the kernel at most this many bytes; a
+/// larger batch goes on in the next loop turns, one piece each. The kernel
+/// copies a send inline in the submit, so a large answer (a feed reply of
+/// a whole step) would otherwise lengthen one turn by its whole copy, and
+/// everything that waits for that turn's end with it.
+const CLIENT_SEND_PIECE_BYTES: usize = 64 << 10;
 /// Timer passes per loop turn (see `run`).
 const TIMER_PASSES: usize = 2;
 
@@ -846,19 +852,26 @@ impl SendQueue {
     }
 }
 
-/// The iovecs of `bufs` after the first `sent` bytes.
-fn unsent_iovecs(bufs: &[Vec<u8>], sent: usize, iov: &mut Vec<libc::iovec>) {
+/// The iovecs of at most `max` bytes of `bufs` after the first `sent`
+/// bytes; returns the bytes they hold.
+fn unsent_iovecs(bufs: &[Vec<u8>], sent: usize, max: usize, iov: &mut Vec<libc::iovec>) -> usize {
     iov.clear();
-    let mut skip = sent;
+    let (mut skip, mut room) = (sent, max);
     for b in bufs {
+        if room == 0 {
+            break;
+        }
         if skip >= b.len() {
             skip -= b.len();
             continue;
         }
         let rest = &b[skip..];
+        let rest = &rest[..rest.len().min(room)];
         skip = 0;
+        room -= rest.len();
         iov.push(libc::iovec { iov_base: rest.as_ptr() as *mut libc::c_void, iov_len: rest.len() });
     }
+    max - room
 }
 
 /// Whether a connection's queue, just grown to `queued` bytes in `bufs`
@@ -922,6 +935,8 @@ struct SendBatch {
     bulk_len: usize,
     /// Bytes sent so far.
     sent: usize,
+    /// Bytes the iovecs give the kernel (`aim`).
+    aimed: usize,
     iov: Vec<libc::iovec>,
     msg: Box<libc::msghdr>,
 }
@@ -931,12 +946,13 @@ impl SendBatch {
         // SAFETY: `msghdr` is plain data; all zero is an empty message (no
         // address, no iovecs, no control data).
         let msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        Self { bufs: Vec::new(), len: 0, bulk_len: 0, sent: 0, iov: Vec::new(), msg: Box::new(msg) }
+        Self { bufs: Vec::new(), len: 0, bulk_len: 0, sent: 0, aimed: 0, iov: Vec::new(), msg: Box::new(msg) }
     }
 
-    /// Point the iovecs at the bytes not sent yet, and the header at them.
-    fn aim(&mut self) {
-        unsent_iovecs(&self.bufs, self.sent, &mut self.iov);
+    /// Point the iovecs at the bytes not sent yet, at most `max` of them,
+    /// and the header at them.
+    fn aim(&mut self, max: usize) {
+        self.aimed = unsent_iovecs(&self.bufs, self.sent, max, &mut self.iov);
         self.msg.msg_iov = self.iov.as_mut_ptr();
         self.msg.msg_iovlen = self.iov.len() as _;
     }
@@ -949,6 +965,7 @@ impl SendBatch {
         self.len = 0;
         self.bulk_len = 0;
         self.sent = 0;
+        self.aimed = 0;
     }
 
     /// Bytes held (capacities, for the memory line).
@@ -1959,7 +1976,8 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// then waits for room itself (`wait_room`), so a send never blocks a
     /// worker.
     fn push_send(&mut self, conn: ConnId, fd: RawFd, mut batch: SendBatch) -> io::Result<()> {
-        batch.aim();
+        let client = self.conns.get(conn.0).is_some_and(|c| c.client);
+        batch.aim(if client { CLIENT_SEND_PIECE_BYTES } else { usize::MAX });
         let flags = (libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) as u32;
         let e = opcode::SendMsg::new(types::Fd(fd), &*batch.msg).flags(flags).build();
         // SAFETY: `msg` points at `iov`, `iov` into `bufs`: heap memory
@@ -2178,9 +2196,14 @@ impl<M: Machine + StatsSource> Executor<M> {
                 let Some(c) = self.conns.get_mut(conn.0) else { return Ok(()) };
                 let fd = c.fd.as_raw_fd();
                 if res > 0 {
-                    batch.sent = batch.sent.saturating_add(res.unsigned_abs() as usize);
+                    let went = res.unsigned_abs() as usize;
+                    batch.sent = batch.sent.saturating_add(went);
                     if batch.sent < batch.len {
-                        // Short: the socket filled up.
+                        // A whole piece went: the next one goes in the
+                        // next turn. Short: the socket filled up.
+                        if went == batch.aimed {
+                            return self.push_send(conn, fd, batch);
+                        }
                         return self.wait_room(conn, fd, batch);
                     }
                     c.queue.sent(batch.len, batch.bulk_len);
@@ -2511,23 +2534,31 @@ mod tests {
         let bufs = vec![vec![1u8; 3], vec![2u8; 4], vec![3u8; 2]];
         let mut iov = Vec::new();
         let lens = |iov: &Vec<libc::iovec>| iov.iter().map(|v| v.iov_len).collect::<Vec<_>>();
-        unsent_iovecs(&bufs, 0, &mut iov);
+        unsent_iovecs(&bufs, 0, usize::MAX, &mut iov);
         assert_eq!(lens(&iov), vec![3, 4, 2]);
         // Part of the second buffer went out: it starts inside it.
-        unsent_iovecs(&bufs, 5, &mut iov);
+        unsent_iovecs(&bufs, 5, usize::MAX, &mut iov);
         assert_eq!(lens(&iov), vec![2, 2]);
         assert_eq!(iov[0].iov_base as *const u8, bufs[1][2..].as_ptr());
         // A whole buffer went out.
-        unsent_iovecs(&bufs, 3, &mut iov);
+        unsent_iovecs(&bufs, 3, usize::MAX, &mut iov);
         assert_eq!(lens(&iov), vec![4, 2]);
-        unsent_iovecs(&bufs, 9, &mut iov);
+        unsent_iovecs(&bufs, 9, usize::MAX, &mut iov);
+        assert!(iov.is_empty());
+        // A piece: at most `max` bytes, cut inside a buffer.
+        assert_eq!(unsent_iovecs(&bufs, 1, 4, &mut iov), 4);
+        assert_eq!(lens(&iov), vec![2, 2]);
+        assert_eq!(unsent_iovecs(&bufs, 0, 3, &mut iov), 3);
+        assert_eq!(lens(&iov), vec![3]);
+        assert_eq!(unsent_iovecs(&bufs, 7, 100, &mut iov), 2, "less than a piece is left");
+        assert_eq!(unsent_iovecs(&bufs, 0, 0, &mut iov), 0);
         assert!(iov.is_empty());
         // The batch aims its header at them.
         let mut b = SendBatch::new();
         b.bufs = bufs.clone();
         b.len = 9;
         b.sent = 8;
-        b.aim();
+        b.aim(usize::MAX);
         assert_eq!((b.msg.msg_iovlen, b.msg.msg_iov as *const libc::iovec), (1, b.iov.as_ptr()));
         b.clear();
         assert_eq!((b.bufs.len(), b.len, b.sent, b.bytes()), (0, 0, 0, 0));
@@ -3117,6 +3148,73 @@ mod tests {
         let (back, took, _) = coalesce(0, true);
         assert_eq!(back, COALESCED);
         assert!(took < std::time::Duration::from_secs(5), "{:?}", took);
+    }
+
+    /// Sends `PIECES_BYTES` (several client pieces and a rest) in one
+    /// buffer and then one more byte when a connection comes; exits when it
+    /// closes (or after 10 s).
+    struct Pieces {
+        timed_out: bool,
+        exit: bool,
+    }
+
+    const PIECES_BYTES: usize = 3 * CLIENT_SEND_PIECE_BYTES + 5;
+
+    fn pieces_byte(i: usize) -> u8 {
+        (i % 251) as u8
+    }
+
+    impl Machine for Pieces {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(10_000) }),
+                Input::Accepted { conn, .. } => {
+                    out.push(Output::Send { conn, data: (0..PIECES_BYTES).map(pieces_byte).collect() });
+                    out.push(Output::Send { conn, data: vec![pieces_byte(PIECES_BYTES)] });
+                }
+                Input::Closed { .. } => self.exit = true,
+                Input::Timer { .. } => {
+                    self.timed_out = true;
+                    self.exit = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn should_exit(&self) -> bool {
+            self.exit
+        }
+    }
+
+    impl StatsSource for Pieces {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// A client send larger than a piece goes out piece by piece, whole
+    /// and in order, and the frame queued after it follows it.
+    #[test]
+    fn a_large_client_send_goes_out_whole_in_pieces() {
+        use std::io::Read as _;
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-pieces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let listen = [(Listener::Client, "127.0.0.1:0".to_string())];
+        let mut exec = Executor::new(Pieces { timed_out: false, exit: false }, &dir, &listen, [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        let addr = exec.listeners[0].1.local_addr().expect("bound");
+        let client = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            let mut back = vec![0u8; PIECES_BYTES + 1];
+            s.read_exact(&mut back)?;
+            Ok(back)
+        });
+        exec.run().expect("run");
+        let timed_out = exec.machine.timed_out;
+        drop(exec);
+        let back = client.join().expect("client thread").expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!timed_out, "the connection never closed");
+        assert!(back.iter().enumerate().all(|(i, b)| *b == pieces_byte(i)), "the bytes came whole and in order");
     }
 
     /// Sends `SEND_IOVS_MAX` one-byte frames when a connection comes, and

@@ -46,6 +46,9 @@ pub(crate) const FEED_STUCK_MS: u64 = 30_000;
 /// position and flag; a redirect; a rewind). Records count their wire
 /// bytes, exactly.
 const PART_OVERHEAD: usize = 64;
+/// Bytes of a reply frame besides its parts: the frame header, the reply
+/// id and tags, an engine's own envelope, and the three list counts.
+const REPLY_HEAD_ROOM: usize = 256;
 
 /// Where one group's part of an ask goes back to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,18 @@ impl FeedReply {
         match self {
             FeedReply::Feed { chunks, .. } => chunks.iter().map(|c| c.records.wire_len()).sum(),
             FeedReply::Retry | FeedReply::TooLarge => 0,
+        }
+    }
+
+    /// Bytes its reply frame takes at most: its records, each part's
+    /// envelope and the frame's own head (`REPLY_HEAD_ROOM`). What the
+    /// node sizes the send buffer with, so the records are copied once.
+    pub(crate) fn frame_room(&self) -> usize {
+        match self {
+            FeedReply::Feed { chunks, not_leader, rewound } => {
+                self.record_bytes() + PART_OVERHEAD * (chunks.len() + not_leader.len() + rewound.len()) + REPLY_HEAD_ROOM
+            }
+            FeedReply::Retry | FeedReply::TooLarge => REPLY_HEAD_ROOM,
         }
     }
 }
@@ -910,7 +925,7 @@ mod tests {
         let r2 = s.at();
         let end2 = s.feed(5, 2, true, &[(&[c, d, a], b"three")]);
         let records = vec![(r1, (end1 - r1) as u32), (end1, (mark - end1) as u32), (r2, (end2 - r2) as u32)];
-        let tail = FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records).expect("kept");
+        let tail = FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records, 0).expect("kept");
         let all = |_: FeedMark| true;
         let first_only = |m: FeedMark| m.index == LogIndex(5) && m.term == 2;
         let not_the_second = |_: FeedMark| false;
@@ -939,9 +954,9 @@ mod tests {
         }
         assert_eq!(scan_tail(&tail, FeedPos { seg: LogIndex(11), ..pos(100) }, usize::MAX, &all), None);
         // A step whose record attaches bytes before it is not kept.
-        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes[(c.0 - 100) as usize..], c.0, &records), None);
+        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes[(c.0 - 100) as usize..], c.0, &records, 0), None);
         // Nor a step of marks alone: nothing to send.
-        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records[1..2]), None);
+        assert_eq!(FeedTail::of_step(G, LogIndex(10), 100, &s.bytes, 100, &records[1..2], 0), None);
     }
 
     #[test]

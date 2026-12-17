@@ -211,21 +211,35 @@ impl IoSink {
 
     /// Append bytes for `conn` with `f`, as a control frame.
     pub fn send_with(&mut self, conn: ConnId, f: impl FnOnce(&mut Vec<u8>)) {
-        self.send_class_with(conn, Class::Control, f);
+        self.send_room_with(conn, 0, f);
+    }
+
+    /// As `send_with`, for frames known to need at least `room` bytes:
+    /// the buffer gets that room before `f` writes, so a large reply is
+    /// written into one buffer of the pool instead of regrowing a small
+    /// one many times (each regrowth a copy, and fresh pages to fault in).
+    pub fn send_room_with(&mut self, conn: ConnId, room: usize, f: impl FnOnce(&mut Vec<u8>)) {
+        self.send_class_room_with(conn, Class::Control, room, f);
     }
 
     /// Append bytes of `class` for `conn` with `f`: to the connection's
     /// latest send of that class in this call if there is one, else to a
     /// new one. `f` must write whole frames.
     pub fn send_class_with(&mut self, conn: ConnId, class: Class, f: impl FnOnce(&mut Vec<u8>)) {
+        self.send_class_room_with(conn, class, 0, f);
+    }
+
+    /// `send_class_with`, with `room` bytes made free first (`send_room_with`).
+    fn send_class_room_with(&mut self, conn: ConnId, class: Class, room: usize, f: impl FnOnce(&mut Vec<u8>)) {
         if let Some(&(_, _, i)) = self.sends.iter().find(|(c, k, _)| *c == conn && *k == class) {
             if let Some(data) = self.out.get_mut(i).and_then(|o| send_data(o, conn, class)) {
+                data.reserve(room);
                 f(data);
                 return;
             }
         }
         // From the pool: the runtime gives sent buffers back to it.
-        let mut data = plinth_core::buf::take(SEND_START_BYTES);
+        let mut data = plinth_core::buf::take(SEND_START_BYTES.max(room));
         f(&mut data);
         self.push_send(conn, class, data);
     }
@@ -386,6 +400,30 @@ mod tests {
         s.send_with(ConnId(1), |b| b.push(1));
         let Some(Output::Send { data, .. }) = s.out.first() else { panic!("no send") };
         assert_eq!((data.as_ptr(), data.capacity()), (at, SEND_START_BYTES));
+    }
+
+    /// A large reply of known size is written into one pooled buffer of
+    /// its size: no regrowth from `SEND_START_BYTES`.
+    #[test]
+    fn a_send_with_room_takes_one_pooled_buffer_of_that_room() {
+        let pooled = plinth_core::buf::take(370_000);
+        let at = pooled.as_ptr();
+        plinth_core::buf::recycle(pooled);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        s.send_room_with(ConnId(1), 370_000, |b| b.resize(370_000, 7));
+        let Some(Output::Send { data, .. }) = s.out.first() else { panic!("no send") };
+        assert_eq!((data.as_ptr(), data.capacity(), data.len()), (at, 512 << 10, 370_000));
+        // Joining the connection's send of this call: room is made once
+        // there too, before the frames are written.
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        s.send_with(ConnId(1), |b| b.push(1));
+        let mut moved = 0;
+        s.send_room_with(ConnId(1), 100_000, |b| {
+            let before = b.as_ptr();
+            b.resize(100_001, 7);
+            moved += usize::from(before != b.as_ptr());
+        });
+        assert_eq!((s.out.len(), moved), (1, 0));
     }
 
     /// Control and bulk frames to one connection join their own buffers

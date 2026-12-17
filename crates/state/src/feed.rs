@@ -166,6 +166,13 @@ impl FeedBuf {
         }
     }
 
+    /// Bytes the gathered entries' record takes in the wire form readers
+    /// are sent (`put_wire_record`), exactly: its head and each entry with
+    /// the bytes it attaches.
+    pub(crate) fn wire_len(&self) -> usize {
+        self.cost
+    }
+
     /// Bytes the gathered entries' record payload would take.
     pub(crate) fn payload_len(&self) -> usize {
         FEED_HEAD_BYTES + self.bytes.len()
@@ -222,18 +229,21 @@ pub struct TailRecord {
 impl FeedTail {
     /// The tail of a step of segment `seg` of `group`: `step` holds the
     /// segment's bytes from file offset `base`, `frames` are its feed
-    /// records' frames (file offset, length) and `from` is
+    /// records' frames (file offset, length), `wire_len` the bytes the
+    /// records take in their wire form (0 if not known) and `from` is
     /// `FeedTail::from`. `None` if there is none, if a record attaches
     /// bytes outside the step or does not encode, or if they take more
     /// than `FEED_TAIL_MAX` bytes.
-    pub fn of_step(group: GroupId, seg: LogIndex, from: u64, step: &[u8], base: u64, frames: &[(u64, u32)]) -> Option<Self> {
+    pub fn of_step(group: GroupId, seg: LogIndex, from: u64, step: &[u8], base: u64, frames: &[(u64, u32)], wire_len: usize) -> Option<Self> {
         let in_step = |offset: u64, len: u32| {
             let at = usize::try_from(offset.checked_sub(base)?).ok()?;
             step.get(at..at.checked_add(len as usize)?)
         };
         // From the buffer pool, and back to it when the tail goes: a busy
         // group's steps reuse one buffer instead of faulting in a new one.
-        let mut bytes = plinth_core::buf::take((2 * frames.iter().map(|f| f.1 as usize).sum::<usize>()).min(FEED_TAIL_MAX));
+        // Sized once: the attachments make the wire form larger than the
+        // frames, and regrowing would copy it and fault in fresh pages.
+        let mut bytes = plinth_core::buf::take(wire_len.min(FEED_TAIL_MAX));
         let mut records = Vec::with_capacity(frames.len());
         let mut holes = Vec::new();
         for &(at, len) in frames {
@@ -252,6 +262,7 @@ impl FeedTail {
                 }
             }
         }
+        debug_assert!(wire_len == 0 || bytes.len() == wire_len, "the writer's wire size is exact");
         // Marks alone: nothing to send.
         if records.iter().all(|r| r.empty) {
             plinth_core::buf::recycle(bytes);
