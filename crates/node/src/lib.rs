@@ -989,6 +989,11 @@ impl<E: NodeEngine> Node<E> {
         for g in groups.values_mut() {
             g.tick(second, &mut env, sink);
         }
+        // Every leader took the restores learned so far (unless fenced,
+        // when none ticked).
+        if !self.fenced {
+            self.routing.trim_restores();
+        }
         self.dirty.insert_all();
     }
 
@@ -3133,6 +3138,23 @@ mod tests {
             n.fence_if_silent(&mut at(1_001));
             assert_eq!(n.fenced, voters == Voters::ONE, "{voters:?}: past it");
         }
+    }
+
+    /// Other DCs' restores past the cap are dropped at the tick, once every
+    /// leader took them, and not while the engine is fenced (no leader
+    /// ticked).
+    #[test]
+    fn the_tick_trims_other_dcs_restores_unless_fenced() {
+        let g = |n: u64| GroupId::in_dc(DcId(9), n).unwrap();
+        let mut n = Node::new(EngineConfig { tune: Tune { learned_cap: 1, ..Tune::default() }, ..config(1) }, 1);
+        run(&mut n, Input::Start);
+        n.learn_restores(DcId(9), &[Restore { from: g(1), to: g(2) }, Restore { from: g(3), to: g(4) }]);
+        n.fenced = true;
+        n.periodic(&mut sink());
+        assert_eq!(n.routing.restores().len(), 2, "fenced: kept");
+        n.fenced = false;
+        n.periodic(&mut sink());
+        assert_eq!(n.routing.restores(), vec![(g(3), g(4))], "trimmed to the cap");
     }
 
     fn periodic_node() -> Node {

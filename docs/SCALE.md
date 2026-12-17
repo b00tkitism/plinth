@@ -168,11 +168,11 @@ uses.
   every pair whose chain ends at the group named.
 - These records of other DCs' restores are held as this DC's are: one
   entry per restore heard of, capped by `memory_mib` (`Caps::leaders`),
-  the oldest dropped first. A frame's own pairs are never dropped for
-  each other (they may pass the cap until the next frame): a chain needs
-  every link until the leaders took it at their next step, and a dropped
-  pair is named again by the next frame that needs it. Restores are rare
-  operator steps.
+  those heard of first dropped first. They are dropped only at the tick,
+  after every leader took the pairs learned so far (a chain needs every
+  link until then), so between ticks the table may pass its cap; a
+  dropped pair is named again by the next frame that needs it. Restores
+  are rare operator steps.
 
 ## S3 keys
 

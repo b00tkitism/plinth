@@ -143,34 +143,35 @@ impl Routing {
 
     /// Note `restores` of another DC `dc` (named by a node of `dc`, which
     /// holds the record): only groups of `dc` itself are taken. Returns
-    /// true if one was new.
+    /// true if one was new. Nothing is dropped here: the table may pass its
+    /// cap until `trim_restores`, once every leader has seen the new pairs.
     pub fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) -> bool {
         let before = self.restored_gen;
-        // Only pairs held before this frame are dropped for room: a frame's
-        // own are kept whole (a chain needs every link, and leaders see
-        // them only at their next step), past the cap until the next frame.
-        let mut older = self.remote_restores.len();
         for r in restores {
             if dc == self.my_dc || !r.from.is_in(dc) || !r.to.is_in(dc) {
                 continue;
             }
             if !self.restored.contains_key(&r.from) {
-                while older > 0 && self.remote_restores.len() >= self.remote_restores_max {
-                    if let Some(old) = self.remote_restores.pop_front() {
-                        self.restored.remove(&old);
-                    }
-                    older -= 1;
-                }
                 self.remote_restores.push_back(r.from);
-            } else if let Some(i) = self.remote_restores.iter().take(older).position(|g| *g == r.from) {
-                // Named again: it is this frame's too, so it is kept.
-                self.remote_restores.remove(i);
-                self.remote_restores.push_back(r.from);
-                older -= 1;
             }
             self.set_restored(r.from, r.to);
         }
         self.restored_gen != before
+    }
+
+    /// Drop the other DCs' restores heard of first, down to the cap. Called
+    /// once every leader has taken the pairs learned so far
+    /// (`Leader::check_restores`, at the tick): a pair dropped before that
+    /// could leave a stream that names the restored group never retargeted,
+    /// while entries for its vshards go to the new group on a new stream
+    /// that the new group's adopted mark takes as duplicates. A dropped pair
+    /// is named again by the next frame that needs it.
+    pub fn trim_restores(&mut self) {
+        while self.remote_restores.len() > self.remote_restores_max {
+            if let Some(old) = self.remote_restores.pop_front() {
+                self.restored.remove(&old);
+            }
+        }
     }
 
     /// Every restored group with the group that now serves what it served
@@ -517,43 +518,26 @@ mod tests {
         assert_eq!(routing(1).owner_entry(VShardId(2)), None, "no map");
     }
 
-    /// Restores learned from other DCs are capped (`Caps::leaders`), the
-    /// one named longest ago dropped first; this DC's own are never dropped.
+    /// Restores learned from other DCs are capped (`Caps::leaders`) at
+    /// the trim, those heard of first dropped first; this DC's own are never
+    /// dropped. Until the trim every pair is kept: a chain G -> G2 -> G3
+    /// learned with room for one pair still follows G to G3.
     #[test]
-    fn restores_of_other_dcs_are_capped_and_own_kept() {
+    fn restores_of_other_dcs_are_capped_at_the_trim_and_own_kept() {
         let g = |dc: u16, n: u64| GroupId::in_dc(DcId(dc), n).unwrap();
-        let mut r = Routing::new(DcId(1), Caps::of(1024).at_most(2));
+        let mut r = Routing::new(DcId(1), Caps::of(1024).at_most(1));
         r.set_restored(g(1, 1), g(1, 2));
-        let far = |n: u64| Restore { from: g(9, n), to: g(9, n + 100) };
-        assert!(r.learn_restores(DcId(9), &[far(1), far(2)]));
-        assert!(!r.learn_restores(DcId(9), &[far(1)]), "known: nothing new, nothing dropped");
-        // far 1 was named last: far 2 is the oldest.
-        assert!(r.learn_restores(DcId(9), &[far(3)]));
-        assert_eq!(r.restores(), vec![(g(1, 1), g(1, 2)), (g(9, 1), g(9, 101)), (g(9, 3), g(9, 103))], "far 2 dropped, own kept");
-        assert!(r.learn_restores(DcId(9), &[far(2)]), "learned again from the next frame");
-        assert_eq!(r.successor(g(9, 2)), g(9, 102));
+        assert!(r.learn_restores(DcId(9), &[Restore { from: g(9, 1), to: g(9, 2) }]));
+        assert!(r.learn_restores(DcId(9), &[Restore { from: g(9, 2), to: g(9, 3) }]), "another frame, before the trim");
+        assert!(!r.learn_restores(DcId(9), &[Restore { from: g(9, 1), to: g(9, 2) }]), "known: nothing new");
+        assert_eq!(r.successor(g(9, 1)), g(9, 3), "the chain is whole until the trim");
+        r.trim_restores();
+        assert_eq!(r.restores(), vec![(g(1, 1), g(1, 2)), (g(9, 2), g(9, 3))], "the first heard of dropped, own kept");
+        r.trim_restores();
+        assert_eq!(r.restores().len(), 2, "at the cap: nothing more dropped");
+        assert!(r.learn_restores(DcId(9), &[Restore { from: g(9, 1), to: g(9, 2) }]), "learned again from the next frame");
+        assert_eq!(r.successor(g(9, 1)), g(9, 3));
         assert!(!r.learn_restores(DcId(9), &[Restore { from: g(1, 5), to: g(1, 6) }]), "never a pair of another DC than the sender's");
         assert!(!r.learn_restores(DcId(1), &[Restore { from: g(1, 5), to: g(1, 6) }]), "never of this DC");
-    }
-
-    /// A frame's restores are all kept, past the cap: a chain G -> G2 ->
-    /// G3 learned from one frame with room for one pair still follows G
-    /// to G3. (Dropping G -> G2 at once would leave a stream that names G
-    /// never retargeted, while entries go to G3 on a new stream that G3's
-    /// adopted mark takes as duplicates.) Older pairs go first, down to the
-    /// cap, at the next frame.
-    #[test]
-    fn a_frames_restores_are_kept_whole() {
-        let g = |n: u64| GroupId::in_dc(DcId(9), n).unwrap();
-        let mut r = Routing::new(DcId(1), Caps::of(1024).at_most(1));
-        assert!(r.learn_restores(DcId(9), &[Restore { from: g(1), to: g(2) }, Restore { from: g(2), to: g(3) }]));
-        assert_eq!(r.successor(g(1)), g(3), "the chain is whole");
-        assert_eq!(r.restores(), vec![(g(1), g(3)), (g(2), g(3))]);
-        assert!(r.learn_restores(DcId(9), &[Restore { from: g(4), to: g(5) }]));
-        assert_eq!(r.restores(), vec![(g(4), g(5))], "the older pairs went, down to the cap");
-        // A pair held before and named again with a new link is this
-        // frame's too.
-        assert!(r.learn_restores(DcId(9), &[Restore { from: g(4), to: g(5) }, Restore { from: g(5), to: g(6) }]));
-        assert_eq!(r.successor(g(4)), g(6));
     }
 }
