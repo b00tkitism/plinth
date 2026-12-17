@@ -1411,3 +1411,53 @@ fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
     let stored = c.newest_snapshot(G1).expect("a snapshot in S3");
     assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
 }
+
+/// f9230bb's two-frame case, through the node's loop: frames of two groups
+/// of DC 2 restored as others (G as G2, H as H2), each naming its pair,
+/// reach node 1 in one loop turn (one read, handled before the wake), with
+/// room for one pair (`learned_cap` 1). The leader takes new pairs only
+/// when it steps, after every input of the turn: both streams must still
+/// be retargeted. Before f9230bb the second frame dropped G -> G2 before
+/// any leader saw it, and G's stream was never renamed (G2's frames were
+/// held for it for ever: none named a pair the table did not hold).
+#[test]
+fn two_restored_sources_in_one_turn_are_both_retargeted_with_room_for_one_pair() {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::peer::Restore;
+    use plinth_core::{StreamKey, StreamSeq};
+    type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
+    let k = key(42);
+    let mut c = Lone::new(1, |cfg| EngineConfig { tune: Tune { learned_cap: 1, ..cfg.tune.clone() }, ..cfg });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    let far = |n: u64| GroupId::in_dc(DcId(2), n).unwrap();
+    let (g, g2, h, h2) = (far(1), far(2), far(3), far(4));
+    let p = c.w.connect_test(0, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: NodeId::in_dc(DcId(2), 9).unwrap(), addr: String::new() }));
+    let frame = |src: GroupId, seq: u64, restores: Vec<Restore>| {
+        let stream = StreamKey { src_dc: DcId(2), src_group: src, dst_dc: DcId(1), dst_group: G1 };
+        let entry = StreamEntry { seq: StreamSeq(seq), key: k, item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
+        to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores })
+    };
+    for src in [g, h] {
+        c.w.send_test(p, &frame(src, 1, Vec::new()));
+    }
+    c.w.run_until(300, |_| false);
+    let names = |c: &Lone, x: GroupId| c.w.nodes[0].leader_state(G1).is_some_and(|st| st.names_group(x));
+    assert!(names(&c, g) && names(&c, h), "streams from G and H");
+    let (fg, fh) = (frame(g2, 2, vec![Restore { from: g, to: g2 }]), frame(h2, 2, vec![Restore { from: h, to: h2 }]));
+    c.w.send_test_frames(p, &[&fg, &fh]);
+    c.w.run_until(2_000, |_| false);
+    let renamed = |c: &Lone| [(g, g2), (h, h2)].map(|(from, to)| !names(c, from) && names(c, to));
+    assert_eq!(renamed(&c), [true, true], "both streams renamed");
+    // The sources send again: each entry lands once, on its renamed stream.
+    let before = c.status(0, G1).applied;
+    c.w.send_test_frames(p, &[&fg, &fh]);
+    c.w.run_until(500, |_| false);
+    assert!(c.status(0, G1).applied > before, "the entries applied");
+    let applied = c.status(0, G1).applied;
+    c.w.send_test_frames(p, &[&fg, &fh]);
+    c.w.run_until(500, |_| false);
+    assert_eq!(c.status(0, G1).applied, applied, "again: duplicates, nothing proposed");
+}
