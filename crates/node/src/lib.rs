@@ -38,7 +38,6 @@ mod groups;
 mod handed;
 mod leader;
 mod logging;
-mod newest_conf;
 mod outbox;
 mod peers;
 mod learned;
