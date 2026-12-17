@@ -72,7 +72,10 @@ Every node of a DC is a front door, so there is no single machine.
   held (right after the batch that held it applies), never on a timer, so
   first contact costs one WAN round trip. One without an answer is sent
   again after 200 ms, doubling up to 5 s, to the next front door; a full
-  round of doors without an answer also reads the DC's entry again.
+  round of doors without an answer also reads the DC's entry again. A
+  process has one `Locate` per DC on its way; an answer hands the next to
+  the leaders after the asker, in group order, so a leader with steady
+  inflow does not take every turn.
 - **Forward.** A frame for a group of another DC whose leader the sender
   does not know goes to a front door. The front door forwards it in
   memory (`PeerMsg::Forward`, naming the origin node and its address) to
@@ -140,7 +143,9 @@ address comes from the helper), and the id says which is which.
   resend through a front door, read together with other origins'
   `Forward`s, is answered at that flush). With every link waiting, a newly
   heard node is not linked; each wait ends with its connect, failed or
-  not, or at the flush.
+  not, or at the flush. A node whose last three connects failed holds no
+  place while it connects again: a dead node is evicted with its queue
+  rather than keep newcomers out.
 - A destination that lost an origin's address before its `Ack` went out
   (the link went while the entries committed) answers the origin's next
   frame: after the origin's timeout it comes through a front door, naming
