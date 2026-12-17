@@ -875,7 +875,11 @@ or vshard, with later entries for that key behind them. Every second, and at
 once on a map change, the leader proposes `Requeue` for held keys whose group
 now serves them; the first per key goes out marked `unblocks`. In a move,
 entries already sequenced stay on the old group's stream, and the new group
-holds the unit's new entries until the old group answers `Drained`.
+holds the unit's new entries until the old group answers `Drained`. Only a
+group serving the unit requeues them, so it refuses to freeze the unit (or a
+vshard holding it) while they wait: the move aborts and is tried again later.
+Frozen then, the entries would wait for ever, and so would the unit's next
+group, for this one to be drained.
 
 **Spill and limits.** Past `outbox_cap_per_dst` (100,000) entries in RAM for
 one destination, the next `Slice` moves older ones into the warm segment, read

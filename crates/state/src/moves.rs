@@ -287,6 +287,9 @@ impl<E: ShellEngine> State<E> {
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
         }
+        if self.waits_for_last_move(unit) {
+            return invalid("entries of the unit still wait for an earlier move");
+        }
         match unit {
             MoveUnit::VShard(v) => {
                 match self.sh.vshards.get(&v).map(|vs| vs.status) {
@@ -326,6 +329,20 @@ impl<E: ShellEngine> State<E> {
         self.sh.outbox.streams.marks.insert(unit, marks);
         fx.moves.push(MoveEvent::Frozen(unit));
         done0()
+    }
+
+    /// True if entries of `unit` (or of a key in it) wait under a source
+    /// hold for the group it last came from to be drained. Only a group
+    /// serving the unit requeues them, and the unit's next group waits
+    /// for them to leave here: frozen now, neither would ever go on (sim
+    /// seed 420). The freeze is refused, so the move aborts and is tried
+    /// again once they were requeued.
+    fn waits_for_last_move(&self, unit: MoveUnit) -> bool {
+        self.sh.outbox.streams.held.keys().any(|k| match *k {
+            HeldKey::Src(MoveUnit::Key(b)) => unit_has(unit, b),
+            HeldKey::Src(held) => held == unit,
+            HeldKey::Dst(..) => false,
+        })
     }
 
     /// Per outbox stream with entries in flight, the last one that may be

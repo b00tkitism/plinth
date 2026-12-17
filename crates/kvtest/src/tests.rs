@@ -873,3 +873,61 @@ fn a_sender_behind_the_restored_mark_resends_and_each_entry_applies_once() {
     assert_eq!(new.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(4));
     assert_eq!(new.get(2), value(1, 1, INITIAL_BALANCE + 4), "each of the four once: {sent:?}");
 }
+
+// ----- a unit leaving before the entries held for its last move -----------
+
+fn mv(cmd: MoveCmd) -> KvCmd {
+    KvCmd::Core(CoreCmd::Move(cmd))
+}
+
+/// Export `unit` from `from` (frozen there at `epoch`) and import it in
+/// `to`, which then serves it at `epoch`.
+fn move_in(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
+    assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch })).0, KvReply::Done { version: 0 });
+    from.s.export_begin(unit).unwrap();
+    let mut export = Vec::new();
+    while let Some(chunk) = from.s.export_next(1 << 20) {
+        export.extend_from_slice(&chunk);
+    }
+    let crc = crc32c::crc32c(&export);
+    to.s.import_stage_begin(unit);
+    to.s.import_stage_chunk(unit, &export).unwrap();
+    to.s.import_stage_finish(unit, crc).unwrap();
+    let object = ObjectRef { key: "move".into(), len: export.len() as u64, crc };
+    assert_eq!(to.one(mv(MoveCmd::Import { unit, object })).0, KvReply::Done { version: 0 });
+    assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch })).0, KvReply::Done { version: 0 });
+}
+
+/// Sim seed 420: a unit's entries wait under its source hold until the
+/// group it came from is drained, and only a group serving the unit
+/// requeues them. A unit frozen to move on before that strands them: its
+/// next group waits for this one to be drained, this one never requeues,
+/// and the credits never go. Its freeze is refused instead (the move
+/// aborts) until the requeue; then it moves.
+#[test]
+fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
+    let v = key(1).vshard();
+    // A vshard: imported from `OTHER`; key 1's credit waits under it.
+    let mut old = H::of(OTHER, DC);
+    old.put(1, 1, None);
+    old.put(2, 1, None);
+    let mut h = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+    h.s.set_map(MapEpoch(2), &[v]);
+    move_in(&mut old, &mut h, MoveUnit::VShard(v), 2);
+    // A key: key 3 comes from DC 2 into a vshard served here.
+    let mut far = H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2));
+    far.put(3, 1, None);
+    let mut k = H::new();
+    move_in(&mut far, &mut k, MoveUnit::Key(key(3)), 2);
+    for (h, from, unit, epoch) in [(&mut h, 1, MoveUnit::VShard(v), 3), (&mut k, 3, MoveUnit::VShard(key(3).vshard()), 2)] {
+        let debit = KvCmd::Debit { from: key(from), to: KeyAt { key: key(2), dc: DC }, group: Some(OTHER), amount: 1 };
+        let (reply, fx) = h.one(debit);
+        assert!(matches!(reply, KvReply::Done { .. }) && fx.outbox.is_empty(), "{unit:?}: the credit waits: {reply:?}");
+        let freeze = mv(MoveCmd::Freeze { unit, epoch });
+        assert!(matches!(h.one(freeze.clone()).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: frozen with entries held for its last move");
+        let drained = [MoveUnit::VShard(v), MoveUnit::Key(key(3))];
+        let requeue = h.s.requeue_due(|_, _| Some(OTHER), &drained, 16).expect("a requeue");
+        assert_eq!(h.one(requeue).1.outbox.len(), 1, "{unit:?}: the credit goes");
+        assert_eq!(h.one(freeze).0, KvReply::Done { version: 0 }, "{unit:?}");
+    }
+}
