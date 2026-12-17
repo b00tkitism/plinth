@@ -170,7 +170,8 @@ impl Coord for EtcdCoord {
     }
 }
 
-/// In-memory coordination store for tests.
+/// In-memory coordination store for tests. Its fault hooks (`set_down`,
+/// `fail_next_cas`, ...) need feature `testkit`.
 #[derive(Default)]
 pub struct MemCoord {
     inner: Mutex<MemInner>,
@@ -204,16 +205,19 @@ impl MemCoord {
     }
 
     /// Simulate an unreachable etcd.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn set_down(&self, down: bool) {
         crate::store::lock(&self.inner).down = down;
     }
 
     /// Fail the next `n` compare-and-swaps with an error.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn fail_next_cas(&self, n: u32) {
         crate::store::lock(&self.inner).fail_cas = n;
     }
 
     /// Every lease expires now: their keys are removed.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn expire_leases(&self) {
         let mut g = crate::store::lock(&self.inner);
         let keys: Vec<String> = std::mem::take(&mut g.leases).into_values().flatten().collect();
@@ -223,17 +227,20 @@ impl MemCoord {
     }
 
     /// Let `ok` compare-and-swaps through, then fail the next one.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn fail_cas_after(&self, ok: u32) {
         crate::store::lock(&self.inner).fail_after = Some(ok);
     }
 
     /// Another writer sets `key` to `value` just before the next `cas` or
     /// `create_all`.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn race_next_cas(&self, key: &str, value: &str) {
         crate::store::lock(&self.inner).race = Some((key.to_string(), value.to_string()));
     }
 
     /// The number of keys of every `create_all` call so far.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn create_all_sizes(&self) -> Vec<usize> {
         crate::store::lock(&self.inner).created.clone()
     }
