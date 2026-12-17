@@ -46,6 +46,10 @@ use std::collections::VecDeque;
 pub(crate) const PEER_PENDING_MAX: usize = 8 << 20;
 const BACKOFF_MIN_MS: u64 = 50;
 const BACKOFF_MAX_MS: u64 = 5_000;
+/// Failed connects in a row after which a link of another DC no longer
+/// holds its place at the cap while it connects again (`Peers::make_room`):
+/// a dead node is not retried at the cost of every newcomer.
+const DEAD_AFTER_FAILS: u32 = 3;
 
 /// The class of a Raft message. Appends (empty ones too) and snapshots are
 /// bulk, in one order: an append that overtook an earlier one of its group
@@ -133,6 +137,8 @@ struct Link {
     fresh: bool,
     /// When a frame was last sent or queued on it.
     used_at: Mono,
+    /// Connects failed in a row since it was last up.
+    failed_connects: u32,
 }
 
 impl Link {
@@ -147,6 +153,7 @@ impl Link {
             learned: false,
             fresh: false,
             used_at: Mono(0),
+            failed_connects: 0,
         }
     }
 
@@ -271,14 +278,18 @@ impl Peers {
     /// answered at that flush: a resend through a front door, in one read
     /// with other origins' `Forward`s, would lose its `Ack` the same way).
     /// Each wait ends with its connect, failed or not, or at the flush, so
-    /// a refused node is learned when its sender's stream sends again.
+    /// a refused node is learned when its sender's stream sends again. A
+    /// node whose last `DEAD_AFTER_FAILS` connects failed holds no place
+    /// while it is tried again: a dead node, retried at every backoff,
+    /// would otherwise keep newcomers out at a small cap.
     /// O(links waiting) to find one.
     fn make_room(&mut self, sink: &mut IoSink) -> bool {
         if self.learned.len() < self.learned_max {
             return true;
         }
         let links = &self.links;
-        let waits = |n: &NodeId| links.get(n).is_some_and(|l| l.fresh || (l.has_pending() && matches!(l.state, State::Connecting(_))));
+        let connecting = |l: &Link| l.has_pending() && matches!(l.state, State::Connecting(_)) && l.failed_connects < DEAD_AFTER_FAILS;
+        let waits = |n: &NodeId| links.get(n).is_some_and(|l| l.fresh || connecting(l));
         let Some(i) = self.learned.iter().position(|n| !waits(n)) else { return false };
         if let Some(old) = self.learned.remove(i) {
             self.remove(old, sink);
@@ -452,6 +463,7 @@ impl Peers {
         let link = self.links.get_mut(&node)?;
         link.state = State::Up(conn);
         link.backoff_ms = BACKOFF_MIN_MS;
+        link.failed_connects = 0;
         if link.learned {
             self.learned_queued -= link.queued();
         }
@@ -465,6 +477,7 @@ impl Peers {
         let node = self.by_token.remove(&seq)?;
         let link = self.links.get_mut(&node)?;
         if link.state == State::Connecting(seq) {
+            link.failed_connects = link.failed_connects.saturating_add(1);
             link.back_off(now);
         }
         Some(node)
@@ -683,6 +696,43 @@ mod tests {
         assert_eq!(held(&p), [11, 12], "a failed connect gives its place up");
         assert_eq!(p.learned_evicted(), 4);
         assert_eq!(p.learned_queued, p.pending_bytes(), "with its queue: only far 11's is left");
+    }
+
+    /// A dead node with frames queued reconnects after each backoff, and
+    /// while it connects its frames wait: at cap 1 every newcomer would be
+    /// refused for as long as the dead node is retried. After
+    /// `DEAD_AFTER_FAILS` failed connects in a row it no longer holds its
+    /// place (a newcomer evicts it, with its queue), and a link that comes
+    /// up counts its failures from none again.
+    #[test]
+    fn a_node_that_failed_its_connects_gives_its_place_up() {
+        let mut p = Peers::new(own(1), "me:1".into(), 1, 1 << 20, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.learn_addr(far(8), "far:8", &mut s);
+        p.flushed();
+        assert!(p.send(far(8), &hello(), &mut s));
+        let mut now = 0;
+        for fails in 0..DEAD_AFTER_FAILS {
+            let t = connect_token(&s.out);
+            p.learn_addr(far(9), "far:9", &mut s);
+            assert!(p.has_addr(far(8)) && !p.has_addr(far(9)), "connect {fails}: far 8's frame waits for it");
+            p.on_connect_failed(t.seq, Mono(now));
+            now += BACKOFF_MAX_MS * 1_000_000;
+            s = IoSink::new(Mono(now), 0, u64::from(fails + 1) * 10);
+            p.tick(&mut s);
+        }
+        connect_token(&s.out);
+        p.learn_addr(far(9), "far:9", &mut s);
+        assert!(!p.has_addr(far(8)) && p.has_addr(far(9)), "far 8 failed {DEAD_AFTER_FAILS} connects in a row: it goes");
+        assert_eq!((p.learned_evicted(), p.learned_queued), (1, 0), "with its queue");
+        // Up once, its failures count from none.
+        p.flushed();
+        s.out.clear();
+        assert!(p.send(far(9), &hello(), &mut s));
+        let t = connect_token(&s.out);
+        p.links.get_mut(&far(9)).expect("far 9").failed_connects = DEAD_AFTER_FAILS;
+        p.on_connected(t.seq, ConnId(4), &mut s);
+        assert_eq!(p.links[&far(9)].failed_connects, 0);
     }
 
     /// A send to a node of another DC whose address is not held (never
