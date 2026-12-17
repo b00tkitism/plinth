@@ -844,14 +844,16 @@ mark is never above the base, so nothing changes; after one, the renumbered
 entries apply once, and the lost ones applied before stay applied.
 Sync-on-commit mode starts no epochs.
 
-A destination can lose its window too, after the source recorded its
-acknowledgement and dropped the entries. Its mark is then below the
-source's recorded mark, which every frame carries (and only a lost window
-puts it there: the source records only marks the destination acknowledged).
-It proposes `StreamEpoch::Raise` to that mark before taking anything, then
-asks the source to resume there. The entries up to the source's mark were
-applied in the lost window and went with it (the source cannot send them
-again); entries the source had not yet dropped are sent again and apply once.
+A destination can lose its window too. In periodic mode its leader
+acknowledges a mark only once a quorum holds on disk the log up to where
+the state was when the acknowledgement was asked for, with the mark the
+stream had there (an acknowledgement of an epoch the stream left since is
+dropped). So the source still holds every entry of a lost window, sends it
+again, and each applies once. A destination whose mark is still below the
+source's recorded mark, which every frame carries (a restored one, below),
+proposes `StreamEpoch::Raise` to that mark before taking anything, then
+asks the source to resume there: the entries up to the source's mark were
+applied before and the source cannot send them again.
 
 A destination that lost a window may also be back at an epoch older than
 the one it acknowledged, its mark counting the old numbering. It then

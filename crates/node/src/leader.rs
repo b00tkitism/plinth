@@ -6,6 +6,7 @@
 //! (apply the log up to the first entry of this term) -> `Serving`. Clients
 //! get `NotReady` until `Serving`.
 
+use crate::ackgate::{AckGate, GatedAck};
 use crate::admission::{self, Load};
 use crate::batch::{Batcher, Push};
 use crate::durable::DurableReports;
@@ -398,6 +399,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Spare buffer for the actions of inbound deliveries, so a frame or an
     /// applied batch allocates none; empty between uses.
     in_acts: Vec<InAction<State<E>>>,
+    /// Periodic sync: acknowledgements of inbound streams wait until a
+    /// quorum holds what they acknowledge on disk. `None` syncing on commit.
+    acks: Option<AckGate>,
+    /// Spare buffer of the acknowledgements `acks` lets go; empty between uses.
+    acks_due: Vec<GatedAck>,
     /// Source units whose old group answered `Drained`: the
     /// next `Requeue` sends their held entries on.
     drained: Vec<MoveUnit>,
@@ -571,6 +577,8 @@ impl<E: NodeEngine> Leader<E> {
             outbox: if env.cfg.sync_on_commit { Outbox::new() } else { Outbox::gated() },
             inbound: Inbound::new(),
             in_acts: Vec::new(),
+            acks: (!env.cfg.sync_on_commit).then(AckGate::default),
+            acks_due: Vec::new(),
             drained: Vec::new(),
             drain_asked: Vec::new(),
             locate_wanted: Vec::new(),
@@ -1334,14 +1342,14 @@ impl<E: NodeEngine> Leader<E> {
             Waiter::Rebase(stream) => {
                 let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
                 if let Some(to) = self.inbound.rebased(stream, epoch, applied) {
-                    sink.peer.push((to, self.ack_msg(stream, routing)));
+                    self.send_ack(to, stream, routing, sink);
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
             Waiter::Raise(stream) => {
                 let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
                 if let Some(to) = self.inbound.raised(stream, applied) {
-                    sink.peer.push((to, self.ack_msg(stream, routing)));
+                    self.send_ack(to, stream, routing, sink);
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
@@ -1964,13 +1972,30 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// The acknowledgement of inbound `stream`: its applied mark and epoch,
-    /// with the entries bounced here that the source has not recorded.
+    /// Acknowledge inbound `stream` to `to`: at once syncing on commit; in
+    /// periodic mode once a quorum holds the state applied so far on disk,
+    /// with the mark the stream has now (`AckGate`).
+    fn send_ack(&mut self, to: NodeId, stream: StreamKey, routing: &crate::routing::Routing, sink: &mut Sink<E>) {
+        let Some(gate) = self.acks.as_mut() else {
+            sink.peer.push((to, self.ack_msg(stream, None, routing)));
+            return;
+        };
+        let (applied, epoch) = (self.state.inbound_applied(stream), self.state.inbound_epoch(stream));
+        gate.wait(GatedAck { index: self.state.applied().0, stream, to, applied, epoch });
+    }
+
+    /// The acknowledgement of inbound `stream`: its applied mark (at most
+    /// `upto`) and epoch, with the entries bounced here that the source has
+    /// not recorded, up to the mark.
     /// A source of another DC also hears, for each bounced vshard
     /// another group of this DC serves now, that group (`owners`): it holds
     /// no map of this DC. Empty (no allocation) for most acks.
-    fn ack_msg(&self, stream: StreamKey, routing: &crate::routing::Routing) -> PeerMsg<<E as Engine>::Item> {
-        let (applied, bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
+    fn ack_msg(&self, stream: StreamKey, upto: Option<StreamSeq>, routing: &crate::routing::Routing) -> PeerMsg<<E as Engine>::Item> {
+        let (mut applied, mut bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
+        if let Some(upto) = upto.filter(|u| *u < applied) {
+            applied = upto;
+            bounced.retain(|e| e.seq <= upto);
+        }
         let moved = self.state.moved_units(&bounced);
         let epoch = self.state.inbound_epoch(stream);
         let mut owners: Vec<plinth_core::peer::Owner> = Vec::new();
@@ -2128,7 +2153,7 @@ impl<E: NodeEngine> Leader<E> {
                 // Always sent: a duplicate's re-ack replaces an ack the
                 // source may have lost. The state's mark and bounced
                 // entries, not the action's: they are what was consumed.
-                InAction::Ack { to, stream, .. } => sink.peer.push((to, self.ack_msg(stream, env.routing))),
+                InAction::Ack { to, stream, .. } => self.send_ack(to, stream, env.routing, sink),
                 InAction::Resume { to, stream, applied } => {
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }));
                 }
@@ -2947,18 +2972,35 @@ impl<E: NodeEngine> Leader<E> {
         self.durable.report(from.0, index, term, self.term);
     }
 
+    /// Periodic sync: something waits for the quorum-durable index.
+    fn waits_durable(&self) -> bool {
+        self.outbox.waits_durable() || self.acks.as_ref().is_some_and(AckGate::waits)
+    }
+
     /// Periodic sync: let the outbox send the entries the quorum-durable
-    /// index now covers (`own` is this member's durable index and its
-    /// entry's term), and ask for a syncfs while any waits.
-    pub(crate) fn open_outbox(&mut self, raw: &Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if !self.outbox.waits_durable() {
+    /// index now covers and send the acknowledgements it covers (`own` is
+    /// this member's durable index and its entry's term), and ask for a
+    /// syncfs while any waits. An acknowledgement of an epoch the stream
+    /// has left since is dropped: the source takes none of it.
+    pub(crate) fn open_durable(&mut self, raw: &Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.waits_durable() {
             return;
         }
         let quorum = self.quorum_durable(raw, own, env.cfg.node);
         if self.outbox.durable(quorum) {
             sink.wake = true;
         }
-        if self.outbox.waits_durable() {
+        if let Some(gate) = self.acks.as_mut() {
+            let mut due = std::mem::take(&mut self.acks_due);
+            gate.durable(quorum, &mut due);
+            for a in due.drain(..) {
+                if a.epoch == self.state.inbound_epoch(a.stream) {
+                    sink.peer.push((a.to, self.ack_msg(a.stream, Some(a.applied), env.routing)));
+                }
+            }
+            self.acks_due = due;
+        }
+        if self.waits_durable() {
             env.syncfs.wait_for(self.group);
             *env.sync_wanted = true;
         }

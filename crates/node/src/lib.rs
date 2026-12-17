@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod ackgate;
 mod admission;
 mod batch;
 mod cache;

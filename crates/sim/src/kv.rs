@@ -509,8 +509,11 @@ mod tests {
         // no longer do since another DC's discovery answer is used when it
         // arrives: 8 of seeds 1-60 lose one, 6 and 8 kept here; seed 8
         // no longer does since an outbox entry waits until its batch is
-        // durable: 13 of seeds 1-40 lose one, 6 and 13 kept here).
-        for seed in [6, 13] {
+        // durable: 13 of seeds 1-40 lose one, 6 and 13 kept here; seeds 6
+        // and 13 no longer do since a destination's acknowledgement waits
+        // until what it acknowledges is durable: 8 of seeds 1-40 lose one,
+        // 3 and 16 kept here).
+        for seed in [3, 16] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);

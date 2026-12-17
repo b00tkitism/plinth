@@ -1,8 +1,9 @@
 //! A source or destination group that loses its last sync window
 //! (periodic sync, two voters power cut together): a source's window
 //! sends nothing (an entry goes out only once its batch is durable); a
-//! destination's window applied entries the source dropped. Every
-//! transfer acknowledged after the loss must still land, once.
+//! destination's window acknowledged nothing (an acknowledgement waits
+//! for what it acknowledges to be durable), so the source sends it again.
+//! Every transfer must land once.
 //!
 //! Scripted on the sim: DC1's group sends to DC2's group (other machines,
 //! so the other group's log survives). The losing group's third voter is
@@ -299,8 +300,13 @@ fn lose_the_window(sync_on_commit: bool, lose: GroupId, window: u64, after: u64)
     } else {
         assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(window)), "the window's credits did not apply");
     }
-    if lose == DST {
+    if lose == DST && sync_on_commit {
         assert!(s.until(10_000, |w| Script::src_acked(w) == Some(window)), "the source did not record the acknowledgement");
+    } else if lose == DST {
+        // The acknowledgement waits for the credits to be on disk, which
+        // the held syncfs keep back: the source keeps the entries.
+        s.run_ms(2_000);
+        assert_eq!(Script::src_acked(&s.w), Some(0), "acknowledged before the credits were on disk");
     }
     let mark = Script::dst_mark(&s.w).unwrap_or(0);
     for i in &pair {
@@ -349,18 +355,18 @@ fn sync_on_commit_loses_no_window_and_every_credit_lands_once() {
     assert_eq!((o.mark_after, o.spent, o.gained), (window, window + after, window + after), "nothing lost");
 }
 
-/// Periodic sync: the destination loses the window after the source
-/// recorded its acknowledgement and dropped the entries. The window's
-/// credits go with the window (the documented rule: the source cannot
-/// send them again); the stream must not stick, and every transfer
-/// acknowledged after the loss lands once.
+/// Periodic sync: the destination loses the window it applied. It
+/// acknowledged none of it (an acknowledgement waits for what it
+/// acknowledges to be on disk), so the source still holds the entries and
+/// sends them again: every credit lands once, the window's and the later
+/// ones.
 #[test]
-fn a_destination_that_lost_a_window_the_source_dropped_still_takes_later_credits() {
+fn a_destination_that_lost_a_window_takes_each_credit_once() {
     let (window, after) = (5, 12);
     let o = lose_the_window(false, DST, window, after);
-    assert_eq!((o.mark_after, o.last_after, o.spent_before), (0, window, window), "precondition: only the destination lost the window");
+    assert_eq!((o.mark, o.last_after, o.spent_before), (window, window, window), "precondition: only the destination lost the window");
     assert_eq!(o.spent, window + after);
-    assert_eq!(o.gained, after, "credits acknowledged after the loss did not all land once");
+    assert_eq!(o.gained, window + after, "a credit of the window was lost, or one did not land once");
 }
 
 /// The feed reader's last record of `g` (index 0 before any).
