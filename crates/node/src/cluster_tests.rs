@@ -388,8 +388,8 @@ fn a_paused_leader_serves_nothing_from_a_lapsed_lease() {
 
 /// Item 30: a leader that stops dead (crashed: it sends nothing more) is
 /// replaced and a write commits on the new leader well within a second
-/// with the default timers (FAILOVER.md: 300-600 ms election, then the
-/// load of this tiny state). The old timers (1-2 s election) fail this.
+/// with the default timers (300-600 ms election, then the
+/// load of this tiny state). Timers of a 1-2 s election fail this.
 #[test]
 fn writes_resume_on_a_new_leader_within_a_second_of_a_leader_crash() {
     let (mut w, _helpers, l, _client, key) = leased_cluster();

@@ -194,7 +194,7 @@ pub trait SegRecord {
     fn encode(&self, out: &mut Vec<u8>);
 }
 
-/// Longest warm segment path: `warm/`, a u32 group, `/`, 20 digits, `.seg`.
+/// Longest warm segment path: `warm/`, a u64 group (20 digits), `/`, 20 digits, `.seg`.
 const SEGMENT_PATH_MAX: usize = 5 + 20 + 1 + 20 + 4;
 
 /// Relative path of a warm segment, in one allocation of its final size

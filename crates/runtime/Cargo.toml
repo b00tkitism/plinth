@@ -16,8 +16,8 @@ toml.workspace = true
 mimalloc = { version = "0.1.52", optional = true, default-features = false, features = ["no_thp"] }
 
 [features]
-# mimalloc is the engine's global allocator: measured on the messenger mix
-# (2026-12-09, .59) +16% max throughput and half the p99 at 300k ops/s
+# mimalloc is the engine's global allocator: measured on a mixed engine workload
+# (2026-12-09) +16% max throughput and half the p99 at 300k ops/s
 # against glibc malloc. Needs a C compiler at build time.
 # `--no-default-features` builds with the system allocator.
 default = ["mimalloc"]

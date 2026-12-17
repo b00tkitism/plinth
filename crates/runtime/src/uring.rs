@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 /// Submission queue size. A full queue is submitted and refilled.
 const RING_ENTRIES: u32 = 4_096;
 /// Bytes of one buffer in the receive ring. Small, so the ring has many:
-/// messenger frames are small, and each readable connection holds a
+/// an engine's frames are mostly small, and each readable connection holds a
 /// buffer until its bytes are taken (too few buffers end receives with
 /// `ENOBUFS` and a re-arm). A large receive spans several buffers.
 const RECV_BUF_BYTES: usize = 16 << 10;

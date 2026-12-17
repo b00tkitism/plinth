@@ -49,7 +49,7 @@ simulator):
   timer, each send would find its DC's doors gone again, for ever.
 - If discovery is down, only a first contact with an unknown DC, and the
   creation of a DC, wait. Every DC already cached keeps working.
-- There is no list of other DCs in any config (`other_dcs` is gone).
+- There is no list of other DCs in any config.
 - The feed relay address (`[discovery] feed_relay`) is the one consumers
   in other DCs connect to: the helper refuses a wildcard address (the
   relay's own `listen = "0.0.0.0:..."`). Consumers read it from the DC's
@@ -212,15 +212,14 @@ the 16 DCs asked last), never one client per DC that exists. A held client
 is kept only while the entry names the store it was made from: a DC that
 moved its store is asked at the new one.
 
-## What goes
+## Not held of other DCs
 
-- `DCS_MAX`, `DcId::MAX = 255` and the u32 group encodings.
-- The helper's `other_dcs` config and its views of other DCs.
-- In the engine: other DCs' maps (`Routing.maps` holds this DC only), and
-  members and leader guesses of other DCs' groups. `ToEngine::Map`,
+- The engine holds no other DC's map (`Routing.maps` holds this DC only),
+  and no members or leader guesses of other DCs' groups. `ToEngine::Map`,
   `MapChanges` and `Members` carry this DC only.
-- Per-vshard marks for cross-DC streams (the earlier design): streams stay
-  group to group.
+- The helper keeps of other DCs only its capped caches (discovery entries,
+  S3 clients; see "Memory").
+- Cross-DC streams run group to group, with no per-vshard marks.
 
 ## Open
 
