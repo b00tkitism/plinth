@@ -1526,6 +1526,13 @@ impl<E: NodeEngine> Node<E> {
                 if doors.is_empty() {
                     return;
                 }
+                // A door linked already follows a changed address; the
+                // others get a link when a frame goes to them.
+                for (node, addr) in doors.iter().take(learned::DOORS_KEPT) {
+                    if self.peers.has_addr(*node) {
+                        self.peers.learn_addr(*node, addr, sink);
+                    }
+                }
                 self.routing.learned.set_doors(dc, doors);
                 // Used at once, and sent before the next input: with more
                 // DCs in use than the table holds, a later answer evicts
@@ -2719,6 +2726,10 @@ mod tests {
         s.peer.push((far(DcId(7), 71), PeerMsg::Locate { asker: g8, vshards: vec![VShardId(4)] }));
         n.flush(&mut s);
         assert!(n.peers.has_addr(far(DcId(7), 71)));
+        // An entry read again with the door moved: its link follows.
+        n.control(ToEngine::Dc { dc: DcId(7), doors: vec![(far(DcId(7), 71), "moved:71".into()), (far(DcId(7), 73), "far:73".into())] }, &mut s);
+        assert_eq!(n.peers.addr_of(far(DcId(7), 71)), Some("moved:71"));
+        assert!(!n.peers.has_addr(far(DcId(7), 73)), "no link made for a door not used");
         // An entry with no door in this DC's range changes nothing.
         n.control(ToEngine::Dc { dc: DcId(9), doors: vec![(far(DcId(7), 72), "far:72".into())] }, &mut s);
         assert_eq!(n.routing.learned.door(DcId(9)), None);

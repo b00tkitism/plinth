@@ -473,6 +473,12 @@ impl Peers {
             .collect()
     }
 
+    /// The address held for `node`, if any.
+    #[cfg(test)]
+    pub fn addr_of(&self, node: NodeId) -> Option<&str> {
+        self.links.get(&node).and_then(|l| l.addr.as_deref())
+    }
+
     /// True if an address of `node` is known.
     pub fn has_addr(&self, node: NodeId) -> bool {
         self.links.get(&node).is_some_and(|l| l.addr.is_some())
