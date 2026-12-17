@@ -42,6 +42,11 @@ simulator):
   failed. The helper answers from its cache (`ToEngine::Dc`) or reads the
   global etcd. Both caches are capped by `memory_mib`, drop their least
   recently used entry when full, and are counted in the RAM report.
+- An answer is used when it arrives: the streams to that DC that found
+  no route, the `Locate` for its vshards and the drain questions to its
+  groups go out before the next input. With more DCs in use than the
+  table holds, a later answer evicts the doors; had they waited for a
+  timer, each send would find its DC's doors gone again, for ever.
 - If discovery is down, only a first contact with an unknown DC, and the
   creation of a DC, wait. Every DC already cached keeps working.
 - There is no list of other DCs in any config (`other_dcs` is gone).
@@ -117,7 +122,9 @@ Every node of a DC is a front door, so there is no single machine.
 
 A process links only to the nodes of other DCs it talks to, and learns
 their addresses from them only: a `Hello`, a forwarded frame, a front door
-of a discovery entry. A node of this DC is never learned this way (its
+of a discovery entry (linked when a frame goes to it, not when the entry
+arrives: an entry names four doors, and only the one in use needs a
+link). A node of this DC is never learned this way (its
 address comes from the helper), and the id says which is which.
 
 - A link closes after `Tune::learned_idle_ms` (60 s) with nothing sent;

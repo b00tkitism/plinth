@@ -174,8 +174,8 @@ fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
 /// table learned about other DCs holds 1 or 3 entries. Exactly-once holds
 /// through it, with the usual crashes, cuts and leader changes, and the
 /// run shows the small tables really evict (`RunResult::learned`): owners
-/// and leaders at both caps; links, which hold 4 doors per DC kept, at cap
-/// 1 with 3 DCs and with 8 DCs. Over the 3-DC runs at cap 3, entries really
+/// and leaders at both caps; links (4 per DC kept, made only for the doors
+/// and nodes in use) at cap 1 with 8 DCs. Over the 3-DC runs at cap 3, entries really
 /// bounce (`Moved`) at a destination of another DC and its `Ack.owners`
 /// teaches the source the new owner.
 #[test]
@@ -210,7 +210,7 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         assert!(transfers > 0, "{at}: no transfer to another DC went through");
         let l = r.learned;
         assert!(l.owners_evicted > 0 && l.leaders_evicted > 0, "{at}: nothing evicted: {l:?}");
-        if cap == 1 || dcs == 8 {
+        if dcs == 8 && cap == 1 {
             assert!(l.links_evicted > 0, "{at}: no link evicted: {l:?}");
         }
         if dcs == 3 && cap == 3 {
@@ -218,6 +218,23 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         }
     }
     assert!(cap3.bounces > 0 && cap3.bounce_owners > 0, "no bounce taught an owner: {cap3:?}");
+}
+
+/// More DCs in use than the learned tables hold (8 DCs, every table at 1
+/// entry): each discovery answer is used when it arrives. Before, each
+/// answer evicted the doors of the DC asked before it, every send waited
+/// for its stream's timer and found its DC's doors gone again, and these
+/// seeds of `plinth-sim --dcs 8 --learned-cap 1` (with its upload
+/// refusals) ended with transfers that never landed: the balance short,
+/// the entries still in their outboxes.
+#[test]
+fn eight_dcs_with_room_for_one_entry_land_every_transfer() {
+    for (seed, voters) in [(28, Voters::ONE), (76, Voters::ONE), (87, Voters::THREE), (135, Voters::THREE)] {
+        let cfg = SimConfig { seed, dcs: 8, voters, upload_refusals: 0.02, tune: Tune { learned_cap: 1, ..SimConfig::default().tune }, ..SimConfig::default() };
+        let r = crate::kv::run(cfg);
+        assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+        assert!(r.learned.owners_evicted > 0 && r.learned.links_evicted > 0, "seed {seed}: nothing evicted: {:?}", r.learned);
+    }
 }
 
 /// The added cross-DC latency, run by hand: `cargo test --release

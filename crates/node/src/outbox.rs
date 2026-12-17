@@ -17,7 +17,7 @@ use plinth_core::peer::MovedUnit;
 use plinth_core::engine::{Engine, Item, StreamEntry};
 use crate::NodeEngine;
 use plinth_core::cmd::{CoreCmd, StreamEpoch};
-use plinth_core::{FastMap, Key, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_core::{DcId, FastMap, Key, Mono, NodeId, StreamKey, StreamSeq};
 use plinth_state::store::BKey;
 use plinth_state::{FileRead, OutboxNext};
 use std::collections::hash_map::Entry;
@@ -504,6 +504,26 @@ impl<I: Item> Outbox<I> {
         if let Some(s) = self.streams.get_mut(&stream) {
             s.sent_to = to;
         }
+    }
+
+    /// A route to DC `dc` is known now (its discovery entry arrived): every
+    /// stream to it whose last frame found no route goes again at once, so
+    /// the doors are used before a later answer evicts them. Returns true
+    /// if any did. O(streams); entries arrive at most once a second per DC.
+    pub fn route_found(&mut self, dc: DcId) -> bool {
+        let mut found: Vec<StreamKey> = (self.streams.iter())
+            .filter(|(key, s)| key.dst_dc == dc && s.sent_to.is_none() && s.next > s.acked + 1)
+            .map(|(key, _)| *key)
+            .collect();
+        // Stream order, as `tick` sends them.
+        found.sort_unstable();
+        for key in &found {
+            if let Some(s) = self.streams.get_mut(key) {
+                rewind(s, &mut self.tail_bytes);
+                mark_ready(&mut self.ready, s, *key);
+            }
+        }
+        !found.is_empty()
     }
 
     /// Sender state of `stream` (for traces).
@@ -1810,6 +1830,36 @@ mod tests {
         assert_eq!(o.tick(Mono(1_000_000_000), &all), vec![(SK, Some(NodeId(4)))]);
         let frames = o.pump(&all, Mono(1_000_000_000));
         assert_eq!(frames[0].1[0].seq, StreamSeq(3));
+    }
+
+    /// A DC's front doors arrived: its streams whose last frame found no
+    /// route go again at once, from the acknowledged mark, without a
+    /// timeout. Streams with a route, with nothing in flight or to another
+    /// DC are left alone.
+    #[test]
+    fn a_route_found_resends_the_streams_that_had_none() {
+        let mut o = Outbox::new();
+        let (routed, idle, other) = (StreamKey { dst_group: GroupId(3), ..SK }, StreamKey { dst_group: GroupId(4), ..SK }, StreamKey { dst_dc: DcId(3), ..SK });
+        let all = src(1..=5);
+        for k in [SK, routed, other] {
+            o.track(k);
+        }
+        o.pump(&all, Mono(0));
+        o.on_ack::<Command>(SK, 0, 0, StreamSeq(2), vec![], vec![]);
+        for k in [SK, other] {
+            o.sent_to(k, None);
+        }
+        o.sent_to(routed, Some(NodeId(4)));
+        o.track(idle);
+        assert!(o.pump(&src(1..=0), Mono(0)).is_empty(), "idle: nothing to send");
+        assert!(!o.route_found(DcId(9)), "no stream to that DC");
+        assert!(o.route_found(DcId(2)));
+        let frames = o.pump(&all, Mono(1));
+        assert_eq!(frames.iter().map(|(k, e)| (*k, e[0].seq.0)).collect::<Vec<_>>(), vec![(SK, 3)], "from the acknowledged mark");
+        // The leader records where the frame went (a door now).
+        o.sent_to(SK, Some(NodeId(5)));
+        assert!(!o.route_found(DcId(2)), "routed now");
+        assert!(o.describe(SK).contains("timeouts 0"), "not a timeout");
     }
 
     /// A tick looks only at streams whose time came (before, it walked

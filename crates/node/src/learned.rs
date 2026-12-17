@@ -349,6 +349,12 @@ impl Learned {
         d.doors.get(d.at % d.doors.len().max(1)).map(|(n, _)| *n)
     }
 
+    /// The address of `node` if it is a front door held for its DC.
+    pub fn door_addr(&self, node: NodeId) -> Option<&str> {
+        let d = self.dcs.get(&node.dc()?)?;
+        d.doors.iter().find(|(n, _)| *n == node).map(|(_, a)| a.as_str())
+    }
+
     /// The door `node` of `dc` answered: failures start counting again.
     pub fn door_answered(&mut self, dc: DcId, node: NodeId) {
         if let Some(d) = self.dcs.get_mut(&dc) {
@@ -527,6 +533,20 @@ mod tests {
     /// every door failed in a row the DC is also looked up afresh. An
     /// answer lets the next one go at once. With no door known the DC is
     /// looked up.
+    /// A door's address, for its link when a frame goes to it: only of a
+    /// door held for the node's DC.
+    #[test]
+    fn a_door_address_is_known_while_its_dc_is_held() {
+        let mut l = Learned::new(Caps::of(1).at_most(1));
+        let (a, b) = (NodeId::in_dc(DcId(2), 1).unwrap(), NodeId::in_dc(DcId(3), 1).unwrap());
+        l.set_doors(DcId(2), vec![(a, "a:1".into())]);
+        assert_eq!(l.door_addr(a), Some("a:1"));
+        assert_eq!(l.door_addr(NodeId::in_dc(DcId(2), 2).unwrap()), None, "not a door of DC 2");
+        assert_eq!(l.door_addr(NodeId(0)), None, "no DC");
+        l.set_doors(DcId(3), vec![(b, "b:1".into())]);
+        assert_eq!((l.door_addr(a), l.door_addr(b)), (None, Some("b:1")), "DC 2's doors evicted");
+    }
+
     #[test]
     fn locate_goes_at_once_and_retries_with_a_short_backoff_through_the_doors() {
         let mut l = Learned::new(Caps::of(1));

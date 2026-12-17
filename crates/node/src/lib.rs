@@ -1523,10 +1523,25 @@ impl<E: NodeEngine> Node<E> {
             ToEngine::Dc { dc, mut doors } => {
                 // A door outside its DC's range is a broken entry.
                 doors.retain(|(node, _)| node.is_in(dc) && dc != self.cfg.dc);
-                for (node, addr) in doors.iter().take(learned::DOORS_KEPT) {
-                    self.peers.learn_addr(*node, addr, sink);
+                if doors.is_empty() {
+                    return;
                 }
                 self.routing.learned.set_doors(dc, doors);
+                // Used at once, and sent before the next input: with more
+                // DCs in use than the table holds, a later answer evicts
+                // these doors, and they must not wait for a timer.
+                let mut led = Vec::new();
+                let (mut env, groups) = self.env();
+                for (id, g) in groups.iter_mut() {
+                    if let Some(l) = g.leader_mut() {
+                        l.dc_found(dc, &mut env, sink);
+                        led.push(*id);
+                    }
+                }
+                for id in led {
+                    self.dirty.insert(id);
+                }
+                self.flush(sink);
             }
             ToEngine::Verified { group, object, dc } => {
                 let home = self.cfg.dc;
@@ -1883,6 +1898,13 @@ impl<E: NodeEngine> Node<E> {
                 self.loopback.push_back(msg);
             } else {
                 self.stats.peer_out += 1;
+                // A front door's link is made when a frame goes to it: a
+                // discovery entry names doors, not links in use.
+                if !self.peers.has_addr(to) {
+                    if let Some(addr) = self.routing.learned.door_addr(to) {
+                        self.peers.learn_addr(to, addr, sink);
+                    }
+                }
                 self.peers.send(to, &msg, sink);
             }
         }
@@ -2632,9 +2654,9 @@ mod tests {
                 for g in 1..=4 {
                     n.routing.learned.set_leader(GroupId::in_dc(dc, g).unwrap(), doors[0].0);
                 }
-                for (node, _) in &doors {
-                    n.peers.send(*node, &ask, &mut s);
-                }
+                // Through the node, which links a door when a frame goes to it.
+                s.peer.extend(doors.iter().map(|(node, _)| (*node, ask.clone())));
+                n.flush(&mut s);
                 s.out.clear();
             }
             let (owners, leaders, held_dcs, links, bytes) = n.debug_learned();
@@ -2693,7 +2715,13 @@ mod tests {
         assert_eq!(s.peer, vec![], "no leader known; a group of another DC");
         n.control(ToEngine::Dc { dc: DcId(7), doors: vec![(far(DcId(7), 71), "far:71".into())] }, &mut s);
         assert_eq!(n.routing.learned.door(DcId(7)), Some(far(DcId(7), 71)));
+        assert!(!n.peers.has_addr(far(DcId(7), 71)), "a door is linked when a frame goes to it");
+        s.peer.push((far(DcId(7), 71), PeerMsg::Locate { asker: g8, vshards: vec![VShardId(4)] }));
+        n.flush(&mut s);
         assert!(n.peers.has_addr(far(DcId(7), 71)));
+        // An entry with no door in this DC's range changes nothing.
+        n.control(ToEngine::Dc { dc: DcId(9), doors: vec![(far(DcId(7), 72), "far:72".into())] }, &mut s);
+        assert_eq!(n.routing.learned.door(DcId(9)), None);
     }
 
     /// Restores across DCs (docs/SCALE.md, "Restores"). As DC 1's front

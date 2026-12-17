@@ -828,6 +828,22 @@ impl<E: NodeEngine> Leader<E> {
         self.requeue_now = true;
     }
 
+    /// The front doors of DC `dc` arrived (`ToEngine::Dc`): what waited for
+    /// them goes now, before a later answer evicts them (docs/SCALE.md,
+    /// "Learned groups"): the streams to `dc` that found no route, the
+    /// `Locate` for its vshards held here, and the drain questions to its
+    /// groups.
+    pub fn dc_found(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving {
+            return;
+        }
+        if self.outbox.route_found(dc) {
+            self.pump(env, sink);
+        }
+        self.locate_in(Some(dc), env, sink);
+        self.ask_drained(Some(dc), env, sink);
+    }
+
     // ----- loading ------------------------------------------------------
 
     fn on_listed(&mut self, result: Result<Vec<String>, IoError>, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
@@ -2266,11 +2282,21 @@ impl<E: NodeEngine> Leader<E> {
                 None => env.routing.rotate_from(group, node),
             }
         }
+        self.ask_drained(None, env, sink);
+    }
+
+    /// Ask the old groups of the held source units whether they are
+    /// drained (`PeerMsg::DrainQuery`); with `only`, those of that DC alone.
+    fn ask_drained(&mut self, only: Option<DcId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let me = env.routing.my_dc();
         for (key, from) in self.state.held_keys() {
             let (plinth_core::cmd::HeldKey::Src(unit), Some(group)) = (key, from) else { continue };
             // An old group of another DC is asked as a stream's
             // destination there is reached: its leader, else a front door.
             let dc = group.dc().unwrap_or(me);
+            if only.is_some_and(|o| o != dc) {
+                continue;
+            }
             let (target, via_door) = route(dc, group, env, sink);
             if let Some(to) = target {
                 let ask = PeerMsg::DrainQuery { group, unit, asker: self.group };
@@ -2288,6 +2314,11 @@ impl<E: NodeEngine> Leader<E> {
     /// backoff to the next door (`Learned::locate`); a DC with no front
     /// door known is looked up (`FromEngine::Discover`).
     fn locate(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.locate_in(None, env, sink);
+    }
+
+    /// `locate`, for DC `only` alone if given.
+    fn locate_in(&mut self, only: Option<DcId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if !self.state.has_held() {
             return;
         }
@@ -2299,7 +2330,7 @@ impl<E: NodeEngine> Leader<E> {
                 MoveUnit::VShard(v) => v,
                 MoveUnit::Key(k) => k.vshard(),
             };
-            if dc != me && env.routing.dest_group(dc, v).is_none() {
+            if dc != me && only.is_none_or(|o| o == dc) && env.routing.dest_group(dc, v).is_none() {
                 wanted.push((dc, v));
             }
         }

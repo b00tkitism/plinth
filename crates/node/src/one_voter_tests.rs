@@ -48,6 +48,9 @@ struct LoneOf<E: NodeEngine> {
     /// Uploads S3 refused: an object of that name with other bytes was
     /// there (S3 objects are create-only).
     conflicts: Vec<String>,
+    /// Discovery entries the helpers answer `FromEngine::Discover` with
+    /// (none: the ask is not answered).
+    discovery: BTreeMap<DcId, Vec<(NodeId, String)>>,
 }
 
 /// The 1-voter world of the key-value test engine.
@@ -59,7 +62,7 @@ impl<E: LoneEngine> LoneOf<E> {
     fn new(n: usize, f: impl Fn(EngineConfig) -> EngineConfig) -> Self {
         let w = TestWorld::<E>::with_config(n, |c| f(EngineConfig { voters: Voters::ONE, ..c }));
         let map = (0..VSHARDS as u16).map(|v| (VShardId(v), G1, MapEpoch(1))).collect();
-        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false, conflicts: Vec::new() };
+        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false, conflicts: Vec::new(), discovery: BTreeMap::new() };
         for i in 0..n {
             let h = l.connect_helper(i);
             l.helpers.push(h);
@@ -91,9 +94,9 @@ impl<E: LoneEngine> LoneOf<E> {
     /// Run until `cond` holds, the helpers answering all along; `cond`
     /// also sees the admin answers so far.
     fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut TestWorld<E>, &[Done]) -> bool) -> bool {
-        let LoneOf { w, helpers, s3, done, exports, hold_warm, conflicts, .. } = self;
+        let LoneOf { w, helpers, s3, done, exports, hold_warm, conflicts, discovery, .. } = self;
         w.run_until(ms, |w| {
-            let f = serve_lone(w, helpers, s3, *hold_warm, conflicts);
+            let f = serve_lone(w, helpers, s3, *hold_warm, discovery, conflicts);
             done.extend(f.done);
             exports.extend(f.exports.into_iter().map(|(_, o)| o));
             cond(w, done)
@@ -150,7 +153,14 @@ impl<E: LoneEngine> LoneOf<E> {
 /// after the index asked for, as the helper's `fetch_base` does. An upload
 /// of a name S3 holds with other bytes is noted in `conflicts` (S3 would
 /// refuse it).
-fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, hold_warm: bool, conflicts: &mut Vec<String>) -> crate::cluster_tests::MoveFrames {
+fn serve_lone<E: LoneEngine>(
+    w: &mut TestWorld<E>,
+    helpers: &[u64],
+    s3: &mut BTreeMap<String, Vec<u8>>,
+    hold_warm: bool,
+    discovery: &BTreeMap<DcId, Vec<(NodeId, String)>>,
+    conflicts: &mut Vec<String>,
+) -> crate::cluster_tests::MoveFrames {
     use plinth_core::control::{FromEngine, Uploaded};
     let mut out = crate::cluster_tests::MoveFrames::default();
     for (i, h) in helpers.iter().enumerate() {
@@ -207,6 +217,11 @@ fn serve_lone<E: LoneEngine>(w: &mut TestWorld<E>, helpers: &[u64], s3: &mut BTr
                     let stored = s3.keys().filter_map(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok()).filter(counts).min();
                     let next = local.into_iter().chain(stored).min().map(LogIndex);
                     w.control(*h, &ToEngine::NextSegment { request, result: Ok(next) });
+                }
+                Ok(FromEngine::Discover { dc, .. }) => {
+                    if let Some(doors) = discovery.get(&dc) {
+                        w.control(*h, &ToEngine::Dc { dc, doors: doors.clone() });
+                    }
                 }
                 _ => {}
             }
@@ -337,7 +352,8 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
 
 /// Two 1-voter engines, node 1 in DC 1 and node 2 in DC 2, each DC's
 /// group serving every vshard of its DC (`keys`' vshards active in both)
-/// and node 1 knowing DC 2 only by its discovery entry, `doors`.
+/// and node 1 knowing DC 2 only by its discovery entry, `doors` (none:
+/// node 1's helper answers it when asked, naming node 2).
 /// Node `n` of DC 2.
 fn far(n: u64) -> NodeId {
     NodeId::in_dc(DcId(2), n).unwrap()
@@ -363,6 +379,10 @@ fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupI
         assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
     }
     // A door named with no address is node 2, at its address.
+    if doors.is_empty() {
+        c.discovery.insert(dc2, vec![(far(2), c.w.addrs[1].clone())]);
+        return (c, ga, gb);
+    }
     let doors = doors.into_iter().map(|(n, a)| (n, if a.is_empty() { c.w.addrs[1].clone() } else { a })).collect();
     let door = ToEngine::Dc { dc: dc2, doors };
     c.w.control(c.helpers[0], &door);
@@ -375,12 +395,22 @@ fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupI
 /// (`Forward` of a `DrainQuery`; a door that does not answer is replaced by
 /// the next), which is the old group's leader here, and lets them go once
 /// answered.
+///
+/// With DC 2's entry not known yet, the drain question goes as soon as the
+/// entry arrives, not at the next once-a-second round (which, with more
+/// DCs in use than the learned tables hold, would find it evicted).
 #[test]
 fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_front_door() {
-    let k = key(42);
     // A dead door first (it is asked, gets no answer, and the next one is
     // used), then node 2.
-    let (mut c, ga, gb) = two_dcs(&[k], vec![(far(9), "dead:9".into()), (far(2), String::new())]);
+    a_key_homed_from_another_dc(vec![(far(9), "dead:9".into()), (far(2), String::new())]);
+    a_key_homed_from_another_dc(Vec::new());
+}
+
+fn a_key_homed_from_another_dc(doors: Vec<(NodeId, String)>) {
+    let k = key(42);
+    let discovered = doors.is_empty();
+    let (mut c, ga, gb) = two_dcs(&[k], doors);
     let unit = MoveUnit::Key(k);
     for n in 1..=3 {
         let r = c.ask(1, n, send(k, n));
@@ -398,6 +428,13 @@ fn a_key_homed_from_another_dc_is_let_go_once_its_old_group_answers_through_the_
 
     let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map(|l| l.held_keys());
     assert!(held(&mut c.w).is_some_and(|h| !h.is_empty()), "the import holds the key until its old group answers");
+    if discovered {
+        assert!(c.run_until(3_000, |w, _| w.nodes[0].routing.learned.door(DcId(2)).is_some()), "DC 2 looked up");
+        let at = c.w.now;
+        assert!(c.run_until(5_000, |w, _| held(w).is_some_and(|h| h.is_empty())), "still held: {}", c.w.describe());
+        let took = c.w.now.since(at) / 1_000_000;
+        assert!(took < 500, "let go {took} ms after DC 2's entry arrived");
+    }
     let let_go = c.run_until(5_000, |w, _| held(w).is_some_and(|h| h.is_empty()));
     assert!(let_go, "still held: {:?}\n{}", held(&mut c.w), c.w.describe());
     assert_eq!(c.w.nodes[0].routing.learned.leader(gb), Some(far(2)), "the answer names the old group's leader");
@@ -430,6 +467,87 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert!(learned && took < 50, "the group was learned after {took} ms");
     c.run_until(1_000, |_, _| false);
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
+}
+
+/// One 1-voter engine per DC, node `i` in DC `i + 1` with its group `i + 1`
+/// serving every vshard of its DC (`keys`' vshards active in each), and
+/// every learned table of node 1 capped at `cap` entries. Nobody knows
+/// another DC until it asks: the helpers answer `Discover` with that DC's
+/// node as its one front door.
+fn many_dcs(n: usize, keys: &[Key], cap: u64) -> (Lone, Vec<GroupId>) {
+    let dc_of = |i: usize| DcId(u16::try_from(i + 1).unwrap());
+    let node_of = |i: usize| NodeId::in_dc(dc_of(i), u64::try_from(i + 1).unwrap()).unwrap();
+    let place = |cfg: EngineConfig| {
+        let i = usize::try_from(cfg.node.number() - 1).unwrap();
+        let tune = if i == 0 { Tune { learned_cap: cap, ..cfg.tune.clone() } } else { cfg.tune.clone() };
+        EngineConfig { node: node_of(i), dc: dc_of(i), tune, ..cfg }
+    };
+    let mut c = Lone::new(n, place);
+    let groups: Vec<GroupId> = (0..n).map(|i| GroupId::in_dc(dc_of(i), u64::try_from(i + 1).unwrap()).unwrap()).collect();
+    for (i, g) in groups.iter().enumerate() {
+        assert_eq!(c.step(i, Admin::CreateGroup { group: *g, voters: vec![node_of(i)], learners: vec![] }), Ok(()));
+        c.wait_serving(i, *g, 5_000);
+    }
+    c.epoch = MapEpoch(2);
+    for (i, g) in groups.iter().enumerate() {
+        let entries: Vec<_> = (0..VSHARDS as u16).map(|v| (VShardId(v), *g, MapEpoch(2))).collect();
+        c.w.control(c.helpers[i], &ToEngine::Map { dc: dc_of(i), epoch: c.epoch, entries });
+        for k in keys {
+            assert_eq!(c.step(i, Admin::Activate { group: *g, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+        }
+        c.discovery.insert(dc_of(i), vec![(node_of(i), c.w.addrs[i].clone())]);
+    }
+    (c, groups)
+}
+
+/// With more DCs in use than node 1's learned tables hold (cap 1, and 2
+/// with four DCs), a discovery answer is used when it arrives: what waited
+/// for that DC goes out at once. Here the answers for every other DC come
+/// back to back and nothing is answered after them for a while: each DC's
+/// front door still hears from node 1 at once, though only the last DC's
+/// doors are held. Before, the answers only filled the table, each
+/// evicting the one before; the sends waited for a timer and found their
+/// DC's doors gone, for ever with timers in step (seed 28 of 8 DCs at
+/// cap 1 in the simulator). Then, answering again, every transfer lands.
+#[test]
+fn a_discovery_answer_is_used_when_it_arrives() {
+    for (dcs, cap) in [(3, 1), (4, 1), (4, 2)] {
+        let at = format!("{dcs} DCs at cap {cap}");
+        let keys: Vec<Key> = (0..dcs).map(|i| key(42 + i as u64)).collect();
+        let (mut c, _) = many_dcs(dcs, &keys, cap);
+        for (i, k) in keys.iter().enumerate() {
+            assert!(matches!(c.ask(i, 1, send(*k, 1)), KvReply::Done { .. }));
+        }
+        let balance = |c: &mut Lone, i: usize, id| match c.ask(i, id, history(keys[i])) {
+            KvReply::Value { balance, .. } => balance,
+            other => panic!("{other:?}"),
+        };
+        let before: Vec<u64> = (1..dcs).map(|i| balance(&mut c, i, 2)).collect();
+        // Node 1 sends to every other DC, none of which it knows; its asks
+        // go unanswered for now.
+        let entries = std::mem::take(&mut c.discovery);
+        for (i, k) in keys.iter().enumerate().skip(1) {
+            let to = KeyAt { key: *k, dc: DcId(u16::try_from(i + 1).unwrap()) };
+            assert!(matches!(c.ask(0, 10 + i as u64, KvRequest::Transfer { from: keys[0], to, amount: 1 }), KvReply::Done { .. }));
+        }
+        c.run_until(2_000, |_, _| false);
+        let me = c.w.nodes[0].cfg.node;
+        let heard = |c: &Lone| (1..dcs).map(|i| c.w.nodes[i].peer_rx.get(&me).copied().unwrap_or(0)).collect::<Vec<u64>>();
+        let quiet = heard(&c);
+        for (dc, doors) in &entries {
+            if *dc != DcId(1) {
+                c.w.control(c.helpers[0], &ToEngine::Dc { dc: *dc, doors: doors.clone() });
+            }
+        }
+        c.run_until(50, |_, _| false);
+        let now = heard(&c);
+        assert!(now.iter().zip(&quiet).all(|(n, q)| n > q), "{at}: every door hears from node 1 at once: {quiet:?} then {now:?}");
+        c.discovery = entries;
+        c.run_until(10_000, |_, _| false);
+        let after: Vec<u64> = (1..dcs).map(|i| balance(&mut c, i, 3)).collect();
+        assert_eq!(after, before.iter().map(|b| b + 1).collect::<Vec<_>>(), "{at}: {}", c.w.describe());
+        assert!(c.w.nodes[0].debug_learned_counts().owners_evicted > 0, "{at}: the tables really evict");
+    }
 }
 
 /// In periodic-sync mode a lone voter whose machine rebooted may have lost

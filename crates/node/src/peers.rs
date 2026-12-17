@@ -474,7 +474,6 @@ impl Peers {
     }
 
     /// True if an address of `node` is known.
-    #[cfg(test)]
     pub fn has_addr(&self, node: NodeId) -> bool {
         self.links.get(&node).is_some_and(|l| l.addr.is_some())
     }
