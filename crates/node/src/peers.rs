@@ -184,7 +184,7 @@ pub(crate) struct Peers {
     by_conn: FastMap<ConnId, NodeId>,
     by_token: FastMap<u64, NodeId>,
     /// Nodes of other DCs whose address was learned (a `Hello`, a forwarded
-    /// frame, a front door), oldest first; at `learned_max` the oldest
+    /// frame, a front door), oldest first; at `learned_max` the oldest one
     /// link is dropped.
     learned: VecDeque<NodeId>,
     learned_max: usize,
@@ -223,12 +223,16 @@ impl Peers {
     /// frame, a front door). Node ids hold their DC, so it never names a
     /// node of this DC, whose addresses only the helper gives
     /// (`set_addr`). A changed address replaces the one held. Links to
-    /// other DCs are capped: the oldest goes first.
+    /// other DCs are capped: at the cap the oldest one that no frame waits
+    /// on goes first (`make_room`); with none, `node` is not learned.
     pub fn learn_addr(&mut self, node: NodeId, addr: &str, sink: &mut IoSink) {
         if !self.other_dc(node) || addr.is_empty() {
             return;
         }
         let known = self.links.contains_key(&node);
+        if !known && !self.make_room(sink) {
+            return;
+        }
         self.set_addr(node, addr.to_string(), sink);
         if known {
             return;
@@ -237,12 +241,26 @@ impl Peers {
             link.learned = true;
         }
         self.learned.push_back(node);
-        while self.learned.len() > self.learned_max {
-            if let Some(old) = self.learned.pop_front() {
-                self.remove(old, sink);
-                self.learned_evicted += 1;
-            }
+    }
+
+    /// Below the cap, or room made by evicting the oldest learned link
+    /// whose frames do not wait for a connect in progress. Those are kept:
+    /// dropping them would lose what was just sent (an `Ack` to an origin,
+    /// evicted by the next origin's `Forward`, every time). Each wait ends
+    /// with its connect, failed or not, so a refused node is learned when
+    /// its sender's stream sends again. O(links waiting) to find one.
+    fn make_room(&mut self, sink: &mut IoSink) -> bool {
+        if self.learned.len() < self.learned_max {
+            return true;
         }
+        let links = &self.links;
+        let waits = |n: &NodeId| links.get(n).is_some_and(|l| l.has_pending() && matches!(l.state, State::Connecting(_)));
+        let Some(i) = self.learned.iter().position(|n| !waits(n)) else { return false };
+        if let Some(old) = self.learned.remove(i) {
+            self.remove(old, sink);
+            self.learned_evicted += 1;
+        }
+        true
     }
 
     /// Whether `node` is of another DC than this process.
@@ -573,6 +591,9 @@ mod tests {
         assert!(p.send(own(2), &hello(), &mut s) && p.send(far(2), &hello(), &mut s));
         let addrs: Vec<&str> = s.out.iter().filter_map(|o| if let Output::Connect { addr, .. } = o { Some(addr.as_str()) } else { None }).collect();
         assert_eq!(addrs, vec!["own:2", "far:2"], "two links, each to its own node");
+        // Up, so nothing waits on it (`a_link_with_frames_waiting_...`).
+        let t2 = s.out.iter().filter_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None }).last().expect("far 2's connect");
+        p.on_connected(t2.seq, ConnId(3), &mut s);
         s.out.clear();
         p.learn_addr(far(2), "far:2b", &mut s);
         assert_eq!(p.learned_links(), 1, "a changed address replaces the old one");
@@ -589,6 +610,37 @@ mod tests {
         p.on_connected(t.seq, ConnId(9), &mut s);
         let Output::Send { data, .. } = &s.out[0] else { panic!("the hello") };
         assert!(data.windows(4).any(|w| w == b"me:1"), "the hello carries my address");
+    }
+
+    /// At the cap a link whose frames wait for its connect is not evicted
+    /// (they would be lost: an `Ack` sent to an origin, then the next
+    /// origin's `Forward`, every time). The oldest link with nothing
+    /// waiting goes instead; with none, the newcomer is not learned (its
+    /// sender's stream sends again through a front door). A failed connect
+    /// ends the wait: a dead node does not hold its place.
+    #[test]
+    fn a_link_with_frames_waiting_for_its_connect_is_not_evicted() {
+        let mut p = Peers::new(own(1), "me:1".into(), 1, 1 << 20, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.learn_addr(far(8), "far:8", &mut s);
+        assert!(p.send(far(8), &hello(), &mut s));
+        let t8 = connect_token(&s.out);
+        p.learn_addr(far(9), "far:9", &mut s);
+        assert!(p.has_addr(far(8)) && !p.has_addr(far(9)), "far 8 waits for its connect; far 9 not learned");
+        assert!(!p.send(far(9), &hello(), &mut s), "dropped: no address");
+        s.out.clear();
+        assert_eq!(p.on_connected(t8.seq, ConnId(5), &mut s), Some(far(8)));
+        assert_eq!(s.out.len(), 2, "the hello and the frame that waited");
+        p.learn_addr(far(9), "far:9", &mut s);
+        assert!(!p.has_addr(far(8)) && p.has_addr(far(9)), "far 8 is up: it goes");
+        assert_eq!(p.learned_evicted(), 1);
+        s.out.clear();
+        assert!(p.send(far(9), &hello(), &mut s));
+        let t9 = connect_token(&s.out);
+        p.on_connect_failed(t9.seq, Mono(0));
+        p.learn_addr(far(10), "far:10", &mut s);
+        assert!(!p.has_addr(far(9)) && p.has_addr(far(10)), "a failed connect gives its place up");
+        assert_eq!((p.learned_links(), p.learned_queued), (1, 0), "with its queue");
     }
 
     /// A send to a node of another DC whose address is not held (never

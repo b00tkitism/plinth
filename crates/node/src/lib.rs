@@ -3179,6 +3179,50 @@ mod tests {
         }
     }
 
+    /// A destination answers the origin of a forwarded frame at the address
+    /// the `Forward` named. At cap 1 (four links to other DCs) the next
+    /// origins' `Forward`s do not evict a link whose reply waits for its
+    /// connect: before, the fifth evicted the first with its reply, and an
+    /// origin resending through a front door met the same churn every
+    /// time. A refused origin is answered once it sends again.
+    #[test]
+    fn a_reply_to_an_origin_is_not_lost_to_the_next_origins_forwards() {
+        let g8 = GroupId::in_dc(DcId(1), 8).unwrap();
+        let mut n = Node::new(EngineConfig { tune: Tune { learned_cap: 1, ..Tune::default() }, ..config(1) }, 1);
+        run(&mut n, Input::Start);
+        let origin = |i: u16| far(DcId(10 + i), 1);
+        let stream = |i: u16| StreamKey { src_dc: DcId(10 + i), src_group: GroupId::in_dc(DcId(10 + i), 1).unwrap(), dst_dc: DcId(1), dst_group: g8 };
+        let forward = |i: u16| PeerMsg::Forward {
+            origin: origin(i),
+            addr: format!("far:{i}"),
+            hops: 0,
+            frame: Box::new(PeerMsg::Deliveries { stream: stream(i), acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() }),
+        };
+        // No leader of g8 here: each origin hears `NotHere` at once.
+        let connects = |out: &[Output]| -> Vec<(Token, String)> {
+            out.iter().filter_map(|o| if let Output::Connect { token, addr } = o { Some((*token, addr.clone())) } else { None }).collect()
+        };
+        let mut s = sink();
+        let mut pending = Vec::new();
+        for i in 0..5 {
+            n.peer_msg(origin(i), forward(i), &mut s);
+            n.flush(&mut s);
+            pending.extend(connects(&s.out));
+            s.out.clear();
+        }
+        assert_eq!(pending.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>(), ["far:0", "far:1", "far:2", "far:3"], "the fifth is not learned");
+        assert!(!n.peers.has_addr(origin(4)));
+        // The first origin's link comes up: its reply goes out after the hello.
+        let (t0, _) = pending[0].clone();
+        let out = run(&mut n, Input::Connected { token: t0, conn: ConnId(50) });
+        assert_eq!(out.iter().filter(|o| matches!(o, Output::Send { conn: ConnId(50), .. })).count(), 2, "{out:?}");
+        // The fifth sends again: the first's link is up, so it goes.
+        n.peer_msg(origin(4), forward(4), &mut s);
+        n.flush(&mut s);
+        assert_eq!(connects(&s.out).iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>(), ["far:4"]);
+        assert!(!n.peers.has_addr(origin(0)) && n.peers.has_addr(origin(4)));
+    }
+
     /// Other DCs' restores past the cap are dropped at the tick, once every
     /// leader took them, and not while the engine is fenced (no leader
     /// ticked).

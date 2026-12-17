@@ -131,7 +131,15 @@ address comes from the helper), and the id says which is which.
   its address stays and the next send opens it again. Sim worlds set it
   to 1.5 s, so closing and opening again is exercised.
 - The number of links to other DCs is capped by `memory_mib` (16 per MiB,
-  four doors for each DC held): the oldest goes first, with its address.
+  four doors for each DC held): the oldest goes first, with its address,
+  but never one whose frames wait for its connect (they would be lost: an
+  `Ack` to an origin, evicted by the next origin's `Forward`, every time).
+  With every link waiting, a newly heard node is not linked; each wait
+  ends with its connect, failed or not.
+- A destination that lost an origin's address before its `Ack` went out
+  (the link went while the entries committed) answers the origin's next
+  frame: after the origin's timeout it comes through a front door, naming
+  the address again, and a duplicate is acknowledged in the same step.
 - While such links are down, their queues share one cap of 8 KiB per MiB
   of `memory_mib` in all (8 MiB with 1 GB): a frame past it is dropped,
   the link still opens, and the stream sends the frame again.
