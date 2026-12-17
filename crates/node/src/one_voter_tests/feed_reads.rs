@@ -195,8 +195,8 @@ fn positions_not_led_here_are_redirected_and_lost_ones_rewound() {
     assert_eq!(nothing, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![] }, "no positions: answered at once");
     let elsewhere = c.ask(0, 1, read_feed(vec![at(FeedPos::start(GroupId(9)))], 5_000));
     assert_eq!(elsewhere, KvReply::Feed { chunks: vec![], not_leader: vec![(GroupId(9), None)], rewound: vec![] });
-    // A record of another term at a written index: lost.
-    let lost = FeedPos { last: FeedMark { index: end.last.index, term: end.last.term + 7 }, ..end };
+    // A record of an older term at a written index: lost.
+    let lost = FeedPos { last: FeedMark { index: end.last.index, term: end.last.term - 1 }, ..end };
     let checkpoint = r.afters[0];
     let back = c.ask(0, 2, read_feed(vec![FeedFrom { pos: lost, checkpoints: vec![checkpoint] }], 5_000));
     assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: checkpoint }] });
@@ -206,6 +206,30 @@ fn positions_not_led_here_are_redirected_and_lost_ones_rewound() {
     let ahead = FeedPos { last: FeedMark { index: LogIndex(end.last.index.0 + 1_000), term: end.last.term }, ..end };
     let back = c.ask(0, 4, read_feed(vec![at(ahead)], 0));
     assert!(matches!(back, KvReply::Feed { rewound, .. } if rewound.len() == 1));
+}
+
+/// A position whose last record is of a term above the leader's was read
+/// from a newer leader: this one is deposed and does not know it yet (cut
+/// off from the voters that elected the other). It cannot judge the
+/// position, so the reader is sent elsewhere with no hint, never rewound:
+/// past its log or at an index it holds under another term alike.
+#[test]
+fn a_position_of_a_newer_term_than_the_leaders_is_redirected_not_rewound() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let term = c.w.nodes[0].debug_raft().into_iter().find(|(g, _)| *g == G1).map(|(_, v)| v.term).expect("G1 led here");
+    let newer = FeedMark { index: end.last.index, term: term + 1 };
+    let past_log = FeedPos { last: FeedMark { index: LogIndex(end.last.index.0 + 1_000), ..newer }, ..end };
+    let held_index = FeedPos { last: newer, ..end };
+    for (id, pos) in [(1, past_log), (2, held_index)] {
+        let back = c.ask(0, id, read_feed(vec![FeedFrom { pos, checkpoints: vec![r.afters[0]] }], 0));
+        assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![(G1, None)], rewound: vec![] }, "{pos:?}");
+    }
+    // The leader's own term still decides by the history: lost.
+    let lost = FeedPos { last: FeedMark { index: LogIndex(end.last.index.0 + 1_000), term }, ..end };
+    let back = c.ask(0, 3, read_feed(vec![at(lost)], 0));
+    assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: FeedPos::start(G1) }] });
 }
 
 #[test]
@@ -232,6 +256,13 @@ fn a_restored_group_serves_its_old_groups_feed_up_to_the_restore_point() {
     let past = FeedPos { last: FeedMark { index: LogIndex(s + 3), term: end.last.term }, ..end };
     let back = c.ask(1, 1, read_feed(vec![FeedFrom { pos: past, checkpoints: vec![before.afters[0], end] }], 0));
     assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: end }] });
+    // The old group's terms are not the restored group's: a record of the
+    // old group under a term above the restored leader's is judged by the
+    // history (lost here), not taken for a newer leader's.
+    let term3 = c.w.nodes[1].debug_raft().into_iter().find(|(g, _)| *g == G3).map(|(_, v)| v.term).expect("G3 led here");
+    let other = FeedPos { last: FeedMark { index: end.last.index, term: term3 + 1 }, ..end };
+    let back = c.ask(1, 3, read_feed(vec![FeedFrom { pos: other, checkpoints: vec![before.afters[0]] }], 0));
+    assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: before.afters[0] }] });
     // A write in the restored group comes next.
     assert!(matches!(c.ask(1, 2, send(keys[0], 9)), KvReply::Done { .. }));
     let mut after = Reader::default();
@@ -630,6 +661,40 @@ fn a_feed_read_in_flight_when_the_leadership_moves_is_redirected_to_the_new_lead
     assert!(answered, "never redirected: {}", w.describe());
     let hint = Some(NodeId(n as u64 + 1));
     assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, hint)], rewound: vec![] }));
+}
+
+/// A three-voter group's leader cut off from the other two, which elect a
+/// new leader, still leads its old term until it hears. A reader whose
+/// last record is of the new term (past the old leader's log) asks it: it
+/// is sent elsewhere with no hint, not rewound to the start.
+#[test]
+fn a_deposed_leader_that_has_not_heard_sends_a_reader_of_the_new_term_elsewhere() {
+    let (mut w, _helpers, l) = crate::testkit::serving_cluster::<Kv>();
+    let g = crate::testkit::GROUP;
+    let raft = |w: &World, i: usize| w.nodes[i].debug_raft().into_iter().find(|(x, _)| *x == g).map(|(_, v)| v).expect("a member");
+    let client = w.connect_test(l, Listener::Client);
+    w.run_until(10, |_| false);
+    w.cut = Some(l);
+    w.frozen = Some(l);
+    let new = |w: &World| (0..3).find(|i| *i != l && w.nodes[*i].group_status(g).is_some_and(|st| st.role == Role::Leader));
+    assert!(w.run_until(10_000, |w| new(w).is_some()), "no new leader: {}", w.describe());
+    let n = new(&w).unwrap_or(l);
+    let (old, now) = (raft(&w, l), raft(&w, n));
+    assert!(now.term > old.term);
+    let pos = FeedPos { group: g, seg: LogIndex(1), offset: 0, last: FeedMark { index: LogIndex(old.last_index + 1), term: now.term } };
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(pos)], 0) }));
+    w.thaw();
+    let (mut got, mut leads) = (None, false);
+    let answered = w.run_until(5_000, |w| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().find(|(id, _)| *id == 1).map(|(_, r)| r));
+        if got.is_some() {
+            leads = raft(w, l).leader;
+        }
+        got.is_some()
+    });
+    assert!(answered, "never answered: {}", w.describe());
+    assert!(leads && raft(&w, l).term == old.term, "it led its old term when it answered");
+    assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, None)], rewound: vec![] }));
 }
 
 /// A reader at the old group's last segment end is moved on, before it

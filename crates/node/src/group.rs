@@ -1031,6 +1031,12 @@ impl<E: NodeEngine> Group<E> {
         if raw.raft.state != StateRole::Leader {
             return Some(crate::feed::PartOut::NotLeader(hint));
         }
+        // A record of this group under a newer term was applied by a newer
+        // leader: this one is deposed (cut off, it has not heard yet) and
+        // cannot judge the position, so the reader goes elsewhere.
+        if from.pos.group == self.id && from.pos.last.term > raw.raft.term {
+            return Some(crate::feed::PartOut::NotLeader(None));
+        }
         // Out of the log's range it answers 0, which no record holds.
         let log = &raw.raft.raft_log;
         leader.feed_ask(part, from, budget, |i| log.term(i.0).ok(), env, sink)
