@@ -1461,3 +1461,38 @@ fn two_restored_sources_in_one_turn_are_both_retargeted_with_room_for_one_pair()
     c.w.run_until(500, |_| false);
     assert_eq!(c.status(0, G1).applied, applied, "again: duplicates, nothing proposed");
 }
+
+/// Another DC's front doors that arrive while a leader does not serve
+/// (loading, or replaying its log) start nothing there (`Leader::dc_found`):
+/// its state is not whole yet. The doors are kept, and once it serves the
+/// entry that waited for them is located at its next tick, with no
+/// discovery answer needed again: the credit lands.
+#[test]
+fn a_discovery_answer_starts_nothing_in_a_leader_that_does_not_serve() {
+    let (a, b) = (key(42), key(43));
+    let (mut c, ga, _) = two_dcs(&[a, b], Vec::new());
+    let entries = std::mem::take(&mut c.discovery);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let balance = |c: &mut Lone, id| match c.ask(1, id, history(b)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    };
+    let before = balance(&mut c, 3);
+    let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+    assert!(matches!(c.ask(0, 4, transfer), KvReply::Done { .. }));
+    c.run_until(500, |_, _| false);
+    assert!(!c.w.nodes[0].peers.has_addr(far(2)), "DC 2 not known yet");
+    let replaying = |c: &mut Lone, on: bool| c.w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).expect("node 1 leads").debug_replaying(on);
+    replaying(&mut c, true);
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: entries[&DcId(2)].clone() });
+    while !c.w.queue.is_empty() {
+        c.w.step();
+    }
+    assert!(c.status(0, ga).loading, "still replaying when the doors arrived");
+    assert!(!c.w.nodes[0].peers.has_addr(far(2)), "nothing went to DC 2's door");
+    assert_eq!(c.w.nodes[0].routing.learned.door(DcId(2)), Some(far(2)), "the doors are kept");
+    replaying(&mut c, false);
+    c.run_until(5_000, |_, _| false);
+    assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
+}

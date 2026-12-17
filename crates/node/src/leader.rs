@@ -646,6 +646,13 @@ impl<E: NodeEngine> Leader<E> {
         self.phase != Phase::Serving
     }
 
+    /// Replaying its log again, as after a restart, or (`false`) serving
+    /// again with what it held: tests of what waits for `Phase::Serving`.
+    #[cfg(test)]
+    pub(crate) fn debug_replaying(&mut self, on: bool) {
+        self.phase = if on { Phase::Replaying } else { Phase::Serving };
+    }
+
     /// Applied index of the state.
     pub fn applied(&self) -> LogIndex {
         if self.phase == Phase::Loading {
