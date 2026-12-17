@@ -195,8 +195,8 @@ fn positions_not_led_here_are_redirected_and_lost_ones_rewound() {
     assert_eq!(nothing, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![] }, "no positions: answered at once");
     let elsewhere = c.ask(0, 1, read_feed(vec![at(FeedPos::start(GroupId(9)))], 5_000));
     assert_eq!(elsewhere, KvReply::Feed { chunks: vec![], not_leader: vec![(GroupId(9), None)], rewound: vec![] });
-    // A record of another term at a written index: lost.
-    let lost = FeedPos { last: FeedMark { index: end.last.index, term: end.last.term + 7 }, ..end };
+    // A record of an older term at a written index: lost.
+    let lost = FeedPos { last: FeedMark { index: end.last.index, term: end.last.term - 1 }, ..end };
     let checkpoint = r.afters[0];
     let back = c.ask(0, 2, read_feed(vec![FeedFrom { pos: lost, checkpoints: vec![checkpoint] }], 5_000));
     assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: checkpoint }] });
@@ -206,6 +206,30 @@ fn positions_not_led_here_are_redirected_and_lost_ones_rewound() {
     let ahead = FeedPos { last: FeedMark { index: LogIndex(end.last.index.0 + 1_000), term: end.last.term }, ..end };
     let back = c.ask(0, 4, read_feed(vec![at(ahead)], 0));
     assert!(matches!(back, KvReply::Feed { rewound, .. } if rewound.len() == 1));
+}
+
+/// A position whose last record is of a term above the leader's was read
+/// from a newer leader: this one is deposed and does not know it yet (cut
+/// off from the voters that elected the other). It cannot judge the
+/// position, so the reader is sent elsewhere with no hint, never rewound:
+/// past its log or at an index it holds under another term alike.
+#[test]
+fn a_position_of_a_newer_term_than_the_leaders_is_redirected_not_rewound() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let term = c.w.nodes[0].debug_raft().into_iter().find(|(g, _)| *g == G1).map(|(_, v)| v.term).expect("G1 led here");
+    let newer = FeedMark { index: end.last.index, term: term + 1 };
+    let past_log = FeedPos { last: FeedMark { index: LogIndex(end.last.index.0 + 1_000), ..newer }, ..end };
+    let held_index = FeedPos { last: newer, ..end };
+    for (id, pos) in [(1, past_log), (2, held_index)] {
+        let back = c.ask(0, id, read_feed(vec![FeedFrom { pos, checkpoints: vec![r.afters[0]] }], 0));
+        assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![(G1, None)], rewound: vec![] }, "{pos:?}");
+    }
+    // The leader's own term still decides by the history: lost.
+    let lost = FeedPos { last: FeedMark { index: LogIndex(end.last.index.0 + 1_000), term }, ..end };
+    let back = c.ask(0, 3, read_feed(vec![at(lost)], 0));
+    assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: FeedPos::start(G1) }] });
 }
 
 #[test]
