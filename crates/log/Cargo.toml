@@ -10,7 +10,6 @@ description = "Sans-IO Raft log storage for one group member, plus the snapshot 
 plinth-core.workspace = true
 plinth-wire.workspace = true
 raft.workspace = true
-raft-proto.workspace = true
 prost.workspace = true
 crc32c.workspace = true
 

@@ -12,7 +12,6 @@ plinth-node.workspace = true
 io-uring.workspace = true
 libc.workspace = true
 toml.workspace = true
-serde.workspace = true
 # Global allocator (on by default; see the `mimalloc` feature).
 mimalloc = { version = "0.1.52", optional = true, default-features = false, features = ["no_thp"] }
 
