@@ -1558,3 +1558,53 @@ fn one_located_requeues_every_vshard_it_names_at_cap_1() {
     let after: Vec<u64> = bs.iter().enumerate().map(|(i, b)| balance(&mut c, 20 + i as u64, *b)).collect();
     assert_eq!(after, before.iter().map(|b| b + 1).collect::<Vec<_>>(), "every credit landed: {}", c.w.describe());
 }
+
+/// A destination that lost an origin's address before its `Ack` (other
+/// origins' `Forward`s evicted the link while the entry committed)
+/// answers the origin's resend: it comes through a front door naming the
+/// address again, and the duplicate is acknowledged at once. At cap 1
+/// (four links to other DCs) the resend arrives in one read with four
+/// other origins' `Forward`s: the address heard in that read is kept until
+/// its reply went out (before, the fourth evicted it, and every resend met
+/// the same churn).
+#[test]
+fn an_ack_whose_origin_was_evicted_goes_out_on_the_resend_at_cap_1() {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::{StreamKey, StreamSeq};
+    type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
+    let k = key(42);
+    let (mut c, groups) = many_dcs(2, &[k], 1);
+    let (me, origin, origin_addr) = (c.w.nodes[0].cfg.node, c.w.nodes[1].cfg.node, c.w.addrs[1].clone());
+    let door = NodeId::in_dc(DcId(2), 9).unwrap();
+    let p = c.w.connect_test(0, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: door, addr: String::new() }));
+    let stream = StreamKey { src_dc: DcId(2), src_group: groups[1], dst_dc: DcId(1), dst_group: groups[0] };
+    let entry = StreamEntry { seq: StreamSeq(1), key: k, item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false };
+    let deliveries = PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() };
+    let ours = to_bytes(&PeerMsg::Forward { origin, addr: origin_addr, hops: 0, frame: Box::new(deliveries) });
+    // Others of DCs 3 to 10, for a group not here: each hears `NotHere`
+    // at an address that refuses connects.
+    let other = |n: u16| {
+        let (dc, group) = (DcId(n), GroupId::in_dc(DcId(1), 99).unwrap());
+        let s = StreamKey { src_dc: dc, src_group: GroupId::in_dc(dc, 1).unwrap(), dst_dc: DcId(1), dst_group: group };
+        let frame = PeerMsg::Deliveries { stream: s, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };
+        to_bytes(&PeerMsg::Forward { origin: NodeId::in_dc(dc, 1).unwrap(), addr: format!("gone:{n}"), hops: 0, frame: Box::new(frame) })
+    };
+    let others = |from: u16| (from..from + 4).map(other).collect::<Vec<_>>();
+    let heard = |c: &Lone| c.w.nodes[1].peer_rx.get(&me).copied().unwrap_or(0);
+    let applied = c.status(0, groups[0]).applied;
+    // The entry, then two reads of four others while it commits.
+    let (first, second) = (others(3), others(7));
+    let mut read: Vec<&[u8]> = vec![&ours];
+    read.extend(first.iter().map(Vec::as_slice));
+    c.w.send_test_frames(p, &read);
+    c.w.send_test_frames(p, &second.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    c.run_until(500, |_, _| false);
+    assert!(c.status(0, groups[0]).applied > applied, "the entry applied");
+    assert!(!c.w.nodes[0].peers.has_addr(origin), "the origin's link went");
+    assert_eq!(heard(&c), 0, "its Ack had no address");
+    // The resend, in one read with four others.
+    c.w.send_test_frames(p, &read);
+    c.run_until(500, |_, _| false);
+    assert!(heard(&c) > 0, "the resend was acknowledged: {}", c.w.describe());
+}

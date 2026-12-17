@@ -135,9 +135,12 @@ address comes from the helper), and the id says which is which.
 - The number of links to other DCs is capped by `memory_mib` (16 per MiB,
   four doors for each DC held): the oldest goes first, with its address,
   but never one whose frames wait for its connect (they would be lost: an
-  `Ack` to an origin, evicted by the next origin's `Forward`, every time).
-  With every link waiting, a newly heard node is not linked; each wait
-  ends with its connect, failed or not.
+  `Ack` to an origin, evicted by the next origin's `Forward`, every time),
+  nor one learned since the engine last flushed what it produced (a
+  resend through a front door, read together with other origins'
+  `Forward`s, is answered at that flush). With every link waiting, a newly
+  heard node is not linked; each wait ends with its connect, failed or
+  not, or at the flush.
 - A destination that lost an origin's address before its `Ack` went out
   (the link went while the entries committed) answers the origin's next
   frame: after the origin's timeout it comes through a front door, naming

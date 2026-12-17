@@ -1915,6 +1915,7 @@ impl<E: NodeEngine> Node<E> {
                 self.peers.send(to, &msg, sink);
             }
         }
+        self.peers.flushed();
         self.peer_scratch = peer;
         let mut replies = std::mem::take(&mut self.reply_scratch);
         std::mem::swap(&mut replies, &mut sink.replies);

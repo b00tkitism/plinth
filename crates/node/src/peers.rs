@@ -128,6 +128,9 @@ struct Link {
     /// A node of another DC (`Peers::learn_addr`): its queues count
     /// against `learned_queue_max` and it closes when idle.
     learned: bool,
+    /// Learned or learned again since the last flush (`Peers::flushed`):
+    /// what was heard from it is answered at that flush.
+    fresh: bool,
     /// When a frame was last sent or queued on it.
     used_at: Mono,
 }
@@ -142,6 +145,7 @@ impl Link {
             backoff_ms: BACKOFF_MIN_MS,
             retry_at: Mono(0),
             learned: false,
+            fresh: false,
             used_at: Mono(0),
         }
     }
@@ -185,8 +189,10 @@ pub(crate) struct Peers {
     by_token: FastMap<u64, NodeId>,
     /// Nodes of other DCs whose address was learned (a `Hello`, a forwarded
     /// frame, a front door), oldest first; at `learned_max` the oldest one
-    /// link is dropped.
+    /// nothing waits on is dropped (`make_room`).
     learned: VecDeque<NodeId>,
+    /// The links marked `fresh`, unmarked at the next flush.
+    fresh: Vec<NodeId>,
     learned_max: usize,
     /// Links evicted at `learned_max` so far.
     learned_evicted: u64,
@@ -211,6 +217,7 @@ impl Peers {
             by_conn: FastMap::default(),
             by_token: FastMap::default(),
             learned: VecDeque::new(),
+            fresh: Vec::new(),
             learned_max: learned_max.max(1),
             learned_evicted: 0,
             learned_queued: 0,
@@ -234,27 +241,44 @@ impl Peers {
             return;
         }
         self.set_addr(node, addr.to_string(), sink);
-        if known {
-            return;
+        let Some(link) = self.links.get_mut(&node) else { return };
+        if !link.fresh {
+            link.fresh = true;
+            self.fresh.push(node);
         }
-        if let Some(link) = self.links.get_mut(&node) {
+        if !known {
             link.learned = true;
+            self.learned.push_back(node);
         }
-        self.learned.push_back(node);
+    }
+
+    /// The node flushed what it produced: the replies to nodes heard from
+    /// went out, so their links may be evicted again. O(links learned
+    /// since the last flush).
+    pub fn flushed(&mut self) {
+        for node in self.fresh.drain(..) {
+            if let Some(link) = self.links.get_mut(&node) {
+                link.fresh = false;
+            }
+        }
     }
 
     /// Below the cap, or room made by evicting the oldest learned link
-    /// whose frames do not wait for a connect in progress. Those are kept:
-    /// dropping them would lose what was just sent (an `Ack` to an origin,
-    /// evicted by the next origin's `Forward`, every time). Each wait ends
-    /// with its connect, failed or not, so a refused node is learned when
-    /// its sender's stream sends again. O(links waiting) to find one.
+    /// that nothing waits on. Kept are a link whose frames wait for a
+    /// connect in progress (dropping them would lose what was just sent:
+    /// an `Ack` to an origin, evicted by the next origin's `Forward`, every
+    /// time) and one learned since the last flush (its node's frames are
+    /// answered at that flush: a resend through a front door, in one read
+    /// with other origins' `Forward`s, would lose its `Ack` the same way).
+    /// Each wait ends with its connect, failed or not, or at the flush, so
+    /// a refused node is learned when its sender's stream sends again.
+    /// O(links waiting) to find one.
     fn make_room(&mut self, sink: &mut IoSink) -> bool {
         if self.learned.len() < self.learned_max {
             return true;
         }
         let links = &self.links;
-        let waits = |n: &NodeId| links.get(n).is_some_and(|l| l.has_pending() && matches!(l.state, State::Connecting(_)));
+        let waits = |n: &NodeId| links.get(n).is_some_and(|l| l.fresh || (l.has_pending() && matches!(l.state, State::Connecting(_))));
         let Some(i) = self.learned.iter().position(|n| !waits(n)) else { return false };
         if let Some(old) = self.learned.remove(i) {
             self.remove(old, sink);
@@ -598,6 +622,7 @@ mod tests {
         p.learn_addr(far(2), "far:2b", &mut s);
         assert_eq!(p.learned_links(), 1, "a changed address replaces the old one");
         for n in 3..=5 {
+            p.flushed();
             p.learn_addr(far(n), &format!("far:{n}"), &mut s);
         }
         assert_eq!(p.learned_links(), 2);
@@ -614,33 +639,50 @@ mod tests {
 
     /// At the cap a link whose frames wait for its connect is not evicted
     /// (they would be lost: an `Ack` sent to an origin, then the next
-    /// origin's `Forward`, every time). The oldest link with nothing
-    /// waiting goes instead; with none, the newcomer is not learned (its
-    /// sender's stream sends again through a front door). A failed connect
-    /// ends the wait: a dead node does not hold its place.
+    /// origin's `Forward`, every time), nor one learned since the last
+    /// flush (what its node sent is answered there). The oldest link that
+    /// nothing waits on goes instead, wherever it is in the order; with
+    /// none, the newcomer is not learned (its sender's stream sends again
+    /// through a front door). A link up, a failed connect and a flush each
+    /// end a wait: a dead node does not hold its place.
     #[test]
-    fn a_link_with_frames_waiting_for_its_connect_is_not_evicted() {
-        let mut p = Peers::new(own(1), "me:1".into(), 1, 1 << 20, 60_000);
+    fn a_link_that_something_waits_on_is_not_evicted() {
+        let mut p = Peers::new(own(1), "me:1".into(), 2, 1 << 20, 60_000);
         let mut s = IoSink::new(Mono(0), 0, 0);
+        let sent = |p: &mut Peers, n: u64, s: &mut IoSink| {
+            s.out.clear();
+            assert!(p.send(far(n), &hello(), s));
+            connect_token(&s.out)
+        };
+        let held = |p: &Peers| (1..=12).filter(|n| p.has_addr(far(*n))).collect::<Vec<u64>>();
         p.learn_addr(far(8), "far:8", &mut s);
-        assert!(p.send(far(8), &hello(), &mut s));
-        let t8 = connect_token(&s.out);
+        let t8 = sent(&mut p, 8, &mut s);
+        p.learn_addr(far(7), "far:7", &mut s);
+        p.flushed();
         p.learn_addr(far(9), "far:9", &mut s);
-        assert!(p.has_addr(far(8)) && !p.has_addr(far(9)), "far 8 waits for its connect; far 9 not learned");
-        assert!(!p.send(far(9), &hello(), &mut s), "dropped: no address");
+        assert_eq!(held(&p), [8, 9], "far 8 waits for its connect: far 7, younger, goes");
+        p.learn_addr(far(10), "far:10", &mut s);
+        assert_eq!(held(&p), [8, 9], "far 9 was learned since the last flush: far 10 is not learned");
+        assert!(!p.send(far(10), &hello(), &mut s), "dropped: no address");
+        p.flushed();
+        p.learn_addr(far(10), "far:10", &mut s);
+        assert_eq!(held(&p), [8, 10], "flushed: far 9 goes");
         s.out.clear();
         assert_eq!(p.on_connected(t8.seq, ConnId(5), &mut s), Some(far(8)));
         assert_eq!(s.out.len(), 2, "the hello and the frame that waited");
-        p.learn_addr(far(9), "far:9", &mut s);
-        assert!(!p.has_addr(far(8)) && p.has_addr(far(9)), "far 8 is up: it goes");
-        assert_eq!(p.learned_evicted(), 1);
-        s.out.clear();
-        assert!(p.send(far(9), &hello(), &mut s));
-        let t9 = connect_token(&s.out);
-        p.on_connect_failed(t9.seq, Mono(0));
-        p.learn_addr(far(10), "far:10", &mut s);
-        assert!(!p.has_addr(far(9)) && p.has_addr(far(10)), "a failed connect gives its place up");
-        assert_eq!((p.learned_links(), p.learned_queued), (1, 0), "with its queue");
+        p.flushed();
+        p.learn_addr(far(11), "far:11", &mut s);
+        assert_eq!(held(&p), [10, 11], "far 8 is up: it goes");
+        p.flushed();
+        let t10 = sent(&mut p, 10, &mut s);
+        sent(&mut p, 11, &mut s);
+        p.learn_addr(far(12), "far:12", &mut s);
+        assert_eq!(held(&p), [10, 11], "both wait for their connects");
+        p.on_connect_failed(t10.seq, Mono(0));
+        p.learn_addr(far(12), "far:12", &mut s);
+        assert_eq!(held(&p), [11, 12], "a failed connect gives its place up");
+        assert_eq!(p.learned_evicted(), 4);
+        assert_eq!(p.learned_queued, p.pending_bytes(), "with its queue: only far 11's is left");
     }
 
     /// A send to a node of another DC whose address is not held (never
@@ -653,6 +695,7 @@ mod tests {
         let mut s = IoSink::new(Mono(0), 0, 0);
         assert!(!p.send(far(7), &hello(), &mut s), "never learned");
         p.learn_addr(far(8), "far:8", &mut s);
+        p.flushed();
         p.learn_addr(far(9), "far:9", &mut s);
         assert!(!p.has_addr(far(8)), "evicted");
         assert_eq!(p.learned_evicted(), 1, "and counted");
