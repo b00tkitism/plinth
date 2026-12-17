@@ -270,7 +270,7 @@ passes the full test suite (about 1,250 tests in this repository), 1,600 simulat
 faults, a crash-point sweep over all durable steps with process crash and power
 loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
 live shard move, push delivery, killing a leader, cutting the network between
-datacenters, and a two-hour soak under mixed load.
+datacenters, and a one-hour soak under mixed load.
 
 Planned, in rough order:
 
