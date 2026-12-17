@@ -41,8 +41,11 @@ pub(crate) struct Routing {
     map: Option<DcMap>,
     /// Voters of this DC's groups.
     members: FastMap<GroupId, Vec<NodeId>>,
-    /// Which member of a group the outbox tries first (index into members).
-    guess: FastMap<GroupId, usize>,
+    /// Which member of a group the outbox tries first: the leader Raft
+    /// named here or the member after one that refused. Kept by node, so it
+    /// holds whether it comes before or after the members do, and across a
+    /// change of members; used while it is a member.
+    guess: FastMap<GroupId, NodeId>,
     /// 1-voter groups restored as another group (`Admin::DropGroup`), with
     /// that group: streams with them go to it (`StreamEpoch::Retarget`).
     restored: FastMap<GroupId, GroupId>,
@@ -330,18 +333,19 @@ impl Routing {
         }
     }
 
-    /// Record a leader we learned from Raft for a group we are in.
+    /// Record a leader we learned from Raft for a group we are in (its
+    /// members may not be named yet: a restarted member).
     pub fn set_leader(&mut self, group: GroupId, leader: NodeId) {
-        if let Some(pos) = self.members.get(&group).and_then(|m| m.iter().position(|n| *n == leader)) {
-            self.guess.insert(group, pos);
-        }
+        self.guess.insert(group, leader);
     }
 
     /// The member of `group` to send to now.
     pub fn target(&self, group: GroupId) -> Option<NodeId> {
         let members = self.members.get(&group)?;
-        let at = self.guess.get(&group).copied().unwrap_or(0) % members.len();
-        members.get(at).copied()
+        match self.guess.get(&group) {
+            Some(node) if members.contains(node) => Some(*node),
+            _ => members.first().copied(),
+        }
     }
 
     /// Member `node` of `group` refused (`NotHere`) or did not answer: try
@@ -358,9 +362,9 @@ impl Routing {
         if self.target(group) != Some(node) {
             return;
         }
-        if let Some(members) = self.members.get(&group) {
-            let next = (self.guess.get(&group).copied().unwrap_or(0) + 1) % members.len();
-            self.guess.insert(group, next);
+        // The target is a member, so `node` is found.
+        if let Some((at, members)) = self.members.get(&group).and_then(|m| Some((m.iter().position(|n| *n == node)?, m))) {
+            self.guess.insert(group, members[(at + 1) % members.len()]);
         }
     }
 }
@@ -480,6 +484,27 @@ mod tests {
         assert_eq!(r.target(GroupId(1)), Some(NodeId(3)));
         r.set_members(GroupId(1), vec![]);
         assert_eq!(r.target(GroupId(1)), None);
+    }
+
+    /// A restarted member hears its group's leader from Raft before the
+    /// helper names the group's members: the leader is still the target
+    /// once they are named (it was dropped, so a front door here that is
+    /// itself the first member refused every frame forwarded to that
+    /// group, for as long as the leader did not change). A change of
+    /// members keeps a target that is still a member.
+    #[test]
+    fn a_leader_heard_before_the_members_is_the_target() {
+        let mut r = routing(1);
+        r.set_leader(GroupId(1), NodeId(2));
+        assert_eq!(r.target(GroupId(1)), None, "no members yet");
+        r.set_members(GroupId(1), vec![NodeId(2), NodeId(3), NodeId(1)]);
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(2)), "the leader Raft named");
+        r.set_members(GroupId(1), vec![NodeId(4), NodeId(2)]);
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(2)), "still a member: still the target");
+        r.set_members(GroupId(1), vec![NodeId(4), NodeId(5)]);
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(4)), "no longer a member: the first one");
+        r.rotate_from(GroupId(1), NodeId(4));
+        assert_eq!(r.target(GroupId(1)), Some(NodeId(5)));
     }
 
     #[test]
