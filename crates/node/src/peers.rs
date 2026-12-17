@@ -592,7 +592,7 @@ mod tests {
         let addrs: Vec<&str> = s.out.iter().filter_map(|o| if let Output::Connect { addr, .. } = o { Some(addr.as_str()) } else { None }).collect();
         assert_eq!(addrs, vec!["own:2", "far:2"], "two links, each to its own node");
         // Up, so nothing waits on it (`a_link_with_frames_waiting_...`).
-        let t2 = s.out.iter().filter_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None }).last().expect("far 2's connect");
+        let t2 = s.out.iter().filter_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None }).next_back().expect("far 2's connect");
         p.on_connected(t2.seq, ConnId(3), &mut s);
         s.out.clear();
         p.learn_addr(far(2), "far:2b", &mut s);
