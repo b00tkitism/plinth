@@ -36,7 +36,7 @@ pub struct History<O, F> {
     pub lost_commits: Vec<Violation>,
     /// Committed entries lost the way periodic-sync mode allows: two
     /// members lost power within one sync window.
-    pub allowed_losses: Vec<String>,
+    pub allowed_losses: Vec<AllowedLoss>,
 }
 
 impl<O, F> Default for History<O, F> {
@@ -56,6 +56,24 @@ impl<O, F> Default for History<O, F> {
 /// One checker failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation(pub String);
+
+/// A committed entry lost the way periodic-sync mode allows
+/// (`History::allowed_losses`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedLoss {
+    /// The group that lost it.
+    pub group: GroupId,
+    /// When the entry was seen committed (simulated ns).
+    pub at_ns: u64,
+    /// What was lost, for the report.
+    pub what: String,
+}
+
+impl std::fmt::Display for AllowedLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.what)
+    }
+}
 
 /// A vshard of a DC is never active in two groups at the same instant.
 pub fn check_single_active<O, F>(h: &History<O, F>) -> Vec<Violation> {

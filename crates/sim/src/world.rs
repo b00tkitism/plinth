@@ -6,7 +6,7 @@
 
 use crate::disk::{SimDisk, EOPNOTSUPP};
 use crate::helper::{HelperState, MemberChange, SimMove, SimRestore};
-use crate::history::{ActiveSample, History, Violation};
+use crate::history::{ActiveSample, AllowedLoss, History, Violation};
 use plinth_core::engine::EngineFiles;
 use plinth_core::config::{EngineConfig, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
@@ -77,6 +77,12 @@ pub trait SimEngine: Sized {
     /// twice. Not part of `check`. None by default.
     fn check_exact(_h: &History<Self::Record, Self::Final>) -> Vec<Violation> {
         Vec::new()
+    }
+    /// Split `check`'s findings into failures and those an allowed loss
+    /// explains (`RunResult::allowed`); called only after one. By default
+    /// every finding but an unallowed lost commit is explained.
+    fn split_allowed(h: &History<Self::Record, Self::Final>, found: Vec<Violation>) -> (Vec<Violation>, Vec<Violation>) {
+        found.into_iter().partition(|v| h.lost_commits.contains(v))
     }
     /// Every key (key) the workload touches.
     fn keys(cfg: &SimConfig) -> Vec<Key>;
@@ -1635,7 +1641,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             found.push_str(&format!("; committed by {}ms; voters' power losses since 1 s before: [{}]", at / MS, losses.join(", ")));
             if self.double_loss_allowed(g, at) {
                 self.note(format!("allowed loss: {found}"));
-                self.history.allowed_losses.push(found);
+                self.history.allowed_losses.push(AllowedLoss { group: g, at_ns: at, what: found });
             } else {
                 self.history.lost_commits.push(Violation(found));
             }

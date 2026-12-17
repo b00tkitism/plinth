@@ -101,8 +101,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     let mut violations = E::check(&history);
     let mut allowed = Vec::new();
     if !history.allowed_losses.is_empty() {
-        // Only an unallowed lost commit still fails the seed.
-        (violations, allowed) = violations.into_iter().partition(|v| history.lost_commits.contains(v));
+        (violations, allowed) = E::split_allowed(&history, violations);
     }
     // The feed's checkers allow for a lost window themselves: never excused.
     violations.extend(feed_violations);

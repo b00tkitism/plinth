@@ -206,6 +206,10 @@ impl SimEngine for KvSim {
     fn check_exact(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
         check_no_balance_made(h)
     }
+    fn split_allowed(h: &History<KvRecord, KvFinal>, found: Vec<Violation>) -> (Vec<Violation>, Vec<Violation>) {
+        let explained = explained_by_losses(h);
+        found.into_iter().partition(|v| !explained.contains(v))
+    }
     fn keys(cfg: &SimConfig) -> Vec<Key> {
         (1..=cfg.keys + cfg.second_keys).map(plinth_kvtest::key).collect()
     }
@@ -248,10 +252,25 @@ pub fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     let mut v = h.lost_commits.clone();
     v.extend(check_single_active(h));
     v.extend(check_finals(h));
-    v.extend(check_versions_rise(h));
-    v.extend(check_acked_puts(h));
+    v.extend(check_versions_rise(h).into_iter().map(|(_, f)| f));
+    v.extend(check_acked_puts(h).into_iter().map(|(_, f)| f));
     v.extend(check_balance(h));
     v
+}
+
+/// The findings an allowed loss explains: a lost acknowledged put, and a
+/// version seen falling, of a key whose vshard was active in a group that
+/// lost a window, up to the loss. Nothing else: an outbox entry, an
+/// acknowledgement and a move go out only once durable on a quorum, so a
+/// lost window takes no balance, makes no vshard active twice and keeps
+/// every final read.
+fn explained_by_losses(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+    let lossy = |k: &Key| {
+        let v = k.vshard();
+        h.allowed_losses.iter().any(|l| h.active.iter().any(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.2 == l.group && a.3 == v)))
+    };
+    let per_key = check_versions_rise(h).into_iter().chain(check_acked_puts(h));
+    per_key.filter(|(k, _)| lossy(k)).map(|(_, f)| f).collect()
 }
 
 /// Every key has a final read.
@@ -272,7 +291,7 @@ fn seen_version(r: &KvRecord) -> Option<(Key, u64)> {
 /// Versions only rise: an operation that started after another ended sees
 /// the key at a version no lower, and the final read at a version no lower
 /// than any seen.
-fn check_versions_rise(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+fn check_versions_rise(h: &History<KvRecord, KvFinal>) -> Vec<(Key, Violation)> {
     let mut out = Vec::new();
     let mut by_key: BTreeMap<Key, Vec<(u64, u64, u64)>> = BTreeMap::new();
     for r in &h.ops {
@@ -283,13 +302,13 @@ fn check_versions_rise(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     for (k, seen) in &by_key {
         for a in seen {
             if let Some(b) = seen.iter().find(|b| b.0 > a.1 && b.2 < a.2) {
-                out.push(Violation(format!("{k:?}: version {} seen after version {} (ended at {})", b.2, a.2, a.1)));
+                out.push((*k, Violation(format!("{k:?}: version {} seen after version {} (ended at {})", b.2, a.2, a.1))));
                 break;
             }
         }
         let top = seen.iter().map(|s| s.2).max().unwrap_or(0);
         if let Some(f) = h.finals.get(k).filter(|f| f.version < top) {
-            out.push(Violation(format!("{k:?}: final version {} below version {top} seen", f.version)));
+            out.push((*k, Violation(format!("{k:?}: final version {} below version {top} seen", f.version))));
         }
     }
     out
@@ -298,18 +317,18 @@ fn check_versions_rise(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
 /// Every acknowledged put is visible or overwritten: the final version is
 /// at least its version, and at its version the value is its value; no two
 /// acknowledged puts of a key share a version with different values.
-fn check_acked_puts(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+fn check_acked_puts(h: &History<KvRecord, KvFinal>) -> Vec<(Key, Violation)> {
     let mut out = Vec::new();
     let mut at: BTreeMap<(Key, u64), u64> = BTreeMap::new();
     for r in &h.ops {
         let (KvRequest::Put { key, value, .. }, Some(KvReply::Done { version })) = (&r.request, &r.reply) else { continue };
         if let Some(other) = at.insert((*key, *version), *value).filter(|o| o != value) {
-            out.push(Violation(format!("{key:?}: version {version} acked for values {other} and {value}")));
+            out.push((*key, Violation(format!("{key:?}: version {version} acked for values {other} and {value}"))));
         }
         match h.finals.get(key) {
-            Some(f) if f.version < *version => out.push(Violation(format!("{key:?}: acked put at version {version} lost (final {})", f.version))),
+            Some(f) if f.version < *version => out.push((*key, Violation(format!("{key:?}: acked put at version {version} lost (final {})", f.version)))),
             Some(f) if f.version == *version && f.value != *value => {
-                out.push(Violation(format!("{key:?}: final value {} at version {version}, acked {value}", f.value)))
+                out.push((*key, Violation(format!("{key:?}: final value {} at version {version}, acked {value}", f.value))))
             }
             _ => {}
         }
@@ -406,6 +425,28 @@ mod tests {
         assert!(check_versions_rise(&h).is_empty());
         let h = history(vec![get(1, 3, (0, 5))], &[(1, fin(2, 0, 100))]);
         assert_eq!(check_versions_rise(&h).len(), 1);
+    }
+
+    /// Seed 420 lost 49 balance while another group's loss was allowed, and
+    /// passed: any allowed loss excused every finding. Now a loss explains
+    /// only lost puts of keys its group served, and never lost balance.
+    #[test]
+    fn an_allowed_loss_explains_only_what_its_group_served() {
+        use crate::history::{ActiveSample, AllowedLoss};
+        use plinth_core::{DcId, GroupId, NodeId};
+        let ops = vec![put(1, 10, 2, (0, 1)), put(2, 20, 2, (0, 1))];
+        let mut h = history(ops, &[(1, fin(1, 10, INITIAL_BALANCE)), (2, fin(1, 20, INITIAL_BALANCE - 49))]);
+        let served = |k: u64, g: u64| (NodeId(1), DcId(1), GroupId(g), key(k).vshard());
+        h.active.push(ActiveSample { at_ns: 0, active: vec![served(1, 7), served(2, 8)] });
+        h.allowed_losses.push(AllowedLoss { group: GroupId(7), at_ns: 5, what: "lost".into() });
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!(allowed.len(), 2, "{allowed:?}");
+        assert!(allowed.iter().all(|v| v.0.contains(&format!("{:?}:", key(1)))), "{allowed:?}");
+        assert_eq!(failed.len(), 3, "key 2's lost put (seen twice) and the lost balance: {failed:?}");
+        // The group served key 1 only after the loss.
+        h.active[0].at_ns = 6;
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (5, 0), "{failed:?}");
     }
 
     #[test]
