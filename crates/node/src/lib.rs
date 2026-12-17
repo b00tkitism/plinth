@@ -32,6 +32,7 @@ mod files;
 mod framing;
 mod group;
 pub use group::RaftView;
+pub use learned::LearnedCounts;
 mod groups;
 mod handed;
 mod leader;
@@ -450,6 +451,12 @@ impl<E: NodeEngine> Node<E> {
         let (owners, leaders, dcs) = self.routing.learned.counts();
         let bytes = self.routing.learned.ram_bytes() + self.peers.table_bytes() + self.peers.pending_bytes();
         (owners, leaders, dcs, self.peers.learned_links(), bytes)
+    }
+
+    /// For simulation checkers: what the tables of other DCs evicted and
+    /// the bounces they learned from, since this process started.
+    pub fn debug_learned_counts(&self) -> LearnedCounts {
+        LearnedCounts { links_evicted: self.peers.learned_evicted(), ..self.routing.learned.counts_so_far() }
     }
 
     /// For simulation checkers: (group, vshard) pairs this node currently

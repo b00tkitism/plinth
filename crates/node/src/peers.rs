@@ -188,6 +188,8 @@ pub(crate) struct Peers {
     /// link is dropped.
     learned: VecDeque<NodeId>,
     learned_max: usize,
+    /// Links evicted at `learned_max` so far.
+    learned_evicted: u64,
     /// Bytes queued on links to nodes of other DCs while they are down,
     /// and the most allowed in all (their share of `memory_mib`).
     learned_queued: usize,
@@ -210,6 +212,7 @@ impl Peers {
             by_token: FastMap::default(),
             learned: VecDeque::new(),
             learned_max: learned_max.max(1),
+            learned_evicted: 0,
             learned_queued: 0,
             learned_queue_max,
             learned_idle_ns: learned_idle_ms.saturating_mul(1_000_000),
@@ -237,6 +240,7 @@ impl Peers {
         while self.learned.len() > self.learned_max {
             if let Some(old) = self.learned.pop_front() {
                 self.remove(old, sink);
+                self.learned_evicted += 1;
             }
         }
     }
@@ -249,6 +253,11 @@ impl Peers {
     /// Links to nodes of other DCs held now.
     pub fn learned_links(&self) -> usize {
         self.learned.len()
+    }
+
+    /// Links to nodes of other DCs evicted at the cap so far.
+    pub fn learned_evicted(&self) -> u64 {
+        self.learned_evicted
     }
 
     /// Bytes of the link table (each link, its address, the learned
@@ -589,6 +598,7 @@ mod tests {
         p.learn_addr(far(8), "far:8", &mut s);
         p.learn_addr(far(9), "far:9", &mut s);
         assert!(!p.has_addr(far(8)), "evicted");
+        assert_eq!(p.learned_evicted(), 1, "and counted");
         for _ in 0..1_000 {
             assert!(!p.send(far(8), &hello(), &mut s));
         }

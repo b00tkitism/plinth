@@ -34,6 +34,7 @@ mod world;
 pub mod kv;
 
 pub use clients::{FINAL_DEADLINE, OP_DEADLINE};
+pub use plinth_node::LearnedCounts;
 pub use world::{BlockStats, Client, Op, Retry, SimConfig, SimEngine, SimMachine, World, WALL_BASE_MS};
 
 use history::Violation;
@@ -67,6 +68,9 @@ pub struct RunResult<O, F> {
     pub cache: (u64, u64),
     /// `SimConfig::feed`: what the feed reader did.
     pub feed: FeedStats,
+    /// What the tables of other DCs evicted and the bounces they learned
+    /// from, summed over every machine of the run.
+    pub learned: plinth_node::LearnedCounts,
 }
 
 /// What a run's feed reader did (`SimConfig::feed`).
@@ -91,6 +95,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     let points = world.points.clone();
     let files = world.files_fingerprint();
     let cache = world.cache_seen;
+    let learned = world.learned_counts();
     let (feed, feed_violations) = world.feed_result();
     let history = world.into_history();
     let mut violations = E::check(&history);
@@ -101,7 +106,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     }
     // The feed's checkers allow for a lost window themselves: never excused.
     violations.extend(feed_violations);
-    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed }
+    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned }
 }
 
 impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
@@ -122,5 +127,8 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     }
     fn debug_feed_asks(&self) -> usize {
         plinth_node::Node::<E>::debug_feed_asks(self)
+    }
+    fn debug_learned_counts(&self) -> plinth_node::LearnedCounts {
+        plinth_node::Node::<E>::debug_learned_counts(self)
     }
 }

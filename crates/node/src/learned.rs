@@ -78,6 +78,35 @@ impl Caps {
     }
 }
 
+/// What the tables of other DCs dropped or were told, counted since the
+/// process started (`Node::debug_learned_counts`): the simulator checks
+/// that a small cap really evicts and that bounces really teach owners.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LearnedCounts {
+    /// Vshard owners of other DCs evicted from a full table.
+    pub owners_evicted: u64,
+    /// Group leaders of other DCs evicted from a full table.
+    pub leaders_evicted: u64,
+    /// Links to nodes of other DCs evicted (with their address) at the cap.
+    pub links_evicted: u64,
+    /// `Ack`s from another DC that bounced entries (`Moved`).
+    pub bounces: u64,
+    /// Of those, the ones whose `owners` changed a learned owner.
+    pub bounce_owners: u64,
+}
+
+impl LearnedCounts {
+    /// Field by field sum (the counts of two processes, or of one process
+    /// before and after a restart).
+    pub fn add(&mut self, o: LearnedCounts) {
+        self.owners_evicted += o.owners_evicted;
+        self.leaders_evicted += o.leaders_evicted;
+        self.links_evicted += o.links_evicted;
+        self.bounces += o.bounces;
+        self.bounce_owners += o.bounce_owners;
+    }
+}
+
 /// A capped map with second-chance eviction. Entries are never removed,
 /// only replaced or evicted, so `order` holds each key once.
 pub(crate) struct Capped<K, V> {
@@ -85,11 +114,18 @@ pub(crate) struct Capped<K, V> {
     /// Keys in insertion order; the front is where the hand is.
     order: VecDeque<K>,
     cap: usize,
+    /// Entries evicted so far.
+    evicted: u64,
 }
 
 impl<K: Copy + Eq + Hash, V> Capped<K, V> {
     pub fn new(cap: usize) -> Self {
-        Self { map: FastMap::default(), order: VecDeque::new(), cap: cap.max(1) }
+        Self { map: FastMap::default(), order: VecDeque::new(), cap: cap.max(1), evicted: 0 }
+    }
+
+    /// Entries evicted so far.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
     }
 
     /// The value of `key`, marked as used.
@@ -130,6 +166,7 @@ impl<K: Copy + Eq + Hash, V> Capped<K, V> {
                 }
                 Some(_) => {
                     self.map.remove(&k);
+                    self.evicted += 1;
                     return;
                 }
                 // Never happens: entries are only removed here.
@@ -171,6 +208,9 @@ pub(crate) struct Learned {
     asked: Capped<DcId, Mono>,
     /// Per DC, the `Locate` not answered yet (`locate`).
     locating: Capped<DcId, Option<Asking>>,
+    /// `Ack`s of other DCs that bounced entries, and those whose owners
+    /// changed a learned owner (`bounced`).
+    bounces: (u64, u64),
 }
 
 impl Learned {
@@ -181,6 +221,26 @@ impl Learned {
             dcs: Capped::new(caps.dcs),
             asked: Capped::new(caps.dcs),
             locating: Capped::new(caps.dcs),
+            bounces: (0, 0),
+        }
+    }
+
+    /// An `Ack` of another DC bounced entries; `changed`: its `owners`
+    /// changed a learned owner (`learn` returned true).
+    pub fn bounced(&mut self, changed: bool) {
+        self.bounces.0 += 1;
+        self.bounces.1 += u64::from(changed);
+    }
+
+    /// What the tables dropped or were told so far (links are counted by
+    /// `Peers`).
+    pub fn counts_so_far(&self) -> LearnedCounts {
+        LearnedCounts {
+            owners_evicted: self.owners.evicted(),
+            leaders_evicted: self.leaders.evicted(),
+            links_evicted: 0,
+            bounces: self.bounces.0,
+            bounce_owners: self.bounces.1,
         }
     }
 
@@ -392,6 +452,26 @@ mod tests {
         assert_eq!(l.counts().0, 2);
         assert_eq!(l.owner(DcId(2), VShardId(1)), None, "the first went");
         assert_eq!(l.owner(DcId(2), VShardId(3)), Some(GroupId(6)));
+        assert_eq!(l.counts_so_far().owners_evicted, 1, "one eviction counted");
+        l.learn(DcId(2), &[owner(3, 7, 2)]);
+        assert_eq!(l.counts_so_far().owners_evicted, 1, "a replaced entry is not an eviction");
+        l.set_leader(GroupId(5), NodeId(1));
+        l.set_leader(GroupId(6), NodeId(1));
+        assert_eq!(l.counts_so_far().leaders_evicted, 1);
+    }
+
+    /// Bounces of other DCs are counted, and apart those that taught an
+    /// owner; `LearnedCounts::add` sums field by field.
+    #[test]
+    fn bounces_are_counted_and_counts_add_up() {
+        let mut l = Learned::new(Caps::of(1024));
+        l.bounced(false);
+        l.bounced(true);
+        let c = l.counts_so_far();
+        assert_eq!((c.bounces, c.bounce_owners), (2, 1));
+        let mut sum = LearnedCounts { links_evicted: 3, ..c };
+        sum.add(LearnedCounts { owners_evicted: 1, leaders_evicted: 2, links_evicted: 1, bounces: 1, bounce_owners: 1 });
+        assert_eq!(sum, LearnedCounts { owners_evicted: 1, leaders_evicted: 2, links_evicted: 4, bounces: 3, bounce_owners: 2 });
     }
 
     #[test]

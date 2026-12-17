@@ -134,6 +134,11 @@ pub trait SimMachine: Machine {
     fn debug_feed_asks(&self) -> usize {
         0
     }
+    /// What this machine's tables of other DCs evicted, and the bounces
+    /// they learned from, since it started.
+    fn debug_learned_counts(&self) -> plinth_node::LearnedCounts {
+        plinth_node::LearnedCounts::default()
+    }
 }
 
 /// A member's Raft state as the checkers see it.
@@ -559,6 +564,9 @@ pub struct World<M, E: SimEngine> {
     /// `SimConfig::evict_stress`: the most RAM-cache (loads, violations)
     /// any node had at once.
     pub cache_seen: (u64, u64),
+    /// `SimMachine::debug_learned_counts` of every machine that crashed,
+    /// summed (`learned_counts` adds the running ones).
+    learned_gone: plinth_node::LearnedCounts,
     pub(crate) links: BTreeMap<u64, Link>,
     next_conn: u64,
     next_io: u64,
@@ -684,6 +692,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             factory,
             nodes,
             cache_seen: (0, 0),
+            learned_gone: plinth_node::LearnedCounts::default(),
             links: BTreeMap::new(),
             next_conn: 0,
             next_io: 0,
@@ -1153,7 +1162,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let how = if power { "power loss" } else { "process killed" };
         self.note(format!("node {} crashes ({how})", i + 1));
-        self.nodes[i].machine = None;
+        if let Some(m) = self.nodes[i].machine.take() {
+            self.learned_gone.add(m.debug_learned_counts());
+        }
         self.nodes[i].inc += 1;
         let owned: Vec<u64> = self
             .links
@@ -1550,6 +1561,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// feed reader, if there is one, has read everything.
     pub fn finish(&mut self) {
         self.feed_drain();
+    }
+
+    /// What every machine's tables of other DCs evicted and the bounces
+    /// they learned from, over the whole run (crashed machines included).
+    pub fn learned_counts(&self) -> plinth_node::LearnedCounts {
+        let mut sum = self.learned_gone;
+        for m in self.nodes.iter().filter_map(|n| n.machine.as_ref()) {
+            sum.add(m.debug_learned_counts());
+        }
+        sum
     }
 
     /// The highest index group `g`'s leaders reported committed.

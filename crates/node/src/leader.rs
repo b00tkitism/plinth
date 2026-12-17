@@ -1863,8 +1863,12 @@ impl<E: NodeEngine> Leader<E> {
                 // the bounce is requeued.
                 if stream.dst_dc != env.routing.my_dc() {
                     env.routing.learned.set_leader(stream.dst_group, from);
-                    if env.routing.learned.learn(stream.dst_dc, &owners) {
+                    let changed = env.routing.learned.learn(stream.dst_dc, &owners);
+                    if changed {
                         self.requeue_now = true;
+                    }
+                    if !bounced.is_empty() {
+                        env.routing.learned.bounced(changed);
                     }
                 }
                 let current = self.source_epoch(raw, env, sink);

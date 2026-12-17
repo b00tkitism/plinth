@@ -219,6 +219,17 @@ fn feed_note(f: &plinth_sim::FeedStats) -> String {
     }
 }
 
+/// The counts of other DCs' tables, when any is not zero (one DC: none).
+fn learned_note(l: &plinth_sim::LearnedCounts) -> String {
+    if *l == plinth_sim::LearnedCounts::default() {
+        return String::new();
+    }
+    format!(
+        ", evicted {} owners {} leaders {} links, {} bounces ({} taught an owner)",
+        l.owners_evicted, l.leaders_evicted, l.links_evicted, l.bounces, l.bounce_owners
+    )
+}
+
 /// Print the result `r` of `seed`; true when it passed.
 pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
     let h = &r.history;
@@ -241,12 +252,13 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{})",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
             r.events,
-            feed_note(&r.feed)
+            feed_note(&r.feed),
+            learned_note(&r.learned)
         )?;
         return Ok(true);
     }
@@ -354,6 +366,15 @@ mod tests {
         assert_eq!(cli(["plinth-sim", "--voters", "2"], &mut Vec::new()), 2);
     }
 
+    /// A seed's line names what other DCs' tables evicted, only when any
+    /// count is not zero (one DC never has one).
+    #[test]
+    fn learned_counts_show_only_when_not_zero() {
+        assert_eq!(learned_note(&Default::default()), "");
+        let l = plinth_sim::LearnedCounts { owners_evicted: 1, leaders_evicted: 2, links_evicted: 3, bounces: 4, bounce_owners: 5 };
+        assert_eq!(learned_note(&l), ", evicted 1 owners 2 leaders 3 links, 4 bounces (5 taught an owner)");
+    }
+
     #[test]
     fn a_failing_seed_prints_its_violations_and_notes() {
         let history = History::<KvRecord, KvFinal> {
@@ -371,6 +392,7 @@ mod tests {
             files: Default::default(),
             cache: (0, 0),
             feed: Default::default(),
+            learned: Default::default(),
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));
