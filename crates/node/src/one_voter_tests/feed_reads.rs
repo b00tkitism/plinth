@@ -656,6 +656,40 @@ fn a_feed_read_in_flight_when_the_leadership_moves_is_redirected_to_the_new_lead
     assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, hint)], rewound: vec![] }));
 }
 
+/// A three-voter group's leader cut off from the other two, which elect a
+/// new leader, still leads its old term until it hears. A reader whose
+/// last record is of the new term (past the old leader's log) asks it: it
+/// is sent elsewhere with no hint, not rewound to the start.
+#[test]
+fn a_deposed_leader_that_has_not_heard_sends_a_reader_of_the_new_term_elsewhere() {
+    let (mut w, _helpers, l) = crate::testkit::serving_cluster::<Kv>();
+    let g = crate::testkit::GROUP;
+    let raft = |w: &World, i: usize| w.nodes[i].debug_raft().into_iter().find(|(x, _)| *x == g).map(|(_, v)| v).expect("a member");
+    let client = w.connect_test(l, Listener::Client);
+    w.run_until(10, |_| false);
+    w.cut = Some(l);
+    w.frozen = Some(l);
+    let new = |w: &World| (0..3).find(|i| *i != l && w.nodes[*i].group_status(g).is_some_and(|st| st.role == Role::Leader));
+    assert!(w.run_until(10_000, |w| new(w).is_some()), "no new leader: {}", w.describe());
+    let n = new(&w).unwrap_or(l);
+    let (old, now) = (raft(&w, l), raft(&w, n));
+    assert!(now.term > old.term);
+    let pos = FeedPos { group: g, seg: LogIndex(1), offset: 0, last: FeedMark { index: LogIndex(old.last_index + 1), term: now.term } };
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(pos)], 0) }));
+    w.thaw();
+    let (mut got, mut leads) = (None, false);
+    let answered = w.run_until(5_000, |w| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().find(|(id, _)| *id == 1).map(|(_, r)| r));
+        if got.is_some() {
+            leads = raft(w, l).leader;
+        }
+        got.is_some()
+    });
+    assert!(answered, "never answered: {}", w.describe());
+    assert!(leads && raft(&w, l).term == old.term, "it led its old term when it answered");
+    assert_eq!(got, Some(KvReply::Feed { chunks: vec![], not_leader: vec![(g, None)], rewound: vec![] }));
+}
+
 /// A reader at the old group's last segment end is moved on, before it
 /// reads anything there, to a segment the old group opened after the
 /// restore point S: the old leader names it at the trailer
