@@ -36,6 +36,10 @@ impl Script {
     }
 
     fn with_tune(tune: Tune) -> Self {
+        Self::with(tune, true)
+    }
+
+    fn with(tune: Tune, sync_on_commit: bool) -> Self {
         let cfg = SimConfig {
             dcs: 2,
             nodes: 2,
@@ -46,7 +50,7 @@ impl Script {
             faults: false,
             moves: false,
             members: false,
-            sync_on_commit: Some(true),
+            sync_on_commit: Some(sync_on_commit),
             voters: Voters::ONE,
             tune,
             ..SimConfig::default()
@@ -170,6 +174,67 @@ fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
     assert!(s.until(300_000, |w| w.finished), "the run did not finish");
     let violations = check_kv(&s.w.history);
     assert!(violations.is_empty(), "{violations:?}");
+}
+
+/// Transfers G made while the DCs were cut, to a key of DC 2 whose group G
+/// has not learned, are held (no stream yet) in G's snapshot S. After the
+/// cut heals G learns D, sequences them, D applies them and G records the
+/// acknowledgements, all after S. G2, restored from S, holds them again
+/// and sequences them anew in its restore epoch: D, its mark rebased
+/// down to G's base at S, must not apply them a second time.
+///
+/// Syncing on commit G2 numbers them as G did (no epochs), so D takes
+/// them as duplicates.
+#[test]
+fn an_entry_held_at_the_snapshot_and_sent_after_it_applies_once() {
+    held_at_the_snapshot(true);
+}
+
+/// Periodic sync: D rebases into G2's restore epoch, its mark down to G's
+/// base at S, and applies the three credits again (balance 106, not 103).
+#[test]
+#[ignore = "open: a restored group numbers again entries held at its snapshot (owner decision)"]
+fn an_entry_held_at_the_snapshot_and_sent_after_it_applies_once_with_periodic_sync() {
+    held_at_the_snapshot(false);
+}
+
+fn held_at_the_snapshot(sync: bool) {
+    let mut s = Script::with(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune }, sync);
+    let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let new = 1 - old;
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    s.done(KvRequest::Put { key: a, value: 1, if_version: None });
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    let start = s.balance(a) + s.balance(b);
+
+    s.cut_dcs();
+    for _ in 0..3 {
+        s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+    }
+    let holds = |w: &KvWorld| w.nodes[old].machine.as_ref().and_then(|m| m.leader_state(G)).is_some_and(|st| st.has_held());
+    assert!(holds(&s.w), "G learnt D's group before the cut: nothing is held");
+    let at = applied(&s.w, old);
+    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot S over the transfers");
+    assert!(holds(&s.w), "S holds the transfers unsequenced");
+    let snap = s.w.newest_snapshot(G).unwrap();
+    s.heal();
+    assert!(s.until(6_000, |w| !holds(w) && applied(w, old) > snap.0 + 1), "G sequenced nothing after S {}", snap.0);
+    s.run_ms(2_000);
+    assert_eq!(s.balance(b), start / 2 + 3, "D applied the transfers");
+    assert_eq!(s.w.newest_snapshot(G), Some(snap), "a newer snapshot landed: S would cover the sequencing");
+
+    s.w.crash(old, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == old));
+    let g2 = s.w.restore_group(G, new).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, new, g2)), "the restore did not end");
+    s.run_ms(15_000);
+    let (left, right) = (s.balance(a), s.balance(b));
+    let tail = s.w.history.notes.iter().rev().take(60).rev().cloned().collect::<Vec<_>>().join("\n");
+    // G2 is G at S: the debits stand (S holds them), so must the credits, once.
+    assert_eq!((left, right), (start / 2 - 3, start / 2 + 3), "sync {sync}: applied twice or lost\n{tail}");
 }
 
 /// Multi-DC faults of `plinth-sim --door-faults --discovery-outages
