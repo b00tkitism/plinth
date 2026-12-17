@@ -247,7 +247,7 @@ fn a_removed_member_holding_what_the_voters_lack_campaigns_and_hands_it_on() {
     // power loss, 3 never had it. Only 1 can hand it on, and raft never
     // lets a removed member campaign.
     let mut rs = members([5, 4, 3]);
-    let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+    let cc = member_change(GroupId(1), &rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
     rs[0].apply_conf_change(&cc).unwrap();
     assert!(!rs[0].promotable());
     rs[1].lost_tail = true;
@@ -290,7 +290,7 @@ fn a_voter_or_an_equal_log_does_not_make_a_removed_member_campaign() {
         ..Message::default()
     };
     assert!(!removed_and_ahead(&rs[0], &vote(3, 3)), "a voter campaigns by itself");
-    let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+    let cc = member_change(GroupId(1), &rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
     rs[0].apply_conf_change(&cc).unwrap();
     assert!(removed_and_ahead(&rs[0], &vote(3, 3)));
     assert!(!removed_and_ahead(&rs[0], &vote(2, 4)), "the candidate holds as much");

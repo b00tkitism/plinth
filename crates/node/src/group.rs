@@ -34,6 +34,7 @@ use prost::Message as _;
 use raft::eraftpb::{ConfChange, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message as RaftMessage, MessageType};
 use raft_proto::{new_conf_change_single, ConfChangeI};
 use raft::{RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
+use crate::raft_id::{from_raft, members_of, to_raft, to_raft_all, valid_members};
 use slog::{warn, Logger};
 use std::collections::{BTreeMap, VecDeque};
 use std::marker::PhantomData;
@@ -106,7 +107,7 @@ fn mix(mut z: u64) -> u64 {
 /// Raft configuration of one member.
 pub(crate) fn raft_config(me: NodeId, group: GroupId, seed: u64, tune: &Tune, applied: u64) -> raft::Config {
     raft::Config {
-        id: me.0,
+        id: to_raft(group, me),
         election_tick: election_tick(tune),
         heartbeat_tick: heartbeat_tick(tune),
         applied,
@@ -138,17 +139,18 @@ pub(crate) fn raft_config(me: NodeId, group: GroupId, seed: u64, tune: &Tune, ap
 /// running. A transfer to the leader itself is a repeat of one already
 /// done. (`recent_active` is not used: raft clears it at every quorum
 /// check, so it would refuse healthy members at random.)
-pub(crate) fn transfer_check(raw: &Raw, to: NodeId) -> Result<(), String> {
+pub(crate) fn transfer_check(raw: &Raw, group: GroupId, to: NodeId) -> Result<(), String> {
     let prs = raw.raft.prs();
+    let id = to_raft(group, to);
     let view = TransferView {
         leader: raw.raft.state == StateRole::Leader,
         me: raw.raft.id,
-        voter: prs.conf().voters().contains(to.0),
+        voter: prs.conf().voters().contains(id),
         transferring: raw.raft.lead_transferee,
         last_index: raw.raft.raft_log.last_index(),
-        matched: prs.get(to.0).map(|p| p.matched),
+        matched: prs.get(id).map(|p| p.matched),
     };
-    view.check(to)
+    view.check(to, id)
 }
 
 /// What `transfer_check` looks at.
@@ -164,11 +166,12 @@ struct TransferView {
 }
 
 impl TransferView {
-    fn check(&self, to: NodeId) -> Result<(), String> {
+    /// `id`: `to`'s raft id.
+    fn check(&self, to: NodeId, id: u64) -> Result<(), String> {
         if !self.leader {
             return Err("not leader".into());
         }
-        if to.0 == self.me {
+        if id == self.me {
             return Ok(());
         }
         let (true, Some(matched)) = (self.voter, self.matched) else {
@@ -176,7 +179,7 @@ impl TransferView {
         };
         match self.transferring {
             // A repeat of the running transfer.
-            Some(t) if t == to.0 => return Ok(()),
+            Some(t) if t == id => return Ok(()),
             Some(_) => return Err("a leadership transfer is running; retry".into()),
             None => {}
         }
@@ -355,7 +358,7 @@ impl<E: NodeEngine> Group<E> {
     /// `Admin::RestoreGroup` on an empty member: this engine is the lone
     /// voter, and the log starts after a snapshot marker at `index`.
     pub fn restore(id: GroupId, index: LogIndex, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        let conf = conf_state(&[env.cfg.node], &[]);
+        let conf = conf_state(id, &[env.cfg.node], &[]);
         Self::new(id, env, seed, log, Start::Restore(conf, index, admin), sink)
     }
 
@@ -413,14 +416,14 @@ impl<E: NodeEngine> Group<E> {
     pub fn leads(&self) -> Result<(), Option<NodeId>> {
         match &self.store {
             Store::Running(raw) if raw.raft.state == StateRole::Leader => Ok(()),
-            Store::Running(raw) => Err((raw.raft.leader_id != 0).then_some(NodeId(raw.raft.leader_id))),
+            Store::Running(raw) => Err((raw.raft.leader_id != 0).then(|| from_raft(self.id, raw.raft.leader_id))),
             _ => Err(self.leader_hint()),
         }
     }
 
     /// The leader we know of.
     pub fn leader_hint(&self) -> Option<NodeId> {
-        (self.leader_id != 0).then_some(NodeId(self.leader_id))
+        (self.leader_id != 0).then(|| from_raft(self.id, self.leader_id))
     }
 
     /// True if this member leads with learners (a copy in another DC is
@@ -455,15 +458,25 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// This member's raft id, the voters' raft ids (sorted) and the
+    /// leader's raft id, for tests; `None` before raft runs.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn raft_ids(&self) -> Option<(u64, Vec<u64>, u64)> {
+        match &self.store {
+            Store::Running(raw) => {
+                let mut voters = raw.raft.prs().conf().to_conf_state().voters;
+                voters.sort_unstable();
+                Some((raw.raft.id, voters, raw.raft.leader_id))
+            }
+            _ => None,
+        }
+    }
+
     /// Current voters and learners (empty before Raft runs).
     pub fn members(&self) -> Vec<NodeId> {
         match &self.store {
             Store::Running(raw) => {
-                let cs = raw.raft.prs().conf().to_conf_state();
-                let mut all: Vec<NodeId> = cs.voters.iter().chain(cs.learners.iter()).chain(cs.voters_outgoing.iter()).map(|n| NodeId(*n)).collect();
-                all.sort();
-                all.dedup();
-                all
+                members_of(self.id, &raw.raft.prs().conf().to_conf_state())
             }
             _ => Vec::new(),
         }
@@ -837,7 +850,7 @@ impl<E: NodeEngine> Group<E> {
         self.leader_id = leader_id;
         self.role = role;
         if leader_id != 0 {
-            env.routing.set_leader(self.id, NodeId(leader_id));
+            env.routing.set_leader(self.id, from_raft(self.id, leader_id));
         }
         // Computed before borrowing the store mutably.
         let hint = self.leader_hint();
@@ -931,7 +944,7 @@ impl<E: NodeEngine> Group<E> {
     /// The peer link to `node` failed: raft probes it again later.
     pub fn report_unreachable(&mut self, node: NodeId) {
         if let Store::Running(raw) = &mut self.store {
-            raw.report_unreachable(node.0);
+            raw.report_unreachable(to_raft(self.id, node));
         }
     }
 
@@ -939,7 +952,7 @@ impl<E: NodeEngine> Group<E> {
     pub fn report_snapshot(&mut self, node: NodeId, sent: bool) {
         if let Store::Running(raw) = &mut self.store {
             let status = if sent { SnapshotStatus::Finish } else { SnapshotStatus::Failure };
-            raw.report_snapshot(node.0, status);
+            raw.report_snapshot(to_raft(self.id, node), status);
         }
     }
 
@@ -1103,7 +1116,7 @@ impl<E: NodeEngine> Group<E> {
     /// The node to report this member's durable index to: the group's
     /// leader, if another node leads it.
     fn report_to(&self) -> Option<NodeId> {
-        (self.leader_id != 0 && self.leader_id != self.me.0 && self.role == StateRole::Follower).then_some(NodeId(self.leader_id))
+        (self.leader_id != 0 && self.leader_id != to_raft(self.id, self.me) && self.role == StateRole::Follower).then(|| from_raft(self.id, self.leader_id))
     }
 
     /// This member's durable index, for a report to `node` sent again
@@ -1139,7 +1152,7 @@ impl<E: NodeEngine> Group<E> {
             sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
             return;
         };
-        let learner = raw.raft.prs().conf().learners().contains(&self.me.0);
+        let learner = raw.raft.prs().conf().learners().contains(&to_raft(self.id, self.me));
         if learner {
             sink.replies.push((c, error_reply::<E>(CoreError::NotLeader { hint })));
             return;
@@ -1209,7 +1222,11 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                let cc = member_change(&raw.raft.prs().conf().to_conf_state(), voters, learners);
+                if let Err(why) = valid_members(self.id, voters).and(valid_members(self.id, learners)) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
+                let cc = member_change(self.id, &raw.raft.prs().conf().to_conf_state(), voters, learners);
                 if cc.changes.is_empty() {
                     sink.admin_done(admin.clone(), Ok(()));
                     return;
@@ -1228,9 +1245,10 @@ impl<E: NodeEngine> Group<E> {
                 }
             }
             Admin::TransferLeader { to, .. } => {
-                let result = transfer_check(raw, *to);
-                if result.is_ok() && to.0 != raw.raft.id && raw.raft.lead_transferee != Some(to.0) {
-                    raw.transfer_leader(to.0);
+                let result = transfer_check(raw, self.id, *to);
+                let id = to_raft(self.id, *to);
+                if result.is_ok() && id != raw.raft.id && raw.raft.lead_transferee != Some(id) {
+                    raw.transfer_leader(id);
                 }
                 sink.admin_done(admin, result);
             }
@@ -1248,7 +1266,7 @@ impl<E: NodeEngine> Group<E> {
         let first = self.raft_log().and_then(|l| l.first_index().ok()).unwrap_or(1);
         let (role, term, commit, learner) = match &self.store {
             Store::Running(raw) => {
-                let learner = raw.raft.prs().conf().learners().contains(&self.me.0);
+                let learner = raw.raft.prs().conf().learners().contains(&to_raft(self.id, self.me));
                 let role = match raw.raft.state {
                     StateRole::Leader => Role::Leader,
                     StateRole::Candidate | StateRole::PreCandidate => Role::Candidate,
@@ -1395,11 +1413,11 @@ pub struct RaftView {
     pub unguarded: u32,
 }
 
-/// The initial configuration of a new group.
-pub(crate) fn conf_state(voters: &[NodeId], learners: &[NodeId]) -> ConfState {
+/// The initial configuration of new group `group`, in raft ids.
+pub(crate) fn conf_state(group: GroupId, voters: &[NodeId], learners: &[NodeId]) -> ConfState {
     ConfState {
-        voters: voters.iter().map(|n| n.0).collect(),
-        learners: learners.iter().map(|n| n.0).collect(),
+        voters: to_raft_all(group, voters),
+        learners: to_raft_all(group, learners),
         ..Default::default()
     }
 }
@@ -1495,10 +1513,9 @@ pub(crate) fn members_fit(cfg: Voters, voters: usize, learners: usize, new: bool
 /// A `ConfChangeV2` from `current` to the wanted voters and learners.
 /// raft picks the simple protocol for one change and joint consensus (left
 /// automatically) for more.
-pub(crate) fn member_change(current: &ConfState, voters: &[NodeId], learners: &[NodeId]) -> ConfChangeV2 {
+pub(crate) fn member_change(group: GroupId, current: &ConfState, voters: &[NodeId], learners: &[NodeId]) -> ConfChangeV2 {
     let single = |t: ConfChangeType, n: u64| new_conf_change_single(n, t);
-    let want_v: Vec<u64> = voters.iter().map(|n| n.0).collect();
-    let want_l: Vec<u64> = learners.iter().map(|n| n.0).collect();
+    let (want_v, want_l) = (to_raft_all(group, voters), to_raft_all(group, learners));
     let mut cc = ConfChangeV2 { transition: ConfChangeTransition::Auto as i32, ..Default::default() };
     for v in &want_v {
         if !current.voters.contains(v) {
@@ -1709,23 +1726,23 @@ mod tests {
     #[test]
     fn transfer_goes_only_to_a_close_voter() {
         let ok = ok_view();
-        assert_eq!(ok.check(NodeId(2)), Ok(()));
+        assert_eq!(ok.check(NodeId(2), 2), Ok(()));
         let edge = TransferView { matched: Some(5_000 - TRANSFER_LAG_MAX), ..ok };
-        assert_eq!(edge.check(NodeId(2)), Ok(()));
+        assert_eq!(edge.check(NodeId(2), 2), Ok(()));
         let behind = TransferView { matched: Some(5_000 - TRANSFER_LAG_MAX - 1), ..edge };
-        assert!(behind.check(NodeId(2)).is_err_and(|e| e.contains("behind")));
+        assert!(behind.check(NodeId(2), 2).is_err_and(|e| e.contains("behind")));
         let follower = TransferView { leader: false, ..ok_view() };
-        assert_eq!(follower.check(NodeId(2)), Err("not leader".into()));
+        assert_eq!(follower.check(NodeId(2), 2), Err("not leader".into()));
         // A repeat after the transfer reaches the new leader: done already.
-        assert_eq!(ok_view().check(NodeId(1)), Ok(()));
+        assert_eq!(ok_view().check(NodeId(1), 1), Ok(()));
         let learner = TransferView { voter: false, ..ok_view() };
-        assert!(learner.check(NodeId(2)).is_err());
+        assert!(learner.check(NodeId(2), 2).is_err());
         let unknown = TransferView { matched: None, ..ok_view() };
-        assert!(unknown.check(NodeId(9)).is_err());
+        assert!(unknown.check(NodeId(9), 9).is_err());
         let busy = TransferView { transferring: Some(3), ..ok_view() };
-        assert!(busy.check(NodeId(2)).is_err_and(|e| e.contains("running")));
+        assert!(busy.check(NodeId(2), 2).is_err_and(|e| e.contains("running")));
         let repeat = TransferView { transferring: Some(2), ..ok_view() };
-        assert_eq!(repeat.check(NodeId(2)), Ok(()), "a repeat of the running transfer");
+        assert_eq!(repeat.check(NodeId(2), 2), Ok(()), "a repeat of the running transfer");
     }
 
     fn ok_view() -> TransferView {
@@ -1789,7 +1806,7 @@ mod tests {
     #[test]
     fn member_change_adds_and_removes() {
         let cs = ConfState { voters: vec![1, 2, 3], ..Default::default() };
-        let cc = member_change(&cs, &[NodeId(1), NodeId(2), NodeId(4)], &[NodeId(9)]);
+        let cc = member_change(GroupId(1), &cs, &[NodeId(1), NodeId(2), NodeId(4)], &[NodeId(9)]);
         let kinds: Vec<(i32, u64)> = cc.changes.iter().map(|c| (c.change_type, c.node_id)).collect();
         assert_eq!(
             kinds,
@@ -1799,7 +1816,7 @@ mod tests {
                 (ConfChangeType::RemoveNode as i32, 3),
             ]
         );
-        assert!(member_change(&cs, &[NodeId(1), NodeId(2), NodeId(3)], &[]).changes.is_empty());
+        assert!(member_change(GroupId(1), &cs, &[NodeId(1), NodeId(2), NodeId(3)], &[]).changes.is_empty());
     }
 
     /// Sim seed 5000081: a leader that committed its own removal kept
@@ -1813,7 +1830,7 @@ mod tests {
         raw.raft.become_candidate();
         raw.raft.become_leader();
         assert_eq!(hand_over_if_removed(&mut raw), None, "a voter keeps leading");
-        let cc = member_change(&raw.raft.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+        let cc = member_change(GroupId(1), &raw.raft.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
         raw.apply_conf_change(&cc).expect("its removal applies");
         assert_eq!(raw.raft.state, StateRole::Leader, "raft leaves it leading");
         let to = hand_over_if_removed(&mut raw);
@@ -1839,7 +1856,7 @@ mod tests {
         let number = rd.number();
         storage.wl().append(rd.entries()).expect("append");
         raw.advance_append_async(rd);
-        let cc = member_change(&raw.raft.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+        let cc = member_change(GroupId(1), &raw.raft.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
         raw.apply_conf_change(&cc).expect("its removal applies");
         raw.on_persist_ready(number);
         // The voters store the entry: it commits without the leader.

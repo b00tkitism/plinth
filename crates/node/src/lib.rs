@@ -39,6 +39,7 @@ mod leader;
 mod logging;
 mod outbox;
 mod peers;
+mod raft_id;
 mod learned;
 mod routing;
 mod load;
@@ -1633,7 +1634,11 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                let (id, conf) = (*group, conf_state(voters, learners));
+                if let Err(why) = raft_id::valid_members(*group, voters).and(raft_id::valid_members(*group, learners)) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
+                let (id, conf) = (*group, conf_state(*group, voters, learners));
                 if self.start_again(id, &conf, None, &admin, sink) {
                     return;
                 }
@@ -1656,7 +1661,7 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err("only a 1-voter group is restored (voters = 1)".into()));
                     return;
                 }
-                let (id, index, conf) = (*group, *index, conf_state(&[self.cfg.node], &[]));
+                let (id, index, conf) = (*group, *index, conf_state(*group, &[self.cfg.node], &[]));
                 if self.start_again(id, &conf, Some(index), &admin, sink) {
                     return;
                 }
@@ -1913,7 +1918,7 @@ impl<E: NodeEngine> Node<E> {
         let mut raft = std::mem::take(&mut self.raft_scratch);
         std::mem::swap(&mut raft, &mut sink.raft);
         for (group, m) in raft.drain(..) {
-            let to = NodeId(m.to);
+            let to = raft_id::from_raft(group, m.to);
             let is_snapshot = m.get_msg_type() == MessageType::MsgSnapshot;
             self.stats.raft_out += 1;
             let sent = self.peers.send_raft(to, group, &m, sink);
