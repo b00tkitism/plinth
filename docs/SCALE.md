@@ -174,9 +174,12 @@ uses.
 Every object of a group is `<dc>/<group>/<kind>/<index>`, with the DC taken
 from the group id. A fetch reads one key, never a search over DCs. A fetch
 this DC's stores cannot serve falls back to the store of the DC its key
-names: the helper reads that DC's discovery entry (cached as every entry)
-and keeps the client in a small LRU (`remote::RemoteStores`, the 16 DCs
-asked last), never one client per DC that exists.
+names: the helper reads that DC's discovery entry again for each such
+fetch (rare, and slower than one etcd read; with discovery down the cached
+entry is used) and keeps the client in a small LRU (`remote::RemoteStores`,
+the 16 DCs asked last), never one client per DC that exists. A held client
+is kept only while the entry names the store it was made from: a DC that
+moved its store is asked at the new one.
 
 ## What goes
 

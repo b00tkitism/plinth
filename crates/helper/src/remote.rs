@@ -31,9 +31,12 @@ pub fn dcs_of_keys(keys: &[String], own: DcId) -> Vec<DcId> {
 
 /// The stores of the other DCs `keys` name (a keyed fetch's fallback,
 /// `jobs::fetch`; base, side and latest-export fetches read this DC's
-/// stores only): a held client as it is, else one made from the DC's
-/// discovery entry. A DC with neither (no discovery, no entry, an entry
-/// without a store) is left out.
+/// stores only). Each DC's discovery entry is read again (a fetch from
+/// another DC is rare and slower than one etcd read; a failed read gives
+/// the cached entry), so a DC that moved its store is asked at the new
+/// one: the held client if it was made from the same store, else a new
+/// one. A DC with neither a held client nor a store in its entry (no
+/// discovery, no entry, an entry without a store) is left out.
 pub async fn stores_for<S, C, Fut>(keys: &[String], own: DcId, held: &RemoteStores<S>, found: Option<&Discovery<C>>, open: impl Fn(S3Config) -> Fut) -> Vec<Arc<S>>
 where
     C: Coord,
@@ -42,17 +45,18 @@ where
     let mut out = Vec::new();
     for dc in dcs_of_keys(keys, own) {
         let entry = match found {
-            Some(d) if !held.holds(dc) => d.lookup(dc, false).await.and_then(|e| e.s3),
-            _ => None,
+            Some(d) => d.lookup(dc, true).await.and_then(|e| e.s3),
+            None => None,
         };
         out.extend(held.get(dc, entry, &open).await);
     }
     out
 }
 
-/// The clients of other DCs' stores, most recently used last.
+/// The clients of other DCs' stores, each with the store it was made
+/// from, most recently used last.
 pub struct RemoteStores<S> {
-    held: Mutex<VecDeque<(DcId, Arc<S>)>>,
+    held: Mutex<VecDeque<(DcId, S3Config, Arc<S>)>>,
     cap: usize,
 }
 
@@ -61,33 +65,37 @@ impl<S> RemoteStores<S> {
         Self { held: Mutex::new(VecDeque::new()), cap: cap.max(1) }
     }
 
-    /// The client of `dc`'s store: the held one, else one made by `open`
-    /// from `config` (the DC's discovery entry; `None`: the entry names no
-    /// store, or discovery is down) and held, the least recently used one
-    /// going past the cap. `None` if there is none to ask.
+    /// The client of `dc`'s store: the held one if `config` (the DC's
+    /// discovery entry; `None`: the entry names no store, or discovery is
+    /// down) is the store it was made from or names none, else one made by
+    /// `open` from `config` and held in its place, the least recently used
+    /// one going past the cap. `None` if there is none to ask.
     pub async fn get<Fut>(&self, dc: DcId, config: Option<S3Config>, open: impl Fn(S3Config) -> Fut) -> Option<Arc<S>>
     where
         Fut: Future<Output = Result<S, String>>,
     {
-        if let Some(s) = self.take(dc) {
-            self.put(dc, s.clone());
-            return Some(s);
+        let config = config.filter(|c| c.dc == dc);
+        if let Some((from, s)) = self.take(dc) {
+            if config.as_ref().is_none_or(|c| *c == from) {
+                self.put(dc, from, s.clone());
+                return Some(s);
+            }
         }
-        let config = config.filter(|c| c.dc == dc)?;
-        let store = match open(config).await {
+        let config = config?;
+        let store = match open(config.clone()).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 eprintln!("plinth-helper: S3 store of DC {}: {e}", dc.0);
                 return None;
             }
         };
-        self.put(dc, store.clone());
+        self.put(dc, config, store.clone());
         Some(store)
     }
 
     /// Whether `dc`'s client is held (without using it).
     pub fn holds(&self, dc: DcId) -> bool {
-        crate::store::lock(&self.held).iter().any(|(d, _)| *d == dc)
+        crate::store::lock(&self.held).iter().any(|(d, _, _)| *d == dc)
     }
 
     /// Clients held.
@@ -95,16 +103,16 @@ impl<S> RemoteStores<S> {
         crate::store::lock(&self.held).len()
     }
 
-    fn take(&self, dc: DcId) -> Option<Arc<S>> {
+    fn take(&self, dc: DcId) -> Option<(S3Config, Arc<S>)> {
         let mut held = crate::store::lock(&self.held);
-        let at = held.iter().position(|(d, _)| *d == dc)?;
-        held.remove(at).map(|(_, s)| s)
+        let at = held.iter().position(|(d, _, _)| *d == dc)?;
+        held.remove(at).map(|(_, c, s)| (c, s))
     }
 
-    fn put(&self, dc: DcId, store: Arc<S>) {
+    fn put(&self, dc: DcId, from: S3Config, store: Arc<S>) {
         let mut held = crate::store::lock(&self.held);
-        held.retain(|(d, _)| *d != dc);
-        held.push_back((dc, store));
+        held.retain(|(d, _, _)| *d != dc);
+        held.push_back((dc, from, store));
         while held.len() > self.cap {
             held.pop_front();
         }
@@ -149,6 +157,41 @@ mod tests {
         assert!(stores_for(&keys, DcId(1), &fresh, None::<&Discovery<Arc<MemCoord>>>, open).await.is_empty());
     }
 
+    /// A DC that moved its store (a new endpoint in its discovery entry)
+    /// is asked at the new one: each fetch reads the entry again, and a
+    /// held client of another store is replaced. The same entry, or none
+    /// read, keeps the held client.
+    #[tokio::test]
+    async fn a_held_client_follows_its_dcs_entry() {
+        use crate::coord::MemCoord;
+        use crate::discovery::{dc_key, publish, DcEntry};
+        let c = Arc::new(MemCoord::default());
+        let at = |endpoint: &str| {
+            let text = format!("dc = 2\nendpoint = \"{endpoint}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n");
+            DcEntry { claim: "dc2".into(), doors: Vec::new(), s3: Some(toml::from_str(&text).unwrap()), feed_relay: None }
+        };
+        publish(c.as_ref(), &dc_key("r", DcId(2)), &at("http://old")).await.unwrap();
+        let d = Discovery::new(c.clone(), "r".into(), 1);
+        let held: RemoteStores<String> = RemoteStores::new(4);
+        let opened = Mutex::new(Vec::new());
+        let open = |c: S3Config| {
+            crate::store::lock(&opened).push(c.endpoint.clone());
+            async move { Ok::<_, String>(c.endpoint) }
+        };
+        let keys = vec!["2/5/warm/1".to_string()];
+        let endpoints = |v: Vec<Arc<String>>| v.iter().map(|s| s.as_str().to_string()).collect::<Vec<_>>();
+        assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://old"]);
+        assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://old"], "same entry: held");
+        publish(c.as_ref(), &dc_key("r", DcId(2)), &at("http://new")).await.unwrap();
+        assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://new"], "the entry changed");
+        assert_eq!((held.len(), crate::store::lock(&opened).clone()), (1, vec!["http://old".to_string(), "http://new".to_string()]));
+        // Discovery down (the entry gone): the cached entry still names
+        // the new store, and the held client serves.
+        c.delete(&dc_key("r", DcId(2))).await.unwrap();
+        assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://new"]);
+        assert_eq!(crate::store::lock(&opened).len(), 2);
+    }
+
     #[tokio::test]
     async fn clients_are_made_once_from_the_entry_and_the_least_recent_goes() {
         let r: RemoteStores<MemStore> = RemoteStores::new(2);
@@ -169,5 +212,10 @@ mod tests {
         let failing = |_c: S3Config| async { Err::<MemStore, _>("unreachable".to_string()) };
         assert!(r.get(DcId(5), s3(5), failing).await.is_none(), "a client that cannot be made is not held");
         assert_eq!(r.len(), 2);
+        // DC 3 moved its store, and the new one cannot be reached: the old
+        // client is not used for it.
+        let moved = s3(3).map(|c| S3Config { endpoint: "http://moved".into(), ..c });
+        assert!(r.get(DcId(3), moved, failing).await.is_none());
+        assert_eq!((r.len(), r.holds(DcId(3))), (1, false));
     }
 }
