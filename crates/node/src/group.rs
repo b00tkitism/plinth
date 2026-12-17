@@ -16,6 +16,7 @@ use crate::fds::Lane;
 use crate::leader::Leader;
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::logging::raft_logger;
+use crate::newest_conf::{drops_vote_request, withholds_vote_request, LeavingVoters};
 use crate::sink::{ClientRef, IoSink, Sink};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
@@ -298,6 +299,9 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Periodic sync: the last log index a landed syncfs covered, and its
     /// entry's term (`durable_landed`).
     durable: (u64, u64),
+    /// Periodic sync, leading: the voters a pending simple change removes,
+    /// whose append answers are not taken (`newest_conf`).
+    leaving: LeavingVoters,
     engine: PhantomData<fn() -> E>,
 }
 
@@ -338,6 +342,7 @@ impl<E: NodeEngine> Group<E> {
             periodic_sync: !env.cfg.sync_on_commit,
             sync_noted: false,
             durable: (0, 0),
+            leaving: LeavingVoters::default(),
             engine: PhantomData,
         }
     }
@@ -692,7 +697,11 @@ impl<E: NodeEngine> Group<E> {
         let Store::Running(raw) = &mut self.store else { return };
         let mut rd = raw.ready();
         let number = rd.number();
-        for m in rd.take_messages() {
+        let mut now = rd.take_messages();
+        if self.periodic_sync {
+            now.retain(|m| !withholds_vote_request(&raw.raft, m));
+        }
+        for m in now {
             sink.raft.push((self.id, m));
         }
         if let Some(ss) = rd.ss() {
@@ -705,6 +714,9 @@ impl<E: NodeEngine> Group<E> {
         let entries = rd.take_entries();
         let hs = rd.hs().cloned();
         let mut msgs = rd.take_persisted_messages();
+        if self.periodic_sync {
+            msgs.retain(|m| !withholds_vote_request(&raw.raft, m));
+        }
         let meta = meta_change(hs.as_ref(), snapshot.is_some(), self.hard);
         if let Some(h) = &hs {
             self.hard = (h.term, h.vote);
@@ -919,6 +931,12 @@ impl<E: NodeEngine> Group<E> {
             return;
         }
         if let Store::Running(raw) = &mut self.store {
+            if self.periodic_sync {
+                let leads = raw.raft.state == StateRole::Leader;
+                if drops_vote_request(&raw.raft, &msg) || (leads && self.leaving.drops_append_answer(&raw.raft, &msg)) {
+                    return;
+                }
+            }
             let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg);
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.

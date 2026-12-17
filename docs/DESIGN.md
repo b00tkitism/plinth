@@ -154,6 +154,19 @@ the group removed may hold the entries the voters lost (the removal
 itself, say); when a voter that is behind it asks for a vote, it campaigns,
 hands them on and hands leadership over.
 
+"Every voter granted" holds only if no entry was committed with the help
+of a member a configuration change already removed. raft switches a member
+to a change when it applies it, not when the change reaches its log, so
+until then an old quorum may count the member being removed: a leader
+acked by it, or that member itself leading after a restart that left it
+holding its own removal unapplied (sim seed 1460). So in this mode members
+count by the newest configuration in their log, applied or not: a member
+answers no vote request from a member that configuration leaves out, asks
+for no vote while it leaves itself out, and a leader takes no append answer
+from a voter its pending simple change removes. A removed member that
+applied its removal still campaigns to hand entries on, as above: the
+voters it asks still count it.
+
 The guard clears once the member's commit reaches the leader's through
 verified entries. If it cannot catch up (no quorum of intact members, and not
 every member reachable), its vote counts in full again after
