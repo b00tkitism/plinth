@@ -2760,6 +2760,31 @@ mod tests {
         assert_eq!(n.routing.learned.door(DcId(9)), None);
     }
 
+    /// A restarted member hears its group's leader from Raft
+    /// (`Routing::set_leader`, as the group's soft state calls it) before
+    /// its helper names the group's members, the node itself first among
+    /// them. As a front door it passes a forwarded delivery on to that
+    /// leader; the leader used to be dropped, the target was the node
+    /// itself, and every such frame was answered `NotHere`.
+    #[test]
+    fn a_front_door_forwards_to_a_leader_heard_before_the_members() {
+        let g8 = GroupId::in_dc(DcId(1), 8).unwrap();
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        n.routing.set_leader(g8, nid(5));
+        n.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(5), nid(6)] }, &mut s);
+        let stream = StreamKey { src_dc: DcId(7), src_group: GroupId::in_dc(DcId(7), 77).unwrap(), dst_dc: DcId(1), dst_group: g8 };
+        let fwd = |hops| PeerMsg::Forward {
+            origin: far(DcId(7), 70),
+            addr: "far:70".into(),
+            hops,
+            frame: Box::new(PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() }),
+        };
+        s.peer.clear();
+        n.peer_msg(far(DcId(7), 70), fwd(0), &mut s);
+        assert_eq!(s.peer, vec![(nid(5), fwd(1))], "to the leader Raft named, not NotHere to the origin");
+    }
+
     /// Restores across DCs (docs/SCALE.md, "Restores"). As DC 1's front
     /// door: a `Locate` names the group a restored one was restored as,
     /// with the restore; a delivery from another DC to the restored group
