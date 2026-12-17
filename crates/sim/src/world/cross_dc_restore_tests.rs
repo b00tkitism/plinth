@@ -188,9 +188,9 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         (3, 3, 1, Voters::THREE),
         (3, 3, 2, Voters::ONE),
         (3, 3, 3, Voters::THREE),
-        // A bounce that teaches an owner is rare (1 in 300 seeds of each
-        // voter count since discovery answers are used when they arrive).
-        (3, 3, 154, Voters::THREE),
+        // A bounce that teaches an owner is rare (4 in 1,200 seeds of three
+        // voters since clients follow leader hints).
+        (3, 3, 549, Voters::THREE),
         (3, 1, 1, Voters::ONE),
         (3, 1, 2, Voters::THREE),
         (8, 1, 1, Voters::THREE),
