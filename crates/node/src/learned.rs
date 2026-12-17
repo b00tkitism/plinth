@@ -271,6 +271,11 @@ impl Learned {
         }
     }
 
+    /// Whether a `Locate` to `dc` is on its way (not answered yet).
+    pub fn locating(&self, dc: DcId) -> bool {
+        self.locating.get(&dc).copied().flatten().is_some()
+    }
+
     /// True (and noted) if `dc`'s discovery entry may be asked for now: at
     /// most once per `DISCOVER_EVERY_MS` for the whole process.
     pub fn may_discover(&mut self, dc: DcId, now: Mono) -> bool {

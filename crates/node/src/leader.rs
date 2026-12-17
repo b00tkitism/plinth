@@ -851,6 +851,14 @@ impl<E: NodeEngine> Leader<E> {
         self.ask_drained(Some(dc), env, sink);
     }
 
+    /// The process's `Locate` to `dc` is free (`Node::pass_locate`): the
+    /// vshards of `dc` held here are asked for now, if any.
+    pub fn locate_turn(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase == Phase::Serving {
+            self.locate_in(Some(dc), env, sink);
+        }
+    }
+
     // ----- loading ------------------------------------------------------
 
     fn on_listed(&mut self, result: Result<Vec<String>, IoError>, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {

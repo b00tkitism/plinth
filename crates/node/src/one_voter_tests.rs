@@ -562,6 +562,104 @@ fn a_discovery_answer_is_used_when_it_arrives() {
     }
 }
 
+/// Two leaders on one process share its one `Locate` per DC
+/// (`Learned::locate`). Leader A sends to more vshards of DC 2 than node
+/// 1's table holds (cap 1), one transfer every 2 ms, so after each answer
+/// it holds entries again and asks again at its next applied batch. Leader
+/// B holds one transfer to DC 2. B must get a turn soon: each answer hands
+/// the next `Locate` to the leaders after the asker, before the asker's
+/// next batch.
+#[test]
+fn leaders_on_one_process_take_turns_at_locating() {
+    let (dc1, dc2) = (DcId(1), DcId(2));
+    // A's sources (each holds INITIAL_BALANCE), B's source, and DC 2's
+    // keys A and B send to.
+    let (b, y) = (key(43), key(44));
+    let sources: Vec<Key> = (200..208).map(key).collect();
+    let xs: Vec<Key> = (100..108).map(key).collect();
+    let mut vshards: Vec<VShardId> = [b, y].iter().chain(&xs).chain(&sources).map(|k| k.vshard()).collect();
+    vshards.sort_unstable();
+    vshards.dedup();
+    assert_eq!(vshards.len(), 2 + xs.len() + sources.len(), "every key in its own vshard");
+    let in_dc2 = |cfg: EngineConfig| {
+        if cfg.node == nid(2) {
+            EngineConfig { node: far(2), dc: dc2, ..cfg }
+        } else {
+            EngineConfig { tune: Tune { learned_cap: 1, ..cfg.tune.clone() }, ..cfg }
+        }
+    };
+    let mut c = Lone::new(2, in_dc2);
+    let (ga, gb, gc) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc1, 2).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
+    assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
+    assert_eq!(c.step(0, create(gb, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, Admin::CreateGroup { group: gc, voters: vec![far(2)], learners: vec![] }), Ok(()));
+    for (i, g) in [(0, ga), (0, gb), (1, gc)] {
+        c.wait_serving(i, g, 5_000);
+    }
+    c.epoch = MapEpoch(2);
+    c.map = (0..VSHARDS as u16).map(|v| (VShardId(v), if VShardId(v) == b.vshard() { gb } else { ga }, MapEpoch(2))).collect();
+    let dc2_map: Vec<_> = (0..VSHARDS as u16).map(|v| (VShardId(v), gc, MapEpoch(2))).collect();
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: dc1, epoch: c.epoch, entries: c.map.clone() });
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map });
+    for (g, k) in sources.iter().map(|k| (ga, *k)).chain([(gb, b)]) {
+        assert_eq!(c.step(0, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+    }
+    for k in xs.iter().chain([&y]) {
+        assert_eq!(c.step(1, Admin::Activate { group: gc, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+    }
+    for (i, k) in sources.iter().map(|k| (0, *k)).chain([(0, b), (1, y)]) {
+        assert!(matches!(c.ask(i, 1, send(k, 1)), KvReply::Done { .. }));
+    }
+    c.discovery.insert(dc2, vec![(far(2), c.w.addrs[1].clone())]);
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: dc2, doors: vec![(far(2), c.w.addrs[1].clone())] });
+    let transfer = |from: Key, to: Key| KvRequest::Transfer { from, to: KeyAt { key: to, dc: dc2 }, amount: 1 };
+    let flow = c.w.connect_test(0, Listener::Client);
+    let mut id = 10;
+    let mut a_sends = |c: &mut Lone, ms: u64| {
+        for _ in 0..ms / 2 {
+            id += 1;
+            let n = usize::try_from(id).unwrap();
+            c.w.send_test(flow, &to_bytes(&ClientFrame::Request { id, request: transfer(sources[n / xs.len() % sources.len()], xs[n % xs.len()]) }));
+            c.run_until(2, |_, _| false);
+        }
+    };
+    a_sends(&mut c, 40);
+    let held = |c: &mut Lone, g: GroupId| c.w.nodes[0].groups.get_mut(&g).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len());
+    // DC 2 answers 40 ms late: node 2 is paused, then handles only what
+    // waited for it (the Locate among it), and is paused again.
+    let round = |c: &mut Lone, a_sends: &mut dyn FnMut(&mut Lone, u64)| {
+        c.w.frozen = Some(1);
+        a_sends(c, 40);
+        c.w.thaw();
+        let mut left = c.w.queue.iter().filter(|(i, _)| *i == 1).count();
+        while left > 0 {
+            left -= usize::from(c.w.queue.front().is_some_and(|(i, _)| *i == 1));
+            if !c.w.step() {
+                break;
+            }
+        }
+        c.w.frozen = Some(1);
+    };
+    round(&mut c, &mut a_sends);
+    let lone = c.w.connect_test(0, Listener::Client);
+    c.w.send_test(lone, &to_bytes(&ClientFrame::Request { id: 1, request: transfer(b, y) }));
+    let (mut b_held, mut a_held, mut answered) = (false, 0, 0);
+    for _ in 0..20 {
+        round(&mut c, &mut a_sends);
+        answered += 1;
+        b_held |= held(&mut c, gb) > 0;
+        a_held += usize::from(held(&mut c, ga) > 0);
+        if b_held && held(&mut c, gb) == 0 {
+            break;
+        }
+    }
+    c.w.thaw();
+    assert!(b_held, "B's transfer was held (no owner of y's vshard learned)");
+    assert!(a_held > 0, "A holds entries again and again: it keeps asking");
+    assert_eq!(held(&mut c, gb), 0, "B still holds its transfer after {answered} answers to A");
+    assert!(answered <= 3, "B's transfer was let go after {answered} answers");
+}
+
 /// In periodic-sync mode a lone voter whose machine rebooted may have lost
 /// its last sync window, and no other member holds it: it leads again at
 /// its first election (it is every voter), well before the guard's grace,

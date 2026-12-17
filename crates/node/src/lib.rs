@@ -511,6 +511,34 @@ impl<E: NodeEngine> Node<E> {
     }
 
     /// The shared context and the groups, borrowed together.
+    /// `dc` answered `asker`'s `Locate`: the next one goes to the leaders
+    /// after `asker` in group order, wrapping round; the first holding
+    /// entries for vshards of `dc` asks at once. Without this, a leader
+    /// whose batches come faster than `dc` answers took every turn, and the
+    /// others here waited as long as it kept holding entries. The asker
+    /// asks again at its next batch or tick. O(leaders here), once per
+    /// answer.
+    fn pass_locate(&mut self, dc: DcId, asker: GroupId, sink: &mut Sink<E>) {
+        if self.routing.learned.locating(dc) {
+            return;
+        }
+        let (mut env, groups) = self.env();
+        let mut took = None;
+        'turns: for after in [true, false] {
+            for (id, g) in groups.iter_mut().filter(|(id, _)| **id != asker && (**id > asker) == after) {
+                let Some(l) = g.leader_mut() else { continue };
+                l.locate_turn(dc, &mut env, sink);
+                if env.routing.learned.locating(dc) {
+                    took = Some(*id);
+                    break 'turns;
+                }
+            }
+        }
+        if let Some(id) = took {
+            self.dirty.insert(id);
+        }
+    }
+
     fn env(&mut self) -> (Env<'_, E>, &mut Groups<Group<E>>) {
         let env = Env {
             cfg: &self.cfg,
@@ -1349,7 +1377,8 @@ impl<E: NodeEngine> Node<E> {
                 // Restores first: an owner may be a group that replaced
                 // one this process still names.
                 self.learn_restores(dc, restores);
-                if !owners.is_empty() {
+                let answered = !owners.is_empty();
+                if answered {
                     self.routing.learned.located(dc, from);
                 }
                 if self.routing.learned.learn(dc, owners) {
@@ -1360,6 +1389,9 @@ impl<E: NodeEngine> Node<E> {
                         }
                     }
                     self.group_peer_msg(asker, from, msg, sink);
+                }
+                if answered {
+                    self.pass_locate(dc, asker, sink);
                 }
             }
             PeerMsg::Forward { origin, addr, hops, frame } => self.forwarded(from, (origin, addr, hops), *frame, sink),
