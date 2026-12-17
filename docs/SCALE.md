@@ -101,7 +101,9 @@ Every node of a DC is a front door, so there is no single machine.
   amortized and with no allocation once full.
 - A miss holds the entries (as today when the map names no group) and
   sends a `Locate`; the answer fills the entry and requeues the held
-  entries at once. An evicted entry costs one `Locate` again; an evicted
+  entries at once. The asker requeues every vshard the answer names, from
+  the answer itself where the table no longer holds it (a small table
+  keeps the last few), so one answer is one round. An evicted entry costs one `Locate` again; an evicted
   leader one forwarded frame.
 - Entries only move forward: an answer with an older epoch, or another
   group at the epoch held, is ignored. (A group restored as another keeps

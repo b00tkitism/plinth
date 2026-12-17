@@ -360,8 +360,20 @@ fn far(n: u64) -> NodeId {
 }
 
 fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupId) {
+    two_dcs_capped(keys, doors, 0)
+}
+
+/// `two_dcs`, with node 1's learned tables capped at `cap` entries
+/// (`Tune::learned_cap`, 0: no cap).
+fn two_dcs_capped(keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone, GroupId, GroupId) {
     let (dc1, dc2) = (DcId(1), DcId(2));
-    let in_dc2 = |cfg: EngineConfig| if cfg.node == nid(2) { EngineConfig { node: far(2), dc: dc2, ..cfg } } else { cfg };
+    let in_dc2 = |cfg: EngineConfig| {
+        if cfg.node == nid(2) {
+            EngineConfig { node: far(2), dc: dc2, ..cfg }
+        } else {
+            EngineConfig { tune: Tune { learned_cap: cap, ..cfg.tune.clone() }, ..cfg }
+        }
+    };
     let mut c = Lone::new(2, in_dc2);
     let (ga, gb) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
     assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
@@ -1495,4 +1507,54 @@ fn a_discovery_answer_starts_nothing_in_a_leader_that_does_not_serve() {
     replaying(&mut c, false);
     c.run_until(5_000, |_, _| false);
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
+}
+
+/// A `Located` naming several vshards at cap 1 leaves only the last in
+/// the owners table, each evicting the one before. The asker requeues
+/// every vshard it names at once, so one answer is one round: here DC 2's
+/// door stops answering right after its first `Located` (node 2 frozen),
+/// and no entry is still held. Before, only the vshard kept was
+/// requeued, and the others waited for more rounds; while other leaders'
+/// answers evicted the table between them, the same last vshard could win
+/// every round.
+#[test]
+fn one_located_requeues_every_vshard_it_names_at_cap_1() {
+    let a = key(42);
+    let bs: Vec<Key> = (43..60).map(key).fold(Vec::new(), |mut v, k| {
+        if v.len() < 3 && k.vshard() != a.vshard() && v.iter().all(|b: &Key| b.vshard() != k.vshard()) {
+            v.push(k);
+        }
+        v
+    });
+    let keys: Vec<Key> = std::iter::once(a).chain(bs.iter().copied()).collect();
+    let (mut c, ga, _) = two_dcs_capped(&keys, Vec::new(), 1);
+    let entries = std::mem::take(&mut c.discovery);
+    assert!(matches!(c.ask(0, 1, send(a, 10)), KvReply::Done { .. }));
+    for (i, b) in bs.iter().enumerate() {
+        assert!(matches!(c.ask(1, 2 + i as u64, send(*b, 1)), KvReply::Done { .. }));
+    }
+    let balance = |c: &mut Lone, id, b| match c.ask(1, id, history(b)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    };
+    let before: Vec<u64> = bs.iter().enumerate().map(|(i, b)| balance(&mut c, 5 + i as u64, *b)).collect();
+    for (i, b) in bs.iter().enumerate() {
+        let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: *b, dc: DcId(2) }, amount: 1 };
+        assert!(matches!(c.ask(0, 10 + i as u64, transfer), KvReply::Done { .. }));
+    }
+    c.run_until(500, |_, _| false);
+    let held = |c: &mut Lone| c.w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len());
+    assert_eq!(held(&mut c), 3, "every credit waits for DC 2's groups");
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: entries[&DcId(2)].clone() });
+    let learned = |w: &TestWorld<Kv>| bs.iter().any(|b| w.nodes[0].routing.learned.owner(DcId(2), b.vshard()).is_some());
+    assert!(c.run_until(1_000, |w, _| learned(w)), "DC 2's door answered");
+    c.w.frozen = Some(1);
+    c.run_until(1_000, |_, _| false);
+    assert_eq!(held(&mut c), 0, "one answer requeued every vshard it named");
+    c.w.frozen = None;
+    let held_inputs = std::mem::take(&mut c.w.held);
+    c.w.queue.extend(held_inputs);
+    c.run_until(5_000, |_, _| false);
+    let after: Vec<u64> = bs.iter().enumerate().map(|(i, b)| balance(&mut c, 20 + i as u64, *b)).collect();
+    assert_eq!(after, before.iter().map(|b| b + 1).collect::<Vec<_>>(), "every credit landed: {}", c.w.describe());
 }

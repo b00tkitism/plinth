@@ -1945,8 +1945,9 @@ impl<E: NodeEngine> Leader<E> {
             }
             // A front door named new groups for vshards held here (the
             // node learned them, `Node::peer_msg`): the entries held for
-            // them are requeued at once.
-            PeerMsg::Located { .. } => self.requeue(false, raw, env, sink),
+            // them are requeued at once, every vshard it names, though a
+            // small table may keep only some.
+            PeerMsg::Located { dc, ref owners, .. } => self.requeue(false, Some((dc, owners)), raw, env, sink),
             // The node handles these (`Group::on_durable`, front doors).
             PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } | PeerMsg::Locate { .. } | PeerMsg::Forward { .. } => {}
         }
@@ -2232,7 +2233,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.inbound_tick(raw, env, sink);
         if trim_due || self.requeue_now {
-            self.requeue(trim_due, raw, env, sink);
+            self.requeue(trim_due, None, raw, env, sink);
         }
         self.locate(env, sink);
         if trim_due {
@@ -2267,14 +2268,20 @@ impl<E: NodeEngine> Leader<E> {
     /// Send held entries on: propose a `Requeue` for every held
     /// key whose group the map names now, or whose source unit its old
     /// group said is drained. `ask`: also ask the old groups of the held
-    /// source units whether they are drained (once a second).
-    fn requeue(&mut self, ask: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// source units whether they are drained (once a second). `located`:
+    /// the owners a front door of that DC just named, used where the
+    /// learned table holds none (at a small cap each evicts the one
+    /// before, and only the last would be requeued: one round per vshard,
+    /// and the same last one could win every round while other leaders'
+    /// answers evict the table between them).
+    fn requeue(&mut self, ask: bool, located: Option<(DcId, &[plinth_core::peer::Owner])>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.requeue_now = false;
         self.check_restores(raw, env, sink);
         let routing = &env.routing;
         let drained = std::mem::take(&mut self.drained);
         let retargeting = &self.retargeting;
-        if let Some(cmd) = self.state.requeue_due(|dc, v| dest_group(routing, retargeting, dc, v), &drained, REQUEUE_KEYS_MAX) {
+        let group_of = |dc, v| usable(retargeting, routing.dest_group(dc, v).or_else(|| located_group(routing, located, dc, v))?);
+        if let Some(cmd) = self.state.requeue_due(group_of, &drained, REQUEUE_KEYS_MAX) {
             self.propose(cmd, Waiter::Nobody, raw, env, sink);
         }
         if !ask {
@@ -3526,7 +3533,19 @@ fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crat
 /// it has not applied (`Leader::retargeting`).
 #[inline]
 fn dest_group(routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupId)], dc: DcId, vshard: VShardId) -> Option<GroupId> {
-    let g = routing.dest_group(dc, vshard)?;
+    usable(retargeting, routing.dest_group(dc, vshard)?)
+}
+
+/// The group a `Located` of `located`'s DC names for `vshard` of `dc`,
+/// followed to its successor if restored (as `Routing::dest_group`).
+fn located_group(routing: &crate::routing::Routing, located: Option<(DcId, &[plinth_core::peer::Owner])>, dc: DcId, vshard: VShardId) -> Option<GroupId> {
+    let (_, owners) = located.filter(|(at, _)| *at == dc)?;
+    owners.iter().find(|o| o.vshard == vshard).map(|o| routing.successor(o.group))
+}
+
+/// `g`, unless a retarget from or to it has not applied.
+#[inline]
+fn usable(retargeting: &[(GroupId, GroupId)], g: GroupId) -> Option<GroupId> {
     (retargeting.is_empty() || !retargeting.iter().any(|(from, to)| g == *from || g == *to)).then_some(g)
 }
 
@@ -3793,6 +3812,23 @@ mod tests {
 
     /// G4: the leader fills each destination's group from its map
     /// (`fill_groups`); a DC the map does not name stays `None`.
+    /// What a `Located` names is used for its own DC only, for the
+    /// vshards it names, and a restored group is followed to its successor.
+    #[test]
+    fn a_located_names_groups_of_its_own_dc_followed_to_their_successors() {
+        use plinth_core::peer::Owner;
+        let g = |n: u64| GroupId::in_dc(DcId(2), n).unwrap();
+        let mut routing = crate::routing::Routing::new(DcId(1), crate::learned::Caps::of(1));
+        let owners = [Owner { vshard: VShardId(4), group: g(1), epoch: MapEpoch(1) }];
+        let located = Some((DcId(2), &owners[..]));
+        assert_eq!(located_group(&routing, located, DcId(2), VShardId(4)), Some(g(1)));
+        assert_eq!(located_group(&routing, located, DcId(3), VShardId(4)), None, "another DC");
+        assert_eq!(located_group(&routing, located, DcId(2), VShardId(5)), None, "not named");
+        assert_eq!(located_group(&routing, None, DcId(2), VShardId(4)), None, "no answer");
+        routing.learn_restores(DcId(2), &[plinth_core::peer::Restore { from: g(1), to: g(2) }]);
+        assert_eq!(located_group(&routing, located, DcId(2), VShardId(4)), Some(g(2)), "restored");
+    }
+
     #[test]
     fn destination_groups_are_filled_from_the_map() {
         let mut routing = crate::routing::Routing::new(DcId(1), crate::learned::Caps::of(1024));
