@@ -251,5 +251,7 @@ fn cross_dc_latency() {
     let mean = warm.iter().sum::<u64>() as f64 / warm.len() as f64;
     println!("BENCH cross_dc_first_contact {} ms", took[0]);
     println!("BENCH cross_dc_warm_mean {mean:.1} ms");
-    println!("BENCH cross_dc_wan_delay {} ms", s.w.wan_delay(0, 2) / MS);
+    // The world's WAN delay is drawn per frame from this range (one way,
+    // on top of the LAN delay); printing one draw would say nothing.
+    println!("BENCH cross_dc_wan_delay {}..{} ms one way, uniform per frame", WAN_MS.start, WAN_MS.end - 1);
 }

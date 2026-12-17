@@ -167,7 +167,12 @@ uses.
 - A chain of restores (G restored as G2, then G2 as G3) is passed whole:
   every pair whose chain ends at the group named.
 - These records of other DCs' restores are held as this DC's are: one
-  entry per restore heard of. Restores are rare operator steps.
+  entry per restore heard of, capped by `memory_mib` (`Caps::leaders`),
+  the oldest dropped first. A frame's own pairs are never dropped for
+  each other (they may pass the cap until the next frame): a chain needs
+  every link until the leaders took it at their next step, and a dropped
+  pair is named again by the next frame that needs it. Restores are rare
+  operator steps.
 
 ## S3 keys
 
