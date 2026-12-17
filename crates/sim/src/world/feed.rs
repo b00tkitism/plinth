@@ -375,8 +375,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     fn feed_redirect(&mut self, reader: usize, g: GroupId, node: Option<usize>, hint: Option<NodeId>) {
+        let hinted = self.hinted_node(hint, node);
         let Some(f) = self.feeds.get_mut(reader).and_then(|r| r.groups.get_mut(&g)) else { return };
-        f.leader = hint.and_then(|h| usize::try_from(h.0).ok()?.checked_sub(1)).filter(|h| Some(*h) != node);
+        f.leader = hinted;
     }
 
     /// A rewind of followed group `g`: the indexes of the group its

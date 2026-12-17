@@ -259,11 +259,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let delay = match retry {
             Retry::NotLeader { hint } => Some({
                 if let Some(g) = group {
-                    match hint.and_then(|h| usize::try_from(h.0).ok()?.checked_sub(1)) {
-                        Some(h) if Some(h) != node => {
+                    match self.hinted_node(hint, node) {
+                        Some(h) => {
                             self.clients[c].leaders.insert(g, h);
                         }
-                        _ => {
+                        None => {
                             self.clients[c].leaders.remove(&g);
                         }
                     }

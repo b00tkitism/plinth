@@ -789,6 +789,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         (0..self.nodes.len()).find(|i| self.node_id(*i) == n)
     }
 
+    /// The node a `NotLeader` hint from node `asked` names: `None` if it
+    /// names none of this world's nodes, or `asked` itself.
+    pub(crate) fn hinted_node(&self, hint: Option<NodeId>, asked: Option<usize>) -> Option<usize> {
+        hint.and_then(|h| self.node_index(h)).filter(|h| Some(*h) != asked)
+    }
+
     /// Node ids of node indexes.
     pub(crate) fn node_ids(&self, nodes: &[usize]) -> Vec<NodeId> {
         nodes.iter().map(|n| self.node_id(*n)).collect()
@@ -1767,6 +1773,18 @@ pub(crate) mod tests {
         assert_eq!(resolve("n1:other"), None);
         assert_eq!(resolve("x1:peer"), None);
         assert_eq!(resolve("n1peer"), None);
+    }
+
+    #[test]
+    fn a_hint_names_the_node_of_its_id_in_its_dc() {
+        let w = crate::kv::world(SimConfig { dcs: 2, nodes: 3, ..SimConfig::default() });
+        let last = w.node_id(5);
+        assert_eq!(last, NodeId::in_dc(DcId(2), 3).unwrap());
+        assert_eq!(w.hinted_node(Some(last), Some(0)), Some(5));
+        assert_eq!(w.hinted_node(Some(last), None), Some(5));
+        assert_eq!(w.hinted_node(Some(last), Some(5)), None, "the node asked itself");
+        assert_eq!(w.hinted_node(Some(NodeId(6)), Some(0)), None, "an id of no node here, though 6 nodes run");
+        assert_eq!(w.hinted_node(None, Some(0)), None);
     }
 
     #[test]
