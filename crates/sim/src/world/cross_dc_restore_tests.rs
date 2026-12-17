@@ -32,6 +32,10 @@ struct Script {
 
 impl Script {
     fn new() -> Self {
+        Self::with_tune(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune })
+    }
+
+    fn with_tune(tune: Tune) -> Self {
         let cfg = SimConfig {
             dcs: 2,
             nodes: 2,
@@ -44,7 +48,7 @@ impl Script {
             members: false,
             sync_on_commit: Some(true),
             voters: Voters::ONE,
-            tune: Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune },
+            tune,
             ..SimConfig::default()
         };
         let mut w = crate::kv::world(cfg);
@@ -235,6 +239,69 @@ fn eight_dcs_with_room_for_one_entry_land_every_transfer() {
         assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
         assert!(r.learned.owners_evicted > 0 && r.learned.links_evicted > 0, "seed {seed}: nothing evicted: {:?}", r.learned);
     }
+}
+
+/// A chain of restores named in one frame, with room for one pair (every
+/// learned table at 1 entry, `Tune::learned_cap`). D streams to G, which
+/// is restored as G2 on DC 1's other engine, then G2 as G3 back on the
+/// first. D's owner of `a`'s vshard was evicted meanwhile (a transfer to
+/// `c`, of another vshard, took the one entry), so its next transfer to
+/// `a` asks a front door: the `Located` names G3 and both pairs, G -> G3
+/// and G2 -> G3. D must follow G to G3 on its renamed stream. Keeping only
+/// the frame's last pair (before 29f6ff1) left successor(G) at G: the
+/// transfers opened a new stream to G3, whose mark, adopted from G's
+/// stream, took them as duplicates.
+#[test]
+fn a_chain_of_restores_in_another_dc_loses_nothing_with_room_for_one_pair() {
+    let mut s = Script::with_tune(Tune { snapshot_interval_ms: SNAPSHOT_MS, learned_cap: 1, ..SimConfig::default().tune });
+    let first = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let second = 1 - first;
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let c = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1) && k.vshard() != a.vshard()).expect("a key of DC 1 in another vshard");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    for k in [a, b, c] {
+        s.done(KvRequest::Put { key: k, value: 1, if_version: None });
+    }
+    let start = s.balance(a);
+    let total = start + s.balance(b) + s.balance(c);
+    let to = |key| KeyAt { key, dc: DcId(1) };
+    for _ in 0..2 {
+        s.done(KvRequest::Transfer { from: b, to: to(a), amount: 1 });
+    }
+    s.done(KvRequest::Transfer { from: b, to: to(c), amount: 1 });
+    s.run_ms(3_000);
+    // A snapshot of G over all three: G2 and G3 adopt D's stream at its mark.
+    let at = applied(&s.w, first);
+    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot of G over the transfers");
+
+    s.w.crash(first, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == first));
+    let g2 = s.w.restore_group(G, second).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, second, g2)), "the restore as G2 did not end");
+    assert!(s.until(4 * SNAPSHOT_MS, |w| w.newest_snapshot(g2).is_some()), "no snapshot of G2");
+    s.w.schedule_in(MS, Event::Restart { node: first });
+    s.run_ms(5_000);
+    s.w.crash(second, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == second));
+    let g3 = s.w.restore_group(g2, first).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, first, g3)), "the restore as G3 did not end");
+    s.w.schedule_in(MS, Event::Restart { node: second });
+    s.run_ms(5_000);
+
+    for _ in 0..2 {
+        s.done(KvRequest::Transfer { from: b, to: to(a), amount: 1 });
+    }
+    s.run_ms(15_000);
+    let (left, mid, right) = (s.balance(a), s.balance(c), s.balance(b));
+    let tail = s.w.history.notes.iter().rev().take(60).rev().cloned().collect::<Vec<_>>().join("\n");
+    assert_eq!(left + mid + right, total, "a {left} + c {mid} + b {right}: applied twice or lost\n{tail}");
+    assert_eq!(left, start + 4, "every transfer to a reached G3\n{tail}");
+    s.w.final_reads();
+    assert!(s.until(300_000, |w| w.finished), "the run did not finish");
+    let violations = check_kv(&s.w.history);
+    assert!(violations.is_empty(), "{violations:?}");
 }
 
 /// The added cross-DC latency, run by hand: `cargo test --release
