@@ -52,8 +52,8 @@ pub struct RunResult<O, F> {
     pub violations: Vec<Violation>,
     /// After a loss periodic-sync mode allows (`History::allowed_losses`):
     /// what the other checkers then found. Not failures: a lost write may
-    /// already have been delivered to another group or answered to a
-    /// client.
+    /// already have been answered to a client. `SimEngine::check_exact`'s
+    /// findings are never moved here.
     pub allowed: Vec<Violation>,
     /// Events processed.
     pub events: u64,
@@ -106,6 +106,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     }
     // The feed's checkers allow for a lost window themselves: never excused.
     violations.extend(feed_violations);
+    violations.extend(E::check_exact(&history));
     RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned }
 }
 

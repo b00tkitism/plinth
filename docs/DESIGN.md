@@ -169,9 +169,13 @@ do two at different moments while the third member is reachable. What can be
 lost is the last sync window of writes when two members lose power together,
 or what only unreachable members held once a guard gave up, and that always
 shows in `tail_unguarded`. The log is never corrupt and the group never gets
-stuck. Outbox entries of a lost window may already have been applied at their
-destinations: those stay applied (the source no longer has the writes that
-made them), and the stream epochs below keep every later entry exactly once.
+stuck. Outbox entries go out only once the quorum-durable index (below) reaches
+the batch that sequenced them, so no destination applies an entry of a window
+its source may lose. An entry is often sequenced in a later batch than the
+write that made it (a requeue of held entries); a window that took back only
+that batch would leave the write, which the source then numbers again, and its
+destination would apply it twice. A delivery so waits for the next syncfs
+and the members' reports of it; syncing on commit nothing waits.
 
 A snapshot holds the state up to its index, so in this mode it must not
 be durable before the log entries it holds. Its file is not synced on its
@@ -211,6 +215,8 @@ pair of voters that can still elect a leader then holds the entries of
 every closed object. With one voter the index is the voter's own syncfs;
 syncing on commit it is the commit index, which every such file is at
 or below already, so nothing waits.
+Outbox entries wait for it the same way: a frame holds only entries whose
+sequencing batch it reached.
 
 A voter that never reports (its syncfs never lands) holds the index back
 only with another such voter: with three voters, one silent follower does
@@ -817,9 +823,10 @@ a gap asks the source to resume from its mark. Each stream is therefore
 delivered in order and applied once across crashes, leader changes and moves.
 
 **Epochs.** A source that lost its last sync window (periodic sync) numbers
-its next entries again from the end of its shorter log, below marks its
-destinations reached with the lost entries; they would take the new entries
-for duplicates. So in periodic mode each new leader starts a source epoch (its
+its next entries again from the end of its shorter log. Entries go out only
+once durable (above), so no destination's mark counts a lost entry; a
+restored group (below) is behind its destinations' marks the same way, and
+they would take its new entries for duplicates. So in periodic mode each new leader starts a source epoch (its
 term, `StreamEpoch::Start`) in front of the first batch raft takes from it,
 before anything it sequences. Each stream records its last sequence as the
 epoch's base (a stream made later starts at base 0) and keeps the bases of the

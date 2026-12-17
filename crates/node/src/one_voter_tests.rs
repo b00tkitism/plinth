@@ -734,6 +734,49 @@ fn a_periodic_admin_step_is_answered_only_once_a_later_syncfs_landed() {
     assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }), "{}", c.w.describe());
 }
 
+/// In periodic-sync mode an outbox entry goes out only once its source
+/// holds the batch that sequenced it on disk: sent before, a power loss
+/// could take back that batch while the destination keeps what it applied
+/// (an entry sequenced again later would then apply twice). While the
+/// source's syncfs calls do not land, a transfer's credit waits; once they
+/// do, it applies.
+#[test]
+fn a_periodic_delivery_waits_until_its_source_holds_it_on_disk() {
+    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..cfg };
+    let mut c = Lone::new(2, periodic);
+    let (a, b) = (key(1), key(2));
+    assert!(a.vshard() != b.vshard());
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(a.vshard()), epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    assert!(c.run_until(5_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
+
+    c.w.hold_syncfs = Some(0);
+    assert!(matches!(c.ask(0, 3, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+    c.run_until(2_000, |_, _| false);
+    assert!(!c.w.held_syncfs.is_empty(), "the source asked for a syncfs");
+    assert_eq!(balance(&mut c, 1, 4, b), plinth_kvtest::INITIAL_BALANCE, "credited before its debit was on disk");
+    assert!(!drained(&c.w, 0, G1));
+
+    c.w.land_held_syncfs();
+    assert!(c.run_until(5_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
+    assert_eq!(balance(&mut c, 1, 5, b), plinth_kvtest::INITIAL_BALANCE + 1);
+    assert_eq!(balance(&mut c, 0, 6, a), plinth_kvtest::INITIAL_BALANCE - 1);
+}
+
 /// An engine refuses to start a group whose log was written under the
 /// other `voters`, and stops with the reason: a 1-voter group on a
 /// `voters = 3` engine, and a 3-voter group's member on a `voters = 1` one.

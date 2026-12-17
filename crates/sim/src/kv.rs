@@ -203,6 +203,9 @@ impl SimEngine for KvSim {
     fn check(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
         check_kv(h)
     }
+    fn check_exact(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+        check_no_balance_made(h)
+    }
     fn keys(cfg: &SimConfig) -> Vec<Key> {
         (1..=cfg.keys + cfg.second_keys).map(plinth_kvtest::key).collect()
     }
@@ -314,21 +317,41 @@ fn check_acked_puts(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     out
 }
 
-/// Total balance is conserved: every key that exists (version > 0) was
-/// created with `INITIAL_BALANCE`, and transfers only move balance (a
-/// credit to a missing key comes back). Checked only with every final read.
-fn check_balance(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+/// The total balance of every final read and the total expected (every
+/// key that exists, version > 0, was created with `INITIAL_BALANCE`);
+/// `None` without every final read.
+fn balance_totals(h: &History<KvRecord, KvFinal>) -> Option<(u64, u64, u64)> {
     if h.keys.iter().any(|k| !h.finals.contains_key(k)) {
-        return Vec::new();
+        return None;
     }
     let total: u64 = h.finals.values().map(|f| f.balance).sum();
     let keys = h.finals.values().filter(|f| f.version > 0).count() as u64;
+    Some((total, keys * INITIAL_BALANCE, keys))
+}
+
+/// Total balance is not lost: transfers only move balance (a credit to a
+/// missing key comes back), and a key without a put holds none. Checked
+/// only with every final read. A total above the expected one is
+/// `check_no_balance_made`'s.
+fn check_balance(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+    let Some((total, expected, keys)) = balance_totals(h) else { return Vec::new() };
     let blank = h.finals.iter().filter(|(_, f)| f.version == 0 && f.balance != 0).map(|(k, f)| Violation(format!("{k:?}: balance {} without a put", f.balance)));
     let mut out: Vec<Violation> = blank.collect();
-    if total != keys * INITIAL_BALANCE {
-        out.push(Violation(format!("total balance {total}, expected {} for {keys} keys", keys * INITIAL_BALANCE)));
+    if total < expected {
+        out.push(Violation(format!("total balance {total}, expected {expected} for {keys} keys")));
     }
     out
+}
+
+/// No balance is made, even after an allowed loss (`SimEngine::check_exact`):
+/// a debit's credit goes out only once the debit is durable, and applies
+/// once. A credit applied twice, or applied for a debit its group lost,
+/// raises the total above the expected one.
+fn check_no_balance_made(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+    match balance_totals(h) {
+        Some((total, expected, keys)) if total > expected => vec![Violation(format!("total balance {total} made: expected {expected} for {keys} keys"))],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -403,7 +426,11 @@ mod tests {
     #[test]
     fn balance_made_or_lost_is_caught() {
         let made = history(vec![], &[(1, fin(1, 0, 101)), (2, fin(1, 0, 100))]);
-        assert_eq!(check_balance(&made).len(), 1);
+        assert!(check_balance(&made).is_empty(), "made is check_no_balance_made's");
+        assert_eq!(check_no_balance_made(&made).len(), 1);
+        let lost = history(vec![], &[(1, fin(1, 0, 99)), (2, fin(1, 0, 100))]);
+        assert_eq!(check_balance(&lost).len(), 1);
+        assert!(check_no_balance_made(&lost).is_empty(), "a lost credit may be an allowed loss");
         let on_missing = history(vec![], &[(1, fin(1, 0, 95)), (2, fin(0, 0, 5))]);
         assert_eq!(check_balance(&on_missing).len(), 1, "the total holds; the missing key's balance does not");
         let both = history(vec![], &[(1, fin(1, 0, 90)), (2, fin(0, 0, 5))]);
@@ -412,6 +439,7 @@ mod tests {
         let mut partial = history(vec![], &[(1, fin(1, 0, 3))]);
         partial.keys.push(key(2));
         assert!(check_balance(&partial).is_empty());
+        assert!(check_no_balance_made(&partial).is_empty());
         assert_eq!(check_finals(&partial).len(), 1);
     }
 
@@ -479,8 +507,10 @@ mod tests {
         // its old group through the front door and Locate goes at once:
         // 43 of seeds 1-200 lose one, 3 and 17 kept here; seeds 3 and 17
         // no longer do since another DC's discovery answer is used when it
-        // arrives: 8 of seeds 1-60 lose one, 6 and 8 kept here).
-        for seed in [6, 8] {
+        // arrives: 8 of seeds 1-60 lose one, 6 and 8 kept here; seed 8
+        // no longer does since an outbox entry waits until its batch is
+        // durable: 13 of seeds 1-40 lose one, 6 and 13 kept here).
+        for seed in [6, 13] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);

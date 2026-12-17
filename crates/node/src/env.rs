@@ -59,6 +59,14 @@ pub(crate) struct SyncFsMarks {
 }
 
 impl SyncFsMarks {
+    /// `group` waits to be stepped at the next landing (its own durable
+    /// index moves then).
+    pub fn wait_for(&mut self, group: GroupId) {
+        if !self.waiting.contains(&group) {
+            self.waiting.push(group);
+        }
+    }
+
     /// For `group`, whose snapshot waits: true once a call issued after
     /// the first ask (`since`, noted then) landed, and `since` is cleared.
     /// Until then it waits to be stepped at the next landing, as a call
@@ -69,9 +77,7 @@ impl SyncFsMarks {
             *since = None;
             return true;
         }
-        if !self.waiting.contains(&group) {
-            self.waiting.push(group);
-        }
+        self.wait_for(group);
         false
     }
 }
@@ -105,8 +111,8 @@ impl HeldAnswers {
                 out.push(admin);
             }
         }
-        if !self.held.is_empty() && !marks.waiting.contains(&group) {
-            marks.waiting.push(group);
+        if !self.held.is_empty() {
+            marks.wait_for(group);
         }
     }
 

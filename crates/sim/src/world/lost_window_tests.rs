@@ -1,7 +1,8 @@
 //! A source or destination group that loses its last sync window
-//! (periodic sync, two voters power cut together) after the window's
-//! outbox entries were applied at the destination: every transfer
-//! acknowledged after the loss must still land, once.
+//! (periodic sync, two voters power cut together): a source's window
+//! sends nothing (an entry goes out only once its batch is durable); a
+//! destination's window applied entries the source dropped. Every
+//! transfer acknowledged after the loss must still land, once.
 //!
 //! Scripted on the sim: DC1's group sends to DC2's group (other machines,
 //! so the other group's log survives). The losing group's third voter is
@@ -290,11 +291,18 @@ fn lose_the_window(sync_on_commit: bool, lose: GroupId, window: u64, after: u64)
     for _ in 0..window {
         s.transfer(from, to);
     }
-    assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(window)), "the window's credits did not apply");
+    if lose == SRC && !sync_on_commit {
+        // The credits wait for their debits to be on disk, which the held
+        // syncfs keep back.
+        s.run_ms(2_000);
+        assert_eq!(Script::dst_mark(&s.w).unwrap_or(0), 0, "a credit applied before its debit was on disk");
+    } else {
+        assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(window)), "the window's credits did not apply");
+    }
     if lose == DST {
         assert!(s.until(10_000, |w| Script::src_acked(w) == Some(window)), "the source did not record the acknowledgement");
     }
-    let mark = window;
+    let mark = Script::dst_mark(&s.w).unwrap_or(0);
     for i in &pair {
         s.power_cut(*i);
     }
@@ -317,18 +325,17 @@ fn lose_the_window(sync_on_commit: bool, lose: GroupId, window: u64, after: u64)
     Outcome { mark, mark_after, last_after, spent_before, gained: to1 - to0, spent: from0 - from1 }
 }
 
-/// Periodic sync: the source loses the window (its stream restarts below
-/// the destination's mark); the window's credits stay applied (the
-/// documented divergence) and every transfer acknowledged after the loss
-/// lands once.
+/// Periodic sync: the source loses the window. Its credits never went out
+/// (they waited for the window to be durable), so they go with their
+/// debits, and every transfer acknowledged after the loss lands once.
 #[test]
 fn transfers_acknowledged_after_a_lost_window_all_land_once() {
     let (window, after) = (5, 12);
     let o = lose_the_window(false, SRC, window, after);
-    assert_eq!(o.mark, window);
+    assert_eq!(o.mark, 0, "no credit of the window applied");
     assert_eq!((o.last_after, o.spent_before), (0, 0), "precondition: the source lost the window's sequences and debits");
     assert_eq!(o.spent, after, "the window's debits went with the window");
-    assert_eq!(o.gained, window + after, "credits acknowledged after the loss did not all land once");
+    assert_eq!(o.gained, after, "a credit of a lost debit applied, or one acknowledged after the loss did not land once");
 }
 
 /// Sync on commit: the same power cut loses nothing.

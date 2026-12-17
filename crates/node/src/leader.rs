@@ -568,7 +568,7 @@ impl<E: NodeEngine> Leader<E> {
             lease_until: Mono(0),
             lease_ns: crate::group::lease_ns(tune),
             lease_wanted: false,
-            outbox: Outbox::new(),
+            outbox: if env.cfg.sync_on_commit { Outbox::new() } else { Outbox::gated() },
             inbound: Inbound::new(),
             in_acts: Vec::new(),
             drained: Vec::new(),
@@ -1233,8 +1233,12 @@ impl<E: NodeEngine> Leader<E> {
 
     fn serve(&mut self, sink: &mut Sink<E>) {
         self.phase = Phase::Serving;
+        // Periodic sync: what earlier terms sequenced waits until a quorum
+        // holds this leader's log up to here on disk.
+        let applied = self.state.applied().0;
         for stream in self.state.pending_streams() {
             self.outbox.track(stream);
+            self.outbox.wait_durable(stream, self.state.outbox_last(stream), applied);
         }
         self.last_snapshot_at = sink.now;
         sink.wake = true;
@@ -1371,7 +1375,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Act on what applying a batch produced (besides results).
     fn effects(&mut self, fx: &mut Effects<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        self.outbox.track_new(&fx.outbox);
+        self.outbox.track_new(&fx.outbox, self.state.applied().0);
         for mut f in fx.files.drain(..) {
             if let Some(tail) = f.tail.take() {
                 self.feed_tail_written(tail);
@@ -2941,6 +2945,23 @@ impl<E: NodeEngine> Leader<E> {
     /// entry of `term`, on disk (`PeerMsg::Durable`).
     pub(crate) fn on_durable(&mut self, from: NodeId, index: u64, term: u64) {
         self.durable.report(from.0, index, term, self.term);
+    }
+
+    /// Periodic sync: let the outbox send the entries the quorum-durable
+    /// index now covers (`own` is this member's durable index and its
+    /// entry's term), and ask for a syncfs while any waits.
+    pub(crate) fn open_outbox(&mut self, raw: &Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.outbox.waits_durable() {
+            return;
+        }
+        let quorum = self.quorum_durable(raw, own, env.cfg.node);
+        if self.outbox.durable(quorum) {
+            sink.wake = true;
+        }
+        if self.outbox.waits_durable() {
+            env.syncfs.wait_for(self.group);
+            *env.sync_wanted = true;
+        }
     }
 
     /// Answer "done" to `admin`, applied at log index `index`: at once

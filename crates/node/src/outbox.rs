@@ -95,6 +95,9 @@ fn take_frame<I>(s: &mut OutStream<I>, mut entries: Vec<StreamEntry<I>>, now: Mo
 struct OutStream<I> {
     /// Next sequence to send.
     next: u64,
+    /// Highest sequence that may be sent (`Outbox::gate`; `u64::MAX`
+    /// syncing on commit).
+    open: u64,
     /// Highest sequence the destination applied (as far as we know).
     acked: u64,
     /// When the last frame was sent.
@@ -257,10 +260,32 @@ pub struct Outbox<I> {
     /// Scratch of `merge`: the newest sequence per (key, merge key) in
     /// the frame. Empty between calls; its room is kept.
     newest: FastMap<(Key, u64), u64>,
+    /// Periodic sync: entries wait until a quorum of the voters holds the
+    /// batch that sequenced them on disk (`Outbox::durable`), so no
+    /// destination applies an entry a lost sync window takes back.
+    /// `None` syncing on commit: an applied entry is durable.
+    gate: Option<Gate>,
+}
+
+/// Periodic sync: entries sequenced, waiting for the quorum-durable index.
+#[derive(Default)]
+struct Gate {
+    /// `(log index, stream, sequence)`: once the quorum-durable index
+    /// reaches the log index, the stream may send up to the sequence.
+    /// Ascending by log index (batches apply in order).
+    waiting: VecDeque<(u64, StreamKey, u64)>,
 }
 
 /// Send `s` again from its acknowledged mark: entries after it may be
 /// lost. Its spill tail no longer starts at `next`, so it goes.
+/// How many entries `s` may send now: the in-flight window's room, up to
+/// the sequence it is open to (`OutStream::open`).
+fn room<I>(s: &OutStream<I>) -> u64 {
+    let in_flight = s.next.saturating_sub(s.acked + 1);
+    let open = s.open.saturating_sub(s.next.saturating_sub(1));
+    INFLIGHT_PER_STREAM.saturating_sub(in_flight).min(open)
+}
+
 fn rewind<I>(s: &mut OutStream<I>, tail_bytes: &mut usize) {
     s.next = s.acked + 1;
     drop_tail(s, tail_bytes);
@@ -301,7 +326,8 @@ impl<I: Item> Default for Outbox<I> {
 }
 
 impl<I: Item> Outbox<I> {
-    /// No streams.
+    /// No streams; every entry may be sent once applied (syncing on
+    /// commit).
     pub fn new() -> Self {
         Self {
             streams: FastMap::default(),
@@ -311,7 +337,14 @@ impl<I: Item> Outbox<I> {
             due: Vec::new(),
             tail_bytes: 0,
             newest: FastMap::default(),
+            gate: None,
         }
+    }
+
+    /// No streams; an entry is sent only once the quorum-durable index
+    /// reaches the batch that sequenced it (periodic sync, `durable`).
+    pub fn gated() -> Self {
+        Self { gate: Some(Gate::default()), ..Self::new() }
     }
 
     /// Merge the frame `entries` before it goes out (`Item::merge_key`):
@@ -348,8 +381,10 @@ impl<I: Item> Outbox<I> {
     /// Track `stream` (new outbox entries, or every pending stream when the
     /// leader starts). A new stream starts at its oldest retained entry.
     pub fn track(&mut self, stream: StreamKey) {
+        let open = if self.gate.is_some() { 0 } else { u64::MAX };
         let s = self.streams.entry(stream).or_insert(OutStream {
             next: 1,
+            open,
             acked: 0,
             sent_at: Mono(0),
             paused_until: Mono(0),
@@ -366,16 +401,51 @@ impl<I: Item> Outbox<I> {
         mark_ready(&mut self.ready, s, stream);
     }
 
-    /// Track the streams of a batch's new outbox entries (`track`), once per
-    /// run of entries of the same stream.
-    pub fn track_new(&mut self, entries: &[(StreamKey, StreamSeq)]) {
+    /// Track the streams of the new outbox entries of the batch at log
+    /// `index` (`track`), once per run of entries of the same stream;
+    /// gated, they wait for `index` to be durable.
+    pub fn track_new(&mut self, entries: &[(StreamKey, StreamSeq)], index: u64) {
         let mut last = None;
-        for &(stream, _) in entries {
+        for &(stream, seq) in entries {
             if last != Some(stream) {
                 self.track(stream);
                 last = Some(stream);
             }
+            self.wait_durable(stream, seq, index);
         }
+    }
+
+    /// Gated: `stream`'s entries up to `seq` wait for log `index` to be
+    /// durable (a leader starting gates what earlier terms sequenced at its
+    /// applied index). One wait per stream and index.
+    pub fn wait_durable(&mut self, stream: StreamKey, seq: StreamSeq, index: u64) {
+        let Some(gate) = self.gate.as_mut() else { return };
+        match gate.waiting.back_mut() {
+            Some(w) if w.0 == index && w.1 == stream => w.2 = w.2.max(seq.0),
+            _ => gate.waiting.push_back((index, stream, seq.0)),
+        }
+    }
+
+    /// Gated: a quorum of the voters holds the log up to `index` on disk.
+    /// The entries it covers may be sent: their streams are ready. Returns
+    /// true if any opened. O(waits passed).
+    pub fn durable(&mut self, index: u64) -> bool {
+        let Some(gate) = self.gate.as_mut() else { return false };
+        let mut opened = false;
+        while let Some((_, stream, seq)) = gate.waiting.front().copied().filter(|w| w.0 <= index) {
+            gate.waiting.pop_front();
+            if let Some(s) = self.streams.get_mut(&stream).filter(|s| s.open < seq) {
+                s.open = seq;
+                mark_ready(&mut self.ready, s, stream);
+                opened = true;
+            }
+        }
+        opened
+    }
+
+    /// Gated, and some entry waits for its batch to be durable.
+    pub fn waits_durable(&self) -> bool {
+        self.gate.as_ref().is_some_and(|g| !g.waiting.is_empty())
     }
 
     /// Estimated bytes of the stream bookkeeping (entries live in the
@@ -408,10 +478,10 @@ impl<I: Item> Outbox<I> {
                 // `tick` puts it back once the pause is over.
                 continue;
             }
-            let in_flight = s.next.saturating_sub(s.acked + 1);
-            let room = INFLIGHT_PER_STREAM.saturating_sub(in_flight);
+            let room = room(s);
             if room == 0 {
-                // An ack makes room and marks the stream ready again.
+                // An ack makes room and marks the stream ready again, as
+                // `durable` does for entries that wait for it.
                 continue;
             }
             if s.reading {
@@ -469,9 +539,8 @@ impl<I: Item> Outbox<I> {
             mark_ready(&mut self.ready, s, stream);
             return None;
         }
-        let in_flight = s.next.saturating_sub(s.acked + 1);
         // At most INFLIGHT_PER_STREAM, so the cast is lossless.
-        let want = (INFLIGHT_PER_STREAM.saturating_sub(in_flight) as usize).min(FRAME_ENTRIES_MAX);
+        let want = (room(s) as usize).min(FRAME_ENTRIES_MAX);
         // The whole rest of the record is decoded once; what this frame
         // does not take is kept for the next ones, within the cap.
         let mut entries = bytes.and_then(|b| src.spilled(stream, from, usize::MAX, b)).unwrap_or_default();
@@ -1674,6 +1743,78 @@ mod tests {
         assert_eq!(o.tail_bytes, 0);
     }
 
+    /// Periodic sync: an entry goes out only once a quorum holds the batch
+    /// that sequenced it on disk. Sent before, a lost sync window could
+    /// take back the batch (a requeue of held entries, say) while the
+    /// write that made the entry survives: the source numbers it again
+    /// and the destination applies it twice.
+    #[test]
+    fn a_gated_stream_sends_only_what_a_quorum_holds_on_disk() {
+        let mut o = Outbox::gated();
+        let ram = src(1..=3);
+        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2))], 10);
+        o.track_new(&[(SK, StreamSeq(3))], 11);
+        assert!(o.waits_durable());
+        assert!(o.pump(&ram, Mono(0)).is_empty(), "nothing is durable yet");
+        assert!(!o.durable(9) && !o.has_ready(), "below both batches");
+        assert!(o.durable(10) && o.has_ready());
+        assert_eq!(seqs(&o.pump(&ram, Mono(0))), vec![1, 2], "the first batch only");
+        assert!(o.pump(&ram, Mono(0)).is_empty());
+        assert!(o.durable(11));
+        assert_eq!(seqs(&o.pump(&ram, Mono(0))), vec![3]);
+        assert!(!o.waits_durable() && !o.durable(12));
+        // A resend after a timeout stays within what is open.
+        o.tick(Mono(0).plus_ms(RESEND_AFTER_MS), &ram);
+        assert_eq!(seqs(&o.pump(&ram, Mono(0).plus_ms(RESEND_AFTER_MS))), vec![1, 2, 3]);
+    }
+
+    /// Syncing on commit nothing waits: an applied entry is durable.
+    #[test]
+    fn an_ungated_stream_sends_at_once() {
+        let mut o = Outbox::new();
+        o.track_new(&[(SK, StreamSeq(1))], 10);
+        o.wait_durable(SK, StreamSeq(1), 10);
+        assert!(!o.waits_durable() && !o.durable(10));
+        assert_eq!(seqs(&o.pump(&src(1..=1), Mono(0))), vec![1]);
+    }
+
+    /// A new leader gates what earlier terms sequenced at its applied
+    /// index; one wait per stream and index, raised to the highest
+    /// sequence; a wait for a stream since forgotten opens nothing.
+    #[test]
+    fn a_new_leader_waits_for_its_applied_index() {
+        let mut o = Outbox::gated();
+        let other = StreamKey { dst_group: GroupId(77), ..SK };
+        o.track(SK);
+        o.wait_durable(SK, StreamSeq(2), 20);
+        o.wait_durable(SK, StreamSeq(4), 20);
+        o.wait_durable(other, StreamSeq(1), 20);
+        assert_eq!(o.gate.as_ref().map(|g| g.waiting.len()), Some(2));
+        assert!(o.pump(&src(1..=4), Mono(0)).is_empty());
+        assert!(o.durable(20), "SK opened; `other` is not tracked");
+        assert!(!o.streams.contains_key(&other));
+        assert_eq!(seqs(&o.pump(&src(1..=4), Mono(0))), vec![1, 2, 3, 4]);
+    }
+
+    /// A spilled record decodes past what is open: the rest waits in the
+    /// kept tail, and goes once open.
+    #[test]
+    fn a_spilled_record_sends_only_what_is_open() {
+        let mut o = Outbox::gated();
+        let src = Spilled { disk: 5, last: 5 };
+        o.track_new(&[(SK, StreamSeq(3))], 7);
+        o.track_new(&[(SK, StreamSeq(5))], 8);
+        assert!(o.durable(7));
+        assert!(o.pump(&src, Mono(0)).is_empty());
+        assert_eq!(o.take_reads().len(), 1);
+        let frame = o.on_spill_read(SK, StreamSeq(1), Some(b"rec"), &src, Mono(0)).expect("frame");
+        assert_eq!(frame.iter().map(|e| e.seq.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(o.pump(&src, Mono(0)).is_empty(), "4 and 5 wait");
+        assert!(o.durable(8));
+        assert_eq!(seqs(&o.pump(&src, Mono(0))), vec![4, 5]);
+        assert!(o.take_reads().is_empty(), "from the kept tail");
+    }
+
     #[test]
     fn a_resume_drops_the_kept_tail_and_reads_again() {
         let mut o = Outbox::new();
@@ -2041,7 +2182,7 @@ mod tests {
     fn new_entries_track_each_run_of_a_stream_once() {
         let mut o = Outbox::<KvItem>::new();
         let other = StreamKey { dst_group: GroupId(3), ..SK };
-        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2)), (other, StreamSeq(1)), (SK, StreamSeq(3))]);
+        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2)), (other, StreamSeq(1)), (SK, StreamSeq(3))], 1);
         assert_eq!(o.streams.len(), 2);
         assert_eq!(o.ready.iter().copied().collect::<Vec<_>>(), vec![SK, other]);
     }

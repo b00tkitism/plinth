@@ -623,6 +623,11 @@ impl<E: ShellEngine> State<E> {
         out
     }
 
+    /// The last sequence outbox stream `stream` numbered (0 if none).
+    pub fn outbox_last(&self, stream: StreamKey) -> StreamSeq {
+        self.out_stream(stream).map_or(StreamSeq(0), |s| s.last)
+    }
+
     /// Outbox entries of `stream` in RAM from `from`, at most `max`. Empty
     /// while `from` is in the part moved to disk: read that first through
     /// `outbox_spill_read` (so entries are never sent out of order).

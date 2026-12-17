@@ -72,6 +72,12 @@ pub trait SimEngine: Sized {
     fn finish(h: &mut History<Self::Record, Self::Final>);
     /// Every checker over a finished run.
     fn check(h: &History<Self::Record, Self::Final>) -> Vec<Violation>;
+    /// The checkers no allowed loss excuses (`RunResult::allowed`): what
+    /// losing a sync window cannot cause, such as one stream entry applied
+    /// twice. Not part of `check`. None by default.
+    fn check_exact(_h: &History<Self::Record, Self::Final>) -> Vec<Violation> {
+        Vec::new()
+    }
     /// Every key (key) the workload touches.
     fn keys(cfg: &SimConfig) -> Vec<Key>;
     /// The letter export object keys give a key of `kind` (`None`: the

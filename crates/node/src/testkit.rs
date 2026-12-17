@@ -226,6 +226,9 @@ pub struct World<E: NodeEngine> {
     /// timer); a syncfs is group 0. A step is one `handle` call.
     pub log_syncs: Vec<(usize, u64, u64, bool)>,
     pub steps: u64,
+    /// Node whose syncfs calls do not land until `land_held_syncfs`.
+    pub hold_syncfs: Option<usize>,
+    pub held_syncfs: Vec<(usize, Input)>,
 }
 
 impl<E: NodeEngine> World<E> {
@@ -256,6 +259,8 @@ impl<E: NodeEngine> World<E> {
             held: Vec::new(),
             log_syncs: Vec::new(),
             steps: 0,
+            hold_syncfs: None,
+            held_syncfs: Vec::new(),
         };
         for i in 0..n {
             let cfg = f(config(i as u64 + 1));
@@ -443,6 +448,10 @@ impl<E: NodeEngine> World<E> {
                 Input::Done { token, result }
             }
             Output::SyncDir { token, .. } => Input::Done { token, result: Ok(()) },
+            Output::SyncFs { token } if self.hold_syncfs == Some(i) => {
+                self.held_syncfs.push((i, Input::Synced { token, result: Ok(()) }));
+                return;
+            }
             Output::SyncFs { token } => Input::Synced { token, result: Ok(()) },
             Output::SetTimer { token, at } => {
                 self.timer_seq += 1;
@@ -451,6 +460,12 @@ impl<E: NodeEngine> World<E> {
             }
         };
         self.queue.push_back((i, done));
+    }
+
+    /// Syncfs calls land again, the held ones first.
+    pub fn land_held_syncfs(&mut self) {
+        self.hold_syncfs = None;
+        self.queue.extend(self.held_syncfs.drain(..));
     }
 
     /// Run until `cond` holds or `ms` of virtual time pass.
