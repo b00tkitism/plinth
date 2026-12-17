@@ -99,7 +99,8 @@ impl<S> RemoteStores<S> {
     }
 
     /// Clients held.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn held_count(&self) -> usize {
         crate::store::lock(&self.held).len()
     }
 
@@ -184,7 +185,7 @@ mod tests {
         assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://old"], "same entry: held");
         publish(c.as_ref(), &dc_key("r", DcId(2)), &at("http://new")).await.unwrap();
         assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://new"], "the entry changed");
-        assert_eq!((held.len(), crate::store::lock(&opened).clone()), (1, vec!["http://old".to_string(), "http://new".to_string()]));
+        assert_eq!((held.held_count(), crate::store::lock(&opened).clone()), (1, vec!["http://old".to_string(), "http://new".to_string()]));
         // Discovery down (the entry gone): the cached entry still names
         // the new store, and the held client serves.
         c.delete(&dc_key("r", DcId(2))).await.unwrap();
@@ -208,14 +209,14 @@ mod tests {
         assert!(r.get(DcId(3), s3(3), open).await.is_some());
         // 2 was used before 3: it goes when 4 comes.
         assert!(r.get(DcId(4), s3(4), open).await.is_some());
-        assert_eq!((r.len(), r.holds(DcId(2)), r.holds(DcId(3)), r.holds(DcId(4))), (2, false, true, true));
+        assert_eq!((r.held_count(), r.holds(DcId(2)), r.holds(DcId(3)), r.holds(DcId(4))), (2, false, true, true));
         let failing = |_c: S3Config| async { Err::<MemStore, _>("unreachable".to_string()) };
         assert!(r.get(DcId(5), s3(5), failing).await.is_none(), "a client that cannot be made is not held");
-        assert_eq!(r.len(), 2);
+        assert_eq!(r.held_count(), 2);
         // DC 3 moved its store, and the new one cannot be reached: the old
         // client is not used for it.
         let moved = s3(3).map(|c| S3Config { endpoint: "http://moved".into(), ..c });
         assert!(r.get(DcId(3), moved, failing).await.is_none());
-        assert_eq!((r.len(), r.holds(DcId(3))), (1, false));
+        assert_eq!((r.held_count(), r.holds(DcId(3))), (1, false));
     }
 }

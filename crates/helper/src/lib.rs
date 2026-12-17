@@ -306,6 +306,9 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
     }
 }
 
+/// Opens the client of another DC's store from its entry's config.
+type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
+
 /// Carries out the core's actions.
 struct Runtime<S, F> {
     cfg: Arc<HelperConfig>,
@@ -314,7 +317,7 @@ struct Runtime<S, F> {
     /// their discovery entries.
     remote: Arc<remote::RemoteStores<S>>,
     /// Makes the client of another DC's store from its entry's config.
-    open_remote: fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>,
+    open_remote: OpenRemote<S>,
     /// The global discovery etcd, if configured.
     discovery: Option<Arc<discovery::Discovery<EtcdCoord>>>,
     events: mpsc::Sender<CoreEvent>,
