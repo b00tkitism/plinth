@@ -256,6 +256,13 @@ fn a_restored_group_serves_its_old_groups_feed_up_to_the_restore_point() {
     let past = FeedPos { last: FeedMark { index: LogIndex(s + 3), term: end.last.term }, ..end };
     let back = c.ask(1, 1, read_feed(vec![FeedFrom { pos: past, checkpoints: vec![before.afters[0], end] }], 0));
     assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: end }] });
+    // The old group's terms are not the restored group's: a record of the
+    // old group under a term above the restored leader's is judged by the
+    // history (lost here), not taken for a newer leader's.
+    let term3 = c.w.nodes[1].debug_raft().into_iter().find(|(g, _)| *g == G3).map(|(_, v)| v.term).expect("G3 led here");
+    let other = FeedPos { last: FeedMark { index: end.last.index, term: term3 + 1 }, ..end };
+    let back = c.ask(1, 3, read_feed(vec![FeedFrom { pos: other, checkpoints: vec![before.afters[0]] }], 0));
+    assert_eq!(back, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![FeedRewound { group: G1, to: before.afters[0] }] });
     // A write in the restored group comes next.
     assert!(matches!(c.ask(1, 2, send(keys[0], 9)), KvReply::Done { .. }));
     let mut after = Reader::default();
