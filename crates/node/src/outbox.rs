@@ -1851,7 +1851,7 @@ mod tests {
         }
         o.sent_to(routed, Some(NodeId(4)));
         o.track(idle);
-        assert!(o.pump(&src(1..=0), Mono(0)).is_empty(), "idle: nothing to send");
+        assert!(o.pump(&Src(Vec::new()), Mono(0)).is_empty(), "idle: nothing to send");
         assert!(!o.route_found(DcId(9)), "no stream to that DC");
         assert!(o.route_found(DcId(2)));
         let frames = o.pump(&all, Mono(1));

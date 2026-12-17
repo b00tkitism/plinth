@@ -477,8 +477,10 @@ mod tests {
         // election seed: 5 of seeds 1-40 lose one, 1 and 17 kept here;
         // seed 1 no longer does since a key homed from another DC asks
         // its old group through the front door and Locate goes at once:
-        // 43 of seeds 1-200 lose one, 3 and 17 kept here).
-        for seed in [3, 17] {
+        // 43 of seeds 1-200 lose one, 3 and 17 kept here; seeds 3 and 17
+        // no longer do since another DC's discovery answer is used when it
+        // arrives: 8 of seeds 1-60 lose one, 6 and 8 kept here).
+        for seed in [6, 8] {
             for sync in [false, true] {
                 let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
                 let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
