@@ -267,6 +267,12 @@ pub struct SimConfig {
     /// clients send some reads to any voter. `Off` (the default) runs as
     /// before follower reads, event for event.
     pub followers: Option<FollowerApply>,
+    /// Read-only engines per DC, after every DC's voting nodes: they hold
+    /// read replicas only. With some, each 3-voter group draws 0 to
+    /// `readers` replicas per seed (and maybe a change during the run),
+    /// and clients send some reads to them. 0 (the default) runs as
+    /// before read replicas, event for event.
+    pub readers: usize,
 }
 
 impl Default for SimConfig {
@@ -324,6 +330,7 @@ impl Default for SimConfig {
             door_faults: false,
             discovery_outages: false,
             followers: Some(FollowerApply::Off),
+            readers: 0,
         }
     }
 }
@@ -670,6 +677,16 @@ pub struct World<M, E: SimEngine> {
     pub(crate) follower_plan: Option<Vec<(u64, GroupId, FollowerApply)>>,
     /// Reads a member other than the leader answered (follower reads).
     pub(crate) follower_reads: u64,
+    /// `SimConfig::readers`: replica counts still to give, by when (drawn
+    /// once the groups are up).
+    pub(crate) replica_plan: Option<Vec<(u64, GroupId, u8)>>,
+    /// The replica change running (one at a time, never with a member
+    /// change).
+    pub(crate) replica_change: Option<crate::helper::ReplicaChange>,
+    /// Each group's read replicas (node indexes) once added.
+    pub(crate) replicas: BTreeMap<GroupId, Vec<usize>>,
+    /// Reads a read replica answered.
+    pub(crate) replica_reads: u64,
 }
 
 impl<M: SimMachine, E: SimEngine> World<M, E> {
@@ -678,12 +695,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
-        let mut nodes = (0..per_dc * usize::from(dcs))
+        let voting = per_dc * usize::from(dcs);
+        let mut nodes = (0..voting + cfg.readers * usize::from(dcs))
             .map(|i| NodeSlot {
                 machine: None,
                 inc: 0,
                 disk: SimDisk::new(),
-                config: engine_config(i, node_id_of(i, per_dc), &cfg.tune, sync_on_commit, memory_mib, cfg.voters),
+                config: EngineConfig {
+                    read_only: i >= voting,
+                    ..engine_config(i, node_id_in(i, per_dc, dcs, cfg.readers), &cfg.tune, sync_on_commit, memory_mib, cfg.voters)
+                },
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
                 slow_ns: 0,
@@ -765,6 +786,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             unguarded: BTreeSet::new(),
             follower_plan: None,
             follower_reads: 0,
+            replica_plan: None,
+            replica_change: None,
+            replicas: BTreeMap::new(),
+            replica_reads: 0,
         };
         w.homes = w.keys().into_iter().map(|b| (b, (home_dc(b, w.cfg.dcs), DirEpoch(0)))).collect();
         w.assign_vshards();
@@ -805,13 +830,23 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The DC of node `i`.
     pub(crate) fn node_dc(&self, i: usize) -> DcId {
-        dc_of_node(i, self.cfg.nodes.max(1))
+        self.node_id(i).dc().expect("a node id holds its DC")
     }
 
     /// The node id of node `i`: its number inside its DC, from 1, in its
     /// DC's range (`NodeId::in_dc`), so DCs reuse numbers.
     pub(crate) fn node_id(&self, i: usize) -> NodeId {
-        node_id_of(i, self.cfg.nodes.max(1))
+        node_id_in(i, self.cfg.nodes.max(1), self.cfg.dcs.max(1), self.cfg.readers)
+    }
+
+    /// True if node `i` is a read-only engine (`SimConfig::readers`).
+    pub(crate) fn is_reader(&self, i: usize) -> bool {
+        i >= self.cfg.nodes.max(1) * usize::from(self.cfg.dcs.max(1))
+    }
+
+    /// The read-only engines of DC `dc`.
+    pub(crate) fn readers_in(&self, dc: DcId) -> Vec<usize> {
+        (0..self.nodes.len()).filter(|i| self.is_reader(*i) && self.node_dc(*i) == dc).collect()
     }
 
     /// The node index of `n`, if it is one of this world's nodes.
@@ -1782,6 +1817,19 @@ pub(crate) fn dc_of_node(i: usize, per_dc: usize) -> DcId {
     DcId(u16::try_from(i / per_dc.max(1)).unwrap_or(u16::MAX - 1) + 1)
 }
 
+/// Node `i`'s id (`World::node_id`): the `per_dc` voting nodes of every
+/// DC come first, then the `readers` read-only engines of every DC,
+/// numbered in their DC after its voting nodes.
+pub(crate) fn node_id_in(i: usize, per_dc: usize, dcs: u16, readers: usize) -> NodeId {
+    let voting = per_dc.max(1) * usize::from(dcs.max(1));
+    if i < voting || readers == 0 {
+        return node_id_of(i, per_dc);
+    }
+    let r = i - voting;
+    let dc = DcId(u16::try_from(r / readers).unwrap_or(u16::MAX - 1) + 1);
+    NodeId::in_dc(dc, (per_dc.max(1) + r % readers) as u64 + 1).expect("a DC has fewer than 2^48 nodes")
+}
+
 /// Node `i`'s id with `per_dc` nodes per DC (`World::node_id`).
 pub(crate) fn node_id_of(i: usize, per_dc: usize) -> NodeId {
     let per_dc = per_dc.max(1);
@@ -1953,6 +2001,31 @@ pub(crate) mod tests {
         assert_eq!(dc_of_node(0, 3), DcId(1));
         assert_eq!(dc_of_node(2, 3), DcId(1));
         assert_eq!(dc_of_node(3, 3), DcId(2));
+    }
+
+    #[test]
+    fn seeds_with_read_replicas_pass_and_replicas_answer_reads() {
+        let mut replica_reads = 0;
+        for seed in 1..=4 {
+            let r = crate::kv::run(SimConfig { seed, readers: 2, ..SimConfig::default() });
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations.first());
+            assert!(r.history.notes.iter().any(|n| n.contains("read replicas")), "seed {seed}: no replica plan");
+            replica_reads += r.replica_reads;
+        }
+        assert!(replica_reads > 0, "no read went to a replica");
+    }
+
+    #[test]
+    fn read_only_engines_come_after_every_dcs_voting_nodes() {
+        let id = |i| node_id_in(i, 3, 2, 2);
+        assert_eq!(id(3), NodeId::in_dc(DcId(2), 1).unwrap(), "voting nodes as before");
+        assert_eq!(id(6), NodeId::in_dc(DcId(1), 4).unwrap());
+        assert_eq!(id(7), NodeId::in_dc(DcId(1), 5).unwrap());
+        assert_eq!(id(8), NodeId::in_dc(DcId(2), 4).unwrap());
+        assert_eq!(node_id_in(4, 3, 2, 0), node_id_of(4, 3));
+        let w = crate::kv::world(SimConfig { readers: 2, ..SimConfig::default() });
+        assert_eq!((w.nodes.len(), w.readers_in(DcId(2))), (10, vec![8, 9]));
+        assert!(w.nodes[8].config.read_only && !w.nodes[5].config.read_only);
     }
 
     #[test]

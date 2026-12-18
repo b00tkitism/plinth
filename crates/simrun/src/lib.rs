@@ -120,6 +120,10 @@ pub struct Args {
     /// switches during the run) per seed.
     #[arg(long, value_enum, default_value_t = FollowersArg::Random)]
     pub followers: FollowersArg,
+    /// Read-only engines per DC, which hold read replicas
+    /// (`SimConfig::readers`); left out, 0 to 2 by seed.
+    #[arg(long)]
+    pub readers: Option<usize>,
 }
 
 /// `--followers` values.
@@ -218,6 +222,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             FollowersArg::Full => Some(FollowerApply::Full),
             FollowersArg::Random => None,
         },
+        readers: args.readers.unwrap_or((seed % 3) as usize),
         ..base
     }
 }
@@ -253,12 +258,16 @@ fn learned_note(l: &plinth_sim::LearnedCounts) -> String {
     )
 }
 
-/// The follower reads of a seed's line, when there were any.
-fn follower_note(reads: u64) -> String {
-    if reads == 0 {
-        return String::new();
+/// The follower and replica reads of a seed's line, when there were any.
+fn follower_note(reads: u64, replica_reads: u64) -> String {
+    let mut note = String::new();
+    if reads > 0 {
+        note += &format!(", {reads} follower reads");
     }
-    format!(", {reads} follower reads")
+    if replica_reads > 0 {
+        note += &format!(", {replica_reads} replica reads");
+    }
+    note
 }
 
 /// Print the result `r` of `seed`; true when it passed.
@@ -290,7 +299,7 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
             r.events,
             feed_note(&r.feed),
             learned_note(&r.learned),
-            follower_note(r.follower_reads)
+            follower_note(r.follower_reads, r.replica_reads)
         )?;
         return Ok(true);
     }
@@ -370,7 +379,7 @@ mod tests {
     #[test]
     fn left_out_knobs_keep_the_default_config() {
         let args = Args::try_parse_from(["plinth-sim", "--seed", "7"]).expect("parses");
-        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, upload_refusals: UPLOAD_REFUSALS, followers: None, ..SimConfig::default() });
+        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, upload_refusals: UPLOAD_REFUSALS, followers: None, readers: 1, ..SimConfig::default() });
         assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
         let args = Args::try_parse_from(["plinth-sim", "--no-faults"]).expect("parses");
         assert_eq!(config(&args, 1).upload_refusals, 0.0, "no refusals without faults");
@@ -391,8 +400,12 @@ mod tests {
         assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(false), false, 5, true, Voters::ONE));
         let args = Args::try_parse_from(["plinth-sim", "--followers", "spare"]).expect("parses");
         assert_eq!(config(&args, 1).followers, Some(FollowerApply::Spare));
-        assert_eq!(follower_note(0), "");
-        assert_eq!(follower_note(3), ", 3 follower reads");
+        assert_eq!(follower_note(0, 0), "");
+        assert_eq!(follower_note(3, 0), ", 3 follower reads");
+        assert_eq!(follower_note(3, 2), ", 3 follower reads, 2 replica reads");
+        assert_eq!(config(&args, 9).readers, 0, "drawn by seed");
+        let args = Args::try_parse_from(["plinth-sim", "--readers", "2"]).expect("parses");
+        assert_eq!(config(&args, 9).readers, 2);
     }
 
     #[test]
@@ -430,6 +443,7 @@ mod tests {
             feed: Default::default(),
             learned: Default::default(),
             follower_reads: 0,
+            replica_reads: 0,
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));
