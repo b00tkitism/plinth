@@ -57,6 +57,10 @@ mod cache_cluster_tests;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]
+mod follower_tests;
+#[cfg(test)]
+mod replica_tests;
+#[cfg(test)]
 mod lost_tail_tests;
 #[cfg(test)]
 mod one_voter_tests;
@@ -109,6 +113,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// (outbox frames to this same process) can create more work; anything
 /// left continues on the next wake.
 const SETTLE_ROUNDS_MAX: usize = 8;
+/// Bytes of log one spare-time slice applies (`Machine::idle`): small, so
+/// an input that arrives meanwhile waits at most about one slice.
+/// Why a read-only engine (`EngineConfig::read_only`) refuses a group
+/// that would make it a voter.
+const READ_ONLY_VOTER: &str = "a read-only engine holds read replicas only, never a voter";
+
+const SPARE_SLICE_BYTES: usize = 32 << 10;
 /// Messages to the helper kept while it is disconnected (status excluded).
 const HELPER_PENDING_MAX: usize = 65_536;
 /// Status and memory accounting interval.
@@ -216,6 +227,8 @@ pub struct Node<E: NodeEngine> {
     disk_total: DiskBytes,
     /// The armed wake timer: the next settle (see `handle`).
     wake_seq: Option<u64>,
+    /// The replica flush timer (`arm_replica_flush`), while armed.
+    replica_flush_seq: Option<u64>,
     /// The armed timer for the load generator's `RetryLater` wait (its
     /// input feeds the generator, as every input does).
     load_seq: Option<u64>,
@@ -227,6 +240,9 @@ pub struct Node<E: NodeEngine> {
     /// Groups whose step asked to be stepped again, marked dirty once the
     /// settle round ends (reused).
     woken: Vec<GroupId>,
+    /// Groups whose follower copy has a backlog it applies only with spare
+    /// time (`FollowerApply::Spare`), in turn order (`Group::spare_queued`).
+    spare_groups: VecDeque<GroupId>,
     next_status: Mono,
     /// Self-fence (1-voter engines): when the helper last sent anything,
     /// the silence it allows (`ToEngine::KeepAlive`; 0 = no fence), and
@@ -326,9 +342,11 @@ impl<E: NodeEngine> Node<E> {
             disk_period: DiskBytes::default(),
             disk_total: DiskBytes::default(),
             wake_seq: None,
+            replica_flush_seq: None,
             load_seq: None,
             wake_all: false,
             woken: Vec::new(),
+            spare_groups: VecDeque::new(),
             next_status: Mono(0),
             helper_heard: Mono(0),
             helper_silence_ms: 0,
@@ -840,6 +858,11 @@ impl<E: NodeEngine> Node<E> {
         }
         if self.load_seq == Some(token.seq) {
             self.load_seq = None;
+            return;
+        }
+        if self.replica_flush_seq == Some(token.seq) {
+            self.replica_flush_seq = None;
+            self.peers.flush_held(sink);
             return;
         }
         if self.sync_seq == Some(token.seq) {
@@ -1436,7 +1459,25 @@ impl<E: NodeEngine> Node<E> {
                     }
                 }
             }
+            PeerMsg::ReadAsk { group, .. } | PeerMsg::ReadAnswer { group, .. } | PeerMsg::ReadRefused { group, .. } | PeerMsg::Follow { group, .. } => {
+                self.follower_peer_msg(group, from, msg, sink)
+            }
         }
+    }
+
+    /// A follower-read message for group `id`, whatever this member's role.
+    fn follower_peer_msg(&mut self, id: GroupId, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
+        if !self.groups.contains_key(&id) {
+            return;
+        }
+        self.dirty.insert(id);
+        let earlier = std::mem::take(&mut sink.wake);
+        let (mut env, groups) = self.env();
+        if let Some(g) = groups.get_mut(&id) {
+            g.on_follower_msg(from, msg, &mut env, sink);
+        }
+        // Dirty already: its wake steps it alone.
+        sink.wake = earlier;
     }
 
     /// A delivery frame of another DC that came through a front door
@@ -1673,6 +1714,10 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
+                if self.cfg.read_only && voters.contains(&self.cfg.node) {
+                    sink.admin_done(admin.clone(), Err(READ_ONLY_VOTER.into()));
+                    return;
+                }
                 let (id, conf) = (*group, conf_state(*group, voters, learners));
                 if self.start_again(id, &conf, None, &admin, sink) {
                     return;
@@ -1692,6 +1737,10 @@ impl<E: NodeEngine> Node<E> {
                 groups.insert(id, g);
             }
             Admin::RestoreGroup { group, index, .. } => {
+                if self.cfg.read_only {
+                    sink.admin_done(admin.clone(), Err(READ_ONLY_VOTER.into()));
+                    return;
+                }
                 if self.cfg.voters != Voters::ONE {
                     sink.admin_done(admin.clone(), Err("only a 1-voter group is restored (voters = 1)".into()));
                     return;
@@ -1908,6 +1957,7 @@ impl<E: NodeEngine> Node<E> {
     fn settle(&mut self, sink: &mut Sink<E>) {
         self.stats.settles += 1;
         let mut woken = std::mem::take(&mut self.woken);
+        let mut spare = Vec::new();
         for _ in 0..SETTLE_ROUNDS_MAX {
             let mut dirty = std::mem::take(&mut self.dirty_scratch);
             self.dirty.take_into(self.groups.keys().copied(), &mut dirty);
@@ -1921,6 +1971,10 @@ impl<E: NodeEngine> Node<E> {
                         // (alone) on the next wake, not in this settle.
                         if std::mem::take(&mut sink.wake) {
                             woken.push(*id);
+                        }
+                        if !g.spare_queued && g.wants_spare() {
+                            g.spare_queued = true;
+                            spare.push(*id);
                         }
                     }
                 }
@@ -1940,6 +1994,7 @@ impl<E: NodeEngine> Node<E> {
             self.dirty.insert(id);
         }
         self.woken = woken;
+        self.spare_groups.extend(spare);
         self.flush(sink);
         self.send_replies(sink);
         self.arm_wake(sink);
@@ -1956,7 +2011,9 @@ impl<E: NodeEngine> Node<E> {
             let to = raft_id::from_raft(group, m.to);
             let is_snapshot = m.get_msg_type() == MessageType::MsgSnapshot;
             self.stats.raft_out += 1;
-            let sent = self.peers.send_raft(to, group, &m, sink);
+            let hold = self.cfg.tune.replica_flush_ms > 0
+                && self.groups.get(&group).is_some_and(|g| g.holds(to, m.get_msg_type()));
+            let sent = if hold { self.peers.hold_raft(to, group, &m, sink) } else { self.peers.send_raft(to, group, &m, sink) };
             if is_snapshot {
                 // Snapshots carry only a marker, so "queued on the link" is
                 // as good as delivered; raft needs the report to resume. (A
@@ -1983,10 +2040,19 @@ impl<E: NodeEngine> Node<E> {
                         self.peers.learn_addr(to, addr, sink);
                     }
                 }
-                self.peers.send(to, &msg, sink);
+                if self.holds_follow(to, &msg) {
+                    self.peers.hold(to, &msg, sink);
+                } else {
+                    if matches!(msg, PeerMsg::ReadAnswer { .. }) {
+                        // The read waits for the entries up to its index.
+                        self.peers.flush_held_to(to, sink);
+                    }
+                    self.peers.send(to, &msg, sink);
+                }
             }
         }
         self.peers.flushed();
+        self.arm_replica_flush(sink);
         self.peer_scratch = peer;
         let mut replies = std::mem::take(&mut self.reply_scratch);
         std::mem::swap(&mut replies, &mut sink.replies);
@@ -2006,6 +2072,25 @@ impl<E: NodeEngine> Node<E> {
         if let Some(why) = sink.fatal.take() {
             error!(self.log, "fatal error, exiting"; "error" => why);
             self.exit = true;
+        }
+    }
+
+    /// True if `msg` is a leader's `Follow` to one of its group's read
+    /// replicas: it waits for the next replica flush with the appends.
+    fn holds_follow<I>(&self, to: NodeId, msg: &PeerMsg<I>) -> bool {
+        let PeerMsg::Follow { group, .. } = msg else { return false };
+        self.cfg.tune.replica_flush_ms > 0 && self.groups.get(group).is_some_and(|g| g.replica_peer(to))
+    }
+
+    /// Arm the replica flush timer once a frame is held: held frames go
+    /// at most `Tune::replica_flush_ms` after the first of them.
+    fn arm_replica_flush(&mut self, sink: &mut Sink<E>) {
+        let Some(since) = self.peers.held_since() else { return };
+        if self.replica_flush_seq.is_none() {
+            let token = sink.token(tag::TIMER, GroupId(0));
+            self.replica_flush_seq = Some(token.seq);
+            let at = since.plus_ms(self.cfg.tune.replica_flush_ms);
+            sink.out.push(Output::SetTimer { token, at });
         }
     }
 
@@ -2180,6 +2265,43 @@ impl<E: NodeEngine> Machine for Node<E> {
     fn should_exit(&self) -> bool {
         self.exit
     }
+
+    fn wants_idle(&self) -> bool {
+        !self.exit && !self.spare_groups.is_empty()
+    }
+
+    /// Spare time: one slice of one group's follower backlog (groups take
+    /// turns), then settle like the wake does.
+    fn idle(&mut self, now: Mono, wall_ms: u64, out: &mut Vec<Output>) {
+        if self.exit {
+            return;
+        }
+        let mut sink = match self.spare.take() {
+            Some(mut s) => {
+                s.reset(now, wall_ms, self.seq);
+                s
+            }
+            None => Sink::new(now, wall_ms, self.seq),
+        };
+        while let Some(id) = self.spare_groups.pop_front() {
+            let (mut env, groups) = self.env();
+            let Some(g) = groups.get_mut(&id) else { continue };
+            g.spare_queued = false;
+            if !g.wants_spare() {
+                continue;
+            }
+            g.spare_apply(SPARE_SLICE_BYTES, &mut env, &mut sink);
+            self.dirty.insert(id);
+            break;
+        }
+        self.settle(&mut sink);
+        self.forget_changed_files(&mut sink);
+        self.arm_sync(&mut sink);
+        self.count_disk(&mut sink);
+        self.seq = sink.seq();
+        out.append(&mut sink.out);
+        self.spare = Some(sink);
+    }
 }
 
 /// Where an `Admin::DropGroup` is.
@@ -2216,7 +2338,9 @@ fn admin_group(admin: &Admin) -> GroupId {
         | Admin::DropImport { group, .. }
         | Admin::ExportLive { group, .. }
         | Admin::ImportDelta { group, .. }
-        | Admin::IndexMerge { group, .. } => *group,
+        | Admin::IndexMerge { group, .. }
+        | Admin::SetFollowers { group, .. }
+        | Admin::SetReplicas { group, .. } => *group,
     }
 }
 
@@ -2269,6 +2393,7 @@ mod tests {
             voters: Default::default(),
             boot_id: 1,
             memory_mib: 1024,
+            read_only: false,
             tune: Tune::default(),
             load: None,
         }

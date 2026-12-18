@@ -34,6 +34,12 @@ impl DurableReports {
         *at = (*at).max(index);
     }
 
+    /// The durable index `id` last reported (tests).
+    #[cfg(test)]
+    pub fn reported(&self, id: u64) -> Option<u64> {
+        self.by_member.get(&id).copied()
+    }
+
     /// The quorum-durable index of configuration `conf` for the leader
     /// `me` of `term`: it holds `own` (an index and its entry's term) on
     /// disk, counted only as an entry of `term` (else it may be of a tail

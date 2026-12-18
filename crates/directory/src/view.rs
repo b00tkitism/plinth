@@ -21,6 +21,8 @@ pub struct ClusterView {
     pub clients: BTreeMap<NodeId, String>,
     /// node -> helper admin address.
     pub helpers: BTreeMap<NodeId, String>,
+    /// Read-only engines: they hold read replicas only (the value is empty).
+    pub readers: BTreeMap<NodeId, String>,
 }
 
 impl ClusterView {
@@ -37,6 +39,17 @@ impl ClusterView {
     /// Voters of a group (empty if unknown).
     pub fn voters(&self, g: GroupId) -> &[NodeId] {
         self.groups.get(&g).map(|m| m.voters.as_slice()).unwrap_or(&[])
+    }
+
+    /// Read replicas of a group: its learners in its own DC (empty if
+    /// none or unknown).
+    pub fn replicas(&self, g: GroupId) -> impl Iterator<Item = NodeId> + '_ {
+        self.groups.get(&g).into_iter().flat_map(move |m| m.learners.iter().copied().filter(move |n| n.dc() == g.dc()))
+    }
+
+    /// True if `n` is a read-only engine.
+    pub fn read_only(&self, n: NodeId) -> bool {
+        self.readers.contains_key(&n)
     }
 
     /// Map entries sorted by vshard, as `ToEngine::Map` wants them.
@@ -66,6 +79,7 @@ impl ClusterView {
             (keys.peers_prefix(), &mut self.peers),
             (keys.clients_prefix(), &mut self.clients),
             (keys.helpers_prefix(), &mut self.helpers),
+            (keys.readers_prefix(), &mut self.readers),
         ] {
             if let Some(n) = keys::parse_node_key(prefix, key) {
                 return set(table, n, value.map(str::to_string));
@@ -192,6 +206,22 @@ mod tests {
         assert!(!v.apply(&K, &K.map_key(VShardId(3)), None));
         assert_eq!(v.group_of(VShardId(3)), None);
         assert_eq!(v.epoch(), MapEpoch(0));
+    }
+
+    #[test]
+    fn read_replicas_are_learners_of_the_groups_dc_and_readers_are_read_only() {
+        let dc = |d: u16, n: u64| GroupId::in_dc(plinth_core::DcId(d), n).expect("id").0;
+        let mut v = ClusterView::default();
+        let g = GroupId(dc(1, 5));
+        let value = format!("voters={},{},{};learners={},{}", dc(1, 1), dc(1, 2), dc(1, 3), dc(1, 4), dc(2, 9));
+        assert!(v.apply(&K, &format!("/plinth/groups/{}", g.0), Some(&value)));
+        assert_eq!(v.replicas(g).collect::<Vec<_>>(), vec![NodeId(dc(1, 4))], "the other DC's learner is a standby");
+        assert_eq!(v.replicas(GroupId(dc(1, 6))).count(), 0);
+        assert!(v.apply(&K, &format!("/plinth/readers/{}", dc(1, 4)), Some("")));
+        assert!(v.read_only(NodeId(dc(1, 4))));
+        assert!(!v.read_only(NodeId(dc(1, 1))));
+        assert!(v.apply(&K, &format!("/plinth/readers/{}", dc(1, 4)), None));
+        assert!(!v.read_only(NodeId(dc(1, 4))));
     }
 
     #[test]

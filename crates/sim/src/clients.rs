@@ -143,8 +143,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.schedule_in(50 * MS, Event::OpRetry { op: id, attempt });
             return;
         }
+        // With follower reads possible, half the reads go to any voter.
+        let spread = self.cfg.followers != Some(plinth_core::config::FollowerApply::Off) && E::is_read(&request) && self.rng.gen_bool(0.5);
+        // Half the reads of a group with read replicas go to one of them.
+        let replicas = self.replicas.get(&group).map_or(0, Vec::len);
+        let to_replica = replicas > 0 && E::is_read(&request) && self.rng.gen_bool(0.5);
         let node = match self.clients[c].leaders.get(&group) {
-            Some(n) if voters.contains(n) => *n,
+            _ if to_replica => self.replicas[&group][self.rng.gen_range(0..replicas)],
+            Some(n) if voters.contains(n) && !spread => *n,
             _ => voters[self.rng.gen_range(0..voters.len())],
         };
         if !self.node_up(node) {
@@ -260,6 +266,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let (c, b) = (op.client, op.key);
         let group = self.group_of_key(b);
         let Some((e, retry)) = E::refused(&reply) else {
+            let follower = |w: &Self, n: usize, g| w.helpers[n].roles.get(&g) != Some(&plinth_core::control::Role::Leader);
+            if let (Some(n), Some(g)) = (node, group) {
+                if E::is_read(&op.request) && self.is_reader(n) {
+                    self.replica_reads += 1;
+                } else if E::is_read(&op.request) && follower(self, n, g) {
+                    self.follower_reads += 1;
+                }
+            }
             return self.complete(id, Some(reply));
         };
         let delay = match retry {

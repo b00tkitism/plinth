@@ -19,6 +19,7 @@ use plinth_core::engine::EngineFiles;
 use crate::world::{addr, End, Event, World, SimEngine, SimMachine};
 use plinth_core::engine::BlockDone;
 use plinth_core::cmd::{KeyMerge, CarriedRun, ObjectRef, PagesFreed, RunFile, RunRef};
+use plinth_core::config::FollowerApply;
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
 use plinth_core::io::{Input, Listener};
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -143,6 +144,16 @@ enum Commit {
     Aborted,
     /// Anything else (another move changed it).
     Unknown,
+}
+
+/// A read replica change in progress (`World::drive_replicas`): the
+/// setting and the start of the group on each added replica, then the
+/// members changed to `learners`.
+pub(crate) struct ReplicaChange {
+    group: GroupId,
+    learners: Vec<usize>,
+    changing: bool,
+    tasks: Vec<usize>,
 }
 
 /// A member change in progress: one voter is removed, then added back.
@@ -1021,6 +1032,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.drive_move();
         self.drive_members();
         self.drive_restore();
+        self.drive_followers();
+        self.drive_replicas();
         if !self.finished {
             self.schedule_in(300 * MS, Event::AdminTick);
         }
@@ -1041,6 +1054,126 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// True once every bootstrap step is done (clients may start earlier and retry).
     pub(crate) fn bootstrapped(&self) -> bool {
         self.activation_done()
+    }
+
+    // ----- follower apply settings ------------------------------------------
+
+    /// `SimConfig::followers`: once the groups are up, draw each group's
+    /// setting and maybe a switch to another one during the workload
+    /// (both directions are switched at runtime); give each through its
+    /// members when due. A fixed `Off` gives nothing.
+    fn drive_followers(&mut self) {
+        if self.cfg.followers == Some(FollowerApply::Off) || !self.bootstrapped() {
+            return;
+        }
+        if self.follower_plan.is_none() {
+            let may = self.nodes.iter().filter_map(|n| n.machine.as_ref()).all(|m| m.followers_may_apply());
+            let mut plan = Vec::new();
+            if may {
+                let modes = [FollowerApply::Off, FollowerApply::Spare, FollowerApply::Full];
+                let groups: Vec<GroupId> = self.groups.keys().copied().collect();
+                for g in groups {
+                    let first = self.cfg.followers.unwrap_or_else(|| modes[self.rng.gen_range(0..3)]);
+                    plan.push((self.now, g, first));
+                    if self.cfg.followers.is_none() && self.rng.gen_bool(0.5) {
+                        let at = self.now + self.rng.gen_range(0..self.cfg.duration_ms.max(1)) * MS;
+                        plan.push((at, g, modes[self.rng.gen_range(0..3)]));
+                    }
+                }
+            }
+            plan.sort_by_key(|p| std::cmp::Reverse(p.0));
+            self.follower_plan = Some(plan);
+        }
+        let now = self.now;
+        while let Some((at, g, mode)) = self.follower_plan.as_ref().and_then(|p| p.last().copied()) {
+            if at > now {
+                break;
+            }
+            if let Some(p) = self.follower_plan.as_mut() {
+                p.pop();
+            }
+            let voters = self.groups.get(&g).cloned().unwrap_or_default();
+            self.note(format!("group {} followers {}", g.0, mode.name()));
+            self.add_task(Admin::SetFollowers { group: g, mode }, voters, false, false);
+        }
+    }
+
+    // ----- read replicas ------------------------------------------------------
+
+    /// `SimConfig::readers`: once the groups are up, draw each 3-voter
+    /// group's replica count (0 to `readers`) and maybe a change during
+    /// the workload. Each is carried out as the real planner does, one at a
+    /// time and never during a member change: the setting through the log
+    /// and the group started on each added replica as a learner, then the
+    /// members changed.
+    fn drive_replicas(&mut self) {
+        if self.cfg.readers == 0 || !self.bootstrapped() {
+            return;
+        }
+        if self.replica_plan.is_none() {
+            let may = self.nodes.iter().filter_map(|n| n.machine.as_ref()).all(|m| m.followers_may_apply());
+            let mut plan = Vec::new();
+            if may {
+                let groups: Vec<GroupId> = self.groups.iter().filter(|(_, v)| v.len() >= 3).map(|(g, _)| *g).collect();
+                for g in groups {
+                    let count = |w: &mut Self| w.rng.gen_range(0..=w.cfg.readers) as u8;
+                    let first = count(self);
+                    plan.push((self.now, g, first));
+                    if self.rng.gen_bool(0.5) {
+                        let at = self.now + self.rng.gen_range(0..self.cfg.duration_ms.max(1)) * MS;
+                        let next = count(self);
+                        plan.push((at, g, next));
+                    }
+                }
+            }
+            plan.sort_by_key(|p| std::cmp::Reverse(p.0));
+            self.replica_plan = Some(plan);
+        }
+        if let Some(rc) = self.replica_change.as_ref() {
+            if !rc.tasks.iter().all(|t| self.task_done(*t)) {
+                return;
+            }
+            let (g, learners, changing) = (rc.group, rc.learners.clone(), rc.changing);
+            if changing {
+                self.note(format!("group {} has read replicas {:?}", g.0, learners.iter().map(|n| n + 1).collect::<Vec<_>>()));
+                self.replicas.insert(g, learners);
+                self.replica_change = None;
+            } else {
+                let voters = self.groups.get(&g).cloned().unwrap_or_default();
+                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&voters), learners: self.node_ids(&learners) };
+                let t = self.add_task(admin, voters, false, false);
+                self.replica_change = Some(ReplicaChange { group: g, learners, changing: true, tasks: vec![t] });
+            }
+            return;
+        }
+        let Some((at, g, count)) = self.replica_plan.as_ref().and_then(|p| p.last().copied()) else { return };
+        if at > self.now || self.member_change.is_some() {
+            return;
+        }
+        if let Some(p) = self.replica_plan.as_mut() {
+            p.pop();
+        }
+        let voters = self.groups.get(&g).cloned().unwrap_or_default();
+        let mut learners = self.replicas.get(&g).cloned().unwrap_or_default();
+        learners.truncate(usize::from(count));
+        let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(1));
+        // Added on the readers with the fewest replicas, as the planner.
+        let mut free: Vec<usize> = self.readers_in(dc).into_iter().filter(|r| !learners.contains(r)).collect();
+        free.sort_by_key(|r| (self.replicas.values().filter(|l| l.contains(r)).count(), *r));
+        let added: Vec<usize> = free.into_iter().take(usize::from(count).saturating_sub(learners.len())).collect();
+        learners.extend(&added);
+        self.note(format!("group {} read replicas {count}", g.0));
+        let mut tasks = vec![self.add_task(Admin::SetReplicas { group: g, count }, voters.clone(), false, false)];
+        let start = Admin::CreateGroup { group: g, voters: self.node_ids(&voters), learners: self.node_ids(&learners) };
+        for r in added {
+            tasks.push(self.add_task(start.clone(), vec![r], false, false));
+        }
+        self.replica_change = Some(ReplicaChange { group: g, learners, changing: false, tasks });
+    }
+
+    /// The node ids of `g`'s read replicas.
+    fn replica_ids(&self, g: GroupId) -> Vec<NodeId> {
+        self.node_ids(&self.replicas.get(&g).cloned().unwrap_or_default())
     }
 
     // ----- the simulated mover --------------------------------------------
@@ -1418,6 +1551,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     fn maybe_change_members(&mut self) {
         let eligible = self.cfg.members
+            && self.replica_change.is_none()
             && self.faults_on_or_workload()
             && self.member_changes_done < MAX_MEMBER_CHANGES
             && self.bootstrapped();
@@ -1475,7 +1609,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let without: Vec<usize> = full.iter().copied().filter(|n| *n != victim).collect();
         match stage {
             MemberStage::Remove => {
-                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&without), learners: vec![] };
+                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&without), learners: self.replica_ids(g) };
                 if self.member_step(admin, full.clone()) {
                     self.groups.insert(g, without);
                     self.broadcast_members(g);
@@ -1501,7 +1635,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 // Asked of every member: once the change applied, the node
                 // added back may lead, and only the leader answers (sim
                 // seed 5357 waited forever on the other two).
-                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&full), learners: vec![] };
+                let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&full), learners: self.replica_ids(g) };
                 if self.member_step(admin, full.clone()) {
                     self.groups.insert(g, full);
                     self.broadcast_members(g);
@@ -1704,6 +1838,8 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
+            replicas: 0,
             state_bytes: 0,
         };
         let has = |w: &crate::kv::KvWorld, path: &str| holders.iter().filter(|j| w.nodes[**j].disk.read_path(path).is_some()).count();
@@ -1797,6 +1933,8 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
+            replicas: 0,
             state_bytes: 0,
         };
         assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");

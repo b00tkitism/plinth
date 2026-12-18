@@ -34,7 +34,7 @@
 
 use std::io::{Read, Write};
 
-use plinth_core::config::GroupTune;
+use plinth_core::config::{FollowerApply, GroupTune};
 use plinth_core::{GroupId, Key, LogIndex, VShardId};
 use plinth_wire::DecodeError;
 
@@ -53,7 +53,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 17;
+const SNAP_VERSION: u8 = 19;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -109,6 +109,25 @@ pub fn end_record(index: LogIndex, count: u64) -> Vec<u8> {
     put_index(&mut out, index);
     put_u64(&mut out, count);
     out
+}
+
+/// The snapshot byte of a [`FollowerApply`].
+fn follower_apply_tag(f: FollowerApply) -> u8 {
+    match f {
+        FollowerApply::Off => 0,
+        FollowerApply::Spare => 1,
+        FollowerApply::Full => 2,
+    }
+}
+
+/// [`follower_apply_tag`] read back.
+fn follower_apply_of(tag: u8) -> Result<FollowerApply, DecodeError> {
+    match tag {
+        0 => Ok(FollowerApply::Off),
+        1 => Ok(FollowerApply::Spare),
+        2 => Ok(FollowerApply::Full),
+        tag => Err(DecodeError::BadTag { what: "follower apply", tag }),
+    }
 }
 
 /// A snapshot file of `group` from `since` to `index` holding `records`
@@ -268,6 +287,8 @@ impl<E: ShellEngine> State<E> {
         put_u32(&mut out, self.sh.group_tune.outbox_cap_per_dst);
         put_u64(&mut out, self.sh.group_tune.outbox_disk_cap_per_dst);
         put_bool(&mut out, self.sh.group_tune.feed);
+        put_u8(&mut out, follower_apply_tag(self.sh.group_tune.followers));
+        put_u8(&mut out, self.sh.group_tune.replicas);
         put_len(&mut out, self.sh.seen.len());
         for v in &self.sh.seen {
             put_u16(&mut out, v.0);
@@ -299,6 +320,8 @@ impl<E: ShellEngine> State<E> {
             outbox_cap_per_dst: d.u32()?,
             outbox_disk_cap_per_dst: d.u64()?,
             feed: d.bool()?,
+            followers: follower_apply_of(d.u8()?)?,
+            replicas: d.u8()?,
         };
         if !tune.valid() {
             return Err(DecodeError::Invalid("group settings"));

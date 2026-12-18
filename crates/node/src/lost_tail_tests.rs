@@ -299,7 +299,7 @@ fn a_voter_or_an_equal_log_does_not_make_a_removed_member_campaign() {
 
 /// Entry `index` of term 1: the change that removes member 1 of 1..=3.
 fn removal_of_1(index: u64) -> Entry {
-    let cc = member_change(&ConfState::from((vec![1, 2, 3], vec![])), &[NodeId(2), NodeId(3)], &[]);
+    let cc = member_change(GroupId(1), &ConfState::from((vec![1, 2, 3], vec![])), &[NodeId(2), NodeId(3)], &[]);
     Entry { index, term: 1, entry_type: EntryType::EntryConfChangeV2.into(), data: cc.encode_to_vec(), ..Entry::default() }
 }
 
@@ -325,7 +325,7 @@ fn removing_1(last: [u64; 3], applied: &[usize]) -> Vec<Raft<MemStorage>> {
         let r = &mut rs[i];
         r.raft_log.committed = 3;
         r.commit_apply(3);
-        r.apply_conf_change(&member_change(&r.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[])).unwrap();
+        r.apply_conf_change(&member_change(GroupId(1), &r.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[])).unwrap();
         r.lost_tail_removed = vec![1];
     }
     rs
@@ -366,7 +366,7 @@ fn a_member_that_holds_its_own_removal_does_not_lead() {
     // the node does, and is asked again: it hands entry 4 on.
     assert_eq!(rs[0].raft_log.committed, 3);
     rs[0].commit_apply(3);
-    let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+    let cc = member_change(GroupId(1), &rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
     rs[0].apply_conf_change(&cc).unwrap();
     rs[0].lost_tail_removed = vec![1];
     campaign(&mut rs, 1);

@@ -1786,7 +1786,7 @@ impl Keeper {
     pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
         let (mut n, mut first_err) = (0, None);
         for s in statuses.iter().filter(|s| s.role != Role::Leader) {
-            match self.sync_group(store, data_dir, s.group).await {
+            match self.sync_group(store, data_dir, s.group, s.applies).await {
                 Ok(k) => n += k,
                 Err(e) => {
                     first_err.get_or_insert(format!("group {}: {e}", s.group.0));
@@ -1796,7 +1796,10 @@ impl Keeper {
         first_err.map_or(Ok(n), Err)
     }
 
-    async fn sync_group<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
+    /// `applies`: the member writes its own warm segments (a follower with
+    /// its own copy of the state): none is downloaded, or one could
+    /// replace a file its writer has open.
+    async fn sync_group<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId, applies: bool) -> Result<usize, String> {
         let snap_dir = resolve(data_dir, &format!("snap/{}", group.0))?;
         // The newest local base or whole delta: nothing older is needed (a
         // pruned delta is never fetched again).
@@ -1859,6 +1862,11 @@ impl Keeper {
         n += self.fetch_missing(store, data_dir, (group, Kind::Snap), after, |i| deltas.contains(&i)).await?;
         n += self.newest_side(store, data_dir, group).await?;
 
+        if applies {
+            self.drop_dead(store, data_dir, group).await?;
+            n += self.mirror_blocks(store, data_dir, group).await?;
+            return Ok(n);
+        }
         // Every warm segment that is not local and not covered by the
         // leader's floor (a new keeper back-fills the rest; covered ones
         // would only be removed again). Only keys past the cursor are looked at, each with one
@@ -2494,6 +2502,8 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
+            replicas: 0,
             state_bytes: 0,
         };
         let statuses = vec![st(1, Role::Keeper), st(2, Role::Leader)];
@@ -2777,6 +2787,8 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
+            replicas: 0,
             state_bytes: 0,
         }]
     }

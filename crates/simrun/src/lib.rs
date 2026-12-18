@@ -14,7 +14,7 @@ use std::io::Write;
 
 use clap::Parser;
 use plinth_kvtest::{KvReply, KvRequest};
-use plinth_core::config::{Tune, Voters};
+use plinth_core::config::{FollowerApply, Tune, Voters};
 use plinth_sim::crash::{CrashAt, Point};
 use plinth_sim::kv::{KvFinal, KvRecord};
 use plinth_sim::{RunResult, SimConfig};
@@ -116,6 +116,27 @@ pub struct Args {
     /// (`Tune::learned_cap`): small values evict all the time.
     #[arg(long)]
     pub learned_cap: Option<u64>,
+    /// Every group's follower apply setting, or drawn per group (with
+    /// switches during the run) per seed.
+    #[arg(long, value_enum, default_value_t = FollowersArg::Random)]
+    pub followers: FollowersArg,
+    /// Read-only engines per DC, which hold read replicas
+    /// (`SimConfig::readers`); left out, 0 to 2 by seed.
+    #[arg(long)]
+    pub readers: Option<usize>,
+}
+
+/// `--followers` values.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowersArg {
+    /// Followers keep the log only.
+    Off,
+    /// Followers apply with spare time.
+    Spare,
+    /// Followers apply in step.
+    Full,
+    /// Drawn per group per seed.
+    Random,
 }
 
 /// `--sync` values.
@@ -195,6 +216,13 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         tune: Tune { learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap), ..base.tune.clone() },
         // With faults, the helper refuses some uploads as with a full queue.
         upload_refusals: if args.no_faults { 0.0 } else { args.upload_refusals.unwrap_or(UPLOAD_REFUSALS) },
+        followers: match args.followers {
+            FollowersArg::Off => Some(FollowerApply::Off),
+            FollowersArg::Spare => Some(FollowerApply::Spare),
+            FollowersArg::Full => Some(FollowerApply::Full),
+            FollowersArg::Random => None,
+        },
+        readers: args.readers.unwrap_or((seed % 3) as usize),
         ..base
     }
 }
@@ -230,6 +258,18 @@ fn learned_note(l: &plinth_sim::LearnedCounts) -> String {
     )
 }
 
+/// The follower and replica reads of a seed's line, when there were any.
+fn follower_note(reads: u64, replica_reads: u64) -> String {
+    let mut note = String::new();
+    if reads > 0 {
+        note += &format!(", {reads} follower reads");
+    }
+    if replica_reads > 0 {
+        note += &format!(", {replica_reads} replica reads");
+    }
+    note
+}
+
 /// Print the result `r` of `seed`; true when it passed.
 pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
     let h = &r.history;
@@ -252,13 +292,14 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{})",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
             r.events,
             feed_note(&r.feed),
-            learned_note(&r.learned)
+            learned_note(&r.learned),
+            follower_note(r.follower_reads, r.replica_reads)
         )?;
         return Ok(true);
     }
@@ -343,7 +384,7 @@ mod tests {
     #[test]
     fn left_out_knobs_keep_the_default_config() {
         let args = Args::try_parse_from(["plinth-sim", "--seed", "7"]).expect("parses");
-        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, upload_refusals: UPLOAD_REFUSALS, ..SimConfig::default() });
+        let (cfg, base) = (config(&args, 7), SimConfig { seed: 7, upload_refusals: UPLOAD_REFUSALS, followers: None, readers: 1, ..SimConfig::default() });
         assert_eq!(format!("{cfg:?}"), format!("{base:?}"));
         let args = Args::try_parse_from(["plinth-sim", "--no-faults"]).expect("parses");
         assert_eq!(config(&args, 1).upload_refusals, 0.0, "no refusals without faults");
@@ -362,6 +403,14 @@ mod tests {
         let args = Args::try_parse_from(["plinth-sim", "--sync", "on", "--no-moves", "--nodes", "5", "--voters", "1"]).expect("parses");
         let cfg = config(&args, 1);
         assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(true), false, 5, true, Voters::ONE));
+        let args = Args::try_parse_from(["plinth-sim", "--followers", "spare"]).expect("parses");
+        assert_eq!(config(&args, 1).followers, Some(FollowerApply::Spare));
+        assert_eq!(follower_note(0, 0), "");
+        assert_eq!(follower_note(3, 0), ", 3 follower reads");
+        assert_eq!(follower_note(3, 2), ", 3 follower reads, 2 replica reads");
+        assert_eq!(config(&args, 9).readers, 0, "drawn by seed");
+        let args = Args::try_parse_from(["plinth-sim", "--readers", "2"]).expect("parses");
+        assert_eq!(config(&args, 9).readers, 2);
     }
 
     #[test]
@@ -405,6 +454,8 @@ mod tests {
             cache: (0, 0),
             feed: Default::default(),
             learned: Default::default(),
+            follower_reads: 0,
+            replica_reads: 0,
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));

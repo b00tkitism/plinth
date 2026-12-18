@@ -5,6 +5,7 @@
 //! connection. Encoded by `plinth-wire`.
 
 use crate::cmd::{KeyMerge, ObjectRef, RunRef};
+use crate::config::FollowerApply;
 use crate::{
     DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId,
 };
@@ -324,6 +325,28 @@ pub enum Admin {
         /// The group it was restored as.
         to: GroupId,
     },
+    // CONTRACT: added (follower apply; wire tag 16).
+    /// Set whether the group's followers apply its log
+    /// (`GroupTune::followers`), proposed by the leader. Refused for an
+    /// engine whose units can leave RAM (`Unit::EVICT`): its followers
+    /// keep the log only.
+    SetFollowers {
+        /// Group.
+        group: GroupId,
+        /// The new setting.
+        mode: FollowerApply,
+    },
+    // CONTRACT: added (read replicas; wire tag 17).
+    /// Set how many read replicas the group wants (`GroupTune::replicas`),
+    /// proposed by the leader. The planner adds or removes learners on
+    /// read-only engines to match. Refused for an engine whose units can
+    /// leave RAM (`Unit::EVICT`).
+    SetReplicas {
+        /// Group.
+        group: GroupId,
+        /// Read replicas wanted (0: none).
+        count: u8,
+    },
 }
 
 /// A file the engine wrote and the helper uploads.
@@ -559,6 +582,14 @@ pub struct GroupStatus {
     /// loss. Writes acked in the last `periodic_sync_ms` before two
     /// members lost power together may then be lost. Operator alarm.
     pub tail_unguarded: u32,
+    // CONTRACT: added (follower apply, plinth 1.4).
+    /// A follower that keeps its own copy of the state
+    /// (`GroupTune::followers`): it writes the group's warm segments
+    /// itself, so the keeper downloads none.
+    pub applies: bool,
+    /// Leader: read replicas the group wants (`GroupTune::replicas`; 0
+    /// elsewhere).
+    pub replicas: u8,
 }
 
 /// Raft role of a member.

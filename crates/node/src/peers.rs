@@ -29,6 +29,16 @@
 //!   `DrainQuery` is asked again every second.
 //! - A dropped bulk buffer costs time only: Raft retransmits, the outbox
 //!   resends from its acknowledged mark.
+//!
+//! Frames between a group's leader and its read replicas (appends, the
+//! replicas' answers to them, `Follow`) are **held** (`hold_raft`, `hold`)
+//! and sent once per `Tune::replica_flush_ms`, one send per link and class
+//! for every group and loop turn: a replica then costs its leader a few
+//! sends a flush, not one per loop turn. Held bulk frames go before any
+//! later bulk frame of their link, so appends keep their order; held
+//! control frames may be overtaken, as above. A read index answered to a
+//! replica (`ReadAnswer`) sends its link's held frames at once
+//! (`flush_held_to`): the read waits for those entries.
 
 use crate::framing::{frame_raft, frame_value};
 use crate::sink::{Class, IoSink};
@@ -44,6 +54,8 @@ use std::collections::VecDeque;
 /// resends, so a drop only costs time); a full bulk queue leaves room for
 /// control frames.
 pub(crate) const PEER_PENDING_MAX: usize = 8 << 20;
+/// A held buffer's first size (`Peers::hold`); it grows as frames join.
+const HELD_START_BYTES: usize = 4 << 10;
 const BACKOFF_MIN_MS: u64 = 50;
 const BACKOFF_MAX_MS: u64 = 5_000;
 /// Failed connects in a row after which a link of another DC no longer
@@ -83,7 +95,11 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::Paused { .. }
         | PeerMsg::DrainQuery { .. }
         | PeerMsg::Drained { .. }
-        | PeerMsg::Durable { .. } => Class::Control,
+        | PeerMsg::Durable { .. }
+        | PeerMsg::ReadAsk { .. }
+        | PeerMsg::ReadAnswer { .. }
+        | PeerMsg::ReadRefused { .. }
+        | PeerMsg::Follow { .. } => Class::Control,
     }
 }
 
@@ -139,6 +155,15 @@ struct Link {
     used_at: Mono,
     /// Connects failed in a row since it was last up.
     failed_connects: u32,
+    /// Frames waiting for the next replica flush (`Peers::hold`).
+    held: Held,
+}
+
+/// A link's frames held for the next replica flush, one buffer per class.
+#[derive(Default)]
+struct Held {
+    control: Vec<u8>,
+    bulk: Vec<u8>,
 }
 
 impl Link {
@@ -154,6 +179,7 @@ impl Link {
             fresh: false,
             used_at: Mono(0),
             failed_connects: 0,
+            held: Held::default(),
         }
     }
 
@@ -170,6 +196,15 @@ impl Link {
 
     fn has_pending(&self) -> bool {
         !self.control.frames.is_empty() || !self.bulk.frames.is_empty()
+    }
+
+    /// Send the held frames, one send per class (dropped if not up).
+    fn send_held(&mut self, sink: &mut IoSink) {
+        let held = std::mem::take(&mut self.held);
+        if let State::Up(conn) = self.state {
+            sink.send_class_vec(conn, Class::Control, held.control);
+            sink.send_class_vec(conn, Class::Bulk, held.bulk);
+        }
     }
 
     fn back_off(&mut self, now: Mono) {
@@ -210,6 +245,9 @@ pub(crate) struct Peers {
     /// `Tune::learned_idle_ms` in ns: a link to another DC idle this long
     /// closes (`close_idle`).
     learned_idle_ns: u64,
+    /// Links with held frames, and when the first of them was held.
+    holding: Vec<NodeId>,
+    held_since: Option<Mono>,
 }
 
 impl Peers {
@@ -230,6 +268,8 @@ impl Peers {
             learned_queued: 0,
             learned_queue_max,
             learned_idle_ns: learned_idle_ms.saturating_mul(1_000_000),
+            holding: Vec::new(),
+            held_since: None,
         }
     }
 
@@ -396,6 +436,10 @@ impl Peers {
         let link = self.links.entry(node).or_insert_with(Link::new);
         link.used_at = sink.now;
         if let State::Up(conn) = link.state {
+            if class == Class::Bulk && !link.held.bulk.is_empty() {
+                // Bulk frames keep their order: held ones go first.
+                sink.send_class_vec(conn, Class::Bulk, std::mem::take(&mut link.held.bulk));
+            }
             let mut ok = false;
             sink.send_class_with(conn, class, |out| ok = encode(out));
             return ok;
@@ -417,6 +461,67 @@ impl Peers {
             self.connect(node, sink);
         }
         queued
+    }
+
+    /// Hold a Raft message of `group` for `node` until `flush_held`, in its
+    /// class. Returns false if it was dropped.
+    pub fn hold_raft(&mut self, node: NodeId, group: GroupId, m: &RaftMessage, sink: &mut IoSink) -> bool {
+        self.hold_encoded(node, raft_class(m), sink, |out| frame_raft(group, m, out))
+    }
+
+    /// Hold a peer message for `node` until `flush_held`, in its class.
+    pub fn hold<I: Wire>(&mut self, node: NodeId, msg: &PeerMsg<I>, sink: &mut IoSink) -> bool {
+        self.hold_encoded(node, peer_class(msg), sink, |out| {
+            frame_value(msg, out);
+            true
+        })
+    }
+
+    /// Frame a message into `node`'s held buffer of `class`, so frames
+    /// between leaders and read replicas share one send per
+    /// `Tune::replica_flush_ms` instead of one per loop turn. A link that
+    /// is not up queues the frame as `send_encoded` does.
+    fn hold_encoded(&mut self, node: NodeId, class: Class, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+        let Some(link) = self.links.get_mut(&node).filter(|l| matches!(l.state, State::Up(_))) else {
+            return self.send_encoded(node, class, sink, encode);
+        };
+        link.used_at = sink.now;
+        if link.held.control.is_empty() && link.held.bulk.is_empty() {
+            self.holding.push(node);
+        }
+        let buf = match class {
+            Class::Control => &mut link.held.control,
+            Class::Bulk => &mut link.held.bulk,
+        };
+        if buf.capacity() == 0 {
+            *buf = plinth_core::buf::take(HELD_START_BYTES);
+        }
+        self.held_since.get_or_insert(sink.now);
+        encode(buf)
+    }
+
+    /// When the oldest held frame was held, if any is.
+    pub fn held_since(&self) -> Option<Mono> {
+        self.held_since
+    }
+
+    /// Send every held frame, one send per link and class. A link that
+    /// went down meanwhile loses its frames: Raft sends them again, and
+    /// `Follow` goes again on its next change or period.
+    pub fn flush_held(&mut self, sink: &mut IoSink) {
+        self.held_since = None;
+        for node in self.holding.drain(..) {
+            if let Some(link) = self.links.get_mut(&node) {
+                link.send_held(sink);
+            }
+        }
+    }
+
+    /// Send `node`'s held frames now: a read there waits for them.
+    pub fn flush_held_to(&mut self, node: NodeId, sink: &mut IoSink) {
+        if let Some(link) = self.links.get_mut(&node) {
+            link.send_held(sink);
+        }
     }
 
     /// Close every link to a node of another DC that nothing was sent on
@@ -1133,5 +1238,66 @@ mod tests {
         p.on_connected(t.seq, ConnId(5), &mut s);
         let kinds: Vec<bool> = sends(&s.out).into_iter().map(|(bulk, _)| bulk).collect();
         assert_eq!(kinds, vec![false, false, false, true], "hello, heartbeat, NotHere, then the bulk frame");
+    }
+
+    /// Held frames wait for `flush_held`, which sends them in one send per
+    /// class however many were held: control first, then bulk in order.
+    #[test]
+    fn held_frames_go_in_one_send_per_class_at_the_flush() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        let mut s = IoSink::new(Mono(5), 0, 20);
+        let (a1, a2, r1, r2) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgAppendResponse, 0), raft(MessageType::MsgAppendResponse, 0));
+        assert_eq!(p.held_since(), None);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &r1, &mut s));
+        let mut s = IoSink::new(Mono(9), 0, 30);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a2, &mut s));
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &r2, &mut s));
+        assert!(s.out.is_empty(), "held: {:?}", s.out);
+        assert_eq!(p.held_since(), Some(Mono(5)), "since the first held frame");
+        p.flush_held(&mut s);
+        assert_eq!(sends(&s.out), vec![(false, vec![as_frame(&r1), as_frame(&r2)]), (true, vec![as_frame(&a1), as_frame(&a2)])]);
+        assert_eq!(p.held_since(), None);
+        let mut s = IoSink::new(Mono(10), 0, 40);
+        p.flush_held(&mut s);
+        assert!(s.out.is_empty(), "nothing held: {:?}", s.out);
+    }
+
+    /// A bulk frame sent at once goes after the link's held bulk frames, so
+    /// appends keep their order; a control frame sent at once goes alone.
+    #[test]
+    fn a_bulk_frame_sent_at_once_follows_the_held_bulk_frames() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        let mut s = IoSink::new(Mono(5), 0, 20);
+        let (a1, a2, snap, hb) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgSnapshot, 0), raft(MessageType::MsgHeartbeat, 0));
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a2, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &hb, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &snap, &mut s));
+        assert_eq!(sends(&s.out), vec![(false, vec![as_frame(&hb)]), (true, vec![as_frame(&a1), as_frame(&a2), as_frame(&snap)])]);
+        let mut s = IoSink::new(Mono(6), 0, 30);
+        p.flush_held(&mut s);
+        assert!(s.out.is_empty(), "sent already: {:?}", s.out);
+    }
+
+    /// A link that is not up queues a held frame as any frame, and sends it
+    /// on connect; a link that went down before the flush drops its held
+    /// frames (Raft sends them again).
+    #[test]
+    fn held_frames_of_a_link_that_is_down_queue_or_drop() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        let a1 = raft(MessageType::MsgAppend, 1);
+        let mut s = IoSink::new(Mono(5), 0, 20);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert_eq!(p.on_closed(ConnId(5), Mono(6)), Some(NodeId(2)));
+        let mut s = IoSink::new(Mono(7), 0, 30);
+        p.flush_held(&mut s);
+        assert!(s.out.is_empty(), "dropped with the link: {:?}", s.out);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert_eq!(p.held_since(), None, "queued, not held");
+        assert!(p.pending_bytes() > 0);
     }
 }

@@ -44,9 +44,12 @@ pub(crate) enum Refusal {
     /// Feed reads at their cap (`CoreRequest::ReadFeed`), or a second
     /// `ReadFeed` on a connection whose first is still reading.
     ReadFeed,
+    /// A follower did not serve a read (no leader known, its copy lagging
+    /// or not serving, no read index in time): `NotLeader`, to the leader.
+    Follower,
 }
 
-const REFUSALS: usize = 15;
+const REFUSALS: usize = 16;
 
 impl Refusal {
     const ALL: [Refusal; REFUSALS] = [
@@ -65,6 +68,7 @@ impl Refusal {
         Refusal::ClientInflight,
         Refusal::Queue,
         Refusal::ReadFeed,
+        Refusal::Follower,
     ];
 
     fn name(self) -> &'static str {
@@ -84,6 +88,7 @@ impl Refusal {
             Refusal::ClientInflight => "client_inflight",
             Refusal::Queue => "queue",
             Refusal::ReadFeed => "read_feed",
+            Refusal::Follower => "follower",
         }
     }
 }
@@ -178,6 +183,11 @@ pub(crate) struct GroupStats {
     /// Where the leader's client writes spent their time (summed over
     /// groups into the node's `writes:` line, not printed per group).
     pub writes: WriteTimes,
+    /// Reads a follower's copy served.
+    pub follower_reads: u64,
+    /// A follower copy's lag, sampled every tick: how long since it last
+    /// had every committed entry it was handed applied (0 when it has).
+    pub follower_lag: Hist,
     /// Set by a leader's stats: its line has the leader-only parts (cold
     /// reads, reindex jobs). A follower serves no reads, so zeros there
     /// would read as "never counted".
@@ -209,6 +219,8 @@ impl GroupStats {
         self.feed.merge(&o.feed);
         self.refused.merge(&o.refused);
         self.writes.merge(&o.writes);
+        self.follower_reads = self.follower_reads.saturating_add(o.follower_reads);
+        self.follower_lag.merge(&o.follower_lag);
         self.leader |= o.leader;
     }
 
@@ -270,6 +282,9 @@ impl GroupStats {
         self.feed.line(&mut line);
         if self.skipped > 0 {
             let _ = write!(line, " skipped sends {}", self.skipped);
+        }
+        if self.follower_lag.count() > 0 {
+            let _ = write!(line, " follower reads {} lag {}", self.follower_reads, self.follower_lag.describe());
         }
         let _ = write!(line, " refused {}", self.refused.describe());
         Some(line)

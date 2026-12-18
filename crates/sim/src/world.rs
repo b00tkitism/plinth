@@ -8,7 +8,7 @@ use crate::disk::{SimDisk, EOPNOTSUPP};
 use crate::helper::{HelperState, MemberChange, SimMove, SimRestore};
 use crate::history::{ActiveSample, AllowedLoss, History, Violation};
 use plinth_core::engine::EngineFiles;
-use plinth_core::config::{EngineConfig, Tune, Voters, MEMORY_MIB_MIN};
+use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::request::CoreRequest;
@@ -59,6 +59,11 @@ pub trait SimEngine: Sized {
     fn next_request<M: SimMachine>(w: &mut World<M, Self>) -> Self::Request;
     /// The key a request routes by; `None`: the request is not sent.
     fn key_of(request: &Self::Request) -> Option<Key>;
+    /// True for a read any voter may answer (a follower read), when the
+    /// group's followers apply.
+    fn is_read(_request: &Self::Request) -> bool {
+        false
+    }
     /// A refusal the client acts on (the error kept, and what to do), or
     /// `None` for an answer.
     fn refused(reply: &Self::Reply) -> Option<(Self::Error, Retry)>;
@@ -157,6 +162,11 @@ pub trait SimMachine: Machine {
     /// they learned from, since it started.
     fn debug_learned_counts(&self) -> plinth_node::LearnedCounts {
         plinth_node::LearnedCounts::default()
+    }
+    /// True if followers may apply (`Admin::SetFollowers`): engines whose
+    /// units leave RAM keep the log only on followers.
+    fn followers_may_apply(&self) -> bool {
+        true
     }
 }
 
@@ -270,6 +280,18 @@ pub struct SimConfig {
     /// With faults: global discovery goes down now and then for a few
     /// seconds (`discovery_down`): DCs already known keep working.
     pub discovery_outages: bool,
+    /// Every group's follower apply setting (`Admin::SetFollowers`);
+    /// `None` draws one per group, and maybe a switch during the run, per
+    /// seed (`World::drive_followers`). With a setting other than `Off`
+    /// clients send some reads to any voter. `Off` (the default) runs as
+    /// before follower reads, event for event.
+    pub followers: Option<FollowerApply>,
+    /// Read-only engines per DC, after every DC's voting nodes: they hold
+    /// read replicas only. With some, each 3-voter group draws 0 to
+    /// `readers` replicas per seed (and maybe a change during the run),
+    /// and clients send some reads to them. 0 (the default) runs as
+    /// before read replicas, event for event.
+    pub readers: usize,
 }
 
 impl Default for SimConfig {
@@ -326,6 +348,8 @@ impl Default for SimConfig {
             upload_refusals: 0.0,
             door_faults: false,
             discovery_outages: false,
+            followers: Some(FollowerApply::Off),
+            readers: 0,
         }
     }
 }
@@ -441,6 +465,9 @@ pub(crate) enum Event {
     RelayTick,
     /// The feed reader drains after the final reads.
     FeedDrain,
+    /// A node has spare time (`Machine::idle`; valid only for that
+    /// incarnation).
+    Idle { node: usize, inc: u64 },
 }
 
 /// A fault to undo.
@@ -491,6 +518,8 @@ pub(crate) struct NodeSlot<M> {
     pub slow_ns: u64,
     /// Disk operations submitted and not completed, by id.
     pub pending: BTreeMap<u64, PendingIo>,
+    /// An `Event::Idle` is scheduled for this incarnation.
+    pub idle_armed: bool,
 }
 
 /// A disk operation in flight. Its effect lands when it completes (a
@@ -662,6 +691,21 @@ pub struct World<M, E: SimEngine> {
     /// Groups a member of which counted a guard expiry
     /// (`GroupStatus::tail_unguarded`).
     unguarded: BTreeSet<GroupId>,
+    /// `SimConfig::followers`: the settings still to give, by when
+    /// (drawn once the groups are up).
+    pub(crate) follower_plan: Option<Vec<(u64, GroupId, FollowerApply)>>,
+    /// Reads a member other than the leader answered (follower reads).
+    pub(crate) follower_reads: u64,
+    /// `SimConfig::readers`: replica counts still to give, by when (drawn
+    /// once the groups are up).
+    pub(crate) replica_plan: Option<Vec<(u64, GroupId, u8)>>,
+    /// The replica change running (one at a time, never with a member
+    /// change).
+    pub(crate) replica_change: Option<crate::helper::ReplicaChange>,
+    /// Each group's read replicas (node indexes) once added.
+    pub(crate) replicas: BTreeMap<GroupId, Vec<usize>>,
+    /// Reads a read replica answered.
+    pub(crate) replica_reads: u64,
 }
 
 impl<M: SimMachine, E: SimEngine> World<M, E> {
@@ -670,16 +714,21 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
-        let mut nodes = (0..per_dc * usize::from(dcs))
+        let voting = per_dc * usize::from(dcs);
+        let mut nodes = (0..voting + cfg.readers * usize::from(dcs))
             .map(|i| NodeSlot {
                 machine: None,
                 inc: 0,
                 disk: SimDisk::new(),
-                config: engine_config(i, node_id_of(i, per_dc), &cfg.tune, sync_on_commit, memory_mib, cfg.voters),
+                config: EngineConfig {
+                    read_only: i >= voting,
+                    ..engine_config(i, node_id_in(i, per_dc, dcs, cfg.readers), &cfg.tune, sync_on_commit, memory_mib, cfg.voters)
+                },
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
                 slow_ns: 0,
                 pending: BTreeMap::new(),
+                idle_armed: false,
             })
             .collect::<Vec<_>>();
         for slot in &mut nodes {
@@ -754,6 +803,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             committed: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
             unguarded: BTreeSet::new(),
+            follower_plan: None,
+            follower_reads: 0,
+            replica_plan: None,
+            replica_change: None,
+            replicas: BTreeMap::new(),
+            replica_reads: 0,
         };
         w.homes = w.keys().into_iter().map(|b| (b, (home_dc(b, w.cfg.dcs), DirEpoch(0)))).collect();
         w.assign_vshards();
@@ -794,13 +849,23 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The DC of node `i`.
     pub(crate) fn node_dc(&self, i: usize) -> DcId {
-        dc_of_node(i, self.cfg.nodes.max(1))
+        self.node_id(i).dc().expect("a node id holds its DC")
     }
 
     /// The node id of node `i`: its number inside its DC, from 1, in its
     /// DC's range (`NodeId::in_dc`), so DCs reuse numbers.
     pub(crate) fn node_id(&self, i: usize) -> NodeId {
-        node_id_of(i, self.cfg.nodes.max(1))
+        node_id_in(i, self.cfg.nodes.max(1), self.cfg.dcs.max(1), self.cfg.readers)
+    }
+
+    /// True if node `i` is a read-only engine (`SimConfig::readers`).
+    pub(crate) fn is_reader(&self, i: usize) -> bool {
+        i >= self.cfg.nodes.max(1) * usize::from(self.cfg.dcs.max(1))
+    }
+
+    /// The read-only engines of DC `dc`.
+    pub(crate) fn readers_in(&self, dc: DcId) -> Vec<usize> {
+        (0..self.nodes.len()).filter(|i| self.is_reader(*i) && self.node_dc(*i) == dc).collect()
     }
 
     /// The node index of `n`, if it is one of this world's nodes.
@@ -968,6 +1033,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::RelayIn(input) => self.relay_in(*input),
             Event::RelayTick => self.relay_tick(),
             Event::FeedDrain => self.feed_drain(),
+            Event::Idle { node, inc } => self.idle(node, inc),
             Event::SyncFsIssued { node, inc, id } => {
                 if self.nodes[node].inc == inc && self.nodes[node].pending.contains_key(&id) {
                     self.reach(node, crate::crash::Point::LogSyncFsInFlight);
@@ -987,6 +1053,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let slot = &mut self.nodes[i];
         slot.machine = Some((self.factory)(slot.config.clone(), seed));
         slot.inc += 1;
+        slot.idle_armed = false;
         let inc = slot.inc;
         self.note(format!("node {} starts", i + 1));
         self.deliver(i, inc, Input::Start);
@@ -1005,7 +1072,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
         let mut out = Vec::new();
         m.handle(mono, wall, input, &mut out);
-        let exit = m.should_exit();
+        self.after_turn(i, out);
+    }
+
+    /// Carry out what a node's turn (`handle` or `idle`) asked for, and
+    /// give it spare time later if it wants some.
+    fn after_turn(&mut self, i: usize, out: Vec<Output>) {
+        let exit = self.nodes[i].machine.as_ref().is_some_and(|m| m.should_exit());
         // Before its replies leave: a commit is seen before any client
         // hears of it, and before a power loss can take it.
         self.check_leader_completeness(i);
@@ -1015,7 +1088,38 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if exit {
             self.note(format!("node {} exits after a fatal error", i + 1));
             self.crash(i, false);
+            return;
         }
+        self.arm_idle(i);
+    }
+
+    /// Schedule spare time for node `i` if it wants some: mostly soon,
+    /// sometimes only after a long busy spell (a node at peak load), so
+    /// spare-time work falls behind and catches up again.
+    fn arm_idle(&mut self, i: usize) {
+        let slot = &self.nodes[i];
+        if slot.idle_armed || !slot.machine.as_ref().is_some_and(|m| m.wants_idle()) {
+            return;
+        }
+        let inc = slot.inc;
+        self.nodes[i].idle_armed = true;
+        let delay = if self.rng.gen_bool(0.05) { self.rng.gen_range(50..2_000) * MS } else { self.rng.gen_range(0..2_000) * 1_000 };
+        self.schedule_in(delay, Event::Idle { node: i, inc });
+    }
+
+    /// Node `i`'s spare time (`Event::Idle`).
+    fn idle(&mut self, i: usize, inc: u64) {
+        let slot = &mut self.nodes[i];
+        if slot.inc != inc {
+            return;
+        }
+        slot.idle_armed = false;
+        let Some(m) = slot.machine.as_mut().filter(|m| m.wants_idle()) else { return };
+        let mono = Mono(self.now + slot.mono_offset);
+        let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
+        let mut out = Vec::new();
+        m.idle(mono, wall, &mut out);
+        self.after_turn(i, out);
     }
 
     pub(crate) fn input_at(&mut self, i: usize, at: u64, input: Input) {
@@ -1728,6 +1832,19 @@ pub(crate) fn dc_of_node(i: usize, per_dc: usize) -> DcId {
     DcId(u16::try_from(i / per_dc.max(1)).unwrap_or(u16::MAX - 1) + 1)
 }
 
+/// Node `i`'s id (`World::node_id`): the `per_dc` voting nodes of every
+/// DC come first, then the `readers` read-only engines of every DC,
+/// numbered in their DC after its voting nodes.
+pub(crate) fn node_id_in(i: usize, per_dc: usize, dcs: u16, readers: usize) -> NodeId {
+    let voting = per_dc.max(1) * usize::from(dcs.max(1));
+    if i < voting || readers == 0 {
+        return node_id_of(i, per_dc);
+    }
+    let r = i - voting;
+    let dc = DcId(u16::try_from(r / readers).unwrap_or(u16::MAX - 1) + 1);
+    NodeId::in_dc(dc, (per_dc.max(1) + r % readers) as u64 + 1).expect("a DC has fewer than 2^48 nodes")
+}
+
 /// Node `i`'s id with `per_dc` nodes per DC (`World::node_id`).
 pub(crate) fn node_id_of(i: usize, per_dc: usize) -> NodeId {
     let per_dc = per_dc.max(1);
@@ -1748,6 +1865,7 @@ fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memo
         voters,
         boot_id: 1,
         memory_mib,
+        read_only: false,
         tune: tune.clone(),
         load: None,
     }
@@ -1884,6 +2002,31 @@ pub(crate) mod tests {
         assert_eq!(dc_of_node(0, 3), DcId(1));
         assert_eq!(dc_of_node(2, 3), DcId(1));
         assert_eq!(dc_of_node(3, 3), DcId(2));
+    }
+
+    #[test]
+    fn seeds_with_read_replicas_pass_and_replicas_answer_reads() {
+        let mut replica_reads = 0;
+        for seed in 1..=4 {
+            let r = crate::kv::run(SimConfig { seed, readers: 2, ..SimConfig::default() });
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations.first());
+            assert!(r.history.notes.iter().any(|n| n.contains("read replicas")), "seed {seed}: no replica plan");
+            replica_reads += r.replica_reads;
+        }
+        assert!(replica_reads > 0, "no read went to a replica");
+    }
+
+    #[test]
+    fn read_only_engines_come_after_every_dcs_voting_nodes() {
+        let id = |i| node_id_in(i, 3, 2, 2);
+        assert_eq!(id(3), NodeId::in_dc(DcId(2), 1).unwrap(), "voting nodes as before");
+        assert_eq!(id(6), NodeId::in_dc(DcId(1), 4).unwrap());
+        assert_eq!(id(7), NodeId::in_dc(DcId(1), 5).unwrap());
+        assert_eq!(id(8), NodeId::in_dc(DcId(2), 4).unwrap());
+        assert_eq!(node_id_in(4, 3, 2, 0), node_id_of(4, 3));
+        let w = crate::kv::world(SimConfig { readers: 2, ..SimConfig::default() });
+        assert_eq!((w.nodes.len(), w.readers_in(DcId(2))), (10, vec![8, 9]));
+        assert!(w.nodes[8].config.read_only && !w.nodes[5].config.read_only);
     }
 
     #[test]

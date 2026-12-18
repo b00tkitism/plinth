@@ -3,7 +3,7 @@
 
 use super::{put_slice, put_tag, DecodeError, Reader, Wire};
 use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, StreamEpoch, HeldKey, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
-use plinth_core::config::GroupTune;
+use plinth_core::config::{FollowerApply, GroupTune};
 use plinth_core::engine::StreamEntry;
 use plinth_core::limits::CURSOR_NAME_MAX;
 use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
@@ -155,6 +155,8 @@ impl Wire for GroupTune {
         self.outbox_cap_per_dst.encode(out);
         self.outbox_disk_cap_per_dst.encode(out);
         self.feed.encode(out);
+        self.followers.encode(out);
+        self.replicas.encode(out);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupTune {
@@ -162,7 +164,28 @@ impl Wire for GroupTune {
             outbox_cap_per_dst: u32::decode(r)?,
             outbox_disk_cap_per_dst: u64::decode(r)?,
             feed: bool::decode(r)?,
+            followers: FollowerApply::decode(r)?,
+            replicas: r.u8()?,
         })
+    }
+}
+
+impl Wire for FollowerApply {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let tag: u8 = match self {
+            FollowerApply::Off => 0,
+            FollowerApply::Spare => 1,
+            FollowerApply::Full => 2,
+        };
+        tag.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(FollowerApply::Off),
+            1 => Ok(FollowerApply::Spare),
+            2 => Ok(FollowerApply::Full),
+            tag => Err(DecodeError::BadTag { what: "FollowerApply", tag }),
+        }
     }
 }
 

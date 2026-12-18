@@ -23,6 +23,10 @@ pub struct HelperConfig {
     pub engine_client_addr: String,
     /// The engine's peer listener, registered in etcd for other engines.
     pub engine_peer_addr: String,
+    /// The engine is read-only (`EngineConfig::read_only`, the same value):
+    /// registered so placement puts only read replicas on it.
+    #[serde(default)]
+    pub engine_read_only: bool,
     /// Where this helper listens for the admin CLI.
     pub admin_addr: String,
     /// This DC's etcd endpoints.

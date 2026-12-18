@@ -51,6 +51,11 @@ pub struct EngineConfig {
     /// Memory budget for this process in MiB; at least
     /// `MEMORY_MIB_MIN`.
     pub memory_mib: u64,
+    // CONTRACT: added (read replicas).
+    /// A read-only engine: it holds only read replicas (raft learners of
+    /// groups of its own DC that apply and serve reads), never a voter.
+    #[serde(default)]
+    pub read_only: bool,
     /// Tunables; every field has a default.
     #[serde(default)]
     pub tune: Tune,
@@ -343,6 +348,21 @@ pub struct Tune {
     /// what `memory_mib` gives; 0 (the default) = by `memory_mib` only.
     /// Simulated worlds set it tiny, so evicted entries are exercised.
     pub learned_cap: u64,
+    // CONTRACT: added (follower apply, plinth 1.4).
+    /// A follower's copy of a group's state (`GroupTune::followers`) that
+    /// has more than this many bytes of committed log not applied when a
+    /// trim needs it past them is dropped (the follower keeps the log
+    /// only) and rebuilt from a snapshot later: the log is never kept,
+    /// and never grows, for a lagging copy.
+    pub follower_lag_bytes: u64,
+    // CONTRACT: added (read replicas, plinth 1.4).
+    /// Frames between a group's leader and its read replicas (appends,
+    /// their answers, `Follow`) wait up to this many milliseconds, so one
+    /// send per link carries those of every group and many loop turns.
+    /// Elections never wait for it, nor a replica's read: the leader's
+    /// answer to its read index sends what was held for it at once.
+    /// 0 = sent every loop turn.
+    pub replica_flush_ms: u64,
 }
 
 impl Default for Tune {
@@ -389,6 +409,8 @@ impl Default for Tune {
             warm_hold_ms: 10 * 60_000,
             learned_idle_ms: 60_000,
             learned_cap: 0,
+            follower_lag_bytes: 64 << 20,
+            replica_flush_ms: 2,
         }
     }
 }
@@ -407,6 +429,50 @@ pub struct GroupTune {
     pub outbox_disk_cap_per_dst: u64,
     /// `Tune::feed`.
     pub feed: bool,
+    /// Whether the group's followers apply its log. Set per group by
+    /// `Admin::SetFollowers`; not a node setting (`of` leaves it `Off`).
+    pub followers: FollowerApply,
+    /// Read replicas the group wants: learners on read-only engines of its
+    /// DC that apply its log and serve reads (the planner places them).
+    /// Set per group by `Admin::SetReplicas`; not a node setting.
+    pub replicas: u8,
+}
+
+/// Whether a group's followers apply its log, so they can answer reads.
+/// The leader always applies; learners and groups of evicting engines
+/// never apply on followers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowerApply {
+    /// Followers keep the log only.
+    #[default]
+    Off,
+    /// Followers apply only with spare CPU: the process's own inputs come
+    /// first. Under peak load a follower falls behind and reads it cannot
+    /// serve go to the leader.
+    Spare,
+    /// Every voter applies in step with the leader.
+    Full,
+}
+
+impl FollowerApply {
+    /// The name used in configs and tools.
+    pub fn name(self) -> &'static str {
+        match self {
+            FollowerApply::Off => "off",
+            FollowerApply::Spare => "spare",
+            FollowerApply::Full => "full",
+        }
+    }
+
+    /// Parse [`Self::name`].
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(FollowerApply::Off),
+            "spare" => Some(FollowerApply::Spare),
+            "full" => Some(FollowerApply::Full),
+            _ => None,
+        }
+    }
 }
 
 impl GroupTune {
@@ -417,6 +483,8 @@ impl GroupTune {
             outbox_cap_per_dst: t.outbox_cap_per_dst,
             outbox_disk_cap_per_dst: t.outbox_disk_cap_per_dst,
             feed: t.feed,
+            followers: FollowerApply::Off,
+            replicas: 0,
         }
     }
 
