@@ -107,6 +107,13 @@ pub enum KvReply {
         /// Groups not led here.
         not_leader: Vec<(GroupId, Option<NodeId>)>,
     },
+    /// A `Hello` answer (`CoreAnswer::Hello`).
+    Hello {
+        /// The engine's wire version.
+        wire: u32,
+        /// The engine's release.
+        release: String,
+    },
 }
 
 /// What one transfer sends to the credited key.
@@ -334,6 +341,11 @@ impl Wire for KvReply {
                 put_tag(out, 7);
                 plinth_wire::put_feed_info_answer(out, infos, not_leader);
             }
+            KvReply::Hello { wire, release } => {
+                put_tag(out, 8);
+                wire.encode(out);
+                release.encode(out);
+            }
         }
     }
 
@@ -353,6 +365,7 @@ impl Wire for KvReply {
                 let (infos, not_leader) = plinth_wire::get_feed_info_answer(r)?;
                 KvReply::FeedInfo { infos, not_leader }
             }
+            8 => KvReply::Hello { wire: r.u32()?, release: String::decode(r)? },
             _ => return Err(DecodeError::Invalid("KvReply tag")),
         })
     }
@@ -494,5 +507,7 @@ fn request_ref(r: &CoreRequest) -> CoreRequestRef<'_> {
         CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
         CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },
         CoreRequest::FeedInfo { groups } => CoreRequestRef::FeedInfo { groups },
+        CoreRequest::Hello { wire } => CoreRequestRef::Hello { wire: *wire },
+        CoreRequest::SubscribeLed => CoreRequestRef::SubscribeLed,
     }
 }

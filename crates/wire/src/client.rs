@@ -54,6 +54,14 @@ pub enum ClientFrame<Req, Rep, Push> {
         /// (group, leader hint); 1 to `SUBSCRIBE_GROUPS_MAX` of them.
         groups: Vec<(GroupId, Option<NodeId>)>,
     },
+    /// Engine -> client, unasked, on a `SubscribeLed` connection: this
+    /// engine started serving these groups as their leader, and pushes
+    /// them from now on. What was applied in them before may not have been
+    /// pushed by anyone. Sent on the reliable lane, before their pushes.
+    Started {
+        /// 1 to `SUBSCRIBE_GROUPS_MAX` groups.
+        groups: Vec<GroupId>,
+    },
 }
 
 /// Tag 0 = request, 1 = reply: the `u64` id follows the tag, so in a
@@ -61,7 +69,8 @@ pub enum ClientFrame<Req, Rep, Push> {
 /// Tag 2 = request batch, 3 = reply batch: a u32 count, then each item as
 /// (id u64, value). Encoding cannot fail, so senders must not build an
 /// empty batch or one over `CLIENT_BATCH_MAX_ITEMS`: decoding refuses both.
-/// Tag 4 = pushed (u64 `next`, then the events), 5 = ended (the groups).
+/// Tag 4 = pushed (u64 `next`, then the events), 5 = ended (the groups),
+/// 6 = started (the groups).
 impl<Req: Wire, Rep: Wire, Push: Wire> Wire for ClientFrame<Req, Rep, Push> {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -92,6 +101,10 @@ impl<Req: Wire, Rep: Wire, Push: Wire> Wire for ClientFrame<Req, Rep, Push> {
                 put_tag(out, 5);
                 put_slice(out, groups);
             }
+            ClientFrame::Started { groups } => {
+                put_tag(out, 6);
+                put_slice(out, groups);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -108,6 +121,13 @@ impl<Req: Wire, Rep: Wire, Push: Wire> Wire for ClientFrame<Req, Rep, Push> {
                 }
                 Ok(ClientFrame::Ended { groups })
             }
+            6 => {
+                let groups = r.vec("ClientFrame.groups", SUBSCRIBE_GROUPS_MAX)?;
+                if groups.is_empty() {
+                    return Err(DecodeError::Invalid("empty started list"));
+                }
+                Ok(ClientFrame::Started { groups })
+            }
             tag => Err(DecodeError::BadTag { what: "ClientFrame", tag }),
         }
     }
@@ -120,4 +140,22 @@ fn batch_items<T: Wire>(r: &mut Reader<'_>) -> Result<Vec<(u64, T)>, DecodeError
         return Err(DecodeError::Invalid("empty client batch"));
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{from_bytes, to_bytes};
+
+    type Frame = ClientFrame<u8, u8, u8>;
+
+    #[test]
+    fn a_started_frame_round_trips_and_is_never_empty() {
+        let started = Frame::Started { groups: vec![GroupId(3), GroupId(9)] };
+        let bytes = to_bytes(&started);
+        assert_eq!(bytes[1], 6, "tag 6 after the version byte");
+        assert_eq!(from_bytes::<Frame>(&bytes), Ok(started));
+        let empty = to_bytes(&Frame::Started { groups: Vec::new() });
+        assert_eq!(from_bytes::<Frame>(&empty), Err(DecodeError::Invalid("empty started list")));
+    }
 }

@@ -1201,7 +1201,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// The sweep of stale segments answered `input`; serve once it is done.
-    fn on_sweep(&mut self, input: Input, sink: &mut Sink<E>) {
+    fn on_sweep(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(sw) = self.sweep.as_mut() else { return };
         let writer = &self.writer;
         let busy = |p: &str| writer.holds(p);
@@ -1228,11 +1228,13 @@ impl<E: NodeEngine> Leader<E> {
             let object = Uploaded::Warm { index: seg.index };
             sink.helper.push(FromEngine::Upload { group: self.group, object, path: seg.path, len: seg.len, crc: seg.crc });
         }
-        self.serve(sink);
+        self.serve(env, sink);
     }
 
-    fn serve(&mut self, sink: &mut Sink<E>) {
+    fn serve(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.phase = Phase::Serving;
+        // Pushed from now on: a led subscription hears it first.
+        env.subs.started(self.group);
         for stream in self.state.pending_streams() {
             self.outbox.track(stream);
         }
@@ -2788,7 +2790,7 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         if self.sweep.as_ref().is_some_and(|sw| sw.owns(seq)) {
-            self.on_sweep(input, sink);
+            self.on_sweep(input, env, sink);
             return true;
         }
         if let LoadStep::Keeping { token, .. } = self.load {

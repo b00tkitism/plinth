@@ -21,6 +21,15 @@ use std::io::{self, Read};
 pub trait Engine: Sized + 'static {
     /// The engine's name in stats lines.
     const NAME: &'static str;
+    /// The client wire version: bumped by the engine whenever the encoding
+    /// of its requests, replies or pushes changes. 0: the engine has none,
+    /// and needs no `CoreRequest::Hello`. Otherwise a client connection
+    /// must send a `Hello` of this version before anything but the feed
+    /// requests (`ReadFeed`, `FeedInfo`: feed records carry their own
+    /// format version, and a feed relay reads no engine message).
+    const WIRE_VERSION: u32 = 0;
+    /// The engine's release, as the `Hello` answer names it ("" if none).
+    const RELEASE: &'static str = "";
     /// Client requests the engine answers, the core's included (`ClientRequest`).
     type Request: ClientRequest;
     /// Its replies.
@@ -192,7 +201,16 @@ pub type CoreReply = Result<(), CoreError>;
 /// `ShellEngine::core_answer` in plinth-state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreAnswer<C> {
-    /// `Subscribe`, `Unsubscribe`: done; the groups this engine does not
+    /// `Hello`: the engine's wire version and release (`Engine`). The
+    /// connection may send other requests only if `wire` is the one the
+    /// client sent.
+    Hello {
+        /// The engine's `Engine::WIRE_VERSION`.
+        wire: u32,
+        /// The engine's `Engine::RELEASE`.
+        release: String,
+    },
+    /// `Subscribe`, `Unsubscribe`, `SubscribeLed`: done; the groups this engine does not
     /// lead were not subscribed, each with the leader known here.
     Subscribed {
         /// Groups not led here, with a likely leader.
