@@ -225,6 +225,8 @@ pub struct Node<E: NodeEngine> {
     disk_total: DiskBytes,
     /// The armed wake timer: the next settle (see `handle`).
     wake_seq: Option<u64>,
+    /// The replica flush timer (`arm_replica_flush`), while armed.
+    replica_flush_seq: Option<u64>,
     /// The armed timer for the load generator's `RetryLater` wait (its
     /// input feeds the generator, as every input does).
     load_seq: Option<u64>,
@@ -332,6 +334,7 @@ impl<E: NodeEngine> Node<E> {
             disk_period: DiskBytes::default(),
             disk_total: DiskBytes::default(),
             wake_seq: None,
+            replica_flush_seq: None,
             load_seq: None,
             wake_all: false,
             woken: Vec::new(),
@@ -847,6 +850,11 @@ impl<E: NodeEngine> Node<E> {
         }
         if self.load_seq == Some(token.seq) {
             self.load_seq = None;
+            return;
+        }
+        if self.replica_flush_seq == Some(token.seq) {
+            self.replica_flush_seq = None;
+            self.peers.flush_held(sink);
             return;
         }
         if self.sync_seq == Some(token.seq) {
@@ -1963,7 +1971,9 @@ impl<E: NodeEngine> Node<E> {
             let to = NodeId(m.to);
             let is_snapshot = m.get_msg_type() == MessageType::MsgSnapshot;
             self.stats.raft_out += 1;
-            let sent = self.peers.send_raft(to, group, &m, sink);
+            let hold = self.cfg.tune.replica_flush_ms > 0
+                && self.groups.get(&group).is_some_and(|g| g.holds(to, m.get_msg_type()));
+            let sent = if hold { self.peers.hold_raft(to, group, &m, sink) } else { self.peers.send_raft(to, group, &m, sink) };
             if is_snapshot {
                 // Snapshots carry only a marker, so "queued on the link" is
                 // as good as delivered; raft needs the report to resume. (A
@@ -1990,10 +2000,19 @@ impl<E: NodeEngine> Node<E> {
                         self.peers.learn_addr(to, addr, sink);
                     }
                 }
-                self.peers.send(to, &msg, sink);
+                if self.holds_follow(to, &msg) {
+                    self.peers.hold(to, &msg, sink);
+                } else {
+                    if matches!(msg, PeerMsg::ReadAnswer { .. }) {
+                        // The read waits for the entries up to its index.
+                        self.peers.flush_held_to(to, sink);
+                    }
+                    self.peers.send(to, &msg, sink);
+                }
             }
         }
         self.peers.flushed();
+        self.arm_replica_flush(sink);
         self.peer_scratch = peer;
         let mut replies = std::mem::take(&mut self.reply_scratch);
         std::mem::swap(&mut replies, &mut sink.replies);
@@ -2013,6 +2032,25 @@ impl<E: NodeEngine> Node<E> {
         if let Some(why) = sink.fatal.take() {
             error!(self.log, "fatal error, exiting"; "error" => why);
             self.exit = true;
+        }
+    }
+
+    /// True if `msg` is a leader's `Follow` to one of its group's read
+    /// replicas: it waits for the next replica flush with the appends.
+    fn holds_follow<I>(&self, to: NodeId, msg: &PeerMsg<I>) -> bool {
+        let PeerMsg::Follow { group, .. } = msg else { return false };
+        self.cfg.tune.replica_flush_ms > 0 && self.groups.get(group).is_some_and(|g| g.replica_peer(to))
+    }
+
+    /// Arm the replica flush timer once a frame is held: held frames go
+    /// at most `Tune::replica_flush_ms` after the first of them.
+    fn arm_replica_flush(&mut self, sink: &mut Sink<E>) {
+        let Some(since) = self.peers.held_since() else { return };
+        if self.replica_flush_seq.is_none() {
+            let token = sink.token(tag::TIMER, GroupId(0));
+            self.replica_flush_seq = Some(token.seq);
+            let at = since.plus_ms(self.cfg.tune.replica_flush_ms);
+            sink.out.push(Output::SetTimer { token, at });
         }
     }
 

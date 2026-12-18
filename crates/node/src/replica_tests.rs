@@ -301,6 +301,75 @@ fn a_replica_with_periodic_syncs_writes_the_leaders_warm_segments() {
     assert_eq!(history_len(&ask(&mut w, at_r, 1, history(key))), 89);
 }
 
+/// The commit index of the group's leader `l`.
+fn commit_at(w: &World, l: usize) -> u64 {
+    w.nodes[l].group_status(GROUP).map_or(0, |s| s.commit.0)
+}
+
+/// Appends to a replica wait for the replica flush: with
+/// `Tune::replica_flush_ms` 0 a write acked by the voters is in the
+/// replica's log at once; with 100 ms only once its flush timer fired.
+#[test]
+fn a_replica_gets_the_leaders_appends_at_the_replica_flush() {
+    for flush_ms in [0, 100] {
+        let (mut w, _helpers, l, client, key) = replicated(Tune { replica_flush_ms: flush_ms, ..Tune::default() });
+        assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+        let index = commit_at(&w, l);
+        let acked = w.now;
+        let has = |w: &World| w.nodes[R].groups.get(&GROUP).and_then(|g| g.last_index()).is_some_and(|last| last >= index);
+        assert!(w.quiesce());
+        assert_eq!(has(&w), flush_ms == 0, "flush {flush_ms} ms: in the replica's log at the ack");
+        assert!(w.run_until(flush_ms + 1, |w| has(w)), "flush {flush_ms} ms: {}", w.describe());
+        assert!(w.now.since(acked) <= flush_ms * 1_000_000, "{:?} after the ack", w.now.since(acked));
+    }
+}
+
+/// A read on a replica does not wait for the replica flush: the leader's
+/// answer to its read index sends the held appends with it.
+#[test]
+fn a_read_on_a_replica_does_not_wait_for_the_replica_flush() {
+    let (mut w, _helpers, _l, client, key) = replicated(Tune { replica_flush_ms: 100, ..Tune::default() });
+    let at_r = w.connect_test(R, Listener::Client);
+    for n in 2..=4 {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+        let acked = w.now;
+        assert_eq!(history_len(&ask(&mut w, at_r, n, history(key))), n as usize);
+        assert!(w.now.since(acked) < 50 * 1_000_000, "the read waited {:?} ns", w.now.since(acked));
+    }
+    assert_eq!(replica_reads(&mut w, R), 3);
+}
+
+/// With periodic syncs the leader's `Follow` (the quorum-durable index
+/// a replica writes warm segments up to) waits for the replica flush too.
+#[test]
+fn the_leaders_follow_reaches_a_replica_at_the_replica_flush() {
+    let (mut w, _helpers, l, client, key) = replicated_with(Tune { replica_flush_ms: 100, ..Tune::default() }, false);
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+    let index = commit_at(&w, l);
+    let sent = |w: &World| w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).and_then(|s| s.follow_sent_durable()).unwrap_or(0);
+    let told = |w: &World| w.nodes[R].groups.get(&GROUP).and_then(|g| g.copy_quorum_mark()).unwrap_or(0);
+    assert!(w.run_until(1_000, |w| sent(w) >= index), "the leader never sent it: {}", sent(&w));
+    assert!(w.quiesce());
+    assert!(told(&w) < index, "told at once: {} of {index}", told(&w));
+    assert!(w.run_until(1_000, |w| told(w) >= index), "never told: {}", told(&w));
+}
+
+/// Only voters report their durable index to the leader (the
+/// quorum-durable index counts voters only): a replica sends none.
+#[test]
+fn a_replica_never_reports_its_durable_index() {
+    let (mut w, _helpers, l, client, key) = replicated_with(Tune::default(), false);
+    for n in 2..=4 {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+    }
+    let reported = |w: &World, id: u64| w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).and_then(|s| s.durable_reported(nid(id)));
+    let voters: Vec<u64> = (1..=3).filter(|i| *i != l as u64 + 1).collect();
+    assert!(w.run_until(1_000, |w| voters.iter().all(|v| reported(w, *v).is_some())), "the voters never reported");
+    w.run_until(200, |_| false);
+    assert!(applies(&w, R));
+    assert_eq!(reported(&w, 4), None, "the replica reported");
+}
+
 #[test]
 fn a_read_only_engine_refuses_to_be_a_voter() {
     let (mut w, helpers, _l, _client, _key) = replicated(Tune::default());

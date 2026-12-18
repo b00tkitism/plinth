@@ -143,6 +143,24 @@ impl<E: NodeEngine> Leader<E> {
         self.follow.as_mut().and_then(|f| f.broken.take())
     }
 
+    /// Follower: the quorum-durable index it was told (tests).
+    #[cfg(test)]
+    pub fn quorum_mark(&self) -> Option<u64> {
+        self.follow.as_ref().map(|f| f.quorum_mark)
+    }
+
+    /// Leader: the quorum-durable index last sent in `Follow` (tests).
+    #[cfg(test)]
+    pub fn follow_sent_durable(&self) -> Option<u64> {
+        self.follow_sent.map(|(_, durable, _)| durable)
+    }
+
+    /// Leader: the durable index `id` last reported (tests).
+    #[cfg(test)]
+    pub fn durable_reported(&self, id: NodeId) -> Option<u64> {
+        self.durable.reported(id.0)
+    }
+
     /// Follower: the leader's quorum-durable index (periodic sync).
     pub fn set_quorum_mark(&mut self, mark: u64) {
         if let Some(f) = self.follow.as_mut() {

@@ -355,6 +355,14 @@ pub struct Tune {
     /// only) and rebuilt from a snapshot later: the log is never kept,
     /// and never grows, for a lagging copy.
     pub follower_lag_bytes: u64,
+    // CONTRACT: added (read replicas, plinth 1.4).
+    /// Frames between a group's leader and its read replicas (appends,
+    /// their answers, `Follow`) wait up to this many milliseconds, so one
+    /// send per link carries those of every group and many loop turns.
+    /// Elections never wait for it, nor a replica's read: the leader's
+    /// answer to its read index sends what was held for it at once.
+    /// 0 = sent every loop turn.
+    pub replica_flush_ms: u64,
 }
 
 impl Default for Tune {
@@ -402,6 +410,7 @@ impl Default for Tune {
             learned_idle_ms: 60_000,
             learned_cap: 0,
             follower_lag_bytes: 64 << 20,
+            replica_flush_ms: 2,
         }
     }
 }

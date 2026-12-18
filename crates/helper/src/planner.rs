@@ -268,16 +268,26 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
 
 /// Read replica changes toward each led group's setting (at most one per
 /// group, `REPLICA_CHANGES_PER_ROUND` in all; none for `busy` groups). An
-/// added replica goes to the read-only engine with the fewest replicas,
-/// on a server none of the group's replicas use if one is left; the
-/// replica removed is the one on the engine with the most.
+/// added replica goes, in this order of preference, to a read-only engine
+/// on a server none of the group's replicas use; one below its even share
+/// of all replicas; one already holding a replica of a group with the same
+/// leader (the leader then sends them in one send per flush, `Peers::hold`);
+/// the one with the fewest replicas. The replica removed is the one on the
+/// engine with the most.
 pub fn replica_changes(s: &Snapshot, busy: &BTreeSet<GroupId>) -> Vec<Decision> {
     let mut count: BTreeMap<NodeId, usize> = s.readers.keys().map(|n| (*n, 0)).collect();
+    // The readers holding replicas of each leader's groups.
+    let mut led: BTreeSet<(NodeId, NodeId)> = BTreeSet::new();
     for g in s.groups.values() {
         for r in &g.replicas {
             *count.entry(*r).or_insert(0) += 1;
+            if let Some(l) = g.leader {
+                led.insert((l, *r));
+            }
         }
     }
+    let wanted: usize = s.groups.values().map(|g| g.replicas.len().max(usize::from(g.want_replicas))).sum();
+    let share = wanted.div_ceil(s.readers.len().max(1));
     let mut out = Vec::new();
     for (id, g) in &s.groups {
         if out.len() >= REPLICA_CHANGES_PER_ROUND {
@@ -293,9 +303,16 @@ pub fn replica_changes(s: &Snapshot, busy: &BTreeSet<GroupId>) -> Vec<Decision> 
                 .readers
                 .iter()
                 .filter(|(n, _)| !g.replicas.contains(n))
-                .min_by_key(|(n, server)| (used.contains(server.as_str()), count.get(n).copied().unwrap_or(0), **n));
+                .min_by_key(|(n, server)| {
+                    let held = count.get(n).copied().unwrap_or(0);
+                    let shared = g.leader.is_some_and(|l| led.contains(&(l, **n)));
+                    (used.contains(server.as_str()), held >= share, !shared, held, **n)
+                });
             if let Some((n, _)) = next {
                 *count.entry(*n).or_insert(0) += 1;
+                if let Some(l) = g.leader {
+                    led.insert((l, *n));
+                }
                 out.push(Decision::Replica { group: *id, node: *n, add: true });
             }
         } else if g.replicas.len() > want {
@@ -1052,6 +1069,19 @@ mod tests {
         // No reader left that the group does not use: nothing to add.
         let s = with_readers(snap(vec![GroupView { replicas: vec![NodeId(11)], ..want(2) }], 3), 1, 1);
         assert!(replica_changes(&s, &BTreeSet::new()).is_empty());
+    }
+
+    /// Groups with the same leader get their replicas on the same reader,
+    /// up to its even share: the leader sends to one reader, not many.
+    #[test]
+    fn replicas_of_one_leaders_groups_share_a_reader_up_to_its_share() {
+        let led = |leader: u64| GroupView { want_replicas: 1, ..group(&[1, 2, 3], leader, 0, &[], 4) };
+        let s = with_readers(snap(vec![led(1), led(1), led(2), led(2)], 3), 2, 1);
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new())), vec![(1, 11, true), (2, 11, true), (3, 12, true), (4, 12, true)]);
+        // Of two readers as full, the one already holding a replica of a
+        // group with the same leader.
+        let s = with_readers(snap(vec![GroupView { replicas: vec![NodeId(12)], ..led(2) }, led(1), led(2)], 3), 2, 1);
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new())), vec![(2, 11, true), (3, 12, true)]);
     }
 
     #[test]

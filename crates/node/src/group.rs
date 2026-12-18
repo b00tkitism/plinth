@@ -1152,8 +1152,30 @@ impl<E: NodeEngine> Group<E> {
     /// True if this member is one of the group's read replicas: a learner
     /// on a read-only engine (which holds nothing else).
     fn is_replica(&self, env: &Env<'_, E>) -> bool {
+        env.cfg.read_only && self.is_learner()
+    }
+
+    /// True if this member is a learner of the group.
+    fn is_learner(&self) -> bool {
         let Store::Running(raw) = &self.store else { return false };
-        env.cfg.read_only && raw.raft.prs().conf().learners().contains(&self.me.0)
+        raw.raft.prs().conf().learners().contains(&self.me.0)
+    }
+
+    /// True if `to` is one of the group's read replicas: a learner in this
+    /// member's DC (`replicas_of`).
+    pub fn replica_peer(&self, to: NodeId) -> bool {
+        let Store::Running(raw) = &self.store else { return false };
+        to.dc() == self.me.dc() && raw.raft.prs().conf().learners().contains(&to.0)
+    }
+
+    /// True if a Raft message of `kind` to `to` waits for the next replica
+    /// flush (`Peers::hold_raft`): the appends to a read replica. Its
+    /// answers go at once: with `skip_bcast_commit` the commit rides on the
+    /// leader's next append, which an answer brings, and a replica removed
+    /// from the group learns its removal only so (the leader drops its
+    /// progress once it applies the change).
+    pub fn holds(&self, to: NodeId, kind: MessageType) -> bool {
+        kind == MessageType::MsgAppend && self.replica_peer(to)
     }
 
     /// How the copy applies: a read replica in step (it has its own
@@ -1368,16 +1390,19 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// The syncfs that covered `mark` (`written_mark`) landed. Returns the
-    /// node of the group's leader to report it to, if another node leads.
+    /// node of the group's leader to report it to, if another node leads
+    /// and this member votes.
     pub fn durable_landed(&mut self, mark: DurableMark) -> Option<NodeId> {
         self.durable = (mark.index, mark.term);
         self.report_to()
     }
 
     /// The node to report this member's durable index to: the group's
-    /// leader, if another node leads it.
+    /// leader, if another node leads it and this member votes (the
+    /// quorum-durable index counts voters only, `DurableMarks::mark`).
     fn report_to(&self) -> Option<NodeId> {
-        (self.leader_id != 0 && self.leader_id != self.me.0 && self.role == StateRole::Follower).then_some(NodeId(self.leader_id))
+        let voter = self.role == StateRole::Follower && !self.is_learner();
+        (self.leader_id != 0 && self.leader_id != self.me.0 && voter).then_some(NodeId(self.leader_id))
     }
 
     /// This member's durable index, for a report to `node` sent again
@@ -1589,6 +1614,19 @@ impl<E: NodeEngine> Group<E> {
     #[cfg(test)]
     pub fn leader_built(&self) -> bool {
         self.leader.is_some()
+    }
+
+    /// The last index of this member's log (tests).
+    #[cfg(test)]
+    pub fn last_index(&self) -> Option<u64> {
+        let Store::Running(raw) = &self.store else { return None };
+        Some(raw.raft.raft_log.last_index())
+    }
+
+    /// The quorum-durable index the follower copy was told (tests).
+    #[cfg(test)]
+    pub fn copy_quorum_mark(&self) -> Option<u64> {
+        self.follower.as_ref().and_then(|f| f.quorum_mark())
     }
 
     /// The leader side, if built (tests).
