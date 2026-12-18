@@ -209,11 +209,17 @@ struct SnapMarks {
     snap_cow: FastMap<Key, Vec<u8>>,
     /// Bytes of the payloads in `snap_cow` (kept: `sets_ram` is O(1)).
     cow_bytes: usize,
+    /// No snapshot is ever taken of this state (a follower's): changes
+    /// are not marked, so the marks never grow to every unit.
+    unmarked: bool,
 }
 
 impl SnapMarks {
     /// Unit `k`, now `u` (`None`: missing), is about to change.
     fn before_change<U: Unit>(&mut self, k: BKey, u: Option<&U>) {
+        if self.unmarked {
+            return;
+        }
         if self.snap_pending.contains(&k) {
             if let Entry::Vacant(v) = self.snap_cow.entry(k.1) {
                 let payload = key_record(k, u);
@@ -623,6 +629,9 @@ impl<U: Unit> Units<U> {
     /// use it for a canonical full encoding of a state; the engine also
     /// writes a leadership's first snapshot whole (`State::snapshot_whole`).
     pub fn mark_all_dirty(&mut self) {
+        if self.snap.unmarked {
+            return;
+        }
         if U::EVICT != Evict::Off {
             // Units out of RAM join through the merge with the base
             // (`whole_begin`); keys removed since the last file must not.
@@ -1134,6 +1143,12 @@ impl<U: Unit> Units<U> {
 
     /// Forget dirty marks (after a restore of the files up to `index`: the
     /// state equals them, so the next snapshot starts after `index`).
+    /// Stop marking changes for snapshots, for good: this state is never
+    /// snapshotted (a follower's).
+    pub(crate) fn stop_marks(&mut self) {
+        self.snap = SnapMarks { unmarked: true, ..SnapMarks::default() };
+    }
+
     pub(crate) fn clear_dirty(&mut self, index: LogIndex) {
         let m = &mut self.snap;
         self.snap_since = index;

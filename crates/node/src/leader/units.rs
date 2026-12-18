@@ -88,7 +88,7 @@ pub(super) enum Job {
 
 impl<E: NodeEngine> Leader<E> {
     /// True if the engine's units may be out of RAM.
-    pub(super) fn evicting() -> bool {
+    pub(crate) fn evicting() -> bool {
         <E::Unit as Unit>::EVICT != Evict::Off
     }
 
@@ -289,7 +289,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         if self.apply_wait_vshard == Some(v) {
             self.apply_wait_vshard = None;
-            self.apply(raw, self.apply_limit, env, sink);
+            self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
         }
         let waits = |a: &Admin| matches!(a, Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } if unit_vshard(*unit) == v);
         if let Some(admin) = self.export_wait.take_if(|a| waits(a)) {
@@ -476,7 +476,7 @@ impl<E: NodeEngine> Leader<E> {
         if let Some(p) = self.apply_wait.take() {
             if p.has(k) && self.all_in(&p, env.disk, sink) {
                 self.unpin(p);
-                self.apply(raw, self.apply_limit, env, sink);
+                self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
             } else {
                 self.apply_wait = Some(p);
             }

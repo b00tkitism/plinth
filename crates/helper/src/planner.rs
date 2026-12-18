@@ -905,6 +905,7 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
             state_bytes: 0,
         }
     }

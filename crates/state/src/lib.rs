@@ -53,7 +53,7 @@ pub mod fuzz;
 use std::collections::{BTreeMap, BTreeSet};
 
 use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
-use plinth_core::config::{GroupTune, Tune};
+use plinth_core::config::{FollowerApply, GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::{
     KeyAt, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
@@ -541,10 +541,13 @@ impl<E: ShellEngine> State<E> {
     // CONTRACT: added. The leader proposes this (one at a time) when it
     // starts serving and whenever it returns `Some`.
     /// `SetGroupTune` with the node config's values, if they differ from
-    /// the group's and are valid (`apply` would refuse invalid ones).
-    pub fn tune_change(&self) -> Option<E::Cmd> {
-        let wanted = GroupTune::of(&self.sh.tune);
-        (wanted != self.sh.group_tune && wanted.valid()).then(|| CoreCmd::SetGroupTune(wanted).into())
+    /// the group's and are valid (`apply` would refuse invalid ones). The
+    /// follower setting is the group's own, not the node's: it carries
+    /// `followers` (the value last set, or one proposed and not applied yet).
+    pub fn tune_change(&self, followers: FollowerApply) -> Option<E::Cmd> {
+        let node = GroupTune::of(&self.sh.tune);
+        let differs = GroupTune { followers: self.sh.group_tune.followers, ..node } != self.sh.group_tune;
+        (differs && node.valid()).then(|| CoreCmd::SetGroupTune(GroupTune { followers, ..node }).into())
     }
 
     // CONTRACT: added. Propose `Slice { close: true }` while true before
@@ -893,6 +896,14 @@ impl<E: ShellEngine> State<E> {
     /// so the stored chain never has a gap.
     pub fn snapshot_whole(&mut self) {
         self.sh.units.mark_all_dirty();
+    }
+
+    // CONTRACT: added (follower apply).
+    /// This state is never snapshotted (a follower's copy): stop keeping
+    /// the marks a snapshot delta needs, so they do not grow to every unit.
+    /// For good; `snapshot_begin` must not be called afterwards.
+    pub fn never_snapshot(&mut self) {
+        self.sh.units.stop_marks();
     }
 
     // CONTRACT: returns a Result now.

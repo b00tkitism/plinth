@@ -153,6 +153,9 @@ impl SimEngine for KvSim {
     fn key_of(request: &KvRequest) -> Option<Key> {
         route_key(request)
     }
+    fn is_read(request: &KvRequest) -> bool {
+        matches!(request, KvRequest::Get { .. })
+    }
     fn refused(reply: &KvReply) -> Option<(CoreError, Retry)> {
         let KvReply::Err(e) = reply else { return None };
         let retry = match e {

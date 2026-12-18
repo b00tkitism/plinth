@@ -5,6 +5,12 @@
 //! Life cycle: `Loading` (list and restore snapshot files) -> `Replaying`
 //! (apply the log up to the first entry of this term) -> `Serving`. Clients
 //! get `NotReady` until `Serving`.
+//!
+//! A follower of a group whose followers apply (`GroupTune::followers`)
+//! runs the same type with `follower` set (see `follow`): it loads,
+//! applies and writes its own warm segments like a leader, does none of
+//! the leader's duties, and serves reads at a read index it asks the
+//! leader for.
 
 use crate::admission::{self, Load};
 use crate::batch::{Batcher, Push};
@@ -28,7 +34,7 @@ use plinth_core::io::{tag, Input, IoError, Output};
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
-use plinth_core::config::Voters;
+use plinth_core::config::{FollowerApply, GroupTune, Voters};
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes};
@@ -40,12 +46,13 @@ use std::ops::RangeInclusive;
 
 pub(crate) mod feed;
 mod feed_info;
+mod follow;
 mod units;
 use crate::unitload::UnitLoads;
 use units::{Missing, UnitWaiter};
 
 /// Most bytes of log applied per call; the rest continues on the next wake.
-const APPLY_SLICE_BYTES: usize = 8 << 20;
+pub(crate) const APPLY_SLICE_BYTES: usize = 8 << 20;
 /// Bytes of a log entry beyond its commands' estimate (version byte,
 /// batch header).
 const ENTRY_HEADER_BYTES: usize = 64;
@@ -280,6 +287,8 @@ impl<C> Proposed<Pending<C>> {
 /// `R`: the engine's request.
 struct RoundWait<R> {
     reqs: Vec<(ClientRef, R)>,
+    /// Followers' asks (`PeerMsg::ReadAsk`) the round answers: (node, ctx).
+    asks: Vec<(NodeId, u64)>,
     at: Mono,
 }
 
@@ -293,10 +302,11 @@ struct ReadQueue<R> {
     rounds: VecDeque<(u64, RoundWait<R>)>,
     /// Reads in `rounds`.
     in_rounds: usize,
-    /// Reads waiting for their read index to be applied, in index order:
-    /// rounds end in order and the commit index never goes back, so
-    /// `run_reads` takes ready ones from the front (O(ready) per apply).
-    waiting: VecDeque<(u64, ClientRef, R)>,
+    /// Reads waiting for their read index to be applied, in index order,
+    /// with when the index was known: rounds end in order and the commit
+    /// index never goes back, so `run_reads` takes ready ones from the
+    /// front (O(ready) per apply).
+    waiting: VecDeque<(u64, Mono, ClientRef, R)>,
 }
 
 impl<R> ReadQueue<R> {
@@ -314,22 +324,44 @@ impl<R> ReadQueue<R> {
         self.rounds.push_back((ctx, round));
     }
 
-    /// raft confirmed the round with context `ctx` at read index `index`:
-    /// its reads and those of every older round wait for `index` (it was
-    /// confirmed after they arrived, and is at least their own index; raft
-    /// may drop a round silently). Returns when that round was sent;
-    /// nothing if it is not out (it expired).
-    fn end_round(&mut self, ctx: u64, index: u64) -> Option<Mono> {
+    /// raft (or the leader, for a follower's ask) confirmed the round with
+    /// context `ctx` at read index `index` at `now`: its reads and those of
+    /// every older round wait for `index` (it was confirmed after they
+    /// arrived, and is at least their own index; raft may drop a round
+    /// silently). The followers' asks of those rounds go to `asks`. Returns
+    /// when that round was sent; nothing if it is not out (it expired).
+    fn end_round(&mut self, ctx: u64, index: u64, now: Mono, asks: &mut Vec<(NodeId, u64)>) -> Option<Mono> {
         let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
         let mut at = None;
         for (_, r) in self.rounds.drain(..=pos) {
             self.in_rounds -= r.reqs.len();
             at = Some(r.at);
+            asks.extend(r.asks);
             for (c, req) in r.reqs {
-                self.waiting.push_back((index, c, req));
+                self.waiting.push_back((index, now, c, req));
             }
         }
         at
+    }
+
+    /// Take the round with context `ctx` out, unanswered.
+    fn take_round(&mut self, ctx: u64) -> Option<RoundWait<R>> {
+        let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
+        let (_, r) = self.rounds.remove(pos)?;
+        self.in_rounds -= r.reqs.len();
+        Some(r)
+    }
+
+    /// Take out the reads that waited at least `limit_ns` before `now` for
+    /// their index to be applied.
+    fn expire_waiting(&mut self, now: Mono, limit_ns: u64, out: &mut Vec<ClientRef>) {
+        self.waiting.retain(|(_, at, c, _)| {
+            let keep = now.since(*at) < limit_ns;
+            if !keep {
+                out.push(*c);
+            }
+            keep
+        });
     }
 
     /// Take the oldest round if it was sent at least `limit_ns` before `now`.
@@ -342,11 +374,13 @@ impl<R> ReadQueue<R> {
         Some(r)
     }
 
-    fn drain_all(&mut self) -> Vec<ClientRef> {
+    /// Every read, and the followers' asks of the rounds out.
+    fn drain_all(&mut self, asks: &mut Vec<(NodeId, u64)>) -> Vec<ClientRef> {
         let mut all: Vec<ClientRef> = self.queued.drain(..).map(|(c, _)| c).collect();
-        all.extend(self.waiting.drain(..).map(|(_, c, _)| c));
+        all.extend(self.waiting.drain(..).map(|(_, _, c, _)| c));
         for (_, r) in self.rounds.drain(..) {
             all.extend(r.reqs.into_iter().map(|(c, _)| c));
+            asks.extend(r.asks);
         }
         self.in_rounds = 0;
         all
@@ -534,6 +568,16 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// how many the state was told of (`State::restore_open`).
     restore_files: Vec<plinth_state::cache::SnapFileId>,
     restore_opened: usize,
+    /// Leader: followers' asks (`PeerMsg::ReadAsk`) for the next round.
+    asks: Vec<(NodeId, u64)>,
+    /// Leader: the follower setting and quorum-durable index the voters
+    /// were last told (`PeerMsg::Follow`), and when.
+    follow_sent: Option<(FollowerApply, u64, Mono)>,
+    /// Leader: an `Admin::SetFollowers` value proposed and not applied
+    /// yet: a group-settings change proposed meanwhile carries it.
+    followers_wanted: Option<FollowerApply>,
+    /// Follower role, and its own state (`follow`).
+    follow: Option<Box<follow::Follow>>,
 }
 
 impl<E: NodeEngine> Leader<E> {
@@ -624,13 +668,17 @@ impl<E: NodeEngine> Leader<E> {
             base_wait: None,
             restore_files: Vec::new(),
             restore_opened: 0,
+            asks: Vec::new(),
+            follow_sent: None,
+            followers_wanted: None,
+            follow: None,
         }
     }
 
     /// Counters since the last call, then reset.
     pub fn take_stats(&mut self) -> GroupStats {
         let mut s = std::mem::take(&mut self.stats);
-        s.leader = true;
+        s.leader = self.follow.is_none();
         s.reindex_in_flight = u64::from(self.merges.sent.is_some());
         s.reindex_keys = self.merges.keys as u64;
         s
@@ -1012,12 +1060,20 @@ impl<E: NodeEngine> Leader<E> {
     /// for the whole log when it is all here.
     fn restore_refused(&mut self, chain: Chain, index: LogIndex, why: String, env: &Env<'_, E>, sink: &mut Sink<E>) {
         let Chain::Local { needed } = chain else {
+            if let Some(f) = self.follow.as_mut() {
+                // Only this member's copy is lost: the group drops it.
+                f.broken.get_or_insert(format!("restoring the fetched snapshot at {} failed: {}", index.0, why));
+                return;
+            }
             sink.fail(format!("group {}: restoring the fetched snapshot at {} failed: {}", self.group.0, index.0, why));
             return;
         };
         warn!(self.log, "local snapshot chain refused"; "group" => self.group.0, "index" => index.0, "why" => why);
         // The chunks fed so far are not a state to build on.
         self.state = State::new(self.group, env.cfg.dc, &env.cfg.tune);
+        if self.follow.is_some() {
+            self.state.never_snapshot();
+        }
         if needed == LogIndex(0) {
             self.restored(LogIndex(0), sink);
         } else {
@@ -1041,15 +1097,16 @@ impl<E: NodeEngine> Leader<E> {
     // ----- applying -----------------------------------------------------
 
     /// Apply committed entries up to `limit` (what raft handed out as
-    /// committed and locally persisted), in slices.
-    pub fn apply(&mut self, raw: &mut Raw, limit: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// committed and locally persisted), at most about `budget` bytes of
+    /// log (`APPLY_SLICE_BYTES` in a turn; a spare-time slice is smaller).
+    pub fn apply(&mut self, raw: &mut Raw, limit: u64, budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.apply_limit = limit;
-        if self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() || self.apply_wait.is_some() || self.apply_wait_vshard.is_some() {
+        if self.apply_blocked() {
             return;
         }
-        let mut budget = APPLY_SLICE_BYTES;
+        let mut budget = budget;
         while self.next_apply <= limit && budget > 0 {
-            if let Some(e) = self.handed.take(self.next_apply, limit) {
+            if let Some(e) = self.take_held(limit) {
                 budget = budget.saturating_sub(e.data.len().max(1));
                 if !self.apply_entry(e, raw, env, sink) {
                     return;
@@ -1073,10 +1130,19 @@ impl<E: NodeEngine> Leader<E> {
                 }
             }
         }
-        if self.next_apply <= limit {
+        // A follower applying with spare time is called again by the
+        // node when it has spare time (`Group::wants_spare`), not woken.
+        if self.next_apply <= limit && !self.spare() {
             sink.wake = true;
         }
+        self.caught_up(limit, sink.now);
         self.after_apply(raw, env, sink);
+    }
+
+    /// Apply waits: for the load, a log read, an import to stage, or units
+    /// to come back into RAM.
+    fn apply_blocked(&self) -> bool {
+        self.phase == Phase::Loading || self.apply_read.is_some() || self.staging_blocks_apply() || self.apply_wait.is_some() || self.apply_wait_vshard.is_some()
     }
 
     /// Committed entries of a Ready (after the group looked at them),
@@ -1085,6 +1151,7 @@ impl<E: NodeEngine> Leader<E> {
         if let Some(last) = entries.last() {
             self.pending.committed(last.index, now);
         }
+        self.note_behind(&entries, now);
         self.handed.offer(entries, self.next_apply);
     }
 
@@ -1096,6 +1163,11 @@ impl<E: NodeEngine> Leader<E> {
         self.apply_read = None;
         if entries.is_empty() {
             sink.fail(format!("group {}: entry {} needed for apply was compacted", self.group.0, self.next_apply));
+            return true;
+        }
+        if self.spare() {
+            // Applied with spare time, like the rest of its backlog.
+            self.hold_read_back(entries);
             return true;
         }
         for e in entries {
@@ -1158,12 +1230,16 @@ impl<E: NodeEngine> Leader<E> {
                     // Copies are pushed only while serving: entries
                     // replayed before were the last leader's to push
                     //, and nobody subscribed costs nothing.
-                    fx.subscribed = self.phase == Phase::Serving && env.subs.wants(self.group);
+                    fx.subscribed = self.phase == Phase::Serving && self.follow.is_none() && env.subs.wants(self.group);
                     self.state.apply(LogIndex(e.index), e.term, batch.time, &batch.cmds, &mut fx);
                     self.batcher.observe_time(batch.time);
-                    retries = conflict_retries::<E>(&batch.cmds, &fx.results);
-                    results = Some(std::mem::take(&mut fx.results));
-                    self.effects(&mut fx, raw, env, sink);
+                    if self.follow.is_none() {
+                        retries = conflict_retries::<E>(&batch.cmds, &fx.results);
+                        results = Some(std::mem::take(&mut fx.results));
+                        self.effects(&mut fx, raw, env, sink);
+                    } else {
+                        self.follower_effects(&mut fx, env);
+                    }
                     clear_effects(&mut fx);
                     self.fx = fx;
                 }
@@ -1179,6 +1255,7 @@ impl<E: NodeEngine> Leader<E> {
             self.state.note_entry(LogIndex(e.index), e.term);
         }
         self.next_apply = e.index + 1;
+        self.applied_behind(e.data.len());
         self.settle(e.index, e.term, results, retries, raw, env, sink);
         if self.phase == Phase::Replaying && self.next_apply > self.ready_at {
             self.start_serving(sink);
@@ -1218,7 +1295,8 @@ impl<E: NodeEngine> Leader<E> {
         if !sw.removed().is_empty() {
             warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
         }
-        let closed = sw.closed().to_vec();
+        // A follower uploads nothing: the leader's copies are the stored ones.
+        let closed = if self.follow.is_some() { Vec::new() } else { sw.closed().to_vec() };
         // Closed here before this process, maybe never verified: tracked,
         // so no trim and no snapshot upload passes them before they are.
         for seg in closed {
@@ -1233,6 +1311,9 @@ impl<E: NodeEngine> Leader<E> {
 
     fn serve(&mut self, sink: &mut Sink<E>) {
         self.phase = Phase::Serving;
+        if self.follow.is_some() {
+            return;
+        }
         for stream in self.state.pending_streams() {
             self.outbox.track(stream);
         }
@@ -1422,8 +1503,10 @@ impl<E: NodeEngine> Leader<E> {
     fn after_apply(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.run_reads(raw, env, sink);
         self.kick_writer(raw, env, sink);
-        self.pump(env, sink);
-        self.evict_some();
+        if self.follow.is_none() {
+            self.pump(env, sink);
+            self.evict_some();
+        }
     }
 
     // ----- writes -------------------------------------------------------
@@ -1665,24 +1748,29 @@ impl<E: NodeEngine> Leader<E> {
     /// Start a round for the queued reads, if any, whether or not other
     /// rounds are out (no read waits for an earlier round to end).
     pub fn start_round(&mut self, raw: &mut Raw, sink: &mut Sink<E>) {
-        if !self.reads.queued.is_empty() {
+        if !self.reads.queued.is_empty() || !self.asks.is_empty() {
             self.send_round(raw, sink);
         }
     }
 
-    /// Send a ReadIndex round with the queued reads (none: a lease renewal).
+    /// Send a ReadIndex round with the queued reads and followers' asks
+    /// (none: a lease renewal).
     fn send_round(&mut self, raw: &mut Raw, sink: &mut Sink<E>) {
         let ctx = sink.next_id();
         raw.read_index(ctx.to_le_bytes().to_vec());
         let reqs = std::mem::take(&mut self.reads.queued);
-        self.reads.push_round(ctx, RoundWait { reqs, at: sink.now });
+        let asks = std::mem::take(&mut self.asks);
+        self.reads.push_round(ctx, RoundWait { reqs, asks, at: sink.now });
     }
 
-    /// A ReadIndex round finished.
+    /// A ReadIndex round finished: its reads wait for the index, and the
+    /// followers that asked hear it.
     pub fn on_read_state(&mut self, rs: ReadState, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()).map(u64::from_le_bytes) else { return };
-        let Some(at) = self.reads.end_round(ctx, rs.index) else { return };
+        let mut asks = Vec::new();
+        let Some(at) = self.reads.end_round(ctx, rs.index, sink.now, &mut asks) else { return };
         self.renew_lease(at, raw);
+        self.answer_asks(asks, rs.index, sink);
         self.run_reads(raw, env, sink);
     }
 
@@ -1693,8 +1781,11 @@ impl<E: NodeEngine> Leader<E> {
         let applied = self.next_apply - 1;
         // A read whose index is not applied yet stops the walk: never served
         // early, even if an index were ever out of order behind it.
-        while self.reads.waiting.front().is_some_and(|(i, _, _)| *i <= applied) {
-            let Some((_, c, req)) = self.reads.waiting.pop_front() else { break };
+        while self.reads.waiting.front().is_some_and(|(i, _, _, _)| *i <= applied) {
+            let Some((_, _, c, req)) = self.reads.waiting.pop_front() else { break };
+            if self.follow.is_some() {
+                self.stats.follower_reads += 1;
+            }
             self.serve_read(c, req, raw, env, sink);
         }
     }
@@ -1710,7 +1801,9 @@ impl<E: NodeEngine> Leader<E> {
                 Missing::Refused(why) => return self.units_refused(c, why, sink),
             }
         }
-        let now = self.batcher.stamp(sink.wall_ms);
+        // A follower's clock is the leader's answer and the applied batches:
+        // never its own wall clock.
+        let now = self.batcher.stamp(if self.follow.is_some() { 0 } else { sink.wall_ms });
         let (group, routing) = (self.group, &*env.routing);
         let ours = |v: VShardId| routing.group_of(v) == Some(group);
         let reads_wait = env.disk.slots.queued() > 0;
@@ -1955,8 +2048,17 @@ impl<E: NodeEngine> Leader<E> {
             // them are requeued at once, every vshard it names, though a
             // small table may keep only some.
             PeerMsg::Located { dc, ref owners, .. } => self.requeue(false, Some((dc, owners)), raw, env, sink),
-            // The node handles these (`Group::on_durable`, front doors).
-            PeerMsg::Hello { .. } | PeerMsg::Raft { .. } | PeerMsg::Durable { .. } | PeerMsg::Locate { .. } | PeerMsg::Forward { .. } => {}
+            // The node handles these (`Group::on_durable`, front doors,
+            // `Group::on_follower_msg`).
+            PeerMsg::Hello { .. }
+            | PeerMsg::Raft { .. }
+            | PeerMsg::Durable { .. }
+            | PeerMsg::Locate { .. }
+            | PeerMsg::Forward { .. }
+            | PeerMsg::ReadAsk { .. }
+            | PeerMsg::ReadAnswer { .. }
+            | PeerMsg::ReadRefused { .. }
+            | PeerMsg::Follow { .. } => {}
         }
     }
 
@@ -2467,6 +2569,7 @@ impl<E: NodeEngine> Leader<E> {
             for (c, _) in r.reqs {
                 sink.replies.push((c, error_reply::<E>(admission::retry(env.cfg.tune.admission_budget_ms))));
             }
+            self.refuse_asks(r.asks, None, sink);
         }
         // Rounds start at the end of each turn (`Group::step`); this one
         // only backs that up.
@@ -2637,7 +2740,8 @@ impl<E: NodeEngine> Leader<E> {
         // The config's group settings reach `apply` only through the log
         //: proposed on the first tick after this leader starts
         // and again whenever they differ. Shares the slice's one slot.
-        if let Some(cmd) = self.state.tune_change() {
+        let followers = self.followers_wanted.unwrap_or(self.state.group_tune().followers);
+        if let Some(cmd) = self.state.tune_change(followers) {
             self.slice_inflight = true;
             self.propose(cmd, Waiter::Slice { snapshot: false }, raw, env, sink);
             return;
@@ -2915,7 +3019,11 @@ impl<E: NodeEngine> Leader<E> {
             if !self.writer.waits_quorum(lane) {
                 continue;
             }
-            let mark = self.quorum_durable(raw, own, env.cfg.node);
+            // A follower goes by what the leader says a quorum holds.
+            let mark = match &self.follow {
+                Some(f) => f.quorum_mark,
+                None => self.quorum_durable(raw, own, env.cfg.node),
+            };
             if let Some(res) = self.writer.set_durable(LogIndex(mark), lane, &mut self.state, sink) {
                 self.write_result(res, raw, env, sink);
             }
@@ -3015,6 +3123,14 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn file_written(&mut self, res: Result<Written, WriteFailed>, sink: &mut Sink<E>) {
+        if let Some(f) = self.follow.as_mut() {
+            // A follower uploads nothing. Without a segment it cannot serve
+            // those entries: the group drops this copy (`Follow::broken`).
+            if let Err(e) = res {
+                f.broken.get_or_insert(format!("writing {} failed: {}", e.path, e.why));
+            }
+            return;
+        }
         match res {
             // An append that leaves the segment open: nothing to upload yet.
             Ok(w) if !w.closed => {}
@@ -3319,6 +3435,17 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 None
             }
+            Admin::SetFollowers { mode, .. } => {
+                if Self::evicting() {
+                    // A follower's changed units could never leave RAM: it
+                    // writes no snapshot they could be clean in.
+                    sink.admin_done(admin.clone(), Err("followers of an engine with evicting units keep the log only".into()));
+                    None
+                } else {
+                    self.followers_wanted = Some(*mode);
+                    Some(E::Cmd::from(CoreCmd::SetGroupTune(GroupTune { followers: *mode, ..self.state.group_tune() })))
+                }
+            }
             _ => {
                 sink.admin_done(admin.clone(), Err("not a leader step".into()));
                 None
@@ -3352,8 +3479,10 @@ impl<E: NodeEngine> Leader<E> {
     pub fn abandon(mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let err = CoreError::NotLeader { hint };
         let parked = self.unit_loads_end(&err, env.disk, sink);
-        // Subscribers move to the next leader.
-        env.subs.ended(self.group, hint);
+        // Subscribers move to the next leader (a follower copy has none).
+        if self.follow.is_none() {
+            env.subs.ended(self.group, hint);
+        }
         // The open batch was never proposed; pending ones were.
         let mut waiters = self.batcher.abandon();
         let proposed: Vec<Waiter> = self.pending.drain().flat_map(|p| p.waiters).collect();
@@ -3377,9 +3506,11 @@ impl<E: NodeEngine> Leader<E> {
                 ReadFor::Timer(_) => {}
             }
         }
-        for c in self.reads.drain_all() {
+        let mut asks = std::mem::take(&mut self.asks);
+        for c in self.reads.drain_all(&mut asks) {
             sink.replies.push((c, error_reply::<E>(err.clone())));
         }
+        self.refuse_asks(asks, hint, sink);
         for w in waiters {
             match w {
                 Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, error_reply::<E>(err.clone()))),
@@ -3698,34 +3829,76 @@ mod tests {
     }
 
     fn waiting_ids(q: &ReadQueue<KvRequest>) -> Vec<(u64, u64)> {
-        q.waiting.iter().map(|(i, c, _)| (*i, c.id)).collect()
+        q.waiting.iter().map(|(i, _, c, _)| (*i, c.id)).collect()
     }
 
     #[test]
     fn a_read_state_ends_its_round_and_every_older_one() {
         let mut q = ReadQueue::new();
-        assert!(q.end_round(5, 10).is_none());
-        q.push_round(4, RoundWait { reqs: reqs(&[1]), at: Mono(1) });
-        q.push_round(5, RoundWait { reqs: reqs(&[]), at: Mono(2) });
-        q.push_round(6, RoundWait { reqs: reqs(&[2, 3]), at: Mono(3) });
+        assert!(q.end_round(5, 10, Mono(0), &mut Vec::new()).is_none());
+        q.push_round(4, RoundWait { reqs: reqs(&[1]), asks: Vec::new(), at: Mono(1) });
+        q.push_round(5, RoundWait { reqs: reqs(&[]), asks: Vec::new(), at: Mono(2) });
+        q.push_round(6, RoundWait { reqs: reqs(&[2, 3]), asks: Vec::new(), at: Mono(3) });
         assert_eq!(q.len(), 3);
-        assert!(q.end_round(9, 10).is_none(), "a stale context (an expired round) is ignored");
+        assert!(q.end_round(9, 10, Mono(0), &mut Vec::new()).is_none(), "a stale context (an expired round) is ignored");
         assert_eq!(q.len(), 3);
         // raft dropped round 4: round 5's answer covers it.
-        assert_eq!(q.end_round(5, 10), Some(Mono(2)), "the time round 5 was sent");
+        assert_eq!(q.end_round(5, 10, Mono(0), &mut Vec::new()), Some(Mono(2)), "the time round 5 was sent");
         assert_eq!(waiting_ids(&q), vec![(10, 1)]);
         assert_eq!((q.rounds.len(), q.in_rounds, q.len()), (1, 2, 3));
-        assert_eq!(q.end_round(6, 12), Some(Mono(3)));
+        assert_eq!(q.end_round(6, 12, Mono(0), &mut Vec::new()), Some(Mono(3)));
         assert_eq!(waiting_ids(&q), vec![(10, 1), (12, 2), (12, 3)], "in index order");
-        assert!(q.end_round(6, 12).is_none(), "ends once");
+        assert!(q.end_round(6, 12, Mono(0), &mut Vec::new()).is_none(), "ends once");
         assert_eq!((q.rounds.len(), q.in_rounds, q.len()), (0, 0, 3));
+    }
+
+    #[test]
+    fn a_round_hands_its_follower_asks_and_those_of_older_rounds_to_its_end() {
+        let mut q = ReadQueue::new();
+        let n = |id| plinth_core::NodeId(id);
+        q.push_round(1, RoundWait { reqs: reqs(&[1]), asks: vec![(n(2), 11)], at: Mono(1) });
+        q.push_round(2, RoundWait { reqs: Vec::new(), asks: vec![(n(3), 12), (n(2), 13)], at: Mono(2) });
+        q.push_round(3, RoundWait { reqs: reqs(&[2]), asks: vec![(n(3), 14)], at: Mono(3) });
+        let mut asks = Vec::new();
+        assert_eq!(q.end_round(2, 40, Mono(9), &mut asks), Some(Mono(2)));
+        assert_eq!(asks, vec![(n(2), 11), (n(3), 12), (n(2), 13)], "round 1's ask is covered by round 2's index");
+        assert_eq!(q.waiting.front().map(|w| (w.0, w.1)), Some((40, Mono(9))), "reads wait with the time the index was known");
+        let mut rest = Vec::new();
+        assert_eq!(q.drain_all(&mut rest).len(), 2);
+        assert_eq!(rest, vec![(n(3), 14)], "a leadership that ends refuses the asks still out");
+    }
+
+    #[test]
+    fn a_refused_ask_takes_only_its_own_round_out() {
+        let mut q = ReadQueue::new();
+        q.push_round(1, RoundWait { reqs: reqs(&[1, 2]), asks: Vec::new(), at: Mono(1) });
+        q.push_round(2, RoundWait { reqs: reqs(&[3]), asks: Vec::new(), at: Mono(2) });
+        assert!(q.take_round(9).is_none());
+        assert_eq!(q.take_round(1).map(|r| r.reqs.len()), Some(2));
+        assert_eq!((q.rounds.len(), q.in_rounds, q.len()), (1, 1, 1));
+        assert!(q.end_round(1, 5, Mono(3), &mut Vec::new()).is_none(), "a refused round is not answered later");
+    }
+
+    #[test]
+    fn reads_that_waited_too_long_for_their_index_are_taken_out() {
+        let mut q = ReadQueue::new();
+        q.push_round(1, RoundWait { reqs: reqs(&[1]), asks: Vec::new(), at: Mono(0) });
+        q.end_round(1, 5, Mono(100), &mut Vec::new());
+        q.push_round(2, RoundWait { reqs: reqs(&[2]), asks: Vec::new(), at: Mono(0) });
+        q.end_round(2, 6, Mono(130), &mut Vec::new());
+        let mut late = Vec::new();
+        q.expire_waiting(Mono(149), 50, &mut late);
+        assert!(late.is_empty(), "both younger than the limit");
+        q.expire_waiting(Mono(150), 50, &mut late);
+        assert_eq!(late.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(waiting_ids(&q), vec![(6, 2)]);
     }
 
     #[test]
     fn rounds_expire_oldest_first() {
         let mut q = ReadQueue::new();
-        q.push_round(1, RoundWait { reqs: reqs(&[1, 2]), at: Mono(100) });
-        q.push_round(2, RoundWait { reqs: reqs(&[3]), at: Mono(150) });
+        q.push_round(1, RoundWait { reqs: reqs(&[1, 2]), asks: Vec::new(), at: Mono(100) });
+        q.push_round(2, RoundWait { reqs: reqs(&[3]), asks: Vec::new(), at: Mono(150) });
         assert!(q.expire_oldest(Mono(199), 100).is_none(), "younger than the limit");
         let r = q.expire_oldest(Mono(200), 100).map(|r| r.reqs.len());
         assert_eq!(r, Some(2));
@@ -3733,7 +3906,7 @@ mod tests {
         assert!(q.expire_oldest(Mono(249), 100).is_none());
         assert!(q.expire_oldest(Mono(250), 100).is_some());
         assert!(q.expire_oldest(Mono(999), 100).is_none(), "none left");
-        assert!(q.end_round(2, 5).is_none(), "an expired round is not answered again");
+        assert!(q.end_round(2, 5, Mono(0), &mut Vec::new()).is_none(), "an expired round is not answered again");
         assert_eq!(q.len(), 0);
     }
 
@@ -3741,10 +3914,10 @@ mod tests {
     fn drain_all_answers_queued_out_and_waiting_reads() {
         let mut q = ReadQueue::new();
         q.queued.extend(reqs(&[1]));
-        q.push_round(7, RoundWait { reqs: reqs(&[2]), at: Mono(0) });
-        q.push_round(8, RoundWait { reqs: reqs(&[3]), at: Mono(0) });
-        q.end_round(7, 4);
-        let mut ids: Vec<u64> = q.drain_all().iter().map(|c| c.id).collect();
+        q.push_round(7, RoundWait { reqs: reqs(&[2]), asks: Vec::new(), at: Mono(0) });
+        q.push_round(8, RoundWait { reqs: reqs(&[3]), asks: Vec::new(), at: Mono(0) });
+        q.end_round(7, 4, Mono(0), &mut Vec::new());
+        let mut ids: Vec<u64> = q.drain_all(&mut Vec::new()).iter().map(|c| c.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2, 3]);
         assert_eq!(q.len(), 0);

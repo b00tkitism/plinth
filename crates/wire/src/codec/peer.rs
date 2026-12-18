@@ -6,7 +6,8 @@ use plinth_core::peer::{DurableMark, MovedUnit, Owner, PeerMsg, Restore};
 /// Most restores one frame names: restores are rare operator steps, and a
 /// chain of them is short.
 const RESTORES_MAX: usize = 4_096;
-use plinth_core::{Key, DcId, GroupId, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
+use plinth_core::config::FollowerApply;
+use plinth_core::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 
 impl<I: Wire> Wire for PeerMsg<I> {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -92,6 +93,32 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 put_slice(out, owners);
                 put_slice(out, restores);
             }
+            PeerMsg::ReadAsk { group, ctx } => {
+                put_tag(out, 15);
+                group.encode(out);
+                ctx.encode(out);
+            }
+            PeerMsg::ReadAnswer { group, ctx, term, index, time } => {
+                put_tag(out, 16);
+                group.encode(out);
+                ctx.encode(out);
+                term.encode(out);
+                index.encode(out);
+                time.encode(out);
+            }
+            PeerMsg::ReadRefused { group, ctx, hint } => {
+                put_tag(out, 17);
+                group.encode(out);
+                ctx.encode(out);
+                hint.encode(out);
+            }
+            PeerMsg::Follow { group, term, mode, durable } => {
+                put_tag(out, 18);
+                group.encode(out);
+                term.encode(out);
+                mode.encode(out);
+                durable.encode(out);
+            }
             PeerMsg::Forward { origin, addr, hops, frame } => {
                 put_tag(out, 13);
                 origin.encode(out);
@@ -129,6 +156,10 @@ impl<I: Wire> Wire for PeerMsg<I> {
             7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
             8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()? }),
             10 => Ok(PeerMsg::Durable { marks: r.vec("PeerMsg.marks", usize::MAX)? }),
+            15 => Ok(PeerMsg::ReadAsk { group: GroupId::decode(r)?, ctx: r.u64()? }),
+            16 => Ok(PeerMsg::ReadAnswer { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()?, index: r.u64()?, time: LogTime::decode(r)? }),
+            17 => Ok(PeerMsg::ReadRefused { group: GroupId::decode(r)?, ctx: r.u64()?, hint: Option::<NodeId>::decode(r)? }),
+            18 => Ok(PeerMsg::Follow { group: GroupId::decode(r)?, term: r.u64()?, mode: FollowerApply::decode(r)?, durable: r.u64()? }),
             // A vshard list is bounded by the vshards of one DC.
             11 => Ok(PeerMsg::Locate { asker: GroupId::decode(r)?, vshards: r.vec("PeerMsg.vshards", plinth_core::VSHARDS as usize)? }),
             12 => Ok(PeerMsg::Located {
@@ -278,7 +309,7 @@ mod tests {
         let mut empty = with[..fields].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[15])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 15 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[19])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 19 }));
     }
 
     /// A durable report round-trips under tag 10: the count, then each

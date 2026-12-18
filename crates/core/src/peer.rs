@@ -1,8 +1,9 @@
 //! Messages between engine processes, over the engine's stream item `I`.
 //! Encoded by `plinth-wire`.
 
+use crate::config::FollowerApply;
 use crate::engine::StreamEntry;
-use crate::{Key, DcId, GroupId, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
+use crate::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use serde::{Deserialize, Serialize};
 
 /// One frame between two engine processes.
@@ -183,6 +184,55 @@ pub enum PeerMsg<I> {
     Durable {
         /// One mark per group, ascending by group.
         marks: Vec<DurableMark>,
+    },
+    // CONTRACT: added (follower reads, plinth 1.4).
+    /// Follower -> leader: the read index for the reads that arrived at
+    /// the follower in one turn. Answered by `ReadAnswer` or `ReadRefused`.
+    ReadAsk {
+        /// Group.
+        group: GroupId,
+        /// The follower's id for the ask.
+        ctx: u64,
+    },
+    /// Leader -> follower: reads asked about with `ctx` may be served once
+    /// the follower applied `index`. `index` is the leader's commit index
+    /// when the ask arrived under its lease, or the index of a ReadIndex
+    /// round that started after it arrived.
+    ReadAnswer {
+        /// Group.
+        group: GroupId,
+        /// From the ask.
+        ctx: u64,
+        /// The leader's term.
+        term: u64,
+        /// The read index.
+        index: u64,
+        /// The leader's batch clock when it answered: time rules
+        /// (expiry) see what a leader read would see.
+        time: LogTime,
+    },
+    /// Leader -> follower: the ask is not answered (not the leader, not
+    /// serving yet, the round failed).
+    ReadRefused {
+        /// Group.
+        group: GroupId,
+        /// From the ask.
+        ctx: u64,
+        /// The leader this node knows, if any.
+        hint: Option<NodeId>,
+    },
+    /// Leader -> voters: the group's follower setting, and in periodic-sync
+    /// mode the index a quorum holds on disk (a follower writes no warm
+    /// file past it). Sent when either changes and about once a second.
+    Follow {
+        /// Group.
+        group: GroupId,
+        /// The leader's term.
+        term: u64,
+        /// `GroupTune::followers`, as applied by the leader.
+        mode: FollowerApply,
+        /// The quorum-durable index (periodic sync); 0 with sync on commit.
+        durable: u64,
     },
 }
 

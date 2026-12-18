@@ -210,6 +210,9 @@ pub struct LoopStats {
     inputs_since_wait: u64,
     inputs_per_wait_max: u64,
     handle_ns_sum: u64,
+    /// Spare-time slices (`Machine::idle`) and their time.
+    idles: u64,
+    idle_ns_sum: u64,
     slowest: Option<(u64, InputKey)>,
     busy_ns_max: u64,
     timer_late_ns_max: u64,
@@ -281,6 +284,8 @@ impl LoopStats {
             inputs_since_wait: 0,
             inputs_per_wait_max: 0,
             handle_ns_sum: 0,
+            idles: 0,
+            idle_ns_sum: 0,
             slowest: None,
             busy_ns_max: 0,
             timer_late_ns_max: 0,
@@ -366,6 +371,12 @@ impl LoopStats {
         if self.slowest.is_none_or(|(worst, _)| ns > worst) {
             self.slowest = Some((ns, key));
         }
+    }
+
+    /// One spare-time slice took `ns`.
+    pub fn idle(&mut self, ns: u64) {
+        self.idles += 1;
+        self.idle_ns_sum = self.idle_ns_sum.saturating_add(ns);
     }
 
     /// The loop is about to submit and wait, after `busy_ns` of work since
@@ -535,6 +546,10 @@ impl LoopStats {
             ratio(self.inputs, self.iterations),
             self.handle_ns_sum / 1_000
         );
+        if self.idles > 0 {
+            // Writing into a String cannot fail.
+            let _ = write!(l, ", spare-time slices {} ({} us)", self.idles, self.idle_ns_sum / 1_000);
+        }
         if let Some((ns, k)) = self.slowest {
             // Writing into a String cannot fail.
             let _ = write!(l, ", slowest input {} us ({} tag {} group {})", ns / 1_000, k.kind, tag_name(tag_slot(k.tag)), k.group);

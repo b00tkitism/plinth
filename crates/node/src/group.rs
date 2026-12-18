@@ -1,5 +1,6 @@
 //! One group member: its Raft log, its `RawNode`, and (while leader) its
-//! [`Leader`].
+//! [`Leader`], or (while it follows a group whose followers apply,
+//! `GroupTune::followers`) its own copy of the state (`leader::follow`).
 //!
 //! Every member, whatever its role, handles Raft's committed entries the
 //! same way: configuration changes and `Trim` (keepers read only
@@ -13,18 +14,19 @@
 use crate::admission::UNAPPLIED_BYTES_MAX;
 use crate::env::{Env, Raw};
 use crate::fds::Lane;
-use crate::leader::Leader;
+use crate::admission::MemoryLevel;
+use crate::leader::{Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::logging::raft_logger;
 use crate::sink::{ClientRef, IoSink, Sink};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
-use plinth_core::config::{Tune, Voters};
+use plinth_core::config::{FollowerApply, Tune, Voters};
 use plinth_core::control::{Admin, GroupStatus, Role, Uploaded};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
-use plinth_core::peer::DurableMark;
+use plinth_core::peer::{DurableMark, PeerMsg};
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, Mono, NodeId};
@@ -52,6 +54,15 @@ const INFLIGHT_MSGS: usize = 256;
 /// this: raft drops proposals while it catches up (up to an election
 /// timeout), so a balancer must not pick a lagging member.
 const TRANSFER_LAG_MAX: u64 = 1_000;
+
+/// A follower copy dropped (lag, memory, a failure) is built again only
+/// after a wait: this at first, doubled with each drop up to
+/// `REBUILD_WAIT_MAX_MS`, so a node at peak load does not reload snapshots
+/// over and over.
+const REBUILD_WAIT_MIN_MS: u64 = 1_000;
+const REBUILD_WAIT_MAX_MS: u64 = 60_000;
+/// A follower copy serving this long resets the rebuild wait.
+const REBUILD_RESET_MS: u64 = 60_000;
 
 /// Interval of the Raft tick, derived from the heartbeat.
 pub(crate) fn tick_ms(tune: &Tune) -> u64 {
@@ -261,6 +272,23 @@ pub(crate) struct Group<E: NodeEngine> {
     leader_id: u64,
     role: StateRole,
     leader: Option<Leader<E>>,
+    /// This member's own copy of the state while it follows a group whose
+    /// followers apply (`leader::follow`); never at once with `leader`.
+    follower: Option<Box<Leader<E>>>,
+    /// The group's follower setting as the leader last sent it
+    /// (`PeerMsg::Follow`), or as this member's state held it when it led.
+    follow_mode: FollowerApply,
+    /// No follower copy is built before this (after one was dropped), and
+    /// the wait the next drop doubles.
+    rebuild_at: Mono,
+    rebuild_wait_ms: u64,
+    /// When the follower copy was built.
+    follower_since: Mono,
+    /// In the node's queue of groups with spare-time work.
+    pub(crate) spare_queued: bool,
+    /// Check the follower copy against the setting and this member's role
+    /// at the next step (a configuration change applied).
+    follower_wanted: bool,
     /// Proposed configuration changes by log index (at most one pending
     /// in raft; ordered so a lost leadership answers them in index order).
     conf_waiters: BTreeMap<u64, Admin>,
@@ -324,6 +352,13 @@ impl<E: NodeEngine> Group<E> {
             leader_id: 0,
             role: StateRole::Follower,
             leader: None,
+            follower: None,
+            follow_mode: FollowerApply::Off,
+            rebuild_at: Mono(0),
+            rebuild_wait_ms: 0,
+            follower_since: Mono(0),
+            spare_queued: false,
+            follower_wanted: false,
             conf_waiters: BTreeMap::new(),
             pending_trim: None,
             read_logs: FastMap::default(),
@@ -438,12 +473,13 @@ impl<E: NodeEngine> Group<E> {
 
     /// Bytes of RAM held (state and log tail).
     pub fn ram_bytes(&self) -> usize {
-        self.leader.as_ref().map_or(0, |l| l.ram_bytes()) + self.raft_log().map_or(0, |l| l.ram_bytes())
+        let copy = self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.ram_bytes());
+        copy + self.raft_log().map_or(0, |l| l.ram_bytes())
     }
 
     /// RAM by part, for the periodic report.
     pub fn ram_parts(&self, r: &mut RamReport) {
-        if let Some(l) = self.leader.as_ref() {
+        if let Some(l) = self.leader.as_ref().or(self.follower.as_deref()) {
             l.ram_parts(r);
         }
         r.add("raft log in RAM (tail + read cache)", self.raft_log().map_or(0, |l| l.ram_bytes()));
@@ -659,6 +695,10 @@ impl<E: NodeEngine> Group<E> {
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
             leader.start_round(raw, sink);
         }
+        let leader = self.leader_hint();
+        if let (Some(f), Some(to)) = (self.follower.as_mut(), leader) {
+            f.send_ask(to, sink);
+        }
         for _ in 0..READY_ROUNDS_MAX {
             let Store::Running(raw) = &mut self.store else { return };
             if !raw.has_ready() {
@@ -678,6 +718,10 @@ impl<E: NodeEngine> Group<E> {
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
             leader.writer_syncfs(raw, self.durable, env, sink);
             leader.release_answers(raw, self.durable, env, sink);
+            leader.send_follow(raw, self.durable, env, sink);
+        }
+        if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
+            f.writer_syncfs(raw, self.durable, env, sink);
         }
         // Async fetches raft started inside `&self` storage calls are only
         // issued by the next `&mut` log call with an output vector.
@@ -740,7 +784,7 @@ impl<E: NodeEngine> Group<E> {
         }
         // The leader applies them from here (raft already cloned them out
         // of the log; a second clone was wasted).
-        if let Some(l) = self.leader.as_mut() {
+        if let Some(l) = self.leader.as_mut().or(self.follower.as_deref_mut()) {
             l.hand_committed(committed, sink.now);
         }
         if let (Some(index), Store::Running(raw)) = (last, &mut self.store) {
@@ -805,6 +849,8 @@ impl<E: NodeEngine> Group<E> {
                         None => sink.admin_done(admin, Ok(())),
                     }
                 }
+                // A member made a learner or removed keeps the log only.
+                self.follower_wanted = true;
             }
             Err(e) => {
                 // Also the case of a change replayed after a crash between
@@ -834,6 +880,13 @@ impl<E: NodeEngine> Group<E> {
     }
 
     fn on_soft_state(&mut self, leader_id: u64, role: StateRole, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if leader_id != self.leader_id {
+            // Answers to asks sent to the old leader no longer count.
+            let hint = (leader_id != 0).then_some(NodeId(leader_id));
+            if let Some(f) = self.follower.as_mut() {
+                f.asks_lost(hint, sink);
+            }
+        }
         self.leader_id = leader_id;
         self.role = role;
         if leader_id != 0 {
@@ -847,10 +900,15 @@ impl<E: NodeEngine> Group<E> {
             // they end here even if no leader side was built.
             env.subs.ended(self.id, hint);
         }
-        let Store::Running(raw) = &mut self.store else { return };
+        if !matches!(self.store, Store::Running(_)) {
+            return;
+        }
         if !is_leader {
             if let Some(old) = self.leader.take() {
-                // The read cache is the leader's only.
+                // The setting this member's state held, until the next
+                // leader says otherwise.
+                self.follow_mode = old.followers_setting();
+                // The read cache followed the leader's state only.
                 E::cache_drop_group(env.cache, self.id);
                 old.abandon(hint, env, sink);
             }
@@ -858,8 +916,13 @@ impl<E: NodeEngine> Group<E> {
             for (_, admin) in std::mem::take(&mut self.conf_waiters) {
                 sink.admin_unknown(admin);
             }
+            self.update_follower(env, sink);
             return;
         }
+        // The leader loads its own state; reads waiting at the copy come
+        // here again.
+        self.drop_follower("leads", false, Some(self.me), env, sink);
+        let Store::Running(raw) = &mut self.store else { return };
         if self.leader.as_ref().is_some_and(|l| l.term() == raw.raft.term) {
             return;
         }
@@ -883,20 +946,62 @@ impl<E: NodeEngine> Group<E> {
     }
 
     fn drive_leader(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if std::mem::take(&mut self.follower_wanted) {
+            self.update_follower(env, sink);
+        }
         let Store::Running(raw) = &mut self.store else { return };
         if let Some(leader) = self.leader.as_mut() {
-            leader.apply(raw, self.raft_applied, env, sink);
+            leader.apply(raw, self.raft_applied, APPLY_SLICE_BYTES, env, sink);
         }
-        self.trim_if_safe(sink);
+        // A spare-time copy applies only from `spare_apply`.
+        if let Some(f) = self.follower.as_mut().filter(|f| !f.wants_spare_time()) {
+            f.apply(raw, self.raft_applied, APPLY_SLICE_BYTES, env, sink);
+        }
+        self.follow_applied_mode(env, sink);
+        self.trim_if_safe(env, sink);
     }
 
-    /// Act on a committed `Trim` once the leader's state is past it (a
-    /// loading leader still needs the entries above its snapshot).
-    fn trim_if_safe(&mut self, sink: &mut Sink<E>) {
+    /// The follower copy applied a change of the group's setting: this
+    /// member follows it (and drops the copy for `Off`).
+    fn follow_applied_mode(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some(mode) = self.follower.as_mut().and_then(|f| f.applied_mode_change()) {
+            self.follow_mode = mode;
+            self.update_follower(env, sink);
+        }
+    }
+
+    /// Spare time: apply at most about `budget` bytes of the follower copy's
+    /// backlog (`FollowerApply::Spare`).
+    pub fn spare_apply(&mut self, budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
+            f.apply(raw, self.raft_applied, budget, env, sink);
+        }
+        self.follow_applied_mode(env, sink);
+        self.trim_if_safe(env, sink);
+    }
+
+    /// The follower copy has a backlog it applies only with spare time.
+    pub fn wants_spare(&self) -> bool {
+        self.follower.as_ref().is_some_and(|f| f.wants_spare())
+    }
+
+    /// Act on a committed `Trim` once the leader's state, or the follower
+    /// copy, is past it (a loading copy still needs the entries above its
+    /// snapshot). A copy too far behind is dropped instead: the log is not
+    /// kept for it.
+    fn trim_if_safe(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some((below, marker)) = self.pending_trim.clone() else { return };
         if let Some(l) = &self.leader {
             if l.next_apply() < below.0 {
                 return;
+            }
+        }
+        if let Some(f) = &self.follower {
+            if f.next_apply() < below.0 {
+                if f.behind_bytes() as u64 <= self.tune.follower_lag_bytes {
+                    return;
+                }
+                self.drop_follower("too far behind to hold up a trim", true, self.leader_hint(), env, sink);
             }
         }
         let Store::Running(raw) = &mut self.store else { return };
@@ -984,6 +1089,133 @@ impl<E: NodeEngine> Group<E> {
         if let Some(leader) = self.leader.as_mut().filter(|_| !env.fenced) {
             leader.tick(raw, trim_due, env, sink);
         }
+        self.follower_tick(env, sink);
+    }
+
+    // ----- the follower copy --------------------------------------------
+
+    /// The follower copy's tick: its timeouts, and whether it may stay.
+    /// A copy that failed, or whose process is short of memory, is dropped;
+    /// one dropped earlier is built again once its wait is over.
+    fn follower_tick(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let hint = self.leader_hint();
+        if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
+            f.follower_tick(hint, raw, env, sink);
+            let broken = f.take_broken();
+            if let Some(why) = broken {
+                self.drop_follower(&why, true, hint, env, sink);
+            } else if env.memory != MemoryLevel::Normal {
+                self.drop_follower("process memory above its normal level", true, hint, env, sink);
+            } else if sink.now.since(self.follower_since) >= REBUILD_RESET_MS * 1_000_000 {
+                self.rebuild_wait_ms = 0;
+            }
+            return;
+        }
+        if self.follow_mode != FollowerApply::Off && sink.now >= self.rebuild_at {
+            self.update_follower(env, sink);
+        }
+    }
+
+    /// Whether this member keeps a follower copy: the group's followers
+    /// apply, it is a voter that does not lead (learners keep the log
+    /// only), the engine's units never leave RAM, and its process has
+    /// memory to spare.
+    fn may_follow(&self, env: &Env<'_, E>) -> bool {
+        let Store::Running(raw) = &self.store else { return false };
+        self.follow_mode != FollowerApply::Off
+            && !Leader::<E>::evicting()
+            && self.leader.is_none()
+            && raw.raft.state != StateRole::Leader
+            && raw.raft.prs().conf().voters().contains(self.me.0)
+            && !env.fenced
+            && env.memory == MemoryLevel::Normal
+    }
+
+    /// Build, keep, retune or drop the follower copy to match the setting
+    /// and this member's role.
+    fn update_follower(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let hint = self.leader_hint();
+        if !self.may_follow(env) {
+            self.drop_follower("followers keep the log only here", false, hint, env, sink);
+            return;
+        }
+        if let Some(f) = self.follower.as_mut() {
+            f.set_mode(self.follow_mode);
+            return;
+        }
+        if sink.now < self.rebuild_at {
+            return;
+        }
+        let Store::Running(raw) = &self.store else { return };
+        // The read cache follows the copy's apply from its first entry.
+        E::cache_drop_group(env.cache, self.id);
+        let committed = raw.raft.raft_log.committed;
+        let mut f = Leader::follower(self.id, committed, self.follow_mode, env, self.log.clone(), sink);
+        if env.routing.known() {
+            f.set_map(env.routing.epoch(), env.routing.owned_by(self.id));
+        }
+        self.follower = Some(Box::new(f));
+        self.follower_since = sink.now;
+    }
+
+    /// Drop the follower copy: its reads go to `hint`. `backoff`: it could
+    /// not keep up or failed, so the next one waits (`REBUILD_WAIT_MIN_MS`).
+    fn drop_follower(&mut self, why: &str, backoff: bool, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Some(f) = self.follower.take() else { return };
+        warn!(self.log, "follower copy dropped"; "group" => self.id.0, "why" => why);
+        f.abandon(hint, env, sink);
+        E::cache_drop_group(env.cache, self.id);
+        if backoff {
+            self.rebuild_wait_ms = (self.rebuild_wait_ms * 2).clamp(REBUILD_WAIT_MIN_MS, REBUILD_WAIT_MAX_MS);
+            self.rebuild_at = sink.now.plus_ms(self.rebuild_wait_ms);
+        }
+    }
+
+    /// A follower-read message (`PeerMsg::ReadAsk`, `ReadAnswer`,
+    /// `ReadRefused`, `Follow`) from `from`, whatever this member's role.
+    pub fn on_follower_msg(&mut self, from: NodeId, msg: PeerFrame<E>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let hint = self.leader_hint();
+        let Store::Running(raw) = &mut self.store else { return };
+        let from_leader = |term: u64, raw: &Raw| from.0 == self.leader_id && term == raw.raft.term;
+        match msg {
+            PeerMsg::ReadAsk { group, ctx } => match self.leader.as_mut() {
+                Some(l) if !env.fenced && raw.raft.prs().conf().voters().contains(from.0) => l.on_ask(from, ctx, raw, sink),
+                _ => sink.peer.push((from, PeerMsg::ReadRefused { group, ctx, hint })),
+            },
+            PeerMsg::ReadAnswer { ctx, term, index, time, .. } => {
+                // Only a fresh index from this term's leader counts.
+                if !from_leader(term, raw) {
+                    return;
+                }
+                let Some(f) = self.follower.as_mut() else { return };
+                // The leader committed `index` in its term: learn it now
+                // rather than with the next append (as raft's own
+                // `MsgReadIndexResp` does). Not while the log may lack a
+                // tail it acknowledged (lost-tail rule 2).
+                if !raw.raft.lost_tail {
+                    raw.raft.raft_log.maybe_commit(index, term);
+                }
+                f.on_answer(ctx, index, time, raw, env, sink);
+            }
+            PeerMsg::ReadRefused { ctx, hint: theirs, .. } => {
+                if let Some(f) = self.follower.as_mut() {
+                    f.on_refused(ctx, theirs.or(hint), sink);
+                }
+            }
+            PeerMsg::Follow { term, mode, durable, .. } => {
+                if !from_leader(term, raw) {
+                    return;
+                }
+                if let Some(f) = self.follower.as_mut() {
+                    f.set_quorum_mark(durable);
+                }
+                if mode != self.follow_mode || self.follower.is_none() {
+                    self.follow_mode = mode;
+                    self.update_follower(env, sink);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// A batch timer or other group timer.
@@ -1000,7 +1232,7 @@ impl<E: NodeEngine> Group<E> {
 
     /// A file completion with this group's token (not the log's).
     pub fn on_io(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        match (self.leader.as_mut(), &mut self.store) {
+        match (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             (Some(leader), Store::Running(raw)) => leader.on_io(input, raw, env, sink),
             _ => false,
         }
@@ -1009,7 +1241,7 @@ impl<E: NodeEngine> Group<E> {
     /// Reads came free for a job of `lane` this group's leader queued:
     /// start it, or answer it if it is too old. True if it was answered.
     pub fn start_queued_read(&mut self, lane: Lane, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        match (self.leader.as_mut(), &mut self.store) {
+        match (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             (Some(leader), Store::Running(raw)) => leader.start_queued_read(lane, raw, env, sink),
             _ => false,
         }
@@ -1017,7 +1249,7 @@ impl<E: NodeEngine> Group<E> {
 
     /// A helper fetch finished.
     pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, covers: Option<LogIndex>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        match (self.leader.as_mut(), &mut self.store) {
+        match (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             (Some(leader), Store::Running(raw)) => leader.on_fetched(request, result, covers, raw, env, sink),
             _ => false,
         }
@@ -1069,6 +1301,12 @@ impl<E: NodeEngine> Group<E> {
         }
         let hint = self.leader_hint();
         let running = self.is_running();
+        if let (None, Some(f)) = (&self.leader, self.follower.as_mut()) {
+            if !E::cost(&req).write {
+                f.follower_read(c, req, hint, env, sink);
+                return;
+            }
+        }
         let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) else {
             let err = if running { CoreError::NotLeader { hint } } else { CoreError::NotReady };
             sink.replies.push((c, error_reply::<E>(err)));
@@ -1181,7 +1419,7 @@ impl<E: NodeEngine> Group<E> {
             sink.replies.push((c, answer_reply::<E>(Ok(reply))));
             return;
         }
-        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             leader.on_log_read(request, entries, raw, env, sink);
         }
     }
@@ -1264,7 +1502,7 @@ impl<E: NodeEngine> Group<E> {
             role,
             term,
             commit: LogIndex(commit),
-            applied: self.leader.as_ref().map_or(LogIndex(0), |l| l.applied()),
+            applied: self.leader.as_ref().or(self.follower.as_deref()).map_or(LogIndex(0), |l| l.applied()),
             first_index: LogIndex(first),
             learner_match: learner,
             // Raft can make this member leader while the node handles an
@@ -1279,9 +1517,10 @@ impl<E: NodeEngine> Group<E> {
             snap_floor: None,
             dead_blocks: None,
             trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
-            state_bytes: self.leader.as_ref().map_or(0, |l| l.state_bytes()),
+            state_bytes: self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.state_bytes()),
             tail_guard: self.tail_guard_until.is_some(),
             tail_unguarded: self.tail_unguarded(),
+            applies: self.follower.is_some(),
         }
     }
 
@@ -1322,7 +1561,7 @@ impl<E: NodeEngine> Group<E> {
     /// Counters since the last call (the leader's included), then reset.
     pub fn take_stats(&mut self) -> GroupStats {
         let mut s = std::mem::take(&mut self.stats);
-        if let Some(l) = self.leader.as_mut() {
+        if let Some(l) = self.leader.as_mut().or(self.follower.as_deref_mut()) {
             s.merge(&l.take_stats());
         }
         s

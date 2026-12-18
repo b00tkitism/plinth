@@ -5,6 +5,7 @@
 //! connection. Encoded by `plinth-wire`.
 
 use crate::cmd::{KeyMerge, ObjectRef, RunRef};
+use crate::config::FollowerApply;
 use crate::{
     DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId,
 };
@@ -324,6 +325,17 @@ pub enum Admin {
         /// The group it was restored as.
         to: GroupId,
     },
+    // CONTRACT: added (follower apply; wire tag 16).
+    /// Set whether the group's followers apply its log
+    /// (`GroupTune::followers`), proposed by the leader. Refused for an
+    /// engine whose units can leave RAM (`Unit::EVICT`): its followers
+    /// keep the log only.
+    SetFollowers {
+        /// Group.
+        group: GroupId,
+        /// The new setting.
+        mode: FollowerApply,
+    },
 }
 
 /// A file the engine wrote and the helper uploads.
@@ -559,6 +571,11 @@ pub struct GroupStatus {
     /// loss. Writes acked in the last `periodic_sync_ms` before two
     /// members lost power together may then be lost. Operator alarm.
     pub tail_unguarded: u32,
+    // CONTRACT: added (follower apply, plinth 1.4).
+    /// A follower that keeps its own copy of the state
+    /// (`GroupTune::followers`): it writes the group's warm segments
+    /// itself, so the keeper downloads none.
+    pub applies: bool,
 }
 
 /// Raft role of a member.

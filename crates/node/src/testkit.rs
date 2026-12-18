@@ -226,6 +226,10 @@ pub struct World<E: NodeEngine> {
     /// timer); a syncfs is group 0. A step is one `handle` call.
     pub log_syncs: Vec<(usize, u64, u64, bool)>,
     pub steps: u64,
+    /// No node has spare time (peak load): `Machine::idle` is never called.
+    pub no_spare_time: bool,
+    /// Spare-time slices handed out (`Machine::idle`), per node.
+    pub idles: Vec<u64>,
 }
 
 impl<E: NodeEngine> World<E> {
@@ -256,6 +260,8 @@ impl<E: NodeEngine> World<E> {
             held: Vec::new(),
             log_syncs: Vec::new(),
             steps: 0,
+            no_spare_time: false,
+            idles: vec![0; n],
         };
         for i in 0..n {
             let cfg = f(config(i as u64 + 1));
@@ -310,6 +316,10 @@ impl<E: NodeEngine> World<E> {
         let (i, input) = match self.queue.pop_front() {
             Some(x) => x,
             None => {
+                // No input is waiting: spare time, before the clock moves on.
+                if self.spare_slice() {
+                    return true;
+                }
                 let Some(((at, _), (i, token))) = self.timers.pop_first() else { return false };
                 self.now = self.now.max(at);
                 (i, Input::Timer { token })
@@ -333,6 +343,23 @@ impl<E: NodeEngine> World<E> {
                 _ => {}
             }
         }
+        for o in out {
+            self.output(i, o);
+        }
+        true
+    }
+
+    /// One spare-time slice of the first node that wants one (`Machine::idle`).
+    fn spare_slice(&mut self) -> bool {
+        if self.no_spare_time {
+            return false;
+        }
+        let Some(i) = (0..self.nodes.len()).find(|i| self.frozen != Some(*i) && self.nodes[*i].wants_idle()) else { return false };
+        let mut out = Vec::new();
+        let wall = self.now.0 / 1_000_000;
+        self.nodes[i].idle(self.now, wall, &mut out);
+        self.idles[i] += 1;
+        self.steps += 1;
         for o in out {
             self.output(i, o);
         }

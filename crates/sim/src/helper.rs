@@ -19,6 +19,7 @@ use plinth_core::engine::EngineFiles;
 use crate::world::{addr, End, Event, World, SimEngine, SimMachine};
 use plinth_core::engine::BlockDone;
 use plinth_core::cmd::{KeyMerge, CarriedRun, ObjectRef, PagesFreed, RunFile, RunRef};
+use plinth_core::config::FollowerApply;
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
 use plinth_core::io::{Input, Listener};
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -1021,6 +1022,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.drive_move();
         self.drive_members();
         self.drive_restore();
+        self.drive_followers();
         if !self.finished {
             self.schedule_in(300 * MS, Event::AdminTick);
         }
@@ -1041,6 +1043,48 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// True once every bootstrap step is done (clients may start earlier and retry).
     pub(crate) fn bootstrapped(&self) -> bool {
         self.activation_done()
+    }
+
+    // ----- follower apply settings ------------------------------------------
+
+    /// `SimConfig::followers`: once the groups are up, draw each group's
+    /// setting and maybe a switch to another one during the workload
+    /// (both directions are switched at runtime); give each through its
+    /// members when due. A fixed `Off` gives nothing.
+    fn drive_followers(&mut self) {
+        if self.cfg.followers == Some(FollowerApply::Off) || !self.bootstrapped() {
+            return;
+        }
+        if self.follower_plan.is_none() {
+            let may = self.nodes.iter().filter_map(|n| n.machine.as_ref()).all(|m| m.followers_may_apply());
+            let mut plan = Vec::new();
+            if may {
+                let modes = [FollowerApply::Off, FollowerApply::Spare, FollowerApply::Full];
+                let groups: Vec<GroupId> = self.groups.keys().copied().collect();
+                for g in groups {
+                    let first = self.cfg.followers.unwrap_or_else(|| modes[self.rng.gen_range(0..3)]);
+                    plan.push((self.now, g, first));
+                    if self.cfg.followers.is_none() && self.rng.gen_bool(0.5) {
+                        let at = self.now + self.rng.gen_range(0..self.cfg.duration_ms.max(1)) * MS;
+                        plan.push((at, g, modes[self.rng.gen_range(0..3)]));
+                    }
+                }
+            }
+            plan.sort_by_key(|p| std::cmp::Reverse(p.0));
+            self.follower_plan = Some(plan);
+        }
+        let now = self.now;
+        while let Some((at, g, mode)) = self.follower_plan.as_ref().and_then(|p| p.last().copied()) {
+            if at > now {
+                break;
+            }
+            if let Some(p) = self.follower_plan.as_mut() {
+                p.pop();
+            }
+            let voters = self.groups.get(&g).cloned().unwrap_or_default();
+            self.note(format!("group {} followers {}", g.0, mode.name()));
+            self.add_task(Admin::SetFollowers { group: g, mode }, voters, false, false);
+        }
     }
 
     // ----- the simulated mover --------------------------------------------
@@ -1704,6 +1748,7 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
             state_bytes: 0,
         };
         let has = |w: &crate::kv::KvWorld, path: &str| holders.iter().filter(|j| w.nodes[**j].disk.read_path(path).is_some()).count();
@@ -1797,6 +1842,7 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
             state_bytes: 0,
         };
         assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");

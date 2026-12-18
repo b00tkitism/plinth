@@ -1304,6 +1304,7 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
             state_bytes: 0,
         }
     }
@@ -1397,6 +1398,7 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
             state_bytes: 0,
         };
         assert_eq!(c.handle(CoreEvent::Engine(FromEngine::Status(vec![s.clone()]))), vec![Action::Statuses(vec![s.clone()])]);
@@ -1425,6 +1427,7 @@ mod tests {
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
+            applies: false,
             state_bytes: 0,
         };
         let list = Some(vec!["runs/1/a.blk".to_string()]);

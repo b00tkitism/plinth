@@ -310,4 +310,18 @@ pub trait Machine {
     /// True once the machine wants the process to exit (after a fatal error
     /// was logged). The runtime then exits with a non-zero status.
     fn should_exit(&self) -> bool;
+
+    // CONTRACT: added (spare-time work, plinth 1.4).
+    /// True if the machine has work it does only with spare time (`idle`).
+    fn wants_idle(&self) -> bool {
+        false
+    }
+
+    /// Spare time: the runtime has no input to hand over and would sleep
+    /// now. Do one small slice of the spare-time work (it is called again
+    /// while `wants_idle`, between the inputs that keep arriving), like
+    /// `handle` otherwise.
+    fn idle(&mut self, now: Mono, wall_ms: u64, out: &mut Vec<Output>) {
+        let _ = (now, wall_ms, out);
+    }
 }

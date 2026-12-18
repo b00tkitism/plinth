@@ -261,7 +261,8 @@ pub(crate) mod fake {
                 | Admin::ImportDelta { group, .. }
                 | Admin::IndexMerge { group, .. }
                 | Admin::RestoreGroup { group, .. }
-                | Admin::DropGroup { group, .. } => *group,
+                | Admin::DropGroup { group, .. }
+                | Admin::SetFollowers { group, .. } => *group,
             }
         }
     }

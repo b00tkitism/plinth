@@ -8,7 +8,7 @@ use crate::disk::{SimDisk, EOPNOTSUPP};
 use crate::helper::{HelperState, MemberChange, SimMove, SimRestore};
 use crate::history::{ActiveSample, History, Violation};
 use plinth_core::engine::EngineFiles;
-use plinth_core::config::{EngineConfig, Tune, Voters, MEMORY_MIB_MIN};
+use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::request::CoreRequest;
@@ -52,6 +52,11 @@ pub trait SimEngine: Sized {
     fn next_request<M: SimMachine>(w: &mut World<M, Self>) -> Self::Request;
     /// The key a request routes by; `None`: the request is not sent.
     fn key_of(request: &Self::Request) -> Option<Key>;
+    /// True for a read any voter may answer (a follower read), when the
+    /// group's followers apply.
+    fn is_read(_request: &Self::Request) -> bool {
+        false
+    }
     /// A refusal the client acts on (the error kept, and what to do), or
     /// `None` for an answer.
     fn refused(reply: &Self::Reply) -> Option<(Self::Error, Retry)>;
@@ -138,6 +143,11 @@ pub trait SimMachine: Machine {
     /// they learned from, since it started.
     fn debug_learned_counts(&self) -> plinth_node::LearnedCounts {
         plinth_node::LearnedCounts::default()
+    }
+    /// True if followers may apply (`Admin::SetFollowers`): engines whose
+    /// units leave RAM keep the log only on followers.
+    fn followers_may_apply(&self) -> bool {
+        true
     }
 }
 
@@ -251,6 +261,12 @@ pub struct SimConfig {
     /// With faults: global discovery goes down now and then for a few
     /// seconds (`discovery_down`): DCs already known keep working.
     pub discovery_outages: bool,
+    /// Every group's follower apply setting (`Admin::SetFollowers`);
+    /// `None` draws one per group, and maybe a switch during the run, per
+    /// seed (`World::drive_followers`). With a setting other than `Off`
+    /// clients send some reads to any voter. `Off` (the default) runs as
+    /// before follower reads, event for event.
+    pub followers: Option<FollowerApply>,
 }
 
 impl Default for SimConfig {
@@ -307,6 +323,7 @@ impl Default for SimConfig {
             upload_refusals: 0.0,
             door_faults: false,
             discovery_outages: false,
+            followers: Some(FollowerApply::Off),
         }
     }
 }
@@ -422,6 +439,9 @@ pub(crate) enum Event {
     RelayTick,
     /// The feed reader drains after the final reads.
     FeedDrain,
+    /// A node has spare time (`Machine::idle`; valid only for that
+    /// incarnation).
+    Idle { node: usize, inc: u64 },
 }
 
 /// A fault to undo.
@@ -472,6 +492,8 @@ pub(crate) struct NodeSlot<M> {
     pub slow_ns: u64,
     /// Disk operations submitted and not completed, by id.
     pub pending: BTreeMap<u64, PendingIo>,
+    /// An `Event::Idle` is scheduled for this incarnation.
+    pub idle_armed: bool,
 }
 
 /// A disk operation in flight. Its effect lands when it completes (a
@@ -643,6 +665,11 @@ pub struct World<M, E: SimEngine> {
     /// Groups a member of which counted a guard expiry
     /// (`GroupStatus::tail_unguarded`).
     unguarded: BTreeSet<GroupId>,
+    /// `SimConfig::followers`: the settings still to give, by when
+    /// (drawn once the groups are up).
+    pub(crate) follower_plan: Option<Vec<(u64, GroupId, FollowerApply)>>,
+    /// Reads a member other than the leader answered (follower reads).
+    pub(crate) follower_reads: u64,
 }
 
 impl<M: SimMachine, E: SimEngine> World<M, E> {
@@ -661,6 +688,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 wall_skew_ms: rng.gen_range(0..50),
                 slow_ns: 0,
                 pending: BTreeMap::new(),
+                idle_armed: false,
             })
             .collect::<Vec<_>>();
         for slot in &mut nodes {
@@ -735,6 +763,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             committed: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
             unguarded: BTreeSet::new(),
+            follower_plan: None,
+            follower_reads: 0,
         };
         w.homes = w.keys().into_iter().map(|b| (b, (home_dc(b, w.cfg.dcs), DirEpoch(0)))).collect();
         w.assign_vshards();
@@ -949,6 +979,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::RelayIn(input) => self.relay_in(*input),
             Event::RelayTick => self.relay_tick(),
             Event::FeedDrain => self.feed_drain(),
+            Event::Idle { node, inc } => self.idle(node, inc),
             Event::SyncFsIssued { node, inc, id } => {
                 if self.nodes[node].inc == inc && self.nodes[node].pending.contains_key(&id) {
                     self.reach(node, crate::crash::Point::LogSyncFsInFlight);
@@ -968,6 +999,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let slot = &mut self.nodes[i];
         slot.machine = Some((self.factory)(slot.config.clone(), seed));
         slot.inc += 1;
+        slot.idle_armed = false;
         let inc = slot.inc;
         self.note(format!("node {} starts", i + 1));
         self.deliver(i, inc, Input::Start);
@@ -986,7 +1018,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
         let mut out = Vec::new();
         m.handle(mono, wall, input, &mut out);
-        let exit = m.should_exit();
+        self.after_turn(i, out);
+    }
+
+    /// Carry out what a node's turn (`handle` or `idle`) asked for, and
+    /// give it spare time later if it wants some.
+    fn after_turn(&mut self, i: usize, out: Vec<Output>) {
+        let exit = self.nodes[i].machine.as_ref().is_some_and(|m| m.should_exit());
         // Before its replies leave: a commit is seen before any client
         // hears of it, and before a power loss can take it.
         self.check_leader_completeness(i);
@@ -996,7 +1034,38 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if exit {
             self.note(format!("node {} exits after a fatal error", i + 1));
             self.crash(i, false);
+            return;
         }
+        self.arm_idle(i);
+    }
+
+    /// Schedule spare time for node `i` if it wants some: mostly soon,
+    /// sometimes only after a long busy spell (a node at peak load), so
+    /// spare-time work falls behind and catches up again.
+    fn arm_idle(&mut self, i: usize) {
+        let slot = &self.nodes[i];
+        if slot.idle_armed || !slot.machine.as_ref().is_some_and(|m| m.wants_idle()) {
+            return;
+        }
+        let inc = slot.inc;
+        self.nodes[i].idle_armed = true;
+        let delay = if self.rng.gen_bool(0.05) { self.rng.gen_range(50..2_000) * MS } else { self.rng.gen_range(0..2_000) * 1_000 };
+        self.schedule_in(delay, Event::Idle { node: i, inc });
+    }
+
+    /// Node `i`'s spare time (`Event::Idle`).
+    fn idle(&mut self, i: usize, inc: u64) {
+        let slot = &mut self.nodes[i];
+        if slot.inc != inc {
+            return;
+        }
+        slot.idle_armed = false;
+        let Some(m) = slot.machine.as_mut().filter(|m| m.wants_idle()) else { return };
+        let mono = Mono(self.now + slot.mono_offset);
+        let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
+        let mut out = Vec::new();
+        m.idle(mono, wall, &mut out);
+        self.after_turn(i, out);
     }
 
     pub(crate) fn input_at(&mut self, i: usize, at: u64, input: Input) {

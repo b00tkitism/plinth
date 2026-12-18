@@ -1295,6 +1295,19 @@ impl<M: Machine + StatsSource> Executor<M> {
         Ok(())
     }
 
+    /// One slice of the machine's spare-time work (`Machine::idle`).
+    fn idle(&mut self) -> io::Result<()> {
+        let start = mono_now();
+        let mut out = std::mem::take(&mut self.out);
+        self.machine.idle(start, wall_ms(), &mut out);
+        for o in out.drain(..) {
+            self.exec(o)?;
+        }
+        self.out = out;
+        self.stats.idle(mono_now().0.saturating_sub(start.0));
+        Ok(())
+    }
+
     /// The machine exits: its last counters, with the totals since start
     /// (such as the disk bytes by stage), are printed once more.
     fn stopped(&mut self) -> io::Result<()> {
@@ -1389,13 +1402,19 @@ impl<M: Machine + StatsSource> Executor<M> {
 
     /// Submit and sleep until a completion or the next timer.
     fn wait(&mut self) -> io::Result<()> {
+        // Inputs left over from a full drain, or completions already
+        // posted: submit and reap, do not sleep (and arm no kernel timer).
+        let mut work_left = !self.inputs.is_empty() || !self.ring.completion().is_empty();
+        let next = wake_at(self.timers.keys().next().map(|(at, _)| *at), self.held.front().map(|&(_, due)| due));
+        // It would sleep: spare time for the machine's spare-time work, one
+        // slice, then look for completions again without sleeping.
+        if wait_for(work_left, next, mono_now()) != WaitFor::Nothing && self.machine.wants_idle() {
+            self.idle()?;
+            work_left = true;
+        }
         let entered_at = mono_now().0;
         self.stats.waiting(entered_at.saturating_sub(self.awake_at));
         self.stats.entered();
-        // Inputs left over from a full drain, or completions already
-        // posted: submit and reap, do not sleep (and arm no kernel timer).
-        let work_left = !self.inputs.is_empty() || !self.ring.completion().is_empty();
-        let next = wake_at(self.timers.keys().next().map(|(at, _)| *at), self.held.front().map(|&(_, due)| due));
         let result = match wait_for(work_left, next, mono_now()) {
             WaitFor::Nothing => self.submit_no_wait(),
             WaitFor::Ns(ns) => {
@@ -3354,6 +3373,76 @@ mod tests {
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(opened, "the open never completed after {} immediate timers", timers);
+    }
+
+    /// Always has spare-time work (like a follower copy far behind) and
+    /// counts it; opens a file and sets a 20 ms timer at start. Every
+    /// input is handled before the next spare slice.
+    struct Spare {
+        slices: u64,
+        /// Slices run while an input was ready to handle.
+        slices_with_input_ready: u64,
+        opened: bool,
+        timer_fired: bool,
+        started: Option<Mono>,
+    }
+
+    impl Machine for Spare {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => {
+                    self.started = Some(now);
+                    out.push(Output::Open { token: Token { tag: 5, group: 0, seq: 2 }, path: "f".into(), create: false });
+                    out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(20) });
+                }
+                Input::Timer { .. } => self.timer_fired = true,
+                Input::Opened { .. } => self.opened = true,
+                _ => {}
+            }
+        }
+
+        fn should_exit(&self) -> bool {
+            self.opened && self.timer_fired
+        }
+
+        fn wants_idle(&self) -> bool {
+            true
+        }
+
+        fn idle(&mut self, now: Mono, _wall_ms: u64, _out: &mut Vec<Output>) {
+            self.slices += 1;
+            // A due timer is an input ready to handle.
+            if self.started.is_some_and(|s| now.since(s) > 1_000_000_000) {
+                self.slices_with_input_ready += 1;
+            }
+        }
+    }
+
+    impl StatsSource for Spare {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// Spare-time work runs only when the loop would sleep: endless spare
+    /// work never delays the machine's file opens or its timer.
+    #[test]
+    fn spare_time_work_yields_to_inputs_and_timers() {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-spare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("f"), [1u8; 3]).expect("file");
+        let spare = Spare { slices: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
+        let mut exec = Executor::new(spare, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        let start = std::time::Instant::now();
+        exec.run().expect("run");
+        let took = start.elapsed();
+        let m = &exec.machine;
+        let (slices, late) = (m.slices, m.slices_with_input_ready);
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(slices > 0, "no spare time while waiting 20 ms");
+        assert_eq!(late, 0, "spare work ran past the timer");
+        assert!(took < std::time::Duration::from_secs(1), "the timer waited for spare work: {took:?}");
     }
 
     /// Reads a memory-fs file in an endless chain (each answer asks the

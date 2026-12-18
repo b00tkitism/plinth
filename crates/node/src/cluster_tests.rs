@@ -747,7 +747,7 @@ fn same_seed_same_run() {
 }
 
 /// Activate the vshard of `key` through the leader's helper.
-fn activate(w: &mut World, helper: u64, key: Key) {
+pub(crate) fn activate(w: &mut World, helper: u64, key: Key) {
     let unit = MoveUnit::VShard(key.vshard());
     w.control(helper, &ToEngine::Admin(Admin::Activate { group: GROUP, unit, epoch: 1 }));
     let mut done = None;
