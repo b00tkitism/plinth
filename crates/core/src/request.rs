@@ -50,6 +50,19 @@ pub enum CoreRequest {
         /// Groups, at most `limits::SUBSCRIBE_GROUPS_MAX`.
         groups: Vec<GroupId>,
     },
+    /// The wire handshake: `wire` is the client's version of the engine's
+    /// wire (`Engine::WIRE_VERSION`). Answered at once, in any state, with
+    /// the engine's (`CoreAnswer::Hello`). Connection state.
+    Hello {
+        /// The client's wire version.
+        wire: u32,
+    },
+    /// Push to this connection what is applied in every group this engine
+    /// leads and serves, now and later: each group the engine starts
+    /// serving is announced first (`Started`), and a group it stops
+    /// leading just stops. The connection keeps it until it closes; its
+    /// `Subscribe`d groups are kept apart. Connection state.
+    SubscribeLed,
 }
 
 /// The core requests' tags inside every engine's request encoding
@@ -67,6 +80,11 @@ impl CoreRequest {
     pub const READ_FEED: u8 = 240;
     /// Tag of `FeedInfo`.
     pub const FEED_INFO: u8 = 241;
+    /// Tag of `Hello`: never renumbered, so any engine reads any client's
+    /// hello.
+    pub const HELLO: u8 = 242;
+    /// Tag of `SubscribeLed`.
+    pub const SUBSCRIBE_LED: u8 = 243;
 }
 
 /// A core request inside an engine's request, borrowed.
@@ -107,6 +125,13 @@ pub enum CoreRequestRef<'a> {
         /// Groups.
         groups: &'a [GroupId],
     },
+    /// See [`CoreRequest::Hello`].
+    Hello {
+        /// The client's wire version.
+        wire: u32,
+    },
+    /// See [`CoreRequest::SubscribeLed`].
+    SubscribeLed,
 }
 
 /// An engine's client request type: the core requests are among its arms.

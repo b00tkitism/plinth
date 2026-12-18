@@ -1197,6 +1197,54 @@ fn a_subscription_on_a_member_without_a_leader_side_ends_on_its_next_soft_state(
     assert_eq!(ended.iter().map(|(g, _)| *g).collect::<Vec<_>>(), vec![GROUP], "{ended:?}");
 }
 
+/// The groups `frames` announce started.
+fn started_in(frames: &[ClientFrame]) -> Vec<GroupId> {
+    frames.iter().flat_map(|f| if let ClientFrame::Started { groups } = f { groups.clone() } else { Vec::new() }).collect()
+}
+
+/// A led subscription on every node: only the leader's is started, at
+/// once; a leader change ends the old leader's (`Ended`, with the new
+/// leader) and starts the new leader's once it serves: one started
+/// subscriber per group at any time, each told once.
+#[test]
+fn a_led_subscription_is_started_only_at_the_serving_leader() {
+    let (mut w, helpers, l) = serving_cluster();
+    let clients: Vec<u64> = (0..3).map(|i| w.connect_test(i, Listener::Client)).collect();
+    let mut frames: Vec<Vec<ClientFrame>> = vec![Vec::new(); 3];
+    for (i, c) in clients.iter().enumerate() {
+        w.send_test(*c, &to_bytes(&ClientFrame::Request { id: 1, request: KvRequest::Core(plinth_core::request::CoreRequest::SubscribeLed) }));
+        assert!(w.run_until(5_000, |w| {
+            frames[i].extend(frames_of(w, *c));
+            frames[i].iter().any(|f| matches!(f, ClientFrame::Reply { id: 1, .. }))
+        }), "not answered on node {}: {}", i + 1, w.describe());
+        assert!(frames[i].contains(&ClientFrame::Reply { id: 1, reply: KvReply::Subscribed { not_leader: vec![] } }), "{:?}", frames[i]);
+    }
+    let started: Vec<Vec<GroupId>> = frames.iter().map(|f| started_in(f)).collect();
+    assert_eq!(started[l], vec![GROUP]);
+    assert!((0..3).filter(|i| *i != l).all(|i| started[i].is_empty()), "{started:?}");
+    let f = (l + 1) % 3;
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
+    let mut moved = Vec::new();
+    assert!(w.run_until(10_000, |w| {
+        moved.extend(frames_of(w, clients[f]));
+        !started_in(&moved).is_empty()
+    }), "never started on node {}: {}", f + 1, w.describe());
+    assert!(w.serving(f) && w.leader() == Some(f), "started once it serves");
+    assert_eq!(started_in(&moved), vec![GROUP]);
+    let mut old = Vec::new();
+    assert!(w.run_until(5_000, |w| {
+        old.extend(frames_of(w, clients[l]));
+        !ended_in(&old).is_empty()
+    }), "the old leader's led connection was never told: {}", w.describe());
+    assert_eq!(ended_in(&old).iter().map(|(g, _)| *g).collect::<Vec<_>>(), vec![GROUP]);
+    let _ = w.run_until(2_000, |_| false);
+    for (i, c) in clients.iter().enumerate() {
+        let rest = frames_of(&mut w, *c);
+        assert!(started_in(&rest).is_empty() && ended_in(&rest).is_empty(), "node {}: told once: {rest:?}", i + 1);
+    }
+    assert!(w.nodes[l].subs.wants(GROUP), "the old leader keeps its led connection");
+}
+
 /// The node-side connection of test connection `test`.
 fn node_conn(w: &World, test: u64) -> ConnId {
     w.links.iter().find(|(_, e)| matches!(e, End::Test(x) if *x == test)).map(|((_, c), _)| ConnId(*c)).expect("a test connection")

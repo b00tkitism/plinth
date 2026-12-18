@@ -178,6 +178,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let state = &mut self.clients[c];
         state.conns.insert(node, mine);
         state.frames.insert(mine, FrameReader::new(CLIENT_FRAME_MAX));
+        // Its id 0 is no op's (they count from 1): the answer is dropped.
+        if let Some(request) = E::hello() {
+            let mut bytes = Vec::new();
+            frame_into(&plinth_wire::to_bytes(&Frame::<E>::Request { id: 0, request }), &mut bytes);
+            self.send(mine, bytes);
+        }
         mine
     }
 
@@ -222,7 +228,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         Ok(ClientFrame::Reply { id, reply }) => replies.push((id, reply)),
                         Ok(ClientFrame::ReplyBatch { items }) => replies.extend(items),
                         // The sim never subscribes: a push is out of sync too.
-                        Ok(ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. }) | Err(_) => {
+                        Ok(ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. }) | Err(_) => {
                             broken = true;
                             break;
                         }

@@ -421,6 +421,11 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// Whether this member leads and serves (pushes what it applies).
+    pub fn serves(&self) -> bool {
+        self.leader.as_ref().is_some_and(|l| !l.loading())
+    }
+
     /// The leader we know of.
     pub fn leader_hint(&self) -> Option<NodeId> {
         (self.leader_id != 0).then(|| from_raft(self.id, self.leader_id))

@@ -227,7 +227,7 @@ async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<E
                 ClientFrame::RequestBatch { items } => items.into_iter().all(|(id, request)| tx.send(Ev::Ask(conn, id, request)).is_ok()),
                 // Replies and pushes come from engines, never from a
                 // consumer: its connection is closed, as an engine would.
-                ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } => false,
+                ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. } => false,
             })
             .await;
             let _ = tx.send(Ev::Closed(conn));
@@ -299,7 +299,7 @@ fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &Cluste
                 // A leader never asks, and the relay subscribes to nothing:
                 // anything else closes the link (its asks go again on a
                 // new one).
-                ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } => false,
+                ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. } => false,
             })
             .await;
         }

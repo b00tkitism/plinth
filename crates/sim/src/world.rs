@@ -47,6 +47,13 @@ pub trait SimEngine: Sized {
     /// The purpose of a workload operation.
     const WORKLOAD: Self::Purpose;
 
+    /// The request every new client connection sends first, unanswered
+    /// by the sim (`CoreRequest::Hello` for an engine with a wire
+    /// version); `None`: nothing.
+    fn hello() -> Option<Self::Request> {
+        None
+    }
+
     /// The next workload request (the harness checks the client has one
     /// left).
     fn next_request<M: SimMachine>(w: &mut World<M, Self>) -> Self::Request;

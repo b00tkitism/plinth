@@ -33,6 +33,8 @@ pub(crate) struct Conn<R> {
     pub max_frame: usize,
     /// Client requests not yet answered (bounded by admission).
     pub inflight: usize,
+    /// The client sent a `Hello` of the engine's wire version.
+    pub greeted: bool,
     /// Replies of this `handle` call, sent at its end (`Conns::take_replies`).
     replies: Vec<(u64, R)>,
     /// Bytes those replies are known to need at least (`queue_reply`).
@@ -75,7 +77,7 @@ impl<R> Conns<R> {
             self.slots.resize_with(i + 1, || None);
         }
         if let Some(slot) = self.slots.get_mut(i) {
-            *slot = Some((conn, Conn { kind, partial: Vec::new(), max_frame: max, inflight: 0, replies: Vec::new(), reply_bytes: 0 }));
+            *slot = Some((conn, Conn { kind, partial: Vec::new(), max_frame: max, inflight: 0, greeted: false, replies: Vec::new(), reply_bytes: 0 }));
         }
     }
 

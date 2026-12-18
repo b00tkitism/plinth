@@ -36,6 +36,11 @@ pub fn put_core_request(out: &mut Vec<u8>, req: CoreRequestRef<'_>) {
             put_tag(out, CoreRequest::FEED_INFO);
             put_slice(out, groups);
         }
+        CoreRequestRef::Hello { wire } => {
+            put_tag(out, CoreRequest::HELLO);
+            wire.encode(out);
+        }
+        CoreRequestRef::SubscribeLed => put_tag(out, CoreRequest::SUBSCRIBE_LED),
     }
 }
 
@@ -49,6 +54,8 @@ pub fn get_core_request(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreReques
         CoreRequest::UNSUBSCRIBE => r.vec("Request.groups", SUBSCRIBE_GROUPS_MAX).map(|groups| CoreRequest::Unsubscribe { groups }),
         CoreRequest::READ_FEED => read_feed(r),
         CoreRequest::FEED_INFO => r.vec("Request.groups", SUBSCRIBE_GROUPS_MAX).map(|groups| CoreRequest::FeedInfo { groups }),
+        CoreRequest::HELLO => r.u32().map(|wire| CoreRequest::Hello { wire }),
+        CoreRequest::SUBSCRIBE_LED => Ok(CoreRequest::SubscribeLed),
         _ => return None,
     };
     Some(req)
@@ -83,6 +90,8 @@ mod tests {
             CoreRequest::Unsubscribe { groups: vec![GroupId(4)] },
             CoreRequest::ReadFeed { from: vec![feed_from()], wait_ms: FEED_WAIT_MS_MAX, max_bytes: 9 },
             CoreRequest::FeedInfo { groups: vec![GroupId(5), GroupId(6)] },
+            CoreRequest::Hello { wire: 7 },
+            CoreRequest::SubscribeLed,
         ]
     }
 
@@ -93,6 +102,8 @@ mod tests {
             CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
             CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },
             CoreRequest::FeedInfo { groups } => CoreRequestRef::FeedInfo { groups },
+            CoreRequest::Hello { wire } => CoreRequestRef::Hello { wire: *wire },
+            CoreRequest::SubscribeLed => CoreRequestRef::SubscribeLed,
         }
     }
 
@@ -123,7 +134,7 @@ mod tests {
 
     #[test]
     fn other_tags_are_left_to_the_engine() {
-        for tag in (0..=u8::MAX).filter(|t| ![CoreRequest::READ_LOG, CoreRequest::SUBSCRIBE, CoreRequest::UNSUBSCRIBE, CoreRequest::READ_FEED, CoreRequest::FEED_INFO].contains(t)) {
+        for tag in (0..=u8::MAX).filter(|t| ![CoreRequest::READ_LOG, CoreRequest::SUBSCRIBE, CoreRequest::UNSUBSCRIBE, CoreRequest::READ_FEED, CoreRequest::FEED_INFO, CoreRequest::HELLO, CoreRequest::SUBSCRIBE_LED].contains(t)) {
             assert_eq!(get_core_request(tag, &mut Reader::new(&[])), None);
         }
     }

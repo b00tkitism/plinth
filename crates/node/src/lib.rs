@@ -1039,9 +1039,18 @@ impl<E: NodeEngine> Node<E> {
                 items.into_iter().all(|(id, request)| self.client_item(conn, id, request, sink))
             }
             // Replies and pushes come from us, never from a client.
-            Ok(ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. })
+            Ok(ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. })
             | Err(_) => false,
         }
+    }
+
+    /// Why a request of a connection must wait for the wire hello, if it
+    /// must: an engine with a wire version (`Engine::WIRE_VERSION` not 0)
+    /// serves a connection only after a `Hello` of that version, except
+    /// the feed requests (feed records carry their own format version).
+    fn hello_missing(wire: u32, greeted: bool, core: Option<CoreRequestRef<'_>>) -> Option<String> {
+        let feed = matches!(core, Some(CoreRequestRef::ReadFeed { .. } | CoreRequestRef::FeedInfo { .. }));
+        (wire != 0 && !greeted && !feed).then(|| format!("send the wire hello first: this engine speaks wire version {wire}"))
     }
 
     /// One client request, alone or from a batch.
@@ -1056,8 +1065,27 @@ impl<E: NodeEngine> Node<E> {
             sink.replies.push((c, error_reply::<E>(admission::retry(self.cfg.tune.admission_budget_ms))));
             return true;
         }
+        let hello = match request.core() {
+            Some(CoreRequestRef::Hello { wire }) => Some(wire),
+            _ => None,
+        };
+        if let Some(wire) = hello {
+            cn.greeted = wire == E::WIRE_VERSION;
+            let answer = CoreAnswer::Hello { wire: E::WIRE_VERSION, release: E::RELEASE.to_string() };
+            sink.replies.push((c, answer_reply::<E>(Ok(answer))));
+            return true;
+        }
+        if let Some(why) = Self::hello_missing(E::WIRE_VERSION, cn.greeted, request.core()) {
+            sink.replies.push((c, error_reply::<E>(CoreError::Invalid(why))));
+            return true;
+        }
         match request.core() {
             // Connection state, answered here: not routed to a group.
+            Some(CoreRequestRef::SubscribeLed) => {
+                let serving = self.groups.iter().filter(|(_, g)| g.serves()).map(|(id, _)| *id);
+                self.subs.subscribe_led(conn, serving);
+                sink.replies.push((c, answer_reply::<E>(Ok(CoreAnswer::Subscribed { not_leader: Vec::new() }))));
+            }
             Some(CoreRequestRef::Subscribe { groups, replace }) => {
                 let reply = self.subscribe(conn, groups, replace);
                 sink.replies.push((c, reply));
@@ -3199,6 +3227,63 @@ mod tests {
         assert!(!n.subs.wants(GroupId(4)));
     }
 
+    /// The wire hello is answered by the node, in any state (here with no
+    /// group), with the engine's wire version and release, matched or
+    /// not; it marks the connection greeted only if it matched.
+    #[test]
+    fn a_hello_is_answered_with_the_engines_wire_version() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        let answer = KvReply::Hello { wire: Kv::WIRE_VERSION, release: Kv::RELEASE.to_string() };
+        for (id, wire, greeted) in [(1, Kv::WIRE_VERSION + 1, false), (2, Kv::WIRE_VERSION, true)] {
+            let out = request(&mut n, 5, id, KvRequest::Core(CoreRequest::Hello { wire }));
+            assert_eq!(replies(&out), vec![(id, answer.clone())]);
+            assert_eq!(n.conns.get(ConnId(5)).map(|c| c.greeted), Some(greeted), "wire {wire}");
+        }
+        let out = request(&mut n, 5, 3, KvRequest::Core(CoreRequest::Hello { wire: 9 }));
+        assert_eq!(replies(&out), vec![(3, answer)]);
+        assert_eq!(n.conns.get(ConnId(5)).map(|c| c.greeted), Some(false), "a later mismatch ungreets");
+    }
+
+    /// An engine with a wire version refuses what a connection sends
+    /// before a matching hello, the feed requests excepted; one without
+    /// (0, as the test engine) refuses nothing.
+    #[test]
+    fn requests_before_the_hello_are_refused_only_with_a_wire_version() {
+        let groups = [GroupId(1)];
+        let read = CoreRequestRef::ReadLog { group: GroupId(1), from: LogIndex(1), max_bytes: 1 };
+        let feed = CoreRequestRef::FeedInfo { groups: &groups };
+        let from = [];
+        let read_feed = CoreRequestRef::ReadFeed { from: &from, wait_ms: 0, max_bytes: 1 };
+        for core in [None, Some(read), Some(CoreRequestRef::SubscribeLed)] {
+            assert_eq!(Node::hello_missing(0, false, core), None, "no wire version: {core:?}");
+            assert_eq!(Node::hello_missing(2, true, core), None, "greeted: {core:?}");
+            let why = Node::hello_missing(2, false, core);
+            assert!(why.is_some_and(|w| w.contains("send the wire hello first") && w.contains("version 2")), "{core:?}");
+        }
+        for core in [Some(feed), Some(read_feed)] {
+            assert_eq!(Node::hello_missing(2, false, core), None, "the feed needs none: {core:?}");
+        }
+    }
+
+    /// `SubscribeLed` on a node leading nothing: answered at once, no
+    /// group started, and the connection takes every group (it goes when
+    /// the connection closes).
+    #[test]
+    fn subscribe_led_is_answered_by_the_node_and_goes_with_the_connection() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        client(&mut n, 5);
+        let out = request(&mut n, 5, 1, KvRequest::Core(CoreRequest::SubscribeLed));
+        assert_eq!(replies(&out), vec![(1, subscribed(vec![]))]);
+        let sent = out.iter().filter_map(|o| if let Output::Send { data, .. } = o { Some(client_frames(data)) } else { None }).flatten();
+        assert!(sent.into_iter().all(|f| !matches!(f, ClientFrame::Started { .. })), "nothing led here");
+        assert!(n.subs.wants(GroupId(3)));
+        run(&mut n, Input::Closed { conn: ConnId(5) });
+        assert!(!n.subs.wants(GroupId(3)));
+    }
+
     #[test]
     fn a_client_sending_a_push_frame_is_closed() {
         let mut n = Node::new(config(1), 1);
@@ -3206,6 +3291,7 @@ mod tests {
         for (conn, frame) in [
             (5, ClientFrame::Pushed { next: 0, events: vec![] }),
             (6, ClientFrame::Ended { groups: vec![(GroupId(1), None)] }),
+            (7, ClientFrame::Started { groups: vec![GroupId(1)] }),
         ] {
             client(&mut n, conn);
             let mut data = Vec::new();
