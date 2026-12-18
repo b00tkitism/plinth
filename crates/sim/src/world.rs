@@ -2016,6 +2016,18 @@ pub(crate) mod tests {
         assert!(replica_reads > 0, "no read went to a replica");
     }
 
+    /// `followers: Some(Off)` is a hard off: the helper never sets a
+    /// group's followers, and no read is counted as a follower's (a read
+    /// the leader answers is the leader's, whatever a helper last heard).
+    #[test]
+    fn followers_off_sends_no_follower_setting_and_counts_no_follower_read() {
+        for seed in 1..=8 {
+            let r = crate::kv::run(SimConfig { seed, sync_on_commit: Some(false), ..SimConfig::default() });
+            assert_eq!(r.follower_reads, 0, "seed {seed}");
+            assert!(!r.history.notes.iter().any(|n| n.contains(" followers ")), "seed {seed}: a follower setting was sent");
+        }
+    }
+
     #[test]
     fn read_only_engines_come_after_every_dcs_voting_nodes() {
         let id = |i| node_id_in(i, 3, 2, 2);

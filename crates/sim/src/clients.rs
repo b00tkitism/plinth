@@ -266,7 +266,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let (c, b) = (op.client, op.key);
         let group = self.group_of_key(b);
         let Some((e, retry)) = E::refused(&reply) else {
-            let follower = |w: &Self, n: usize, g| w.helpers[n].roles.get(&g) != Some(&plinth_core::control::Role::Leader);
+            // The answering node's own Raft view: a helper's roles lag a
+            // leader change, which made a leader's answers count here.
+            let follower = |w: &Self, n: usize, g| {
+                w.nodes[n].machine.as_ref().is_some_and(|m| m.debug_raft().iter().any(|(rg, v)| *rg == g && !v.leader))
+            };
             if let (Some(n), Some(g)) = (node, group) {
                 if E::is_read(&op.request) && self.is_reader(n) {
                     self.replica_reads += 1;
