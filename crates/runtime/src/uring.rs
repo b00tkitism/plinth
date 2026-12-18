@@ -62,6 +62,17 @@ const INPUTS_PER_DRAIN: usize = 1024;
 /// it, deferred task work (`setup_defer_taskrun`) does not run, so no
 /// completion would be posted.
 const ENTER_GETEVENTS: u32 = 1;
+/// Spare-time work (`Machine::idle`) gets at most a quarter of the time
+/// the loop's thread was idle in its waits (the wait's time less the CPU
+/// the kernel used for it there, such as inline sends): the CPU it uses is
+/// CPU nothing else wanted, and most of the idle time stays free for the
+/// inputs that come during it. A busy loop gets next to none.
+const SPARE_SHARE_DIV: u64 = 4;
+/// Spare time saved at most (a long sleep does not buy a long burst).
+const SPARE_CREDIT_MAX_NS: i64 = 5_000_000;
+/// While spare work waits for spare time, the loop sleeps at most this
+/// long at once, so an idle loop earns it soon.
+const SPARE_PROBE_NS: u64 = 500_000;
 /// Most bytes per `read`/`write` call (the kernel caps one call anyway).
 const IO_MAX: usize = 1 << 30;
 /// Pause before re-arming `accept` after an error (e.g. `EMFILE`).
@@ -94,6 +105,12 @@ fn clock(id: libc::clockid_t) -> u64 {
 /// `CLOCK_MONOTONIC` in nanoseconds.
 pub fn mono_now() -> Mono {
     Mono(clock(libc::CLOCK_MONOTONIC))
+}
+
+/// CPU time this thread used, in nanoseconds (kernel work done for it in
+/// a wait, such as io_uring's inline sends, included).
+fn thread_cpu_ns() -> u64 {
+    clock(libc::CLOCK_THREAD_CPUTIME_ID)
 }
 
 /// `CLOCK_REALTIME` in milliseconds since the Unix epoch.
@@ -909,6 +926,17 @@ enum WaitFor {
     Completion,
 }
 
+impl WaitFor {
+    /// Sleep at most `ns`.
+    fn at_most(self, ns: u64) -> WaitFor {
+        match self {
+            WaitFor::Nothing => WaitFor::Nothing,
+            WaitFor::Ns(n) => WaitFor::Ns(n.min(ns)),
+            WaitFor::Completion => WaitFor::Ns(ns),
+        }
+    }
+}
+
 /// How long the wait may sleep at `now`: not at all while work is left
 /// (inputs from a full drain, completions already posted) or the next
 /// deadline has come; else until that deadline, or a completion.
@@ -1124,6 +1152,10 @@ pub struct Executor<M: Machine + StatsSource> {
     stats: LoopStats,
     /// Monotonic nanoseconds when the last wait returned.
     awake_at: u64,
+    /// Spare time earned by idle waits and not yet spent (`SPARE_SHARE_DIV`).
+    /// A slice may run past it: the debt (below 0) is paid by later waits
+    /// before the next slice.
+    spare_credit_ns: i64,
     /// For each `Input::Received` in `inputs`, in the same order: `awake_at`
     /// of the turn that reaped it (stats: the turn lag).
     received_at: VecDeque<u64>,
@@ -1222,6 +1254,7 @@ impl<M: Machine + StatsSource> Executor<M> {
             held: VecDeque::new(),
             stats: LoopStats::new(),
             awake_at: mono_now().0,
+            spare_credit_ns: 0,
             received_at: VecDeque::new(),
             handle_at: 0,
             cqes: Vec::new(),
@@ -1295,7 +1328,8 @@ impl<M: Machine + StatsSource> Executor<M> {
         Ok(())
     }
 
-    /// One slice of the machine's spare-time work (`Machine::idle`).
+    /// One slice of the machine's spare-time work (`Machine::idle`), paid
+    /// from the spare time earned.
     fn idle(&mut self) -> io::Result<()> {
         let start = mono_now();
         let mut out = std::mem::take(&mut self.out);
@@ -1304,7 +1338,9 @@ impl<M: Machine + StatsSource> Executor<M> {
             self.exec(o)?;
         }
         self.out = out;
-        self.stats.idle(mono_now().0.saturating_sub(start.0));
+        let took = mono_now().0.saturating_sub(start.0);
+        self.spare_credit_ns = self.spare_credit_ns.saturating_sub(i64::try_from(took).unwrap_or(i64::MAX));
+        self.stats.idle(took);
         Ok(())
     }
 
@@ -1406,16 +1442,22 @@ impl<M: Machine + StatsSource> Executor<M> {
         // posted: submit and reap, do not sleep (and arm no kernel timer).
         let mut work_left = !self.inputs.is_empty() || !self.ring.completion().is_empty();
         let next = wake_at(self.timers.keys().next().map(|(at, _)| *at), self.held.front().map(|&(_, due)| due));
-        // It would sleep: spare time for the machine's spare-time work, one
-        // slice, then look for completions again without sleeping.
-        if wait_for(work_left, next, mono_now()) != WaitFor::Nothing && self.machine.wants_idle() {
+        // It would sleep: with spare time earned, one slice of the machine's
+        // spare-time work, then look for completions again without sleeping.
+        let spare_work = self.machine.wants_idle();
+        if spare_work && self.spare_credit_ns > 0 && wait_for(work_left, next, mono_now()) != WaitFor::Nothing {
             self.idle()?;
             work_left = true;
         }
         let entered_at = mono_now().0;
+        let cpu_at = if spare_work { thread_cpu_ns() } else { 0 };
         self.stats.waiting(entered_at.saturating_sub(self.awake_at));
         self.stats.entered();
-        let result = match wait_for(work_left, next, mono_now()) {
+        let mut how = wait_for(work_left, next, mono_now());
+        if spare_work {
+            how = how.at_most(SPARE_PROBE_NS);
+        }
+        let result = match how {
             WaitFor::Nothing => self.submit_no_wait(),
             WaitFor::Ns(ns) => {
                 let ts = types::Timespec::new().sec(ns / 1_000_000_000).nsec((ns % 1_000_000_000) as u32);
@@ -1425,7 +1467,13 @@ impl<M: Machine + StatsSource> Executor<M> {
             WaitFor::Completion => self.ring.submitter().submit_and_wait(1),
         };
         self.awake_at = mono_now().0;
-        self.stats.woke(self.awake_at.saturating_sub(entered_at));
+        let slept = self.awake_at.saturating_sub(entered_at);
+        self.stats.woke(slept);
+        if spare_work && how != WaitFor::Nothing {
+            let idle = slept.saturating_sub(thread_cpu_ns().saturating_sub(cpu_at));
+            let earned = i64::try_from(idle / SPARE_SHARE_DIV).unwrap_or(i64::MAX);
+            self.spare_credit_ns = self.spare_credit_ns.saturating_add(earned).min(SPARE_CREDIT_MAX_NS);
+        }
         match result {
             Ok(_) => Ok(()),
             Err(e) if matches!(e.raw_os_error(), Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)) => Ok(()),
@@ -3380,6 +3428,10 @@ mod tests {
     /// input is handled before the next spare slice.
     struct Spare {
         slices: u64,
+        /// Each slice works (spins) this long.
+        slice_ns: u64,
+        /// Time spent in slices.
+        spent_ns: u64,
         /// Slices run while an input was ready to handle.
         slices_with_input_ready: u64,
         opened: bool,
@@ -3411,6 +3463,8 @@ mod tests {
 
         fn idle(&mut self, now: Mono, _wall_ms: u64, _out: &mut Vec<Output>) {
             self.slices += 1;
+            while mono_now().since(now) < self.slice_ns {}
+            self.spent_ns += mono_now().since(now);
             // A due timer is an input ready to handle.
             if self.started.is_some_and(|s| now.since(s) > 1_000_000_000) {
                 self.slices_with_input_ready += 1;
@@ -3431,7 +3485,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("plinth-runtime-spare-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("f"), [1u8; 3]).expect("file");
-        let spare = Spare { slices: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
+        let spare = Spare { slices: 0, slice_ns: 0, spent_ns: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
         let mut exec = Executor::new(spare, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
         let start = std::time::Instant::now();
         exec.run().expect("run");
@@ -3443,6 +3497,27 @@ mod tests {
         assert!(slices > 0, "no spare time while waiting 20 ms");
         assert_eq!(late, 0, "spare work ran past the timer");
         assert!(took < std::time::Duration::from_secs(1), "the timer waited for spare work: {took:?}");
+    }
+
+    /// Spare-time work gets at most a quarter of the time the loop would
+    /// have slept: endless work of 300 us slices over a 20 ms wait.
+    #[test]
+    fn spare_time_work_takes_at_most_a_quarter_of_the_time_the_loop_would_sleep() {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-spare-share-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("f"), [1u8; 3]).expect("file");
+        let spare = Spare { slices: 0, slice_ns: 300_000, spent_ns: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
+        let mut exec = Executor::new(spare, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        let start = std::time::Instant::now();
+        exec.run().expect("run");
+        let took = start.elapsed().as_nanos() as u64;
+        let (slices, spent) = (exec.machine.slices, exec.machine.spent_ns);
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(slices > 0, "no spare time while waiting 20 ms");
+        // A quarter of the time, give or take the one slice that may run
+        // past it.
+        assert!(spent <= took / 4 + 300_000, "spare work took {spent} ns of {took} ns");
     }
 
     /// Reads a memory-fs file in an endless chain (each answer asks the

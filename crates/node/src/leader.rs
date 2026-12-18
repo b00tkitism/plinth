@@ -2794,6 +2794,12 @@ impl<E: NodeEngine> Leader<E> {
         self.lease_until
     }
 
+    /// ReadIndex rounds out (tests).
+    #[cfg(test)]
+    pub(crate) fn rounds_out(&self) -> usize {
+        self.reads.rounds.len()
+    }
+
     /// While a live move's base is open (at most `PRECOPY_HOLD_MS`), no
     /// snapshot starts (item 38): one that started after the base began and
     /// completed would forget the changes the delta must carry. Snapshots

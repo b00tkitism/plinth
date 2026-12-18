@@ -241,3 +241,45 @@ fn followers_of_an_engine_with_evicting_units_keep_the_log_only() {
     let r = set_followers(&mut w, helpers[l], FollowerApply::Spare);
     assert!(r.is_err(), "{r:?}");
 }
+
+/// Step the world until follower `f` answered one more read, and say
+/// whether leader `l` had a ReadIndex round out on the way.
+fn read_on_follower_saw_round(w: &mut World, l: usize, f: usize, at_f: u64, id: u64, key: Key) -> (usize, bool) {
+    w.send_test(at_f, &plinth_wire::to_bytes(&crate::cluster_tests::ClientFrame::Request { id, request: history(key) }));
+    let mut round = false;
+    let mut len = None;
+    for _ in 0..100_000 {
+        if !w.step() {
+            break;
+        }
+        round |= w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).is_some_and(|ld| ld.rounds_out() > 0);
+        if let Some(reply) = client_replies(w, at_f).into_iter().find(|(i, _)| *i == id).map(|(_, r)| r) {
+            len = Some(history_len(&reply));
+            break;
+        }
+    }
+    (len.expect("the follower read was answered"), round)
+}
+
+#[test]
+fn a_follower_read_inside_the_leaders_lease_takes_no_round_and_one_after_it_does() {
+    let (mut w, helpers, l, client, key) = written(Tune::default());
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    let f = followers(l)[0];
+    assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
+    let at_f = w.connect_test(f, Listener::Client);
+
+    // A read on the leader renews its lease: the follower's read index
+    // comes from the lease, with no round.
+    assert_eq!(history_len(&ask(&mut w, client, 2, history(key))), 1);
+    let lease = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.lease_until());
+    assert!(lease.is_some_and(|at| at > w.now), "no lease");
+    assert_eq!(read_on_follower_saw_round(&mut w, l, f, at_f, 3, key), (1, false), "inside the lease");
+
+    // Nobody reads for a while: the lease lapses, and the next follower
+    // read waits for a quorum round.
+    w.run_until(5_000, |_| false);
+    let lease = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.lease_until());
+    assert!(lease.is_some_and(|at| at <= w.now), "lease still held");
+    assert_eq!(read_on_follower_saw_round(&mut w, l, f, at_f, 4, key), (1, true), "after the lease");
+}
