@@ -1313,7 +1313,7 @@ impl<E: NodeEngine> Node<E> {
         if let Some((group, msg)) = framing::raft_in_place(frame) {
             let Some(node) = from else { return false };
             self.count_peer_rx(node);
-            self.raft_in(node, group, msg);
+            self.raft_in(node, group, msg, sink);
             return true;
         }
         let Ok(msg) = from_bytes::<PeerFrame<E>>(frame) else { return false };
@@ -1345,13 +1345,13 @@ impl<E: NodeEngine> Node<E> {
     }
 
     /// A Raft message for `group` from `from`.
-    fn raft_in(&mut self, from: NodeId, group: GroupId, msg: &[u8]) {
+    fn raft_in(&mut self, from: NodeId, group: GroupId, msg: &[u8], sink: &mut Sink<E>) {
         let Ok(m) = RaftMessage::decode(msg) else {
             warn!(self.log, "undecodable raft message"; "from" => from.0, "group" => group.0);
             return;
         };
         if let Some(g) = self.groups.get_mut(&group) {
-            g.on_raft_message(m);
+            g.on_raft_message(m, sink);
             self.dirty.insert(group);
         }
     }
@@ -1373,7 +1373,7 @@ impl<E: NodeEngine> Node<E> {
             | PeerMsg::Located { .. }
             | PeerMsg::Forward { .. }
                 if self.fenced => {}
-            PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg),
+            PeerMsg::Raft { group, msg } => self.raft_in(from, group, &msg, sink),
             PeerMsg::Deliveries { stream, acked, epoch, bases, entries, skipped, restores } => {
                 // A restored source of another DC names what it replaces:
                 // noted before its entries are looked at, so the

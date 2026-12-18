@@ -344,6 +344,9 @@ pub(crate) struct Group<E: NodeEngine> {
     /// leader, or until this time once another member that lost its tail
     /// answered it, or until `tail_alone_until`. None: not waiting.
     tail_guard_until: Option<Mono>,
+    /// A follower copy that applied entries the leader lacks
+    /// (`lower_lost_commit`), ended at the next tick.
+    copy_to_end: Option<Box<Leader<E>>>,
     tail_alone_until: Mono,
     /// Times the guard ran out before the member caught up (an alarm:
     /// `GroupStatus::tail_unguarded`).
@@ -399,6 +402,7 @@ impl<E: NodeEngine> Group<E> {
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
             tail_guard_until: None,
+            copy_to_end: None,
             tail_alone_until: Mono(0),
             tail_unguarded: 0,
             periodic_sync: !env.cfg.sync_on_commit,
@@ -1084,10 +1088,17 @@ impl<E: NodeEngine> Group<E> {
     // ----- inputs from the node -----------------------------------------
 
     /// A Raft message from a peer.
-    pub fn on_raft_message(&mut self, msg: RaftMessage) {
+    pub fn on_raft_message(&mut self, msg: RaftMessage, sink: &mut Sink<E>) {
         if self.vote_fence_ticks > 0 && plain_vote(&msg) {
             // Dropped unanswered, as raft drops one inside its own lease.
             return;
+        }
+        let lost = match &self.store {
+            Store::Running(raw) => lost_commit_at(&raw.raft, &msg),
+            _ => None,
+        };
+        if let Some(at) = lost {
+            self.lower_lost_commit(at, sink);
         }
         if let Store::Running(raw) = &mut self.store {
             let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg);
@@ -1097,6 +1108,36 @@ impl<E: NodeEngine> Group<E> {
             if hand_on {
                 let _ = raw.campaign();
             }
+        }
+    }
+
+    /// The leader lacks the entry at `at` this member committed (an
+    /// allowed loss, `lost_commit_at`): lower the commit, the applied
+    /// floors and the durable index below it, so the leader's entries
+    /// replace the old ones. A copy that applied them is ended first
+    /// (`copy_to_end`). Sync on commit never loses a committed entry, and
+    /// an applied configuration change cannot be taken back: both fail.
+    fn lower_lost_commit(&mut self, at: u64, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &mut self.store else { return };
+        let below = at - 1;
+        if !self.periodic_sync {
+            sink.fail(format!("group {}: the leader lacks committed entry {at}, which sync on commit never loses", self.id.0));
+            return;
+        }
+        if raw.store().conf_change_above(LogIndex(below)) {
+            sink.fail(format!("group {}: the leader lacks committed entry {at}, past an applied configuration change", self.id.0));
+            return;
+        }
+        warn!(self.log, "the leader lacks entries this member committed (a lost write): taking the leader's";
+            "group" => self.id.0, "from" => at, "commit" => raw.raft.raft_log.committed);
+        if let Some(f) = self.follower.take() {
+            self.copy_to_end = Some(f);
+        }
+        raw.lower_commit(below);
+        raw.mut_store().lower_floors(LogIndex(below), &mut sink.out);
+        self.raft_applied = self.raft_applied.min(below);
+        if self.durable.0 > below {
+            self.durable = (below, raw.raft.raft_log.term(below).unwrap_or(0));
         }
     }
 
@@ -1166,6 +1207,11 @@ impl<E: NodeEngine> Group<E> {
     /// one dropped earlier is built again once its wait is over.
     fn follower_tick(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let hint = self.leader_hint();
+        if let Some(f) = self.copy_to_end.take() {
+            warn!(self.log, "follower copy dropped"; "group" => self.id.0, "why" => "it applied entries the leader lacks");
+            f.abandon(hint, env, sink);
+            E::cache_drop_group(env.cache, self.id);
+        }
         if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
             f.follower_tick(hint, raw, env, sink);
             let broken = f.take_broken();
@@ -1916,6 +1962,28 @@ pub(crate) fn member_change(group: GroupId, current: &ConfState, voters: &[NodeI
 pub(crate) fn removed_and_ahead<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) -> bool {
     let log = &raft.raft_log;
     plain_vote(m) && !raft.promotable() && (m.log_term, m.index) < (log.last_term(), log.last_index())
+}
+
+/// Sim seed 723 (periodic sync only): after an allowed loss (two members
+/// lost a committed entry in one power loss, the guard gave up) the
+/// leader holds another entry at an index this member committed. raft
+/// takes an append below the commit as matched, so the leader never sends
+/// its own entries there and the group never commits again. The first
+/// such index of `m` (an append of this term or a newer one) at or below
+/// this member's commit, if any: the member lowers its commit below it
+/// (`RawNode::lower_commit`, vendor/raft-lost-commit.md) and raft
+/// replaces the stale entries like an uncommitted tail. Indexes below the
+/// first entry are compacted (raft reports term 0 there) and skipped.
+pub(crate) fn lost_commit_at<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) -> Option<u64> {
+    if m.get_msg_type() != MessageType::MsgAppend || m.term < raft.term {
+        return None;
+    }
+    let log = &raft.raft_log;
+    let committed = log.committed;
+    let differs = |index: u64, term: u64| index >= log.first_index() && index <= committed && log.term(index).is_ok_and(|mine| mine != term);
+    let entry = m.entries.iter().find(|e| differs(e.index, e.term)).map(|e| e.index);
+    let before = differs(m.index, m.log_term).then_some(m.index);
+    entry.into_iter().chain(before).min()
 }
 
 /// Sim seed 1460 (periodic sync only): raft counts a member by the

@@ -488,6 +488,36 @@ impl RaftLog {
         }
     }
 
+    /// Periodic sync: lower the commit index and the applied floor to
+    /// `index`, after the leader turned out to lack entries this member
+    /// committed above it (`RawNode::lower_commit`). Written before the
+    /// leader's entries replace them, and records reach disk in call order,
+    /// so recovery never finds the old commit over the new entries.
+    ///
+    /// Durable with the next `LogEvent::Persisted` (or any later sync); a
+    /// crash before that keeps the old floors and the old entries, which
+    /// the leader's next append lowers again.
+    pub fn lower_floors(&mut self, index: LogIndex, out: &mut Vec<Output>) {
+        if !self.usable("lower_floors") {
+            return;
+        }
+        if index.0 < self.state.hard.commit {
+            let mut hs = self.state.hard.clone();
+            hs.commit = index.0;
+            self.write_hard_state(hs);
+        }
+        if index.0 < self.state.applied {
+            self.state.applied = index.0;
+            self.append(&Record::Applied(index.0));
+        }
+        self.finish(out);
+    }
+
+    /// A configuration change above `index` is recorded (applied).
+    pub fn conf_change_above(&self, index: LogIndex) -> bool {
+        self.state.confs.last().is_some_and(|(i, _)| *i > index.0)
+    }
+
     /// The applied floor recovered from disk: build `RawNode` with
     /// `Config.applied` set to this, so every committed but unapplied entry
     /// (conf changes included) is handed to the node again.

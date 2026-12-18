@@ -2560,6 +2560,18 @@ impl<T: Storage> Raft<T> {
         Ok(())
     }
 
+    /// Lower this member's commit and applied index to `index` (no-op at
+    /// or above the commit). Only for a member whose committed entries
+    /// above `index` the current leader does not hold: a lost write the
+    /// node allowed (patch: vendor/raft-lost-commit.md). The leader's
+    /// entries then replace them like any uncommitted tail.
+    pub fn lower_commit(&mut self, index: u64) {
+        if index < self.raft_log.committed {
+            self.raft_log.committed = index;
+            self.raft_log.applied = cmp::min(self.raft_log.applied, index);
+        }
+    }
+
     /// Request a snapshot from a leader.
     pub fn request_snapshot(&mut self) -> Result<()> {
         if self.state == StateRole::Leader {

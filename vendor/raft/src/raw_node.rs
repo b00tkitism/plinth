@@ -20,7 +20,7 @@
 //! nodes but not the raft consensus itself. Generally, you'll interact with the
 //! RawNode first and use it to access the inner workings of the consensus protocol.
 
-use std::{collections::VecDeque, mem};
+use std::{cmp, collections::VecDeque, mem};
 
 use protobuf::Message as PbMessage;
 use raft_proto::ConfChangeI;
@@ -747,6 +747,13 @@ impl<T: Storage> RawNode<T> {
         m.reject = rej;
         // we don't care if it is ok actually
         let _ = self.raft.step(m);
+    }
+
+    /// `Raft::lower_commit`, and hand the entries committed above `index`
+    /// again (patch: vendor/raft-lost-commit.md).
+    pub fn lower_commit(&mut self, index: u64) {
+        self.raft.lower_commit(index);
+        self.commit_since_index = cmp::min(self.commit_since_index, index);
     }
 
     /// Request a snapshot from a leader.

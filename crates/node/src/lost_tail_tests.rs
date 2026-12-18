@@ -1,7 +1,7 @@
 //! The lost-tail guard in raft (vendor/raft-lost-tail.md): a member restarted
 //! after a power loss in periodic-sync mode.
 
-use crate::group::{member_change, raft_config, removed_and_ahead};
+use crate::group::{lost_commit_at, member_change, raft_config, removed_and_ahead};
 use plinth_core::config::Tune;
 use prost::Message as _;
 use plinth_core::{GroupId, NodeId};
@@ -467,4 +467,98 @@ fn a_raw_node_takes_only_the_vote_answers_of_a_removed_member() {
     assert!(raw.step(answer(MessageType::MsgRequestPreVoteResponse)).is_ok());
     assert!(raw.step(answer(MessageType::MsgRequestVoteResponse)).is_ok());
     assert!(raw.step(answer(MessageType::MsgAppendResponse)).is_err(), "only vote answers");
+}
+
+/// Deliver messages until none is left, except to and from `down`; each
+/// member lowers its commit first where an append shows the leader lacks
+/// what it committed (what `Group::on_raft_message` does).
+fn settle_lowering(rs: &mut [Raft<MemStorage>], down: Option<u64>) {
+    loop {
+        let msgs: Vec<Message> = rs.iter_mut().flat_map(|r| std::mem::take(&mut r.msgs)).collect();
+        if msgs.is_empty() {
+            return;
+        }
+        for m in msgs {
+            if Some(m.to) != down && Some(m.from) != down {
+                let r = &mut rs[m.to as usize - 1];
+                if let Some(at) = lost_commit_at(r, &m) {
+                    r.lower_commit(at - 1);
+                }
+                let _ = r.step(m);
+            }
+        }
+    }
+}
+
+/// Commit `count` more entries on the leader `who` (members other than
+/// `down` acknowledge them).
+fn commit_more(rs: &mut [Raft<MemStorage>], who: usize, count: usize, down: Option<u64>) {
+    if !rs[who].raft_log.unstable_entries().is_empty() {
+        persist_leader(&mut rs[who]);
+    }
+    let mut entries = vec![Entry::default(); count];
+    assert!(rs[who].append_entry(&mut entries));
+    persist_leader(&mut rs[who]);
+    rs[who].bcast_append();
+    settle_lowering(rs, down);
+    // The next append carries the new commit.
+    rs[who].bcast_append();
+    settle_lowering(rs, down);
+}
+
+#[test]
+fn a_member_holding_a_committed_entry_the_leader_lost_takes_the_leaders_log() {
+    // Seed 723: entry 4 commits on 1, 2 and 3 in term 2; 1 and 2 lose it
+    // in one power loss and elect 2 in term 3 without 3, which writes its
+    // own entry 4. 3 comes back still holding entry 4 of term 2 committed.
+    let mut rs = members([3, 3, 3]);
+    campaign(&mut rs, 0);
+    settle_lowering(&mut rs, None);
+    commit_more(&mut rs, 0, 1, None);
+    let lost = rs[0].raft_log.last_index();
+    assert_eq!(rs[2].raft_log.committed, lost, "3 committed the entry 1 and 2 lose");
+    let mut fresh = members([3, 3, 3]);
+    let (one, two) = (fresh.remove(0), fresh.remove(0));
+    rs[0] = one;
+    rs[1] = two;
+    for r in &mut rs[..2] {
+        r.become_follower(2, 0);
+    }
+    campaign(&mut rs, 1);
+    settle_lowering(&mut rs, Some(3));
+    assert_eq!(rs[1].state, StateRole::Leader);
+    commit_more(&mut rs, 1, 2, Some(3));
+    let leader_last = rs[1].raft_log.last_index();
+    assert!(rs[1].raft_log.term(lost).unwrap() > 2, "the leader wrote another entry there");
+    // 3 is back: it takes the leader's log and the group commits with it.
+    for _ in 0..4 {
+        // A heartbeat resumes the probe the leader sent while 3 was away.
+        rs[1].step(Message { msg_type: MessageType::MsgBeat.into(), to: 2, ..Message::default() }).unwrap();
+        settle_lowering(&mut rs, Some(1));
+    }
+    assert_eq!(rs[2].raft_log.last_index(), leader_last);
+    assert_eq!(rs[2].raft_log.term(lost).unwrap(), rs[1].raft_log.term(lost).unwrap(), "3 holds the leader's entry");
+    commit_more(&mut rs, 1, 1, Some(1));
+    assert_eq!(rs[1].raft_log.committed, leader_last + 1, "committed with 3 alone");
+}
+
+#[test]
+fn lowering_the_commit_hands_the_entries_above_it_again() {
+    // vendor/raft-lost-commit.md: RawNode::lower_commit.
+    let store = MemStorage::new_with_conf_state(ConfState::from((vec![1, 2], vec![])));
+    let entries: Vec<Entry> = (1..=5).map(|index| Entry { index, term: 1, ..Entry::default() }).collect();
+    store.wl().append(&entries).unwrap();
+    store.wl().mut_hard_state().commit = 5;
+    let mut cfg = raft_config(NodeId(1), GroupId(1), 7, &Tune::default(), 0);
+    cfg.applied = 5;
+    let logger = slog::Logger::root(slog::Discard, slog::o!());
+    let mut raw = raft::RawNode::new(&cfg, store, &logger).unwrap();
+    raw.lower_commit(3);
+    assert_eq!((raw.raft.raft_log.committed, raw.raft.raft_log.applied), (3, 3));
+    raw.lower_commit(4);
+    assert_eq!(raw.raft.raft_log.committed, 3, "never raises it");
+    raw.raft.raft_log.commit_to(5);
+    let mut rd = raw.ready();
+    let handed: Vec<u64> = rd.take_committed_entries().iter().map(|e| e.index).collect();
+    assert_eq!(handed, vec![4, 5]);
 }

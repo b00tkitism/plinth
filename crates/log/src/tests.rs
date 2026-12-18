@@ -101,6 +101,33 @@ fn empty_dir_recovers_to_empty_log() {
     assert!(disk.files.is_empty());
 }
 
+/// A member whose leader lacks entries it committed lowers its commit and
+/// applied floor (`lower_floors`); the leader's entries then replace the
+/// old ones, and recovery keeps the lowered floors under them.
+#[test]
+fn lowered_floors_survive_recovery_under_the_replacing_entries() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut out = Vec::new();
+    log.bootstrap(1, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    persist(&mut log, &mut disk, 2, entries(1, 6, 2, 50), Some(hard(2, 1, 6)));
+    log.set_applied(LogIndex(6));
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(4), &mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!((log.initial_state().unwrap().hard_state.commit, log.applied()), (4, LogIndex(4)));
+    let ev = persist(&mut log, &mut disk, 3, entries(5, 7, 3, 50), Some(hard(3, 2, 4)));
+    assert_eq!(persisted(&ev), vec![3]);
+    let log = reopen(&mut disk, 1 << 20);
+    assert_eq!((log.initial_state().unwrap().hard_state.commit, log.applied()), (4, LogIndex(4)));
+    assert_eq!((log.last_index().unwrap(), log.term(5).unwrap()), (7, 3));
+    let mut log = log;
+    let mut out = Vec::new();
+    log.set_conf_state(LogIndex(6), voters(&[1, 2]), &mut out);
+    assert!(log.conf_change_above(LogIndex(5)) && !log.conf_change_above(LogIndex(6)));
+}
+
 #[test]
 fn list_error_is_fatal() {
     let mut disk = FakeDisk::default();
