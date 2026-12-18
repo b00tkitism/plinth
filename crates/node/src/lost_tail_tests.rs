@@ -3,8 +3,9 @@
 
 use crate::group::{member_change, raft_config, removed_and_ahead};
 use plinth_core::config::Tune;
+use prost::Message as _;
 use plinth_core::{GroupId, NodeId};
-use raft::eraftpb::{ConfState, Entry, Message, MessageType};
+use raft::eraftpb::{ConfState, Entry, EntryType, Message, MessageType};
 use raft::storage::MemStorage;
 use raft::{Raft, StateRole, LOST_TAIL_CONTEXT};
 
@@ -294,4 +295,43 @@ fn a_voter_or_an_equal_log_does_not_make_a_removed_member_campaign() {
     rs[0].apply_conf_change(&cc).unwrap();
     assert!(removed_and_ahead(&rs[0], &vote(3, 3)));
     assert!(!removed_and_ahead(&rs[0], &vote(2, 4)), "the candidate holds as much");
+}
+
+/// Entry `index` of term 1: the change that removes member 1 of 1..=3.
+fn removal_of_1(index: u64) -> Entry {
+    let cc = member_change(&ConfState::from((vec![1, 2, 3], vec![])), &[NodeId(2), NodeId(3)], &[]);
+    Entry { index, term: 1, entry_type: EntryType::EntryConfChangeV2.into(), data: cc.encode_to_vec(), ..Entry::default() }
+}
+
+/// Open (sim seed 1460, `--voters 3 --sync off --feed --relay`): 2 and 3
+/// applied the removal of 1 (entry 3), 1 restarted holding it unapplied.
+/// raft lets 1 campaign (its applied configuration counts it) and 2
+/// grants: 1 leads and commits its entry with the old quorum {1, 2}. 2
+/// then lost that entry to a power loss and won with every vote of
+/// {2, 3}, neither holding it, while 1 still did. Node-level fixes that
+/// count by the newest configuration stopped groups (vendor change or
+/// owner decision needed).
+#[test]
+#[ignore = "open: a member holding its own removal unapplied can lead (sim seed 1460)"]
+fn a_member_that_holds_its_own_removal_does_not_lead() {
+    let mut rs: Vec<Raft<MemStorage>> = (0..3)
+        .map(|i| {
+            let store = MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
+            let mut entries: Vec<Entry> = (1..=4).map(|index| Entry { index, term: 1, ..Entry::default() }).collect();
+            entries[2] = removal_of_1(3);
+            store.wl().append(&entries).unwrap();
+            store.wl().commit_to(2).unwrap();
+            let cfg = raft_config(NodeId(i as u64 + 1), GroupId(1), 7, &Tune::default(), 2);
+            let mut r = Raft::new(&cfg, store, &slog::Logger::root(slog::Discard, slog::o!())).unwrap();
+            r.become_follower(1, 0);
+            r
+        })
+        .collect();
+    for r in &mut rs[1..] {
+        r.raft_log.committed = 3;
+        r.apply_conf_change(&member_change(&r.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[])).unwrap();
+    }
+    campaign(&mut rs, 0);
+    settle(&mut rs, Some(3));
+    assert_ne!(rs[0].state, StateRole::Leader, "a member its own removal leaves out leads");
 }
