@@ -278,13 +278,29 @@ fn a_member_change_must_keep_the_leader_a_voter() {
 /// (its new leader stayed loading; final reads timed out).
 #[test]
 fn a_voter_added_back_after_a_trim_catches_up_from_the_marker() {
+    voter_added_back_after_a_trim(GROUP);
+}
+
+/// The same on raft ids that are the members' numbers (`raft_id`): the
+/// marker's configuration lists them, and a restart reads them back.
+#[test]
+fn a_voter_added_back_after_a_trim_catches_up_from_the_marker_on_member_numbers() {
+    voter_added_back_after_a_trim(DC_GROUP);
+}
+
+fn voter_added_back_after_a_trim(group: GroupId) {
     let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
-    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let mut w = World::with_tune(3, tune);
+    w.group = group;
+    let (mut w, helpers) = created_cluster_on(w);
+    assert!(w.run_until(20_000, |w| w.leader().is_some()), "no leader elected: {}", w.describe());
+    let l = w.leader().unwrap_or(0);
+    assert!(w.run_until(10_000, |w| w.serving(l)), "leader never served: {}", w.describe());
     let (a, b) = ((l + 1) % 3, (l + 2) % 3);
     let id = |i: usize| nid(i as u64 + 1);
-    let status = |w: &World, i: usize| w.nodes[i].groups.get(&GROUP).map(|g| g.status()).expect("group on every node");
+    let status = |w: &World, i: usize| w.nodes[i].groups.get(&group).map(|g| g.status()).expect("group on every node");
     let change = |w: &mut World, voters: Vec<NodeId>| {
-        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: vec![] }));
+        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group, voters, learners: vec![] }));
         let mut r = None;
         assert!(w.run_until(5_000, |w| {
             r = admin_results(w, helpers[l]).into_iter().find(|(adm, _)| matches!(adm, Admin::ChangeMembers { .. })).map(|(_, x)| x).or(r.take());
@@ -320,6 +336,32 @@ fn a_voter_added_back_after_a_trim_catches_up_from_the_marker() {
     change(&mut w, vec![id(l), id(b)]);
     n += 1;
     assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "{}", w.describe());
+
+    // b restarts from its log (it started from the marker): the same
+    // members, and it takes part again.
+    let members = w.nodes[l].group_members(group);
+    restart_member(&mut w, b);
+    let target = status(&w, l).commit;
+    assert!(w.run_until(10_000, |w| w.nodes[b].groups.get(&group).is_some_and(|g| g.status().commit >= target)), "b did not come back: {}", w.describe());
+    assert_eq!(w.nodes[b].group_members(group), members);
+    n += 1;
+    assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "{}", w.describe());
+}
+
+/// Restart node `i` as a new process with a new helper connection that
+/// tells it its peers and the map, as a helper does; returns the helper.
+fn restart_member(w: &mut World, i: usize) -> u64 {
+    w.restart(i, config(i as u64 + 1));
+    let h = w.connect_test(i, Listener::Control);
+    for (j, addr) in w.addrs.clone().into_iter().enumerate() {
+        if j != i {
+            w.control(h, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
+        }
+    }
+    let group = w.group;
+    let entries = (0..VSHARDS as u16).map(|v| (VShardId(v), group, MapEpoch(1))).collect();
+    w.control(h, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries });
+    h
 }
 
 /// Node `i` (not `l`) is raft leader.
@@ -749,7 +791,7 @@ fn same_seed_same_run() {
 /// Activate the vshard of `key` through the leader's helper.
 fn activate(w: &mut World, helper: u64, key: Key) {
     let unit = MoveUnit::VShard(key.vshard());
-    w.control(helper, &ToEngine::Admin(Admin::Activate { group: GROUP, unit, epoch: 1 }));
+    w.control(helper, &ToEngine::Admin(Admin::Activate { group: w.group, unit, epoch: 1 }));
     let mut done = None;
     assert!(w.run_until(10_000, |w| {
         done = admin_results(w, helper).into_iter().find(|(a, _)| matches!(a, Admin::Activate { .. })).map(|(_, r)| r).or(done.take());
@@ -1365,4 +1407,96 @@ fn a_front_door_that_follows_the_group_forwards_to_its_raft_leader() {
     let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
     w.nodes[0].peer_msg(nid(3), fwd(1), &mut sink);
     assert_eq!(sink.peer, vec![(nid(2), fwd(2))], "the routing target, the next member");
+}
+
+/// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.
+fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
+    let mut w = World::new(3);
+    w.group = DC_GROUP;
+    let (mut w, helpers) = created_cluster_on(w);
+    assert!(w.run_until(20_000, |w| w.leader().is_some()), "no leader elected: {}", w.describe());
+    let l = w.leader().unwrap_or(0);
+    assert!(w.run_until(10_000, |w| w.serving(l)), "leader never served: {}", w.describe());
+    (w, helpers, l)
+}
+
+/// raft runs on the members' numbers in the group's DC (`raft_id`), one
+/// varint byte each in every raft message instead of a 7-byte node id; the
+/// members, the leader hint and the routing read back node ids, and a
+/// restart reads the same ids from the log.
+#[test]
+fn raft_runs_on_the_members_numbers_and_reads_back_node_ids() {
+    let (mut w, _helpers, l) = dc_serving_cluster();
+    let check = |w: &World| {
+        for i in 0..3 {
+            let (me, voters, leader) = w.nodes[i].raft_ids(DC_GROUP).expect("raft runs");
+            assert_eq!((me, voters), (i as u64 + 1, vec![1, 2, 3]), "node {i}");
+            assert!((1..=3).contains(&leader), "node {i} leader raft id {leader}");
+            assert_eq!(w.nodes[i].group_members(DC_GROUP), vec![nid(1), nid(2), nid(3)]);
+            assert_eq!(w.nodes[i].group_leader_hint(DC_GROUP), Some(nid(leader)));
+        }
+    };
+    // Each member names the leader once its turn settled the soft state.
+    let named = |w: &World| (0..3).all(|i| w.nodes[i].group_leader_hint(DC_GROUP).is_some());
+    assert!(w.run_until(5_000, |w| named(w)), "{}", w.describe());
+    check(&w);
+    let f = (l + 1) % 3;
+    restart_member(&mut w, f);
+    assert!(w.run_until(10_000, |w| named(w)), "{}", w.describe());
+    check(&w);
+}
+
+/// Member changes with learners on raft ids (`raft_id`): a voter becomes a
+/// learner, then in one change (raft's joint consensus, left on its own)
+/// it is a voter again while another becomes the learner. Every member
+/// agrees on the voters' numbers and reads its own role, the members read
+/// back as node ids, writes go on, and member ids outside every DC are
+/// refused before raft sees them.
+#[test]
+fn joint_changes_with_learners_keep_the_members_numbers() {
+    let (mut w, helpers, l) = dc_serving_cluster();
+    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
+    let answer = |w: &mut World, voters: Vec<NodeId>, learners: Vec<NodeId>| {
+        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: DC_GROUP, voters, learners }));
+        let mut r = None;
+        assert!(w.run_until(5_000, |w| {
+            r = admin_results(w, helpers[l]).into_iter().find(|(adm, _)| matches!(adm, Admin::ChangeMembers { .. })).map(|(_, x)| x).or(r.take());
+            r.is_some()
+        }), "change not answered: {}", w.describe());
+        r.expect("answered")
+    };
+    let numbers = |v: [usize; 2]| {
+        let mut x: Vec<u64> = v.iter().map(|i| *i as u64 + 1).collect();
+        x.sort_unstable();
+        x
+    };
+    let settled = |w: &World, voters: [usize; 2], learner: usize| {
+        (0..3).all(|i| w.nodes[i].raft_ids(DC_GROUP).is_some_and(|(_, v, _)| v == numbers(voters)))
+            && w.nodes[learner].group_status(DC_GROUP).is_some_and(|s| s.role == Role::Learner)
+    };
+    let refused = |r: Result<(), AdminError>| matches!(r, Err(AdminError::Refused(why)) if why.contains("in no DC's range"));
+    assert!(refused(answer(&mut w, vec![id(l), id(a), NodeId(2)], vec![])), "a voter outside every DC");
+    assert!(refused(answer(&mut w, vec![id(l), id(a)], vec![NodeId(3)])), "a learner outside every DC");
+    let other = GroupId::in_dc(DcId(1), 2).expect("a group of DC 1");
+    w.control(helpers[l], &ToEngine::Admin(Admin::CreateGroup { group: other, voters: vec![id(l), id(a), NodeId(3)], learners: vec![] }));
+    let mut created = None;
+    assert!(w.run_until(5_000, |w| {
+        created = admin_results(w, helpers[l]).into_iter().find(|(adm, _)| matches!(adm, Admin::CreateGroup { .. })).map(|(_, x)| x).or(created.take());
+        created.is_some()
+    }), "create not answered: {}", w.describe());
+    assert!(refused(created.expect("answered")), "a new group with a voter outside every DC");
+    assert!(w.nodes[l].group_status(other).is_none());
+
+    assert_eq!(answer(&mut w, vec![id(l), id(a)], vec![id(b)]), Ok(()));
+    assert!(w.run_until(5_000, |w| settled(w, [l, a], b)), "{}", w.describe());
+    assert_eq!(answer(&mut w, vec![id(l), id(b)], vec![id(a)]), Ok(()), "the joint change");
+    assert!(w.run_until(5_000, |w| settled(w, [l, b], a)), "{}", w.describe());
+    for i in 0..3 {
+        assert_eq!(w.nodes[i].group_members(DC_GROUP), vec![nid(1), nid(2), nid(3)], "node {i}");
+    }
+    let key = key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }), "{}", w.describe());
 }

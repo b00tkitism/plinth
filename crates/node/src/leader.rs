@@ -35,6 +35,7 @@ use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Pre
 use plinth_wire::{encode_into, from_bytes, to_bytes};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
+use crate::raft_id::to_raft;
 use slog::{error, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
@@ -2996,13 +2997,13 @@ impl<E: NodeEngine> Leader<E> {
     fn quorum_durable(&self, raw: &Raw, own: (u64, u64), me: NodeId) -> u64 {
         let prs = raw.raft.prs();
         let conf = prs.conf().to_conf_state();
-        self.durable.mark(me.0, own, self.term, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
+        self.durable.mark(to_raft(self.group, me), own, self.term, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
     }
 
     /// Periodic sync: follower `from` holds its log up to `index`, an
     /// entry of `term`, on disk (`PeerMsg::Durable`).
     pub(crate) fn on_durable(&mut self, from: NodeId, index: u64, term: u64) {
-        self.durable.report(from.0, index, term, self.term);
+        self.durable.report(to_raft(self.group, from), index, term, self.term);
     }
 
     /// Periodic sync: something waits for the quorum-durable index.

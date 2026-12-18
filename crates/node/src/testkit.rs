@@ -25,6 +25,22 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get(&g).map(|x| x.status())
     }
 
+    /// Group `g`'s raft view of ids: this member's raft id, the voters'
+    /// (sorted) and the leader's (0 = none); `None` before raft runs.
+    pub fn raft_ids(&self, g: GroupId) -> Option<(u64, Vec<u64>, u64)> {
+        self.groups.get(&g).and_then(|x| x.raft_ids())
+    }
+
+    /// Group `g`'s members as node ids (empty before raft runs).
+    pub fn group_members(&self, g: GroupId) -> Vec<NodeId> {
+        self.groups.get(&g).map(|x| x.members()).unwrap_or_default()
+    }
+
+    /// The leader node `g` names in its hints, if any.
+    pub fn group_leader_hint(&self, g: GroupId) -> Option<NodeId> {
+        self.groups.get(&g).and_then(|x| x.leader_hint())
+    }
+
     /// The state of the leader side of group `g`, if this node leads it.
     pub fn leader_state(&self, g: GroupId) -> Option<&State<E>> {
         self.groups.get(&g).and_then(|x| x.leader_side()).map(|l| l.state())
@@ -139,6 +155,11 @@ pub mod outbox {
 
 pub const GROUP: GroupId = GroupId(1);
 
+/// Group 1 of DC 1, the DC of every node here (`nid`): unlike `GROUP` (in
+/// no DC), its raft ids are the members' numbers (`raft_id`). Set as
+/// `World::group` before `created_cluster_on`.
+pub const DC_GROUP: GroupId = GroupId(1 << GroupId::DC_SHIFT | 1);
+
 /// In-memory files of one node.
 #[derive(Default)]
 pub struct Disk {
@@ -229,6 +250,9 @@ pub struct World<E: NodeEngine> {
     /// Nodes whose syncfs calls do not land until `land_held_syncfs`.
     pub hold_syncfs: Vec<usize>,
     pub held_syncfs: Vec<(usize, Input)>,
+    /// The group `created_cluster_on`, `leader`, `serving` and `describe`
+    /// work on (`GROUP` unless a test sets another).
+    pub group: GroupId,
 }
 
 impl<E: NodeEngine> World<E> {
@@ -261,6 +285,7 @@ impl<E: NodeEngine> World<E> {
             steps: 0,
             hold_syncfs: Vec::new(),
             held_syncfs: Vec::new(),
+            group: GROUP,
         };
         for i in 0..n {
             let cfg = f(config(i as u64 + 1));
@@ -536,7 +561,7 @@ impl<E: NodeEngine> World<E> {
     /// One line per node for assert messages: exit flag and group status.
     pub fn describe(&self) -> String {
         (0..self.nodes.len())
-            .map(|i| format!("node {}: exit={} {:?}", i + 1, self.nodes[i].should_exit(), self.nodes[i].groups.get(&GROUP).map(|g| g.status())))
+            .map(|i| format!("node {}: exit={} {:?}", i + 1, self.nodes[i].should_exit(), self.nodes[i].groups.get(&self.group).map(|g| g.status())))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -544,7 +569,7 @@ impl<E: NodeEngine> World<E> {
     /// True once node `i` leads the group and serves (state loaded and
     /// caught up with its term).
     pub fn serving(&self, i: usize) -> bool {
-        self.nodes[i].groups.get(&GROUP).is_some_and(|g| {
+        self.nodes[i].groups.get(&self.group).is_some_and(|g| {
             let st = g.status();
             st.role == Role::Leader && !st.loading
         })
@@ -552,7 +577,7 @@ impl<E: NodeEngine> World<E> {
 
     pub fn leader(&self) -> Option<usize> {
         let leaders: Vec<usize> = (0..self.nodes.len())
-            .filter(|i| self.nodes[*i].groups.get(&GROUP).is_some_and(|g| g.status().role == Role::Leader))
+            .filter(|i| self.nodes[*i].groups.get(&self.group).is_some_and(|g| g.status().role == Role::Leader))
             .collect();
         (leaders.len() == 1).then(|| leaders[0])
     }
@@ -606,7 +631,7 @@ pub fn client_replies<E: NodeEngine>(w: &mut World<E>, client: u64) -> Vec<(u64,
         .collect()
 }
 
-/// Three nodes with group `GROUP` created on all of them: the world and
+/// Three nodes with group `GROUP` (`World::group`) created on all of them: the world and
 /// the helper connections.
 pub fn created_cluster<E: NodeEngine>() -> (World<E>, Vec<u64>) {
     created_cluster_with(Tune::default())
@@ -621,7 +646,8 @@ pub fn created_cluster_with<E: NodeEngine>(tune: Tune) -> (World<E>, Vec<u64>) {
 pub fn created_cluster_on<E: NodeEngine>(mut w: World<E>) -> (World<E>, Vec<u64>) {
     let helpers: Vec<u64> = (0..3).map(|i| w.connect_test(i, Listener::Control)).collect();
     let voters = vec![nid(1), nid(2), nid(3)];
-    let all: Vec<(VShardId, GroupId, MapEpoch)> = (0..VSHARDS as u16).map(|v| (VShardId(v), GROUP, MapEpoch(1))).collect();
+    let group = w.group;
+    let all: Vec<(VShardId, GroupId, MapEpoch)> = (0..VSHARDS as u16).map(|v| (VShardId(v), group, MapEpoch(1))).collect();
     for (i, h) in helpers.iter().enumerate() {
         for (j, addr) in w.addrs.clone().into_iter().enumerate() {
             if i != j {
@@ -629,7 +655,7 @@ pub fn created_cluster_on<E: NodeEngine>(mut w: World<E>) -> (World<E>, Vec<u64>
             }
         }
         w.control(*h, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: all.clone() });
-        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: GROUP, voters: voters.clone(), learners: vec![] }));
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group, voters: voters.clone(), learners: vec![] }));
     }
 
     // Group creation is answered on every node.
@@ -676,7 +702,7 @@ pub fn serve<E: NodeEngine>(w: &mut World<E>, i: usize, helper: u64, verify: boo
             Ok(FromEngine::Upload { group, object, .. }) if verify => {
                 w.control(helper, &ToEngine::Verified { group, object, dc: DcId(1) });
             }
-            Ok(FromEngine::Fetch { request, object, .. }) => {
+            Ok(FromEngine::Fetch { request, group, object, .. }) => {
                 let (bytes, covers) = match object {
                     Uploaded::Snapshot { index } => match snaps.range(index.0..).next().map(|(s, _)| *s) {
                         Some(s) => {
@@ -685,11 +711,11 @@ pub fn serve<E: NodeEngine>(w: &mut World<E>, i: usize, helper: u64, verify: boo
                         }
                         None => (None, None),
                     },
-                    Uploaded::Warm { index } => (w.disks[src].files.get(&format!("warm/1/{:020}.seg", index.0)).cloned(), None),
+                    Uploaded::Warm { index } => (w.disks[src].files.get(&format!("warm/{}/{:020}.seg", group.0, index.0)).cloned(), None),
                     Uploaded::Export { .. } => (None, None),
                     // The part from node `src`'s disk (its upload), or an
                     // empty file when it has none, as the helper answers.
-                    Uploaded::Side { index, .. } => (Some(w.disks[src].files.get(&format!("snap/1/{:020}.sec", index.0)).cloned().unwrap_or_default()), None),
+                    Uploaded::Side { index, .. } => (Some(w.disks[src].files.get(&format!("snap/{}/{:020}.sec", group.0, index.0)).cloned().unwrap_or_default()), None),
                 };
                 let result = match bytes {
                     Some(b) => {
