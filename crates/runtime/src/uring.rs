@@ -1469,7 +1469,10 @@ impl<M: Machine + StatsSource> Executor<M> {
         let slept = self.awake_at.saturating_sub(entered_at);
         self.stats.woke(slept);
         if spare_work && how != WaitFor::Nothing {
-            let idle = slept.saturating_sub(thread_cpu_ns().saturating_sub(cpu_at));
+            // A wait that asked for a time sleeps no longer than that: past
+            // it, the thread was waiting for a CPU, not idle.
+            let asked = if let WaitFor::Ns(ns) = how { ns } else { u64::MAX };
+            let idle = slept.min(asked).saturating_sub(thread_cpu_ns().saturating_sub(cpu_at));
             let earned = i64::try_from(idle / SPARE_SHARE_DIV).unwrap_or(i64::MAX);
             self.spare_credit_ns = self.spare_credit_ns.saturating_add(earned).min(SPARE_CREDIT_MAX_NS);
         }
