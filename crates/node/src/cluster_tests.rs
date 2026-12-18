@@ -1161,9 +1161,9 @@ fn started_in(frames: &[ClientFrame]) -> Vec<GroupId> {
 }
 
 /// A led subscription on every node: only the leader's is started, at
-/// once; a leader change starts the new leader's once it serves, and the
-/// old one's just goes quiet (no `Ended`): one started subscriber per
-/// group at any time.
+/// once; a leader change ends the old leader's (`Ended`, with the new
+/// leader) and starts the new leader's once it serves: one started
+/// subscriber per group at any time, each told once.
 #[test]
 fn a_led_subscription_is_started_only_at_the_serving_leader() {
     let (mut w, helpers, l) = serving_cluster();
@@ -1189,10 +1189,16 @@ fn a_led_subscription_is_started_only_at_the_serving_leader() {
     }), "never started on node {}: {}", f + 1, w.describe());
     assert!(w.serving(f) && w.leader() == Some(f), "started once it serves");
     assert_eq!(started_in(&moved), vec![GROUP]);
+    let mut old = Vec::new();
+    assert!(w.run_until(5_000, |w| {
+        old.extend(frames_of(w, clients[l]));
+        !ended_in(&old).is_empty()
+    }), "the old leader's led connection was never told: {}", w.describe());
+    assert_eq!(ended_in(&old).iter().map(|(g, _)| *g).collect::<Vec<_>>(), vec![GROUP]);
     let _ = w.run_until(2_000, |_| false);
     for (i, c) in clients.iter().enumerate() {
         let rest = frames_of(&mut w, *c);
-        assert!(started_in(&rest).is_empty() && ended_in(&rest).is_empty(), "node {}: {rest:?}", i + 1);
+        assert!(started_in(&rest).is_empty() && ended_in(&rest).is_empty(), "node {}: told once: {rest:?}", i + 1);
     }
     assert!(w.nodes[l].subs.wants(GROUP), "the old leader keeps its led connection");
 }

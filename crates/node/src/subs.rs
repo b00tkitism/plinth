@@ -11,8 +11,9 @@
 //!
 //! A connection may instead take every group this engine leads
 //! (`SubscribeLed`): each group the engine starts serving is announced to
-//! it (`Started`) before its pushes, and one it stops leading just stops.
-//! One such connection per engine covers every group exactly once.
+//! it (`Started`) before its pushes, and each announced one it stops
+//! leading is ended (`Ended`). One such connection per engine covers
+//! every group exactly once.
 //!
 //! Nothing here is replicated or logged: a new leader starts with none,
 //! and clients subscribe there again and catch up with `difference`.
@@ -20,7 +21,7 @@
 use plinth_core::engine::CoreError;
 use plinth_core::io::ConnId;
 use plinth_core::limits::{PUSH_EVENTS_MAX, SUBSCRIBE_GROUPS_MAX};
-use plinth_core::{FastMap, GroupId, NodeId};
+use plinth_core::{FastMap, FastSet, GroupId, NodeId};
 use plinth_wire::ClientFrame;
 
 /// Event room a connection keeps between turns; a burst above it is
@@ -65,6 +66,9 @@ pub(crate) struct Subs<P> {
     conns: FastMap<ConnId, Sub<P>>,
     /// Connections that take every group led here (`SubscribeLed`).
     led: Vec<ConnId>,
+    /// Groups served here as announced to led connections (`started`),
+    /// until they end.
+    serving: FastSet<GroupId>,
     /// Connections with something to send this turn, each once.
     queued: Vec<ConnId>,
     counts: PushCounts,
@@ -78,7 +82,14 @@ impl<P> Default for Sub<P> {
 
 impl<P> Default for Subs<P> {
     fn default() -> Self {
-        Self { by_group: FastMap::default(), conns: FastMap::default(), led: Vec::new(), queued: Vec::new(), counts: PushCounts::default() }
+        Self {
+            by_group: FastMap::default(),
+            conns: FastMap::default(),
+            led: Vec::new(),
+            serving: FastSet::default(),
+            queued: Vec::new(),
+            counts: PushCounts::default(),
+        }
     }
 }
 
@@ -101,7 +112,10 @@ impl<P: Clone> Subs<P> {
             self.led.push(conn);
         }
         let sub = self.conns.entry(conn).or_default();
-        sub.started.extend(serving);
+        for g in serving {
+            self.serving.insert(g);
+            sub.started.push(g);
+        }
         if !sub.started.is_empty() && !sub.listed {
             sub.listed = true;
             self.queued.push(conn);
@@ -111,6 +125,10 @@ impl<P: Clone> Subs<P> {
     /// This engine started serving `group` as its leader: announced to
     /// every `SubscribeLed` connection.
     pub fn started(&mut self, group: GroupId) {
+        if self.led.is_empty() {
+            return;
+        }
+        self.serving.insert(group);
         for conn in &self.led {
             let Some(sub) = self.conns.get_mut(conn) else { continue };
             sub.started.push(group);
@@ -187,6 +205,9 @@ impl<P: Clone> Subs<P> {
     /// The connection closed: its subscriptions and unsent events go.
     pub fn closed(&mut self, conn: ConnId) {
         self.led.retain(|c| *c != conn);
+        if self.led.is_empty() {
+            self.serving.clear();
+        }
         let Some(sub) = self.conns.remove(&conn) else { return };
         for g in sub.groups {
             unlink(&mut self.by_group, g, conn);
@@ -198,7 +219,7 @@ impl<P: Clone> Subs<P> {
     /// dropped and counted, and its `given` count still moves, so the
     /// client sees the gap. No allocation once a connection's buffer grew.
     pub fn push(&mut self, group: GroupId, events: &[P]) {
-        let Self { by_group, conns, led, queued, counts } = self;
+        let Self { by_group, conns, led, queued, counts, .. } = self;
         let list = by_group.get(&group).map_or(&[][..], |l| &l[..]);
         // A led connection that also subscribed the group takes it once.
         let led = led.iter().filter(|c| !list.contains(*c));
@@ -216,12 +237,27 @@ impl<P: Clone> Subs<P> {
     }
 
     /// This engine stopped leading `group`: its subscriptions end, and
-    /// each subscriber is told, with `hint` (the leader known now).
+    /// each subscriber is told, with `hint` (the leader known now); so is
+    /// each led connection it was announced to, once.
     pub fn ended(&mut self, group: GroupId, hint: Option<NodeId>) {
-        if self.by_group.is_empty() {
-            return;
+        let list = self.by_group.remove(&group).unwrap_or_default();
+        // Led connections it was announced to, unless subscribed too
+        // (told below).
+        if self.serving.remove(&group) {
+            for conn in self.led.iter().filter(|c| !list.contains(*c)) {
+                let Some(sub) = self.conns.get_mut(conn) else { continue };
+                // Announced this turn, not sent yet: nothing to tell.
+                if sub.started.contains(&group) {
+                    sub.started.retain(|g| *g != group);
+                    continue;
+                }
+                sub.ended.push((group, hint));
+                if !sub.listed {
+                    sub.listed = true;
+                    self.queued.push(*conn);
+                }
+            }
         }
-        let Some(list) = self.by_group.remove(&group) else { return };
         for conn in list {
             let Some(sub) = self.conns.get_mut(&conn) else { continue };
             if let Ok(at) = sub.groups.binary_search(&group) {
@@ -296,7 +332,7 @@ impl<P: Clone> Subs<P> {
             })
             .sum();
         let lists: usize = self.by_group.values().map(|l| l.capacity() * size_of::<ConnId>()).sum();
-        per_conn + lists + self.led.capacity() * size_of::<ConnId>()
+        per_conn + lists + self.led.capacity() * size_of::<ConnId>() + self.serving.capacity() * size_of::<GroupId>()
     }
 
     /// Drop the groups of `conn` that `gone` picks. O(its groups).
@@ -446,6 +482,36 @@ mod tests {
         assert!(!s.wants(GroupId(1)) && s.led.is_empty());
         s.started(GroupId(8));
         assert!(frames(&mut s).is_empty());
+    }
+
+    /// A group announced to a led connection that this engine stops
+    /// leading is ended there (with the hint), once, also for a
+    /// connection that subscribed it too; a group never announced, or
+    /// started and ended within one turn, sends nothing.
+    #[test]
+    fn a_led_connection_is_told_when_a_started_group_ends() {
+        let mut s = Subs::default();
+        s.subscribe_led(C1, [GroupId(1)]);
+        s.subscribe_led(C2, [GroupId(1)]);
+        s.subscribe(C2, &[GroupId(1)], false, leads).unwrap();
+        let _ = frames(&mut s);
+        s.ended(GroupId(1), Some(NodeId(2)));
+        assert_eq!(
+            frames(&mut s),
+            vec![(C1, ClientFrame::Ended { groups: vec![(GroupId(1), Some(NodeId(2)))] }, false), (C2, ClientFrame::Ended { groups: vec![(GroupId(1), Some(NodeId(2)))] }, false)]
+        );
+        s.ended(GroupId(1), None);
+        s.ended(GroupId(5), None);
+        assert!(frames(&mut s).is_empty(), "ended once, never-started groups not at all");
+        s.started(GroupId(6));
+        s.ended(GroupId(6), None);
+        assert!(frames(&mut s).is_empty(), "started and ended in one turn: nothing");
+        // Served again later: announced again, and ended again.
+        s.started(GroupId(1));
+        assert_eq!(frames(&mut s).len(), 2);
+        s.closed(C2);
+        s.ended(GroupId(1), None);
+        assert_eq!(frames(&mut s), vec![(C1, ClientFrame::Ended { groups: vec![(GroupId(1), None)] }, false)]);
     }
 
     #[test]
