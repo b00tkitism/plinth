@@ -461,7 +461,9 @@ mod tests {
     /// holding its own removal unapplied led and committed an entry with
     /// the old quorum; the voter that helped lost it to a power loss and
     /// won with every vote of the new configuration, neither holding it
-    /// (vendor/raft-lost-tail.md, rule 8).
+    /// (vendor/raft-lost-tail.md, rule 8). Later timing changes made the
+    /// seed pass before the fix as well; the raft cases in
+    /// crates/node/src/lost_tail_tests.rs hold the failure.
     #[test]
     fn seed_1460_keeps_the_entry_a_removed_member_committed() {
         let mut out = Vec::new();
