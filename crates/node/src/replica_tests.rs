@@ -209,6 +209,32 @@ fn replicas_are_added_and_removed_at_runtime() {
     assert_eq!(history_len(&ask(&mut w, at_r, 3, history(key))), 2);
 }
 
+/// A replica cut off while it is removed never learns of it (the leader
+/// stops speaking to it): once no leader spoke for `REPLICA_SILENT_MS` it
+/// drops its copy, and builds none while none speaks. One that is still a
+/// member gets its copy back when the leader speaks again.
+#[test]
+fn a_replica_removed_while_cut_off_drops_its_copy() {
+    let (mut w, helpers, l, _client, _key) = replicated(Tune::default());
+    let copy = |w: &World| w.nodes[R].group_status(GROUP).is_some_and(|s| s.applies);
+    w.cut = Some(R);
+    assert_eq!(change(&mut w, helpers[l], &[]), Ok(()));
+    w.run_until(20_000, |_| false);
+    assert!(copy(&w), "dropped before the silence was long enough: {}", w.describe());
+    assert!(w.run_until(15_000, |w| !copy(w)), "copy kept: {}", w.describe());
+    let built = |w: &World| w.nodes[R].groups.get(&GROUP).map(|g| g.copy_built_at());
+    let last = built(&w);
+    w.cut = None;
+    w.run_until(70_000, |_| false);
+    assert!(!copy(&w) && built(&w) == last, "built again for a group it left: {}", w.describe());
+    // Still a member and cut off as long: back once the leader speaks.
+    let (mut w, _helpers, _l, _client, _key) = replicated(Tune::default());
+    w.cut = Some(R);
+    assert!(w.run_until(35_000, |w| !copy(w)), "copy kept: {}", w.describe());
+    w.cut = None;
+    assert!(w.run_until(70_000, |w| copy(w) && applies(w, R)), "never built again: {}", w.describe());
+}
+
 #[test]
 fn a_restarted_replica_builds_its_copy_again() {
     let (mut w, helpers, _l, client, key) = replicated(Tune::default());

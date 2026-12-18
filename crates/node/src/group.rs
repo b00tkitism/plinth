@@ -63,6 +63,10 @@ const REBUILD_WAIT_MIN_MS: u64 = 1_000;
 const REBUILD_WAIT_MAX_MS: u64 = 60_000;
 /// A follower copy serving this long resets the rebuild wait.
 const REBUILD_RESET_MS: u64 = 60_000;
+/// A read replica that hears nothing from a leader for this long drops its
+/// copy and builds none until one speaks again: it was removed while cut
+/// off (a removed member never learns of it), or it lags too far anyway.
+const REPLICA_SILENT_MS: u64 = 30_000;
 
 /// Interval of the Raft tick, derived from the heartbeat.
 pub(crate) fn tick_ms(tune: &Tune) -> u64 {
@@ -225,6 +229,12 @@ pub(crate) fn replicas_of(prs: &raft::ProgressTracker, home: Option<DcId>) -> Ve
     let mut ids: Vec<NodeId> = prs.conf().learners().iter().map(|id| NodeId(*id)).filter(|n| n.dc() == home).collect();
     ids.sort_unstable();
     ids
+}
+
+/// True if no leader spoke to this member for `REPLICA_SILENT_MS` (raft
+/// counts its election ticks since then, a learner's too).
+fn silent(raw: &Raw, tune: &Tune) -> bool {
+    raw.raft.election_elapsed as u64 >= REPLICA_SILENT_MS / tick_ms(tune)
 }
 
 /// What to do once the log has recovered.
@@ -1123,6 +1133,8 @@ impl<E: NodeEngine> Group<E> {
                 self.drop_follower(&why, true, hint, env, sink);
             } else if env.memory != MemoryLevel::Normal {
                 self.drop_follower("process memory above its normal level", true, hint, env, sink);
+            } else if env.cfg.read_only && silent(raw, &self.tune) {
+                self.drop_follower("no word from a leader", true, hint, env, sink);
             } else if sink.now.since(self.follower_since) >= REBUILD_RESET_MS * 1_000_000 {
                 self.rebuild_wait_ms = 0;
             }
@@ -1140,7 +1152,8 @@ impl<E: NodeEngine> Group<E> {
     fn may_follow(&self, env: &Env<'_, E>) -> bool {
         let Store::Running(raw) = &self.store else { return false };
         let voter = raw.raft.prs().conf().voters().contains(self.me.0);
-        let copies = self.is_replica(env) || (self.follow_mode != FollowerApply::Off && voter && !env.cfg.read_only);
+        let replica = self.is_replica(env) && !silent(raw, &self.tune);
+        let copies = replica || (self.follow_mode != FollowerApply::Off && voter && !env.cfg.read_only);
         copies
             && !Leader::<E>::evicting()
             && self.leader.is_none()
@@ -1614,6 +1627,12 @@ impl<E: NodeEngine> Group<E> {
     #[cfg(test)]
     pub fn leader_built(&self) -> bool {
         self.leader.is_some()
+    }
+
+    /// When the follower copy was last built (tests).
+    #[cfg(test)]
+    pub fn copy_built_at(&self) -> Mono {
+        self.follower_since
     }
 
     /// The last index of this member's log (tests).
