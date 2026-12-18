@@ -1,8 +1,9 @@
 //! One voter per group (`voters = 1`) on the `testkit` harness with the
 //! key-value test engine: the lone voter elects itself, commits on its own
 //! log write and holds its lease; it restarts from its own log and
-//! snapshot, a reboot in periodic-sync mode does not hold it back, vshards
-//! move between 1-voter groups, and groups of another size are refused.
+//! snapshot, vshards move between 1-voter groups, and groups of another
+//! size are refused. A 1-voter engine syncs on commit; the periodic-sync
+//! cases here run the same harness with `voters = 3` (`periodic_three`).
 
 use crate::cluster_tests::{history, history_len, send, ClientFrame, Request, World};
 use crate::testkit::{client_replies, config, nid};
@@ -17,7 +18,7 @@ use plinth_wire::to_bytes;
 use crate::testkit::World as TestWorld;
 use crate::NodeEngine;
 use plinth_kvtest::Kv;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// An engine the 1-voter tests drive: the key-value test engine's
 /// requests and replies (`Kv`, or one of its RAM-cache variants).
@@ -669,39 +670,37 @@ fn take_turns_at_locating(a_first: bool) {
     assert!(answered <= 3, "A first {a_first}: B's transfer was let go after {answered} answers");
 }
 
-/// In periodic-sync mode a lone voter whose machine rebooted may have lost
-/// its last sync window, and no other member holds it: it leads again at
-/// its first election (it is every voter), well before the guard's grace,
-/// and counts that in `tail_unguarded`. A process restart in the same boot
-/// arms no guard and counts nothing.
-#[test]
-fn a_lone_voter_rebooted_in_periodic_sync_leads_again_at_once_and_counts_it() {
-    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..cfg };
-    let mut c = Lone::new(1, periodic);
-    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
-    c.wait_serving(0, G1, 5_000);
-    let k: Key = key(42);
-    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
-    for n in 1..=2 {
-        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+/// `n` engines with `voters = 3` and periodic sync (only groups of three
+/// voters sync periodically), `f` applied to each config.
+fn periodic_three(n: usize, f: impl Fn(EngineConfig) -> EngineConfig) -> Lone {
+    Lone::new(n, move |cfg| EngineConfig { voters: Voters::THREE, sync_on_commit: false, ..f(cfg) })
+}
+
+/// Group `g` on nodes 1..=3, created on each and led by node `lead`.
+fn create_three(c: &mut Lone, g: GroupId, lead: usize) {
+    for i in 0..3 {
+        assert_eq!(c.step(i, create(g, &[1, 2, 3], &[])), Ok(()));
     }
-    assert_eq!(c.status(0, G1).tail_unguarded, 0);
+    lead_on(c, g, lead);
+}
 
-    let cfg = |boot_id| periodic(EngineConfig { voters: Voters::ONE, boot_id, ..config(1) });
-    c.restart(0, cfg(2));
-    let at = c.w.now;
-    c.wait_serving(0, G1, 3_000);
-    assert!(c.w.now.since(at) < 1_000_000_000, "it waited for the guard: {} ms", c.w.now.since(at) / 1_000_000);
-    let st = c.status(0, G1);
-    assert!(!st.tail_guard && st.tail_unguarded == 1, "{st:?}");
-    // The harness disk lost nothing: both writes are there.
-    assert_eq!(history_len(&c.ask(0, 3, history(k))), 2);
-
-    c.restart(0, cfg(2));
-    c.wait_serving(0, G1, 3_000);
-    let st = c.status(0, G1);
-    assert!(!st.tail_guard && st.tail_unguarded == 0, "same boot: {st:?}");
-    assert_eq!(history_len(&c.ask(0, 4, history(k))), 2);
+/// Node `i` leads `g` and serves: leadership moves to it if another leads.
+fn lead_on(c: &mut Lone, g: GroupId, i: usize) {
+    for _ in 0..10 {
+        let led = c.run_until(5_000, |w, _| (0..w.nodes.len()).any(|j| serves(w, j, g)));
+        let leader = (0..c.w.nodes.len()).find(|j| serves(&c.w, *j, g));
+        match leader {
+            Some(l) if l == i => return,
+            Some(l) if led => {
+                let _ = c.step(l, Admin::TransferLeader { group: g, to: nid(i as u64 + 1) });
+                if c.run_until(5_000, |w, _| serves(w, i, g)) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("node {} never led group {}: {}", i + 1, g.0, c.w.describe());
 }
 
 /// In periodic-sync mode an applied admin step is answered only once a
@@ -710,11 +709,12 @@ fn a_lone_voter_rebooted_in_periodic_sync_leads_again_at_once_and_counts_it() {
 /// that ends with the key frozen at its source, read as moved forever).
 #[test]
 fn a_periodic_admin_step_is_answered_only_once_a_later_syncfs_landed() {
-    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..cfg };
-    let mut c = Lone::new(1, periodic);
-    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
-    c.wait_serving(0, G1, 5_000);
-    let syncfs_steps = |w: &TestWorld<Kv>| w.log_syncs.iter().filter(|(n, _, g, _)| *n == 0 && *g == 0).map(|(_, s, _, _)| *s).collect::<Vec<u64>>();
+    let mut c = periodic_three(3, |cfg| cfg);
+    create_three(&mut c, G1, 0);
+    // The nodes that issued a syncfs within steps (sent, answered).
+    let syncfs_nodes = |w: &TestWorld<Kv>, sent: u64, answered: u64| {
+        w.log_syncs.iter().filter(|(_, s, g, _)| *g == 0 && *s > sent && *s < answered).map(|(n, _, _, _)| *n).collect::<BTreeSet<usize>>()
+    };
     let k: Key = key(42);
     for (i, admin) in [
         Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 },
@@ -727,31 +727,29 @@ fn a_periodic_admin_step_is_answered_only_once_a_later_syncfs_landed() {
         let sent = c.w.steps;
         assert_eq!(c.step(0, admin.clone()), Ok(()), "{admin:?}");
         let answered = c.w.steps;
-        let issued: Vec<u64> = syncfs_steps(&c.w).into_iter().filter(|s| *s > sent && *s < answered).collect();
-        assert!(!issued.is_empty(), "step {i}: {admin:?} answered at step {answered} with no syncfs issued since it was sent at {sent}");
+        // A quorum (2 of the 3) holds it on disk.
+        let nodes = syncfs_nodes(&c.w, sent, answered);
+        assert!(nodes.len() >= 2, "step {i}: {admin:?} answered at step {answered} with syncfs issued since {sent} only on {nodes:?}");
     }
     // Answered, the key reads as active again.
     assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }), "{}", c.w.describe());
 }
 
-/// In periodic-sync mode an outbox entry goes out only once its source
-/// holds the batch that sequenced it on disk: sent before, a power loss
+/// In periodic-sync mode an outbox entry goes out only once a quorum of its
+/// source holds the batch that sequenced it on disk: sent before, a power loss
 /// could take back that batch while the destination keeps what it applied
 /// (an entry sequenced again later would then apply twice). While the
 /// source's syncfs calls do not land, a transfer's credit waits; once they
 /// do, it applies.
 #[test]
 fn a_periodic_delivery_waits_until_its_source_holds_it_on_disk() {
-    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..cfg };
-    let mut c = Lone::new(2, periodic);
+    let mut c = periodic_three(3, |cfg| cfg);
     let (a, b) = (key(1), key(2));
     assert!(a.vshard() != b.vshard());
-    members(&mut c, G1, &[1]);
-    members(&mut c, G2, &[2]);
-    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
-    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
-    c.wait_serving(0, G1, 5_000);
-    c.wait_serving(1, G2, 5_000);
+    members(&mut c, G1, &[1, 2, 3]);
+    members(&mut c, G2, &[1, 2, 3]);
+    create_three(&mut c, G1, 0);
+    create_three(&mut c, G2, 1);
     for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
         e.1 = G2;
     }
@@ -764,7 +762,8 @@ fn a_periodic_delivery_waits_until_its_source_holds_it_on_disk() {
     assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
     assert!(c.run_until(5_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
 
-    c.w.hold_syncfs = Some(0);
+    // No syncfs lands anywhere: no quorum holds the transfer's batch.
+    c.w.hold_syncfs = vec![0, 1, 2];
     assert!(matches!(c.ask(0, 3, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
     c.run_until(2_000, |_, _| false);
     assert!(!c.w.held_syncfs.is_empty(), "the source asked for a syncfs");
@@ -1209,15 +1208,13 @@ struct Ho {
     restart: bool,
     /// One outbox entry per destination in RAM: queues spill to disk.
     spill: bool,
-    /// Periodic sync (leaders start stream epochs at their terms).
-    periodic: bool,
 }
 
 impl Ho {
     fn config(self, cfg: EngineConfig) -> EngineConfig {
         let cfg = restore_tune(cfg);
         let tune = Tune { outbox_cap_per_dst: if self.spill { 1 } else { cfg.tune.outbox_cap_per_dst }, ..cfg.tune.clone() };
-        EngineConfig { tune, sync_on_commit: cfg.sync_on_commit && !self.periodic, ..cfg }
+        EngineConfig { tune, ..cfg }
     }
 }
 
@@ -1354,8 +1351,8 @@ fn handed_over(o: Ho) -> (Lone, Key, Key, u64, u64) {
 /// restart after the retarget.
 #[test]
 fn a_restored_groups_streams_are_handed_over_and_every_item_lands_once() {
-    let base = Ho { lag: false, restart: false, spill: false, periodic: false };
-    let variants = [base, Ho { lag: true, ..base }, Ho { restart: true, ..base }, Ho { spill: true, ..base }, Ho { periodic: true, ..base }];
+    let base = Ho { lag: false, restart: false, spill: false };
+    let variants = [base, Ho { lag: true, ..base }, Ho { restart: true, ..base }, Ho { spill: true, ..base }];
     for o in variants {
         let lag = format!("{o:?}");
         let (mut c, a, b, from_1, from_2) = handed_over(o);
@@ -1379,7 +1376,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     use plinth_core::engine::StreamEntry;
     use plinth_core::{StreamKey, StreamSeq};
     type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
-    let (mut c, a, b, _, _) = handed_over(Ho { lag: false, restart: false, spill: false, periodic: false });
+    let (mut c, a, b, _, _) = handed_over(Ho { lag: false, restart: false, spill: false });
     let before = balance(&mut c, 1, 70, b);
     let p = c.w.connect_test(1, Listener::Peer);
     c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: nid(1), addr: String::new() }));
@@ -1399,130 +1396,6 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     c.run_until(500, |_, _| false);
     let g3 = c.w.nodes[2].leader_state(G3).expect("leads");
     assert!(c.w.nodes[2].groups.get(&G1).is_none() && !g3.names_group(G1));
-}
-
-/// Wait until node `i` leads `g` with every outbox stream acknowledged.
-fn wait_drained(c: &mut Lone, i: usize, g: GroupId) {
-    let done = c.run_until(10_000, |w, _| drained(w, i, g));
-    assert!(done, "group {} on node {} not drained: {}", g.0, i + 1, c.w.describe());
-}
-
-/// The sender's lost window after the snapshot (`docs/DESIGN.md`,
-/// "Stream handover"). Group 2 (on the second engine) credits group 1's key
-/// `a`; S, group 1's snapshot, holds 4 of its entries, the last 3 of them
-/// lost by group 2's machine at a power loss after S (its disk goes back
-/// to an older copy). Group 2 numbers its next entries again from 1 under
-/// a new epoch, group 1 rebases, applies one and acknowledges it in that
-/// epoch, then its machine dies. Group 2 queues 3 more and group 1 is
-/// restored as group 3 from S. With `again`, group 2's process restarts
-/// (a new epoch, nothing lost) after the first of the 3. Returns `a`'s
-/// balance on group 3 once every queue drained, and its balance at S
-/// plus the 3 credits group 1 never acknowledged: equal when nothing of
-/// group 2's was lost (the entry group 1 acknowledged after S goes with
-/// group 1's writes after S). Without `lost` the disk keeps everything:
-/// the reboot only starts a new epoch, above every mark group 1 had, and
-/// group 3 raises to the acknowledged mark and takes the rest once.
-fn lost_window_sender(lost: bool, again: bool) -> (u64, u64) {
-    let o = Ho { lag: false, restart: false, spill: false, periodic: true };
-    let (a, b) = (key(42), key(7));
-    assert_ne!(a.vshard(), b.vshard());
-    let mut c = Lone::new(3, move |cfg| o.config(cfg));
-    members(&mut c, G1, &[1]);
-    members(&mut c, G2, &[2]);
-    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
-    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
-    c.wait_serving(0, G1, 5_000);
-    c.wait_serving(1, G2, 5_000);
-    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
-        e.1 = G2;
-    }
-    for h in c.helpers.clone() {
-        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    }
-    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(a.vshard()), epoch: 1 }), Ok(()));
-    assert_eq!(c.step(1, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
-    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
-    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
-    let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: G2, dst_dc: DcId(1), dst_group: G1 };
-    let transfers = |c: &mut Lone, ids: std::ops::Range<u64>| {
-        for id in ids {
-            assert!(matches!(c.ask(1, id, transfer(b, a)), KvReply::Done { .. }), "{}", c.w.describe());
-        }
-    };
-    transfers(&mut c, 10..11);
-    wait_drained(&mut c, 1, G2);
-    // What group 2's disk holds at the start of its lost window.
-    let (files, dirs) = (c.w.disks[1].files.clone(), c.w.disks[1].dirs.clone());
-    transfers(&mut c, 11..14);
-    wait_drained(&mut c, 1, G2);
-    let st = c.w.nodes[1].leader_state(G2).expect("leads");
-    let (acked, before) = (st.outbox_acked(stream).0, st.outbox_epoch());
-    assert_eq!(acked, 4);
-    let at_s = balance(&mut c, 0, 15, a);
-    let written = c.status(0, G1).applied.0;
-    let s = (0..30).find_map(|_| {
-        let s = c.newest_snapshot(G1).filter(|s| *s >= written);
-        if s.is_none() {
-            c.run_until(1_000, |_, _| false);
-        }
-        s
-    });
-    let s = s.expect("a snapshot covering every write in S3");
-    // The power loss: the window's writes go, the machine boots again.
-    if lost {
-        c.w.disks[1].files = files;
-        c.w.disks[1].dirs = dirs;
-    }
-    let reboot = |boot_id| o.config(EngineConfig { boot_id, ..config(2) });
-    c.restart(1, reboot(2));
-    members(&mut c, G1, &[1]);
-    members(&mut c, G2, &[2]);
-    c.wait_serving(1, G2, 5_000);
-    let (from, next) = if lost { (1, 2) } else { (4, 5) };
-    assert_eq!(c.w.nodes[1].leader_state(G2).expect("leads").outbox_acked(stream).0, from, "numbered again from 1 after a loss");
-    transfers(&mut c, 20..21);
-    wait_drained(&mut c, 1, G2);
-    let st = c.w.nodes[1].leader_state(G2).expect("leads");
-    let now = (st.outbox_acked(stream).0, st.outbox_epoch(), st.outbox_bases(stream));
-    assert!(now.0 == next && now.1 > before && now.2.is_empty(), "acknowledged in a new epoch: {now:?} before {before}");
-    // Group 1's machine dies; group 2 queues 3 more for it.
-    c.w.frozen = Some(0);
-    transfers(&mut c, 30..31);
-    if again {
-        c.restart(1, reboot(2));
-        members(&mut c, G1, &[1]);
-        members(&mut c, G2, &[2]);
-        c.wait_serving(1, G2, 5_000);
-    }
-    transfers(&mut c, 31..33);
-    // The restore of group 1 as group 3 from S, told to both live engines.
-    store_restored_base(&mut c.s3, G1, G3, s);
-    for i in [1, 2] {
-        let h = c.helpers[i];
-        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G1, voters: vec![] });
-        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
-        c.w.control(h, &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![nid(3)] });
-    }
-    assert_eq!(c.step(2, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
-    serve_restored(&mut c, 2, &[a]);
-    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    let settled = c.run_until(20_000, |w, _| drained(w, 1, G2) && drained(w, 2, G3));
-    assert!(settled, "queues not drained: {}", c.w.describe());
-    (balance(&mut c, 2, 40, a), at_s + 3)
-}
-
-/// The owner's rule for a restore: senders lose nothing; only the dead
-/// group's own writes after S may be lost. A sender whose own lost window
-/// came after S, numbered again under an epoch the dead group
-/// acknowledged, has every entry the dead group did not acknowledge
-/// applied once by the restored group: also when it started another
-/// epoch since (the epoch the dead group acknowledged is no longer its
-/// current one), and when it lost nothing (nothing lands twice).
-#[test]
-fn a_sender_numbered_again_after_the_snapshot_loses_nothing_to_the_restore() {
-    let cases = [(true, false), (true, true), (false, false), (false, true)];
-    let (got, want): (Vec<u64>, Vec<u64>) = cases.into_iter().map(|(lost, again)| lost_window_sender(lost, again)).unzip();
-    assert_eq!(got, want, "every credit group 1 did not acknowledge lands once on group 3 (lost, again: {cases:?})");
 }
 
 /// The applied-change feed of a lone voter's group, and of a restored one.

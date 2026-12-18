@@ -808,19 +808,18 @@ fn a_reader_waiting_at_the_end_is_answered_from_ram_and_slices_keep_nothing_with
     assert!(!keeps_tails(&c), "the readers left");
 }
 
-/// A lone voter in periodic sync whose group wrote key `k` 3 times, then
-/// once more after a snapshot closed every segment: the 4th write opened
-/// segment S, the only one it is in. A power loss then takes the sync
-/// window since the snapshot, so S is gone whole: neither the disk nor S3
-/// holds it, and the history goes on under a new term. Returns the world,
+/// A group of three voters in periodic sync, led by node 1, that wrote key
+/// `k` 3 times, then once more after a snapshot closed every segment: the
+/// 4th write opened segment S, the only one it is in. A power loss of all
+/// three then takes the sync window since the snapshot, so S is gone
+/// whole: neither a disk nor S3 holds it, and the history goes on under a
+/// new term. Returns the world,
 /// the key, the feed's end before S and S's start (as the reader at that
 /// end is moved on to it, before the loss), and the record of the 4th
 /// write (read before the loss).
 fn lost_open_segment() -> (Lone, Key, FeedPos, FeedPos, FeedPos) {
-    let periodic = |cfg: EngineConfig| EngineConfig { sync_on_commit: false, ..restore_tune(cfg) };
-    let mut c = Lone::new(1, periodic);
-    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
-    c.wait_serving(0, G1, 5_000);
+    let mut c = periodic_three(3, restore_tune);
+    create_three(&mut c, G1, 0);
     let k = key(42);
     assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
     for n in 1..=3 {
@@ -839,8 +838,8 @@ fn lost_open_segment() -> (Lone, Key, FeedPos, FeedPos, FeedPos) {
     assert!(closed, "no snapshot closing every segment: {}", c.w.describe());
     let mut r = Reader::default();
     let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
-    // What the disk holds at the start of the lost window.
-    let (files, dirs) = (c.w.disks[0].files.clone(), c.w.disks[0].dirs.clone());
+    // What the disks hold at the start of the lost window.
+    let disks: Vec<_> = c.w.disks.iter().map(|d| (d.files.clone(), d.dirs.clone())).collect();
     assert!(matches!(c.ask(0, 4, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
     assert!(c.run_until(1_000, |w, _| open(w).is_some()), "no segment opened: {}", c.w.describe());
     let start = one_chunk(c.ask(0, 5, read_feed(vec![at(end)], 0))).next;
@@ -848,13 +847,16 @@ fn lost_open_segment() -> (Lone, Key, FeedPos, FeedPos, FeedPos) {
     let fourth = one_chunk(c.ask(0, 6, read_feed(vec![at(start)], 0)));
     let record = fourth.records.last_after().expect("the 4th write's record");
     assert_eq!(record.seg, start.seg);
-    // The power loss: the window's writes go, the machine boots again.
-    c.w.disks[0].files = files;
-    c.w.disks[0].dirs = dirs;
-    c.restart(0, periodic(EngineConfig { boot_id: 2, ..config(1) }));
-    c.wait_serving(0, G1, 5_000);
+    // The power loss: the window's writes go, the machines boot again.
+    for (i, (files, dirs)) in disks.into_iter().enumerate() {
+        c.w.disks[i].files = files;
+        c.w.disks[i].dirs = dirs;
+        let cfg = EngineConfig { voters: Voters::THREE, sync_on_commit: false, boot_id: 2, ..restore_tune(config(i as u64 + 1)) };
+        c.restart(i, cfg);
+    }
+    lead_on(&mut c, G1, 0);
     let path = plinth_state::warm::segment_path(G1, start.seg);
-    assert!(!c.w.disks[0].files.contains_key(&path), "S is gone from the disk");
+    assert!(c.w.disks.iter().all(|d| !d.files.contains_key(&path)), "S is gone from the disks");
     assert!(!c.s3.contains_key(&format!("warm/{}/{:020}", G1.0, start.seg.0)), "S was never uploaded");
     (c, k, end, start, record)
 }

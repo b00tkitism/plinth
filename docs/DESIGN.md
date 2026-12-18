@@ -216,8 +216,8 @@ an export wait for it, after their syncfs or their own sync, before they
 are written or renamed into place; so nothing above it is uploaded, and
 followers' keeper copies, which come only from S3, never are either. Any
 pair of voters that can still elect a leader then holds the entries of
-every closed object. With one voter the index is the voter's own syncfs;
-syncing on commit it is the commit index, which every such file is at
+every closed object. Syncing on commit (always, with one voter) it is the
+commit index, which every such file is at
 or below already, so nothing waits.
 Outbox entries wait for it the same way: a frame holds only entries whose
 sequencing batch it reached.
@@ -228,6 +228,21 @@ not stall anything. Two do, by design: the leader alone would hold what
 it closes. Snapshots, uploads and trims then wait (the log grows) until
 one reports; no timeout counts a silent voter, which is the lost window
 again. Engines of one cluster run one version.
+
+A lost sync window loses whatever its entries did, core commands included,
+but never an admin step the helper was told is done: in this mode a leader
+answers an applied step (and a member change) only once the quorum-durable
+index (above) reached its entry, so a quorum holds it on disk: its own
+`syncfs` is not enough, as a window both followers lose takes the step back
+with the next leader. That is up to one sync period later. Otherwise a lost step would
+stay lost after the helper went on with the next one; a home move would end
+with the key still frozen at its source, refused as moved forever. A
+leadership that ends first answers it as of unknown outcome, and the helper
+repeats it (every step is idempotent).
+Outbox items they sent may already be applied at their destinations, and
+stay applied. The group numbers its next items on those streams again from
+where its log ends, under a new stream epoch, so each destination rebases
+and applies them once (the outbox, "Epochs").
 
 Use the periodic mode only on log disks without power-loss protection, with a
 group's members on separate power feeds.
@@ -248,15 +263,15 @@ small installs and data that can be rebuilt. raft runs unchanged, as a single
 voter is its own quorum:
 
 - The voter elects itself at its first election timeout and commits a batch
-  once its own log write is persisted (synced with `sync_on_commit`, written
-  without).
+  once its own log write is synced. A 1-voter engine refuses to start with
+  `sync_on_commit = false`: restored from its S3 snapshot (below), a group
+  sends again, under new sequences, the outbox entries it held unsent at the
+  snapshot, and with periodic sync its destinations would rebase into the
+  restore epoch and apply them twice. Groups cannot shrink to one voter
+  under `voters = 3` (they keep at least 2), so no group meets it later.
 - The read lease holds as with three: each renewal round ends at once,
   check-quorum never steps the voter down, and no other member can be
   elected, as there is none.
-- After a reboot in the periodic mode the lost-tail guard is armed as usual,
-  but the voter is every voter, so its own vote wins its first election. It
-  leads at once and counts that in `GroupStatus::tail_unguarded`, at every
-  such reboot, whether or not anything was lost.
 - The voter cannot be replaced by a member change (it leads and must stay a
   voter). To take data off an engine, move its vshards to a group on another
   one; moves between 1-voter groups work as with three.
@@ -269,26 +284,11 @@ voter is its own quorum:
 
 What can be lost, and to what:
 
-| | `sync_on_commit = true` | `sync_on_commit = false` |
-|---|---|---|
-| Process crash | nothing | nothing (it is in the page cache) |
-| Power loss or machine reboot | nothing | the writes of the last sync window, `periodic_sync_ms` after the write plus the sync's own time (about two sync durations on a slow disk); counted in `tail_unguarded` |
-| Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) | the same |
-
-A lost sync window loses whatever its entries did, core commands included,
-but never an admin step the helper was told is done: in this mode a leader
-answers an applied step (and a member change) only once the quorum-durable
-index (below) reached its entry, so a quorum holds it on disk: its own
-`syncfs` is not enough, as a window both followers lose takes the step back
-with the next leader. That is up to one sync period later. Otherwise a lost step would
-stay lost after the helper went on with the next one; a home move would end
-with the key still frozen at its source, refused as moved forever. A
-leadership that ends first answers it as of unknown outcome, and the helper
-repeats it (every step is idempotent).
-Outbox items they sent may already be applied at their destinations, and
-stay applied. The group numbers its next items on those streams again from
-where its log ends, under a new stream epoch, so each destination rebases
-and applies them once (the outbox, "Epochs").
+| | one voter (syncing on commit) |
+|---|---|
+| Process crash | nothing |
+| Power loss or machine reboot | nothing |
+| Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) |
 
 ### Restore
 

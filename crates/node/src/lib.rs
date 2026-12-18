@@ -263,6 +263,12 @@ fn config_error(config: &EngineConfig) -> Option<String> {
         Some(format!("node id {} is not in DC {}'s range: node ids are dc << 48 | n, n from 1 (NodeId::in_dc)", config.node.0, config.dc.0))
     } else if config.memory_mib < MEMORY_MIB_MIN {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
+    } else if config.voters == Voters::ONE && !config.sync_on_commit {
+        // A 1-voter group restored from its S3 snapshot sends again, under
+        // new sequences, entries it held unsent at the snapshot, and with
+        // periodic sync its destinations rebase into the restore epoch
+        // and apply them twice (docs/DESIGN.md, "Voters").
+        Some("voters = 1 needs sync_on_commit = true: periodic sync is for groups of 3 voters".into())
     } else {
         None
     }
@@ -2298,6 +2304,22 @@ mod tests {
         let mut floor = config(1);
         floor.memory_mib = MEMORY_MIB_MIN;
         assert_eq!(config_error(&floor), None, "the floor itself starts");
+    }
+
+    #[test]
+    fn one_voter_with_periodic_sync_exits_at_start() {
+        let mut lone = config(1);
+        lone.voters = Voters::ONE;
+        assert_eq!(config_error(&lone), None, "syncing on commit it starts");
+        lone.sync_on_commit = false;
+        let why = config_error(&lone).expect("refused");
+        assert!(why.contains("voters = 1 needs sync_on_commit = true"), "{why}");
+        let mut n = Node::new(lone, 1);
+        run(&mut n, Input::Start);
+        assert!(n.should_exit());
+        let mut three = config(1);
+        three.sync_on_commit = false;
+        assert_eq!(config_error(&three), None, "3 voters may sync periodically");
     }
 
     #[test]

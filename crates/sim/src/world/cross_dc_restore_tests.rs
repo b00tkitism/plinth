@@ -183,23 +183,26 @@ fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
 /// and sequences them anew in its restore epoch: D, its mark rebased
 /// down to G's base at S, must not apply them a second time.
 ///
-/// Syncing on commit G2 numbers them as G did (no epochs), so D takes
-/// them as duplicates.
+/// Syncing on commit (the only mode of 1-voter engines) G2 numbers them
+/// as G did (no epochs), so D takes them as duplicates.
 #[test]
 fn an_entry_held_at_the_snapshot_and_sent_after_it_applies_once() {
-    held_at_the_snapshot(true);
+    held_at_the_snapshot();
 }
 
-/// Periodic sync: D rebases into G2's restore epoch, its mark down to G's
-/// base at S, and applies the three credits again (balance 106, not 103).
+/// Periodic sync would let D rebase into G2's restore epoch, its mark
+/// down to G's base at S, and apply the three credits again (balance 106,
+/// not 103). So a 1-voter engine refuses periodic sync: none starts.
 #[test]
-#[ignore = "open: a restored group numbers again entries held at its snapshot (owner decision)"]
-fn an_entry_held_at_the_snapshot_and_sent_after_it_applies_once_with_periodic_sync() {
-    held_at_the_snapshot(false);
+fn one_voter_engines_refuse_periodic_sync() {
+    let mut s = Script::with(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune }, false);
+    s.run_ms(1_000);
+    assert!(s.w.nodes.iter().all(|n| n.machine.is_none()), "an engine runs");
+    assert!(s.w.history.notes.iter().any(|n| n.contains("exits after a fatal error")));
 }
 
-fn held_at_the_snapshot(sync: bool) {
-    let mut s = Script::with(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune }, sync);
+fn held_at_the_snapshot() {
+    let mut s = Script::with_tune(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune });
     let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
     let new = 1 - old;
     assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
@@ -234,7 +237,7 @@ fn held_at_the_snapshot(sync: bool) {
     let (left, right) = (s.balance(a), s.balance(b));
     let tail = s.w.history.notes.iter().rev().take(60).rev().cloned().collect::<Vec<_>>().join("\n");
     // G2 is G at S: the debits stand (S holds them), so must the credits, once.
-    assert_eq!((left, right), (start / 2 - 3, start / 2 + 3), "sync {sync}: applied twice or lost\n{tail}");
+    assert_eq!((left, right), (start / 2 - 3, start / 2 + 3), "applied twice or lost\n{tail}");
 }
 
 /// Multi-DC faults of `plinth-sim --door-faults --discovery-outages

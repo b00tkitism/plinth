@@ -217,8 +217,8 @@ pub struct SimConfig {
     pub sync_on_commit: Option<bool>,
     /// Voters per group, and every engine's `voters`. Never drawn from the
     /// seed, so 3-voter runs replay unchanged. With 1 there are no member
-    /// changes (a lone voter cannot be replaced) and a power loss of the
-    /// voter in periodic-sync mode may lose its last sync window.
+    /// changes (a lone voter cannot be replaced) and every engine syncs on
+    /// commit (`draw_sync`; the engine refuses periodic sync).
     pub voters: Voters,
     /// Memory budget of every engine in MiB (the engine refuses less than
     /// `MEMORY_MIB_MIN`, the default).
@@ -1652,16 +1652,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// still have been guarded; one of them within a sync period of the
     /// lost entry's commit at `at` (only an unsynced write may go); and a
     /// member counted an unguarded vote or an election by every voter.
-    /// A lone voter needs only its own power loss within that period, and
-    /// the count of its election after it.
     fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
         let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
         let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms);
         let (from, to) = (at.saturating_sub(COMMIT_SEEN_MS * MS), at + (period + SYNC_LATENCY_MS) * MS);
         let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
-        if voters.len() == 1 {
-            return fresh && self.unguarded.contains(&g);
-        }
         let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
         let close = voters.iter().enumerate().any(|(k, a)| {
             voters[k + 1..].iter().any(|b| {
@@ -1683,9 +1678,10 @@ pub(crate) fn pair(a: usize, b: usize) -> (usize, usize) {
 /// world's, so pinning one setting replays the rest of the seed unchanged).
 const KNOB_SALT: u64 = 0x5EED_C0F1_6000_0001;
 /// This seed's `sync_on_commit`: drawn from the seed, unless `cfg` pins it.
+/// One voter always syncs on commit (the engine refuses periodic sync).
 pub(crate) fn draw_sync(cfg: &SimConfig) -> bool {
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed ^ KNOB_SALT);
-    let sync = rng.gen_bool(0.7);
+    let sync = rng.gen_bool(0.7) || cfg.voters == Voters::ONE;
     cfg.sync_on_commit.unwrap_or(sync)
 }
 
@@ -1848,25 +1844,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_lone_voter_may_lose_only_its_own_last_sync_window() {
-        let cfg = |sync| SimConfig { seed: 5, sync_on_commit: Some(sync), voters: Voters::ONE, ..SimConfig::default() };
-        let mut w = crate::kv::world(cfg(false));
-        let g = *w.groups.keys().next().unwrap();
-        let v = w.groups[&g].clone();
-        assert_eq!(v.len(), 1, "one voter per group");
-        assert!(w.nodes.iter().all(|n| n.config.voters == Voters::ONE));
-        let at = MS;
-        w.unguarded.insert(g);
-        assert!(!w.double_loss_allowed(g, at), "no power loss");
-        w.power_losses[v[0]].push(MS);
-        assert!(w.double_loss_allowed(g, at), "its own power loss in the window");
-        assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
-        w.unguarded.clear();
-        assert!(!w.double_loss_allowed(g, at), "its election after the loss was not counted");
-        let mut s = crate::kv::world(cfg(true));
-        s.unguarded.insert(g);
-        s.power_losses = w.power_losses.clone();
-        assert!(!s.double_loss_allowed(g, at), "sync on commit never loses an acked write");
+    fn one_voter_always_syncs_on_commit() {
+        for seed in 1..=20 {
+            let cfg = SimConfig { seed, voters: Voters::ONE, ..SimConfig::default() };
+            assert!(draw_sync(&cfg), "seed {seed}");
+        }
     }
 
     #[test]

@@ -653,7 +653,7 @@ fn a_close_writes_its_mark_and_trailer_only_at_the_quorum() {
     assert!(s.until(10_000, |w| feed_pos(w).seg != read.seg), "the close never went on at the quorum: {read:?} -> {:?}", feed_pos(&s.w));
 }
 
-/// A lone voter, periodic sync. The reader asks with replies of 1 KiB, so
+/// Periodic sync, all three voters lose the window. The reader asks with replies of 1 KiB, so
 /// a window of the segment ends inside a step's unit records, before the
 /// step's feed record (read from the disk: no reader waited at the end for
 /// a while, so the leader keeps no step in RAM). Then the step's window is lost to a power cut, and the new
@@ -661,7 +661,7 @@ fn a_close_writes_its_mark_and_trailer_only_at_the_quorum() {
 /// put once after the loss and before the close, must reach the reader.
 #[test]
 fn a_reader_whose_window_ended_inside_a_lost_steps_units_reads_what_the_new_history_writes_there() {
-    let mut s = Script::start(SimConfig { voters: plinth_core::config::Voters::ONE, ..Script::config(false, 64, true, 60_000) });
+    let mut s = Script::start(Script::config(false, 64, true, 60_000));
     assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
     let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
     assert!(dc1.len() > 24, "DC1 keys: {}", dc1.len());
@@ -684,8 +684,8 @@ fn a_reader_whose_window_ended_inside_a_lost_steps_units_reads_what_the_new_hist
     // Past the leader's watch of the end (`TAIL_WATCH_MS`).
     s.run_ms(21_000);
 
-    let l = Script::leader(&s.w, SRC).expect("a leader");
-    s.hold = [l].into_iter().collect();
+    let members = s.w.groups[&SRC].clone();
+    s.hold = members.iter().copied().collect();
     // One step of many units, each of its own size.
     for (i, k) in burst.iter().enumerate() {
         put(&mut s, *k, 1 << (i % 40));
@@ -696,7 +696,9 @@ fn a_reader_whose_window_ended_inside_a_lost_steps_units_reads_what_the_new_hist
     assert!(s.until(3_000, |w| w.feeds[0].asks_left.get(&SRC) == Some(&0) && w.feeds[0].groups_asking(SRC).is_none()), "no answer");
     let cut = s.w.feeds[0].position(SRC).expect("followed").pos;
     eprintln!("read {read:?}, after one ask of 1 KiB {cut:?}, records {}", records(&s.w));
-    s.power_cut(l);
+    for m in &members {
+        s.power_cut(*m);
+    }
     s.release();
     assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no leader after the power cut");
     put(&mut s, late, 2);
@@ -778,7 +780,7 @@ fn a_warm_segment_closed_in_a_lost_window_never_reaches_s3() {
 /// trims.
 #[test]
 fn a_segment_file_longer_than_its_close_is_rewritten_after_one_stop() {
-    let mut s = Script::start(SimConfig { voters: plinth_core::config::Voters::ONE, ..Script::config(false, 8, false, 5_000) });
+    let mut s = Script::start(Script::config(false, 8, false, 5_000));
     assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
     let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
     let put = |s: &mut Script, key: Key| assert!(matches!(s.ask(KvRequest::Put { key, value: 1, if_version: None }), Some(KvReply::Done { .. })));
@@ -791,16 +793,32 @@ fn a_segment_file_longer_than_its_close_is_rewritten_after_one_stop() {
     put(&mut s, dc1[1]);
     s.run_ms(2_500);
     let l = Script::leader(&s.w, SRC).expect("a leader");
-    s.hold = [l].into();
+    let members = s.w.groups[&SRC].clone();
+    s.hold = members.iter().copied().collect();
     for k in &dc1 {
         put(&mut s, *k);
     }
     s.run_ms(1_500);
+    // Every voter loses the window; the leader's file system had written
+    // its warm segment appends back.
     s.w.nodes[l].disk.power_loss_keeping(|p| p.starts_with("warm/"), &mut Zeros);
     s.w.crash(l, true);
+    for m in members.iter().filter(|m| **m != l) {
+        s.power_cut(*m);
+    }
     s.release();
     s.heal();
-    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some()), "no serving leader after the power cut");
+    // Only the old leader wrote the warm segment, so only its file holds
+    // the lost appends: it must lead again to meet it.
+    let stopped = |w: &KvWorld| w.history.notes.iter().any(|n| n.contains("fatal error"));
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some()), "no leader after the power cut");
+    if let Some(other) = Script::leader(&s.w, SRC).filter(|i| *i != l) {
+        let to = s.w.nodes[l].config.node;
+        let t = s.w.add_task(plinth_core::control::Admin::TransferLeader { group: SRC, to }, vec![other], false, false);
+        assert!(s.until(30_000, |w| w.task_done(t) || stopped(w)), "leadership did not move to the old leader");
+    }
+    assert!(s.until(30_000, stopped), "the old leader never met its stale file");
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some()), "no serving leader after the stop");
     let trimmed_at = |w: &KvWorld| Script::leader(w, SRC).and_then(|l| w.nodes[l].machine.as_ref()?.group_status(SRC)).map_or(0, |st| st.first_index.0);
     let first = trimmed_at(&s.w);
     put(&mut s, dc1[0]);

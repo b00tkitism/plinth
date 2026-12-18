@@ -303,6 +303,11 @@ pub fn cli(argv: impl IntoIterator<Item = impl Into<OsString> + Clone>, out: &mu
             return if e.use_stderr() { 2 } else { 0 };
         }
     };
+    if args.voters == Some(Voters::ONE) && args.sync == SyncMode::Off {
+        // The engine refuses periodic sync with one voter.
+        let _ = writeln!(out, "--voters 1 needs --sync on (or random, which then syncs on commit)");
+        return 2;
+    }
     let summary = sweep(&args, out).and_then(|failed| {
         if failed.is_empty() {
             writeln!(out, "all {} seeds passed", args.count)?;
@@ -354,9 +359,16 @@ mod tests {
         let args = Args::try_parse_from(["plinth-sim", "--feed", "--relay"]).expect("parses");
         assert!(config(&args, 1).relay);
         assert!(Args::try_parse_from(["plinth-sim", "--relay"]).is_err(), "the relay serves the feed readers");
-        let args = Args::try_parse_from(["plinth-sim", "--sync", "off", "--no-moves", "--nodes", "5", "--voters", "1"]).expect("parses");
+        let args = Args::try_parse_from(["plinth-sim", "--sync", "on", "--no-moves", "--nodes", "5", "--voters", "1"]).expect("parses");
         let cfg = config(&args, 1);
-        assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(false), false, 5, true, Voters::ONE));
+        assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(true), false, 5, true, Voters::ONE));
+    }
+
+    #[test]
+    fn one_voter_with_periodic_sync_is_refused() {
+        let mut out = Vec::new();
+        assert_eq!(cli(["plinth-sim", "--voters", "1", "--sync", "off"], &mut out), 2);
+        assert!(String::from_utf8_lossy(&out).contains("--voters 1 needs --sync on"));
     }
 
     #[test]
@@ -468,31 +480,6 @@ mod tests {
     fn seed_1460_keeps_the_entry_a_removed_member_committed() {
         let mut out = Vec::new();
         let status = cli(["plinth-sim", "--seed", "1460", "--voters", "3", "--sync", "off", "--feed", "--relay"], &mut out);
-        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
-    }
-
-    /// Sim seed 253 (lone voters, periodic sync, a feed reader): the reader
-    /// read group 1's record at index 43 (term 1) 9 ms before a power loss
-    /// took that entry. The new leader's empty entry of term 2 took index
-    /// 43, but only batches noted their term in the feed history, so it
-    /// still said term 1 there: the lost record held, and no rewind came.
-    #[test]
-    fn seed_253_rewinds_a_reader_past_a_lost_entry_a_new_terms_empty_entry_took() {
-        let mut out = Vec::new();
-        let status = cli(["plinth-sim", "--seed", "253", "--feed", "--voters", "1", "--sync", "off"], &mut out);
-        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
-    }
-
-    /// Sim seed 156 (lone voters, periodic sync, feed readers through the
-    /// relay): a power loss took group 2's entry 106 (term 1) and the new
-    /// leader's empty entry of term 2 took that index. Before every applied
-    /// entry noted its term, the readers' records there still held: no
-    /// rewind, and a read of the rewritten segment found "feed record
-    /// damaged" for good.
-    #[test]
-    fn seed_156_through_the_relay_rewinds_past_a_lost_entry_a_new_terms_empty_entry_took() {
-        let mut out = Vec::new();
-        let status = cli(["plinth-sim", "--seed", "156", "--feed", "--relay", "--voters", "1", "--sync", "off"], &mut out);
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
     }
 

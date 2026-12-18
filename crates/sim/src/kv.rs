@@ -507,72 +507,34 @@ mod tests {
         }
     }
 
-    /// The same with one voter per group, in both sync modes: no member
-    /// changes, and with periodic sync only a power loss of the lone voter
-    /// may take its last sync window.
+    /// The same with one voter per group (which syncs on commit): no
+    /// member changes.
     #[test]
     fn kv_runs_clean_with_one_voter_per_group() {
         let mut moved = 0;
-        for seed in 1..=4 {
-            for sync in [true, false] {
-                let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, ..SimConfig::default() };
-                let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
-                assert!(r.violations.is_empty(), "seed {seed} sync {sync}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
-                assert!(!r.history.notes.iter().any(|n| n.contains("member change:")), "seed {seed}: a lone voter was changed");
-                let acked = r.history.ops.iter().filter(|o| matches!(o.reply, Some(KvReply::Done { .. }))).count();
-                assert!(acked > 20, "seed {seed} sync {sync}: {acked} acked writes");
-                assert_eq!(r.history.finals.len(), r.history.keys.len());
-                moved += r.history.notes.iter().filter(|n| n.contains("move of") && n.ends_with("finished")).count();
-            }
+        for seed in 1..=8 {
+            let cfg = SimConfig { seed, voters: plinth_core::config::Voters::ONE, ..SimConfig::default() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
+            assert!(!r.history.notes.iter().any(|n| n.contains("member change:")), "seed {seed}: a lone voter was changed");
+            assert!(r.history.notes.first().is_some_and(|n| n.contains("sync_on_commit=true")), "seed {seed}: one voter syncs on commit");
+            let acked = r.history.ops.iter().filter(|o| matches!(o.reply, Some(KvReply::Done { .. }))).count();
+            assert!(acked > 20, "seed {seed}: {acked} acked writes");
+            assert_eq!(r.history.finals.len(), r.history.keys.len());
+            moved += r.history.notes.iter().filter(|n| n.contains("move of") && n.ends_with("finished")).count();
         }
         assert!(moved > 0, "no vshard moved between 1-voter groups");
     }
 
-    /// Under a heavier workload a lone voter's power loss in periodic-sync
-    /// mode does lose its last sync window (seeds 6 and 45, found in a
-    /// 300-seed sweep once group ids held their DC, which changed DC 2's
-    /// ids and so its groups' election seeds: 48 such seeds, none
-    /// unallowed), and the run passes
-    /// only through the lone-voter rule. The same seeds with sync on commit
-    /// lose nothing.
-    #[test]
-    fn a_lone_voters_power_loss_loses_only_its_sync_window() {
-        // Seeds whose power loss falls inside an unsynced window (seed 6
-        // no longer does since kvtest writes feed records at slices, seed
-        // 45 since a snapshot waits for a syncfs: 53 of 300 seeds still
-        // lose one, 58 before; seeds 7 and 12 since an admin step's answer
-        // waits for one: 7 of seeds 1-40 lose one now; seed 13 no longer
-        // does since group ids are u64, which changed every group's
-        // election seed: 5 of seeds 1-40 lose one, 1 and 17 kept here;
-        // seed 1 no longer does since a key homed from another DC asks
-        // its old group through the front door and Locate goes at once:
-        // 43 of seeds 1-200 lose one, 3 and 17 kept here; seeds 3 and 17
-        // no longer do since another DC's discovery answer is used when it
-        // arrives: 8 of seeds 1-60 lose one, 6 and 8 kept here; seed 8
-        // no longer does since an outbox entry waits until its batch is
-        // durable: 13 of seeds 1-40 lose one, 6 and 13 kept here; seeds 6
-        // and 13 no longer do since a destination's acknowledgement waits
-        // until what it acknowledges is durable: 8 of seeds 1-40 lose one,
-        // 3 and 16 kept here).
-        for seed in [3, 16] {
-            for sync in [false, true] {
-                let cfg = SimConfig { seed, sync_on_commit: Some(sync), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
-                let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
-                assert!(r.violations.is_empty(), "seed {seed} sync {sync}: {:?}", r.violations);
-                assert!(r.history.lost_commits.is_empty(), "seed {seed} sync {sync}: {:?}", r.history.lost_commits);
-                assert_eq!(r.history.allowed_losses.is_empty(), sync, "seed {seed} sync {sync}: {:?}", r.history.allowed_losses);
-            }
-        }
-    }
-
-    /// Two DCs, one voter per group, periodic sync: seeds 8, 16 and 20 lost
-    /// balance (1991, 1865 and 1901 of 2000) when a key homed from the
-    /// other DC was never let go (its old group was never asked whether it
-    /// was drained: no member list of another DC is held). Clean now.
+    /// Two DCs, one voter per group: seeds 8, 16 and 20 (then with
+    /// periodic sync, which 1-voter engines now refuse) lost balance (1991,
+    /// 1865 and 1901 of 2000) when a key homed from the other DC was never
+    /// let go (its old group was never asked whether it was drained: no
+    /// member list of another DC is held). Clean now.
     #[test]
     fn keys_homed_across_dcs_keep_the_balance_with_lone_voters() {
         for seed in [8, 16, 20] {
-            let cfg = SimConfig { seed, sync_on_commit: Some(false), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
+            let cfg = SimConfig { seed, sync_on_commit: Some(true), voters: plinth_core::config::Voters::ONE, clients: 12, ops_per_client: 200, ..SimConfig::default() };
             let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
             assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
             assert!(r.history.notes.iter().any(|n| n.contains("home move of")), "seed {seed}: no home move");
@@ -599,10 +561,9 @@ mod tests {
         }
     }
 
-    /// Both levels of the RAM cache with one voter per group, in both sync
-    /// modes, with moves and faults, every clean unit dropped after each
-    /// event: the same checkers pass (a lone voter's power loss may take
-    /// only its sync window) and every step found its unit in RAM.
+    /// Both levels of the RAM cache with one voter per group, with moves
+    /// and faults, every clean unit dropped after each event: the same
+    /// checkers pass and every step found its unit in RAM.
     #[test]
     fn kv_with_units_out_of_ram_runs_clean_with_one_voter() {
         fn run<E: plinth_node::NodeEngine>(seed: u64, sync: bool) {
@@ -615,11 +576,9 @@ mod tests {
             assert_eq!(violations, 0, "seed {seed} sync {sync} {mode:?}: a step met a unit out of RAM");
             assert!(loads > 0, "seed {seed} sync {sync} {mode:?}: no unit was read back");
         }
-        for seed in 1..=6 {
-            for sync in [true, false] {
-                run::<plinth_kvtest::KvCache>(seed, sync);
-                run::<plinth_kvtest::KvIndexed>(seed, sync);
-            }
+        for seed in 1..=12 {
+            run::<plinth_kvtest::KvCache>(seed, true);
+            run::<plinth_kvtest::KvIndexed>(seed, true);
         }
     }
 
