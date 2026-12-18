@@ -60,7 +60,12 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    holds more refuses (rule 7 and `vendor/raft-lost-tail-longer-log.md`
    then let it win and hand its entries on); one that is gone for good
    leaves the election to the guard's timeouts (rule 5). Nothing changes
-   while the list is empty. The diff is below the main one.
+   while the list is empty. The list empties once a compaction passes
+   the change: a compaction follows a trim entry the new configuration
+   committed, and syncs it. A removed member holding its removal unapplied
+   never receives that entry (no leader of the new configuration sends to
+   it), so its log stays below that member's and it can neither win nor
+   help commit again. The diff is below the main one.
 
 Tests: `crates/node/src/lost_tail_tests.rs` (raft with `MemStorage`) and
 the simulator seeds pinned in `crates/sim/src/lib.rs`.

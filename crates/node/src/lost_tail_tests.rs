@@ -377,6 +377,38 @@ fn a_member_that_holds_its_own_removal_does_not_lead() {
     }
 }
 
+/// Write the leader's unstable entries to its store and count them as its
+/// own acknowledgement (what the node does once they are on disk).
+fn persist_leader(r: &mut Raft<MemStorage>) {
+    let (index, term) = (r.raft_log.last_index(), r.raft_log.last_term());
+    let unstable = r.raft_log.unstable_entries().to_vec();
+    r.raft_log.store().wl().append(&unstable).unwrap();
+    r.raft_log.stable_entries(index, term);
+    r.on_persist_entries(index, term);
+}
+
+#[test]
+fn a_leader_commits_with_the_member_its_pending_removal_leaves_out() {
+    // raft counts members by the applied configuration: with 3 down, the
+    // removal of 1 and the entry after it commit on {1, 2}. The pending-
+    // removal path of seed 1460's loss starts here (continued in
+    // `a_pending_removal_commits_with_the_removed_members_help_and_keeps_it`).
+    let mut rs = members([2, 2, 2]);
+    campaign(&mut rs, 1);
+    settle(&mut rs, Some(3));
+    assert_eq!(rs[1].state, StateRole::Leader);
+    persist_leader(&mut rs[1]);
+    let removal = rs[1].raft_log.last_index() + 1;
+    let mut removal_entry = removal_of_1(removal);
+    removal_entry.term = 0;
+    assert!(rs[1].append_entry(&mut [removal_entry, Entry::default()]));
+    persist_leader(&mut rs[1]);
+    rs[1].bcast_append();
+    settle(&mut rs, Some(3));
+    assert_eq!(rs[1].raft_log.committed, removal + 1, "committed with the member being removed");
+    assert_eq!(rs[0].raft_log.last_index(), removal + 1, "1 holds the entry after its removal");
+}
+
 #[test]
 fn a_pending_removal_commits_with_the_removed_members_help_and_keeps_it() {
     // The other path to seed 1460's loss: leader 2 commits entry 4 with
