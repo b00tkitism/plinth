@@ -798,6 +798,11 @@ impl<E: NodeEngine> Group<E> {
                 raw.mut_store().set_conf_state(LogIndex(index), cs, &mut sink.out);
                 if self.periodic_sync {
                     raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
+                    if !raw.raft.lost_tail_removed.is_empty() {
+                        if let Some(leader) = self.leader.as_mut() {
+                            leader.snapshot_soon(index);
+                        }
+                    }
                 }
                 // Record it applied at once, right after the configuration,
                 // so a restart does not hand this change to raft again.
@@ -880,6 +885,11 @@ impl<E: NodeEngine> Group<E> {
         if env.routing.known() {
             leader.set_map(env.routing.epoch(), env.routing.owned_by(self.id));
         }
+        if self.periodic_sync && !raw.raft.lost_tail_removed.is_empty() {
+            // A change this leader did not apply itself still keeps the
+            // guard waiting for the members it removed.
+            leader.snapshot_soon(ready_at);
+        }
         self.leader = Some(leader);
         // raft-rs leaves a joint configuration automatically only on the
         // leader that entered it; a new leader must propose the leave.
@@ -914,6 +924,10 @@ impl<E: NodeEngine> Group<E> {
         }
         raw.mut_store().set_snapshot_marker(marker);
         raw.mut_store().compact(below, &mut sink.out);
+        if self.periodic_sync {
+            // Past the newest change, the configuration before it is gone.
+            raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
+        }
     }
 
     // ----- inputs from the node -----------------------------------------

@@ -443,6 +443,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// After a failed snapshot write: when to try again, and the wait used
     /// (doubled on the next failure, cleared by a written snapshot).
     snapshot_retry: Option<(Mono, u64)>,
+    /// The log index the next snapshot must cover, taken as soon as it
+    /// may start, not at the interval (`snapshot_soon`).
+    snapshot_past: Option<u64>,
     last_snapshot_index: LogIndex,
     /// When this leadership wrote its last snapshot (`None`: none yet; the
     /// last one is a restored file). Until it is verified in the stores
@@ -594,6 +597,7 @@ impl<E: NodeEngine> Leader<E> {
             trim: TrimTracker::new(),
             last_snapshot_at: sink.now,
             snapshot_retry: None,
+            snapshot_past: None,
             last_snapshot_index: LogIndex(0),
             own_snapshot_at: None,
             timers: FastSet::default(),
@@ -1532,7 +1536,7 @@ impl<E: NodeEngine> Leader<E> {
     /// the batch collects behind it and closes by its timer or its size.
     fn propose(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match self.batcher.push(cmd, waiter) {
-            Push::Opened if self.pending.is_empty() => self.close_batch(raw, env, sink),
+            Push::Opened if self.pending.is_empty() => self.close_batch(false, raw, env, sink),
             Push::Opened => {
                 let token = sink.token(tag::TIMER, self.group);
                 self.batcher.set_timer(token.seq);
@@ -1540,7 +1544,7 @@ impl<E: NodeEngine> Leader<E> {
                 sink.out.push(Output::SetTimer { token, at });
             }
             Push::Added => {}
-            Push::Full => self.close_batch(raw, env, sink),
+            Push::Full => self.close_batch(false, raw, env, sink),
         }
     }
 
@@ -1554,15 +1558,17 @@ impl<E: NodeEngine> Leader<E> {
         if !self.batcher.is_timer(seq) {
             return false;
         }
-        self.close_batch(raw, env, sink);
+        self.close_batch(false, raw, env, sink);
         true
     }
 
-    fn close_batch(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// Propose the open batch; `empty_ok`: even with no commands.
+    fn close_batch(&mut self, empty_ok: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         // The batcher's size estimate: the encoding below then rarely grows
         // its buffer (a batch is up to `batch_close_bytes`).
         let estimate = self.batcher.bytes();
-        let Some((mut batch, mut waiters)) = self.batcher.take(sink.wall_ms) else { return };
+        let taken = if empty_ok { Some(self.batcher.take_any(sink.wall_ms)) } else { self.batcher.take(sink.wall_ms) };
+        let Some((mut batch, mut waiters)) = taken else { return };
         if let Some(epoch) = self.epoch_due {
             batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch })));
             waiters.insert(0, Waiter::Nobody);
@@ -2277,6 +2283,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.fire_timers(raw, env, sink);
         self.repair(raw, env, sink);
+        self.fill_past(raw, env, sink);
         self.maybe_snapshot(raw, env, sink);
         self.adopt_waiting(sink);
         self.slices(raw, env, sink);
@@ -2752,6 +2759,10 @@ impl<E: NodeEngine> Leader<E> {
         // A RAM cache past its budget with only changed units left: a
         // snapshot makes them clean, so they may leave RAM.
         let due = due || (Self::evicting() && self.state.sh.units.over_budget());
+        // Asked for soon (not while a failed write waits out its retry),
+        // once a batch past the index applied (`fill_past`).
+        let soon = self.snapshot_past.is_some_and(|p| self.state.applied().0 >= p) && self.snapshot_retry.is_none();
+        let due = due || soon;
         if due && !self.snapshot_wanted && !self.writer.has_snapshot() && self.state.applied() > self.last_snapshot_index {
             let backup = crate::group::learner_match(raw).is_some();
             let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
@@ -2763,6 +2774,28 @@ impl<E: NodeEngine> Leader<E> {
             }
             self.snapshot_whole = !verified;
             self.snapshot_wanted = true;
+            if soon {
+                self.snapshot_past = None;
+            }
+        }
+    }
+
+    /// Snapshot as soon as one may start: the trim that follows once it is
+    /// verified in S3 compacts the log past the newest member change, so
+    /// the lost-tail guard stops waiting for the members it removed
+    /// (periodic sync; `group::removed_by_newest_change`).
+    /// `past`: the change's log index, or one at or above it.
+    pub(crate) fn snapshot_soon(&mut self, past: u64) {
+        self.snapshot_past = Some(self.snapshot_past.map_or(past, |p| p.max(past)));
+    }
+
+    /// A snapshot is taken at the last applied batch, so one asked to
+    /// cover an index past it (a member change, an empty entry) needs a
+    /// batch there: with none in flight, an empty one is proposed.
+    fn fill_past(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let short = self.snapshot_past.is_some_and(|p| self.state.applied().0 < p);
+        if short && self.pending.is_empty() {
+            self.close_batch(true, raw, env, sink);
         }
     }
 

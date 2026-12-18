@@ -102,11 +102,17 @@ impl<E: LeaderEngine> Batcher<E> {
         self.last_time = self.last_time.max(time);
     }
 
-    /// Close the open batch, stamped with `max(wall_ms, previous)`.
+    /// Close the open batch, stamped with `max(wall_ms, previous)`; none
+    /// while it is empty.
     pub fn take(&mut self, wall_ms: u64) -> Option<(Batch<E::Cmd>, Vec<Waiter>)> {
         if self.cmds.is_empty() {
             return None;
         }
+        Some(self.take_any(wall_ms))
+    }
+
+    /// Close the open batch even if it is empty (see `take`).
+    pub fn take_any(&mut self, wall_ms: u64) -> (Batch<E::Cmd>, Vec<Waiter>) {
         let time = self.stamp(wall_ms);
         self.last_time = time;
         self.bytes = 0;
@@ -115,7 +121,7 @@ impl<E: LeaderEngine> Batcher<E> {
         let (n, w) = (self.cmds.len(), self.waiters.len());
         let cmds = std::mem::replace(&mut self.cmds, Vec::with_capacity(n));
         let waiters = std::mem::replace(&mut self.waiters, Vec::with_capacity(w));
-        Some((Batch { time, cmds }, waiters))
+        (Batch { time, cmds }, waiters)
     }
 
     /// Drop the open batch, returning its waiters (leadership lost).
@@ -167,6 +173,21 @@ mod tests {
             assert_ne!(b.push(slice(), Waiter::Nobody), Push::Full);
         }
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Full);
+    }
+
+    /// An empty batcher closes nothing with `take`; `take_any` closes an
+    /// empty batch, stamped like any other, and then one with commands.
+    #[test]
+    fn only_take_any_closes_an_empty_batch() {
+        let mut b = Batcher::new(200, 1 << 20, LogTime(1_000));
+        assert!(b.take(2_000).is_none());
+        let (batch, waiters) = b.take_any(2_000);
+        assert!(batch.cmds.is_empty() && waiters.is_empty());
+        assert_eq!(batch.time, LogTime(2_000));
+        b.push(slice(), Waiter::Nobody);
+        let (batch, waiters) = b.take_any(1_500);
+        assert_eq!((batch.cmds.len(), waiters.len(), batch.time), (1, 1, LogTime(2_000)));
+        assert!(b.is_empty());
     }
 
     #[test]

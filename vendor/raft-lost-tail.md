@@ -61,12 +61,18 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    then let it win and hand its entries on); one that is gone for good
    leaves the election to the guard's timeouts (rule 5). Nothing changes
    while the list is empty. The list empties once a compaction passes
-   the change. A compaction follows a committed trim entry past the
-   change and syncs it; a leader of the new configuration never sends that
-   entry to the removed member, whose log then stays below this member's.
-   Not covered: a trim the old quorum committed while the removal was
-   pending, held by a removed member that restarted before applying it.
-   The diff is below the main one.
+   the change. A trim passes it only below a snapshot at or above the
+   change that the proposing leader wrote itself (a leader tracks only
+   its own snapshots), so its proposer applied the change: it commits
+   the trim with the new configuration and never sends it to the removed
+   member, whose log then stays below this member's (the compaction
+   syncs it). A trim committed while the change was still pending stops
+   below it. The leader snapshots as soon as it applies such a change,
+   or once it leads with a non-empty list, so the trim follows within
+   seconds of the upload (`Leader::snapshot_soon`; a snapshot is taken
+   at the last applied batch, so in an idle group an empty batch is
+   proposed past the change first); learners and change-stream cursors
+   can still hold it back. The diff is below the main one.
 
 Tests: `crates/node/src/lost_tail_tests.rs` (raft with `MemStorage`) and
 the simulator seeds pinned in `crates/sim/src/lib.rs`.

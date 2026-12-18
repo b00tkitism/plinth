@@ -1123,3 +1123,81 @@ fn an_admin_step_is_answered_only_once_a_quorum_holds_it() {
     assert!(s.until(60_000, |w| w.task_done(unfreeze)), "the step was never done again");
     assert!(matches!(s.ask(KvRequest::Put { key: k, value: 9, if_version: None }), Some(KvReply::Done { .. })), "the key is not served");
 }
+
+/// A voter is removed and gone for good; then the leader loses power. The
+/// other voter is intact, and the restarted leader's vote is weak, so an
+/// election needs every vote, and the lost-tail guard also waits for the
+/// member the newest change removed while the log holds the configuration
+/// before it (vendor/raft-lost-tail.md, rule 8). The leader snapshots at
+/// once after the removal applies (an empty batch puts the snapshot past
+/// it in an idle group) and compacts past it, so the two elect a
+/// leader within seconds, not after `lost_tail_alone_ms` (10 min); no
+/// snapshot is due by the interval (10 min) in these runs. With
+/// `hand_over`, leadership moves to the other kept voter right after the
+/// removal: the new leader snapshots at once too. With `tail_lost`, the
+/// power cut takes a write only the leader had not synced, so only the
+/// other voter can win: its own list emptied at the compaction.
+fn removed_member_gone_for_good(hand_over: bool, tail_lost: bool) {
+    use plinth_core::control::Admin;
+    let mut s = Script::start(Script::config(false, 8, false, 600_000));
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let members = s.w.groups[&SRC].clone();
+    let gone = *members.iter().find(|m| **m != l).expect("a follower");
+    let kept: Vec<usize> = members.iter().copied().filter(|m| *m != gone).collect();
+    let ids: Vec<NodeId> = kept.iter().map(|i| s.w.nodes[*i].config.node).collect();
+    let change = s.w.add_task(Admin::ChangeMembers { group: SRC, voters: ids, learners: vec![] }, kept.clone(), false, false);
+    assert!(s.until(10_000, |w| w.task_done(change)), "the removal was not done");
+    let status = |w: &KvWorld, i: usize| w.nodes[i].machine.as_ref().and_then(|m| m.group_status(SRC));
+    // The removal is committed at or below this.
+    let removal = status(&s.w, l).expect("the leader's status").commit.0;
+    s.w.groups.insert(SRC, kept.clone());
+    s.w.crash(gone, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == gone));
+    if hand_over {
+        let other = *kept.iter().find(|i| **i != l).expect("the other kept voter");
+        let to = s.w.nodes[other].config.node;
+        let t = s.w.add_task(Admin::TransferLeader { group: SRC, to }, vec![l], false, false);
+        assert!(s.until(5_000, |w| w.task_done(t) && Script::leader(w, SRC) == Some(other)), "no handover");
+    }
+    // Room for the snapshot, its upload and the trim: the log of each
+    // kept voter is compacted past the removal (no write since).
+    s.run_ms(5_000);
+    for i in &kept {
+        let first = status(&s.w, *i).expect("a kept voter's status").first_index.0;
+        assert!(first > removal, "node {}: first index {first}, the removal at or below {removal}", i + 1);
+    }
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let ops = s.w.history.ops.len();
+    if tail_lost {
+        s.hold = [l].into();
+        s.w.start_op(0, KvRequest::Put { key: k, value: 2, if_version: None }, false, crate::OP_DEADLINE);
+        s.run_ms(300);
+    }
+    s.power_cut(l);
+    s.release();
+    assert!(s.until(20_000, |w| Script::leader(w, SRC).is_some()), "no leader 20 s after the power cut");
+    if tail_lost {
+        assert!(s.until(30_000, |w| w.history.ops.len() > ops), "the held write was never answered");
+        let survivor = *kept.iter().find(|i| **i != l).expect("the other kept voter");
+        assert_eq!(Script::leader(&s.w, SRC), Some(survivor), "only the voter holding the write can win");
+    }
+    assert!(matches!(s.ask(KvRequest::Put { key: k, value: 3, if_version: None }), Some(KvReply::Done { .. })));
+}
+
+#[test]
+fn a_removed_member_gone_for_good_does_not_hold_up_an_election() {
+    removed_member_gone_for_good(false, false);
+}
+
+#[test]
+fn a_removed_member_gone_for_good_does_not_hold_up_an_election_after_a_handover() {
+    removed_member_gone_for_good(true, false);
+}
+
+#[test]
+fn a_removed_member_gone_for_good_does_not_hold_up_the_voter_holding_the_tail() {
+    removed_member_gone_for_good(false, true);
+}

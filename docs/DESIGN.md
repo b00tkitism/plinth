@@ -146,9 +146,14 @@ acknowledged. Until it has caught up with a leader:
 - its votes are weak: a candidate wins only if the other members' votes make a
   quorum on their own, or if every voter granted, together with every member
   the newest configuration change removed while the log keeps the one before
-  it (raft counts a member by the
-  configuration it applied, so the old quorum may have committed an entry
-  with the help of the member being removed, which then still holds it);
+  it (raft counts a member by the configuration it applied, so the old
+  quorum may have committed an entry with the help of the member being
+  removed, which then still holds it). So that a removed member gone for
+  good does not hold elections up for `lost_tail_alone_ms`, the leader
+  snapshots as soon as it applies such a change (or leads with one not
+  yet compacted; an idle group gets an empty batch past the change, as a
+  snapshot is taken at the last applied batch), and the trim after the
+  upload compacts past it;
 - it commits only entries that an append of the current term verified, and
   asks the leader to probe it again from its commit.
 
