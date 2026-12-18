@@ -324,7 +324,7 @@ fn removing_1(last: [u64; 3], applied: &[usize]) -> Vec<Raft<MemStorage>> {
     for &i in applied {
         let r = &mut rs[i];
         r.raft_log.committed = 3;
-        r.raft_log.applied_to(3);
+        r.commit_apply(3);
         r.apply_conf_change(&member_change(&r.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[])).unwrap();
         r.lost_tail_removed = vec![1];
     }
@@ -365,7 +365,7 @@ fn a_member_that_holds_its_own_removal_does_not_lead() {
     // 2's request told 1 that its removal committed; 1 applies it, as
     // the node does, and is asked again: it hands entry 4 on.
     assert_eq!(rs[0].raft_log.committed, 3);
-    rs[0].raft_log.applied_to(3);
+    rs[0].commit_apply(3);
     let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
     rs[0].apply_conf_change(&cc).unwrap();
     rs[0].lost_tail_removed = vec![1];
