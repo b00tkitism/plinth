@@ -573,9 +573,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
     follow_sent: Option<(FollowerApply, u64, Mono)>,
-    /// Leader: an `Admin::SetFollowers` value proposed and not applied
-    /// yet: a group-settings change proposed meanwhile carries it.
-    followers_wanted: Option<FollowerApply>,
+    /// Leader: the group's own settings (`Admin::SetFollowers`,
+    /// `Admin::SetReplicas`) as last proposed and not applied yet: a
+    /// group-settings change proposed meanwhile carries them.
+    own_wanted: Option<GroupTune>,
     /// Follower role, and its own state (`follow`).
     follow: Option<Box<follow::Follow>>,
 }
@@ -670,7 +671,7 @@ impl<E: NodeEngine> Leader<E> {
             restore_opened: 0,
             asks: Vec::new(),
             follow_sent: None,
-            followers_wanted: None,
+            own_wanted: None,
             follow: None,
         }
     }
@@ -1153,6 +1154,11 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.note_behind(&entries, now);
         self.handed.offer(entries, self.next_apply);
+    }
+
+    /// Whether `request` is this copy's log read for apply.
+    pub fn reads_log(&self, request: u64) -> bool {
+        self.apply_read == Some(request)
     }
 
     /// A `read_committed` finished. Returns false if it was not ours.
@@ -2740,8 +2746,8 @@ impl<E: NodeEngine> Leader<E> {
         // The config's group settings reach `apply` only through the log
         //: proposed on the first tick after this leader starts
         // and again whenever they differ. Shares the slice's one slot.
-        let followers = self.followers_wanted.unwrap_or(self.state.group_tune().followers);
-        if let Some(cmd) = self.state.tune_change(followers) {
+        let own = self.own_wanted.unwrap_or(self.state.group_tune());
+        if let Some(cmd) = self.state.tune_change(&own) {
             self.slice_inflight = true;
             self.propose(cmd, Waiter::Slice { snapshot: false }, raw, env, sink);
             return;
@@ -2834,7 +2840,7 @@ impl<E: NodeEngine> Leader<E> {
         // snapshot makes them clean, so they may leave RAM.
         let due = due || (Self::evicting() && self.state.sh.units.over_budget());
         if due && !self.snapshot_wanted && !self.writer.has_snapshot() && self.state.applied() > self.last_snapshot_index {
-            let backup = crate::group::learner_match(raw).is_some();
+            let backup = crate::group::learner_match(raw, env.cfg.node.dc()).is_some();
             let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
             // Our own previous snapshot still uploading: its delta follows
             // once it is stored, rather than a whole one now.
@@ -2848,7 +2854,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn trim_check(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let learners = crate::group::learner_match(raw);
+        let learners = crate::group::learner_match(raw, env.cfg.node.dc());
         let Some(snapshot) = self.trim.safe_snapshot(env.cfg.dc, learners.is_some()) else { return };
         let now = self.batcher.stamp(sink.wall_ms);
         let cap = now.minus_ms(env.cfg.tune.cursor_cap_ms);
@@ -3448,8 +3454,21 @@ impl<E: NodeEngine> Leader<E> {
                     sink.admin_done(admin.clone(), Err("followers of an engine with evicting units keep the log only".into()));
                     None
                 } else {
-                    self.followers_wanted = Some(*mode);
-                    Some(E::Cmd::from(CoreCmd::SetGroupTune(GroupTune { followers: *mode, ..self.state.group_tune() })))
+                    let tune = GroupTune { followers: *mode, ..self.own_wanted.unwrap_or(self.state.group_tune()) };
+                    self.own_wanted = Some(tune);
+                    Some(E::Cmd::from(CoreCmd::SetGroupTune(tune)))
+                }
+            }
+            Admin::SetReplicas { count, .. } => {
+                if Self::evicting() {
+                    // A replica's changed units could never leave RAM: it
+                    // writes no snapshot they could be clean in.
+                    sink.admin_done(admin.clone(), Err("an engine with evicting units has no read replicas".into()));
+                    None
+                } else {
+                    let tune = GroupTune { replicas: *count, ..self.own_wanted.unwrap_or(self.state.group_tune()) };
+                    self.own_wanted = Some(tune);
+                    Some(E::Cmd::from(CoreCmd::SetGroupTune(tune)))
                 }
             }
             _ => {

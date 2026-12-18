@@ -1802,6 +1802,7 @@ fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memo
         voters,
         boot_id: 1,
         memory_mib,
+        read_only: false,
         tune: tune.clone(),
         load: None,
     }

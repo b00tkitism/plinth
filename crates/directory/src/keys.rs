@@ -9,6 +9,7 @@
 //! - `<root>peers/<node>` -> engine peer address
 //! - `<root>clients/<node>` -> engine client address
 //! - `<root>helpers/<node>` -> helper admin address
+//! - `<root>readers/<node>` -> `` (the engine is read-only: read replicas only)
 //! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`
 //! - `<root>moves/<unit>` -> move intent (see [`MoveIntent`])
 //! - `<root>planner` -> the placement planner's lock
@@ -34,6 +35,7 @@ pub struct EtcdKeys {
     peers: String,
     clients: String,
     helpers: String,
+    readers: String,
     groups: String,
     moves: String,
     restores: String,
@@ -57,6 +59,7 @@ impl EtcdKeys {
             peers: under("peers/"),
             clients: under("clients/"),
             helpers: under("helpers/"),
+            readers: under("readers/"),
             groups: under("groups/"),
             moves: under("moves/"),
             restores: under("restores/"),
@@ -89,6 +92,11 @@ impl EtcdKeys {
     /// Helper admin addresses.
     pub fn helpers_prefix(&self) -> &str {
         &self.helpers
+    }
+
+    /// Read-only engines (`EngineConfig::read_only`).
+    pub fn readers_prefix(&self) -> &str {
+        &self.readers
     }
 
     /// Group membership.

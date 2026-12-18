@@ -53,7 +53,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 18;
+const SNAP_VERSION: u8 = 19;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -288,6 +288,7 @@ impl<E: ShellEngine> State<E> {
         put_u64(&mut out, self.sh.group_tune.outbox_disk_cap_per_dst);
         put_bool(&mut out, self.sh.group_tune.feed);
         put_u8(&mut out, follower_apply_tag(self.sh.group_tune.followers));
+        put_u8(&mut out, self.sh.group_tune.replicas);
         put_len(&mut out, self.sh.seen.len());
         for v in &self.sh.seen {
             put_u16(&mut out, v.0);
@@ -320,6 +321,7 @@ impl<E: ShellEngine> State<E> {
             outbox_disk_cap_per_dst: d.u64()?,
             feed: d.bool()?,
             followers: follower_apply_of(d.u8()?)?,
+            replicas: d.u8()?,
         };
         if !tune.valid() {
             return Err(DecodeError::Invalid("group settings"));

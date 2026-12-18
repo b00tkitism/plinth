@@ -590,6 +590,7 @@ pub fn config(node: u64) -> EngineConfig {
         voters: Default::default(),
         boot_id: 1,
         memory_mib: 1024,
+        read_only: false,
         tune: Tune::default(),
         load: None,
     }

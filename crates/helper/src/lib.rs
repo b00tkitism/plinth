@@ -185,6 +185,12 @@ fn spawn_planner(cfg: &HelperConfig, keys: &EtcdKeys, etcd: EtcdCoord) {
 async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Result<i64, coord::CoordError> {
     etcd.put(&node_key(keys.peers_prefix(), cfg.node), &cfg.engine_peer_addr).await?;
     etcd.put(&node_key(keys.clients_prefix(), cfg.node), &cfg.engine_client_addr).await?;
+    let reader = node_key(keys.readers_prefix(), cfg.node);
+    if cfg.engine_read_only {
+        etcd.put(&reader, "").await?;
+    } else {
+        etcd.delete(&reader).await?;
+    }
     etcd.put_leased(&node_key(keys.helpers_prefix(), cfg.node), &cfg.admin_addr, HELPER_LEASE_SECS).await
 }
 

@@ -328,6 +328,7 @@ mod tests {
             tail_guard: false,
             tail_unguarded: 0,
             applies: false,
+            replicas: 0,
             state_bytes: 0,
         }]));
     }

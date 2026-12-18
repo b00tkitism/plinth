@@ -156,6 +156,7 @@ impl Wire for GroupTune {
         self.outbox_disk_cap_per_dst.encode(out);
         self.feed.encode(out);
         self.followers.encode(out);
+        self.replicas.encode(out);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupTune {
@@ -164,6 +165,7 @@ impl Wire for GroupTune {
             outbox_disk_cap_per_dst: u64::decode(r)?,
             feed: bool::decode(r)?,
             followers: FollowerApply::decode(r)?,
+            replicas: r.u8()?,
         })
     }
 }

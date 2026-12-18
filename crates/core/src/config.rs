@@ -51,6 +51,11 @@ pub struct EngineConfig {
     /// Memory budget for this process in MiB; at least
     /// `MEMORY_MIB_MIN`.
     pub memory_mib: u64,
+    // CONTRACT: added (read replicas).
+    /// A read-only engine: it holds only read replicas (raft learners of
+    /// groups of its own DC that apply and serve reads), never a voter.
+    #[serde(default)]
+    pub read_only: bool,
     /// Tunables; every field has a default.
     #[serde(default)]
     pub tune: Tune,
@@ -418,6 +423,10 @@ pub struct GroupTune {
     /// Whether the group's followers apply its log. Set per group by
     /// `Admin::SetFollowers`; not a node setting (`of` leaves it `Off`).
     pub followers: FollowerApply,
+    /// Read replicas the group wants: learners on read-only engines of its
+    /// DC that apply its log and serve reads (the planner places them).
+    /// Set per group by `Admin::SetReplicas`; not a node setting.
+    pub replicas: u8,
 }
 
 /// Whether a group's followers apply its log, so they can answer reads.
@@ -466,6 +475,7 @@ impl GroupTune {
             outbox_disk_cap_per_dst: t.outbox_disk_cap_per_dst,
             feed: t.feed,
             followers: FollowerApply::Off,
+            replicas: 0,
         }
     }
 

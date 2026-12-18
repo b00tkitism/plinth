@@ -226,6 +226,11 @@ impl Wire for Admin {
                 group.encode(out);
                 mode.encode(out);
             }
+            Admin::SetReplicas { group, count } => {
+                put_tag(out, 17);
+                group.encode(out);
+                count.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -286,6 +291,7 @@ impl Wire for Admin {
             14 => Ok(Admin::RestoreGroup { group: GroupId::decode(r)?, from: GroupId::decode(r)?, index: LogIndex::decode(r)? }),
             15 => Ok(Admin::DropGroup { group: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             16 => Ok(Admin::SetFollowers { group: GroupId::decode(r)?, mode: FollowerApply::decode(r)? }),
+            17 => Ok(Admin::SetReplicas { group: GroupId::decode(r)?, count: r.u8()? }),
             tag => Err(DecodeError::BadTag { what: "Admin", tag }),
         }
     }
@@ -486,6 +492,7 @@ impl Wire for GroupStatus {
         self.tail_guard.encode(out);
         self.tail_unguarded.encode(out);
         self.applies.encode(out);
+        self.replicas.encode(out);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupStatus {
@@ -509,6 +516,7 @@ impl Wire for GroupStatus {
             tail_guard: r.bool()?,
             tail_unguarded: r.u32()?,
             applies: r.bool()?,
+            replicas: r.u8()?,
         })
     }
 }

@@ -57,6 +57,8 @@ mod cluster_tests;
 #[cfg(test)]
 mod follower_tests;
 #[cfg(test)]
+mod replica_tests;
+#[cfg(test)]
 mod lost_tail_tests;
 #[cfg(test)]
 mod one_voter_tests;
@@ -111,6 +113,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const SETTLE_ROUNDS_MAX: usize = 8;
 /// Bytes of log one spare-time slice applies (`Machine::idle`): small, so
 /// an input that arrives meanwhile waits at most about one slice.
+/// Why a read-only engine (`EngineConfig::read_only`) refuses a group
+/// that would make it a voter.
+const READ_ONLY_VOTER: &str = "a read-only engine holds read replicas only, never a voter";
+
 const SPARE_SLICE_BYTES: usize = 32 << 10;
 /// Messages to the helper kept while it is disconnected (status excluded).
 const HELPER_PENDING_MAX: usize = 65_536;
@@ -1660,6 +1666,10 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
+                if self.cfg.read_only && voters.contains(&self.cfg.node) {
+                    sink.admin_done(admin.clone(), Err(READ_ONLY_VOTER.into()));
+                    return;
+                }
                 let (id, conf) = (*group, conf_state(voters, learners));
                 if self.start_again(id, &conf, None, &admin, sink) {
                     return;
@@ -1679,6 +1689,10 @@ impl<E: NodeEngine> Node<E> {
                 groups.insert(id, g);
             }
             Admin::RestoreGroup { group, index, .. } => {
+                if self.cfg.read_only {
+                    sink.admin_done(admin.clone(), Err(READ_ONLY_VOTER.into()));
+                    return;
+                }
                 if self.cfg.voters != Voters::ONE {
                     sink.admin_done(admin.clone(), Err("only a 1-voter group is restored (voters = 1)".into()));
                     return;
@@ -2247,7 +2261,8 @@ fn admin_group(admin: &Admin) -> GroupId {
         | Admin::ExportLive { group, .. }
         | Admin::ImportDelta { group, .. }
         | Admin::IndexMerge { group, .. }
-        | Admin::SetFollowers { group, .. } => *group,
+        | Admin::SetFollowers { group, .. }
+        | Admin::SetReplicas { group, .. } => *group,
     }
 }
 
@@ -2300,6 +2315,7 @@ mod tests {
             voters: Default::default(),
             boot_id: 1,
             memory_mib: 1024,
+            read_only: false,
             tune: Tune::default(),
             load: None,
         }

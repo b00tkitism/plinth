@@ -223,7 +223,7 @@ fn stuck(from: GroupId, rec: &RestoreRecord) -> String {
 
 /// The engine with a helper and the fewest voter slots.
 fn place(view: &ClusterView) -> Result<NodeId, String> {
-    let live: BTreeMap<NodeId, String> = view.peers.iter().filter(|(n, _)| view.helpers.contains_key(*n)).map(|(n, a)| (*n, a.clone())).collect();
+    let live = crate::planner::live_engines(view).0;
     place_voters(&servers_of(&live), &slots_of(view), &pairs_of(view), 1).and_then(|v| v.first().copied()).ok_or_else(|| "no engine with a helper to restore on".into())
 }
 

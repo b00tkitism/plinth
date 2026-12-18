@@ -336,6 +336,17 @@ pub enum Admin {
         /// The new setting.
         mode: FollowerApply,
     },
+    // CONTRACT: added (read replicas; wire tag 17).
+    /// Set how many read replicas the group wants (`GroupTune::replicas`),
+    /// proposed by the leader. The planner adds or removes learners on
+    /// read-only engines to match. Refused for an engine whose units can
+    /// leave RAM (`Unit::EVICT`).
+    SetReplicas {
+        /// Group.
+        group: GroupId,
+        /// Read replicas wanted (0: none).
+        count: u8,
+    },
 }
 
 /// A file the engine wrote and the helper uploads.
@@ -576,6 +587,9 @@ pub struct GroupStatus {
     /// (`GroupTune::followers`): it writes the group's warm segments
     /// itself, so the keeper downloads none.
     pub applies: bool,
+    /// Leader: read replicas the group wants (`GroupTune::replicas`; 0
+    /// elsewhere).
+    pub replicas: u8,
 }
 
 /// Raft role of a member.

@@ -199,15 +199,32 @@ impl TransferView {
     }
 }
 
-/// Lowest match index among the group's learners, on the leader only.
-pub(crate) fn learner_match(raw: &Raw) -> Option<LogIndex> {
+/// Lowest match index among the group's learners in other DCs than
+/// `home` (the leader's: standby copies, the log is kept for them), on the
+/// leader only. Read replicas (learners in the leader's DC) hold nothing
+/// back: one behind the trim gets a snapshot.
+pub(crate) fn learner_match(raw: &Raw, home: Option<DcId>) -> Option<LogIndex> {
     if raw.raft.state != StateRole::Leader {
         return None;
     }
     let prs = raw.raft.prs();
-    let mut ids: Vec<u64> = prs.conf().learners().iter().copied().collect();
+    let mut ids: Vec<u64> = prs.conf().learners().iter().copied().filter(|id| NodeId(*id).dc() != home).collect();
     ids.sort_unstable();
     ids.iter().filter_map(|id| prs.get(*id)).map(|p| LogIndex(p.matched)).min()
+}
+
+/// True if `from` may ask the leader (in DC `home`) for a read index: a
+/// voter or a read replica.
+fn reads_here(prs: &raft::ProgressTracker, home: Option<DcId>, from: NodeId) -> bool {
+    prs.conf().voters().contains(from.0) || (from.dc() == home && prs.conf().learners().contains(&from.0))
+}
+
+/// The group's read replicas: its learners in the leader's DC `home` (the
+/// planner places them on read-only engines), lowest id first.
+pub(crate) fn replicas_of(prs: &raft::ProgressTracker, home: Option<DcId>) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = prs.conf().learners().iter().map(|id| NodeId(*id)).filter(|n| n.dc() == home).collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// What to do once the log has recovered.
@@ -463,7 +480,7 @@ impl<E: NodeEngine> Group<E> {
     /// there.
     pub fn wants_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
         let Store::Running(raw) = &self.store else { return false };
-        learner_match(raw).is_some() && self.leader.as_ref().is_some_and(|l| l.awaits_copy_elsewhere(object, home))
+        learner_match(raw, self.me.dc()).is_some() && self.leader.as_ref().is_some_and(|l| l.awaits_copy_elsewhere(object, home))
     }
 
     /// The leader role, if this member is leader.
@@ -1111,24 +1128,42 @@ impl<E: NodeEngine> Group<E> {
             }
             return;
         }
-        if self.follow_mode != FollowerApply::Off && sink.now >= self.rebuild_at {
+        if sink.now >= self.rebuild_at && self.may_follow(env) {
             self.update_follower(env, sink);
         }
     }
 
-    /// Whether this member keeps a follower copy: the group's followers
-    /// apply, it is a voter that does not lead (learners keep the log
-    /// only), the engine's units never leave RAM, and its process has
-    /// memory to spare.
+    /// Whether this member keeps a follower copy: it is a read replica,
+    /// or the group's followers apply and it is a voter that does not lead
+    /// (other learners keep the log only); the engine's units never leave
+    /// RAM, and its process has memory to spare.
     fn may_follow(&self, env: &Env<'_, E>) -> bool {
         let Store::Running(raw) = &self.store else { return false };
-        self.follow_mode != FollowerApply::Off
+        let voter = raw.raft.prs().conf().voters().contains(self.me.0);
+        let copies = self.is_replica(env) || (self.follow_mode != FollowerApply::Off && voter && !env.cfg.read_only);
+        copies
             && !Leader::<E>::evicting()
             && self.leader.is_none()
             && raw.raft.state != StateRole::Leader
-            && raw.raft.prs().conf().voters().contains(self.me.0)
             && !env.fenced
             && env.memory == MemoryLevel::Normal
+    }
+
+    /// True if this member is one of the group's read replicas: a learner
+    /// on a read-only engine (which holds nothing else).
+    fn is_replica(&self, env: &Env<'_, E>) -> bool {
+        let Store::Running(raw) = &self.store else { return false };
+        env.cfg.read_only && raw.raft.prs().conf().learners().contains(&self.me.0)
+    }
+
+    /// How the copy applies: a read replica in step (it has its own
+    /// engine), a follower as the group's setting says.
+    fn copy_mode(&self, env: &Env<'_, E>) -> FollowerApply {
+        if self.is_replica(env) {
+            FollowerApply::Full
+        } else {
+            self.follow_mode
+        }
     }
 
     /// Build, keep, retune or drop the follower copy to match the setting
@@ -1139,8 +1174,9 @@ impl<E: NodeEngine> Group<E> {
             self.drop_follower("followers keep the log only here", false, hint, env, sink);
             return;
         }
+        let mode = self.copy_mode(env);
         if let Some(f) = self.follower.as_mut() {
-            f.set_mode(self.follow_mode);
+            f.set_mode(mode);
             return;
         }
         if sink.now < self.rebuild_at {
@@ -1150,7 +1186,7 @@ impl<E: NodeEngine> Group<E> {
         // The read cache follows the copy's apply from its first entry.
         E::cache_drop_group(env.cache, self.id);
         let committed = raw.raft.raft_log.committed;
-        let mut f = Leader::follower(self.id, committed, self.follow_mode, env, self.log.clone(), sink);
+        let mut f = Leader::follower(self.id, committed, self.copy_mode(env), env, self.log.clone(), sink);
         if env.routing.known() {
             f.set_map(env.routing.epoch(), env.routing.owned_by(self.id));
         }
@@ -1179,7 +1215,7 @@ impl<E: NodeEngine> Group<E> {
         let from_leader = |term: u64, raw: &Raw| from.0 == self.leader_id && term == raw.raft.term;
         match msg {
             PeerMsg::ReadAsk { group, ctx } => match self.leader.as_mut() {
-                Some(l) if !env.fenced && raw.raft.prs().conf().voters().contains(from.0) => l.on_ask(from, ctx, raw, sink),
+                Some(l) if !env.fenced && reads_here(raw.raft.prs(), self.me.dc(), from) => l.on_ask(from, ctx, raw, sink),
                 _ => sink.peer.push((from, PeerMsg::ReadRefused { group, ctx, hint })),
             },
             PeerMsg::ReadAnswer { ctx, term, index, time, .. } => {
@@ -1419,6 +1455,13 @@ impl<E: NodeEngine> Group<E> {
             sink.replies.push((c, answer_reply::<E>(Ok(reply))));
             return;
         }
+        // A snapshot from the leader replaced the log a follower copy was
+        // reading (it was cut off past a trim): the copy starts again from
+        // the stored chain. Only a leader's own log missing is fatal.
+        if entries.is_empty() && self.leader.is_none() && self.follower.as_ref().is_some_and(|f| f.reads_log(request)) {
+            self.drop_follower("a snapshot replaced the log it was reading", true, self.leader_hint(), env, sink);
+            return;
+        }
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             leader.on_log_read(request, entries, raw, env, sink);
         }
@@ -1493,7 +1536,7 @@ impl<E: NodeEngine> Group<E> {
                     StateRole::Follower if learner => Role::Learner,
                     StateRole::Follower => Role::Keeper,
                 };
-                (role, raw.raft.term, raw.raft.raft_log.committed, learner_match(raw))
+                (role, raw.raft.term, raw.raft.raft_log.committed, learner_match(raw, self.me.dc()))
             }
             _ => (Role::Keeper, 0, 0, None),
         };
@@ -1521,6 +1564,7 @@ impl<E: NodeEngine> Group<E> {
             tail_guard: self.tail_guard_until.is_some(),
             tail_unguarded: self.tail_unguarded(),
             applies: self.follower.is_some(),
+            replicas: self.leader.as_ref().map_or(0, |l| l.replicas_setting()),
         }
     }
 

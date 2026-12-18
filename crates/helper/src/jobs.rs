@@ -2503,6 +2503,7 @@ mod tests {
             tail_guard: false,
             tail_unguarded: 0,
             applies: false,
+            replicas: 0,
             state_bytes: 0,
         };
         let statuses = vec![st(1, Role::Keeper), st(2, Role::Leader)];
@@ -2787,6 +2788,7 @@ mod tests {
             tail_guard: false,
             tail_unguarded: 0,
             applies: false,
+            replicas: 0,
             state_bytes: 0,
         }]
     }

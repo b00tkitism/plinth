@@ -112,6 +112,11 @@ impl<E: NodeEngine> Leader<E> {
         self.state.group_tune().followers
     }
 
+    /// The group's read replicas setting (`GroupTune::replicas`).
+    pub fn replicas_setting(&self) -> u8 {
+        self.state.group_tune().replicas
+    }
+
     /// Follower: the group's setting, once this serving copy applied a
     /// change of it. A switch to `Off` comes only this way (a leader tells
     /// no follower `Off`: log-only followers need nothing). The setting it
@@ -357,19 +362,23 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Leader: tell the other voters the follower setting, and in periodic
-    /// sync the quorum-durable index (`own` is this member's durable index
-    /// and its entry's term), when either changed and every
-    /// `FOLLOW_EVERY_MS`.
+    /// Leader: tell the other voters the follower setting, and the read
+    /// replicas too; in periodic sync with the quorum-durable index (`own`
+    /// is this member's durable index and its entry's term). Sent when
+    /// either changed and every `FOLLOW_EVERY_MS`, and only while someone
+    /// keeps a copy: followers that apply, or read replicas.
     pub fn send_follow(&mut self, raw: &Raw, own: (u64, u64), env: &Env<'_, E>, sink: &mut Sink<E>) {
         if self.phase != Phase::Serving || raw.raft.state != StateRole::Leader {
             return;
         }
-        let mode = self.state.group_tune().followers;
-        if self.followers_wanted == Some(mode) {
-            self.followers_wanted = None;
+        let applied = self.state.group_tune();
+        if self.own_wanted.is_some_and(|w| w.followers == applied.followers && w.replicas == applied.replicas) {
+            self.own_wanted = None;
         }
-        if mode == FollowerApply::Off {
+        let mode = applied.followers;
+        let prs = raw.raft.prs();
+        let replicas = crate::group::replicas_of(prs, env.cfg.node.dc());
+        if mode == FollowerApply::Off && replicas.is_empty() {
             // Copies apply the switch to Off themselves.
             self.follow_sent = None;
             return;
@@ -383,9 +392,15 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         self.follow_sent = Some((mode, durable, sink.now));
-        let me = env.cfg.node.0;
-        for id in raw.raft.prs().conf().voters().ids().iter().filter(|id| *id != me) {
-            sink.peer.push((NodeId(id), PeerMsg::Follow { group: self.group, term: self.term, mode, durable }));
+        let msg = PeerMsg::Follow { group: self.group, term: self.term, mode, durable };
+        for id in replicas {
+            sink.peer.push((id, msg.clone()));
+        }
+        if mode != FollowerApply::Off {
+            let me = env.cfg.node.0;
+            for id in prs.conf().voters().ids().iter().filter(|id| *id != me) {
+                sink.peer.push((NodeId(id), msg.clone()));
+            }
         }
     }
 }

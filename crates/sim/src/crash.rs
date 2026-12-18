@@ -163,11 +163,13 @@ pub enum Point {
     DropGroup,
     /// A group's follower setting applied (`Admin::SetFollowers`).
     SetFollowers,
+    /// A group's read replicas setting applied (`Admin::SetReplicas`).
+    SetReplicas,
 }
 
 impl Point {
     /// Every point, in declaration order.
-    pub const ALL: [Point; 63] = {
+    pub const ALL: [Point; 64] = {
         use Point::*;
         [
             LogCreate, LogAppend, LogSync, LogDirSync, LogSyncFs, LogSyncFsInFlight, LogTrim,
@@ -180,7 +182,7 @@ impl Point {
             VShardFreeze, VShardExportLive, VShardExport, VShardImport, VShardImportDelta, VShardActivate,
             VShardRelease, VShardUnfreeze, VShardDropImport, MoveSwap,
             KeyFreeze, KeyExport, KeyImport, KeyActivate, KeyRelease, KeyUnfreeze, KeyDropImport, KeySwap,
-            RestoreGroup, DropGroup, SetFollowers,
+            RestoreGroup, DropGroup, SetFollowers, SetReplicas,
         ]
     };
 
@@ -207,6 +209,7 @@ impl Point {
             Admin::RestoreGroup { .. } => Point::RestoreGroup,
             Admin::DropGroup { .. } => Point::DropGroup,
             Admin::SetFollowers { .. } => Point::SetFollowers,
+            Admin::SetReplicas { .. } => Point::SetReplicas,
         }
     }
 

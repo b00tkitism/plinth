@@ -1749,6 +1749,7 @@ mod tests {
             tail_guard: false,
             tail_unguarded: 0,
             applies: false,
+            replicas: 0,
             state_bytes: 0,
         };
         let has = |w: &crate::kv::KvWorld, path: &str| holders.iter().filter(|j| w.nodes[**j].disk.read_path(path).is_some()).count();
@@ -1843,6 +1844,7 @@ mod tests {
             tail_guard: false,
             tail_unguarded: 0,
             applies: false,
+            replicas: 0,
             state_bytes: 0,
         };
         assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");

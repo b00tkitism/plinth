@@ -53,7 +53,7 @@ pub mod fuzz;
 use std::collections::{BTreeMap, BTreeSet};
 
 use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
-use plinth_core::config::{FollowerApply, GroupTune, Tune};
+use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::{
     KeyAt, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
@@ -542,12 +542,14 @@ impl<E: ShellEngine> State<E> {
     // starts serving and whenever it returns `Some`.
     /// `SetGroupTune` with the node config's values, if they differ from
     /// the group's and are valid (`apply` would refuse invalid ones). The
-    /// follower setting is the group's own, not the node's: it carries
-    /// `followers` (the value last set, or one proposed and not applied yet).
-    pub fn tune_change(&self, followers: FollowerApply) -> Option<E::Cmd> {
+    /// follower and replica settings are the group's own, not the node's:
+    /// it carries them from `own` (the values last set, or ones proposed
+    /// and not applied yet).
+    pub fn tune_change(&self, own: &GroupTune) -> Option<E::Cmd> {
         let node = GroupTune::of(&self.sh.tune);
-        let differs = GroupTune { followers: self.sh.group_tune.followers, ..node } != self.sh.group_tune;
-        (differs && node.valid()).then(|| CoreCmd::SetGroupTune(GroupTune { followers, ..node }).into())
+        let g = &self.sh.group_tune;
+        let differs = GroupTune { followers: g.followers, replicas: g.replicas, ..node } != *g;
+        (differs && node.valid()).then(|| CoreCmd::SetGroupTune(GroupTune { followers: own.followers, replicas: own.replicas, ..node }).into())
     }
 
     // CONTRACT: added. Propose `Slice { close: true }` while true before

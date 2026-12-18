@@ -262,7 +262,8 @@ pub(crate) mod fake {
                 | Admin::IndexMerge { group, .. }
                 | Admin::RestoreGroup { group, .. }
                 | Admin::DropGroup { group, .. }
-                | Admin::SetFollowers { group, .. } => *group,
+                | Admin::SetFollowers { group, .. }
+                | Admin::SetReplicas { group, .. } => *group,
             }
         }
     }
