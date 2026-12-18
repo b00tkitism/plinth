@@ -303,21 +303,15 @@ fn removal_of_1(index: u64) -> Entry {
     Entry { index, term: 1, entry_type: EntryType::EntryConfChangeV2.into(), data: cc.encode_to_vec(), ..Entry::default() }
 }
 
-/// Open (sim seed 1460, `--voters 3 --sync off --feed --relay`): 2 and 3
-/// applied the removal of 1 (entry 3), 1 restarted holding it unapplied.
-/// raft lets 1 campaign (its applied configuration counts it) and 2
-/// grants: 1 leads and commits its entry with the old quorum {1, 2}. 2
-/// then lost that entry to a power loss and won with every vote of
-/// {2, 3}, neither holding it, while 1 still did. Node-level fixes that
-/// count by the newest configuration stopped groups (vendor change or
-/// owner decision needed).
-#[test]
-#[ignore = "open: a member holding its own removal unapplied can lead (sim seed 1460)"]
-fn a_member_that_holds_its_own_removal_does_not_lead() {
+/// Members 1..=3 holding entries 1..=`last[i]` of term 1, entry 3 the
+/// removal of 1 (`removal_of_1`), committed up to 2. The members in
+/// `applied` committed and applied the removal; as the node does, they ask
+/// 1 for its vote while their guard matters (`lost_tail_removed`).
+fn removing_1(last: [u64; 3], applied: &[usize]) -> Vec<Raft<MemStorage>> {
     let mut rs: Vec<Raft<MemStorage>> = (0..3)
         .map(|i| {
             let store = MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
-            let mut entries: Vec<Entry> = (1..=4).map(|index| Entry { index, term: 1, ..Entry::default() }).collect();
+            let mut entries: Vec<Entry> = (1..=last[i]).map(|index| Entry { index, term: 1, ..Entry::default() }).collect();
             entries[2] = removal_of_1(3);
             store.wl().append(&entries).unwrap();
             store.wl().commit_to(2).unwrap();
@@ -327,11 +321,118 @@ fn a_member_that_holds_its_own_removal_does_not_lead() {
             r
         })
         .collect();
-    for r in &mut rs[1..] {
+    for &i in applied {
+        let r = &mut rs[i];
         r.raft_log.committed = 3;
+        r.raft_log.applied_to(3);
         r.apply_conf_change(&member_change(&r.prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[])).unwrap();
+        r.lost_tail_removed = vec![1];
     }
-    campaign(&mut rs, 0);
-    settle(&mut rs, Some(3));
-    assert_ne!(rs[0].state, StateRole::Leader, "a member its own removal leaves out leads");
+    rs
+}
+
+/// Deliver messages as the node does: a removed member asked by a voter
+/// that is behind it campaigns (`removed_and_ahead`).
+fn settle_handing_on(rs: &mut [Raft<MemStorage>]) {
+    loop {
+        let msgs: Vec<Message> = rs.iter_mut().flat_map(|r| std::mem::take(&mut r.msgs)).collect();
+        if msgs.is_empty() {
+            return;
+        }
+        for m in msgs {
+            let to = m.to as usize - 1;
+            let hand_on = removed_and_ahead(&rs[to], &m);
+            let _ = rs[to].step(m);
+            if hand_on {
+                campaign(rs, to);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_that_holds_its_own_removal_does_not_lead() {
+    // Sim seed 1460: 2 and 3 applied the removal of 1 (entry 3); 1
+    // restarted holding it unapplied, so raft lets it lead and commit
+    // entry 4 with the old quorum {1, 2}. 2 then lost entry 4 to a power
+    // loss. 2 and 3, neither holding it, must not win with every vote of
+    // {2, 3}: 1 still counts.
+    let mut rs = removing_1([4, 3, 3], &[1, 2]);
+    rs[1].lost_tail = true;
+    campaign(&mut rs, 1);
+    settle(&mut rs, None);
+    assert_ne!(rs[1].state, StateRole::Leader, "2 leads without entry 4, which 1 holds");
+    // 2's request told 1 that its removal committed; 1 applies it, as
+    // the node does, and is asked again: it hands entry 4 on.
+    assert_eq!(rs[0].raft_log.committed, 3);
+    rs[0].raft_log.applied_to(3);
+    let cc = member_change(&rs[0].prs().conf().to_conf_state(), &[NodeId(2), NodeId(3)], &[]);
+    rs[0].apply_conf_change(&cc).unwrap();
+    rs[0].lost_tail_removed = vec![1];
+    campaign(&mut rs, 1);
+    settle_handing_on(&mut rs);
+    assert_eq!(rs[0].state, StateRole::Leader, "the member holding entry 4 leads");
+    for r in &rs[1..] {
+        assert!(r.raft_log.last_index() > 4, "member {} holds entry 4 and the new leader's", r.id);
+    }
+}
+
+#[test]
+fn a_pending_removal_commits_with_the_removed_members_help_and_keeps_it() {
+    // The other path to seed 1460's loss: leader 2 commits entry 4 with
+    // the old quorum {1, 2} while its removal of 1 (entry 3) is pending,
+    // counting 1. Then every member applies the removal, 2 loses entry 4
+    // to a power loss and 3 never had it: 3's vote and 2's weak one are
+    // every vote of {2, 3}. 1 must be asked, and hands entry 4 on.
+    let mut rs = removing_1([4, 3, 3], &[0, 1, 2]);
+    rs[1].lost_tail = true;
+    campaign(&mut rs, 2);
+    settle_handing_on(&mut rs);
+    assert_ne!(rs[2].state, StateRole::Leader, "3 leads without entry 4, which 1 holds");
+    assert_eq!(rs[0].state, StateRole::Leader, "the removed member holding entry 4 leads");
+    for r in &rs[1..] {
+        assert!(r.raft_log.last_index() > 4, "member {} holds entry 4 and the new leader's", r.id);
+    }
+}
+
+#[test]
+fn an_election_by_every_voter_waits_for_the_member_a_removal_left_out() {
+    // 2 and 3 lost their tails after applying the removal of 1, which
+    // holds no more than they do: with 1 down they wait (the node's
+    // guard gives up after `lost_tail_grace_ms`); with 1 up its vote
+    // completes every vote.
+    let mut rs = removing_1([3, 3, 3], &[0, 1, 2]);
+    rs[1].lost_tail = true;
+    rs[2].lost_tail = true;
+    campaign(&mut rs, 1);
+    settle(&mut rs, Some(1));
+    assert_ne!(rs[1].state, StateRole::Leader, "1 may hold what 2 and 3 lost");
+    campaign(&mut rs, 1);
+    settle(&mut rs, None);
+    assert_eq!(rs[1].state, StateRole::Leader);
+    assert_eq!(rs[1].lost_tail_weak_wins, 1);
+    // Without removed members (the node knows of none) every vote of the
+    // voters elects, as before.
+    let mut rs = removing_1([3, 3, 3], &[0, 1, 2]);
+    rs[1].lost_tail = true;
+    rs[2].lost_tail = true;
+    rs[1].lost_tail_removed.clear();
+    campaign(&mut rs, 1);
+    settle(&mut rs, Some(1));
+    assert_eq!(rs[1].state, StateRole::Leader);
+}
+
+#[test]
+fn a_raw_node_takes_only_the_vote_answers_of_a_removed_member() {
+    // raft drops any answer from a member its configuration lacks; the
+    // node steps a `RawNode`, so the answers rule 8 asks for must pass.
+    let store = MemStorage::new_with_conf_state(ConfState::from((vec![2, 3], vec![])));
+    let cfg = raft_config(NodeId(2), GroupId(1), 7, &Tune::default(), 0);
+    let mut raw = raft::RawNode::new(&cfg, store, &slog::Logger::root(slog::Discard, slog::o!())).unwrap();
+    let answer = |t: MessageType| Message { msg_type: t.into(), from: 1, to: 2, term: 1, ..Message::default() };
+    assert!(raw.step(answer(MessageType::MsgRequestPreVoteResponse)).is_err(), "not asked: no member 1");
+    raw.raft.lost_tail_removed = vec![1];
+    assert!(raw.step(answer(MessageType::MsgRequestPreVoteResponse)).is_ok());
+    assert!(raw.step(answer(MessageType::MsgRequestVoteResponse)).is_ok());
+    assert!(raw.step(answer(MessageType::MsgAppendResponse)).is_err(), "only vote answers");
 }

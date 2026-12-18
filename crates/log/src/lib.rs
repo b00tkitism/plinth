@@ -411,6 +411,16 @@ impl RaftLog {
         self.finish(out);
     }
 
+    /// The configurations before and after the newest change, while the
+    /// log still keeps the one before (until a compaction passes the
+    /// change).
+    pub fn newest_change(&self) -> Option<(&ConfState, &ConfState)> {
+        match self.state.confs.as_slice() {
+            [.., (_, before), (_, after)] => Some((before, after)),
+            _ => None,
+        }
+    }
+
     /// Record the configuration that takes effect at `index` (after the node
     /// called `RawNode::apply_conf_change`). Kept with its index so snapshot
     /// metadata can report the configuration at any snapshot index.

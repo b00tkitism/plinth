@@ -831,10 +831,12 @@ fn conf_history_answers_snapshot_metadata() {
     log.bootstrap(1, voters(&[1]), &mut out);
     drive(&mut log, &mut disk, out);
     fill(&mut log, &mut disk, 1, 10, 1, 100);
+    assert_eq!(log.newest_change(), None, "one configuration: no change yet");
     let mut out = Vec::new();
     log.set_conf_state(LogIndex(5), voters(&[1, 2]), &mut out);
     log.set_conf_state(LogIndex(9), voters(&[1, 2, 3]), &mut out);
     drive(&mut log, &mut disk, out);
+    assert_eq!(log.newest_change(), Some((&voters(&[1, 2]), &voters(&[1, 2, 3]))));
     log.set_snapshot_marker(SnapshotMarker { index: LogIndex(7), term: 1 });
     let snap = log.snapshot(0, 2).unwrap();
     let meta = snap.metadata.clone().unwrap();
@@ -845,7 +847,28 @@ fn conf_history_answers_snapshot_metadata() {
     assert_eq!(persisted(&persist(&mut log, &mut disk, 11, Vec::new(), None)), vec![11]);
     let log = reopen(&mut disk, 600);
     assert_eq!(log.snapshot(7, 2).unwrap(), snap);
+    assert_eq!(log.newest_change(), Some((&voters(&[1, 2]), &voters(&[1, 2, 3]))), "recovered");
     assert_eq!(log.initial_state().unwrap().conf_state, voters(&[1, 2, 3]));
+}
+
+#[test]
+fn the_newest_change_is_kept_until_a_compaction_passes_it() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut out = Vec::new();
+    log.bootstrap(1, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    fill(&mut log, &mut disk, 1, 10, 1, 100);
+    let mut out = Vec::new();
+    log.set_conf_state(LogIndex(5), voters(&[2, 3]), &mut out);
+    log.set_commit(10, &mut out);
+    log.compact(LogIndex(5), &mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!(log.newest_change(), Some((&voters(&[1, 2, 3]), &voters(&[2, 3]))), "entry 5 is still served");
+    let mut out = Vec::new();
+    log.compact(LogIndex(6), &mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!(log.newest_change(), None);
 }
 
 /// Sim seeds 5000000, 5000128 and others (member changes): a voter removed

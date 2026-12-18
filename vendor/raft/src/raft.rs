@@ -250,6 +250,14 @@ pub struct RaftCore<T: Storage> {
     /// of which may have lost acknowledged writes): the node counts them.
     pub lost_tail_weak_wins: u64,
 
+    /// Members the newest configuration change removed from the voters,
+    /// while the node still counts them (patch: vendor/raft-lost-tail.md,
+    /// rule 8). One of them may hold an entry the old quorum committed
+    /// with its help, and may not have applied its removal: an election
+    /// won only through weak votes needs their votes too, and a candidate
+    /// asks them.
+    pub lost_tail_removed: Vec<u64>,
+
     /// Only one conf change may be pending (in the log, but not yet
     /// applied) at a time. This is enforced via `pending_conf_index`, which
     /// is set to a value >= the log index of the latest pending
@@ -409,6 +417,7 @@ impl<T: Storage> Raft<T> {
                 lost_tail_peer_seen: false,
                 lost_tail_longer: (0, 0),
                 lost_tail_weak_wins: 0,
+                lost_tail_removed: Vec::new(),
                 term: Default::default(),
                 election_elapsed: Default::default(),
                 pending_conf_index: Default::default(),
@@ -2328,7 +2337,14 @@ impl<T: Storage> Raft<T> {
 
     fn poll(&mut self, from: u64, t: MessageType, vote: bool) -> VoteResult {
         self.prs.record_vote(from, vote);
-        let (gr, rj, res) = self.prs.tally_votes();
+        let (gr, rj, mut res) = self.prs.tally_votes();
+        if res == VoteResult::Won && self.prs.won_by_weak_votes() && !self.removed_members_granted() {
+            // Every voter granted, but a member the newest change removed
+            // may hold an entry none of them does (patch:
+            // vendor/raft-lost-tail.md, rule 8).
+            res = VoteResult::Pending;
+            self.ask_removed_members();
+        }
         // Unlike etcd, we log when necessary.
         if from != self.id {
             info!(
@@ -2704,6 +2720,35 @@ impl<T: Storage> Raft<T> {
     /// member (patch: vendor/raft-lost-tail-longer-log.md).
     fn weak_vote_for(&self, term: u64, index: u64) -> bool {
         self.weak_votes() || (self.lost_tail && (term, index) < self.lost_tail_longer)
+    }
+
+    /// Every member in `lost_tail_removed` granted its vote.
+    fn removed_members_granted(&self) -> bool {
+        self.lost_tail_removed.iter().all(|id| self.prs.votes().get(id) == Some(&true))
+    }
+
+    /// Send this campaign's (pre-)vote request to the members in
+    /// `lost_tail_removed` that have not answered it: only an election
+    /// won through weak votes needs them, so only such a one asks.
+    fn ask_removed_members(&mut self) {
+        let (vote_msg, term) = if self.state == StateRole::PreCandidate {
+            (MessageType::MsgRequestPreVote, self.term + 1)
+        } else {
+            (MessageType::MsgRequestVote, self.term)
+        };
+        let (commit, commit_term) = self.raft_log.commit_info();
+        for id in self.lost_tail_removed.clone() {
+            if id == self.id || self.prs.votes().contains_key(&id) {
+                continue;
+            }
+            let mut m = new_message(id, vote_msg, None);
+            m.term = term;
+            m.index = self.raft_log.last_index();
+            m.log_term = self.raft_log.last_term();
+            m.commit = commit;
+            m.commit_term = commit_term;
+            self.r.send(m, &mut self.msgs);
+        }
     }
 
     /// Clear `lost_tail` once this member's commit reached the leader's

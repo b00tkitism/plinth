@@ -407,6 +407,13 @@ impl<T: Storage> RawNode<T> {
         if self.raft.prs().get(m.from).is_some() || !is_response_msg(m.get_msg_type()) {
             return self.raft.step(m);
         }
+        let vote = matches!(m.get_msg_type(), MessageType::MsgRequestVoteResponse | MessageType::MsgRequestPreVoteResponse);
+        if vote && self.raft.lost_tail_removed.contains(&m.from) {
+            // An answer of a member the newest change removed, which an
+            // election won through weak votes asked (patch:
+            // vendor/raft-lost-tail.md, rule 8).
+            return self.raft.step(m);
+        }
         Err(Error::StepPeerNotFound)
     }
 

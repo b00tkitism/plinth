@@ -457,6 +457,18 @@ mod tests {
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
     }
 
+    /// Sim seed 1460 (periodic sync, a feed reader through relays): a member
+    /// holding its own removal unapplied led and committed an entry with
+    /// the old quorum; the voter that helped lost it to a power loss and
+    /// won with every vote of the new configuration, neither holding it
+    /// (vendor/raft-lost-tail.md, rule 8).
+    #[test]
+    fn seed_1460_keeps_the_entry_a_removed_member_committed() {
+        let mut out = Vec::new();
+        let status = cli(["plinth-sim", "--seed", "1460", "--voters", "3", "--sync", "off", "--feed", "--relay"], &mut out);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
     /// Sim seed 253 (lone voters, periodic sync, a feed reader): the reader
     /// read group 1's record at index 43 (term 1) 9 ms before a power loss
     /// took that entry. The new leader's empty entry of term 2 took index

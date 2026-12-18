@@ -588,6 +588,9 @@ impl<E: NodeEngine> Group<E> {
             Ok(mut raw) => {
                 // CONTRACT: vendor/raft-lost-tail.md adds this field.
                 raw.raft.lost_tail = self.tail_guard_until.is_some();
+                if self.periodic_sync {
+                    raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
+                }
                 self.hard = (raw.raft.term, raw.raft.vote);
                 self.store = Store::Running(Box::new(raw));
                 self.raft_applied = applied;
@@ -793,6 +796,9 @@ impl<E: NodeEngine> Group<E> {
         match raw.apply_conf_change(cc) {
             Ok(cs) => {
                 raw.mut_store().set_conf_state(LogIndex(index), cs, &mut sink.out);
+                if self.periodic_sync {
+                    raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
+                }
                 // Record it applied at once, right after the configuration,
                 // so a restart does not hand this change to raft again.
                 if index > self.raft_applied {
@@ -1535,6 +1541,30 @@ pub(crate) fn removed_and_ahead<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessag
     plain_vote(m) && !raft.promotable() && (m.log_term, m.index) < (log.last_term(), log.last_index())
 }
 
+/// Sim seed 1460 (periodic sync only): raft counts a member by the
+/// configuration it applied, so the old quorum may commit an entry with
+/// the help of a member a change in the log removes (a leader counting it
+/// while the removal is pending, or that member leading while it holds its
+/// removal unapplied). A voter of the new configuration that held the
+/// entry can lose it to one power loss and keep the change, and then every
+/// voter of the new configuration may lack it. So the lost-tail guard's
+/// "every voter granted" also needs the members the newest change removed,
+/// while the log keeps the configuration before it (CONTRACT:
+/// vendor/raft-lost-tail.md adds `raft.lost_tail_removed`, rule 8).
+fn removed_by_newest_change(log: &RaftLog) -> Vec<u64> {
+    log.newest_change().map(|(before, after)| removed_voters(before, after)).unwrap_or_default()
+}
+
+/// The voters (incoming or outgoing) of `before` that `after` no longer
+/// lists as voters, ascending.
+pub(crate) fn removed_voters(before: &ConfState, after: &ConfState) -> Vec<u64> {
+    let voter = |c: &ConfState, id: u64| c.voters.contains(&id) || c.voters_outgoing.contains(&id);
+    let mut ids: Vec<u64> = before.voters.iter().chain(&before.voters_outgoing).copied().filter(|&id| !voter(after, id)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// A vote or pre-vote request not sent for a leadership transfer (raft
 /// marks those with `CAMPAIGN_TRANSFER` and lets them through its lease).
 fn plain_vote(m: &RaftMessage) -> bool {
@@ -1806,6 +1836,23 @@ mod tests {
     /// Sim seed 5000081: a leader that committed its own removal kept
     /// leading with every proposal dropped. It hands over to a voter, once
     /// per transfer, and a leader that is a voter keeps leading.
+    #[test]
+    fn removed_voters_are_those_a_change_drops_or_demotes() {
+        let conf = |voters: &[u64], outgoing: &[u64], learners: &[u64]| ConfState {
+            voters: voters.to_vec(),
+            voters_outgoing: outgoing.to_vec(),
+            learners: learners.to_vec(),
+            ..ConfState::default()
+        };
+        assert_eq!(removed_voters(&conf(&[1, 2, 3], &[], &[]), &conf(&[2, 3], &[], &[])), vec![1]);
+        assert_eq!(removed_voters(&conf(&[1, 2, 3], &[], &[]), &conf(&[2, 3], &[], &[1])), vec![1], "demoted");
+        assert_eq!(removed_voters(&conf(&[2, 3], &[], &[]), &conf(&[2, 3, 4], &[], &[])), Vec::<u64>::new(), "added");
+        // Entering a joint configuration keeps the old voters (outgoing);
+        // leaving it drops them.
+        assert_eq!(removed_voters(&conf(&[1, 2, 3], &[], &[]), &conf(&[2, 3, 4], &[1, 2, 3], &[])), Vec::<u64>::new());
+        assert_eq!(removed_voters(&conf(&[2, 3, 4], &[1, 2, 3], &[]), &conf(&[2, 3, 4], &[], &[])), vec![1]);
+    }
+
     #[test]
     fn a_leader_its_configuration_removed_hands_over() {
         let storage = raft::storage::MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
