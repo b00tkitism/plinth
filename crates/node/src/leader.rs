@@ -3465,6 +3465,10 @@ impl<E: NodeEngine> Leader<E> {
                     // writes no snapshot they could be clean in.
                     sink.admin_done(admin.clone(), Err("an engine with evicting units has no read replicas".into()));
                     None
+                } else if *count > 0 && env.cfg.voters == Voters::ONE {
+                    // Its groups have no learners (`members_fit`).
+                    sink.admin_done(admin.clone(), Err("a 1-voter group has no read replicas".into()));
+                    None
                 } else {
                     let tune = GroupTune { replicas: *count, ..self.own_wanted.unwrap_or(self.state.group_tune()) };
                     self.own_wanted = Some(tune);

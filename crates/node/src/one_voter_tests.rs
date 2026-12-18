@@ -267,7 +267,7 @@ fn create(g: GroupId, voters: &[u64], learners: &[u64]) -> Admin {
 /// and serves reads from its lease, which every read renews at once (it is
 /// its own quorum). Check-quorum never steps it down. Groups that do not
 /// have exactly one voter and no learners are refused, at creation and by
-/// a member change.
+/// a member change, and so are read replicas.
 #[test]
 fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() {
     let mut c = Lone::new(2, |cfg| cfg);
@@ -295,6 +295,9 @@ fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() 
     assert!(refused(&c.step(0, change(vec![nid(1)], vec![nid(2)])), "no learners"), "a learner");
     assert!(refused(&c.step(0, change(vec![nid(2)], vec![])), "transfer leadership first"), "replacing the voter");
     assert_eq!(c.step(0, change(vec![nid(1)], vec![])), Ok(()), "no change");
+    // Nor read replicas, which are learners.
+    assert!(refused(&c.step(0, Admin::SetReplicas { group: G1, count: 1 }), "no read replicas"), "replicas");
+    assert_eq!(c.step(0, Admin::SetReplicas { group: G1, count: 0 }), Ok(()), "none is the setting it has");
     assert!(serves(&c.w, 0, G1));
 }
 
