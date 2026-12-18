@@ -1256,18 +1256,22 @@ fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
     assert_eq!((st.outbox_epoch(), st.inbound_epoch(stream), st.outbox_bases(stream)), (want, want, vec![]));
 }
 
-/// With a learner, trims need a copy of each file in another DC. An
-/// upload verified only here is sent again on its timer (the backup store
-/// refused it, or its job failed), and settles once another DC verified
-/// it (before, it was never sent again until a helper reconnect).
+/// With a learner in another DC (a standby), trims need a copy of each
+/// file in another DC. An upload verified only here is sent again on its
+/// timer (the backup store refused it, or its job failed), and settles
+/// once another DC verified it (before, it was never sent again until a
+/// helper reconnect). A learner in the leader's own DC is a read replica,
+/// which wants no copy elsewhere; the standby here is only a member id of
+/// DC 2 (no node answers for it).
 #[test]
 fn an_upload_wanted_in_another_dc_is_sent_again_until_verified_there() {
     use plinth_core::control::Uploaded;
     let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
     let (mut w, helpers, l) = serving_cluster_with(tune);
-    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let a = (l + 1) % 3;
     let id = |i: usize| nid(i as u64 + 1);
-    w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(a)], learners: vec![id(b)] }));
+    let standby = NodeId::in_dc(DcId(2), 9).expect("a DC 2 id");
+    w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(a)], learners: vec![standby] }));
     let mut changed = None;
     assert!(w.run_until(5_000, |w| {
         changed = admin_results(w, helpers[l]).into_iter().find(|(adm, _)| matches!(adm, Admin::ChangeMembers { .. })).map(|(_, r)| r).or(changed.take());

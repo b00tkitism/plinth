@@ -114,6 +114,24 @@ fn a_replica_answers_a_read_after_a_write_acked_by_the_leader() {
     assert_eq!(w.leader(), Some(l));
 }
 
+/// Writes the replica has not applied when a read comes (it was cut off
+/// while they were acked): the read waits for the leader's read index
+/// and sees them all.
+#[test]
+fn a_replica_behind_the_leader_answers_a_read_only_once_it_has_the_acked_writes() {
+    let (mut w, _helpers, _l, client, key) = replicated(Tune::default());
+    let at_r = w.connect_test(R, Listener::Client);
+    w.cut = Some(R);
+    for n in 2..=4 {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+    }
+    let behind = w.nodes[R].group_status(GROUP).map(|s| s.commit);
+    w.cut = None;
+    let reply = ask(&mut w, at_r, 1, history(key));
+    assert!(behind < w.nodes[R].group_status(GROUP).map(|s| s.commit), "it caught up on the way");
+    assert_eq!(history_len(&reply), 4, "a stale read: {reply:?}");
+}
+
 #[test]
 fn a_replica_never_votes_or_leads() {
     let (mut w, _helpers, l, _client, _key) = replicated(Tune::default());
@@ -149,6 +167,10 @@ fn a_write_the_replica_holds_but_only_one_voter_does_never_commits() {
     let replica_commit = w.nodes[R].group_status(GROUP).map(|s| s.commit);
     let voter_commit = w.nodes[l].group_status(GROUP).map(|s| s.commit);
     assert_eq!(replica_commit, voter_commit, "the replica learned no commit the voters lack");
+    // A voter back: the write commits.
+    w.cut = None;
+    w.thaw();
+    assert!(w.run_until(10_000, |w| w.nodes[l].group_status(GROUP).map(|s| s.commit) > voter_commit), "never committed: {}", w.describe());
     let _ = helpers;
 }
 
