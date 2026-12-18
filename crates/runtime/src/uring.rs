@@ -62,12 +62,11 @@ const INPUTS_PER_DRAIN: usize = 1024;
 /// it, deferred task work (`setup_defer_taskrun`) does not run, so no
 /// completion would be posted.
 const ENTER_GETEVENTS: u32 = 1;
-/// Spare-time work (`Machine::idle`) gets at most a quarter of the time
-/// the loop's thread was idle in its waits (the wait's time less the CPU
-/// the kernel used for it there, such as inline sends): the CPU it uses is
-/// CPU nothing else wanted, and most of the idle time stays free for the
-/// inputs that come during it. A busy loop gets next to none.
-const SPARE_SHARE_DIV: u64 = 4;
+/// Spare-time work (`Machine::idle`) gets at most the time the loop's
+/// thread was idle in its waits (the wait's time less the CPU the kernel
+/// used for it there, such as inline sends), divided by this: the CPU it
+/// uses is CPU nothing else wanted. A busy loop gets next to none.
+const SPARE_SHARE_DIV: u64 = 1;
 /// Spare time saved at most (a long sleep does not buy a long burst).
 const SPARE_CREDIT_MAX_NS: i64 = 5_000_000;
 /// While spare work waits for spare time, the loop sleeps at most this
@@ -3430,8 +3429,9 @@ mod tests {
         slices: u64,
         /// Each slice works (spins) this long.
         slice_ns: u64,
-        /// Time spent in slices.
+        /// Time spent in slices, and in the longest one.
         spent_ns: u64,
+        longest_ns: u64,
         /// Slices run while an input was ready to handle.
         slices_with_input_ready: u64,
         opened: bool,
@@ -3464,7 +3464,9 @@ mod tests {
         fn idle(&mut self, now: Mono, _wall_ms: u64, _out: &mut Vec<Output>) {
             self.slices += 1;
             while mono_now().since(now) < self.slice_ns {}
-            self.spent_ns += mono_now().since(now);
+            let took = mono_now().since(now);
+            self.spent_ns += took;
+            self.longest_ns = self.longest_ns.max(took);
             // A due timer is an input ready to handle.
             if self.started.is_some_and(|s| now.since(s) > 1_000_000_000) {
                 self.slices_with_input_ready += 1;
@@ -3485,7 +3487,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("plinth-runtime-spare-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("f"), [1u8; 3]).expect("file");
-        let spare = Spare { slices: 0, slice_ns: 0, spent_ns: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
+        let spare = Spare { slices: 0, slice_ns: 0, spent_ns: 0, longest_ns: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
         let mut exec = Executor::new(spare, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
         let start = std::time::Instant::now();
         exec.run().expect("run");
@@ -3499,25 +3501,28 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(1), "the timer waited for spare work: {took:?}");
     }
 
-    /// Spare-time work gets at most a quarter of the time the loop would
-    /// have slept: endless work of 300 us slices over a 20 ms wait.
+    /// Spare-time work gets at most the time the loop would have slept
+    /// (`SPARE_SHARE_DIV`): endless work of 800 us slices (longer than a
+    /// probe sleep) over a 20 ms wait.
     #[test]
-    fn spare_time_work_takes_at_most_a_quarter_of_the_time_the_loop_would_sleep() {
+    fn spare_time_work_takes_at_most_its_share_of_the_time_the_loop_would_sleep() {
         let dir = std::env::temp_dir().join(format!("plinth-runtime-spare-share-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("f"), [1u8; 3]).expect("file");
-        let spare = Spare { slices: 0, slice_ns: 300_000, spent_ns: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
+        let spare = Spare { slices: 0, slice_ns: 800_000, spent_ns: 0, longest_ns: 0, slices_with_input_ready: 0, opened: false, timer_fired: false, started: None };
         let mut exec = Executor::new(spare, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
         let start = std::time::Instant::now();
         exec.run().expect("run");
         let took = start.elapsed().as_nanos() as u64;
-        let (slices, spent) = (exec.machine.slices, exec.machine.spent_ns);
+        let (slices, spent, longest) = (exec.machine.slices, exec.machine.spent_ns, exec.machine.longest_ns);
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(slices > 0, "no spare time while waiting 20 ms");
-        // A quarter of the time, give or take the one slice that may run
-        // past it.
-        assert!(spent <= took / 4 + 300_000, "spare work took {spent} ns of {took} ns");
+        // Its share of the time the loop did not spend in slices, give or
+        // take the one slice that may run past it (longer than 800 us when
+        // the thread was preempted).
+        let share = (took - spent.min(took)) / SPARE_SHARE_DIV;
+        assert!(spent <= share + longest, "spare work took {spent} ns of {took} ns (longest slice {longest} ns)");
     }
 
     /// Reads a memory-fs file in an endless chain (each answer asks the

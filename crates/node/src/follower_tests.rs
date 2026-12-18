@@ -242,9 +242,10 @@ fn followers_of_an_engine_with_evicting_units_keep_the_log_only() {
     assert!(r.is_err(), "{r:?}");
 }
 
-/// Step the world until follower `f` answered one more read, and say
-/// whether leader `l` had a ReadIndex round out on the way.
-fn read_on_follower_saw_round(w: &mut World, l: usize, f: usize, at_f: u64, id: u64, key: Key) -> (usize, bool) {
+/// Read `key` through `at_f` (a client on a follower), step the world
+/// until it is answered, and say whether leader `l` had a ReadIndex round
+/// out on the way.
+fn read_on_follower_saw_round(w: &mut World, l: usize, at_f: u64, id: u64, key: Key) -> (usize, bool) {
     w.send_test(at_f, &plinth_wire::to_bytes(&crate::cluster_tests::ClientFrame::Request { id, request: history(key) }));
     let mut round = false;
     let mut len = None;
@@ -274,12 +275,12 @@ fn a_follower_read_inside_the_leaders_lease_takes_no_round_and_one_after_it_does
     assert_eq!(history_len(&ask(&mut w, client, 2, history(key))), 1);
     let lease = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.lease_until());
     assert!(lease.is_some_and(|at| at > w.now), "no lease");
-    assert_eq!(read_on_follower_saw_round(&mut w, l, f, at_f, 3, key), (1, false), "inside the lease");
+    assert_eq!(read_on_follower_saw_round(&mut w, l, at_f, 3, key), (1, false), "inside the lease");
 
     // Nobody reads for a while: the lease lapses, and the next follower
     // read waits for a quorum round.
     w.run_until(5_000, |_| false);
     let lease = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.lease_until());
     assert!(lease.is_some_and(|at| at <= w.now), "lease still held");
-    assert_eq!(read_on_follower_saw_round(&mut w, l, f, at_f, 4, key), (1, true), "after the lease");
+    assert_eq!(read_on_follower_saw_round(&mut w, l, at_f, 4, key), (1, true), "after the lease");
 }
