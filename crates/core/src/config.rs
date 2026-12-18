@@ -257,7 +257,7 @@ pub struct Tune {
     // half of it, and leases need a heartbeat well inside the election.
     /// Raft heartbeat interval.
     pub heartbeat_ms: u64,
-    // CONTRACT: default 1,000 -> 300 ms (item 30, failover; FAILOVER.md).
+    // CONTRACT: default 1,000 -> 300 ms (item 30, failover).
     // A leader turn longer than this less a heartbeat starts a false
     // election.
     /// Raft election timeout (minimum; randomized up to 2x).

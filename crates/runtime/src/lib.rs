@@ -18,7 +18,7 @@ mod syncfs;
 mod uring;
 
 /// The global allocator under the `mimalloc` feature (the default: +16 %
-/// max throughput on the messenger mix, 2026-12-09).
+/// max throughput on a mixed engine workload, 2026-12-09).
 #[cfg(all(feature = "mimalloc", not(feature = "alloc-count")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

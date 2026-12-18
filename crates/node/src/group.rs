@@ -1789,7 +1789,7 @@ mod tests {
         const MS: u64 = 1_000_000;
         // Defaults: 25 ms ticks, election after 12; a follower ignores
         // votes for at least 275 ms; capped at half of 300 ms, which
-        // outlasts the 50 ms heartbeat (FAILOVER.md).
+        // outlasts the 50 ms heartbeat.
         let tune = Tune::default();
         assert_eq!((tick_ms(&tune), heartbeat_tick(&tune), election_tick(&tune)), (25, 2, 12));
         assert_eq!(lease_ns(&tune), Some(150 * MS));

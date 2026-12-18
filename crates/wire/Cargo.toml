@@ -8,7 +8,6 @@ description = "Binary encoding of the core's types and frames, and length-prefix
 
 [dependencies]
 plinth-core.workspace = true
-crc32c.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
