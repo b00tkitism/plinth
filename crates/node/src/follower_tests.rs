@@ -481,6 +481,26 @@ fn read_on_follower_saw_round(w: &mut World, l: usize, at_f: u64, id: u64, key: 
     (len.expect("the follower read was answered"), round)
 }
 
+/// A write acknowledged, a follower read that saw it, then a leader read
+/// from its lease: the leader read sees the write too, with no round (its
+/// read index is the commit index, at or past the follower's).
+#[test]
+fn a_lease_read_on_the_leader_sees_what_a_follower_read_saw() {
+    let (mut w, helpers, l, client, key) = written(Tune::default());
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    let f = followers(l)[0];
+    assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
+    let at_f = w.connect_test(f, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, client, 2, history(key))), 1, "renews the lease");
+    assert!(matches!(ask(&mut w, client, 3, send(key, 2)), KvReply::Done { .. }), "write not acknowledged");
+    assert_eq!(read_on_follower_saw_round(&mut w, l, at_f, 4, key), (2, false), "the follower read saw the write");
+    let before = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.rounds_out());
+    assert_eq!(before, Some(0));
+    assert_eq!(history_len(&ask(&mut w, client, 5, history(key))), 2, "the leader read missed the write");
+    let after = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.rounds_out());
+    assert_eq!(after, Some(0), "the leader read took a round");
+}
+
 #[test]
 fn a_follower_read_inside_the_leaders_lease_takes_no_round_and_one_after_it_does() {
     let (mut w, helpers, l, client, key) = written(Tune::default());

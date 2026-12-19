@@ -1756,11 +1756,12 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Whether a read arriving at `now` takes its read index from the
-    /// lease: it holds, and raft committed an entry of this term (so the
-    /// commit index covers every earlier leader's entries). `now` is when
-    /// the input that brought the read began, after the read arrived.
+    /// lease. A lease exists only once a round of this term ended, and raft
+    /// drops rounds until it committed an entry of this term, so the commit
+    /// index then covers every earlier leader's entries. `now` is when the
+    /// input that brought the read began, after the read arrived.
     fn lease_holds(&self, raw: &Raw, now: Mono) -> bool {
-        now < self.lease_until && self.lease_allowed(raw) && raw.raft.commit_to_current_term()
+        now < self.lease_until && self.lease_allowed(raw)
     }
 
     /// A quorum answered a round sent at `at`: each of them heard us at or
