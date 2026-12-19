@@ -207,19 +207,6 @@ pub fn segment_path(group: GroupId, seg: LogIndex) -> String {
     path
 }
 
-/// The group and first index of the warm segment at `path`
-/// (`segment_path`), if it is one.
-pub fn segment_of(path: &str) -> Option<(GroupId, LogIndex)> {
-    let rest = path.strip_prefix("warm/")?;
-    let (group, name) = rest.split_once('/')?;
-    let group = group.parse().ok().map(GroupId)?;
-    let digits = name.strip_suffix(".seg")?;
-    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((group, digits.parse().ok().map(LogIndex)?))
-}
-
 /// Appends one slice to a segment.
 pub struct SegmentWriter {
     group: GroupId,
@@ -657,26 +644,6 @@ mod tests {
     use super::*;
     use crate::tiny::{Note, Notes};
     use plinth_core::{Key, DcId, StreamSeq};
-
-    /// A file named by what it is opens the path named by its string, and
-    /// that path names it back; other paths name no segment or block.
-    #[test]
-    fn a_file_ref_opens_the_path_it_names() {
-        use crate::FileRef;
-        let seg = FileRef::Segment { group: GroupId(7), seg: LogIndex(42) };
-        assert_eq!(seg.path(), segment_path(GroupId(7), LogIndex(42)));
-        assert_eq!(seg.path(), "warm/7/00000000000000000042.seg");
-        let id = plinth_core::cold::FileId { group: GroupId(3), gen: LogIndex(9), crc: 0xab, len: 77 };
-        let block = FileRef::Block(id);
-        assert_eq!(block.path(), id.key());
-        for f in [seg, block] {
-            assert_eq!(FileRef::of_path(&f.path()), Some(f));
-        }
-        assert_eq!(FileRef::Named("probe").path(), "probe");
-        for other in ["probe", "warm/7/42.seg", "warm/x/00000000000000000042.seg", "runs/3/x.blk", ""] {
-            assert_eq!(FileRef::of_path(other), None, "{other}");
-        }
-    }
 
     /// A tiny record: a tag and some bytes.
     #[derive(Clone, Debug, PartialEq, Eq)]

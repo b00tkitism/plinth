@@ -15,7 +15,7 @@ use plinth_core::control::{Admin, Uploaded};
 use plinth_core::io::{tag, FileId, IoError, Output};
 use plinth_core::{FastMap, GroupId, LogIndex, LogTime, Mono, MoveUnit};
 use plinth_core::engine::Engine;
-use plinth_state::{FileRead, FileRef, FileWrite};
+use plinth_state::{FileRead, FileWrite};
 use std::collections::VecDeque;
 
 /// Bytes per read of a whole-file job.
@@ -79,6 +79,13 @@ pub(crate) fn warm_location(path: &str) -> Option<(GroupId, LogIndex)> {
         return None;
     }
     Some((group, digits.parse().ok().map(LogIndex)?))
+}
+
+/// True for a block file path (`runs/<group>/<gen>-<crc>-<len>.blk`;
+/// counted in the read stats). The state accepts only
+/// exact `plinth_core::cold::FileId::key` names, so no other file is under `runs/`.
+pub(crate) fn is_block_path(path: &str) -> bool {
+    path.starts_with("runs/") && path.ends_with(".blk")
 }
 
 /// A snapshot file name in `snap/<group>/`: `(index, is_base)`.
@@ -209,12 +216,8 @@ pub(crate) struct ReadDone<P, C> {
 struct ReadJob<P, C> {
     purpose: P,
     cont: C,
-    /// The reads as the state named them.
+    /// The paths as the state named them (also the handle cache keys).
     reads: Vec<FileRead>,
-    /// Per read, its file's path, built only for a read the index cache
-    /// did not answer (empty for one it did): the handle cache, the writer
-    /// and the opens go by path.
-    paths: Vec<String>,
     data: Vec<Vec<u8>>,
     left: usize,
     error: Option<ReadFail>,
@@ -356,16 +359,11 @@ impl<P, C> Reads<P, C> {
         // Index reads the index cache keeps are answered from it;
         // only the others go to the disk and count in the slots.
         let mut data = vec![Vec::new(); reads.len()];
-        let mut paths = Vec::with_capacity(reads.len());
         let mut units = reads.len();
         for (r, d) in reads.iter().zip(data.iter_mut()) {
-            match r.keep.then(|| disk.index.get(&r.file, r.offset, r.len)).flatten() {
-                Some(kept) => {
-                    *d = kept;
-                    units -= 1;
-                    paths.push(String::new());
-                }
-                None => paths.push(r.file.path()),
+            if let Some(kept) = r.keep.then(|| disk.index.get(&r.path, r.offset, r.len)).flatten() {
+                *d = kept;
+                units -= 1;
             }
         }
         if units == 0 {
@@ -383,11 +381,11 @@ impl<P, C> Reads<P, C> {
                 return Some(ReadDone { purpose, cont, result: Err(ReadFail::Busy) });
             }
         }
-        let from_disk = |(r, d): (&FileRead, &Vec<u8>)| d.is_empty() && matches!(r.file, FileRef::Block(_));
+        let from_disk = |(r, d): (&FileRead, &Vec<u8>)| d.is_empty() && is_block_path(&r.path);
         disk.slots.note_reads(units, reads.iter().zip(&data).filter(|x| from_disk(*x)).count());
         let job = sink.next_id();
         let queued_at = (!started && !later).then_some(sink.now);
-        let j = ReadJob { purpose, cont, reads, paths, data, left: units, error: None, started, units, queued_at, fd_retries: 0 };
+        let j = ReadJob { purpose, cont, reads, data, left: units, error: None, started, units, queued_at, fd_retries: 0 };
         self.jobs.insert(job, j);
         if started {
             self.begin(job, writer, disk, sink);
@@ -427,7 +425,7 @@ impl<P, C> Reads<P, C> {
             if self.jobs.get(&job).is_some_and(|j| !j.data[idx].is_empty()) {
                 continue;
             }
-            let Some(path) = self.jobs.get(&job).map(|j| &j.paths[idx]) else { return };
+            let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { return };
             if !self.feed && writer.writing(path) {
                 self.parked.entry(path.clone()).or_default().push((job, idx));
             } else {
@@ -460,7 +458,7 @@ impl<P, C> Reads<P, C> {
     /// else after the one open of that path in flight (sent now if there is
     /// none). The path is copied only for a new open.
     fn open(&mut self, job: u64, idx: usize, disk: &mut DiskReads, sink: &mut IoSink) {
-        let Some(path) = self.jobs.get(&job).map(|j| &j.paths[idx]) else { return };
+        let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { return };
         if let Some(file) = disk.fds.get(path) {
             self.read(job, idx, file, false, sink);
             return;
@@ -481,7 +479,7 @@ impl<P, C> Reads<P, C> {
     /// under that path (the same closed file), so later reads of it need
     /// neither a fetch nor an open.
     fn open_fetched(&mut self, job: u64, idx: usize, at: String, disk: &mut DiskReads, sink: &mut IoSink) {
-        let Some(path) = self.jobs.get(&job).map(|j| j.paths[idx].clone()) else { return };
+        let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) else { return };
         disk.fds.begin_open(&path);
         let token = sink.token(tag::QUERY, self.group);
         self.steps.insert(token.seq, Step::OpenFetched { job, idx, at: at.clone() });
@@ -527,7 +525,7 @@ impl<P, C> Reads<P, C> {
                 }
             }
             Some(Step::OpenFetched { job, idx, at }) => {
-                let Some(path) = self.jobs.get(&job).map(|j| j.paths[idx].clone()) else {
+                let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) else {
                     // Its job is gone (cannot happen: a job ends only after
                     // every read): never leak the file.
                     if let Ok((file, _)) = result {
@@ -580,7 +578,7 @@ impl<P, C> Reads<P, C> {
     /// by the reads in flight.
     pub fn retry_opens(&mut self, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) {
         for Retry { job, idx, at } in std::mem::take(&mut self.retry) {
-            let Some(path) = self.jobs.get(&job).map(|j| &j.paths[idx]) else { continue };
+            let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { continue };
             match at {
                 Some(at) => self.open_fetched(job, idx, at, disk, sink),
                 None if !self.feed && writer.writing(path) => self.parked.entry(path.clone()).or_default().push((job, idx)),
@@ -592,15 +590,14 @@ impl<P, C> Reads<P, C> {
     /// The local file is missing (or a short warm segment): ask the helper
     /// for it from S3.
     fn fetch_instead(&mut self, job: u64, idx: usize, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
-        let j = self.jobs.get(&job)?;
-        let (file, path) = (j.reads[idx].file, &j.paths[idx]);
-        let request = if let FileRef::Segment { group, seg: index } = file {
+        let path = &self.jobs.get(&job)?.reads[idx].path;
+        let request = if let Some((group, index)) = warm_location(path) {
             // Cold: the warm window passed and the file was removed locally
             //, or it belongs to the source group of an imported
             // key. The helper fetches it from S3 under the group named in the
             // path, not necessarily ours.
             Some(sink.fetch_for(self.group, group, Uploaded::Warm { index }))
-        } else if let FileRef::Block(id) = file {
+        } else if let Some(id) = plinth_core::cold::FileId::parse(path) {
             // A block file (gone locally: a keeper that has not mirrored it
             // yet, or a copy GC removed after a read started): its path is
             // its S3 key, and its name carries the length and crc the helper
@@ -634,10 +631,10 @@ impl<P, C> Reads<P, C> {
             Ok(bytes)
                 if !fetched
                     && (bytes.len() as u64) < u64::from(self.jobs.get(&job)?.reads[idx].len)
-                    && matches!(self.jobs.get(&job)?.reads[idx].file, FileRef::Segment { .. })
+                    && warm_location(&self.jobs.get(&job)?.reads[idx].path).is_some()
                     && !(self.feed && ends_at_trailer(self.jobs.get(&job)?.reads[idx].offset, &bytes)) =>
             {
-                if let Some(path) = self.jobs.get(&job).map(|j| j.paths[idx].clone()) {
+                if let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) {
                     disk.invalidate(&path, &mut sink.out);
                 }
                 plinth_core::buf::recycle(bytes);
@@ -647,7 +644,7 @@ impl<P, C> Reads<P, C> {
                 let j = self.jobs.get_mut(&job)?;
                 let r = &j.reads[idx];
                 if r.keep {
-                    disk.index.put(r.file, r.offset, r.len, &bytes);
+                    disk.index.put(&r.path, r.offset, r.len, &bytes);
                 }
                 j.data[idx] = bytes;
                 j.left -= 1;
@@ -713,7 +710,7 @@ impl<P, C> Reads<P, C> {
                 Step::Open { path } => disk.fds.open_ended(&path),
                 Step::OpenFetched { job, idx, .. } => {
                     if let Some(j) = jobs.get(&job) {
-                        disk.fds.open_ended(&j.paths[idx]);
+                        disk.fds.open_ended(&j.reads[idx].path);
                     }
                 }
                 Step::Read { file, .. } => disk.fds.unpin(file, &mut sink.out),
@@ -1814,6 +1811,8 @@ mod tests {
         assert_eq!(warm_location("warm/x/00000000000000000007.seg"), None);
         assert_eq!(warm_location("warm/1/7.seg"), None);
         assert_eq!(warm_location("snap/1/00000000000000000007.snap"), None);
+        assert!(is_block_path("runs/3/00000000000000000009-0000abcd-12.blk"));
+        assert!(!is_block_path("runs/3/u5-0000abcd-12.run") && !is_block_path("warm/3/x.blk"));
         assert_eq!(parse_snap_name("00000000000000000005.base"), Some((LogIndex(5), true)));
         assert_eq!(parse_snap_name("00000000000000000005.snap.tmp"), None);
         assert_eq!(merged_base_of("snap/3/00000000000000000042.base"), Some((GroupId(3), LogIndex(42))));
@@ -1847,8 +1846,8 @@ mod tests {
         assert_eq!(restore_chain(GroupId(1), &[]), (vec![], LogIndex(0)));
     }
 
-    fn read(path: &'static str) -> FileRead {
-        FileRead { file: FileRef::of_path(path).unwrap_or(FileRef::Named(path)), offset: 4, len: 8, keep: false }
+    fn read(path: &str) -> FileRead {
+        FileRead { path: path.into(), offset: 4, len: 8, keep: false }
     }
 
     fn reads() -> (Reads<u8, ()>, DiskReads) {
@@ -1869,7 +1868,7 @@ mod tests {
         let (mut r, mut d) = reads();
         d.index = crate::cache::IndexCache::new(1 << 20);
         let mut s = sink();
-        let kept = |path: &'static str| FileRead { len: 3, keep: true, ..read(path) };
+        let kept = |path: &str| FileRead { len: 3, keep: true, ..read(path) };
         assert!(r.start(vec![kept("a"), read("b")], (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
         let opens = opens(&s);
         s.out.clear();
@@ -2118,9 +2117,8 @@ mod tests {
         let (mut r, mut d) = reads();
         let mut s = sink();
         let purposes = [9, 3, 7, 1, 8, 2, 6, 4, 5, 0];
-        let names = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"];
-        for (p, name) in purposes.iter().zip(names) {
-            r.start(vec![read(name)], (), *p, Round::First, &idle(), &mut d, &mut s);
+        for (i, p) in purposes.iter().enumerate() {
+            r.start(vec![read(&format!("f{}", i))], (), *p, Round::First, &idle(), &mut d, &mut s);
         }
         assert_eq!(r.cancel_all(&mut d, &mut s), purposes.to_vec());
     }

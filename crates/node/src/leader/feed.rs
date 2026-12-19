@@ -40,7 +40,8 @@ use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, QuietSpans,
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
 use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_state::feed::{FeedCheck, FeedSource, FeedTail, Hole};
-use plinth_state::{FileRead, FileRef};
+use plinth_state::warm::segment_path;
+use plinth_state::FileRead;
 
 /// Most feed read jobs and lookups in flight per group: more is refused
 /// ("retry later", `Refusal::ReadFeed`).
@@ -109,16 +110,16 @@ struct FeedJob {
 /// read takes them all and holds one read slot, not one per attachment.
 const COVER_SPAN_MAX: u64 = 4 * FEED_RECORD_MAX as u64;
 
-/// The reads for the attachments a window of segment `file` left as
+/// The reads for the attachments a window of segment `path` left as
 /// `holes`: one covering them all if they span at most `COVER_SPAN_MAX`
 /// bytes (and its offset), else one each.
-fn hole_reads(file: FileRef, holes: &[Hole]) -> (Vec<FileRead>, Option<u64>) {
+fn hole_reads(path: &str, holes: &[Hole]) -> (Vec<FileRead>, Option<u64>) {
     let lo = holes.iter().map(|h| h.offset).min().unwrap_or(0);
     let hi = holes.iter().map(|h| h.offset + u64::from(h.len)).max().unwrap_or(0);
     if hi - lo <= COVER_SPAN_MAX {
-        return (vec![FileRead { file, offset: lo, len: (hi - lo) as u32, keep: false }], Some(lo));
+        return (vec![FileRead { path: path.to_string(), offset: lo, len: (hi - lo) as u32, keep: false }], Some(lo));
     }
-    (holes.iter().map(|h| FileRead { file, offset: h.offset, len: h.len, keep: false }).collect(), None)
+    (holes.iter().map(|h| FileRead { path: path.to_string(), offset: h.offset, len: h.len, keep: false }).collect(), None)
 }
 
 /// What a lookup asks the helper about the position's segment.
@@ -321,7 +322,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn feed_read(&mut self, job: FeedJob, round: Round, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
-        let read = FileRead { file: FileRef::Segment { group: job.src.owner, seg: job.pos.seg }, offset: job.at, len: job.asked, keep: false };
+        let read = FileRead { path: segment_path(job.src.owner, job.pos.seg), offset: job.at, len: job.asked, keep: false };
         self.stats.feed.reads += 1;
         let done = self.feed.reads.start(vec![read], (), job, round, &self.writer, env.disk, sink)?;
         self.feed_read_done(done, env, sink)
@@ -406,7 +407,7 @@ impl<E: NodeEngine> Leader<E> {
                 Some(PartOut::Busy)
             }
             _ if !scanned.holes.is_empty() => {
-                let (reads, cover) = hole_reads(FileRef::Segment { group: job.src.owner, seg: job.pos.seg }, &scanned.holes);
+                let (reads, cover) = hole_reads(&segment_path(job.src.owner, job.pos.seg), &scanned.holes);
                 self.stats.feed.attach_reads += reads.len() as u64;
                 self.stats.feed.attach_bytes += reads.iter().map(|r| u64::from(r.len)).sum::<u64>();
                 job.cover = cover;
@@ -639,14 +640,14 @@ mod tests {
     #[test]
     fn holes_close_together_are_read_at_once_and_far_apart_one_by_one() {
         let near = [hole(100, 10), hole(50, 5)];
-        let (reads, cover) = hole_reads(FileRef::Named("s"), &near);
+        let (reads, cover) = hole_reads("s", &near);
         assert_eq!(cover, Some(50));
         assert_eq!(reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>(), vec![(50, 60)]);
         let far = [hole(0, 10), hole(COVER_SPAN_MAX, 5)];
-        let (reads, cover) = hole_reads(FileRef::Named("s"), &far);
+        let (reads, cover) = hole_reads("s", &far);
         assert_eq!(cover, None);
         assert_eq!(reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>(), vec![(0, 10), (COVER_SPAN_MAX, 5)]);
         // Exactly the widest span: still one read.
-        assert_eq!(hole_reads(FileRef::Named("s"), &[hole(0, 10), hole(COVER_SPAN_MAX - 5, 5)]).1, Some(0));
+        assert_eq!(hole_reads("s", &[hole(0, 10), hole(COVER_SPAN_MAX - 5, 5)]).1, Some(0));
     }
 }

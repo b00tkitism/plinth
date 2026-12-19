@@ -1687,7 +1687,7 @@ mod tests {
         type Item = KvItem;
         fn next(&self, _: StreamKey, from: StreamSeq, max: usize) -> OutboxNext<KvItem> {
             if from.0 <= self.disk {
-                return OutboxNext::Read(FileRead { file: plinth_state::FileRef::Segment { group: GroupId(1), seg: plinth_core::LogIndex(3) }, offset: 10, len: 20, keep: false });
+                return OutboxNext::Read(FileRead { path: "warm/1/00000000000000000003.seg".into(), offset: 10, len: 20, keep: false });
             }
             OutboxNext::Entries((from.0..=self.last).take(max).map(credit).collect())
         }

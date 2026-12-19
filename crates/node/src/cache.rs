@@ -2,7 +2,6 @@
 //! between the engine's read cache (`LeaderEngine::cache_new`) and it.
 
 use plinth_core::FastMap;
-use plinth_state::FileRef;
 use std::collections::VecDeque;
 
 /// Stale LRU records allowed beyond one per item before `lru` is compacted.
@@ -40,10 +39,11 @@ pub(crate) struct IndexCache {
     budget: usize,
     cap: usize,
     bytes: usize,
-    /// Kept reads by file, then (offset, length).
-    files: FastMap<FileRef, FastMap<(u64, u32), Kept>>,
+    /// Kept reads by path, then (offset, length): a lookup by `&str` needs
+    /// no key copy.
+    files: FastMap<String, FastMap<(u64, u32), Kept>>,
     /// Where each item is, for eviction.
-    by_id: FastMap<u64, (FileRef, u64, u32)>,
+    by_id: FastMap<u64, (String, u64, u32)>,
     /// `(stamp, item)`, oldest first; a record is live while its item has
     /// that stamp (as the read cache's).
     lru: VecDeque<(u64, u64)>,
@@ -93,11 +93,11 @@ impl IndexCache {
         self.shrink_to(self.cap);
     }
 
-    /// A copy of the kept bytes of `(file, offset, len)`, if kept.
-    pub fn get(&mut self, file: &FileRef, offset: u64, len: u32) -> Option<Vec<u8>> {
+    /// A copy of the kept bytes of `(path, offset, len)`, if kept.
+    pub fn get(&mut self, path: &str, offset: u64, len: u32) -> Option<Vec<u8>> {
         self.stamp += 1;
         let stamp = self.stamp;
-        let k = self.files.get_mut(file)?.get_mut(&(offset, len))?;
+        let k = self.files.get_mut(path)?.get_mut(&(offset, len))?;
         k.used = stamp;
         let id = k.id;
         let mut out = plinth_core::buf::take(k.data.len());
@@ -108,42 +108,42 @@ impl IndexCache {
         Some(out)
     }
 
-    /// Keep a copy of `data`, just read from `(file, offset, len)`. Data of
+    /// Keep a copy of `data`, just read from `(path, offset, len)`. Data of
     /// another length (a short read) or larger than a sixteenth of the cap
     /// is not kept.
-    pub fn put(&mut self, file: FileRef, offset: u64, len: u32, data: &[u8]) {
+    pub fn put(&mut self, path: &str, offset: u64, len: u32, data: &[u8]) {
         self.misses += 1;
         let size = data.len().saturating_add(INDEX_ITEM_BYTES);
         if data.len() != len as usize || data.is_empty() || size > self.cap / ENTRY_SHARE {
             return;
         }
-        if self.files.get(&file).is_some_and(|f| f.contains_key(&(offset, len))) {
+        if self.files.get(path).is_some_and(|f| f.contains_key(&(offset, len))) {
             return;
         }
         self.stamp += 1;
         self.next_id += 1;
         let (stamp, id) = (self.stamp, self.next_id);
         let kept = Kept { id, data: data.to_vec(), used: stamp };
-        match self.files.get_mut(&file) {
+        match self.files.get_mut(path) {
             Some(f) => {
                 f.insert((offset, len), kept);
             }
             None => {
                 let mut f = FastMap::default();
                 f.insert((offset, len), kept);
-                self.files.insert(file, f);
+                self.files.insert(path.to_string(), f);
             }
         }
-        self.by_id.insert(id, (file, offset, len));
+        self.by_id.insert(id, (path.to_string(), offset, len));
         self.lru.push_back((stamp, id));
         self.bytes += size;
         self.compact_lru();
         self.shrink_to(self.cap);
     }
 
-    /// Drop every kept read of `file` (it changed).
-    pub fn forget(&mut self, file: &FileRef) {
-        let Some(f) = self.files.remove(file) else { return };
+    /// Drop every kept read of `path` (its file changed).
+    pub fn forget(&mut self, path: &str) {
+        let Some(f) = self.files.remove(path) else { return };
         for k in f.into_values() {
             self.by_id.remove(&k.id);
             self.bytes = self.bytes.saturating_sub(k.data.len().saturating_add(INDEX_ITEM_BYTES));
@@ -174,21 +174,21 @@ impl IndexCache {
             if !live(&self.by_id, &self.files, stamp, id) {
                 continue;
             }
-            let Some((file, offset, len)) = self.by_id.remove(&id) else { continue };
-            let Some(f) = self.files.get_mut(&file) else { continue };
+            let Some((path, offset, len)) = self.by_id.remove(&id) else { continue };
+            let Some(f) = self.files.get_mut(path.as_str()) else { continue };
             if let Some(k) = f.remove(&(offset, len)) {
                 self.bytes = self.bytes.saturating_sub(k.data.len().saturating_add(INDEX_ITEM_BYTES));
             }
             if f.is_empty() {
-                self.files.remove(&file);
+                self.files.remove(path.as_str());
             }
         }
     }
 }
 
 /// True if `(stamp, id)` is the live LRU record of an `IndexCache` item.
-fn live(by_id: &FastMap<u64, (FileRef, u64, u32)>, files: &FastMap<FileRef, FastMap<(u64, u32), Kept>>, stamp: u64, id: u64) -> bool {
-    by_id.get(&id).and_then(|(f, o, l)| files.get(f)?.get(&(*o, *l))).is_some_and(|k| k.used == stamp)
+fn live(by_id: &FastMap<u64, (String, u64, u32)>, files: &FastMap<String, FastMap<(u64, u32), Kept>>, stamp: u64, id: u64) -> bool {
+    by_id.get(&id).and_then(|(p, o, l)| files.get(p.as_str())?.get(&(*o, *l))).is_some_and(|k| k.used == stamp)
 }
 
 /// How a memory cap `total` for both caches splits: (read cache, index
@@ -213,22 +213,22 @@ mod tests {
     #[test]
     fn the_index_cache_keeps_full_reads_within_its_cap() {
         let mut c = IndexCache::new(16 * (INDEX_ITEM_BYTES + 100));
-        assert_eq!(c.get(&FileRef::Named("a"), 0, 100), None);
-        c.put(FileRef::Named("a"), 0, 100, &[1; 100]);
-        assert_eq!(c.get(&FileRef::Named("a"), 0, 100), Some(vec![1; 100]));
-        assert_eq!(c.get(&FileRef::Named("a"), 0, 99), None, "another location");
+        assert_eq!(c.get("a", 0, 100), None);
+        c.put("a", 0, 100, &[1; 100]);
+        assert_eq!(c.get("a", 0, 100), Some(vec![1; 100]));
+        assert_eq!(c.get("a", 0, 99), None, "another location");
         // A short read, an empty one, or one over a sixteenth of the cap is
         // not kept.
-        c.put(FileRef::Named("b"), 0, 100, &[2; 99]);
-        c.put(FileRef::Named("b"), 0, 0, &[]);
-        c.put(FileRef::Named("c"), 0, 200, &[3; 200]);
+        c.put("b", 0, 100, &[2; 99]);
+        c.put("b", 0, 0, &[]);
+        c.put("c", 0, 200, &[3; 200]);
         assert_eq!(c.len(), 1);
         // Least recently used out within the cap.
-        c.put(FileRef::Named("a"), 100, 100, &[4; 100]);
-        assert!(c.get(&FileRef::Named("a"), 0, 100).is_some());
+        c.put("a", 100, 100, &[4; 100]);
+        assert!(c.get("a", 0, 100).is_some());
         c.cap_to(INDEX_ITEM_BYTES + 100);
         assert_eq!(c.len(), 1);
-        assert!(c.get(&FileRef::Named("a"), 0, 100).is_some() && c.get(&FileRef::Named("a"), 100, 100).is_none());
+        assert!(c.get("a", 0, 100).is_some() && c.get("a", 100, 100).is_none());
         // Never past the budget; all gone at 0.
         c.cap_to(usize::MAX);
         assert_eq!(c.cap(), 16 * (INDEX_ITEM_BYTES + 100));
@@ -237,17 +237,17 @@ mod tests {
         assert!(c.files.is_empty());
         // A changed file: all its reads forgotten, others kept.
         c.cap_to(usize::MAX);
-        c.put(FileRef::Named("a"), 0, 100, &[1; 100]);
-        c.put(FileRef::Named("a"), 100, 100, &[4; 100]);
-        c.put(FileRef::Named("b"), 0, 100, &[5; 100]);
-        c.forget(&FileRef::Named("a"));
-        c.forget(&FileRef::Named("zz"));
+        c.put("a", 0, 100, &[1; 100]);
+        c.put("a", 100, 100, &[4; 100]);
+        c.put("b", 0, 100, &[5; 100]);
+        c.forget("a");
+        c.forget("zz");
         assert_eq!((c.len(), c.bytes()), (1, INDEX_ITEM_BYTES + 100));
-        assert!(c.get(&FileRef::Named("a"), 0, 100).is_none() && c.get(&FileRef::Named("b"), 0, 100).is_some());
+        assert!(c.get("a", 0, 100).is_none() && c.get("b", 0, 100).is_some());
         c.cap_to(0);
         // Off (budget 0): nothing kept.
         let mut off = IndexCache::default();
-        off.put(FileRef::Named("a"), 0, 1, &[1]);
+        off.put("a", 0, 1, &[1]);
         assert_eq!(off.len(), 0);
         assert_eq!(split_cap(100), (80, 20));
     }
@@ -261,9 +261,9 @@ mod tests {
     #[test]
     fn the_index_cache_lru_stays_bounded() {
         let mut c = IndexCache::new(1 << 20);
-        c.put(FileRef::Named("a"), 0, 1, &[1]);
+        c.put("a", 0, 1, &[1]);
         for _ in 0..1_000 {
-            assert!(c.get(&FileRef::Named("a"), 0, 1).is_some());
+            assert!(c.get("a", 0, 1).is_some());
         }
         assert!(c.lru.len() <= 2 + LRU_SLACK);
     }

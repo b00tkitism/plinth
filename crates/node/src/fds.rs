@@ -665,9 +665,7 @@ impl DiskReads {
     /// handle (`FdCache::invalidate`) and its kept index reads.
     pub fn invalidate(&mut self, path: &str, out: &mut Vec<Output>) {
         self.fds.invalidate(path, out);
-        if let Some(file) = plinth_state::FileRef::of_path(path) {
-            self.index.forget(&file);
-        }
+        self.index.forget(path);
     }
 }
 
@@ -696,14 +694,12 @@ mod tests {
         // not be served from the index cache either.
         let mut d = DiskReads { index: crate::cache::IndexCache::new(1 << 20), ..DiskReads::new() };
         let mut out = Vec::new();
-        let (a, b) = ("warm/1/00000000000000000001.seg", "warm/1/00000000000000000002.seg");
-        let (fa, fb) = (plinth_state::FileRef::of_path(a).unwrap(), plinth_state::FileRef::of_path(b).unwrap());
-        cached(&mut d.fds, a, 1, &mut out);
-        d.index.put(fa, 0, 2, b"ab");
-        d.index.put(fb, 0, 2, b"cd");
-        d.invalidate(a, &mut out);
-        assert_eq!(d.fds.get(a), None);
-        assert!(d.index.get(&fa, 0, 2).is_none() && d.index.get(&fb, 0, 2).is_some());
+        cached(&mut d.fds, "a", 1, &mut out);
+        d.index.put("a", 0, 2, b"ab");
+        d.index.put("b", 0, 2, b"cd");
+        d.invalidate("a", &mut out);
+        assert_eq!(d.fds.get("a"), None);
+        assert!(d.index.get("a", 0, 2).is_none() && d.index.get("b", 0, 2).is_some());
     }
 
     /// Open `path` as `file` and end its read at once.
