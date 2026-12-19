@@ -11,8 +11,11 @@
 /// Spare-time work runs only while the loop worked less than this share
 /// (percent) of the last whole second, spare-time slices not counted.
 /// The loop works about 65 % of the time at peak on the test box and about
-/// 40-47 % at half its peak rate.
-pub const SPARE_BUSY_MAX_PCT: u64 = 50;
+/// 40-47 % at half its peak rate. Measured there (2026-12-19): at 50, spare
+/// work at half rate still added about a fifth to the write p99; at 40,
+/// writes stayed within about 2 % of no spare work at peak and its p99
+/// close at half rate.
+pub const SPARE_BUSY_MAX_PCT: u64 = 40;
 
 /// The length of one measured window.
 const WINDOW_NS: u64 = 1_000_000_000;
