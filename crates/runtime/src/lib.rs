@@ -11,6 +11,7 @@
 // Only `uring`, `syncfs` and `lock` may use unsafe code (they allow it locally).
 #![deny(unsafe_code)]
 
+mod busy;
 mod lock;
 mod slab;
 mod stats;
