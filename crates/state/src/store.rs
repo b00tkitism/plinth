@@ -134,8 +134,24 @@ pub trait Unit: Sized {
 }
 
 /// Every unit, by its key alone: the vshard follows from it (`bkey`), so
-/// an entry holds no more than the unit and its key.
-type UnitMap<U> = FastMap<Key, U>;
+/// an entry holds no more than the unit, its key and its dirty stamp.
+type UnitMap<U> = FastMap<Key, Held<U>>;
+
+/// A unit in the map, with the dirty generation (`SnapMarks::gen`) it was
+/// last marked in: a unit whose stamp is the current generation is in the
+/// dirty set already, so a change marks it without a probe of the set.
+/// A stale stamp only costs one more insert; it never hides a change.
+struct Held<U> {
+    unit: U,
+    marked: u32,
+}
+
+impl<U> Held<U> {
+    /// A unit not marked in any generation (`SnapMarks::gen` is never 0).
+    fn new(unit: U) -> Self {
+        Self { unit, marked: 0 }
+    }
+}
 
 /// A set of unit keys grouped by vshard: O(1) insert, remove and lookup,
 /// and one vshard's keys without a walk over the others (a snapshot sorts
@@ -199,7 +215,6 @@ impl VShardKeys {
 
 /// What every unit change updates for snapshots (module docs). Apart from
 /// the map, so a [`UnitSlot`] holds a unit and these at once.
-#[derive(Default)]
 struct SnapMarks {
     /// Changed since the last `snapshot_start`.
     dirty: VShardKeys,
@@ -212,11 +227,21 @@ struct SnapMarks {
     /// No snapshot is ever taken of this state (a follower's): changes
     /// are not marked, so the marks never grow to every unit.
     unmarked: bool,
+    /// The dirty generation: bumped whenever `dirty` is emptied
+    /// (`snapshot_start`, `clear_dirty`), never 0 (`Held::marked`).
+    gen: u32,
+}
+
+impl Default for SnapMarks {
+    fn default() -> Self {
+        Self { dirty: VShardKeys::default(), snap_pending: VShardKeys::default(), snap_cow: FastMap::default(), cow_bytes: 0, unmarked: false, gen: 1 }
+    }
 }
 
 impl SnapMarks {
-    /// Unit `k`, now `u` (`None`: missing), is about to change.
-    fn before_change<U: Unit>(&mut self, k: BKey, u: Option<&U>) {
+    /// Unit `k`, now `u` (`None`: missing), is about to change. `marked`:
+    /// its dirty stamp, if it is in the map.
+    fn before_change<U: Unit>(&mut self, k: BKey, u: Option<&U>, marked: Option<&mut u32>) {
         if self.unmarked {
             return;
         }
@@ -227,7 +252,18 @@ impl SnapMarks {
                 v.insert(payload);
             }
         }
+        if let Some(m) = marked {
+            if *m == self.gen {
+                return;
+            }
+            *m = self.gen;
+        }
         self.dirty.insert(k);
+    }
+
+    /// `dirty` was emptied: every stamp is stale from here on.
+    fn next_gen(&mut self) {
+        self.gen = self.gen.checked_add(1).unwrap_or(1);
     }
 }
 
@@ -235,7 +271,7 @@ impl SnapMarks {
 /// lookup (`Units::slot`). Nothing is marked or created until `edit`.
 pub struct UnitSlot<'a, U: Unit> {
     k: BKey,
-    entry: Entry<'a, Key, U>,
+    entry: Entry<'a, Key, Held<U>>,
     marks: &'a mut U::Marks,
     snap: &'a mut SnapMarks,
     cache: &'a mut Cache,
@@ -245,7 +281,7 @@ impl<'a, U: Unit> UnitSlot<'a, U> {
     /// The unit, if it exists.
     pub fn get(&self) -> Option<&U> {
         match &self.entry {
-            Entry::Occupied(o) => Some(o.get()),
+            Entry::Occupied(o) => Some(&o.get().unit),
             Entry::Vacant(_) => None,
         }
     }
@@ -257,17 +293,17 @@ impl<'a, U: Unit> UnitSlot<'a, U> {
         // so its header (and anything `f` adds) enters the totals.
         let (u, before) = match entry {
             Entry::Occupied(o) => {
-                let u = o.into_mut();
-                snap.before_change(k, Some(&*u));
-                let before = U::facts(marks, u, None);
-                (u, Some(before))
+                let h = o.into_mut();
+                snap.before_change(k, Some(&h.unit), Some(&mut h.marked));
+                let before = U::facts(marks, &h.unit, None);
+                (&mut h.unit, Some(before))
             }
             Entry::Vacant(v) => {
                 if U::EVICT != Evict::Off {
                     guard(cache, k);
                 }
-                snap.before_change::<U>(k, None);
-                (v.insert(U::created()), None)
+                snap.before_change::<U>(k, None, None);
+                (&mut v.insert(Held { unit: U::created(), marked: snap.gen }).unit, None)
             }
         };
         let r = f(u);
@@ -371,7 +407,7 @@ impl<U: Unit> Units<U> {
 
     /// A unit.
     pub fn get(&self, k: &BKey) -> Option<&U> {
-        let u = self.map.get(&k.1);
+        let u = self.map.get(&k.1).map(|h| &h.unit);
         let left = |c: &Cache| matches!(c.out.get(&k.1), Some(Out::In(_))) || (c.strict && c.left_in_base.contains(&k.1));
         if U::EVICT != Evict::Off && u.is_none() && left(&self.cache) {
             self.cache.violations.set(self.cache.violations.get() + 1);
@@ -395,7 +431,7 @@ impl<U: Unit> Units<U> {
     /// Every unit, in no particular order (sort anything whose order is
     /// written or replicated).
     pub fn iter(&self) -> impl Iterator<Item = (BKey, &U)> {
-        self.map.iter().map(|(b, s)| (bkey(*b), s))
+        self.map.iter().map(|(b, h)| (bkey(*b), &h.unit))
     }
 
     /// Estimated RAM of the shell's sets (dirty marks, the running
@@ -419,17 +455,17 @@ impl<U: Unit> Units<U> {
         let after = U::facts(&self.marks, &u, None);
         let (new, old) = match self.map.entry(k.1) {
             Entry::Occupied(o) => {
-                self.snap.before_change(k, Some(o.get()));
-                let new = o.into_mut();
-                let old = std::mem::replace(new, u);
-                (&*new, Some(old))
+                let h = o.into_mut();
+                self.snap.before_change(k, Some(&h.unit), Some(&mut h.marked));
+                let old = std::mem::replace(&mut h.unit, u);
+                (&h.unit, Some(old))
             }
             Entry::Vacant(v) => {
                 if U::EVICT != Evict::Off {
                     guard(&mut self.cache, k);
                 }
-                self.snap.before_change::<U>(k, None);
-                (&*v.insert(u), None)
+                self.snap.before_change::<U>(k, None, None);
+                (&v.insert(Held { unit: u, marked: self.snap.gen }).unit, None)
             }
         };
         if U::EVICT != Evict::Off {
@@ -481,8 +517,8 @@ impl<U: Unit> Units<U> {
             self.cache.gone_from_ram(k.1);
             self.cache.left_in_base.remove(&k.1);
         }
-        let old = self.map.remove(&k.1)?;
-        self.snap.before_change(k, Some(&old));
+        let old = self.map.remove(&k.1)?.unit;
+        self.snap.before_change(k, Some(&old), None);
         U::removed(&mut self.marks, k.1, &old);
         let cold = &mut self.cold;
         old.cold_refs(self.home, |f, n| {
@@ -508,6 +544,7 @@ impl<U: Unit> Units<U> {
         m.cow_bytes = 0;
         self.snap_taken.clear();
         m.snap_pending = std::mem::take(&mut m.dirty);
+        m.next_gen();
         self.snap_vshards = m.snap_pending.vshards_desc();
         self.snap_batch.clear();
         m.snap_pending.len()
@@ -565,7 +602,7 @@ impl<U: Unit> Units<U> {
                 m.cow_bytes = m.cow_bytes.saturating_sub(saved.len());
                 saved
             }
-            None => key_record(k, self.map.get(&k.1)),
+            None => key_record(k, self.map.get(&k.1).map(|h| &h.unit)),
         };
         if U::EVICT != Evict::Off {
             self.taken_into_file(k);
@@ -701,7 +738,7 @@ impl<U: Unit> Units<U> {
         if let Some(r) = self.cache.res.get_mut(&k.1) {
             r.file = slot;
         }
-        let active = self.map.get(&k.1).is_some_and(|u| u.status() == UnitStatus::Active);
+        let active = self.map.get(&k.1).is_some_and(|h| h.unit.status() == UnitStatus::Active);
         if active && self.cache.budget > 0 && self.cache.bytes > self.cache.budget {
             self.evict_one(k, slot);
         }
@@ -833,7 +870,7 @@ impl<U: Unit> Units<U> {
         }
         let m = &self.snap;
         let pending = m.snap_pending.iter().filter(|k| !m.dirty.contains(k));
-        let changed = m.dirty.iter().chain(pending).filter_map(|k| self.map.get(&k.1)).map(|u| u.ram()).fold(0usize, usize::saturating_add);
+        let changed = m.dirty.iter().chain(pending).filter_map(|k| self.map.get(&k.1)).map(|h| h.unit.ram()).fold(0usize, usize::saturating_add);
         changed.saturating_add(bytes) <= self.cache.budget
     }
 
@@ -871,7 +908,7 @@ impl<U: Unit> Units<U> {
     /// this needs no read.
     pub fn status_of(&self, k: BKey) -> Option<UnitStatus> {
         match self.map.get(&k.1) {
-            Some(u) => Some(u.status()),
+            Some(h) => Some(h.unit.status()),
             None => self.out_of_ram(k).then_some(UnitStatus::Active),
         }
     }
@@ -955,7 +992,7 @@ impl<U: Unit> Units<U> {
         self.cache.resident(k.1, u.ram(), Some(slot));
         self.cache.out.remove(&k.1);
         self.cache.loads += 1;
-        self.map.insert(k.1, u);
+        self.map.insert(k.1, Held::new(u));
     }
 
     /// Before a move of vshard `v` (every unit of it must be in RAM):
@@ -1025,7 +1062,7 @@ impl<U: Unit> Units<U> {
             let (snap, map) = (&self.snap, &self.map);
             let clean = |k: Key| {
                 let b = bkey(k);
-                !snap.dirty.contains(&b) && !snap.snap_pending.contains(&b) && !keep(b) && map.get(&k).is_some_and(|u| !u.has_pending() && u.status() == UnitStatus::Active)
+                !snap.dirty.contains(&b) && !snap.snap_pending.contains(&b) && !keep(b) && map.get(&k).is_some_and(|h| !h.unit.has_pending() && h.unit.status() == UnitStatus::Active)
             };
             let Some((k, file)) = self.cache.victim(&mut steps, clean) else { return };
             self.evict_one(bkey(k), file);
@@ -1077,7 +1114,7 @@ impl<U: Unit> Units<U> {
         let keys: Vec<(Key, u32)> = self.cache.res.iter().map(|(k, r)| (*k, r.file)).collect();
         for (k, file) in keys {
             let b = bkey(k);
-            let idle = !keep(b) && !self.cache.pins.contains_key(&k) && self.map.get(&k).is_some_and(|u| !u.has_pending() && u.status() == UnitStatus::Active);
+            let idle = !keep(b) && !self.cache.pins.contains_key(&k) && self.map.get(&k).is_some_and(|h| !h.unit.has_pending() && h.unit.status() == UnitStatus::Active);
             if file != NO_FILE && idle && self.cache.durable(file) && !self.snap.dirty.contains(&b) && !self.snap.snap_pending.contains(&b) {
                 self.evict_one(b, file);
             }
@@ -1093,7 +1130,7 @@ impl<U: Unit> Units<U> {
 
     /// Unit `k` left RAM; its newest bytes are in `file`.
     fn drop_unit(&mut self, k: BKey, file: u32) {
-        let Some(u) = self.map.remove(&k.1) else { return };
+        let Some(Held { unit: u, .. }) = self.map.remove(&k.1) else { return };
         let cold = &mut self.cold;
         u.cold_refs(self.home, |f, _| cold.left_ram(f, k));
         let in_base = self.cache.base().is_some_and(|b| self.cache.file_of(file) == self.cache.file_of(b));
@@ -1154,6 +1191,7 @@ impl<U: Unit> Units<U> {
         self.snap_since = index;
         self.snap_last = None;
         m.dirty = VShardKeys::default();
+        m.next_gen();
         m.snap_pending = VShardKeys::default();
         self.snap_vshards.clear();
         self.snap_batch.clear();
@@ -1236,6 +1274,47 @@ mod tests {
         s.snapshot_abort();
         assert_eq!(s.snap.cow_bytes, 0);
         assert_eq!(s.snapshot_start(LogIndex(0)), 1);
+    }
+
+    #[test]
+    fn a_unit_changed_after_a_snapshot_start_is_in_the_next_delta() {
+        let mut s = tiny_units();
+        let k = bkey(Key::new(0, 1));
+        s.edit(k, add);
+        assert_eq!(s.snapshot_start(LogIndex(0)), 1);
+        while s.snapshot_take().is_some() {}
+        // Marked in the old generation: the change must mark it again, and
+        // a second change in the same generation keeps it marked once.
+        s.edit(k, add);
+        s.edit(k, add);
+        assert_eq!(s.snapshot_start(LogIndex(0)), 1);
+        let (_, b) = decode_key_record::<Tiny>(&mut Dec::new(&s.snapshot_take().unwrap()[1..])).unwrap();
+        assert_eq!(b.n, 3);
+        assert_eq!(s.snapshot_start(LogIndex(0)), 0, "nothing changed since");
+    }
+
+    #[test]
+    fn a_unit_changed_after_a_restore_is_in_the_next_delta() {
+        let mut s = tiny_units();
+        let k = bkey(Key::new(0, 1));
+        s.edit(k, add);
+        s.clear_dirty(LogIndex(5));
+        s.edit(k, add);
+        assert_eq!(s.snapshot_start(LogIndex(6)), 1);
+    }
+
+    #[test]
+    fn a_repeat_change_finds_its_stamp_and_a_reloaded_unit_has_none() {
+        let mut s = tiny_units();
+        let k = bkey(Key::new(0, 1));
+        s.edit(k, add);
+        assert_eq!(s.map.get(&k.1).map(|h| h.marked), Some(s.snap.gen));
+        s.insert(k, Tiny { n: 9, ..Tiny::default() });
+        assert_eq!(s.map.get(&k.1).map(|h| h.marked), Some(s.snap.gen), "a replace keeps the mark");
+        assert_eq!(Held::new(Tiny::default()).marked, 0, "never a generation");
+        let mut m = SnapMarks { gen: u32::MAX, ..SnapMarks::default() };
+        m.next_gen();
+        assert_eq!(m.gen, 1, "the generation skips 0 when it wraps");
     }
 
     #[test]
