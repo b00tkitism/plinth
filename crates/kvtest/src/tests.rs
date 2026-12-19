@@ -466,6 +466,7 @@ fn encodings_round_trip() {
         CoreError::RetryLater { ms: 5 },
         CoreError::NotFound,
         CoreError::Invalid("x".into()),
+        CoreError::NoCopy { leader: plinth_core::NodeId(1), copy: plinth_core::NodeId(2) },
     ] {
         round(KvReply::Err(e));
     }

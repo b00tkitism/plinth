@@ -173,6 +173,17 @@ pub enum CoreError {
         /// Likely leader.
         hint: Option<NodeId>,
     },
+    // CONTRACT: added (spare copies, plinth 1.5).
+    /// A read sent to a follower that keeps no copy of the group's state:
+    /// its followers apply with spare time, and only `copy` (one voter,
+    /// `config::spare_holder`) keeps one. Send the group's reads to
+    /// `leader` and `copy`.
+    NoCopy {
+        /// The group's leader.
+        leader: NodeId,
+        /// The voter that keeps the copy.
+        copy: NodeId,
+    },
     /// The member is loading state.
     NotReady,
     /// The unit is not served by this group; refresh the map (at least `epoch`).

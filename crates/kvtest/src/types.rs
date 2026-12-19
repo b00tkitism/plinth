@@ -392,6 +392,11 @@ fn put_error(out: &mut Vec<u8>, e: &CoreError) {
             put_tag(out, 6);
             plinth_wire::put_bytes(out, why.as_bytes());
         }
+        CoreError::NoCopy { leader, copy } => {
+            put_tag(out, 7);
+            leader.encode(out);
+            copy.encode(out);
+        }
     }
 }
 
@@ -404,6 +409,7 @@ fn get_error(r: &mut Reader<'_>) -> Result<CoreError, DecodeError> {
         4 => CoreError::RetryLater { ms: r.u32()? },
         5 => CoreError::NotFound,
         6 => CoreError::Invalid(r.string("CoreError.why", 1 << 10)?),
+        7 => CoreError::NoCopy { leader: NodeId::decode(r)?, copy: NodeId::decode(r)? },
         _ => return Err(DecodeError::Invalid("CoreError tag")),
     })
 }

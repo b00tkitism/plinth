@@ -1,7 +1,7 @@
 //! Process configuration (TOML file, loaded by the runtime).
 
 use crate::limits;
-use crate::{DcId, NodeId};
+use crate::{DcId, GroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
 /// Smallest supported `memory_mib`: engines
@@ -355,6 +355,13 @@ pub struct Tune {
     /// only) and rebuilt from a snapshot later: the log is never kept,
     /// and never grows, for a lagging copy.
     pub follower_lag_bytes: u64,
+    // CONTRACT: added (spare copies, plinth 1.5).
+    /// A spare-time follower copy (`FollowerApply::Spare`) whose oldest
+    /// entry not applied is older than this many milliseconds is dropped:
+    /// it serves no read, and the CPU it would need is not there. It is
+    /// built again only from spare time, after 2 to 20 times this (a
+    /// minute to ten by default, doubling with each give-up).
+    pub follower_give_up_ms: u64,
     // CONTRACT: added (read replicas, plinth 1.4).
     /// Frames between a group's leader and its read replicas (appends,
     /// their answers, `Follow`) wait up to this many milliseconds, so one
@@ -410,6 +417,7 @@ impl Default for Tune {
             learned_idle_ms: 60_000,
             learned_cap: 0,
             follower_lag_bytes: 64 << 20,
+            follower_give_up_ms: 30_000,
             replica_flush_ms: 2,
         }
     }
@@ -475,6 +483,25 @@ impl FollowerApply {
     }
 }
 
+/// The one voter that keeps a copy of `group`'s state when its followers
+/// apply with spare time (`FollowerApply::Spare`): of the voters other
+/// than `leader`, the one whose `place` is lowest. Every member and every
+/// client computes it from the same voters and leader, so it moves only
+/// when the leadership moves onto or off it. `None`: no other voter.
+pub fn spare_holder(group: GroupId, voters: impl IntoIterator<Item = NodeId>, leader: NodeId) -> Option<NodeId> {
+    voters.into_iter().filter(|n| *n != leader).min_by_key(|n| (place(group, *n), n.0))
+}
+
+/// A fixed mix of a group and a node (splitmix64): the same on every
+/// process and build, unlike a seeded hasher, and spread evenly, so each
+/// voter holds about as many groups' copies as the others.
+fn place(group: GroupId, node: NodeId) -> u64 {
+    let mut z = group.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ node.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 impl GroupTune {
     /// The group settings of a node config.
     pub fn of(t: &Tune) -> Self {
@@ -498,5 +525,53 @@ impl GroupTune {
 impl Default for GroupTune {
     fn default() -> Self {
         Self::of(&Tune::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_spare_holder_is_never_the_leader_and_the_same_in_any_voter_order() {
+        let voters = [NodeId(1), NodeId(2), NodeId(3)];
+        for g in 0..200u64 {
+            for leader in voters {
+                let h = spare_holder(GroupId(g), voters, leader);
+                assert!(h.is_some_and(|h| h != leader), "group {g}");
+                let mut rev = voters;
+                rev.reverse();
+                assert_eq!(spare_holder(GroupId(g), rev, leader), h, "group {g}");
+            }
+        }
+        assert_eq!(spare_holder(GroupId(1), [NodeId(1)], NodeId(1)), None, "no other voter");
+    }
+
+    #[test]
+    fn the_spare_holder_moves_only_when_the_leadership_moves_onto_it() {
+        let voters = [NodeId(1), NodeId(2), NodeId(3)];
+        for g in 0..200u64 {
+            let first = spare_holder(GroupId(g), voters, NodeId(0)).unwrap();
+            for leader in voters {
+                let h = spare_holder(GroupId(g), voters, leader).unwrap();
+                assert_eq!(h == first, leader != first, "group {g} leader {leader:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spare_copies_spread_over_the_voters() {
+        let voters = [NodeId(1), NodeId(2), NodeId(3)];
+        let mut held = [0u32; 3];
+        for g in 0..3_000u64 {
+            let h = spare_holder(GroupId(g), voters, NodeId(9)).unwrap();
+            held[(h.0 - 1) as usize] += 1;
+        }
+        assert!(held.iter().all(|n| (800..1_200).contains(n)), "{held:?}");
+    }
+
+    #[test]
+    fn the_give_up_wait_defaults_to_30_seconds() {
+        assert_eq!(Tune::default().follower_give_up_ms, 30_000);
     }
 }
