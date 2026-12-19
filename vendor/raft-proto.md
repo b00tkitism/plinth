@@ -38,6 +38,12 @@ Test: `entries_read_back_share_the_persisted_bytes` in
 `crates/log/src/tests.rs`: entries the log hands raft (once per follower)
 share the persisted entries' bytes.
 
+raft's own test suite does not run offline (its dev and optional
+dependencies `slog-envlogger` and `slog-stdlog` are not in the build hosts'
+registry, as before this change); raft with this raft-proto is covered by the
+plinth workspace tests, among them `crates/node/src/lost_tail_tests.rs`.
+raft-proto has no tests of its own.
+
 ## Diff (from crates.io raft-proto 0.7.0 with its generated files, in vendor/raft-proto)
 
 ```diff
