@@ -24,6 +24,19 @@ pub(crate) enum Push {
     Full,
 }
 
+/// Why the leader closes its open batch (counted in `BatchCloses`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Close {
+    /// Opened on an idle group: nothing to wait behind.
+    Idle,
+    /// The window (`batch_close_us`) ended.
+    Window,
+    /// The size limit was reached.
+    Full,
+    /// Anything else; also closes an empty batch.
+    Other,
+}
+
 /// The open batch of one group leader, of engine `E`'s commands.
 pub(crate) struct Batcher<E: LeaderEngine> {
     cmds: Vec<E::Cmd>,

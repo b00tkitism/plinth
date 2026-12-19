@@ -137,6 +137,32 @@ impl Refusals {
 }
 
 /// Counters of one group member (and its leader, if any).
+/// Why a leader's batches closed (`GroupStats::closed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchCloses {
+    /// Opened on an idle group (nothing of ours in flight): closed at once.
+    pub idle: u64,
+    /// Behind a batch in flight, closed by the window (`batch_close_us`).
+    pub window: u64,
+    /// Closed at the size limit.
+    pub full: u64,
+    /// Any other close (an empty batch a snapshot needs).
+    pub other: u64,
+    /// Batches that opened behind an idle-closed one before the group
+    /// stepped: closing idle batches at the step would have joined them.
+    pub idle_split: u64,
+}
+
+impl BatchCloses {
+    fn merge(&mut self, o: &BatchCloses) {
+        self.idle = self.idle.saturating_add(o.idle);
+        self.window = self.window.saturating_add(o.window);
+        self.full = self.full.saturating_add(o.full);
+        self.other = self.other.saturating_add(o.other);
+        self.idle_split = self.idle_split.saturating_add(o.idle_split);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GroupStats {
     /// Raft `Ready`s handled.
@@ -151,6 +177,10 @@ pub(crate) struct GroupStats {
     pub batches: u64,
     /// Commands in those batches.
     pub batch_cmds: u64,
+    /// How those batches closed: opened on an idle group (at once), by the
+    /// window timer, at the size limit, or otherwise (an empty batch the
+    /// leader needs).
+    pub closed: BatchCloses,
     /// Delivery proposals (a `Deliver` or a `DeliverRun`).
     pub delivers: u64,
     /// Deliveries in them (a run counts its items).
@@ -209,6 +239,7 @@ impl GroupStats {
         self.committed = self.committed.saturating_add(o.committed);
         self.batches = self.batches.saturating_add(o.batches);
         self.batch_cmds = self.batch_cmds.saturating_add(o.batch_cmds);
+        self.closed.merge(&o.closed);
         self.delivers = self.delivers.saturating_add(o.delivers);
         self.delivered = self.delivered.saturating_add(o.delivered);
         self.skipped = self.skipped.saturating_add(o.skipped);
@@ -272,7 +303,12 @@ impl GroupStats {
             // Writing into a String cannot fail.
             let _ = write!(
                 line,
-                " cold reads {} ({:.1} disk reads and {:.1} rounds each, max {} reads; by reads 1: {} 2: {} 3-4: {} 5-8: {} 9+: {}) delivery reads {} reindex jobs in flight {} ({} keys)",
+                " batches closed idle {} window {} full {} other {} (idle split {}) cold reads {} ({:.1} disk reads and {:.1} rounds each, max {} reads; by reads 1: {} 2: {} 3-4: {} 5-8: {} 9+: {}) delivery reads {} reindex jobs in flight {} ({} keys)",
+                self.closed.idle,
+                self.closed.window,
+                self.closed.full,
+                self.closed.other,
+                self.closed.idle_split,
                 self.cold_reads,
                 ratio(self.cold_disk_reads, self.cold_reads),
                 ratio(self.cold_rounds, self.cold_reads),
@@ -601,6 +637,16 @@ mod tests {
         assert!(line.contains("entries 6 (3.0 per append)"), "{}", line);
         assert!(line.contains("commands 80 (20.0 per batch)"), "{}", line);
         assert!(line.contains("refused raft_dropped=1"), "{}", line);
+    }
+
+    /// The leader part names how batches closed, and the counts merge.
+    #[test]
+    fn batch_closes_show_in_a_leaders_line_and_merge() {
+        let mut a = GroupStats { leader: true, ..Default::default() };
+        a.closed = BatchCloses { idle: 1, window: 2, full: 3, other: 5, idle_split: 6 };
+        a.merge(&GroupStats { closed: BatchCloses { idle: 10, idle_split: 1, ..Default::default() }, ..Default::default() });
+        let line = a.line().expect("a leader always has a line");
+        assert!(line.contains(" batches closed idle 11 window 2 full 3 other 5 (idle split 7) cold reads 0"), "{}", line);
     }
 
     #[test]

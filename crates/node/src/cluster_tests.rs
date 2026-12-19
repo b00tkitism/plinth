@@ -1006,6 +1006,42 @@ fn after_the_batch_in_flight_applies_the_next_lone_write_goes_at_once() {
     assert!(waits[0] < 100, "a lone write after the batch applied waited {} ms", waits[0]);
 }
 
+/// The batch close counters of the client's node since the last call,
+/// summed over its leaders: idle, window, full, other, idle split.
+fn batch_closes(w: &mut World, client: u64) -> [u64; 5] {
+    let conn = node_conn(w, client);
+    let i = w.links.keys().find(|(_, c)| *c == conn.0).map(|(i, _)| *i).expect("the client's node");
+    let mut sum = [0; 5];
+    for line in w.nodes[i].take_stats() {
+        let Some(at) = line.find("batches closed idle ") else { continue };
+        let nums: Vec<u64> = line[at..].split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).take(5).map(|t| t.parse().expect("a count")).collect();
+        for (s, n) in sum.iter_mut().zip(nums) {
+            *s += n;
+        }
+    }
+    sum
+}
+
+/// A batch behind one in flight closes by its window, and the counters say
+/// so; it opened before the group stepped (an idle split).
+#[test]
+fn batch_close_counters_name_the_window_close() {
+    let (mut w, client, key) = idle_writer(1 << 20);
+    let _ = batch_closes(&mut w, client);
+    let start = w.now;
+    write_together(&mut w, client, key, &[2, 3]);
+    let _ = waits_ms(&mut w, client, start, &[2, 3]);
+    let [idle, window, _, _, split] = batch_closes(&mut w, client);
+    assert!(idle >= 1 && window >= 1 && split >= 1, "idle {} window {} split {}", idle, window, split);
+}
+
+/// The default window is 1 ms (R16). A lone write still goes at once
+/// (`an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer`).
+#[test]
+fn the_default_batch_window_is_one_millisecond() {
+    assert_eq!(Tune::default().batch_close_us, 1_000);
+}
+
 /// Item 30 bench (10 s snapshots, -17 %): uploads that lagged one interval
 /// made every snapshot whole. Now a due snapshot waits while this
 /// leadership's previous one is still uploading, and is a delta once that

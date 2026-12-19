@@ -764,9 +764,10 @@ impl<E: NodeEngine> Group<E> {
     /// Drive Raft and the leader until nothing is ready (or the slice ends).
     pub fn step(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         // Reads queued since the last step share one ReadIndex round, sent
-        // in this step's Ready.
+        // in this step's Ready, as does a batch closed since.
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
             leader.start_round(raw, sink);
+            leader.stepped();
         }
         let leader = self.leader_hint();
         if let (Some(f), Some(to)) = (self.follower.as_mut(), leader) {
