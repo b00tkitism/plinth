@@ -3,8 +3,9 @@
 //! stays hot (B3), a group of its own for a very hot vshard (B5), and
 //! groups kept under `max_group_state_mib` of state (a crashed
 //! leader's group loads in about a second). New groups' voters
-//! also spread over engine pairs, so a crashed engine's groups get new
-//! leaders on many survivors, which load them in parallel.
+//! keep each engine within `PARTNERS_MAX` partner engines (fewer sends
+//! per write) and spread over those pairs, so a crashed engine's groups
+//! get new leaders on several survivors, which load them in parallel.
 //!
 //! The decisions are pure functions of a [`Snapshot`] ([`Planner::round`],
 //! [`place_voters`], [`servers_of`], [`snapshot`]). [`Driver`] reads the
@@ -181,13 +182,21 @@ fn add_pairs(pairs: &mut BTreeMap<(NodeId, NodeId), usize>, voters: &[NodeId]) {
     }
 }
 
+/// Most engines one engine shares groups with (as voters). Every loop
+/// turn sends once per engine it has traffic for, so the fewer partners,
+/// the fewer sends per write; a dead engine's groups still get new leaders
+/// on up to this many survivors.
+pub const PARTNERS_MAX: usize = 4;
+
 /// `n` voters for a new group: the engines with the fewest voter slots
 /// (then the emptiest servers), each on a different server while servers
-/// last. Among those, each next voter is the one sharing the fewest
-/// groups with the voters already chosen: groups spread over engine pairs,
-/// so when an engine dies its groups' new leaders (one of their other
-/// voters each) are many different engines, loading in parallel. `None`
-/// with fewer than `n` engines.
+/// last, keeping every engine within `PARTNERS_MAX` partners: a candidate
+/// must already share a group with each voter chosen, or both must have
+/// room for a new partner. Among those, each next voter is the one sharing
+/// the fewest groups with the voters already chosen, so groups spread over
+/// the allowed pairs. Only when no engine fits the bound is it relaxed
+/// (a full cluster grows by new engines, which have no partners yet).
+/// `None` with fewer than `n` engines.
 pub fn place_voters(
     servers: &BTreeMap<NodeId, String>,
     slots: &BTreeMap<NodeId, usize>,
@@ -205,16 +214,32 @@ pub fn place_voters(
     let shared = |e: NodeId, chosen: &[NodeId]| -> usize {
         chosen.iter().map(|c| pairs.get(&(e.min(*c), e.max(*c))).copied().unwrap_or(0)).sum()
     };
+    let mut partners: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+    for (a, b) in pairs.keys() {
+        partners.entry(*a).or_default().insert(*b);
+        partners.entry(*b).or_default().insert(*a);
+    }
+    let count = |partners: &BTreeMap<NodeId, BTreeSet<NodeId>>, e: &NodeId| partners.get(e).map_or(0, BTreeSet::len);
     let mut chosen: Vec<NodeId> = Vec::with_capacity(n);
     let mut used: BTreeSet<&str> = BTreeSet::new();
-    // On a new server while servers last, then any engine left.
-    for new_server_only in [true, false] {
+    // On a new server while servers last (within the partner bound,
+    // else past it), then any engine left the same way.
+    for (new_server_only, bounded) in [(true, true), (true, false), (false, true), (false, false)] {
         while chosen.len() < n {
+            let fits = |e: &NodeId| {
+                chosen.iter().all(|c| {
+                    partners.get(e).is_some_and(|p| p.contains(c)) || (count(&partners, e) < PARTNERS_MAX && count(&partners, c) < PARTNERS_MAX)
+                })
+            };
             let next = servers
                 .iter()
-                .filter(|(e, s)| !chosen.contains(e) && (!new_server_only || !used.contains(s.as_str())))
+                .filter(|(e, s)| !chosen.contains(e) && (!new_server_only || !used.contains(s.as_str())) && (!bounded || fits(e)))
                 .min_by_key(|(e, s)| (slot(e), shared(**e, &chosen), per_server.get(s.as_str()).copied().unwrap_or(0), **e));
             let Some((e, s)) = next else { break };
+            for c in &chosen {
+                partners.entry(*e).or_default().insert(*c);
+                partners.entry(*c).or_default().insert(*e);
+            }
             used.insert(s.as_str());
             chosen.push(*e);
         }
@@ -1145,6 +1170,11 @@ mod tests {
             }
         }
         assert!(s.keys().all(|e| slots.get(e) == Some(&12)), "{slots:?}");
+        // Each engine shares its groups with at most PARTNERS_MAX others.
+        for e in s.keys() {
+            let partners = pairs.keys().filter(|(a, b)| a == e || b == e).count();
+            assert!((2..=PARTNERS_MAX).contains(&partners), "engine {e:?} shares groups with {partners} others: {pairs:?}");
+        }
         // One key: distinct engines; too few engines: none.
         let one = servers(4, 1);
         let v = place_voters(&one, &BTreeMap::from([(NodeId(1), 5)]), &BTreeMap::new(), 3).unwrap();
@@ -1156,12 +1186,14 @@ mod tests {
         assert_eq!(v.iter().collect::<BTreeSet<_>>().len(), 3);
     }
 
-    /// new groups spread over engine pairs, so a
-    /// dead engine's groups fail over to many survivors (which load them in
-    /// parallel), not to the same two. Slot order alone gave 9 engines the
-    /// groups {1,2,3}, {4,5,6}, {7,8,9} over and over: two survivors each.
+    /// New groups keep each engine within `PARTNERS_MAX` partners and
+    /// spread over those pairs: a dead engine's groups fail over to several
+    /// survivors (which load them in parallel), never one. Slot order alone
+    /// gave 9 engines the groups {1,2,3}, {4,5,6}, {7,8,9} over and over:
+    /// two survivors each; spreading without a bound gave every engine 6+
+    /// partners (one send per partner and loop turn).
     #[test]
-    fn voters_spread_over_engine_pairs() {
+    fn voters_spread_over_a_bounded_set_of_engine_pairs() {
         let s = servers(9, 9);
         let (mut slots, mut pairs) = (BTreeMap::new(), BTreeMap::new());
         for _ in 0..12 {
@@ -1174,9 +1206,14 @@ mod tests {
         assert!(s.keys().all(|e| slots.get(e) == Some(&4)), "still even: {slots:?}");
         for e in s.keys() {
             let partners = pairs.keys().filter(|(a, b)| a == e || b == e).count();
-            assert!(partners >= 6, "engine {e:?} shares groups with only {partners} others: {pairs:?}");
+            assert!((3..=PARTNERS_MAX).contains(&partners), "engine {e:?} shares groups with {partners} others: {pairs:?}");
         }
-        assert!(pairs.values().all(|n| *n <= 2), "{pairs:?}");
+        // A new engine joins a full set: its groups may give partners past
+        // the bound only when nothing else fits; it starts with none.
+        let mut s10 = s.clone();
+        s10.insert(NodeId(10), "127.0.0.9".into());
+        let v = place_voters(&s10, &slots, &pairs, 3).unwrap();
+        assert!(v.contains(&NodeId(10)), "the empty engine is used: {v:?}");
         // `pairs_of` counts the view's groups the same way.
         let mut view = ClusterView::default();
         view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(3), NodeId(1), NodeId(2)], learners: vec![], restored: None });
