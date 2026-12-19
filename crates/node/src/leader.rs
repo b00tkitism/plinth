@@ -1127,6 +1127,9 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 continue;
             }
+            if self.spare_gives_up_on_log() {
+                return;
+            }
             let (from, to) = (LogIndex(self.next_apply), LogIndex(limit + 1));
             let Some(entries) = raw.store().committed_in_ram(from, to, APPLY_CHUNK_BYTES) else {
                 let request = sink.next_id();
@@ -1149,7 +1152,7 @@ impl<E: NodeEngine> Leader<E> {
         if self.next_apply <= limit && !self.spare() {
             sink.wake = true;
         }
-        self.caught_up(limit, sink.now);
+        self.caught_up(limit);
         self.after_apply(raw, env, sink);
     }
 

@@ -45,6 +45,7 @@ mod learned;
 mod routing;
 mod load;
 mod sink;
+mod spare;
 mod stats;
 mod subs;
 mod sweep;
@@ -87,6 +88,7 @@ use crate::group::{conf_state, tick_ms, Group};
 use crate::groups::Groups;
 use crate::peers::Peers;
 use crate::routing::Routing;
+use crate::spare::{Slice, SpareQueues};
 use crate::sink::{Class, ClientRef, Sink};
 use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
@@ -113,12 +115,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// (outbox frames to this same process) can create more work; anything
 /// left continues on the next wake.
 const SETTLE_ROUNDS_MAX: usize = 8;
-/// Bytes of log one spare-time slice applies (`Machine::idle`): small, so
-/// an input that arrives meanwhile waits at most about one slice.
 /// Why a read-only engine (`EngineConfig::read_only`) refuses a group
 /// that would make it a voter.
 const READ_ONLY_VOTER: &str = "a read-only engine holds read replicas only, never a voter";
-
+/// Bytes of log one spare-time slice applies (`Machine::idle`): small, so
+/// an input that arrives meanwhile waits at most about one slice.
 const SPARE_SLICE_BYTES: usize = 32 << 10;
 /// Messages to the helper kept while it is disconnected (status excluded).
 const HELPER_PENDING_MAX: usize = 65_536;
@@ -240,9 +241,12 @@ pub struct Node<E: NodeEngine> {
     /// Groups whose step asked to be stepped again, marked dirty once the
     /// settle round ends (reused).
     woken: Vec<GroupId>,
-    /// Groups whose follower copy has a backlog it applies only with spare
-    /// time (`FollowerApply::Spare`), in turn order (`Group::spare_queued`).
-    spare_groups: VecDeque<GroupId>,
+    /// Spare-time work: copies with a backlog they apply only with spare
+    /// time (`FollowerApply::Spare`), and given-up copies to build again.
+    spare_work: SpareQueues,
+    /// A spare-time copy here was not fresh at the last tick (or one was
+    /// just built again): no given-up copy is built until every one is.
+    copies_behind: bool,
     next_status: Mono,
     /// Self-fence (1-voter engines): when the helper last sent anything,
     /// the silence it allows (`ToEngine::KeepAlive`; 0 = no fence), and
@@ -346,7 +350,8 @@ impl<E: NodeEngine> Node<E> {
             load_seq: None,
             wake_all: false,
             woken: Vec::new(),
-            spare_groups: VecDeque::new(),
+            spare_work: SpareQueues::default(),
+            copies_behind: false,
             next_status: Mono(0),
             helper_heard: Mono(0),
             helper_silence_ms: 0,
@@ -382,16 +387,22 @@ impl<E: NodeEngine> Node<E> {
         self.stats.gate_share = self.gate.share();
         let mut out = vec![std::mem::take(&mut self.stats).line()];
         let mut writes = WriteTimes::default();
+        let mut copies = CopyCounts::default();
         for (id, g) in self.groups.iter_mut() {
             let role = g.role();
             let stats = g.take_stats();
             writes.merge(&stats.writes);
+            copies.add(g.has_copy(), &stats);
             if let Some(line) = stats.line() {
                 out.push(format!("group {} ({:?}): {}", id.0, role, line));
             }
         }
-        // Right after the node line: the stage times of every group's writes.
+        // Right after the node line: the stage times of every group's
+        // writes, then its follower copies.
         out.insert(1, writes.line());
+        if let Some(line) = copies.line() {
+            out.insert(2, line);
+        }
         let mut ram = self.ram_report().line();
         let n = E::cache_take_counts(&mut self.cache);
         // Writing into a String cannot fail.
@@ -485,6 +496,11 @@ impl<E: NodeEngine> Node<E> {
         LearnedCounts { links_evicted: self.peers.learned_evicted(), ..self.routing.learned.counts_so_far() }
     }
 
+    /// For simulations: spare copies this node gave up and built again.
+    pub fn debug_copy_give_ups(&self) -> (u64, u64) {
+        self.groups.values().map(|g| g.copy_give_ups()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
     /// For simulation checkers: (group, vshard) pairs this node currently
     /// serves as leader with the vshard `Active` in that group's log.
     pub fn debug_active(&self) -> Vec<(GroupId, VShardId)> {
@@ -555,6 +571,12 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
         }
+    }
+
+    /// A given-up copy may be built now: every spare-time copy here was
+    /// fresh at the last tick, and none was built since.
+    fn may_rebuild(&self) -> bool {
+        !self.copies_behind
     }
 
     fn env(&mut self) -> (Env<'_, E>, &mut Groups<Group<E>>) {
@@ -1037,8 +1059,20 @@ impl<E: NodeEngine> Node<E> {
             }
         }
         let (mut env, groups) = self.env();
-        for g in groups.values_mut() {
+        let mut rebuild = Vec::new();
+        let budget_ns = env.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
+        let mut behind = false;
+        for (id, g) in groups.iter_mut() {
             g.tick(second, &mut env, sink);
+            if !g.rebuild_queued && g.wants_rebuild(&env, sink.now) {
+                g.rebuild_queued = true;
+                rebuild.push(*id);
+            }
+            behind |= g.spare_copy_behind(sink.now, budget_ns);
+        }
+        self.copies_behind = behind;
+        for id in rebuild {
+            self.spare_work.queue_rebuild(id);
         }
         // Every leader took the restores learned so far (unless fenced,
         // when none ticked).
@@ -1958,6 +1992,7 @@ impl<E: NodeEngine> Node<E> {
         self.stats.settles += 1;
         let mut woken = std::mem::take(&mut self.woken);
         let mut spare = Vec::new();
+        let budget_ns = self.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
         for _ in 0..SETTLE_ROUNDS_MAX {
             let mut dirty = std::mem::take(&mut self.dirty_scratch);
             self.dirty.take_into(self.groups.keys().copied(), &mut dirty);
@@ -1974,7 +2009,7 @@ impl<E: NodeEngine> Node<E> {
                         }
                         if !g.spare_queued && g.wants_spare() {
                             g.spare_queued = true;
-                            spare.push(*id);
+                            spare.push((*id, g.copy_fresh(sink.now, budget_ns)));
                         }
                     }
                 }
@@ -1994,7 +2029,9 @@ impl<E: NodeEngine> Node<E> {
             self.dirty.insert(id);
         }
         self.woken = woken;
-        self.spare_groups.extend(spare);
+        for (id, fresh) in spare {
+            self.spare_work.queue(id, fresh);
+        }
         self.flush(sink);
         self.send_replies(sink);
         self.arm_wake(sink);
@@ -2267,11 +2304,13 @@ impl<E: NodeEngine> Machine for Node<E> {
     }
 
     fn wants_idle(&self) -> bool {
-        !self.exit && !self.spare_groups.is_empty()
+        !self.exit && self.spare_work.wants(self.may_rebuild())
     }
 
-    /// Spare time: one slice of one group's follower backlog (groups take
-    /// turns), then settle like the wake does.
+
+    /// Spare time: one slice of one group's follower backlog (fresh copies
+    /// first, `spare::SpareQueues`) or one rebuild, then settle like the
+    /// wake does.
     fn idle(&mut self, now: Mono, wall_ms: u64, out: &mut Vec<Output>) {
         if self.exit {
             return;
@@ -2283,15 +2322,33 @@ impl<E: NodeEngine> Machine for Node<E> {
             }
             None => Sink::new(now, wall_ms, self.seq),
         };
-        while let Some(id) = self.spare_groups.pop_front() {
+        let budget_ns = self.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
+        while let Some(slice) = self.spare_work.next(self.may_rebuild()) {
             let (mut env, groups) = self.env();
-            let Some(g) = groups.get_mut(&id) else { continue };
-            g.spare_queued = false;
-            if !g.wants_spare() {
-                continue;
+            match slice {
+                Slice::Apply(id) => {
+                    let Some(g) = groups.get_mut(&id) else { continue };
+                    if !g.wants_spare() {
+                        g.spare_queued = false;
+                        continue;
+                    }
+                    g.spare_apply(SPARE_SLICE_BYTES, &mut env, &mut sink);
+                    let again = g.wants_spare().then(|| g.copy_fresh(now, budget_ns));
+                    g.spare_queued = again.is_some();
+                    if let Some(fresh) = again {
+                        self.spare_work.requeue(id, fresh);
+                    }
+                    self.dirty.insert(id);
+                }
+                Slice::Rebuild(id) => {
+                    let Some(g) = groups.get_mut(&id) else { continue };
+                    g.rebuild_queued = false;
+                    g.spare_rebuild(&mut env, &mut sink);
+                    // The new copy loads and catches up: not fresh.
+                    self.copies_behind |= g.has_copy();
+                    self.dirty.insert(id);
+                }
             }
-            g.spare_apply(SPARE_SLICE_BYTES, &mut env, &mut sink);
-            self.dirty.insert(id);
             break;
         }
         self.settle(&mut sink);
@@ -2301,6 +2358,31 @@ impl<E: NodeEngine> Machine for Node<E> {
         self.seq = sink.seq();
         out.append(&mut sink.out);
         self.spare = Some(sink);
+    }
+}
+
+/// The follower copies of a node's groups, summed for its stats.
+#[derive(Default)]
+struct CopyCounts {
+    kept: u64,
+    give_ups: u64,
+    rebuilds: u64,
+    staleness: plinth_core::Hist,
+}
+
+impl CopyCounts {
+    fn add(&mut self, kept: bool, s: &crate::stats::GroupStats) {
+        self.kept += u64::from(kept);
+        self.give_ups += s.follower_give_ups;
+        self.rebuilds += s.follower_rebuilds;
+        self.staleness.merge(&s.follower_staleness);
+    }
+
+    /// The line, if any copy was kept or dropped.
+    fn line(&self) -> Option<String> {
+        (self.kept > 0 || self.give_ups > 0 || self.rebuilds > 0).then(|| {
+            format!("follower copies: kept {} given up {} rebuilt {}; staleness {}", self.kept, self.give_ups, self.rebuilds, self.staleness.describe())
+        })
     }
 }
 

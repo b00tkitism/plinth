@@ -158,6 +158,10 @@ pub trait SimMachine: Machine {
     fn debug_feed_asks(&self) -> usize {
         0
     }
+    /// Spare follower copies given up and built again (`Group::copy_give_ups`).
+    fn debug_copy_give_ups(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// What this machine's tables of other DCs evicted, and the bounces
     /// they learned from, since it started.
     fn debug_learned_counts(&self) -> plinth_node::LearnedCounts {
@@ -338,6 +342,9 @@ impl Default for SimConfig {
                 // up; short enough that a double power loss heals inside
                 // the settle time.
                 lost_tail_grace_ms: 4_000,
+                // Spare copies starved for a while (`NodeSlot::starved_until`)
+                // give up within a run.
+                follower_give_up_ms: 3_000,
                 ..Tune::default()
             },
             crash_at: Vec::new(),
@@ -520,6 +527,9 @@ pub(crate) struct NodeSlot<M> {
     pub pending: BTreeMap<u64, PendingIo>,
     /// An `Event::Idle` is scheduled for this incarnation.
     pub idle_armed: bool,
+    /// No spare time before this (sim ns): a spell at peak load, so spare
+    /// follower copies go stale, give up and are built again later.
+    pub starved_until: u64,
 }
 
 /// A disk operation in flight. Its effect lands when it completes (a
@@ -615,6 +625,8 @@ pub struct World<M, E: SimEngine> {
     /// `SimMachine::debug_learned_counts` of every machine that crashed,
     /// summed (`learned_counts` adds the running ones).
     learned_gone: plinth_node::LearnedCounts,
+    /// `SimMachine::debug_copy_give_ups` of every machine that crashed.
+    give_ups_gone: (u64, u64),
     pub(crate) links: BTreeMap<u64, Link>,
     next_conn: u64,
     next_io: u64,
@@ -729,6 +741,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 slow_ns: 0,
                 pending: BTreeMap::new(),
                 idle_armed: false,
+                starved_until: 0,
             })
             .collect::<Vec<_>>();
         for slot in &mut nodes {
@@ -761,6 +774,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             nodes,
             cache_seen: (0, 0),
             learned_gone: plinth_node::LearnedCounts::default(),
+            give_ups_gone: (0, 0),
             links: BTreeMap::new(),
             next_conn: 0,
             next_io: 0,
@@ -1103,7 +1117,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let inc = slot.inc;
         self.nodes[i].idle_armed = true;
+        if self.rng.gen_bool(0.001) {
+            self.nodes[i].starved_until = self.now + self.rng.gen_range(2_000..12_000) * MS;
+        }
         let delay = if self.rng.gen_bool(0.05) { self.rng.gen_range(50..2_000) * MS } else { self.rng.gen_range(0..2_000) * 1_000 };
+        let delay = delay.max(self.nodes[i].starved_until.saturating_sub(self.now));
         self.schedule_in(delay, Event::Idle { node: i, inc });
     }
 
@@ -1293,6 +1311,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.note(format!("node {} crashes ({how})", i + 1));
         if let Some(m) = self.nodes[i].machine.take() {
             self.learned_gone.add(m.debug_learned_counts());
+            let (g, r) = m.debug_copy_give_ups();
+            self.give_ups_gone = (self.give_ups_gone.0 + g, self.give_ups_gone.1 + r);
         }
         self.nodes[i].inc += 1;
         let owned: Vec<u64> = self
@@ -1700,6 +1720,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             sum.add(m.debug_learned_counts());
         }
         sum
+    }
+
+    /// Spare follower copies given up and built again over the whole run
+    /// (crashed machines included).
+    pub fn copy_give_ups(&self) -> (u64, u64) {
+        let live = self.nodes.iter().filter_map(|n| n.machine.as_ref()).map(|m| m.debug_copy_give_ups());
+        live.fold(self.give_ups_gone, |a, b| (a.0 + b.0, a.1 + b.1))
     }
 
     /// The highest index group `g`'s leaders reported committed.

@@ -160,6 +160,8 @@ impl SimEngine for KvSim {
         let KvReply::Err(e) = reply else { return None };
         let retry = match e {
             CoreError::NotLeader { hint } => Retry::NotLeader { hint: *hint },
+            // Its reads go to the leader (or the copy): the leader is sure.
+            CoreError::NoCopy { leader, .. } => Retry::NotLeader { hint: Some(*leader) },
             CoreError::Moved { .. } | CoreError::WrongDc => Retry::After(30),
             CoreError::RetryLater { ms } => Retry::After(u64::from(*ms)),
             CoreError::NotReady => Retry::After(50),

@@ -77,6 +77,8 @@ pub struct RunResult<O, F> {
     /// Reads a read replica answered (`SimConfig::readers`), judged the
     /// same way.
     pub replica_reads: u64,
+    /// Spare follower copies given up and built again.
+    pub copy_give_ups: (u64, u64),
 }
 
 /// What a run's feed reader did (`SimConfig::feed`).
@@ -103,6 +105,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     let cache = world.cache_seen;
     let learned = world.learned_counts();
     let (follower_reads, replica_reads) = (world.follower_reads, world.replica_reads);
+    let copy_give_ups = world.copy_give_ups();
     let (feed, feed_violations) = world.feed_result();
     let history = world.into_history();
     let mut violations = E::check(&history);
@@ -113,7 +116,7 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     // The feed's checkers allow for a lost window themselves: never excused.
     violations.extend(feed_violations);
     violations.extend(E::check_exact(&history));
-    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned, follower_reads, replica_reads }
+    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned, follower_reads, replica_reads, copy_give_ups }
 }
 
 impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
@@ -137,6 +140,9 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     }
     fn followers_may_apply(&self) -> bool {
         <E::Unit as plinth_state::store::Unit>::EVICT == plinth_state::cache::Evict::Off
+    }
+    fn debug_copy_give_ups(&self) -> (u64, u64) {
+        plinth_node::Node::<E>::debug_copy_give_ups(self)
     }
     fn debug_learned_counts(&self) -> plinth_node::LearnedCounts {
         plinth_node::Node::<E>::debug_learned_counts(self)

@@ -259,8 +259,11 @@ fn learned_note(l: &plinth_sim::LearnedCounts) -> String {
 }
 
 /// The follower and replica reads of a seed's line, when there were any.
-fn follower_note(reads: u64, replica_reads: u64) -> String {
+fn follower_note(reads: u64, replica_reads: u64, give_ups: (u64, u64)) -> String {
     let mut note = String::new();
+    if give_ups != (0, 0) {
+        note += &format!(", {} spare copies given up ({} rebuilt)", give_ups.0, give_ups.1);
+    }
     if reads > 0 {
         note += &format!(", {reads} follower reads");
     }
@@ -299,7 +302,7 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
             r.events,
             feed_note(&r.feed),
             learned_note(&r.learned),
-            follower_note(r.follower_reads, r.replica_reads)
+            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups)
         )?;
         return Ok(true);
     }
@@ -405,9 +408,10 @@ mod tests {
         assert_eq!((cfg.sync_on_commit, cfg.moves, cfg.nodes, cfg.members, cfg.voters), (Some(true), false, 5, true, Voters::ONE));
         let args = Args::try_parse_from(["plinth-sim", "--followers", "spare"]).expect("parses");
         assert_eq!(config(&args, 1).followers, Some(FollowerApply::Spare));
-        assert_eq!(follower_note(0, 0), "");
-        assert_eq!(follower_note(3, 0), ", 3 follower reads");
-        assert_eq!(follower_note(3, 2), ", 3 follower reads, 2 replica reads");
+        assert_eq!(follower_note(0, 0, (0, 0)), "");
+        assert_eq!(follower_note(3, 0, (0, 0)), ", 3 follower reads");
+        assert_eq!(follower_note(3, 2, (0, 0)), ", 3 follower reads, 2 replica reads");
+        assert_eq!(follower_note(3, 0, (2, 1)), ", 2 spare copies given up (1 rebuilt), 3 follower reads");
         assert_eq!(config(&args, 9).readers, 0, "drawn by seed");
         let args = Args::try_parse_from(["plinth-sim", "--readers", "2"]).expect("parses");
         assert_eq!(config(&args, 9).readers, 2);
@@ -456,6 +460,7 @@ mod tests {
             learned: Default::default(),
             follower_reads: 0,
             replica_reads: 0,
+            copy_give_ups: (0, 0),
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));

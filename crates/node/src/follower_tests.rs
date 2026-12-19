@@ -7,7 +7,7 @@ use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
 use crate::NodeEngine;
 use plinth_core::config::{FollowerApply, Tune};
-use plinth_core::control::{Admin, AdminError, FromEngine, ToEngine};
+use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::Listener;
 use plinth_core::{DcId, GroupId, Key, MapEpoch, VShardId, VSHARDS};
@@ -27,7 +27,12 @@ fn written(tune: Tune) -> (World, Vec<u64>, usize, u64, Key) {
 
 /// Ask the leader for follower setting `mode` and wait for its answer.
 fn set_followers<E: NodeEngine>(w: &mut crate::testkit::World<E>, helper: u64, mode: FollowerApply) -> Result<(), AdminError> {
-    let admin = Admin::SetFollowers { group: GROUP, mode };
+    set_followers_of(w, helper, GROUP, mode)
+}
+
+/// `set_followers` for group `group`.
+fn set_followers_of<E: NodeEngine>(w: &mut crate::testkit::World<E>, helper: u64, group: GroupId, mode: FollowerApply) -> Result<(), AdminError> {
+    let admin = Admin::SetFollowers { group, mode };
     w.control(helper, &ToEngine::Admin(admin.clone()));
     let mut got = None;
     assert!(w.run_until(5_000, |w| {
@@ -52,6 +57,20 @@ fn log_only(w: &World, i: usize) -> bool {
 /// The two followers of leader `l`.
 fn followers(l: usize) -> [usize; 2] {
     [(l + 1) % 3, (l + 2) % 3]
+}
+
+/// The follower that keeps the group's one spare copy under leader `l`
+/// (`config::spare_holder`), and the other one.
+fn holder(l: usize) -> (usize, usize) {
+    let leader = nid(l as u64 + 1);
+    let copy = plinth_core::config::spare_holder(GROUP, [nid(1), nid(2), nid(3)], leader).expect("a holder");
+    let h = (0..3).find(|i| nid(*i as u64 + 1) == copy).expect("a voter");
+    (h, 3 - l - h)
+}
+
+/// Spare copies node `i` gave up and rebuilt so far.
+fn give_ups(w: &World, i: usize) -> (u64, u64) {
+    w.nodes[i].groups.get(&GROUP).map_or((0, 0), |g| g.copy_give_ups())
 }
 
 /// Follower reads node `i` answered so far (and forget them).
@@ -96,8 +115,8 @@ fn a_full_follower_answers_a_read_after_a_write_acked_by_the_leader() {
 fn a_spare_follower_applies_only_in_spare_time_and_refuses_reads_while_it_lags() {
     let (mut w, helpers, l, client, key) = written(Tune::default());
     assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
-    assert!(w.run_until(5_000, |w| followers(l).iter().all(|f| applies(w, *f))), "no copies: {}", w.describe());
-    let f = followers(l)[0];
+    let (f, _) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
     let at_f = w.connect_test(f, Listener::Client);
     assert_eq!(history_len(&ask(&mut w, at_f, 1, history(key))), 1, "caught up with spare time");
 
@@ -119,6 +138,206 @@ fn a_spare_follower_applies_only_in_spare_time_and_refuses_reads_while_it_lags()
     assert!(w.run_until(1_000, |w| applies(w, f)), "never caught up: {}", w.describe());
     assert!(w.idles[f] > before, "it caught up in spare time");
     assert_eq!(history_len(&ask(&mut w, at_f, 3, history(key))), 4);
+}
+
+#[test]
+fn with_spare_time_one_voter_keeps_the_copy_and_the_other_names_it() {
+    let (mut w, helpers, l, client, key) = written(Tune::default());
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    let (h, o) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, h)), "no copy: {}", w.describe());
+    w.run_until(1_000, |_| false);
+    assert!(log_only(&w, o), "one copy per group");
+    let at_o = w.connect_test(o, Listener::Client);
+    let r = ask(&mut w, at_o, 1, history(key));
+    assert_eq!(r, KvReply::Err(CoreError::NoCopy { leader: nid(l as u64 + 1), copy: nid(h as u64 + 1) }));
+    // A write there is sent to the leader as before.
+    assert_eq!(not_leader(&ask(&mut w, at_o, 2, send(key, 9))), Some(Some(nid(l as u64 + 1))));
+    // The copy answers reads.
+    let at_h = w.connect_test(h, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 3, send(key, 2)), KvReply::Done { .. }));
+    assert_eq!(history_len(&ask(&mut w, at_h, 4, history(key))), 2);
+    // In step every follower keeps one again.
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    assert!(w.run_until(5_000, |w| applies(w, o)), "no copy in step: {}", w.describe());
+}
+
+#[test]
+fn the_spare_copy_moves_only_when_the_leadership_moves_onto_its_holder() {
+    let (mut w, helpers, l, _client, _key) = written(Tune::default());
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    let (h, _) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, h)), "no copy: {}", w.describe());
+    // The holder leads: the copy goes to the voter `spare_holder` names now.
+    let admin = Admin::TransferLeader { group: GROUP, to: nid(h as u64 + 1) };
+    w.control(helpers[l], &ToEngine::Admin(admin));
+    assert!(w.run_until(10_000, |w| w.serving(h)), "transfer: {}", w.describe());
+    let (next, rest) = holder(h);
+    assert!(w.run_until(10_000, |w| applies(w, next) && log_only(w, rest)), "copy not moved: {}", w.describe());
+}
+
+#[test]
+fn a_spare_copy_too_stale_is_given_up_and_built_again_only_from_spare_time() {
+    let tune = Tune { follower_give_up_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l, client, key) = written(tune);
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    let (h, _) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, h)), "no copy: {}", w.describe());
+    // Peak load: no spare time, and the copy is stale past the give-up.
+    w.no_spare_time = true;
+    for n in 2..=4 {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+    }
+    assert!(w.run_until(5_000, |w| log_only(w, h)), "not given up: {}", w.describe());
+    assert_eq!(give_ups(&w, h), (1, 0));
+    // Spare time comes back at once, but the wait (twice the give-up age,
+    // 4 s) is not over: no copy yet.
+    w.no_spare_time = false;
+    w.run_until(3_000, |_| false);
+    assert!(log_only(&w, h), "built before its wait was over");
+    // The wait ends while there is no spare time again: still no copy.
+    w.no_spare_time = true;
+    w.run_until(20_000, |_| false);
+    assert!(log_only(&w, h), "built without spare time");
+    // Spare time again: built once, it catches up and stays.
+    w.no_spare_time = false;
+    assert!(w.run_until(10_000, |w| applies(w, h)), "never rebuilt: {}", w.describe());
+    assert_eq!(give_ups(&w, h), (1, 1));
+    for n in 5..=10 {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+        w.run_until(500, |_| false);
+    }
+    w.run_until(5_000, |_| false);
+    assert!(applies(&w, h), "rebuilt copy given up again: {}", w.describe());
+    assert_eq!(give_ups(&w, h), (1, 1));
+    let at_h = w.connect_test(h, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, at_h, 1, history(key))), 10);
+}
+
+/// Node `i` leads group `g` and serves.
+fn leads(w: &World, i: usize, g: GroupId) -> bool {
+    w.nodes[i].group_status(g).is_some_and(|s| s.role == Role::Leader && !s.loading)
+}
+
+/// The node that keeps group `g`'s spare copy under leader `l`.
+fn holder_of(g: GroupId, l: usize) -> usize {
+    let copy = plinth_core::config::spare_holder(g, [nid(1), nid(2), nid(3)], nid(l as u64 + 1)).expect("a holder");
+    (0..3).find(|i| nid(*i as u64 + 1) == copy).expect("a voter")
+}
+
+/// Node `i`'s copy of group `g`: none, behind (loading or catching up), or
+/// applied all the leader committed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Copy {
+    None,
+    Behind,
+    Fresh,
+}
+
+fn copy_of(w: &World, i: usize, g: GroupId) -> Copy {
+    let commit = (0..3).filter_map(|j| w.nodes[j].group_status(g)).map(|s| s.commit).max();
+    match w.nodes[i].group_status(g) {
+        Some(s) if s.applies && !s.loading && Some(s.applied) >= commit => Copy::Fresh,
+        Some(s) if s.applies => Copy::Behind,
+        _ => Copy::None,
+    }
+}
+
+/// Two spare copies on one node, both given up: once spare time is back
+/// one is built again, and the other only when that one is fresh.
+#[test]
+fn a_node_builds_given_up_copies_again_one_at_a_time() {
+    let tune = Tune { follower_give_up_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l, _client, key) = written(tune);
+    let g2 = GroupId(2);
+    for hp in &helpers {
+        w.control(*hp, &ToEngine::Admin(Admin::CreateGroup { group: g2, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
+    }
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| leads(w, i, g2))), "group 2 never served: {}", w.describe());
+    // One node keeps both copies: each leader moves until `spare_holder`
+    // names it (two pairs out of three voters always share one).
+    let h = (0..3).find(|h| [GROUP, g2].iter().all(|g| (0..3).any(|x| x != *h && holder_of(*g, x) == *h))).expect("a shared voter");
+    let mut lead = [l, (0..3).find(|i| leads(&w, *i, g2)).expect("a leader")];
+    for (k, g) in [GROUP, g2].into_iter().enumerate() {
+        if holder_of(g, lead[k]) != h {
+            let to = (0..3).find(|x| *x != h && holder_of(g, *x) == h).expect("a leader for it");
+            w.control(helpers[lead[k]], &ToEngine::Admin(Admin::TransferLeader { group: g, to: nid(to as u64 + 1) }));
+            assert!(w.run_until(10_000, |w| leads(w, to, g)), "transfer: {}", w.describe());
+            lead[k] = to;
+        }
+    }
+    let key2 = plinth_kvtest::key(8);
+    assert_ne!(key2.vshard(), key.vshard());
+    w.group = g2;
+    activate(&mut w, helpers[lead[1]], key2);
+    w.group = GROUP;
+    let map: Vec<(VShardId, GroupId, MapEpoch)> =
+        (0..VSHARDS as u16).map(|v| (VShardId(v), if VShardId(v) == key2.vshard() { g2 } else { GROUP }, MapEpoch(2))).collect();
+    for hp in &helpers {
+        w.control(*hp, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(2), entries: map.clone() });
+    }
+    for (k, g) in [GROUP, g2].into_iter().enumerate() {
+        assert_eq!(set_followers_of(&mut w, helpers[lead[k]], g, FollowerApply::Spare), Ok(()));
+    }
+    let clients = [w.connect_test(lead[0], Listener::Client), w.connect_test(lead[1], Listener::Client)];
+    let both = |w: &World, c: Copy| [GROUP, g2].iter().all(|g| copy_of(w, h, *g) == c);
+    assert!(w.run_until(10_000, |w| both(w, Copy::Fresh)), "no copies: {}", w.describe());
+    // Peak load: a copy behind holds every rebuild on the node up from the
+    // next tick on.
+    w.no_spare_time = true;
+    assert!(matches!(ask(&mut w, clients[0], 2, send(key, 2)), KvReply::Done { .. }));
+    w.run_until(1_100, |_| false);
+    assert!(w.nodes[h].copies_behind, "a copy behind does not hold rebuilds");
+    // Both copies go stale past the give-up.
+    for n in 3..=4 {
+        assert!(matches!(ask(&mut w, clients[0], n, send(key, n)), KvReply::Done { .. }));
+        assert!(matches!(ask(&mut w, clients[1], n - 1, send(key2, n - 1)), KvReply::Done { .. }));
+    }
+    assert!(w.run_until(10_000, |w| both(w, Copy::None)), "not given up: {}", w.describe());
+    // Spare time is back: never two copies behind at once.
+    w.no_spare_time = false;
+    let mut two_behind = false;
+    assert!(w.run_until(30_000, |w| {
+        two_behind |= both(w, Copy::Behind);
+        both(w, Copy::Fresh)
+    }), "not rebuilt: {}", w.describe());
+    assert!(!two_behind, "both copies built at once");
+    for g in [GROUP, g2] {
+        assert_eq!(w.nodes[h].groups.get(&g).map(|x| x.copy_give_ups()), Some((1, 1)));
+    }
+}
+
+#[test]
+fn a_given_up_copy_is_built_at_once_when_the_group_switches_to_full() {
+    let tune = Tune { follower_give_up_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l, client, key) = written(tune);
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    let (h, o) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, h)), "no copy: {}", w.describe());
+    w.no_spare_time = true;
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+    assert!(w.run_until(5_000, |w| log_only(w, h)), "not given up: {}", w.describe());
+    // In step it needs no spare time: built once its wait is over.
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    assert!(w.run_until(20_000, |w| applies(w, h) && applies(w, o)), "no copies in step: {}", w.describe());
+}
+
+#[test]
+fn a_spare_copy_past_the_held_entries_gives_up_instead_of_reading_the_log() {
+    let (mut w, helpers, l, client, key) = written(Tune::default());
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    let (h, _) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, h)), "no copy: {}", w.describe());
+    // One more write applied while serving: it caught up once.
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+    assert!(w.run_until(5_000, |w| applies(w, h)), "behind: {}", w.describe());
+    // Raft holds nothing more for it: what comes next is only in the log.
+    assert!(w.nodes[h].groups.get_mut(&GROUP).is_some_and(|g| g.set_copy_handed_max(0)));
+    w.no_spare_time = true;
+    assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }));
+    w.no_spare_time = false;
+    assert!(w.run_until(5_000, |w| log_only(w, h)), "read the log back: {}", w.describe());
+    assert_eq!(give_ups(&w, h), (1, 0));
 }
 
 #[test]
@@ -211,15 +430,15 @@ fn a_spare_copy_too_far_behind_is_dropped_when_a_trim_needs_its_log() {
     let (mut w, helpers, l, client, key) = written(tune);
     assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
     let none = Default::default();
+    let (f, _) = holder(l);
     assert!(w.run_until(10_000, |w| {
         for (i, h) in helpers.iter().enumerate() {
             serve(w, i, *h, true, &none, l);
         }
-        followers(l).iter().all(|f| applies(w, *f))
-    }), "no copies: {}", w.describe());
+        applies(w, f)
+    }), "no copy: {}", w.describe());
     w.no_spare_time = true;
     let first = |w: &World, i: usize| w.nodes[i].group_status(GROUP).map_or(0, |s| s.first_index.0);
-    let f = followers(l)[0];
     let trimmed_from = first(&w, f);
     for n in 2..40 {
         assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
