@@ -416,7 +416,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         // A group read only through followers keeps its lease too.
         self.lease_wanted = true;
-        if sink.now < self.lease_until && self.lease_allowed(raw) {
+        if self.lease_holds(raw, sink.now) {
             let index = raw.raft.raft_log.committed;
             self.answer_asks([(from, ctx)], index, sink);
             return;

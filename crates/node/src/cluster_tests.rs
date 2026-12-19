@@ -696,6 +696,57 @@ fn a_live_base_holds_snapshots_until_its_move_ends() {
     assert!(!held(&mut w), "an aborted move holds nothing");
 }
 
+/// A read under the lease that arrives while an entry is committed but not
+/// yet applied (an ack was stepped; the settle has not applied it) takes
+/// its read index from the commit index: no ReadIndex round, and the
+/// answer includes that entry. A second read right behind it takes no
+/// round either.
+#[test]
+fn a_lease_read_while_a_commit_is_not_applied_takes_no_round_and_sees_it() {
+    let (mut w, _helpers, l, client, key) = leased_cluster();
+    let leader = |w: &mut World| w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| (ld.rounds_out(), ld.lease_until()));
+    assert!(leader(&mut w).is_some_and(|(_, until)| until > w.now), "no lease");
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 3, request: send(key, 2) }));
+    // Step until the write is committed and not applied on the leader.
+    let mut found = false;
+    for _ in 0..100_000 {
+        if !w.step() {
+            break;
+        }
+        let s = w.nodes[l].group_status(GROUP).expect("leader status");
+        if s.commit > s.applied && s.applied.0 > 0 {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "no committed-unapplied moment: {}", w.describe());
+    // The reads are the next inputs the leader handles.
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 4, request: history(key) }));
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 5, request: history(key) }));
+    for _ in 0..2 {
+        if let Some(read) = w.queue.pop_back() {
+            w.queue.push_front(read);
+        }
+    }
+    let mut round = false;
+    let mut got = BTreeMap::new();
+    for _ in 0..100_000 {
+        if !w.step() {
+            break;
+        }
+        round |= leader(&mut w).is_some_and(|(r, _)| r > 0);
+        for (id, r) in client_replies(&mut w, client) {
+            got.insert(id, r);
+        }
+        if got.contains_key(&4) && got.contains_key(&5) {
+            break;
+        }
+    }
+    assert!(!round, "a lease read took a ReadIndex round");
+    assert_eq!(got.get(&4).map(history_len), Some(2), "the read missed the committed write: {:?}", got);
+    assert_eq!(got.get(&5).map(history_len), Some(2), "{:?}", got);
+}
+
 /// Once a leadership transfer started, the leader answers no read
 /// from its lease, even one it still holds: the transferee is elected past
 /// the followers' vote fence.

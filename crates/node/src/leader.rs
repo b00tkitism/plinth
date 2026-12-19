@@ -305,9 +305,10 @@ struct ReadQueue<R> {
     /// Reads in `rounds`.
     in_rounds: usize,
     /// Reads waiting for their read index to be applied, in index order,
-    /// with when the index was known: rounds end in order and the commit
-    /// index never goes back, so `run_reads` takes ready ones from the
-    /// front (O(ready) per apply).
+    /// with when the index was known: rounds end in order, lease reads take
+    /// the commit index (which never goes back), and a round that ends
+    /// behind a lease read waits for that read's higher index (`end_round`),
+    /// so `run_reads` takes ready ones from the front (O(ready) per apply).
     waiting: VecDeque<(u64, Mono, ClientRef, R)>,
 }
 
@@ -334,6 +335,9 @@ impl<R> ReadQueue<R> {
     /// when that round was sent; nothing if it is not out (it expired).
     fn end_round(&mut self, ctx: u64, index: u64, now: Mono, asks: &mut Vec<(NodeId, u64)>) -> Option<Mono> {
         let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
+        // A lease read queued meanwhile may wait for a higher index: wait
+        // for it too (a higher index only adds), keeping the index order.
+        let index = index.max(self.waiting.back().map_or(0, |(i, _, _, _)| *i));
         let mut at = None;
         for (_, r) in self.rounds.drain(..=pos) {
             self.in_rounds -= r.reqs.len();
@@ -1718,8 +1722,16 @@ impl<E: NodeEngine> Leader<E> {
         let now = self.batcher.stamp(sink.wall_ms);
         self.state.note_read(&req, now);
         self.lease_wanted = true;
-        if self.lease_read(raw, sink.now) {
-            self.serve_read(c, req, raw, env, sink);
+        if self.lease_holds(raw, sink.now) {
+            // Its read index is the commit index now, as a follower's ask
+            // gets (`on_ask`): served at once if applied, else after the
+            // apply (`run_reads`), with no round.
+            let index = raw.raft.raft_log.committed;
+            if index < self.next_apply {
+                self.serve_read(c, req, raw, env, sink);
+            } else {
+                self.reads.waiting.push_back((index, sink.now, c, req));
+            }
             return;
         }
         // It joins the round the group starts at the end of this turn.
@@ -1743,12 +1755,12 @@ impl<E: NodeEngine> Leader<E> {
             && !r.timeout_now_sent
     }
 
-    /// Whether a read arriving at `now` is answered from the lease: it
-    /// holds, everything committed is applied (a new leader's entries from
-    /// earlier terms included), and no read waits ahead of it. `now` is when
+    /// Whether a read arriving at `now` takes its read index from the
+    /// lease: it holds, and raft committed an entry of this term (so the
+    /// commit index covers every earlier leader's entries). `now` is when
     /// the input that brought the read began, after the read arrived.
-    fn lease_read(&self, raw: &Raw, now: Mono) -> bool {
-        now < self.lease_until && self.lease_allowed(raw) && self.next_apply > raw.raft.raft_log.committed && self.reads.len() == 0
+    fn lease_holds(&self, raw: &Raw, now: Mono) -> bool {
+        now < self.lease_until && self.lease_allowed(raw) && raw.raft.commit_to_current_term()
     }
 
     /// A quorum answered a round sent at `at`: each of them heard us at or
@@ -3982,6 +3994,17 @@ mod tests {
         assert_eq!(waiting_ids(&q), vec![(10, 1), (12, 2), (12, 3)], "in index order");
         assert!(q.end_round(6, 12, Mono(0), &mut Vec::new()).is_none(), "ends once");
         assert_eq!((q.rounds.len(), q.in_rounds, q.len()), (0, 0, 3));
+    }
+
+    #[test]
+    fn a_round_that_ends_behind_a_lease_read_waits_for_its_higher_index() {
+        let mut q = ReadQueue::new();
+        q.push_round(4, RoundWait { reqs: reqs(&[2]), asks: Vec::new(), at: Mono(1) });
+        // A lease read took the commit index 10 while the round was out.
+        let (c, req) = reqs(&[1]).remove(0);
+        q.waiting.push_back((10, Mono(2), c, req));
+        assert_eq!(q.end_round(4, 7, Mono(3), &mut Vec::new()), Some(Mono(1)));
+        assert_eq!(waiting_ids(&q), vec![(10, 1), (10, 2)], "kept in index order");
     }
 
     #[test]
