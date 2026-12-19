@@ -7,21 +7,35 @@ use std::collections::VecDeque;
 /// Most bytes of entry data held; past it the rest is fetched from the log.
 const HANDED_BYTES_MAX: usize = 8 << 20;
 
-/// Held committed entries: contiguous, at most `HANDED_BYTES_MAX` of data.
-#[derive(Debug, Default)]
+/// Held committed entries: contiguous, at most `max` (`HANDED_BYTES_MAX`)
+/// bytes of data.
+#[derive(Debug)]
 pub(crate) struct Handed {
     entries: VecDeque<Entry>,
     bytes: usize,
+    max: usize,
+}
+
+impl Default for Handed {
+    fn default() -> Self {
+        Handed { entries: VecDeque::new(), bytes: 0, max: HANDED_BYTES_MAX }
+    }
 }
 
 impl Handed {
+    /// Hold at most `max` bytes (tests: a backlog past the bound).
+    #[cfg(test)]
+    pub(crate) fn set_max(&mut self, max: usize) {
+        self.max = max;
+    }
+
     /// Keep the entries of a Ready that continue what is held (or start
     /// at `next_apply`, the next entry to apply) and fit the bound; the
     /// others are fetched from the log when apply gets there.
     pub(crate) fn offer(&mut self, entries: Vec<Entry>, next_apply: u64) {
         for e in entries {
             let next = self.entries.back().map_or(next_apply, |b| b.index + 1);
-            if e.index != next || self.bytes + e.data.len() > HANDED_BYTES_MAX {
+            if e.index != next || self.bytes + e.data.len() > self.max {
                 continue;
             }
             self.bytes += e.data.len();

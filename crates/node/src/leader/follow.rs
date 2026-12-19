@@ -17,10 +17,13 @@
 //! every write acked before the read arrived is committed at or below the
 //! index, and the copy holds every entry up to it.
 //!
-//! Spare mode (`FollowerApply::Spare`): the copy applies only when the
-//! process has nothing else to do (`Node::idle`): its own inputs, raft
-//! work and writes go first. Under peak load it falls behind on purpose,
-//! and reads go to the leader.
+//! Spare mode (`FollowerApply::Spare`): one voter keeps a copy
+//! (`config::spare_holder`), and it applies only when the process has
+//! nothing else to do (`Node::idle`): its own inputs, raft work and writes
+//! go first. Under peak load it falls behind on purpose, and reads go to
+//! the leader. A copy that falls too far behind gives up (`gave_up`): it
+//! applies only entries raft handed it, never reads the log back, and the
+//! group drops it.
 
 use super::{Leader, Phase, RoundWait};
 use crate::env::{Env, Raw};
@@ -42,6 +45,12 @@ use std::collections::VecDeque;
 /// changed: a follower that missed a change (a restart, a lost link)
 /// learns it within this.
 const FOLLOW_EVERY_MS: u64 = 1_000;
+/// Hand times a copy keeps (`Stamps`): with one per millisecond at most,
+/// they cover at least this many milliseconds of backlog exactly; older
+/// backlog shares the last stamp and only reads older.
+const STAMPS: usize = 256;
+/// Entries handed within this of the last stamp share it.
+const STAMP_EVERY_NS: u64 = 1_000_000;
 
 /// A follower's own part (`Leader::follow`).
 pub(crate) struct Follow {
@@ -55,10 +64,17 @@ pub(crate) struct Follow {
     applied_mode: Option<FollowerApply>,
     /// The last index handed to it as committed.
     handed_to: u64,
-    /// When it last had every handed entry applied.
-    caught_up_at: Mono,
+    /// When entries not applied yet were handed to it (`staleness`).
+    stamps: Stamps,
     /// Bytes of entries handed to it and not applied yet.
     behind_bytes: usize,
+    /// It applied every handed entry at least once since it was built:
+    /// from then on a spare copy applies only entries raft handed it.
+    caught_up_once: bool,
+    /// A spare copy needed an entry raft no longer holds for it (its
+    /// backlog passed the held bytes): it applies nothing more, and the
+    /// group drops it (`Group::follower_tick`).
+    gave_up: bool,
     /// Entries read back from the log for a spare-time apply, from
     /// `next_apply` on.
     read_back: VecDeque<Entry>,
@@ -81,8 +97,10 @@ impl<E: NodeEngine> Leader<E> {
             spare: mode == FollowerApply::Spare,
             applied_mode: None,
             handed_to: committed,
-            caught_up_at: sink.now,
+            stamps: Stamps::new(committed, sink.now),
             behind_bytes: 0,
+            caught_up_once: false,
+            gave_up: false,
             read_back: VecDeque::new(),
             quorum_mark: 0,
             broken: None,
@@ -105,6 +123,8 @@ impl<E: NodeEngine> Leader<E> {
         if let Some(f) = self.follow.as_mut() {
             f.mode = mode;
             f.spare = mode == FollowerApply::Spare;
+            // A give-up holds for spare time only: in step it reads the log.
+            f.gave_up &= f.spare;
         }
     }
 
@@ -144,6 +164,12 @@ impl<E: NodeEngine> Leader<E> {
         self.follow.as_mut().and_then(|f| f.broken.take())
     }
 
+    /// Hold at most `bytes` of handed entries (tests).
+    #[cfg(test)]
+    pub fn set_handed_max(&mut self, bytes: usize) {
+        self.handed.set_max(bytes);
+    }
+
     /// Follower: the quorum-durable index it was told (tests).
     #[cfg(test)]
     pub fn quorum_mark(&self) -> Option<u64> {
@@ -175,9 +201,40 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Follower: entries wait for a spare-time apply, and nothing else
-    /// (a log read, the load) holds the apply up.
+    /// (a log read, the load, a give-up) holds the apply up.
     pub fn wants_spare(&self) -> bool {
-        self.spare() && !self.apply_blocked() && self.follow.as_ref().is_some_and(|f| self.next_apply <= f.handed_to)
+        self.spare() && !self.apply_blocked() && self.follow.as_ref().is_some_and(|f| !f.gave_up && self.next_apply <= f.handed_to)
+    }
+
+    /// Follower: the age of the oldest entry handed to it as committed and
+    /// not applied yet, at `now` (0 if it applied all). Never less than the
+    /// true age: entries that share a stamp read as old as the first.
+    pub fn staleness_ns(&self, now: Mono) -> u64 {
+        self.follow.as_ref().map_or(0, |f| f.stamps.age(now, self.next_apply > f.handed_to))
+    }
+
+    /// Follower: it serves reads and its staleness is at most `budget_ns`
+    /// (what a read may wait): the copy is fresh.
+    pub fn fresh(&self, now: Mono, budget_ns: u64) -> bool {
+        self.phase == Phase::Serving && self.staleness_ns(now) <= budget_ns
+    }
+
+    /// Follower: it is a spare copy that cannot go on (`Follow::gave_up`),
+    /// or one older than `give_up_ns` (`Tune::follower_give_up_ms`).
+    pub fn gives_up(&self, now: Mono, give_up_ns: u64) -> bool {
+        self.spare() && self.follow.as_ref().is_some_and(|f| f.gave_up || self.staleness_ns(now) > give_up_ns)
+    }
+
+    /// Spare copy: the next entry is neither held nor read back. Before it
+    /// first caught up it reads the log (it replays from its snapshot);
+    /// after, it gives up instead: the entry is gone from what raft holds
+    /// for it, so its backlog is past `Handed`'s bound, and reading the
+    /// log back would cost the process's own work. True if it gave up.
+    pub(super) fn spare_gives_up_on_log(&mut self) -> bool {
+        let spare = self.spare();
+        let Some(f) = self.follow.as_mut().filter(|f| spare && f.caught_up_once) else { return false };
+        f.gave_up = true;
+        true
     }
 
     /// The next entry to apply if it is held: read back from the log for a
@@ -203,20 +260,18 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Follower: count committed entries handed to it at `now`. A copy
-    /// that had applied everything was caught up until now.
+    /// Follower: count committed entries handed to it at `now`, and stamp
+    /// when they came.
     pub(super) fn note_behind(&mut self, entries: &[Entry], now: Mono) {
         let Some(f) = self.follow.as_mut() else { return };
         let Some(last) = entries.last() else { return };
         if last.index <= f.handed_to {
             return;
         }
-        if self.next_apply > f.handed_to {
-            f.caught_up_at = now;
-        }
         let new = entries.iter().filter(|e| e.index > f.handed_to && e.index >= self.next_apply);
         f.behind_bytes = f.behind_bytes.saturating_add(new.map(|e| e.data.len()).sum());
         f.handed_to = last.index;
+        f.stamps.handed(last.index, now);
     }
 
     /// Follower: an entry of `len` bytes applied.
@@ -226,12 +281,15 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Follower: after an apply up to `limit`, note when it had everything.
-    pub(super) fn caught_up(&mut self, limit: u64, now: Mono) {
+    /// Follower: after an apply, forget the stamps of applied entries and
+    /// note whether it has everything (up to `limit` and all handed).
+    pub(super) fn caught_up(&mut self, limit: u64) {
+        let serving = self.phase == Phase::Serving;
         if let Some(f) = self.follow.as_mut() {
+            f.stamps.applied_below(self.next_apply);
             if self.next_apply > limit.max(f.handed_to) {
-                f.caught_up_at = now;
                 f.behind_bytes = 0;
+                f.caught_up_once |= serving;
             }
         }
     }
@@ -255,10 +313,10 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Follower: whether a read arriving at `now` would wait too long for
-    /// the copy to catch up: it has not had everything applied for longer
-    /// than a read may wait.
+    /// the copy to catch up: its oldest entry not applied is older than a
+    /// read may wait.
     fn lagging(&self, now: Mono, wait_ns: u64) -> bool {
-        self.follow.as_ref().is_some_and(|f| self.next_apply <= f.handed_to && now.since(f.caught_up_at) > wait_ns)
+        self.staleness_ns(now) > wait_ns
     }
 
     /// Follower: a client read. It waits for the read index the leader
@@ -340,8 +398,8 @@ impl<E: NodeEngine> Leader<E> {
         self.stats.refused.add_n(Refusal::Follower, late.len() as u64);
         refuse_reads(late, hint, sink);
         if self.phase == Phase::Serving {
-            let lag = self.follow.as_ref().map_or(0, |f| if self.next_apply <= f.handed_to { sink.now.since(f.caught_up_at) } else { 0 });
-            self.stats.follower_lag.record_ns(lag);
+            let staleness = self.staleness_ns(sink.now);
+            self.stats.follower_staleness.record_ns(staleness);
         }
         self.kick_writer(raw, env, sink);
     }
@@ -434,5 +492,119 @@ fn follower_wait_ns(env: &Env<'_, impl NodeEngine>) -> u64 {
 fn refuse_reads<E: NodeEngine>(reads: impl IntoIterator<Item = ClientRef>, hint: Option<NodeId>, sink: &mut Sink<E>) {
     for c in reads {
         sink.replies.push((c, error_reply::<E>(CoreError::NotLeader { hint })));
+    }
+}
+
+/// When the entries a copy has not applied were handed to it: pairs of
+/// (last index, hand time), oldest first. One pair per millisecond at most,
+/// and at most `STAMPS`: a full ring adds later entries to its newest
+/// pair, whose time stays the older one. So the age it gives is never
+/// below the true one. Room for all is taken once, with the copy.
+#[derive(Debug)]
+struct Stamps(VecDeque<(u64, Mono)>);
+
+impl Stamps {
+    /// A copy built at commit index `committed` at `now`: what it has to
+    /// apply up to there is at least as old as `now`.
+    fn new(committed: u64, now: Mono) -> Self {
+        let mut d = VecDeque::with_capacity(STAMPS);
+        d.push_back((committed, now));
+        Stamps(d)
+    }
+
+    /// Entries up to `last` handed at `now`.
+    fn handed(&mut self, last: u64, now: Mono) {
+        let full = self.0.len() == STAMPS;
+        match self.0.back_mut() {
+            Some(b) if full || now.since(b.1) < STAMP_EVERY_NS => b.0 = b.0.max(last),
+            _ => self.0.push_back((last, now)),
+        }
+    }
+
+    /// Entries below `next_apply` are applied: their pairs go.
+    fn applied_below(&mut self, next_apply: u64) {
+        while self.0.front().is_some_and(|f| f.0 < next_apply) {
+            self.0.pop_front();
+        }
+    }
+
+    /// The hand time of the oldest entry not applied.
+    fn oldest(&self) -> Option<Mono> {
+        self.0.front().map(|f| f.1)
+    }
+
+    /// The age at `now` of the oldest entry not applied: 0 if the copy
+    /// applied all (`caught_up`).
+    fn age(&self, now: Mono, caught_up: bool) -> u64 {
+        if caught_up {
+            return 0;
+        }
+        self.oldest().map_or(0, |at| now.since(at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    /// The true age of the oldest entry not applied, from every hand time.
+    fn true_age(handed: &[(u64, u64)], next_apply: u64, now: u64) -> u64 {
+        handed.iter().find(|(last, _)| *last >= next_apply).map_or(0, |(_, at)| now - at)
+    }
+
+    #[test]
+    fn stamps_never_read_younger_than_the_truth_even_when_full() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..50 {
+            let mut st = Stamps::new(0, Mono(0));
+            let (mut handed, mut last, mut applied, mut now) = (vec![(0u64, 0u64)], 0u64, 1u64, 0u64);
+            for _ in 0..3_000 {
+                now += next() % (3 * MS);
+                if next() % 3 > 0 {
+                    last += 1 + next() % 4;
+                    st.handed(last, Mono(now));
+                    handed.push((last, now));
+                } else {
+                    applied = (applied + next() % 6).min(last + 1);
+                    st.applied_below(applied);
+                }
+                let read = st.age(Mono(now), applied > last);
+                assert!(read >= true_age(&handed, applied, now), "read {read} at {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_always_a_little_behind_reads_milliseconds_not_its_life() {
+        let mut st = Stamps::new(0, Mono(0));
+        // One entry a millisecond for 10 s, applied one behind.
+        for i in 1..=10_000u64 {
+            st.handed(i, Mono(i * MS));
+            st.applied_below(i);
+        }
+        assert_eq!(st.oldest().map(|at| 10_000 * MS - at.0), Some(0));
+        st.handed(10_001, Mono(10_002 * MS));
+        st.applied_below(10_000);
+        assert!(st.oldest().is_some_and(|at| 10_002 * MS - at.0 <= 2 * MS));
+    }
+
+    #[test]
+    fn stamps_keep_their_room() {
+        let mut st = Stamps::new(0, Mono(0));
+        let room = st.0.capacity();
+        for i in 1..=10 * STAMPS as u64 {
+            st.handed(i, Mono(i * 2 * MS));
+        }
+        assert_eq!(st.0.len(), STAMPS);
+        assert_eq!(st.0.capacity(), room, "no new room taken");
+        assert_eq!(st.oldest(), Some(Mono(0)), "the oldest stays");
     }
 }

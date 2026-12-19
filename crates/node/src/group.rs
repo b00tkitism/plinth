@@ -62,7 +62,16 @@ const TRANSFER_LAG_MAX: u64 = 1_000;
 /// over and over.
 const REBUILD_WAIT_MIN_MS: u64 = 1_000;
 const REBUILD_WAIT_MAX_MS: u64 = 60_000;
-/// A follower copy serving this long resets the rebuild wait.
+/// A spare copy given up as too far behind waits longer: the process had
+/// no CPU for it, and a copy built while that lasts only falls behind
+/// again. At first this many times `Tune::follower_give_up_ms` (a minute
+/// by default), doubled with each give-up up to `GIVE_UP_WAIT_MAX` times
+/// (ten minutes); and even then built only from spare time
+/// (`Group::rebuild_gated`).
+const GIVE_UP_WAIT_MIN: u64 = 2;
+const GIVE_UP_WAIT_MAX: u64 = 20;
+/// A follower copy fresh (no older than a read may wait) this long in a
+/// row resets the rebuild wait.
 const REBUILD_RESET_MS: u64 = 60_000;
 /// A read replica that hears nothing from a leader for this long drops its
 /// copy and builds none until one speaks again: it was removed while cut
@@ -313,10 +322,18 @@ pub(crate) struct Group<E: NodeEngine> {
     /// the wait the next drop doubles.
     rebuild_at: Mono,
     rebuild_wait_ms: u64,
+    /// A spare copy was given up: the next one is built only from spare
+    /// time, when no other copy of the process is behind
+    /// (`Node::idle`, `spare_rebuild`), never from a tick or a role change.
+    rebuild_gated: bool,
+    /// Since when the follower copy has been fresh without a break.
+    fresh_since: Option<Mono>,
     /// When the follower copy was built.
     follower_since: Mono,
     /// In the node's queue of groups with spare-time work.
     pub(crate) spare_queued: bool,
+    /// In the node's queue of groups whose copy waits for a rebuild.
+    pub(crate) rebuild_queued: bool,
     /// Check the follower copy against the setting and this member's role
     /// at the next step (a configuration change applied).
     follower_wanted: bool,
@@ -390,8 +407,11 @@ impl<E: NodeEngine> Group<E> {
             follow_mode: FollowerApply::Off,
             rebuild_at: Mono(0),
             rebuild_wait_ms: 0,
+            rebuild_gated: false,
+            fresh_since: None,
             follower_since: Mono(0),
             spare_queued: false,
+            rebuild_queued: false,
             follower_wanted: false,
             conf_waiters: BTreeMap::new(),
             pending_trim: None,
@@ -1052,6 +1072,47 @@ impl<E: NodeEngine> Group<E> {
         self.follower.as_ref().is_some_and(|f| f.wants_spare())
     }
 
+    /// The follower copy serves reads no older than `budget_ns`
+    /// (`Leader::fresh`).
+    pub fn copy_fresh(&self, now: Mono, budget_ns: u64) -> bool {
+        self.follower.as_ref().is_some_and(|f| f.fresh(now, budget_ns))
+    }
+
+    /// True if this member keeps a follower copy now.
+    pub fn has_copy(&self) -> bool {
+        self.follower.is_some()
+    }
+
+    /// This member keeps a spare-time copy that is not fresh
+    /// (`copy_fresh`): no given-up copy is built while one is.
+    pub fn spare_copy_behind(&self, now: Mono, budget_ns: u64) -> bool {
+        self.follower.as_ref().is_some_and(|f| f.wants_spare_time() && !f.fresh(now, budget_ns))
+    }
+
+    /// A given-up spare copy's wait is over and it may be built again,
+    /// from spare time (`spare_rebuild`).
+    pub fn wants_rebuild(&self, env: &Env<'_, E>, now: Mono) -> bool {
+        self.gated(env) && self.follower.is_none() && now >= self.rebuild_at && self.may_follow(env)
+    }
+
+    /// A given-up spare copy is built again only from spare time; a copy in
+    /// step (the setting changed meanwhile) as any other.
+    fn gated(&self, env: &Env<'_, E>) -> bool {
+        self.rebuild_gated && self.copy_mode(env) == FollowerApply::Spare
+    }
+
+    /// Spare time with no other copy behind: build the given-up copy again.
+    pub fn spare_rebuild(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.wants_rebuild(env, sink.now) {
+            return;
+        }
+        self.rebuild_gated = false;
+        self.update_follower(env, sink);
+        if self.follower.is_some() {
+            self.stats.follower_rebuilds += 1;
+        }
+    }
+
     /// Act on a committed `Trim` once the leader's state, or the follower
     /// copy, is past it (a loading copy still needs the entries above its
     /// snapshot). A copy too far behind is dropped instead: the log is not
@@ -1215,20 +1276,46 @@ impl<E: NodeEngine> Group<E> {
         if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
             f.follower_tick(hint, raw, env, sink);
             let broken = f.take_broken();
+            let give_up_ns = self.tune.follower_give_up_ms.saturating_mul(1_000_000);
+            let fresh = f.fresh(sink.now, env.cfg.tune.admission_budget_ms.saturating_mul(1_000_000));
             if let Some(why) = broken {
                 self.drop_follower(&why, true, hint, env, sink);
             } else if env.memory != MemoryLevel::Normal {
                 self.drop_follower("process memory above its normal level", true, hint, env, sink);
             } else if env.cfg.read_only && silent(raw, &self.tune) {
                 self.drop_follower("no word from a leader", true, hint, env, sink);
-            } else if sink.now.since(self.follower_since) >= REBUILD_RESET_MS * 1_000_000 {
-                self.rebuild_wait_ms = 0;
+            } else if f.gives_up(sink.now, give_up_ns) {
+                self.give_up_follower(hint, env, sink);
+            } else if !self.may_follow(env) {
+                // The copy's place moved (`spare_holder`).
+                self.update_follower(env, sink);
+            } else {
+                self.note_fresh(fresh, sink.now);
             }
             return;
         }
         if sink.now >= self.rebuild_at && self.may_follow(env) {
             self.update_follower(env, sink);
         }
+    }
+
+    /// The copy is fresh (or not) at `now`: fresh for `REBUILD_RESET_MS`
+    /// in a row resets the rebuild wait.
+    fn note_fresh(&mut self, fresh: bool, now: Mono) {
+        self.fresh_since = fresh_run(self.fresh_since, fresh, now);
+        if resets_rebuild_wait(self.fresh_since, now) {
+            self.rebuild_wait_ms = 0;
+        }
+    }
+
+    /// Drop a spare copy too far behind: a longer wait, then built again
+    /// only from spare time.
+    fn give_up_follower(&mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.drop_follower("too far behind for spare time", false, hint, env, sink);
+        self.rebuild_wait_ms = give_up_wait_ms(self.rebuild_wait_ms, self.tune.follower_give_up_ms);
+        self.rebuild_at = sink.now.plus_ms(self.rebuild_wait_ms);
+        self.rebuild_gated = true;
+        self.stats.follower_give_ups += 1;
     }
 
     /// Whether this member keeps a follower copy: it is a read replica,
@@ -1239,13 +1326,46 @@ impl<E: NodeEngine> Group<E> {
         let Store::Running(raw) = &self.store else { return false };
         let voter = raw.raft.prs().conf().voters().contains(to_raft(self.id, self.me));
         let replica = self.is_replica(env) && !silent(raw, &self.tune);
-        let copies = replica || (self.follow_mode != FollowerApply::Off && voter && !env.cfg.read_only);
+        let copies = replica || (self.follow_mode != FollowerApply::Off && voter && !env.cfg.read_only && self.holds_copy(raw));
         copies
             && !Leader::<E>::evicting()
             && self.leader.is_none()
             && raw.raft.state != StateRole::Leader
             && !env.fenced
             && env.memory == MemoryLevel::Normal
+    }
+
+    /// Whether this voter is where the group keeps follower copies: any
+    /// voter in step (`Full`); with spare time only the one
+    /// `spare_holder` names. With no leader known, a copy stays as it is.
+    fn holds_copy(&self, raw: &Raw) -> bool {
+        if self.follow_mode != FollowerApply::Spare {
+            return true;
+        }
+        match self.spare_copy_at(raw) {
+            Some((_, copy)) => copy == self.me,
+            None => self.follower.is_some(),
+        }
+    }
+
+    /// The leader and the voter that keeps the spare copy, if a leader is
+    /// known.
+    fn spare_copy_at(&self, raw: &Raw) -> Option<(NodeId, NodeId)> {
+        let leader = self.leader_hint()?;
+        let voters = raw.raft.prs().conf().voters().ids();
+        let copy = plinth_core::config::spare_holder(self.id, voters.iter().map(|id| from_raft(self.id, id)), leader)?;
+        Some((leader, copy))
+    }
+
+    /// A read this follower cannot serve because another voter keeps the
+    /// group's one spare copy: `NoCopy`, naming it, so the client sends
+    /// the group's reads there and to the leader.
+    fn no_copy(&self, raw: &Raw) -> Option<CoreError> {
+        if self.follow_mode != FollowerApply::Spare || self.follower.is_some() || raw.raft.state == StateRole::Leader {
+            return None;
+        }
+        let (leader, copy) = self.spare_copy_at(raw)?;
+        (copy != self.me).then_some(CoreError::NoCopy { leader, copy })
     }
 
     /// True if this member is one of the group's read replicas: a learner
@@ -1300,7 +1420,7 @@ impl<E: NodeEngine> Group<E> {
             f.set_mode(mode);
             return;
         }
-        if sink.now < self.rebuild_at {
+        if sink.now < self.rebuild_at || self.gated(env) {
             return;
         }
         let Store::Running(raw) = &self.store else { return };
@@ -1313,6 +1433,7 @@ impl<E: NodeEngine> Group<E> {
         }
         self.follower = Some(Box::new(f));
         self.follower_since = sink.now;
+        self.rebuild_gated = false;
     }
 
     /// Drop the follower copy: its reads go to `hint`. `backoff`: it could
@@ -1322,6 +1443,7 @@ impl<E: NodeEngine> Group<E> {
         warn!(self.log, "follower copy dropped"; "group" => self.id.0, "why" => why);
         f.abandon(hint, env, sink);
         E::cache_drop_group(env.cache, self.id);
+        self.fresh_since = None;
         if backoff {
             self.rebuild_wait_ms = (self.rebuild_wait_ms * 2).clamp(REBUILD_WAIT_MIN_MS, REBUILD_WAIT_MAX_MS);
             self.rebuild_at = sink.now.plus_ms(self.rebuild_wait_ms);
@@ -1458,6 +1580,11 @@ impl<E: NodeEngine> Group<E> {
         }
         let hint = self.leader_hint();
         let running = self.is_running();
+        // Computed before borrowing the store mutably.
+        let no_copy = match &self.store {
+            Store::Running(raw) if self.leader.is_none() && !E::cost(&req).write => self.no_copy(raw),
+            _ => None,
+        };
         if let (None, Some(f)) = (&self.leader, self.follower.as_mut()) {
             if !E::cost(&req).write {
                 f.follower_read(c, req, hint, env, sink);
@@ -1465,7 +1592,11 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) else {
-            let err = if running { CoreError::NotLeader { hint } } else { CoreError::NotReady };
+            let err = match no_copy {
+                Some(e) => e,
+                None if running => CoreError::NotLeader { hint },
+                None => CoreError::NotReady,
+            };
             sink.replies.push((c, error_reply::<E>(err)));
             return;
         };
@@ -1718,6 +1849,18 @@ impl<E: NodeEngine> Group<E> {
     #[cfg(test)]
     pub fn leader_built(&self) -> bool {
         self.leader.is_some()
+    }
+
+    /// The follower copy holds at most `bytes` of handed entries (tests).
+    #[cfg(test)]
+    pub fn set_copy_handed_max(&mut self, bytes: usize) -> bool {
+        self.follower.as_mut().map(|f| f.set_handed_max(bytes)).is_some()
+    }
+
+    /// Spare copies given up and rebuilt since the counters were last
+    /// taken, without taking them (tests and simulations).
+    pub fn copy_give_ups(&self) -> (u64, u64) {
+        (self.stats.follower_give_ups, self.stats.follower_rebuilds)
     }
 
     /// When the follower copy was last built (tests).
@@ -2072,9 +2215,57 @@ fn stops_deferring(now: Mono, alone_until: Mono, longer: (u64, u64)) -> bool {
     longer != (0, 0) && now >= alone_until
 }
 
+/// Since when a copy has been fresh without a break, after it was (not)
+/// `fresh` at `now`.
+fn fresh_run(since: Option<Mono>, fresh: bool, now: Mono) -> Option<Mono> {
+    fresh.then(|| since.unwrap_or(now))
+}
+
+/// A copy fresh since `since` has been so long enough at `now` to reset
+/// the rebuild wait.
+fn resets_rebuild_wait(since: Option<Mono>, now: Mono) -> bool {
+    since.is_some_and(|s| now.since(s) >= REBUILD_RESET_MS * 1_000_000)
+}
+
+/// The wait before a given-up spare copy is built again, after `prev`:
+/// doubled, from `GIVE_UP_WAIT_MIN` up to `GIVE_UP_WAIT_MAX` times the
+/// give-up age `give_up_ms`.
+fn give_up_wait_ms(prev: u64, give_up_ms: u64) -> u64 {
+    let (min, max) = (give_up_ms.saturating_mul(GIVE_UP_WAIT_MIN), give_up_ms.saturating_mul(GIVE_UP_WAIT_MAX));
+    prev.saturating_mul(2).clamp(min, max.max(min))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_give_up_waits_a_minute_then_doubles_up_to_ten() {
+        let give_up = Tune::default().follower_give_up_ms;
+        let waits: Vec<u64> = std::iter::successors(Some(give_up_wait_ms(0, give_up)), |w| Some(give_up_wait_ms(*w, give_up))).take(6).collect();
+        assert_eq!(waits, vec![60_000, 120_000, 240_000, 480_000, 600_000, 600_000]);
+        // After another kind of drop's short wait, a give-up still waits a minute.
+        assert_eq!(give_up_wait_ms(REBUILD_WAIT_MIN_MS, give_up), 60_000);
+        // A shorter give-up (simulations) waits as much shorter.
+        assert_eq!(give_up_wait_ms(0, 3_000), 6_000);
+        assert_eq!(give_up_wait_ms(1 << 40, 3_000), 60_000);
+    }
+
+    #[test]
+    fn only_a_minute_fresh_in_a_row_resets_the_rebuild_wait() {
+        let s = |n: u64| Mono(n * 1_000_000_000);
+        let mut since = None;
+        for t in 0..59 {
+            since = fresh_run(since, true, s(t));
+            assert!(!resets_rebuild_wait(since, s(t)), "at {t} s");
+        }
+        // A break starts the run again: its life does not count.
+        since = fresh_run(since, false, s(59));
+        assert_eq!(since, None);
+        since = fresh_run(since, true, s(60));
+        assert!(!resets_rebuild_wait(since, s(119)));
+        assert!(resets_rebuild_wait(fresh_run(since, true, s(120)), s(120)));
+    }
 
     #[test]
     fn a_longer_log_is_deferred_to_until_the_long_timeout() {

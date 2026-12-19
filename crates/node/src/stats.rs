@@ -185,9 +185,15 @@ pub(crate) struct GroupStats {
     pub writes: WriteTimes,
     /// Reads a follower's copy served.
     pub follower_reads: u64,
-    /// A follower copy's lag, sampled every tick: how long since it last
-    /// had every committed entry it was handed applied (0 when it has).
-    pub follower_lag: Hist,
+    /// A serving follower copy's staleness, sampled every tick: the age
+    /// of its oldest entry handed as committed and not applied (0 when it
+    /// applied all).
+    pub follower_staleness: Hist,
+    /// Spare-time copies of this member dropped as too far behind
+    /// (`Tune::follower_give_up_ms`, or past the held entries).
+    pub follower_give_ups: u64,
+    /// Spare-time copies built again from spare time after a give-up.
+    pub follower_rebuilds: u64,
     /// Set by a leader's stats: its line has the leader-only parts (cold
     /// reads, reindex jobs). A follower serves no reads, so zeros there
     /// would read as "never counted".
@@ -220,7 +226,9 @@ impl GroupStats {
         self.refused.merge(&o.refused);
         self.writes.merge(&o.writes);
         self.follower_reads = self.follower_reads.saturating_add(o.follower_reads);
-        self.follower_lag.merge(&o.follower_lag);
+        self.follower_staleness.merge(&o.follower_staleness);
+        self.follower_give_ups = self.follower_give_ups.saturating_add(o.follower_give_ups);
+        self.follower_rebuilds = self.follower_rebuilds.saturating_add(o.follower_rebuilds);
         self.leader |= o.leader;
     }
 
@@ -283,8 +291,11 @@ impl GroupStats {
         if self.skipped > 0 {
             let _ = write!(line, " skipped sends {}", self.skipped);
         }
-        if self.follower_lag.count() > 0 {
-            let _ = write!(line, " follower reads {} lag {}", self.follower_reads, self.follower_lag.describe());
+        if self.follower_staleness.count() > 0 {
+            let _ = write!(line, " follower reads {} staleness {}", self.follower_reads, self.follower_staleness.describe());
+        }
+        if self.follower_give_ups > 0 || self.follower_rebuilds > 0 {
+            let _ = write!(line, " follower copy given up {} rebuilt {}", self.follower_give_ups, self.follower_rebuilds);
         }
         let _ = write!(line, " refused {}", self.refused.describe());
         Some(line)
