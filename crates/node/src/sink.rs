@@ -230,7 +230,7 @@ impl IoSink {
     }
 
     /// `send_class_with`, with `room` bytes made free first (`send_room_with`).
-    fn send_class_room_with(&mut self, conn: ConnId, class: Class, room: usize, f: impl FnOnce(&mut Vec<u8>)) {
+    pub(crate) fn send_class_room_with(&mut self, conn: ConnId, class: Class, room: usize, f: impl FnOnce(&mut Vec<u8>)) {
         if let Some(&(_, _, i)) = self.sends.iter().find(|(c, k, _)| *c == conn && *k == class) {
             if let Some(data) = self.out.get_mut(i).and_then(|o| send_data(o, conn, class)) {
                 data.reserve(room);

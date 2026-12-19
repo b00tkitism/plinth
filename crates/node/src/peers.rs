@@ -40,7 +40,8 @@
 //! replica (`ReadAnswer`) sends its link's held frames at once
 //! (`flush_held_to`): the read waits for those entries.
 
-use crate::framing::{frame_raft, frame_value};
+use crate::framing::{frame_raft, frame_value, raft_frame_len};
+use prost::Message as _;
 use crate::sink::{Class, IoSink};
 use plinth_core::io::{tag, ConnId, Output};
 use plinth_core::peer::PeerMsg;
@@ -408,9 +409,8 @@ impl Peers {
     /// Send one message in its class (`peer_class`). Returns false if it
     /// was dropped (queue full or no address known).
     pub fn send<I: Wire>(&mut self, node: NodeId, msg: &PeerMsg<I>, sink: &mut IoSink) -> bool {
-        self.send_encoded(node, peer_class(msg), sink, |out| {
+        self.send_encoded(node, peer_class(msg), 0, sink, |out| {
             frame_value(msg, out);
-            true
         })
     }
 
@@ -418,18 +418,19 @@ impl Peers {
     /// straight into the call's send buffer. Returns false if it was
     /// dropped.
     pub fn send_raft(&mut self, node: NodeId, group: GroupId, m: &RaftMessage, sink: &mut IoSink) -> bool {
-        self.send_encoded(node, raft_class(m), sink, |out| frame_raft(group, m, out))
+        let msg_len = m.encoded_len();
+        self.send_encoded(node, raft_class(m), raft_frame_len(msg_len), sink, |out| frame_raft(group, m, msg_len, out))
     }
 
-    /// Frame a message with `encode` (false: it could not be encoded): on
-    /// an open link into the call's send buffer of its class, else into
-    /// the link's queue of that class.
+    /// Frame a message of `room` bytes (0: not known) with `encode`: on an
+    /// open link into the call's send buffer of its class, with the room
+    /// made first, else into the link's queue of that class.
     ///
     /// A node of another DC whose address is not held (never learned, or
     /// its link was evicted) gets no link: the frame is dropped, so no
     /// queue grows outside the shared cap, and the sender's timeout sends
     /// the next frame through a front door (`remote_failed`).
-    fn send_encoded(&mut self, node: NodeId, class: Class, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+    fn send_encoded(&mut self, node: NodeId, class: Class, room: usize, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
         if !self.links.contains_key(&node) && self.other_dc(node) {
             return false;
         }
@@ -440,14 +441,11 @@ impl Peers {
                 // Bulk frames keep their order: held ones go first.
                 sink.send_class_vec(conn, Class::Bulk, std::mem::take(&mut link.held.bulk));
             }
-            let mut ok = false;
-            sink.send_class_with(conn, class, |out| ok = encode(out));
-            return ok;
+            sink.send_class_room_with(conn, class, room, encode);
+            return true;
         }
-        let mut frame = Vec::new();
-        if !encode(&mut frame) {
-            return false;
-        }
+        let mut frame = Vec::with_capacity(room);
+        encode(&mut frame);
         let len = frame.len();
         // A link of another DC queues only within the share left for all
         // of them; a frame refused still opens the link (later frames go
@@ -466,14 +464,14 @@ impl Peers {
     /// Hold a Raft message of `group` for `node` until `flush_held`, in its
     /// class. Returns false if it was dropped.
     pub fn hold_raft(&mut self, node: NodeId, group: GroupId, m: &RaftMessage, sink: &mut IoSink) -> bool {
-        self.hold_encoded(node, raft_class(m), sink, |out| frame_raft(group, m, out))
+        let msg_len = m.encoded_len();
+        self.hold_encoded(node, raft_class(m), raft_frame_len(msg_len), sink, |out| frame_raft(group, m, msg_len, out))
     }
 
     /// Hold a peer message for `node` until `flush_held`, in its class.
     pub fn hold<I: Wire>(&mut self, node: NodeId, msg: &PeerMsg<I>, sink: &mut IoSink) -> bool {
-        self.hold_encoded(node, peer_class(msg), sink, |out| {
+        self.hold_encoded(node, peer_class(msg), 0, sink, |out| {
             frame_value(msg, out);
-            true
         })
     }
 
@@ -481,9 +479,9 @@ impl Peers {
     /// between leaders and read replicas share one send per
     /// `Tune::replica_flush_ms` instead of one per loop turn. A link that
     /// is not up queues the frame as `send_encoded` does.
-    fn hold_encoded(&mut self, node: NodeId, class: Class, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+    fn hold_encoded(&mut self, node: NodeId, class: Class, room: usize, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
         let Some(link) = self.links.get_mut(&node).filter(|l| matches!(l.state, State::Up(_))) else {
-            return self.send_encoded(node, class, sink, encode);
+            return self.send_encoded(node, class, room, sink, encode);
         };
         link.used_at = sink.now;
         if link.held.control.is_empty() && link.held.bulk.is_empty() {
@@ -494,10 +492,11 @@ impl Peers {
             Class::Bulk => &mut link.held.bulk,
         };
         if buf.capacity() == 0 {
-            *buf = plinth_core::buf::take(HELD_START_BYTES);
+            *buf = plinth_core::buf::take(HELD_START_BYTES.max(room));
         }
         self.held_since.get_or_insert(sink.now);
-        encode(buf)
+        encode(buf);
+        true
     }
 
     /// When the oldest held frame was held, if any is.
@@ -701,6 +700,31 @@ mod tests {
         s.out.clear();
         p.send(NodeId(2), &hello(), &mut s);
         assert!(matches!(s.out[0], Output::Send { conn: ConnId(5), .. }));
+    }
+
+    /// A Raft message of known size is framed into one pooled send buffer
+    /// of that size: no regrowth from the sink's small start buffer, and
+    /// the buffer goes back to the pool once sent (a power of two).
+    #[test]
+    fn a_raft_frame_takes_one_pooled_buffer_of_its_size() {
+        use raft::eraftpb::Entry;
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "a:1".into(), &mut s);
+        assert!(p.send(NodeId(2), &hello(), &mut s));
+        let t = connect_token(&s.out);
+        p.on_connected(t.seq, ConnId(5), &mut s);
+        assert!(p.is_up(NodeId(2)));
+        let e = Entry { index: 5, term: 2, data: vec![9; 40_000], ..Default::default() };
+        let m = RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 2, entries: vec![e], ..Default::default() };
+        let len = raft_frame_len(m.encoded_len());
+        let pooled = plinth_core::buf::take(len);
+        let at = pooled.as_ptr();
+        plinth_core::buf::recycle(pooled);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        assert!(p.send_raft(NodeId(2), GroupId(4), &m, &mut s));
+        let Some(Output::SendBulk { data, .. }) = s.out.first() else { panic!("no bulk send: {:?}", s.out.len()) };
+        assert_eq!((data.as_ptr(), data.capacity(), data.len()), (at, len.next_power_of_two(), len));
     }
 
     /// Addresses of other DCs' nodes are learned only where none is known,
