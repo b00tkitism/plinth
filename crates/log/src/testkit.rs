@@ -218,7 +218,7 @@ pub(crate) fn open(disk: &mut FakeDisk, segment_bytes: u64, sync: bool) -> (Raft
 }
 
 pub(crate) fn entry(index: u64, term: u64, len: usize) -> Entry {
-    Entry { index, term, data: vec![(index % 251) as u8; len], ..Entry::default() }
+    Entry { index, term, data: vec![(index % 251) as u8; len].into(), ..Entry::default() }
 }
 
 pub(crate) fn entries(from: u64, to: u64, term: u64, len: usize) -> Vec<Entry> {

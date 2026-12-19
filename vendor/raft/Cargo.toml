@@ -61,6 +61,7 @@ version = "2"
 
 [dependencies.raft-proto]
 version = "0.7.0"
+path = "../raft-proto"
 default-features = false
 
 [dependencies.rand]

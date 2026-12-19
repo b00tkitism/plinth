@@ -243,7 +243,7 @@ fn decode_fields(kind: u8, r: &mut Reader<'_>) -> Result<Record, plinth_wire::De
                     entry_type: i32::from_le_bytes(r.u32()?.to_le_bytes()),
                     term: r.u64()?,
                     index,
-                    data: r.bytes("entry data", RECORD_MAX)?,
+                    data: r.bytes("entry data", RECORD_MAX)?.into(),
                     context: r.bytes("entry context", RECORD_MAX)?,
                     ..Entry::default()
                 });
@@ -311,7 +311,7 @@ mod tests {
     use super::*;
 
     fn entry(index: u64, term: u64, data: &[u8]) -> Entry {
-        Entry { index, term, data: data.to_vec(), context: vec![9], entry_type: 1, ..Entry::default() }
+        Entry { index, term, data: data.to_vec().into(), context: vec![9], entry_type: 1, ..Entry::default() }
     }
 
     fn conf() -> ConfState {

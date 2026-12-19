@@ -327,7 +327,7 @@ mod tests {
     use super::*;
 
     fn entry(index: u64, len: usize) -> Entry {
-        Entry { index, term: 1, data: vec![1; len], ..Entry::default() }
+        Entry { index, term: 1, data: vec![1; len].into(), ..Entry::default() }
     }
 
     #[test]

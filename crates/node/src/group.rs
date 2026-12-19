@@ -858,12 +858,12 @@ impl<E: NodeEngine> Group<E> {
     /// and trims. Batches are left to the leader's state.
     fn raft_path_entry(&mut self, e: &Entry, sink: &mut Sink<E>) {
         match e.get_entry_type() {
-            EntryType::EntryConfChange => match ConfChange::decode(e.data.as_slice()) {
+            EntryType::EntryConfChange => match ConfChange::decode(&e.data[..]) {
                 Ok(cc) => self.apply_conf(e.index, &cc.into_v2(), sink),
                 Err(err) => sink.fail(format!("group {}: conf change {} does not decode: {}", self.id.0, e.index, err)),
             },
             // An empty V2 change is valid: it is how a joint configuration is left.
-            EntryType::EntryConfChangeV2 => match ConfChangeV2::decode(e.data.as_slice()) {
+            EntryType::EntryConfChangeV2 => match ConfChangeV2::decode(&e.data[..]) {
                 Ok(cc) => self.apply_conf(e.index, &cc, sink),
                 Err(err) => sink.fail(format!("group {}: conf change {} does not decode: {}", self.id.0, e.index, err)),
             },
@@ -2152,7 +2152,7 @@ mod tests {
     fn the_change_stream_drops_hidden_commands_but_keeps_their_batches() {
         let hidden = Cmd::Hidden;
         let plain = Cmd::Core(CoreCmd::Slice(Slice { close: true }));
-        let entry = |index: u64, cmds: Vec<Cmd>| Entry { index, data: to_bytes(&EntryData::Batch(Batch { time: LogTime(1), cmds })), ..Default::default() };
+        let entry = |index: u64, cmds: Vec<Cmd>| Entry { index, data: to_bytes(&EntryData::Batch(Batch { time: LogTime(1), cmds })).into(), ..Default::default() };
         let reply = log_reply(LogIndex(4), vec![entry(4, vec![hidden.clone(), plain.clone()]), entry(5, vec![hidden])]);
         let want = vec![
             (LogIndex(4), Batch { time: LogTime(1), cmds: vec![plain] }),
@@ -2387,7 +2387,7 @@ mod tests {
     #[test]
     fn log_reply_keeps_batches_only() {
         let batch = Batch { time: LogTime(5), cmds: vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))] };
-        let e1 = Entry { index: 3, data: to_bytes(&EntryData::Batch(batch.clone())), ..Default::default() };
+        let e1 = Entry { index: 3, data: to_bytes(&EntryData::Batch(batch.clone())).into(), ..Default::default() };
         let e2 = Entry { index: 4, ..Default::default() };
         let mut e3 = Entry { index: 5, ..Default::default() };
         e3.set_entry_type(EntryType::EntryConfChangeV2);

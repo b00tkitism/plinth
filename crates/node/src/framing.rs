@@ -38,12 +38,19 @@ pub(crate) fn frame_value<T: Wire>(value: &T, out: &mut Vec<u8>) -> usize {
     len
 }
 
+/// Bytes of the frame of a Raft message whose encoding is `msg_len` bytes
+/// (`m.encoded_len()`, worked out once by the sender).
+pub(crate) fn raft_frame_len(msg_len: usize) -> usize {
+    RAFT_HEAD + msg_len
+}
+
 /// Append `PeerMsg::Raft { group, msg: m encoded }` as one frame, encoding
-/// `m` in place. False (and nothing appended) if prost refused to encode.
-pub(crate) fn frame_raft(group: GroupId, m: &RaftMessage, out: &mut Vec<u8>) -> bool {
+/// `m` in place. `msg_len` is `m.encoded_len()`: the caller sizes its
+/// buffer by it, and it is not worked out again here.
+pub(crate) fn frame_raft(group: GroupId, m: &RaftMessage, msg_len: usize, out: &mut Vec<u8>) {
     let start = out.len();
-    // One growth for the whole frame, not a series while prost writes it.
-    out.reserve(RAFT_HEAD + m.encoded_len());
+    // One growth for the whole frame (none when the caller made room).
+    out.reserve(raft_frame_len(msg_len));
     out.extend_from_slice(&[0; LEN_BYTES]);
     out.push(VERSION);
     // `msg` is the variant's last field, a u32 length then the bytes: the
@@ -52,15 +59,14 @@ pub(crate) fn frame_raft(group: GroupId, m: &RaftMessage, out: &mut Vec<u8>) -> 
     PeerMsg::<()>::Raft { group, msg: Vec::new() }.encode(out);
     let msg_len_at = out.len() - LEN_BYTES;
     let before = out.len();
-    if m.encode(out).is_err() {
-        out.truncate(start);
-        return false;
-    }
-    let msg_len = out.len() - before;
-    patch_len(out, msg_len_at, msg_len);
+    // `encode_raw`: prost's `encode` would work out the length again to
+    // check room, which a `Vec` always has.
+    m.encode_raw(out);
+    let written = out.len() - before;
+    debug_assert_eq!(written, msg_len, "msg_len is m.encoded_len()");
+    patch_len(out, msg_len_at, written);
     let len = out.len() - start - LEN_BYTES;
     patch_len(out, start, len);
-    true
 }
 
 /// A `PeerMsg::Raft` payload's group and message bytes, read in place
@@ -157,7 +163,7 @@ mod tests {
     }
 
     fn raft_msg() -> RaftMessage {
-        let e = Entry { index: 5, term: 2, data: vec![9; 300], ..Default::default() };
+        let e = Entry { index: 5, term: 2, data: vec![9; 300].into(), ..Default::default() };
         RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 2, entries: vec![e], ..Default::default() }
     }
 
@@ -165,7 +171,7 @@ mod tests {
     fn frame_raft_matches_the_codec_and_reads_back_in_place() {
         let m = raft_msg();
         let mut out = vec![1];
-        assert!(frame_raft(GroupId(4), &m, &mut out));
+        frame_raft(GroupId(4), &m, m.encoded_len(), &mut out);
         let want = framed(&PeerMsg::Raft { group: GroupId(4), msg: m.encode_to_vec() });
         assert_eq!(&out[1..], &want[..]);
         let (group, bytes) = raft_in_place(&out[1 + LEN_BYTES..]).expect("raft frame");
@@ -177,7 +183,7 @@ mod tests {
     fn frame_raft_grows_its_buffer_once() {
         let m = raft_msg();
         let mut out = Vec::new();
-        assert!(frame_raft(GroupId(4), &m, &mut out));
+        frame_raft(GroupId(4), &m, m.encoded_len(), &mut out);
         assert_eq!(out.len(), RAFT_HEAD + m.encoded_len());
         assert_eq!(out.capacity(), out.len());
     }

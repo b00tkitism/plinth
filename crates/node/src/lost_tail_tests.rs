@@ -300,7 +300,7 @@ fn a_voter_or_an_equal_log_does_not_make_a_removed_member_campaign() {
 /// Entry `index` of term 1: the change that removes member 1 of 1..=3.
 fn removal_of_1(index: u64) -> Entry {
     let cc = member_change(GroupId(1), &ConfState::from((vec![1, 2, 3], vec![])), &[NodeId(2), NodeId(3)], &[]);
-    Entry { index, term: 1, entry_type: EntryType::EntryConfChangeV2.into(), data: cc.encode_to_vec(), ..Entry::default() }
+    Entry { index, term: 1, entry_type: EntryType::EntryConfChangeV2.into(), data: cc.encode_to_vec().into(), ..Entry::default() }
 }
 
 /// Members 1..=3 holding entries 1..=`last[i]` of term 1, entry 3 the
