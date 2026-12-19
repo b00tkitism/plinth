@@ -9,7 +9,8 @@
 //! room.
 
 /// Spare-time work runs only while the loop worked less than this share
-/// (percent) of the last whole second, spare-time slices not counted.
+/// (percent) of the last whole second, its spare-time slices included:
+/// spare work cannot take the loop past it for long.
 /// The loop works about 65 % of the time at peak on the test box and about
 /// 40-47 % at half its peak rate. Measured there (2026-12-19): at 50, spare
 /// work at half rate still added about a fifth to the write p99; at 40,
@@ -38,8 +39,7 @@ impl LoopLoad {
         LoopLoad { since: now, work_ns: 0, last_pct: 0 }
     }
 
-    /// The loop worked `work_ns` (spare-time slices not counted) in the turn
-    /// that ends at `now`.
+    /// The loop worked `work_ns` in the turn that ends at `now`.
     pub fn worked(&mut self, now: u64, work_ns: u64) {
         self.work_ns = self.work_ns.saturating_add(work_ns);
         let wall = now.saturating_sub(self.since);

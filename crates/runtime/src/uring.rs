@@ -1155,9 +1155,6 @@ pub struct Executor<M: Machine + StatsSource> {
     /// How busy the loop was over the last second: spare-time work runs
     /// only with room (`busy::SPARE_BUSY_MAX_PCT`).
     load: LoopLoad,
-    /// Time spent in spare-time slices since the last wait returned (not
-    /// counted as the loop's work by `load`).
-    spare_ns: u64,
     /// Spare time earned by idle waits and not yet spent (`SPARE_SHARE_DIV`).
     /// A slice may run past it: the debt (below 0) is paid by later waits
     /// before the next slice.
@@ -1261,7 +1258,6 @@ impl<M: Machine + StatsSource> Executor<M> {
             stats: LoopStats::new(),
             awake_at: mono_now().0,
             load: LoopLoad::new(mono_now().0),
-            spare_ns: 0,
             spare_credit_ns: 0,
             received_at: VecDeque::new(),
             handle_at: 0,
@@ -1347,7 +1343,6 @@ impl<M: Machine + StatsSource> Executor<M> {
         }
         self.out = out;
         let took = mono_now().0.saturating_sub(start.0);
-        self.spare_ns = self.spare_ns.saturating_add(took);
         self.spare_credit_ns = self.spare_credit_ns.saturating_sub(i64::try_from(took).unwrap_or(i64::MAX));
         self.stats.idle(took);
         Ok(())
@@ -1461,7 +1456,7 @@ impl<M: Machine + StatsSource> Executor<M> {
         let entered_at = mono_now().0;
         let cpu_at = if spare_work { thread_cpu_ns() } else { 0 };
         let turn_ns = entered_at.saturating_sub(self.awake_at);
-        self.load.worked(entered_at, turn_ns.saturating_sub(std::mem::take(&mut self.spare_ns)));
+        self.load.worked(entered_at, turn_ns);
         self.stats.waiting(turn_ns);
         self.stats.entered();
         let mut how = wait_for(work_left, next, mono_now());
@@ -3504,6 +3499,9 @@ mod tests {
         started: Option<Mono>,
         done: bool,
         slices_after: u64,
+        /// The last slice after `settle_ms`, and the longest gap between two.
+        last_slice: Option<Mono>,
+        longest_gap_ns: u64,
     }
 
     impl Machine for Busy {
@@ -3528,6 +3526,10 @@ mod tests {
             while mono_now().since(now) < 20_000 {}
             if self.started.is_some_and(|s| now.since(s) > self.settle_ms * 1_000_000) {
                 self.slices_after += 1;
+                if let Some(last) = self.last_slice {
+                    self.longest_gap_ns = self.longest_gap_ns.max(now.since(last));
+                }
+                self.last_slice = Some(now);
             }
         }
     }
@@ -3539,25 +3541,29 @@ mod tests {
     }
 
     /// Spare-time slices after the first 1.5 s of a loop that works
-    /// `work_us` of every millisecond for 3 s.
-    fn slices_when_busy(work_us: u64) -> u64 {
+    /// `work_us` of every millisecond for 3 s, and the longest gap between
+    /// two of them.
+    fn slices_when_busy(work_us: u64) -> (u64, u64) {
         let dir = std::env::temp_dir().join(format!("plinth-runtime-busy-{}-{work_us}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let busy = Busy { work_us, run_ms: 3_000, settle_ms: 1_500, started: None, done: false, slices_after: 0 };
+        let busy = Busy { work_us, run_ms: 3_000, settle_ms: 1_500, started: None, done: false, slices_after: 0, last_slice: None, longest_gap_ns: 0 };
         let mut exec = Executor::new(busy, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
         exec.run().expect("run");
-        let slices = exec.machine.slices_after;
+        let got = (exec.machine.slices_after, exec.machine.longest_gap_ns);
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
-        slices
+        got
     }
 
     /// A loop busy above `SPARE_BUSY_MAX_PCT` gets no spare-time slices,
-    /// though it waits between its turns; one well below gets them.
+    /// though it waits between its turns; one well below gets them all
+    /// along.
     #[test]
     fn spare_time_work_runs_only_while_the_loop_has_room() {
-        assert_eq!(slices_when_busy(850), 0, "slices in a loop 85 % busy");
-        assert!(slices_when_busy(100) > 0, "no slices in a loop 10 % busy");
+        assert_eq!(slices_when_busy(850).0, 0, "slices in a loop 85 % busy");
+        let (slices, gap) = slices_when_busy(100);
+        assert!(slices > 0, "no slices in a loop 10 % busy");
+        assert!(gap < 500_000_000, "a loop 10 % busy went {gap} ns without a slice");
     }
 
     /// Spare-time work runs only when the loop would sleep: endless spare
