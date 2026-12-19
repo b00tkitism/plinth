@@ -132,6 +132,29 @@ always replays the exact same run: replay a failing seed with
 that run. `plinth-sim --help` lists the knobs (sync mode, moves, member
 changes, nodes, groups and more).
 
+### Host setup
+
+- Log and data disks: xfs. io_uring writes buffered data inline on xfs; on a
+  filesystem without async buffered writes (ext4) each write goes through an
+  io-wq worker thread on the engine's core. On a memory filesystem (tmpfs)
+  the engine writes and reads files on its loop itself.
+- Connection tracking: engines talk over many short TCP sends, and netfilter's
+  connection tracking costs a few percent of engine CPU wherever the
+  `nf_conntrack` module is loaded (about 3 % on loopback in our benchmark).
+  Skip it for the engines' client and peer ports in the raw table, for
+  example for a peer port range 7000-7999:
+
+  ```sh
+  iptables -t raw -A PREROUTING -p tcp --dport 7000:7999 -j NOTRACK
+  iptables -t raw -A PREROUTING -p tcp --sport 7000:7999 -j NOTRACK
+  iptables -t raw -A OUTPUT -p tcp --dport 7000:7999 -j NOTRACK
+  iptables -t raw -A OUTPUT -p tcp --sport 7000:7999 -j NOTRACK
+  ```
+
+  (the same with `ip6tables` for IPv6; nftables: a `notrack` rule in a
+  `raw`-priority chain). Rules that match on connection state then no longer
+  see these ports.
+
 ## Usage
 
 Writing an engine means deciding four things: what a key holds, what a request
