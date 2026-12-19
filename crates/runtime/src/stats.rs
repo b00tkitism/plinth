@@ -239,6 +239,8 @@ pub struct LoopStats {
     reads_disk: u64,
     /// File reads on a memory filesystem, copied by the loop itself.
     reads_inline: u64,
+    /// File writes on a memory filesystem, copied by the loop itself.
+    writes_inline: u64,
     /// Heap allocations in the process this interval (feature
     /// `alloc-count`; `None` without it).
     allocs: Option<u64>,
@@ -301,6 +303,7 @@ impl LoopStats {
             reads_cached: 0,
             reads_disk: 0,
             reads_inline: 0,
+            writes_inline: 0,
             allocs: None,
             busy_ns_sum: 0,
             busy_turns: Hist::default(),
@@ -472,6 +475,17 @@ impl LoopStats {
         self.reads_inline += 1;
     }
 
+    /// A file write on a memory filesystem, done by the loop.
+    pub fn write_inline(&mut self) {
+        self.writes_inline += 1;
+    }
+
+    /// File writes done by the loop on a memory filesystem, this interval.
+    #[cfg(test)]
+    pub fn writes_inline(&self) -> u64 {
+        self.writes_inline
+    }
+
     /// `n` heap allocations this interval (feature `alloc-count`).
     pub fn allocated(&mut self, n: u64) {
         self.allocs = Some(n);
@@ -579,8 +593,8 @@ impl LoopStats {
         );
         let _ = write!(
             l,
-            ", file reads {} from page cache inline, {} from disk, {} inline on a memory fs",
-            self.reads_cached, self.reads_disk, self.reads_inline
+            ", file reads {} from page cache inline, {} from disk, {} inline on a memory fs, file writes {} inline on a memory fs",
+            self.reads_cached, self.reads_disk, self.reads_inline, self.writes_inline
         );
         if let Some(n) = self.allocs {
             let _ = write!(l, ", allocations {} ({:.1} per input)", n, ratio(n, self.inputs));
