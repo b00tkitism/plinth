@@ -134,10 +134,9 @@ changes, nodes, groups and more).
 
 ### Host setup
 
-- Log and data disks: xfs. io_uring writes buffered data inline on xfs; on a
-  filesystem without async buffered writes (ext4) each write goes through an
-  io-wq worker thread on the engine's core. On a memory filesystem (tmpfs)
-  the engine writes and reads files on its loop itself.
+- Log and data disks: xfs. io_uring writes buffered data on it inline; on a
+  filesystem without async buffered writes each write goes through an io-wq
+  worker thread on the engine's core.
 - Connection tracking: engines talk over many short TCP sends, and netfilter's
   connection tracking costs a few percent of engine CPU wherever the
   `nf_conntrack` module is loaded (about 3 % on loopback in our benchmark).

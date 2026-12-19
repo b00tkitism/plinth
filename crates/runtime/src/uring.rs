@@ -446,31 +446,6 @@ fn pread_into(fd: RawFd, buf: &mut Vec<u8>, offset: u64, want: usize) -> Result<
     }
 }
 
-/// Write `buf[done..]` to `fd` at `offset + done` with blocking `pwrite`
-/// until all of it is written. No progress is out of space, as for a ring
-/// write.
-fn pwrite_from(fd: RawFd, buf: &[u8], offset: u64, mut done: usize) -> Result<(), IoError> {
-    while done < buf.len() {
-        let rest = &buf[done..];
-        let at = libc::off_t::try_from(offset.saturating_add(done as u64)).map_err(|_| IoError::Os(libc::EINVAL))?;
-        // SAFETY: pwrite reads at most `rest.len()` bytes of `rest`; a bad
-        // `fd` only fails.
-        let n = unsafe { libc::pwrite(fd, rest.as_ptr().cast(), rest.len(), at) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(std_error(&e));
-        }
-        if n == 0 {
-            return Err(IoError::NoSpace);
-        }
-        done += n.unsigned_abs().min(rest.len());
-    }
-    Ok(())
-}
-
 /// Whether multishot receives work (`Executor::multishot`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Multishot {
@@ -485,8 +460,7 @@ enum Multishot {
 /// An open file.
 struct File {
     fd: OwnedFd,
-    /// On a memory filesystem: read and written inline (`read_inline`,
-    /// `write_inline`).
+    /// On a memory filesystem: read inline (`read_inline`).
     memory: bool,
     /// `RWF_NOWAIT` is worth asking (cleared when the filesystem refuses
     /// it).
@@ -2172,14 +2146,10 @@ impl<M: Machine + StatsSource> Executor<M> {
     }
 
     fn write(&mut self, token: Token, file: FileId, buf: Vec<u8>, offset: u64, done: usize) -> io::Result<()> {
-        let Some((fd, memory)) = self.files.get(file.0).map(|f| (f.fd.as_raw_fd(), f.memory)) else {
+        let Some(fd) = self.files.get(file.0).map(|f| f.fd.as_raw_fd()) else {
             self.inputs.push_back(Input::Written { token, result: Err(IoError::Os(libc::EBADF)) });
             return Ok(());
         };
-        if memory {
-            self.write_inline(token, fd, buf, offset, done);
-            return Ok(());
-        }
         if done >= buf.len() {
             // Written: the buffer goes back to the pool (WAL and file
             // writers take theirs from it).
@@ -2228,18 +2198,6 @@ impl<M: Machine + StatsSource> Executor<M> {
         // (heap memory owned by the op, never read before the kernel
         // writes it); fd as in write.
         unsafe { self.push(e, Op::Read { token, file, buf, offset, want, nowait }) }
-    }
-
-    /// Write a file on a memory filesystem with `pwrite` on the loop thread.
-    /// io_uring has no async buffered writes there, so it would hand every
-    /// write to an io-wq worker on this core (two thread switches, and the
-    /// write ends only when the loop yields); the copy never waits for a
-    /// disk. `Written` is queued at once, in this turn.
-    fn write_inline(&mut self, token: Token, fd: RawFd, buf: Vec<u8>, offset: u64, done: usize) {
-        self.stats.write_inline();
-        let result = pwrite_from(fd, &buf, offset, done);
-        plinth_core::buf::recycle(buf);
-        self.inputs.push_back(Input::Written { token, result });
     }
 
     /// Read a file on a memory filesystem with `pread` on the loop thread.
@@ -3713,77 +3671,6 @@ mod tests {
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(second, "the second open never completed after {} chained reads", reads);
-    }
-
-    /// Opens `f`, writes 5000 bytes at offset 3 and asks a write to a file
-    /// that is not open, then exits with what came back.
-    struct WriteBack {
-        written: Vec<WriteAnswer>,
-    }
-
-    /// A write's token seq and its answer.
-    type WriteAnswer = (u64, Result<(), IoError>);
-
-    impl Machine for WriteBack {
-        fn handle(&mut self, _now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
-            match input {
-                Input::Start => out.push(Output::Open { token: Token { tag: 5, group: 0, seq: 1 }, path: "f".into(), create: true }),
-                Input::Opened { result: Ok((file, _)), .. } => {
-                    out.push(Output::Write { token: Token { tag: 1, group: 0, seq: 2 }, file, offset: 3, data: vec![7u8; 5000] });
-                    out.push(Output::Write { token: Token { tag: 1, group: 0, seq: 3 }, file: FileId(u64::MAX), offset: 0, data: vec![1u8; 4] });
-                }
-                Input::Written { token, result } => self.written.push((token.seq, result)),
-                _ => {}
-            }
-        }
-
-        fn should_exit(&self) -> bool {
-            self.written.len() >= 2
-        }
-    }
-
-    impl StatsSource for WriteBack {
-        fn stats_lines(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-    }
-
-    /// Runs `WriteBack` in `dir`: (writes answered, inline writes, file bytes).
-    fn write_back(dir: &Path) -> (Vec<WriteAnswer>, u64, Vec<u8>) {
-        std::fs::create_dir_all(dir).expect("dir");
-        let mut exec = Executor::new(WriteBack { written: Vec::new() }, dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
-        exec.run().expect("run");
-        let mut written = std::mem::take(&mut exec.machine.written);
-        let inline = exec.stats.writes_inline();
-        drop(exec);
-        let bytes = std::fs::read(dir.join("f")).expect("file");
-        let _ = std::fs::remove_dir_all(dir);
-        written.sort_by_key(|(seq, _)| *seq);
-        (written, inline, bytes)
-    }
-
-    #[test]
-    fn a_memory_fs_file_is_written_by_the_loop_and_others_by_the_ring() {
-        let mut want = vec![0u8; 3];
-        want.extend([7u8; 5000]);
-        let expected = vec![(2, Ok(())), (3, Err(IoError::Os(libc::EBADF)))];
-        let shm = Path::new("/dev/shm");
-        if shm.is_dir() {
-            let (written, inline, bytes) = write_back(&shm.join(format!("plinth-runtime-wb-{}", std::process::id())));
-            assert_eq!(written, expected);
-            assert_eq!(inline, 1, "memory fs: the loop writes");
-            assert!(bytes == want, "{} bytes", bytes.len());
-        }
-        let disk = std::env::temp_dir().join(format!("plinth-runtime-wb-{}", std::process::id()));
-        std::fs::create_dir_all(&disk).expect("dir");
-        let on_memory = std::fs::File::open(&disk).map(|f| on_memory_fs(f.as_raw_fd())).unwrap_or(true);
-        if !on_memory {
-            let (written, inline, bytes) = write_back(&disk);
-            assert_eq!(written, expected);
-            assert_eq!(inline, 0, "a disk filesystem: the ring writes");
-            assert!(bytes == want, "{} bytes", bytes.len());
-        }
-        let _ = std::fs::remove_dir_all(&disk);
     }
 
     /// An executor running `Spinner` (never run here) with no listeners.
