@@ -566,6 +566,22 @@ fn persist_is_visible_at_once_and_durable_on_event() {
     assert_eq!(reopen(&mut disk, 1 << 20).last_index().unwrap(), 3);
 }
 
+/// Entries raft reads back (one append per follower) share the bytes the
+/// log was given: no copy of an entry's data, however often it is read.
+#[test]
+fn entries_read_back_share_the_persisted_bytes() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let given = entries(1, 3, 1, 300);
+    let at: Vec<*const u8> = given.iter().map(|e| e.data.as_ptr()).collect();
+    let mut out = Vec::new();
+    log.persist(1, None, given, Some(hard(1, 1, 0)), &mut out);
+    for _ in 0..2 {
+        let got = log.entries(1, 4, None, GetEntriesContext::empty(false)).unwrap();
+        assert_eq!(got.iter().map(|e| e.data.as_ptr()).collect::<Vec<_>>(), at);
+    }
+}
+
 /// Every `Persisted` must follow a sync that came after the last write.
 #[test]
 fn persisted_strictly_in_order_and_after_sync() {

@@ -56,7 +56,7 @@ mod tests {
     use super::*;
 
     fn e(index: u64, len: usize) -> Entry {
-        Entry { index, term: 1, data: vec![0; len], ..Default::default() }
+        Entry { index, term: 1, data: vec![0; len].into(), ..Default::default() }
     }
 
     fn indexes(h: &Handed) -> Vec<u64> {

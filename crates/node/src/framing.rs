@@ -163,7 +163,7 @@ mod tests {
     }
 
     fn raft_msg() -> RaftMessage {
-        let e = Entry { index: 5, term: 2, data: vec![9; 300], ..Default::default() };
+        let e = Entry { index: 5, term: 2, data: vec![9; 300].into(), ..Default::default() };
         RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 2, entries: vec![e], ..Default::default() }
     }
 

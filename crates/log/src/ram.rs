@@ -34,9 +34,9 @@ pub(crate) fn limited_count<'a>(entries: impl Iterator<Item = &'a Entry>, max: O
     n
 }
 
-/// Copies of the entries [`limited_count`] takes, in one vector allocated
-/// at its final size. (Raft wants owned entries and `Entry.data` is a
-/// `Vec<u8>`, so each entry's bytes are copied once; nothing else is.)
+/// The entries [`limited_count`] takes, in one vector allocated at its
+/// final size. Raft wants owned entries; their data is shared, not copied
+/// (`Entry.data` is `Bytes`, vendor/raft-proto.md).
 pub(crate) fn take_limited<'a, I>(entries: I, max: Option<u64>) -> Vec<Entry>
 where
     I: Iterator<Item = &'a Entry> + Clone,
@@ -225,7 +225,7 @@ mod tests {
     use super::*;
 
     fn entry(index: u64, len: usize) -> Entry {
-        Entry { index, term: 1, data: vec![0; len], ..Entry::default() }
+        Entry { index, term: 1, data: vec![0; len].into(), ..Entry::default() }
     }
 
     fn tail(from: u64, to: u64) -> RamTail {

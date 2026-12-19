@@ -715,7 +715,7 @@ mod tests {
         let t = connect_token(&s.out);
         p.on_connected(t.seq, ConnId(5), &mut s);
         assert!(p.is_up(NodeId(2)));
-        let e = Entry { index: 5, term: 2, data: vec![9; 40_000], ..Default::default() };
+        let e = Entry { index: 5, term: 2, data: vec![9; 40_000].into(), ..Default::default() };
         let m = RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 2, entries: vec![e], ..Default::default() };
         let len = raft_frame_len(m.encoded_len());
         let pooled = plinth_core::buf::take(len);
@@ -1099,7 +1099,7 @@ mod tests {
     }
 
     fn raft(t: MessageType, entries: usize) -> RaftMessage {
-        let e = raft::eraftpb::Entry { data: vec![7; 10], ..Default::default() };
+        let e = raft::eraftpb::Entry { data: vec![7; 10].into(), ..Default::default() };
         RaftMessage { msg_type: t as i32, to: 2, from: 1, term: 3, entries: vec![e; entries], ..Default::default() }
     }
 
