@@ -65,11 +65,48 @@ use crate::store::UnitStatus;
 use crate::store::{BKey, Units};
 use crate::streams::VShard;
 
+/// A local file, named by what it is: its path is built only when it is
+/// opened (`path`), and reads, their deduplication and the node's caches
+/// key on these few integers instead of a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileRef {
+    /// Warm segment `seg` of `group` (`warm::segment_path`).
+    Segment {
+        /// The group.
+        group: GroupId,
+        /// The segment's first index.
+        seg: LogIndex,
+    },
+    /// A block file (`FileId::key`).
+    Block(plinth_core::cold::FileId),
+    /// A file of a fixed name (a test engine's probe file).
+    Named(&'static str),
+}
+
+impl FileRef {
+    /// Relative path under the data directory.
+    pub fn path(&self) -> String {
+        match self {
+            FileRef::Segment { group, seg } => warm::segment_path(*group, *seg),
+            FileRef::Block(f) => f.key(),
+            FileRef::Named(n) => (*n).to_string(),
+        }
+    }
+
+    /// The segment or block file at `path`, if it names one.
+    pub fn of_path(path: &str) -> Option<Self> {
+        if let Some((group, seg)) = warm::segment_of(path) {
+            return Some(FileRef::Segment { group, seg });
+        }
+        plinth_core::cold::FileId::parse(path).map(FileRef::Block)
+    }
+}
+
 /// One read of a local file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRead {
-    /// Relative path under the data directory.
-    pub path: String,
+    /// The file.
+    pub file: FileRef,
     /// Offset.
     pub offset: u64,
     /// Length.
@@ -1219,7 +1256,7 @@ fn ram_entries<I: Clone>(s: &streams::OutStream<I>, from: StreamSeq, max: usize)
 fn spill_read<I>(s: &streams::OutStream<I>, from: StreamSeq) -> Option<FileRead> {
     let from = from.max(StreamSeq(s.applied.0.saturating_add(1)));
     let r = s.spilled.get(s.spilled.partition_point(|r| r.last < from))?;
-    Some(FileRead { path: warm::segment_path(r.at.group, r.at.seg), offset: r.at.offset, len: r.at.len, keep: false })
+    Some(FileRead { file: FileRef::Segment { group: r.at.group, seg: r.at.seg }, offset: r.at.offset, len: r.at.len, keep: false })
 }
 
 // CONTRACT: added (closed-segment trailer; node and helper use it).

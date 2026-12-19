@@ -15,7 +15,7 @@ use crate::{KvItem, KvMode, KvOf, KvRequest, StateOf};
 use plinth_core::engine::{StreamEntry, TimerId};
 use plinth_core::{Key, StreamKey};
 use plinth_state::store::bkey;
-use plinth_state::{Continuation, FileRead};
+use plinth_state::{Continuation, FileRead, FileRef};
 
 /// Probe path: the steps after a file read (a write's prepare, a read's
 /// query, a delivery's prepare).
@@ -48,7 +48,7 @@ pub enum KvCont {
 
 /// The probe's one read.
 pub(crate) fn probe_read() -> Vec<FileRead> {
-    vec![FileRead { path: PROBE_PATH.to_string(), offset: 0, len: 1, keep: false }]
+    vec![FileRead { file: FileRef::Named(PROBE_PATH), offset: 0, len: 1, keep: false }]
 }
 
 /// The continuation of `cont`.
