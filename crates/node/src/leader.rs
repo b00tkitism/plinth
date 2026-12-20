@@ -14,7 +14,7 @@
 
 use crate::ackgate::{AckGate, GatedAck};
 use crate::admission::{self, Load};
-use crate::batch::{Batcher, Push};
+use crate::batch::{Batcher, Close, Push};
 use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
@@ -542,6 +542,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     retargeting: Vec<(GroupId, GroupId)>,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
+    /// A batch closed at once on an idle group and the group has not
+    /// stepped since (its append has not left yet): counts the batches
+    /// that open behind it meanwhile (`BatchCloses::idle_split`).
+    idle_closed_unstepped: bool,
     /// Reads of units out of RAM (`Unit::EVICT`).
     loads: UnitLoads,
     /// Keys of the step being checked (reused, no allocation per step).
@@ -669,6 +673,7 @@ impl<E: NodeEngine> Leader<E> {
             restored_seen: 0,
             retargeting: Vec::new(),
             stats: GroupStats::default(),
+            idle_closed_unstepped: false,
             loads: UnitLoads::new(group),
             touch_buf: Vec::new(),
             move_buf: Vec::new(),
@@ -1636,15 +1641,21 @@ impl<E: NodeEngine> Leader<E> {
     /// the batch collects behind it and closes by its timer or its size.
     fn propose(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match self.batcher.push(cmd, waiter) {
-            Push::Opened if self.pending.is_empty() => self.close_batch(false, raw, env, sink),
+            Push::Opened if self.pending.is_empty() => {
+                self.close_batch(Close::Idle, raw, env, sink);
+                self.idle_closed_unstepped = true;
+            }
             Push::Opened => {
+                if self.idle_closed_unstepped {
+                    self.stats.closed.idle_split += 1;
+                }
                 let token = sink.token(tag::TIMER, self.group);
                 self.batcher.set_timer(token.seq);
                 let at = self.batcher.close_at(sink.now);
                 sink.out.push(Output::SetTimer { token, at });
             }
             Push::Added => {}
-            Push::Full => self.close_batch(false, raw, env, sink),
+            Push::Full => self.close_batch(Close::Full, raw, env, sink),
         }
     }
 
@@ -1658,17 +1669,29 @@ impl<E: NodeEngine> Leader<E> {
         if !self.batcher.is_timer(seq) {
             return false;
         }
-        self.close_batch(false, raw, env, sink);
+        self.close_batch(Close::Window, raw, env, sink);
         true
     }
 
-    /// Propose the open batch; `empty_ok`: even with no commands.
-    fn close_batch(&mut self, empty_ok: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// The group steps: an idle-closed batch's append leaves now.
+    pub fn stepped(&mut self) {
+        self.idle_closed_unstepped = false;
+    }
+
+    /// Propose the open batch; `Close::Other` even with no commands.
+    fn close_batch(&mut self, why: Close, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         // The batcher's size estimate: the encoding below then rarely grows
         // its buffer (a batch is up to `batch_close_bytes`).
         let estimate = self.batcher.bytes();
-        let taken = if empty_ok { Some(self.batcher.take_any(sink.wall_ms)) } else { self.batcher.take(sink.wall_ms) };
+        let taken = if why == Close::Other { Some(self.batcher.take_any(sink.wall_ms)) } else { self.batcher.take(sink.wall_ms) };
         let Some((mut batch, mut waiters)) = taken else { return };
+        let closed = &mut self.stats.closed;
+        *match why {
+            Close::Idle => &mut closed.idle,
+            Close::Window => &mut closed.window,
+            Close::Full => &mut closed.full,
+            Close::Other => &mut closed.other,
+        } += 1;
         if let Some(epoch) = self.epoch_due {
             batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch })));
             waiters.insert(0, Waiter::Nobody);
@@ -2931,7 +2954,7 @@ impl<E: NodeEngine> Leader<E> {
     fn fill_past(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let short = self.snapshot_past.is_some_and(|p| self.state.applied().0 < p);
         if short && self.pending.is_empty() {
-            self.close_batch(true, raw, env, sink);
+            self.close_batch(Close::Other, raw, env, sink);
         }
     }
 
