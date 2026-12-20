@@ -548,7 +548,12 @@ the leader proposes a `Slice` (also for outbox spill and before snapshots). Appl
 gives the engine a segment writer, and the engine appends its records for each
 unit with something waiting, in key order, to the group's open warm segment
 `warm/<group>/<index>.seg`. The shell then appends outbox records (see the
-outbox spill below). Applying a slice is deterministic, so a new leader that
+outbox spill below). A slice stops adding units once it wrote
+`slice_step_bytes` (256 KiB, a group setting) and leaves the rest for the next
+one, which the leader proposes as soon as it applied, so no apply holds the loop
+for long; a closing slice writes everything. A node applies at most one slice
+per input: another slice waits for the next wake. Applying a slice is
+deterministic, so a new leader that
 replays the log writes the same bytes at the same offsets and overwrites a
 partial segment of an earlier leader rather than trusting it.
 
