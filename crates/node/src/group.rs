@@ -1509,6 +1509,15 @@ impl<E: NodeEngine> Group<E> {
                 if !raw.raft.lost_tail {
                     raw.raft.raft_log.maybe_commit(index, term);
                 }
+                // The leader's entry at `index` is of its term. Another one
+                // committed here is a write it lacks (periodic sync, a
+                // window the others lost), which this copy may hold: it
+                // answers nothing before the leader's log is here.
+                let log = &raw.raft.raft_log;
+                if index <= log.committed && log.term(index).ok() != Some(term) {
+                    f.on_refused(ctx, hint, sink);
+                    return;
+                }
                 f.on_answer(ctx, index, time, raw, env, sink);
             }
             PeerMsg::ReadRefused { ctx, hint: theirs, .. } => {
