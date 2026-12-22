@@ -5,7 +5,7 @@ use crate::proto::{self, AdminReply, AdminRequest};
 use plinth_directory::ClusterView;
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
-use plinth_core::{GroupId, LogIndex, MoveUnit, NodeId};
+use plinth_core::{GroupId, LogIndex, NodeId};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,19 +17,9 @@ pub trait Cluster: Send + Sync {
     /// Run an admin step on one node's engine. A step for a group's log
     /// fails on a node that is not the group's leader.
     fn step_on(&self, node: NodeId, admin: Admin) -> impl Future<Output = Result<(), String>> + Send;
-    /// Export a frozen unit on one node and upload it under `key`.
-    fn export_on(&self, node: NodeId, group: GroupId, unit: MoveUnit, key: String) -> impl Future<Output = Result<ObjectRef, String>> + Send;
-    // CONTRACT: added (item 38, live vshard moves).
-    /// Export a live move's base (`base` none) or its delta against `base`
-    /// on one node and upload it under `key` (`Admin::ExportLive`).
-    fn export_live_on(
-        &self,
-        node: NodeId,
-        group: GroupId,
-        unit: MoveUnit,
-        key: String,
-        base: Option<ObjectRef>,
-    ) -> impl Future<Output = Result<ObjectRef, String>> + Send;
+    /// Run an export step (`Admin::Export` or `ExportLive`) on one node and
+    /// upload its file under `key`.
+    fn export_on(&self, node: NodeId, step: Admin, key: String) -> impl Future<Output = Result<ObjectRef, String>> + Send;
     // CONTRACT: added (restore of 1-voter groups).
     /// On one node's helper: store the base of group `to` restored from
     /// group `from`'s newest snapshot in S3, after deleting the objects of
@@ -74,16 +64,8 @@ impl Cluster for HelperCluster {
         }
     }
 
-    async fn export_on(&self, node: NodeId, group: GroupId, unit: MoveUnit, key: String) -> Result<ObjectRef, String> {
-        match proto::call(&self.addr(node)?, &AdminRequest::Export { group, unit, key }, self.timeout).await? {
-            AdminReply::Exported(r) => r,
-            AdminReply::Done(Err(e)) => Err(e),
-            other => Err(format!("unexpected reply {other:?}")),
-        }
-    }
-
-    async fn export_live_on(&self, node: NodeId, group: GroupId, unit: MoveUnit, key: String, base: Option<ObjectRef>) -> Result<ObjectRef, String> {
-        match proto::call(&self.addr(node)?, &AdminRequest::ExportLive { group, unit, key, base }, self.timeout).await? {
+    async fn export_on(&self, node: NodeId, step: Admin, key: String) -> Result<ObjectRef, String> {
+        match proto::call(&self.addr(node)?, &AdminRequest::Export { step, key }, self.timeout).await? {
             AdminReply::Exported(r) => r,
             AdminReply::Done(Err(e)) => Err(e),
             other => Err(format!("unexpected reply {other:?}")),
@@ -136,53 +118,30 @@ pub async fn step<C: Cluster>(c: &C, group: GroupId, admin: &Admin, deadline: In
     }
 }
 
-/// Export a unit from `group`'s leader, like [`step`].
-pub async fn export<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, key: &str, deadline: Instant) -> Result<ObjectRef, String> {
-    let mut last = format!("group {} has no voters", group.0);
-    loop {
-        for node in c.voters(group) {
-            match c.export_on(node, group, unit, key.to_string()).await {
-                Ok(o) => return Ok(o),
-                Err(e) => last = format!("node {}: {e}", node.0),
-            }
-        }
-        if Instant::now() + ROUND_PAUSE > deadline {
-            return Err(format!("export of {unit:?} not done: {last}"));
-        }
-        tokio::time::sleep(ROUND_PAUSE).await;
-    }
-}
-
 /// Rounds over the voters a delta export is tried for (one retry covers a
 /// dropped connection to the leader that exported the base).
 const DELTA_ROUNDS: u32 = 2;
 
-/// Export a live move's base or delta from `group`'s leader, like
-/// [`export`]. Only the leader that exported the base exports its delta, so
+/// Run the export step `admin` on `group`'s leader, like [`step`]. Only the
+/// leader that exported a live move's base exports its delta, so
 /// a delta fails if the leader changed in between, and waiting for a new
 /// leader cannot help: a delta is tried for `DELTA_ROUNDS` rounds only,
 /// and the mover aborts at once instead of holding the vshard frozen for
 /// the whole step deadline.
-pub async fn export_live<C: Cluster>(
-    c: &C,
-    group: GroupId,
-    unit: MoveUnit,
-    key: &str,
-    base: Option<&ObjectRef>,
-    deadline: Instant,
-) -> Result<ObjectRef, String> {
+pub async fn export<C: Cluster>(c: &C, group: GroupId, admin: &Admin, key: &str, deadline: Instant) -> Result<ObjectRef, String> {
+    let delta = matches!(admin, Admin::ExportLive { base: Some(_), .. });
     let mut last = format!("group {} has no voters", group.0);
     let mut rounds = 0;
     loop {
         for node in c.voters(group) {
-            match c.export_live_on(node, group, unit, key.to_string(), base.cloned()).await {
+            match c.export_on(node, admin.clone(), key.to_string()).await {
                 Ok(o) => return Ok(o),
                 Err(e) => last = format!("node {}: {e}", node.0),
             }
         }
         rounds += 1;
-        if Instant::now() + ROUND_PAUSE > deadline || (base.is_some() && rounds >= DELTA_ROUNDS) {
-            return Err(format!("live export of {unit:?} not done: {last}"));
+        if Instant::now() + ROUND_PAUSE > deadline || (delta && rounds >= DELTA_ROUNDS) {
+            return Err(format!("{admin:?} not done: {last}"));
         }
         tokio::time::sleep(ROUND_PAUSE).await;
     }
@@ -228,7 +187,6 @@ pub(crate) mod fake {
         /// Steps that fail (matched by equality) while listed.
         pub refuse: Mutex<Vec<Admin>>,
         pub statuses: BTreeMap<NodeId, Vec<GroupStatus>>,
-        pub exports: Mutex<u32>,
         /// The newest snapshot index of each group in the fake S3, and the
         /// restored bases stored: (node, from, to).
         pub snapshots: BTreeMap<GroupId, LogIndex>,
@@ -282,24 +240,9 @@ pub(crate) mod fake {
             Ok(())
         }
 
-        async fn export_on(&self, node: NodeId, group: GroupId, _unit: MoveUnit, key: String) -> Result<ObjectRef, String> {
-            if lock(&self.leader).get(&group) != Some(&node) {
-                return Err("not leader".into());
-            }
-            *lock(&self.exports) += 1;
-            Ok(export_object(&key))
-        }
-
-        /// Logged as its `Admin::ExportLive` step (refused while listed).
-        async fn export_live_on(&self, node: NodeId, group: GroupId, unit: MoveUnit, key: String, base: Option<ObjectRef>) -> Result<ObjectRef, String> {
-            let admin = Admin::ExportLive { group, unit, base };
-            if lock(&self.refuse).contains(&admin) {
-                return Err("refused".into());
-            }
-            if lock(&self.leader).get(&group) != Some(&node) {
-                return Err("not leader".into());
-            }
-            lock(&self.log).push(admin);
+        /// Logged as a step.
+        async fn export_on(&self, node: NodeId, step: Admin, key: String) -> Result<ObjectRef, String> {
+            self.step_on(node, step).await?;
             Ok(export_object(&key))
         }
 
@@ -333,7 +276,7 @@ mod tests {
     use super::fake::FakeCluster;
     use super::*;
     use crate::store::lock;
-    use plinth_core::VShardId;
+    use plinth_core::{MoveUnit, VShardId};
 
     fn cluster() -> FakeCluster {
         let mut c = FakeCluster::default();
@@ -367,24 +310,26 @@ mod tests {
     async fn a_refused_delta_gives_up_after_two_rounds() {
         let c = cluster();
         let base = fake::export_object("b");
-        lock(&c.refuse).push(Admin::ExportLive { group: GroupId(1), unit: V, base: Some(base.clone()) });
+        let ask = |base| Admin::ExportLive { group: GroupId(1), unit: V, epoch: 3, base };
+        lock(&c.refuse).push(ask(Some(base.clone())));
         let far = Instant::now() + Duration::from_secs(3_600);
         let started = Instant::now();
-        assert!(export_live(&c, GroupId(1), V, "d", Some(&base), far).await.is_err());
+        assert!(export(&c, GroupId(1), &ask(Some(base)), "d", far).await.is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(export_live(&c, GroupId(1), V, "b", None, far).await, Ok(fake::export_object("b")));
-        assert_eq!(c.steps(), vec![Admin::ExportLive { group: GroupId(1), unit: V, base: None }]);
+        assert_eq!(export(&c, GroupId(1), &ask(None), "b", far).await, Ok(fake::export_object("b")));
+        assert_eq!(c.steps(), vec![ask(None)]);
     }
 
     #[tokio::test]
     async fn export_and_step_each() {
         let c = cluster();
-        let o = export(&c, GroupId(1), V, "move/v1/2", Instant::now() + Duration::from_secs(1)).await.unwrap();
+        let ask = |group| Admin::Export { group, unit: V, epoch: 2 };
+        let o = export(&c, GroupId(1), &ask(GroupId(1)), "move/v1/2", Instant::now() + Duration::from_secs(1)).await.unwrap();
         assert_eq!(o.key, "move/v1/2");
-        assert!(export(&c, GroupId(7), V, "k", Instant::now()).await.is_err());
+        assert!(export(&c, GroupId(7), &ask(GroupId(7)), "k", Instant::now()).await.is_err());
         let create = Admin::CreateGroup { group: GroupId(1), voters: vec![NodeId(1)], learners: vec![] };
         step_each(&c, &[NodeId(1), NodeId(2)], &create, Instant::now()).await.unwrap();
-        assert_eq!(c.steps().len(), 2);
+        assert_eq!(c.steps(), vec![ask(GroupId(1)), create.clone(), create.clone()]);
         lock(&c.refuse).push(create.clone());
         assert!(step_each(&c, &[NodeId(1)], &create, Instant::now()).await.is_err());
     }

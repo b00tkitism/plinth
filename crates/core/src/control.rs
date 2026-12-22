@@ -203,11 +203,15 @@ pub enum Admin {
         epoch: u64,
     },
     /// Move step: export the frozen unit to a local file and report it.
+    /// An export still being written for another epoch refuses it: that
+    /// file may lack writes the unit took between the two moves.
     Export {
         /// Group.
         group: GroupId,
         /// Unit.
         unit: MoveUnit,
+        /// The move's epoch.
+        epoch: u64,
     },
     /// Move step: import (on the target group's leader).
     Import {
@@ -269,6 +273,8 @@ pub enum Admin {
         group: GroupId,
         /// Unit (a vshard).
         unit: MoveUnit,
+        /// The move's epoch (as in `Export`).
+        epoch: u64,
         /// The base the delta is against; `None`: export the base.
         base: Option<ObjectRef>,
     },

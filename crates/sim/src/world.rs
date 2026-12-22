@@ -712,8 +712,8 @@ pub struct World<M, E: SimEngine> {
     /// Crash points reached.
     pub(crate) points: crate::crash::Tally,
     pub(crate) moving: Option<SimMove>,
-    /// The epoch of the move that last asked a node's helper to export a
-    /// unit (it names the upload).
+    /// The map epoch before the move whose export of a unit a node's
+    /// engine answered last (it names the upload).
     pub(crate) export_epochs: BTreeMap<(usize, MoveUnit), u64>,
     /// The restore of a 1-voter group in progress (the scripted tests
     /// start it).

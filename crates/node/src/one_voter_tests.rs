@@ -333,11 +333,11 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
     assert!(matches!(c.ask(0, 8, send(k, 8)), KvReply::Done { .. }));
 
     // A live move to group 2: base, freeze, delta, swap, activate, release.
-    assert_eq!(c.step(0, Admin::ExportLive { group: G1, unit, base: None }), Ok(()));
+    assert_eq!(c.step(0, Admin::ExportLive { group: G1, unit, epoch: 2, base: None }), Ok(()));
     let base = c.exports.last().cloned().expect("a base uploaded");
     assert_eq!(c.step(1, Admin::Import { group: G2, unit, object: base.clone() }), Ok(()));
     assert_eq!(c.step(0, Admin::Freeze { group: G1, unit, epoch: 2 }), Ok(()));
-    assert_eq!(c.step(0, Admin::ExportLive { group: G1, unit, base: Some(base) }), Ok(()));
+    assert_eq!(c.step(0, Admin::ExportLive { group: G1, unit, epoch: 2, base: Some(base) }), Ok(()));
     let delta = c.exports.last().cloned().expect("a delta uploaded");
     assert_eq!(c.step(1, Admin::ImportDelta { group: G2, unit, object: delta, epoch: 2 }), Ok(()));
     c.epoch = MapEpoch(2);
@@ -443,7 +443,7 @@ fn a_key_homed_from_another_dc(doors: Vec<(NodeId, String)>) {
     }
     // A key's home moves frozen: freeze, export, import, activate, release.
     assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 1 }), Ok(()));
-    assert_eq!(c.step(1, Admin::Export { group: gb, unit }), Ok(()));
+    assert_eq!(c.step(1, Admin::Export { group: gb, unit, epoch: 1 }), Ok(()));
     // The export's upload follows its answer.
     c.run_until(1_000, |_, _| false);
     let object = c.exports.last().cloned().expect("an export uploaded");

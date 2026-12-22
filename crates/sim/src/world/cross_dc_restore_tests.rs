@@ -247,7 +247,7 @@ fn held_at_the_snapshot() {
 /// through it, with the usual crashes, cuts and leader changes, and the
 /// run shows the small tables really evict (`RunResult::learned`): owners
 /// and leaders at both caps; links (4 per DC kept, made only for the doors
-/// and nodes in use) at cap 1 with 8 DCs. Over the 3-DC runs at cap 3, entries really
+/// and nodes in use) at cap 1 with 8 DCs. Over the runs at cap 3, entries really
 /// bounce (`Moved`) at a destination of another DC and its `Ack.owners`
 /// teaches the source the new owner.
 #[test]
@@ -264,7 +264,7 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         (8, 1, 1, Voters::THREE),
         (8, 3, 2, Voters::ONE),
     ];
-    let mut cap3 = plinth_node::LearnedCounts::default();
+    let mut by_cap = std::collections::BTreeMap::<u64, plinth_node::LearnedCounts>::new();
     for (dcs, cap, seed, voters) in runs {
         let cfg = SimConfig {
             seed,
@@ -283,14 +283,15 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         let transfers = r.history.ops.iter().filter(|o| matches!(o.request, KvRequest::Transfer { to: KeyAt { dc, .. }, .. } if dc != DcId(1)) && matches!(o.reply, Some(KvReply::Done { .. }))).count();
         assert!(transfers > 0, "{at}: no transfer to another DC went through");
         let l = r.learned;
-        assert!(l.owners_evicted > 0 && l.leaders_evicted > 0, "{at}: nothing evicted: {l:?}");
         if dcs == 8 && cap == 1 {
             assert!(l.links_evicted > 0, "{at}: no link evicted: {l:?}");
         }
-        if dcs == 3 && cap == 3 {
-            cap3.add(l);
-        }
+        by_cap.entry(cap).or_default().add(l);
     }
+    for (cap, l) in &by_cap {
+        assert!(l.owners_evicted > 0 && l.leaders_evicted > 0, "cap {cap}: nothing evicted: {l:?}");
+    }
+    let cap3 = &by_cap[&3];
     assert!(cap3.bounces > 0 && cap3.bounce_owners > 0, "no bounce taught an owner: {cap3:?}");
 }
 

@@ -2488,7 +2488,7 @@ mod tests {
             let mut src = Chunks { snap: vec![b"ex".to_vec()] };
             let mut s = sink();
             let unit = MoveUnit::VShard(VShardId(1));
-            w.push_export(unit, Admin::Export { group: GroupId(4), unit }, export_path::<Kv>(unit), LogIndex(30));
+            w.push_export(unit, Admin::Export { group: GroupId(4), unit, epoch: 1 }, export_path::<Kv>(unit), LogIndex(30));
             w.kick(&mut src, &mut s);
             assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
             assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
@@ -2531,7 +2531,7 @@ mod tests {
         src.snap.push(b"de".to_vec());
         finish_file(&mut w, &mut src, &mut s);
         let unit = MoveUnit::VShard(VShardId(1));
-        w.push_export(unit, Admin::Export { group: GroupId(4), unit }, export_path::<Kv>(unit), LogIndex(0));
+        w.push_export(unit, Admin::Export { group: GroupId(4), unit, epoch: 1 }, export_path::<Kv>(unit), LogIndex(0));
         src.snap.push(b"export".to_vec());
         finish_file(&mut w, &mut src, &mut s);
         w.push_append(append(0, b"xy", false), LogIndex(0));
@@ -2950,7 +2950,7 @@ mod tests {
     #[test]
     fn cancel_returns_export_admins() {
         let mut w = Writer::new(GroupId(4));
-        let admin = Admin::Export { group: GroupId(4), unit: MoveUnit::VShard(VShardId(1)) };
+        let admin = Admin::Export { group: GroupId(4), unit: MoveUnit::VShard(VShardId(1)), epoch: 1 };
         w.push_export(MoveUnit::VShard(VShardId(1)), admin.clone(), export_path::<Kv>(MoveUnit::VShard(VShardId(1))), LogIndex(0));
         assert!(w.has_export());
         assert_eq!(w.cancel_all(&mut sink()), vec![admin]);

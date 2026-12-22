@@ -250,8 +250,9 @@ pub struct World<E: NodeEngine> {
     /// Nodes whose syncfs calls do not land until `land_held_syncfs`.
     pub hold_syncfs: Vec<usize>,
     pub held_syncfs: Vec<(usize, Input)>,
-    /// Node whose file syncs do not land until `land_held_syncs`.
-    pub hold_syncs: Option<usize>,
+    /// Node whose syncs of files under a prefix do not land until
+    /// `land_held_syncs`.
+    pub hold_syncs: Option<(usize, &'static str)>,
     pub held_syncs: Vec<(usize, Input)>,
     /// The group `created_cluster_on`, `leader`, `serving` and `describe`
     /// work on (`GROUP` unless a test sets another).
@@ -464,7 +465,8 @@ impl<E: NodeEngine> World<E> {
             }
             Output::Sync { token, file } => {
                 let result = if disk.open.contains_key(&file.0) { Ok(()) } else { Err(IoError::Os(9)) };
-                if self.hold_syncs == Some(i) {
+                let path = disk.open.get(&file.0).map_or("", String::as_str);
+                if self.hold_syncs.is_some_and(|(n, prefix)| n == i && path.starts_with(prefix)) {
                     self.held_syncs.push((i, Input::Synced { token, result }));
                     return;
                 }

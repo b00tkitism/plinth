@@ -7,7 +7,7 @@
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
 use plinth_core::limits::CLIENT_FRAME_MAX;
-use plinth_core::{GroupId, LogIndex, MoveUnit};
+use plinth_core::{GroupId, LogIndex};
 use plinth_wire::{frame_into, DecodeError, FrameReader, Reader, Wire};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,32 +19,18 @@ use tokio::sync::{mpsc, oneshot};
 pub enum AdminRequest {
     /// Forward an admin step to the engine and wait for `AdminDone`.
     Engine(Admin),
-    /// Export a frozen unit, upload it under `key` and return the verified object.
+    /// Run the export step `step` (`Admin::Export` or `ExportLive`), upload
+    /// its file under `key` and return the verified object.
     Export {
-        /// Source group.
-        group: GroupId,
-        /// Unit.
-        unit: MoveUnit,
-        /// S3 key to upload it under (`move/<unit>/<epoch>`).
+        /// The engine's step.
+        step: Admin,
+        /// S3 key to upload it under (`move/<unit>/<epoch>`, a live move's
+        /// with `b` for the base or `d` for the delta).
         key: String,
     },
     /// The engine's latest group status.
     Status,
-    // CONTRACT: added (item 38, live vshard moves; tag 3).
-    /// Export a live move's base (`base` none: the vshard is served) or its
-    /// delta against `base` (frozen), upload it under `key` and return the
-    /// verified object (`Admin::ExportLive`).
-    ExportLive {
-        /// Source group.
-        group: GroupId,
-        /// Unit (a vshard).
-        unit: MoveUnit,
-        /// S3 key to upload it under.
-        key: String,
-        /// The uploaded base a delta is against.
-        base: Option<ObjectRef>,
-    },
-    // CONTRACT: added (restore of 1-voter groups; tag 4).
+    // CONTRACT: added (restore of 1-voter groups; tag 3).
     /// Store the base of group `to` restored from group `from`'s newest
     /// snapshot in S3 (`restore::store_base`); answered with its index.
     RestoreBase {
@@ -96,22 +82,14 @@ impl Wire for AdminRequest {
                 out.push(0);
                 a.encode(out);
             }
-            AdminRequest::Export { group, unit, key } => {
+            AdminRequest::Export { step, key } => {
                 out.push(1);
-                group.encode(out);
-                unit.encode(out);
+                step.encode(out);
                 key.encode(out);
             }
             AdminRequest::Status => out.push(2),
-            AdminRequest::ExportLive { group, unit, key, base } => {
-                out.push(3);
-                group.encode(out);
-                unit.encode(out);
-                key.encode(out);
-                base.encode(out);
-            }
             AdminRequest::RestoreBase { from, to, replaces } => {
-                out.push(4);
+                out.push(3);
                 from.encode(out);
                 to.encode(out);
                 replaces.encode(out);
@@ -122,15 +100,9 @@ impl Wire for AdminRequest {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
             0 => Ok(AdminRequest::Engine(Admin::decode(r)?)),
-            1 => Ok(AdminRequest::Export { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, key: String::decode(r)? }),
+            1 => Ok(AdminRequest::Export { step: Admin::decode(r)?, key: String::decode(r)? }),
             2 => Ok(AdminRequest::Status),
-            3 => Ok(AdminRequest::ExportLive {
-                group: GroupId::decode(r)?,
-                unit: MoveUnit::decode(r)?,
-                key: String::decode(r)?,
-                base: Option::<ObjectRef>::decode(r)?,
-            }),
-            4 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
+            3 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -279,7 +251,7 @@ async fn serve_conn<T: From<AdminCall>>(mut s: TcpStream, calls: mpsc::Sender<T>
 mod tests {
     use super::*;
     use plinth_core::control::Role;
-    use plinth_core::VShardId;
+    use plinth_core::{MoveUnit, VShardId};
 
     fn round<T: Wire + PartialEq + std::fmt::Debug>(v: T) {
         let bytes = plinth_wire::to_bytes(&v);
@@ -289,12 +261,12 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         round(AdminRequest::Engine(Admin::Freeze { group: GroupId(1), unit: MoveUnit::VShard(VShardId(2)), epoch: 3 }));
-        round(AdminRequest::Export { group: GroupId(1), unit: MoveUnit::VShard(VShardId(2)), key: "move/v2/3".into() });
         round(AdminRequest::Status);
-        let unit = MoveUnit::VShard(VShardId(2));
-        round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3b".into(), base: None });
+        let (group, unit) = (GroupId(1), MoveUnit::VShard(VShardId(2)));
+        round(AdminRequest::Export { step: Admin::Export { group, unit, epoch: 3 }, key: "move/v2/3".into() });
+        round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base: None }, key: "move/v2/3b".into() });
         let base = Some(ObjectRef { key: "move/v2/3b".into(), len: 9, crc: 7 });
-        round(AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v2/3d".into(), base });
+        round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base }, key: "move/v2/3d".into() });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9) }));
