@@ -204,7 +204,8 @@ const RESTART_MAX_MS: u64 = 3_000;
 const SYNC_LATENCY_MS: u64 = 5;
 
 /// How long before the checker sees an entry committed its copies may be
-/// written (replication, slow links).
+/// written (replication, slow links), without the extra faults
+/// (`Extra::seen_lag_ms`).
 const COMMIT_SEEN_MS: u64 = 100;
 
 /// Builds a machine from its config and a seed.
@@ -1891,7 +1892,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
         let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
         let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms) + self.cfg.extra.sync_lag_ms();
-        let (from, to) = (at.saturating_sub(COMMIT_SEEN_MS * MS), at + (period + SYNC_LATENCY_MS) * MS);
+        let seen = COMMIT_SEEN_MS + self.cfg.extra.seen_lag_ms();
+        let (from, to) = (at.saturating_sub(seen * MS), at + (period + SYNC_LATENCY_MS) * MS);
         let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
         let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
         let close = voters.iter().enumerate().any(|(k, a)| {
@@ -2086,6 +2088,15 @@ pub(crate) mod tests {
         w.power_losses[v[1]].push(MS + window);
         assert!(w.double_loss_allowed(g, at));
         assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
+        // The leader saw the commit late: the voter's answer came over a
+        // silent link, or the leader stood still.
+        let late = at + window + 800 * MS;
+        assert!(!w.double_loss_allowed(g, late), "no fault delays an answer that long");
+        w.cfg.extra.stall_ms = 500;
+        assert!(!w.double_loss_allowed(g, late), "nor this silence");
+        w.cfg.extra.pause_ms = 300;
+        assert!(w.double_loss_allowed(g, late));
+        w.cfg.extra = Extra::default();
         w.unguarded.clear();
         assert!(!w.double_loss_allowed(g, at), "no member counted it");
         let mut s = crate::kv::world(cfg(true));
