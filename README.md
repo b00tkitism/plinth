@@ -152,7 +152,9 @@ changes, nodes, groups and more).
 
   (the same with `ip6tables` for IPv6; nftables: a `notrack` rule in a
   `raw`-priority chain). Rules that match on connection state then no longer
-  see these ports.
+  see these ports: a firewall that accepts only established connections drops
+  the replies and cuts the engines off from each other. Accept the ports by
+  number, by source and destination port, before you add these rules.
 
 ## Usage
 
