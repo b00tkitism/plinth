@@ -18,7 +18,7 @@
 use crate::busy::LoopLoad;
 use crate::slab::Slab;
 use crate::syncfs::SyncThread;
-use crate::stats::{memory_line, parse_rss, Buffers, InputKey, LoopStats, MallocTotals, OpKind, StatsSource, STATS_INTERVAL_MS};
+use crate::stats::{memory_line, parse_rss, print_stats, Buffers, InputKey, LoopStats, MallocTotals, OpKind, StatsSource, STATS_INTERVAL_MS};
 use io_uring::{opcode, types, IoUring};
 use plinth_core::io::{ConnId, FileId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::limits::SEND_QUEUE_MAX;
@@ -1351,9 +1351,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// The machine exits: its last counters, with the totals since start
     /// (such as the disk bytes by stage), are printed once more.
     fn stopped(&mut self) -> io::Result<()> {
-        for line in self.machine.stats_lines() {
-            eprintln!("INFO stats {}", line);
-        }
+        print_stats(io::stderr(), &self.machine.stats_lines());
         Ok(())
     }
 
@@ -1364,23 +1362,20 @@ impl<M: Machine + StatsSource> Executor<M> {
             self.allocations_seen = n;
         }
         let limits = set_iowq_limits(&self.ring, [0, 0]).ok();
-        for line in self.stats.report(limits, iowq_threads()) {
-            eprintln!("INFO stats {}", line);
-        }
+        let mut lines = self.stats.report(limits, iowq_threads());
         let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| parse_rss(&s));
-        eprintln!("INFO stats {}", memory_line(rss, malloc_totals(), &self.buffers()));
+        lines.push(memory_line(rss, malloc_totals(), &self.buffers()));
         let fds = process_fds().map_or_else(|| "unknown".to_string(), |n| n.to_string());
-        eprintln!(
-            "INFO stats fds: process {}, files {}, connections {} (clients {}, refused {})",
+        lines.push(format!(
+            "fds: process {}, files {}, connections {} (clients {}, refused {})",
             fds,
             self.files.len(),
             self.conns.len(),
             self.clients,
             std::mem::take(&mut self.clients_refused)
-        );
-        for line in self.machine.stats_lines() {
-            eprintln!("INFO stats {}", line);
-        }
+        ));
+        lines.extend(self.machine.stats_lines());
+        print_stats(io::stderr(), &lines);
         self.add_timer(mono_now().plus_ms(STATS_INTERVAL_MS), Timer::Stats);
     }
 

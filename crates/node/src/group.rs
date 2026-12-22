@@ -1204,7 +1204,7 @@ impl<E: NodeEngine> Group<E> {
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);
             if heartbeat == Some((raw.raft.leader_id, raw.raft.term)) {
-                self.vote_fence_ticks = election_tick(&self.tune);
+                self.vote_fence_ticks = raw.raft.election_timeout();
             }
             if hand_on {
                 let _ = raw.campaign();

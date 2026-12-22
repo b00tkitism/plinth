@@ -1837,8 +1837,12 @@ impl<E: NodeEngine> Node<E> {
     /// only a new one (which drops restored groups before its map) ends
     /// the fence. Engines of 3-voter groups never fence.
     fn fence_if_silent(&mut self, sink: &mut Sink<E>) {
+        // Runs before every input: engines that never fence leave at once.
+        if self.cfg.voters != Voters::ONE || self.fenced || self.helper_silence_ms == 0 {
+            return;
+        }
         let silent_ms = sink.now.since(self.helper_heard) / 1_000_000;
-        if self.cfg.voters != Voters::ONE || self.fenced || self.helper_silence_ms == 0 || silent_ms <= self.helper_silence_ms {
+        if silent_ms <= self.helper_silence_ms {
             return;
         }
         warn!(self.log, "helper silent: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
