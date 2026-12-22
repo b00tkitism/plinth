@@ -43,7 +43,7 @@ use crate::planner::{next_group_id, pairs_of, place_voters, servers_of, slots_of
 use crate::store::ObjectStore;
 use plinth_core::control::Admin;
 use plinth_core::{GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
-use plinth_directory::keys::{group_value, parse_group_value, parse_restore_value, restore_value, GroupMembers, RestoreRecord};
+use plinth_directory::keys::{group_value, node_key, parse_group_value, parse_restore_value, restore_value, GroupMembers, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -106,11 +106,14 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
         release(mover, g).await?;
     }
     // The decision: from here on the old member is dropped wherever it
-    // returns, and the new group's engine stays.
+    // returns, and the new group's engine stays. Not while the voter's
+    // helper is registered: it came back since the group was due, and its
+    // engine serves the group (`link::Fence`).
     let gone = GroupMembers { voters: vec![], learners: vec![], restored: Some(rec.to) };
-    cas_group(mover, from, |m| m.is_some_and(|m| m.voters == [voter] && m.restored.is_none()), &gone, |m| *m == gone).await?;
+    let helper = node_key(mover.keys.helpers_prefix(), voter);
+    cas_group(mover, from, |m| m.is_some_and(|m| m.voters == [voter] && m.restored.is_none()), &gone, |m| *m == gone, Some(&helper)).await?;
     let new = GroupMembers { voters: vec![rec.node], learners: vec![], restored: None };
-    cas_group(mover, rec.to, |m| m == Some(&RESERVED), &new, |m| *m == new).await?;
+    cas_group(mover, rec.to, |m| m == Some(&RESERVED), &new, |m| *m == new, None).await?;
     if !view.helpers.contains_key(&rec.node) {
         return Err(stuck(from, &rec));
     }
@@ -244,14 +247,16 @@ async fn put_record<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, re
     mover.map.put(&mover.keys.restore_key(from), &restore_value(rec)).await.map_err(|e| e.to_string())
 }
 
-/// Set group `g`'s record to `new` if `before` accepts it now; done if it
-/// already is what `done` accepts. Anything else is someone else's change.
+/// Set group `g`'s record to `new` if `before` accepts it now, and not
+/// while the key `unless` exists; done if it already is what `done`
+/// accepts. Anything else is someone else's change.
 async fn cas_group<C: Cluster, K: Coord>(
     mover: &Mover<C, K>,
     g: GroupId,
     before: impl Fn(Option<&GroupMembers>) -> bool,
     new: &GroupMembers,
     done: impl Fn(&GroupMembers) -> bool,
+    unless: Option<&str>,
 ) -> Result<(), String> {
     let key = mover.keys.group_key(g);
     let text = mover.map.get(&key).await.map_err(|e| e.to_string())?;
@@ -259,8 +264,8 @@ async fn cas_group<C: Cluster, K: Coord>(
     if now.as_ref().is_some_and(&done) {
         return Ok(());
     }
-    if !before(now.as_ref()) || !mover.map.cas(&key, text.as_deref(), &group_value(new)).await.map_err(|e| e.to_string())? {
-        return Err(format!("group {} changed during its restore: {:?}", g.0, now));
+    if !before(now.as_ref()) || !mover.map.cas_unless(&key, text.as_deref(), &group_value(new), unless).await.map_err(|e| e.to_string())? {
+        return Err(format!("group {} changed during its restore, or its voter is back: {:?}", g.0, now));
     }
     Ok(())
 }
@@ -445,7 +450,7 @@ mod tests {
     fn no_group_is_due_before_its_old_engine_is_fenced() {
         use crate::link::{Fence, KEEPALIVE_MS};
         for r in [crate::config::RESTORE_AFTER_MIN_MS, 30_000, 120_000] {
-            let fence = Fence::for_restores(r, tokio::sync::watch::channel(None).1);
+            let fence = Fence::for_restores(r, tokio::sync::watch::channel(None).1, MemCoord::new(), EtcdKeys::default());
             let fenced_by = fence.fresh_ms + fence.silence_ms + KEEPALIVE_MS;
             assert!(fenced_by + r / 8 <= r, "R = {r}: fenced by {fenced_by}");
             let mut d = Detector::default();
@@ -583,6 +588,31 @@ mod tests {
         assert!(restore(&m, &v, G1, NodeId(1), 100).await.is_ok());
         assert_eq!(record(&m, G1).await.map(|r| (r.to, r.node)), Some((G3, NodeId(2))));
         assert_eq!(members(&m, G3).await.map(|g| g.voters), Some(vec![NodeId(2)]));
+    }
+
+    /// The voter's server is back before the fence (its helper registered
+    /// again while the base was stored, or while the round restored other
+    /// groups): its engine serves the group, which stays its own.
+    #[tokio::test]
+    async fn a_voter_back_before_the_fence_keeps_its_group() {
+        let (m, v) = cluster().await;
+        m.map.put_leased(&node_key(m.keys.helpers_prefix(), NodeId(1)), "server1:2", 10).await.unwrap();
+        let e = restore(&m, &v, G1, NodeId(1), 99).await.unwrap_err();
+        assert!(e.contains("its voter is back"), "{e}");
+        assert_eq!(members(&m, G1).await, Some(GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None }));
+        assert_eq!(map_of(&m, 1).await, (G1, MapEpoch(1)));
+        assert!(m.cluster.steps().is_empty());
+        // Past the fence the restore goes on, whoever is back.
+        m.map.expire_leases();
+        let start = Admin::RestoreGroup { group: GroupId(G3.0 + 1), from: G1, index: LogIndex(40) };
+        lock(&m.cluster.refuse).push(start);
+        assert!(restore(&m, &v, G1, NodeId(1), 100).await.is_err());
+        let to = members(&m, G1).await.and_then(|g| g.restored).expect("fenced");
+        lock(&m.cluster.refuse).clear();
+        lock(&m.cluster.leader).insert(to, NodeId(3));
+        m.map.put_leased(&node_key(m.keys.helpers_prefix(), NodeId(1)), "server1:2", 10).await.unwrap();
+        assert!(restore(&m, &v, G1, NodeId(1), 101).await.unwrap().starts_with("ALARM"));
+        assert_eq!(map_of(&m, 1).await.0, to);
     }
 
     /// The planner's driver: a lone voter missing for `restore_after_ms`

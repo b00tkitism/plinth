@@ -599,9 +599,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
     follow_sent: Option<(FollowerApply, u64, Mono)>,
-    /// Leader: the commit index after the last step while someone keeps a
-    /// copy, else 0. A follower may serve every entry up to it, also those
-    /// this leader has not applied, for its own disk may be the slowest.
+    /// Leader: the commit index after the last step in which someone kept a
+    /// copy (0: nobody did). A follower may have served every entry up to
+    /// it, also those this leader has not applied, for its own disk may be
+    /// the slowest.
     shown: u64,
     /// Leader: the group's own settings (`Admin::SetFollowers`,
     /// `Admin::SetReplicas`) as last proposed and not applied yet: a

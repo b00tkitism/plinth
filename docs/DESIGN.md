@@ -341,13 +341,16 @@ count in the planner):
    part at S under G2. The restored base's header names G so G2 accepts
    that side part; G2's own later files name only G2. With no snapshot in
    S3 the restore stops here and G is untouched.
-3. **Fence.** G's etcd record loses its members and names G2, and G2's
+3. **Fence.** G's etcd record loses its members and names G2, unless the
+   old voter's helper is registered again (one etcd transaction), and G2's
    gets its engine as voter. Engines stop routing deliveries to G. If G's
    old voter returns, its helper sends `DropGroup` for G before anything
    else, and an engine serves no request before its helper's first map,
    which the helper sends only once its view is loaded from etcd (the view
-   names the helper's own registration). So the old member never serves
-   again. Its engine then stops G, writes the marker `log/<G>.dropped`
+   names the helper's own registration) and, to an engine with 1-voter
+   groups, once it read the restored groups anew ("Self-fence"). So the
+   old member never serves again. Its engine then stops G, writes the
+   marker `log/<G>.dropped`
    (G's files stay, for an operator) and exits to close G's files, and
    later starts never start G. The helper also passes on no upload of G.
    A voter seen again before the fence ends the restore. When G is due
@@ -386,8 +389,14 @@ for more than `silence_ms` (checked every engine tick) serves nothing
 (`NotReady`, for every request), proposes nothing (no leader timers, no
 deliveries taken), uploads nothing (kept for later) and closes the
 helper's connection. Only a new connection's map ends the fence, and that
-connection drops restored groups first. The bound: the registration lease
-lives at least until its last renewal began (time c), so the detector
+connection drops restored groups first. The helper's watched view may be
+from before the restore, so to an engine with 1-voter groups it sends that
+map only after a fresh renewal of its registration and then a new read of
+the group records, with a `KeepAlive` before it. While its helper cannot
+reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
+
+The bound: the registration lease lives at least until its last renewal
+began (time c), so the detector
 sees it missing from c at the earliest and restores from c + R. The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive

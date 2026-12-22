@@ -2,7 +2,7 @@
 //! cluster harness: three voters and one read-only engine whose learner
 //! applies the log and answers reads, never stale, never voting.
 
-use crate::cluster_tests::{activate, ask, history, history_len, send, World};
+use crate::cluster_tests::{activate, ask, history, history_len, send, World, WorldOf};
 use crate::testkit::*;
 use crate::{Node, PeerFrame};
 use plinth_core::config::{EngineConfig, Tune};
@@ -10,7 +10,7 @@ use plinth_core::control::{Admin, AdminError, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{Input, Listener};
 use plinth_core::{DcId, GroupId, Key, MapEpoch, NodeId, VShardId, VSHARDS};
-use plinth_kvtest::{key, Kv, KvReply};
+use plinth_kvtest::{key, Kv, KvMode, KvReply};
 use plinth_wire::{frame_into, from_bytes, to_bytes, FrameReader};
 use std::collections::BTreeMap;
 
@@ -26,7 +26,12 @@ pub(crate) fn replicated(tune: Tune) -> (World, Vec<u64>, usize, u64, Key) {
 
 /// `replicated`, with the log synced at every commit or now and then.
 fn replicated_with(tune: Tune, sync_on_commit: bool) -> (World, Vec<u64>, usize, u64, Key) {
-    let w = World::with_config(4, move |c| EngineConfig { read_only: c.node == nid(4), tune: tune.clone(), sync_on_commit, ..c });
+    replicated_of(tune, sync_on_commit)
+}
+
+/// `replicated_with` of the test engine in mode `M`.
+pub(crate) fn replicated_of<M: KvMode>(tune: Tune, sync_on_commit: bool) -> (WorldOf<M>, Vec<u64>, usize, u64, Key) {
+    let w = WorldOf::<M>::with_config(4, move |c| EngineConfig { read_only: c.node == nid(4), tune: tune.clone(), sync_on_commit, ..c });
     let (mut w, mut helpers) = created_cluster_on(w);
     assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no serving leader: {}", w.describe());
     let l = w.leader().expect("leader");
@@ -43,7 +48,7 @@ fn replicated_with(tune: Tune, sync_on_commit: bool) -> (World, Vec<u64>, usize,
 /// Give node 4 its peers and map, and start the group there as a learner
 /// with the members it will have (as the planner does before adding it).
 /// Its helper connection.
-fn start_reader(w: &mut World) -> u64 {
+fn start_reader<M: KvMode>(w: &mut WorldOf<M>) -> u64 {
     let h = w.connect_test(R, Listener::Control);
     for (j, addr) in w.addrs.clone().into_iter().enumerate() {
         if j != R {
@@ -63,13 +68,13 @@ fn as_replica() -> Admin {
 
 /// Make the group's voters nodes 1-3 and its learners `learners`, through
 /// the leader's helper; its answer.
-fn change(w: &mut World, helper: u64, learners: &[NodeId]) -> Result<(), AdminError> {
+fn change<M: KvMode>(w: &mut WorldOf<M>, helper: u64, learners: &[NodeId]) -> Result<(), AdminError> {
     let admin = Admin::ChangeMembers { group: GROUP, voters: vec![nid(1), nid(2), nid(3)], learners: learners.to_vec() };
     answer(w, helper, admin)
 }
 
 /// Send `admin` through `helper` and wait for its answer.
-fn answer(w: &mut World, helper: u64, admin: Admin) -> Result<(), AdminError> {
+fn answer<M: KvMode>(w: &mut WorldOf<M>, helper: u64, admin: Admin) -> Result<(), AdminError> {
     w.control(helper, &ToEngine::Admin(admin.clone()));
     let mut got = None;
     assert!(w.run_until(5_000, |w| {
@@ -81,7 +86,7 @@ fn answer(w: &mut World, helper: u64, admin: Admin) -> Result<(), AdminError> {
 
 /// True if node `i` keeps its own copy and has applied everything the
 /// voters committed.
-fn applies(w: &World, i: usize) -> bool {
+fn applies<M: KvMode>(w: &WorldOf<M>, i: usize) -> bool {
     let commit = (0..3).filter_map(|j| w.nodes[j].group_status(GROUP)).map(|s| s.commit).max();
     w.nodes[i].group_status(GROUP).is_some_and(|s| s.applies && Some(s.applied) >= commit)
 }

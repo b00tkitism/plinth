@@ -131,7 +131,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
 
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
-    let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed);
+    let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
     tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone(), fence));
 
     let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;

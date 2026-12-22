@@ -243,10 +243,15 @@ fn a_leader_back_from_a_pause_answers_nothing_from_its_old_state() {
 
 /// Run for `ms`, node `i`'s log writes ending only in `late`: a slow disk.
 fn run_slow_log<M: KvMode>(w: &mut WorldOf<M>, i: usize, late: &mut Vec<(usize, Input)>, ms: u64) {
+    run_slow(w, i, late, ms, |input| matches!(input, Input::Synced { token, .. } if token.tag == tag::LOG));
+}
+
+/// Run for `ms`, the inputs of node `i` that `slow` picks waiting in `late`.
+fn run_slow<M: KvMode>(w: &mut WorldOf<M>, i: usize, late: &mut Vec<(usize, Input)>, ms: u64, slow: impl Fn(&Input) -> bool) {
     let until = w.now.plus_ms(ms);
     loop {
         match w.queue.front() {
-            Some((at, Input::Synced { token, .. })) if *at == i && token.tag == tag::LOG => late.extend(w.queue.pop_front()),
+            Some((at, input)) if *at == i && slow(input) => late.extend(w.queue.pop_front()),
             None if w.timers.first_key_value().is_none_or(|((at, _), _)| *at > until) => break,
             _ => {
                 w.step();
@@ -295,6 +300,76 @@ fn a_leader_with_a_slow_log_answers_nothing_older_than_its_followers_serve() {
         assert!(w.run_until(1_000, |w| !client_replies(w, writer).is_empty()), "{}", w.describe());
         assert_eq!(ask(&mut w, client, 102, put_on_2(key)), KvReply::Done { version: 3 });
     }
+}
+
+/// The last read replica of a group is removed while the leader has not
+/// applied a write that the replica served (it reads the entry back from
+/// its log): the leader's answers still must not come from before it.
+#[test]
+fn a_leader_answers_nothing_older_than_its_removed_replica_served() {
+    use plinth_core::control::{Admin, ToEngine};
+    // Every entry the leader applies is read back from its log.
+    let tune = plinth_core::config::Tune { log_ram_bytes: 0, ..Default::default() };
+    let (mut w, helpers, a, client, key) = crate::replica_tests::replicated_of::<Early>(tune, true);
+    w.nodes[a].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("a leader").set_handed_max(0);
+    let (writer, at_r) = (w.connect_test(a, Listener::Client), w.connect_test(3, Listener::Client));
+    let mut late = Vec::new();
+    let mut run = |w: &mut WorldOf<Early>| run_slow(w, a, &mut late, 5, |input| matches!(input, Input::Read { token, .. } if token.tag == tag::LOG));
+    w.send_test(writer, &to_bytes(&ClientFrame::Request { id: 1, request: send(key, 2) }));
+    run(&mut w);
+    w.send_test(at_r, &to_bytes(&ClientFrame::Request { id: 2, request: history(key) }));
+    run(&mut w);
+    let seen = client_replies(&mut w, at_r);
+    assert!(matches!(seen[..], [(2, KvReply::Value { version: 2, .. })]), "the replica does not serve version 2: {seen:?}: {}", w.describe());
+    let voters = vec![nid(1), nid(2), nid(3)];
+    w.control(helpers[a], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: vec![] }));
+    run(&mut w);
+    assert!(raft_at(&w, a).prs().conf().learners().is_empty(), "not removed: {}", w.describe());
+    ask_both(&mut w, client, key);
+    run(&mut w);
+    assert!(client_replies(&mut w, writer).is_empty(), "the leader applied version 2");
+    w.queue.extend(late);
+    assert_none_old(&mut w, client, "replica removed");
+}
+
+/// While the leader's disk is slow, its followers apply the switch to `Off`
+/// first and end their copies, and the leader still tells them the old
+/// setting every second: they build copies again. Those end once the leader
+/// applied the switch; kept, they would apply every entry for nothing and
+/// serve writes the leader does not know they show.
+#[test]
+fn a_copy_built_again_after_the_switch_off_ends_once_the_leader_applied_it() {
+    use plinth_core::control::{Admin, ToEngine};
+    let (mut w, helpers, a, client, key) = leased_cluster_of::<Early>();
+    let f = (a + 1) % 3;
+    let copy = |w: &WorldOf<Early>| w.nodes[f].group_status(GROUP).is_some_and(|s| s.applies);
+    assert_eq!(set_followers_of(&mut w, helpers[a], GROUP, FollowerApply::Full), Ok(()));
+    assert!(w.run_until(5_000, |w| copy(w)), "no copy: {}", w.describe());
+    let mut late = Vec::new();
+    w.control(helpers[a], &ToEngine::Admin(Admin::SetFollowers { group: GROUP, mode: FollowerApply::Off }));
+    let mut ended = false;
+    for _ in 0..300 {
+        run_slow_log(&mut w, a, &mut late, 5);
+        ended |= !copy(&w);
+    }
+    assert!(ended && copy(&w), "ended {ended}, built again {}: {}", copy(&w), w.describe());
+    // The leader's log catches up, and it applies the switch.
+    w.queue.extend(std::mem::take(&mut late));
+    w.run_until(100, |_| false);
+    assert!(!copy(&w), "a copy with the setting off: {}", w.describe());
+    // Long after that stall (writes are refused for a while), with a read
+    // lease, its disk is slow again: nobody but it can show version 2.
+    w.run_until(60_000, |_| false);
+    assert!(matches!(ask(&mut w, client, 2, history(key)), KvReply::Value { version: 1, .. }));
+    let (writer, at_f) = (w.connect_test(a, Listener::Client), w.connect_test(f, Listener::Client));
+    w.send_test(writer, &to_bytes(&ClientFrame::Request { id: 1, request: send(key, 2) }));
+    run_slow_log(&mut w, a, &mut late, 2);
+    w.send_test(at_f, &to_bytes(&ClientFrame::Request { id: 2, request: history(key) }));
+    ask_both(&mut w, client, key);
+    run_slow_log(&mut w, a, &mut late, 2);
+    let seen = client_replies(&mut w, at_f);
+    assert!(matches!(seen[..], [(2, KvReply::Err(plinth_core::engine::CoreError::NotLeader { .. }))]), "{seen:?}");
+    assert_eq!(client_replies(&mut w, client), vec![(101, KvReply::Conflict { version: 1 })]);
 }
 
 /// The leader of a group in a DC changes from one member straight to
