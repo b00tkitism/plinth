@@ -370,15 +370,21 @@ fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupI
 /// `two_dcs`, with node 1's learned tables capped at `cap` entries
 /// (`Tune::learned_cap`, 0: no cap).
 fn two_dcs_capped(keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone, GroupId, GroupId) {
+    two_dcs_of(2, keys, doors, cap)
+}
+
+/// `two_dcs_capped` with `n` engines, those from node 3 on in DC 2 too:
+/// they know its map, but no members of its group.
+fn two_dcs_of(n: usize, keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone, GroupId, GroupId) {
     let (dc1, dc2) = (DcId(1), DcId(2));
     let in_dc2 = |cfg: EngineConfig| {
-        if cfg.node == nid(2) {
-            EngineConfig { node: far(2), dc: dc2, ..cfg }
-        } else {
+        if cfg.node == nid(1) {
             EngineConfig { tune: Tune { learned_cap: cap, ..cfg.tune.clone() }, ..cfg }
+        } else {
+            EngineConfig { node: far(cfg.node.number()), dc: dc2, ..cfg }
         }
     };
-    let mut c = Lone::new(2, in_dc2);
+    let mut c = Lone::new(n, in_dc2);
     let (ga, gb) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
     assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
     assert_eq!(c.step(1, Admin::CreateGroup { group: gb, voters: vec![far(2)], learners: vec![] }), Ok(()));
@@ -388,18 +394,21 @@ fn two_dcs_capped(keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone
     c.map = (0..VSHARDS as u16).map(|v| (VShardId(v), ga, MapEpoch(2))).collect();
     let dc2_map: Vec<_> = (0..VSHARDS as u16).map(|v| (VShardId(v), gb, MapEpoch(2))).collect();
     c.w.control(c.helpers[0], &ToEngine::Map { dc: dc1, epoch: c.epoch, entries: c.map.clone() });
-    c.w.control(c.helpers[1], &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map });
+    for h in &c.helpers[1..] {
+        c.w.control(*h, &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map.clone() });
+    }
     for k in keys {
         let vshard = MoveUnit::VShard(k.vshard());
         assert_eq!(c.step(0, Admin::Activate { group: ga, unit: vshard, epoch: 2 }), Ok(()));
         assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
     }
-    // A door named with no address is node 2, at its address.
+    // A door named with no address is an engine here, at its address.
     if doors.is_empty() {
         c.discovery.insert(dc2, vec![(far(2), c.w.addrs[1].clone())]);
         return (c, ga, gb);
     }
-    let doors = doors.into_iter().map(|(n, a)| (n, if a.is_empty() { c.w.addrs[1].clone() } else { a })).collect();
+    let addr = |n: NodeId| c.w.addrs[n.number() as usize - 1].clone();
+    let doors = doors.into_iter().map(|(n, a)| (n, if a.is_empty() { addr(n) } else { a })).collect();
     let door = ToEngine::Dc { dc: dc2, doors };
     c.w.control(c.helpers[0], &door);
     (c, ga, gb)
@@ -483,6 +492,26 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert!(learned && took < 50, "the group was learned after {took} ms");
     c.run_until(1_000, |_, _| false);
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
+}
+
+/// A front door that finds no leader for the group (nobody told node 3 its
+/// members, and an old member may know only old ones) refuses every frame:
+/// the next one goes through the next door.
+#[test]
+fn a_front_door_that_finds_no_leader_is_replaced_by_the_next() {
+    let (a, b) = (key(42), key(43));
+    let (mut c, ..) = two_dcs_of(3, &[a, b], vec![(far(3), String::new()), (far(2), String::new())], 0);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let balance = |c: &mut Lone, id| match c.ask(1, id, history(b)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    };
+    let before = balance(&mut c, 3);
+    let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+    assert!(matches!(c.ask(0, 4, transfer), KvReply::Done { .. }));
+    c.run_until(5_000, |_, _| false);
+    assert_eq!(balance(&mut c, 5), before + 1, "the delivery never arrived: {}", c.w.describe());
 }
 
 /// One 1-voter engine per DC, node `i` in DC `i + 1` with its group `i + 1`

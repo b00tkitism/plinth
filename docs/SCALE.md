@@ -81,15 +81,16 @@ Every node of a DC is a front door, so there is no single machine.
   memory (`PeerMsg::Forward`, naming the origin node and its address) to
   the leader of that group by its own members, at most
   `FORWARD_HOPS_MAX` (2) hops: a member that does not lead passes it on
-  to the leader its own Raft names (a node outside the group, to its
-  routing target). Nothing is written to disk. Two kinds of frame
-  are forwarded: `Deliveries` and `DrainQuery` (the new home of a key
-  that moved in from another DC asks its old group whether every entry
-  for it was delivered; until then the key's entries are held). A
+  to the leader its own Raft names (a node outside the group, also one
+  removed from it, to its routing target). Nothing is written to disk.
+  Two kinds of frame are forwarded: `Deliveries` and `DrainQuery` (the
+  new home of a key that moved in from another DC asks its old group
+  whether every entry for it was delivered; until then the key's entries
+  are held). A
   delivery frame that finds no leader is answered `NotHere`; a drain
   question is dropped and asked again on the asker's next round. A front
-  door that does not answer is replaced by the next one of the entry;
-  when none answers, the entry is read again.
+  door that does not answer, or whose frame is refused, is replaced by the
+  next one of the entry; when none answers, the entry is read again.
 - **Replies go direct.** The destination answers the origin node itself
   (`Ack`, `NotHere`, `Paused`, `Resume`, `Drained`): the forwarded frame and every
   `Hello` carry the sender's address. The source learns the leader from

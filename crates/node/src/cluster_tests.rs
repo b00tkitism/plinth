@@ -1740,6 +1740,35 @@ fn a_front_door_that_follows_the_group_forwards_to_its_raft_leader() {
     assert_eq!(sink.peer, vec![(nid(2), fwd(2))], "the routing target, the next member");
 }
 
+/// A front door that was removed from the group: its Raft names the leader
+/// of that time for ever, here one that was replaced too since. It passes a
+/// forwarded delivery on to a member its helper names, as a node that never
+/// had the group does.
+#[test]
+fn a_front_door_removed_from_the_group_forwards_to_a_member() {
+    let g = GroupId::in_dc(DcId(1), 7).unwrap();
+    let (mut w, helpers) = created_cluster();
+    for h in &helpers {
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
+    }
+    let leads = |w: &World, i: usize| w.nodes[i].groups.get(&g).is_some_and(|x| x.status().role == Role::Leader && !x.status().loading);
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| leads(w, i))), "no leader: {}", w.describe());
+    let old = (0..3).find(|i| leads(&w, *i)).unwrap();
+    let (door, stays) = ((old + 1) % 3, (old + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
+    w.control(helpers[old], &ToEngine::Admin(Admin::ChangeMembers { group: g, voters: vec![id(old), id(stays)], learners: vec![] }));
+    assert!(w.run_until(10_000, |w| w.nodes[door].group_members(g).len() == 2), "it applied its removal: {}", w.describe());
+    // Later another change replaced the leader of that time by node 9.
+    w.control(helpers[door], &ToEngine::Members { dc: DcId(1), group: g, voters: vec![id(stays), nid(9)] });
+    let _ = w.run_until(5_000, |_| false);
+    let origin = NodeId::in_dc(DcId(7), 70).unwrap();
+    let stream = plinth_core::StreamKey { src_dc: DcId(7), src_group: GroupId::in_dc(DcId(7), 77).unwrap(), dst_dc: DcId(1), dst_group: g };
+    let frame = PeerMsg::Deliveries { stream, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };
+    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
+    w.nodes[door].peer_msg(origin, PeerMsg::Forward { origin, addr: "far:70".into(), hops: 0, frame: Box::new(frame) }, &mut sink);
+    assert_eq!(sink.peer.first().map(|(to, _)| *to), Some(id(stays)), "not to node {}, which left the group", old + 1);
+}
+
 /// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.
 fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
     let mut w = World::new(3);

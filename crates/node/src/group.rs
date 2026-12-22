@@ -499,6 +499,11 @@ impl<E: NodeEngine> Group<E> {
         matches!(self.store, Store::Running(_))
     }
 
+    /// True while Raft counts this member in the group's configuration.
+    pub fn is_member(&self) -> bool {
+        matches!(&self.store, Store::Running(raw) if raw.raft.prs().get(raw.raft.id).is_some())
+    }
+
     /// Whether this member leads now, as Raft itself says (`role` is
     /// only updated when a Ready's soft state is handled, later in the
     /// turn or on the next wake); else the leader Raft knows of.

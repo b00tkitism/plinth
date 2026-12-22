@@ -625,14 +625,15 @@ impl<I: Item> Outbox<I> {
 
     /// The node is not the destination group's leader (or does not have
     /// the group): resend from the acknowledged mark after a short pause
-    /// (the caller moves to the next member).
-    pub fn on_not_here(&mut self, stream: StreamKey, now: Mono) {
-        if let Some(s) = self.streams.get_mut(&stream) {
-            rewind(s, &mut self.tail_bytes);
-            s.paused_until = now.plus_ms(NOT_HERE_PAUSE_MS);
-            s.counts.not_here = s.counts.not_here.saturating_add(1);
-            recheck(&mut self.checks, s, stream);
-        }
+    /// (the caller moves to the next member). Returns the node the refused
+    /// frame went to: a front door, if one passed it on to that node.
+    pub fn on_not_here(&mut self, stream: StreamKey, now: Mono) -> Option<NodeId> {
+        let s = self.streams.get_mut(&stream)?;
+        rewind(s, &mut self.tail_bytes);
+        s.paused_until = now.plus_ms(NOT_HERE_PAUSE_MS);
+        s.counts.not_here = s.counts.not_here.saturating_add(1);
+        recheck(&mut self.checks, s, stream);
+        s.sent_to
     }
 
     /// The destination leader cannot take this stream now (overloaded

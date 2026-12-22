@@ -2071,12 +2071,16 @@ impl<E: NodeEngine> Leader<E> {
             // (`Node::learn_restores`): `check_restores` retargets the
             // stream; until then it is refused as by `NotHere`.
             PeerMsg::NotHere { stream } | PeerMsg::Restored { stream, .. } => {
-                self.outbox.on_not_here(stream, sink.now);
+                let sent_to = self.outbox.on_not_here(stream, sink.now);
                 // Only a refusal by the member we target moves the target,
                 // once (see `Routing::rotate_from`).
                 env.routing.rotate_from(stream.dst_group, from);
-                // Of another DC: the next frame goes through a front door.
+                // Of another DC: the next frame goes through a front door, the
+                // next one if a door passed this one on to nobody who leads.
                 env.routing.learned.leader_failed(stream.dst_group, from);
+                if let Some(door) = sent_to {
+                    env.routing.learned.door_failed(stream.dst_dc, door);
+                }
             }
             PeerMsg::Paused { stream, ms } => {
                 if stream.dst_dc != env.routing.my_dc() {

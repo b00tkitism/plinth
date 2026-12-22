@@ -1536,11 +1536,13 @@ impl<E: NodeEngine> Node<E> {
             return;
         }
         // A member here that does not lead knows the leader from its own
-        // Raft: that is the next hop. The routing target may be this node
-        // itself (a resend timeout moves it past the leader, round to the
-        // first member), and nothing it forwards would move it.
+        // Raft: that is the next hop. (One that was removed hears nothing
+        // more of the group: the leader it knows is an old one.) The
+        // routing target may be this node itself (a resend timeout moves it
+        // past the leader, round to the first member), and nothing it
+        // forwards would move it.
         let usable = |to: &NodeId| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX;
-        let raft_leader = self.groups.get(&group).and_then(|g| g.leads().err().flatten()).filter(usable);
+        let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(usable);
         let next = raft_leader.or_else(|| self.routing.target(group).filter(usable));
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
