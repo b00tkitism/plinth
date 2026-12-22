@@ -987,6 +987,12 @@ outside that DC's range is not sent (it could share an id with another
 DC's group, whose members it would replace): the helper logs an alarm once
 and an operator removes it.
 
+A node id belongs to one disk (`crates/helper/src/disk.rs`). The helper gives
+the data directory a random id at its first start and records it in etcd under
+the node; on any other directory it does not start, and an engine without its
+helper is given no groups. Raft counts a voter by what it acknowledged and
+voted before, so a member that lost its disk must come back as a new one.
+
 The engine keeps every upload pending until it is verified and resends it
 after a helper reconnect. It also resends it on its own timer (10 s, doubling
 up to 2 min, at most 256 a tick), as the helper refuses an upload while its

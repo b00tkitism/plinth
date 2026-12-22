@@ -137,6 +137,13 @@ changes, nodes, groups and more).
 - Log and data disks: xfs. io_uring writes buffered data on it inline; on a
   filesystem without async buffered writes each write goes through an io-wq
   worker thread on the engine's core.
+- A node id belongs to one disk. An engine whose data directory was lost or
+  replaced must start under a node id never used before; then replace the old
+  node in its groups. The others still count a member by what it promised
+  before, so an empty one under its old id could help elect a leader that
+  lacks committed writes. The helper writes a random `disk-id` into the data
+  directory at its first start, keeps it in etcd under `disks/<node>`, and
+  does not start on another disk.
 - Connection tracking: engines talk over many short TCP sends, and netfilter's
   connection tracking costs a few percent of engine CPU wherever the
   `nf_conntrack` module is loaded (about 3 % on loopback in our benchmark).

@@ -25,6 +25,7 @@
 pub mod cluster;
 pub mod config;
 pub mod coord;
+mod disk;
 pub mod discovery;
 pub mod core;
 pub mod files;
@@ -110,6 +111,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     }
     let keys = EtcdKeys::new(F::ETCD_ROOT);
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
+    disk::claim(&etcd, &keys, cfg.node, &cfg.data_dir).await?;
     let began = tokio::time::Instant::now();
     let lease = register(&etcd, &keys, &cfg).await.map_err(|e| e.to_string())?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
