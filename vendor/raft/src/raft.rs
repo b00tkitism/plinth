@@ -228,6 +228,11 @@ pub struct RaftCore<T: Storage> {
     /// verified (0 = none yet).
     pub lost_tail_verified: u64,
 
+    /// With `lost_tail`: the leader's commit index, as the appends of the
+    /// current term named it (the highest). A heartbeat does not name it:
+    /// its commit is at most what the leader knows this member holds.
+    pub lost_tail_commit: u64,
+
     /// With `lost_tail`: its votes count in full again (the node gave up
     /// waiting to catch up); the rest of `lost_tail` still holds.
     pub lost_tail_may_vote: bool,
@@ -413,6 +418,7 @@ impl<T: Storage> Raft<T> {
                 timeout_now_sent: false,
                 lost_tail: false,
                 lost_tail_verified: 0,
+                lost_tail_commit: 0,
                 lost_tail_may_vote: false,
                 lost_tail_peer_seen: false,
                 lost_tail_longer: (0, 0),
@@ -1065,6 +1071,7 @@ impl<T: Storage> Raft<T> {
         self.abort_leader_transfer();
         self.timeout_now_sent = false;
         self.lost_tail_verified = 0;
+        self.lost_tail_commit = 0;
 
         self.prs.reset_votes();
 
@@ -2377,6 +2384,7 @@ impl<T: Storage> Raft<T> {
                     // acknowledged write that survived.
                     self.lost_tail = false;
                     self.lost_tail_verified = 0;
+                    self.lost_tail_commit = 0;
                     self.lost_tail_may_vote = false;
                     self.lost_tail_peer_seen = false;
                     self.become_leader();
@@ -2645,7 +2653,8 @@ impl<T: Storage> Raft<T> {
             to_send.set_index(last_idx);
             if self.lost_tail {
                 self.lost_tail_verified = cmp::max(self.lost_tail_verified, last_idx);
-                self.maybe_clear_lost_tail(m.commit);
+                self.lost_tail_commit = cmp::max(self.lost_tail_commit, m.commit);
+                self.maybe_clear_lost_tail();
             }
         } else {
             debug!(
@@ -2705,8 +2714,10 @@ impl<T: Storage> Raft<T> {
                 reject.commit = self.raft_log.committed;
                 reject.context = LOST_TAIL_CONTEXT.to_vec().into();
                 self.r.send(reject, &mut self.msgs);
+            } else {
+                // Only heartbeats tell an idle group of the last commit.
+                self.maybe_clear_lost_tail();
             }
-            self.maybe_clear_lost_tail(m.commit);
         } else {
             self.raft_log.commit_to(m.commit);
         }
@@ -2764,11 +2775,12 @@ impl<T: Storage> Raft<T> {
     }
 
     /// Clear `lost_tail` once this member's commit reached the leader's
-    /// (`leader_commit`), through entries an append of this term verified,
+    /// (`lost_tail_commit`), through entries an append of this term verified,
     /// at an entry of the leader's term: every entry committed before, the
     /// acknowledged ones it lost included, is then in its log again
     /// (patch: vendor/raft-lost-tail.md).
-    fn maybe_clear_lost_tail(&mut self, leader_commit: u64) {
+    fn maybe_clear_lost_tail(&mut self) {
+        let leader_commit = self.lost_tail_commit;
         let committed = self.raft_log.committed;
         // Verified by an append of this term, not merely recovered: the
         // recovered commit may sit at a stale tail the leader replaced.
@@ -2784,6 +2796,7 @@ impl<T: Storage> Raft<T> {
             );
             self.lost_tail = false;
             self.lost_tail_verified = 0;
+            self.lost_tail_commit = 0;
             self.lost_tail_may_vote = false;
             self.lost_tail_peer_seen = false;
         }

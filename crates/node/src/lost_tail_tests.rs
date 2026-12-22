@@ -101,6 +101,63 @@ fn a_heartbeat_past_a_lost_tail_asks_the_leader_to_probe() {
     assert_eq!(reply.get_context(), LOST_TAIL_CONTEXT);
 }
 
+/// Member 2 of `rs` acknowledged entries 1..=5 of member 1's log, then lost
+/// 4 and 5 to a power loss; 3 never had entry 5. So 1 alone holds it, and
+/// while 1 is away nobody may lead: 5 may be acknowledged to a client.
+fn no_leader_without_entry_5(rs: &mut [Raft<MemStorage>]) {
+    // An election timeout without a word from 1.
+    rs[1].become_follower(1, 0);
+    campaign(rs, 2);
+    settle(rs, Some(1));
+    assert_ne!(rs[2].state, StateRole::Leader, "3 leads without entry 5, which 1 and 2 acknowledged");
+}
+
+fn heartbeat_from_1(commit: u64) -> Message {
+    Message { msg_type: MessageType::MsgHeartbeat.into(), from: 1, to: 2, term: 1, commit, ..Message::default() }
+}
+
+/// A heartbeat carries `min(matched, commit)`. One that the leader sent
+/// before it heard from this member (it was just added, or the leader just
+/// elected) carries 0, and may wait in the leader's send queue while this
+/// member is down. It verifies nothing, so the guard must stay for the next
+/// one, which carries the match from before the power loss.
+#[test]
+fn a_heartbeat_older_than_the_match_leaves_the_guard_on() {
+    let mut rs = members([5, 3, 4]);
+    rs[1].raft_log.commit_to(3);
+    rs[1].lost_tail = true;
+    rs[1].step(heartbeat_from_1(0)).unwrap();
+    rs[1].step(heartbeat_from_1(5)).unwrap();
+    assert_eq!(rs[1].raft_log.committed, 3);
+    assert!(rs[1].lost_tail);
+}
+
+#[test]
+fn a_heartbeat_older_than_the_match_leaves_votes_weak() {
+    let mut rs = members([5, 3, 4]);
+    rs[1].raft_log.commit_to(3);
+    rs[1].lost_tail = true;
+    rs[1].step(heartbeat_from_1(0)).unwrap();
+    no_leader_without_entry_5(&mut rs);
+}
+
+/// The leader sends the lost entries again in parts (one message holds
+/// `max_size_per_msg`, and older entries are read from disk first). A
+/// heartbeat between two parts carries the first part's end, not the
+/// leader's commit: the rest is still missing here.
+#[test]
+fn a_heartbeat_between_two_parts_of_the_lost_tail_leaves_votes_weak() {
+    let mut rs = members([5, 3, 4]);
+    rs[1].raft_log.commit_to(3);
+    rs[1].lost_tail = true;
+    let entries = vec![Entry { index: 4, term: 1, ..Entry::default() }];
+    let part = Message { msg_type: MessageType::MsgAppend.into(), from: 1, to: 2, term: 1, index: 3, log_term: 1, commit: 5, entries, ..Message::default() };
+    rs[1].step(part).unwrap();
+    assert!(rs[1].lost_tail, "entry 5 is missing");
+    rs[1].step(heartbeat_from_1(4)).unwrap();
+    no_leader_without_entry_5(&mut rs);
+}
+
 #[test]
 fn a_leader_probes_a_member_that_lost_its_tail_and_the_guard_clears() {
     let mut rs = members([5, 3, 5]);
@@ -120,6 +177,31 @@ fn a_leader_probes_a_member_that_lost_its_tail_and_the_guard_clears() {
     settle(&mut rs, None);
     assert_eq!(rs[1].raft_log.last_index(), rs[0].raft_log.last_index(), "caught up");
     assert!(!rs[1].lost_tail, "the guard clears once it caught up");
+}
+
+/// A power loss of the whole group, and no writes after it. The new leader's
+/// own entry reaches the members before it is committed, and only heartbeats
+/// carry its commit then: they end the guard, or it would last until the next
+/// write or the timers (`Tune::lost_tail_alone_ms`).
+#[test]
+fn the_guard_ends_in_a_group_without_writes() {
+    let mut rs = members([5, 5, 5]);
+    for r in &mut rs {
+        r.lost_tail = true;
+        // Idle: all of it was committed and applied before.
+        r.raft_log.commit_to(5);
+        r.commit_apply(5);
+    }
+    campaign(&mut rs, 0);
+    settle(&mut rs, None);
+    assert_eq!(rs[0].state, StateRole::Leader);
+    persist_leader(&mut rs[0]);
+    for _ in 0..3 {
+        rs[0].bcast_heartbeat();
+        settle(&mut rs, None);
+    }
+    assert_eq!(rs[1].raft_log.committed, 6, "it holds and committed everything the leader has");
+    assert!(!rs[1].lost_tail && !rs[2].lost_tail, "still guarded");
 }
 
 #[test]
