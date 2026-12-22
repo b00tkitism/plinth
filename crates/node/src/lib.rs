@@ -299,8 +299,8 @@ fn config_error(config: &EngineConfig) -> Option<String> {
 
 impl<E: NodeEngine> Node<E> {
     /// A node with this configuration. `seed` feeds every random choice
-    /// (raft election timeouts); the runtime passes OS randomness, the
-    /// simulator a test seed.
+    /// (raft election timeouts, the first id); the runtime passes OS
+    /// randomness, the simulator a test seed.
     pub fn new(config: EngineConfig, seed: u64) -> Self {
         let start_error = config_error(&config);
         let me = config.node;
@@ -317,7 +317,9 @@ impl<E: NodeEngine> Node<E> {
             log: logging::node_logger(),
             exit: false,
             start_error,
-            seq: 0,
+            // Not 0: other processes may still answer what the process
+            // before asked under its ids (`PeerMsg::ReadAnswer`, a fetch).
+            seq: seed >> 1,
             conns: Conns::new(),
             // Up to `DOORS_KEPT` doors per DC held, each with its link.
             peers: Peers::new(me, peer_addr, caps.dcs.saturating_mul(learned::DOORS_KEPT), caps.link_queue_bytes, learned_idle_ms),
