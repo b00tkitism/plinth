@@ -100,6 +100,10 @@ const LEASE_JITTER_MS: u64 = 10;
 /// (`Tune::read_lease`) or the timeouts are too short for one. A follower that heard the leader ignores
 /// non-transfer votes until `election_tick` of its ticks passed (raft's
 /// `in_lease`, check_quorum on); its first tick may come at once, so that is
+/// Length of a leader's read lease in ns, or `None` if the timeouts
+/// are too short for one. A follower that heard the leader's heartbeat
+/// ignores non-transfer votes until `election_tick` of its ticks passed
+/// (`Group::vote_fence_ticks`); its first tick may come at once, so that is
 /// at least `(election_tick - 1) * tick_ms`. A lease counted from before the
 /// heartbeat round was sent ends earlier: less 0.2 % for the two clocks'
 /// drift, less a jitter margin, and at most half the election timeout. No
@@ -357,9 +361,12 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Counters since the last `take_stats`.
     stats: GroupStats,
     /// Raft ticks left during which vote and pre-vote requests that are not
-    /// part of a leadership transfer are dropped: a restarted member
-    /// lost the time it last heard the leader, which made it ignore them,
-    /// and must not help elect a new leader while an old one's lease holds.
+    /// part of a leadership transfer are dropped: this member's promise to
+    /// the leader whose heartbeat it answered, which may count its lease
+    /// from that answer. raft makes the same promise, but forgets it when a
+    /// message of a later term (a late refusal, say) clears its leader. Set
+    /// at every heartbeat, and at a restart, which forgets when the last
+    /// one came.
     vote_fence_ticks: usize,
     /// Periodic-sync mode: a member
     /// restarted after a power loss may have lost writes it acknowledged,
@@ -1178,9 +1185,13 @@ impl<E: NodeEngine> Group<E> {
         }
         if let Store::Running(raw) = &mut self.store {
             let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg) && !snapshot_waits(&self.waiting);
+            let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);
+            if heartbeat == Some((raw.raft.leader_id, raw.raft.term)) {
+                self.vote_fence_ticks = election_tick(&self.tune);
+            }
             if hand_on {
                 let _ = raw.campaign();
             }
@@ -1892,6 +1903,13 @@ impl<E: NodeEngine> Group<E> {
     #[cfg(test)]
     pub fn copy_built_at(&self) -> Mono {
         self.follower_since
+    }
+
+    /// This member's raft (tests).
+    #[cfg(test)]
+    pub fn raft(&self) -> Option<&raft::Raft<RaftLog>> {
+        let Store::Running(raw) = &self.store else { return None };
+        Some(&raw.raft)
     }
 
     /// The last index of this member's log (tests).

@@ -60,6 +60,8 @@ mod cluster_tests;
 #[cfg(test)]
 mod follower_tests;
 #[cfg(test)]
+mod lease_tests;
+#[cfg(test)]
 mod replica_tests;
 #[cfg(test)]
 mod lost_tail_tests;

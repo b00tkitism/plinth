@@ -9,14 +9,16 @@ use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{ConnId, Input, Listener, Machine, Token};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, Mono, MoveUnit, NodeId, VShardId, VSHARDS};
-use plinth_kvtest::{key, Kv, KvItem, KvReply, KvRequest};
+use plinth_kvtest::{key, Kv, KvItem, KvOf, KvReply, KvRequest, Ram};
 use plinth_wire::{frame_into, from_bytes, to_bytes};
 use prost::Message as _;
 use raft::eraftpb::{Message as RaftMessage, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The cluster harness with the test engine.
-pub(crate) type World = crate::testkit::World<Kv>;
+pub(crate) type World = WorldOf<Ram>;
+/// The same with the test engine in mode `M`.
+pub(crate) type WorldOf<M> = crate::testkit::World<KvOf<M>>;
 pub(crate) type Request = KvRequest;
 /// The test engine's peer frames.
 type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
@@ -50,7 +52,7 @@ fn ended_in(frames: &[ClientFrame]) -> Vec<(GroupId, Option<NodeId>)> {
 /// A serving cluster with one write to key 42 and a client on the leader;
 /// the leader took its read lease with a read through a ReadIndex round.
 /// World, helpers, leader, client, the key.
-fn leased_cluster() -> (World, Vec<u64>, usize, u64, Key) {
+pub(crate) fn leased_cluster() -> (World, Vec<u64>, usize, u64, Key) {
     let (mut w, helpers, l) = serving_cluster();
     let key = key(42);
     activate(&mut w, helpers[l], key);
