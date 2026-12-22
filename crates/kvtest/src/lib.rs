@@ -60,11 +60,18 @@ pub trait KvMode: Clone + Copy + std::fmt::Debug + Default + PartialEq + Eq + Se
     /// Probe mode (`probe`): the leader steps of these paths
     /// (`probe::CONT`, ...) read their units; 0 for none.
     const PROBE: u8 = 0;
+    /// A put whose `if_version` the state denies is answered at once,
+    /// without the log (`Prepared::Reply`).
+    const EARLY: bool = false;
 }
 
 /// Every unit in RAM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ram;
+/// Every unit in RAM, answering what it can without the log
+/// (`KvMode::EARLY`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Early;
 /// A RAM cache with an entry per unit out of RAM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PerKey;
@@ -74,6 +81,10 @@ pub struct IndexOnly;
 
 impl KvMode for Ram {
     const EVICT: Evict = Evict::Off;
+}
+impl KvMode for Early {
+    const EVICT: Evict = Evict::Off;
+    const EARLY: bool = true;
 }
 impl KvMode for PerKey {
     const EVICT: Evict = Evict::PerKey;
@@ -94,6 +105,8 @@ impl<const PER_KEY: bool, const PATHS: u8> KvMode for Probe<PER_KEY, PATHS> {
 
 /// kvtest with every unit in RAM.
 pub type Kv = KvOf<Ram>;
+/// kvtest that answers a put denied by the state without the log.
+pub type KvEarly = KvOf<Early>;
 /// kvtest with a RAM cache, an entry per unit out of RAM.
 pub type KvCache = KvOf<PerKey>;
 /// kvtest with a RAM cache that keeps only the base's page index.
@@ -487,7 +500,13 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
     type Then = ();
     type Load = KvLoad;
 
-    fn prepare(_state: &StateOf<M>, request: KvRequest, _now: LogTime) -> Prepared<Self> {
+    fn prepare(state: &StateOf<M>, request: KvRequest, _now: LogTime) -> Prepared<Self> {
+        if let (true, KvRequest::Put { key, if_version: Some(expected), .. }) = (M::EARLY, &request) {
+            let version = state.sh.units.get(&bkey(*key)).map_or(0, |u| u.version);
+            if version != *expected && apply::writable(&state.sh, *key) {
+                return Prepared::Reply(KvReply::Conflict { version });
+            }
+        }
         if M::PROBE & CONT != 0 && matches!(request, KvRequest::Put { .. } | KvRequest::Transfer { .. }) {
             return Prepared::NeedRead { reads: probe::probe_read(), cont: probe::cont(KvCont::Prepare(request)) };
         }

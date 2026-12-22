@@ -43,9 +43,12 @@ request -> route, cost            (any node, O(1))
         -> ShellEngine::apply_cmd (the state) -> reply, unit changes, outbox items
 ```
 
-`prepare` sees the current state and may answer at once (`Prepared::Reply`),
+`prepare` sees the leader's state and may answer from it (`Prepared::Reply`),
 ask for disk reads first (`NeedRead`, continued in `prepare_continue` with the
-bytes), or return a command to propose. Facts `prepare` read can go stale
+bytes), or return a command to propose. An answer from the state is given as a
+read is: once the read lease or a ReadIndex round shows that no other leader
+changed the state since, and `RetryLater` instead while a follower may already
+serve entries the state lacks. Facts `prepare` read can go stale
 before the command applies, so `apply_cmd` checks again. If it refuses for
 that reason, `retry_request` hands the leader the request to prepare again.
 

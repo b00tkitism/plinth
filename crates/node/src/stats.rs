@@ -47,9 +47,12 @@ pub(crate) enum Refusal {
     /// A follower did not serve a read (no leader known, its copy lagging
     /// or not serving, no read index in time): `NotLeader`, to the leader.
     Follower,
+    /// A write the engine answers from the state alone, which lacked
+    /// entries a follower may already serve.
+    Behind,
 }
 
-const REFUSALS: usize = 16;
+const REFUSALS: usize = 17;
 
 impl Refusal {
     const ALL: [Refusal; REFUSALS] = [
@@ -69,6 +72,7 @@ impl Refusal {
         Refusal::Queue,
         Refusal::ReadFeed,
         Refusal::Follower,
+        Refusal::Behind,
     ];
 
     fn name(self) -> &'static str {
@@ -89,6 +93,7 @@ impl Refusal {
             Refusal::Queue => "queue",
             Refusal::ReadFeed => "read_feed",
             Refusal::Follower => "follower",
+            Refusal::Behind => "behind",
         }
     }
 }

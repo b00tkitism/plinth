@@ -2,12 +2,14 @@
 //! frame (`Net`): what a node answers after another leader acknowledged a
 //! write must not come from before it.
 
-use crate::cluster_tests::{history, leased_cluster, send, ClientFrame, Request, WorldOf};
+use crate::cluster_tests::{ask, history, leased_cluster, leased_cluster_of, send, ClientFrame, Request, WorldOf};
+use crate::follower_tests::set_followers_of;
 use crate::framing::raft_in_place;
 use crate::testkit::*;
-use plinth_core::io::{Input, Listener};
+use plinth_core::config::FollowerApply;
+use plinth_core::io::{tag, Input, Listener};
 use plinth_core::{Key, Mono};
-use plinth_kvtest::{KvMode, KvReply};
+use plinth_kvtest::{Early, KvMode, KvReply, KvRequest};
 use plinth_wire::{frame_into, to_bytes, FrameReader};
 use prost::Message as _;
 use raft::eraftpb::{Message as RaftMessage, MessageType};
@@ -177,4 +179,120 @@ fn a_late_refusal_does_not_end_a_followers_promise_to_the_leader() {
     net.version_2_elsewhere(&mut w, a, key);
     let got = net.ask(&mut w, client, 10, history(key));
     assert!(!old(&got), "stale read: {got:?}");
+}
+
+/// A put that needs version 2: `Early` answers it without the log while its
+/// state has another one.
+fn put_on_2(key: Key) -> Request {
+    KvRequest::Put { key, value: 3, if_version: Some(2) }
+}
+
+/// Send on `client` a read, and a put that needs version 2.
+fn ask_both<M: KvMode>(w: &mut WorldOf<M>, client: u64, key: Key) {
+    for (id, request) in [(100, history(key)), (101, put_on_2(key))] {
+        w.send_test(client, &to_bytes(&ClientFrame::Request { id, request }));
+    }
+}
+
+/// Wait for both answers; none may say what was true before version 2.
+fn assert_none_old<M: KvMode>(w: &mut WorldOf<M>, client: u64, when: &str) {
+    let mut got = Vec::new();
+    assert!(w.run_until(5_000, |w| {
+        got.extend(client_replies(w, client));
+        got.len() >= 2
+    }), "{when}: no replies ({got:?}): {}", w.describe());
+    assert!(!got.iter().any(|(_, r)| old(r)), "{when}: clients saw version 2, then the leader answered {got:?}");
+}
+
+/// A leader cut off from its peers, but not from its client, answers
+/// nothing from its state once another leader may have changed it: no read,
+/// and no write its engine answers without the log.
+#[test]
+fn a_cut_off_leader_answers_nothing_from_its_old_state() {
+    // Where the cut falls between two of the leader's quorum checks.
+    for elapsed in 0..12 {
+        let (mut w, _helpers, a, client, key) = leased_cluster_of::<Early>();
+        assert!(w.run_until(1_000, |w| raft_at(w, a).election_elapsed == elapsed), "{}", w.describe());
+        w.cut = Some(a);
+        Net::new(|_, _, _| Fate::Pass).version_2_elsewhere(&mut w, a, key);
+        ask_both(&mut w, client, key);
+        assert_none_old(&mut w, client, &format!("cut off {elapsed} ticks after a quorum check"));
+    }
+}
+
+/// The same for a leader whose process was paused while another one took
+/// over: it handles what waited in its sockets before its timers, some of
+/// it before it hears the new leader.
+#[test]
+fn a_leader_back_from_a_pause_answers_nothing_from_its_old_state() {
+    for clients_first in [true, false] {
+        let (mut w, _helpers, a, client, key) = leased_cluster_of::<Early>();
+        w.frozen = Some(a);
+        Net::new(|_, _, _| Fate::Pass).version_2_elsewhere(&mut w, a, key);
+        ask_both(&mut w, client, key);
+        w.run_until(5, |_| false);
+        w.held.sort_by_key(|(_, input)| match input {
+            Input::Timer { .. } => 2,
+            Input::Received { conn, .. } if clients_first == matches!(w.links.get(&(a, conn.0)), Some(End::Test(_))) => 0,
+            _ => 1,
+        });
+        w.thaw();
+        assert_none_old(&mut w, client, &format!("clients first: {clients_first}"));
+    }
+}
+
+/// Run for `ms`, node `i`'s log writes ending only in `late`: a slow disk.
+fn run_slow_log<M: KvMode>(w: &mut WorldOf<M>, i: usize, late: &mut Vec<(usize, Input)>, ms: u64) {
+    let until = w.now.plus_ms(ms);
+    loop {
+        match w.queue.front() {
+            Some((at, Input::Synced { token, .. })) if *at == i && token.tag == tag::LOG => late.extend(w.queue.pop_front()),
+            None if w.timers.first_key_value().is_none_or(|((at, _), _)| *at > until) => break,
+            _ => {
+                w.step();
+            }
+        }
+    }
+    w.now = until;
+}
+
+/// A leader applies what its own log holds, so while its disk is slower
+/// than its followers' they serve entries it has not applied: its answers
+/// must not come from before those. Without follower copies nobody saw
+/// them, and the leader answers at once.
+#[test]
+fn a_leader_with_a_slow_log_answers_nothing_older_than_its_followers_serve() {
+    for copies in [true, false] {
+        let (mut w, helpers, a, client, key) = leased_cluster_of::<Early>();
+        let f = (a + 1) % 3;
+        if copies {
+            assert_eq!(set_followers_of(&mut w, helpers[a], GROUP, FollowerApply::Full), Ok(()));
+            assert!(w.run_until(5_000, |w| w.nodes[f].group_status(GROUP).is_some_and(|s| s.applies && s.applied == s.commit)), "{}", w.describe());
+        }
+        let (writer, at_f) = (w.connect_test(a, Listener::Client), w.connect_test(f, Listener::Client));
+        // Version 2 is committed without the leader's disk.
+        let mut late = Vec::new();
+        w.send_test(writer, &to_bytes(&ClientFrame::Request { id: 1, request: send(key, 2) }));
+        run_slow_log(&mut w, a, &mut late, 2);
+        if copies {
+            // The read index tells the follower that it is.
+            w.send_test(at_f, &to_bytes(&ClientFrame::Request { id: 2, request: history(key) }));
+            run_slow_log(&mut w, a, &mut late, 2);
+            let seen = client_replies(&mut w, at_f);
+            assert!(matches!(seen[..], [(2, KvReply::Value { version: 2, .. })]), "the follower does not serve version 2: {seen:?}: {}", w.describe());
+        }
+        ask_both(&mut w, client, key);
+        run_slow_log(&mut w, a, &mut late, 2);
+        assert!(client_replies(&mut w, writer).is_empty(), "the leader applied version 2");
+        if copies {
+            w.queue.extend(late);
+            assert_none_old(&mut w, client, "slow log");
+        } else {
+            assert_eq!(client_replies(&mut w, client), vec![(101, KvReply::Conflict { version: 1 })]);
+            w.queue.extend(late);
+        }
+        // Its log catches up, and it takes the put.
+        assert!(w.run_until(1_000, |w| !client_replies(w, writer).is_empty()), "{}", w.describe());
+        assert_eq!(ask(&mut w, client, 102, put_on_2(key)), KvReply::Done { version: 3 });
+    }
 }

@@ -286,7 +286,15 @@ impl<C> Proposed<Pending<C>> {
     }
 }
 
-/// `R`: the engine's request.
+/// What waits for a read index.
+enum Asked<E: NodeEngine> {
+    /// A read, served from the state then.
+    Read(E::Request),
+    /// A write's answer taken from the state, without the log.
+    Answered(E::Reply),
+}
+
+/// `R`: what waits (`Asked`).
 struct RoundWait<R> {
     reqs: Vec<(ClientRef, R)>,
     /// Followers' asks (`PeerMsg::ReadAsk`) the round answers: (node, ctx).
@@ -424,7 +432,7 @@ pub(crate) struct Leader<E: NodeEngine> {
     spill_reads: Reads<(StreamKey, StreamSeq), ()>,
     /// Feed reads and segment lookups (`CoreRequest::ReadFeed`).
     feed: feed::FeedServe,
-    reads: ReadQueue<E::Request>,
+    reads: ReadQueue<Asked<E>>,
     /// Read lease: until this time no other leader can have been
     /// elected, so reads are answered without a ReadIndex round. `Mono(0)`
     /// before the first round.
@@ -591,6 +599,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
     follow_sent: Option<(FollowerApply, u64, Mono)>,
+    /// Leader: the commit index after the last step while someone keeps a
+    /// copy, else 0. A follower may serve every entry up to it, also those
+    /// this leader has not applied, for its own disk may be the slowest.
+    shown: u64,
     /// Leader: the group's own settings (`Admin::SetFollowers`,
     /// `Admin::SetReplicas`) as last proposed and not applied yet: a
     /// group-settings change proposed meanwhile carries them.
@@ -693,6 +705,7 @@ impl<E: NodeEngine> Leader<E> {
             restore_opened: 0,
             asks: Vec::new(),
             follow_sent: None,
+            shown: 0,
             own_wanted: None,
             follow: None,
         }
@@ -1625,12 +1638,36 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 self.propose(cmd, waiter, raw, env, sink)
             }
-            Prepared::Reply(r) => self.finish(waiter, r, env.routing, sink),
+            Prepared::Reply(r) => match waiter {
+                Waiter::Client(c, _) => self.answer_from_state(c, r, raw, env, sink),
+                waiter => self.finish(waiter, r, env.routing, sink),
+            },
             Prepared::NeedRead { reads, cont } => {
                 if let Some(done) = self.writes.start(reads, cont, ReadFor::Prepare(waiter), round, &self.writer, env.disk, sink) {
                     self.read_done(done, raw, env, sink);
                 }
             }
+        }
+    }
+
+    /// Answer a client's write from the state alone, without the log. Like a
+    /// read, the answer must not be older than what a client may have seen:
+    /// what a follower serves (`shown`), or what another leader acknowledged
+    /// since, which the lease or the next round rules out.
+    fn answer_from_state(&mut self, c: ClientRef, r: E::Reply, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if self.next_apply <= self.shown {
+            self.stats.refused.add(Refusal::Behind);
+            sink.replies.push((c, error_reply::<E>(admission::retry(0))));
+            return;
+        }
+        self.lease_wanted = true;
+        if self.lease_holds(raw, sink.now) {
+            sink.replies.push((c, r));
+        } else if let Err(e) = admission::admit_read(self.reads.len(), env.cfg.tune.admission_budget_ms) {
+            self.stats.refused.add(Refusal::ReadQueue);
+            sink.replies.push((c, error_reply::<E>(e)));
+        } else {
+            self.reads.queued.push((c, Asked::Answered(r)));
         }
     }
 
@@ -1753,12 +1790,12 @@ impl<E: NodeEngine> Leader<E> {
             if index < self.next_apply {
                 self.serve_read(c, req, raw, env, sink);
             } else {
-                self.reads.waiting.push_back((index, sink.now, c, req));
+                self.reads.waiting.push_back((index, sink.now, c, Asked::Read(req)));
             }
             return;
         }
         // It joins the round the group starts at the end of this turn.
-        self.reads.queued.push((c, req));
+        self.reads.queued.push((c, Asked::Read(req)));
     }
 
     /// Whether this member may hold or renew a lease: still raft's
@@ -1849,11 +1886,14 @@ impl<E: NodeEngine> Leader<E> {
         // A read whose index is not applied yet stops the walk: never served
         // early, even if an index were ever out of order behind it.
         while self.reads.waiting.front().is_some_and(|(i, _, _, _)| *i <= applied) {
-            let Some((_, _, c, req)) = self.reads.waiting.pop_front() else { break };
+            let Some((_, _, c, asked)) = self.reads.waiting.pop_front() else { break };
             if self.follow.is_some() {
                 self.stats.follower_reads += 1;
             }
-            self.serve_read(c, req, raw, env, sink);
+            match asked {
+                Asked::Read(req) => self.serve_read(c, req, raw, env, sink),
+                Asked::Answered(r) => sink.replies.push((c, r)),
+            }
         }
     }
 

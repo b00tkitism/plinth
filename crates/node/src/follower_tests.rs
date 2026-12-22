@@ -31,7 +31,7 @@ fn set_followers<E: NodeEngine>(w: &mut crate::testkit::World<E>, helper: u64, m
 }
 
 /// `set_followers` for group `group`.
-fn set_followers_of<E: NodeEngine>(w: &mut crate::testkit::World<E>, helper: u64, group: GroupId, mode: FollowerApply) -> Result<(), AdminError> {
+pub(crate) fn set_followers_of<E: NodeEngine>(w: &mut crate::testkit::World<E>, helper: u64, group: GroupId, mode: FollowerApply) -> Result<(), AdminError> {
     let admin = Admin::SetFollowers { group, mode };
     w.control(helper, &ToEngine::Admin(admin.clone()));
     let mut got = None;

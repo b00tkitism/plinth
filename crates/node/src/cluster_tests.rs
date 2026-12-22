@@ -9,7 +9,7 @@ use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{ConnId, Input, Listener, Machine, Token};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, Mono, MoveUnit, NodeId, VShardId, VSHARDS};
-use plinth_kvtest::{key, Kv, KvItem, KvOf, KvReply, KvRequest, Ram};
+use plinth_kvtest::{key, Kv, KvItem, KvMode, KvOf, KvReply, KvRequest, Ram};
 use plinth_wire::{frame_into, from_bytes, to_bytes};
 use prost::Message as _;
 use raft::eraftpb::{Message as RaftMessage, MessageType};
@@ -53,7 +53,12 @@ fn ended_in(frames: &[ClientFrame]) -> Vec<(GroupId, Option<NodeId>)> {
 /// the leader took its read lease with a read through a ReadIndex round.
 /// World, helpers, leader, client, the key.
 pub(crate) fn leased_cluster() -> (World, Vec<u64>, usize, u64, Key) {
-    let (mut w, helpers, l) = serving_cluster();
+    leased_cluster_of()
+}
+
+/// `leased_cluster` of the test engine in mode `M`.
+pub(crate) fn leased_cluster_of<M: KvMode>() -> (WorldOf<M>, Vec<u64>, usize, u64, Key) {
+    let (mut w, helpers, l) = crate::testkit::serving_cluster::<KvOf<M>>();
     let key = key(42);
     activate(&mut w, helpers[l], key);
     let client = w.connect_test(l, Listener::Client);
@@ -68,7 +73,7 @@ pub(crate) fn history(key: Key) -> Request {
 }
 
 /// Send `request` as `id` and wait for its reply.
-pub(crate) fn ask(w: &mut World, client: u64, id: u64, request: Request) -> Reply {
+pub(crate) fn ask<M: KvMode>(w: &mut WorldOf<M>, client: u64, id: u64, request: Request) -> Reply {
     w.send_test(client, &to_bytes(&ClientFrame::Request { id, request }));
     let mut got = None;
     assert!(w.run_until(5_000, |w| {
@@ -998,7 +1003,7 @@ fn same_seed_same_run() {
 }
 
 /// Activate the vshard of `key` through the leader's helper.
-pub(crate) fn activate(w: &mut World, helper: u64, key: Key) {
+pub(crate) fn activate<M: KvMode>(w: &mut WorldOf<M>, helper: u64, key: Key) {
     let unit = MoveUnit::VShard(key.vshard());
     w.control(helper, &ToEngine::Admin(Admin::Activate { group: w.group, unit, epoch: 1 }));
     let mut done = None;
