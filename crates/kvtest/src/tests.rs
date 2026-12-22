@@ -928,8 +928,8 @@ fn an_unfreeze_of_a_key_whose_vshard_left_is_done() {
     assert_eq!(h.one(mv(MoveCmd::Freeze { unit: vshard, epoch: 2 })).0, KvReply::Done { version: 0 });
     let unfreeze = mv(MoveCmd::Unfreeze { unit, epoch: 1 });
     assert_eq!(h.one(mv(MoveCmd::Release { unit: vshard, home: DcId(1), epoch: 2 })).0, KvReply::Done { version: 0 });
-    assert!(matches!(h.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, KvReply::Err(CoreError::Invalid(_))), "not here any more");
-    assert_eq!(h.one(unfreeze).0, KvReply::Done { version: 0 });
+    assert!(matches!(h.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, KvReply::Err(CoreError::Moved { .. })), "not here any more");
+    assert_eq!(h.one(unfreeze).0, KvReply::Done { version: 0 }, "the home move never ends");
 }
 
 /// Sim seed 420: a unit's entries wait under its source hold until the
