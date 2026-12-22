@@ -64,6 +64,8 @@ mod replica_tests;
 #[cfg(test)]
 mod lost_tail_tests;
 #[cfg(test)]
+mod member_start_tests;
+#[cfg(test)]
 mod one_voter_tests;
 #[cfg(test)]
 mod scale_bench_tests;
@@ -1761,13 +1763,12 @@ impl<E: NodeEngine> Node<E> {
                 groups.insert(id, g);
             }
             Admin::JoinGroup { group } => {
-                if self.groups.contains_key(group) {
-                    sink.admin_done(admin.clone(), Ok(()));
+                let (id, conf) = (*group, ConfState::default());
+                if self.start_again(id, &conf, None, &admin, sink) {
                     return;
                 }
-                let id = *group;
                 let (env, groups) = self.env();
-                let g = Group::join(id, admin, &env, seed, log, sink);
+                let g = Group::create(id, conf, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
             Admin::RestoreGroup { group, index, .. } => {
@@ -1850,25 +1851,24 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    /// A create or restore of group `id`, which is here already: done, or
-    /// run again on a 1-voter member whose first write never landed
-    /// (`Group::awaits_start`). False if the group is not here.
+    /// A create, join or restore of group `id`, which is here already: done,
+    /// or run again on a member whose first write never landed
+    /// (`Group::awaits_start`). Refused while it still starts: until its
+    /// first write is there, a crash leaves no trace of it. False if the
+    /// group is not here.
     fn start_again(&mut self, id: GroupId, conf: &ConfState, index: Option<LogIndex>, admin: &Admin, sink: &mut Sink<E>) -> bool {
-        match self.groups.get(&id).map(Group::awaits_start) {
-            None => false,
-            Some(false) => {
-                sink.admin_done(admin.clone(), Ok(()));
-                true
+        let Some(group) = self.groups.get(&id) else { return false };
+        if group.awaits_start() {
+            self.dirty.insert(id);
+            let (mut env, groups) = self.env();
+            if let Some(g) = groups.get_mut(&id) {
+                g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
             }
-            Some(true) => {
-                self.dirty.insert(id);
-                let (mut env, groups) = self.env();
-                if let Some(g) = groups.get_mut(&id) {
-                    g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
-                }
-                true
-            }
+        } else {
+            let running = group.is_running();
+            sink.admin_done(admin.clone(), if running { Ok(()) } else { Err(format!("group {} still starts here", id.0)) });
         }
+        true
     }
 
     /// `Admin::DropGroup`: stop the member at once, then create the

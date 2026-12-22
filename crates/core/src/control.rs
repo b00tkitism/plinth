@@ -158,6 +158,8 @@ pub enum AdminError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admin {
     /// Bootstrap a new group with these voters (only on an empty member).
+    /// This, `JoinGroup` and `RestoreGroup` are done once they are on disk;
+    /// a repeat before that is refused.
     CreateGroup {
         /// Group.
         group: GroupId,
@@ -166,12 +168,15 @@ pub enum Admin {
         /// Learners (standby DC).
         learners: Vec<NodeId>,
     },
-    /// Join an existing group as an empty member (it will receive a snapshot).
+    /// Join an existing group as an empty member. It knows no members, and
+    /// never campaigns, until the leader's snapshot names them.
     JoinGroup {
         /// Group.
         group: GroupId,
     },
-    /// Raft membership change, proposed by the leader.
+    /// Raft membership change, proposed by the leader. Refused while the
+    /// group's log was never trimmed if it adds a voter that is no learner:
+    /// only a snapshot tells an empty member who the members are.
     ChangeMembers {
         /// Group.
         group: GroupId,

@@ -255,9 +255,8 @@ enum Start {
     /// An existing member restarting.
     Restart,
     /// `Admin::CreateGroup`: bootstrap with this configuration.
+    /// `Admin::JoinGroup`: with none; the leader's snapshot brings one.
     Create(ConfState, Admin),
-    /// `Admin::JoinGroup`: start empty and wait for the leader.
-    Join(Admin),
     /// `Admin::RestoreGroup`: start with this configuration from the
     /// snapshot at this index (its state is the helper's base there).
     Restore(ConfState, LogIndex, Admin),
@@ -292,7 +291,7 @@ pub(crate) struct Group<E: NodeEngine> {
     log: Logger,
     store: Store,
     start: Option<Start>,
-    /// A 1-voter member whose log was empty at its restart: its create or
+    /// A member whose log holds nothing at its restart: its create, join or
     /// restore crashed before its first write landed. It waits, raft not
     /// started, for that step again (`start_again`).
     awaits_start: bool,
@@ -437,7 +436,8 @@ impl<E: NodeEngine> Group<E> {
         Self::new(id, env, seed, log, Start::Restart, sink)
     }
 
-    /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`].
+    /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
+    /// empty for `Admin::JoinGroup`.
     pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
     }
@@ -455,8 +455,8 @@ impl<E: NodeEngine> Group<E> {
         self.awaits_start
     }
 
-    /// `Admin::CreateGroup` (with no `index`) or `Admin::RestoreGroup`
-    /// again, on a member that [`Self::awaits_start`].
+    /// `Admin::CreateGroup` or `Admin::JoinGroup` (with no `index`), or
+    /// `Admin::RestoreGroup`, again on a member that [`Self::awaits_start`].
     pub fn start_again(&mut self, conf: ConfState, index: Option<LogIndex>, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.awaits_start = false;
         self.start = Some(match index {
@@ -464,11 +464,6 @@ impl<E: NodeEngine> Group<E> {
             None => Start::Create(conf, admin),
         });
         self.recovered(env, sink);
-    }
-
-    /// `Admin::JoinGroup` on an empty member.
-    pub fn join(id: GroupId, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self::new(id, env, seed, log, Start::Join(admin), sink)
     }
 
     fn raft_log(&self) -> Option<&RaftLog> {
@@ -640,13 +635,8 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         match start {
-            // No other member can bring a 1-voter log to life.
-            Start::Restart if !initialized && env.cfg.voters == Voters::ONE => self.awaits_start = true,
+            Start::Restart if self.raft_log().is_some_and(RaftLog::is_blank) => self.awaits_start = true,
             Start::Restart => self.start_raft(env, sink),
-            Start::Join(admin) => {
-                self.start_raft(env, sink);
-                sink.admin_done(admin, Ok(()));
-            }
             Start::Create(_, admin) | Start::Restore(_, _, admin) if initialized => {
                 // Idempotent: the group already exists here.
                 self.start_raft(env, sink);
@@ -1153,6 +1143,11 @@ impl<E: NodeEngine> Group<E> {
     pub fn on_raft_message(&mut self, msg: RaftMessage, sink: &mut Sink<E>) {
         if self.vote_fence_ticks > 0 && plain_vote(&msg) {
             // Dropped unanswered, as raft drops one inside its own lease.
+            return;
+        }
+        if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() {
+            // A member that joined empty waits for the leader's snapshot: a
+            // log sent from its first entry lacks the first configuration.
             return;
         }
         let lost = match &self.store {
@@ -1750,9 +1745,14 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                let cc = member_change(self.id, &raw.raft.prs().conf().to_conf_state(), voters, learners);
+                let current = raw.raft.prs().conf().to_conf_state();
+                let cc = member_change(self.id, &current, voters, learners);
                 if cc.changes.is_empty() {
                     sink.admin_done(admin.clone(), Ok(()));
+                    return;
+                }
+                if adds_new_voter(&cc, &current) && raw.store().first_index().unwrap_or(1) == 1 {
+                    sink.admin_done(admin.clone(), Err(NEVER_TRIMMED.into()));
                     return;
                 }
                 if raw.raft.has_pending_conf() {
@@ -2044,6 +2044,17 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
     } else {
         Err(format!("node {} leads this group and must stay a voter; transfer leadership first", me.0))
     }
+}
+
+/// A new voter starts empty and learns the members from the leader's
+/// snapshot. A log never trimmed sends it none, only every entry: the
+/// changes since the group's first configuration, not that one. A voter
+/// knowing no members never campaigns; one knowing only itself leads alone.
+const NEVER_TRIMMED: &str = "the group's log was never trimmed, so a new voter would not learn its members; retry once its first snapshot is stored";
+
+/// Whether `cc` adds a voter that is no learner of `current` yet.
+fn adds_new_voter(cc: &ConfChangeV2, current: &ConfState) -> bool {
+    cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && !current.learners.contains(&c.node_id))
 }
 
 /// Whether a group with `voters` voters and `learners` learners fits an
