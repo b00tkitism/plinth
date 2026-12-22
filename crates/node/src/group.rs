@@ -775,6 +775,10 @@ impl<E: NodeEngine> Group<E> {
         // Reads queued since the last step share one ReadIndex round, sent
         // in this step's Ready, as does a batch closed since.
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            if env.fenced {
+                // It answers nothing, nor what came before the fence.
+                leader.refuse_reads(&CoreError::NotReady, None, sink);
+            }
             leader.start_round(raw, sink);
             leader.stepped();
         }

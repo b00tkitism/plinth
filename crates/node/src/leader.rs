@@ -3686,6 +3686,15 @@ impl<E: NodeEngine> Leader<E> {
 
     // ----- end ----------------------------------------------------------
 
+    /// Refuse every read waiting here with `err`, and every follower's ask.
+    pub fn refuse_reads(&mut self, err: &CoreError, hint: Option<NodeId>, sink: &mut Sink<E>) {
+        let mut asks = std::mem::take(&mut self.asks);
+        for c in self.reads.drain_all(&mut asks) {
+            sink.replies.push((c, error_reply::<E>(err.clone())));
+        }
+        self.refuse_asks(asks, hint, sink);
+    }
+
     /// Leadership is over: fail everything waiting with `NotLeader`, answer
     /// waiting admin steps, and close files.
     pub fn abandon(mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
@@ -3718,11 +3727,7 @@ impl<E: NodeEngine> Leader<E> {
                 ReadFor::Timer(_) => {}
             }
         }
-        let mut asks = std::mem::take(&mut self.asks);
-        for c in self.reads.drain_all(&mut asks) {
-            sink.replies.push((c, error_reply::<E>(err.clone())));
-        }
-        self.refuse_asks(asks, hint, sink);
+        self.refuse_reads(&err, hint, sink);
         for w in waiters {
             match w {
                 Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, error_reply::<E>(err.clone()))),

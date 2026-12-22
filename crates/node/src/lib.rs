@@ -2286,6 +2286,9 @@ impl<E: NodeEngine> Machine for Node<E> {
         if !wake {
             self.stats.inputs += 1;
         }
+        // Before the input: it may have waited in a socket through a pause
+        // of the process that outlasted the silence allowed.
+        self.fence_if_silent(&mut sink);
         self.dispatch(input, &mut sink);
         self.feed_load(&mut sink);
         if wake {

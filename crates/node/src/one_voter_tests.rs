@@ -1204,6 +1204,71 @@ fn a_keep_alive_read_after_an_engine_stall_does_not_count() {
     }
 }
 
+/// Pause node 0 where it stands. Its timers stay due and its inputs wait.
+fn pause(c: &mut Lone) {
+    c.w.frozen = Some(0);
+}
+
+/// Resume node 0 as the runtime does after a pause: first the inputs that
+/// waited, then the timers due, in due order.
+fn resume(c: &mut Lone) {
+    c.w.held.sort_by_key(|(_, input)| matches!(input, plinth_core::io::Input::Timer { .. }));
+    c.w.thaw();
+}
+
+/// A lone voter paused past its helper's silence bound, its group restored
+/// on another engine and written there meanwhile, tells no client anything
+/// from its old copy when it runs again: not a read that waited in the
+/// socket or for its round, nor a write whose log write ended meanwhile
+/// (the restored group lacks it).
+#[test]
+fn an_engine_paused_past_the_silence_bound_answers_nothing_that_waited() {
+    let k = key(42);
+    for (what, request) in [("read in the socket", history(k)), ("read taken before", history(k)), ("write in the log", send(k, 9))] {
+        let (mut c, s) = lone_with_snapshot(&[k]);
+        c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        let client = c.w.connect_test(0, Listener::Client);
+        c.run_until(500, |_, _| false);
+        let request = to_bytes(&ClientFrame::Request { id: 1, request });
+        let syncs = c.w.log_syncs.len();
+        match what {
+            "read in the socket" => {}
+            // The turn that took it from the socket is not over.
+            "read taken before" => {
+                c.w.send_test(client, &request);
+                while c.w.queue.iter().any(|(to, input)| *to == 0 && matches!(input, plinth_core::io::Input::Received { .. })) {
+                    c.w.step();
+                }
+            }
+            // Its sync was started; it ends during the pause.
+            _ => {
+                c.w.send_test(client, &request);
+                while c.w.log_syncs.len() == syncs {
+                    c.w.step();
+                }
+            }
+        }
+        assert!(client_replies(&mut c.w, client).is_empty(), "{what}: answered before the pause");
+        pause(&mut c);
+        // The planner waits at least twice the silence bound.
+        c.run_until(4_100, |_, _| false);
+        store_restored_base(&mut c.s3, G1, G3, s);
+        assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+        serve_restored(&mut c, 1, &[k]);
+        assert_eq!(c.ask(1, 10, send(k, 4)), KvReply::Done { version: 4 }, "the restored group takes a write");
+        if what == "read in the socket" {
+            c.w.send_test(client, &request);
+        }
+        resume(&mut c);
+        let mut got = None;
+        c.run_until(3_000, |w, _| {
+            got = client_replies(w, client).into_iter().find(|(i, _)| *i == 1).map(|(_, r)| r).or(got.take());
+            got.is_some()
+        });
+        assert!(matches!(got, None | Some(KvReply::Err(CoreError::NotReady))), "{what}: answered {got:?}; version 4 is acknowledged on the other engine");
+    }
+}
+
 // ----- stream handover -----------------------------------------------------
 
 /// A transfer of 1 from `from` to `to`.
