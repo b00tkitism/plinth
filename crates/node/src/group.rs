@@ -1145,6 +1145,13 @@ impl<E: NodeEngine> Group<E> {
             // Dropped unanswered, as raft drops one inside its own lease.
             return;
         }
+        if msg.get_msg_type() == MessageType::MsgPropose {
+            // raft passes a follower's proposal on to the leader. Only a
+            // leader proposes here, so its sender stepped down in the turn
+            // it proposed: it told the clients to try again, and prepared
+            // the commands on a state that may be behind this one.
+            return;
+        }
         if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() {
             // A member that joined empty waits for the leader's snapshot: a
             // log sent from its first entry lacks the first configuration.

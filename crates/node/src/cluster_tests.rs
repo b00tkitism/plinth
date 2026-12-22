@@ -515,6 +515,34 @@ fn a_paused_leader_serves_nothing_from_a_lapsed_lease() {
     assert!(!matches!(got, Some(KvReply::Value { .. })), "answered from a lapsed lease: {:?}", got);
 }
 
+/// A leader that stood still hears of its successor and takes a write in
+/// one turn, so it still has its leader state: the write is refused, and
+/// so must not be done. raft would pass it on to the new leader, which
+/// would commit what the client was told to send again.
+#[test]
+fn a_write_refused_by_a_leader_that_stepped_down_is_not_done() {
+    let (mut w, _helpers, l, client, key) = leased_cluster();
+    w.frozen = Some(l);
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| i != l && w.serving(i))), "no new leader served: {}", w.describe());
+    let Some(new) = (0..3).find(|i| *i != l && w.serving(*i)) else { panic!("no serving leader") };
+    // Behind the new leader's messages, held for the old one. The driver
+    // hands in what the sockets brought before the timers that came due.
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 3, request: send(key, 99) }));
+    w.run_until(50, |_| false);
+    w.held.sort_by_key(|(_, input)| matches!(input, Input::Timer { .. }));
+    w.thaw();
+    let mut got = None;
+    assert!(w.run_until(5_000, |w| {
+        got = client_replies(w, client).into_iter().find(|(i, _)| *i == 3).map(|(_, r)| r).or(got.take());
+        got.is_some()
+    }), "no reply: {}", w.describe());
+    assert!(matches!(got, Some(KvReply::Err(_))), "a deposed leader took a write: {got:?}");
+    // Time for a write passed on to commit.
+    w.run_until(500, |_| false);
+    let reader = w.connect_test(new, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, reader, 4, history(key))), 1, "refused ({got:?}), but done");
+}
+
 /// Item 30: a leader that stops dead (crashed: it sends nothing more) is
 /// replaced and a write commits on the new leader well within a second
 /// with the default timers (300-600 ms election, then the
