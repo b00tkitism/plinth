@@ -348,10 +348,81 @@ fn voter_added_back_after_a_trim(group: GroupId) {
     assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "{}", w.describe());
 }
 
+/// Periodic sync, one power loss. A follower holds the change that adds a
+/// voter back but was cut off before it heard that it committed, so it still
+/// counts by the configuration before. The leader commits a write with the
+/// added voter and loses it to the power loss: the added voter alone holds
+/// it, and the other two, every voter the follower knows, must not lead
+/// without asking it.
+#[test]
+fn a_voter_just_added_is_asked_when_the_leader_lost_its_tail() {
+    let periodic = |c| EngineConfig { sync_on_commit: false, ..c };
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let with = |c| EngineConfig { tune: tune.clone(), ..periodic(c) };
+    let (mut w, helpers) = created_cluster_on(World::with_config(3, with));
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("leader");
+    let (added, behind) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
+    let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
+    let key = key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let none = BTreeMap::new();
+    let n = 5;
+    for i in 1..=n {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    assert!(w.run_until(30_000, |w| {
+        serve(w, l, helpers[l], true, &none, l);
+        status(w, l).first_index.0 > 1
+    }), "no trim: {}", w.describe());
+    let change = |w: &mut World, voters: Vec<NodeId>| w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: vec![] }));
+    // One voter leaves, and the log is trimmed past that change (until then
+    // the guard asks the member it removed anyway).
+    change(&mut w, vec![id(l), id(behind)]);
+    assert!(w.run_until(5_000, |w| w.nodes[behind].group_members(GROUP).len() == 2), "not removed: {}", w.describe());
+    let removed_at = status(&w, l).commit;
+    assert!(w.run_until(60_000, |w| {
+        serve(w, l, helpers[l], true, &none, l);
+        [l, behind].iter().all(|i| status(w, *i).first_index > removed_at)
+    }), "no trim past the removal: {}", w.describe());
+
+    // The leader applied the change; what tells `behind` so is lost.
+    change(&mut w, vec![id(l), id(behind), id(added)]);
+    assert!(w.run_until(5_000, |w| w.nodes[l].group_members(GROUP).len() == 3), "not added: {}", w.describe());
+    w.queue.retain(|(i, input)| *i != behind || !matches!(input, Input::Received { .. }));
+    w.cut = Some(behind);
+
+    // The added voter catches up, a write is acknowledged, and a power loss
+    // takes back what the leader wrote since the change.
+    w.hold_syncfs = vec![l];
+    let survives = w.disks[l].files.clone();
+    let target = status(&w, l).commit;
+    assert!(w.run_until(5_000, |w| status(w, added).commit >= target), "never caught up: {}", w.describe());
+    assert!(matches!(ask(&mut w, client, n + 1, send(key, n + 1)), KvReply::Done { .. }));
+    assert_eq!(w.nodes[behind].group_members(GROUP).len(), 2, "it does not know the change committed");
+    w.hold_syncfs.clear();
+    w.held_syncfs.clear();
+    restart_member_with(&mut w, l, EngineConfig { boot_id: 2, ..with(config(l as u64 + 1)) });
+    w.disks[l].files = survives;
+
+    // The added voter is away for a moment: nobody may lead meanwhile.
+    w.cut = Some(added);
+    let led = w.run_until(5_000, |w| other_leader(w, added));
+    assert!(!led, "a leader without the write that only node {} holds: {}", added + 1, w.describe());
+    w.cut = None;
+    assert!(w.run_until(20_000, |w| w.leader() == Some(added)), "the node that holds the write does not lead: {}", w.describe());
+}
+
 /// Restart node `i` as a new process with a new helper connection that
 /// tells it its peers and the map, as a helper does; returns the helper.
 fn restart_member(w: &mut World, i: usize) -> u64 {
-    w.restart(i, config(i as u64 + 1));
+    restart_member_with(w, i, config(i as u64 + 1))
+}
+
+fn restart_member_with(w: &mut World, i: usize, cfg: EngineConfig) -> u64 {
+    w.restart(i, cfg);
     let h = w.connect_test(i, Listener::Control);
     for (j, addr) in w.addrs.clone().into_iter().enumerate() {
         if j != i {

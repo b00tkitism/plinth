@@ -35,7 +35,7 @@ use plinth_wire::{from_bytes, to_bytes, Wire};
 use prost::Message as _;
 use raft::eraftpb::{ConfChange, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message as RaftMessage, MessageType};
 use raft_proto::{new_conf_change_single, ConfChangeI};
-use raft::{RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
+use raft::{GetEntriesContext, RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
 use crate::raft_id::{from_raft, members_of, to_raft, to_raft_all, valid_members};
 use slog::{warn, Logger};
 use std::collections::{BTreeMap, VecDeque};
@@ -1222,6 +1222,9 @@ impl<E: NodeEngine> Group<E> {
             log.tick(sink.now, &mut sink.out);
         }
         let Store::Running(raw) = &mut self.store else { return };
+        if self.periodic_sync && campaigns_now(&raw.raft) {
+            raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
+        }
         raw.tick();
         if !raw.raft.lost_tail {
             // Caught up with a leader (or never guarded): it holds every
@@ -2153,6 +2156,29 @@ pub(crate) fn lost_commit_at<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) 
 /// vendor/raft-lost-tail.md adds `raft.lost_tail_removed`, rule 8).
 fn removed_by_newest_change(log: &RaftLog) -> Vec<u64> {
     log.newest_change().map(|(before, after)| removed_voters(before, after)).unwrap_or_default()
+}
+
+/// The next tick makes this member campaign, if raft lets it.
+fn campaigns_now<S: Storage>(raft: &raft::Raft<S>) -> bool {
+    raft.state != StateRole::Leader && raft.election_elapsed + 1 >= raft.randomized_election_timeout()
+}
+
+/// Who a campaign asks besides the voters, if only weak votes win it: the
+/// members the newest change removed, and the voters a change in the log adds
+/// that is not applied here. That change may have committed unheard: the
+/// leader then committed entries with the help of the voter added, which
+/// alone holds them once the leader lost them to a power loss.
+fn asked_besides_voters(raft: &raft::Raft<RaftLog>) -> Vec<u64> {
+    let log = &raft.raft_log;
+    let mut ids = removed_by_newest_change(raft.store());
+    let unapplied = log.slice(log.applied + 1, log.last_index() + 1, None, GetEntriesContext::empty(false)).unwrap_or_default();
+    let changes = unapplied.iter().filter(|e| e.get_entry_type() == EntryType::EntryConfChangeV2);
+    for change in changes.filter_map(|e| ConfChangeV2::decode(&e.data[..]).ok()).flat_map(|cc| cc.changes) {
+        if change.get_change_type() == ConfChangeType::AddNode && !raft.prs().conf().voters().contains(change.node_id) {
+            ids.push(change.node_id);
+        }
+    }
+    ids
 }
 
 /// The voters (incoming or outgoing) of `before` that `after` no longer

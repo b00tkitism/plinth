@@ -54,9 +54,13 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    lose it to one power loss and keep the change; then every voter of the
    new configuration may lack it (sim seed 1460). So a win only through
    weak votes ("every voter granted") also needs the votes of these
-   members. Only then does a candidate send them its (pre-)vote request,
-   and `RawNode::step` lets their vote answers through (it drops other
-   answers from members the configuration lacks). One that
+   members. The same goes for a voter added by a change that this member
+   holds but has not applied: the leader may have committed entries with
+   its help, and it alone holds them once the leader lost them. The node
+   adds those voters to the list before each campaign. Only then does a
+   candidate send them its (pre-)vote request, and `RawNode::step`
+   lets their vote answers through (it drops other answers from members
+   the configuration lacks). One that
    holds more refuses (rule 7 and `vendor/raft-lost-tail-longer-log.md`
    then let it win and hand its entries on); one that is gone for good
    leaves the election to the guard's timeouts (rule 5). Nothing changes
