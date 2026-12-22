@@ -224,11 +224,6 @@ pub(crate) struct GroupStats {
     pub follower_give_ups: u64,
     /// Spare-time copies built again from spare time after a give-up.
     pub follower_rebuilds: u64,
-    /// `Slice` entries applied.
-    pub slices: u64,
-    /// Slices that waited for the next wake: another group's slice was
-    /// applied in the same input.
-    pub slice_waits: u64,
     /// Set by a leader's stats: its line has the leader-only parts (cold
     /// reads, reindex jobs). A follower serves no reads, so zeros there
     /// would read as "never counted".
@@ -265,8 +260,6 @@ impl GroupStats {
         self.follower_staleness.merge(&o.follower_staleness);
         self.follower_give_ups = self.follower_give_ups.saturating_add(o.follower_give_ups);
         self.follower_rebuilds = self.follower_rebuilds.saturating_add(o.follower_rebuilds);
-        self.slices = self.slices.saturating_add(o.slices);
-        self.slice_waits = self.slice_waits.saturating_add(o.slice_waits);
         self.leader |= o.leader;
     }
 
@@ -339,9 +332,6 @@ impl GroupStats {
         }
         if self.follower_give_ups > 0 || self.follower_rebuilds > 0 {
             let _ = write!(line, " follower copy given up {} rebuilt {}", self.follower_give_ups, self.follower_rebuilds);
-        }
-        if self.slices > 0 || self.slice_waits > 0 {
-            let _ = write!(line, " slices {} waited {}", self.slices, self.slice_waits);
         }
         let _ = write!(line, " refused {}", self.refused.describe());
         Some(line)
@@ -682,16 +672,6 @@ mod tests {
         a.merge(&GroupStats { skipped: 3, ..Default::default() });
         a.merge(&GroupStats { skipped: 2, ..Default::default() });
         assert!(a.line().expect("activity").contains(" skipped sends 5 refused"));
-    }
-
-    /// Slice counts show only once there are some, and merge.
-    #[test]
-    fn slice_counts_show_once_counted() {
-        let mut a = GroupStats { batches: 1, ..Default::default() };
-        assert!(!a.line().expect("activity").contains("slices"));
-        a.merge(&GroupStats { slices: 3, ..Default::default() });
-        a.merge(&GroupStats { slices: 2, slice_waits: 1, ..Default::default() });
-        assert!(a.line().expect("activity").contains(" slices 5 waited 1 refused"));
     }
 
     #[test]

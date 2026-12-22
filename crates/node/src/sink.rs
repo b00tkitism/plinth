@@ -153,9 +153,6 @@ pub(crate) struct IoSink {
     pub wake: bool,
     /// A fatal error: log it and exit.
     pub fatal: Option<String>,
-    /// A `Slice` was applied in this call: another group's waits for the
-    /// next wake (`Leader::apply_entry`).
-    pub slice_applied: bool,
     seq: u64,
     /// Per connection and class, the index in `out` of its latest `Send`
     /// (or `SendBulk`), which later frames to it join (one buffer per
@@ -181,7 +178,6 @@ impl IoSink {
             feed_landed: Vec::new(),
             wake: false,
             fatal: None,
-            slice_applied: false,
             seq,
             sends: Vec::new(),
             disk: DiskBytes::default(),
@@ -196,7 +192,6 @@ impl IoSink {
         self.seq = seq;
         self.wake = false;
         self.fatal = None;
-        self.slice_applied = false;
         self.out.clear();
         self.raft.clear();
         self.helper.clear();

@@ -75,10 +75,7 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     fn slice_pending(&self, sh: &Shell<Self>) -> (bool, usize);
     /// Whether engine work a slice does on a timer is due at `now`.
     fn slice_timers_due(&self, sh: &Shell<Self>, now: LogTime) -> bool;
-    /// Write active units' waiting data into `seg`, in key order. Stop
-    /// before the next unit once `seg.full()`: the units left waiting go in
-    /// the next slice, which the leader proposes at once (each unit's data
-    /// is written whole).
+    /// Write every active unit's waiting data into `seg`, in key order.
     fn slice_units(&mut self, sh: &mut Shell<Self>, time: LogTime, seg: &mut SegmentWriter);
     /// The slice's timed work, after the shell spilled the outbox.
     fn slice_after(&mut self, sh: &mut Shell<Self>, time: LogTime);

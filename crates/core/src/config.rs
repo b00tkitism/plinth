@@ -218,11 +218,6 @@ pub struct Tune {
     pub slice_ms: u64,
     /// ...or sooner, once this many bytes of entries wait in RAM.
     pub slice_bytes: u64,
-    /// One slice writes about this many bytes of units at most, so its
-    /// apply stays short; what is left goes in the next slice, proposed at
-    /// once. A closing slice (snapshot) writes everything. A group setting
-    /// (`GroupTune`): every replica cuts at the same place.
-    pub slice_step_bytes: u32,
     // CONTRACT: the read cache (node, one per engine).
     /// Byte budget of the engine's read cache.
     pub cache_mib: u64,
@@ -389,7 +384,6 @@ impl Default for Tune {
             log_ram_bytes: 8 << 20,
             slice_ms: 1_000,
             slice_bytes: 4 << 20,
-            slice_step_bytes: 256 << 10,
             cache_mib: 1_024,
             cache_entries: 50,
             hot_reads: 3,
@@ -446,8 +440,6 @@ pub struct GroupTune {
     pub outbox_disk_cap_per_dst: u64,
     /// `Tune::feed`.
     pub feed: bool,
-    /// `Tune::slice_step_bytes`.
-    pub slice_step_bytes: u32,
     /// Whether the group's followers apply its log. Set per group by
     /// `Admin::SetFollowers`; not a node setting (`of` leaves it `Off`).
     pub followers: FollowerApply,
@@ -521,7 +513,6 @@ impl GroupTune {
             outbox_cap_per_dst: t.outbox_cap_per_dst,
             outbox_disk_cap_per_dst: t.outbox_disk_cap_per_dst,
             feed: t.feed,
-            slice_step_bytes: t.slice_step_bytes,
             followers: FollowerApply::Off,
             replicas: 0,
         }
@@ -529,7 +520,7 @@ impl GroupTune {
 
     /// True if every value is usable: none is 0.
     pub fn valid(&self) -> bool {
-        self.dedup_window_ms > 0 && self.outbox_cap_per_dst > 0 && self.outbox_disk_cap_per_dst > 0 && self.slice_step_bytes > 0
+        self.dedup_window_ms > 0 && self.outbox_cap_per_dst > 0 && self.outbox_disk_cap_per_dst > 0
     }
 }
 

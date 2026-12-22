@@ -27,7 +27,7 @@ use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
 use crate::trim::{trim_point, TrimTracker};
 use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
-use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
+use plinth_core::cmd::{Batch, CoreCmd, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
@@ -1212,8 +1212,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Apply one entry. Returns false if applying must stop here (an import
-    /// must be staged first, a slice was already applied in this input, or
-    /// a fatal error).
+    /// must be staged first, or a fatal error).
     fn apply_entry(&mut self, e: Entry, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         if e.index < self.next_apply {
             return true;
@@ -1232,21 +1231,6 @@ impl<E: NodeEngine> Leader<E> {
             };
             match decoded {
                 Ok(EntryData::Batch(batch)) => {
-                    if has_slice(&batch.cmds) {
-                        if sink.slice_applied {
-                            // One slice per input: other groups' slices
-                            // wait for the next wake, so no input holds
-                            // several. Applied again then.
-                            if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
-                                p.batch = Some(batch);
-                            }
-                            self.stats.slice_waits += 1;
-                            sink.wake = true;
-                            return false;
-                        }
-                        sink.slice_applied = true;
-                        self.stats.slices += 1;
-                    }
                     if let Some((unit, object)) = self.missing_import(&batch) {
                         self.start_staging(unit, object, AfterStage::Apply, sink);
                         // Applied again once staged: keep it undecoded.
@@ -1445,11 +1429,6 @@ impl<E: NodeEngine> Leader<E> {
             }
             Waiter::Slice { snapshot } => {
                 self.slice_inflight = false;
-                if self.state.slice_more() {
-                    // It stopped at its budget: the next one goes out at
-                    // the end of this apply (`after_apply`).
-                    self.next_slice_check = sink.now;
-                }
                 // A refused closing slice closed nothing: the slice
                 // timer tries again while the snapshot is wanted.
                 if snapshot && E::reply_class(&reply) == ReplyClass::Ok {
@@ -1565,9 +1544,6 @@ impl<E: NodeEngine> Leader<E> {
         if self.follow.is_none() {
             self.pump(env, sink);
             self.evict_some();
-            if self.state.slice_more() && self.phase == Phase::Serving && !env.fenced {
-                self.slices(raw, env, sink);
-            }
         }
     }
 
@@ -2857,8 +2833,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let now = self.batcher.stamp(sink.wall_ms);
         let due = self.state.due_slice(now);
-        // A closing slice writes everything: the budgeted ones go first.
-        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now) && !self.state.slice_more();
+        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now);
         let cmd = match (due, snapshot) {
             (Some(_), true) => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
             (None, true) if self.state.segment_open() => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
@@ -3826,11 +3801,6 @@ fn cut_unwritten(group: GroupId, runs: &mut Vec<RunRef>, mut written: impl FnMut
 }
 
 /// The log command an import step proposes (`Import` or `ImportDelta`).
-/// True if a batch holds a `Slice`.
-fn has_slice<C: LogCmd>(cmds: &[C]) -> bool {
-    cmds.iter().any(|c| matches!(c.core(), Some(CoreCmdRef::Slice(_))))
-}
-
 fn import_cmd(admin: &Admin) -> Option<CoreCmd> {
     match admin {
         Admin::Import { unit, object, .. } => Some(CoreCmd::Move(MoveCmd::Import { unit: *unit, object: object.clone() })),

@@ -234,8 +234,6 @@ pub struct SegmentWriter {
     /// The step's feed records to keep in RAM in their wire form
     /// (`keep_tail`).
     tail: Option<KeptTail>,
-    /// The step is full once `bytes` reaches this length (`full`).
-    budget: usize,
 }
 
 /// What a writer gathers of a step's feed records for `FileWrite::tail`.
@@ -260,7 +258,7 @@ impl SegmentWriter {
         put_time(&mut payload, time);
         let mut bytes = Vec::new();
         put_record(&mut bytes, &payload);
-        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default(), step: (index, 0), fed: false, last_feed_end: None, tail: None, budget: usize::MAX }
+        Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, records: 0, feed: FeedBuf::default(), step: (index, 0), fed: false, last_feed_end: None, tail: None }
     }
 
     /// Continue the open segment `seg`.
@@ -279,7 +277,6 @@ impl SegmentWriter {
             fed: false,
             last_feed_end: None,
             tail: None,
-            budget: usize::MAX,
         }
     }
 
@@ -454,18 +451,6 @@ impl SegmentWriter {
         self.bytes.len()
     }
 
-    /// The step is full once it adds `n` more bytes (`full`): it always
-    /// takes at least one unit, so every slice makes progress.
-    pub(crate) fn set_budget(&mut self, n: usize) {
-        self.budget = self.bytes.len().saturating_add(n);
-    }
-
-    /// True once the step wrote its budget (the group's `slice_step_bytes`): a
-    /// slice stops adding units, and the next slice writes the rest.
-    pub fn full(&self) -> bool {
-        self.bytes.len() >= self.budget
-    }
-
     /// True if a record or run was added.
     pub(crate) fn has_records(&self) -> bool {
         self.records > 0
@@ -486,14 +471,13 @@ impl SegmentWriter {
 impl<E: ShellEngine> State<E> {
     /// The `Slice` to propose at leader time `now`, if one is due: something
     /// waits in RAM and `tune.slice_ms` passed since the last slice (or
-    /// `tune.slice_bytes` wait, or the last slice stopped at its budget),
-    /// or a destination's outbox is over its RAM cap, or a key's dedup
-    /// entries expired.
+    /// `tune.slice_bytes` wait), or a destination's outbox is over its RAM
+    /// cap, or a key's dedup entries expired.
     pub(crate) fn due_slice_impl(&self, now: LogTime) -> Option<E::Cmd> {
         let interval = now >= self.sh.slice_at.plus_ms(self.sh.tune.slice_ms);
         let (pending, bytes) = self.eng.slice_pending(&self.sh);
         let big = bytes as u64 >= self.sh.tune.slice_bytes;
-        let due = (pending && (interval || big || self.sh.slice_more)) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
+        let due = (pending && (interval || big)) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
         due.then(|| CoreCmd::Slice(Slice { close: false }).into())
     }
 
@@ -518,13 +502,10 @@ impl<E: ShellEngine> State<E> {
         self.sh.seg.is_none() && self.sh.opened_at == index && (self.eng.slice_pending(&self.sh).0 || self.spill_due())
     }
 
-    /// Write one slice: active keys with data in RAM move it to the open
-    /// segment (opened here if none), with their index runs, in key order;
-    /// then outbox entries over their cap; then expired dedup entries are
-    /// pruned. A slice that is not closing stops adding keys at the group's
-    /// `slice_step_bytes` (`SegmentWriter::full`) and leaves the rest
-    /// to the next one (`slice_more`). Closes the segment if `close` or if
-    /// it grew past `SEGMENT_CLOSE_BYTES`.
+    /// Write one slice: every active key with data in RAM moves it to the
+    /// open segment (opened here if none), with its index run; then outbox
+    /// entries over their cap; then expired dedup entries are pruned. Closes
+    /// the segment if `close` or if it grew past `SEGMENT_CLOSE_BYTES`.
     ///
     /// Returns false, changing nothing, if it would need to open a second
     /// segment in this batch (`slice_blocked`): segments are named by batch
@@ -557,9 +538,6 @@ impl<E: ShellEngine> State<E> {
             seg.keep_tail(from);
         }
         seg.lend_feed(feed, ctx.index, ctx.term);
-        if !close {
-            seg.set_budget(self.sh.group_tune.slice_step_bytes as usize);
-        }
         self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
         self.spill_outbox(&mut seg);
         self.eng.slice_after(&mut self.sh, ctx.time);
@@ -577,7 +555,6 @@ impl<E: ShellEngine> State<E> {
         // Index walks of the keys sliced start over: `add_run` bumped their
         // `walk_gen`; other keys' walks go on.
         self.sh.slice_at = ctx.time;
-        self.sh.slice_more = seg.full() && self.eng.slice_pending(&self.sh).0;
         if !seg.has_records() {
             // Nothing written: only a close of an open segment is reported
             // (its trailer).

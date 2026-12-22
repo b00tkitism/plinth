@@ -155,7 +155,6 @@ impl Wire for GroupTune {
         self.outbox_cap_per_dst.encode(out);
         self.outbox_disk_cap_per_dst.encode(out);
         self.feed.encode(out);
-        self.slice_step_bytes.encode(out);
         self.followers.encode(out);
         self.replicas.encode(out);
     }
@@ -165,7 +164,6 @@ impl Wire for GroupTune {
             outbox_cap_per_dst: u32::decode(r)?,
             outbox_disk_cap_per_dst: u64::decode(r)?,
             feed: bool::decode(r)?,
-            slice_step_bytes: u32::decode(r)?,
             followers: FollowerApply::decode(r)?,
             replicas: r.u8()?,
         })

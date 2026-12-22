@@ -149,48 +149,6 @@ fn the_feed_holds_every_change_and_ends_at_the_applied_state() {
     assert!(!h.s.eng.slice_pending(&h.s.sh).0, "the slice took every state");
 }
 
-/// A group whose slices stop after one byte of units (a group setting:
-/// every replica cuts at the same place).
-fn one_byte_steps() -> H {
-    let mut h = H::new();
-    h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(GroupTune { slice_step_bytes: 1, ..GroupTune::default() }))]);
-    h
-}
-
-/// States in every feed record so far.
-fn fed_states(h: &H) -> usize {
-    feed(&h.files).iter().map(|(_, states)| states.len()).sum()
-}
-
-#[test]
-fn a_slice_stops_at_its_step_budget_and_the_next_is_due_at_once() {
-    // A budget of one byte: each slice takes one state.
-    let mut h = one_byte_steps();
-    some_work(&mut h);
-    h.slice(false);
-    assert_eq!(fed_states(&h), 1, "the step stopped after one state");
-    assert!(h.s.slice_more(), "states still wait");
-    let at = LogTime(1_000 + h.index);
-    assert!(h.s.due_slice(at).is_some(), "the next slice is due at once, not after slice_ms");
-    for _ in 0..4 {
-        h.slice(false);
-    }
-    assert_eq!(fed_states(&h), 5, "the next slices wrote the rest, one each");
-    assert!(!h.s.slice_more(), "nothing waits");
-    assert!(h.s.due_slice(LogTime(1_000 + h.index)).is_none(), "and none is due before slice_ms");
-    assert_eq!(newest(&feed(&h.files)), h.applied());
-}
-
-#[test]
-fn a_closing_slice_writes_everything_past_the_step_budget() {
-    let mut h = one_byte_steps();
-    some_work(&mut h);
-    h.slice(true);
-    assert_eq!(fed_states(&h), 5, "a closing slice is not cut");
-    assert!(!h.s.slice_more());
-    assert!(!h.s.eng.slice_pending(&h.s.sh).0);
-}
-
 #[test]
 fn a_step_without_changes_writes_nothing_and_a_close_without_them_a_closing_mark() {
     let mut h = H::new();
