@@ -1530,7 +1530,8 @@ impl<E: NodeEngine> Node<E> {
     /// it as if `origin` sent it, so every answer goes to `origin` direct.
     /// Anywhere else it is passed on in memory, nothing written, to the
     /// leader this node knows (its own Raft's, if it is a member, else its
-    /// routing target), at most `FORWARD_HOPS_MAX` times; past
+    /// routing target, past a member whose link is down), at most
+    /// `FORWARD_HOPS_MAX` times; past
     /// that, or with no leader known, `origin` hears `NotHere` for a
     /// delivery frame and sends through a front door again (a drain
     /// question is dropped: the asker asks again).
@@ -1552,6 +1553,11 @@ impl<E: NodeEngine> Node<E> {
         // forwards would move it.
         let usable = |to: &NodeId| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX;
         let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(usable);
+        // Nobody tells a node outside the group that its target died: a link
+        // that is down does.
+        if let Some(down) = self.routing.target(group).filter(|to| raft_leader.is_none() && self.peers.is_down(*to)) {
+            self.routing.rotate_from(group, down);
+        }
         let next = raft_leader.or_else(|| self.routing.target(group).filter(usable));
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),

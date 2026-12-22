@@ -1828,6 +1828,51 @@ fn a_front_door_removed_from_the_group_forwards_to_a_member() {
     assert_eq!(sink.peer.first().map(|(to, _)| *to), Some(id(stays)), "not to node {}, which left the group", old + 1);
 }
 
+/// A front door outside the group, whose target (the group's first member)
+/// died: a forwarded delivery reaches the leader the other two elected. No
+/// Raft and no answer tells such a door, so every frame went to the dead
+/// node until it was back. `linked`: the door had a link to the dead node,
+/// which closed; else only its connects to it fail.
+#[test]
+fn a_front_door_outside_the_group_forwards_past_a_dead_member() {
+    for linked in [false, true] {
+        let g = GroupId::in_dc(DcId(1), 7).unwrap();
+        let mut w = World::new(4);
+        w.group = g;
+        let (mut w, _) = created_cluster_on(w);
+        let helper = w.connect_test(3, Listener::Control);
+        for (n, addr) in (1..4).zip(w.addrs.clone()) {
+            w.control(helper, &ToEngine::PeerAddr { node: nid(n), addr });
+        }
+        w.control(helper, &ToEngine::Members { dc: DcId(1), group: g, voters: vec![nid(1), nid(2), nid(3)] });
+        let origin = NodeId::in_dc(DcId(7), 70).unwrap();
+        let stream = plinth_core::StreamKey { src_dc: DcId(7), src_group: GroupId::in_dc(DcId(7), 77).unwrap(), dst_dc: DcId(1), dst_group: g };
+        let frame = PeerMsg::Deliveries { stream, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };
+        let forward = to_bytes(&PeerMsg::Forward { origin, addr: "far:70".into(), hops: 0, frame: Box::new(frame) });
+        let source = w.connect_test(3, Listener::Peer);
+        w.send_test(source, &to_bytes(&PeerMsg::Hello { node: origin, addr: "far:70".into() }));
+        if linked {
+            w.send_test(source, &forward);
+            w.run_until(1_000, |_| false);
+        }
+        // Node 1's process dies for good: connects to it are refused.
+        w.restart(0, config(1));
+        w.frozen = Some(0);
+        w.addrs[0] = "dead".into();
+        assert!(w.run_until(20_000, |w| (1..3).any(|i| w.serving(i))), "no leader: {}", w.describe());
+        // What a leader took of the origin's forwarded frames.
+        let taken = |w: &World| (1..3).map(|i| w.nodes[i].peer_rx.get(&origin).copied().unwrap_or(0)).sum::<u64>();
+        let before = taken(&w);
+        for _ in 0..10 {
+            w.send_test(source, &forward);
+            w.run_until(1_000, |_| false);
+        }
+        let lost = 10 - (taken(&w) - before);
+        // Not linked, the first frame finds out.
+        assert!(lost <= u64::from(!linked), "linked {linked}: {lost} of 10 frames went to the dead node: {}", w.describe());
+    }
+}
+
 /// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.
 pub(crate) fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
     let mut w = World::new(3);

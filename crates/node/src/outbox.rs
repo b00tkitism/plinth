@@ -104,6 +104,9 @@ struct OutStream<I> {
     sent_at: Mono,
     /// No sends before this (after `NotHere` or `Paused`).
     paused_until: Mono,
+    /// Tries answered `NotHere` in a row: from the second on a try is one
+    /// entry (`room`), until the destination answers otherwise.
+    refused: u32,
     /// Decoded entries of the last spilled record read, from `next` on
     ///: the next frames take them without reading the record again.
     /// Dropped when the stream goes back (`rewind`).
@@ -276,16 +279,18 @@ struct Gate {
     waiting: VecDeque<(u64, StreamKey, u64)>,
 }
 
-/// Send `s` again from its acknowledged mark: entries after it may be
-/// lost. Its spill tail no longer starts at `next`, so it goes.
-/// How many entries `s` may send now: the in-flight window's room, up to
-/// the sequence it is open to (`OutStream::open`).
+/// How many entries `s` may send now: the in-flight window's room (one
+/// entry for a stream refused again and again), up to the sequence it is
+/// open to (`OutStream::open`).
 fn room<I>(s: &OutStream<I>) -> u64 {
     let in_flight = s.next.saturating_sub(s.acked + 1);
     let open = s.open.saturating_sub(s.next.saturating_sub(1));
-    INFLIGHT_PER_STREAM.saturating_sub(in_flight).min(open)
+    let window = if s.refused > 1 { 1 } else { INFLIGHT_PER_STREAM };
+    window.saturating_sub(in_flight).min(open)
 }
 
+/// Send `s` again from its acknowledged mark: entries after it may be
+/// lost. Its spill tail no longer starts at `next`, so it goes.
 fn rewind<I>(s: &mut OutStream<I>, tail_bytes: &mut usize) {
     s.next = s.acked + 1;
     drop_tail(s, tail_bytes);
@@ -388,6 +393,7 @@ impl<I: Item> Outbox<I> {
             acked: 0,
             sent_at: Mono(0),
             paused_until: Mono(0),
+            refused: 0,
             tail: VecDeque::new(),
             tail_bytes: 0,
             recorded: 0,
@@ -629,6 +635,10 @@ impl<I: Item> Outbox<I> {
     /// frame went to: a front door, if one passed it on to that node.
     pub fn on_not_here(&mut self, stream: StreamKey, now: Mono) -> Option<NodeId> {
         let s = self.streams.get_mut(&stream)?;
+        // Every frame of a try is refused: the first refusal counts.
+        if s.next > s.acked + 1 {
+            s.refused = s.refused.saturating_add(1);
+        }
         rewind(s, &mut self.tail_bytes);
         s.paused_until = now.plus_ms(NOT_HERE_PAUSE_MS);
         s.counts.not_here = s.counts.not_here.saturating_add(1);
@@ -642,6 +652,7 @@ impl<I: Item> Outbox<I> {
     pub fn on_paused(&mut self, stream: StreamKey, ms: u32, now: Mono) {
         if let Some(s) = self.streams.get_mut(&stream) {
             rewind(s, &mut self.tail_bytes);
+            s.refused = 0;
             s.paused_until = now.plus_ms(u64::from(ms));
             s.counts.paused = s.counts.paused.saturating_add(1);
             recheck(&mut self.checks, s, stream);
@@ -656,6 +667,7 @@ impl<I: Item> Outbox<I> {
             s.counts.last_resume = applied.0;
             s.acked = applied.0;
             rewind(s, &mut self.tail_bytes);
+            s.refused = 0;
             s.paused_until = Mono(0);
             mark_ready(&mut self.ready, s, stream);
             recheck(&mut self.checks, s, stream);
@@ -754,6 +766,7 @@ impl<I: Item> Outbox<I> {
         }
         let s = self.streams.get_mut(&stream)?;
         s.counts.acks = s.counts.acks.saturating_add(1);
+        s.refused = 0;
         if applied.0 > s.acked {
             s.acked = applied.0;
         }
@@ -2376,6 +2389,58 @@ mod tests {
         o.tick(Mono(60_000_000), &all);
         let frames = o.pump(&all, Mono(60_000_000));
         assert_eq!(frames[0].1[0].seq, StreamSeq(1));
+    }
+
+    /// A destination that refuses for long (a 1-voter engine fenced until
+    /// its groups are restored, a group without a quorum) is asked with one
+    /// entry a try, not with the whole window; the first try after a
+    /// refusal is a full one (the next member usually leads), and so is
+    /// everything after an answer.
+    #[test]
+    fn a_stream_refused_twice_in_a_row_tries_with_one_entry() {
+        let all = src(1..=1_000);
+        let mut o = Outbox::new();
+        o.track(SK);
+        // The entries of one try: every frame there is room for.
+        let sent = |o: &mut Outbox<KvItem>, now: Mono| {
+            let mut frames = Vec::new();
+            while o.has_ready() {
+                frames.extend(o.pump(&all, now));
+            }
+            frames.iter().map(|(_, e)| e.len()).collect::<Vec<_>>()
+        };
+        let mut tries = Vec::new();
+        let mut now = Mono(0);
+        // 10 s of the default tick, each frame refused 1 ms after it went.
+        for _ in 0..400 {
+            o.tick(now, &all);
+            let frames = sent(&mut o, now);
+            for _ in &frames {
+                o.on_not_here(SK, now.plus_ms(1));
+            }
+            tries.extend((!frames.is_empty()).then(|| frames.iter().sum::<usize>()));
+            now = now.plus_ms(25);
+        }
+        let entries: usize = tries.iter().sum();
+        assert!(tries.len() > 100 && tries[..2] == [256, 256] && tries[2..].iter().all(|n| *n == 1), "{} tries, {entries} entries", tries.len());
+        // Each other answer opens the window again.
+        let after = |answer: &dyn Fn(&mut Outbox<KvItem>)| {
+            let mut o = Outbox::new();
+            o.track(SK);
+            for _ in 0..3 {
+                sent(&mut o, Mono(0));
+                o.on_not_here(SK, Mono(0));
+                o.tick(Mono(0).plus_ms(NOT_HERE_PAUSE_MS), &all);
+            }
+            assert_eq!(sent(&mut o, Mono(0).plus_ms(NOT_HERE_PAUSE_MS)), [1]);
+            answer(&mut o);
+            let later = Mono(0).plus_ms(500);
+            o.tick(later, &all);
+            sent(&mut o, later).iter().sum::<usize>()
+        };
+        assert_eq!(after(&|o| assert!(o.on_ack::<Command>(SK, 0, 0, StreamSeq(1), vec![], vec![]).is_some())), 256);
+        assert_eq!(after(&|o| o.on_paused(SK, LOAD_PAUSE_MS, Mono(0))), 256);
+        assert_eq!(after(&|o| o.on_resume(SK, StreamSeq(0))), 256);
     }
 
     #[test]

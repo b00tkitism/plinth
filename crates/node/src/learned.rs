@@ -196,6 +196,17 @@ pub(crate) struct Doors {
     failed: usize,
 }
 
+impl Doors {
+    /// Use the door after `node`; false if `node` is not the one used now.
+    fn pass(&mut self, node: NodeId) -> bool {
+        let used = self.doors.get(self.at).is_some_and(|(n, _)| *n == node);
+        if used {
+            self.at = (self.at + 1) % self.doors.len();
+        }
+        used
+    }
+}
+
 /// The learned tables of one process.
 pub(crate) struct Learned {
     /// (DC, vshard) -> the group serving it there, and that entry's epoch.
@@ -369,17 +380,25 @@ impl Learned {
         }
     }
 
-    /// The door `node` of `dc` did not answer, or found no leader for a
-    /// frame: the next one is used.
-    /// Returns true once every door failed in a row: the entry should be
-    /// read again (`FromEngine::Discover { fresh: true }`). A failure of a
-    /// door no longer used is stale.
+    /// The door `node` of `dc` found no leader for a frame: the next one is
+    /// used. It is alive, so this does not count as a failure: while a group
+    /// has no leader its DC's entry is not read over and over.
+    pub fn door_refused(&mut self, dc: DcId, node: NodeId) {
+        if let Some(d) = self.dcs.get_mut(&dc) {
+            d.pass(node);
+        }
+    }
+
+    /// The door `node` of `dc` did not answer: the next one is used.
+    /// Returns true once as many did not answer as there are doors, with no
+    /// answer to a `Locate` between: the entry should be read again
+    /// (`FromEngine::Discover { fresh: true }`). A failure of a door no
+    /// longer used is stale.
     pub fn door_failed(&mut self, dc: DcId, node: NodeId) -> bool {
         let Some(d) = self.dcs.get_mut(&dc) else { return false };
-        if d.doors.get(d.at).is_none_or(|(n, _)| *n != node) {
+        if !d.pass(node) {
             return false;
         }
-        d.at = (d.at + 1) % d.doors.len();
         d.failed += 1;
         if d.failed >= d.doors.len() {
             d.failed = 0;
@@ -508,6 +527,27 @@ mod tests {
         assert!(!l.may_discover(DcId(2), ms(900)));
         assert!(l.may_discover(DcId(3), ms(900)), "per DC");
         assert!(l.may_discover(DcId(2), ms(1_005)));
+    }
+
+    /// A door that refuses is alive: the next one is used, but a round of
+    /// refusals (a group without a leader) does not ask for a fresh entry,
+    /// and one between doors that do not answer does not hide them.
+    #[test]
+    fn a_refusal_moves_to_the_next_door_and_is_no_failure() {
+        let mut l = Learned::new(Caps::of(1024));
+        let dc = DcId(3);
+        l.door_refused(dc, NodeId(1));
+        l.set_doors(dc, (1..=4).map(|n| (NodeId(n), format!("h{n}:1"))).collect());
+        for n in (1..=4).chain(1..=3) {
+            assert_eq!(l.door(dc), Some(NodeId(n)));
+            l.door_refused(dc, NodeId(n));
+            l.door_refused(dc, NodeId(n));
+        }
+        assert!(!l.door_failed(dc, NodeId(4)), "the first that did not answer");
+        assert!(!l.door_failed(dc, NodeId(1)));
+        assert!(!l.door_failed(dc, NodeId(2)));
+        l.door_refused(dc, NodeId(3));
+        assert!(l.door_failed(dc, NodeId(4)), "four times no answer");
     }
 
     #[test]

@@ -2123,7 +2123,7 @@ impl<E: NodeEngine> Leader<E> {
                 // next one if a door passed this one on to nobody who leads.
                 env.routing.learned.leader_failed(stream.dst_group, from);
                 if let Some(door) = sent_to {
-                    env.routing.learned.door_failed(stream.dst_dc, door);
+                    env.routing.learned.door_refused(stream.dst_dc, door);
                 }
             }
             PeerMsg::Paused { stream, ms } => {

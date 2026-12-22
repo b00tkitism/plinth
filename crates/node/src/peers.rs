@@ -638,6 +638,12 @@ impl Peers {
         self.links.get(&node).and_then(|l| l.addr.as_deref())
     }
 
+    /// True if the link to `node` closed, or a connect to it failed, since
+    /// it was last up: what is sent there now is likely lost.
+    pub fn is_down(&self, node: NodeId) -> bool {
+        self.links.get(&node).is_some_and(|l| l.backoff_ms > BACKOFF_MIN_MS)
+    }
+
     /// True if an address of `node` is known.
     pub fn has_addr(&self, node: NodeId) -> bool {
         self.links.get(&node).is_some_and(|l| l.addr.is_some())
