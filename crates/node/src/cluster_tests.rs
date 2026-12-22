@@ -355,6 +355,47 @@ fn voter_added_back_after_a_trim(group: GroupId) {
     assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "{}", w.describe());
 }
 
+/// A member far behind gets a snapshot, its disk stalls, and the leader
+/// stops. Until the snapshot is on disk raft counts the old log as the one
+/// applied, and an election would read entries that are gone: raft panics,
+/// and with it every group of the process.
+#[test]
+fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers) = created_cluster_on(World::with_tune(3, tune));
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("leader");
+    let behind = (l + 1) % 3;
+    let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
+    let key = key(60);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let mut write = 0;
+    let none = BTreeMap::new();
+
+    // One member is cut off; the log is trimmed past everything it has.
+    w.cut = Some(behind);
+    let has = status(&w, behind).commit;
+    let trimmed = w.run_until(60_000, |w| {
+        write += 1;
+        assert!(matches!(ask(w, client, write, send(key, write)), KvReply::Done { .. }));
+        serve(w, l, helpers[l], true, &none, l);
+        status(w, l).first_index.0 > has.0 + 1
+    });
+    assert!(trimmed, "no trim: {}", w.describe());
+
+    // It is back and gets the snapshot; its disk stalls; the leader stops.
+    w.hold_syncs = Some(behind);
+    w.cut = None;
+    assert!(w.run_until(20_000, |w| status(w, behind).first_index.0 > has.0 + 1), "no snapshot: {}", w.describe());
+    w.frozen = Some(l);
+    w.run_until(5_000, |_| false);
+
+    // The snapshot lands: two of three members are up, one of them leads.
+    w.land_held_syncs();
+    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
+}
+
 /// Periodic sync, one power loss. A follower holds the change that adds a
 /// voter back but was cut off before it heard that it committed, so it still
 /// counts by the configuration before. The leader commits a write with the
@@ -422,50 +463,9 @@ fn a_voter_just_added_is_asked_when_the_leader_lost_its_tail() {
     assert!(w.run_until(20_000, |w| w.leader() == Some(added)), "the node that holds the write does not lead: {}", w.describe());
 }
 
-/// A member far behind gets a snapshot, its disk stalls, and the leader
-/// stops. Until the snapshot is on disk raft counts the old log as the one
-/// applied, and an election would read entries that are gone: raft panics,
-/// and with it every group of the process.
-#[test]
-fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
-    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
-    let (mut w, helpers) = created_cluster_on(World::with_tune(3, tune));
-    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
-    let l = w.leader().expect("leader");
-    let behind = (l + 1) % 3;
-    let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
-    let key = key(60);
-    activate(&mut w, helpers[l], key);
-    let client = w.connect_test(l, Listener::Client);
-    let mut write = 0;
-    let none = BTreeMap::new();
-
-    // One member is cut off; the log is trimmed past everything it has.
-    w.cut = Some(behind);
-    let has = status(&w, behind).commit;
-    let trimmed = w.run_until(60_000, |w| {
-        write += 1;
-        assert!(matches!(ask(w, client, write, send(key, write)), KvReply::Done { .. }));
-        serve(w, l, helpers[l], true, &none, l);
-        status(w, l).first_index.0 > has.0 + 1
-    });
-    assert!(trimmed, "no trim: {}", w.describe());
-
-    // It is back and gets the snapshot; its disk stalls; the leader stops.
-    w.hold_syncs = Some(behind);
-    w.cut = None;
-    assert!(w.run_until(20_000, |w| status(w, behind).first_index.0 > has.0 + 1), "no snapshot: {}", w.describe());
-    w.frozen = Some(l);
-    w.run_until(5_000, |_| false);
-
-    // The snapshot lands: two of three members are up, one of them leads.
-    w.land_held_syncs();
-    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
-}
-
 /// Restart node `i` as a new process with a new helper connection that
 /// tells it its peers and the map, as a helper does; returns the helper.
-fn restart_member(w: &mut World, i: usize) -> u64 {
+pub(crate) fn restart_member(w: &mut World, i: usize) -> u64 {
     restart_member_with(w, i, config(i as u64 + 1))
 }
 

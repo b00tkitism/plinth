@@ -1921,6 +1921,13 @@ impl<E: NodeEngine> Group<E> {
         Some(&raw.raft)
     }
 
+    /// [`Self::raft`], to set when it campaigns.
+    #[cfg(test)]
+    pub fn raft_mut(&mut self) -> Option<&mut raft::Raft<RaftLog>> {
+        let Store::Running(raw) = &mut self.store else { return None };
+        Some(&mut raw.raft)
+    }
+
     /// The last index of this member's log (tests).
     #[cfg(test)]
     pub fn last_index(&self) -> Option<u64> {

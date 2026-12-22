@@ -333,3 +333,230 @@ fn a_read_waiting_on_an_old_leaders_index_goes_to_the_new_leader_at_once() {
     });
     assert_eq!(got, vec![(2, KvReply::Err(plinth_core::engine::CoreError::NotLeader { hint: Some(to) }))]);
 }
+
+/// Node `i`'s raft, to set when it campaigns.
+fn raft_mut<M: KvMode>(w: &mut WorldOf<M>, i: usize) -> &mut raft::Raft<plinth_log::RaftLog> {
+    let group = w.group;
+    w.nodes[i].groups.get_mut(&group).and_then(|g| g.raft_mut()).expect("raft runs")
+}
+
+/// The end of node `i`'s log.
+fn log_end<M: KvMode>(w: &WorldOf<M>, i: usize) -> u64 {
+    raft_at(w, i).raft_log.last_index()
+}
+
+/// `leased_cluster`, idle: every log ends at the same entry, so that any
+/// member may be elected.
+fn level_cluster() -> (crate::cluster_tests::World, usize, u64, Key) {
+    let (mut w, _helpers, a, client, key) = leased_cluster();
+    w.run_until(500, |_| false);
+    assert!((0..3).all(|i| log_end(&w, i) == log_end(&w, a)), "{}", w.describe());
+    (w, a, client, key)
+}
+
+/// A member that restarts right after it answered the leader keeps its
+/// promise: it votes for nobody until the lease that answer gives is over.
+#[test]
+fn a_member_restarted_after_it_answered_the_leader_keeps_its_promise() {
+    let (mut w, a, client, key) = level_cluster();
+    let (v, n) = ((a + 1) % 3, (a + 2) % 3);
+    // V cannot reach the leader, N answers it.
+    let alone = Cell::new(false);
+    let mut net = Net::new(|from, to, _| {
+        let with_a = from == a || to == a;
+        if with_a && (alone.get() || from == v || to == v) { Fate::Drop } else { Fate::Pass }
+    });
+    raft_mut(&mut w, v).set_randomized_election_timeout(20);
+    while raft_at(&w, v).election_elapsed < 9 || lease_end(&mut w, a) < w.now.plus_ms(120) {
+        w.send_test(client, &to_bytes(&ClientFrame::Request { id: 0, request: history(key) }));
+        net.run(&mut w, 1, |_| false);
+    }
+    client_replies(&mut w, client);
+    // N answered just now. V campaigns in three ticks.
+    let soon = raft_at(&w, v).election_elapsed + 3;
+    raft_mut(&mut w, v).set_randomized_election_timeout(soon);
+    assert_eq!(log_end(&w, v), log_end(&w, n), "N may vote for V");
+    alone.set(true);
+    crate::cluster_tests::restart_member(&mut w, n);
+    net.version_2_elsewhere(&mut w, a, key);
+    let got = net.ask(&mut w, client, 10, history(key));
+    assert!(!old(&got), "stale read: {got:?}");
+}
+
+/// A member that reaches the other follower but not the leader does not
+/// unseat it: the other one hears its leader and votes for nobody.
+#[test]
+fn a_member_cut_off_from_the_leader_alone_does_not_unseat_it() {
+    let (mut w, a, client, key) = level_cluster();
+    let (v, n) = ((a + 1) % 3, (a + 2) % 3);
+    let term = raft_at(&w, a).term;
+    let mut net = Net::new(|from, to, _| if (from, to) == (a, v) || (from, to) == (v, a) { Fate::Drop } else { Fate::Pass });
+    for id in 10..90 {
+        let got = net.ask(&mut w, client, id, history(key));
+        assert!(old(&got), "{got:?}: {}", w.describe());
+        net.run(&mut w, 25, |_| false);
+    }
+    assert_eq!((raft_at(&w, a).state, raft_at(&w, a).term), (StateRole::Leader, term));
+    assert_eq!(log_end(&w, v), log_end(&w, n), "N might have voted for V");
+}
+
+/// A leadership transfer that was given up ends lease reads for the whole
+/// term: its order to campaign may still arrive, and the transferee is then
+/// elected past the others' promise.
+#[test]
+fn a_transfer_given_up_ends_lease_reads_for_the_term() {
+    let (mut w, helpers, a, client, key) = leased_cluster();
+    // The transferee: the one that waits longer before it campaigns itself.
+    let (x, y) = ((a + 1) % 3, (a + 2) % 3);
+    let patience = |i: usize| raft_at(&w, i).randomized_election_timeout();
+    let f = if patience(x) >= patience(y) { x } else { y };
+    // Its link from A stalls with the order on it. A is cut off later.
+    let alone = Cell::new(false);
+    let mut net = Net::new(|from, to, _| match (from == a || to == a, alone.get()) {
+        (true, true) => Fate::Drop,
+        _ if (from, to) == (a, f) => Fate::Hold,
+        _ => Fate::Pass,
+    });
+    let transfer = plinth_core::control::Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) };
+    w.control(helpers[a], &plinth_core::control::ToEngine::Admin(transfer));
+    let given_up = |w: &mut crate::cluster_tests::World| raft_at(w, a).timeout_now_sent && raft_at(w, a).lead_transferee.is_none();
+    assert!(net.run(&mut w, 1_000, given_up), "the transfer was not given up: {}", w.describe());
+    for id in 10..13 {
+        assert!(old(&net.ask(&mut w, client, id, history(key))), "the other member confirms the leader");
+    }
+    assert_eq!((raft_at(&w, a).state, raft_at(&w, f).state), (StateRole::Leader, StateRole::Follower));
+    alone.set(true);
+    net.release(&mut w);
+    net.version_2_elsewhere(&mut w, a, key);
+    let got = net.ask(&mut w, client, 20, history(key));
+    assert!(!old(&got), "stale read: {got:?}");
+}
+
+/// A round renews the lease from when it was sent, not from when its
+/// answers came: the followers' promise counts from their answers, and may
+/// be over soon after these arrive.
+#[test]
+fn answers_that_come_late_renew_no_lease() {
+    let (mut w, _helpers, a, client, key) = leased_cluster();
+    // Just after a quorum check: A leads on for a while whatever happens.
+    assert!(w.run_until(5_000, |w| raft_at(w, a).election_elapsed == 1 && lease_end(w, a) <= w.now), "{}", w.describe());
+    // V campaigns as soon as N may vote for it.
+    let (v, n) = ((a + 1) % 3, (a + 2) % 3);
+    raft_mut(&mut w, v).set_randomized_election_timeout(14);
+    raft_mut(&mut w, n).set_randomized_election_timeout(23);
+    // A round goes out; its answers stall, and nothing else passes.
+    let sent = Cell::new(false);
+    let mut net = Net::new(|from, to, m| {
+        if to == a {
+            sent.set(sent.get() || m.is_some_and(|m| m.get_msg_type() == MessageType::MsgHeartbeatResponse && !m.context.is_empty()));
+            return if sent.get() { Fate::Hold } else { Fate::Pass };
+        }
+        if from == a && sent.get() { Fate::Drop } else { Fate::Pass }
+    });
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 10, request: history(key) }));
+    // They arrive before the round is given up.
+    net.run(&mut w, 260, |_| false);
+    net.release(&mut w);
+    net.version_2_elsewhere(&mut w, a, key);
+    assert_eq!(raft_at(&w, a).state, StateRole::Leader, "A did not hear of it");
+    client_replies(&mut w, client);
+    let got = net.ask(&mut w, client, 11, history(key));
+    assert!(!old(&got), "stale read: {got:?}");
+}
+
+/// A leader that raft deposed earlier in the same turn serves nothing under
+/// a lease that still runs: a transfer elected its successor past the
+/// others' promise.
+#[test]
+fn a_leader_deposed_in_this_turn_serves_nothing_under_its_lease() {
+    let (mut w, helpers, a, client, key) = leased_cluster();
+    let f = (a + 1) % 3;
+    // Once F is told to campaign, nothing reaches A.
+    let told = Cell::new(false);
+    let mut net = Net::new(|_, to, m| {
+        told.set(told.get() || m.is_some_and(|m| m.get_msg_type() == MessageType::MsgTimeoutNow));
+        if to == a && told.get() { Fate::Hold } else { Fate::Pass }
+    });
+    net.ask(&mut w, client, 10, history(key));
+    let transfer = plinth_core::control::Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) };
+    w.control(helpers[a], &plinth_core::control::ToEngine::Admin(transfer));
+    net.version_2_elsewhere(&mut w, a, key);
+    assert!(lease_end(&mut w, a) > w.now, "the lease is over");
+    // The next term and then a read reach A in one turn.
+    net.release(&mut w);
+    assert_ne!(raft_at(&w, a).state, StateRole::Leader);
+    let got = net.ask(&mut w, client, 11, history(key));
+    assert!(!old(&got), "stale read: {got:?}");
+}
+
+/// A new leader may hold acknowledged writes without knowing that they are
+/// committed. Until an entry of its own term is, it serves no read, and
+/// confirms none for a follower.
+#[test]
+fn a_new_leader_confirms_no_read_before_it_committed_in_its_term() {
+    let (mut w, helpers, a, client, key) = leased_cluster();
+    let (v, n) = ((a + 1) % 3, (a + 2) % 3);
+    assert_eq!(set_followers_of(&mut w, helpers[a], GROUP, FollowerApply::Full), Ok(()));
+    assert!(w.run_until(5_000, |w| [v, n].iter().all(|i| w.nodes[*i].group_status(GROUP).is_some_and(|s| s.applies && s.applied == s.commit))), "{}", w.describe());
+    // Version 2 reaches V alone. Then A is cut off, V is elected, and its
+    // appends get no answer from N.
+    let (cut, stalled) = (Cell::new(false), Cell::new(true));
+    let mut net = Net::new(|from, to, m| {
+        let kind = m.map(|m| m.get_msg_type());
+        let lost = match cut.get() {
+            false => (from, to) == (a, n) && kind == Some(MessageType::MsgAppend),
+            true => from == a || to == a || (stalled.get() && from == n && kind == Some(MessageType::MsgAppendResponse)),
+        };
+        if lost { Fate::Drop } else { Fate::Pass }
+    });
+    assert_eq!(net.ask(&mut w, client, 10, send(key, 2)), KvReply::Done { version: 2 });
+    cut.set(true);
+    assert!(net.run(&mut w, 5_000, |w| raft_at(w, v).state == StateRole::Leader), "{}", w.describe());
+    let clients = [v, n].map(|i| w.connect_test(i, Listener::Client));
+    for id in 0..40 {
+        for c in clients {
+            w.send_test(c, &to_bytes(&ClientFrame::Request { id, request: history(key) }));
+        }
+        net.run(&mut w, 25, |_| false);
+    }
+    assert!(raft_at(&w, v).state == StateRole::Leader && !raft_at(&w, v).commit_to_current_term(), "{}", w.describe());
+    for c in clients {
+        let got = client_replies(&mut w, c);
+        assert!(!got.iter().any(|(_, r)| old(r)), "stale read: {got:?}");
+    }
+    stalled.set(false);
+    assert!(net.run(&mut w, 5_000, |w| w.serving(v)), "{}", w.describe());
+    assert!(matches!(net.ask(&mut w, clients[0], 100, history(key)), KvReply::Value { version: 2, .. }));
+}
+
+/// Only voters confirm a leader: the answers of a read replica that is cut
+/// off with it end no round and renew no lease.
+#[test]
+fn a_replicas_answers_confirm_no_read() {
+    let mut still_led = 0;
+    for elapsed in 0..12 {
+        let (mut w, _helpers, a, client, key) = crate::replica_tests::replicated(plinth_core::config::Tune::default());
+        assert!(w.run_until(1_000, |w| raft_at(w, a).election_elapsed == elapsed), "{}", w.describe());
+        let with_a = |i: usize| i == a || i == 3;
+        let mut net = Net::new(|from, to, _| if with_a(from) == with_a(to) { Fate::Pass } else { Fate::Drop });
+        net.version_2_elsewhere(&mut w, a, key);
+        still_led += usize::from(raft_at(&w, a).state == StateRole::Leader);
+        let got = net.ask(&mut w, client, 10, history(key));
+        assert!(!old(&got), "stale read, cut off {elapsed} ticks after a quorum check: {got:?}");
+    }
+    assert!(still_led > 0, "no read came while the old leader led");
+}
+
+/// A read whose round gets no answer is refused once the round is an
+/// election timeout old, while the leader still leads.
+#[test]
+fn a_round_without_an_answer_refuses_its_reads_in_time() {
+    let (mut w, _helpers, a, client, key) = leased_cluster();
+    assert!(w.run_until(5_000, |w| raft_at(w, a).election_elapsed == 2 && lease_end(w, a) <= w.now), "{}", w.describe());
+    w.cut = Some(a);
+    let asked = w.now;
+    let got = Net::new(|_, _, _| Fate::Pass).ask(&mut w, client, 10, history(key));
+    assert_eq!(raft_at(&w, a).state, StateRole::Leader, "it still leads");
+    assert!(matches!(got, KvReply::Err(plinth_core::engine::CoreError::RetryLater { .. })), "{got:?}");
+    assert!(w.now.since(asked) <= 350_000_000, "after {} ns", w.now.since(asked));
+}

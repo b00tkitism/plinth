@@ -20,7 +20,7 @@ const R: usize = 3;
 /// A serving group on nodes 1-3 with one write to key 7, and node 4 a
 /// read-only engine whose replica of the group applies. World, helpers
 /// (node 4's last), leader, a client on the leader, the key.
-fn replicated(tune: Tune) -> (World, Vec<u64>, usize, u64, Key) {
+pub(crate) fn replicated(tune: Tune) -> (World, Vec<u64>, usize, u64, Key) {
     replicated_with(tune, true)
 }
 
