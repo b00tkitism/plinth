@@ -223,8 +223,9 @@ application above them does the coordination.
 Writes to one key are linearizable. Every key belongs to one shard and every
 shard to one raft group, whose leader orders all writes to it. Reads are served
 by the leader after its state includes everything acknowledged so far, so a
-client never reads older data than it was told was written. Followers do not
-serve reads.
+client never reads older data than it was told was written. Followers keep only
+the log, unless a group is told to have them apply it: then they answer reads
+too, at an index the leader confirms, with the same guarantee.
 
 There are no transactions across keys. When an operation needs two keys, such
 as claiming a unique name, it is done with the outbox: the first key sends a

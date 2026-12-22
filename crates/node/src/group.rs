@@ -97,17 +97,13 @@ fn election_tick(tune: &Tune) -> usize {
 const LEASE_JITTER_MS: u64 = 10;
 
 /// Length of a leader's read lease in ns, or `None` if leases are off
-/// (`Tune::read_lease`) or the timeouts are too short for one. A follower that heard the leader ignores
-/// non-transfer votes until `election_tick` of its ticks passed (raft's
-/// `in_lease`, check_quorum on); its first tick may come at once, so that is
-/// Length of a leader's read lease in ns, or `None` if the timeouts
-/// are too short for one. A follower that heard the leader's heartbeat
-/// ignores non-transfer votes until `election_tick` of its ticks passed
-/// (`Group::vote_fence_ticks`); its first tick may come at once, so that is
-/// at least `(election_tick - 1) * tick_ms`. A lease counted from before the
-/// heartbeat round was sent ends earlier: less 0.2 % for the two clocks'
-/// drift, less a jitter margin, and at most half the election timeout. No
-/// lease that would not outlast a heartbeat interval.
+/// (`Tune::read_lease`) or the timeouts are too short for one. A follower
+/// that heard the leader's heartbeat ignores non-transfer votes until
+/// `election_tick` of its ticks passed (`Group::vote_fence_ticks`); its first
+/// tick may come at once, so that is at least `(election_tick - 1) * tick_ms`.
+/// A lease counted from before the heartbeat round was sent ends earlier: less
+/// 0.2 % for the two clocks' drift, less a jitter margin, and at most half the
+/// election timeout. No lease that would not outlast a heartbeat interval.
 pub(crate) fn lease_ns(tune: &Tune) -> Option<u64> {
     let tick = tick_ms(tune);
     let election = election_tick(tune) as u64;
@@ -151,10 +147,11 @@ pub(crate) fn raft_config(me: NodeId, group: GroupId, seed: u64, tune: &Tune, ap
         max_committed_size_per_ready: COMMITTED_PER_READY,
         // A commit advance rides on the next append or heartbeat instead of
         // its own empty MsgAppend (and response) to every follower: fewer
-        // raft messages per entry when batches are small. Only the leader
-        // answers clients, so followers learning the commit up to one
-        // heartbeat later delays nothing a client waits for (raft still
-        // broadcasts at once while a configuration change is pending).
+        // raft messages per entry when batches are small. Followers learn
+        // the commit up to one heartbeat later: no write waits for that, and
+        // a follower's read takes it from the leader's read index if its
+        // entry is there (raft still broadcasts at once while a
+        // configuration change is pending).
         skip_bcast_commit: true,
         // CONTRACT: vendor/raft-seeded-rng.md adds this field.
         election_seed: mix(seed ^ mix(group.0)),
@@ -1651,7 +1648,6 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
-    /// A delivery-stream frame for this group's leader.
     /// Periodic sync: a syncfs is being issued after this log's writes.
     /// The last index written, and its entry's term, are durable once it
     /// lands (`durable_landed`).

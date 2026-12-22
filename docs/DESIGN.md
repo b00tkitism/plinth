@@ -74,7 +74,8 @@ randomised up to twice that. A batch is committed once two of the three
 members hold it (with one voter, once its own log write is done: see
 [One voter](#one-voter)).
 
-**Followers do not apply.** They store log entries and act only on
+**Followers do not apply**, unless the group asks for it (`SetFollowers`; a
+read replica always does). They store log entries and act only on
 configuration changes and trim records, reading just the tag byte of other
 entries. They hold no unit state in RAM, so a group costs RAM on one member
 only. The helper keeps local copies of the group's newest snapshot files and
@@ -84,11 +85,21 @@ rather than S3.
 A new leader loads the latest snapshot and replays the log since it, answering
 `NotReady` until done; `snapshot_interval_ms` bounds the replay.
 
-**Reads** are served by the leader only, once its state includes everything
+**Reads** are served by the leader, once its state includes everything
 acknowledged. A leader holds a read lease resting on check-quorum (followers
 ignore votes while they hear from a leader), at most half the election
 timeout. A read the lease cannot cover confirms leadership with a ReadIndex
-round.
+round. A follower or read replica that applies answers a read once it applied
+the index the leader confirms for it, and otherwise names the leader.
+
+The lease trusts the members' clocks (`CLOCK_MONOTONIC`): they run at one rate
+within 0.2 %, and none stops while another runs. A process that is stopped and
+goes on is fine; a virtual machine whose own clock stands still while it is
+paused or migrated is not, if that takes longer than the follower's promise
+outlasts the lease (125 ms at the defaults). `read_lease = false` turns the
+lease off for such machines: every read then waits for a round. `heartbeat_ms`
+and `election_ms` are the same on every member, also while they are being
+changed.
 
 Settings `apply` reads (the outbox caps, for one) come from the group's last
 `SetGroupTune` command, never from a node's config, so replicas agree.

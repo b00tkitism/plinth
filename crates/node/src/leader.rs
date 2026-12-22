@@ -1952,7 +1952,6 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// `round`: whether `q` continues a query that read before.
     /// A query's answer, or its next round of reads (`cost`: what it read
     /// so far; a query that read the disk counts in the cold-read stats).
     #[allow(clippy::too_many_arguments)] // the query, what it is for, and the leader's context
