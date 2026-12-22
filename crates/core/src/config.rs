@@ -275,6 +275,12 @@ pub struct Tune {
     // election.
     /// Raft election timeout (minimum; randomized up to 2x).
     pub election_ms: u64,
+    // CONTRACT: added (1.6).
+    /// Leaders answer reads from their read lease, which trusts the
+    /// machine's clock. Turn it off where that clock can stand still while
+    /// other machines run on: a virtual machine that may be paused or
+    /// live-migrated. Every read then waits for a round to the followers.
+    pub read_lease: bool,
     // CONTRACT: added (periodic sync).
     /// With `sync_on_commit = false`: how long a member restarted after a
     /// power loss, which may have lost writes it acknowledged, waits to
@@ -408,6 +414,7 @@ impl Default for Tune {
             admission_interval_ms: 100,
             heartbeat_ms: 50,
             election_ms: 300,
+            read_lease: true,
             lost_tail_grace_ms: 10_000,
             lost_tail_alone_ms: 600_000,
             outbox_cap_per_dst: 100_000,

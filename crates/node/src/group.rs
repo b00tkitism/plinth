@@ -96,8 +96,8 @@ fn election_tick(tune: &Tune) -> usize {
 /// Margin of the lease for timer and turn delays.
 const LEASE_JITTER_MS: u64 = 10;
 
-/// Length of a leader's read lease in ns, or `None` if the timeouts
-/// are too short for one. A follower that heard the leader ignores
+/// Length of a leader's read lease in ns, or `None` if leases are off
+/// (`Tune::read_lease`) or the timeouts are too short for one. A follower that heard the leader ignores
 /// non-transfer votes until `election_tick` of its ticks passed (raft's
 /// `in_lease`, check_quorum on); its first tick may come at once, so that is
 /// at least `(election_tick - 1) * tick_ms`. A lease counted from before the
@@ -110,7 +110,7 @@ pub(crate) fn lease_ns(tune: &Tune) -> Option<u64> {
     let follower_ms = (election - 1).saturating_mul(tick);
     let lease_ms = (follower_ms.saturating_mul(998) / 1_000).saturating_sub(LEASE_JITTER_MS).min(election.saturating_mul(tick) / 2);
     let heartbeat_ms = (heartbeat_tick(tune) as u64).saturating_mul(tick);
-    (lease_ms > heartbeat_ms).then(|| lease_ms.saturating_mul(1_000_000))
+    (tune.read_lease && lease_ms > heartbeat_ms).then(|| lease_ms.saturating_mul(1_000_000))
 }
 
 /// The tag byte of `EntryData::Trim` in an encoded entry (offset 1, after the
@@ -2427,6 +2427,7 @@ mod tests {
         // 200 ms election: 100 ms cap, not above the heartbeat: no lease.
         let shorter = Tune { heartbeat_ms: 100, election_ms: 200, ..Default::default() };
         assert_eq!(lease_ns(&shorter), None);
+        assert_eq!(lease_ns(&Tune { read_lease: false, ..Default::default() }), None, "switched off");
         // Long timeouts: half the election timeout.
         let long = Tune { heartbeat_ms: 100, election_ms: 3_000, ..Default::default() };
         assert_eq!(lease_ns(&long), Some(1_500 * MS));
