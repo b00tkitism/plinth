@@ -2,6 +2,11 @@
 //! it bounced (their key had moved home) while the source started new
 //! epochs, and after each rebase it only asked to resume, so the bounced
 //! credits never went back and the source kept the entries for ever.
+//!
+//! A timing change moves every run, and a seed that no longer reaches its
+//! case still passes (714, 455, 1405 and 1589, pinned here first, did). These
+//! go red with the fix they name undone, with the 1 ms batch window: check
+//! that again when the runs move.
 
 use plinth_simrun::cli;
 
@@ -13,13 +18,13 @@ fn passes(seed: &str) {
 }
 
 #[test]
-fn seed_714_keeps_every_bounced_credit_across_rebases() {
-    passes("714");
+fn seed_463_keeps_every_bounced_credit_across_rebases() {
+    passes("463");
 }
 
 #[test]
-fn seed_455_keeps_every_bounced_credit_across_rebases() {
-    passes("455");
+fn seed_1363_keeps_every_bounced_credit_across_rebases() {
+    passes("1363");
 }
 
 // A source leader whose epoch start was still due took an ack of the old
@@ -27,11 +32,11 @@ fn seed_455_keeps_every_bounced_credit_across_rebases() {
 // leader, having recorded the mark, never proposed it again.
 
 #[test]
-fn seed_1405_takes_no_ack_of_an_epoch_it_is_leaving() {
-    passes("1405");
+fn seed_4872_takes_no_ack_of_an_epoch_it_is_leaving() {
+    passes("4872");
 }
 
 #[test]
-fn seed_1589_takes_no_ack_of_an_epoch_it_is_leaving() {
-    passes("1589");
+fn seed_9299_takes_no_ack_of_an_epoch_it_is_leaving() {
+    passes("9299");
 }

@@ -1086,7 +1086,43 @@ fn batch_close_counters_name_the_window_close() {
     assert!(idle >= 1 && window >= 1 && split >= 1, "idle {} window {} split {}", idle, window, split);
 }
 
-/// The default window is 1 ms (R16). A lone write still goes at once
+/// A batch that reaches its size limit is counted so, not as a window
+/// close.
+#[test]
+fn batch_close_counters_name_the_size_close() {
+    let (mut w, client, key) = idle_writer(2 * std::mem::size_of::<plinth_kvtest::KvCmd>());
+    let _ = batch_closes(&mut w, client);
+    let start = w.now;
+    write_together(&mut w, client, key, &[2, 3, 4]);
+    let _ = waits_ms(&mut w, client, start, &[2, 3, 4]);
+    let [idle, window, full, other, split] = batch_closes(&mut w, client);
+    assert_eq!((idle, window, full, other, split), (1, 0, 1, 0, 1));
+}
+
+/// Once the group has stepped, an idle-closed batch's append has left: a
+/// batch that opens behind it then is no idle split.
+#[test]
+fn a_batch_opened_after_the_group_stepped_is_no_idle_split() {
+    let (mut w, client, key) = idle_writer(1 << 20);
+    w.run_until(100, |_| false);
+    let _ = batch_closes(&mut w, client);
+    let start = w.now;
+    write_together(&mut w, client, key, &[2]);
+    let leader = w.queue.back().expect("write 2").0;
+    // Until its append waits at a follower: the group has stepped.
+    while !w.queue.iter().any(|(i, _)| *i != leader) {
+        assert!(w.step());
+    }
+    // Write 3 is the next input handled: write 2 is still in flight.
+    write_together(&mut w, client, key, &[3]);
+    let next = w.queue.pop_back().expect("write 3");
+    w.queue.push_front(next);
+    let _ = waits_ms(&mut w, client, start, &[2, 3]);
+    let [idle, window, _, _, split] = batch_closes(&mut w, client);
+    assert_eq!((idle, window, split), (1, 1, 0));
+}
+
+/// The default window is 1 ms. A lone write still goes at once
 /// (`an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer`).
 #[test]
 fn the_default_batch_window_is_one_millisecond() {

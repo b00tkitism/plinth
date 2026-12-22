@@ -47,6 +47,14 @@ A key's vshard is a splitmix64 finaliser over `(kind, id)`, modulo 16,384. The
 function is frozen: every stored key was placed by it. Adding capacity means
 creating groups and moving whole vshards to them, so nothing is ever re-split.
 
+**Where a new group's voters go.** On the engines with the fewest voter slots,
+each on another server while servers last. Voters never move by themselves, so
+even slots come first. Among engines within one slot of the emptiest, placement
+prefers those that keep every engine within 4 partners (engines it shares
+groups with): a loop turn sends once per engine it has traffic for, so fewer
+partners mean fewer sends per write. Clusters placed by an older rule keep
+their partners; only new groups follow this one.
+
 **Group ids hold their DC.** A group id is 64 bits: the top 16 are the DC id,
 the low 48 the group's number in its DC, from 1 (`GroupId::in_dc`). DC ids
 are 1 to 65,535, and each DC has 2^48 - 1 group ids; id 0 is no group and in
@@ -111,9 +119,10 @@ commands collect behind it and close by time or size as before. The window
 sets how many raft rounds a group runs a second at any load: at 200 µs a
 batch behind one in flight held 1.5-2 commands at low load, and each round
 costs every member a log write and two messages. The leader's stats line
-counts how its batches closed (idle, window, full, other). All file work of a log goes through one sequential queue, and records
-that become ready while a step runs are written together and share one sync:
-group commit falls out of that.
+counts how its batches closed (idle, window, full, other). All file work of a
+log goes through one sequential queue, and records that become ready while a
+step runs are written together and share one sync: group commit falls out of
+that.
 
 The newest entries stay in RAM within `log_ram_bytes`. Raft snapshots between
 members carry only a marker; the state itself is a set of files the helpers

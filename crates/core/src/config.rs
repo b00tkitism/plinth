@@ -198,7 +198,7 @@ pub struct Tune {
     /// its own in flight (proposed and not yet applied) closes at once and
     /// does not wait this long; one that opens behind a batch in flight
     /// waits for this time or the size.
-    // CONTRACT: default 200 -> 1,000 us (R16): a 200 us window closed
+    // CONTRACT: default 200 -> 1,000 us (1.6): a 200 us window closed
     // batches of 1.5-2 commands at low load, so every group ran about
     // 1,500 raft rounds a second whatever the load.
     pub batch_close_us: u64,
