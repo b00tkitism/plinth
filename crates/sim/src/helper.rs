@@ -776,17 +776,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         let dc = self.node_dc(i);
-        // The mover names an export after the epoch it moves from: the
-        // map entry's (vshard) or the directory entry's (key).
-        let epoch = match object {
-            Uploaded::Export { unit: MoveUnit::VShard(v) } => self.maps.get(&dc).and_then(|m| m.get(&v)).map(|(_, e)| e.0).unwrap_or(0),
-            Uploaded::Export { unit: MoveUnit::Key(b) } => self.homes.get(&b).map_or(0, |h| h.1 .0),
+        // As the real helper: an export goes under the name of the move that
+        // asked this helper for it last, however late the file comes.
+        let epoch = match &object {
+            Uploaded::Export { unit } => self.export_epochs.get(&(i, *unit)).copied().unwrap_or(0),
             _ => 0,
         };
         let mut key = object_key::<E>(group, &object, epoch);
-        if let Uploaded::Export { unit: MoveUnit::VShard(_) } = object {
-            // A live move uploads a base and a delta at one epoch: each
-            // under its own key (the mover tells them apart by key).
+        if matches!(object, Uploaded::Export { .. }) {
+            // Leaders asked in turn for one export, and a live move's base
+            // and delta, each write their own object.
             key = format!("{key}-{crc:08x}");
         }
         // Which reach of the upload's crash point holds feed records (the
@@ -1026,6 +1025,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         for (n, m) in sends {
             if self.helpers[n].ready {
+                if let (ToEngine::Admin(Admin::Export { unit, .. } | Admin::ExportLive { unit, .. }), Some(mv)) = (&m, &self.moving) {
+                    self.export_epochs.insert((n, *unit), mv.epoch);
+                }
                 self.helper_send(n, &m);
             }
         }
@@ -1268,9 +1270,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         });
     }
 
-    /// A live export of the move's vshard uploaded at this epoch, other
-    /// than `not` (the base, when looking for the delta).
-    fn uploaded_live(&self, dc: DcId, unit: MoveUnit, epoch: u64, not: Option<&ObjectRef>) -> Option<ObjectRef> {
+    /// An export of the move's unit uploaded at this epoch, other than `not`
+    /// (a live move's base, when looking for the delta).
+    fn uploaded(&self, dc: DcId, unit: MoveUnit, epoch: u64, not: Option<&ObjectRef>) -> Option<ObjectRef> {
         let prefix = format!("{}-", export_key::<E>(dc, unit, epoch));
         self.s3
             .range(prefix.clone()..)
@@ -1280,7 +1282,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     fn faults_on_or_workload(&self) -> bool {
-        self.faults_on || self.workload_in_flight()
+        self.faults_on || (self.workload_in_flight() && !self.probing)
     }
 
     /// Enter `stage`. The previous step's task stops being resent: it is
@@ -1333,7 +1335,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::UploadBase => {
-                if let Some(o) = self.uploaded_live(src_dc, unit, epoch, None) {
+                if let Some(o) = self.uploaded(src_dc, unit, epoch, None) {
                     if let Some(m) = self.moving.as_mut() {
                         m.base = Some(o);
                     }
@@ -1362,7 +1364,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::UploadDelta => {
-                if let Some(o) = self.uploaded_live(src_dc, unit, epoch, base.as_ref()) {
+                if let Some(o) = self.uploaded(src_dc, unit, epoch, base.as_ref()) {
                     if let Some(m) = self.moving.as_mut() {
                         m.object = Some(o);
                     }
@@ -1386,13 +1388,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 // One S3 holds every DC's objects here, so the target DC
                 // reads the export (and the key's files) where the source
                 // put them; `HomeMover` copies them between DCs first.
-                // A vshard's export is keyed by its CRC too (`on_upload`).
-                let key = export_key::<E>(src_dc, unit, epoch);
-                let found = match unit {
-                    MoveUnit::VShard(_) => self.uploaded_live(src_dc, unit, epoch, None),
-                    MoveUnit::Key(_) => self.s3.get(&key).map(|bytes| ObjectRef { key, len: bytes.len() as u64, crc: crc32c::crc32c(bytes) }),
-                };
-                if let Some(object) = found {
+                if let Some(object) = self.uploaded(src_dc, unit, epoch, None) {
                     if let Some(m) = self.moving.as_mut() {
                         m.object = Some(object);
                     }
@@ -1428,6 +1424,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     }
                     MoveUnit::Key(b) => {
                         self.homes.insert(b, (dst_dc, DirEpoch(epoch + 1)));
+                        self.history.moved_homes.insert(b);
                         self.note(format!("directory {b:?} -> DC{} epoch {}", dst_dc.0, epoch + 1));
                     }
                 }
@@ -1512,12 +1509,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// A home move of `unit` ended (moved, aborted or left): its key stays
-    /// quiet for `HOME_MOVE_GRACE_MS` more (rule 1).
+    /// quiet for `HOME_MOVE_GRACE_MS` more (rule 1), longer with added faults.
     fn start_quiet_window(&mut self, unit: MoveUnit) {
         let now = self.now;
         self.quiet_until.retain(|_, until| *until > now);
         if let MoveUnit::Key(b) = unit {
-            self.quiet_until.insert(b, now + crate::world::HOME_MOVE_GRACE_MS * MS);
+            let grace = crate::world::HOME_MOVE_GRACE_MS + self.cfg.extra.delivery_lag_ms();
+            self.quiet_until.insert(b, now + grace * MS);
         }
     }
 
@@ -1623,6 +1621,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             MemberStage::Hold(until) => {
                 if self.now >= until {
+                    let added = self.next_voter(g, victim);
+                    if let Some(mc) = self.member_change.as_mut().filter(|_| added != victim) {
+                        mc.full = without.into_iter().chain([added]).collect();
+                        mc.victim = added;
+                    }
                     self.set_member_stage(MemberStage::Join);
                 }
             }
@@ -1992,15 +1995,15 @@ mod tests {
         let unit = MoveUnit::VShard(VShardId(3));
         w.begin_move(unit, (DcId(1), DcId(1)), (g1(), g2()), 4, true);
         assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Base);
-        assert_eq!(w.uploaded_live(DcId(1), unit, 4, None), None);
+        assert_eq!(w.uploaded(DcId(1), unit, 4, None), None);
         let key = |crc: u32| format!("{}-{crc:08x}", export_key::<KvSim>(DcId(1), unit, 4));
         w.s3.insert(key(1), b"base".to_vec());
-        let base = w.uploaded_live(DcId(1), unit, 4, None).unwrap();
+        let base = w.uploaded(DcId(1), unit, 4, None).unwrap();
         assert_eq!(base.key, key(1));
-        assert_eq!(w.uploaded_live(DcId(1), unit, 4, Some(&base)), None, "the base is not its own delta");
+        assert_eq!(w.uploaded(DcId(1), unit, 4, Some(&base)), None, "the base is not its own delta");
         w.s3.insert(key(2), b"delta".to_vec());
-        assert_eq!(w.uploaded_live(DcId(1), unit, 4, Some(&base)).unwrap().key, key(2));
-        assert_eq!(w.uploaded_live(DcId(1), unit, 5, None), None, "another epoch's");
+        assert_eq!(w.uploaded(DcId(1), unit, 4, Some(&base)).unwrap().key, key(2));
+        assert_eq!(w.uploaded(DcId(1), unit, 5, None), None, "another epoch's");
         // A key's home still moves frozen first, even if asked live.
         let b = plinth_kvtest::key(1);
         w.begin_move(MoveUnit::Key(b), (DcId(1), DcId(2)), (g1(), g2()), 0, true);
@@ -2008,6 +2011,17 @@ mod tests {
         // A frozen vshard move freezes first and finds its export by key.
         w.begin_move(unit, (DcId(1), DcId(1)), (g1(), g2()), 4, false);
         assert_eq!(w.moving.as_ref().unwrap().stage, Stage::Freeze);
+    }
+
+    /// Faulty runs move shards between groups and keys between DCs, to the
+    /// end: a mover that never found a key's export only showed as moves
+    /// given up.
+    #[test]
+    fn moves_of_both_kinds_complete_in_faulty_runs() {
+        let notes: Vec<String> = (1..=4).flat_map(|seed| crate::kv::run(SimConfig { seed, ..SimConfig::default() }).history.notes).collect();
+        for unit in ["move of VShard", "move of Key"] {
+            assert!(notes.iter().any(|n| n.contains(unit) && n.contains("frozen to active")), "no {unit} completed");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! and judges them with its own checkers (`SimEngine::check`).
 
 use plinth_core::{Key, DcId, GroupId, NodeId, VShardId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Which (node, DC, group, vshard) entries reported `Active` at one
 /// instant, counting only nodes that could reach a majority of their group.
@@ -28,6 +28,8 @@ pub struct History<O, F> {
     pub keys: Vec<Key>,
     /// Final state per key.
     pub finals: BTreeMap<Key, F>,
+    /// Keys whose home moved to another DC.
+    pub moved_homes: BTreeSet<Key>,
     /// Active-vshard samples (only when the set changed).
     pub active: Vec<ActiveSample>,
     /// Fault and phase notes, for replaying a failure by eye.
@@ -37,6 +39,8 @@ pub struct History<O, F> {
     /// Committed entries lost the way periodic-sync mode allows: two
     /// members lost power within one sync window.
     pub allowed_losses: Vec<AllowedLoss>,
+    /// Operations a healthy cluster never answered (`SimConfig::probe_ops`).
+    pub stuck: Vec<Violation>,
 }
 
 impl<O, F> Default for History<O, F> {
@@ -45,10 +49,12 @@ impl<O, F> Default for History<O, F> {
             ops: Vec::new(),
             keys: Vec::new(),
             finals: BTreeMap::new(),
+            moved_homes: BTreeSet::new(),
             active: Vec::new(),
             notes: Vec::new(),
             lost_commits: Vec::new(),
             allowed_losses: Vec::new(),
+            stuck: Vec::new(),
         }
     }
 }
@@ -63,7 +69,8 @@ pub struct Violation(pub String);
 pub struct AllowedLoss {
     /// The group that lost it.
     pub group: GroupId,
-    /// When the entry was seen committed (simulated ns).
+    /// When a leader without the entry was seen (simulated ns): the window
+    /// lost ends with the power loss before it.
     pub at_ns: u64,
     /// What was lost, for the report.
     pub what: String,

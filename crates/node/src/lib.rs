@@ -525,6 +525,11 @@ impl<E: NodeEngine> Node<E> {
         self.feeds.len()
     }
 
+    /// For simulations: groups this node leads whose batch is open.
+    pub fn debug_open_batches(&self) -> usize {
+        self.groups.values().filter(|g| g.debug_open_batch()).count()
+    }
+
     /// For simulation checkers: every running group's Raft view.
     pub fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
         self.groups.iter().filter_map(|(g, grp)| grp.debug_raft().map(|v| (*g, v))).collect()

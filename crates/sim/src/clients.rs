@@ -148,9 +148,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         // Half the reads of a group with read replicas go to one of them.
         let replicas = self.replicas.get(&group).map_or(0, Vec::len);
         let to_replica = replicas > 0 && E::is_read(&request) && self.rng.gen_bool(0.5);
+        let stray = self.cfg.stray > 0.0 && self.rng.gen_bool(self.cfg.stray);
         let node = match self.clients[c].leaders.get(&group) {
             _ if to_replica => self.replicas[&group][self.rng.gen_range(0..replicas)],
-            Some(n) if voters.contains(n) && !spread => *n,
+            Some(n) if voters.contains(n) && !spread && !stray => *n,
             _ => voters[self.rng.gen_range(0..voters.len())],
         };
         if !self.node_up(node) {
@@ -316,9 +317,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return E::final_step(self, op, reply);
         }
         let client = op.client;
+        if self.probing && reply.is_none() {
+            let what = format!("{:?}: no answer in {} s from a healthy cluster; last errors {:?}", op.key, OP_DEADLINE / 1_000 / MS, op.last_errors);
+            self.history.stuck.push(crate::history::Violation(what));
+        }
         E::record(self, id, op, reply);
         self.clients[client].ops_done += 1;
-        let think = self.rng.gen_range(0..20) * MS;
+        let think = if self.cfg.think_ms == 0 { 0 } else { self.rng.gen_range(0..self.cfg.think_ms) * MS };
         self.schedule_in(think, Event::ClientNext { client });
     }
 
@@ -346,6 +351,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             self.note(format!("final reads start with {} still running", busy.join(" and ")));
         }
+        if self.cfg.probe_ops > 0 && !self.probed {
+            return self.drive_probes();
+        }
         self.note("final reads start".to_string());
         // Delivery streams still busy after the quiet period (a trace aid).
         let busy: Vec<String> = (self.nodes.iter().enumerate())
@@ -356,6 +364,26 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(line);
         }
         E::start_final_reads(self);
+    }
+
+    /// `SimConfig::probe_ops`: every client works again, on a cluster
+    /// without faults, moves and member changes; once all are done the
+    /// cluster settles again and the final reads come.
+    fn drive_probes(&mut self) {
+        let workers = 0..self.final_client();
+        if !self.probing {
+            self.note("probe operations start".to_string());
+            (self.probing, self.closed) = (true, false);
+            for client in workers {
+                self.clients[client].ops_done = self.cfg.ops_per_client.saturating_sub(self.cfg.probe_ops);
+                self.schedule_in(0, Event::ClientNext { client });
+            }
+        } else if workers.clone().all(|c| self.clients[c].ops_done >= self.cfg.ops_per_client) {
+            (self.probing, self.closed, self.probed) = (false, true, true);
+            self.schedule_in(self.cfg.settle_ms * MS, Event::FinalReads);
+            return;
+        }
+        self.schedule_in(1_000 * MS, Event::FinalReads);
     }
 
     /// True if an operation of the workload (not a final read) is in

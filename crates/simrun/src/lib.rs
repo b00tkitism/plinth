@@ -17,7 +17,7 @@ use plinth_kvtest::{KvReply, KvRequest};
 use plinth_core::config::{FollowerApply, Tune, Voters};
 use plinth_sim::crash::{CrashAt, Point};
 use plinth_sim::kv::{KvFinal, KvRecord};
-use plinth_sim::{RunResult, SimConfig};
+use plinth_sim::{Extra, RunResult, SimConfig};
 
 /// Command line. A knob left out keeps `SimConfig::default()`.
 #[derive(Parser, Debug)]
@@ -124,6 +124,56 @@ pub struct Args {
     /// (`SimConfig::readers`); left out, 0 to 2 by seed.
     #[arg(long)]
     pub readers: Option<usize>,
+    /// Longest pause of a client between two operations, in ms.
+    #[arg(long)]
+    pub think_ms: Option<u64>,
+    /// Operations per client once the cluster is healthy again; one that
+    /// gets no answer fails the seed.
+    #[arg(long, default_value_t = 0)]
+    pub probe_ops: usize,
+    /// Share of the attempts (0 to 1) sent to any voter instead of the
+    /// leader the client knows.
+    #[arg(long, default_value_t = 0.0)]
+    pub stray: f64,
+    /// Every node's clock runs up to this many parts per million slow or
+    /// fast.
+    #[arg(long, default_value_t = 0)]
+    pub drift_ppm: u32,
+    /// With faults: processes stand still up to this long.
+    #[arg(long, default_value_t = 0)]
+    pub pause_ms: u64,
+    /// With faults: machines stand still up to this long, their clocks too.
+    #[arg(long, default_value_t = 0)]
+    pub freeze_ms: u64,
+    /// With faults: one direction between two nodes goes silent up to this
+    /// long.
+    #[arg(long, default_value_t = 0)]
+    pub stall_ms: u64,
+    /// With faults: a node's syncs take up to this much longer for a while.
+    #[arg(long, default_value_t = 0)]
+    pub slow_sync_ms: u64,
+    /// With faults: wall clocks step within this.
+    #[arg(long, default_value_t = 0)]
+    pub wall_step_ms: u64,
+    /// With faults: groups are handed from leader to leader.
+    #[arg(long)]
+    pub transfers: bool,
+    /// With faults: a whole DC crashes now and then.
+    #[arg(long)]
+    pub dc_loss: bool,
+    /// Busy engine loops: a turn takes in what arrives in up to this many µs.
+    #[arg(long, default_value_t = 0)]
+    pub turn_us: u64,
+    /// Half of the killed processes come back within this.
+    #[arg(long, default_value_t = 0)]
+    pub quick_restart_ms: u64,
+    /// Member changes replace a voter by an engine that never had the group
+    /// (with --nodes above 3).
+    #[arg(long)]
+    pub fresh_voters: bool,
+    /// The voter a member change adds back lost its disk meanwhile.
+    #[arg(long)]
+    pub wiped_voters: bool,
 }
 
 /// `--followers` values.
@@ -223,6 +273,23 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             FollowersArg::Random => None,
         },
         readers: args.readers.unwrap_or((seed % 3) as usize),
+        think_ms: args.think_ms.unwrap_or(base.think_ms),
+        probe_ops: args.probe_ops,
+        stray: args.stray,
+        extra: Extra {
+            drift_ppm: args.drift_ppm,
+            pause_ms: args.pause_ms,
+            freeze_ms: args.freeze_ms,
+            stall_ms: args.stall_ms,
+            slow_sync_ms: args.slow_sync_ms,
+            wall_step_ms: args.wall_step_ms,
+            transfers: args.transfers,
+            dc_loss: args.dc_loss,
+            turn_us: args.turn_us,
+            quick_restart_ms: args.quick_restart_ms,
+            fresh_voters: args.fresh_voters,
+            wiped_voters: args.wiped_voters,
+        },
         ..base
     }
 }
@@ -273,6 +340,11 @@ fn follower_note(reads: u64, replica_reads: u64, give_ups: (u64, u64)) -> String
     note
 }
 
+/// Crashes of a node that led a group with commands in its open batch.
+fn open_batch_note(crashes: u64) -> String {
+    if crashes > 0 { format!(", {crashes} crashes with a batch open") } else { String::new() }
+}
+
 /// Print the result `r` of `seed`; true when it passed.
 pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
     let h = &r.history;
@@ -295,14 +367,15 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{})",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{}{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
             r.events,
             feed_note(&r.feed),
             learned_note(&r.learned),
-            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups)
+            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups),
+            open_batch_note(r.open_batch_crashes)
         )?;
         return Ok(true);
     }
@@ -461,6 +534,7 @@ mod tests {
             follower_reads: 0,
             replica_reads: 0,
             copy_give_ups: (0, 0),
+            open_batch_crashes: 0,
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));

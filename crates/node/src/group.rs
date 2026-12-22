@@ -2005,6 +2005,11 @@ impl<E: NodeEngine> Group<E> {
         })
     }
 
+    /// For simulations: this member leads with a batch open.
+    pub fn debug_open_batch(&self) -> bool {
+        self.leader.as_ref().is_some_and(|l| l.batch_open())
+    }
+
     /// For simulation checkers: the term of the entry at `index`, if this
     /// member's log still holds it.
     pub fn debug_term(&self, index: u64) -> Option<u64> {
