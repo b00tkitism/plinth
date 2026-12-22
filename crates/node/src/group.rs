@@ -281,6 +281,13 @@ struct Waiting {
     meta: bool,
 }
 
+/// A snapshot replaced the log and is not on disk yet. Raft still counts the
+/// old log as the one applied, so an election now would read entries that
+/// are gone.
+fn snapshot_waits(waiting: &VecDeque<(u64, Waiting)>) -> bool {
+    waiting.iter().any(|(_, w)| w.snapshot.is_some())
+}
+
 /// One member of one group.
 /// `E`: the engine whose requests the group serves.
 pub(crate) struct Group<E: NodeEngine> {
@@ -1165,7 +1172,7 @@ impl<E: NodeEngine> Group<E> {
             self.lower_lost_commit(at, sink);
         }
         if let Store::Running(raw) = &mut self.store {
-            let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg);
+            let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg) && !snapshot_waits(&self.waiting);
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);
@@ -1232,7 +1239,9 @@ impl<E: NodeEngine> Group<E> {
         if self.periodic_sync && campaigns_now(&raw.raft) {
             raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
         }
-        raw.tick();
+        if !snapshot_waits(&self.waiting) {
+            raw.tick();
+        }
         if !raw.raft.lost_tail {
             // Caught up with a leader (or never guarded): it holds every
             // write it acknowledged. A flag check once it is recorded.
