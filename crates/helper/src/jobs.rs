@@ -49,11 +49,11 @@ pub async fn upload<S: ObjectStore>(store: &S, data_dir: &str, job: &UploadJob, 
 /// How an object may be written to S3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutRule {
-    /// Written, or replaced if it differs (exports: a retried export of the
-    /// same epoch rewrites it before any import reads it).
+    /// Written, or replaced if it differs (GC's floor and dead lists).
     Replace,
     /// Created once: an existing object must be identical, else nothing is
-    /// written and the upload fails with an alarm. Snapshots and bases.
+    /// written and the upload fails with an alarm. Snapshots, bases and
+    /// exports (named by their contents).
     CreateOnly,
     /// A warm segment: closed (valid trailer) and created once. An open or
     /// partial segment is never uploaded.
@@ -64,8 +64,7 @@ pub enum PutRule {
 pub fn put_rule(what: &UploadWhat) -> PutRule {
     match what {
         UploadWhat::Engine(Uploaded::Warm { .. }) => PutRule::Segment,
-        UploadWhat::Engine(Uploaded::Snapshot { .. } | Uploaded::Side { .. }) | UploadWhat::Base(_) => PutRule::CreateOnly,
-        UploadWhat::Engine(Uploaded::Export { .. }) => PutRule::Replace,
+        UploadWhat::Engine(Uploaded::Snapshot { .. } | Uploaded::Side { .. } | Uploaded::Export { .. }) | UploadWhat::Base(_) => PutRule::CreateOnly,
     }
 }
 
@@ -645,7 +644,7 @@ pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &s
 }
 
 /// Key of the export with the highest epoch under `prefix`
-/// (`move/<unit>/<epoch>`; unrequested `x..` exports are skipped).
+/// (`move/<unit>/<epoch>-<contents>`; unrequested `x-..` ones are skipped).
 async fn latest_export<S: ObjectStore>(stores: &[Arc<S>], prefix: &str) -> Result<Option<String>, String> {
     let mut best: Option<(u64, String)> = None;
     for store in stores {
@@ -653,7 +652,8 @@ async fn latest_export<S: ObjectStore>(stores: &[Arc<S>], prefix: &str) -> Resul
         loop {
             let page = store.list(prefix, after.as_deref(), 1000).await.map_err(|e| e.to_string())?;
             for k in &page {
-                if let Some(e) = k.strip_prefix(prefix).and_then(|e| e.parse::<u64>().ok()) {
+                let epoch = k.strip_prefix(prefix).and_then(|name| name.split('-').next());
+                if let Some(e) = epoch.and_then(|e| e.parse::<u64>().ok()) {
                     if best.as_ref().is_none_or(|(b, _)| e > *b) {
                         best = Some((e, k.clone()));
                     }
@@ -2304,16 +2304,9 @@ mod tests {
         let snap = UploadJob { what: UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(1) }), key: "1/1/snap/x".into(), ..job("snap/1/x.snap", None) };
         assert!(upload(&s, &data, &snap, B, &SLOTS[0]).await.unwrap_err().starts_with("ALARM"));
         assert_eq!(s.get("1/1/snap/x").unwrap(), b"snap-theirs");
-        // Exports may be replaced (a retried export of the same epoch).
-        s.insert("move/v1/2", b"old".to_vec());
-        let export = UploadJob {
-            what: UploadWhat::Engine(Uploaded::Export { unit: plinth_core::MoveUnit::VShard(plinth_core::VShardId(1)) }),
-            key: "move/v1/2".into(),
-            ..job("snap/1/x.snap", None)
-        };
-        assert!(upload(&s, &data, &export, B, &SLOTS[0]).await.is_ok());
-        assert_eq!(s.get("move/v1/2").unwrap(), b"snap-ours");
         assert_eq!(put_rule(&UploadWhat::Base(LogIndex(1))), PutRule::CreateOnly);
+        let unit = plinth_core::MoveUnit::VShard(plinth_core::VShardId(1));
+        assert_eq!(put_rule(&UploadWhat::Engine(Uploaded::Export { unit })), PutRule::CreateOnly);
     }
 
     #[tokio::test]
@@ -2404,13 +2397,47 @@ mod tests {
         assert_eq!(tmp_files(&data), 0);
     }
 
+    /// The mover asks the source's next leader for a base its first one
+    /// uploads too slowly. That late upload must leave the object the target
+    /// group imported meanwhile as it is: its log names the contents, and
+    /// each later leader of it reads them again.
+    #[tokio::test]
+    async fn a_late_export_never_replaces_the_one_imported() {
+        use crate::core::{Action, Core, CoreEvent};
+        use crate::proto::AdminRequest;
+        use plinth_core::{control::FromEngine, MoveUnit, VShardId};
+        let unit = MoveUnit::VShard(VShardId(4));
+        // What the helper beside a leader uploads for the move's step.
+        let job = |export: &[u8]| {
+            let mut c = Core::new(vec![DcId(1)], 10);
+            c.handle(CoreEvent::EngineUp);
+            let ask = AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v4/3b".into(), base: None };
+            c.handle(CoreEvent::Admin((ask, tokio::sync::oneshot::channel().0)));
+            let (len, crc) = (export.len() as u64, crc32c::crc32c(export));
+            let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit }, path: "move/v4.exp".into(), len, crc };
+            match c.handle(CoreEvent::Engine(up)).remove(0) {
+                Action::Upload(job) => job,
+                other => panic!("{other:?}"),
+            }
+        };
+        let (_a, first) = data("lateexport1").await;
+        let (_b, next) = data("lateexport2").await;
+        put(&first, "move/v4.exp", b"the first leader's base");
+        put(&next, "move/v4.exp", b"the next leader's base");
+        let (late, imported) = (job(b"the first leader's base"), job(b"the next leader's base"));
+        let s = MemStore::new(DcId(1));
+        assert!(upload(&s, &next, &imported, B, &SLOTS[0]).await.is_ok());
+        assert!(upload(&s, &first, &late, B, &SLOTS[0]).await.is_ok());
+        assert_eq!(s.get(&imported.key).as_deref(), Some(&b"the next leader's base"[..]));
+    }
+
     #[tokio::test]
     async fn fetch_latest_export() {
         let (_d, data) = data("latest").await;
         let a = Arc::new(MemStore::new(DcId(1)));
-        a.insert("move/v4/2", b"old".to_vec());
-        a.insert("move/v4/10", b"new".to_vec());
-        a.insert("move/v4/x5-6", b"stray".to_vec());
+        a.insert("move/v4/2-3-4", b"old".to_vec());
+        a.insert("move/v4/10-3-4", b"new".to_vec());
+        a.insert("move/v4/x-5-6", b"stray".to_vec());
         let stores = vec![a];
         let j = FetchJob { request: 1, keys: vec![], latest_under: Some("move/v4/".into()), expect: None, base: None, side: None };
         assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/1".into(), None)));

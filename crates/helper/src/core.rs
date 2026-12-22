@@ -555,14 +555,14 @@ impl Core {
             Uploaded::Snapshot { index } => object_key(group, Kind::Snap, *index),
             Uploaded::Warm { index } => object_key(group, Kind::Warm, *index),
             Uploaded::Side { index, time } => side_key(group, *index, *time),
-            // The mover names the key before asking for the export. An export
-            // nobody asked for (engine resend after a helper restart) gets a
-            // content-derived key, so it can never overwrite a named one.
-            Uploaded::Export { unit } => self
-                .export_keys
-                .get(&(group, *unit))
-                .cloned()
-                .unwrap_or_else(|| format!("{}x{len}-{crc}", export_prefix(*unit))),
+            // The mover names the step before asking for the export (nobody
+            // asked for an engine's resend after a helper restart: `x`),
+            // and the contents end the key: leaders asked in turn for one
+            // step never write each other's object.
+            Uploaded::Export { unit } => {
+                let step = self.export_keys.get(&(group, *unit)).cloned().unwrap_or_else(|| format!("{}x", export_prefix(*unit)));
+                format!("{step}-{len}-{crc}")
+            }
         }
     }
 
@@ -640,7 +640,9 @@ impl Core {
             UploadWhat::Engine(object) => {
                 let mut out = vec![Action::ToEngine(ToEngine::Verified { group: job.group, object: object.clone(), dc })];
                 match object {
-                    Uploaded::Export { unit } if home => {
+                    // The export of an earlier move that ends late answers
+                    // nobody: its unit has taken writes since.
+                    Uploaded::Export { unit } if home && self.export_keys.get(&(job.group, unit)).is_some_and(|step| is_of_step(&job.key, step)) => {
                         self.held_exports.insert((job.group, unit), ObjectRef { key: job.key, len, crc });
                         self.release_exports(job.group);
                     }
@@ -753,15 +755,16 @@ impl Core {
     }
 
     /// An export step (`Admin::Export` or `ExportLive`) of `admin`'s unit,
-    /// uploaded under `key`; answered with the verified object. A repeat
-    /// of a finished one under the same key gets the same object.
+    /// uploaded under `key` and its contents (`upload_key`); answered with
+    /// the verified object. A repeat of a finished one under the same key
+    /// gets the same object.
     fn export(&mut self, admin: Admin, key: String, reply: oneshot::Sender<AdminReply>) -> Vec<Action> {
         let (Admin::Export { group, unit } | Admin::ExportLive { group, unit, .. }) = &admin else {
             let _ = reply.send(AdminReply::Exported(Err("not an export step".into())));
             return vec![];
         };
         let (group, unit) = (*group, *unit);
-        if let Some(o) = self.exports.get(&(group, unit)).filter(|o| o.key == key) {
+        if let Some(o) = self.exports.get(&(group, unit)).filter(|o| is_of_step(&o.key, &key)) {
             let _ = reply.send(AdminReply::Exported(Ok(o.clone())));
             return vec![];
         }
@@ -895,6 +898,12 @@ impl Core {
     pub fn uploads_in_flight(&self) -> usize {
         self.uploads_in_flight.iter().sum()
     }
+}
+
+/// Whether the export at `key` was made for the step named `step`
+/// (`Core::upload_key`).
+fn is_of_step(key: &str, step: &str) -> bool {
+    key.strip_prefix(step).is_some_and(|contents| contents.starts_with('-'))
 }
 
 #[cfg(test)]
@@ -1183,7 +1192,7 @@ mod tests {
             what: UploadWhat::Engine(Uploaded::Export { unit: V }),
             path: "move/v4.exp".into(),
             expect: Some((10, 11)),
-            key: key.into(),
+            key: format!("{key}-10-11"),
             store: 0,
         };
         c.handle(CoreEvent::UploadDone { job, result: Ok((10, 11)) })
@@ -1203,11 +1212,11 @@ mod tests {
             crc: 11,
         }));
         let Action::Upload(j) = &up[0] else { panic!() };
-        assert_eq!(j.key, "move/v4/3");
+        assert_eq!(j.key, "move/v4/3-10-11");
         c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
         assert!(rx.try_recv().is_err());
         export_upload_done(&mut c, "move/v4/3");
-        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3".into(), len: 10, crc: 11 }))));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3-10-11".into(), len: 10, crc: 11 }))));
         // Asking again for the same key answers from memory.
         let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
         assert!(a.is_empty());
@@ -1219,6 +1228,21 @@ mod tests {
         export_upload_done(&mut c, "move/v4/5");
         c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
         assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+    }
+
+    #[test]
+    fn a_late_upload_of_an_earlier_move_does_not_answer_the_next_one() {
+        // The store was slow: the first move gave up while its export was
+        // uploading, and its key took writes again. The next move freezes
+        // the key again and asks under its own name; what the first upload
+        // left behind is without those writes.
+        let mut c = core();
+        let _gave_up = export_announced(&mut c, "move/v4/3");
+        let mut next = export_announced(&mut c, "move/v4/4");
+        export_upload_done(&mut c, "move/v4/3");
+        assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "the next move got the first one's export");
+        export_upload_done(&mut c, "move/v4/4");
+        assert_eq!(next.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/4-10-11".into(), len: 10, crc: 11 }))));
     }
 
     /// Group 1's warm segment `i` announced: its two upload jobs (home first).
@@ -1257,7 +1281,7 @@ mod tests {
         c.handle(CoreEvent::UploadDone { job: backup7, result: Ok((1, 1)) });
         assert!(rx.try_recv().is_err());
         c.handle(CoreEvent::UploadDone { job: home7, result: Ok((1, 1)) });
-        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3".into(), len: 10, crc: 11 }))));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3-10-11".into(), len: 10, crc: 11 }))));
         // Asking again answers from memory; segment 9 is still uploading.
         let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
         assert!(a.is_empty());
@@ -1375,7 +1399,7 @@ mod tests {
     fn unrequested_export_gets_a_content_key() {
         let c = core();
         let k = c.upload_key(GroupId(1), &Uploaded::Export { unit: V }, 10, 11);
-        assert_eq!(k, "move/v4/x10-11");
+        assert_eq!(k, "move/v4/x-10-11");
     }
 
     #[test]
