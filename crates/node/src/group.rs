@@ -1796,6 +1796,9 @@ impl<E: NodeEngine> Group<E> {
                     return;
                 }
                 if adds_new_voter(&cc, &current) && raw.store().first_index().unwrap_or(1) == 1 {
+                    if let Some(leader) = self.leader.as_mut() {
+                        leader.first_snapshot();
+                    }
                     sink.admin_done(admin.clone(), Err(NEVER_TRIMMED.into()));
                     return;
                 }

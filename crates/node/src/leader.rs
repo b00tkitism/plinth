@@ -2996,6 +2996,15 @@ impl<E: NodeEngine> Leader<E> {
         self.snapshot_past = Some(self.snapshot_past.map_or(past, |p| p.max(past)));
     }
 
+    /// A new voter waits for the log's first trim (`group::NEVER_TRIMMED`),
+    /// which follows a snapshot of this leader: take the first one now. A
+    /// group without a write takes none by itself.
+    pub(crate) fn first_snapshot(&mut self) {
+        if self.own_snapshot_at.is_none() && !self.snapshot_wanted && !self.writer.has_snapshot() {
+            self.snapshot_soon(self.last_snapshot_index.0 + 1);
+        }
+    }
+
     /// A snapshot is taken at the last applied batch, so one asked to
     /// cover an index past it (a member change, an empty entry) needs a
     /// batch there: with none in flight, an empty one is proposed.

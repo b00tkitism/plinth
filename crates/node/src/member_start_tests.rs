@@ -253,3 +253,28 @@ fn a_repeated_start_is_not_done_before_its_first_write_is() {
         assert!(on_disk, "{start:?} is done, and nothing of it is on disk");
     }
 }
+
+/// A new voter waits for the group's first trim, and a trim for a snapshot.
+/// The refusal starts one: not at the next `snapshot_interval_ms` (a minute),
+/// and a group without a single write, which takes none by itself, would
+/// refuse a new voter for good.
+#[test]
+fn a_young_group_takes_a_new_voter_within_seconds() {
+    for written in [true, false] {
+        let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
+        let l = if written {
+            first_write(&mut w, &helpers, key(7)).0
+        } else {
+            assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+            w.leader().expect("leader")
+        };
+        let h = connect_helper(&mut w, ADDED);
+        done(&mut w, h, &Admin::JoinGroup { group: GROUP });
+        let asked = w.now;
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2, ADDED]), learners: vec![] });
+        let took_ms = w.now.since(asked) / 1_000_000;
+        assert!(took_ms < 10_000, "written: {written}: {took_ms} ms");
+        catch_up(&mut w, ADDED, l);
+        assert_eq!(w.nodes[ADDED].group_members(GROUP), ids(&[0, 1, 2, ADDED]));
+    }
+}
