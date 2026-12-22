@@ -2988,7 +2988,7 @@ mod tests {
         n.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(5)] }, &mut s);
         s.peer.clear();
         n.peer_msg(far(DcId(7), 70), PeerMsg::Locate { asker: g77, vshards: vec![VShardId(4), VShardId(5)] }, &mut s);
-        let owner = Owner { vshard: VShardId(4), group: g8, epoch: MapEpoch(3) };
+        let owner = Owner { vshard: VShardId(4), group: g8, epoch: MapEpoch(2) };
         assert_eq!(s.peer, vec![(far(DcId(7), 70), PeerMsg::Located { asker: g77, dc: DcId(1), owners: vec![owner], restores: Vec::new() })], "vshard 5 has no owner");
         let stream = StreamKey { src_dc: DcId(7), src_group: g77, dst_dc: DcId(1), dst_group: g8 };
         let frame = || Box::new(PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() });
@@ -3075,7 +3075,7 @@ mod tests {
         s.peer.clear();
         let restored = vec![Restore { from: g1, to: g2 }];
         n.peer_msg(door, PeerMsg::Locate { asker: a7, vshards: vec![VShardId(4)] }, &mut s);
-        let owner = Owner { vshard: VShardId(4), group: g2, epoch: MapEpoch(3) };
+        let owner = Owner { vshard: VShardId(4), group: g2, epoch: MapEpoch(2) };
         assert_eq!(s.peer, vec![(door, PeerMsg::Located { asker: a7, dc: DcId(1), owners: vec![owner], restores: restored.clone() })]);
         s.peer.clear();
         let deliveries = |stream| PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };

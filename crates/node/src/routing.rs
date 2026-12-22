@@ -12,16 +12,17 @@ use plinth_core::{DcId, FastMap, FastSet, GroupId, MapEpoch, NodeId, VShardId, V
 
 /// One DC's map.
 struct DcMap {
+    /// The map's version: its highest entry epoch.
     epoch: MapEpoch,
-    /// Owner group per vshard (index = vshard).
-    owner: Vec<Option<GroupId>>,
+    /// Owner group per vshard (index = vshard), with that entry's epoch.
+    owner: Vec<Option<(GroupId, MapEpoch)>>,
     /// Every group `owner` names: derived, rebuilt when the map changes
     /// (the leaders' once-a-second `ForgetStreams` check reads it).
     groups: FastSet<GroupId>,
 }
 
 impl DcMap {
-    fn new(epoch: MapEpoch, owner: Vec<Option<GroupId>>) -> Self {
+    fn new(epoch: MapEpoch, owner: Vec<Option<(GroupId, MapEpoch)>>) -> Self {
         let mut map = Self { epoch, owner, groups: FastSet::default() };
         map.list_groups();
         map
@@ -30,7 +31,7 @@ impl DcMap {
     /// Rebuild `groups` from `owner`: one pass, once per map change.
     fn list_groups(&mut self) {
         self.groups.clear();
-        self.groups.extend(self.owner.iter().flatten().copied());
+        self.groups.extend(self.owner.iter().flatten().map(|(g, _)| *g));
     }
 }
 
@@ -202,12 +203,13 @@ impl Routing {
     }
 
     /// This DC's owner of `vshard` as a front door names it (`Located`, a
-    /// bounce's `owners`): the group, and the map's epoch (every entry is
-    /// at or below it, and it only grows).
+    /// bounce's `owners`): the group, and the entry's own epoch. Not the
+    /// map's: that one stays as it was when a vshard moves that moved less
+    /// often than another, and `Learned::learn` takes only a newer epoch.
     pub fn owner_entry(&self, vshard: VShardId) -> Option<Owner> {
-        let map = self.map.as_ref()?;
+        let (_, epoch) = self.entry(vshard)?;
         let group = self.dest_group(self.my_dc, vshard)?;
-        Some(Owner { vshard, group, epoch: map.epoch })
+        Some(Owner { vshard, group, epoch })
     }
 
     /// This process's DC.
@@ -248,8 +250,8 @@ impl Routing {
             }
         }
         let mut owner = vec![None; VSHARDS as usize];
-        for (v, g, _) in entries {
-            owner[usize::from(v.0)] = Some(*g);
+        for (v, g, e) in entries {
+            owner[usize::from(v.0)] = Some((*g, *e));
         }
         self.map = Some(DcMap::new(epoch, owner));
         Ok(())
@@ -267,8 +269,8 @@ impl Routing {
         if epoch < map.epoch {
             return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, map.epoch.0));
         }
-        for (v, g, _) in entries {
-            map.owner[usize::from(v.0)] = Some(*g);
+        for (v, g, e) in entries {
+            map.owner[usize::from(v.0)] = Some((*g, *e));
         }
         map.epoch = epoch;
         if !entries.is_empty() {
@@ -282,8 +284,8 @@ impl Routing {
     pub fn owned_all(&self) -> FastMap<GroupId, Vec<VShardId>> {
         let mut out: FastMap<GroupId, Vec<VShardId>> = FastMap::default();
         let Some(map) = &self.map else { return out };
-        for (v, g) in map.owner.iter().enumerate() {
-            if let Some(g) = g {
+        for (v, entry) in map.owner.iter().enumerate() {
+            if let Some((g, _)) = entry {
                 // The index is below VSHARDS, which fits in u16.
                 out.entry(*g).or_default().push(VShardId(v as u16));
             }
@@ -306,6 +308,12 @@ impl Routing {
     /// The group that owns `vshard` in this DC's map.
     #[inline]
     pub fn group_of(&self, vshard: VShardId) -> Option<GroupId> {
+        self.entry(vshard).map(|(g, _)| g)
+    }
+
+    /// The entry of `vshard` in this DC's map: its group and epoch.
+    #[inline]
+    fn entry(&self, vshard: VShardId) -> Option<(GroupId, MapEpoch)> {
         self.map.as_ref()?.owner.get(usize::from(vshard.0)).copied().flatten()
     }
 
@@ -315,7 +323,7 @@ impl Routing {
         map.owner
             .iter()
             .enumerate()
-            .filter(|(_, g)| **g == Some(group))
+            .filter(|(_, entry)| entry.is_some_and(|(g, _)| g == group))
             // The index is below VSHARDS, which fits in u16.
             .map(|(v, _)| VShardId(v as u16))
             .collect()
@@ -389,6 +397,21 @@ mod tests {
         assert_eq!(r.group_of(VShardId(0)), None);
         assert_eq!(r.dest_group(DcId(2), VShardId(0)), None);
         assert!(r.owned_by(GroupId(9)).is_empty());
+    }
+
+    /// A vshard moves after another vshard of its DC moved more often: the
+    /// map's epoch (its highest entry's) stays, the entry's own grows, so a
+    /// source of another DC that learned the old owner takes the new one.
+    #[test]
+    fn a_source_learns_a_move_that_leaves_the_map_epoch_as_it_was() {
+        let (mut door, mut source) = (routing(1), routing(2));
+        let (v, often, from, to) = (VShardId(4), VShardId(5), GroupId(8), GroupId(9));
+        door.set_map(DcId(1), MapEpoch(3), &[(v, from, MapEpoch(1)), (often, from, MapEpoch(3))]).expect("valid");
+        source.learned.learn(DcId(1), &[door.owner_entry(v).expect("owned")]);
+        assert_eq!(source.dest_group(DcId(1), v), Some(from));
+        door.apply_changes(DcId(1), MapEpoch(3), &[(v, to, MapEpoch(2))]).expect("valid");
+        source.learned.learn(DcId(1), &[door.owner_entry(v).expect("owned")]);
+        assert_eq!(source.dest_group(DcId(1), v), Some(to));
     }
 
     #[test]
@@ -533,7 +556,7 @@ mod tests {
         let mut r = routing(1);
         r.set_map(DcId(1), MapEpoch(4), &[(VShardId(2), GroupId(5), MapEpoch(3))]).expect("valid");
         assert_eq!(r.dest_group(DcId(1), VShardId(2)), Some(GroupId(5)));
-        assert_eq!(r.owner_entry(VShardId(2)), Some(Owner { vshard: VShardId(2), group: GroupId(5), epoch: MapEpoch(4) }));
+        assert_eq!(r.owner_entry(VShardId(2)), Some(Owner { vshard: VShardId(2), group: GroupId(5), epoch: MapEpoch(3) }), "the entry's epoch, not the map's");
         assert_eq!(r.owner_entry(VShardId(3)), None, "no owner");
         r.set_restored(GroupId(5), GroupId(6));
         assert_eq!(r.owner_entry(VShardId(2)).map(|o| o.group), Some(GroupId(6)), "the group serving it now");
