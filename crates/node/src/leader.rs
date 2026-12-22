@@ -27,7 +27,7 @@ use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
 use crate::trim::{trim_point, TrimTracker};
 use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
-use plinth_core::cmd::{Batch, CoreCmd, EntryData, LogCmd, StreamEpoch};
+use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
@@ -1149,11 +1149,9 @@ impl<E: NodeEngine> Leader<E> {
             if entries.is_empty() {
                 break;
             }
-            for e in entries {
-                budget = budget.saturating_sub(e.data.len().max(1));
-                if !self.apply_entry(e, raw, env, sink) {
-                    return;
-                }
+            budget = budget.saturating_sub(entries.iter().map(|e| e.data.len().max(1)).sum());
+            if !self.apply_chunk(entries, raw, env, sink) {
+                return;
             }
         }
         // A follower applying with spare time is called again by the
@@ -1186,6 +1184,21 @@ impl<E: NodeEngine> Leader<E> {
         self.apply_read == Some(request)
     }
 
+    /// Apply a chunk of the log, its slices without waiting: this member is
+    /// behind, and each wait would drop the rest of the chunk and fetch it
+    /// again. False if apply waits for something else.
+    fn apply_chunk(&mut self, entries: Vec<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        let earlier = sink.slice_applied;
+        for e in entries {
+            sink.slice_applied = false;
+            if !self.apply_entry(e, raw, env, sink) {
+                return false;
+            }
+        }
+        sink.slice_applied |= earlier;
+        true
+    }
+
     /// A `read_committed` finished. Returns false if it was not ours.
     pub fn on_log_read(&mut self, request: u64, entries: Vec<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         if self.apply_read != Some(request) {
@@ -1201,10 +1214,8 @@ impl<E: NodeEngine> Leader<E> {
             self.hold_read_back(entries);
             return true;
         }
-        for e in entries {
-            if !self.apply_entry(e, raw, env, sink) {
-                return true;
-            }
+        if !self.apply_chunk(entries, raw, env, sink) {
+            return true;
         }
         sink.wake = true;
         self.after_apply(raw, env, sink);
@@ -1212,7 +1223,8 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Apply one entry. Returns false if applying must stop here (an import
-    /// must be staged first, or a fatal error).
+    /// must be staged first, a slice was already applied in this input, or
+    /// a fatal error).
     fn apply_entry(&mut self, e: Entry, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         if e.index < self.next_apply {
             return true;
@@ -1231,6 +1243,21 @@ impl<E: NodeEngine> Leader<E> {
             };
             match decoded {
                 Ok(EntryData::Batch(batch)) => {
+                    if has_slice(&batch.cmds) {
+                        if sink.slice_applied {
+                            // One slice per input: the next waits for the
+                            // next wake, which takes it from the log
+                            // (`apply_chunk`).
+                            if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
+                                p.batch = Some(batch);
+                            }
+                            self.stats.slice_waits += 1;
+                            sink.wake = true;
+                            return false;
+                        }
+                        sink.slice_applied = true;
+                        self.stats.slices += 1;
+                    }
                     if let Some((unit, object)) = self.missing_import(&batch) {
                         self.start_staging(unit, object, AfterStage::Apply, sink);
                         // Applied again once staged: keep it undecoded.
@@ -1429,6 +1456,11 @@ impl<E: NodeEngine> Leader<E> {
             }
             Waiter::Slice { snapshot } => {
                 self.slice_inflight = false;
+                if self.state.slice_more() {
+                    // It stopped at its budget: the next one goes out at
+                    // the end of this apply (`after_apply`).
+                    self.next_slice_check = sink.now;
+                }
                 // A refused closing slice closed nothing: the slice
                 // timer tries again while the snapshot is wanted.
                 if snapshot && E::reply_class(&reply) == ReplyClass::Ok {
@@ -1544,6 +1576,9 @@ impl<E: NodeEngine> Leader<E> {
         if self.follow.is_none() {
             self.pump(env, sink);
             self.evict_some();
+            if self.state.slice_more() && self.phase == Phase::Serving && !env.fenced {
+                self.slices(raw, env, sink);
+            }
         }
     }
 
@@ -2833,7 +2868,8 @@ impl<E: NodeEngine> Leader<E> {
         }
         let now = self.batcher.stamp(sink.wall_ms);
         let due = self.state.due_slice(now);
-        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now);
+        // A closing slice writes everything: the budgeted ones go first.
+        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now) && !self.state.slice_more();
         let cmd = match (due, snapshot) {
             (Some(_), true) => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
             (None, true) if self.state.segment_open() => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
@@ -3798,6 +3834,11 @@ fn cut_unwritten(group: GroupId, runs: &mut Vec<RunRef>, mut written: impl FnMut
     let Some(n) = unwritten else { return !runs.is_empty() };
     runs.truncate(n);
     !matches!(runs.as_slice(), [] | [RunRef { file: RunFile::Merged(_), .. }])
+}
+
+/// True if a batch holds a `Slice`.
+fn has_slice<C: LogCmd>(cmds: &[C]) -> bool {
+    cmds.iter().any(|c| matches!(c.core(), Some(CoreCmdRef::Slice(_))))
 }
 
 /// The log command an import step proposes (`Import` or `ImportDelta`).

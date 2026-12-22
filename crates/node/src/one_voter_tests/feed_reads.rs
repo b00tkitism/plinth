@@ -1165,3 +1165,135 @@ fn an_open_stretch_without_feed_records_is_read_once() {
     eprintln!("open stretch, after more writes: {reads3} reads, {more} bytes");
     assert!(reads3 >= 1 && more < bytes, "only what was written since: {reads3} reads, {more} bytes");
 }
+
+/// A lone voter whose slices take one state each (`slice_step_bytes` of
+/// one byte) and whose timer alone would allow one slice an hour: the
+/// first slice is due once anything waits (`slice_bytes`), the next ones
+/// only because the last stopped at its budget.
+fn step_tune(cfg: EngineConfig) -> EngineConfig {
+    let tune = Tune { slice_ms: 3_600_000, slice_bytes: 1, slice_step_bytes: 1, snapshot_interval_ms: 3_600_000, ..Tune::default() };
+    EngineConfig { voters: Voters::ONE, tune, ..cfg }
+}
+
+/// `step_tune` on one engine whose group 1 serves `k`.
+fn step_by_state(k: Key) -> Lone {
+    let mut c = Lone::new(1, step_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c
+}
+
+/// Slices applied and slices that waited for the next wake, summed over
+/// the node's groups since the last call.
+fn slice_counts(node: &mut crate::Node<Kv>) -> (u64, u64) {
+    let mut sum = (0, 0);
+    for line in node.take_stats() {
+        let Some(at) = line.find(" slices ") else { continue };
+        let nums: Vec<u64> = line[at..].split(|ch: char| !ch.is_ascii_digit()).filter(|t| !t.is_empty()).take(2).map(|t| t.parse().expect("a count")).collect();
+        sum.0 += nums[0];
+        sum.1 += nums[1];
+    }
+    sum
+}
+
+#[test]
+fn a_slice_cut_at_its_budget_is_followed_at_once_until_nothing_waits() {
+    let k = key(42);
+    let mut c = step_by_state(k);
+    let changes = burst(&mut c, k, 1);
+    c.run_until(1_000, |_, _| false);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    // At one slice per check (`SLICE_CHECK_MS`) about ten states would be
+    // out of RAM by now: every one is only if each cut slice was followed
+    // at once.
+    assert_eq!(r.states[&k].changes, changes, "every change left RAM: {}", c.w.describe());
+    let (slices, _) = slice_counts(&mut c.w.nodes[0]);
+    assert!(slices >= changes, "one state per slice: {slices} slices for {changes} changes");
+}
+
+/// All the bytes waiting on a connection become one read, as from a socket.
+fn merge_reads(w: &mut World) {
+    let mut queue: Vec<(usize, Input)> = Vec::new();
+    let mut first: BTreeMap<(usize, ConnId), usize> = BTreeMap::new();
+    for (i, input) in std::mem::take(&mut w.queue) {
+        if let Input::Received { conn, data } = &input {
+            let at = *first.entry((i, *conn)).or_insert(queue.len());
+            if let Some((_, Input::Received { data: earlier, .. })) = queue.get_mut(at) {
+                earlier.extend_from_slice(data);
+                continue;
+            }
+        }
+        queue.push((i, input));
+    }
+    w.queue = queue.into();
+}
+
+/// One node leads two groups that slice at the same time; one read brings
+/// the acknowledgements of both groups' slices: the second is applied at
+/// the next wake.
+#[test]
+fn a_second_slice_in_one_input_waits_for_the_next_wake() {
+    let mut c = Lone::new(3, |cfg| EngineConfig { voters: Voters::THREE, ..step_tune(cfg) });
+    let (a, b) = (key(1), key(2));
+    assert!(a.vshard() != b.vshard());
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    for (g, k) in [(G1, a), (G2, b)] {
+        members(&mut c, g, &[1, 2, 3]);
+        create_three(&mut c, g, 0);
+        assert_eq!(c.step(0, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    }
+    let _ = slice_counts(&mut c.w.nodes[0]);
+    let client = c.w.connect_test(0, Listener::Client);
+    for n in 1..=20 {
+        let items = vec![(2 * n, send(a, n)), (2 * n + 1, send(b, n))];
+        c.w.send_test(client, &to_bytes(&ClientFrame::RequestBatch { items }));
+        let mut answered = 0;
+        assert!(c.run_until(5_000, |w, _| {
+            answered += client_replies(w, client).len();
+            answered == 2
+        }), "round {n}: {}", c.w.describe());
+        // Paused until both groups' slice timers are due: both slice at once.
+        c.w.frozen = Some(0);
+        c.run_until(150, |_, _| false);
+        c.w.thaw();
+        c.run_until(10, |w, _| {
+            merge_reads(w);
+            false
+        });
+    }
+    let (slices, waited) = slice_counts(&mut c.w.nodes[0]);
+    assert!(waited > 0, "of {slices} slices");
+    for (g, k) in [(G1, a), (G2, b)] {
+        let mut r = Reader::default();
+        follow(&mut c, 0, FeedPos::start(g), &mut r);
+        assert_eq!(r.states[&k].changes, 20, "every change of {g:?} left RAM: {}", c.w.describe());
+    }
+}
+
+/// A restarted engine replays its log in chunks, whole: were its slices to
+/// wait for a wake each, it would fetch the rest of the chunk again for
+/// every one of them.
+#[test]
+fn a_replay_does_not_stop_at_each_slice() {
+    let k = key(42);
+    let mut c = step_by_state(k);
+    let changes = burst(&mut c, k, 1);
+    c.run_until(1_000, |_, _| false);
+    let (sliced, _) = slice_counts(&mut c.w.nodes[0]);
+    c.restart(0, step_tune(config(1)));
+    c.wait_serving(0, G1, 30_000);
+    c.run_until(1_000, |_, _| false);
+    let (replayed, waited) = slice_counts(&mut c.w.nodes[0]);
+    assert!(replayed >= sliced && sliced > 100, "{replayed} slices replayed of {sliced}");
+    assert_eq!(waited, 0, "of {replayed} replayed slices");
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    assert_eq!(r.states[&k].changes, changes, "the replay wrote every change: {}", c.w.describe());
+}

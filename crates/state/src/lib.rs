@@ -322,6 +322,10 @@ pub struct Shell<E: ShellEngine> {
     /// Batch time of the last slice (when the next one is due; not encoded:
     /// after a restore a slice is due at once).
     pub(crate) slice_at: LogTime,
+    /// The last slice stopped at the group's `slice_step_bytes` with data
+    /// still waiting: the next one is due at once (not encoded: after a restore
+    /// the next slice is due at once anyway).
+    pub(crate) slice_more: bool,
     /// Counts moves (and rare by-media changes) that may change what any
     /// index lookup sees; lookups started before the latest one are asked
     /// again (`walk::gen_of`; slices and merges count per key). Not
@@ -383,6 +387,7 @@ impl<E: ShellEngine> State<E> {
             cursors: BTreeMap::new(),
             seg: None,
             slice_at: LogTime(0),
+            slice_more: false,
             data_gen: 0,
             opened_at: LogIndex(0),
             feed: feed::FeedBuf::new(true),
@@ -528,9 +533,16 @@ impl<E: ShellEngine> State<E> {
     // CONTRACT: replaces `due_warm_cut` and `warm_cut_at`.
     /// The `Slice` to propose at leader time `now`, if one is due (data in
     /// RAM and `tune.slice_ms` passed or `tune.slice_bytes` waiting, an
-    /// outbox over its RAM cap, or expired dedup entries).
+    /// outbox over its RAM cap, or expired dedup entries; at once after a
+    /// slice that stopped at the group's `slice_step_bytes`).
     pub fn due_slice(&self, now: LogTime) -> Option<E::Cmd> {
         self.due_slice_impl(now)
+    }
+
+    /// True if the last slice stopped at the group's `slice_step_bytes` and
+    /// data still waits: the leader proposes the next slice at once.
+    pub fn slice_more(&self) -> bool {
+        self.sh.slice_more
     }
 
     /// The group's settings `apply` reads (set by `SetGroupTune`).
