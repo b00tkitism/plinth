@@ -319,12 +319,12 @@ pub struct Shell<E: ShellEngine> {
     /// The warm segment slices append to (`None` after a close). Never open
     /// at a snapshot, so never encoded.
     pub seg: Option<warm::OpenSeg>,
-    /// Batch time of the last slice (when the next one is due; not encoded:
-    /// after a restore a slice is due at once).
+    /// Batch time of the slice that began the last pass (when the next one
+    /// is due; not encoded: after a restore a slice is due at once).
     pub(crate) slice_at: LogTime,
-    /// The last slice stopped at the group's `slice_step_bytes` with data
-    /// still waiting: the next one is due at once (not encoded: after a restore
-    /// the next slice is due at once anyway).
+    /// The last slice stopped at the group's `slice_step_bytes`: its pass
+    /// goes on in the next one, due at once. Never set at a snapshot, so
+    /// never encoded.
     pub(crate) slice_more: bool,
     /// Counts moves (and rare by-media changes) that may change what any
     /// index lookup sees; lookups started before the latest one are asked
@@ -539,8 +539,8 @@ impl<E: ShellEngine> State<E> {
         self.due_slice_impl(now)
     }
 
-    /// True if the last slice stopped at the group's `slice_step_bytes` and
-    /// data still waits: the leader proposes the next slice at once.
+    /// True if the last slice stopped at the group's `slice_step_bytes`: the
+    /// leader proposes the next one, which goes on there, at once.
     pub fn slice_more(&self) -> bool {
         self.sh.slice_more
     }
@@ -931,12 +931,16 @@ impl<E: ShellEngine> State<E> {
     /// if `apply` touches them before `snapshot_next` has written them.
     /// Refused while a warm segment is open (`segment_open`): propose
     /// `Slice { close: true }` first, so the snapshot refers only to
-    /// closed segments. Starting one confirms the previous snapshot as
+    /// closed segments. Refused too while a slice pass is under way
+    /// (`slice_more`). Starting one confirms the previous snapshot as
     /// written: if any of its writes failed, call `snapshot_abort` first
     /// (an unfinished one is aborted here anyway).
     pub fn snapshot_begin(&mut self) -> Result<(), String> {
         if self.sh.seg.is_some() {
             return Err("a warm segment is open: close it with a slice first".into());
+        }
+        if self.sh.slice_more {
+            return Err("a slice pass is under way: finish it first".into());
         }
         self.snapshot_begin_impl();
         Ok(())

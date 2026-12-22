@@ -380,10 +380,11 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
 
     /// Each pending state: its record, then a feed entry attaching it,
     /// until the step is full (the rest waits for the next slice).
-    fn slice_units(&mut self, _sh: &mut Shell<Self>, _time: LogTime, seg: &mut SegmentWriter) {
+    /// Every state is written once, so what comes later joins the pass.
+    fn slice_units(&mut self, _sh: &mut Shell<Self>, _time: LogTime, seg: &mut SegmentWriter, _start: bool) -> bool {
         if !seg.feed_on() {
             self.fed.clear();
-            return;
+            return false;
         }
         let mut done = 0;
         for state in &self.fed {
@@ -396,6 +397,7 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
             done += 1;
         }
         self.fed.drain(..done);
+        !self.fed.is_empty()
     }
 
     fn slice_after(&mut self, _sh: &mut Shell<Self>, _time: LogTime) {}

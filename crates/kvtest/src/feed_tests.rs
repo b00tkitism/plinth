@@ -182,6 +182,32 @@ fn a_slice_stops_at_its_step_budget_and_the_next_is_due_at_once() {
 }
 
 #[test]
+fn a_pass_with_nothing_left_still_gets_the_slice_that_ends_it() {
+    let mut h = one_byte_steps();
+    some_work(&mut h);
+    h.slice(false);
+    assert!(h.s.slice_more());
+    // What waited is gone, as when its units moved away.
+    h.s.eng.fed.clear();
+    assert!(h.s.due_slice(LogTime(1_000 + h.index)).is_some(), "the pass must end, or no snapshot begins");
+    h.slice(false);
+    assert!(!h.s.slice_more());
+}
+
+#[test]
+fn no_snapshot_begins_inside_a_slice_pass() {
+    let mut h = one_byte_steps();
+    some_work(&mut h);
+    h.slice(false);
+    // The segment closed in the middle of the pass, as one at its size cap.
+    h.s.sh.seg = None;
+    let refused = h.s.snapshot_begin().unwrap_err();
+    assert!(refused.contains("slice pass"), "{refused}");
+    h.slice(true);
+    assert!(h.s.snapshot_begin().is_ok(), "the closing slice ended the pass");
+}
+
+#[test]
 fn a_closing_slice_writes_everything_past_the_step_budget() {
     let mut h = one_byte_steps();
     some_work(&mut h);

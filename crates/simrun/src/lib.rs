@@ -64,6 +64,9 @@ pub struct Args {
     /// floor).
     #[arg(long)]
     pub memory_mib: Option<u64>,
+    /// Most bytes one slice writes (small ones make every pass take many).
+    #[arg(long)]
+    pub slice_step_bytes: Option<u32>,
     /// Run without vshard moves and home moves.
     #[arg(long)]
     pub no_moves: bool,
@@ -263,7 +266,11 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         relay: args.relay,
         door_faults: args.door_faults,
         discovery_outages: args.discovery_outages,
-        tune: Tune { learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap), ..base.tune.clone() },
+        tune: Tune {
+            learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap),
+            slice_step_bytes: args.slice_step_bytes.unwrap_or(base.tune.slice_step_bytes),
+            ..base.tune.clone()
+        },
         // With faults, the helper refuses some uploads as with a full queue.
         upload_refusals: if args.no_faults { 0.0 } else { args.upload_refusals.unwrap_or(UPLOAD_REFUSALS) },
         followers: match args.followers {
@@ -470,6 +477,8 @@ mod tests {
         let cfg = config(&args, 1);
         assert!(cfg.door_faults && cfg.discovery_outages);
         assert_eq!(cfg.tune, Tune { learned_cap: 3, ..SimConfig::default().tune });
+        let args = Args::try_parse_from(["plinth-sim", "--slice-step-bytes", "64"]).expect("parses");
+        assert_eq!(config(&args, 1).tune, Tune { slice_step_bytes: 64, ..SimConfig::default().tune });
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
         assert!(config(&args, 1).feed);
         assert!(!config(&args, 1).relay);

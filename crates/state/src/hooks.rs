@@ -76,10 +76,12 @@ pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
     /// Whether engine work a slice does on a timer is due at `now`.
     fn slice_timers_due(&self, sh: &Shell<Self>, now: LogTime) -> bool;
     /// Write active units' waiting data into `seg`, in key order. Stop
-    /// before the next unit once `seg.full()`: the units left waiting go in
-    /// the next slice, which the leader proposes at once (each unit's data
-    /// is written whole).
-    fn slice_units(&mut self, sh: &mut Shell<Self>, time: LogTime, seg: &mut SegmentWriter);
+    /// before the next unit once `seg.full()` (each unit's data is written
+    /// whole) and return true: the next slice, proposed at once, goes on
+    /// there. The slices up to the one that returns false are one pass.
+    /// `start` begins a pass, over all that waits now; a pass must end, so
+    /// it takes each unit once, however often the unit changes meanwhile.
+    fn slice_units(&mut self, sh: &mut Shell<Self>, time: LogTime, seg: &mut SegmentWriter, start: bool) -> bool;
     /// The slice's timed work, after the shell spilled the outbox.
     fn slice_after(&mut self, sh: &mut Shell<Self>, time: LogTime);
 

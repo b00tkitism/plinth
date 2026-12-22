@@ -571,7 +571,10 @@ unit with something waiting, in key order, to the group's open warm segment
 outbox spill below). A slice stops adding units once it wrote
 `slice_step_bytes` (256 KiB, a group setting) and leaves the rest for the next
 one, which the leader proposes as soon as it applied, so no apply holds the loop
-for long; a closing slice writes everything. When several groups' slices
+for long. These slices are one pass: its units are taken when it starts, so a
+unit written meanwhile waits for the next pass instead of getting a short run
+in every slice (more runs are more merges). A closing slice writes everything
+and ends the pass; no snapshot begins inside one. When several groups' slices
 commit in one input, a node applies the first and leaves the others for the next
 wake; a member that is behind applies the log in chunks, without these waits.
 Applying a slice is deterministic, so a new leader that replays the log writes the

@@ -493,7 +493,9 @@ impl<E: ShellEngine> State<E> {
         let interval = now >= self.sh.slice_at.plus_ms(self.sh.tune.slice_ms);
         let (pending, bytes) = self.eng.slice_pending(&self.sh);
         let big = bytes as u64 >= self.sh.tune.slice_bytes;
-        let due = (pending && (interval || big || self.sh.slice_more)) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
+        // A pass under way always gets its next slice, which may find
+        // nothing left (the units moved away) and end it.
+        let due = self.sh.slice_more || (pending && (interval || big)) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
         due.then(|| CoreCmd::Slice(Slice { close: false }).into())
     }
 
@@ -523,8 +525,9 @@ impl<E: ShellEngine> State<E> {
     /// then outbox entries over their cap; then expired dedup entries are
     /// pruned. A slice that is not closing stops adding keys at the group's
     /// `slice_step_bytes` (`SegmentWriter::full`) and leaves the rest
-    /// to the next one (`slice_more`). Closes the segment if `close` or if
-    /// it grew past `SEGMENT_CLOSE_BYTES`.
+    /// to the next one (`slice_more`); together they are one pass, which
+    /// writes each key once. Closes the segment if `close` or if it grew
+    /// past `SEGMENT_CLOSE_BYTES`.
     ///
     /// Returns false, changing nothing, if it would need to open a second
     /// segment in this batch (`slice_blocked`): segments are named by batch
@@ -560,7 +563,8 @@ impl<E: ShellEngine> State<E> {
         if !close {
             seg.set_budget(self.sh.group_tune.slice_step_bytes as usize);
         }
-        self.eng.slice_units(&mut self.sh, ctx.time, &mut seg);
+        let start = close || !self.sh.slice_more;
+        self.sh.slice_more = self.eng.slice_units(&mut self.sh, ctx.time, &mut seg, start);
         self.spill_outbox(&mut seg);
         self.eng.slice_after(&mut self.sh, ctx.time);
         let close = close || seg.len_after_feed() >= SEGMENT_CLOSE_BYTES;
@@ -576,8 +580,9 @@ impl<E: ShellEngine> State<E> {
         self.sh.step_bytes = seg.step_len();
         // Index walks of the keys sliced start over: `add_run` bumped their
         // `walk_gen`; other keys' walks go on.
-        self.sh.slice_at = ctx.time;
-        self.sh.slice_more = seg.full() && self.eng.slice_pending(&self.sh).0;
+        if start {
+            self.sh.slice_at = ctx.time;
+        }
         if !seg.has_records() {
             // Nothing written: only a close of an open segment is reported
             // (its trailer).
