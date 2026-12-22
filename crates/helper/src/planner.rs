@@ -2,10 +2,11 @@
 //! voters for new groups (B2), the hottest vshard moved out of a group that
 //! stays hot (B3), a group of its own for a very hot vshard (B5), and
 //! groups kept under `max_group_state_mib` of state (a crashed
-//! leader's group loads in about a second). New groups' voters
-//! keep each engine within `PARTNERS_MAX` partner engines (fewer sends
-//! per write) and spread over those pairs, so a crashed engine's groups
-//! get new leaders on several survivors, which load them in parallel.
+//! leader's group loads in about a second). New groups' voters go to
+//! the emptiest engines and, among those, keep each engine within
+//! `PARTNERS_MAX` partner engines where they can (fewer sends per write),
+//! spread over those pairs, so a crashed engine's groups get new leaders
+//! on several survivors, which load them in parallel.
 //!
 //! The decisions are pure functions of a [`Snapshot`] ([`Planner::round`],
 //! [`place_voters`], [`servers_of`], [`snapshot`]). [`Driver`] reads the
@@ -182,21 +183,28 @@ fn add_pairs(pairs: &mut BTreeMap<(NodeId, NodeId), usize>, voters: &[NodeId]) {
     }
 }
 
-/// Most engines one engine shares groups with (as voters). Every loop
-/// turn sends once per engine it has traffic for, so the fewer partners,
-/// the fewer sends per write; a dead engine's groups still get new leaders
-/// on up to this many survivors.
+/// Engines one engine should share groups with (as voters) at most;
+/// placement goes past it only to keep slots even. Every loop turn sends
+/// once per engine it has traffic for, so the fewer partners, the fewer
+/// sends per write; a dead engine's groups still get new leaders on
+/// several survivors.
 pub const PARTNERS_MAX: usize = 4;
+
+/// Slots past the emptiest engine's that the partner bound may cost.
+/// Voters never move by themselves, so a slot too many stays.
+const SLOTS_APART: usize = 1;
 
 /// `n` voters for a new group: the engines with the fewest voter slots
 /// (then the emptiest servers), each on a different server while servers
-/// last, keeping every engine within `PARTNERS_MAX` partners: a candidate
-/// must already share a group with each voter chosen, or both must have
-/// room for a new partner. Among those, each next voter is the one sharing
-/// the fewest groups with the voters already chosen, so groups spread over
-/// the allowed pairs. Only when no engine fits the bound is it relaxed
-/// (a full cluster grows by new engines, which have no partners yet).
-/// `None` with fewer than `n` engines.
+/// last. Among engines within `SLOTS_APART` of the emptiest one left, those
+/// that keep every engine within `PARTNERS_MAX` partners come first: a
+/// candidate that already shares a group with each voter chosen, or where
+/// both have room for a new partner. Among those, each next voter is the
+/// one sharing the fewest groups with the voters already chosen, so groups
+/// spread over the allowed pairs. Slot balance beats the bound: a full DC
+/// grows by a server whose engines have no partners yet, and its groups
+/// must not all land on the same few old engines. `None` with fewer than
+/// `n` engines.
 pub fn place_voters(
     servers: &BTreeMap<NodeId, String>,
     slots: &BTreeMap<NodeId, usize>,
@@ -222,10 +230,11 @@ pub fn place_voters(
     let count = |partners: &BTreeMap<NodeId, BTreeSet<NodeId>>, e: &NodeId| partners.get(e).map_or(0, BTreeSet::len);
     let mut chosen: Vec<NodeId> = Vec::with_capacity(n);
     let mut used: BTreeSet<&str> = BTreeSet::new();
-    // On a new server while servers last (within the partner bound,
-    // else past it), then any engine left the same way.
-    for (new_server_only, bounded) in [(true, true), (true, false), (false, true), (false, false)] {
+    // On a new server while servers last, then any engine left.
+    for new_server_only in [true, false] {
         while chosen.len() < n {
+            let open = |e: &NodeId, s: &str| !chosen.contains(e) && (!new_server_only || !used.contains(s));
+            let Some(least) = servers.iter().filter(|(e, s)| open(e, s)).map(|(e, _)| slot(e)).min() else { break };
             let fits = |e: &NodeId| {
                 chosen.iter().all(|c| {
                     partners.get(e).is_some_and(|p| p.contains(c)) || (count(&partners, e) < PARTNERS_MAX && count(&partners, c) < PARTNERS_MAX)
@@ -233,8 +242,8 @@ pub fn place_voters(
             };
             let next = servers
                 .iter()
-                .filter(|(e, s)| !chosen.contains(e) && (!new_server_only || !used.contains(s.as_str())) && (!bounded || fits(e)))
-                .min_by_key(|(e, s)| (slot(e), shared(**e, &chosen), per_server.get(s.as_str()).copied().unwrap_or(0), **e));
+                .filter(|(e, s)| open(e, s) && slot(e) <= least + SLOTS_APART)
+                .min_by_key(|(e, s)| (!fits(e), slot(e), shared(**e, &chosen), per_server.get(s.as_str()).copied().unwrap_or(0), **e));
             let Some((e, s)) = next else { break };
             for c in &chosen {
                 partners.entry(*e).or_default().insert(*c);
@@ -1184,6 +1193,81 @@ mod tests {
         let two: BTreeMap<NodeId, String> = (1..=4).map(|e| (NodeId(e), format!("h{}", e % 2))).collect();
         let v = place_voters(&two, &BTreeMap::new(), &BTreeMap::new(), 3).unwrap();
         assert_eq!(v.iter().collect::<BTreeSet<_>>().len(), 3);
+    }
+
+    /// Make `count` groups by the rule.
+    fn fill(s: &BTreeMap<NodeId, String>, slots: &mut BTreeMap<NodeId, usize>, pairs: &mut BTreeMap<(NodeId, NodeId), usize>, count: usize) {
+        for _ in 0..count {
+            let v = place_voters(s, slots, pairs, 3).unwrap();
+            assert_eq!(v.iter().map(|e| &s[e]).collect::<BTreeSet<_>>().len(), 3, "3 voters on 3 servers: {v:?}");
+            add_pairs(pairs, &v);
+            for e in v {
+                *slots.entry(e).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Fewest and most slots of engines `of`.
+    fn slot_range(slots: &BTreeMap<NodeId, usize>, of: std::ops::RangeInclusive<u64>) -> (usize, usize) {
+        let held: Vec<usize> = of.map(|e| slots.get(&NodeId(e)).copied().unwrap_or(0)).collect();
+        (held.iter().copied().min().unwrap(), held.iter().copied().max().unwrap())
+    }
+
+    /// Voters never move by themselves, so the partner bound must not cost
+    /// slot balance: with it always first, 5 servers x 4 engines ended at 11
+    /// to 16 slots and 10 x 8 at 11 to 17, in new DCs whose groups were all
+    /// made at once.
+    #[test]
+    fn voters_are_even_in_a_dc_of_any_shape() {
+        for (hosts, per, each) in [(5, 4, 12), (10, 8, 3), (10, 8, 12), (100, 1, 12)] {
+            let n = hosts * per;
+            let s = servers(n, hosts);
+            let (mut slots, mut pairs) = (BTreeMap::new(), BTreeMap::new());
+            fill(&s, &mut slots, &mut pairs, n as usize * each / 3);
+            let (least, most) = slot_range(&slots, 1..=n);
+            assert!(most - least <= 2, "{hosts} servers x {per}: {least} to {most} slots");
+            let partners = |e: &NodeId| pairs.keys().filter(|(a, b)| a == e || b == e).count();
+            let (max, sum) = s.keys().map(partners).fold((0, 0), |(m, t), p| (m.max(p), t + p));
+            assert!(max <= 2 * PARTNERS_MAX && sum <= s.len() * (PARTNERS_MAX + 1), "{hosts} servers x {per}: up to {max} partners, {sum} in all");
+        }
+    }
+
+    /// A server joins a full DC and new groups are made for it (how a DC
+    /// grows). Each takes two voters from the old engines, spread evenly:
+    /// with the bound always first they all went to the same two old engines
+    /// per new one, which ended with twice the slots of the others.
+    #[test]
+    fn the_groups_of_an_added_server_load_the_old_engines_evenly() {
+        let mut s = servers(80, 10);
+        let (mut slots, mut pairs) = (BTreeMap::new(), BTreeMap::new());
+        fill(&s, &mut slots, &mut pairs, 320);
+        s.extend((81..=88).map(|e| (NodeId(e), "127.0.0.99".to_string())));
+        fill(&s, &mut slots, &mut pairs, 96);
+        assert_eq!(slot_range(&slots, 81..=88), (12, 12), "the new engines are filled first");
+        let (least, most) = slot_range(&slots, 1..=80);
+        assert!(most - least <= 2, "old engines hold {least} to {most} slots");
+    }
+
+    /// The bound counts partners on both sides, the group's own pairs
+    /// included, and never puts two voters of a group on one server.
+    #[test]
+    fn the_partner_bound_counts_both_sides_and_yields_to_distinct_servers() {
+        let own = servers(7, 7);
+        let slots: BTreeMap<NodeId, usize> = (1..=7).map(|e| (NodeId(e), 4)).collect();
+        let pairs = |of: &[(u64, u64)]| of.iter().map(|(a, b)| ((NodeId(*a), NodeId(*b)), 1)).collect::<BTreeMap<_, _>>();
+        let place = |slots: &BTreeMap<NodeId, usize>, p: &[(u64, u64)]| place_voters(&own, slots, &pairs(p), 3).unwrap().iter().map(|e| e.0).collect::<Vec<_>>();
+        // Engine 1 has 4 partners: 6 and 7 have room, 1 has not.
+        assert_eq!(place(&slots, &[(1, 2), (1, 3), (1, 4), (1, 5)]), vec![1, 2, 3]);
+        // Engine 2 has 4 partners: 1 has room, 2 has not.
+        assert_eq!(place(&slots, &[(2, 3), (2, 4), (2, 5), (2, 6)]), vec![1, 3, 4]);
+        // Engine 1 has room for one partner more, and the second voter is it.
+        assert_eq!(place(&slots, &[(1, 2), (1, 3), (1, 4)]), vec![1, 5, 2]);
+        // 1 and 2 share a server; every engine elsewhere has 4 partners.
+        let shared: BTreeMap<NodeId, String> = (1..=7).map(|e| (NodeId(e), format!("h{}", e.max(2)))).collect();
+        let mut fresh = slots.clone();
+        fresh.extend([(NodeId(1), 0), (NodeId(2), 0)]);
+        let full = pairs(&[(3, 4), (3, 5), (3, 6), (3, 7), (4, 5), (4, 6), (4, 7), (5, 6), (5, 7), (6, 7)]);
+        assert_eq!(place_voters(&shared, &fresh, &full, 3), Some(vec![NodeId(1), NodeId(3), NodeId(4)]), "past the bound, not onto server h2 twice");
     }
 
     /// New groups keep each engine within `PARTNERS_MAX` partners and
