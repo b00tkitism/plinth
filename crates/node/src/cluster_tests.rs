@@ -401,6 +401,22 @@ fn a_cut_off_leader_serves_from_its_lease_only_before_a_new_leader_is_elected() 
     assert!(w.now > last_ok, "a new leader at {:?}, a lease read at {:?}", w.now, last_ok);
 }
 
+/// With `read_lease` off a leader answers a read only after a round: one cut
+/// off right after such a round answers none, not even at once (with the
+/// lease it does, see above), so a clock that stood still cannot matter.
+#[test]
+fn a_leader_with_leases_off_answers_no_read_without_a_round() {
+    let (mut w, helpers, l) = serving_cluster_with(Tune { read_lease: false, ..Tune::default() });
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    assert_eq!(history_len(&ask(&mut w, client, 2, history(key))), 1, "a round answers it");
+    w.cut = Some(l);
+    let reply = ask(&mut w, client, 3, history(key));
+    assert!(matches!(reply, KvReply::Err(_)), "answered without a round: {:?}", reply);
+}
+
 /// A leader paused past its lease (its clock went on; raft ticks did
 /// not run) answers nothing from the lease when it runs again, even before
 /// it hears of the new leader. A lease counted in raft ticks would still

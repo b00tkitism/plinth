@@ -155,6 +155,14 @@ changes, nodes, groups and more).
   see these ports: a firewall that accepts only established connections drops
   the replies and cuts the engines off from each other. Accept the ports by
   number, by source and destination port, before you add these rules.
+- Virtual machines that may be paused or live-migrated: set
+  `read_lease = false` in the engine's `[tune]`. A leader answers reads from a
+  lease timed by the machine's clock; if that clock stands still while the
+  others run on, the leader may return old values for up to half an election
+  timeout after it wakes. With leases off every read waits for a round to the
+  followers. Do not run 1-voter engines with `restore_after_ms` set on such
+  machines: their self-fence trusts the same clock. Physical hosts,
+  containers and stopped processes are fine.
 
 ## Usage
 
