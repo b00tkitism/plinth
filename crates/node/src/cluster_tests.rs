@@ -1776,6 +1776,45 @@ fn a_front_door_removed_from_the_group_forwards_to_a_member() {
     assert_eq!(sink.peer.first().map(|(to, _)| *to), Some(id(stays)), "not to node {}, which left the group", old + 1);
 }
 
+/// Periodic sync: a member that applied its own removal campaigns once a
+/// voter whose log is behind asks for its vote, for it may hold entries the
+/// voters lost. It does not for one whose log is as long.
+#[test]
+fn a_removed_member_ahead_of_a_candidate_campaigns() {
+    let w = World::with_config(3, |c| EngineConfig { sync_on_commit: false, ..c });
+    let (mut w, helpers) = created_cluster_on(w);
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("leader");
+    let (gone, stays) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
+    w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(stays)], learners: vec![] }));
+    assert!(w.run_until(10_000, |w| w.nodes[gone].group_members(GROUP).len() == 2), "it applied its removal: {}", w.describe());
+    // Its promise to the leader, which drops every vote request, runs out.
+    w.run_until(3_000, |_| false);
+
+    let from = w.nodes[stays].groups.get(&GROUP).and_then(|g| g.raft()).expect("raft runs").id;
+    // The member's state after it was asked by a candidate `behind` entries behind it.
+    let mut asked = |behind: u64| {
+        let g = w.nodes[gone].groups.get_mut(&GROUP).expect("still here");
+        let raft = g.raft().expect("raft runs");
+        assert!(!raft.promotable() && raft.state == raft::StateRole::Follower, "a removed member never campaigns by itself");
+        let log = &raft.raft_log;
+        let vote = RaftMessage {
+            msg_type: MessageType::MsgRequestPreVote.into(),
+            from,
+            to: raft.id,
+            term: raft.term + 1,
+            index: log.last_index() - behind,
+            log_term: log.last_term(),
+            ..RaftMessage::default()
+        };
+        g.on_raft_message(vote, &mut crate::sink::Sink::new(w.now, 0, 1 << 40));
+        g.raft().expect("raft runs").state
+    };
+    assert_eq!(asked(0), raft::StateRole::Follower);
+    assert_eq!(asked(1), raft::StateRole::PreCandidate);
+}
+
 /// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.
 pub(crate) fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
     let mut w = World::new(3);
