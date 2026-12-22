@@ -563,8 +563,9 @@ one, which the leader proposes as soon as it applied, so no apply holds the loop
 for long; a closing slice writes everything. When several groups' slices
 commit in one input, a node applies the first and leaves the others for the next
 wake; a member that is behind applies the log in chunks, without these waits.
-Applying a slice is deterministic, so a new leader that replays the log writes the same bytes at the same offsets and overwrites a
-partial segment of an earlier leader rather than trusting it.
+Applying a slice is deterministic, so a new leader that replays the log writes the
+same bytes at the same offsets and overwrites a partial segment of an earlier
+leader rather than trusting it.
 
 A segment closes after a `Slice` with `close` set (before each snapshot), at a
 move's `Freeze`, or past 256 MiB, by appending a trailer with its length,
