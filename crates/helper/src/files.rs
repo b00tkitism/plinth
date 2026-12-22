@@ -61,7 +61,8 @@ pub fn parse_object_key(prefix: &str, key: &str) -> Option<LogIndex> {
     rest.parse().ok().map(LogIndex)
 }
 
-/// S3 key of a move export: `move/<unit>/<epoch>`.
+/// S3 key of a move export without its contents (`Core::upload_key`):
+/// `move/<unit>/<epoch>`.
 pub fn export_key(unit: MoveUnit, epoch: u64) -> String {
     format!("{}{epoch}", export_prefix(unit))
 }

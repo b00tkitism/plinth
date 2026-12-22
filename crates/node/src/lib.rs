@@ -60,9 +60,13 @@ mod cluster_tests;
 #[cfg(test)]
 mod follower_tests;
 #[cfg(test)]
+mod lease_tests;
+#[cfg(test)]
 mod replica_tests;
 #[cfg(test)]
 mod lost_tail_tests;
+#[cfg(test)]
+mod member_start_tests;
 #[cfg(test)]
 mod one_voter_tests;
 #[cfg(test)]
@@ -297,8 +301,8 @@ fn config_error(config: &EngineConfig) -> Option<String> {
 
 impl<E: NodeEngine> Node<E> {
     /// A node with this configuration. `seed` feeds every random choice
-    /// (raft election timeouts); the runtime passes OS randomness, the
-    /// simulator a test seed.
+    /// (raft election timeouts, the first id); the runtime passes OS
+    /// randomness, the simulator a test seed.
     pub fn new(config: EngineConfig, seed: u64) -> Self {
         let start_error = config_error(&config);
         let me = config.node;
@@ -315,7 +319,9 @@ impl<E: NodeEngine> Node<E> {
             log: logging::node_logger(),
             exit: false,
             start_error,
-            seq: 0,
+            // Not 0: other processes may still answer what the process
+            // before asked under its ids (`PeerMsg::ReadAnswer`, a fetch).
+            seq: seed >> 1,
             conns: Conns::new(),
             // Up to `DOORS_KEPT` doors per DC held, each with its link.
             peers: Peers::new(me, peer_addr, caps.dcs.saturating_mul(learned::DOORS_KEPT), caps.link_queue_bytes, learned_idle_ms),
@@ -517,6 +523,11 @@ impl<E: NodeEngine> Node<E> {
     /// For simulation checkers: feed asks held (in flight or parked).
     pub fn debug_feed_asks(&self) -> usize {
         self.feeds.len()
+    }
+
+    /// For simulations: groups this node leads whose batch is open.
+    pub fn debug_open_batches(&self) -> usize {
+        self.groups.values().filter(|g| g.debug_open_batch()).count()
     }
 
     /// For simulation checkers: every running group's Raft view.
@@ -1534,11 +1545,13 @@ impl<E: NodeEngine> Node<E> {
             return;
         }
         // A member here that does not lead knows the leader from its own
-        // Raft: that is the next hop. The routing target may be this node
-        // itself (a resend timeout moves it past the leader, round to the
-        // first member), and nothing it forwards would move it.
+        // Raft: that is the next hop. (One that was removed hears nothing
+        // more of the group: the leader it knows is an old one.) The
+        // routing target may be this node itself (a resend timeout moves it
+        // past the leader, round to the first member), and nothing it
+        // forwards would move it.
         let usable = |to: &NodeId| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX;
-        let raft_leader = self.groups.get(&group).and_then(|g| g.leads().err().flatten()).filter(usable);
+        let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(usable);
         let next = raft_leader.or_else(|| self.routing.target(group).filter(usable));
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
@@ -1761,13 +1774,12 @@ impl<E: NodeEngine> Node<E> {
                 groups.insert(id, g);
             }
             Admin::JoinGroup { group } => {
-                if self.groups.contains_key(group) {
-                    sink.admin_done(admin.clone(), Ok(()));
+                let (id, conf) = (*group, ConfState::default());
+                if self.start_again(id, &conf, None, &admin, sink) {
                     return;
                 }
-                let id = *group;
                 let (env, groups) = self.env();
-                let g = Group::join(id, admin, &env, seed, log, sink);
+                let g = Group::create(id, conf, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
             Admin::RestoreGroup { group, index, .. } => {
@@ -1850,25 +1862,24 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    /// A create or restore of group `id`, which is here already: done, or
-    /// run again on a 1-voter member whose first write never landed
-    /// (`Group::awaits_start`). False if the group is not here.
+    /// A create, join or restore of group `id`, which is here already: done,
+    /// or run again on a member whose first write never landed
+    /// (`Group::awaits_start`). Refused while it still starts: until its
+    /// first write is there, a crash leaves no trace of it. False if the
+    /// group is not here.
     fn start_again(&mut self, id: GroupId, conf: &ConfState, index: Option<LogIndex>, admin: &Admin, sink: &mut Sink<E>) -> bool {
-        match self.groups.get(&id).map(Group::awaits_start) {
-            None => false,
-            Some(false) => {
-                sink.admin_done(admin.clone(), Ok(()));
-                true
+        let Some(group) = self.groups.get(&id) else { return false };
+        if group.awaits_start() {
+            self.dirty.insert(id);
+            let (mut env, groups) = self.env();
+            if let Some(g) = groups.get_mut(&id) {
+                g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
             }
-            Some(true) => {
-                self.dirty.insert(id);
-                let (mut env, groups) = self.env();
-                if let Some(g) = groups.get_mut(&id) {
-                    g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
-                }
-                true
-            }
+        } else {
+            let running = group.is_running();
+            sink.admin_done(admin.clone(), if running { Ok(()) } else { Err(format!("group {} still starts here", id.0)) });
         }
+        true
     }
 
     /// `Admin::DropGroup`: stop the member at once, then create the
@@ -2280,6 +2291,9 @@ impl<E: NodeEngine> Machine for Node<E> {
         if !wake {
             self.stats.inputs += 1;
         }
+        // Before the input: it may have waited in a socket through a pause
+        // of the process that outlasted the silence allowed.
+        self.fence_if_silent(&mut sink);
         self.dispatch(input, &mut sink);
         self.feed_load(&mut sink);
         if wake {
@@ -2988,7 +3002,7 @@ mod tests {
         n.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(5)] }, &mut s);
         s.peer.clear();
         n.peer_msg(far(DcId(7), 70), PeerMsg::Locate { asker: g77, vshards: vec![VShardId(4), VShardId(5)] }, &mut s);
-        let owner = Owner { vshard: VShardId(4), group: g8, epoch: MapEpoch(3) };
+        let owner = Owner { vshard: VShardId(4), group: g8, epoch: MapEpoch(2) };
         assert_eq!(s.peer, vec![(far(DcId(7), 70), PeerMsg::Located { asker: g77, dc: DcId(1), owners: vec![owner], restores: Vec::new() })], "vshard 5 has no owner");
         let stream = StreamKey { src_dc: DcId(7), src_group: g77, dst_dc: DcId(1), dst_group: g8 };
         let frame = || Box::new(PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() });
@@ -3075,7 +3089,7 @@ mod tests {
         s.peer.clear();
         let restored = vec![Restore { from: g1, to: g2 }];
         n.peer_msg(door, PeerMsg::Locate { asker: a7, vshards: vec![VShardId(4)] }, &mut s);
-        let owner = Owner { vshard: VShardId(4), group: g2, epoch: MapEpoch(3) };
+        let owner = Owner { vshard: VShardId(4), group: g2, epoch: MapEpoch(2) };
         assert_eq!(s.peer, vec![(door, PeerMsg::Located { asker: a7, dc: DcId(1), owners: vec![owner], restores: restored.clone() })]);
         s.peer.clear();
         let deliveries = |stream| PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };

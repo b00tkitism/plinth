@@ -280,7 +280,8 @@ impl IoSink {
         self.seq
     }
 
-    /// A process-unique id (tokens, read requests, fetches, read rounds).
+    /// An id no other call got, nor a call of the process before (tokens,
+    /// read requests, fetches, read rounds).
     pub fn next_id(&mut self) -> u64 {
         self.seq += 1;
         self.seq

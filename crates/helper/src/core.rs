@@ -297,7 +297,8 @@ pub enum Action {
 
 enum Pending {
     Done(oneshot::Sender<AdminReply>),
-    ThenExport((GroupId, MoveUnit), oneshot::Sender<AdminReply>),
+    /// An export step, and the step's name in its object's key.
+    ThenExport((GroupId, MoveUnit), String, oneshot::Sender<AdminReply>),
     /// The helper's own `Admin::IndexMerge` (a reindex); counts the ticks
     /// waited.
     Reindex(u32),
@@ -306,7 +307,7 @@ enum Pending {
 impl Pending {
     fn is_closed(&self) -> bool {
         match self {
-            Pending::Done(r) | Pending::ThenExport(_, r) => r.is_closed(),
+            Pending::Done(r) | Pending::ThenExport(_, _, r) => r.is_closed(),
             Pending::Reindex(waited) => *waited >= REINDEX_WAIT_TICKS,
         }
     }
@@ -314,7 +315,7 @@ impl Pending {
     fn fail(self, e: &str) {
         let _ = match self {
             Pending::Done(r) => r.send(AdminReply::Done(Err(e.to_string()))),
-            Pending::ThenExport(_, r) => r.send(AdminReply::Exported(Err(e.to_string()))),
+            Pending::ThenExport(_, _, r) => r.send(AdminReply::Exported(Err(e.to_string()))),
             Pending::Reindex(_) => Ok(()),
         };
     }
@@ -327,6 +328,8 @@ pub struct Core {
     queue_max: usize,
     engine_up: bool,
     pending: VecDeque<(Admin, Pending)>,
+    /// The name of each unit's last export step the engine finished. The
+    /// step's file replaced any earlier one's then, and its upload follows.
     export_keys: BTreeMap<(GroupId, MoveUnit), String>,
     exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
     export_waiters: Vec<((GroupId, MoveUnit), oneshot::Sender<AdminReply>)>,
@@ -555,14 +558,15 @@ impl Core {
             Uploaded::Snapshot { index } => object_key(group, Kind::Snap, *index),
             Uploaded::Warm { index } => object_key(group, Kind::Warm, *index),
             Uploaded::Side { index, time } => side_key(group, *index, *time),
-            // The mover names the key before asking for the export. An export
-            // nobody asked for (engine resend after a helper restart) gets a
-            // content-derived key, so it can never overwrite a named one.
-            Uploaded::Export { unit } => self
-                .export_keys
-                .get(&(group, *unit))
-                .cloned()
-                .unwrap_or_else(|| format!("{}x{len}-{crc}", export_prefix(*unit))),
+            // The mover names the step, and the engine's `AdminDone` binds
+            // the name: a file nobody asked for, or of an earlier step (the
+            // engine sends an unverified one again), is an `x`. The contents
+            // end the key: leaders asked in turn for one step never write
+            // each other's object.
+            Uploaded::Export { unit } => {
+                let step = self.export_keys.get(&(group, *unit)).cloned().unwrap_or_else(|| format!("{}x", export_prefix(*unit)));
+                format!("{step}-{len}-{crc}")
+            }
         }
     }
 
@@ -640,7 +644,9 @@ impl Core {
             UploadWhat::Engine(object) => {
                 let mut out = vec![Action::ToEngine(ToEngine::Verified { group: job.group, object: object.clone(), dc })];
                 match object {
-                    Uploaded::Export { unit } if home => {
+                    // The export of an earlier move that ends late answers
+                    // nobody: its unit has taken writes since.
+                    Uploaded::Export { unit } if home && self.export_keys.get(&(job.group, unit)).is_some_and(|step| is_of_step(&job.key, step)) => {
                         self.held_exports.insert((job.group, unit), ObjectRef { key: job.key, len, crc });
                         self.release_exports(job.group);
                     }
@@ -753,15 +759,16 @@ impl Core {
     }
 
     /// An export step (`Admin::Export` or `ExportLive`) of `admin`'s unit,
-    /// uploaded under `key`; answered with the verified object. A repeat
-    /// of a finished one under the same key gets the same object.
+    /// uploaded under `key` and its contents (`upload_key`); answered with
+    /// the verified object. A repeat of a finished one under the same key
+    /// gets the same object.
     fn export(&mut self, admin: Admin, key: String, reply: oneshot::Sender<AdminReply>) -> Vec<Action> {
         let (Admin::Export { group, unit } | Admin::ExportLive { group, unit, .. }) = &admin else {
             let _ = reply.send(AdminReply::Exported(Err("not an export step".into())));
             return vec![];
         };
         let (group, unit) = (*group, *unit);
-        if let Some(o) = self.exports.get(&(group, unit)).filter(|o| o.key == key) {
+        if let Some(o) = self.exports.get(&(group, unit)).filter(|o| is_of_step(&o.key, &key)) {
             let _ = reply.send(AdminReply::Exported(Ok(o.clone())));
             return vec![];
         }
@@ -769,10 +776,9 @@ impl Core {
             let _ = reply.send(AdminReply::Exported(Err(e)));
             return vec![];
         }
-        self.export_keys.insert((group, unit), key);
         self.exports.remove(&(group, unit));
         self.held_exports.remove(&(group, unit));
-        self.pending.push_back((admin.clone(), Pending::ThenExport((group, unit), reply)));
+        self.pending.push_back((admin.clone(), Pending::ThenExport((group, unit), key, reply)));
         vec![Action::ToEngine(ToEngine::Admin(admin))]
     }
 
@@ -821,15 +827,18 @@ impl Core {
                 }
                 let _ = r.send(AdminReply::Done(result.map_err(admin_error_text)));
             }
-            (Pending::ThenExport(_, r), Err(e)) => {
+            (Pending::ThenExport(_, _, r), Err(e)) => {
                 let _ = r.send(AdminReply::Exported(Err(admin_error_text(e))));
             }
-            (Pending::ThenExport(unit, r), Ok(())) => match self.exports.get(&unit) {
-                // The upload may finish before the engine's AdminDone arrives.
+            (Pending::ThenExport(unit, key, r), Ok(())) => match self.exports.get(&unit).filter(|o| is_of_step(&o.key, &key)) {
+                // A repeat of a step whose upload is done.
                 Some(o) => {
                     let _ = r.send(AdminReply::Exported(Ok(o.clone())));
                 }
-                None => self.export_waiters.push((unit, r)),
+                None => {
+                    self.export_keys.insert(unit, key);
+                    self.export_waiters.push((unit, r));
+                }
             },
         }
         vec![]
@@ -895,6 +904,12 @@ impl Core {
     pub fn uploads_in_flight(&self) -> usize {
         self.uploads_in_flight.iter().sum()
     }
+}
+
+/// Whether the export at `key` was made for the step named `step`
+/// (`Core::upload_key`).
+fn is_of_step(key: &str, step: &str) -> bool {
+    key.strip_prefix(step).is_some_and(|contents| contents.starts_with('-'))
 }
 
 #[cfg(test)]
@@ -1183,18 +1198,18 @@ mod tests {
             what: UploadWhat::Engine(Uploaded::Export { unit: V }),
             path: "move/v4.exp".into(),
             expect: Some((10, 11)),
-            key: key.into(),
+            key: format!("{key}-10-11"),
             store: 0,
         };
         c.handle(CoreEvent::UploadDone { job, result: Ok((10, 11)) })
     }
 
     #[test]
-    fn export_waits_for_admin_done_and_upload_in_either_order() {
-        // AdminDone first, upload second.
+    fn an_export_is_answered_once_it_is_stored() {
         let mut c = core();
         let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
         assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(Admin::Export { group: GroupId(1), unit: V }))]);
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
         let up = c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: GroupId(1),
             object: Uploaded::Export { unit: V },
@@ -1203,22 +1218,79 @@ mod tests {
             crc: 11,
         }));
         let Action::Upload(j) = &up[0] else { panic!() };
-        assert_eq!(j.key, "move/v4/3");
-        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
+        assert_eq!(j.key, "move/v4/3-10-11");
         assert!(rx.try_recv().is_err());
         export_upload_done(&mut c, "move/v4/3");
-        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3".into(), len: 10, crc: 11 }))));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3-10-11".into(), len: 10, crc: 11 }))));
         // Asking again for the same key answers from memory.
         let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
         assert!(a.is_empty());
         assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
 
-        // Upload first, AdminDone second.
+        // A repeat of the step while its object is uploading: that one
+        // answers both.
         let mut c = core();
+        let mut first = export_announced(&mut c, "move/v4/5");
         let (_, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/5".into() });
         export_upload_done(&mut c, "move/v4/5");
+        assert!(matches!(first.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
         c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
         assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+    }
+
+    #[test]
+    fn a_late_upload_of_an_earlier_move_does_not_answer_the_next_one() {
+        // The store was slow: the first move gave up while its export was
+        // uploading, and its key took writes again. The next move freezes
+        // the key again and asks under its own name; what the first upload
+        // left behind is without those writes.
+        let mut c = core();
+        let _gave_up = export_announced(&mut c, "move/v4/3");
+        let mut next = export_announced(&mut c, "move/v4/4");
+        export_upload_done(&mut c, "move/v4/3");
+        assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "the next move got the first one's export");
+        export_upload_done(&mut c, "move/v4/4");
+        assert_eq!(next.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/4-10-11".into(), len: 10, crc: 11 }))));
+    }
+
+    /// A key's home move was given up while its export was uploading, and the
+    /// key took writes again. The next move freezes it and asks under its own
+    /// name: it gets its own export, never the first one's, which lacks those
+    /// writes. The first one's upload ends late, or the engine sends the first
+    /// file again before the new one replaced it.
+    #[test]
+    fn a_move_never_gets_an_earlier_moves_export() {
+        const G: GroupId = GroupId(1);
+        const U: MoveUnit = MoveUnit::Key(plinth_core::Key::new(0, 5));
+        let ask = |c: &mut Core, key: &str| call(c, AdminRequest::Export { group: G, unit: U, key: key.into() }).1;
+        let written = |c: &mut Core| c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: G, unit: U }, result: Ok(()) }));
+        // The home store's job for a file of `len` bytes, if one starts.
+        let upload = |c: &mut Core, len: u64| {
+            let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: G, object: Uploaded::Export { unit: U }, path: "move/kind0-5.exp".into(), len, crc: 1 }));
+            a.into_iter().find_map(|a| if let Action::Upload(j) = a { (j.store == 0).then_some(j) } else { None })
+        };
+        let stored = |c: &mut Core, job: UploadJob| {
+            let result = Ok(job.expect.expect("the engine's length and CRC"));
+            c.handle(CoreEvent::UploadDone { job, result });
+        };
+        for sent_again in [false, true] {
+            let mut c = core();
+            drop(ask(&mut c, "move/u5/3"));
+            written(&mut c);
+            let first = upload(&mut c, 10).expect("a job");
+            let mut next = ask(&mut c, "move/u5/4");
+            if sent_again {
+                if let Some(job) = upload(&mut c, 10) {
+                    stored(&mut c, job);
+                }
+            }
+            written(&mut c);
+            stored(&mut c, first);
+            assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "sent again: {sent_again}");
+            let own = upload(&mut c, 20).expect("a job");
+            stored(&mut c, own);
+            assert_eq!(next.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/u5/4-20-1".into(), len: 20, crc: 1 }))));
+        }
     }
 
     /// Group 1's warm segment `i` announced: its two upload jobs (home first).
@@ -1234,11 +1306,11 @@ mod tests {
         (home.clone(), backup.clone())
     }
 
-    /// An export of `V` asked for, announced and done by the engine.
+    /// An export of `V` asked for, done and announced by the engine.
     fn export_announced(c: &mut Core, key: &str) -> oneshot::Receiver<AdminReply> {
         let (_, rx) = call(c, AdminRequest::Export { group: GroupId(1), unit: V, key: key.into() });
-        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), len: 10, crc: 11 }));
         c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: Admin::Export { group: GroupId(1), unit: V }, result: Ok(()) }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), len: 10, crc: 11 }));
         rx
     }
 
@@ -1257,7 +1329,7 @@ mod tests {
         c.handle(CoreEvent::UploadDone { job: backup7, result: Ok((1, 1)) });
         assert!(rx.try_recv().is_err());
         c.handle(CoreEvent::UploadDone { job: home7, result: Ok((1, 1)) });
-        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3".into(), len: 10, crc: 11 }))));
+        assert_eq!(rx.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3-10-11".into(), len: 10, crc: 11 }))));
         // Asking again answers from memory; segment 9 is still uploading.
         let (a, mut rx) = call(&mut c, AdminRequest::Export { group: GroupId(1), unit: V, key: "move/v4/3".into() });
         assert!(a.is_empty());
@@ -1375,7 +1447,7 @@ mod tests {
     fn unrequested_export_gets_a_content_key() {
         let c = core();
         let k = c.upload_key(GroupId(1), &Uploaded::Export { unit: V }, 10, 11);
-        assert_eq!(k, "move/v4/x10-11");
+        assert_eq!(k, "move/v4/x-10-11");
     }
 
     #[test]

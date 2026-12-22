@@ -259,22 +259,24 @@ pub fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     v.extend(check_finals(h));
     v.extend(check_versions_rise(h).into_iter().map(|(_, f)| f));
     v.extend(check_acked_puts(h).into_iter().map(|(_, f)| f));
+    v.extend(check_read_values(h).into_iter().map(|(_, f)| f));
+    v.extend(check_no_value_made(h));
     v.extend(check_balance(h));
     v
 }
 
-/// The findings an allowed loss explains: a lost acknowledged put, and a
-/// version seen falling, of a key whose vshard was active in a group that
-/// lost a window, up to the loss. Nothing else: an outbox entry, an
-/// acknowledgement and a move go out only once durable on a quorum, so a
-/// lost window takes no balance, makes no vshard active twice and keeps
-/// every final read.
+/// The findings an allowed loss explains: a lost acknowledged put (seen
+/// by a read or not), and a version seen falling, of a key whose vshard
+/// was active in a group that lost a window, up to the loss. Nothing
+/// else: an outbox entry, an acknowledgement and a move go out only once
+/// durable on a quorum, so a lost window takes no balance, makes no
+/// vshard active twice and keeps every final read.
 fn explained_by_losses(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     let lossy = |k: &Key| {
         let v = k.vshard();
         h.allowed_losses.iter().any(|l| h.active.iter().any(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.2 == l.group && a.3 == v)))
     };
-    let per_key = check_versions_rise(h).into_iter().chain(check_acked_puts(h));
+    let per_key = check_versions_rise(h).into_iter().chain(check_acked_puts(h)).chain(check_read_values(h));
     per_key.filter(|(k, _)| lossy(k)).map(|(_, f)| f).collect()
 }
 
@@ -339,6 +341,50 @@ fn check_acked_puts(h: &History<KvRecord, KvFinal>) -> Vec<(Key, Violation)> {
         }
     }
     out
+}
+
+/// A read at the version of an acknowledged put shows that put's value.
+fn check_read_values(h: &History<KvRecord, KvFinal>) -> Vec<(Key, Violation)> {
+    let mut acked: BTreeMap<(Key, u64), u64> = BTreeMap::new();
+    for r in &h.ops {
+        if let (KvRequest::Put { key, value, .. }, Some(KvReply::Done { version })) = (&r.request, &r.reply) {
+            acked.insert((*key, *version), *value);
+        }
+    }
+    let mut out = Vec::new();
+    for (r, key, version, value) in reads(h) {
+        if let Some(put) = acked.get(&(key, version)).filter(|put| **put != value) {
+            out.push((key, Violation(format!("{key:?}: read value {value} at version {version}, acked {put} (read ended at {})", r.complete_ns))));
+        }
+    }
+    out
+}
+
+/// A read shows a value some put of its key asked for before the read
+/// ended (a transfer leaves the value).
+fn check_no_value_made(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+    let mut asked: BTreeMap<(Key, u64), u64> = BTreeMap::new();
+    for r in &h.ops {
+        if let KvRequest::Put { key, value, .. } = r.request {
+            asked.insert((key, value), r.invoke_ns);
+        }
+    }
+    let mut out = Vec::new();
+    for (r, key, version, value) in reads(h) {
+        let written = asked.get(&(key, value)).is_some_and(|at| *at <= r.complete_ns);
+        if !written && (version, value) != (0, 0) {
+            out.push(Violation(format!("{key:?}: read value {value} at version {version}, which no put asked for")));
+        }
+    }
+    out
+}
+
+/// Every answered read: its record, key, version and value.
+fn reads(h: &History<KvRecord, KvFinal>) -> impl Iterator<Item = (&KvRecord, Key, u64, u64)> {
+    h.ops.iter().filter_map(|r| match (&r.request, &r.reply) {
+        (KvRequest::Get { key }, Some(KvReply::Value { version, value, .. })) => Some((r, *key, *version, *value)),
+        _ => None,
+    })
 }
 
 /// The total balance of every final read and the total expected (every
@@ -414,9 +460,29 @@ mod tests {
         assert!(!KvSim::feed_untouched(&fin(0, 0, INITIAL_BALANCE + 5)));
     }
 
+    /// `get`, with the value it read.
+    fn get_value(k: u64, version: u64, value: u64, at: (u64, u64)) -> KvRecord {
+        KvRecord { reply: Some(KvReply::Value { version, value, balance: 0 }), ..get(k, version, at) }
+    }
+
+    #[test]
+    fn a_read_of_another_value_is_caught() {
+        let puts = [put(1, 10, 1, (0, 5)), put(1, 11, 2, (10, 12))];
+        let read = |g: KvRecord| {
+            let h = history(puts.iter().cloned().chain([g]).collect(), &[]);
+            (check_read_values(&h).len(), check_no_value_made(&h).len())
+        };
+        assert_eq!(read(get_value(1, 2, 11, (13, 14))), (0, 0));
+        assert_eq!(read(get_value(1, 3, 11, (13, 14))), (0, 0), "a transfer leaves the value");
+        assert_eq!(read(get_value(1, 0, 0, (13, 14))), (0, 0), "never written");
+        assert_eq!(read(get_value(1, 2, 10, (13, 14))), (1, 0), "not what was acknowledged at version 2");
+        assert_eq!(read(get_value(1, 3, 12, (13, 14))), (0, 1), "no put asked for 12");
+        assert_eq!(read(get_value(1, 2, 11, (6, 7))), (0, 1), "read before it was asked for");
+    }
+
     #[test]
     fn a_good_history_passes_every_checker() {
-        let ops = vec![put(1, 10, 1, (0, 5)), get(1, 1, (6, 7)), put(2, 20, 1, (8, 9)), put(1, 11, 2, (10, 12))];
+        let ops = vec![put(1, 10, 1, (0, 5)), get_value(1, 1, 10, (6, 7)), put(2, 20, 1, (8, 9)), put(1, 11, 2, (10, 12))];
         let h = history(ops, &[(1, fin(2, 11, 90)), (2, fin(1, 20, 110)), (3, fin(0, 0, 0))]);
         assert_eq!(check_kv(&h), Vec::<Violation>::new());
     }

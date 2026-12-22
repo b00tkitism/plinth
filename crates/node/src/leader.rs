@@ -286,7 +286,15 @@ impl<C> Proposed<Pending<C>> {
     }
 }
 
-/// `R`: the engine's request.
+/// What waits for a read index.
+enum Asked<E: NodeEngine> {
+    /// A read, served from the state then.
+    Read(E::Request),
+    /// A write's answer taken from the state, without the log.
+    Answered(E::Reply),
+}
+
+/// `R`: what waits (`Asked`).
 struct RoundWait<R> {
     reqs: Vec<(ClientRef, R)>,
     /// Followers' asks (`PeerMsg::ReadAsk`) the round answers: (node, ctx).
@@ -424,7 +432,7 @@ pub(crate) struct Leader<E: NodeEngine> {
     spill_reads: Reads<(StreamKey, StreamSeq), ()>,
     /// Feed reads and segment lookups (`CoreRequest::ReadFeed`).
     feed: feed::FeedServe,
-    reads: ReadQueue<E::Request>,
+    reads: ReadQueue<Asked<E>>,
     /// Read lease: until this time no other leader can have been
     /// elected, so reads are answered without a ReadIndex round. `Mono(0)`
     /// before the first round.
@@ -591,6 +599,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
     follow_sent: Option<(FollowerApply, u64, Mono)>,
+    /// Leader: the commit index after the last step while someone keeps a
+    /// copy, else 0. A follower may serve every entry up to it, also those
+    /// this leader has not applied, for its own disk may be the slowest.
+    shown: u64,
     /// Leader: the group's own settings (`Admin::SetFollowers`,
     /// `Admin::SetReplicas`) as last proposed and not applied yet: a
     /// group-settings change proposed meanwhile carries them.
@@ -693,6 +705,7 @@ impl<E: NodeEngine> Leader<E> {
             restore_opened: 0,
             asks: Vec::new(),
             follow_sent: None,
+            shown: 0,
             own_wanted: None,
             follow: None,
         }
@@ -1660,12 +1673,36 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 self.propose(cmd, waiter, raw, env, sink)
             }
-            Prepared::Reply(r) => self.finish(waiter, r, env.routing, sink),
+            Prepared::Reply(r) => match waiter {
+                Waiter::Client(c, _) => self.answer_from_state(c, r, raw, env, sink),
+                waiter => self.finish(waiter, r, env.routing, sink),
+            },
             Prepared::NeedRead { reads, cont } => {
                 if let Some(done) = self.writes.start(reads, cont, ReadFor::Prepare(waiter), round, &self.writer, env.disk, sink) {
                     self.read_done(done, raw, env, sink);
                 }
             }
+        }
+    }
+
+    /// Answer a client's write from the state alone, without the log. Like a
+    /// read, the answer must not be older than what a client may have seen:
+    /// what a follower serves (`shown`), or what another leader acknowledged
+    /// since, which the lease or the next round rules out.
+    fn answer_from_state(&mut self, c: ClientRef, r: E::Reply, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if self.next_apply <= self.shown {
+            self.stats.refused.add(Refusal::Behind);
+            sink.replies.push((c, error_reply::<E>(admission::retry(0))));
+            return;
+        }
+        self.lease_wanted = true;
+        if self.lease_holds(raw, sink.now) {
+            sink.replies.push((c, r));
+        } else if let Err(e) = admission::admit_read(self.reads.len(), env.cfg.tune.admission_budget_ms) {
+            self.stats.refused.add(Refusal::ReadQueue);
+            sink.replies.push((c, error_reply::<E>(e)));
+        } else {
+            self.reads.queued.push((c, Asked::Answered(r)));
         }
     }
 
@@ -1692,6 +1729,11 @@ impl<E: NodeEngine> Leader<E> {
             Push::Added => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
         }
+    }
+
+    /// True if commands wait in the open batch (simulations).
+    pub fn batch_open(&self) -> bool {
+        !self.batcher.is_empty()
     }
 
     /// True if `seq` is the open batch's close timer.
@@ -1788,12 +1830,12 @@ impl<E: NodeEngine> Leader<E> {
             if index < self.next_apply {
                 self.serve_read(c, req, raw, env, sink);
             } else {
-                self.reads.waiting.push_back((index, sink.now, c, req));
+                self.reads.waiting.push_back((index, sink.now, c, Asked::Read(req)));
             }
             return;
         }
         // It joins the round the group starts at the end of this turn.
-        self.reads.queued.push((c, req));
+        self.reads.queued.push((c, Asked::Read(req)));
     }
 
     /// Whether this member may hold or renew a lease: still raft's
@@ -1884,11 +1926,14 @@ impl<E: NodeEngine> Leader<E> {
         // A read whose index is not applied yet stops the walk: never served
         // early, even if an index were ever out of order behind it.
         while self.reads.waiting.front().is_some_and(|(i, _, _, _)| *i <= applied) {
-            let Some((_, _, c, req)) = self.reads.waiting.pop_front() else { break };
+            let Some((_, _, c, asked)) = self.reads.waiting.pop_front() else { break };
             if self.follow.is_some() {
                 self.stats.follower_reads += 1;
             }
-            self.serve_read(c, req, raw, env, sink);
+            match asked {
+                Asked::Read(req) => self.serve_read(c, req, raw, env, sink),
+                Asked::Answered(r) => sink.replies.push((c, r)),
+            }
         }
     }
 
@@ -1947,7 +1992,6 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// `round`: whether `q` continues a query that read before.
     /// A query's answer, or its next round of reads (`cost`: what it read
     /// so far; a query that read the disk counts in the cold-read stats).
     #[allow(clippy::too_many_arguments)] // the query, what it is for, and the leader's context
@@ -2106,12 +2150,16 @@ impl<E: NodeEngine> Leader<E> {
             // (`Node::learn_restores`): `check_restores` retargets the
             // stream; until then it is refused as by `NotHere`.
             PeerMsg::NotHere { stream } | PeerMsg::Restored { stream, .. } => {
-                self.outbox.on_not_here(stream, sink.now);
+                let sent_to = self.outbox.on_not_here(stream, sink.now);
                 // Only a refusal by the member we target moves the target,
                 // once (see `Routing::rotate_from`).
                 env.routing.rotate_from(stream.dst_group, from);
-                // Of another DC: the next frame goes through a front door.
+                // Of another DC: the next frame goes through a front door, the
+                // next one if a door passed this one on to nobody who leads.
                 env.routing.learned.leader_failed(stream.dst_group, from);
+                if let Some(door) = sent_to {
+                    env.routing.learned.door_failed(stream.dst_dc, door);
+                }
             }
             PeerMsg::Paused { stream, ms } => {
                 if stream.dst_dc != env.routing.my_dc() {
@@ -2984,6 +3032,15 @@ impl<E: NodeEngine> Leader<E> {
         self.snapshot_past = Some(self.snapshot_past.map_or(past, |p| p.max(past)));
     }
 
+    /// A new voter waits for the log's first trim (`group::NEVER_TRIMMED`),
+    /// which follows a snapshot of this leader: take the first one now. A
+    /// group without a write takes none by itself.
+    pub(crate) fn first_snapshot(&mut self) {
+        if self.own_snapshot_at.is_none() && !self.snapshot_wanted && !self.writer.has_snapshot() {
+            self.snapshot_soon(self.last_snapshot_index.0 + 1);
+        }
+    }
+
     /// A snapshot is taken at the last applied batch, so one asked to
     /// cover an index past it (a member change, an empty entry) needs a
     /// batch there: with none in flight, an empty one is proposed.
@@ -3678,6 +3735,15 @@ impl<E: NodeEngine> Leader<E> {
 
     // ----- end ----------------------------------------------------------
 
+    /// Refuse every read waiting here with `err`, and every follower's ask.
+    pub fn refuse_reads(&mut self, err: &CoreError, hint: Option<NodeId>, sink: &mut Sink<E>) {
+        let mut asks = std::mem::take(&mut self.asks);
+        for c in self.reads.drain_all(&mut asks) {
+            sink.replies.push((c, error_reply::<E>(err.clone())));
+        }
+        self.refuse_asks(asks, hint, sink);
+    }
+
     /// Leadership is over: fail everything waiting with `NotLeader`, answer
     /// waiting admin steps, and close files.
     pub fn abandon(mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
@@ -3710,11 +3776,7 @@ impl<E: NodeEngine> Leader<E> {
                 ReadFor::Timer(_) => {}
             }
         }
-        let mut asks = std::mem::take(&mut self.asks);
-        for c in self.reads.drain_all(&mut asks) {
-            sink.replies.push((c, error_reply::<E>(err.clone())));
-        }
-        self.refuse_asks(asks, hint, sink);
+        self.refuse_reads(&err, hint, sink);
         for w in waiters {
             match w {
                 Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, error_reply::<E>(err.clone()))),

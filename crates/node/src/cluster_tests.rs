@@ -9,14 +9,16 @@ use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{ConnId, Input, Listener, Machine, Token};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, Mono, MoveUnit, NodeId, VShardId, VSHARDS};
-use plinth_kvtest::{key, Kv, KvItem, KvReply, KvRequest};
+use plinth_kvtest::{key, Kv, KvItem, KvMode, KvOf, KvReply, KvRequest, Ram};
 use plinth_wire::{frame_into, from_bytes, to_bytes};
 use prost::Message as _;
 use raft::eraftpb::{Message as RaftMessage, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The cluster harness with the test engine.
-pub(crate) type World = crate::testkit::World<Kv>;
+pub(crate) type World = WorldOf<Ram>;
+/// The same with the test engine in mode `M`.
+pub(crate) type WorldOf<M> = crate::testkit::World<KvOf<M>>;
 pub(crate) type Request = KvRequest;
 /// The test engine's peer frames.
 type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
@@ -50,8 +52,13 @@ fn ended_in(frames: &[ClientFrame]) -> Vec<(GroupId, Option<NodeId>)> {
 /// A serving cluster with one write to key 42 and a client on the leader;
 /// the leader took its read lease with a read through a ReadIndex round.
 /// World, helpers, leader, client, the key.
-fn leased_cluster() -> (World, Vec<u64>, usize, u64, Key) {
-    let (mut w, helpers, l) = serving_cluster();
+pub(crate) fn leased_cluster() -> (World, Vec<u64>, usize, u64, Key) {
+    leased_cluster_of()
+}
+
+/// `leased_cluster` of the test engine in mode `M`.
+pub(crate) fn leased_cluster_of<M: KvMode>() -> (WorldOf<M>, Vec<u64>, usize, u64, Key) {
+    let (mut w, helpers, l) = crate::testkit::serving_cluster::<KvOf<M>>();
     let key = key(42);
     activate(&mut w, helpers[l], key);
     let client = w.connect_test(l, Listener::Client);
@@ -66,7 +73,7 @@ pub(crate) fn history(key: Key) -> Request {
 }
 
 /// Send `request` as `id` and wait for its reply.
-pub(crate) fn ask(w: &mut World, client: u64, id: u64, request: Request) -> Reply {
+pub(crate) fn ask<M: KvMode>(w: &mut WorldOf<M>, client: u64, id: u64, request: Request) -> Reply {
     w.send_test(client, &to_bytes(&ClientFrame::Request { id, request }));
     let mut got = None;
     assert!(w.run_until(5_000, |w| {
@@ -348,10 +355,122 @@ fn voter_added_back_after_a_trim(group: GroupId) {
     assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "{}", w.describe());
 }
 
+/// A member far behind gets a snapshot, its disk stalls, and the leader
+/// stops. Until the snapshot is on disk raft counts the old log as the one
+/// applied, and an election would read entries that are gone: raft panics,
+/// and with it every group of the process.
+#[test]
+fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers) = created_cluster_on(World::with_tune(3, tune));
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("leader");
+    let behind = (l + 1) % 3;
+    let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
+    let key = key(60);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let mut write = 0;
+    let none = BTreeMap::new();
+
+    // One member is cut off; the log is trimmed past everything it has.
+    w.cut = Some(behind);
+    let has = status(&w, behind).commit;
+    let trimmed = w.run_until(60_000, |w| {
+        write += 1;
+        assert!(matches!(ask(w, client, write, send(key, write)), KvReply::Done { .. }));
+        serve(w, l, helpers[l], true, &none, l);
+        status(w, l).first_index.0 > has.0 + 1
+    });
+    assert!(trimmed, "no trim: {}", w.describe());
+
+    // It is back and gets the snapshot; its disk stalls; the leader stops.
+    w.hold_syncs = Some(behind);
+    w.cut = None;
+    assert!(w.run_until(20_000, |w| status(w, behind).first_index.0 > has.0 + 1), "no snapshot: {}", w.describe());
+    w.frozen = Some(l);
+    w.run_until(5_000, |_| false);
+
+    // The snapshot lands: two of three members are up, one of them leads.
+    w.land_held_syncs();
+    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
+}
+
+/// Periodic sync, one power loss. A follower holds the change that adds a
+/// voter back but was cut off before it heard that it committed, so it still
+/// counts by the configuration before. The leader commits a write with the
+/// added voter and loses it to the power loss: the added voter alone holds
+/// it, and the other two, every voter the follower knows, must not lead
+/// without asking it.
+#[test]
+fn a_voter_just_added_is_asked_when_the_leader_lost_its_tail() {
+    let periodic = |c| EngineConfig { sync_on_commit: false, ..c };
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let with = |c| EngineConfig { tune: tune.clone(), ..periodic(c) };
+    let (mut w, helpers) = created_cluster_on(World::with_config(3, with));
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("leader");
+    let (added, behind) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
+    let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
+    let key = key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let none = BTreeMap::new();
+    let n = 5;
+    for i in 1..=n {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    assert!(w.run_until(30_000, |w| {
+        serve(w, l, helpers[l], true, &none, l);
+        status(w, l).first_index.0 > 1
+    }), "no trim: {}", w.describe());
+    let change = |w: &mut World, voters: Vec<NodeId>| w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: vec![] }));
+    // One voter leaves, and the log is trimmed past that change (until then
+    // the guard asks the member it removed anyway).
+    change(&mut w, vec![id(l), id(behind)]);
+    assert!(w.run_until(5_000, |w| w.nodes[behind].group_members(GROUP).len() == 2), "not removed: {}", w.describe());
+    let removed_at = status(&w, l).commit;
+    assert!(w.run_until(60_000, |w| {
+        serve(w, l, helpers[l], true, &none, l);
+        [l, behind].iter().all(|i| status(w, *i).first_index > removed_at)
+    }), "no trim past the removal: {}", w.describe());
+
+    // The leader applied the change; what tells `behind` so is lost.
+    change(&mut w, vec![id(l), id(behind), id(added)]);
+    assert!(w.run_until(5_000, |w| w.nodes[l].group_members(GROUP).len() == 3), "not added: {}", w.describe());
+    w.queue.retain(|(i, input)| *i != behind || !matches!(input, Input::Received { .. }));
+    w.cut = Some(behind);
+
+    // The added voter catches up, a write is acknowledged, and a power loss
+    // takes back what the leader wrote since the change.
+    w.hold_syncfs = vec![l];
+    let survives = w.disks[l].files.clone();
+    let target = status(&w, l).commit;
+    assert!(w.run_until(5_000, |w| status(w, added).commit >= target), "never caught up: {}", w.describe());
+    assert!(matches!(ask(&mut w, client, n + 1, send(key, n + 1)), KvReply::Done { .. }));
+    assert_eq!(w.nodes[behind].group_members(GROUP).len(), 2, "it does not know the change committed");
+    w.hold_syncfs.clear();
+    w.held_syncfs.clear();
+    restart_member_with(&mut w, l, EngineConfig { boot_id: 2, ..with(config(l as u64 + 1)) });
+    w.disks[l].files = survives;
+
+    // The added voter is away for a moment: nobody may lead meanwhile.
+    w.cut = Some(added);
+    let led = w.run_until(5_000, |w| other_leader(w, added));
+    assert!(!led, "a leader without the write that only node {} holds: {}", added + 1, w.describe());
+    w.cut = None;
+    assert!(w.run_until(20_000, |w| w.leader() == Some(added)), "the node that holds the write does not lead: {}", w.describe());
+}
+
 /// Restart node `i` as a new process with a new helper connection that
 /// tells it its peers and the map, as a helper does; returns the helper.
-fn restart_member(w: &mut World, i: usize) -> u64 {
-    w.restart(i, config(i as u64 + 1));
+pub(crate) fn restart_member(w: &mut World, i: usize) -> u64 {
+    restart_member_with(w, i, config(i as u64 + 1))
+}
+
+fn restart_member_with(w: &mut World, i: usize, cfg: EngineConfig) -> u64 {
+    w.restart(i, cfg);
     let h = w.connect_test(i, Listener::Control);
     for (j, addr) in w.addrs.clone().into_iter().enumerate() {
         if j != i {
@@ -442,6 +561,34 @@ fn a_paused_leader_serves_nothing_from_a_lapsed_lease() {
         got.is_some()
     }), "no reply: {}", w.describe());
     assert!(!matches!(got, Some(KvReply::Value { .. })), "answered from a lapsed lease: {:?}", got);
+}
+
+/// A leader that stood still hears of its successor and takes a write in
+/// one turn, so it still has its leader state: the write is refused, and
+/// so must not be done. raft would pass it on to the new leader, which
+/// would commit what the client was told to send again.
+#[test]
+fn a_write_refused_by_a_leader_that_stepped_down_is_not_done() {
+    let (mut w, _helpers, l, client, key) = leased_cluster();
+    w.frozen = Some(l);
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| i != l && w.serving(i))), "no new leader served: {}", w.describe());
+    let Some(new) = (0..3).find(|i| *i != l && w.serving(*i)) else { panic!("no serving leader") };
+    // Behind the new leader's messages, held for the old one. The driver
+    // hands in what the sockets brought before the timers that came due.
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 3, request: send(key, 99) }));
+    w.run_until(50, |_| false);
+    w.held.sort_by_key(|(_, input)| matches!(input, Input::Timer { .. }));
+    w.thaw();
+    let mut got = None;
+    assert!(w.run_until(5_000, |w| {
+        got = client_replies(w, client).into_iter().find(|(i, _)| *i == 3).map(|(_, r)| r).or(got.take());
+        got.is_some()
+    }), "no reply: {}", w.describe());
+    assert!(matches!(got, Some(KvReply::Err(_))), "a deposed leader took a write: {got:?}");
+    // Time for a write passed on to commit.
+    w.run_until(500, |_| false);
+    let reader = w.connect_test(new, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, reader, 4, history(key))), 1, "refused ({got:?}), but done");
 }
 
 /// Item 30: a leader that stops dead (crashed: it sends nothing more) is
@@ -856,7 +1003,7 @@ fn same_seed_same_run() {
 }
 
 /// Activate the vshard of `key` through the leader's helper.
-pub(crate) fn activate(w: &mut World, helper: u64, key: Key) {
+pub(crate) fn activate<M: KvMode>(w: &mut WorldOf<M>, helper: u64, key: Key) {
     let unit = MoveUnit::VShard(key.vshard());
     w.control(helper, &ToEngine::Admin(Admin::Activate { group: w.group, unit, epoch: 1 }));
     let mut done = None;
@@ -1600,8 +1747,37 @@ fn a_front_door_that_follows_the_group_forwards_to_its_raft_leader() {
     assert_eq!(sink.peer, vec![(nid(2), fwd(2))], "the routing target, the next member");
 }
 
+/// A front door that was removed from the group: its Raft names the leader
+/// of that time for ever, here one that was replaced too since. It passes a
+/// forwarded delivery on to a member its helper names, as a node that never
+/// had the group does.
+#[test]
+fn a_front_door_removed_from_the_group_forwards_to_a_member() {
+    let g = GroupId::in_dc(DcId(1), 7).unwrap();
+    let (mut w, helpers) = created_cluster();
+    for h in &helpers {
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
+    }
+    let leads = |w: &World, i: usize| w.nodes[i].groups.get(&g).is_some_and(|x| x.status().role == Role::Leader && !x.status().loading);
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| leads(w, i))), "no leader: {}", w.describe());
+    let old = (0..3).find(|i| leads(&w, *i)).unwrap();
+    let (door, stays) = ((old + 1) % 3, (old + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
+    w.control(helpers[old], &ToEngine::Admin(Admin::ChangeMembers { group: g, voters: vec![id(old), id(stays)], learners: vec![] }));
+    assert!(w.run_until(10_000, |w| w.nodes[door].group_members(g).len() == 2), "it applied its removal: {}", w.describe());
+    // Later another change replaced the leader of that time by node 9.
+    w.control(helpers[door], &ToEngine::Members { dc: DcId(1), group: g, voters: vec![id(stays), nid(9)] });
+    let _ = w.run_until(5_000, |_| false);
+    let origin = NodeId::in_dc(DcId(7), 70).unwrap();
+    let stream = plinth_core::StreamKey { src_dc: DcId(7), src_group: GroupId::in_dc(DcId(7), 77).unwrap(), dst_dc: DcId(1), dst_group: g };
+    let frame = PeerMsg::Deliveries { stream, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };
+    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
+    w.nodes[door].peer_msg(origin, PeerMsg::Forward { origin, addr: "far:70".into(), hops: 0, frame: Box::new(frame) }, &mut sink);
+    assert_eq!(sink.peer.first().map(|(to, _)| *to), Some(id(stays)), "not to node {}, which left the group", old + 1);
+}
+
 /// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.
-fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
+pub(crate) fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
     let mut w = World::new(3);
     w.group = DC_GROUP;
     let (mut w, helpers) = created_cluster_on(w);

@@ -79,7 +79,7 @@ impl<E: NodeEngine> OutboxSource for plinth_state::State<E> {
 /// Record a frame of `entries` (those from `s.next` on) sent at `now`.
 /// `None` if none is new.
 fn take_frame<I>(s: &mut OutStream<I>, mut entries: Vec<StreamEntry<I>>, now: Mono) -> Option<Vec<StreamEntry<I>>> {
-    entries.retain(|e| e.seq.0 >= s.next);
+    entries.retain(|e| (s.next..=s.open).contains(&e.seq.0));
     let (first, last) = (entries.first()?.seq.0, entries.last()?.seq.0);
     if first > s.next {
         // Older entries were dropped at an ack, so they were applied.
@@ -625,14 +625,15 @@ impl<I: Item> Outbox<I> {
 
     /// The node is not the destination group's leader (or does not have
     /// the group): resend from the acknowledged mark after a short pause
-    /// (the caller moves to the next member).
-    pub fn on_not_here(&mut self, stream: StreamKey, now: Mono) {
-        if let Some(s) = self.streams.get_mut(&stream) {
-            rewind(s, &mut self.tail_bytes);
-            s.paused_until = now.plus_ms(NOT_HERE_PAUSE_MS);
-            s.counts.not_here = s.counts.not_here.saturating_add(1);
-            recheck(&mut self.checks, s, stream);
-        }
+    /// (the caller moves to the next member). Returns the node the refused
+    /// frame went to: a front door, if one passed it on to that node.
+    pub fn on_not_here(&mut self, stream: StreamKey, now: Mono) -> Option<NodeId> {
+        let s = self.streams.get_mut(&stream)?;
+        rewind(s, &mut self.tail_bytes);
+        s.paused_until = now.plus_ms(NOT_HERE_PAUSE_MS);
+        s.counts.not_here = s.counts.not_here.saturating_add(1);
+        recheck(&mut self.checks, s, stream);
+        s.sent_to
     }
 
     /// The destination leader cannot take this stream now (overloaded
@@ -667,8 +668,8 @@ impl<I: Item> Outbox<I> {
     ///
     /// A stream quiet since `quiet_until` is forgotten if nothing waits to be
     /// sent and the state retains none of its entries (they go when its
-    /// `DeliveryAck` applies), so a later `track` has nothing to resend;
-    /// otherwise it is looked at again a quiet period later.
+    /// `DeliveryAck` applies), so a later `track` has nothing to resend. One
+    /// the state still holds entries of is sent again.
     pub fn tick(&mut self, now: Mono, src: &impl OutboxSource<Item = I>) -> Vec<(StreamKey, Option<NodeId>)> {
         let mut due = std::mem::take(&mut self.due);
         self.checks.due(now, &mut due);
@@ -696,12 +697,22 @@ impl<I: Item> Outbox<I> {
                 s.paused_until = Mono(0);
                 mark_ready(&mut self.ready, s, key);
             } else if !in_flight && s.paused_until == Mono(0) && now >= s.quiet_until {
-                let retained = src.retained(key);
-                if !s.reading && !s.ready && !retained {
-                    // Not ready, and its live check was taken above (stale
-                    // ones are skipped): nothing else refers to it.
-                    quiet.push(key);
-                    continue;
+                if !s.reading && !s.ready {
+                    if !src.retained(key) {
+                        // Not ready, and its live check was taken above
+                        // (stale ones are skipped): nothing else refers
+                        // to it.
+                        quiet.push(key);
+                        continue;
+                    }
+                    // The destination has it all, the state holds it still:
+                    // raft dropped the `DeliveryAck`, or only a `Resume`
+                    // came. Sent again as by a new leader, it is
+                    // acknowledged again, with the bounced entries.
+                    s.acked = 0;
+                    s.recorded = 0;
+                    rewind(s, &mut self.tail_bytes);
+                    mark_ready(&mut self.ready, s, key);
                 }
                 s.quiet_until = now.plus_ms(STREAM_QUIET_MS);
             }
@@ -1796,6 +1807,22 @@ mod tests {
         assert_eq!(seqs(&o.pump(&src(1..=4), Mono(0))), vec![1, 2, 3, 4]);
     }
 
+    /// A new leader's stream starts below its first retained entry: what
+    /// is open counts from there, not from sequence 1.
+    #[test]
+    fn a_new_leader_sends_no_entry_that_is_not_durable() {
+        let mut o = Outbox::gated();
+        o.track(SK);
+        o.wait_durable(SK, StreamSeq(5), 20);
+        o.track_new(&[(SK, StreamSeq(6))], 21);
+        assert!(o.durable(20));
+        // 1 and 2 were acknowledged under earlier leaders.
+        let held = src(3..=6);
+        assert_eq!(seqs(&o.pump(&held, Mono(0))), vec![3, 4, 5], "6 is not on disk yet");
+        assert!(o.durable(21));
+        assert_eq!(seqs(&o.pump(&held, Mono(0))), vec![6]);
+    }
+
     /// A spilled record decodes past what is open: the rest waits in the
     /// kept tail, and goes once open.
     #[test]
@@ -2063,10 +2090,39 @@ mod tests {
         // The state still holds 1..=5: the DeliveryAck has not applied.
         o.tick(quiet, &src(1..=5));
         assert_eq!(o.streams.len(), 1);
+        assert_eq!(seqs(&o.pump(&src(1..=5), quiet)), vec![1, 2, 3, 4, 5], "sent again");
+        o.on_ack::<Command>(SK, 0, 0, StreamSeq(5), vec![], vec![]);
+        assert!(o.pump(&applied(), quiet).is_empty());
         assert!(o.tick(quiet.plus_ms(STREAM_QUIET_MS - 1), &applied()).is_empty());
         assert_eq!(o.streams.len(), 1, "looked at again a quiet period later");
         o.tick(quiet.plus_ms(STREAM_QUIET_MS), &applied());
         assert!(o.streams.is_empty());
+    }
+
+    /// Raft drops proposals during a leadership transfer and when its
+    /// pipeline is full: the bounced entries of a dropped `DeliveryAck`
+    /// waited for the next entry of the stream or the next leader.
+    #[test]
+    fn a_stream_the_state_still_holds_is_sent_again() {
+        let mut o = drained();
+        let quiet = Mono(0).plus_ms(STREAM_QUIET_MS);
+        assert!(o.tick(quiet, &src(1..=5)).is_empty(), "no timeout: the target stays");
+        assert_eq!(seqs(&o.pump(&src(1..=5), quiet)), vec![1, 2, 3, 4, 5]);
+        assert!(o.on_ack::<Command>(SK, 0, 0, StreamSeq(5), vec![credit(2)], vec![]).is_some(), "recorded this time");
+    }
+
+    /// A `Resume` alone records nothing: the ack before it may be lost
+    /// (periodic sync holds it until it is durable, and a new leader has none).
+    #[test]
+    fn a_stream_resumed_past_what_is_recorded_is_sent_again() {
+        let mut o = Outbox::new();
+        o.track(SK);
+        o.pump(&src(1..=5), Mono(0));
+        o.on_resume(SK, StreamSeq(5));
+        assert!(o.pump(&src(1..=5), Mono(0)).is_empty(), "nothing is left to send");
+        let quiet = Mono(0).plus_ms(STREAM_QUIET_MS);
+        o.tick(quiet, &src(1..=5));
+        assert_eq!(seqs(&o.pump(&src(1..=5), quiet)), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]

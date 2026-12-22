@@ -1,0 +1,126 @@
+//! One disk per node id. Raft counts a voter by what it promised before:
+//! one that comes back empty under its old id could help elect a leader
+//! that lacks committed writes. So a data directory gets a random id at its
+//! first start, etcd keeps the id each node started with, and a helper whose
+//! directory is another one does not start: an engine without its helper is
+//! given no groups.
+
+use crate::coord::Coord;
+use crate::files::{publish, tmp_path};
+use plinth_core::NodeId;
+use plinth_directory::keys::{node_key, EtcdKeys};
+use std::path::Path;
+use tokio::io::AsyncWriteExt as _;
+
+/// The disk id's file in the data directory.
+const DISK_FILE: &str = "disk-id";
+
+/// Check that `data_dir` is the disk `node` started with, or record it as
+/// that. The file is durable before etcd names it, so a crash in between
+/// leaves nothing a restart does not finish.
+pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: &str) -> Result<(), String> {
+    let mine = disk_id(data_dir).await?;
+    let key = node_key(keys.disks_prefix(), node);
+    let held = etcd.get(&key).await.map_err(|e| e.to_string())?;
+    let id = match (mine, held) {
+        (Some(mine), Some(held)) if mine == held => return Ok(()),
+        (_, Some(_)) => return Err(other_disk(node, data_dir)),
+        (Some(mine), None) => mine,
+        (None, None) => new_disk_id(data_dir).await?,
+    };
+    match etcd.cas(&key, None, &id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(other_disk(node, data_dir)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn other_disk(node: NodeId, data_dir: &str) -> String {
+    format!(
+        "node id {} belongs to another disk than {data_dir}: mount the right one, or, if that disk is lost, start this engine under a node id never used before and replace the old one in its groups",
+        node.0
+    )
+}
+
+/// The id in `data_dir`, if it has one.
+async fn disk_id(data_dir: &str) -> Result<Option<String>, String> {
+    let path = Path::new(data_dir).join(DISK_FILE);
+    match tokio::fs::read_to_string(&path).await {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Give `data_dir` a random id.
+async fn new_disk_id(data_dir: &str) -> Result<String, String> {
+    const RANDOM: &str = "/proc/sys/kernel/random/uuid";
+    let text = tokio::fs::read_to_string(RANDOM).await.map_err(|e| format!("{RANDOM}: {e}"))?;
+    let id = text.trim().to_string();
+    let tmp = tmp_path(data_dir, DISK_FILE);
+    let write = async {
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(id.as_bytes()).await?;
+        f.sync_all().await
+    };
+    write.await.map_err(|e| format!("{}: {e}", tmp.display()))?;
+    publish(&tmp, data_dir, DISK_FILE).await?;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coord::MemCoord;
+    use crate::files::reset_tmp;
+    use plinth_core::DcId;
+
+    fn node(n: u64) -> NodeId {
+        NodeId::in_dc(DcId(1), n).unwrap()
+    }
+
+    /// A new, empty data directory.
+    async fn empty_disk(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("plinth-disk-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_string_lossy().into_owned();
+        reset_tmp(&dir).await.unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn an_empty_disk_does_not_take_over_a_used_node_id() {
+        let (c, keys) = (MemCoord::new(), EtcdKeys::default());
+        let first = empty_disk("first").await;
+        claim(&c, &keys, node(4), &first).await.unwrap();
+        claim(&c, &keys, node(4), &first).await.expect("a restart on the same disk");
+
+        let swapped = empty_disk("swapped").await;
+        let why = claim(&c, &keys, node(4), &swapped).await.unwrap_err();
+        assert!(why.contains("belongs to another disk"), "{why}");
+        assert_eq!(disk_id(&swapped).await, Ok(None), "the refused disk stays blank");
+        claim(&c, &keys, node(5), &swapped).await.expect("under a new node id");
+        // The two disks change places.
+        assert!(claim(&c, &keys, node(4), &swapped).await.is_err());
+        assert!(claim(&c, &keys, node(5), &first).await.is_err());
+        claim(&c, &keys, node(4), &first).await.unwrap();
+        for dir in [first, swapped] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_cut_short_before_etcd_knows_the_disk_is_finished_by_the_next() {
+        let (c, keys) = (MemCoord::new(), EtcdKeys::default());
+        let dir = empty_disk("cut").await;
+        let id = new_disk_id(&dir).await.unwrap();
+        c.set_down(true);
+        assert!(claim(&c, &keys, node(4), &dir).await.is_err(), "etcd is down");
+        c.set_down(false);
+        claim(&c, &keys, node(4), &dir).await.unwrap();
+        assert_eq!(disk_id(&dir).await, Ok(Some(id.clone())), "the disk keeps its id");
+        assert_eq!(c.get(&node_key(keys.disks_prefix(), node(4))).await.unwrap(), Some(id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

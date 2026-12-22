@@ -36,7 +36,7 @@ fn moved<M: KvMode>(sh: &Shell<KvOf<M>>) -> KvReply {
 }
 
 /// True if `key` may change now: served, and its unit (if any) active.
-fn writable<M: KvMode>(sh: &Shell<KvOf<M>>, key: Key) -> bool {
+pub(crate) fn writable<M: KvMode>(sh: &Shell<KvOf<M>>, key: Key) -> bool {
     served(sh, key) && sh.units.get(&bkey(key)).is_none_or(|u| u.status == UnitStatus::Active)
 }
 

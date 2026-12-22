@@ -4,7 +4,7 @@
 
 use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
-use crate::PeerFrame;
+use crate::{Node, PeerFrame};
 use plinth_core::config::{EngineConfig, Tune};
 use plinth_core::control::{Admin, AdminError, Role, ToEngine};
 use plinth_core::engine::CoreError;
@@ -20,7 +20,7 @@ const R: usize = 3;
 /// A serving group on nodes 1-3 with one write to key 7, and node 4 a
 /// read-only engine whose replica of the group applies. World, helpers
 /// (node 4's last), leader, a client on the leader, the key.
-fn replicated(tune: Tune) -> (World, Vec<u64>, usize, u64, Key) {
+pub(crate) fn replicated(tune: Tune) -> (World, Vec<u64>, usize, u64, Key) {
     replicated_with(tune, true)
 }
 
@@ -442,6 +442,35 @@ fn asks_in(data: &[u8]) -> Option<u64> {
     None
 }
 
+/// A read of `key` on the replica: its client, and the number of the ask
+/// for it to node `l`, which never arrives.
+fn unanswered_read(w: &mut World, l: usize, key: Key) -> (u64, u64) {
+    let at_r = w.connect_test(R, Listener::Client);
+    w.send_test(at_r, &to_bytes(&crate::cluster_tests::ClientFrame::Request { id: 1, request: history(key) }));
+    let mut ctx = None;
+    assert!(w.run_until(1_000, |w| {
+        ctx = ctx.or_else(|| take_ask(w, R, l));
+        ctx.is_some()
+    }), "no ReadAsk: {}", w.describe());
+    (at_r, ctx.expect("ctx"))
+}
+
+/// What the replica tells client `at_r` once node `from` answered ask `ctx`
+/// with `index` in `term`.
+fn reply_after_answer(w: &mut World, at_r: u64, from: usize, ctx: u64, term: u64, index: u64) -> KvReply {
+    let conn = w.peer_in_conn(R, from).expect("a link into the replica");
+    let forged = PeerFrame::<Kv>::ReadAnswer { group: GROUP, ctx, term, index, time: plinth_core::LogTime(0) };
+    let mut data = Vec::new();
+    frame_into(&to_bytes(&forged), &mut data);
+    w.queue.push_back((R, Input::Received { conn, data }));
+    let mut got = None;
+    assert!(w.run_until(5_000, |w| {
+        got = client_replies(w, at_r).into_iter().find(|(i, _)| *i == 1).map(|(_, r)| r).or(got.take());
+        got.is_some()
+    }), "no reply: {}", w.describe());
+    got.expect("reply")
+}
+
 /// A learner is never asked for its vote, so a replica can still be in an
 /// old term when a leader that lost it answers: a read index counts only
 /// from the leader it follows, in its term. A forged answer from the old
@@ -457,24 +486,35 @@ fn a_replica_takes_a_read_index_only_from_its_leader_in_its_term() {
     let term = w.nodes[R].group_status(GROUP).map(|s| s.term).expect("status");
     let index = w.nodes[R].group_status(GROUP).map(|s| s.commit).expect("status");
     for (from, term) in [(old, term), (l, term + 1)] {
-        let at_r = w.connect_test(R, Listener::Client);
-        w.send_test(at_r, &to_bytes(&crate::cluster_tests::ClientFrame::Request { id: 1, request: history(key) }));
-        let mut ctx = None;
-        assert!(w.run_until(1_000, |w| {
-            ctx = ctx.or_else(|| take_ask(w, R, l));
-            ctx.is_some()
-        }), "no ReadAsk: {}", w.describe());
-        let conn = w.peer_in_conn(R, from).expect("a link into the replica");
-        let forged = PeerFrame::<Kv>::ReadAnswer { group: GROUP, ctx: ctx.expect("ctx"), term, index: index.0, time: plinth_core::LogTime(0) };
-        let mut data = Vec::new();
-        frame_into(&to_bytes(&forged), &mut data);
-        w.queue.push_back((R, Input::Received { conn, data }));
-        let mut got = None;
-        assert!(w.run_until(5_000, |w| {
-            got = client_replies(w, at_r).into_iter().find(|(i, _)| *i == 1).map(|(_, r)| r).or(got.take());
-            got.is_some()
-        }), "no reply: {}", w.describe());
-        let got = got.expect("reply");
+        let (at_r, ctx) = unanswered_read(&mut w, l, key);
+        let got = reply_after_answer(&mut w, at_r, from, ctx, term, index.0);
         assert!(not_leader(&got), "served on an answer from node {} in term {term}: {got:?}", from + 1);
+    }
+}
+
+/// The leader keeps its frames for a replica that is down, its answers to
+/// the asks of the process before too. They come once the new process
+/// runs, and must confirm no read of its own: writes were acked since.
+#[test]
+fn an_answer_to_the_process_before_confirms_no_read() {
+    let (mut w, _helpers, l, client, key) = replicated(Tune::default());
+    let then = w.nodes[R].group_status(GROUP).expect("status");
+    let before: Vec<u64> = (0..1_000).map(|_| unanswered_read(&mut w, l, key).1).collect();
+    let cfg = w.nodes[R].cfg.clone();
+    w.restart(R, cfg.clone());
+    // As the runtime does: another seed for each process.
+    w.nodes[R] = Node::new(cfg, 1 << 40);
+    start_reader(&mut w);
+    assert!(w.run_until(10_000, |w| applies(w, R) && w.nodes[R].group_leader_hint(GROUP) == Some(nid(l as u64 + 1))), "not back: {}", w.describe());
+    for n in 2..=200 {
+        // A write the replica misses, and a read there.
+        w.cut = Some(R);
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+        w.cut = None;
+        let (at_r, ctx) = unanswered_read(&mut w, l, key);
+        if before.contains(&ctx) {
+            let got = reply_after_answer(&mut w, at_r, l, ctx, then.term, then.commit.0);
+            assert!(not_leader(&got), "{n} writes were acked, and an old answer to ask {ctx} showed {got:?}");
+        }
     }
 }

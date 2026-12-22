@@ -369,7 +369,8 @@ impl Learned {
         }
     }
 
-    /// The door `node` of `dc` did not answer: the next one is used.
+    /// The door `node` of `dc` did not answer, or found no leader for a
+    /// frame: the next one is used.
     /// Returns true once every door failed in a row: the entry should be
     /// read again (`FromEngine::Discover { fresh: true }`). A failure of a
     /// door no longer used is stale.

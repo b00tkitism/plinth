@@ -250,6 +250,9 @@ pub struct World<E: NodeEngine> {
     /// Nodes whose syncfs calls do not land until `land_held_syncfs`.
     pub hold_syncfs: Vec<usize>,
     pub held_syncfs: Vec<(usize, Input)>,
+    /// Node whose file syncs do not land until `land_held_syncs`.
+    pub hold_syncs: Option<usize>,
+    pub held_syncs: Vec<(usize, Input)>,
     /// The group `created_cluster_on`, `leader`, `serving` and `describe`
     /// work on (`GROUP` unless a test sets another).
     pub group: GroupId,
@@ -289,6 +292,8 @@ impl<E: NodeEngine> World<E> {
             steps: 0,
             hold_syncfs: Vec::new(),
             held_syncfs: Vec::new(),
+            hold_syncs: None,
+            held_syncs: Vec::new(),
             group: GROUP,
             no_spare_time: false,
             idles: vec![0; n],
@@ -459,6 +464,10 @@ impl<E: NodeEngine> World<E> {
             }
             Output::Sync { token, file } => {
                 let result = if disk.open.contains_key(&file.0) { Ok(()) } else { Err(IoError::Os(9)) };
+                if self.hold_syncs == Some(i) {
+                    self.held_syncs.push((i, Input::Synced { token, result }));
+                    return;
+                }
                 Input::Synced { token, result }
             }
             Output::Read { token, file, offset, len } => {
@@ -518,6 +527,12 @@ impl<E: NodeEngine> World<E> {
     pub fn land_held_syncfs(&mut self) {
         self.hold_syncfs.clear();
         self.queue.extend(self.held_syncfs.drain(..));
+    }
+
+    /// File syncs land again, the held ones first.
+    pub fn land_held_syncs(&mut self) {
+        self.hold_syncs = None;
+        self.queue.extend(self.held_syncs.drain(..));
     }
 
     /// Run until `cond` holds or `ms` of virtual time pass.

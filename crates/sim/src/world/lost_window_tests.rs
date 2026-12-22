@@ -58,6 +58,9 @@ struct Script {
     lose_reports_to: Option<usize>,
     /// Durable reports lost so.
     reports_lost: u64,
+    /// Raft appends to this node wait while it is set: they go out after
+    /// every small frame, so behind a backlog of other appends.
+    appends_wait_to: Option<usize>,
 }
 
 /// True if `data` (whole peer frames: length, version byte, message)
@@ -70,6 +73,21 @@ fn holds_durable_report(data: &[u8]) -> bool {
             return true;
         }
         at += 4 + len;
+    }
+    false
+}
+
+/// True if `data` (whole peer frames) holds a raft append (message type 3,
+/// the first field of a raft message).
+fn holds_append(data: &[u8]) -> bool {
+    let mut frames = plinth_wire::FrameReader::new(usize::MAX);
+    frames.push(data);
+    while let Ok(Some(f)) = frames.next_payload() {
+        if let Ok(plinth_core::peer::PeerMsg::Raft { msg, .. }) = plinth_wire::from_bytes::<plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>>(f) {
+            if msg.starts_with(&[0x08, 0x03]) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -115,12 +133,20 @@ impl Script {
         w.schedule(MS, Event::AdminTick);
         w.schedule(MS, Event::Sample);
         w.feed_start();
-        Script { w, hold: BTreeSet::new(), held: Vec::new(), landed: BTreeMap::new(), lose_reports_to: None, reports_lost: 0 }
+        Script { w, hold: BTreeSet::new(), held: Vec::new(), landed: BTreeMap::new(), lose_reports_to: None, reports_lost: 0, appends_wait_to: None }
     }
 
     /// Handle the next event; false when none is left.
     fn step(&mut self) -> bool {
-        let Some(Reverse(s)) = self.w.queue.pop() else { return false };
+        let Some(Reverse(mut s)) = self.w.queue.pop() else { return false };
+        if let (Event::Net { conn, data: Some(data) }, Some(to)) = (&s.event, self.appends_wait_to) {
+            let there = matches!(self.w.links.get(conn).map(|l| l.owner), Some(End::Node(i)) if i == to);
+            if there && holds_append(data) {
+                s.at += MS;
+                self.w.queue.push(Reverse(s));
+                return true;
+            }
+        }
         if let (Event::Net { conn, data: Some(data) }, Some(to)) = (&s.event, self.lose_reports_to) {
             let owner = self.w.links.get(conn).map(|l| l.owner);
             if matches!(owner, Some(End::Node(i)) if i == to) && holds_durable_report(data) {
@@ -1256,4 +1282,64 @@ fn a_removed_member_gone_for_good_does_not_hold_up_an_election_after_a_handover(
 #[test]
 fn a_removed_member_gone_for_good_does_not_hold_up_the_voter_holding_the_tail() {
     removed_member_gone_for_good(false, true);
+}
+
+/// Periodic sync, followers that apply. A leader is cut off with a window
+/// that its followers hold but have not synced; they lose it in a power
+/// loss, elect one of them, and other entries take the window's indexes.
+/// The old leader hears the new one before the first append reaches it
+/// (small frames go before appends), its copy still holding the window: it
+/// answers no read from that copy.
+#[test]
+fn a_member_back_from_a_lost_window_answers_no_read_from_it() {
+    use plinth_core::config::FollowerApply;
+    let mut s = Script::start(SimConfig { followers: Some(FollowerApply::Full), ..Script::config(false, 2, false, 3_600_000) });
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let k = s.w.keys().into_iter().find(|k| s.w.home_of(*k) == DcId(1)).expect("a DC1 key");
+    let put = |s: &mut Script, value: u64| match s.ask(KvRequest::Put { key: k, value, if_version: None }) {
+        Some(KvReply::Done { version }) => version,
+        other => panic!("put: {other:?}"),
+    };
+    put(&mut s, 1);
+    s.run_ms(5_000);
+    let old = Script::leader(&s.w, SRC).expect("a leader");
+    let others: Vec<usize> = s.w.groups[&SRC].iter().copied().filter(|i| *i != old).collect();
+    s.hold = others.iter().copied().collect();
+    for n in 0..40 {
+        put(&mut s, 1_000 + n);
+    }
+    s.isolate(old);
+    for i in &others {
+        s.power_cut(*i);
+    }
+    s.release();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)), "the others never served");
+    let version = put(&mut s, 7);
+    assert!(version < 41, "the window was not lost: version {version}");
+    let status = |w: &KvWorld, i: usize| w.nodes[i].machine.as_ref().and_then(|m| m.group_status(SRC)).expect("a status");
+    let new = Script::leader(&s.w, SRC).expect("a leader");
+    let (theirs, ours) = (status(&s.w, new), status(&s.w, old));
+    assert!(ours.applies && ours.applied > theirs.commit, "the old leader's copy holds the window past the new commit: {ours:?} {theirs:?}");
+    // Reads all along, for longer than the old leader's own links take to
+    // come back (they back off up to 5 s).
+    s.appends_wait_to = Some(old);
+    s.heal();
+    let (before, asked) = (s.w.history.ops.len(), 6_000);
+    for _ in 0..asked {
+        s.w.start_op(0, KvRequest::Get { key: k }, false, crate::OP_DEADLINE);
+        s.run_ms(1);
+    }
+    let there = status(&s.w, old);
+    assert!(there.term == theirs.term && there.applies && there.applied == ours.applied, "it hears the new leader, with its copy as it was: {there:?}");
+    s.appends_wait_to = None;
+    assert!(s.until(30_000, |w| w.history.ops.len() >= before + asked), "reads not answered");
+    let stale = s.w.history.ops[before..].iter().filter(|o| !matches!(o.reply, Some(KvReply::Value { value: 7, .. }))).count();
+    assert_eq!(stale, 0, "of {asked} reads asked after value 7 was acknowledged, this many saw the lost window");
+    // With the new leader's log its copy serves again.
+    let served = s.w.follower_reads;
+    assert!(s.until(10_000, |w| status(w, old).applies), "no copy at the old leader");
+    for _ in 0..100 {
+        assert!(matches!(s.ask(KvRequest::Get { key: k }), Some(KvReply::Value { value: 7, .. })));
+    }
+    assert!(s.w.follower_reads > served, "no follower answers");
 }

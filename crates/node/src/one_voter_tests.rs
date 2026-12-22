@@ -370,15 +370,21 @@ fn two_dcs(keys: &[Key], doors: Vec<(NodeId, String)>) -> (Lone, GroupId, GroupI
 /// `two_dcs`, with node 1's learned tables capped at `cap` entries
 /// (`Tune::learned_cap`, 0: no cap).
 fn two_dcs_capped(keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone, GroupId, GroupId) {
+    two_dcs_of(2, keys, doors, cap)
+}
+
+/// `two_dcs_capped` with `n` engines, those from node 3 on in DC 2 too:
+/// they know its map, but no members of its group.
+fn two_dcs_of(n: usize, keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone, GroupId, GroupId) {
     let (dc1, dc2) = (DcId(1), DcId(2));
     let in_dc2 = |cfg: EngineConfig| {
-        if cfg.node == nid(2) {
-            EngineConfig { node: far(2), dc: dc2, ..cfg }
-        } else {
+        if cfg.node == nid(1) {
             EngineConfig { tune: Tune { learned_cap: cap, ..cfg.tune.clone() }, ..cfg }
+        } else {
+            EngineConfig { node: far(cfg.node.number()), dc: dc2, ..cfg }
         }
     };
-    let mut c = Lone::new(2, in_dc2);
+    let mut c = Lone::new(n, in_dc2);
     let (ga, gb) = (GroupId::in_dc(dc1, 1).unwrap(), GroupId::in_dc(dc2, 1).unwrap());
     assert_eq!(c.step(0, create(ga, &[1], &[])), Ok(()));
     assert_eq!(c.step(1, Admin::CreateGroup { group: gb, voters: vec![far(2)], learners: vec![] }), Ok(()));
@@ -388,18 +394,21 @@ fn two_dcs_capped(keys: &[Key], doors: Vec<(NodeId, String)>, cap: u64) -> (Lone
     c.map = (0..VSHARDS as u16).map(|v| (VShardId(v), ga, MapEpoch(2))).collect();
     let dc2_map: Vec<_> = (0..VSHARDS as u16).map(|v| (VShardId(v), gb, MapEpoch(2))).collect();
     c.w.control(c.helpers[0], &ToEngine::Map { dc: dc1, epoch: c.epoch, entries: c.map.clone() });
-    c.w.control(c.helpers[1], &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map });
+    for h in &c.helpers[1..] {
+        c.w.control(*h, &ToEngine::Map { dc: dc2, epoch: c.epoch, entries: dc2_map.clone() });
+    }
     for k in keys {
         let vshard = MoveUnit::VShard(k.vshard());
         assert_eq!(c.step(0, Admin::Activate { group: ga, unit: vshard, epoch: 2 }), Ok(()));
         assert_eq!(c.step(1, Admin::Activate { group: gb, unit: vshard, epoch: 2 }), Ok(()));
     }
-    // A door named with no address is node 2, at its address.
+    // A door named with no address is an engine here, at its address.
     if doors.is_empty() {
         c.discovery.insert(dc2, vec![(far(2), c.w.addrs[1].clone())]);
         return (c, ga, gb);
     }
-    let doors = doors.into_iter().map(|(n, a)| (n, if a.is_empty() { c.w.addrs[1].clone() } else { a })).collect();
+    let addr = |n: NodeId| c.w.addrs[n.number() as usize - 1].clone();
+    let doors = doors.into_iter().map(|(n, a)| (n, if a.is_empty() { addr(n) } else { a })).collect();
     let door = ToEngine::Dc { dc: dc2, doors };
     c.w.control(c.helpers[0], &door);
     (c, ga, gb)
@@ -483,6 +492,26 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert!(learned && took < 50, "the group was learned after {took} ms");
     c.run_until(1_000, |_, _| false);
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
+}
+
+/// A front door that finds no leader for the group (nobody told node 3 its
+/// members, and an old member may know only old ones) refuses every frame:
+/// the next one goes through the next door.
+#[test]
+fn a_front_door_that_finds_no_leader_is_replaced_by_the_next() {
+    let (a, b) = (key(42), key(43));
+    let (mut c, ..) = two_dcs_of(3, &[a, b], vec![(far(3), String::new()), (far(2), String::new())], 0);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let balance = |c: &mut Lone, id| match c.ask(1, id, history(b)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    };
+    let before = balance(&mut c, 3);
+    let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+    assert!(matches!(c.ask(0, 4, transfer), KvReply::Done { .. }));
+    c.run_until(5_000, |_, _| false);
+    assert_eq!(balance(&mut c, 5), before + 1, "the delivery never arrived: {}", c.w.describe());
 }
 
 /// One 1-voter engine per DC, node `i` in DC `i + 1` with its group `i + 1`
@@ -1172,6 +1201,71 @@ fn a_keep_alive_read_after_an_engine_stall_does_not_count() {
         } else {
             assert_eq!(r, KvReply::Err(CoreError::NotReady), "the keep-alive read after the stall counted");
         }
+    }
+}
+
+/// Pause node 0 where it stands. Its timers stay due and its inputs wait.
+fn pause(c: &mut Lone) {
+    c.w.frozen = Some(0);
+}
+
+/// Resume node 0 as the runtime does after a pause: first the inputs that
+/// waited, then the timers due, in due order.
+fn resume(c: &mut Lone) {
+    c.w.held.sort_by_key(|(_, input)| matches!(input, plinth_core::io::Input::Timer { .. }));
+    c.w.thaw();
+}
+
+/// A lone voter paused past its helper's silence bound, its group restored
+/// on another engine and written there meanwhile, tells no client anything
+/// from its old copy when it runs again: not a read that waited in the
+/// socket or for its round, nor a write whose log write ended meanwhile
+/// (the restored group lacks it).
+#[test]
+fn an_engine_paused_past_the_silence_bound_answers_nothing_that_waited() {
+    let k = key(42);
+    for (what, request) in [("read in the socket", history(k)), ("read taken before", history(k)), ("write in the log", send(k, 9))] {
+        let (mut c, s) = lone_with_snapshot(&[k]);
+        c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        let client = c.w.connect_test(0, Listener::Client);
+        c.run_until(500, |_, _| false);
+        let request = to_bytes(&ClientFrame::Request { id: 1, request });
+        let syncs = c.w.log_syncs.len();
+        match what {
+            "read in the socket" => {}
+            // The turn that took it from the socket is not over.
+            "read taken before" => {
+                c.w.send_test(client, &request);
+                while c.w.queue.iter().any(|(to, input)| *to == 0 && matches!(input, plinth_core::io::Input::Received { .. })) {
+                    c.w.step();
+                }
+            }
+            // Its sync was started; it ends during the pause.
+            _ => {
+                c.w.send_test(client, &request);
+                while c.w.log_syncs.len() == syncs {
+                    c.w.step();
+                }
+            }
+        }
+        assert!(client_replies(&mut c.w, client).is_empty(), "{what}: answered before the pause");
+        pause(&mut c);
+        // The planner waits at least twice the silence bound.
+        c.run_until(4_100, |_, _| false);
+        store_restored_base(&mut c.s3, G1, G3, s);
+        assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+        serve_restored(&mut c, 1, &[k]);
+        assert_eq!(c.ask(1, 10, send(k, 4)), KvReply::Done { version: 4 }, "the restored group takes a write");
+        if what == "read in the socket" {
+            c.w.send_test(client, &request);
+        }
+        resume(&mut c);
+        let mut got = None;
+        c.run_until(3_000, |w, _| {
+            got = client_replies(w, client).into_iter().find(|(i, _)| *i == 1).map(|(_, r)| r).or(got.take());
+            got.is_some()
+        });
+        assert!(matches!(got, None | Some(KvReply::Err(CoreError::NotReady))), "{what}: answered {got:?}; version 4 is acknowledged on the other engine");
     }
 }
 

@@ -10,11 +10,13 @@ use crate::history::{ActiveSample, AllowedLoss, History, Violation};
 use plinth_core::engine::EngineFiles;
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, NodeId, VShardId};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
 use plinth_core::request::CoreRequest;
 use plinth_wire::{FeedAnswer, Wire};
 use std::fmt::Debug;
 pub use crate::clients::{Client, Op, Retry};
+pub use extra::Extra;
+use extra::draw_drift;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::cmp::Reverse;
@@ -158,6 +160,10 @@ pub trait SimMachine: Machine {
     fn debug_feed_asks(&self) -> usize {
         0
     }
+    /// Groups this machine leads whose batch is open.
+    fn debug_open_batches(&self) -> usize {
+        0
+    }
     /// Spare follower copies given up and built again (`Group::copy_give_ups`).
     fn debug_copy_give_ups(&self) -> (u64, u64) {
         (0, 0)
@@ -296,6 +302,18 @@ pub struct SimConfig {
     /// and clients send some reads to them. 0 (the default) runs as
     /// before read replicas, event for event.
     pub readers: usize,
+    /// Longest pause of a client between two operations, in ms (0: none).
+    pub think_ms: u64,
+    /// Operations each client makes once faults have stopped and the
+    /// cluster settled, before the final reads: one without an answer is a
+    /// stuck group (`History::stuck`). 0: none.
+    pub probe_ops: usize,
+    /// Share of the attempts sent to any voter, not to the leader the client
+    /// knows (0, the default: none), as by clients that just started: they
+    /// find a new leader while others still ask the old one.
+    pub stray: f64,
+    /// Faults beyond the default plan (`world::extra`), all off by default.
+    pub extra: Extra,
 }
 
 impl Default for SimConfig {
@@ -357,6 +375,10 @@ impl Default for SimConfig {
             discovery_outages: false,
             followers: Some(FollowerApply::Off),
             readers: 0,
+            think_ms: 20,
+            probe_ops: 0,
+            stray: 0.0,
+            extra: Extra::default(),
         }
     }
 }
@@ -427,6 +449,8 @@ pub(crate) struct Link {
 pub(crate) enum Event {
     /// An input for a node, valid only for that incarnation.
     Input { node: usize, inc: u64, input: Input },
+    /// A node's timer, due at `at` of the node's own clock.
+    Timer { node: usize, inc: u64, token: Token, at: Mono },
     /// A disk operation of a node completes: its effect lands now, then
     /// the node learns it (valid only for that incarnation).
     Disk { node: usize, inc: u64, id: u64 },
@@ -449,6 +473,8 @@ pub(crate) enum Event {
     /// The next door fault or discovery outage (`SimConfig::door_faults`,
     /// `discovery_outages`).
     ScaleFault,
+    /// The next fault of `SimConfig::extra`.
+    ExtraFault,
     /// Global discovery comes back.
     DiscoveryUp,
     /// Sample active vshards.
@@ -485,6 +511,8 @@ pub(crate) enum Heal {
     Partition(Vec<(usize, usize)>, Vec<usize>),
     /// Speed a slow node up again.
     Slow(usize),
+    /// Speed a node's syncs up again (`Extra::slow_sync_ms`).
+    SlowSync(usize),
 }
 
 #[derive(Debug)]
@@ -517,8 +545,18 @@ pub(crate) struct NodeSlot<M> {
     pub inc: u64,
     pub disk: SimDisk,
     pub config: EngineConfig,
-    /// Monotonic clock = sim time + offset (machines boot at different times).
+    /// Monotonic clock = sim time + offset (machines boot at different times),
+    /// at the node's own rate (`NodeSlot::mono`).
     pub mono_offset: u64,
+    /// How much faster (or slower) its clock runs, in parts per million.
+    pub drift_ppm: i64,
+    /// Time its clock stood still (`Extra::freeze_ms`), in ns.
+    pub frozen_ns: u64,
+    /// It handles nothing before this (sim ns): the process or the whole
+    /// machine stands still (`Extra::pause_ms`, `freeze_ms`).
+    pub paused_until: u64,
+    /// Its syncs take up to this much longer (`Extra::slow_sync_ms`), ns.
+    pub slow_sync_ns: u64,
     /// Wall clock skew in ms (bounded, never moves backwards).
     pub wall_skew_ms: u64,
     /// Extra network delay while slow.
@@ -636,6 +674,9 @@ pub struct World<M, E: SimEngine> {
     /// Nodes a partition cut off (from all, or from some nodes), with how
     /// many partitions count each: they count toward `max_out`.
     cut_off: BTreeMap<usize, u32>,
+    /// One-way silences (`Extra::stall_ms`): what node `.0` sends node `.1`
+    /// arrives no earlier than this (sim ns).
+    stalls: BTreeMap<(usize, usize), u64>,
     pub(crate) helpers: Vec<HelperState>,
     /// Simulated S3: key -> bytes.
     pub(crate) s3: BTreeMap<String, Vec<u8>>,
@@ -671,6 +712,9 @@ pub struct World<M, E: SimEngine> {
     /// Crash points reached.
     pub(crate) points: crate::crash::Tally,
     pub(crate) moving: Option<SimMove>,
+    /// The epoch of the move that last asked a node's helper to export a
+    /// unit (it names the upload).
+    pub(crate) export_epochs: BTreeMap<(usize, MoveUnit), u64>,
     /// The restore of a 1-voter group in progress (the scripted tests
     /// start it).
     pub(crate) restoring: Option<SimRestore>,
@@ -695,6 +739,12 @@ pub struct World<M, E: SimEngine> {
     pub(crate) finished: bool,
     /// No new workload operations start (faults ended).
     pub(crate) closed: bool,
+    /// The probe operations run (`SimConfig::probe_ops`).
+    pub(crate) probing: bool,
+    /// They ran: the final reads come next.
+    pub(crate) probed: bool,
+    /// Crashes of a node that led a group with an open batch.
+    pub(crate) open_batch_crashes: u64,
     last_active: Vec<(NodeId, DcId, GroupId, VShardId)>,
     /// Leader completeness: the highest committed entry seen per group.
     committed: BTreeMap<GroupId, Committed>,
@@ -738,6 +788,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 },
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
+                drift_ppm: draw_drift(&mut rng, cfg.extra.drift_ppm),
+                frozen_ns: 0,
+                paused_until: 0,
+                slow_sync_ns: 0,
                 slow_ns: 0,
                 pending: BTreeMap::new(),
                 idle_armed: false,
@@ -780,6 +834,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             next_io: 0,
             cuts: BTreeMap::new(),
             cut_off: BTreeMap::new(),
+            stalls: BTreeMap::new(),
             helpers,
             s3: BTreeMap::new(),
             maps: BTreeMap::new(),
@@ -799,6 +854,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             blocks: BlockStats::default(),
             points: crate::crash::Tally::default(),
             moving: None,
+            export_epochs: BTreeMap::new(),
             restoring: None,
             restored: BTreeMap::new(),
             quiet_until: BTreeMap::new(),
@@ -813,6 +869,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             faults_on: false,
             finished: false,
             closed: false,
+            probing: false,
+            probed: false,
+            open_batch_crashes: 0,
             last_active: Vec::new(),
             committed: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
@@ -926,6 +985,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule(3_500 * MS, Event::ScaleFault);
             }
         }
+        if self.cfg.faults && self.cfg.extra.any_fault() {
+            self.schedule(2_500 * MS, Event::ExtraFault);
+        }
         self.schedule((2_000 + self.cfg.duration_ms) * MS, Event::EndFaults);
         let mut events = 0u64;
         while !self.finished {
@@ -1014,6 +1076,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Input { node, inc, input } => self.deliver(node, inc, input),
+            Event::Timer { node, inc, token, at } => self.timer_due(node, inc, token, at),
             Event::Disk { node, inc, id } => {
                 let step = self.nodes[node].pending.get(&id).filter(|_| self.nodes[node].inc == inc).and_then(|p| p.op.durable());
                 if let Some(input) = self.finish_io(node, inc, id) {
@@ -1034,6 +1097,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::Fault => self.inject_fault(),
             Event::Heal(h) => self.heal(h),
             Event::ScaleFault => self.scale_fault(),
+            Event::ExtraFault => self.extra_fault(),
             Event::DiscoveryUp => {
                 self.discovery_down = false;
                 self.note("discovery is back".to_string());
@@ -1081,8 +1145,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if slot.inc != inc {
             return;
         }
+        if self.now < slot.paused_until {
+            let at = slot.paused_until;
+            self.schedule(at, Event::Input { node: i, inc, input });
+            return;
+        }
+        let mono = slot.mono(self.now);
         let Some(m) = slot.machine.as_mut() else { return };
-        let mono = Mono(self.now + slot.mono_offset);
         let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
         let mut out = Vec::new();
         m.handle(mono, wall, input, &mut out);
@@ -1131,9 +1200,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if slot.inc != inc {
             return;
         }
+        if self.now < slot.paused_until {
+            let at = slot.paused_until;
+            self.schedule(at, Event::Idle { node: i, inc });
+            return;
+        }
         slot.idle_armed = false;
+        let mono = slot.mono(self.now);
         let Some(m) = slot.machine.as_mut().filter(|m| m.wants_idle()) else { return };
-        let mono = Mono(self.now + slot.mono_offset);
         let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
         let mut out = Vec::new();
         m.idle(mono, wall, &mut out);
@@ -1227,8 +1301,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule_in(0, Event::SyncFsIssued { node: i, inc, id });
             }
             Output::SetTimer { token, at } => {
-                let t = at.0.saturating_sub(self.nodes[i].mono_offset).max(now);
-                self.input_at(i, t, Input::Timer { token });
+                let mut t = self.nodes[i].sim_time(at);
+                if t <= now {
+                    t = now + self.turn_delay();
+                }
+                let inc = self.nodes[i].inc;
+                self.schedule(t, Event::Timer { node: i, inc, token, at });
             }
         }
     }
@@ -1240,7 +1318,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let id = self.next_io;
         let inc = self.nodes[i].inc;
         self.nodes[i].pending.insert(id, PendingIo { token, op });
-        let d = self.disk_delay(sync);
+        let d = self.disk_delay(sync) + self.slow_sync(i, sync);
         self.schedule_in(d, Event::Disk { node: i, inc, id });
         id
     }
@@ -1309,7 +1387,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let how = if power { "power loss" } else { "process killed" };
         self.note(format!("node {} crashes ({how})", i + 1));
+        if power {
+            // A loss this allows is looked up by what its group served
+            // (`History::active`): also what it served for less than the
+            // time between two samples.
+            self.record_active();
+        }
         if let Some(m) = self.nodes[i].machine.take() {
+            self.open_batch_crashes += u64::from(m.debug_open_batches() > 0);
             self.learned_gone.add(m.debug_learned_counts());
             let (g, r) = m.debug_copy_give_ups();
             self.give_ups_gone = (self.give_ups_gone.0 + g, self.give_ups_gone.1 + r);
@@ -1340,7 +1425,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             self.nodes[i].disk.process_crash();
         }
-        let back = self.rng.gen_range(100..RESTART_MAX_MS) * MS;
+        let quick = if power { None } else { self.quick_restart() };
+        let back = quick.unwrap_or_else(|| self.rng.gen_range(100..RESTART_MAX_MS) * MS);
         self.schedule_in(back, Event::Restart { node: i });
     }
 
@@ -1420,7 +1506,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         };
         let d = self.net_delay(from) + wan;
         let next_at = self.links.get(&peer).map_or(0, |p| p.next_at);
-        let at = fifo_at(self.now, d, next_at);
+        let at = fifo_at(self.now, d, next_at).max(self.stalled_until(nodes));
         self.set_next_at(peer, at);
         self.schedule(at, Event::Net { conn: peer, data: Some(data) });
     }
@@ -1628,6 +1714,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Heal::Slow(i) => self.nodes[i].slow_ns = 0,
+            Heal::SlowSync(i) => self.nodes[i].slow_sync_ns = 0,
         }
     }
 
@@ -1665,8 +1752,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.closed = true;
         self.cuts.clear();
         self.cut_off.clear();
+        self.stalls.clear();
         for i in 0..self.nodes.len() {
             self.nodes[i].slow_ns = 0;
+            self.nodes[i].slow_sync_ns = 0;
             self.nodes[i].disk.full = false;
         }
         let settle = self.cfg.settle_ms * MS;
@@ -1683,6 +1772,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     fn sample(&mut self) {
+        self.record_active();
+        if !self.finished {
+            self.schedule_in(20 * MS, Event::Sample);
+        }
+    }
+
+    /// The vshards every leader serves now, if they changed.
+    fn record_active(&mut self) {
         let mut active = Vec::new();
         for i in 0..self.nodes.len() {
             let Some(m) = self.nodes[i].machine.as_ref() else { continue };
@@ -1700,9 +1797,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if active != self.last_active {
             self.history.active.push(ActiveSample { at_ns: self.now, active: active.clone() });
             self.last_active = active;
-        }
-        if !self.finished {
-            self.schedule_in(20 * MS, Event::Sample);
         }
     }
 
@@ -1765,10 +1859,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         continue;
                     }
                 }
-                if v.commit > held.map_or(0, |c| c.index) || held.is_some_and(|c| v.term > c.leader_term) {
+                if v.commit > held.map_or(0, |c| c.index) {
                     if let Some(term) = m.debug_term(g, v.commit) {
                         self.committed.insert(g, Committed { index: v.commit, term, leader_term: v.term, at: self.now });
                     }
+                } else if let Some(c) = held.filter(|c| v.term > c.leader_term) {
+                    // A new leader's own commit index starts lower: the
+                    // entry, which it holds, stays committed.
+                    self.committed.insert(g, Committed { leader_term: v.term, ..c });
                 }
             }
         }
@@ -1779,7 +1877,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             found.push_str(&format!("; committed by {}ms; voters' power losses since 1 s before: [{}]", at / MS, losses.join(", ")));
             if self.double_loss_allowed(g, at) {
                 self.note(format!("allowed loss: {found}"));
-                self.history.allowed_losses.push(AllowedLoss { group: g, at_ns: at, what: found });
+                self.history.allowed_losses.push(AllowedLoss { group: g, at_ns: self.now, what: found });
             } else {
                 self.history.lost_commits.push(Violation(found));
             }
@@ -1792,7 +1890,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// member counted an unguarded vote or an election by every voter.
     fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
         let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
-        let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms);
+        let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms) + self.cfg.extra.sync_lag_ms();
         let (from, to) = (at.saturating_sub(COMMIT_SEEN_MS * MS), at + (period + SYNC_LATENCY_MS) * MS);
         let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
         let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
@@ -1898,6 +1996,7 @@ fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memo
     }
 }
 
+mod extra;
 mod feed;
 mod relay;
 

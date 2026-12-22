@@ -338,6 +338,12 @@ impl RaftLog {
         self.boot = boot;
     }
 
+    /// After `LogEvent::Recovered`: nothing was ever recorded here, not even
+    /// the configuration `bootstrap` starts with.
+    pub fn is_blank(&self) -> bool {
+        self.state.confs.is_empty() && self.state.last == 0
+    }
+
     /// After `LogEvent::Recovered`: the log was last opened in another
     /// machine boot (or never recorded one), so a power loss may have taken
     /// writes this member reported persisted but never synced (periodic

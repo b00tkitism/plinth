@@ -34,6 +34,14 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    answer would never finish it (sim seed 5745).
 4. It is cleared when its commit reaches the leader's through verified
    entries at an entry of the leader's term, or when it becomes leader.
+   The leader's commit is the one its appends name (`lost_tail_commit`).
+   A heartbeat names a lower one, `min(matched, commit)`: it was 0 in one
+   sent before the leader first heard from the member, and the end of the
+   first part when the lost entries came back in parts. Compared with
+   that, the guard ended while acknowledged entries were still missing
+   (sim seed 5509 of the merged 1.6 fixes). A heartbeat still clears it
+   once its commit gets there: in a group without writes nothing else
+   carries the last commit.
 5. `lost_tail_may_vote` makes its votes count in full again; 2 and 3
    still hold. The node sets it once `Tune::lost_tail_grace_ms` ran out
    and `lost_tail_peer_seen`, else once `Tune::lost_tail_alone_ms` ran out.
@@ -54,9 +62,13 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    lose it to one power loss and keep the change; then every voter of the
    new configuration may lack it (sim seed 1460). So a win only through
    weak votes ("every voter granted") also needs the votes of these
-   members. Only then does a candidate send them its (pre-)vote request,
-   and `RawNode::step` lets their vote answers through (it drops other
-   answers from members the configuration lacks). One that
+   members. The same goes for a voter added by a change that this member
+   holds but has not applied: the leader may have committed entries with
+   its help, and it alone holds them once the leader lost them. The node
+   adds those voters to the list before each campaign. Only then does a
+   candidate send them its (pre-)vote request, and `RawNode::step`
+   lets their vote answers through (it drops other answers from members
+   the configuration lacks). One that
    holds more refuses (rule 7 and `vendor/raft-lost-tail-longer-log.md`
    then let it win and hand its entries on); one that is gone for good
    leaves the election to the guard's timeouts (rule 5). Nothing changes
@@ -524,4 +536,92 @@ index 34115dc..48cac4e 100644
          Err(Error::StepPeerNotFound)
      }
  
+```
+
+## Diff of rule 4's commit (on top of the above)
+
+```diff
+--- a/src/raft.rs
++++ b/src/raft.rs
+@@ -228,6 +228,11 @@
+     /// verified (0 = none yet).
+     pub lost_tail_verified: u64,
+ 
++    /// With `lost_tail`: the leader's commit index, as the appends of the
++    /// current term named it (the highest). A heartbeat does not name it:
++    /// its commit is at most what the leader knows this member holds.
++    pub lost_tail_commit: u64,
++
+     /// With `lost_tail`: its votes count in full again (the node gave up
+     /// waiting to catch up); the rest of `lost_tail` still holds.
+     pub lost_tail_may_vote: bool,
+@@ -413,6 +418,7 @@
+                 timeout_now_sent: false,
+                 lost_tail: false,
+                 lost_tail_verified: 0,
++                lost_tail_commit: 0,
+                 lost_tail_may_vote: false,
+                 lost_tail_peer_seen: false,
+                 lost_tail_longer: (0, 0),
+@@ -1065,6 +1071,7 @@
+         self.abort_leader_transfer();
+         self.timeout_now_sent = false;
+         self.lost_tail_verified = 0;
++        self.lost_tail_commit = 0;
+ 
+         self.prs.reset_votes();
+ 
+@@ -2377,6 +2384,7 @@
+                     // acknowledged write that survived.
+                     self.lost_tail = false;
+                     self.lost_tail_verified = 0;
++                    self.lost_tail_commit = 0;
+                     self.lost_tail_may_vote = false;
+                     self.lost_tail_peer_seen = false;
+                     self.become_leader();
+@@ -2645,7 +2653,8 @@
+             to_send.set_index(last_idx);
+             if self.lost_tail {
+                 self.lost_tail_verified = cmp::max(self.lost_tail_verified, last_idx);
+-                self.maybe_clear_lost_tail(m.commit);
++                self.lost_tail_commit = cmp::max(self.lost_tail_commit, m.commit);
++                self.maybe_clear_lost_tail();
+             }
+         } else {
+             debug!(
+@@ -2705,8 +2714,10 @@
+                 reject.commit = self.raft_log.committed;
+                 reject.context = LOST_TAIL_CONTEXT.to_vec().into();
+                 self.r.send(reject, &mut self.msgs);
++            } else {
++                // Only heartbeats tell an idle group of the last commit.
++                self.maybe_clear_lost_tail();
+             }
+-            self.maybe_clear_lost_tail(m.commit);
+         } else {
+             self.raft_log.commit_to(m.commit);
+         }
+@@ -2764,11 +2775,12 @@
+     }
+ 
+     /// Clear `lost_tail` once this member's commit reached the leader's
+-    /// (`leader_commit`), through entries an append of this term verified,
++    /// (`lost_tail_commit`), through entries an append of this term verified,
+     /// at an entry of the leader's term: every entry committed before, the
+     /// acknowledged ones it lost included, is then in its log again
+     /// (patch: vendor/raft-lost-tail.md).
+-    fn maybe_clear_lost_tail(&mut self, leader_commit: u64) {
++    fn maybe_clear_lost_tail(&mut self) {
++        let leader_commit = self.lost_tail_commit;
+         let committed = self.raft_log.committed;
+         // Verified by an append of this term, not merely recovered: the
+         // recovered commit may sit at a stale tail the leader replaced.
+@@ -2784,6 +2796,7 @@
+             );
+             self.lost_tail = false;
+             self.lost_tail_verified = 0;
++            self.lost_tail_commit = 0;
+             self.lost_tail_may_vote = false;
+             self.lost_tail_peer_seen = false;
+         }
 ```

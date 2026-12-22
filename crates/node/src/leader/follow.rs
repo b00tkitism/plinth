@@ -25,7 +25,7 @@
 //! applies only entries raft handed it, never reads the log back, and the
 //! group drops it.
 
-use super::{Leader, Phase, RoundWait};
+use super::{Asked, Leader, Phase, RoundWait};
 use crate::env::{Env, Raw};
 use crate::sink::{ClientRef, Sink};
 use crate::stats::Refusal;
@@ -337,7 +337,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let now = self.batcher.stamp(0);
         self.state.note_read(&req, now);
-        self.reads.queued.push((c, req));
+        self.reads.queued.push((c, Asked::Read(req)));
     }
 
     /// Follower: ask `leader` for the read index of the reads queued this
@@ -443,7 +443,8 @@ impl<E: NodeEngine> Leader<E> {
     /// replicas too; in periodic sync with the quorum-durable index (`own`
     /// is this member's durable index and its entry's term). Sent when
     /// either changed and every `FOLLOW_EVERY_MS`, and only while someone
-    /// keeps a copy: followers that apply, or read replicas.
+    /// keeps a copy: followers that apply, or read replicas. Notes what
+    /// they may serve (`shown`) too, so it runs at the end of every step.
     pub fn send_follow(&mut self, raw: &Raw, own: (u64, u64), env: &Env<'_, E>, sink: &mut Sink<E>) {
         if self.phase != Phase::Serving || raw.raft.state != StateRole::Leader {
             return;
@@ -458,8 +459,10 @@ impl<E: NodeEngine> Leader<E> {
         if mode == FollowerApply::Off && replicas.is_empty() {
             // Copies apply the switch to Off themselves.
             self.follow_sent = None;
+            self.shown = 0;
             return;
         }
+        self.shown = raw.raft.raft_log.committed;
         let durable = if env.cfg.sync_on_commit { 0 } else { self.quorum_durable(raw, own, env.cfg.node) };
         let due = match self.follow_sent {
             Some((m, d, at)) => m != mode || d != durable || sink.now.since(at) >= FOLLOW_EVERY_MS * 1_000_000,

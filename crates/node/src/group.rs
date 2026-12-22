@@ -35,7 +35,7 @@ use plinth_wire::{from_bytes, to_bytes, Wire};
 use prost::Message as _;
 use raft::eraftpb::{ConfChange, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message as RaftMessage, MessageType};
 use raft_proto::{new_conf_change_single, ConfChangeI};
-use raft::{RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
+use raft::{GetEntriesContext, RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
 use crate::raft_id::{from_raft, members_of, to_raft, to_raft_all, valid_members};
 use slog::{warn, Logger};
 use std::collections::{BTreeMap, VecDeque};
@@ -97,13 +97,13 @@ fn election_tick(tune: &Tune) -> usize {
 const LEASE_JITTER_MS: u64 = 10;
 
 /// Length of a leader's read lease in ns, or `None` if leases are off
-/// (`Tune::read_lease`) or the timeouts are too short for one. A follower that heard the leader ignores
-/// non-transfer votes until `election_tick` of its ticks passed (raft's
-/// `in_lease`, check_quorum on); its first tick may come at once, so that is
-/// at least `(election_tick - 1) * tick_ms`. A lease counted from before the
-/// heartbeat round was sent ends earlier: less 0.2 % for the two clocks'
-/// drift, less a jitter margin, and at most half the election timeout. No
-/// lease that would not outlast a heartbeat interval.
+/// (`Tune::read_lease`) or the timeouts are too short for one. A follower
+/// that heard the leader's heartbeat ignores non-transfer votes until
+/// `election_tick` of its ticks passed (`Group::vote_fence_ticks`); its first
+/// tick may come at once, so that is at least `(election_tick - 1) * tick_ms`.
+/// A lease counted from before the heartbeat round was sent ends earlier: less
+/// 0.2 % for the two clocks' drift, less a jitter margin, and at most half the
+/// election timeout. No lease that would not outlast a heartbeat interval.
 pub(crate) fn lease_ns(tune: &Tune) -> Option<u64> {
     let tick = tick_ms(tune);
     let election = election_tick(tune) as u64;
@@ -147,10 +147,11 @@ pub(crate) fn raft_config(me: NodeId, group: GroupId, seed: u64, tune: &Tune, ap
         max_committed_size_per_ready: COMMITTED_PER_READY,
         // A commit advance rides on the next append or heartbeat instead of
         // its own empty MsgAppend (and response) to every follower: fewer
-        // raft messages per entry when batches are small. Only the leader
-        // answers clients, so followers learning the commit up to one
-        // heartbeat later delays nothing a client waits for (raft still
-        // broadcasts at once while a configuration change is pending).
+        // raft messages per entry when batches are small. Followers learn
+        // the commit up to one heartbeat later: no write waits for that, and
+        // a follower's read takes it from the leader's read index if its
+        // entry is there (raft still broadcasts at once while a
+        // configuration change is pending).
         skip_bcast_commit: true,
         // CONTRACT: vendor/raft-seeded-rng.md adds this field.
         election_seed: mix(seed ^ mix(group.0)),
@@ -255,9 +256,8 @@ enum Start {
     /// An existing member restarting.
     Restart,
     /// `Admin::CreateGroup`: bootstrap with this configuration.
+    /// `Admin::JoinGroup`: with none; the leader's snapshot brings one.
     Create(ConfState, Admin),
-    /// `Admin::JoinGroup`: start empty and wait for the leader.
-    Join(Admin),
     /// `Admin::RestoreGroup`: start with this configuration from the
     /// snapshot at this index (its state is the helper's base there).
     Restore(ConfState, LogIndex, Admin),
@@ -282,6 +282,13 @@ struct Waiting {
     meta: bool,
 }
 
+/// A snapshot replaced the log and is not on disk yet. Raft still counts the
+/// old log as the one applied, so an election now would read entries that
+/// are gone.
+fn snapshot_waits(waiting: &VecDeque<(u64, Waiting)>) -> bool {
+    waiting.iter().any(|(_, w)| w.snapshot.is_some())
+}
+
 /// One member of one group.
 /// `E`: the engine whose requests the group serves.
 pub(crate) struct Group<E: NodeEngine> {
@@ -292,7 +299,7 @@ pub(crate) struct Group<E: NodeEngine> {
     log: Logger,
     store: Store,
     start: Option<Start>,
-    /// A 1-voter member whose log was empty at its restart: its create or
+    /// A member whose log holds nothing at its restart: its create, join or
     /// restore crashed before its first write landed. It waits, raft not
     /// started, for that step again (`start_again`).
     awaits_start: bool,
@@ -351,9 +358,12 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Counters since the last `take_stats`.
     stats: GroupStats,
     /// Raft ticks left during which vote and pre-vote requests that are not
-    /// part of a leadership transfer are dropped: a restarted member
-    /// lost the time it last heard the leader, which made it ignore them,
-    /// and must not help elect a new leader while an old one's lease holds.
+    /// part of a leadership transfer are dropped: this member's promise to
+    /// the leader whose heartbeat it answered, which may count its lease
+    /// from that answer. raft makes the same promise, but forgets it when a
+    /// message of a later term (a late refusal, say) clears its leader. Set
+    /// at every heartbeat, and at a restart, which forgets when the last
+    /// one came.
     vote_fence_ticks: usize,
     /// Periodic-sync mode: a member
     /// restarted after a power loss may have lost writes it acknowledged,
@@ -437,7 +447,8 @@ impl<E: NodeEngine> Group<E> {
         Self::new(id, env, seed, log, Start::Restart, sink)
     }
 
-    /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`].
+    /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
+    /// empty for `Admin::JoinGroup`.
     pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
     }
@@ -455,8 +466,8 @@ impl<E: NodeEngine> Group<E> {
         self.awaits_start
     }
 
-    /// `Admin::CreateGroup` (with no `index`) or `Admin::RestoreGroup`
-    /// again, on a member that [`Self::awaits_start`].
+    /// `Admin::CreateGroup` or `Admin::JoinGroup` (with no `index`), or
+    /// `Admin::RestoreGroup`, again on a member that [`Self::awaits_start`].
     pub fn start_again(&mut self, conf: ConfState, index: Option<LogIndex>, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.awaits_start = false;
         self.start = Some(match index {
@@ -464,11 +475,6 @@ impl<E: NodeEngine> Group<E> {
             None => Start::Create(conf, admin),
         });
         self.recovered(env, sink);
-    }
-
-    /// `Admin::JoinGroup` on an empty member.
-    pub fn join(id: GroupId, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self::new(id, env, seed, log, Start::Join(admin), sink)
     }
 
     fn raft_log(&self) -> Option<&RaftLog> {
@@ -495,6 +501,11 @@ impl<E: NodeEngine> Group<E> {
     /// True once Raft runs.
     pub fn is_running(&self) -> bool {
         matches!(self.store, Store::Running(_))
+    }
+
+    /// True while Raft counts this member in the group's configuration.
+    pub fn is_member(&self) -> bool {
+        matches!(&self.store, Store::Running(raw) if raw.raft.prs().get(raw.raft.id).is_some())
     }
 
     /// Whether this member leads now, as Raft itself says (`role` is
@@ -640,13 +651,8 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         match start {
-            // No other member can bring a 1-voter log to life.
-            Start::Restart if !initialized && env.cfg.voters == Voters::ONE => self.awaits_start = true,
+            Start::Restart if self.raft_log().is_some_and(RaftLog::is_blank) => self.awaits_start = true,
             Start::Restart => self.start_raft(env, sink),
-            Start::Join(admin) => {
-                self.start_raft(env, sink);
-                sink.admin_done(admin, Ok(()));
-            }
             Start::Create(_, admin) | Start::Restore(_, _, admin) if initialized => {
                 // Idempotent: the group already exists here.
                 self.start_raft(env, sink);
@@ -766,6 +772,10 @@ impl<E: NodeEngine> Group<E> {
         // Reads queued since the last step share one ReadIndex round, sent
         // in this step's Ready, as does a batch closed since.
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
+            if env.fenced {
+                // It answers nothing, nor what came before the fence.
+                leader.refuse_reads(&CoreError::NotReady, None, sink);
+            }
             leader.start_round(raw, sink);
             leader.stepped();
         }
@@ -965,7 +975,7 @@ impl<E: NodeEngine> Group<E> {
     fn on_soft_state(&mut self, leader_id: u64, role: StateRole, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if leader_id != self.leader_id {
             // Answers to asks sent to the old leader no longer count.
-            let hint = (leader_id != 0).then_some(NodeId(leader_id));
+            let hint = (leader_id != 0).then(|| from_raft(self.id, leader_id));
             if let Some(f) = self.follower.as_mut() {
                 f.asks_lost(hint, sink);
             }
@@ -1155,6 +1165,18 @@ impl<E: NodeEngine> Group<E> {
             // Dropped unanswered, as raft drops one inside its own lease.
             return;
         }
+        if msg.get_msg_type() == MessageType::MsgPropose {
+            // raft passes a follower's proposal on to the leader. Only a
+            // leader proposes here, so its sender stepped down in the turn
+            // it proposed: it told the clients to try again, and prepared
+            // the commands on a state that may be behind this one.
+            return;
+        }
+        if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() {
+            // A member that joined empty waits for the leader's snapshot: a
+            // log sent from its first entry lacks the first configuration.
+            return;
+        }
         let lost = match &self.store {
             Store::Running(raw) => lost_commit_at(&raw.raft, &msg),
             _ => None,
@@ -1163,10 +1185,14 @@ impl<E: NodeEngine> Group<E> {
             self.lower_lost_commit(at, sink);
         }
         if let Store::Running(raw) = &mut self.store {
-            let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg);
+            let hand_on = self.periodic_sync && removed_and_ahead(&raw.raft, &msg) && !snapshot_waits(&self.waiting);
+            let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);
+            if heartbeat == Some((raw.raft.leader_id, raw.raft.term)) {
+                self.vote_fence_ticks = election_tick(&self.tune);
+            }
             if hand_on {
                 let _ = raw.campaign();
             }
@@ -1227,7 +1253,12 @@ impl<E: NodeEngine> Group<E> {
             log.tick(sink.now, &mut sink.out);
         }
         let Store::Running(raw) = &mut self.store else { return };
-        raw.tick();
+        if self.periodic_sync && campaigns_now(&raw.raft) {
+            raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
+        }
+        if !snapshot_waits(&self.waiting) {
+            raw.tick();
+        }
         if !raw.raft.lost_tail {
             // Caught up with a leader (or never guarded): it holds every
             // write it acknowledged. A flag check once it is recorded.
@@ -1475,6 +1506,15 @@ impl<E: NodeEngine> Group<E> {
                 if !raw.raft.lost_tail {
                     raw.raft.raft_log.maybe_commit(index, term);
                 }
+                // The leader's entry at `index` is of its term. Another one
+                // committed here is a write it lacks (periodic sync, a
+                // window the others lost), which this copy may hold: it
+                // answers nothing before the leader's log is here.
+                let log = &raw.raft.raft_log;
+                if index <= log.committed && log.term(index).ok() != Some(term) {
+                    f.on_refused(ctx, hint, sink);
+                    return;
+                }
                 f.on_answer(ctx, index, time, raw, env, sink);
             }
             PeerMsg::ReadRefused { ctx, hint: theirs, .. } => {
@@ -1608,7 +1648,6 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
-    /// A delivery-stream frame for this group's leader.
     /// Periodic sync: a syncfs is being issued after this log's writes.
     /// The last index written, and its entry's term, are durable once it
     /// lands (`durable_landed`).
@@ -1750,9 +1789,17 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                let cc = member_change(self.id, &raw.raft.prs().conf().to_conf_state(), voters, learners);
+                let current = raw.raft.prs().conf().to_conf_state();
+                let cc = member_change(self.id, &current, voters, learners);
                 if cc.changes.is_empty() {
                     sink.admin_done(admin.clone(), Ok(()));
+                    return;
+                }
+                if adds_new_voter(&cc, &current) && raw.store().first_index().unwrap_or(1) == 1 {
+                    if let Some(leader) = self.leader.as_mut() {
+                        leader.first_snapshot();
+                    }
+                    sink.admin_done(admin.clone(), Err(NEVER_TRIMMED.into()));
                     return;
                 }
                 if raw.raft.has_pending_conf() {
@@ -1870,6 +1917,20 @@ impl<E: NodeEngine> Group<E> {
         self.follower_since
     }
 
+    /// This member's raft (tests).
+    #[cfg(test)]
+    pub fn raft(&self) -> Option<&raft::Raft<RaftLog>> {
+        let Store::Running(raw) = &self.store else { return None };
+        Some(&raw.raft)
+    }
+
+    /// [`Self::raft`], to set when it campaigns.
+    #[cfg(test)]
+    pub fn raft_mut(&mut self) -> Option<&mut raft::Raft<RaftLog>> {
+        let Store::Running(raw) = &mut self.store else { return None };
+        Some(&mut raw.raft)
+    }
+
     /// The last index of this member's log (tests).
     #[cfg(test)]
     pub fn last_index(&self) -> Option<u64> {
@@ -1945,6 +2006,11 @@ impl<E: NodeEngine> Group<E> {
             last_index: r.raft_log.last_index(),
             unguarded: self.tail_unguarded(),
         })
+    }
+
+    /// For simulations: this member leads with a batch open.
+    pub fn debug_open_batch(&self) -> bool {
+        self.leader.as_ref().is_some_and(|l| l.batch_open())
     }
 
     /// For simulation checkers: the term of the entry at `index`, if this
@@ -2046,6 +2112,17 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
     }
 }
 
+/// A new voter starts empty and learns the members from the leader's
+/// snapshot. A log never trimmed sends it none, only every entry: the
+/// changes since the group's first configuration, not that one. A voter
+/// knowing no members never campaigns; one knowing only itself leads alone.
+const NEVER_TRIMMED: &str = "the group's log was never trimmed, so a new voter would not learn its members; retry once its first snapshot is stored";
+
+/// Whether `cc` adds a voter that is no learner of `current` yet.
+fn adds_new_voter(cc: &ConfChangeV2, current: &ConfState) -> bool {
+    cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && !current.learners.contains(&c.node_id))
+}
+
 /// Whether a group with `voters` voters and `learners` learners fits an
 /// engine configured with `cfg` voters per group (`new`: it is being
 /// created). One value per cluster, so 1- and 3-voter groups never mix: a
@@ -2142,6 +2219,29 @@ pub(crate) fn lost_commit_at<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) 
 /// vendor/raft-lost-tail.md adds `raft.lost_tail_removed`, rule 8).
 fn removed_by_newest_change(log: &RaftLog) -> Vec<u64> {
     log.newest_change().map(|(before, after)| removed_voters(before, after)).unwrap_or_default()
+}
+
+/// The next tick makes this member campaign, if raft lets it.
+fn campaigns_now<S: Storage>(raft: &raft::Raft<S>) -> bool {
+    raft.state != StateRole::Leader && raft.election_elapsed + 1 >= raft.randomized_election_timeout()
+}
+
+/// Who a campaign asks besides the voters, if only weak votes win it: the
+/// members the newest change removed, and the voters a change in the log adds
+/// that is not applied here. That change may have committed unheard: the
+/// leader then committed entries with the help of the voter added, which
+/// alone holds them once the leader lost them to a power loss.
+fn asked_besides_voters(raft: &raft::Raft<RaftLog>) -> Vec<u64> {
+    let log = &raft.raft_log;
+    let mut ids = removed_by_newest_change(raft.store());
+    let unapplied = log.slice(log.applied + 1, log.last_index() + 1, None, GetEntriesContext::empty(false)).unwrap_or_default();
+    let changes = unapplied.iter().filter(|e| e.get_entry_type() == EntryType::EntryConfChangeV2);
+    for change in changes.filter_map(|e| ConfChangeV2::decode(&e.data[..]).ok()).flat_map(|cc| cc.changes) {
+        if change.get_change_type() == ConfChangeType::AddNode && !raft.prs().conf().voters().contains(change.node_id) {
+            ids.push(change.node_id);
+        }
+    }
+    ids
 }
 
 /// The voters (incoming or outgoing) of `before` that `after` no longer
