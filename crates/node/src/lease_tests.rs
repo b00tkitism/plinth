@@ -296,3 +296,40 @@ fn a_leader_with_a_slow_log_answers_nothing_older_than_its_followers_serve() {
         assert_eq!(ask(&mut w, client, 102, put_on_2(key)), KvReply::Done { version: 3 });
     }
 }
+
+/// The leader of a group in a DC changes from one member straight to
+/// another at a follower that waits for the old leader's read index: the
+/// read goes on at once, to the new leader's node.
+#[test]
+fn a_read_waiting_on_an_old_leaders_index_goes_to_the_new_leader_at_once() {
+    use crate::cluster_tests::{activate, dc_serving_cluster, history_len};
+    use plinth_core::control::{Admin, ToEngine};
+    let (mut w, helpers, l) = dc_serving_cluster();
+    let key = plinth_kvtest::key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    assert_eq!(set_followers_of(&mut w, helpers[l], DC_GROUP, FollowerApply::Full), Ok(()));
+    let (f, o) = ((l + 1) % 3, (l + 2) % 3);
+    let at_f = w.connect_test(f, Listener::Client);
+    assert!(w.run_until(5_000, |w| w.nodes[f].group_status(DC_GROUP).is_some_and(|s| s.applies)), "no copy: {}", w.describe());
+    w.run_until(1_000, |_| false);
+    assert_eq!(history_len(&ask(&mut w, at_f, 1, history(key))), 1, "the follower serves");
+    // The old leader's answers and the new one's vote request do not reach
+    // the follower: it learns the new leader from its first append.
+    let mut net = Net::new(|from, to, m| {
+        let vote = m.is_some_and(|m| m.get_msg_type() == MessageType::MsgRequestVote);
+        if to == f && (from == l || (from == o && vote)) { Fate::Drop } else { Fate::Pass }
+    });
+    let term = w.nodes[f].group_status(DC_GROUP).expect("status").term;
+    w.send_test(at_f, &to_bytes(&ClientFrame::Request { id: 2, request: history(key) }));
+    let to = nid(o as u64 + 1);
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: DC_GROUP, to }));
+    assert!(net.run(&mut w, 5_000, |w| w.nodes[f].group_status(DC_GROUP).is_some_and(|s| s.term > term)), "{}", w.describe());
+    let mut got = Vec::new();
+    net.run(&mut w, 5, |w| {
+        got.extend(client_replies(w, at_f));
+        !got.is_empty()
+    });
+    assert_eq!(got, vec![(2, KvReply::Err(plinth_core::engine::CoreError::NotLeader { hint: Some(to) }))]);
+}

@@ -978,7 +978,7 @@ impl<E: NodeEngine> Group<E> {
     fn on_soft_state(&mut self, leader_id: u64, role: StateRole, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if leader_id != self.leader_id {
             // Answers to asks sent to the old leader no longer count.
-            let hint = (leader_id != 0).then_some(NodeId(leader_id));
+            let hint = (leader_id != 0).then(|| from_raft(self.id, leader_id));
             if let Some(f) = self.follower.as_mut() {
                 f.asks_lost(hint, sink);
             }

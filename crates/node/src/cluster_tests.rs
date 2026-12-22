@@ -1777,7 +1777,7 @@ fn a_front_door_removed_from_the_group_forwards_to_a_member() {
 }
 
 /// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.
-fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
+pub(crate) fn dc_serving_cluster() -> (World, Vec<u64>, usize) {
     let mut w = World::new(3);
     w.group = DC_GROUP;
     let (mut w, helpers) = created_cluster_on(w);
