@@ -37,8 +37,8 @@ impl Backoff {
 
 /// Upload one job's file to its store and verify it (HEAD: length and CRC
 /// metadata), retrying store errors with backoff until it works (a full
-/// queue stops new ones); a local file that is missing or differs from
-/// what the engine announced is an error at once. Rules by kind
+/// queue stops new ones); a local file that is missing, differs from what
+/// the engine announced or is replaced meanwhile is an error at once. Rules by kind
 /// ([`PutRule`]): a warm segment must be closed, and segments, snapshots
 /// and bases are never overwritten. `slots` are the store's upload slots:
 /// one is held while reading and sending, never while waiting to retry.
@@ -97,6 +97,7 @@ async fn upload_path<S: ObjectStore>(
 ) -> Result<(u64, u32), String> {
     let path = path.to_path_buf();
     let slot = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+    let file = file_id(&path).await.map_err(|e| format!("read {rel}: {e}"))?;
     // One read of the file: a segment's check yields its CRC too.
     let (len, crc) = if rule == PutRule::Segment {
         match closed_segment(&path).await.map_err(|e| format!("read {rel}: {e}"))? {
@@ -122,7 +123,15 @@ async fn upload_path<S: ObjectStore>(
         let put = {
             let _slot = match first.take() {
                 Some(s) => s,
-                None => slots.acquire().await.map_err(|_| "upload slots closed".to_string())?,
+                None => {
+                    let s = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+                    // A unit's next export takes the place of the last one:
+                    // its bytes must not go out under this one's key.
+                    if file_id(&path).await.ok() != Some(file) {
+                        return Err(format!("{rel} was removed or replaced during its upload"));
+                    }
+                    s
+                }
             };
             put_and_verify(store, key, &path, len, crc, rule).await
         };
@@ -139,14 +148,19 @@ async fn upload_path<S: ObjectStore>(
             Ok(Put::NotVisible) => eprintln!("plinth-helper: {key} did not verify after upload, retrying"),
             Err(e) => eprintln!("plinth-helper: upload {key}: {e}"),
         }
-        if tokio::fs::metadata(&path).await.is_err() {
-            return Err(format!("{rel} disappeared during upload"));
-        }
         // A failing store waits without a slot: the store's other jobs
         // still get theirs.
         tokio::time::sleep(backoff.delay(attempt)).await;
         attempt = attempt.saturating_add(1);
     }
+}
+
+/// What tells the file at `path` from one renamed over it: its inode, time
+/// of last write (seconds, nanoseconds) and length.
+async fn file_id(path: &Path) -> std::io::Result<(u64, i64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = tokio::fs::metadata(path).await?;
+    Ok((m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
 }
 
 /// Result of one put attempt.
@@ -381,17 +395,11 @@ pub async fn fetch<S: ObjectStore>(
     if let Some((group, index)) = job.side {
         return fetch_side(stores, data_dir, job.request, group, index).await.map(|rel| (rel, None));
     }
-    let mut keys = job.keys.clone();
-    if let Some(prefix) = &job.latest_under {
-        match latest_export(stores, prefix).await? {
-            Some(k) => keys.push(k),
-            None => return Err(format!("no export under {prefix}")),
-        }
-    }
+    let keys = &job.keys;
     let rel = format!("fetch/{}", job.request);
     let mut last = format!("none of {keys:?} found");
     for pass in [stores, remote] {
-        for key in &keys {
+        for key in keys {
             for store in pass {
                 match download_verified(store.as_ref(), data_dir, key, &rel, job.expect).await {
                     Ok(true) => return Ok((rel, None)),
@@ -402,6 +410,30 @@ pub async fn fetch<S: ObjectStore>(
         }
     }
     Err(last)
+}
+
+/// A fetched file is removed this long after its download. The engine
+/// opens it within a round (the side part of a takeover once the snapshots
+/// before it are read) and reads on through the open handle; one still not
+/// opened by then is fetched again.
+pub const FETCHED_KEEP: Duration = Duration::from_secs(300);
+
+/// Remove the files under `fetch/` written `keep` ago or earlier. Nothing
+/// refers to one after its first open: every fetch has its own request id.
+pub fn clean_fetched(data_dir: &str, keep: Duration, now: SystemTime) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(Path::new(data_dir).join("fetch")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for e in entries {
+        let e = e?;
+        // The engine moves a fetched snapshot away: one gone meanwhile is fine.
+        let Ok(written) = e.metadata().and_then(|m| m.modified()) else { continue };
+        if now.duration_since(written).is_ok_and(|age| age >= keep) {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// A side part lives on until a verified newer one of its group is this
@@ -641,31 +673,6 @@ pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &s
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     result
-}
-
-/// Key of the export with the highest epoch under `prefix`
-/// (`move/<unit>/<epoch>-<contents>`; unrequested `x-..` ones are skipped).
-async fn latest_export<S: ObjectStore>(stores: &[Arc<S>], prefix: &str) -> Result<Option<String>, String> {
-    let mut best: Option<(u64, String)> = None;
-    for store in stores {
-        let mut after: Option<String> = None;
-        loop {
-            let page = store.list(prefix, after.as_deref(), 1000).await.map_err(|e| e.to_string())?;
-            for k in &page {
-                let epoch = k.strip_prefix(prefix).and_then(|name| name.split('-').next());
-                if let Some(e) = epoch.and_then(|e| e.parse::<u64>().ok()) {
-                    if best.as_ref().is_none_or(|(b, _)| e > *b) {
-                        best = Some((e, k.clone()));
-                    }
-                }
-            }
-            if page.len() < 1000 {
-                break;
-            }
-            after = page.last().cloned();
-        }
-    }
-    Ok(best.map(|(_, k)| k))
 }
 
 /// Most bytes a reindex job holds at once: the block file so far plus one
@@ -2269,6 +2276,33 @@ mod tests {
         a.abort();
     }
 
+    /// A unit's exports share one local file. While the base waits to be
+    /// tried again at the backup store, the delta takes its place: the
+    /// base's upload ends, and nothing is stored under its key.
+    #[tokio::test]
+    async fn an_upload_whose_file_was_replaced_ends() {
+        let (_d, data) = data("upreplaced").await;
+        put(&data, "move/v1.exp", b"the base ");
+        let s = MemStore::new(DcId(2));
+        let unit = plinth_core::MoveUnit::VShard(plinth_core::VShardId(1));
+        let export = |key: &str| UploadJob { what: UploadWhat::Engine(Uploaded::Export { unit }), key: key.into(), ..job("move/v1.exp", None) };
+        *lock(&s.fail_puts) = 1;
+        let base = export("move/v1/1");
+        let slow = Backoff { min: Duration::from_millis(100), max: Duration::from_millis(100) };
+        let replaced = async {
+            while *lock(&s.fail_puts) > 0 {
+                tokio::task::yield_now().await;
+            }
+            put(&data, "move/v1.next", b"the delta");
+            std::fs::rename(Path::new(&data).join("move/v1.next"), Path::new(&data).join("move/v1.exp")).unwrap();
+        };
+        let (base, ()) = tokio::join!(upload(&s, &data, &base, slow, &SLOTS[1]), replaced);
+        assert!(s.get("move/v1/1").is_none(), "the delta's bytes under the base's key, {base:?}");
+        assert!(base.unwrap_err().contains("replaced"));
+        assert!(upload(&s, &data, &export("move/v1/2"), B, &SLOTS[1]).await.is_ok());
+        assert_eq!(s.get("move/v1/2").unwrap(), b"the delta");
+    }
+
     #[tokio::test]
     async fn partial_segments_are_never_uploaded() {
         let (_d, data) = data("uppartial").await;
@@ -2339,23 +2373,23 @@ mod tests {
         let b = Arc::new(MemStore::new(DcId(2)));
         b.insert("k2", b"two".to_vec());
         let stores = vec![a.clone(), b.clone()];
-        let j = FetchJob { request: 4, keys: vec!["k1".into(), "k2".into()], latest_under: None, expect: None, base: None, side: None };
+        let j = FetchJob { request: 4, keys: vec!["k1".into(), "k2".into()], expect: None, base: None, side: None };
         assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/4".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/4")).unwrap(), b"two");
-        let missing = FetchJob { request: 5, keys: vec!["k9".into()], latest_under: None, expect: None, base: None, side: None };
+        let missing = FetchJob { request: 5, keys: vec!["k9".into()], expect: None, base: None, side: None };
         assert!(fetch(&stores, &[], &data, &missing).await.is_err());
         // A corrupt copy in the first store is skipped for a good one.
         put(&data, "src", b"three");
         *lock(&a.corrupt_next) = true;
         a.put_file("k3", &Path::new(&data).join("src"), 5, crc32c::crc32c(b"three"), false).await.unwrap();
         b.insert("k3", b"three".to_vec());
-        let j = FetchJob { request: 6, keys: vec!["k3".into()], latest_under: None, expect: None, base: None, side: None };
+        let j = FetchJob { request: 6, keys: vec!["k3".into()], expect: None, base: None, side: None };
         assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/6".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/6")).unwrap(), b"three");
         // A block file must be what its name states, or it is not handed over.
         let id = FileId::of(GroupId(1), LogIndex(5), b"block");
         b.insert(&id.key(), b"other".to_vec());
-        let j = FetchJob { request: 7, keys: vec![id.key()], latest_under: None, expect: Some((id.len, id.crc)), base: None, side: None };
+        let j = FetchJob { request: 7, keys: vec![id.key()], expect: Some((id.len, id.crc)), base: None, side: None };
         assert!(fetch(&stores, &[], &data, &j).await.unwrap_err().contains("not what its name states"));
         assert!(!Path::new(&data).join("fetch/7").exists());
         assert_eq!(tmp_files(&data), 0);
@@ -2375,7 +2409,7 @@ mod tests {
         let (stores, remote) = (vec![home.clone()], vec![other.clone()]);
         let g = GroupId::in_dc(DcId(1), 1).unwrap();
         let seg = |i: u64| object_key(g, Kind::Warm, LogIndex(i));
-        let job = |request: u64, i: u64| FetchJob { request, keys: vec![seg(i)], latest_under: None, expect: None, base: None, side: None };
+        let job = |request: u64, i: u64| FetchJob { request, keys: vec![seg(i)], expect: None, base: None, side: None };
         // A hit in this DC never touches the other DC's store (it would fail).
         home.insert(&seg(4), b"here".to_vec());
         *lock(&other.fail_gets) = 1;
@@ -2430,21 +2464,6 @@ mod tests {
         assert!(upload(&s, &next, &imported, B, &SLOTS[0]).await.is_ok());
         assert!(upload(&s, &first, &late, B, &SLOTS[0]).await.is_ok());
         assert_eq!(s.get(&imported.key).as_deref(), Some(&b"the next leader's base"[..]));
-    }
-
-    #[tokio::test]
-    async fn fetch_latest_export() {
-        let (_d, data) = data("latest").await;
-        let a = Arc::new(MemStore::new(DcId(1)));
-        a.insert("move/v4/2-3-4", b"old".to_vec());
-        a.insert("move/v4/10-3-4", b"new".to_vec());
-        a.insert("move/v4/x-5-6", b"stray".to_vec());
-        let stores = vec![a];
-        let j = FetchJob { request: 1, keys: vec![], latest_under: Some("move/v4/".into()), expect: None, base: None, side: None };
-        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/1".into(), None)));
-        assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"new");
-        let none = FetchJob { request: 2, keys: vec![], latest_under: Some("move/v9/".into()), expect: None, base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &none).await.is_err());
     }
 
     #[tokio::test]
@@ -3070,7 +3089,7 @@ mod tests {
         b.insert(&sec_key(5, 50), b"part5".to_vec());
         b.insert(&sec_key(6, 60), b"part6".to_vec());
         let stores = vec![a.clone(), b.clone()];
-        let job = |request, index| FetchJob { request, keys: vec![], latest_under: None, expect: None, base: None, side: Some((GroupId(1), LogIndex(index))) };
+        let job = |request, index| FetchJob { request, keys: vec![], expect: None, base: None, side: Some((GroupId(1), LogIndex(index))) };
         assert_eq!(fetch(&stores, &[], &data, &job(1, 5)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"part5");
         // None stored (deleted: old): an empty file.
@@ -3434,7 +3453,7 @@ mod tests {
         assert!(fetch_at(6, 8).await.unwrap_err().starts_with("not yet"));
         assert!(!Path::new(&data).join("fetch/5").exists() && !Path::new(&data).join("fetch/6").exists());
         // Through `fetch`, as the core asks.
-        let j = FetchJob { request: 7, keys: vec![], latest_under: None, expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
+        let j = FetchJob { request: 7, keys: vec![], expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
         assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
         assert_eq!(tmp_files(&data), 0);
     }

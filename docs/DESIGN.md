@@ -816,7 +816,9 @@ still serves `v`:
    with data still waiting for a slice. Until the delta, A's leader starts no
    snapshot, since one would drop the dirty marks the delta needs.
 2. B commits `Import(v, base)` and holds it as inactive.
-3. A commits `Freeze(v, e)`, refused unless `e` is newer than `v`'s epoch.
+3. A commits `Freeze(v, e)`, refused unless `e` is newer than `v`'s epoch,
+   and while a key of `v` is frozen to move to another DC (the steps that end
+   that move come to A).
    From then on A answers `Moved` for `v` and items to it bounce. `Freeze`
    closes the open segment.
 4. **Delta.** A's leader exports every unit of `v` changed after the base
@@ -830,14 +832,16 @@ still serves `v`:
    so moves of other vshards never conflict.
 7. B commits `Activate(v, e+1)` and serves. A commits `Release` and drops `v`.
 
-An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A. Every step
+An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
+`DropImport` on B, which also ends an import B still fetches. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
 unit took between the two. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
 means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
-is never active in two groups.
+is never active in two groups. The planner does the same every round with a
+move of its own that failed, until its groups answer.
 
 A vshard is first assigned by creating its key as `(G, 1)` only if absent,
 then `Activate(v, 1)` on G with no import, which only works for a vshard its
@@ -990,7 +994,9 @@ does, and tells the engine what it learned. It keeps the engine's view of the
 map, group members and peer addresses current, uploads and verifies snapshot
 files, warm segments and move exports, fetches objects, merges snapshot
 deltas, builds cold page files, keeps followers' local copies, removes local
-files no longer needed and runs vshard moves.
+files no longer needed and runs vshard moves. A fetched file
+(`fetch/<request>`) is removed 5 minutes after its download: the engine opens
+it at once and reads on through its handle.
 
 It sends the members of every DC's groups into one table in the engine,
 which is safe because group ids hold their DC. A group found in a DC's etcd

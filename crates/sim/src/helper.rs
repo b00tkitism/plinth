@@ -263,18 +263,14 @@ pub(crate) fn side_prefix(group: GroupId, index: LogIndex) -> String {
 /// S3 key of an export (`move/<unit>/<epoch>`). Each DC has its
 /// own S3 in production; the sim keeps all of them in one map, so the key
 /// starts with a `dc<id>:` bucket name (vshard ids repeat per DC).
+/// A key's export names the key by its kind's letter where the engine has
+/// one (`u4`), else by the kind's number (`k7.4`).
 pub(crate) fn export_key<E: SimEngine>(dc: DcId, unit: MoveUnit, epoch: u64) -> String {
-    format!("{}{epoch}", export_prefix::<E>(dc, unit))
-}
-
-/// A key export's prefix names the key by its kind's letter where the
-/// engine has one (`u4`), else by the kind's number (`k7.4`).
-fn export_prefix<E: SimEngine>(dc: DcId, unit: MoveUnit) -> String {
     match unit {
-        MoveUnit::VShard(v) => format!("dc{}:move/v{}/", dc.0, v.0),
+        MoveUnit::VShard(v) => format!("dc{}:move/v{}/{epoch}", dc.0, v.0),
         MoveUnit::Key(b) => match E::kind_letter(b.kind) {
-            Some(letter) => format!("dc{}:move/{letter}{}/", dc.0, b.id),
-            None => format!("dc{}:move/k{}.{}/", dc.0, b.kind, b.id),
+            Some(letter) => format!("dc{}:move/{letter}{}/{epoch}", dc.0, b.id),
+            None => format!("dc{}:move/k{}.{}/{epoch}", dc.0, b.kind, b.id),
         },
     }
 }
@@ -883,15 +879,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let key = match object {
             // The engine names the export it imports.
             _ if exact.is_some() => exact.map(|o| o.key),
-            Uploaded::Export { unit } => {
-                let prefix = export_prefix::<E>(self.node_dc(i), *unit);
-                self.s3
-                    .range(prefix.clone()..)
-                    .take_while(|(k, _)| k.starts_with(&prefix))
-                    .filter_map(|(k, _)| k[prefix.len()..].parse::<u64>().ok().map(|e| (e, k.clone())))
-                    .max()
-                    .map(|(_, k)| k)
-            }
+            Uploaded::Export { .. } => None,
             other => Some(object_key::<E>(group, other, 0)),
         };
         let result = match key.and_then(|k| self.s3.get(&k).cloned()) {

@@ -164,8 +164,6 @@ pub struct FetchJob {
     pub request: u64,
     /// Keys to try, in order.
     pub keys: Vec<String>,
-    /// If set, list this prefix and take the export with the highest epoch.
-    pub latest_under: Option<String>,
     /// The length and CRC the download must have: those a block file's
     /// name states (a copy that differs is never handed to the engine).
     pub expect: Option<(u64, u32)>,
@@ -341,12 +339,14 @@ pub struct Core {
     export_waits: BTreeMap<(GroupId, MoveUnit), BTreeSet<LogIndex>>,
     /// Exports verified in the home store, waiting for `export_waits`.
     held_exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
-    imports: BTreeMap<MoveUnit, ObjectRef>,
-    /// Exports imported and activated here, to delete from the stores once
-    /// the group's log is trimmed past the import (a verified snapshot
-    /// covers it): the export key and the group's applied index seen in
-    /// the first leader status after the `Activate` (`None` until then).
-    export_gc: BTreeMap<(GroupId, MoveUnit), (String, Option<LogIndex>)>,
+    /// The exports each running move imported here (the base, its delta).
+    imports: BTreeMap<MoveUnit, Vec<ObjectRef>>,
+    /// Exports whose import here was activated or dropped, to delete from
+    /// the stores once the group's log is trimmed past the import (a
+    /// verified snapshot covers it): their keys and the group's applied
+    /// index seen in the first leader status after the move's last step
+    /// here (`None` until then).
+    export_gc: BTreeMap<(GroupId, MoveUnit), (Vec<String>, Option<LogIndex>)>,
     statuses: Vec<GroupStatus>,
     /// Uploads waiting or running, per store (index as `store_dcs`): one
     /// store's backlog never refuses another store's uploads.
@@ -698,31 +698,26 @@ impl Core {
 
     fn fetch_job(&self, request: u64, group: GroupId, object: &Uploaded, exact: Option<&ObjectRef>) -> FetchJob {
         let mut keys = Vec::new();
-        let mut latest_under = None;
         // The engine names the object when it knows it (imports).
         if let Some(o) = exact {
             let expect = plinth_core::cold::FileId::parse(&o.key).map(|id| (id.len, id.crc));
-            return FetchJob { request, keys: vec![o.key.clone()], latest_under, expect, base: None, side: None };
+            return FetchJob { request, keys: vec![o.key.clone()], expect, base: None, side: None };
         }
         match object {
             // A delta holds only the keys changed since the snapshot before
             // it: restored alone it loses every other key (sim seed
             // 4302100). The job finds or merges a base instead.
-            Uploaded::Snapshot { index } => return FetchJob { request, keys, latest_under, expect: None, base: Some((group, *index)), side: None },
+            Uploaded::Snapshot { index } => return FetchJob { request, keys, expect: None, base: Some((group, *index)), side: None },
             Uploaded::Side { index, .. } => {
-                return FetchJob { request, keys, latest_under, expect: None, base: None, side: Some((group, *index)) };
+                return FetchJob { request, keys, expect: None, base: None, side: Some((group, *index)) };
             }
             Uploaded::Warm { index } => {
                 keys.push(object_key(group, Kind::Warm, *index));
             }
-            Uploaded::Export { unit } => match self.imports.get(unit) {
-                Some(o) => keys.push(o.key.clone()),
-                // No key from the engine and no Import seen by this helper
-                // run: the newest export of the unit is the one to import.
-                None => latest_under = Some(export_prefix(*unit)),
-            },
+            // The engine always names the export it imports.
+            Uploaded::Export { .. } => {}
         }
-        FetchJob { request, keys, latest_under, expect: None, base: None, side: None }
+        FetchJob { request, keys, expect: None, base: None, side: None }
     }
 
     fn on_admin(&mut self, request: AdminRequest, reply: oneshot::Sender<AdminReply>) -> Vec<Action> {
@@ -736,8 +731,14 @@ impl Core {
                     let _ = reply.send(AdminReply::Done(Err(e)));
                     return vec![];
                 }
-                if let Admin::Import { unit, object, .. } = &admin {
-                    self.imports.insert(*unit, object.clone());
+                if let Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } = &admin {
+                    // A repeat that comes after its move ended here may
+                    // still reach the log: nothing of that move is deleted.
+                    self.export_gc.retain(|_, (keys, _)| !keys.contains(&object.key));
+                    let objects = self.imports.entry(*unit).or_default();
+                    if !objects.contains(object) {
+                        objects.push(object.clone());
+                    }
                 }
                 self.pending.push_back((admin.clone(), Pending::Done(reply)));
                 vec![Action::ToEngine(ToEngine::Admin(admin))]
@@ -819,9 +820,11 @@ impl Core {
             // no key took is listed dead by the state.
             (Pending::Reindex(_), Ok(())) => {}
             (Pending::Done(r), result) => {
-                if let (Admin::Activate { group, unit, .. }, Ok(())) = (admin, &result) {
-                    if let Some(o) = self.imports.get(unit) {
-                        self.export_gc.insert((*group, *unit), (o.key.clone(), None));
+                if let (Admin::Activate { group, unit, .. } | Admin::DropImport { group, unit, .. }, Ok(())) = (admin, &result) {
+                    if let Some(objects) = self.imports.remove(unit) {
+                        let (keys, mark) = self.export_gc.entry((*group, *unit)).or_default();
+                        keys.extend(objects.into_iter().map(|o| o.key));
+                        *mark = None;
                     }
                 }
                 let _ = r.send(AdminReply::Done(result.map_err(admin_error_text)));
@@ -835,6 +838,9 @@ impl Core {
                     let _ = r.send(AdminReply::Exported(Ok(o.clone())));
                 }
                 None => {
+                    // An earlier step's export still held answers nobody: its
+                    // unit has taken writes since.
+                    self.held_exports.retain(|u, o| *u != unit || is_of_step(&o.key, &key));
                     self.export_keys.insert(unit, key);
                     self.export_waiters.push((unit, r));
                 }
@@ -845,17 +851,17 @@ impl Core {
 
     /// The exports whose import a verified snapshot of the importing group
     /// now covers: its log is trimmed past the index applied when the
-    /// `Activate` was answered (the import is below it), and trimming
-    /// waits for a verified snapshot. Nothing reads an export
+    /// `Activate` or `DropImport` was answered (the import is below it), and
+    /// trimming waits for a verified snapshot. Nothing reads an export
     /// after that.
     fn export_gc_due(&mut self, list: &[GroupStatus]) -> Vec<Action> {
         let mut out = Vec::new();
-        self.export_gc.retain(|(group, _), (key, mark)| {
+        self.export_gc.retain(|(group, _), (keys, mark)| {
             let Some(s) = list.iter().find(|s| s.group == *group) else { return true };
             match mark {
                 None if s.role == Role::Leader && !s.loading => *mark = Some(s.applied),
                 Some(m) if s.first_index > *m => {
-                    out.push(Action::DeleteExport { key: key.clone() });
+                    out.extend(keys.drain(..).map(|key| Action::DeleteExport { key }));
                     return false;
                 }
                 _ => {}
@@ -1119,7 +1125,7 @@ mod tests {
         assert_eq!((f.keys.len(), f.base), (0, Some((GroupId(1), LogIndex(3)))), "a base, never a delta");
         let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 8, group: GroupId(1), object: Uploaded::Export { unit: V }, key: None }));
         let [Action::Fetch(f)] = a.as_slice() else { panic!() };
-        assert_eq!(f.latest_under.as_deref(), Some("move/v4/"));
+        assert!(f.keys.is_empty(), "an export nobody named: none is guessed");
         let done = c.handle(CoreEvent::FetchDone { request: 8, result: Err("no".into()) });
         assert_eq!(done, vec![Action::ToEngine(ToEngine::Fetched { request: 8, result: Err("no".into()), covers: None })]);
         let base = c.handle(CoreEvent::FetchDone { request: 7, result: Ok(("fetch/7".into(), Some(LogIndex(9)))) });
@@ -1133,7 +1139,6 @@ mod tests {
         let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 3, group: GroupId(2), object: Uploaded::Export { unit: V }, key }));
         let [Action::Fetch(f)] = a.as_slice() else { panic!("{a:?}") };
         assert_eq!(f.keys, vec!["move/v4/9".to_string()]);
-        assert_eq!(f.latest_under, None);
         assert_eq!(f.expect, None, "only a block file's name states its length and CRC");
         // A block file (a read's S3 fallback): checked against its name.
         let blk = "runs/1/00000000000000000040-0000002a-9.blk";
@@ -1141,18 +1146,6 @@ mod tests {
         let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 4, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(1) }, key }));
         let [Action::Fetch(f)] = a.as_slice() else { panic!("{a:?}") };
         assert_eq!((f.keys.clone(), f.expect), (vec![blk.to_string()], Some((9, 42))));
-    }
-
-    #[test]
-    fn forwarded_import_names_the_export_key_for_fetch() {
-        let mut c = core();
-        let object = ObjectRef { key: "move/v4/2".into(), len: 1, crc: 2 };
-        let (a, _rx) = call(&mut c, AdminRequest::Engine(Admin::Import { group: GroupId(2), unit: V, object }));
-        assert_eq!(a.len(), 1);
-        let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 1, group: GroupId(2), object: Uploaded::Export { unit: V }, key: None }));
-        let [Action::Fetch(f)] = a.as_slice() else { panic!() };
-        assert_eq!(f.keys, vec!["move/v4/2".to_string()]);
-        assert_eq!(f.latest_under, None);
     }
 
     #[test]
@@ -1350,6 +1343,27 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
     }
 
+    /// A given-up move's export is stored while the engine still writes the
+    /// next move's, and waits for a warm upload: it never answers the next
+    /// move. The unit took writes between the two, which it lacks.
+    #[test]
+    fn a_held_export_of_an_earlier_move_answers_no_later_one() {
+        let mut c = core();
+        let (home7, _) = warm_jobs(&mut c, 7);
+        // Move 1 gives up while its export (step 3) uploads.
+        drop(export_announced(&mut c, "move/v4/3"));
+        let step = Admin::Export { group: GroupId(1), unit: V, epoch: 5 };
+        let (_, mut next) = call(&mut c, AdminRequest::Export { step: step.clone(), key: "move/v4/5".into() });
+        export_upload_done(&mut c, "move/v4/3");
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: step, result: Ok(()) }));
+        c.handle(CoreEvent::UploadDone { job: home7, result: Ok((1, 1)) });
+        assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "move 2 got move 1's export");
+        // Its own is handed out.
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), len: 10, crc: 11 }));
+        export_upload_done(&mut c, "move/v4/5");
+        assert_eq!(next.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/5-10-11".into(), len: 10, crc: 11 }))));
+    }
+
     #[test]
     fn export_failure_is_reported() {
         let mut c = core();
@@ -1442,6 +1456,44 @@ mod tests {
         c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: activate, result: Err(AdminError::Refused("no".into())) }));
         assert_eq!(st(&mut c, Role::Leader, 50, 10).len(), 1);
         assert_eq!(st(&mut c, Role::Leader, 60, 60).len(), 1);
+    }
+
+    /// Every export a move imported here goes once a verified snapshot
+    /// covers it: the base and the delta of a finished move, and those of
+    /// an aborted one.
+    #[test]
+    fn the_delta_and_an_aborted_moves_exports_are_deleted_too() {
+        let (group, unit) = (GroupId(2), V);
+        let ends = [Admin::Activate { group, unit, epoch: 6 }, Admin::DropImport { group, unit, epoch: 6 }];
+        for end in ends {
+            let mut c = core();
+            let object = |key: &str| ObjectRef { key: key.into(), len: 1, crc: 2 };
+            let base = Admin::Import { group, unit, object: object("move/v4/6") };
+            let delta = Admin::ImportDelta { group, unit, object: object("move/v4/6d"), epoch: 6 };
+            let send = |c: &mut Core, step: &Admin| {
+                call(c, AdminRequest::Engine(step.clone()));
+                c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: step.clone(), result: Ok(()) }));
+            };
+            let deleted = |c: &mut Core, applied, first| -> Vec<String> {
+                let out = c.handle(CoreEvent::Engine(FromEngine::Status(vec![group_status(2, Role::Leader, applied, first)])));
+                out.into_iter().filter_map(|a| if let Action::DeleteExport { key } = a { Some(key) } else { None }).collect()
+            };
+            // The mover sends a step again until it is answered.
+            for step in [&base, &base, &delta, &delta, &end] {
+                send(&mut c, step);
+            }
+            assert!(deleted(&mut c, 50, 10).is_empty());
+            assert!(deleted(&mut c, 60, 50).is_empty(), "{end:?}: a replay of the log still reads them");
+            assert_eq!(deleted(&mut c, 70, 51), ["move/v4/6", "move/v4/6d"], "{end:?}");
+            assert!(deleted(&mut c, 80, 80).is_empty(), "once");
+            // A repeat of the import that comes after its move ended is in
+            // the log again: its export stays.
+            for step in [&base, &end, &base] {
+                send(&mut c, step);
+            }
+            assert!(deleted(&mut c, 90, 80).is_empty());
+            assert!(deleted(&mut c, 95, 91).is_empty(), "{end:?}: the late import still names it");
+        }
     }
 
     #[test]

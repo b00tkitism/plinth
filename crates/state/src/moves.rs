@@ -41,7 +41,7 @@
 use std::collections::VecDeque;
 
 use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef};
-use plinth_core::{DcId, GroupId, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{DcId, GroupId, Key, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::hooks::ShellEngine;
@@ -261,7 +261,7 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The vshard of a key unit must be served here.
-    fn key_unit_vshard_active(&self, key: plinth_core::Key) -> bool {
+    fn key_unit_vshard_active(&self, key: Key) -> bool {
         self.sh.vshards.get(&key.vshard()).is_some_and(|v| v.status == UnitStatus::Active)
     }
 
@@ -297,6 +297,13 @@ impl<E: ShellEngine> State<E> {
                     Some(UnitStatus::Frozen) => return done0(),
                     Some(UnitStatus::Inactive) => return invalid("an imported vshard cannot be frozen"),
                     Some(UnitStatus::Active) => {}
+                }
+                // A key frozen for its home move: the steps that end that
+                // move come to this group, so the key's vshard stays until
+                // then. The vshard's move aborts and is tried again.
+                let frozen = |k: Key| k.vshard() == v && self.sh.units.status_of(bkey(k)) == Some(UnitStatus::Frozen);
+                if self.sh.outbox.streams.marks.keys().any(|u| matches!(*u, MoveUnit::Key(k) if frozen(k))) {
+                    return invalid("a key of the vshard is moving to another DC");
                 }
                 if !self.slice_now(ctx, true, fx) {
                     return Err(CoreError::RetryLater { ms: 1 });
@@ -562,6 +569,11 @@ impl<E: ShellEngine> State<E> {
                     }
                     return done0();
                 }
+                // The key's vshard moved to another group before the key was
+                // frozen (it stays while one is): nothing to undo here, and
+                // the key is served there. Refused, its home move would
+                // never end.
+                None if !self.sh.vshards.contains_key(&key.vshard()) => return done0(),
                 Some((UnitStatus::Frozen, e)) if epoch > e => {
                     self.sh.units.edit(bkey(key), |b| {
                         b.set_status(UnitStatus::Active);
@@ -875,7 +887,7 @@ impl<E: ShellEngine> State<E> {
 mod tests {
     use super::*;
     use crate::tiny::Tiny;
-    use plinth_core::{Key, LogIndex};
+    use plinth_core::LogIndex;
 
     /// A key export of `key` holding `unit`, as `export_begin_impl` frames it.
     fn key_export(key: Key, unit: &Tiny, cut_end: bool) -> Vec<u8> {

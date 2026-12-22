@@ -662,6 +662,72 @@ pub(crate) fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<Strin
     out
 }
 
+/// Send `admin` to node `at`, the test standing in for the helpers and S3
+/// (`serve_move`) until it is answered. Also gives the last export
+/// uploaded meanwhile (waited for if `admin` is an export step).
+fn move_step(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, at: usize, admin: Admin) -> (Result<(), AdminError>, Option<plinth_core::cmd::ObjectRef>) {
+    w.control(helpers[at], &ToEngine::Admin(admin.clone()));
+    let exports = matches!(admin, Admin::ExportLive { .. });
+    let (mut result, mut object) = (None, None);
+    assert!(w.run_until(5_000, |w| {
+        let f = serve_move(w, helpers, s3);
+        object = f.exports.last().map(|(_, o)| o.clone()).or(object.take());
+        result = f.done.into_iter().find(|(i, a, _)| *i == at && *a == admin).map(|(_, _, r)| r).or(result.take());
+        result.is_some() && (object.is_some() || !exports)
+    }), "{admin:?} not answered");
+    (result.expect("answered"), object)
+}
+
+/// A second group on `leased_cluster`, serving: the node that leads it.
+fn second_group(w: &mut World, helpers: &[u64], g: GroupId) -> usize {
+    for h in helpers {
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
+    }
+    let mut leader = None;
+    assert!(w.run_until(20_000, |w| {
+        serve_move(w, helpers, &mut BTreeMap::new());
+        leader = (0..3).find(|i| serves(w, *i, g));
+        leader.is_some()
+    }), "{}", w.describe());
+    leader.expect("a leader")
+}
+
+/// A move gives up while its import is still fetched (a slow S3): the
+/// import never comes after its `DropImport`. It would leave a copy no
+/// move owns, and the vshard's next move here would be refused.
+#[test]
+fn an_import_still_fetched_ends_when_its_move_aborts() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let (g2, unit) = (GroupId(2), MoveUnit::VShard(key.vshard()));
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
+    assert_eq!(r, Ok(()));
+    let import = Admin::Import { group: g2, unit, object: base.expect("the base") };
+    w.control(helpers[l2], &ToEngine::Admin(import.clone()));
+    // Nobody answers the fetch yet.
+    w.run_until(100, |_| false);
+    let drop = Admin::DropImport { group: g2, unit, epoch: 2 };
+    w.control(helpers[l2], &ToEngine::Admin(drop.clone()));
+    w.run_until(100, |_| false);
+    let mut done = Vec::new();
+    w.run_until(2_000, |w| {
+        done.extend(serve_move(w, &helpers, &mut s3).done);
+        false
+    });
+    let answer = |a: &Admin| done.iter().find(|(_, x, _)| x == a).map(|(_, _, r)| r.clone());
+    assert_eq!(answer(&drop), Some(Ok(())));
+    let import = answer(&import);
+    // The next move of the vshard to group 2.
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l, Admin::Unfreeze { group: GROUP, unit, epoch: 2 }).0, Ok(()));
+    assert!(matches!(ask(&mut w, client, 3, send(key, 2)), KvReply::Done { .. }));
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 3, base: None });
+    assert_eq!(r, Ok(()));
+    let (r, _) = move_step(&mut w, &helpers, &mut s3, l2, Admin::Import { group: g2, unit, object: base.expect("the base") });
+    assert_eq!(r, Ok(()), "the next move's import; the dropped one was answered {import:?}");
+    assert!(matches!(import, Some(Err(_))), "{import:?}");
+}
+
 #[derive(Default)]
 pub(crate) struct MoveFrames {
     pub(crate) done: Vec<(usize, Admin, Result<(), AdminError>)>,

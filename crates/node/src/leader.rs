@@ -3499,9 +3499,9 @@ impl<E: NodeEngine> Leader<E> {
         self.staging = Some(Staging { unit, object, then, step: StageStep::Fetching(request), also: Vec::new() });
     }
 
-    /// End a staging that is replaced before it finished: close its
-    /// file and answer its admin steps "retry later". Before, they were
-    /// never answered and the file stayed open.
+    /// End a staging that is replaced, or whose move aborts, before it
+    /// finished: close its file and answer its admin steps "retry later".
+    /// Before, they were never answered and the file stayed open.
     fn drop_staging(&mut self, sink: &mut Sink<E>) {
         let Some(st) = self.staging.take() else { return };
         if let StageStep::Feeding(mut feed) = st.step {
@@ -3596,7 +3596,14 @@ impl<E: NodeEngine> Leader<E> {
             Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
             Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),
             Admin::Unfreeze { unit, epoch, .. } => mv(MoveCmd::Unfreeze { unit: *unit, epoch: *epoch }),
-            Admin::DropImport { unit, epoch, .. } => mv(MoveCmd::DropImport { unit: *unit, epoch: *epoch }),
+            Admin::DropImport { unit, epoch, .. } => {
+                // Its import may still be staged: proposed after this drop,
+                // the copy would stay, owned by no move.
+                if self.staging.as_ref().is_some_and(|st| st.unit == *unit && matches!(st.then, AfterStage::Propose(_))) {
+                    self.drop_staging(sink);
+                }
+                mv(MoveCmd::DropImport { unit: *unit, epoch: *epoch })
+            }
             // The helper merged runs we listed in `IndexRuns`; apply checks
             // they are still the key's runs.
             Admin::IndexMerge { merged, keys, .. } => Some(E::Cmd::from(IndexMerge { merged: merged.clone(), keys: keys.clone() })),

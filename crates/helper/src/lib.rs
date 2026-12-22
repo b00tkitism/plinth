@@ -238,7 +238,7 @@ async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -
 }
 
 /// The start-up upload sweep, keeper downloads, GC (dead block files and
-/// the warm archive) and the core's tick.
+/// the warm archive), the removal of fetched files and the core's tick.
 fn spawn_background<F: EngineFiles, S: ObjectStore>(
     cfg: &HelperConfig,
     stores: &[Arc<S>],
@@ -293,6 +293,18 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
                 eprintln!("plinth-helper: {line}");
             }
             tell_changed(&gc_events, removed).await;
+        }
+    });
+
+    let data = cfg.data_dir.clone();
+    tokio::spawn(async move {
+        loop {
+            let dir = data.clone();
+            let pass = tokio::task::spawn_blocking(move || jobs::clean_fetched(&dir, jobs::FETCHED_KEEP, std::time::SystemTime::now()));
+            if let Ok(Err(e)) = pass.await {
+                eprintln!("plinth-helper: removing fetched files: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 
@@ -514,6 +526,55 @@ mod tests {
         let Ok(CoreEvent::FilesChanged(paths)) = rx.try_recv() else { panic!("no FilesChanged event") };
         assert_eq!(paths, vec!["warm/1/a", "snap/1/b"]);
         assert!(rx.try_recv().is_err(), "exactly one event");
+    }
+
+    /// Every import and every read of a file missing locally downloads a
+    /// whole object to `fetch/<request>`: the running helper removes it once
+    /// the engine has it open, or the disk fills up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetched_files_are_removed_after_a_while() {
+        let dir = std::env::temp_dir().join(format!("plinth-helper-fetched-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fetch")).unwrap();
+        let put = |name: &str, age: Duration| {
+            let f = std::fs::File::create(dir.join("fetch").join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - age).unwrap();
+        };
+        put("1", Duration::from_secs(3_600));
+        put("2", Duration::from_secs(1));
+        let cfg = HelperConfig::parse(&format!(
+            r#"
+            node = 4
+            dc = 1
+            data_dir = "{}"
+            engine_control_addr = "127.0.0.1:1"
+            engine_client_addr = "c:1"
+            engine_peer_addr = "p:1"
+            admin_addr = "a:1"
+            dc_etcd = []
+            [home_s3]
+            dc = 1
+            endpoint = "http://x"
+            bucket = "b"
+            access_key_env = "K"
+            secret_key_env = "S"
+        "#,
+            dir.display()
+        ))
+        .unwrap();
+        let stores = [Arc::new(store::MemStore::new(plinth_core::DcId(1)))];
+        let slots = Arc::new(vec![Semaphore::new(1)]);
+        let (_statuses, statuses) = watch::channel(Vec::new());
+        let (events, _core) = mpsc::channel(16);
+        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, events);
+        let began = std::time::Instant::now();
+        while dir.join("fetch/1").exists() && began.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let left = |name: &str| dir.join("fetch").join(name).exists();
+        let (old, young) = (left("1"), left("2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!old, "an hour old");
+        assert!(young, "the engine may not have opened it yet");
     }
 
     #[tokio::test]

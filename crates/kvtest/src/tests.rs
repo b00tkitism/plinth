@@ -899,6 +899,39 @@ fn move_in(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
     assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch })).0, KvReply::Done { version: 0 });
 }
 
+/// A home move freezes its key here and sends the step that ends it here:
+/// the key's vshard stays until then. Moved on with the key frozen, no
+/// step would ever reach the key again and nobody would serve it.
+#[test]
+fn a_vshard_stays_while_a_key_of_it_moves_home() {
+    let unit = MoveUnit::Key(key(1));
+    let ends = [MoveCmd::Unfreeze { unit, epoch: 1 }, MoveCmd::Release { unit, home: DcId(2), epoch: 1 }];
+    for end in ends {
+        let mut h = H::new();
+        h.put(1, 7, None);
+        assert_eq!(h.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, KvReply::Done { version: 0 });
+        let freeze = mv(MoveCmd::Freeze { unit: MoveUnit::VShard(key(1).vshard()), epoch: 2 });
+        assert!(matches!(h.one(freeze.clone()).0, KvReply::Err(CoreError::Invalid(_))), "the vshard left with a frozen key");
+        assert_eq!(h.one(mv(end.clone())).0, KvReply::Done { version: 0 }, "{end:?}");
+        assert_eq!(h.one(freeze).0, KvReply::Done { version: 0 }, "after {end:?}");
+    }
+}
+
+/// The vshard of a key left before the key's home move froze it. That move
+/// gives up, and its `Unfreeze` still comes to this group: there is nothing
+/// to undo, so it is done, or the recorded move would stay for ever.
+#[test]
+fn an_unfreeze_of_a_key_whose_vshard_left_is_done() {
+    let (unit, vshard) = (MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard()));
+    let mut h = H::new();
+    h.put(1, 7, None);
+    assert_eq!(h.one(mv(MoveCmd::Freeze { unit: vshard, epoch: 2 })).0, KvReply::Done { version: 0 });
+    let unfreeze = mv(MoveCmd::Unfreeze { unit, epoch: 1 });
+    assert_eq!(h.one(mv(MoveCmd::Release { unit: vshard, home: DcId(1), epoch: 2 })).0, KvReply::Done { version: 0 });
+    assert!(matches!(h.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, KvReply::Err(CoreError::Invalid(_))), "not here any more");
+    assert_eq!(h.one(unfreeze).0, KvReply::Done { version: 0 });
+}
+
 /// Sim seed 420: a unit's entries wait under its source hold until the
 /// group it came from is drained, and only a group serving the unit
 /// requeues them. A unit frozen to move on before that strands them: its
