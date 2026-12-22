@@ -136,7 +136,6 @@ impl Refusals {
     }
 }
 
-/// Counters of one group member (and its leader, if any).
 /// Why a leader's batches closed (`GroupStats::closed`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BatchCloses {
@@ -163,6 +162,7 @@ impl BatchCloses {
     }
 }
 
+/// Counters of one group member (and its leader, if any).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GroupStats {
     /// Raft `Ready`s handled.

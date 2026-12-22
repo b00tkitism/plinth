@@ -1088,6 +1088,62 @@ fn the_old_leader_leads_again_without_its_lost_history() {
     assert!(newest_snapshot_in_s3(&s.w) > 0);
 }
 
+/// Periodic sync, no snapshot: only the leader synced the window; it is
+/// cut off while both followers lose power and elect each other, and the
+/// new history writes other entries at the window's indexes. The old
+/// leader comes back holding the lost entries as committed. It takes the
+/// new leader's entries (`Group::lower_lost_commit`,
+/// vendor/raft-lost-commit.md), so the group commits with it alone when
+/// the other voter is cut off, and it leads with the new history's values
+/// (before: it refused every append and the group never committed again).
+#[test]
+fn a_member_back_with_a_lost_commit_takes_the_leaders_entries() {
+    let mut s = Script::build(false, 8, false, 3_600_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let dc1: Vec<Key> = s.w.keys().into_iter().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    let [kept, lost, filler] = dc1[..3] else { panic!("fewer than 3 DC1 keys: {dc1:?}") };
+    let put = |s: &mut Script, key: Key, value: u64| assert!(matches!(s.ask(KvRequest::Put { key, value, if_version: None }), Some(KvReply::Done { .. })), "put {value}");
+    let get = |s: &mut Script, key: Key| match s.ask(KvRequest::Get { key }) {
+        Some(KvReply::Value { value, .. }) => value,
+        other => panic!("read of {key:?}: {other:?}"),
+    };
+    put(&mut s, kept, 1);
+    s.run_ms(1_000);
+    let old = Script::leader(&s.w, SRC).expect("a leader");
+    let followers: Vec<usize> = s.w.groups[&SRC].iter().copied().filter(|i| *i != old).collect();
+    s.hold = followers.iter().copied().collect();
+    for value in 10..13 {
+        put(&mut s, lost, value);
+    }
+    s.run_ms(1_000);
+    let status = |w: &KvWorld, i: usize| w.nodes[i].machine.as_ref().and_then(|m| m.group_status(SRC)).expect("a status");
+    let window = status(&s.w, old).commit;
+    s.isolate(old);
+    for i in &followers {
+        s.power_cut(*i);
+    }
+    s.release();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)), "the followers never served");
+    for value in 100..110 {
+        put(&mut s, filler, value);
+    }
+    let new = Script::leader(&s.w, SRC).expect("a leader");
+    let st = status(&s.w, new);
+    assert!(st.first_index <= window && st.commit > window, "the new history's log must cover the window's end {window:?}: {st:?}");
+    // The old leader is back; from here on every commit needs it.
+    let other = *followers.iter().find(|i| **i != new).expect("the other follower");
+    s.heal();
+    s.isolate(other);
+    put(&mut s, kept, 2);
+    // It leads with the new history alone.
+    let to = s.w.nodes[old].config.node;
+    let t = s.w.add_task(plinth_core::control::Admin::TransferLeader { group: SRC, to }, vec![new], false, false);
+    assert!(s.until(30_000, |w| w.task_done(t) && Script::leader(w, SRC) == Some(old)), "the old leader never led again");
+    assert_eq!((get(&mut s, kept), get(&mut s, lost), get(&mut s, filler)), (2, 0, 109));
+    let stops = s.w.history.notes.iter().filter(|n| n.contains("fatal error")).count();
+    assert_eq!(stops, 0, "a member stopped");
+}
+
 /// Periodic sync: an admin step the leader applied and synced, while both
 /// followers' syncfs are held, is not answered "done": a quorum does not
 /// hold it yet. Then the window is lost (the leader cut off, both
