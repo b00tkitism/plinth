@@ -84,10 +84,10 @@ Every node of a DC is a front door, so there is no single machine.
   to the leader its own Raft names (a node outside the group, also one
   removed from it, to its routing target, or to the next member if the link
   to that one is down). Nothing is written to disk.
-  Two kinds of frame are forwarded: `Deliveries` and `DrainQuery` (the
+  Three kinds of frame are forwarded: `Deliveries`, `DrainQuery` (the
   new home of a key that moved in from another DC asks its old group
   whether every entry for it was delivered; until then the key's entries
-  are held). A
+  are held) and `Standby` (see "Links"). A
   delivery frame that finds no leader is answered `NotHere`; a drain
   question is dropped and asked again on the asker's next round. A front
   door that does not answer, or whose frame is refused, is replaced by the
@@ -137,6 +137,12 @@ arrives: an entry names four doors, and only the one in use needs a
 link). A node of this DC is never learned this way (its
 address comes from the helper), and the id says which is which.
 
+- A standby (a group's learner in another DC) gets its log from the
+  group's leader, whose node holds no address of it. One that hears no
+  leader for a second names itself through a front door of the group's DC
+  (`PeerMsg::Standby`), every second to the next door: the leader's node
+  learns its address, and raft's next heartbeat opens the link. So it also
+  finds a new leader. While it follows one it sends none.
 - A link closes after `Tune::learned_idle_ms` (60 s) with nothing sent;
   its address stays and the next send opens it again. Sim worlds set it
   to 1.5 s, so closing and opening again is exercised.

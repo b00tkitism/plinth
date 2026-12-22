@@ -71,6 +71,8 @@ mod member_start_tests;
 mod one_voter_tests;
 #[cfg(test)]
 mod scale_bench_tests;
+#[cfg(test)]
+mod standby_tests;
 
 // The readers of incoming byte streams, for `cargo
 // fuzz` and tests.
@@ -1403,7 +1405,8 @@ impl<E: NodeEngine> Node<E> {
 
     fn peer_msg(&mut self, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
         match msg {
-            PeerMsg::Hello { .. } => {}
+            // `forwarded` learned the standby's address, all it is for.
+            PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
             // Fenced: no delivery is taken (the source sends it again), and
             // no stream or drain message is acted on.
             PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
@@ -1562,8 +1565,8 @@ impl<E: NodeEngine> Node<E> {
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
             (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, self.not_here(*stream))),
-            // A drain question is asked again on the asker's next round,
-            // through the next front door.
+            // A drain question or a standby's is asked again on the asker's
+            // next round, through the next front door.
             (None, _) => {}
         }
     }
@@ -1759,7 +1762,10 @@ impl<E: NodeEngine> Node<E> {
         let log = self.log.clone();
         match &admin {
             Admin::CreateGroup { group, voters, learners } => {
-                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), true) {
+                // A learner may start in a running group, which has two or
+                // four voters while one is replaced.
+                let new = voters.contains(&self.cfg.node);
+                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), new) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }

@@ -365,6 +365,12 @@ impl Learned {
         d.doors.get(d.at % d.doors.len().max(1)).map(|(n, _)| *n)
     }
 
+    /// The front doors held of `dc`, for a sender that counts its own
+    /// tries: it does not move the door the others use.
+    pub fn doors(&self, dc: DcId) -> &[(NodeId, String)] {
+        self.dcs.get(&dc).map_or(&[], |d| &d.doors)
+    }
+
     /// The address of `node` if it is a front door held for its DC.
     pub fn door_addr(&self, node: NodeId) -> Option<&str> {
         let d = self.dcs.get(&node.dc()?)?;

@@ -15,7 +15,7 @@ use crate::admission::UNAPPLIED_BYTES_MAX;
 use crate::env::{Env, Raw};
 use crate::fds::Lane;
 use crate::admission::MemoryLevel;
-use crate::leader::{Leader, APPLY_SLICE_BYTES};
+use crate::leader::{ask_for_leader, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::logging::raft_logger;
 use crate::sink::{ClientRef, IoSink, Sink};
@@ -77,6 +77,10 @@ const REBUILD_RESET_MS: u64 = 60_000;
 /// copy and builds none until one speaks again: it was removed while cut
 /// off (a removed member never learns of it), or it lags too far anyway.
 const REPLICA_SILENT_MS: u64 = 30_000;
+/// A standby that hears nothing from a leader for this long asks for one
+/// (`ask_for_leader`), and again after each further wait: longer than an
+/// election and a WAN round trip.
+const STANDBY_ASK_MS: u64 = 1_000;
 
 /// Interval of the Raft tick, derived from the heartbeat.
 pub(crate) fn tick_ms(tune: &Tune) -> u64 {
@@ -249,6 +253,15 @@ pub(crate) fn replicas_of(prs: &raft::ProgressTracker, group: GroupId, home: Opt
 /// counts its election ticks since then, a learner's too).
 fn silent(raw: &Raw, tune: &Tune) -> bool {
     raw.raft.election_elapsed as u64 >= REPLICA_SILENT_MS / tick_ms(tune)
+}
+
+/// How many times in a row a standby of a group of another DC waited
+/// `STANDBY_ASK_MS` for word from a leader, at the tick such a wait ends;
+/// `None` at any other tick, and for a member removed from the group.
+fn standby_waits(raw: &Raw, tune: &Tune) -> Option<usize> {
+    let quiet = raw.raft.election_elapsed;
+    let wait = usize::try_from(STANDBY_ASK_MS / tick_ms(tune)).unwrap_or(usize::MAX).max(1);
+    (quiet > 0 && quiet % wait == 0 && raw.raft.prs().get(raw.raft.id).is_some()).then_some(quiet / wait)
 }
 
 /// What to do once the log has recovered.
@@ -1258,6 +1271,11 @@ impl<E: NodeEngine> Group<E> {
         }
         if !snapshot_waits(&self.waiting) {
             raw.tick();
+            if let Some(dc) = self.id.dc().filter(|dc| *dc != env.cfg.dc) {
+                if let Some(tries) = standby_waits(raw, &self.tune) {
+                    ask_for_leader(self.id, dc, tries, env, sink);
+                }
+            }
         }
         if !raw.raft.lost_tail {
             // Caught up with a leader (or never guarded): it holds every
@@ -1795,7 +1813,7 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Ok(()));
                     return;
                 }
-                if adds_new_voter(&cc, &current) && raw.store().first_index().unwrap_or(1) == 1 {
+                if adds_empty_voter(&cc, raw.raft.prs()) && raw.store().first_index().unwrap_or(1) == 1 {
                     if let Some(leader) = self.leader.as_mut() {
                         leader.first_snapshot();
                     }
@@ -2118,9 +2136,11 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
 /// knowing no members never campaigns; one knowing only itself leads alone.
 const NEVER_TRIMMED: &str = "the group's log was never trimmed, so a new voter would not learn its members; retry once its first snapshot is stored";
 
-/// Whether `cc` adds a voter that is no learner of `current` yet.
-fn adds_new_voter(cc: &ConfChangeV2, current: &ConfState) -> bool {
-    cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && !current.learners.contains(&c.node_id))
+/// Whether `cc` adds a voter that may not know the members: a new one, or
+/// a learner that acknowledged nothing of the log yet. (One that joined
+/// empty takes none of it before a snapshot told it the members.)
+fn adds_empty_voter(cc: &ConfChangeV2, prs: &raft::ProgressTracker) -> bool {
+    cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && prs.get(c.node_id).is_none_or(|p| p.matched == 0))
 }
 
 /// Whether a group with `voters` voters and `learners` learners fits an

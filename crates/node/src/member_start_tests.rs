@@ -33,14 +33,19 @@ fn connect_helper(w: &mut World, i: usize) -> u64 {
     h
 }
 
-/// Run `admin` once through `helper`, which stores every upload meanwhile.
+/// Run `admin` once through `helper`, which stores every upload meanwhile
+/// (in the backup DC too).
 fn step(w: &mut World, helper: u64, admin: &Admin) -> Result<(), AdminError> {
     w.control(helper, &ToEngine::Admin(admin.clone()));
     let mut answer = None;
     w.run_until(5_000, |w| {
         for frame in w.take_frames(helper) {
             match from_bytes::<FromEngine>(&frame) {
-                Ok(FromEngine::Upload { group, object, .. }) => w.control(helper, &ToEngine::Verified { group, object, dc: DcId(1) }),
+                Ok(FromEngine::Upload { group, object, .. }) => {
+                    for dc in [DcId(1), DcId(2)] {
+                        w.control(helper, &ToEngine::Verified { group, object: object.clone(), dc });
+                    }
+                }
                 Ok(FromEngine::AdminDone { admin: done, result }) if done == *admin => answer = Some(result),
                 _ => {}
             }
@@ -168,6 +173,44 @@ fn a_voter_that_replaced_another_in_a_young_group_can_lead() {
     the_longer_log_leads(w, l, (l + 1) % 3, ADDED, client, key);
 }
 
+/// The operator adds the new voter as a learner first, then lets it replace
+/// a voter. The learner joined empty: until a snapshot told it the members
+/// it holds nothing, and as a voter it would only count against the quorum.
+#[test]
+fn a_learner_that_joined_a_young_group_empty_is_no_voter_yet() {
+    let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
+    let key = key(7);
+    let (l, client) = first_write(&mut w, &helpers, key);
+    let h = connect_helper(&mut w, ADDED);
+    done(&mut w, h, &Admin::JoinGroup { group: GROUP });
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2]), learners: ids(&[ADDED]) });
+    let stays = (l + 1) % 3;
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l, stays, ADDED]), learners: vec![] });
+    // One of the three voters is lost: the other two go on.
+    w.cut = Some(stays);
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+    let members = ids(&[l.min(stays), l.max(stays), ADDED]);
+    assert!(w.run_until(5_000, |w| w.nodes[ADDED].group_members(GROUP) == members), "node 4 knows {:?}", w.nodes[ADDED].group_members(GROUP));
+}
+
+/// A learner that took the young group's log knows its members: it becomes
+/// a voter at once, without a snapshot.
+#[test]
+fn a_learner_that_holds_a_young_groups_log_becomes_a_voter_at_once() {
+    let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
+    let (l, _) = first_write(&mut w, &helpers, key(7));
+    let (voters, learners) = (ids(&[0, 1, 2]), ids(&[ADDED]));
+    let h = connect_helper(&mut w, ADDED);
+    done(&mut w, h, &Admin::CreateGroup { group: GROUP, voters: voters.clone(), learners: learners.clone() });
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters, learners });
+    catch_up(&mut w, ADDED, l);
+    // The leader hears that it did.
+    w.run_until(1_000, |_| false);
+    let promote = Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2, ADDED]), learners: vec![] };
+    assert_eq!(step(&mut w, helpers[l], &promote), Ok(()));
+    assert_eq!(w.nodes[l].group_status(GROUP).map(|s| s.first_index), Some(LogIndex(1)), "never trimmed");
+}
+
 #[test]
 fn a_create_crashed_before_its_first_write_is_created_again() {
     let (mut w, helpers) = create_crashed(|c| c);
@@ -196,6 +239,62 @@ fn a_member_created_again_catches_up_after_a_power_loss() {
     w.disks[CRASHED].files = synced;
     connect_helper(&mut w, CRASHED);
     catch_up(&mut w, CRASHED, l);
+}
+
+/// Node 4 as an engine of DC 2: a standby there.
+fn standby() -> NodeId {
+    NodeId::in_dc(DcId(2), ADDED as u64 + 1).expect("a DC 2 id")
+}
+
+/// The leader keeps its log until a standby (a learner in another DC) has
+/// it. One added to a group whose log was never trimmed must take that log
+/// from its first entry: else nothing is ever trimmed, and no voter can be
+/// replaced. Started as `change-members --learners` of the admin tool does.
+#[test]
+fn a_standby_added_to_a_young_group_lets_it_trim() {
+    const SPARE: usize = ADDED + 1;
+    let far = |c: EngineConfig| if c.node == nid(ADDED as u64 + 1) { EngineConfig { node: standby(), dc: DcId(2), ..c } } else { c };
+    let (mut w, helpers) = created_cluster_on(World::with_config(SPARE + 1, far));
+    let (l, _) = first_write(&mut w, &helpers, key(7));
+    // The nodes have a link: a delivery went between them.
+    for i in 0..3 {
+        let peer = w.connect_test(i, Listener::Peer);
+        let addr = w.addrs[ADDED].clone();
+        w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: standby(), addr }));
+    }
+    let h = w.connect_test(ADDED, Listener::Control);
+    let voters = ids(&[0, 1, 2]);
+    done(&mut w, h, &Admin::CreateGroup { group: GROUP, voters: voters.clone(), learners: vec![standby()] });
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters, learners: vec![standby()] });
+    catch_up(&mut w, ADDED, l);
+    // A voter is lost: a spare engine takes its place.
+    let h = connect_helper(&mut w, SPARE);
+    done(&mut w, h, &Admin::JoinGroup { group: GROUP });
+    let voters = ids(&[l, (l + 1) % 3, SPARE]);
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: voters.clone(), learners: vec![standby()] });
+    catch_up(&mut w, SPARE, l);
+    catch_up(&mut w, ADDED, l);
+    let mut members = [voters, vec![standby()]].concat();
+    members.sort_unstable();
+    let settled = w.run_until(5_000, |w| [l, SPARE, ADDED].iter().all(|i| w.nodes[*i].group_members(GROUP) == members));
+    assert!(settled, "the members are not {members:?}: {}", w.describe());
+}
+
+/// A group has two or four voters while one is replaced. A learner starts
+/// then too, and one that runs answers a repeat (the planner starts every
+/// replica again before each change); a new group's voter does not.
+#[test]
+fn a_learner_starts_while_a_voter_is_replaced() {
+    let start = |voters: &[usize]| Admin::CreateGroup { group: GROUP, voters: ids(voters), learners: ids(&[ADDED]) };
+    for voters in [&[0, 1][..], &[0, 1, 2, 4][..]] {
+        let mut w = World::with_config(ADDED + 1, |c| c);
+        let h = connect_helper(&mut w, ADDED);
+        for _ in 0..2 {
+            assert_eq!(step(&mut w, h, &start(voters)), Ok(()), "{voters:?}");
+        }
+        let h = connect_helper(&mut w, 0);
+        assert!(step(&mut w, h, &start(voters)).is_err(), "{voters:?}");
+    }
 }
 
 /// A leader whose own log is not trimmed yet sends a new voter that log from

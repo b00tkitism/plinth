@@ -2170,6 +2170,7 @@ impl<E: NodeEngine> Leader<E> {
             | PeerMsg::Raft { .. }
             | PeerMsg::Durable { .. }
             | PeerMsg::Locate { .. }
+            | PeerMsg::Standby { .. }
             | PeerMsg::Forward { .. }
             | PeerMsg::ReadAsk { .. }
             | PeerMsg::ReadAnswer { .. }
@@ -3951,6 +3952,25 @@ fn through_door<E: NodeEngine>(via_door: bool, frame: PeerMsg<<E as Engine>::Ite
         PeerMsg::Forward { origin: env.cfg.node, addr: env.cfg.peer_addr.clone(), hops: 0, frame: Box::new(frame) }
     } else {
         frame
+    }
+}
+
+/// A standby of `group` of another DC `dc` hears no leader: the leader's
+/// node may not have its address (only a `Hello` or a forwarded frame
+/// brings it). It names itself through a front door, the next one at each
+/// of its `tries`; after a round of them, or with none known, the DC's entry
+/// is read again.
+pub(crate) fn ask_for_leader<E: NodeEngine>(group: GroupId, dc: DcId, tries: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    let doors = env.routing.learned.doors(dc);
+    let (at, door) = match doors.len() {
+        0 => (0, None),
+        n => (tries % n, Some(doors[tries % n].0)),
+    };
+    if at == 0 {
+        discover(dc, door.is_some(), env, sink);
+    }
+    if let Some(door) = door {
+        sink.peer.push((door, through_door(true, PeerMsg::Standby { group }, env)));
     }
 }
 
