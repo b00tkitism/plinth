@@ -155,10 +155,11 @@ impl Wire for Admin {
                 unit.encode(out);
                 epoch.encode(out);
             }
-            Admin::Export { group, unit } => {
+            Admin::Export { group, unit, epoch } => {
                 put_tag(out, 5);
                 group.encode(out);
                 unit.encode(out);
+                epoch.encode(out);
             }
             Admin::Import { group, unit, object } => {
                 put_tag(out, 6);
@@ -197,10 +198,11 @@ impl Wire for Admin {
                 merged.encode(out);
                 put_slice(out, keys);
             }
-            Admin::ExportLive { group, unit, base } => {
+            Admin::ExportLive { group, unit, epoch, base } => {
                 put_tag(out, 12);
                 group.encode(out);
                 unit.encode(out);
+                epoch.encode(out);
                 base.encode(out);
             }
             Admin::ImportDelta { group, unit, object, epoch } => {
@@ -248,7 +250,7 @@ impl Wire for Admin {
             }),
             3 => Ok(Admin::TransferLeader { group: GroupId::decode(r)?, to: NodeId::decode(r)? }),
             4 => Ok(Admin::Freeze { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
-            5 => Ok(Admin::Export { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)? }),
+            5 => Ok(Admin::Export { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: u64::decode(r)? }),
             6 => Ok(Admin::Import {
                 group: GroupId::decode(r)?,
                 unit: MoveUnit::decode(r)?,
@@ -280,6 +282,7 @@ impl Wire for Admin {
             12 => Ok(Admin::ExportLive {
                 group: GroupId::decode(r)?,
                 unit: MoveUnit::decode(r)?,
+                epoch: u64::decode(r)?,
                 base: Option::<ObjectRef>::decode(r)?,
             }),
             13 => Ok(Admin::ImportDelta {

@@ -385,7 +385,7 @@ fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
     assert!(trimmed, "no trim: {}", w.describe());
 
     // It is back and gets the snapshot; its disk stalls; the leader stops.
-    w.hold_syncs = Some(behind);
+    w.hold_syncs = Some((behind, ""));
     w.cut = None;
     assert!(w.run_until(20_000, |w| status(w, behind).first_index.0 > has.0 + 1), "no snapshot: {}", w.describe());
     w.frozen = Some(l);
@@ -753,7 +753,7 @@ fn a_live_move_under_load_pauses_under_a_second_and_loses_nothing() {
     let export = |frames: &MoveFrames| -> ObjectRef { frames.exports.last().map(|(_, o)| o.clone()).expect("an export uploaded") };
 
     // The base, while the source serves and is written to.
-    let live = Admin::ExportLive { group: GROUP, unit, base: None };
+    let live = Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None };
     let before = load.acked.len();
     assert_eq!(step(&mut w, &mut load, &mut frames, l, live), Ok(()));
     let base = export(&frames);
@@ -761,14 +761,14 @@ fn a_live_move_under_load_pauses_under_a_second_and_loses_nothing() {
     assert!(load.acked.len() > before, "the source kept serving during the copy");
     assert!(load.sent < LOAD_MAX, "the load ran out before the freeze");
     // A delta needs the frozen vshard.
-    let delta_step = Admin::ExportLive { group: GROUP, unit, base: Some(base.clone()) };
+    let delta_step = Admin::ExportLive { group: GROUP, unit, epoch: 2, base: Some(base.clone()) };
     assert!(step(&mut w, &mut load, &mut frames, l, delta_step.clone()).is_err());
 
     // The pause: freeze, delta, its import, the map swap, activation.
     let frozen_at = w.now;
     assert_eq!(step(&mut w, &mut load, &mut frames, l, Admin::Freeze { group: GROUP, unit, epoch: 2 }), Ok(()));
     // Another base's delta is refused.
-    let wrong = Admin::ExportLive { group: GROUP, unit, base: Some(ObjectRef { crc: base.crc ^ 1, ..base.clone() }) };
+    let wrong = Admin::ExportLive { group: GROUP, unit, epoch: 2, base: Some(ObjectRef { crc: base.crc ^ 1, ..base.clone() }) };
     assert!(step(&mut w, &mut load, &mut frames, l, wrong).is_err());
     assert_eq!(step(&mut w, &mut load, &mut frames, l, delta_step), Ok(()));
     let delta = export(&frames);
@@ -850,13 +850,65 @@ fn a_live_base_holds_snapshots_until_its_move_ends() {
         w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).is_some_and(|ld| ld.snapshot_held(now))
     };
     assert!(!held(&mut w));
-    assert_eq!(run(&mut w, Admin::ExportLive { group: GROUP, unit, base: None }), Ok(()));
+    assert_eq!(run(&mut w, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None }), Ok(()));
     assert!(held(&mut w), "an open base holds snapshots");
     assert_eq!(run(&mut w, Admin::Freeze { group: GROUP, unit, epoch: 2 }), Ok(()));
     assert!(held(&mut w));
     // The mover aborts: unfrozen, the hold ends.
     assert_eq!(run(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 2 }), Ok(()));
     assert!(!held(&mut w), "an aborted move holds nothing");
+}
+
+/// A key's move was given up while its export was stuck in the disk, and
+/// the key took a write again. The next move's export step is not answered
+/// with the first move's file, which lacks that write.
+#[test]
+fn a_moves_export_is_not_answered_with_an_earlier_moves_file() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let unit = MoveUnit::Key(key);
+    let mut s3 = BTreeMap::new();
+    let ask_step = |w: &mut World, admin: &Admin| w.control(helpers[l], &ToEngine::Admin(admin.clone()));
+    // Runs for `ms`, or until `admin` is answered; its answer, and the last
+    // export file announced so far.
+    let mut stored = None;
+    let mut wait = |w: &mut World, ms: u64, admin: &Admin| {
+        let mut result = None;
+        w.run_until(ms, |w| {
+            let f = serve_move(w, &helpers, &mut s3);
+            stored = f.exports.into_iter().next_back().map(|(_, o)| o).or(stored.take());
+            result = f.done.into_iter().find(|(_, a, _)| a == admin).map(|(_, _, r)| r);
+            result.is_some()
+        });
+        (result, stored.clone())
+    };
+    let (freeze, unfreeze) = (|epoch| Admin::Freeze { group: GROUP, unit, epoch }, Admin::Unfreeze { group: GROUP, unit, epoch: 1 });
+    let export = |epoch| Admin::Export { group: GROUP, unit, epoch };
+
+    ask_step(&mut w, &freeze(1));
+    assert_eq!(wait(&mut w, 5_000, &freeze(1)).0, Some(Ok(())));
+    w.hold_syncs = Some((l, "move/"));
+    ask_step(&mut w, &export(1));
+    assert_eq!(wait(&mut w, 1_000, &export(1)).0, None, "its file is not durable yet");
+    // Given up; a write; the next move.
+    ask_step(&mut w, &unfreeze);
+    assert_eq!(wait(&mut w, 5_000, &unfreeze).0, Some(Ok(())));
+    assert!(matches!(ask(&mut w, client, 50, send(key, 50)), KvReply::Done { .. }));
+    ask_step(&mut w, &freeze(2));
+    assert_eq!(wait(&mut w, 5_000, &freeze(2)).0, Some(Ok(())));
+    ask_step(&mut w, &export(2));
+    let early = wait(&mut w, 1_000, &export(2)).0;
+    assert!(!matches!(early, Some(Ok(()))), "answered while the first move's file is being written");
+    w.land_held_syncs();
+    // As the mover does: asked again until it is done. Its file follows.
+    let done = (0..10).any(|_| {
+        ask_step(&mut w, &export(2));
+        wait(&mut w, 500, &export(2)).0 == Some(Ok(()))
+    });
+    assert!(done, "the next move's export never ended: {}", w.describe());
+    let (_, stored) = wait(&mut w, 500, &unfreeze);
+    let file = &s3[&stored.expect("its file announced").key];
+    let units = plinth_state::moves::export_units::<plinth_kvtest::KvUnitOf<Ram>>(unit, file).expect("an export");
+    assert_eq!(units.iter().map(|(_, u)| u.version).collect::<Vec<_>>(), [2], "the write between the moves is missing");
 }
 
 /// A read under the lease that arrives while an entry is committed but not

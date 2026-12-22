@@ -2405,13 +2405,14 @@ mod tests {
     async fn a_late_export_never_replaces_the_one_imported() {
         use crate::core::{Action, Core, CoreEvent};
         use crate::proto::AdminRequest;
-        use plinth_core::{control::FromEngine, MoveUnit, VShardId};
+        use plinth_core::control::{Admin, FromEngine};
+        use plinth_core::{MoveUnit, VShardId};
         let unit = MoveUnit::VShard(VShardId(4));
         // What the helper beside a leader uploads for the move's step.
         let job = |export: &[u8]| {
             let mut c = Core::new(vec![DcId(1)], 10);
             c.handle(CoreEvent::EngineUp);
-            let ask = AdminRequest::ExportLive { group: GroupId(1), unit, key: "move/v4/3b".into(), base: None };
+            let ask = AdminRequest::Export { step: Admin::ExportLive { group: GroupId(1), unit, epoch: 3, base: None }, key: "move/v4/3b".into() };
             c.handle(CoreEvent::Admin((ask, tokio::sync::oneshot::channel().0)));
             let (len, crc) = (export.len() as u64, crc32c::crc32c(export));
             let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit }, path: "move/v4.exp".into(), len, crc };

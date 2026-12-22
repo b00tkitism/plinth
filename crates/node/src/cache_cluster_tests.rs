@@ -384,7 +384,7 @@ fn an_import_past_the_units_budget_aborts_the_move() {
             }), "{admin:?} not answered: {}", w.describe());
             (result.unwrap_or(Err(AdminError::Unknown("none".into()))), stored)
         };
-        let (exported, stored) = step(&mut w, l, Admin::ExportLive { group: GROUP, unit, base: None });
+        let (exported, stored) = step(&mut w, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
         assert_eq!(exported, Ok(()));
         let object = stored.last().cloned().expect("an export uploaded");
         step(&mut w, l2, Admin::Import { group: g2, unit, object }).0

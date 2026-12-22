@@ -125,10 +125,11 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let unit = intent.unit;
         self.dir.set_moving(key, true).await.map_err(|e| e.to_string())?;
         // Every step of this move carries its epoch.
-        let freeze = Admin::Freeze { group: intent.from, unit, epoch: intent.epoch + 1 };
+        let epoch = intent.epoch + 1;
+        let freeze = Admin::Freeze { group: intent.from, unit, epoch };
         cluster::step(&self.src, intent.from, &freeze, self.deadline()).await?;
-        let okey = export_key(unit, intent.epoch + 1);
-        let object = cluster::export(&self.src, intent.from, unit, &okey, self.deadline()).await?;
+        let export = Admin::Export { group: intent.from, unit, epoch };
+        let object = cluster::export(&self.src, intent.from, &export, &export_key(unit, epoch), self.deadline()).await?;
         self.copy(&object, false).await?;
         self.copy_blocks(unit, &object).await?;
         let before = intent_value(intent);
@@ -294,6 +295,8 @@ mod tests {
     const U: MoveUnit = MoveUnit::Key(KEY);
     const A: GroupId = GroupId(1);
     const B: GroupId = GroupId(9);
+    const FREEZE: Admin = Admin::Freeze { group: A, unit: U, epoch: 4 };
+    const EXPORT: Admin = Admin::Export { group: A, unit: U, epoch: 4 };
 
     fn fake(g: GroupId, n: u64) -> FakeCluster {
         let mut c = FakeCluster::default();
@@ -408,7 +411,7 @@ mod tests {
         assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
         let h = m.dir.home(KEY).await.unwrap();
         assert_eq!((h.dc, h.epoch, h.moving), (DcId(1), DirEpoch(4), false));
-        assert_eq!(m.src.steps(), vec![Admin::Freeze { group: A, unit: U, epoch: 4 }, Admin::Unfreeze { group: A, unit: U, epoch: 4 }]);
+        assert_eq!(m.src.steps(), vec![FREEZE, EXPORT, Admin::Unfreeze { group: A, unit: U, epoch: 4 }]);
         assert_eq!(m.dst.steps(), vec![Admin::DropImport { group: B, unit: U, epoch: 4 }]);
     }
 
@@ -423,10 +426,7 @@ mod tests {
         let h = m.dir.home(KEY).await.unwrap();
         assert_eq!((h.dc, h.epoch), (DcId(2), DirEpoch(4)));
         assert_eq!(m.dst.steps(), vec![Admin::Import { group: B, unit: U, object: o }, Admin::Activate { group: B, unit: U, epoch: 4 }]);
-        assert_eq!(
-            m.src.steps(),
-            vec![Admin::Freeze { group: A, unit: U, epoch: 4 }, Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 }]
-        );
+        assert_eq!(m.src.steps(), vec![FREEZE, EXPORT, Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 }]);
         assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
     }
 

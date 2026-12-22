@@ -152,7 +152,8 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         // an older move is refused by the engine.
         let epoch = intent.epoch + 1;
         let key = export_key(unit, epoch);
-        let base = cluster::export_live(&self.cluster, from, unit, &format!("{key}b"), None, self.deadline()).await?;
+        let export = |base| Admin::ExportLive { group: from, unit, epoch, base };
+        let base = cluster::export(&self.cluster, from, &export(None), &format!("{key}b"), self.deadline()).await?;
         let before = intent_value(intent);
         intent.object = Some(base.clone());
         // Recorded so a recovering mover could re-import; losing this write
@@ -162,7 +163,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         cluster::step(&self.cluster, from, &Admin::Freeze { group: from, unit, epoch }, self.deadline()).await?;
         // Refused if `from`'s leader changed since the base or held it past
         // its bound: the move then aborts, nothing is lost.
-        let delta = cluster::export_live(&self.cluster, from, unit, &format!("{key}d"), Some(&base), self.deadline()).await?;
+        let delta = cluster::export(&self.cluster, from, &export(Some(base)), &format!("{key}d"), self.deadline()).await?;
         cluster::step(&self.cluster, to, &Admin::ImportDelta { group: to, unit, object: delta, epoch }, self.deadline()).await
     }
 
@@ -406,10 +407,10 @@ mod tests {
         assert_eq!(
             m.cluster.steps(),
             vec![
-                Admin::ExportLive { group: A, unit: U, base: None },
+                Admin::ExportLive { group: A, unit: U, epoch: 6, base: None },
                 Admin::Import { group: B, unit: U, object: base.clone() },
                 Admin::Freeze { group: A, unit: U, epoch: 6 },
-                Admin::ExportLive { group: A, unit: U, base: Some(base) },
+                Admin::ExportLive { group: A, unit: U, epoch: 6, base: Some(base) },
                 Admin::ImportDelta { group: B, unit: U, object: delta, epoch: 6 },
                 Admin::Activate { group: B, unit: U, epoch: 6 },
                 Admin::Release { group: A, unit: U, home: DcId(1), epoch: 6 },
@@ -437,7 +438,7 @@ mod tests {
         let m = mover();
         put_entry(&m, V, 1, 5).await;
         let base = crate::cluster::fake::export_object("move/v7/6b");
-        lock(&m.cluster.refuse).push(Admin::ExportLive { group: A, unit: U, base: Some(base) });
+        lock(&m.cluster.refuse).push(Admin::ExportLive { group: A, unit: U, epoch: 6, base: Some(base) });
         assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
         assert_eq!(map_of(&m).await, entry(A, 6));
         let steps = m.cluster.steps();

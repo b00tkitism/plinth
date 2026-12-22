@@ -829,7 +829,9 @@ still serves `v`:
 
 An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
-mover changes nothing. A new mover resolves a crashed one from its intent key
+mover changes nothing. An export still being written for a given-up move
+refuses the next move's, which asks again: the old file may lack writes the
+unit took between the two. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
 means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
 is never active in two groups.

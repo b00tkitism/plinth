@@ -402,6 +402,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     if matches!(admin, Admin::IndexMerge { .. }) {
                         self.blocks.swaps += 1;
                     }
+                    // As the real helper: the file announced next is this
+                    // step's (named by the map's epoch before the move).
+                    if let Admin::Export { unit, epoch, .. } | Admin::ExportLive { unit, epoch, .. } = &admin {
+                        self.export_epochs.insert((i, *unit), epoch - 1);
+                    }
                     self.admin_done(i, &admin);
                 }
                 Err(e) => {
@@ -776,8 +781,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         let dc = self.node_dc(i);
-        // As the real helper: an export goes under the name of the move that
-        // asked this helper for it last, however late the file comes.
+        // As the real helper: an export goes under the name of the move whose
+        // step the engine answered last.
         let epoch = match &object {
             Uploaded::Export { unit } => self.export_epochs.get(&(i, *unit)).copied().unwrap_or(0),
             _ => 0,
@@ -1025,9 +1030,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         for (n, m) in sends {
             if self.helpers[n].ready {
-                if let (ToEngine::Admin(Admin::Export { unit, .. } | Admin::ExportLive { unit, .. }), Some(mv)) = (&m, &self.moving) {
-                    self.export_epochs.insert((n, *unit), mv.epoch);
-                }
                 self.helper_send(n, &m);
             }
         }
@@ -1330,7 +1332,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let base = self.moving.as_ref().and_then(|m| m.base.clone());
         match stage {
             Stage::Base => {
-                if self.move_step(Admin::ExportLive { group: from, unit, base: None }, from) {
+                if self.move_step(Admin::ExportLive { group: from, unit, epoch: epoch + 1, base: None }, from) {
                     self.set_stage(Stage::UploadBase);
                 }
             }
@@ -1359,7 +1361,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::Delta => {
-                if self.move_step(Admin::ExportLive { group: from, unit, base: base.clone() }, from) {
+                if self.move_step(Admin::ExportLive { group: from, unit, epoch: epoch + 1, base: base.clone() }, from) {
                     self.set_stage(Stage::UploadDelta);
                 }
             }
@@ -1380,7 +1382,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::Export => {
-                if self.move_step(Admin::Export { group: from, unit }, from) {
+                if self.move_step(Admin::Export { group: from, unit, epoch: epoch + 1 }, from) {
                     self.set_stage(Stage::Upload);
                 }
             }
