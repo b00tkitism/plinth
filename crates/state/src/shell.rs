@@ -37,13 +37,13 @@ impl<E: ShellEngine> Shell<E> {
     pub(crate) fn prune_streams(&mut self) {
         self.outbox.streams.prune(self.me());
         let (vshards, keys, held) = (&self.vshards, &self.units, &self.outbox.streams.held);
-        self.outbox.streams.marks.retain(|unit, marks| {
+        self.outbox.streams.marks.retain(|unit, mark| {
             let here = match *unit {
                 MoveUnit::VShard(v) => vshards.contains_key(&v),
                 MoveUnit::Key(b) => keys.get(&bkey(b)).is_some(),
             };
             let held = held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| unit_has(*unit, s)));
-            here || !marks.is_empty() || held
+            here || !mark.at.is_empty() || held
         });
         // A blocked key whose vshard is not here any more, or that moved
         // to another DC, would bounce anyway: forget it (its requeued

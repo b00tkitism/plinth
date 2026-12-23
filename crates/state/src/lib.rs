@@ -831,7 +831,7 @@ impl<E: ShellEngine> State<E> {
         let served = self.unit_served(unit);
         let me = self.sh.me();
         let consumed = self.sh.outbox.streams.marks.get(&unit).is_none_or(|m| {
-            m.iter().all(|(k, seq)| (k.src_dc, k.src_group) != me || !self.sh.outbox.streams.live(k, *seq))
+            m.at.iter().all(|(k, seq)| (k.src_dc, k.src_group) != me || !self.sh.outbox.streams.live(k, *seq))
         });
         let held = self.sh.outbox.streams.held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| streams::unit_has(unit, s)));
         !served && consumed && !held
@@ -991,9 +991,10 @@ impl<E: ShellEngine> State<E> {
 
     // ----- moves ------------------------------------
 
-    /// Start exporting a frozen unit. One export at a time.
-    pub fn export_begin(&mut self, unit: MoveUnit) -> Result<(), String> {
-        self.export_begin_impl(unit)
+    /// Start exporting the unit frozen for the move to `epoch`. One export
+    /// at a time.
+    pub fn export_begin(&mut self, unit: MoveUnit, epoch: u64) -> Result<(), String> {
+        self.export_begin_impl(unit, epoch)
     }
 
     // CONTRACT: added (item 38, live vshard moves).

@@ -911,9 +911,7 @@ impl<E: NodeEngine> Group<E> {
             },
             EntryType::EntryNormal => {
                 if let Some(admin) = self.conf_waiters.remove(&e.index) {
-                    // raft turned our conf change into an empty entry (another
-                    // change was still pending).
-                    sink.admin_done(admin, Err("configuration change dropped by raft; retry".into()));
+                    self.answer_if_in_effect(admin, e.index, sink);
                 }
                 if self.trim_tag.is_some() && e.data.get(1).copied() == self.trim_tag {
                     if let Ok(EntryData::Trim { below, snapshot_index, snapshot_term }) = from_bytes::<EntryData<E::Cmd>>(&e.data) {
@@ -923,6 +921,22 @@ impl<E: NodeEngine> Group<E> {
                     }
                 }
             }
+        }
+    }
+
+    /// The empty entry `index` applied: it was proposed for `admin`, which
+    /// changed nothing, or raft made it of its change (another one was
+    /// still pending). Done if the members it asks for are in effect now.
+    fn answer_if_in_effect(&mut self, admin: Admin, index: u64, sink: &mut Sink<E>) {
+        let (Admin::ChangeMembers { voters, learners, .. }, Store::Running(raw)) = (&admin, &self.store) else { return };
+        let current = raw.raft.prs().conf().to_conf_state();
+        if !member_change(self.id, &current, voters, learners).changes.is_empty() {
+            sink.admin_done(admin, Err("another configuration change came first; retry".into()));
+            return;
+        }
+        match self.leader.as_mut() {
+            Some(leader) => leader.answer_admin(admin, index, sink),
+            None => sink.admin_done(admin, Ok(())),
         }
     }
 
@@ -1803,10 +1817,6 @@ impl<E: NodeEngine> Group<E> {
                 }
                 let current = raw.raft.prs().conf().to_conf_state();
                 let cc = member_change(self.id, &current, voters, learners);
-                if cc.changes.is_empty() {
-                    sink.admin_done(admin.clone(), Ok(()));
-                    return;
-                }
                 if adds_empty_voter(&cc, raw.raft.prs()) && raw.store().first_index().unwrap_or(1) == 1 {
                     if let Some(leader) = self.leader.as_mut() {
                         leader.first_snapshot();
@@ -1823,7 +1833,12 @@ impl<E: NodeEngine> Group<E> {
                     return;
                 }
                 let before = raw.raft.raft_log.last_index();
-                match raw.propose_conf_change(Vec::new(), cc) {
+                // Nothing to change: an empty entry. These are the members
+                // applied here, but this log may hold a change of them not
+                // applied yet, or another member may lead by now: answered
+                // once an entry of this leadership is committed.
+                let proposed = if cc.changes.is_empty() { raw.propose(Vec::new(), Vec::new()) } else { raw.propose_conf_change(Vec::new(), cc) };
+                match proposed {
                     Ok(()) if raw.raft.raft_log.last_index() > before => {
                         self.conf_waiters.insert(raw.raft.raft_log.last_index(), admin);
                     }

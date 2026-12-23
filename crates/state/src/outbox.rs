@@ -183,11 +183,11 @@ impl<I: Item> Outbox<I> {
         self.streams.pending.insert((e.to.dc, e.to.key.vshard()), (group, seq));
         // A frozen unit is drained once everything it sequenced is
         // consumed: an entry of it (or of no known key) raises its mark.
-        for (unit, marks) in self.streams.marks.iter_mut() {
+        for (unit, mark) in self.streams.marks.iter_mut() {
             if e.src.is_none_or(|s| unit_has(*unit, s)) {
-                match marks.iter_mut().find(|(k, _)| *k == stream) {
+                match mark.at.iter_mut().find(|(k, _)| *k == stream) {
                     Some(m) => m.1 = seq,
-                    None => marks.push((stream, seq)),
+                    None => mark.at.push((stream, seq)),
                 }
             }
         }

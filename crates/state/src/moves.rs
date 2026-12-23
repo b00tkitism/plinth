@@ -8,7 +8,10 @@
 //! `DropImport` drop it. `Freeze`, `Release` and `DropImport` carry the
 //! move's epoch (the one its `Activate` or `Unfreeze` uses) and are refused
 //! once the unit holds that epoch or a later one, so a stale mover's step
-//! cannot touch a move that was already decided.
+//! cannot touch a move that was already decided. `Freeze` notes the move's
+//! epoch, and only that move exports the unit: a leader cut off since an
+//! earlier move's freeze lacks what the unit took after that move was given
+//! up.
 //!
 //! Delivery streams are group state and do not move: the old
 //! group keeps delivering what it sequenced for the unit (`Freeze` notes
@@ -49,7 +52,7 @@ use crate::store::UnitStatus;
 use crate::codec::*;
 use crate::snapshot::{key_record, decode_key_record, end_record, get_bkey, REC_KEY, REC_END, REC_TOMB};
 use crate::store::{bkey, BKey, Unit};
-use crate::streams::{unit_has, Held, VShard};
+use crate::streams::{unit_has, Held, Mark, VShard};
 use crate::core_apply::Ctx;
 use crate::{Effects, ImportNeed, MoveEvent, State};
 use plinth_core::engine::{CoreError, CoreReply};
@@ -280,8 +283,8 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// Stop serving a unit for the move to `epoch`. Refused if it is not
-    /// active here or the step is stale; a repeat freeze answers Ok without
-    /// a change or a new event. A closing slice runs first (see the module
+    /// active here or the step is stale; a repeat freeze answers Ok and only
+    /// notes a later move's epoch. A closing slice runs first (see the module
     /// docs), then the unit's stream positions are noted (`drained`).
     fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
@@ -294,7 +297,7 @@ impl<E: ShellEngine> State<E> {
             MoveUnit::VShard(v) => {
                 match self.sh.vshards.get(&v).map(|vs| vs.status) {
                     None => return invalid("unknown vshard"),
-                    Some(UnitStatus::Frozen) => return done0(),
+                    Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported vshard cannot be frozen"),
                     Some(UnitStatus::Active) => {}
                 }
@@ -320,7 +323,7 @@ impl<E: ShellEngine> State<E> {
                     return Err(CoreError::WrongDc);
                 }
                 match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
-                    Some(UnitStatus::Frozen) => return done0(),
+                    Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported key cannot be frozen"),
                     // A key never written is frozen too: its export is an empty key.
                     Some(UnitStatus::Active) | None => {
@@ -332,9 +335,17 @@ impl<E: ShellEngine> State<E> {
                 }
             }
         }
-        let marks = self.unit_marks(unit);
-        self.sh.outbox.streams.marks.insert(unit, marks);
+        let at = self.unit_marks(unit);
+        self.sh.outbox.streams.marks.insert(unit, Mark { epoch, at });
         fx.moves.push(MoveEvent::Frozen(unit));
+        done0()
+    }
+
+    /// A freeze of a unit frozen already: a repeat, or a later move's.
+    fn frozen_again(&mut self, unit: MoveUnit, epoch: u64) -> CoreReply {
+        if let Some(m) = self.sh.outbox.streams.marks.get_mut(&unit) {
+            m.epoch = m.epoch.max(epoch);
+        }
         done0()
     }
 
@@ -699,9 +710,14 @@ impl<E: ShellEngine> State<E> {
 
     // ----- export --------------------------------------------------------------
 
-    pub(crate) fn export_begin_impl(&mut self, unit: MoveUnit) -> Result<(), String> {
+    pub(crate) fn export_begin_impl(&mut self, unit: MoveUnit, epoch: u64) -> Result<(), String> {
         if self.sh.export.is_some() {
             return Err("an export is already running".into());
+        }
+        // Of an earlier move's freeze: that move was given up since, and the
+        // unit took writes this member has not applied.
+        if self.sh.outbox.streams.marks.get(&unit).is_some_and(|m| m.epoch != epoch) {
+            return Err("the unit is frozen for another move here".into());
         }
         let mut head = Vec::new();
         let mut payload = Vec::new();

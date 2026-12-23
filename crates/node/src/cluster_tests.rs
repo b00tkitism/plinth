@@ -1017,6 +1017,79 @@ fn a_moves_export_is_not_answered_with_an_earlier_moves_file() {
     assert_eq!(units.iter().map(|(_, u)| u.version).collect::<Vec<_>>(), [2], "the write between the moves is missing");
 }
 
+/// A key's first move was given up on a new leader, which took a write and
+/// froze the key for the next move. The old leader, cut off since the first
+/// freeze and not aware of it, does not export the key for the next move:
+/// its state lacks the write.
+#[test]
+fn a_leader_cut_off_does_not_export_for_a_later_move() {
+    let mut led = 0;
+    // The cut starts at different points of its election timeout.
+    for shift in 0..10u64 {
+        let (mut w, helpers, l, _client, key) = leased_cluster();
+        let unit = MoveUnit::Key(key);
+        let step = |w: &mut World, i: usize, admin: Admin| {
+            w.control(helpers[i], &ToEngine::Admin(admin.clone()));
+            let mut result = None;
+            w.run_until(5_000, |w| {
+                result = serve_move(w, &helpers, &mut BTreeMap::new()).done.into_iter().find(|(n, a, _)| *n == i && *a == admin).map(|(_, _, r)| r);
+                result.is_some()
+            });
+            result.expect("an answer")
+        };
+        let freeze = |epoch| Admin::Freeze { group: GROUP, unit, epoch };
+        assert_eq!(step(&mut w, l, freeze(1)), Ok(()));
+        w.run_until(shift * 10, |_| false);
+        w.cut = Some(l);
+        assert!(w.run_until(20_000, |w| (0..3).any(|i| i != l && w.serving(i))), "{}", w.describe());
+        let new = (0..3).find(|i| *i != l && w.serving(*i)).expect("a new leader");
+        assert_eq!(step(&mut w, new, Admin::Unfreeze { group: GROUP, unit, epoch: 1 }), Ok(()));
+        let c = w.connect_test(new, Listener::Client);
+        assert!(matches!(ask(&mut w, c, 50, send(key, 50)), KvReply::Done { .. }));
+        assert_eq!(step(&mut w, new, freeze(2)), Ok(()));
+        led += u32::from(w.serving(l));
+        let export = step(&mut w, l, Admin::Export { group: GROUP, unit, epoch: 2 });
+        assert!(export.is_err(), "cut off {shift}0 ms after the freeze: exported without the write");
+        assert_eq!(step(&mut w, new, Admin::Export { group: GROUP, unit, epoch: 2 }), Ok(()), "the leader exports it");
+    }
+    assert!(led > 0, "the old leader never led beside the new one");
+}
+
+/// A leader cut off keeps the members it last applied. Asked for exactly
+/// those, it does not answer that they are in effect: another leader may
+/// have changed them since. (After a restart a leader's own log may hold
+/// such a change, not applied yet: sim seed 25005376, `--freeze-ms 3000
+/// --no-read-lease`.)
+#[test]
+fn a_leader_cut_off_does_not_say_its_old_members_are_in_effect() {
+    let mut led = 0;
+    // The cut starts at different points of its election timeout.
+    for shift in 0..10u64 {
+        let (mut w, helpers, l) = serving_cluster();
+        let change = |w: &mut World, i: usize, voters: &[usize]| {
+            let admin = Admin::ChangeMembers { group: GROUP, voters: voters.iter().map(|v| nid(*v as u64 + 1)).collect(), learners: vec![] };
+            w.control(helpers[i], &ToEngine::Admin(admin.clone()));
+            let mut result = None;
+            w.run_until(5_000, |w| {
+                result = admin_results(w, helpers[i]).into_iter().find(|(a, _)| *a == admin).map(|(_, r)| r);
+                result.is_some()
+            });
+            result
+        };
+        assert_eq!(change(&mut w, l, &[0, 1, 2]), Some(Ok(())), "in effect");
+        w.run_until(shift * 10, |_| false);
+        w.cut = Some(l);
+        assert!(w.run_until(20_000, |w| (0..3).any(|i| i != l && w.serving(i))), "{}", w.describe());
+        let new = (0..3).find(|i| *i != l && w.serving(*i)).expect("a new leader");
+        let stays: Vec<usize> = (0..3).filter(|i| *i != l).collect();
+        // As the planner does: asked again until it is done.
+        assert!((0..50).any(|_| w.run_until(2, |_| false) || change(&mut w, new, &stays) == Some(Ok(()))), "the old leader is removed");
+        led += u32::from(w.serving(l));
+        assert_ne!(change(&mut w, l, &[0, 1, 2]), Some(Ok(())), "cut off after {shift}0 ms");
+    }
+    assert!(led > 0, "the old leader never led beside the new one");
+}
+
 /// A read under the lease that arrives while an entry is committed but not
 /// yet applied (an ack was stepped; the settle has not applied it) takes
 /// its read index from the commit index: no ReadIndex round, and the

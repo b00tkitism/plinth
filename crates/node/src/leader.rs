@@ -3697,7 +3697,8 @@ impl<E: NodeEngine> Leader<E> {
                 Some(index) => self.state.export_delta_begin(unit, index),
                 None => Err("this leader holds no open base of that unit (exported by another leadership, or past its hold); abort the move".into()),
             },
-            _ => self.state.export_begin(unit),
+            Admin::Export { epoch, .. } => self.state.export_begin(unit, *epoch),
+            _ => Err("not an export".into()),
         }
     }
 

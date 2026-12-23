@@ -445,6 +445,17 @@ fn fit_queue<T>(q: &mut VecDeque<T>) {
     }
 }
 
+/// A frozen unit's freeze (`Streams::marks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// The epoch of the move that froze it, the newest one if several did.
+    pub epoch: u64,
+    /// The stream positions it had sequenced when it froze (raised when its
+    /// held entries are requeued). It is drained here once every one is
+    /// consumed and it has no held entry.
+    pub at: Vec<(StreamKey, StreamSeq)>,
+}
+
 /// Every delivery stream of the group, and what waits outside them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Streams<I> {
@@ -460,10 +471,8 @@ pub struct Streams<I> {
     /// streams never carry entries for one vshard at once. Positions that
     /// were consumed are dead: left out when encoded, dropped by `prune`.
     pub pending: FastMap<(DcId, VShardId), (GroupId, StreamSeq)>,
-    /// Per frozen unit: the stream positions it had sequenced when it froze
-    /// (raised when its held entries are requeued). The unit is drained
-    /// here once every one is consumed and it has no held entry.
-    pub marks: BTreeMap<MoveUnit, Vec<(StreamKey, StreamSeq)>>,
+    /// Per frozen unit: the freeze it stands under.
+    pub marks: BTreeMap<MoveUnit, Mark>,
     /// Keys in every inbound stream's `blocked` (derived, for RAM).
     pub blocked_keys: usize,
     /// This group's source epoch (`StreamEpoch::Start`): frames carry it,
@@ -553,7 +562,7 @@ impl<I> Streams<I> {
         self.out.keys().any(key)
             || self.inbound.keys().any(key)
             || self.pending.values().any(|(p, _)| *p == g)
-            || self.marks.values().flatten().any(|(k, _)| key(k))
+            || self.marks.values().flat_map(|m| &m.at).any(|(k, _)| key(k))
             || self.held.values().any(|h| h.from == Some(g) || h.wait.iter().any(|(k, _)| key(k)) || h.iter().any(|e| e.group == Some(g)))
     }
 
@@ -595,7 +604,7 @@ impl<I> Streams<I> {
                 *g = to;
             }
         }
-        for (k, _) in self.marks.values_mut().flatten() {
+        for (k, _) in self.marks.values_mut().flat_map(|m| &mut m.at) {
             *k = renamed(*k, from, to);
         }
         for h in self.held.values_mut() {
@@ -635,7 +644,7 @@ impl<I> Streams<I> {
         let inb = hash_entry_bytes(std::mem::size_of::<(StreamKey, InStream<I>)>());
         let pending = hash_entry_bytes(std::mem::size_of::<((DcId, VShardId), (GroupId, StreamSeq))>());
         let held = btree_entry_bytes(std::mem::size_of::<(HeldKey, Held<I>)>());
-        let marks = btree_entry_bytes(std::mem::size_of::<(MoveUnit, Vec<(StreamKey, StreamSeq)>)>());
+        let marks = btree_entry_bytes(std::mem::size_of::<(MoveUnit, Mark)>());
         let blocked = btree_entry_bytes(std::mem::size_of::<Key>());
         // One wait position per held key (a key rarely has more).
         let wait = std::mem::size_of::<(StreamKey, StreamSeq)>();
@@ -654,8 +663,8 @@ impl<I> Streams<I> {
         let out = &self.out;
         let live = |k: &StreamKey, seq: StreamSeq| out.get(k).is_some_and(|s| s.applied < seq);
         self.pending.retain(|(dc, _), (g, seq)| live(&stream_key(me, *dc, *g), *seq));
-        for list in self.marks.values_mut() {
-            list.retain(|(k, seq)| live(k, *seq));
+        for m in self.marks.values_mut() {
+            m.at.retain(|(k, seq)| live(k, *seq));
         }
     }
 
@@ -711,9 +720,10 @@ impl<I> Streams<I> {
             put_u64(out, seq.0);
         }
         put_len(out, self.marks.len());
-        for (unit, list) in &self.marks {
+        for (unit, m) in &self.marks {
             put_unit(out, *unit);
-            put_vec(out, list, |o, (k, seq)| {
+            put_u64(out, m.epoch);
+            put_vec(out, &m.at, |o, (k, seq)| {
                 put_stream_key(o, *k);
                 put_u64(o, seq.0);
             });
@@ -755,11 +765,12 @@ impl<I> Streams<I> {
             let key = (DcId(d.u16()?), VShardId(d.u16()?));
             s.pending.insert(key, (GroupId(d.u64()?), StreamSeq(d.u64()?)));
         }
-        let n = d.len("marks", 7)?;
+        let n = d.len("marks", 15)?;
         for _ in 0..n {
             let unit = get_unit(d)?;
-            let list = d.vec("mark list", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
-            s.marks.insert(unit, list);
+            let epoch = d.u64()?;
+            let at = d.vec("mark list", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
+            s.marks.insert(unit, Mark { epoch, at });
         }
         s.epoch = d.u64()?;
         Ok(s)
@@ -907,7 +918,7 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
     s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), ..Held::default() });
     s.pending.insert((DcId(2), VShardId(6)), (GroupId(2), StreamSeq(1)));
-    s.marks.insert(MoveUnit::VShard(VShardId(8)), vec![(key(3), StreamSeq(5))]);
+    s.marks.insert(MoveUnit::VShard(VShardId(8)), Mark { epoch: 4, at: vec![(key(3), StreamSeq(5))] });
     s.epoch = 8;
     s
 }
@@ -979,11 +990,11 @@ mod tests {
         // stay.
         s.prune(ME);
         assert_eq!(s.pending.len(), 1);
-        assert_eq!(s.marks[&MoveUnit::VShard(VShardId(8))].len(), 1);
+        assert_eq!(s.marks[&MoveUnit::VShard(VShardId(8))].at.len(), 1);
         // Once consumed, the mark list empties.
         s.out.get_mut(&key(3)).unwrap().applied = StreamSeq(5);
         s.prune(ME);
-        assert!(s.marks[&MoveUnit::VShard(VShardId(8))].is_empty());
+        assert!(s.marks[&MoveUnit::VShard(VShardId(8))].at.is_empty());
     }
 
     #[test]
