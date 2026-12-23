@@ -197,14 +197,33 @@ pub trait SegRecord {
 /// Longest warm segment path: `warm/`, a u64 group (20 digits), `/`, 20 digits, `.seg`.
 const SEGMENT_PATH_MAX: usize = 5 + 20 + 1 + 20 + 4;
 
-/// Relative path of a warm segment, in one allocation of its final size
-/// (`format!` guesses short and grows once).
+/// Relative path of a warm segment, `warm/<group>/<index in 20 digits>.seg`,
+/// in one allocation of its final size. Every warm read makes one, so its
+/// digits are written directly: `write!` costs several times as much.
 pub fn segment_path(group: GroupId, seg: LogIndex) -> String {
-    use std::fmt::Write as _;
     let mut path = String::with_capacity(SEGMENT_PATH_MAX);
-    // Writing into a `String` cannot fail.
-    let _ = write!(path, "warm/{}/{:020}.seg", group.0, seg.0);
+    path.push_str("warm/");
+    push_digits(&mut path, group.0, 1);
+    path.push('/');
+    push_digits(&mut path, seg.0, 20);
+    path.push_str(".seg");
     path
+}
+
+/// Append `n` in decimal, padded with zeros to `width` (at most 20) digits.
+fn push_digits(out: &mut String, mut n: u64, width: usize) {
+    let mut digits = [b'0'; 20];
+    let mut used = 0;
+    for d in digits.iter_mut().rev() {
+        if n == 0 && used >= width {
+            break;
+        }
+        *d = b'0' + (n % 10) as u8;
+        n /= 10;
+        used += 1;
+    }
+    // Digits are always text.
+    out.push_str(digits.get(20 - used..).and_then(|d| std::str::from_utf8(d).ok()).unwrap_or_default());
 }
 
 /// Appends one slice to a segment.
@@ -701,6 +720,10 @@ mod tests {
         let longest = segment_path(GroupId(u64::MAX), LogIndex(u64::MAX));
         assert_eq!(longest.len(), SEGMENT_PATH_MAX);
         assert_eq!(longest.capacity(), SEGMENT_PATH_MAX);
+        // Every digit count, against the formatter.
+        for n in (0..20).map(|e| 10u64.pow(e)).flat_map(|p| [p - 1, p, p + 7]).chain([u64::MAX - 1, u64::MAX]) {
+            assert_eq!(segment_path(GroupId(n), LogIndex(n)), format!("warm/{n}/{n:020}.seg"));
+        }
     }
 
     /// A step's room comes from the buffer pool: a written step's buffer,
