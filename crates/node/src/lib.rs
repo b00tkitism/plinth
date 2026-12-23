@@ -73,6 +73,8 @@ mod one_voter_tests;
 mod scale_bench_tests;
 #[cfg(test)]
 mod standby_tests;
+#[cfg(test)]
+mod stream_epoch_tests;
 
 // The readers of incoming byte streams, for `cargo
 // fuzz` and tests.
@@ -525,11 +527,6 @@ impl<E: NodeEngine> Node<E> {
     /// For simulation checkers: feed asks held (in flight or parked).
     pub fn debug_feed_asks(&self) -> usize {
         self.feeds.len()
-    }
-
-    /// For simulations: groups this node leads whose batch is open.
-    pub fn debug_open_batches(&self) -> usize {
-        self.groups.values().filter(|g| g.debug_open_batch()).count()
     }
 
     /// For simulation checkers: every running group's Raft view.

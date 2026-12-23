@@ -172,7 +172,11 @@ acknowledged. Until it has caught up with a leader:
   the newest configuration change removed while the log keeps the one before
   it (raft counts a member by the configuration it applied, so the old
   quorum may have committed an entry with the help of the member being
-  removed, which then still holds it). So that a removed member gone for
+  removed, which then still holds it), and every voter that a change in the
+  candidate's log adds and that is not applied there yet (the leader may
+  have applied that change and committed entries with the help of the voter
+  added, which alone holds them once the leader lost them). So that a
+  removed member gone for
   good does not hold elections up for `lost_tail_alone_ms`, the leader
   snapshots as soon as it applies such a change (or leads with one not
   yet compacted; an idle group gets an empty batch past the change, as a

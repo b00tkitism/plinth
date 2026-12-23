@@ -1697,11 +1697,6 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// True if commands wait in the open batch (simulations).
-    pub fn batch_open(&self) -> bool {
-        !self.batcher.is_empty()
-    }
-
     /// True if `seq` is the open batch's close timer.
     pub fn is_batch_timer(&self, seq: u64) -> bool {
         self.batcher.is_timer(seq)

@@ -1,0 +1,139 @@
+//! The epochs of delivery streams, from a node at the streams' other end:
+//! what a destination leader answers once a rebase or raise settled, and
+//! which acknowledgements a source leader takes before its own epoch
+//! started. A stream that stalls here is sent again after 10 s
+//! (`outbox::STREAM_QUIET_MS`), so a run that waits long enough hides both.
+
+use crate::cluster_tests::{activate, ask, World};
+use crate::testkit::*;
+use plinth_core::config::EngineConfig;
+use plinth_core::control::{Admin, ToEngine};
+use plinth_core::engine::StreamEntry;
+use plinth_core::io::{Input, Listener};
+use plinth_core::{DcId, GroupId, Key, KeyAt, MapEpoch, StreamKey, StreamSeq};
+use plinth_kvtest::{key, KvItem, KvReply, KvRequest};
+use plinth_wire::{from_bytes, to_bytes, FrameReader};
+
+type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
+
+/// The node at the other end: the fourth. It runs no group and stands
+/// still, so what it is sent waits in `World::held`.
+const OTHER: usize = 3;
+/// The group served there, with the vshard of `there()`.
+const FAR: GroupId = GroupId(9);
+
+fn here() -> Key {
+    key(42)
+}
+
+fn there() -> Key {
+    key(43)
+}
+
+/// Nodes 1 to 3 run `GROUP`, which serves `here()`: the world, the helper
+/// connections and the leader.
+fn world(sync_on_commit: bool) -> (World, Vec<u64>, usize) {
+    let (mut w, helpers) = created_cluster_on(World::with_config(4, |c| EngineConfig { sync_on_commit, ..c }));
+    w.frozen = Some(OTHER);
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("a leader");
+    for h in &helpers {
+        w.control(*h, &ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(there().vshard(), FAR, MapEpoch(2))] });
+        w.control(*h, &ToEngine::Members { dc: DcId(1), group: FAR, voters: vec![nid(OTHER as u64 + 1)] });
+    }
+    activate(&mut w, helpers[l], here());
+    (w, helpers, l)
+}
+
+/// A connection to node `to` from the other end.
+fn connect(w: &mut World, to: usize) -> u64 {
+    let conn = w.connect_test(to, Listener::Peer);
+    w.send_test(conn, &to_bytes(&PeerMsg::Hello { node: nid(OTHER as u64 + 1), addr: String::new() }));
+    conn
+}
+
+/// What the other end was sent since the last call.
+fn received(w: &mut World) -> Vec<PeerMsg> {
+    let mut frames = FrameReader::new(64 << 20);
+    for (_, input) in w.held.drain(..) {
+        if let Input::Received { data, .. } = input {
+            frames.push(&data);
+        }
+    }
+    let mut msgs = Vec::new();
+    while let Ok(Some(f)) = frames.next_frame() {
+        msgs.extend(from_bytes::<PeerMsg>(&f));
+    }
+    msgs
+}
+
+/// The source of a stream starts a new epoch and sends an entry again that
+/// this group has, then names a mark above this group's. Both frames are
+/// dropped. Once the rebase and the raise settled the source hears the mark
+/// in an `Ack`, not only in a `Resume`: that one records nothing there, and
+/// the source would keep its entries (periodic sweep seeds 714 and 455).
+#[test]
+fn a_settled_rebase_or_raise_is_acknowledged() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: FAR, dst_dc: DcId(1), dst_group: GROUP };
+    for sync_on_commit in [true, false] {
+        let (mut w, _, l) = world(sync_on_commit);
+        let source = connect(&mut w, l);
+        // The acks and resumes, as (mark, epoch), a frame is answered with.
+        let mut answers = |epoch: u64, acked: u64, bases: Vec<(u64, StreamSeq)>, seq: u64| {
+            let entry = StreamEntry { seq: StreamSeq(seq), key: here(), item: KvItem::Refund { amount: 1 }, unblocks: false };
+            let frame = PeerMsg::Deliveries { stream, acked: StreamSeq(acked), epoch, bases, entries: vec![entry], skipped: vec![], restores: vec![] };
+            w.send_test(source, &to_bytes(&frame));
+            w.run_until(1_000, |_| false);
+            let (mut acks, mut resumes) = (Vec::new(), Vec::new());
+            for m in received(&mut w) {
+                match m {
+                    PeerMsg::Ack { applied, epoch, .. } => acks.push((applied.0, epoch)),
+                    PeerMsg::Resume { applied, epoch, .. } => resumes.push((applied.0, epoch)),
+                    _ => {}
+                }
+            }
+            (acks, resumes)
+        };
+        assert_eq!(answers(0, 0, vec![], 1), (vec![(1, 0)], vec![]), "delivered, sync on commit {sync_on_commit}");
+        assert_eq!(answers(2, 0, vec![(2, StreamSeq(1))], 1), (vec![(1, 2)], vec![(1, 2)]), "rebased, sync on commit {sync_on_commit}");
+        assert_eq!(answers(2, 9, vec![], 10), (vec![(9, 2)], vec![(9, 2)]), "raised, sync on commit {sync_on_commit}");
+    }
+}
+
+/// Periodic sync: a new source leader hears an acknowledgement of the epoch
+/// before its own while its start still waits for a batch. It takes nothing
+/// from it: the `DeliveryAck` would apply after the start and be ignored,
+/// and the leader, having noted the mark, would not record the same mark in
+/// its own epoch (periodic sweep seeds 1405 and 1589).
+#[test]
+fn an_ack_of_the_epoch_before_the_leaders_own_is_not_taken() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: FAR };
+    let (mut w, helpers, old) = world(false);
+    let client = w.connect_test(old, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, KvRequest::Put { key: here(), value: 1, if_version: None }), KvReply::Done { .. }));
+    let transfer = KvRequest::Transfer { from: here(), to: KeyAt { key: there(), dc: DcId(1) }, amount: 1 };
+    assert!(matches!(ask(&mut w, client, 2, transfer), KvReply::Done { .. }));
+    let sent = |w: &mut World| received(w).iter().any(|m| matches!(m, PeerMsg::Deliveries { entries, .. } if !entries.is_empty()));
+    assert!(w.run_until(5_000, sent), "nothing sent: {}", w.describe());
+
+    // Another member leads; no client writes, so no batch starts its epoch.
+    let new = (old + 1) % 3;
+    let destination = connect(&mut w, new);
+    let epoch = |w: &World| w.nodes[new].leader_state(GROUP).map(|st| st.outbox_epoch());
+    w.control(helpers[old], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(new as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.leader() == Some(new) && w.serving(new)), "leadership did not move: {}", w.describe());
+    let before = epoch(&w).expect("it leads");
+    let own = w.nodes[new].group_status(GROUP).expect("a member").term;
+    assert!(before < own, "its epoch {own} has not started");
+
+    let ack = |w: &mut World, epoch: u64| {
+        let ack = PeerMsg::Ack { stream, applied: StreamSeq(1), epoch, bounced: vec![], moved: vec![], owners: vec![], restores: vec![] };
+        w.send_test(destination, &to_bytes(&ack));
+    };
+    let recorded = |w: &World| w.nodes[new].leader_state(GROUP).map(|st| st.outbox_acked(stream).0);
+    ack(&mut w, before);
+    assert!(w.run_until(1_000, |w| epoch(w) == Some(own)), "the epoch never started: {}", w.describe());
+    assert_eq!(recorded(&w), Some(0), "an ack of epoch {before}");
+    ack(&mut w, own);
+    assert!(w.run_until(1_000, |w| recorded(w) == Some(1)), "the ack of its own epoch is not recorded: {}", w.describe());
+}

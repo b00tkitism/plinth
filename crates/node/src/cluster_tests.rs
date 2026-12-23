@@ -363,11 +363,49 @@ fn voter_added_back_after_a_trim(group: GroupId) {
 /// and with it every group of the process.
 #[test]
 fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
+    let (mut w, l, _) = snapshot_on_its_way_to_disk(true);
+    // The snapshot lands: two of three members are up, one of them leads.
+    w.land_held_syncs();
+    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
+}
+
+/// The same with periodic sync, and the member was made a learner meanwhile:
+/// its snapshot says so. A voter that lost its tail in a power loss asks it
+/// for a vote with a shorter log. It would campaign to hand its entries on
+/// (`removed_and_ahead`), but not before the snapshot is on disk.
+#[test]
+fn a_learner_hands_nothing_on_before_its_snapshot_is_on_disk() {
+    let (mut w, l, learner) = snapshot_on_its_way_to_disk(false);
+    let id = |i: usize| nid(i as u64 + 1);
+    let voter = 3 - l - learner;
+    let raft = |w: &World| w.nodes[learner].groups.get(&GROUP).and_then(|g| g.debug_raft()).expect("raft runs");
+    let before = raft(&w);
+    let conn = w.connect_test(learner, Listener::Peer);
+    w.send_test(conn, &to_bytes(&PeerMsg::Hello { node: id(voter), addr: String::new() }));
+    let (term, index) = (before.term + 1, before.last_index - 1);
+    let ask_vote = RaftMessage { msg_type: MessageType::MsgRequestPreVote as i32, from: id(voter).0, to: id(learner).0, term, log_term: 1, index, ..RaftMessage::default() };
+    w.send_test(conn, &to_bytes(&PeerMsg::Raft { group: GROUP, msg: ask_vote.encode_to_vec() }));
+    w.run_until(1_000, |_| false);
+    assert_eq!(raft(&w), before, "it answered nothing and did not campaign");
+
+    // The snapshot lands and the leader goes on: the learner follows it.
+    w.land_held_syncs();
+    w.thaw();
+    let committed = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("a member").commit.0;
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| w.serving(i) && raft(w).commit >= committed(w, i))), "the learner stays behind: {}", w.describe());
+}
+
+/// A member cut off until the log was trimmed past all it has gets a
+/// snapshot, which its stalled disk holds up (`World::land_held_syncs`), and
+/// the leader stops. Without `sync_on_commit` it was made a learner while it
+/// was cut off. The world, the leader and that member.
+fn snapshot_on_its_way_to_disk(sync_on_commit: bool) -> (World, usize, usize) {
     let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
-    let (mut w, helpers) = created_cluster_on(World::with_tune(3, tune));
+    let (mut w, helpers) = created_cluster_on(World::with_config(3, |c| EngineConfig { sync_on_commit, tune: tune.clone(), ..c }));
     assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
     let l = w.leader().expect("leader");
-    let behind = (l + 1) % 3;
+    let (behind, third) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
     let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
     let key = key(60);
     activate(&mut w, helpers[l], key);
@@ -375,9 +413,13 @@ fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
     let mut write = 0;
     let none = BTreeMap::new();
 
-    // One member is cut off; the log is trimmed past everything it has.
     w.cut = Some(behind);
-    let has = status(&w, behind).commit;
+    let mut has = status(&w, behind).commit;
+    if !sync_on_commit {
+        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(third)], learners: vec![id(behind)] }));
+        assert!(w.run_until(5_000, |w| admin_results(w, helpers[l]).iter().any(|(_, r)| r.is_ok())), "not made a learner: {}", w.describe());
+        has = status(&w, l).commit;
+    }
     let trimmed = w.run_until(60_000, |w| {
         write += 1;
         assert!(matches!(ask(w, client, write, send(key, write)), KvReply::Done { .. }));
@@ -386,16 +428,12 @@ fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
     });
     assert!(trimmed, "no trim: {}", w.describe());
 
-    // It is back and gets the snapshot; its disk stalls; the leader stops.
     w.hold_syncs = Some((behind, ""));
     w.cut = None;
     assert!(w.run_until(20_000, |w| status(w, behind).first_index.0 > has.0 + 1), "no snapshot: {}", w.describe());
     w.frozen = Some(l);
     w.run_until(5_000, |_| false);
-
-    // The snapshot lands: two of three members are up, one of them leads.
-    w.land_held_syncs();
-    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
+    (w, l, behind)
 }
 
 /// Periodic sync, one power loss. A follower holds the change that adds a
