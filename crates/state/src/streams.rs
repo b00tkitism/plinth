@@ -468,8 +468,8 @@ pub struct Streams<I> {
     /// Held entries by key.
     pub held: BTreeMap<HeldKey, Held<I>>,
     /// Per destination key: the DC and group whose stream got its latest
-    /// entry, and that entry's sequence; or the DC it is held for after a
-    /// bounce (sequence 0). Until it is consumed the key's entries go
+    /// entry, and that entry's sequence; or the DC it is held for
+    /// (sequence 0). Until it is consumed the key's entries go
     /// nowhere else, so two streams never carry entries for one key at
     /// once. Positions consumed and not held are dead: left out when
     /// encoded, dropped by `prune`.
@@ -647,6 +647,15 @@ impl<I> Streams<I> {
             return Some((*dc, Some(*g)));
         }
         self.holds(KeyAt { key: to.key, dc: *dc }).then_some((*dc, None))
+    }
+
+    /// An entry for `to` waits: until it is consumed the key's entries go to
+    /// that DC. An unfinished position is kept (it is in the same DC: see
+    /// `Outbox::place`).
+    pub(crate) fn note_held(&mut self, me: Dst, to: KeyAt, group: Option<GroupId>) {
+        if !self.pending.get(&to.key).is_some_and(|at| self.unfinished(me, to.key, *at)) {
+            self.pending.insert(to.key, (to.dc, group.unwrap_or(GroupId(0)), StreamSeq(0)));
+        }
     }
 
     /// True if entries wait under the key at `at`, or under its vshard.
