@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use plinth_core::engine::{CoreError, CoreReply};
-use plinth_core::{KeyAt, Key, DcId, GroupId, LogTime, MoveUnit};
+use plinth_core::{KeyAt, Key, DcId, GroupId, LogTime, MoveUnit, VShardId};
 
 use crate::store::UnitStatus;
 use crate::store::{bkey, BKey};
@@ -92,11 +92,15 @@ impl<E: ShellEngine> Shell<E> {
         (self.outbox.tally.ram(dst) as u64).saturating_add(self.outbox.tally.disk(dst)).saturating_add(self.outbox.tally.held(dst))
     }
 
+    /// True if vshard `v` is active here (`unit_active` without the key).
+    pub fn vshard_active(&self, v: VShardId) -> bool {
+        self.vshards.get(&v).is_some_and(|v| v.status == UnitStatus::Active)
+    }
+
     /// True if key `k` and its vshard are active here: a slice may change
     /// it. Frozen or imported units stay exactly as exported.
     pub fn unit_active(&self, k: &BKey) -> bool {
-        self.vshards.get(&k.0).is_some_and(|v| v.status == UnitStatus::Active)
-            && self.units.get(k).is_some_and(|b| b.status() == UnitStatus::Active)
+        self.vshard_active(k.0) && self.units.get(k).is_some_and(|b| b.status() == UnitStatus::Active)
     }
 
     /// True if key `key` is served here: its vshard is active, the key is
