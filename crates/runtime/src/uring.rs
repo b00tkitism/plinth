@@ -1344,6 +1344,7 @@ impl<M: Machine + StatsSource> Executor<M> {
         self.out = out;
         let took = mono_now().0.saturating_sub(start.0);
         self.spare_credit_ns = self.spare_credit_ns.saturating_sub(i64::try_from(took).unwrap_or(i64::MAX));
+        self.load.spared(took);
         self.stats.idle(took);
         Ok(())
     }
@@ -1451,7 +1452,10 @@ impl<M: Machine + StatsSource> Executor<M> {
         let entered_at = mono_now().0;
         let cpu_at = if spare_work { thread_cpu_ns() } else { 0 };
         let turn_ns = entered_at.saturating_sub(self.awake_at);
-        self.load.worked(entered_at, turn_ns);
+        if self.load.worked(entered_at, turn_ns) {
+            self.inputs.push_back(Input::Load { busy: self.load.is_busy() });
+            work_left = true;
+        }
         self.stats.waiting(turn_ns);
         self.stats.entered();
         let mut how = wait_for(work_left, next, mono_now());
@@ -3486,7 +3490,8 @@ mod tests {
     }
 
     /// Works `work_us` on a timer every millisecond for `run_ms`; counts the
-    /// spare-time slices it gets after its first `settle_ms`.
+    /// spare-time slices it gets after its first `settle_ms`, and the
+    /// `Input::Load`s.
     struct Busy {
         work_us: u64,
         run_ms: u64,
@@ -3497,6 +3502,8 @@ mod tests {
         /// The last slice after `settle_ms`, and the longest gap between two.
         last_slice: Option<Mono>,
         longest_gap_ns: u64,
+        /// What each `Input::Load` said.
+        loads: Vec<bool>,
     }
 
     impl Machine for Busy {
@@ -3506,6 +3513,8 @@ mod tests {
                 while mono_now().since(now) < self.work_us * 1_000 {}
                 self.done = now.since(start) >= self.run_ms * 1_000_000;
                 out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(1) });
+            } else if let Input::Load { busy } = input {
+                self.loads.push(busy);
             }
         }
 
@@ -3535,19 +3544,15 @@ mod tests {
         }
     }
 
-    /// Spare-time slices after the first 1.5 s of a loop that works
-    /// `work_us` of every millisecond for 3 s, and the longest gap between
-    /// two of them.
-    fn slices_when_busy(work_us: u64) -> (u64, u64) {
+    /// Runs a loop that works `work_us` of every millisecond for 3 s.
+    fn busy_loop(work_us: u64) -> Busy {
         let dir = std::env::temp_dir().join(format!("plinth-runtime-busy-{}-{work_us}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let busy = Busy { work_us, run_ms: 3_000, settle_ms: 1_500, started: None, done: false, slices_after: 0, last_slice: None, longest_gap_ns: 0 };
+        let busy = Busy { work_us, run_ms: 3_000, settle_ms: 1_500, started: None, done: false, slices_after: 0, last_slice: None, longest_gap_ns: 0, loads: Vec::new() };
         let mut exec = Executor::new(busy, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
         exec.run().expect("run");
-        let got = (exec.machine.slices_after, exec.machine.longest_gap_ns);
-        drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
-        got
+        exec.machine
     }
 
     /// A loop busy above `SPARE_BUSY_MAX_PCT` gets no spare-time slices,
@@ -3555,10 +3560,19 @@ mod tests {
     /// along.
     #[test]
     fn spare_time_work_runs_only_while_the_loop_has_room() {
-        assert_eq!(slices_when_busy(850).0, 0, "slices in a loop 85 % busy");
-        let (slices, gap) = slices_when_busy(100);
-        assert!(slices > 0, "no slices in a loop 10 % busy");
+        assert_eq!(busy_loop(850).slices_after, 0, "slices in a loop 85 % busy");
+        let quiet = busy_loop(100);
+        assert!(quiet.slices_after > 0, "no slices in a loop 10 % busy");
+        let gap = quiet.longest_gap_ns;
         assert!(gap < 500_000_000, "a loop 10 % busy went {gap} ns without a slice");
+    }
+
+    /// The machine hears once that its loop became busy, and nothing while
+    /// it stays quiet.
+    #[test]
+    fn the_machine_hears_when_its_loop_becomes_busy() {
+        assert_eq!(busy_loop(850).loads, [true]);
+        assert!(busy_loop(100).loads.is_empty());
     }
 
     /// Spare-time work runs only when the loop would sleep: endless spare

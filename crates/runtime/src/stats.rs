@@ -200,6 +200,7 @@ impl InputKey {
             Input::Listed { token, .. } => ("listed", Some(token)),
             Input::Done { token, .. } => ("done", Some(token)),
             Input::Timer { token } => ("timer", Some(token)),
+            Input::Load { .. } => ("load", None),
         };
         InputKey { kind, tag: token.map_or(0, |t| t.tag), group: token.map_or(0, |t| t.group) }
     }

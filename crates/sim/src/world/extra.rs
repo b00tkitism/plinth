@@ -49,6 +49,8 @@ pub struct Extra {
     /// The voter a member change adds back lost its disk meanwhile and has
     /// the same node id: a member that raft may count on, with no memory.
     pub wiped_voters: bool,
+    /// An engine's loop turns busy or quiet (`Input::Load`).
+    pub load_flips: bool,
 }
 
 /// Which fault `World::extra_fault` injects.
@@ -61,6 +63,7 @@ enum Kind {
     WallStep,
     Transfer,
     DcLoss,
+    LoadFlip,
 }
 
 impl Extra {
@@ -73,6 +76,7 @@ impl Extra {
             (Kind::WallStep, self.wall_step_ms > 0),
             (Kind::Transfer, self.transfers),
             (Kind::DcLoss, self.dc_loss),
+            (Kind::LoadFlip, self.load_flips),
         ];
         on.into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect()
     }
@@ -246,6 +250,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         self.helper_send(l, &ToEngine::Admin(Admin::TransferLeader { group: g, to }));
                     }
                 }
+            }
+            Kind::LoadFlip => {
+                let busy = self.rng.gen_bool(0.5);
+                self.note(format!("node {} is {}", i + 1, if busy { "busy" } else { "quiet" }));
+                self.input_at(i, now, Input::Load { busy });
             }
             Kind::DcLoss => {
                 let per_dc = self.cfg.nodes.max(1);

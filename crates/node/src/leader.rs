@@ -633,7 +633,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_read: None,
             staging: None,
             map: None,
-            batcher: Batcher::new(tune.batch_close_us, tune.batch_close_bytes, LogTime(0)),
+            batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
             pending: Proposed::new(),
             unapplied_bytes: 0,
             prepares: Reads::new(group, Lane::Prepares),
@@ -1602,7 +1602,7 @@ impl<E: NodeEngine> Leader<E> {
             return Err((Refusal::NotReady, CoreError::NotReady));
         }
         let t = &env.cfg.tune;
-        if let Some(refused) = admission::write_refusal(&self.load(env), now, t.admission_budget_ms, t.batch_close_us) {
+        if let Some(refused) = admission::write_refusal(&self.load(env), now, t.admission_budget_ms, env.batch_close_us()) {
             return Err(refused);
         }
         // A slow destination group holds back only sends to itself, once its
@@ -1689,7 +1689,7 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 let token = sink.token(tag::TIMER, self.group);
                 self.batcher.set_timer(token.seq);
-                let at = self.batcher.close_at(sink.now);
+                let at = sink.now.plus_us(env.batch_close_us());
                 sink.out.push(Output::SetTimer { token, at });
             }
             Push::Added => {}
