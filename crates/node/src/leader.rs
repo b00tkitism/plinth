@@ -3251,8 +3251,7 @@ impl<E: NodeEngine> Leader<E> {
     /// term is in its log.
     fn quorum_durable(&self, raw: &Raw, own: (u64, u64), me: NodeId) -> u64 {
         let prs = raw.raft.prs();
-        let conf = prs.conf().to_conf_state();
-        self.durable.mark(to_raft(self.group, me), own, self.term, &conf, |id| prs.get(id).map_or(0, |p| p.matched))
+        self.durable.mark(to_raft(self.group, me), own, self.term, prs.conf().voters(), |id| prs.get(id).map_or(0, |p| p.matched))
     }
 
     /// Periodic sync: follower `from` holds its log up to `index`, an
