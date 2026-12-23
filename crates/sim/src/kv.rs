@@ -489,7 +489,7 @@ mod tests {
 
     /// A run's verdict holds what each of these checks found. An allowed
     /// loss explains only the read of a lost version's value and an upload
-    /// S3 never took, not a value nobody wrote and not what
+    /// of its group S3 never took, not a value nobody wrote and not what
     /// never finished.
     #[test]
     fn a_wrong_read_a_made_up_value_and_a_stuck_change_fail_the_run() {
@@ -499,10 +499,11 @@ mod tests {
         let ops = vec![put(1, 10, 1, (0, 1)), unknown, get_value(1, 1, 11, (4, 5)), put(2, 20, 1, (6, 7)), get_value(2, 2, 77, (8, 9))];
         let mut h = history(ops, &[(1, fin(2, 11, INITIAL_BALANCE)), (2, fin(2, 20, INITIAL_BALANCE))]);
         h.stuck.push(Violation("a member change still running".into()));
-        h.unstored.push(Violation("upload never finished".into()));
+        h.unstored.push((GroupId(7), Violation("upload never finished".into())));
+        h.unstored.push((GroupId(9), Violation("another group's upload never finished".into())));
         let (failed, allowed) = crate::judge::<KvSim>(&h);
         let has = |found: &[Violation], what: &str| found.iter().any(|v| v.0.contains(what));
-        assert_eq!((failed.len(), allowed.len()), (4, 0), "{failed:?}");
+        assert_eq!((failed.len(), allowed.len()), (5, 0), "{failed:?}");
         for what in ["read value 11 at version 1, acked 10", "read value 77 at version 2, which no put asked for", "still running", "never finished"] {
             assert!(has(&failed, what), "{what}: {failed:?}");
         }
@@ -510,8 +511,9 @@ mod tests {
         h.active.push(ActiveSample { at_ns: 0, active: vec![served(1), served(2)] });
         h.allowed_losses.push(AllowedLoss { group: GroupId(7), at_ns: 20, what: "lost".into() });
         let (failed, allowed) = crate::judge::<KvSim>(&h);
-        assert_eq!((failed.len(), allowed.len()), (2, 1), "{failed:?} {allowed:?}");
-        assert!(has(&allowed, "read value 11 at version 1, acked 10"), "{allowed:?}");
+        assert_eq!((failed.len(), allowed.len()), (3, 2), "{failed:?} {allowed:?}");
+        assert!(has(&allowed, "read value 11 at version 1, acked 10") && has(&allowed, "upload never finished"), "{allowed:?}");
+        assert!(has(&failed, "another group's upload"), "its group lost nothing: {failed:?}");
     }
 
     #[test]
@@ -596,6 +598,61 @@ mod tests {
     fn an_upload_that_never_ends_fails_the_run() {
         let r = run(SimConfig { upload_refusals: 1.0, ..SimConfig::default() });
         assert!(r.violations.iter().any(|v| v.0.contains("not stored 300 s after the faults ended")), "{:?}", r.violations);
+    }
+
+    /// An engine that exits after a fatal error at every start once the
+    /// faults ended.
+    struct Dies {
+        node: plinth_node::Node<Kv>,
+        /// Not before this wall time (`None`: this one never).
+        from: Option<u64>,
+        dead: bool,
+    }
+
+    impl plinth_core::io::Machine for Dies {
+        fn handle(&mut self, now: plinth_core::Mono, wall: u64, input: plinth_core::io::Input, out: &mut Vec<plinth_core::io::Output>) {
+            self.dead |= self.from.is_some_and(|t| wall > t);
+            self.node.handle(now, wall, input, out);
+        }
+        fn should_exit(&self) -> bool {
+            self.dead || self.node.should_exit()
+        }
+        fn wants_idle(&self) -> bool {
+            self.node.wants_idle()
+        }
+        fn idle(&mut self, now: plinth_core::Mono, wall: u64, out: &mut Vec<plinth_core::io::Output>) {
+            self.node.idle(now, wall, out);
+        }
+    }
+
+    impl SimMachine for Dies {
+        fn debug_active(&self) -> Vec<(plinth_core::GroupId, plinth_core::VShardId)> {
+            self.node.debug_active()
+        }
+        fn debug_raft(&self) -> Vec<(plinth_core::GroupId, plinth_node::RaftView)> {
+            self.node.debug_raft()
+        }
+        fn debug_term(&self, group: plinth_core::GroupId, index: u64) -> Option<u64> {
+            self.node.debug_term(group, index)
+        }
+    }
+
+    /// One member that cannot run any more on a healthy cluster fails the
+    /// run, though its group serves every read without it.
+    #[test]
+    fn an_engine_that_keeps_dying_fails_the_run() {
+        let run = |dies: bool| {
+            let cfg = SimConfig::default();
+            // The faults have ended by then, and the last restart after them.
+            let from = crate::world::WALL_BASE_MS + 2_000 + cfg.duration_ms + 10_000;
+            crate::run::<_, KvSim>(cfg, move |c, seed| {
+                let from = (dies && Some(c.node) == plinth_core::NodeId::in_dc(plinth_core::DcId(1), 1)).then_some(from);
+                Dies { node: plinth_node::Node::<Kv>::new(c, seed), from, dead: false }
+            })
+        };
+        assert_eq!(run(false).violations, []);
+        let r = run(true);
+        assert!(!r.violations.is_empty() && r.violations.iter().all(|v| v.0 == "node 1 exits after a fatal error in a healthy cluster"), "{:?}", r.violations);
     }
 
     /// A whole run of the kv engine through `Node<Kv>` with faults, moves

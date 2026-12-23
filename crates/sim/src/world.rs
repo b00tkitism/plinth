@@ -160,8 +160,8 @@ pub trait SimMachine: Machine {
     fn debug_feed_asks(&self) -> usize {
         0
     }
-    /// Paths of the uploads not verified in this machine's DC yet.
-    fn debug_uploads_waiting(&self) -> Vec<String> {
+    /// Group and path of each upload not verified in this machine's DC yet.
+    fn debug_uploads_waiting(&self) -> Vec<(GroupId, String)> {
         Vec::new()
     }
     /// Spare follower copies given up and built again (`Group::copy_give_ups`).
@@ -204,7 +204,8 @@ const RESTART_MAX_MS: u64 = 3_000;
 const SYNC_LATENCY_MS: u64 = 5;
 
 /// How long before the checker sees an entry committed its copies may be
-/// written (replication, slow links).
+/// written (replication, slow links); more with some faults
+/// (`Extra::commit_lag_ms`).
 const COMMIT_SEEN_MS: u64 = 100;
 
 /// Builds a machine from its config and a seed.
@@ -732,6 +733,8 @@ pub struct World<M, E: SimEngine> {
     /// When final reads were first due (they wait, bounded, for a move or
     /// member change to finish).
     pub(crate) final_due: Option<u64>,
+    /// When the faults ended.
+    ended_at: Option<u64>,
     pub(crate) tasks: Vec<crate::helper::AdminTask>,
     pub(crate) activation_added: bool,
     pub(crate) faults_on: bool,
@@ -862,6 +865,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             member_change: None,
             member_changes_done: 0,
             final_due: None,
+            ended_at: None,
             tasks: Vec::new(),
             activation_added: false,
             discovery_down: false,
@@ -1167,7 +1171,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.execute(i, o);
         }
         if exit {
-            self.note(format!("node {} exits after a fatal error", i + 1));
+            let what = format!("node {} exits after a fatal error", i + 1);
+            // Its group serves without it, so no read would fail. An engine
+            // the last fault put down may still find what it left.
+            if self.ended_at.is_some_and(|t| self.now > t + RESTART_MAX_MS * MS) {
+                self.history.stuck.push(Violation(format!("{what} in a healthy cluster")));
+            }
+            self.note(what);
             self.crash(i, false);
             return;
         }
@@ -1744,6 +1754,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     fn end_faults(&mut self) {
         self.note("faults stop".to_string());
+        self.ended_at = Some(self.now);
         self.faults_on = false;
         self.discovery_down = false;
         self.closed = true;
@@ -1888,7 +1899,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
         let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
         let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms) + self.cfg.extra.sync_lag_ms();
-        let (from, to) = (at.saturating_sub(COMMIT_SEEN_MS * MS), at + (period + SYNC_LATENCY_MS) * MS);
+        let seen = COMMIT_SEEN_MS + self.cfg.extra.commit_lag_ms();
+        let (from, to) = (at.saturating_sub(seen * MS), at + (period + SYNC_LATENCY_MS) * MS);
         let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
         let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
         let close = voters.iter().enumerate().any(|(k, a)| {
@@ -2086,12 +2098,20 @@ pub(crate) mod tests {
         w.power_losses[v[1]].push(MS + window);
         assert!(w.double_loss_allowed(g, at));
         assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
+        // A member acked it and lost power; the leader stood still, or the
+        // ack was held up, and it saw the commit only then.
+        w.power_losses[v[1]] = vec![at + 1_000 * MS];
+        let late = at + 1_600 * MS;
+        assert!(!w.double_loss_allowed(g, late), "nothing delays an ack that long");
+        w.cfg.extra.pause_ms = 600;
+        assert!(w.double_loss_allowed(g, late));
         w.unguarded.clear();
-        assert!(!w.double_loss_allowed(g, at), "no member counted it");
+        assert!(!w.double_loss_allowed(g, late), "no member counted it");
         let mut s = crate::kv::world(cfg(true));
         s.unguarded.insert(g);
         s.power_losses = w.power_losses.clone();
-        assert!(!s.double_loss_allowed(g, at), "sync on commit never loses an acked write");
+        s.cfg.extra = w.cfg.extra;
+        assert!(!s.double_loss_allowed(g, late), "sync on commit never loses an acked write");
     }
 
     #[test]

@@ -86,6 +86,13 @@ impl Extra {
         2 * self.slow_sync_ms + self.pause_ms + self.freeze_ms
     }
 
+    /// How much later than its copies were written a leader may see an
+    /// entry committed: an ack held up on its way, then the leader standing
+    /// still.
+    pub(super) fn commit_lag_ms(&self) -> u64 {
+        self.stall_ms + self.pause_ms + self.freeze_ms
+    }
+
     /// Added to a home move's quiet window: the application keeps it above
     /// the longest a delivery takes, which grows with more faults.
     pub(crate) fn delivery_lag_ms(&self) -> u64 {

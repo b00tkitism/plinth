@@ -44,9 +44,10 @@ pub struct History<O, F> {
     /// waited for.
     pub stuck: Vec<Violation>,
     /// Uploads a healthy cluster never finished: such a file holds its
-    /// group's snapshots, so its trims, back. Only a lost window
-    /// (`allowed_losses`) explains one: S3 has the lost history's file.
-    pub unstored: Vec<Violation>,
+    /// group's snapshots, so its trims, back. Only a lost window of that
+    /// group (`allowed_losses`) explains one: S3 has the lost history's
+    /// file.
+    pub unstored: Vec<(GroupId, Violation)>,
 }
 
 impl<O, F> Default for History<O, F> {

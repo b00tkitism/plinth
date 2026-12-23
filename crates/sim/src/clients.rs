@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use plinth_core::io::{ConnId, Input, Listener};
 use plinth_core::limits::CLIENT_FRAME_MAX;
-use plinth_core::NodeId;
+use plinth_core::{GroupId, NodeId};
 use plinth_wire::{frame_into, ClientFrame, FrameReader};
 use rand::Rng;
 
@@ -43,7 +43,7 @@ pub struct Client {
     conns: BTreeMap<usize, u64>,
     frames: BTreeMap<u64, FrameReader>,
     pending: BTreeMap<(u64, u64), (u64, u32)>,
-    leaders: BTreeMap<plinth_core::GroupId, usize>,
+    leaders: BTreeMap<GroupId, usize>,
     next_frame: u64,
     ops_done: usize,
 }
@@ -333,10 +333,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// The uploads the running engines still wait for.
-    fn uploads_waiting(&self) -> Vec<String> {
+    fn uploads_waiting(&self) -> Vec<(GroupId, String)> {
         (self.nodes.iter().enumerate())
             .filter_map(|(i, n)| n.machine.as_ref().map(|m| (i, m.debug_uploads_waiting())))
-            .flat_map(|(i, paths)| paths.into_iter().map(move |p| format!("node {}: upload {p}", i + 1)))
+            .flat_map(|(i, paths)| paths.into_iter().map(move |(g, p)| (g, format!("node {}: upload {p}", i + 1))))
             .collect()
     }
 
@@ -381,10 +381,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule_in(1_000 * MS, Event::FinalReads);
                 return;
             }
-            for what in waiting {
+            for (group, what) in waiting {
                 let what = Violation(format!("{what} not stored {} s after the faults ended", UPLOADS_WAIT_MAX / 1_000 / MS));
                 self.note(what.0.clone());
-                self.history.unstored.push(what);
+                self.history.unstored.push((group, what));
             }
         }
         self.note("final reads start".to_string());
