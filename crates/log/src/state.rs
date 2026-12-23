@@ -283,6 +283,17 @@ impl LogState {
         self.owed = (below > self.first).then_some((below, marker));
     }
 
+    /// Take back what was committed above `index` (`RaftLog::lower_floors`):
+    /// the commit index, the applied floor, the configuration changes, and
+    /// an owed trim whose snapshot holds the lost entries.
+    pub fn lower(&mut self, index: u64) {
+        self.hard.commit = self.hard.commit.min(index);
+        self.applied = self.applied.min(index);
+        let keep = self.confs.partition_point(|(i, _)| *i <= index);
+        self.confs.truncate(keep.max(1));
+        self.owed.take_if(|(_, marker)| marker.index.0 > index);
+    }
+
     /// The configuration in effect at `index`.
     pub fn conf_at(&self, index: u64) -> Option<&ConfState> {
         let at = self.confs.partition_point(|(i, _)| *i <= index);

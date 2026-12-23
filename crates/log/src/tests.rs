@@ -122,10 +122,39 @@ fn lowered_floors_survive_recovery_under_the_replacing_entries() {
     let log = reopen(&mut disk, 1 << 20);
     assert_eq!((log.initial_state().unwrap().hard_state.commit, log.applied()), (4, LogIndex(4)));
     assert_eq!((log.last_index().unwrap(), log.term(5).unwrap()), (7, 3));
-    let mut log = log;
+}
+
+/// The configuration changes above the lowered floor go with it, in RAM and
+/// after a crash that keeps the lowering or not; the changes below it, and
+/// which one is the newest, stay.
+#[test]
+fn lowering_the_floors_takes_back_the_configuration_changes_above() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
     let mut out = Vec::new();
-    log.set_conf_state(LogIndex(6), voters(&[1, 2]), &mut out);
-    assert!(log.conf_change_above(LogIndex(5)) && !log.conf_change_above(LogIndex(6)));
+    log.bootstrap(1, voters(&[1, 2, 3, 4]), &mut out);
+    drive(&mut log, &mut disk, out);
+    persist(&mut log, &mut disk, 2, entries(1, 8, 2, 50), Some(hard(2, 1, 8)));
+    for (index, v) in [(3, &[1, 2, 3][..]), (6, &[1, 2]), (7, &[1])] {
+        let mut out = Vec::new();
+        log.set_conf_state(LogIndex(index), voters(v), &mut out);
+        drive(&mut log, &mut disk, out);
+        log.set_applied(LogIndex(index));
+    }
+    persist(&mut log, &mut disk, 3, entries(9, 9, 2, 50), None);
+    let mut log = reopen(&mut disk, 1 << 20);
+    assert_eq!((log.initial_state().unwrap().conf_state, log.applied()), (voters(&[1]), LogIndex(7)));
+    assert!(log.conf_change_above(LogIndex(5)));
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(5), &mut out);
+    drive(&mut log, &mut disk, out);
+    persist(&mut log, &mut disk, 4, entries(6, 7, 3, 50), Some(hard(3, 2, 5)));
+    let reopened = reopen(&mut disk, 1 << 20);
+    for log in [&log, &reopened] {
+        assert_eq!((log.initial_state().unwrap().conf_state, log.applied()), (voters(&[1, 2, 3]), LogIndex(5)));
+        assert!(!log.conf_change_above(LogIndex(5)));
+        assert_eq!(log.newest_change(), Some((&voters(&[1, 2, 3, 4]), &voters(&[1, 2, 3]))));
+    }
 }
 
 #[test]

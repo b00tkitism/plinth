@@ -1170,6 +1170,53 @@ fn a_member_back_with_a_lost_commit_takes_the_leaders_entries() {
     assert_eq!(stops, 0, "a member stopped");
 }
 
+/// Sim seed 83704342: as above, and a membership change is among the lost
+/// entries the old leader applied. It goes back to the members before it
+/// with the rest (before: it stopped its process, with every other group on
+/// it, again after each restart). The change is then done a second time, at
+/// an index the old leader had applied before it restarted: it takes that
+/// one too.
+#[test]
+fn a_member_back_with_a_lost_membership_change_goes_back_before_it() {
+    use plinth_core::control::Admin;
+    let mut s = Script::build(false, 8, false, 3_600_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+    let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    let put = |s: &mut Script, value: u64| assert!(matches!(s.ask(KvRequest::Put { key: k, value, if_version: None }), Some(KvReply::Done { .. })), "put {value}");
+    let members = |w: &KvWorld, i: usize| w.nodes[i].machine.as_ref().map(|m| m.debug_members(SRC)).unwrap_or_default();
+    put(&mut s, 1);
+    s.run_ms(1_000);
+    let old = Script::leader(&s.w, SRC).expect("a leader");
+    let voters = s.w.groups[&SRC].clone();
+    let followers: Vec<usize> = voters.iter().copied().filter(|i| *i != old).collect();
+    let node = |s: &Script, i: usize| s.w.nodes[i].config.node;
+    let (all, kept) = (members(&s.w, old), vec![node(&s, old), node(&s, followers[0])]);
+    assert_eq!(all.len(), 3);
+    let same = |a: &[NodeId], b: &[NodeId]| a.len() == b.len() && a.iter().all(|n| b.contains(n));
+    s.hold = followers.iter().copied().collect();
+    let change = s.w.add_task(Admin::ChangeMembers { group: SRC, voters: kept.clone(), learners: vec![] }, voters.clone(), false, false);
+    assert!(s.until(5_000, |w| same(&members(w, old), &kept)), "the change was not applied");
+    for value in 10..20 {
+        put(&mut s, value);
+    }
+    s.run_ms(1_000);
+    assert!(!s.w.task_done(change), "answered done while only the leader held it");
+    s.isolate(old);
+    s.w.crash(old, false);
+    for i in &followers {
+        s.power_cut(*i);
+    }
+    s.release();
+    assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)), "the followers never served");
+    assert!(same(&members(&s.w, old), &kept), "the old leader is back with the change");
+    s.heal();
+    assert!(s.until(60_000, |w| w.task_done(change)), "the change was never done again");
+    put(&mut s, 2);
+    assert!(s.until(10_000, |w| same(&members(w, old), &kept) && same(&members(w, followers[0]), &kept)), "{:?}", members(&s.w, old));
+    let stops = s.w.history.notes.iter().filter(|n| n.contains("fatal error")).count();
+    assert_eq!(stops, 0, "a member stopped");
+}
+
 /// Periodic sync: an admin step the leader applied and synced, while both
 /// followers' syncfs are held, is not answered "done": a quorum does not
 /// hold it yet. Then the window is lost (the leader cut off, both

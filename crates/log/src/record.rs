@@ -40,6 +40,8 @@ pub(crate) const APPLIED: u8 = 8;
 pub(crate) const BOOT: u8 = 9;
 /// A committed trim not done yet, and the marker that comes with it.
 pub(crate) const OWED: u8 = 10;
+/// What was committed above an index is taken back (`State::lower`).
+pub(crate) const LOWER: u8 = 11;
 
 /// One decoded record.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +69,8 @@ pub(crate) enum Record {
     /// See [`OWED`]: entries below `below` are to go; none if the log
     /// already starts there.
     Owed { below: u64, marker: SnapshotMarker },
+    /// See [`LOWER`].
+    Lower(u64),
 }
 
 // ----- writing -----------------------------------------------------------
@@ -189,6 +193,11 @@ pub(crate) fn write(out: &mut Vec<u8>, record: &Record) {
             put_u64(out, marker.term);
             close(out, start);
         }
+        Record::Lower(index) => {
+            let start = open(out, LOWER);
+            put_u64(out, *index);
+            close(out, start);
+        }
     }
 }
 
@@ -277,6 +286,7 @@ fn decode_fields(kind: u8, r: &mut Reader<'_>) -> Result<Record, plinth_wire::De
         BEGIN => Ok(Record::Begin { index: r.u64()?, term: r.u64()? }),
         APPLIED => Ok(Record::Applied(r.u64()?)),
         BOOT => Ok(Record::Boot(r.u64()?)),
+        LOWER => Ok(Record::Lower(r.u64()?)),
         OWED => Ok(Record::Owed { below: r.u64()?, marker: SnapshotMarker { index: LogIndex(r.u64()?), term: r.u64()? } }),
         tag => Err(DecodeError::BadTag { what: "record type", tag }),
     }
@@ -349,6 +359,7 @@ mod tests {
             Record::Owed { below: 8, marker: SnapshotMarker { index: LogIndex(9), term: 2 } },
             Record::Begin { index: 1, term: 0 },
             Record::Applied(6),
+            Record::Lower(5),
         ]
     }
 

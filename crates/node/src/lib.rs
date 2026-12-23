@@ -509,6 +509,11 @@ impl<E: NodeEngine> Node<E> {
         LearnedCounts { links_evicted: self.peers.learned_evicted(), ..self.routing.learned.counts_so_far() }
     }
 
+    /// For simulations: the members of `group` as this node applied them.
+    pub fn debug_members(&self, group: GroupId) -> Vec<NodeId> {
+        self.groups.get(&group).map(|g| g.members()).unwrap_or_default()
+    }
+
     /// For simulations: spare copies this node gave up and built again.
     pub fn debug_copy_give_ups(&self) -> (u64, u64) {
         self.groups.values().map(|g| g.copy_give_ups()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))

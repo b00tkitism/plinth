@@ -19,21 +19,27 @@ is fatal in `RaftLog::maybe_append`. So:
    which committed entries were handed out (`commit_since_index`), so the
    leader's entries above `index` are handed out as committed once they
    commit.
+3. `Raft::lower_conf(cs)` goes back to the configuration `cs`, the one in
+   effect at that index: a configuration change can be among the lost
+   entries (sim seed 83704342: the member that had applied one
+   stopped its process on the leader's append, after every restart).
 
 The node (`crates/node/src/group.rs`, `lost_commit_at` and
 `Group::lower_lost_commit`) calls it before stepping an append of the
 current or a newer term that holds another term at or below this member's
 commit, at an index it still holds: below the first such index. raft then
 replaces the stale entries like any uncommitted tail. Only in
-periodic-sync mode; with sync on commit, or past an applied configuration
-change (which cannot be taken back), the node fails instead. It also ends
-a follower copy that applied the entries, lowers its durable index, and
-lowers the plinth log's commit and applied floor first
-(`RaftLog::lower_floors`, written before the replacing entries).
+periodic-sync mode; with sync on commit the node fails instead. It also
+ends a follower copy that applied the entries, lowers its durable index,
+and lowers the plinth log's commit, applied floor and configuration
+history first (`RaftLog::lower_floors`, one record written before the
+replacing entries).
 
 Tests: `lowering_the_commit_hands_the_entries_above_it_again` and
 `a_member_holding_a_committed_entry_the_leader_lost_takes_the_leaders_log`
-in `crates/node/src/lost_tail_tests.rs`; seed 723 in msgstore's
+in `crates/node/src/lost_tail_tests.rs`;
+`a_member_back_with_a_lost_membership_change_goes_back_before_it` in
+`crates/sim/src/world/lost_window_tests.rs`; seed 723 in
 `a_lost_window_leaves_nothing_but_its_own_writes_lost`.
 
 Applied on top of `vendor/raft-lost-tail.md` (and the patches it is
@@ -44,7 +50,7 @@ applied on). Nothing else changes.
 ```diff
 --- a/src/raft.rs
 +++ b/src/raft.rs
-@@ -2560,6 +2560,18 @@
+@@ -2560,6 +2560,30 @@
          Ok(())
      }
  
@@ -58,6 +64,18 @@ applied on). Nothing else changes.
 +            self.raft_log.committed = index;
 +            self.raft_log.applied = cmp::min(self.raft_log.applied, index);
 +        }
++    }
++
++    /// Go back to the configuration `cs`, the one in effect at the index
++    /// `lower_commit` lowered to: the changes above it are lost with their
++    /// entries (patch: vendor/raft-lost-commit.md). Only for a member that
++    /// steps an append of another leader next.
++    pub fn lower_conf(&mut self, cs: &ConfState) -> Result<()> {
++        let last_index = self.raft_log.last_index();
++        self.prs.clear();
++        confchange::restore(&mut self.prs, last_index, cs)?;
++        self.promotable = self.prs.conf().voters.contains(self.id);
++        Ok(())
 +    }
 +
      /// Request a snapshot from a leader.

@@ -280,10 +280,10 @@ impl RaftLog {
             Record::Compact { index, term } => self.on_compact(index, term),
             Record::Conf { index, conf } => self.state.apply_conf(index, conf),
             Record::Marker(m) => self.state.set_marker(m),
-            // The last one wins: `lower_floors` may lower it.
             Record::Applied(index) => self.state.applied = index,
             Record::Boot(boot) => self.state.boot = boot,
             Record::Owed { below, marker } => self.state.owe_trim(below, marker),
+            Record::Lower(index) => self.state.lower(index),
         }
         Ok(())
     }

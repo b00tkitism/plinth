@@ -1239,8 +1239,10 @@ impl<E: NodeEngine> Group<E> {
     /// allowed loss, `lost_commit_at`): lower the commit, the applied
     /// floors and the durable index below it, so the leader's entries
     /// replace the old ones. A copy that applied them is ended first
-    /// (`copy_to_end`). Sync on commit never loses a committed entry, and
-    /// an applied configuration change cannot be taken back: both fail.
+    /// (`copy_to_end`). Configuration changes among them are taken back too
+    /// (sim seed 83704342: the member stopped its process over one, and
+    /// again after every restart). Sync on commit never loses a committed
+    /// entry: it fails.
     fn lower_lost_commit(&mut self, at: u64, sink: &mut Sink<E>) {
         let Store::Running(raw) = &mut self.store else { return };
         let below = at - 1;
@@ -1248,18 +1250,25 @@ impl<E: NodeEngine> Group<E> {
             sink.fail(format!("group {}: the leader lacks committed entry {at}, which sync on commit never loses", self.id.0));
             return;
         }
-        if raw.store().conf_change_above(LogIndex(below)) {
-            sink.fail(format!("group {}: the leader lacks committed entry {at}, past an applied configuration change", self.id.0));
-            return;
-        }
         warn!(self.log, "the leader lacks entries this member committed (a lost write): taking the leader's";
             "group" => self.id.0, "from" => at, "commit" => raw.raft.raft_log.committed);
         if let Some(f) = self.follower.take() {
             self.copy_to_end = Some(f);
         }
+        let conf_back = raw.store().conf_change_above(LogIndex(below));
         raw.lower_commit(below);
         raw.mut_store().lower_floors(LogIndex(below), &mut sink.out);
+        if conf_back {
+            let conf = raw.store().initial_state().map(|s| s.conf_state);
+            if let Err(e) = conf.and_then(|cs| raw.raft.lower_conf(&cs)) {
+                sink.fail(format!("group {}: going back to the configuration at {below}: {e}", self.id.0));
+                return;
+            }
+            raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
+            self.follower_wanted = true;
+        }
         self.raft_applied = self.raft_applied.min(below);
+        self.conf_floor = self.conf_floor.min(below);
         if self.durable.0 > below {
             self.durable = (below, raw.raft.raft_log.term(below).unwrap_or(0));
         }

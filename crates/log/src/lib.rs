@@ -31,7 +31,8 @@
 //! Implementation notes:
 //! - More record types: `CONF` (conf history), `MARKER`, `BEGIN` (first
 //!   record of each segment), `APPLIED` (the RAM floor), `OWED` (a committed
-//!   trim not done yet). Every new segment starts with `BEGIN`, the hard
+//!   trim not done yet), `LOWER` (commits taken back after a lost write).
+//!   Every new segment starts with `BEGIN`, the hard
 //!   state, the applied floor, the marker, the owed trim and the conf
 //!   history, so removing older segments loses nothing.
 //! - The "truncating rewrite" of a torn tail overwrites the rest of the last
@@ -519,32 +520,20 @@ impl RaftLog {
         }
     }
 
-    /// Periodic sync: lower the commit index and the applied floor to
-    /// `index`, after the leader turned out to lack entries this member
-    /// committed above it (`RawNode::lower_commit`). Written before the
-    /// leader's entries replace them, and records reach disk in call order,
-    /// so recovery never finds the old commit over the new entries.
+    /// Periodic sync: take back what this member committed above `index`,
+    /// after the leader turned out to lack it (`RawNode::lower_commit`): the
+    /// commit index, the applied floor, the configuration changes and an
+    /// owed trim (`State::lower`). One record, written before the leader's
+    /// entries replace the old ones: after a crash all of it is taken back
+    /// or nothing, and never the old commit over the new entries.
     ///
     /// Durable with the next `LogEvent::Persisted` (or any later sync); a
     /// crash before that keeps the old floors and the old entries, which
     /// the leader's next append lowers again.
     pub fn lower_floors(&mut self, index: LogIndex, out: &mut Vec<Output>) {
-        if !self.usable("lower_floors") {
-            return;
-        }
-        if index.0 < self.state.hard.commit {
-            let mut hs = self.state.hard.clone();
-            hs.commit = index.0;
-            self.write_hard_state(hs);
-        }
-        if index.0 < self.state.applied {
-            self.state.applied = index.0;
-            self.append(&Record::Applied(index.0));
-        }
-        if let Some((_, marker)) = self.state.owed.clone().filter(|(_, m)| m.index > index) {
-            // Its snapshot holds the lost entries, not those that replace them.
-            self.append(&Record::Owed { below: 0, marker });
-            self.state.owed = None;
+        if self.usable("lower_floors") {
+            self.append(&Record::Lower(index.0));
+            self.state.lower(index.0);
         }
         self.finish(out);
     }

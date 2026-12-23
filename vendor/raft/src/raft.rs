@@ -2580,6 +2580,18 @@ impl<T: Storage> Raft<T> {
         }
     }
 
+    /// Go back to the configuration `cs`, the one in effect at the index
+    /// `lower_commit` lowered to: the changes above it are lost with their
+    /// entries (patch: vendor/raft-lost-commit.md). Only for a member that
+    /// steps an append of another leader next.
+    pub fn lower_conf(&mut self, cs: &ConfState) -> Result<()> {
+        let last_index = self.raft_log.last_index();
+        self.prs.clear();
+        confchange::restore(&mut self.prs, last_index, cs)?;
+        self.promotable = self.prs.conf().voters.contains(self.id);
+        Ok(())
+    }
+
     /// Request a snapshot from a leader.
     pub fn request_snapshot(&mut self) -> Result<()> {
         if self.state == StateRole::Leader {
