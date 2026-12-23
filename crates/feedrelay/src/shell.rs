@@ -210,9 +210,37 @@ fn consumer_ask<C: FeedCodec>(conn: u64, id: u64, request: C::Request, consumers
     None
 }
 
+/// How long a dead host goes unnoticed: a connection to one, and a connect,
+/// ends within about this.
+const DEAD_LINK: Duration = Duration::from_secs(3);
+
+/// Make the kernel end a connection whose other host is gone. A host that
+/// loses power, or its network, closes nothing: the relay would wait at a
+/// dead leader for ever and tell consumers they are at the end. A live host
+/// answers the probes, however slow its process is.
+fn end_if_dead(sock: &TcpStream) -> std::io::Result<()> {
+    // Small frames must not wait for Nagle.
+    sock.set_nodelay(true)?;
+    let s = socket2::SockRef::from(sock);
+    // Data out unacknowledged; nothing out: probes.
+    s.set_tcp_user_timeout(Some(DEAD_LINK))?;
+    let second = Duration::from_secs(1);
+    s.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(second).with_interval(second).with_retries(2))
+}
+
+/// Connect to an engine.
+async fn connect(addr: &str) -> std::io::Result<TcpStream> {
+    let sock = tokio::time::timeout(DEAD_LINK, TcpStream::connect(addr)).await.map_err(|_| std::io::ErrorKind::TimedOut)??;
+    end_if_dead(&sock)?;
+    Ok(sock)
+}
+
 async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<Ev<C>>) {
     let mut next = 0u64;
     while let Ok((sock, _)) = listener.accept().await {
+        if end_if_dead(&sock).is_err() {
+            continue;
+        }
         next += 1;
         let conn = next;
         let (w, r) = mpsc::unbounded_channel();
@@ -289,7 +317,7 @@ fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &Cluste
     links.insert(link, w);
     let tx = tx.clone();
     tokio::spawn(async move {
-        if let Ok(sock) = TcpStream::connect(&addr).await {
+        if let Ok(sock) = connect(&addr).await {
             pipe::<C>(sock, r, |f| match f {
                 ClientFrame::Reply { id, reply } => tx.send(Ev::Reply(link, id, reply)).is_ok(),
                 // A leader sends the replies of one turn to a connection in
@@ -494,6 +522,32 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A host that dies says nothing: a connection to it, or one from it,
+    /// must end by itself, and a connect must not wait for the kernel's two
+    /// minutes.
+    #[tokio::test]
+    async fn a_dead_host_is_noticed() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = connect(&up.local_addr().unwrap().to_string()).await.unwrap();
+        let s = socket2::SockRef::from(&sock);
+        assert_eq!(s.tcp_user_timeout().unwrap(), Some(DEAD_LINK));
+        assert!(s.keepalive().unwrap() && sock.nodelay().unwrap());
+        assert_eq!((s.tcp_keepalive_time().unwrap(), s.tcp_keepalive_interval().unwrap(), s.tcp_keepalive_retries().unwrap()), (Duration::from_secs(1), Duration::from_secs(1), 2));
+        // A full accept queue drops new connects, as a dead host does.
+        let full = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        full.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        full.listen(0).unwrap();
+        let addr = full.local_addr().unwrap().as_socket().unwrap().to_string();
+        let mut waiting = Vec::new();
+        for _ in 0..4 {
+            let addr = addr.clone();
+            waiting.push(tokio::spawn(async move { TcpStream::connect(addr).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let late = tokio::time::timeout(2 * DEAD_LINK, connect(&addr)).await.expect("a connect that never ends");
+        assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
