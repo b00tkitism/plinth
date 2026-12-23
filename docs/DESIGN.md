@@ -28,6 +28,10 @@ Besides the loop there is one `syncfs` thread in the periodic sync mode
 (io_uring has no opcode for it) and the kernel's io-wq workers for file work
 io_uring cannot finish inline, capped by `iowq_bounded_workers` (32).
 
+Two engines talk over two TCP connections, each used in one direction. The
+kernel would answer every small receive on them with an ACK packet of its own,
+so the loop asks it to delay ACKs there.
+
 Most components are sans-IO: the raft log, for example, emits disk operations
 as outputs and receives their completions as inputs. The runtime turns those
 into io_uring submissions, and the simulator drives the same code with a fake

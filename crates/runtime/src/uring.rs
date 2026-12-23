@@ -302,6 +302,32 @@ fn set_nodelay(fd: RawFd) {
     }
 }
 
+/// Let the kernel acknowledge received data late: with the next data sent,
+/// after the second small segment, or after its delayed ACK timer (40 ms),
+/// instead of one packet of its own for every receive. It does so by itself
+/// only where data flows both ways, and a peer link's flows one way. Only
+/// the sender's TCP waits for ACKs, and it sends on meanwhile.
+fn delay_acks(fd: RawFd) {
+    let off: libc::c_int = 0;
+    // SAFETY: `fd` is an open socket owned by the caller; the option value
+    // points at a live c_int of the stated size. A failure only costs
+    // packets, so the result is ignored.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            (&off as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// A connection asks for delayed ACKs again every this many receives: the
+/// kernel goes back to one ACK per receive when its delayed ACK timer fires
+/// (after a quiet spell).
+const DELAY_ACKS_EVERY: u32 = 64;
+
 /// Bound how long sent data may stay unacknowledged (see
 /// `PEER_USER_TIMEOUT_MS`).
 fn set_user_timeout(fd: RawFd) -> io::Result<()> {
@@ -1084,6 +1110,8 @@ struct Conn {
     spare: Option<SendBatch>,
     /// Accepted on the client listener (its stats are kept apart).
     client: bool,
+    /// Receives so far, wrapping (`DELAY_ACKS_EVERY`; not counted for clients).
+    recvs: u32,
     /// When the oldest queued buffer was queued (the start of the `handle`
     /// call that produced it); meaningful while `queue` is not empty.
     queued_at: u64,
@@ -1792,6 +1820,7 @@ impl<M: Machine + StatsSource> Executor<M> {
             due: None,
             spare: None,
             client,
+            recvs: 0,
             queued_at: 0,
         };
         let id = ConnId(self.conns.insert(conn).ok_or_else(|| io::Error::other("connection table full"))?);
@@ -1880,6 +1909,12 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// Queue received bytes for the machine, with the time this turn's
     /// wait returned (the turn lag starts there).
     fn queue_received(&mut self, conn: ConnId, data: Vec<u8>) {
+        if let Some(c) = self.conns.get_mut(conn.0).filter(|c| !c.client) {
+            if c.recvs % DELAY_ACKS_EVERY == 0 {
+                delay_acks(c.fd.as_raw_fd());
+            }
+            c.recvs = c.recvs.wrapping_add(1);
+        }
         self.inputs.push_back(Input::Received { conn, data });
         self.received_at.push_back(self.awake_at);
     }
@@ -3375,6 +3410,76 @@ mod tests {
         // deadline (WINDOW_MS) would send it after about WINDOW_MS - REFILL_MS.
         assert!(gap >= ms(REFILL_MS + WINDOW_MS - 100), "released by the stale deadline: {:?}", gap);
         assert!(gap < ms(5_000), "the wait did not wake for the deadline: {:?}", gap);
+    }
+
+    /// Takes what comes; exits when a connection closes (or after 10 s).
+    struct Sink {
+        exit: bool,
+    }
+
+    impl Machine for Sink {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(10_000) }),
+                Input::Closed { .. } | Input::Timer { .. } => self.exit = true,
+                _ => {}
+            }
+        }
+
+        fn should_exit(&self) -> bool {
+            self.exit
+        }
+    }
+
+    impl StatsSource for Sink {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// The packets `s` has received (`tcp_info.tcpi_segs_in`, which libc's
+    /// struct does not have).
+    fn packets_in(s: &std::net::TcpStream) -> u32 {
+        const SEGS_IN_AT: usize = 140;
+        let mut info = [0u8; 256];
+        let mut len = info.len() as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes into the live array.
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &mut len) };
+        assert!(r == 0 && len as usize >= SEGS_IN_AT + 4, "no tcpi_segs_in");
+        u32::from_ne_bytes(info[SEGS_IN_AT..SEGS_IN_AT + 4].try_into().expect("4 bytes"))
+    }
+
+    /// Small frames that flow one way on a peer link, each received on its
+    /// own, are not answered with one ACK packet each, not even after a
+    /// quiet spell let the kernel's delayed ACK timer fire.
+    #[test]
+    fn a_peer_link_does_not_acknowledge_every_receive() {
+        use std::io::Write as _;
+        const FRAMES: u32 = 400;
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-acks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let listen = [(Listener::Peer, "127.0.0.1:0".to_string())];
+        let mut exec = Executor::new(Sink { exit: false }, &dir, &listen, [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        let addr = exec.listeners[0].1.local_addr().expect("bound");
+        let peer = std::thread::spawn(move || -> std::io::Result<u32> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.set_nodelay(true)?;
+            for i in 0..FRAMES {
+                s.write_all(&[7; 100])?;
+                // The kernel holds an ACK for every other frame: after one of
+                // two in a row its timer fires.
+                let quiet = i == FRAMES / 4 || i == FRAMES / 4 + 1;
+                std::thread::sleep(std::time::Duration::from_micros(if quiet { 100_000 } else { 300 }));
+            }
+            Ok(packets_in(&s))
+        });
+        exec.run().expect("run");
+        let receives = exec.stats.receives();
+        drop(exec);
+        let acks = peer.join().expect("peer thread").expect("sends");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(receives > u64::from(FRAMES) * 3 / 4, "the frames came together: {receives} receives");
+        assert!(acks < FRAMES * 3 / 4, "{acks} packets answered {FRAMES} frames");
     }
 
     /// Keeps setting immediate timers (like a node whose load generator

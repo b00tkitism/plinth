@@ -505,6 +505,12 @@ impl LoopStats {
         self.send_ops
     }
 
+    /// Receive completions since the last report (tests).
+    #[cfg(test)]
+    pub fn receives(&self) -> u64 {
+        self.recv_cqes
+    }
+
     /// Sends that waited for room, this interval.
     #[cfg(test)]
     pub fn would_block(&self) -> u64 {
