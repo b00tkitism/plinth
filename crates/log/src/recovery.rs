@@ -283,6 +283,7 @@ impl RaftLog {
             // The last one wins: `lower_floors` may lower it.
             Record::Applied(index) => self.state.applied = index,
             Record::Boot(boot) => self.state.boot = boot,
+            Record::Owed { below, marker } => self.state.owe_trim(below, marker),
         }
         Ok(())
     }

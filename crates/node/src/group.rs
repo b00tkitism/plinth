@@ -360,7 +360,6 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Proposed configuration changes by log index (at most one pending
     /// in raft; ordered so a lost leadership answers them in index order).
     conf_waiters: BTreeMap<u64, Admin>,
-    pending_trim: Option<(LogIndex, SnapshotMarker)>,
     read_logs: FastMap<u64, (ClientRef, LogIndex)>,
     /// Read states that arrived inside a Ready, handled after `advance`.
     read_states: Vec<ReadState>,
@@ -437,7 +436,6 @@ impl<E: NodeEngine> Group<E> {
             rebuild_queued: false,
             follower_wanted: false,
             conf_waiters: BTreeMap::new(),
-            pending_trim: None,
             read_logs: FastMap::default(),
             read_states: Vec::new(),
             soft: None,
@@ -919,7 +917,9 @@ impl<E: NodeEngine> Group<E> {
                 }
                 if self.trim_tag.is_some() && e.data.get(1).copied() == self.trim_tag {
                     if let Ok(EntryData::Trim { below, snapshot_index, snapshot_term }) = from_bytes::<EntryData<E::Cmd>>(&e.data) {
-                        self.pending_trim = Some((below, SnapshotMarker { index: snapshot_index, term: snapshot_term }));
+                        if let Store::Running(raw) = &mut self.store {
+                            raw.mut_store().owe_trim(below, SnapshotMarker { index: snapshot_index, term: snapshot_term });
+                        }
                     }
                 }
             }
@@ -1142,7 +1142,7 @@ impl<E: NodeEngine> Group<E> {
     /// snapshot). A copy too far behind is dropped instead: the log is not
     /// kept for it.
     fn trim_if_safe(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let Some((below, marker)) = self.pending_trim.clone() else { return };
+        let Some(below) = self.raft_log().and_then(RaftLog::owed_trim) else { return };
         if let Some(l) = &self.leader {
             if l.next_apply() < below.0 {
                 return;
@@ -1157,13 +1157,7 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         let Store::Running(raw) = &mut self.store else { return };
-        self.pending_trim = None;
-        let first = raw.store().first_index().unwrap_or(1);
-        if below.0 <= first {
-            return;
-        }
-        raw.mut_store().set_snapshot_marker(marker);
-        raw.mut_store().compact(below, &mut sink.out);
+        raw.mut_store().trim_owed(&mut sink.out);
         if self.periodic_sync {
             // Past the newest change, the configuration before it is gone.
             raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
