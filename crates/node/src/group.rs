@@ -2060,6 +2060,8 @@ impl<E: NodeEngine> Group<E> {
             commit: r.raft_log.committed,
             last_index: r.raft_log.last_index(),
             unguarded: self.tail_unguarded(),
+            voter: r.promotable(),
+            guarded: r.lost_tail,
         })
     }
 
@@ -2084,6 +2086,11 @@ pub struct RaftView {
     pub last_index: u64,
     /// `GroupStatus::tail_unguarded`.
     pub unguarded: u32,
+    /// A voter of the configuration it applied.
+    pub voter: bool,
+    /// It lost power and has not caught up with a leader since
+    /// (vendor/raft-lost-tail.md).
+    pub guarded: bool,
 }
 
 /// The initial configuration of new group `group`, in raft ids.

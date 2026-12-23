@@ -36,7 +36,7 @@ impl SimMachine for Shown {
 /// A leader of `term` that knows `commit` committed; its log, all of term 1,
 /// ends at `last_index`.
 fn leader(term: u64, commit: u64, last_index: u64) -> Shown {
-    let view = RaftView { leader: true, term, commit, last_index, unguarded: 0 };
+    let view = RaftView { leader: true, term, commit, last_index, unguarded: 0, voter: true, guarded: false };
     Shown { view, log: (1..=last_index).map(|i| (i, 1)).collect() }
 }
 
@@ -79,8 +79,10 @@ fn an_allowed_loss_is_dated_when_it_is_seen() {
     let voters = w.groups[&G].clone();
     w.unguarded.insert(G);
     for i in &voters[..2] {
-        w.power_losses[*i].push(2 * MS);
+        w.now = 2 * MS;
+        w.note_power_loss(*i);
     }
+    w.now = 0;
     third_leader_lacks_entry_10(&mut w);
     assert!(w.history.lost_commits.is_empty(), "{:?}", w.history.lost_commits);
     let dated: Vec<u64> = w.history.allowed_losses.iter().map(|l| l.at_ns).collect();

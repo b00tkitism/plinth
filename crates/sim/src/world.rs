@@ -752,6 +752,12 @@ pub struct World<M, E: SimEngine> {
     committed: BTreeMap<GroupId, Committed>,
     /// Per node: when it lost power.
     power_losses: Vec<Vec<u64>>,
+    /// Voters that lost power and have not caught up with a leader since
+    /// (`RaftView::guarded`): when they lost it.
+    behind: BTreeMap<(GroupId, usize), Vec<u64>>,
+    /// Power losses of two voters of a group, the second while the first
+    /// was `behind`: when each was.
+    double_losses: BTreeMap<GroupId, Vec<(u64, u64)>>,
     /// Groups a member of which counted a guard expiry
     /// (`GroupStatus::tail_unguarded`).
     unguarded: BTreeSet<GroupId>,
@@ -877,6 +883,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             last_active: Vec::new(),
             committed: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
+            behind: BTreeMap::new(),
+            double_losses: BTreeMap::new(),
             unguarded: BTreeSet::new(),
             follower_plan: None,
             follower_reads: 0,
@@ -1400,6 +1408,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // (`History::active`): also what it served for less than the
             // time between two samples.
             self.record_active();
+            self.note_power_loss(i);
         }
         if let Some(m) = self.nodes[i].machine.take() {
             self.learned_gone.add(m.debug_learned_counts());
@@ -1423,7 +1432,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.nodes[i].disk.power_loss(&mut rng, tear);
             // The machine boots again: a new boot id.
             self.nodes[i].config.boot_id += 1;
-            self.power_losses[i].push(self.now);
         } else {
             for (_, p) in pending {
                 if self.rng.gen_bool(0.5) {
@@ -1839,8 +1847,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// Leader completeness: an entry a leader reported committed is in
     /// the log of every leader of a later term. A miss is a lost
     /// acknowledged write; it is allowed only after two of the group's
-    /// members lost power, the second before the first could have caught
-    /// up (restart plus guard), and a member counted it.
+    /// members lost power, the second before the first had caught up, and
+    /// a member counted it (`double_loss_allowed`).
     /// Checked on node `i` after each input it handled.
     fn check_leader_completeness(&mut self, i: usize) {
         let mut lost = Vec::new();
@@ -1849,6 +1857,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             for (g, v) in m.debug_raft() {
                 if v.unguarded > 0 {
                     self.unguarded.insert(g);
+                }
+                if !v.guarded {
+                    self.behind.remove(&(g, i));
                 }
                 if !v.leader {
                     continue;
@@ -1892,25 +1903,35 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// Two of `g`'s voters lost power, the second while the first may
-    /// still have been guarded; one of them within a sync period of the
-    /// lost entry's commit at `at` (only an unsynced write may go); and a
-    /// member counted an unguarded vote or an election by every voter.
+    /// Node `i` loses power: it is a voter that lost its tail in every
+    /// group it votes in, by its own view, the world's, or before an
+    /// earlier loss it did not recover from.
+    fn note_power_loss(&mut self, i: usize) {
+        self.power_losses[i].push(self.now);
+        let own = self.nodes[i].machine.iter().flat_map(|m| m.debug_raft()).filter(|(_, v)| v.voter).map(|(g, _)| g);
+        let meant = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g);
+        let still = self.behind.keys().filter(|(_, n)| *n == i).map(|(g, _)| *g);
+        let groups: BTreeSet<GroupId> = own.chain(meant).chain(still).collect();
+        for g in groups {
+            let first = self.behind.range((g, 0)..=(g, usize::MAX)).filter(|((_, n), _)| *n != i).flat_map(|(_, at)| at);
+            let pairs: Vec<(u64, u64)> = first.map(|at| (*at, self.now)).collect();
+            self.double_losses.entry(g).or_default().extend(pairs);
+            self.behind.entry((g, i)).or_default().push(self.now);
+        }
+    }
+
+    /// Two of `g`'s voters lost power, the second before the first had
+    /// caught up; one of them within a sync period of the lost entry's
+    /// commit at `at` (only an unsynced write may go); and a member counted
+    /// an unguarded vote or an election by every voter.
     fn double_loss_allowed(&self, g: GroupId, at: u64) -> bool {
-        let Some(voters) = self.groups.get(&g).filter(|_| !self.sync_on_commit) else { return false };
+        if self.sync_on_commit || !self.unguarded.contains(&g) {
+            return false;
+        }
         let period = self.nodes.first().map_or(0, |n| n.config.periodic_sync_ms) + self.cfg.extra.sync_lag_ms();
         let seen = COMMIT_SEEN_MS + self.cfg.extra.commit_lag_ms();
-        let (from, to) = (at.saturating_sub(seen * MS), at + (period + SYNC_LATENCY_MS) * MS);
-        let fresh = voters.iter().any(|n| self.power_losses[*n].iter().any(|t| (from..=to).contains(t)));
-        let window = (RESTART_MAX_MS + self.cfg.tune.lost_tail_grace_ms) * MS;
-        let close = voters.iter().enumerate().any(|(k, a)| {
-            voters[k + 1..].iter().any(|b| {
-                self.power_losses[*a]
-                    .iter()
-                    .any(|ta| self.power_losses[*b].iter().any(|tb| ta.abs_diff(*tb) <= window))
-            })
-        });
-        close && fresh && self.unguarded.contains(&g)
+        let fresh = at.saturating_sub(seen * MS)..=at + (period + SYNC_LATENCY_MS) * MS;
+        self.double_losses.get(&g).is_some_and(|d| d.iter().any(|(a, b)| fresh.contains(a) || fresh.contains(b)))
     }
 }
 
@@ -2082,36 +2103,41 @@ pub(crate) mod tests {
         assert!(w.nodes.iter().all(|n| !n.config.sync_on_commit && n.config.memory_mib == 2048));
     }
 
+    /// (Seed 91404567: the first voter was back for 5 s, but cut off from
+    /// every leader, when the second lost power.)
     #[test]
-    fn a_lost_commit_is_allowed_only_after_close_power_losses_a_member_counted() {
+    fn a_lost_commit_is_allowed_only_after_overlapping_power_losses_a_member_counted() {
         let cfg = |sync| SimConfig { seed: 5, sync_on_commit: Some(sync), ..SimConfig::default() };
         let mut w = crate::kv::world(cfg(false));
         let g = *w.groups.keys().next().unwrap();
         let v = w.groups[&g].clone();
-        let window = (RESTART_MAX_MS + w.cfg.tune.lost_tail_grace_ms) * MS;
         w.unguarded.insert(g);
-        let at = MS;
+        let lose = |w: &mut World<_, _>, i: usize, at: u64| {
+            w.now = at;
+            w.note_power_loss(i);
+        };
+        let at = 60_000 * MS;
         assert!(!w.double_loss_allowed(g, at), "no power loss");
-        w.power_losses[v[0]].push(MS);
-        w.power_losses[v[1]].push(2 * MS + window);
+        lose(&mut w, v[0], MS);
+        w.behind.clear();
+        lose(&mut w, v[1], at);
         assert!(!w.double_loss_allowed(g, at), "the first had caught up");
-        w.power_losses[v[1]].push(MS + window);
-        assert!(w.double_loss_allowed(g, at));
-        assert!(!w.double_loss_allowed(g, at + 1_000 * MS), "older than a sync period: it was synced");
+        lose(&mut w, v[1], at + MS);
+        assert!(!w.double_loss_allowed(g, at), "the same voter twice");
+        lose(&mut w, v[0], at + 9_000 * MS);
+        assert!(w.double_loss_allowed(g, at), "the second had not caught up, however long it took");
+        assert!(!w.double_loss_allowed(g, at + 3_000 * MS), "older than a sync period: it was synced");
         // A member acked it and lost power; the leader stood still, or the
         // ack was held up, and it saw the commit only then.
-        w.power_losses[v[1]] = vec![at + 1_000 * MS];
-        let late = at + 1_600 * MS;
+        let late = at + 9_600 * MS;
         assert!(!w.double_loss_allowed(g, late), "nothing delays an ack that long");
         w.cfg.extra.pause_ms = 600;
         assert!(w.double_loss_allowed(g, late));
         w.unguarded.clear();
         assert!(!w.double_loss_allowed(g, late), "no member counted it");
-        let mut s = crate::kv::world(cfg(true));
-        s.unguarded.insert(g);
-        s.power_losses = w.power_losses.clone();
-        s.cfg.extra = w.cfg.extra;
-        assert!(!s.double_loss_allowed(g, late), "sync on commit never loses an acked write");
+        w.unguarded.insert(g);
+        w.sync_on_commit = true;
+        assert!(!w.double_loss_allowed(g, late), "sync on commit never loses an acked write");
     }
 
     #[test]
