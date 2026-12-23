@@ -1529,11 +1529,6 @@ impl<E: NodeEngine> Leader<E> {
         if !fx.moves.is_empty() {
             for m in &fx.moves {
                 E::cache_drop_unit(env.cache, self.group, move_unit(m));
-                // A move that ended (aborted, or released after the delta)
-                // holds snapshots no longer (item 38).
-                if matches!(m, MoveEvent::Unfrozen(_) | MoveEvent::Released(_)) && self.precopy.as_ref().is_some_and(|p| p.unit == move_unit(m)) {
-                    self.precopy = None;
-                }
             }
             // A unit imported here may hold entries to ask about.
             self.requeue_now = true;
@@ -3449,6 +3444,12 @@ impl<E: NodeEngine> Leader<E> {
         self.trim.verified(object, dc);
     }
 
+    /// True while a move may still read an export of `unit` made here: the
+    /// unit is frozen for it, or its live base is open.
+    pub fn export_wanted(&self, unit: MoveUnit, now: Mono) -> bool {
+        self.state.frozen(unit) || (self.snapshot_held(now) && self.precopy.as_ref().is_some_and(|p| p.unit == unit))
+    }
+
     /// True if the trims wait for `object`'s copy in a DC other than
     /// `home` (see `TrimTracker::awaits_elsewhere`).
     pub fn awaits_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
@@ -3624,7 +3625,14 @@ impl<E: NodeEngine> Leader<E> {
             Admin::Freeze { unit, epoch, .. } => mv(MoveCmd::Freeze { unit: *unit, epoch: *epoch }),
             Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
             Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),
-            Admin::Unfreeze { unit, epoch, .. } => mv(MoveCmd::Unfreeze { unit: *unit, epoch: *epoch }),
+            Admin::Unfreeze { unit, epoch, .. } => {
+                // The move was given up, before or after its freeze: no
+                // delta comes, and its base holds snapshots no longer.
+                if self.precopy.as_ref().is_some_and(|p| p.unit == *unit) {
+                    self.precopy = None;
+                }
+                mv(MoveCmd::Unfreeze { unit: *unit, epoch: *epoch })
+            }
             Admin::DropImport { unit, epoch, .. } => {
                 // Its import may still be staged: proposed after this drop,
                 // the copy would stay, owned by no move.

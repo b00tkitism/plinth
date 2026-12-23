@@ -302,7 +302,8 @@ struct Group {
     restored_as: Option<GroupId>,
     leader: Option<NodeId>,
     info: Option<Info>,
-    info_asked: bool,
+    /// The node asked for the info and not heard from yet.
+    info_at: Option<NodeId>,
     /// Bumped by every reset: work begun before it starts again.
     epoch: u64,
     cache: Option<Cache>,
@@ -341,7 +342,7 @@ impl Group {
 
     fn reset(&mut self, stats: &mut Stats) {
         self.info = None;
-        self.info_asked = false;
+        self.info_at = None;
         self.epoch += 1;
         if let Some(c) = self.cache.as_mut() {
             c.clear();
@@ -959,6 +960,10 @@ impl Relay {
         for a in lost {
             self.upstream.remove(&a);
         }
+        // Also of a group led elsewhere by now (its voters changed).
+        for g in self.groups.values_mut().filter(|g| g.info_at == Some(node)) {
+            g.info_at = None;
+        }
         let led: Vec<GroupId> = self.groups.iter().filter(|(_, g)| g.leader == Some(node) || g.info.as_ref().is_some_and(|i| i.node == node)).map(|(id, _)| *id).collect();
         for g in led {
             self.reset(g, Some(None), true, out);
@@ -978,8 +983,9 @@ impl Relay {
             // Not ready: the parts waiting are answered "retry later".
             Err(Upstream::Retry) => {
                 for (g, _, _) in up.parts {
-                    let Some(grp) = self.groups.get_mut(&g) else { continue };
-                    grp.info_asked = false;
+                    // Another node is asked by now: its answer counts.
+                    let Some(grp) = self.groups.get_mut(&g).filter(|grp| grp.info_at == Some(up.node)) else { continue };
+                    grp.info_at = None;
                     grp.failed(self.now, &mut self.stats);
                     for p in std::mem::take(&mut grp.want_info) {
                         self.done(p, PartOut::Retry);
@@ -1006,7 +1012,7 @@ impl Relay {
             grp.reset(&mut self.stats);
         }
         grp.leader = Some(node);
-        grp.info_asked = false;
+        grp.info_at = None;
         grp.answered();
         grp.info = Some(Info { at: self.now, node, term: info.term, applied: info.applied, stored: info.stored, history });
         let again = std::mem::take(&mut grp.want_info);
@@ -1120,7 +1126,7 @@ impl Relay {
             }
             let leader = grp.leader.filter(|_| !cooling);
             if let Some(n) = leader {
-                if !grp.want_info.is_empty() && !grp.info_asked {
+                if !grp.want_info.is_empty() && grp.info_at != Some(n) {
                     self.info_q.entry(n).or_default().insert(g);
                     self.ready.insert(n);
                 }
@@ -1176,7 +1182,7 @@ impl Relay {
             let Some(g) = queue.pop_first() else { break };
             let wants = self.groups.get(&g).is_some_and(|grp| {
                 let here = grp.leader == Some(node) && grp.retry_at <= now;
-                here && if info { !grp.want_info.is_empty() && !grp.info_asked } else { !grp.back.is_empty() }
+                here && if info { !grp.want_info.is_empty() && grp.info_at != Some(node) } else { !grp.back.is_empty() }
             });
             if wants {
                 groups.push(g);
@@ -1190,7 +1196,7 @@ impl Relay {
 
     fn send_info(&mut self, node: NodeId, groups: Vec<GroupId>, out: &mut Vec<Out>) {
         for g in &groups {
-            self.groups.get_mut(g).expect("held").info_asked = true;
+            self.groups.get_mut(g).expect("held").info_at = Some(node);
         }
         let ask = self.req();
         self.stats.infos += 1;

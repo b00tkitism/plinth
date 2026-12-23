@@ -97,33 +97,18 @@ async fn upload_path<S: ObjectStore>(
 ) -> Result<(u64, u32), String> {
     let path = path.to_path_buf();
     let slot = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
-    if let (Some((len, crc)), Ok(false)) = (expect, tokio::fs::try_exists(&path).await) {
-        // GC removes a segment every store has (`archive`), also one a new
-        // leader hands out again and whose upload was refused or cut short.
-        // The engine asks until it hears that the store has it, and holds
-        // the group's snapshots, so its trims, back until then.
-        let stored = store.head(key).await.map_err(|e| format!("{rel} is gone; head {key}: {e}"))?;
-        return if verifies(stored, len, crc) { Ok((len, crc)) } else { Err(format!("{rel} is gone and not stored")) };
-    }
-    let file = file_id(&path).await.map_err(|e| format!("read {rel}: {e}"))?;
-    // One read of the file: a segment's check yields its CRC too.
-    let (len, crc) = if rule == PutRule::Segment {
-        match closed_segment(&path).await.map_err(|e| format!("read {rel}: {e}"))? {
-            Some(c) => (c.len, c.crc),
-            None => {
-                let e = format!("{rel} is not a closed segment (no valid trailer): an open or partial segment is never uploaded");
-                eprintln!("plinth-helper: {e}");
-                return Err(e);
-            }
+    let (file, len, crc) = match local_file(&path, rel, expect, rule).await {
+        Ok(f) => f,
+        // Our copy is no use, but another member's may be stored: GC removes
+        // a segment every store has (`archive`), also one a new leader hands
+        // out again, and a read copy that starts over writes its segments
+        // again. The engine asks until it hears that the store has it, and
+        // holds the group's snapshots, so its trims, back until then.
+        Err(e) => {
+            let stored = store.head(key).await.map_err(|h| format!("{e}; head {key}: {h}"))?;
+            return expect.filter(|&(len, crc)| verifies(stored, len, crc)).ok_or(e);
         }
-    } else {
-        file_crc(&path).await.map_err(|e| format!("read {rel}: {e}"))?
     };
-    if let Some(expect) = expect {
-        if expect != (len, crc) {
-            return Err(format!("{rel} has len/crc {len}/{crc}, engine said {}/{}", expect.0, expect.1));
-        }
-    }
     let mut attempt = 0;
     // The slot taken to read the file serves the first attempt.
     let mut first = Some(slot);
@@ -160,6 +145,24 @@ async fn upload_path<S: ObjectStore>(
         // still get theirs.
         tokio::time::sleep(backoff.delay(attempt)).await;
         attempt = attempt.saturating_add(1);
+    }
+}
+
+/// The file at `path`, if it is what the engine announced (`expect`) and,
+/// a segment, closed: its `file_id`, length and CRC.
+async fn local_file(path: &Path, rel: &str, expect: Option<(u64, u32)>, rule: PutRule) -> Result<((u64, i64, i64, u64), u64, u32), String> {
+    let file = file_id(path).await.map_err(|e| format!("read {rel}: {e}"))?;
+    // One read of the file: a segment's check yields its CRC too.
+    let (len, crc) = if rule == PutRule::Segment {
+        let closed = closed_segment(path).await.map_err(|e| format!("read {rel}: {e}"))?;
+        let not_closed = || format!("{rel} is not a closed segment (no valid trailer): an open or partial segment is never uploaded");
+        closed.map(|c| (c.len, c.crc)).ok_or_else(not_closed)?
+    } else {
+        file_crc(path).await.map_err(|e| format!("read {rel}: {e}"))?
+    };
+    match expect {
+        Some(e) if e != (len, crc) => Err(format!("{rel} has len/crc {len}/{crc}, engine said {}/{}", e.0, e.1)),
+        _ => Ok((file, len, crc)),
     }
 }
 
@@ -2361,9 +2364,10 @@ mod tests {
         assert!(s.keys().is_empty());
     }
 
-    /// GC removes a segment every store has while the engine still waits to
-    /// hear so (its upload was refused, the queue was full): asked again,
-    /// the upload is done, else the group's snapshots wait for ever.
+    /// GC removes a segment every store has, or a read copy writes it again,
+    /// while the engine still waits to hear that it is stored (its upload
+    /// was refused, the queue was full): asked again, the upload is done,
+    /// else the group's snapshots wait for ever.
     #[tokio::test]
     async fn an_archived_segment_counts_as_uploaded() {
         let (_d, data) = data("uparchived").await;
@@ -2376,11 +2380,17 @@ mod tests {
         stores[0].insert(&job.key, seg);
         assert_eq!(archive(&stores, &data, Duration::ZERO, &BTreeMap::new()).await, Ok(vec![job.path.clone()]));
         assert_eq!(upload(stores[0].as_ref(), &data, &job, B, &SLOTS[0]).await, Ok(job.expect.unwrap()));
+        // As well with a part of it here: a read copy began to write it again.
+        put(&data, &job.path, &newest[..4]);
+        assert_eq!(upload(stores[0].as_ref(), &data, &job, B, &SLOTS[0]).await, Ok(job.expect.unwrap()));
         // Not what the engine wrote, or nowhere: never done.
         stores[0].insert(&job.key, newest);
         assert!(upload(stores[0].as_ref(), &data, &job, B, &SLOTS[0]).await.is_err());
         let empty = MemStore::new(DcId(1));
+        assert!(upload(&empty, &data, &job, B, &SLOTS[0]).await.unwrap_err().contains("not a closed segment"));
+        std::fs::remove_file(Path::new(&data).join(&job.path)).unwrap();
         assert!(upload(&empty, &data, &job, B, &SLOTS[0]).await.is_err());
+        assert!(empty.keys().is_empty());
     }
 
     #[tokio::test]

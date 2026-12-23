@@ -20,6 +20,9 @@
 //! - **Superseded snapshots**: one below the snapshot its group's log is
 //!   trimmed past is of no use to the stores' chain, and its files go
 //!   (the helper's `prune_snapshots`): it is dropped at its next retry.
+//! - **Unwanted exports**: one whose move ended, or whose leadership did,
+//!   is dropped at its next retry too: nobody waits for it, and its file
+//!   may hold a later export of the unit.
 //! - **Export rule**: an export's `Upload` is held until every warm
 //!   segment of the group this node handed out before it is verified, so a
 //!   mover that finds the export in S3 finds the segments it refers to
@@ -269,8 +272,9 @@ impl Uploads {
     /// `RETRY_BATCH`, to send again; each waits longer before the next
     /// time. An upload verified here that `wanted_elsewhere` no longer
     /// wants (its group's leader trims without it, or left) is dropped
-    /// instead, and so is a `superseded` snapshot with its side part.
-    pub fn due(&mut self, now: Mono, wanted_elsewhere: impl Fn(GroupId, &Uploaded) -> bool, superseded: impl Fn(GroupId, &Uploaded) -> bool) -> Vec<FromEngine> {
+    /// instead, and so is an `unwanted` one (a superseded snapshot with its
+    /// side part, a dead export).
+    pub fn due(&mut self, now: Mono, wanted_elsewhere: impl Fn(GroupId, &Uploaded) -> bool, unwanted: impl Fn(GroupId, &Uploaded) -> bool) -> Vec<FromEngine> {
         let mut out = Vec::new();
         while out.len() < RETRY_BATCH {
             let Some((&at, &what)) = self.due.first_key_value() else { break };
@@ -279,7 +283,7 @@ impl Uploads {
             }
             if let Tracked::Upload(group, obj) = what {
                 let asks = |s: &Sent, wants: &dyn Fn(GroupId, &Uploaded) -> bool| matches!(&s.msg, FromEngine::Upload { object, .. } if wants(group, object));
-                let (dead, settled) = self.sent.get(&(group, obj)).map_or((false, false), |s| (asks(s, &superseded), s.home && !asks(s, &wanted_elsewhere)));
+                let (dead, settled) = self.sent.get(&(group, obj)).map_or((false, false), |s| (asks(s, &unwanted), s.home && !asks(s, &wanted_elsewhere)));
                 if dead || settled {
                     self.untrack(what);
                     self.sent.remove(&(group, obj));
@@ -628,6 +632,17 @@ mod tests {
         assert_eq!(u.waiting(), ["p"], "only snapshot 9");
         // A sent snapshot is dropped the same way.
         assert!(u.due(at_ms(10 * RETRY_MAX_MS), never, |_, _| true).is_empty());
+        assert_eq!((u.len(), u.due.len()), (0, 0));
+    }
+
+    /// Nobody waits for the export of a move that ended: not asked again.
+    #[test]
+    fn an_unwanted_export_is_dropped() {
+        let mut u = Uploads::new(DC);
+        let export = Uploaded::Export { unit: MoveUnit::VShard(plinth_core::VShardId(3)) };
+        u.outgoing(up(export.clone()), T0);
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, never), vec![up(export)], "its move runs");
+        assert!(u.due(at_ms(10 * RETRY_MIN_MS), never, |_, o| matches!(o, Uploaded::Export { .. })).is_empty());
         assert_eq!((u.len(), u.due.len()), (0, 0));
     }
 

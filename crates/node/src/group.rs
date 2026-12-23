@@ -548,11 +548,19 @@ impl<E: NodeEngine> Group<E> {
         learner_match(raw, self.id, self.me.dc()).is_some() && self.leader.as_ref().is_some_and(|l| l.awaits_copy_elsewhere(object, home))
     }
 
-    /// True if `object` is a snapshot, or its side part, below the one this
-    /// member's log is trimmed past: the stores hold that one.
-    pub fn superseded(&self, object: &Uploaded) -> bool {
-        let (Uploaded::Snapshot { index } | Uploaded::Side { index, .. }) = object else { return false };
-        self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+    /// True if nobody needs `object`, a file made here, in the stores:
+    /// - a snapshot, or its side part, below the one this member's log is
+    ///   trimmed past (the stores hold that one);
+    /// - an export of a move that ended, or of a leadership that did (the
+    ///   mover asks the next leader for its own).
+    pub fn unwanted(&self, object: &Uploaded, now: Mono) -> bool {
+        match object {
+            Uploaded::Snapshot { index } | Uploaded::Side { index, .. } => {
+                self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+            }
+            Uploaded::Export { unit } => !self.leader.as_ref().is_some_and(|l| l.export_wanted(*unit, now)),
+            Uploaded::Warm { .. } => false,
+        }
     }
 
     /// The leader role, if this member is leader.

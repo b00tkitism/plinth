@@ -779,27 +779,24 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // and delta, each write their own object.
             key = format!("{key}-{crc:08x}");
         }
-        let Some(bytes) = self.nodes[i].disk.read_path(path) else {
-            // As the real helper: GC removed it because S3 has it (`collect`).
-            if self.s3.get(&key).is_some_and(|b| b.len() as u64 == len && crc32c::crc32c(b) == crc) {
+        // As the real helper: a file that is gone, is not what the engine
+        // reported, or is an open or partial segment (a crashed leader's) is
+        // never uploaded; it is stored if S3 has what the engine reported.
+        let same = |b: &[u8]| b.len() as u64 == len && crc32c::crc32c(b) == crc;
+        let (bytes, why) = match self.nodes[i].disk.read_path(path) {
+            None => (None, "file missing"),
+            Some(b) if !same(&b) => (None, "file does not match its len/crc"),
+            Some(b) if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&b).is_none() => (None, "not a closed segment"),
+            Some(b) => (Some(b), ""),
+        };
+        let Some(bytes) = bytes else {
+            if self.s3.get(&key).is_some_and(|b| same(b)) {
                 self.helper_send(i, &ToEngine::Verified { group, object, dc });
             } else {
-                self.note(format!("helper {}: upload of missing file {path}", i + 1));
+                self.note(format!("helper {}: upload of {path} refused: {why}", i + 1));
             }
             return;
         };
-        if bytes.len() as u64 != len || crc32c::crc32c(&bytes) != crc {
-            // The real helper refuses to upload a file that does not match
-            // what the engine reported; it is never marked verified.
-            self.note(format!("helper {}: upload {path} does not match its len/crc", i + 1));
-            return;
-        }
-        // As the real helper: an open or partial segment (a crashed
-        // leader's) is never uploaded.
-        if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&bytes).is_none() {
-            self.note(format!("helper {}: upload of {path} refused: not a closed segment", i + 1));
-            return;
-        }
         // Which reach of the upload's crash point holds feed records (the
         // feed's crash cases aim at one).
         let fed = matches!(object, Uploaded::Warm { .. }) && holds_feed(&bytes);
@@ -2238,8 +2235,8 @@ mod tests {
         assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
     }
 
-    /// A segment GC removed because S3 has it counts as uploaded; another
-    /// one that is gone is missing.
+    /// A segment S3 has counts as uploaded though GC removed it here, or a
+    /// part of it is here; another one is refused.
     #[test]
     fn an_archived_segment_counts_as_uploaded() {
         let mut w = crate::kv::two_dc_world();
@@ -2247,14 +2244,19 @@ mod tests {
         let warm = Uploaded::Warm { index: LogIndex(10) };
         let seg = sealed(b"slices 10..19");
         w.s3.insert(object_key::<KvSim>(g1(), &warm, 0), seg.clone());
-        let mut missing = |crc: u32| {
+        let path = "warm/281474976710657/00000000000000000010.seg";
+        let refused = |w: &mut crate::kv::KvWorld, crc: u32, why: &str| {
             let before = w.history.notes.len();
-            w.on_upload(0, g1(), warm.clone(), "warm/281474976710657/00000000000000000010.seg", seg.len() as u64, crc);
-            w.history.notes[before..].iter().any(|n| n.contains("missing file"))
+            w.on_upload(0, g1(), warm.clone(), path, seg.len() as u64, crc);
+            w.history.notes[before..].iter().any(|n| n.contains(why))
         };
         let crc = crc32c::crc32c(&seg);
-        assert!(!missing(crc));
-        assert!(missing(crc ^ 1), "not what S3 has");
+        assert!(!refused(&mut w, crc, "refused"));
+        assert!(refused(&mut w, crc ^ 1, "file missing"), "not what S3 has");
+        // A read copy began to write it again.
+        w.nodes[0].disk.put_durable(path, seg[..4].to_vec());
+        assert!(!refused(&mut w, crc, "refused"));
+        assert!(refused(&mut w, crc ^ 1, "len/crc"));
     }
 
     #[test]

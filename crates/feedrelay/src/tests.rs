@@ -729,6 +729,31 @@ fn red_a_group_whose_leader_is_not_found_is_asked_again_only_after_a_backoff() {
     }
 }
 
+/// The node asked for a group's info leaves the group, and dies before it
+/// answers: the group's next leader guess is asked, at once and again once
+/// it is back in the group.
+#[test]
+fn a_group_whose_asked_node_left_and_died_is_asked_again() {
+    let infos = |out: &[Out]| out.iter().filter_map(|o| if let Out::Info { ask, node, .. } = o { Some((*ask, *node)) } else { None }).collect::<Vec<_>>();
+    let voters = |voters: Vec<NodeId>| In::Groups(vec![GroupView { group: G1, voters, restored_as: None }]);
+    let mut r = relay(&[(G1, None)]);
+    let mut out = Vec::new();
+    r.handle(In::Ask { conn: 1, id: 1, from: vec![at(FeedPos::start(G1))], wait_ms: 0, max_bytes: 1 << 20 }, 0, &mut out);
+    let (_, first) = infos(&out)[0];
+    let other = if first == N1 { N2 } else { N1 };
+    out.clear();
+    r.handle(voters(vec![other]), 1, &mut out);
+    let [(ask, node)] = infos(&out)[..] else { panic!("{:?}", infos(&out)) };
+    assert_eq!(node, other, "the group's leader is looked for among its voters");
+    out.clear();
+    r.handle(In::NodeLost { node: first }, 2, &mut out);
+    assert!(infos(&out).is_empty(), "the ask to the other node holds");
+    // It names the first node, back in the group.
+    r.handle(voters(vec![other, first]), 3, &mut out);
+    r.handle(In::Info { ask, result: Ok((vec![], vec![(G1, Some(first))])) }, 3, &mut out);
+    assert_eq!(infos(&out).iter().map(|(_, n)| *n).collect::<Vec<_>>(), [first]);
+}
+
 #[test]
 fn an_ask_no_leader_answers_is_answered_retry_once_stuck() {
     let mut r = relay(&[(G1, None)]);

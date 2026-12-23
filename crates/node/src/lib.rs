@@ -1945,8 +1945,8 @@ impl<E: NodeEngine> Node<E> {
     fn retry_helper_asks(&mut self, sink: &mut Sink<E>) {
         let (groups, home) = (&self.groups, self.cfg.dc);
         let wanted = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home));
-        let superseded = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.superseded(object));
-        let again = self.uploads.due(sink.now, wanted, superseded);
+        let unwanted = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.unwanted(object, sink.now));
+        let again = self.uploads.due(sink.now, wanted, unwanted);
         for m in again {
             self.send_helper(m, sink);
         }

@@ -963,6 +963,11 @@ fn a_live_base_holds_snapshots_until_its_move_ends() {
     // The mover aborts: unfrozen, the hold ends.
     assert_eq!(run(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 2 }), Ok(()));
     assert!(!held(&mut w), "an aborted move holds nothing");
+    // As well when it aborts before the freeze.
+    assert_eq!(run(&mut w, Admin::ExportLive { group: GROUP, unit, epoch: 3, base: None }), Ok(()));
+    assert!(held(&mut w));
+    assert_eq!(run(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 3 }), Ok(()));
+    assert!(!held(&mut w), "it holds nothing either");
 }
 
 /// A key's move was given up while its export was stuck in the disk, and
@@ -1015,6 +1020,31 @@ fn a_moves_export_is_not_answered_with_an_earlier_moves_file() {
     let file = &s3[&stored.expect("its file announced").key];
     let units = plinth_state::moves::export_units::<plinth_kvtest::KvUnitOf<Ram>>(unit, file).expect("an export");
     assert_eq!(units.iter().map(|(_, u)| u.version).collect::<Vec<_>>(), [2], "the write between the moves is missing");
+}
+
+/// The export of a move that was given up is not sent to the helper for
+/// ever when its upload never ends; while the move runs, it is.
+#[test]
+fn a_dead_moves_export_is_not_uploaded_for_ever() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let unit = MoveUnit::Key(key);
+    let ask_step = |w: &mut World, admin: Admin| w.control(helpers[l], &ToEngine::Admin(admin));
+    // The freeze and its segment are stored; then the helper answers nothing.
+    let mut s3 = BTreeMap::new();
+    ask_step(&mut w, Admin::Freeze { group: GROUP, unit, epoch: 1 });
+    w.run_until(2_000, |w| {
+        serve_move(w, &helpers, &mut s3);
+        false
+    });
+    let waiting = |w: &World| w.nodes[l].debug_uploads_waiting();
+    assert_eq!(waiting(&w), [""; 0]);
+    ask_step(&mut w, Admin::Export { group: GROUP, unit, epoch: 1 });
+    w.run_until(3 * crate::uploads::RETRY_MIN_MS, |_| false);
+    assert!(waiting(&w).iter().any(|p| p.starts_with("move/")), "its move waits for it: {:?}", waiting(&w));
+    ask_step(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 1 });
+    w.run_until(crate::uploads::RETRY_MAX_MS, |_| false);
+    assert!(w.serving(l), "{}", w.describe());
+    assert!(!waiting(&w).iter().any(|p| p.starts_with("move/")), "nobody waits for it: {:?}", waiting(&w));
 }
 
 /// A key's first move was given up on a new leader, which took a write and

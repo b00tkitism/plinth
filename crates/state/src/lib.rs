@@ -837,6 +837,14 @@ impl<E: ShellEngine> State<E> {
         !served && consumed && !held
     }
 
+    /// True if `unit` is frozen here: a move takes it away.
+    pub fn frozen(&self, unit: MoveUnit) -> bool {
+        match unit {
+            MoveUnit::VShard(v) => self.sh.vshards.get(&v).is_some_and(|vs| vs.status == UnitStatus::Frozen),
+            MoveUnit::Key(b) => self.sh.units.status_of(store::bkey(b)) == Some(UnitStatus::Frozen),
+        }
+    }
+
     /// True if `unit` is served here: its vshard active, or its key served.
     fn unit_served(&self, unit: MoveUnit) -> bool {
         match unit {
