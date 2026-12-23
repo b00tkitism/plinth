@@ -391,7 +391,7 @@ pub struct Tune {
 impl Default for Tune {
     fn default() -> Self {
         Self {
-            batch_close_us: 200,
+            batch_close_us: 500,
             batch_close_busy_us: 1_000,
             batch_close_bytes: 1 << 20,
             log_segment_bytes: 256 << 20,

@@ -1546,11 +1546,11 @@ fn a_batch_opened_after_the_group_stepped_is_no_idle_split() {
     assert_eq!((idle, window, split), (1, 1, 0));
 }
 
-/// The window is 200 us on a quiet loop and 1 ms on a busy one.
+/// The window is 500 us on a quiet loop and 1 ms on a busy one.
 #[test]
 fn the_default_batch_windows() {
     let t = Tune::default();
-    assert_eq!((t.batch_close_us, t.batch_close_busy_us), (200, 1_000));
+    assert_eq!((t.batch_close_us, t.batch_close_busy_us), (500, 1_000));
 }
 
 /// A batch behind one in flight waits `batch_close_busy_us` only while the
