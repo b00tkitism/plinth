@@ -962,7 +962,7 @@ A key may move to another DC while entries for it are on their way to its old
 home or held for it. The source knows where each key's latest entry is
 (`Streams::pending`), and until that is consumed a new one follows it there,
 whichever DC it was written for: the old home bounces both, and they go to the
-new home in order.
+new home in order. While the old home cannot be reached, both wait for it.
 
 **Held entries.** The source holds bounced entries, in order, under their key
 or vshard, with later entries for that key behind them. Every second, and at
