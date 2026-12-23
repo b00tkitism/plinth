@@ -30,7 +30,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use plinth_core::cmd::HeldKey;
 use plinth_core::engine::{Item, StreamEntry};
-use plinth_core::{KeyAt, Key, DcId, FastMap, GroupId, LogIndex, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{KeyAt, Key, DcId, FastMap, GroupId, LogIndex, MoveUnit, StreamKey, StreamSeq};
+#[cfg(any(test, feature = "testkit"))]
+use plinth_core::VShardId;
 use plinth_wire::DecodeError;
 
 use crate::store::UnitStatus;
