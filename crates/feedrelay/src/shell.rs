@@ -214,30 +214,40 @@ fn consumer_ask<C: FeedCodec>(conn: u64, id: u64, request: C::Request, consumers
 /// ends within about this.
 const DEAD_LINK: Duration = Duration::from_secs(3);
 
-/// Make the kernel end a connection whose other host is gone. A host that
-/// loses power, or its network, closes nothing: the relay would wait at a
-/// dead leader for ever and tell consumers they are at the end. A live host
-/// answers the probes, however slow its process is.
+/// Make the kernel end an idle connection whose other host is gone. A host
+/// that loses power, or its network, closes nothing: the relay would wait
+/// at a dead leader for ever and tell consumers they are at the end. A live
+/// host answers the probes, however slow its process is.
 fn end_if_dead(sock: &TcpStream) -> std::io::Result<()> {
     // Small frames must not wait for Nagle.
     sock.set_nodelay(true)?;
-    let s = socket2::SockRef::from(sock);
-    // Data out unacknowledged; nothing out: probes.
-    s.set_tcp_user_timeout(Some(DEAD_LINK))?;
     let second = Duration::from_secs(1);
-    s.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(second).with_interval(second).with_retries(2))
+    socket2::SockRef::from(sock).set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(second).with_interval(second).with_retries(2))
 }
 
 /// Connect to an engine.
 async fn connect(addr: &str) -> std::io::Result<TcpStream> {
     let sock = tokio::time::timeout(DEAD_LINK, TcpStream::connect(addr)).await.map_err(|_| std::io::ErrorKind::TimedOut)??;
     end_if_dead(&sock)?;
+    // The probes stop while an ask is unacknowledged. Not on a consumer's
+    // connection: the kernel ends one that is alive but does not read too,
+    // and answers are large.
+    socket2::SockRef::from(&sock).set_tcp_user_timeout(Some(DEAD_LINK))?;
     Ok(sock)
 }
 
 async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<Ev<C>>) {
     let mut next = 0u64;
-    while let Ok((sock, _)) = listener.accept().await {
+    loop {
+        let sock = match listener.accept().await {
+            Ok((sock, _)) => sock,
+            // No file descriptor left, or the peer is gone already.
+            Err(e) => {
+                eprintln!("plinth-feedrelay: accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         if end_if_dead(&sock).is_err() {
             continue;
         }
@@ -548,6 +558,35 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let late = tokio::time::timeout(2 * DEAD_LINK, connect(&addr)).await.expect("a connect that never ends");
         assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// A consumer that is alive but does not read for longer than
+    /// `DEAD_LINK`, an answer larger than its window on the way, keeps its
+    /// connection and gets the whole answer.
+    #[tokio::test]
+    async fn a_busy_consumer_gets_its_whole_answer() {
+        use plinth_core::feed::{FeedBytes, FeedChunk, FeedPos, FeedRecords};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        tokio::spawn(accept::<KvCodec>(l, tx));
+        let mut consumer = TcpStream::connect(addr).await.unwrap();
+        let Some(Ev::Conn(_, w)) = rx.recv().await else { panic!("no connection") };
+        let pos = FeedPos::start(GroupId(4));
+        let mut records = FeedRecords::new();
+        records.push(&FeedBytes::new(vec![7u8; 4 << 20]), 0..4 << 20, pos);
+        let chunk = FeedChunk { group: GroupId(4), records, next: pos, at_end: false };
+        let reply = plinth_kvtest::KvReply::Feed { chunks: vec![chunk], not_leader: vec![], rewound: vec![] };
+        w.send(framed::<KvCodec>(&ClientFrame::Reply { id: 1, reply })).unwrap();
+        let busy = DEAD_LINK + Duration::from_secs(2);
+        assert!(tokio::time::timeout(busy, rx.recv()).await.is_err(), "the relay gave the consumer up");
+        let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        let mut buf = vec![0u8; 64 << 10];
+        while frames.next_payload().unwrap().is_none() {
+            let n = consumer.read(&mut buf).await.expect("the connection holds");
+            assert!(n > 0, "the answer was cut");
+            frames.push(&buf[..n]);
+        }
     }
 
     #[tokio::test]

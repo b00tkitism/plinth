@@ -86,10 +86,10 @@ impl Extra {
         2 * self.slow_sync_ms + self.pause_ms + self.freeze_ms
     }
 
-    /// How much longer than usual a leader may take to see an entry
-    /// committed after a copy of it was written: the answer waits behind a
-    /// silent link, then for a leader that stood still.
-    pub(super) fn seen_lag_ms(&self) -> u64 {
+    /// How much later than its copies were written a leader may see an
+    /// entry committed: an ack held up on its way, then the leader standing
+    /// still.
+    pub(super) fn commit_lag_ms(&self) -> u64 {
         self.stall_ms + self.pause_ms + self.freeze_ms
     }
 

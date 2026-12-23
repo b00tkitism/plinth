@@ -221,8 +221,9 @@ pub enum Action {
     Upload(UploadJob),
     /// Start a download.
     Fetch(FetchJob),
-    /// Merge the group's snapshot deltas if enough have piled up.
-    Merge(GroupId),
+    /// Merge the group's snapshot deltas up to this index, just verified,
+    /// if enough have piled up.
+    Merge(GroupId, LogIndex),
     /// Store the base of group `to` restored from group `from`'s chain
     /// (`restore::store_base`), then report `CoreEvent::RestoreBaseDone`.
     RestoreBase {
@@ -650,9 +651,9 @@ impl Core {
                         self.held_exports.insert((job.group, unit), ObjectRef { key: job.key, len, crc });
                         self.release_exports(job.group);
                     }
-                    Uploaded::Snapshot { .. } if home && !self.merging.contains_key(&job.group) => {
+                    Uploaded::Snapshot { index } if home && !self.merging.contains_key(&job.group) => {
                         self.merging.insert(job.group, ());
-                        out.push(Action::Merge(job.group));
+                        out.push(Action::Merge(job.group, index));
                     }
                     Uploaded::Side { index, time } => {
                         out.push(Action::PruneSides { group: job.group, store: job.store, index, time });
@@ -1077,9 +1078,9 @@ mod tests {
             store: 0,
         };
         let a = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((1, 1)) });
-        assert!(a.contains(&Action::Merge(GroupId(3))));
+        assert!(a.contains(&Action::Merge(GroupId(3), LogIndex(8))));
         let b = c.handle(CoreEvent::UploadDone { job, result: Ok((1, 1)) });
-        assert!(!b.contains(&Action::Merge(GroupId(3))), "already merging");
+        assert!(!b.iter().any(|x| matches!(x, Action::Merge(..))), "already merging");
         assert!(c.handle(CoreEvent::MergeDone { group: GroupId(3), result: Ok(None) }).is_empty());
     }
 

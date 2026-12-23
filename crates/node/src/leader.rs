@@ -1330,7 +1330,7 @@ impl<E: NodeEngine> Leader<E> {
         self.applied_behind(e.data.len());
         self.settle(e.index, e.term, results, retries, raw, env, sink);
         if self.phase == Phase::Replaying && self.next_apply > self.ready_at {
-            self.start_serving(sink);
+            self.start_serving(env, sink);
         }
         true
     }
@@ -1343,8 +1343,15 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Caught up: remove stale local segments first (`sweep`), then serve.
-    fn start_serving(&mut self, sink: &mut Sink<E>) {
+    fn start_serving(&mut self, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if self.sweep.is_none() {
+            // The log still reaches below the snapshot restored from local
+            // files, so S3 may never have got it: the process before this
+            // one kept its upload in memory. With one voter nobody else
+            // holds that log, and an idle group takes no other snapshot.
+            if env.cfg.voters == Voters::ONE && self.announce.as_ref().is_some_and(|r| !r.is_empty()) {
+                self.first_snapshot();
+            }
             self.sweep = Some(SegSweep::start(self.group, self.announce.take(), sink));
         }
     }

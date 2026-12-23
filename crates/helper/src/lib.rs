@@ -424,13 +424,13 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::DrainKeysDone { group, keys }).await;
                 });
             }
-            Action::Merge(group) => {
+            Action::Merge(group, upto) => {
                 let (cfg, events) = (self.cfg.clone(), self.events.clone());
                 // The leader here keeps a RAM cache: the base needs its sidecar.
                 let pidx = self.statuses.borrow().iter().any(|s| s.group == group && s.snap_floor.is_some());
                 tokio::spawn(async move {
                     let (data, after, pct) = (cfg.data_dir.clone(), cfg.upload.merge_after_deltas, cfg.upload.merge_delta_pct);
-                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, after, pct, pidx))
+                    let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, upto, after, pct, pidx))
                         .await
                         .unwrap_or_else(|e| Err(format!("merge task: {e}")));
                     let _ = events.send(CoreEvent::MergeDone { group, result }).await;

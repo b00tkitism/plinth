@@ -1036,7 +1036,7 @@ fn a_dead_moves_export_is_not_uploaded_for_ever() {
         serve_move(w, &helpers, &mut s3);
         false
     });
-    let waiting = |w: &World| w.nodes[l].debug_uploads_waiting();
+    let waiting = |w: &World| w.nodes[l].debug_uploads_waiting().into_iter().map(|(_, path)| path).collect::<Vec<_>>();
     assert_eq!(waiting(&w), [""; 0]);
     ask_step(&mut w, Admin::Export { group: GROUP, unit, epoch: 1 });
     w.run_until(3 * crate::uploads::RETRY_MIN_MS, |_| false);

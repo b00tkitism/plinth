@@ -550,10 +550,20 @@ The helper uploads and verifies each file. A snapshot's upload waits until
 every warm segment at or below its index is verified, so no loadable snapshot
 points at a segment that lived only on a dead leader's disk. The helper merges
 a base and its deltas into a new base, streaming, after 60 deltas or once the
-deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`).
+deltas reach the base's size (`merge_after_deltas`, `merge_delta_pct`). It
+takes no delta past the snapshot just verified: a newer one's side part or
+segments may not be stored yet, and the base is uploaded at once. A waiting
+upload lives in the engine's memory only. So a lone voter whose log, at its
+start, still reaches below its newest local snapshot takes a new one, also
+with no write.
+
+This order holds in the DC's own store. A backup DC's store gets each file on
+its own schedule, so its newest snapshot may come before its side part or
+segments. The trim waits for both stores, so a recovery by hand from the
+backup starts from the newest snapshot whose side part and segments are there.
 
 **Formats.** Plinth reads only the formats it writes: one snapshot
-format version (16) and one encoding of each log entry and command. It
+format version and one encoding of each log entry and command. It
 reads nothing an earlier version stored; a cluster is started empty on
 it.
 
@@ -802,7 +812,8 @@ first, records to the consumer's cap). Asks to a node hold at most
 connections). A failed upstream ask (no leader found, a lost node, a
 leader not serving yet, "retry later") makes the group's next ask wait,
 10 ms doubling to 1 s; an ask still held 30 s after its wait ends is
-answered "retry later".
+answered "retry later". An upstream ask unanswered for as long means that the
+node hangs (its host still answers TCP), and the node counts as lost.
 
 **Cold pages.** Over time an engine folds a unit's warm records into page
 files. The leader asks the engine which units are due (`cold_jobs_due`) and

@@ -916,3 +916,55 @@ fn a_closed_s3_segment_without_feed_records_is_fetched_once() {
     assert_eq!(again, first, "the same answer: on in the next segment");
     assert_eq!(fetched(&w), windows, "fetched again");
 }
+
+/// N1 leads the group and its process hangs; its host still answers TCP,
+/// so its connection stays. The relay's tail ask there never ends, and its
+/// consumers hear "at the end" for ever unless N1 is given up: N2 may lead.
+#[test]
+fn an_engine_that_hangs_is_given_up() {
+    let mut r = relay(&[(G1, None)]);
+    let ask = |id| In::Ask { conn: 1, id, from: vec![at(FeedPos::start(G1))], wait_ms: 10_000, max_bytes: 1 << 20 };
+    let mut out = Vec::new();
+    r.handle(ask(1), 0, &mut out);
+    let (mut id, mut now, mut hung_at) = (1, 0, None);
+    // N1 answers until the tail ask is parked with it, then nothing.
+    let other = loop {
+        let mut next = Vec::new();
+        let mut other = None;
+        for o in std::mem::take(&mut out) {
+            match o {
+                Out::Info { node, .. } | Out::Read { node, .. } if hung_at.is_some() && node != N1 => other = Some(node),
+                Out::Info { ask, groups, .. } if hung_at.is_none() => {
+                    let infos = groups.iter().map(|g| FeedInfo { group: *g, term: 1, ..FeedInfo::default() }).collect();
+                    next.push(In::Info { ask, result: Ok((infos, vec![])) });
+                }
+                Out::List { req, .. } => next.push(In::Listed { req, result: Ok(None) }),
+                Out::Read { ask, lane: Lane::Back, from, .. } if hung_at.is_none() => {
+                    let chunks = from.iter().map(|f| end(f.pos.group, f.pos)).collect();
+                    next.push(In::Read { ask, result: Ok((chunks, vec![], vec![])) });
+                }
+                Out::Read { node, lane: Lane::Tail(_), .. } => {
+                    assert_eq!(node, N1);
+                    hung_at.get_or_insert(now);
+                }
+                Out::Answer { .. } => {
+                    id += 1;
+                    next.push(ask(id));
+                }
+                _ => {}
+            }
+        }
+        if let Some(node) = other {
+            break node;
+        }
+        now += 20;
+        assert!(now < 300_000, "N2 was never asked");
+        for i in next {
+            r.handle(i, now, &mut out);
+        }
+        r.handle(In::Tick, now, &mut out);
+    };
+    assert_eq!(other, N2);
+    let took = now - hung_at.expect("a tail ask");
+    assert!((STUCK_MS..=2 * STUCK_MS).contains(&took), "after {took} ms");
+}

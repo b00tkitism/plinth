@@ -120,8 +120,10 @@ pub(crate) fn judge<E: SimEngine>(h: &history::History<E::Record, E::Final>) -> 
     let (mut violations, mut allowed) = (E::check(h), Vec::new());
     if !h.allowed_losses.is_empty() {
         (violations, allowed) = E::split_allowed(h, violations);
-    } else {
-        violations.extend(h.unstored.iter().cloned());
+    }
+    for (group, what) in &h.unstored {
+        let lost = h.allowed_losses.iter().any(|l| l.group == *group);
+        if lost { &mut allowed } else { &mut violations }.push(what.clone());
     }
     violations.extend(E::check_exact(h));
     violations.extend(h.stuck.iter().cloned());
@@ -147,7 +149,7 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     fn debug_feed_asks(&self) -> usize {
         plinth_node::Node::<E>::debug_feed_asks(self)
     }
-    fn debug_uploads_waiting(&self) -> Vec<String> {
+    fn debug_uploads_waiting(&self) -> Vec<(plinth_core::GroupId, String)> {
         plinth_node::Node::<E>::debug_uploads_waiting(self)
     }
     fn followers_may_apply(&self) -> bool {
