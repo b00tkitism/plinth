@@ -421,13 +421,15 @@ struct Upstreaming {
     /// The groups asked: serving group, position asked, and the group's
     /// epoch then (an answer to an ask from before a reset is dropped).
     parts: Vec<(GroupId, FeedPos, u64)>,
+    /// Not answered by then: the node is taken for lost.
+    until: u64,
 }
 
 impl Upstreaming {
     /// Sort the parts by the group their position names, for `part`.
-    fn new(node: NodeId, lane: Option<Lane>, mut parts: Vec<(GroupId, FeedPos, u64)>) -> Self {
+    fn new(node: NodeId, lane: Option<Lane>, mut parts: Vec<(GroupId, FeedPos, u64)>, until: u64) -> Self {
         parts.sort_unstable_by_key(|(_, p, _)| p.group);
-        Self { node, lane, parts }
+        Self { node, lane, parts, until }
     }
 
     /// The part asked at a position of `group` (one per group).
@@ -545,6 +547,12 @@ impl Relay {
     /// the ends nobody waits at any more are no longer followed.
     fn tick(&mut self, out: &mut Vec<Out>) {
         let now = self.now;
+        // An engine that hangs keeps its connection: the kernel answers for
+        // it, and nothing else ends an ask there.
+        let hung: BTreeSet<NodeId> = self.upstream.values().filter(|u| u.until <= now).map(|u| u.node).collect();
+        for node in hung {
+            self.node_lost(node, out);
+        }
         let mut stuck: Vec<u64> = self.asks.iter().filter(|(_, a)| a.wait_until + STUCK_MS <= now).map(|(c, _)| *c).collect();
         stuck.sort_unstable();
         for conn in stuck {
@@ -1201,7 +1209,8 @@ impl Relay {
         let ask = self.req();
         self.stats.infos += 1;
         self.lanes.insert((node, None), ask);
-        self.upstream.insert(ask, Upstreaming::new(node, None, groups.iter().map(|g| (*g, FeedPos::start(*g), 0)).collect()));
+        let asked = groups.iter().map(|g| (*g, FeedPos::start(*g), 0)).collect();
+        self.upstream.insert(ask, Upstreaming::new(node, None, asked, self.now + STUCK_MS));
         out.push(Out::Info { ask, node, groups });
     }
 
@@ -1242,7 +1251,7 @@ impl Relay {
         self.lanes.insert((node, Some(lane)), ask);
         let epoch = |g: &GroupId| self.groups.get(g).map_or(0, |grp| grp.epoch);
         let asked = parts.iter().map(|(g, f)| (*g, f.pos, epoch(g))).collect();
-        self.upstream.insert(ask, Upstreaming::new(node, Some(lane), asked));
+        self.upstream.insert(ask, Upstreaming::new(node, Some(lane), asked, self.now + u64::from(wait_ms) + STUCK_MS));
         out.push(Out::Read { ask, node, lane, from: parts.into_iter().map(|(_, f)| f).collect(), wait_ms });
     }
 }

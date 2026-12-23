@@ -10,6 +10,10 @@ description = "Feed relay: one process per DC that reads each group's feed from 
 name = "plinth-feedrelay"
 required-features = ["shell"]
 
+[[test]]
+name = "accept"
+required-features = ["shell"]
+
 [dependencies]
 plinth-core.workspace = true
 plinth-wire.workspace = true
