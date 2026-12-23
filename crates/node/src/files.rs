@@ -21,9 +21,10 @@ use std::collections::VecDeque;
 /// Bytes per read of a whole-file job.
 pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 
-/// Bytes per write of a snapshot or export (fewer, larger writes;
-/// the writer's append lane is not behind them).
-pub(crate) const FILE_CHUNK_BYTES: usize = 4 << 20;
+/// Bytes per write of a snapshot, side part or export. The state makes them
+/// in one turn of the loop, and every other group of the engine waits for it:
+/// 4 MiB took 25 ms.
+pub(crate) const FILE_CHUNK_BYTES: usize = 256 << 10;
 
 /// `snap/<group>`.
 pub(crate) fn snap_dir(group: GroupId) -> String {
@@ -2419,6 +2420,45 @@ mod tests {
         assert_eq!(done.len, 4);
         assert_eq!(done.crc, crc32c::crc32c(b"abcd"));
         assert!(!w.has_snapshot());
+    }
+
+    /// A long file is made in steps of 256 KiB, one per finished write, so
+    /// the engine's other groups get their turn between them.
+    #[test]
+    fn a_long_snapshot_is_written_in_small_steps() {
+        struct Long(usize);
+        impl Long {
+            fn take(&mut self, max: usize) -> Option<Vec<u8>> {
+                let n = self.0.min(max);
+                self.0 -= n;
+                (n > 0).then(|| vec![7; n])
+            }
+        }
+        impl ChunkSource for Long {
+            fn next_snapshot_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
+                self.take(max)
+            }
+            fn next_export_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
+                self.take(max)
+            }
+            fn next_side_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
+                self.take(max)
+            }
+        }
+        let mut w = Writer::new(GroupId(4));
+        let mut s = sink();
+        let mut src = Long(1 << 20);
+        w.push_snapshot(LogIndex(12), true);
+        w.kick(&mut src, &mut s);
+        assert!(w.on_done(w.seq(), Err(IoError::NotFound), &mut s).is_none());
+        assert!(w.on_opened(w.seq(), Ok((FileId(8), 0)), &mut src, &mut s).is_none());
+        let mut writes = Vec::new();
+        while let Some(Output::Write { offset, data, .. }) = s.out.last() {
+            writes.push((*offset, data.len()));
+            assert!(w.on_written(w.seq(), Ok(()), &mut src, &mut s).is_none());
+        }
+        assert_eq!(writes, (0..4).map(|i| (i << 18, 1 << 18)).collect::<Vec<_>>());
+        assert!(matches!(s.out.last(), Some(Output::Sync { .. })));
     }
 
     /// Periodic sync: a written snapshot issues no sync of its own and is
