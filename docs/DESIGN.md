@@ -127,7 +127,7 @@ zeroed and synced before new appends; a bad record anywhere earlier is fatal.
 
 A log entry is one batch of commands. The leader closes a batch after
 a window or `batch_close_bytes` (1 MiB), whichever comes first. The window is
-`batch_close_us` (200 µs) while the engine's loop has time to spare and
+`batch_close_us` (500 µs) while the engine's loop has time to spare and
 `batch_close_busy_us` (1 ms) while it is busy. A batch that opens while the group is idle, with no batch of the
 leader's proposed and not yet applied, closes at once: a lone write at light
 load does not wait for company. Under load a batch is always in flight, so new
@@ -957,6 +957,12 @@ the key was not served. Bounced sequences go back in every acknowledgement
 until the source has moved past them, so a lost ack loses nothing. The key is
 then blocked on that stream: every later entry for it bounces too, until one
 marked `unblocks` arrives. No entry overtakes one that bounced.
+
+A key may move to another DC while entries for it are on their way to its old
+home or held for it. The source knows where each key's latest entry is
+(`Streams::pending`), and until that is consumed a new one follows it there,
+whichever DC it was written for: the old home bounces both, and they go to the
+new home in order.
 
 **Held entries.** The source holds bounced entries, in order, under their key
 or vshard, with later entries for that key behind them. Every second, and at

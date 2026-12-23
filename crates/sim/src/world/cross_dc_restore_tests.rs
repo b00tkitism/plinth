@@ -258,7 +258,7 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         (3, 3, 3, Voters::THREE),
         // A bounce that teaches an owner is rare (a few in 1,000 seeds of
         // three voters).
-        (3, 3, 691, Voters::THREE),
+        (3, 3, 181, Voters::THREE),
         (3, 1, 1, Voters::ONE),
         (3, 1, 2, Voters::THREE),
         (8, 1, 1, Voters::THREE),

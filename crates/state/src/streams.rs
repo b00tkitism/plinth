@@ -465,12 +465,13 @@ pub struct Streams<I> {
     pub inbound: FastMap<StreamKey, InStream<I>>,
     /// Held entries by key.
     pub held: BTreeMap<HeldKey, Held<I>>,
-    /// Per destination vshard: the group whose stream got its latest entry,
-    /// and that entry's sequence. While that stream has not consumed it, the
-    /// vshard's entries go nowhere else, so two groups'
-    /// streams never carry entries for one vshard at once. Positions that
-    /// were consumed are dead: left out when encoded, dropped by `prune`.
-    pub pending: FastMap<(DcId, VShardId), (GroupId, StreamSeq)>,
+    /// Per destination key: the DC and group whose stream got its latest
+    /// entry, and that entry's sequence; or the DC it is held for after a
+    /// bounce (sequence 0). Until it is consumed the key's entries go
+    /// nowhere else, so two streams never carry entries for one key at
+    /// once. Positions consumed and not held are dead: left out when
+    /// encoded, dropped by `prune`.
+    pub pending: FastMap<Key, (DcId, GroupId, StreamSeq)>,
     /// Per frozen unit: the freeze it stands under.
     pub marks: BTreeMap<MoveUnit, Mark>,
     /// Keys in every inbound stream's `blocked` (derived, for RAM).
@@ -561,7 +562,7 @@ impl<I> Streams<I> {
         let key = |k: &StreamKey| names_group(k, g);
         self.out.keys().any(key)
             || self.inbound.keys().any(key)
-            || self.pending.values().any(|(p, _)| *p == g)
+            || self.pending.values().any(|(_, p, _)| *p == g)
             || self.marks.values().flat_map(|m| &m.at).any(|(k, _)| key(k))
             || self.held.values().any(|h| h.from == Some(g) || h.wait.iter().any(|(k, _)| key(k)) || h.iter().any(|e| e.group == Some(g)))
     }
@@ -599,7 +600,7 @@ impl<I> Streams<I> {
                 self.inbound.insert(renamed(k, from, to), s);
             }
         }
-        for (g, _) in self.pending.values_mut() {
+        for (_, g, _) in self.pending.values_mut() {
             if *g == from {
                 *g = to;
             }
@@ -629,11 +630,32 @@ impl<I> Streams<I> {
         self.blocked_keys = self.inbound.values().map(|s| s.blocked.len()).sum();
     }
 
-    /// The group vshard `(dc, v)` must go to while its latest entry is not
-    /// consumed (`None`: free to go anywhere). `me` is this group.
-    pub(crate) fn pending_on(&self, me: Dst, dc: DcId, v: VShardId) -> Option<GroupId> {
-        let (g, seq) = self.pending.get(&(dc, v))?;
-        self.live(&stream_key(me, dc, *g), *seq).then_some(*g)
+    /// The group of `to`'s DC that has not consumed the key's latest entry
+    /// yet (`None`: free to go to any). `me` is this group.
+    pub(crate) fn pending_on(&self, me: Dst, to: KeyAt) -> Option<GroupId> {
+        let (dc, g, seq) = self.pending.get(&to.key)?;
+        (*dc == to.dc && self.live(&stream_key(me, *dc, *g), *seq)).then_some(*g)
+    }
+
+    /// Where the key's latest entry is, if that is on its way to another DC
+    /// than `to.dc` (then with its group), or held for one.
+    pub(crate) fn unfinished_elsewhere(&self, me: Dst, to: KeyAt) -> Option<(DcId, Option<GroupId>)> {
+        let (dc, g, seq) = self.pending.get(&to.key).filter(|(dc, ..)| *dc != to.dc)?;
+        if self.live(&stream_key(me, *dc, *g), *seq) {
+            return Some((*dc, Some(*g)));
+        }
+        self.holds(KeyAt { key: to.key, dc: *dc }).then_some((*dc, None))
+    }
+
+    /// True if entries wait under the key at `at`, or under its vshard.
+    fn holds(&self, at: KeyAt) -> bool {
+        !self.held.is_empty()
+            && [MoveUnit::Key(at.key), MoveUnit::VShard(at.key.vshard())].iter().any(|u| self.held.contains_key(&HeldKey::Dst(at.dc, *u)))
+    }
+
+    /// True if the position of `key` still matters.
+    fn unfinished(&self, me: Dst, key: Key, (dc, g, seq): (DcId, GroupId, StreamSeq)) -> bool {
+        self.live(&stream_key(me, dc, g), seq) || self.holds(KeyAt { key, dc })
     }
 
     /// Estimated RAM of the stream maps, held lists and marks, without the
@@ -642,7 +664,7 @@ impl<I> Streams<I> {
     pub fn fixed_ram(&self) -> usize {
         let out = hash_entry_bytes(std::mem::size_of::<(StreamKey, OutStream<I>)>());
         let inb = hash_entry_bytes(std::mem::size_of::<(StreamKey, InStream<I>)>());
-        let pending = hash_entry_bytes(std::mem::size_of::<((DcId, VShardId), (GroupId, StreamSeq))>());
+        let pending = hash_entry_bytes(std::mem::size_of::<(Key, (DcId, GroupId, StreamSeq))>());
         let held = btree_entry_bytes(std::mem::size_of::<(HeldKey, Held<I>)>());
         let marks = btree_entry_bytes(std::mem::size_of::<(MoveUnit, Mark)>());
         let blocked = btree_entry_bytes(std::mem::size_of::<Key>());
@@ -660,9 +682,11 @@ impl<I> Streams<I> {
     /// consumed marks. `me` is this group. O(entries of the two maps); run
     /// by every `Slice`.
     pub(crate) fn prune(&mut self, me: Dst) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain(|k, at| self.unfinished(me, *k, *at));
+        self.pending = pending;
         let out = &self.out;
         let live = |k: &StreamKey, seq: StreamSeq| out.get(k).is_some_and(|s| s.applied < seq);
-        self.pending.retain(|(dc, _), (g, seq)| live(&stream_key(me, *dc, *g), *seq));
         for m in self.marks.values_mut() {
             m.at.retain(|(k, seq)| live(k, *seq));
         }
@@ -710,12 +734,12 @@ impl<I> Streams<I> {
             });
         }
         let mut pending: Vec<_> =
-            self.pending.iter().filter(|((dc, _), (g, seq))| self.live(&stream_key(me, *dc, *g), *seq)).collect();
+            self.pending.iter().filter(|(k, at)| self.unfinished(me, **k, **at)).collect();
         pending.sort_unstable_by_key(|(k, _)| **k);
         put_len(out, pending.len());
-        for ((dc, v), (g, seq)) in pending {
+        for (k, (dc, g, seq)) in pending {
+            put_key(out, *k);
             put_u16(out, dc.0);
-            put_u16(out, v.0);
             put_u64(out, g.0);
             put_u64(out, seq.0);
         }
@@ -760,10 +784,10 @@ impl<I> Streams<I> {
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
             s.held.insert(k, Held { from, bounced, later, wait });
         }
-        let n = d.len("pending", 20)?;
+        let n = d.len("pending", 27)?;
         for _ in 0..n {
-            let key = (DcId(d.u16()?), VShardId(d.u16()?));
-            s.pending.insert(key, (GroupId(d.u64()?), StreamSeq(d.u64()?)));
+            let key = get_key(d)?;
+            s.pending.insert(key, (DcId(d.u16()?), GroupId(d.u64()?), StreamSeq(d.u64()?)));
         }
         let n = d.len("marks", 15)?;
         for _ in 0..n {
@@ -917,7 +941,7 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     h.later.push_back(held_entry(None, None));
     s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
     s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), ..Held::default() });
-    s.pending.insert((DcId(2), VShardId(6)), (GroupId(2), StreamSeq(1)));
+    s.pending.insert(Key::new(0, 6), (DcId(2), GroupId(2), StreamSeq(1)));
     s.marks.insert(MoveUnit::VShard(VShardId(8)), Mark { epoch: 4, at: vec![(key(3), StreamSeq(5))] });
     s.epoch = 8;
     s
@@ -976,16 +1000,20 @@ mod tests {
     #[test]
     fn pending_routes_until_consumed_then_is_dropped() {
         let mut s = sample();
-        assert_eq!(s.pending_on(ME, DcId(2), VShardId(6)), Some(GroupId(2)));
-        assert_eq!(s.pending_on(ME, DcId(2), VShardId(5)), None, "never routed");
+        let at = |id, dc| KeyAt { key: Key::new(0, id), dc: DcId(dc) };
+        assert_eq!(s.pending_on(ME, at(6, 2)), Some(GroupId(2)));
+        assert_eq!(s.pending_on(ME, at(6, 1)), None, "another DC");
+        assert_eq!(s.unfinished_elsewhere(ME, at(6, 1)), Some((DcId(2), Some(GroupId(2)))));
+        assert_eq!(s.unfinished_elsewhere(ME, at(6, 2)), None);
+        assert_eq!(s.pending_on(ME, at(5, 2)), None, "never routed");
         // Group 3's stream consumed up to 3: a position at 2 is dead.
-        s.pending.insert((DcId(2), VShardId(7)), (GroupId(3), StreamSeq(2)));
-        assert_eq!(s.pending_on(ME, DcId(2), VShardId(7)), None);
+        s.pending.insert(Key::new(0, 7), (DcId(2), GroupId(3), StreamSeq(2)));
+        assert_eq!((s.pending_on(ME, at(7, 2)), s.unfinished_elsewhere(ME, at(7, 1))), (None, None));
         let mut out = Vec::new();
         s.encode::<Notes>(ME, &mut out);
         let back = Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap();
         assert_eq!(back.pending.len(), 1, "only the live position is encoded");
-        assert!(back.pending.contains_key(&(DcId(2), VShardId(6))));
+        assert!(back.pending.contains_key(&Key::new(0, 6)));
         // Prune: the dead position goes, the live one and the live mark
         // stay.
         s.prune(ME);

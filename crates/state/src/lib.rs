@@ -817,7 +817,7 @@ impl<E: ShellEngine> State<E> {
             .iter()
             // Entries a bounce waits for are still on the way (`Held::wait`).
             .filter(|(_, h)| !self.sh.outbox.streams.waits(h))
-            .filter_map(|(k, _)| match *k {
+            .filter_map(|(k, h)| match *k {
                 HeldKey::Src(u) => (drained.contains(&u) && self.unit_served(u)).then_some((*k, None)),
                 HeldKey::Dst(dc, u) => {
                     let v = match u {
@@ -825,7 +825,8 @@ impl<E: ShellEngine> State<E> {
                         MoveUnit::Key(b) => b.vshard(),
                     };
                     let g = group_of(dc, v)?;
-                    let blocked = self.sh.outbox.streams.pending_on(me, dc, v).is_some_and(|p| p != g);
+                    let streams = &self.sh.outbox.streams;
+                    let blocked = h.iter().any(|e| streams.pending_on(me, e.to).is_some_and(|p| p != g));
                     (!blocked).then_some((*k, Some(g)))
                 }
             })

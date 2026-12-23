@@ -54,7 +54,14 @@ impl<I: Item> Outbox<I> {
     /// Route one new outbox entry for key `to`, made by a command on key
     /// `src`, going to `group` (`None`: not known; the leader's map decides
     /// later). A sequenced entry is added to `new`.
-    pub fn enqueue(&mut self, src: Key, to: KeyAt, group: Option<GroupId>, item: I, new: &mut Vec<(StreamKey, StreamSeq)>) {
+    /// While an older entry for the key is on its way to another DC, or held
+    /// for it (the key moved home since, or the writer has an old home), the
+    /// new one follows it there: that stream bounces both back in order.
+    pub fn enqueue(&mut self, src: Key, mut to: KeyAt, mut group: Option<GroupId>, item: I, new: &mut Vec<(StreamKey, StreamSeq)>) {
+        if let Some((dc, g)) = self.streams.unfinished_elsewhere(self.me, to) {
+            to.dc = dc;
+            group = g;
+        }
         self.place(HeldEntry { src: Some(src), to, group, item }, false, new);
     }
 
@@ -71,13 +78,12 @@ impl<I: Item> Outbox<I> {
 
     /// The held key `e` must wait under, if any. In this order:
     /// a held key of its source unit, of its destination key, of its
-    /// destination vshard; then its group not known, or its vshard's
-    /// entries still pending on another group's stream. Once one entry of
-    /// a key waits, every later one does, so order per key is kept.
+    /// destination vshard; then its group not known, or an entry of its
+    /// key still pending on another group's stream. Once one entry of a key
+    /// waits, every later one does, so order per key is kept.
     fn hold_key(&self, e: &HeldEntry<I>) -> Option<HeldKey> {
         let held = &self.streams.held;
-        let v = e.to.key.vshard();
-        let by_vshard = HeldKey::Dst(e.to.dc, MoveUnit::VShard(v));
+        let by_vshard = HeldKey::Dst(e.to.dc, MoveUnit::VShard(e.to.key.vshard()));
         if !held.is_empty() {
             let by_src = e.src.into_iter().flat_map(|s| [HeldKey::Src(MoveUnit::Key(s)), HeldKey::Src(MoveUnit::VShard(s.vshard()))]);
             let by_key = HeldKey::Dst(e.to.dc, MoveUnit::Key(e.to.key));
@@ -88,7 +94,7 @@ impl<I: Item> Outbox<I> {
         let Some(group) = e.group else {
             return Some(by_vshard);
         };
-        match self.streams.pending_on(self.me, e.to.dc, v) {
+        match self.streams.pending_on(self.me, e.to) {
             Some(other) if other != group => Some(by_vshard),
             _ => None,
         }
@@ -120,6 +126,9 @@ impl<I: Item> Outbox<I> {
         let by_key = HeldKey::Dst(e.to.dc, MoveUnit::Key(e.to.key));
         let by_vshard = HeldKey::Dst(e.to.dc, MoveUnit::VShard(e.to.key.vshard()));
         let key = if !self.streams.held.contains_key(&by_key) && self.streams.held.contains_key(&by_vshard) { by_vshard } else { by_key };
+        // The key's place now, for its next entry (`unfinished_elsewhere`):
+        // held for this DC, no more on `stream` (what still is, `wait` covers).
+        self.streams.pending.insert(e.to.key, (e.to.dc, stream.dst_group, StreamSeq(0)));
         self.hold(key, e, true);
         if let Some(h) = self.streams.held.get_mut(&key) {
             match h.wait.iter_mut().find(|(k, _)| *k == stream) {
@@ -180,7 +189,7 @@ impl<I: Item> Outbox<I> {
         out.entries.push_back(OutEntry { src: e.src, entry });
         let after = out.queue_slack();
         self.slack = self.slack.saturating_sub(before).saturating_add(after);
-        self.streams.pending.insert((e.to.dc, e.to.key.vshard()), (group, seq));
+        self.streams.pending.insert(e.to.key, (e.to.dc, group, seq));
         // A frozen unit is drained once everything it sequenced is
         // consumed: an entry of it (or of no known key) raises its mark.
         for (unit, mark) in self.streams.marks.iter_mut() {
@@ -432,6 +441,78 @@ mod tests {
         assert_eq!(o.streams.out[&key].entries.iter().map(|e| e.entry.item.clone()).collect::<Vec<_>>(), vec![Note(2)]);
         let other = StreamKey { src_group: GroupId(9), ..key };
         assert_eq!(o.ack(other, 0, StreamSeq(1), &[], |_| None), Err("unknown stream"));
+    }
+
+    /// `(stream's DC, note)` of every entry on a stream, by DC.
+    fn sent(o: &Outbox<Note>) -> Vec<(u16, u32)> {
+        let mut v: Vec<_> = o.streams.out.iter().flat_map(|(k, s)| s.entries.iter().map(|e| (k.dst_dc.0, e.entry.item.0))).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The key moved home from DC 1 to DC 2 while its first entry was on the
+    /// way to DC 1, and the second, written for DC 2, went there first. Now
+    /// it follows the first; both bounce and go to DC 2 in order.
+    #[test]
+    fn an_entry_for_a_keys_new_home_does_not_overtake_one_on_the_way_to_the_old() {
+        let me = (DcId(1), GroupId(1));
+        let mut o = Outbox::<Note>::new(me);
+        let (k, src) = (Key::new(0, 7), Key::new(0, 1));
+        let at = |dc| KeyAt { key: k, dc: DcId(dc) };
+        let mut new = Vec::new();
+        o.enqueue(src, at(1), Some(GroupId(2)), Note(1), &mut new);
+        o.enqueue(src, at(2), Some(GroupId(9)), Note(2), &mut new);
+        // Another key of DC 2 is not held up.
+        o.enqueue(src, KeyAt { key: Key::new(0, 8), dc: DcId(2) }, Some(GroupId(9)), Note(3), &mut new);
+        assert_eq!(sent(&o), vec![(1, 1), (1, 2), (2, 3)]);
+        // The first alone bounces: later ones wait behind it, whichever home
+        // they were written for, also after a snapshot and a prune.
+        let old = new[0].0;
+        let e1 = o.streams.out[&old].entries[0].entry.clone();
+        let e2 = o.streams.out[&old].entries[1].entry.clone();
+        o.ack(old, 0, StreamSeq(1), &[e1], |_| Some(DcId(2))).unwrap();
+        o.streams.prune(me);
+        let mut out = Vec::new();
+        o.streams.encode::<Notes>(me, &mut out);
+        assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
+        o.enqueue(src, at(1), Some(GroupId(2)), Note(4), &mut new);
+        o.enqueue(src, at(2), Some(GroupId(9)), Note(5), &mut new);
+        assert_eq!(sent(&o), vec![(1, 2), (2, 3)], "4 and 5 wait");
+        let held = HeldKey::Dst(DcId(2), MoveUnit::Key(k));
+        let due = Requeue { keys: vec![(held, Some(GroupId(9)))] };
+        o.requeue(&due, &mut new);
+        assert_eq!(sent(&o), vec![(1, 2), (2, 3)], "2 is still on the way to the old home");
+        o.ack(old, 0, StreamSeq(2), &[e2], |_| Some(DcId(2))).unwrap();
+        new.clear();
+        o.requeue(&due, &mut new);
+        let order: Vec<u32> = new.iter().map(|(s, seq)| o.streams.out[s].entries.iter().find(|e| e.entry.seq == *seq).unwrap().entry.item.0).collect();
+        assert_eq!(order, vec![1, 2, 4, 5]);
+        assert!(new.iter().all(|(s, _)| s.dst_dc == DcId(2)));
+        // All consumed: an entry goes where it is written for again.
+        let (s2, last) = *new.last().unwrap();
+        o.ack(s2, 0, last, &[], |_| None).unwrap();
+        o.enqueue(src, at(1), Some(GroupId(2)), Note(6), &mut new);
+        assert!(sent(&o).contains(&(1, 6)));
+    }
+
+    /// The first entry bounced while its key was frozen in DC 1 and is held
+    /// for it; the next one is written for the new home, DC 2.
+    #[test]
+    fn an_entry_for_a_keys_new_home_waits_behind_one_held_for_the_old() {
+        let me = (DcId(1), GroupId(1));
+        let mut o = Outbox::<Note>::new(me);
+        let (k, src) = (Key::new(0, 7), Key::new(0, 1));
+        let at = |dc| KeyAt { key: k, dc: DcId(dc) };
+        let mut new = Vec::new();
+        o.enqueue(src, at(1), Some(GroupId(2)), Note(1), &mut new);
+        let old = new[0].0;
+        let e1 = o.streams.out[&old].entries[0].entry.clone();
+        o.ack(old, 0, StreamSeq(1), &[e1], |_| None).unwrap();
+        o.streams.prune(me);
+        o.enqueue(src, at(2), Some(GroupId(9)), Note(2), &mut new);
+        assert_eq!(sent(&o), vec![], "2 waits behind 1");
+        let held = &o.streams.held[&HeldKey::Dst(DcId(1), MoveUnit::Key(k))];
+        assert_eq!(held.iter().map(|e| e.item.0).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     /// An epoch records each stream's last sequence as its base; only an
