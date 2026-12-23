@@ -79,8 +79,6 @@ pub struct RunResult<O, F> {
     pub replica_reads: u64,
     /// Spare follower copies given up and built again.
     pub copy_give_ups: (u64, u64),
-    /// Crashes of a node that led a group with an open batch.
-    pub open_batch_crashes: u64,
 }
 
 /// What a run's feed reader did (`SimConfig::feed`).
@@ -108,19 +106,24 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     let learned = world.learned_counts();
     let (follower_reads, replica_reads) = (world.follower_reads, world.replica_reads);
     let copy_give_ups = world.copy_give_ups();
-    let open_batch_crashes = world.open_batch_crashes;
     let (feed, feed_violations) = world.feed_result();
     let history = world.into_history();
-    let mut violations = E::check(&history);
-    let mut allowed = Vec::new();
-    if !history.allowed_losses.is_empty() {
-        (violations, allowed) = E::split_allowed(&history, violations);
-    }
+    let (mut violations, allowed) = judge::<E>(&history);
     // The feed's checkers allow for a lost window themselves: never excused.
     violations.extend(feed_violations);
-    violations.extend(E::check_exact(&history));
-    violations.extend(history.stuck.iter().cloned());
-    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned, follower_reads, replica_reads, copy_give_ups, open_batch_crashes }
+    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned, follower_reads, replica_reads, copy_give_ups }
+}
+
+/// What the checkers find in `h`: the failures, and the findings an allowed
+/// loss explains (`RunResult::allowed`).
+pub(crate) fn judge<E: SimEngine>(h: &history::History<E::Record, E::Final>) -> (Vec<Violation>, Vec<Violation>) {
+    let (mut violations, mut allowed) = (E::check(h), Vec::new());
+    if !h.allowed_losses.is_empty() {
+        (violations, allowed) = E::split_allowed(h, violations);
+    }
+    violations.extend(E::check_exact(h));
+    violations.extend(h.stuck.iter().cloned());
+    (violations, allowed)
 }
 
 impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
@@ -141,9 +144,6 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     }
     fn debug_feed_asks(&self) -> usize {
         plinth_node::Node::<E>::debug_feed_asks(self)
-    }
-    fn debug_open_batches(&self) -> usize {
-        plinth_node::Node::<E>::debug_open_batches(self)
     }
     fn followers_may_apply(&self) -> bool {
         <E::Unit as plinth_state::store::Unit>::EVICT == plinth_state::cache::Evict::Off

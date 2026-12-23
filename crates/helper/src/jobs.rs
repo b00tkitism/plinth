@@ -97,6 +97,14 @@ async fn upload_path<S: ObjectStore>(
 ) -> Result<(u64, u32), String> {
     let path = path.to_path_buf();
     let slot = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+    if let (Some((len, crc)), Ok(false)) = (expect, tokio::fs::try_exists(&path).await) {
+        // GC removes a segment every store has (`archive`), also one a new
+        // leader hands out again and whose upload was refused or cut short.
+        // The engine asks until it hears that the store has it, and holds
+        // the group's snapshots, so its trims, back until then.
+        let stored = store.head(key).await.map_err(|e| format!("{rel} is gone; head {key}: {e}"))?;
+        return if verifies(stored, len, crc) { Ok((len, crc)) } else { Err(format!("{rel} is gone and not stored")) };
+    }
     let file = file_id(&path).await.map_err(|e| format!("read {rel}: {e}"))?;
     // One read of the file: a segment's check yields its CRC too.
     let (len, crc) = if rule == PutRule::Segment {
@@ -2352,6 +2360,28 @@ mod tests {
         assert!(upload(&s, &data, &job("warm/1/none.seg", None), B, &SLOTS[0]).await.is_err());
         assert!(upload(&s, &data, &job("../x", None), B, &SLOTS[0]).await.is_err());
         assert!(s.keys().is_empty());
+    }
+
+    /// GC removes a segment every store has while the engine still waits to
+    /// hear so (its upload was refused, the queue was full): asked again,
+    /// the upload is done, else the group's snapshots wait for ever.
+    #[tokio::test]
+    async fn an_archived_segment_counts_as_uploaded() {
+        let (_d, data) = data("uparchived").await;
+        let (seg, newest) = (sealed(b"seg"), sealed(b"newest"));
+        let expect = Some((seg.len() as u64, crc32c::crc32c(&seg)));
+        let job = UploadJob { key: object_key(GroupId(1), Kind::Warm, LogIndex(1)), ..job("warm/1/00000000000000000001.seg", expect) };
+        put(&data, &job.path, &seg);
+        put(&data, "warm/1/00000000000000000002.seg", &newest);
+        let stores = [Arc::new(MemStore::new(DcId(1)))];
+        stores[0].insert(&job.key, seg);
+        assert_eq!(archive(&stores, &data, Duration::ZERO, &BTreeMap::new()).await, Ok(vec![job.path.clone()]));
+        assert_eq!(upload(stores[0].as_ref(), &data, &job, B, &SLOTS[0]).await, Ok(job.expect.unwrap()));
+        // Not what the engine wrote, or nowhere: never done.
+        stores[0].insert(&job.key, newest);
+        assert!(upload(stores[0].as_ref(), &data, &job, B, &SLOTS[0]).await.is_err());
+        let empty = MemStore::new(DcId(1));
+        assert!(upload(&empty, &data, &job, B, &SLOTS[0]).await.is_err());
     }
 
     #[tokio::test]

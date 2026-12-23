@@ -1249,8 +1249,9 @@ mod tests {
     /// A key's home move was given up while its export was uploading, and the
     /// key took writes again. The next move freezes it and asks under its own
     /// name: it gets its own export, never the first one's, which lacks those
-    /// writes. The first one's upload ends late, or the engine sends the first
-    /// file again before the new one replaced it.
+    /// writes. The first one's upload ends before the next move asks, before
+    /// the engine wrote the next file, or after that; or the engine sends the
+    /// first file again before the new one replaced it.
     #[test]
     fn a_move_never_gets_an_earlier_moves_export() {
         const G: GroupId = GroupId(1);
@@ -1267,20 +1268,32 @@ mod tests {
             let result = Ok(job.expect.expect("the engine's length and CRC"));
             c.handle(CoreEvent::UploadDone { job, result });
         };
-        for sent_again in [false, true] {
+        for (ends, sent_again) in [("before the ask", false), ("before the write", false), ("after the write", false), ("after the write", true)] {
             let mut c = core();
             drop(ask(&mut c, 3));
             written(&mut c, 3);
-            let first = upload(&mut c, 10).expect("a job");
+            let mut first = upload(&mut c, 10);
+            assert!(first.is_some(), "a job");
+            let mut first_ends = |c: &mut Core, now: &str| {
+                if let Some(job) = first.take_if(|_| now == ends) {
+                    stored(c, job);
+                }
+            };
+            first_ends(&mut c, "before the ask");
             let mut next = ask(&mut c, 4);
+            let mut waits = |at: &str| assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "{at}; the first ends {ends}, sent again: {sent_again}");
+            waits("asked");
             if sent_again {
                 if let Some(job) = upload(&mut c, 10) {
                     stored(&mut c, job);
                 }
             }
+            first_ends(&mut c, "before the write");
+            waits("before the write");
             written(&mut c, 4);
-            stored(&mut c, first);
-            assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "sent again: {sent_again}");
+            waits("written");
+            first_ends(&mut c, "after the write");
+            waits("the first one's upload ended");
             let own = upload(&mut c, 20).expect("a job");
             stored(&mut c, own);
             assert_eq!(next.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/u5/4-20-1".into(), len: 20, crc: 1 }))));

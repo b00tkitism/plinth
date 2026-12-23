@@ -760,8 +760,26 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(format!("helper {}: upload queue full, refusing {path} for now", i + 1));
             return;
         }
+        let dc = self.node_dc(i);
+        // As the real helper: an export goes under the name of the move whose
+        // step the engine answered last.
+        let epoch = match &object {
+            Uploaded::Export { unit } => self.export_epochs.get(&(i, *unit)).copied().unwrap_or(0),
+            _ => 0,
+        };
+        let mut key = object_key::<E>(group, &object, epoch);
+        if matches!(object, Uploaded::Export { .. }) {
+            // Leaders asked in turn for one export, and a live move's base
+            // and delta, each write their own object.
+            key = format!("{key}-{crc:08x}");
+        }
         let Some(bytes) = self.nodes[i].disk.read_path(path) else {
-            self.note(format!("helper {}: upload of missing file {path}", i + 1));
+            // As the real helper: GC removed it because S3 has it (`collect`).
+            if self.s3.get(&key).is_some_and(|b| b.len() as u64 == len && crc32c::crc32c(b) == crc) {
+                self.helper_send(i, &ToEngine::Verified { group, object, dc });
+            } else {
+                self.note(format!("helper {}: upload of missing file {path}", i + 1));
+            }
             return;
         };
         if bytes.len() as u64 != len || crc32c::crc32c(&bytes) != crc {
@@ -776,34 +794,20 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(format!("helper {}: upload of {path} refused: not a closed segment", i + 1));
             return;
         }
-        let dc = self.node_dc(i);
-        // As the real helper: an export goes under the name of the move whose
-        // step the engine answered last.
-        let epoch = match &object {
-            Uploaded::Export { unit } => self.export_epochs.get(&(i, *unit)).copied().unwrap_or(0),
-            _ => 0,
-        };
-        let mut key = object_key::<E>(group, &object, epoch);
-        if matches!(object, Uploaded::Export { .. }) {
-            // Leaders asked in turn for one export, and a live move's base
-            // and delta, each write their own object.
-            key = format!("{key}-{crc:08x}");
-        }
         // Which reach of the upload's crash point holds feed records (the
         // feed's crash cases aim at one).
         let fed = matches!(object, Uploaded::Warm { .. }) && holds_feed(&bytes);
         let nth = self.points.counts.get(&Point::S3Upload).copied().unwrap_or(0) + 1;
         let fed = fed.then(|| format!("helper {}: {key} holds feed records (S3Upload #{nth})", i + 1));
-        // Segments and snapshots are create-only: an existing object must be
-        // identical (exports may be rewritten by a retried export).
-        let create_only = !matches!(object, Uploaded::Export { .. });
+        // As the real helper: every object is created once, and an existing
+        // one must be identical.
         match self.s3.get(&key) {
-            Some(old) if create_only && *old != bytes => {
+            Some(old) if *old != bytes => {
                 self.note(format!("helper {}: ALARM: {key} exists with other contents; {path} not uploaded", i + 1));
                 return;
             }
-            Some(_) if create_only => {}
-            _ => {
+            Some(_) => {}
+            None => {
                 self.s3.insert(key, bytes.clone());
             }
         }
@@ -2100,6 +2104,23 @@ mod tests {
         assert_eq!(w.member_changes_done, 1);
     }
 
+    /// On a healthy cluster a member change that never ends fails the run,
+    /// though the group serves without the member it waits for.
+    #[test]
+    fn a_member_change_that_never_ends_fails_the_run() {
+        let mut w = crate::kv::two_dc_world();
+        w.cfg.probe_ops = 1;
+        let (group, full) = w.groups.iter().next().map(|(g, v)| (*g, v.clone())).unwrap();
+        w.member_change = Some(MemberChange { group, victim: full[0], full, stage: MemberStage::AddBack, stage_started: 0, task: None });
+        w.final_reads();
+        assert!(!w.probing && w.history.stuck.is_empty(), "waited for");
+        w.now += 120_000 * MS;
+        w.final_reads();
+        assert!(w.probing, "not for ever");
+        w.final_reads();
+        assert_eq!(w.history.stuck.len(), 1, "{:?}", w.history.stuck);
+    }
+
     #[test]
     fn map_message_carries_one_dc() {
         let w = crate::kv::two_dc_world();
@@ -2112,6 +2133,18 @@ mod tests {
         }
         let ToEngine::Map { entries, .. } = w.map_message(DcId(9)) else { panic!("not a map") };
         assert!(entries.is_empty());
+    }
+
+    /// The probe operations are to find a healthy cluster: no move and no
+    /// member change starts beside them, as beside the workload.
+    #[test]
+    fn the_probe_operations_run_beside_no_move() {
+        let mut w = crate::kv::two_dc_world();
+        let key = w.keys()[0];
+        w.start_op(0, plinth_kvtest::KvRequest::Get { key }, false, crate::OP_DEADLINE);
+        assert!(w.faults_on_or_workload(), "a workload operation");
+        w.probing = true;
+        assert!(!w.faults_on_or_workload(), "a probe operation");
     }
 
     const LIMITS: BlockLimits = BlockLimits { head_max: 4096, page_max: 1024, pts_since: plinth_core::LogTime(0), rid_since: plinth_core::LogTime(0), act_since: plinth_core::LogTime(0), compress: true };
@@ -2186,6 +2219,36 @@ mod tests {
         up(&mut w, &sealed(b"other"));
         assert_eq!(w.s3.get(&key), Some(&full));
         assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
+
+        // An export neither: its key ends in its contents.
+        let unit = MoveUnit::VShard(VShardId(3));
+        let (export, path) = (b"an export".to_vec(), "move/v3.exp");
+        let crc = crc32c::crc32c(&export);
+        let key = format!("{}-{crc:08x}", object_key::<KvSim>(g1(), &Uploaded::Export { unit }, 0));
+        w.s3.insert(key.clone(), b"other contents".to_vec());
+        w.nodes[0].disk.put_durable(path, export.clone());
+        w.on_upload(0, g1(), Uploaded::Export { unit }, path, export.len() as u64, crc);
+        assert_eq!(w.s3.get(&key).map(Vec::as_slice), Some(&b"other contents"[..]));
+        assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
+    }
+
+    /// A segment GC removed because S3 has it counts as uploaded; another
+    /// one that is gone is missing.
+    #[test]
+    fn an_archived_segment_counts_as_uploaded() {
+        let mut w = crate::kv::two_dc_world();
+        w.cfg.upload_refusals = 0.0;
+        let warm = Uploaded::Warm { index: LogIndex(10) };
+        let seg = sealed(b"slices 10..19");
+        w.s3.insert(object_key::<KvSim>(g1(), &warm, 0), seg.clone());
+        let mut missing = |crc: u32| {
+            let before = w.history.notes.len();
+            w.on_upload(0, g1(), warm.clone(), "warm/281474976710657/00000000000000000010.seg", seg.len() as u64, crc);
+            w.history.notes[before..].iter().any(|n| n.contains("missing file"))
+        };
+        let crc = crc32c::crc32c(&seg);
+        assert!(!missing(crc));
+        assert!(missing(crc ^ 1), "not what S3 has");
     }
 
     #[test]

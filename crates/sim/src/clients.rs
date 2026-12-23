@@ -14,6 +14,7 @@ use plinth_core::NodeId;
 use plinth_wire::{frame_into, ClientFrame, FrameReader};
 use rand::Rng;
 
+use crate::history::Violation;
 use crate::world::{End, Event, SimEngine, SimMachine, World};
 
 const MS: u64 = 1_000_000;
@@ -319,7 +320,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let client = op.client;
         if self.probing && reply.is_none() {
             let what = format!("{:?}: no answer in {} s from a healthy cluster; last errors {:?}", op.key, OP_DEADLINE / 1_000 / MS, op.last_errors);
-            self.history.stuck.push(crate::history::Violation(what));
+            self.history.stuck.push(Violation(what));
         }
         E::record(self, id, op, reply);
         self.clients[client].ops_done += 1;
@@ -337,8 +338,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         // A move or member change still running would leave keys frozen
-        // or deliveries held: wait for it, but not for ever (one that never
-        // ends is reported by the reads that fail).
+        // or deliveries held: wait for it, but not for ever. The cluster is
+        // healthy again, so one that never ends fails the run: the group may
+        // serve without the member it waits for, and then no read fails.
         let due = *self.final_due.get_or_insert(self.now);
         let busy: Vec<&str> = [(self.moving.is_some(), "a move"), (self.member_change.is_some(), "a member change")]
             .into_iter()
@@ -349,7 +351,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule_in(1_000 * MS, Event::FinalReads);
                 return;
             }
-            self.note(format!("final reads start with {} still running", busy.join(" and ")));
+            let what = Violation(format!("{} still running {} s after the faults ended", busy.join(" and "), FINAL_WAIT_MAX / 1_000 / MS));
+            // Once, though the probe operations come back here.
+            if !self.history.stuck.contains(&what) {
+                self.note(what.0.clone());
+                self.history.stuck.push(what);
+            }
         }
         if self.cfg.probe_ops > 0 && !self.probed {
             return self.drive_probes();

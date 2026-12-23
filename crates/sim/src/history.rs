@@ -39,7 +39,9 @@ pub struct History<O, F> {
     /// Committed entries lost the way periodic-sync mode allows: two
     /// members lost power within one sync window.
     pub allowed_losses: Vec<AllowedLoss>,
-    /// Operations a healthy cluster never answered (`SimConfig::probe_ops`).
+    /// What a healthy cluster never finished: operations
+    /// (`SimConfig::probe_ops`), and a move or member change the final reads
+    /// waited for.
     pub stuck: Vec<Violation>,
 }
 

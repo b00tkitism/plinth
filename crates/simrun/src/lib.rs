@@ -116,6 +116,9 @@ pub struct Args {
     /// (`Tune::learned_cap`): small values evict all the time.
     #[arg(long)]
     pub learned_cap: Option<u64>,
+    /// Leaders answer no read from a lease (`Tune::read_lease` off).
+    #[arg(long)]
+    pub no_read_lease: bool,
     /// Every group's follower apply setting, or drawn per group (with
     /// switches during the run) per seed.
     #[arg(long, value_enum, default_value_t = FollowersArg::Random)]
@@ -143,10 +146,12 @@ pub struct Args {
     #[arg(long, default_value_t = 0)]
     pub pause_ms: u64,
     /// With faults: machines stand still up to this long, their clocks too.
+    /// Longer than the read lease outlasts, reads are stale by design unless
+    /// it is off (`--no-read-lease`).
     #[arg(long, default_value_t = 0)]
     pub freeze_ms: u64,
-    /// With faults: one direction between two nodes goes silent up to this
-    /// long.
+    /// With faults: one direction between two nodes, or between a node and
+    /// all others, goes silent up to this long.
     #[arg(long, default_value_t = 0)]
     pub stall_ms: u64,
     /// With faults: a node's syncs take up to this much longer for a while.
@@ -171,9 +176,6 @@ pub struct Args {
     /// (with --nodes above 3).
     #[arg(long)]
     pub fresh_voters: bool,
-    /// The voter a member change adds back lost its disk meanwhile.
-    #[arg(long)]
-    pub wiped_voters: bool,
 }
 
 /// `--followers` values.
@@ -263,7 +265,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         relay: args.relay,
         door_faults: args.door_faults,
         discovery_outages: args.discovery_outages,
-        tune: Tune { learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap), ..base.tune.clone() },
+        tune: Tune { learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap), read_lease: !args.no_read_lease, ..base.tune.clone() },
         // With faults, the helper refuses some uploads as with a full queue.
         upload_refusals: if args.no_faults { 0.0 } else { args.upload_refusals.unwrap_or(UPLOAD_REFUSALS) },
         followers: match args.followers {
@@ -288,7 +290,6 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             turn_us: args.turn_us,
             quick_restart_ms: args.quick_restart_ms,
             fresh_voters: args.fresh_voters,
-            wiped_voters: args.wiped_voters,
         },
         ..base
     }
@@ -340,11 +341,6 @@ fn follower_note(reads: u64, replica_reads: u64, give_ups: (u64, u64)) -> String
     note
 }
 
-/// Crashes of a node that led a group with commands in its open batch.
-fn open_batch_note(crashes: u64) -> String {
-    if crashes > 0 { format!(", {crashes} crashes with a batch open") } else { String::new() }
-}
-
 /// Print the result `r` of `seed`; true when it passed.
 pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mut impl Write) -> std::io::Result<bool> {
     let h = &r.history;
@@ -367,15 +363,14 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{}{})",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
             r.events,
             feed_note(&r.feed),
             learned_note(&r.learned),
-            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups),
-            open_batch_note(r.open_batch_crashes)
+            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups)
         )?;
         return Ok(true);
     }
@@ -470,6 +465,8 @@ mod tests {
         let cfg = config(&args, 1);
         assert!(cfg.door_faults && cfg.discovery_outages);
         assert_eq!(cfg.tune, Tune { learned_cap: 3, ..SimConfig::default().tune });
+        let args = Args::try_parse_from(["plinth-sim", "--no-read-lease"]).expect("parses");
+        assert_eq!(config(&args, 1).tune, Tune { read_lease: false, ..SimConfig::default().tune });
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");
         assert!(config(&args, 1).feed);
         assert!(!config(&args, 1).relay);
@@ -534,7 +531,6 @@ mod tests {
             follower_reads: 0,
             replica_reads: 0,
             copy_give_ups: (0, 0),
-            open_batch_crashes: 0,
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));

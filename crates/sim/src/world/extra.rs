@@ -7,7 +7,7 @@
 use super::{Event, NodeSlot, SimEngine, SimMachine, World, MS};
 use plinth_core::control::{Admin, ToEngine};
 use plinth_core::io::{Input, Token};
-use plinth_core::{GroupId, Mono};
+use plinth_core::{DcId, GroupId, Mono};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -41,14 +41,12 @@ pub struct Extra {
     pub quick_restart_ms: u64,
     /// A group's leader is asked to hand over to another voter.
     pub transfers: bool,
-    /// Every node of a DC crashes at the same instant, whatever `max_out`.
+    /// Every node of a DC, its read-only engines too, crashes at the same
+    /// instant, whatever `max_out`.
     pub dc_loss: bool,
     /// A member change replaces the voter it removed by an engine of the DC
     /// that never had the group, while there is one (`nodes` above 3).
     pub fresh_voters: bool,
-    /// The voter a member change adds back lost its disk meanwhile and has
-    /// the same node id: a member that raft may count on, with no memory.
-    pub wiped_voters: bool,
 }
 
 /// Which fault `World::extra_fault` injects.
@@ -118,18 +116,11 @@ impl<M> NodeSlot<M> {
 
 impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// The voter to add to group `g` after `removed` left.
-    pub(crate) fn next_voter(&mut self, g: GroupId, removed: usize) -> usize {
+    pub(crate) fn next_voter(&self, g: GroupId, removed: usize) -> usize {
         let dc = self.node_dc(removed);
         let spare = |w: &Self, i: usize| w.node_dc(i) == dc && !w.is_reader(i) && w.group_files(g, i).next().is_none();
-        if self.cfg.extra.wiped_voters {
-            self.crash(removed, false);
-            for path in self.group_files(g, removed).map(String::from).collect::<Vec<_>>() {
-                self.nodes[removed].disk.remove_durable(&path);
-            }
-        } else if self.cfg.extra.fresh_voters {
-            return (0..self.nodes.len()).find(|i| spare(self, *i)).unwrap_or(removed);
-        }
-        removed
+        let fresh = if self.cfg.extra.fresh_voters { (0..self.nodes.len()).find(|i| spare(self, *i)) } else { None };
+        fresh.unwrap_or(removed)
     }
 
     /// The files of group `g` on node `i`'s disk.
@@ -248,14 +239,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Kind::DcLoss => {
-                let per_dc = self.cfg.nodes.max(1);
-                let dc = self.rng.gen_range(0..usize::from(self.cfg.dcs.max(1)));
+                let dc = DcId(self.rng.gen_range(1..=self.cfg.dcs.max(1)));
                 // Seldom: each costs the DC's groups seconds.
                 if self.out_nodes().is_empty() && self.rng.gen_bool(0.1) {
-                    self.note(format!("DC {} is lost", dc + 1));
+                    self.note(format!("DC {} is lost", dc.0));
                     let power = self.rng.gen_bool(0.5);
-                    for n in dc * per_dc..(dc + 1) * per_dc {
-                        self.crash(n, power);
+                    for n in 0..self.nodes.len() {
+                        if self.node_dc(n) == dc {
+                            self.crash(n, power);
+                        }
                     }
                 }
             }
@@ -270,6 +262,20 @@ mod tests {
     use super::*;
     use crate::kv::world;
     use crate::world::SimConfig;
+
+    #[test]
+    fn a_lost_dc_takes_its_read_only_engines_too() {
+        let mut w = world(SimConfig { dcs: 2, readers: 1, extra: Extra { dc_loss: true, ..Extra::default() }, ..SimConfig::default() });
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+        }
+        w.faults_on = true;
+        while (0..w.nodes.len()).all(|i| w.node_up(i)) {
+            w.extra_fault();
+        }
+        let up: Vec<DcId> = (0..w.nodes.len()).filter(|i| w.node_up(*i)).map(|i| w.node_dc(i)).collect();
+        assert_eq!(up, vec![up[0]; w.nodes.len() / 2]);
+    }
 
     #[test]
     fn a_drifting_clock_and_its_timers_agree() {
