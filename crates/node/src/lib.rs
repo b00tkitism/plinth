@@ -262,6 +262,8 @@ pub struct Node<E: NodeEngine> {
     helper_heard: Mono,
     helper_silence_ms: u64,
     fenced: bool,
+    /// The loop is busy (`Input::Load`).
+    busy: bool,
     /// The engine's own periodic ticks, counted, and when the last ran: a
     /// gap above half the allowed silence is a stall, and helper frames
     /// read before the next tick after it do not count (`helper_frame_counts`).
@@ -366,6 +368,7 @@ impl<E: NodeEngine> Node<E> {
             helper_heard: Mono(0),
             helper_silence_ms: 0,
             fenced: false,
+            busy: false,
             ticks: 0,
             last_tick: None,
             fresh_from_tick: 0,
@@ -607,6 +610,7 @@ impl<E: NodeEngine> Node<E> {
             sync_wanted: &mut self.sync_wanted,
             syncfs: &mut self.syncfs_marks,
             fenced: self.fenced,
+            busy: self.busy,
         };
         (env, &mut self.groups)
     }
@@ -641,6 +645,7 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
             Input::Timer { token } => self.timer(token, sink),
+            Input::Load { busy } => self.busy = busy,
             io => self.io(io, sink),
         }
     }

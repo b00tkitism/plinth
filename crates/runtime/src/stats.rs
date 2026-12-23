@@ -200,6 +200,7 @@ impl InputKey {
             Input::Listed { token, .. } => ("listed", Some(token)),
             Input::Done { token, .. } => ("done", Some(token)),
             Input::Timer { token } => ("timer", Some(token)),
+            Input::Load { .. } => ("load", None),
         };
         InputKey { kind, tag: token.map_or(0, |t| t.tag), group: token.map_or(0, |t| t.group) }
     }
@@ -502,6 +503,12 @@ impl LoopStats {
     #[cfg(test)]
     pub fn send_ops(&self) -> u64 {
         self.send_ops
+    }
+
+    /// Receive completions since the last report (tests).
+    #[cfg(test)]
+    pub fn receives(&self) -> u64 {
+        self.recv_cqes
     }
 
     /// Sends that waited for room, this interval.

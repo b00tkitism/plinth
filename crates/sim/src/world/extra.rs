@@ -47,6 +47,8 @@ pub struct Extra {
     /// A member change replaces the voter it removed by an engine of the DC
     /// that never had the group, while there is one (`nodes` above 3).
     pub fresh_voters: bool,
+    /// An engine's loop turns busy or quiet (`Input::Load`).
+    pub load_flips: bool,
 }
 
 /// Which fault `World::extra_fault` injects.
@@ -59,6 +61,7 @@ enum Kind {
     WallStep,
     Transfer,
     DcLoss,
+    LoadFlip,
 }
 
 impl Extra {
@@ -71,6 +74,7 @@ impl Extra {
             (Kind::WallStep, self.wall_step_ms > 0),
             (Kind::Transfer, self.transfers),
             (Kind::DcLoss, self.dc_loss),
+            (Kind::LoadFlip, self.load_flips),
         ];
         on.into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect()
     }
@@ -237,6 +241,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         self.helper_send(l, &ToEngine::Admin(Admin::TransferLeader { group: g, to }));
                     }
                 }
+            }
+            Kind::LoadFlip => {
+                let busy = self.rng.gen_bool(0.5);
+                self.note(format!("node {} is {}", i + 1, if busy { "busy" } else { "quiet" }));
+                self.input_at(i, now, Input::Load { busy });
             }
             Kind::DcLoss => {
                 let dc = DcId(self.rng.gen_range(1..=self.cfg.dcs.max(1)));

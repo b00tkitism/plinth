@@ -176,6 +176,9 @@ pub struct Args {
     /// (with --nodes above 3).
     #[arg(long)]
     pub fresh_voters: bool,
+    /// Engine loops turn busy or quiet, which changes how long batches wait.
+    #[arg(long)]
+    pub load_flips: bool,
 }
 
 /// `--followers` values.
@@ -290,6 +293,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             turn_us: args.turn_us,
             quick_restart_ms: args.quick_restart_ms,
             fresh_voters: args.fresh_voters,
+            load_flips: args.load_flips,
         },
         ..base
     }

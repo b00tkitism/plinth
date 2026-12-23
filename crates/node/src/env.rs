@@ -40,6 +40,16 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     /// The engine fenced itself (its helper went silent): leaders propose
     /// nothing of their own.
     pub fenced: bool,
+    /// The loop is busy (`Input::Load`).
+    pub busy: bool,
+}
+
+impl<E: NodeEngine> Env<'_, E> {
+    /// How long a batch behind one in flight stays open now, in us.
+    pub fn batch_close_us(&self) -> u64 {
+        let t = &self.cfg.tune;
+        if self.busy { t.batch_close_busy_us } else { t.batch_close_us }
+    }
 }
 
 /// Periodic mode's syncfs calls, numbered from 1 as they are issued. A

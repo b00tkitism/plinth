@@ -1516,11 +1516,33 @@ fn a_batch_opened_after_the_group_stepped_is_no_idle_split() {
     assert_eq!((idle, window, split), (1, 1, 0));
 }
 
-/// The default window is 1 ms. A lone write still goes at once
-/// (`an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer`).
+/// The window is 200 us on a quiet loop and 1 ms on a busy one.
 #[test]
-fn the_default_batch_window_is_one_millisecond() {
-    assert_eq!(Tune::default().batch_close_us, 1_000);
+fn the_default_batch_windows() {
+    let t = Tune::default();
+    assert_eq!((t.batch_close_us, t.batch_close_busy_us), (200, 1_000));
+}
+
+/// A batch behind one in flight waits `batch_close_busy_us` only while the
+/// loop is busy (`Input::Load`); before and after, `batch_close_us`.
+#[test]
+fn the_batch_window_follows_the_loops_load() {
+    let tune = Tune { batch_close_us: 1_000, batch_close_busy_us: CLOSE_US, admission_budget_ms: 10_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    for (id, busy) in [(2, None), (4, Some(true)), (6, Some(false))] {
+        if let Some(busy) = busy {
+            w.queue.push_back((l, Input::Load { busy }));
+        }
+        let start = w.now;
+        write_together(&mut w, client, key, &[id, id + 1]);
+        let waits = waits_ms(&mut w, client, start, &[id, id + 1]);
+        assert!(waits[0] < 100, "busy {busy:?}: the first write waited {} ms", waits[0]);
+        assert_eq!(waits[1] >= CLOSE_US / 1_000, busy == Some(true), "busy {busy:?}: the write behind it waited {} ms", waits[1]);
+    }
 }
 
 /// Item 30 bench (10 s snapshots, -17 %): uploads that lagged one interval

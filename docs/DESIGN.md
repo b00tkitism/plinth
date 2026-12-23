@@ -28,6 +28,10 @@ Besides the loop there is one `syncfs` thread in the periodic sync mode
 (io_uring has no opcode for it) and the kernel's io-wq workers for file work
 io_uring cannot finish inline, capped by `iowq_bounded_workers` (32).
 
+Two engines talk over two TCP connections, each used in one direction. The
+kernel would answer every small receive on them with an ACK packet of its own,
+so the loop asks it to delay ACKs there.
+
 Most components are sans-IO: the raft log, for example, emits disk operations
 as outputs and receives their completions as inputs. The runtime turns those
 into io_uring submissions, and the simulator drives the same code with a fake
@@ -122,15 +126,25 @@ bad record in the last segment is a torn write and the rest of that segment is
 zeroed and synced before new appends; a bad record anywhere earlier is fatal.
 
 A log entry is one batch of commands. The leader closes a batch after
-`batch_close_us` (1 ms) or `batch_close_bytes` (1 MiB), whichever comes
-first. A batch that opens while the group is idle, with no batch of the
+a window or `batch_close_bytes` (1 MiB), whichever comes first. The window is
+`batch_close_us` (200 µs) while the engine's loop has time to spare and
+`batch_close_busy_us` (1 ms) while it is busy. A batch that opens while the group is idle, with no batch of the
 leader's proposed and not yet applied, closes at once: a lone write at light
 load does not wait for company. Under load a batch is always in flight, so new
 commands collect behind it and close by time or size as before. The window
-sets how many raft rounds a group runs a second at any load: at 200 µs a
-batch behind one in flight held 1.5-2 commands at low load, and each round
-costs every member a log write and two messages. The leader's stats line
-counts how its batches closed (idle, window, full, other). All file work of a
+sets how many raft rounds a group runs a second, and each round costs every
+member a log write and two messages. A quiet loop spends that work to answer
+sooner; on a busy one commands wait for the loop anyway, and fewer, fuller
+rounds make that wait shorter. The runtime tells the engine which it is
+(`Input::Load`), from the share of time the loop worked in the last second:
+busy from 50 % on, quiet again below 42 %. The leader's stats line counts how
+its batches closed (idle, window, full, other).
+
+The source of a delivery records in its log that the entry arrived. Nobody
+waits for that record, so it never starts a round by itself: it goes with the
+next command somebody waits for, or alone after 5 ms. The window of a stream
+does not wait for it either: it moves when the destination's ack arrives. All
+file work of a
 log goes through one sequential queue, and records that become ready while a
 step runs are written together and share one sync: group commit falls out of
 that.
