@@ -132,6 +132,29 @@ always replays the exact same run: replay a failing seed with
 that run. `plinth-sim --help` lists the knobs (sync mode, moves, member
 changes, nodes, groups and more).
 
+### Release builds
+
+plinth is a library, so the release settings are those of the workspace that
+builds your engine binary. Use `opt-level = 3`, `lto = "thin"`,
+`codegen-units = 1` and `panic = "abort"` (as in this `Cargo.toml`), and
+profile-guided optimisation (PGO) on top: the engine is one thread that runs
+the same few paths over and over, and PGO is the build option that saves the
+most CPU there.
+
+1. `rustup component add llvm-tools` (for `llvm-profdata`).
+2. Build with `RUSTFLAGS=-Cprofile-generate` and `--target <host triple>`
+   (so the flag does not reach build scripts), and run your own load on it:
+   full load and part load, with snapshots, a restart and follower reads. A
+   process writes its counters when it exits normally, so end it with a signal
+   that leads to `exit`, not with `kill -9`.
+3. `llvm-profdata merge -o engine.profdata *.profraw`
+4. Build again with `RUSTFLAGS=-Cprofile-use=/abs/path/engine.profdata`, the
+   same `--target`, toolchain, directory and release settings.
+
+A profile changes only inlining and code layout, never what the code does. A
+stale one costs speed, not correctness. Keep the profile you built a release
+with: builds with it are repeatable, a new training run gives other bytes.
+
 ### Host setup
 
 - Log and data disks: xfs. io_uring writes buffered data on it inline; on a
