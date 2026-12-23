@@ -3,7 +3,7 @@
 //! leader, and how its copy follows mode changes, restarts, lag and
 //! snapshots.
 
-use crate::cluster_tests::{activate, ask, history, history_len, send, World};
+use crate::cluster_tests::{activate, ask, history, history_len, restart_member, send, World};
 use crate::testkit::*;
 use crate::NodeEngine;
 use plinth_core::config::{FollowerApply, Tune};
@@ -522,4 +522,35 @@ fn a_follower_read_inside_the_leaders_lease_takes_no_round_and_one_after_it_does
     let lease = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).map(|ld| ld.lease_until());
     assert!(lease.is_some_and(|at| at <= w.now), "lease still held");
     assert_eq!(read_on_follower_saw_round(&mut w, l, at_f, 4, key), (1, true), "after the lease");
+}
+
+/// A lagging copy holds a trim back: its member still owes that trim after
+/// a restart. Forgotten, the log of a leader-to-be starts at its first
+/// entry while others trimmed theirs, and a voter that joined empty takes
+/// no log like that (simulator seed 21305313: the group stood still for
+/// good).
+#[test]
+fn a_trim_held_back_for_a_copy_is_done_after_a_restart() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 1_000, follower_lag_bytes: 1 << 30, ..Tune::default() };
+    let (mut w, helpers, l, client, key) = written(tune);
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    let none = Default::default();
+    let (f, _) = holder(l);
+    assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
+    w.no_spare_time = true;
+    let first = |w: &World, i: usize| w.nodes[i].group_status(GROUP).map_or(0, |s| s.first_index.0);
+    for n in 2..40 {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+        serve(&mut w, l, helpers[l], true, &none, l);
+    }
+    assert!(w.run_until(30_000, |w| {
+        serve(w, l, helpers[l], true, &none, l);
+        first(w, l) > 1
+    }), "the leader never trimmed: {}", w.describe());
+    w.run_until(1_000, |_| false);
+    assert_eq!(first(&w, f), 1, "the copy holds the trim back");
+    let trimmed = first(&w, l);
+    // No later trim helps: the leader's helper is silent from here on.
+    restart_member(&mut w, f);
+    assert!(w.run_until(10_000, |w| first(w, f) >= trimmed), "the trim is forgotten: {}", w.describe());
 }

@@ -163,6 +163,13 @@ pub enum Input {
         /// From `Output::SetTimer`.
         token: Token,
     },
+    // CONTRACT: added (load-adaptive waits).
+    /// The loop became busy, or quiet again (it starts quiet). Only a hint:
+    /// a busy engine may trade a little waiting for fewer, fuller rounds.
+    Load {
+        /// Busy now.
+        busy: bool,
+    },
 }
 
 /// Something the engine wants done.

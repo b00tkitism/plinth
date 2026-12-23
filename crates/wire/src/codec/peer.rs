@@ -119,6 +119,10 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 mode.encode(out);
                 durable.encode(out);
             }
+            PeerMsg::Standby { group } => {
+                put_tag(out, 19);
+                group.encode(out);
+            }
             PeerMsg::Forward { origin, addr, hops, frame } => {
                 put_tag(out, 13);
                 origin.encode(out);
@@ -160,6 +164,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
             16 => Ok(PeerMsg::ReadAnswer { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()?, index: r.u64()?, time: LogTime::decode(r)? }),
             17 => Ok(PeerMsg::ReadRefused { group: GroupId::decode(r)?, ctx: r.u64()?, hint: Option::<NodeId>::decode(r)? }),
             18 => Ok(PeerMsg::Follow { group: GroupId::decode(r)?, term: r.u64()?, mode: FollowerApply::decode(r)?, durable: r.u64()? }),
+            19 => Ok(PeerMsg::Standby { group: GroupId::decode(r)? }),
             // A vshard list is bounded by the vshards of one DC.
             11 => Ok(PeerMsg::Locate { asker: GroupId::decode(r)?, vshards: r.vec("PeerMsg.vshards", plinth_core::VSHARDS as usize)? }),
             12 => Ok(PeerMsg::Located {
@@ -170,8 +175,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
             }),
             13 => {
                 let (origin, addr, hops) = (NodeId::decode(r)?, String::decode(r)?, r.u8()?);
-                // Only a delivery frame or a drain question is forwarded,
-                // so there is no nesting.
+                // A `Forward` is not forwarded, so there is no nesting.
                 let frame = PeerMsg::decode(r)?;
                 match frame.forwarded_to() {
                     Some(_) => Ok(PeerMsg::Forward { origin, addr, hops, frame: Box::new(frame) }),
@@ -239,10 +243,10 @@ mod tests {
     }
 
     /// The front-door frames round-trip; a forwarded frame is a delivery
-    /// frame or a drain question only (a `Forward` of anything else is
-    /// refused, so there is no nesting).
+    /// frame, a drain question or a standby's only (a `Forward` of anything
+    /// else is refused, so there is no nesting).
     #[test]
-    fn front_door_frames_round_trip_and_forward_carries_deliveries_and_drain_questions_only() {
+    fn front_door_frames_round_trip_and_forward_carries_only_its_three_kinds() {
         let far = GroupId::in_dc(DcId::MAX, (1 << 40) + 3).unwrap();
         let owner = Owner { vshard: VShardId(16_383), group: far, epoch: MapEpoch(u64::MAX) };
         let msgs: Vec<PeerMsg<u32>> = vec![
@@ -267,6 +271,7 @@ mod tests {
                 hops: 0,
                 frame: Box::new(PeerMsg::DrainQuery { group: far, unit: MoveUnit::VShard(VShardId(2)), asker: GroupId(1) }),
             },
+            PeerMsg::Forward { origin: NodeId(4), addr: "a:1".into(), hops: 1, frame: Box::new(PeerMsg::Standby { group: far }) },
             PeerMsg::Ack { stream: StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: far }, applied: StreamSeq(3), epoch: 1, bounced: vec![], moved: vec![], owners: vec![owner], restores: vec![Restore { from: GroupId(5), to: far }] },
         ];
         for m in msgs {
@@ -309,7 +314,7 @@ mod tests {
         let mut empty = with[..fields].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[19])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 19 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[20])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 20 }));
     }
 
     /// A durable report round-trips under tag 10: the count, then each

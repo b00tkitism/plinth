@@ -27,11 +27,11 @@ use crate::config::PlannerConfig;
 use crate::coord::Coord;
 use crate::mover::{Mover, Outcome};
 use crate::restore::{self, Detector};
-use plinth_directory::keys::{group_value, parse_restore_value, GroupMembers};
+use plinth_directory::keys::{group_value, parse_restore_value, GroupMembers, MoveIntent};
 use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Role};
-use plinth_core::{DcId, GroupId, LogIndex, NodeId, VShardId};
+use plinth_core::{DcId, GroupId, LogIndex, MoveUnit, NodeId, VShardId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -835,13 +835,16 @@ pub struct Driver<C, K> {
     planner: Planner,
     detector: Detector,
     held: bool,
+    /// Vshards whose move is still recorded because a step failed: tried
+    /// again every round.
+    unfinished: BTreeSet<VShardId>,
 }
 
 impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: now_ms, restored: 0, cfg, planner, detector: Detector::default(), held: false }
+        Self { mover, view, me, wait_on_takeover: true, clock: now_ms, restored: 0, cfg, planner, detector: Detector::default(), held: false, unfinished: BTreeSet::new() }
     }
 
     /// Take or renew the planner lock until `now_ms` plus its TTL. False if
@@ -868,12 +871,11 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if !self.held {
             // Taking over: finish or abort what a previous planner left
             // (safe even if it still runs: one map swap wins).
+            self.unfinished = self.intents().await?.iter().filter_map(vshard_of).collect();
             self.held = true;
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
-            for (unit, r) in self.mover.recover().await {
-                log.push(format!("recovered {unit:?}: {r:?}"));
-            }
         }
+        self.finish_moves(&mut log).await?;
         let view = self.view.borrow().clone();
         if self.restore_due(&view, now_ms, &mut log).await? {
             // The view is stale now: plan from the next one.
@@ -903,9 +905,36 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 }
             }
             let r = self.execute(&d, &view).await;
+            if let (Err(_), Decision::Move { vshard, .. } | Decision::Dedicate { vshard, .. } | Decision::Split { vshard, .. }) = (&r, &d) {
+                self.unfinished.insert(*vshard);
+            }
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
         }
         Ok(log)
+    }
+
+    /// Finish or abort the recorded moves of `unfinished`: until then
+    /// nobody serves the vshard, and its groups stay out of balancing. Each
+    /// step is tried once a round, so a group without a leader holds up
+    /// neither transfers nor restores. A move an operator runs is not ours
+    /// and goes on.
+    async fn finish_moves(&mut self, log: &mut Vec<String>) -> Result<(), String> {
+        if self.unfinished.is_empty() {
+            return Ok(());
+        }
+        let intents = self.intents().await?;
+        let ours = std::mem::take(&mut self.unfinished);
+        let wait = std::mem::replace(&mut self.mover.step_timeout, Duration::ZERO);
+        for i in &intents {
+            let Some(v) = vshard_of(i).filter(|v| ours.contains(v)) else { continue };
+            let r = self.mover.resolve(i).await;
+            if r.is_err() {
+                self.unfinished.insert(v);
+            }
+            log.push(format!("recovered vshard {}: {r:?}", v.0));
+        }
+        self.mover.step_timeout = wait;
+        Ok(())
     }
 
     /// Restore the 1-voter groups whose voter is gone (`restore`): those
@@ -974,10 +1003,23 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
     }
 
+    /// Every recorded move, of vshards and of key homes.
+    async fn intents(&self) -> Result<Vec<MoveIntent>, String> {
+        let entries = self.mover.map.get_prefix(self.mover.keys.moves_prefix()).await.map_err(|e| e.to_string())?;
+        Ok(entries.iter().filter_map(|(k, v)| self.mover.keys.parse_intent(k, v)).collect())
+    }
+
     /// Groups named by a recorded move (either side).
     async fn moving(&self) -> Result<BTreeSet<GroupId>, String> {
-        let intents = self.mover.map.get_prefix(self.mover.keys.moves_prefix()).await.map_err(|e| e.to_string())?;
-        Ok(intents.iter().filter_map(|(k, v)| self.mover.keys.parse_intent(k, v)).flat_map(|i| [i.from, i.to]).collect())
+        Ok(self.intents().await?.iter().flat_map(|i| [i.from, i.to]).collect())
+    }
+}
+
+/// The vshard of a vshard move (`homemove` resolves the moves of homes).
+fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
+    match i.unit {
+        MoveUnit::VShard(v) if i.dcs.is_none() => Some(v),
+        _ => None,
     }
 }
 
@@ -1013,7 +1055,7 @@ mod tests {
     use crate::cluster::fake::FakeCluster;
     use crate::coord::MemCoord;
     use crate::store::lock;
-    use plinth_directory::keys::{map_value, parse_group_value, EtcdKeys};
+    use plinth_directory::keys::{intent_value, map_value, parse_group_value, EtcdKeys};
     use plinth_core::{DcId, MapEpoch};
 
     fn cfg() -> PlannerConfig {
@@ -1835,6 +1877,75 @@ mod tests {
         let mut d2 = Driver::new(other, rx, NodeId(8), cfg());
         assert_eq!(d2.round(2_000).await, Ok(vec![]));
         assert!(d2.mover.cluster.steps().is_empty());
+    }
+
+    /// A move whose last steps fail stays recorded, its vshard served by
+    /// nobody: the planner that ran it finishes it once the group answers,
+    /// still under the same lock. A move it did not run is left alone.
+    #[tokio::test]
+    async fn the_planner_finishes_its_own_failed_move() {
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(2), NodeId(1));
+        let full = GroupStatus { state_bytes: 2 << 20, ..status(1, Role::Leader, 1, 100) };
+        c.statuses.insert(NodeId(1), vec![full, status(2, Role::Leader, 1, 100)]);
+        let unit = MoveUnit::VShard(VShardId(1));
+        let activate = Admin::Activate { group: dc1(2), unit, epoch: 2 };
+        lock(&c.refuse).push(activate.clone());
+        let mut view = view_for(&c);
+        view.map.insert(VShardId(3), (dc1(2), MapEpoch(1)));
+        let (_tx, rx) = plinth_directory::static_view(view);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+        put_map(&m, &[(1, 1, 1), (2, 1, 1), (3, 2, 1), (9, 1, 1)]).await;
+        let cfg = PlannerConfig { max_group_state_mib: 1, transfers_per_round: 0, ..cfg() };
+        let mut d = Driver { wait_on_takeover: false, clock: || 100_000, ..Driver::new(m, rx, NodeId(7), cfg) };
+        let log = d.round(100_000).await.unwrap();
+        assert!(log.len() == 1 && log[0].starts_with("Move") && log[0].contains("failed"), "{log:?}");
+        assert_eq!(d.mover.read_map(VShardId(1)).await, Ok(Some((dc1(2), MapEpoch(2)))), "swapped: only group 2 may serve it now");
+        // An operator moves another vshard beside the planner.
+        let theirs = MoveIntent { unit: MoveUnit::VShard(VShardId(9)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        d.mover.map.put(&d.mover.keys.move_key(theirs.unit), &intent_value(&theirs)).await.unwrap();
+        let ours = d.mover.keys.move_key(unit);
+        d.round(110_000).await.unwrap();
+        assert!(d.mover.map.get(&ours).await.unwrap().is_some(), "group 2 still refuses");
+        lock(&d.mover.cluster.refuse).clear();
+        d.round(120_000).await.unwrap();
+        let steps = d.mover.cluster.steps();
+        assert!(steps.ends_with(&[activate, Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 2 }]), "vshard 1 is served by nobody: {steps:?}");
+        assert_eq!(d.mover.map.get(&ours).await.unwrap(), None, "finished");
+        assert_eq!(d.mover.read_map(VShardId(9)).await, Ok(Some((dc1(1), MapEpoch(1)))), "the operator's move goes on");
+    }
+
+    /// What a previous planner left and the takeover could not finish is
+    /// tried every round, each step once: a group that does not answer
+    /// never holds up a round for the step timeout.
+    #[tokio::test]
+    async fn a_move_left_by_the_last_planner_is_tried_every_round() {
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(2), NodeId(2));
+        let unit = MoveUnit::VShard(VShardId(1));
+        let unfreeze = Admin::Unfreeze { group: dc1(1), unit, epoch: 2 };
+        lock(&c.refuse).push(unfreeze.clone());
+        let (_tx, rx) = plinth_directory::static_view(view_for(&c));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(4) };
+        put_map(&m, &[(1, 1, 1)]).await;
+        let left = MoveIntent { unit, from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(unit), &intent_value(&left)).await.unwrap();
+        let mut d = Driver::new(m, rx, NodeId(7), cfg());
+        // etcd is away: the takeover is not done, the next round is one.
+        d.mover.map.set_down(true);
+        assert!(d.round(1_000).await.is_err());
+        d.mover.map.set_down(false);
+        let started = Instant::now();
+        d.round(2_000).await.unwrap();
+        d.round(3_000).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "a round waited out a step");
+        assert!(d.mover.cluster.steps().is_empty(), "refused");
+        lock(&d.mover.cluster.refuse).clear();
+        d.round(4_000).await.unwrap();
+        assert_eq!(d.mover.cluster.steps(), vec![unfreeze, Admin::DropImport { group: dc1(2), unit, epoch: 2 }]);
+        assert_eq!(d.mover.map.get(&d.mover.keys.move_key(unit)).await.unwrap(), None, "finished");
     }
 
     /// The lock is renewed before each action; a round whose renewal

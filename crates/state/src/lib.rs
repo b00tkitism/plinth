@@ -843,10 +843,18 @@ impl<E: ShellEngine> State<E> {
         let served = self.unit_served(unit);
         let me = self.sh.me();
         let consumed = self.sh.outbox.streams.marks.get(&unit).is_none_or(|m| {
-            m.iter().all(|(k, seq)| (k.src_dc, k.src_group) != me || !self.sh.outbox.streams.live(k, *seq))
+            m.at.iter().all(|(k, seq)| (k.src_dc, k.src_group) != me || !self.sh.outbox.streams.live(k, *seq))
         });
         let held = self.sh.outbox.streams.held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| streams::unit_has(unit, s)));
         !served && consumed && !held
+    }
+
+    /// True if `unit` is frozen here: a move takes it away.
+    pub fn frozen(&self, unit: MoveUnit) -> bool {
+        match unit {
+            MoveUnit::VShard(v) => self.sh.vshards.get(&v).is_some_and(|vs| vs.status == UnitStatus::Frozen),
+            MoveUnit::Key(b) => self.sh.units.status_of(store::bkey(b)) == Some(UnitStatus::Frozen),
+        }
     }
 
     /// True if `unit` is served here: its vshard active, or its key served.
@@ -1007,9 +1015,10 @@ impl<E: ShellEngine> State<E> {
 
     // ----- moves ------------------------------------
 
-    /// Start exporting a frozen unit. One export at a time.
-    pub fn export_begin(&mut self, unit: MoveUnit) -> Result<(), String> {
-        self.export_begin_impl(unit)
+    /// Start exporting the unit frozen for the move to `epoch`. One export
+    /// at a time.
+    pub fn export_begin(&mut self, unit: MoveUnit, epoch: u64) -> Result<(), String> {
+        self.export_begin_impl(unit, epoch)
     }
 
     // CONTRACT: added (item 38, live vshard moves).

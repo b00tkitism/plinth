@@ -18,7 +18,7 @@
 use crate::busy::LoopLoad;
 use crate::slab::Slab;
 use crate::syncfs::SyncThread;
-use crate::stats::{memory_line, parse_rss, Buffers, InputKey, LoopStats, MallocTotals, OpKind, StatsSource, STATS_INTERVAL_MS};
+use crate::stats::{memory_line, parse_rss, print_stats, Buffers, InputKey, LoopStats, MallocTotals, OpKind, StatsSource, STATS_INTERVAL_MS};
 use io_uring::{opcode, types, IoUring};
 use plinth_core::io::{ConnId, FileId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::limits::SEND_QUEUE_MAX;
@@ -301,6 +301,32 @@ fn set_nodelay(fd: RawFd) {
         );
     }
 }
+
+/// Let the kernel acknowledge received data late: with the next data sent,
+/// after the second small segment, or after its delayed ACK timer (40 ms),
+/// instead of one packet of its own for every receive. It does so by itself
+/// only where data flows both ways, and a peer link's flows one way. Only
+/// the sender's TCP waits for ACKs, and it sends on meanwhile.
+fn delay_acks(fd: RawFd) {
+    let off: libc::c_int = 0;
+    // SAFETY: `fd` is an open socket owned by the caller; the option value
+    // points at a live c_int of the stated size. A failure only costs
+    // packets, so the result is ignored.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            (&off as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// A connection asks for delayed ACKs again every this many receives: the
+/// kernel goes back to one ACK per receive when its delayed ACK timer fires
+/// (after a quiet spell).
+const DELAY_ACKS_EVERY: u32 = 64;
 
 /// Bound how long sent data may stay unacknowledged (see
 /// `PEER_USER_TIMEOUT_MS`).
@@ -1084,6 +1110,8 @@ struct Conn {
     spare: Option<SendBatch>,
     /// Accepted on the client listener (its stats are kept apart).
     client: bool,
+    /// Receives so far, wrapping (`DELAY_ACKS_EVERY`; not counted for clients).
+    recvs: u32,
     /// When the oldest queued buffer was queued (the start of the `handle`
     /// call that produced it); meaningful while `queue` is not empty.
     queued_at: u64,
@@ -1344,6 +1372,7 @@ impl<M: Machine + StatsSource> Executor<M> {
         self.out = out;
         let took = mono_now().0.saturating_sub(start.0);
         self.spare_credit_ns = self.spare_credit_ns.saturating_sub(i64::try_from(took).unwrap_or(i64::MAX));
+        self.load.spared(took);
         self.stats.idle(took);
         Ok(())
     }
@@ -1351,9 +1380,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// The machine exits: its last counters, with the totals since start
     /// (such as the disk bytes by stage), are printed once more.
     fn stopped(&mut self) -> io::Result<()> {
-        for line in self.machine.stats_lines() {
-            eprintln!("INFO stats {}", line);
-        }
+        print_stats(io::stderr(), &self.machine.stats_lines());
         Ok(())
     }
 
@@ -1364,23 +1391,20 @@ impl<M: Machine + StatsSource> Executor<M> {
             self.allocations_seen = n;
         }
         let limits = set_iowq_limits(&self.ring, [0, 0]).ok();
-        for line in self.stats.report(limits, iowq_threads()) {
-            eprintln!("INFO stats {}", line);
-        }
+        let mut lines = self.stats.report(limits, iowq_threads());
         let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| parse_rss(&s));
-        eprintln!("INFO stats {}", memory_line(rss, malloc_totals(), &self.buffers()));
+        lines.push(memory_line(rss, malloc_totals(), &self.buffers()));
         let fds = process_fds().map_or_else(|| "unknown".to_string(), |n| n.to_string());
-        eprintln!(
-            "INFO stats fds: process {}, files {}, connections {} (clients {}, refused {})",
+        lines.push(format!(
+            "fds: process {}, files {}, connections {} (clients {}, refused {})",
             fds,
             self.files.len(),
             self.conns.len(),
             self.clients,
             std::mem::take(&mut self.clients_refused)
-        );
-        for line in self.machine.stats_lines() {
-            eprintln!("INFO stats {}", line);
-        }
+        ));
+        lines.extend(self.machine.stats_lines());
+        print_stats(io::stderr(), &lines);
         self.add_timer(mono_now().plus_ms(STATS_INTERVAL_MS), Timer::Stats);
     }
 
@@ -1456,7 +1480,10 @@ impl<M: Machine + StatsSource> Executor<M> {
         let entered_at = mono_now().0;
         let cpu_at = if spare_work { thread_cpu_ns() } else { 0 };
         let turn_ns = entered_at.saturating_sub(self.awake_at);
-        self.load.worked(entered_at, turn_ns);
+        if self.load.worked(entered_at, turn_ns) {
+            self.inputs.push_back(Input::Load { busy: self.load.is_busy() });
+            work_left = true;
+        }
         self.stats.waiting(turn_ns);
         self.stats.entered();
         let mut how = wait_for(work_left, next, mono_now());
@@ -1793,6 +1820,7 @@ impl<M: Machine + StatsSource> Executor<M> {
             due: None,
             spare: None,
             client,
+            recvs: 0,
             queued_at: 0,
         };
         let id = ConnId(self.conns.insert(conn).ok_or_else(|| io::Error::other("connection table full"))?);
@@ -1881,6 +1909,12 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// Queue received bytes for the machine, with the time this turn's
     /// wait returned (the turn lag starts there).
     fn queue_received(&mut self, conn: ConnId, data: Vec<u8>) {
+        if let Some(c) = self.conns.get_mut(conn.0).filter(|c| !c.client) {
+            if c.recvs % DELAY_ACKS_EVERY == 0 {
+                delay_acks(c.fd.as_raw_fd());
+            }
+            c.recvs = c.recvs.wrapping_add(1);
+        }
         self.inputs.push_back(Input::Received { conn, data });
         self.received_at.push_back(self.awake_at);
     }
@@ -3378,6 +3412,76 @@ mod tests {
         assert!(gap < ms(5_000), "the wait did not wake for the deadline: {:?}", gap);
     }
 
+    /// Takes what comes; exits when a connection closes (or after 10 s).
+    struct Sink {
+        exit: bool,
+    }
+
+    impl Machine for Sink {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(10_000) }),
+                Input::Closed { .. } | Input::Timer { .. } => self.exit = true,
+                _ => {}
+            }
+        }
+
+        fn should_exit(&self) -> bool {
+            self.exit
+        }
+    }
+
+    impl StatsSource for Sink {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// The packets `s` has received (`tcp_info.tcpi_segs_in`, which libc's
+    /// struct does not have).
+    fn packets_in(s: &std::net::TcpStream) -> u32 {
+        const SEGS_IN_AT: usize = 140;
+        let mut info = [0u8; 256];
+        let mut len = info.len() as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes into the live array.
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &mut len) };
+        assert!(r == 0 && len as usize >= SEGS_IN_AT + 4, "no tcpi_segs_in");
+        u32::from_ne_bytes(info[SEGS_IN_AT..SEGS_IN_AT + 4].try_into().expect("4 bytes"))
+    }
+
+    /// Small frames that flow one way on a peer link, each received on its
+    /// own, are not answered with one ACK packet each, not even after a
+    /// quiet spell let the kernel's delayed ACK timer fire.
+    #[test]
+    fn a_peer_link_does_not_acknowledge_every_receive() {
+        use std::io::Write as _;
+        const FRAMES: u32 = 400;
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-acks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let listen = [(Listener::Peer, "127.0.0.1:0".to_string())];
+        let mut exec = Executor::new(Sink { exit: false }, &dir, &listen, [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        let addr = exec.listeners[0].1.local_addr().expect("bound");
+        let peer = std::thread::spawn(move || -> std::io::Result<u32> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.set_nodelay(true)?;
+            for i in 0..FRAMES {
+                s.write_all(&[7; 100])?;
+                // The kernel holds an ACK for every other frame: after one of
+                // two in a row its timer fires.
+                let quiet = i == FRAMES / 4 || i == FRAMES / 4 + 1;
+                std::thread::sleep(std::time::Duration::from_micros(if quiet { 100_000 } else { 300 }));
+            }
+            Ok(packets_in(&s))
+        });
+        exec.run().expect("run");
+        let receives = exec.stats.receives();
+        drop(exec);
+        let acks = peer.join().expect("peer thread").expect("sends");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(receives > u64::from(FRAMES) * 3 / 4, "the frames came together: {receives} receives");
+        assert!(acks < FRAMES * 3 / 4, "{acks} packets answered {FRAMES} frames");
+    }
+
     /// Keeps setting immediate timers (like a node whose load generator
     /// always has work) while one file open is pending.
     struct Spinner {
@@ -3491,7 +3595,8 @@ mod tests {
     }
 
     /// Works `work_us` on a timer every millisecond for `run_ms`; counts the
-    /// spare-time slices it gets after its first `settle_ms`.
+    /// spare-time slices it gets after its first `settle_ms`, and the
+    /// `Input::Load`s.
     struct Busy {
         work_us: u64,
         run_ms: u64,
@@ -3502,6 +3607,8 @@ mod tests {
         /// The last slice after `settle_ms`, and the longest gap between two.
         last_slice: Option<Mono>,
         longest_gap_ns: u64,
+        /// What each `Input::Load` said.
+        loads: Vec<bool>,
     }
 
     impl Machine for Busy {
@@ -3511,6 +3618,8 @@ mod tests {
                 while mono_now().since(now) < self.work_us * 1_000 {}
                 self.done = now.since(start) >= self.run_ms * 1_000_000;
                 out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(1) });
+            } else if let Input::Load { busy } = input {
+                self.loads.push(busy);
             }
         }
 
@@ -3540,19 +3649,15 @@ mod tests {
         }
     }
 
-    /// Spare-time slices after the first 1.5 s of a loop that works
-    /// `work_us` of every millisecond for 3 s, and the longest gap between
-    /// two of them.
-    fn slices_when_busy(work_us: u64) -> (u64, u64) {
+    /// Runs a loop that works `work_us` of every millisecond for 3 s.
+    fn busy_loop(work_us: u64) -> Busy {
         let dir = std::env::temp_dir().join(format!("plinth-runtime-busy-{}-{work_us}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let busy = Busy { work_us, run_ms: 3_000, settle_ms: 1_500, started: None, done: false, slices_after: 0, last_slice: None, longest_gap_ns: 0 };
+        let busy = Busy { work_us, run_ms: 3_000, settle_ms: 1_500, started: None, done: false, slices_after: 0, last_slice: None, longest_gap_ns: 0, loads: Vec::new() };
         let mut exec = Executor::new(busy, &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
         exec.run().expect("run");
-        let got = (exec.machine.slices_after, exec.machine.longest_gap_ns);
-        drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
-        got
+        exec.machine
     }
 
     /// A loop busy above `SPARE_BUSY_MAX_PCT` gets no spare-time slices,
@@ -3560,10 +3665,19 @@ mod tests {
     /// along.
     #[test]
     fn spare_time_work_runs_only_while_the_loop_has_room() {
-        assert_eq!(slices_when_busy(850).0, 0, "slices in a loop 85 % busy");
-        let (slices, gap) = slices_when_busy(100);
-        assert!(slices > 0, "no slices in a loop 10 % busy");
+        assert_eq!(busy_loop(850).slices_after, 0, "slices in a loop 85 % busy");
+        let quiet = busy_loop(100);
+        assert!(quiet.slices_after > 0, "no slices in a loop 10 % busy");
+        let gap = quiet.longest_gap_ns;
         assert!(gap < 500_000_000, "a loop 10 % busy went {gap} ns without a slice");
+    }
+
+    /// The machine hears once that its loop became busy, and nothing while
+    /// it stays quiet.
+    #[test]
+    fn the_machine_hears_when_its_loop_becomes_busy() {
+        assert_eq!(busy_loop(850).loads, [true]);
+        assert!(busy_loop(100).loads.is_empty());
     }
 
     /// Spare-time work runs only when the loop would sleep: endless spare

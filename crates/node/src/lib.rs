@@ -71,6 +71,10 @@ mod member_start_tests;
 mod one_voter_tests;
 #[cfg(test)]
 mod scale_bench_tests;
+#[cfg(test)]
+mod standby_tests;
+#[cfg(test)]
+mod stream_epoch_tests;
 
 // The readers of incoming byte streams, for `cargo
 // fuzz` and tests.
@@ -99,7 +103,7 @@ use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
 use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
-use plinth_core::control::{Admin, FromEngine, ToEngine};
+use plinth_core::control::{Admin, FromEngine, ToEngine, Uploaded};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
@@ -258,6 +262,8 @@ pub struct Node<E: NodeEngine> {
     helper_heard: Mono,
     helper_silence_ms: u64,
     fenced: bool,
+    /// The loop is busy (`Input::Load`).
+    busy: bool,
     /// The engine's own periodic ticks, counted, and when the last ran: a
     /// gap above half the allowed silence is a stall, and helper frames
     /// read before the next tick after it do not count (`helper_frame_counts`).
@@ -362,6 +368,7 @@ impl<E: NodeEngine> Node<E> {
             helper_heard: Mono(0),
             helper_silence_ms: 0,
             fenced: false,
+            busy: false,
             ticks: 0,
             last_tick: None,
             fresh_from_tick: 0,
@@ -525,9 +532,10 @@ impl<E: NodeEngine> Node<E> {
         self.feeds.len()
     }
 
-    /// For simulations: groups this node leads whose batch is open.
-    pub fn debug_open_batches(&self) -> usize {
-        self.groups.values().filter(|g| g.debug_open_batch()).count()
+    /// For simulation checkers: the paths of the uploads not verified in
+    /// this DC yet.
+    pub fn debug_uploads_waiting(&self) -> Vec<String> {
+        self.uploads.waiting()
     }
 
     /// For simulation checkers: every running group's Raft view.
@@ -602,6 +610,7 @@ impl<E: NodeEngine> Node<E> {
             sync_wanted: &mut self.sync_wanted,
             syncfs: &mut self.syncfs_marks,
             fenced: self.fenced,
+            busy: self.busy,
         };
         (env, &mut self.groups)
     }
@@ -636,6 +645,7 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
             Input::Timer { token } => self.timer(token, sink),
+            Input::Load { busy } => self.busy = busy,
             io => self.io(io, sink),
         }
     }
@@ -1403,7 +1413,8 @@ impl<E: NodeEngine> Node<E> {
 
     fn peer_msg(&mut self, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
         match msg {
-            PeerMsg::Hello { .. } => {}
+            // `forwarded` learned the standby's address, all it is for.
+            PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
             // Fenced: no delivery is taken (the source sends it again), and
             // no stream or drain message is acted on.
             PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
@@ -1530,7 +1541,8 @@ impl<E: NodeEngine> Node<E> {
     /// it as if `origin` sent it, so every answer goes to `origin` direct.
     /// Anywhere else it is passed on in memory, nothing written, to the
     /// leader this node knows (its own Raft's, if it is a member, else its
-    /// routing target), at most `FORWARD_HOPS_MAX` times; past
+    /// routing target, past a member whose link is down), at most
+    /// `FORWARD_HOPS_MAX` times; past
     /// that, or with no leader known, `origin` hears `NotHere` for a
     /// delivery frame and sends through a front door again (a drain
     /// question is dropped: the asker asks again).
@@ -1552,12 +1564,17 @@ impl<E: NodeEngine> Node<E> {
         // forwards would move it.
         let usable = |to: &NodeId| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX;
         let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(usable);
+        // Nobody tells a node outside the group that its target died: a link
+        // that is down does.
+        if let Some(down) = self.routing.target(group).filter(|to| raft_leader.is_none() && self.peers.is_down(*to)) {
+            self.routing.rotate_from(group, down);
+        }
         let next = raft_leader.or_else(|| self.routing.target(group).filter(usable));
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
             (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, self.not_here(*stream))),
-            // A drain question is asked again on the asker's next round,
-            // through the next front door.
+            // A drain question or a standby's is asked again on the asker's
+            // next round, through the next front door.
             (None, _) => {}
         }
     }
@@ -1753,7 +1770,10 @@ impl<E: NodeEngine> Node<E> {
         let log = self.log.clone();
         match &admin {
             Admin::CreateGroup { group, voters, learners } => {
-                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), true) {
+                // A learner may start in a running group, which has two or
+                // four voters while one is replaced.
+                let new = voters.contains(&self.cfg.node);
+                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), new) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -1924,7 +1944,9 @@ impl<E: NodeEngine> Node<E> {
     /// the answer dropped, they never wait for a reconnect.
     fn retry_helper_asks(&mut self, sink: &mut Sink<E>) {
         let (groups, home) = (&self.groups, self.cfg.dc);
-        let again = self.uploads.due(sink.now, |g, object| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home)));
+        let wanted = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home));
+        let unwanted = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.unwanted(object, sink.now));
+        let again = self.uploads.due(sink.now, wanted, unwanted);
         for m in again {
             self.send_helper(m, sink);
         }
@@ -2455,7 +2477,6 @@ mod tests {
     type Reply = KvReply;
     use plinth_core::config::Tune;
     use plinth_core::Key;
-    use plinth_core::control::Uploaded;
     use plinth_core::io::FileId;
     use plinth_core::{DcId, LogIndex, MapEpoch, MoveUnit, StreamKey, StreamSeq};
     use plinth_core::peer::Restore;

@@ -29,7 +29,7 @@ use super::{Asked, Leader, Phase, RoundWait};
 use crate::env::{Env, Raw};
 use crate::sink::{ClientRef, Sink};
 use crate::stats::Refusal;
-use crate::{admission, error_reply, NodeEngine};
+use crate::{admission, error_reply, NodeEngine, PeerFrame};
 use plinth_core::config::FollowerApply;
 use plinth_core::engine::CoreError;
 use crate::raft_id::{from_raft, to_raft};
@@ -457,9 +457,16 @@ impl<E: NodeEngine> Leader<E> {
         let prs = raw.raft.prs();
         let replicas = crate::group::replicas_of(prs, self.group, env.cfg.node.dc());
         if mode == FollowerApply::Off && replicas.is_empty() {
-            // Copies apply the switch to Off themselves.
-            self.follow_sent = None;
-            self.shown = 0;
+            // The last copy may have served up to this commit before it
+            // ended.
+            let Some((told, durable, _)) = self.follow_sent.take() else { return };
+            self.shown = raw.raft.raft_log.committed;
+            // Copies apply the switch to Off themselves. One that applied it
+            // before this leader did may have been told the old setting
+            // since, and built its copy again.
+            if told != FollowerApply::Off {
+                self.tell_voters(raw, &PeerMsg::Follow { group: self.group, term: self.term, mode, durable }, env, sink);
+            }
             return;
         }
         self.shown = raw.raft.raft_log.committed;
@@ -477,10 +484,15 @@ impl<E: NodeEngine> Leader<E> {
             sink.peer.push((id, msg.clone()));
         }
         if mode != FollowerApply::Off {
-            let me = to_raft(self.group, env.cfg.node);
-            for id in prs.conf().voters().ids().iter().filter(|id| *id != me) {
-                sink.peer.push((from_raft(self.group, id), msg.clone()));
-            }
+            self.tell_voters(raw, &msg, env, sink);
+        }
+    }
+
+    /// Leader: send `msg` to every other voter.
+    fn tell_voters(&self, raw: &Raw, msg: &PeerFrame<E>, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let me = to_raft(self.group, env.cfg.node);
+        for id in raw.raft.prs().conf().voters().ids().iter().filter(|id| *id != me) {
+            sink.peer.push((from_raft(self.group, id), msg.clone()));
         }
     }
 }

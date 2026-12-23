@@ -514,6 +514,38 @@ fn a_front_door_that_finds_no_leader_is_replaced_by_the_next() {
     assert_eq!(balance(&mut c, 5), before + 1, "the delivery never arrived: {}", c.w.describe());
 }
 
+/// Doors 1 to 3 of the entry held died and door 4 is alive but finds no
+/// leader for the group (nobody told node 3 its members): each round of
+/// doors ends with its refusal. DC 2's entry is read again all the same,
+/// and the live door it names by now reaches the leader.
+#[test]
+fn an_entry_with_dead_doors_is_read_again_though_a_live_one_refuses() {
+    let (a, b) = (key(42), key(43));
+    let dc2 = DcId(2);
+    let (mut c, _, gb) = two_dcs_of(3, &[a, b], vec![(far(2), String::new())], 0);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let balance = |c: &mut Lone, id| match c.ask(1, id, history(b)) {
+        KvReply::Value { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    };
+    let transfer = |c: &mut Lone, id| assert!(matches!(c.ask(0, id, KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: dc2 }, amount: 1 }), KvReply::Done { .. }));
+    // The group is known from a first transfer; then its leader is not.
+    transfer(&mut c, 3);
+    c.run_until(2_000, |_, _| false);
+    let before = balance(&mut c, 4);
+    let mut doors: Vec<(NodeId, String)> = (7..10).map(|n| (far(n), format!("dead:{n}"))).collect();
+    doors.push((far(3), c.w.addrs[2].clone()));
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: dc2, doors });
+    c.run_until(100, |_, _| false);
+    c.w.nodes[0].routing.learned.leader_failed(gb, far(2));
+    c.discovery.insert(dc2, vec![(far(2), c.w.addrs[1].clone())]);
+    transfer(&mut c, 5);
+    c.run_until(20_000, |_, _| false);
+    assert_eq!(c.w.nodes[0].routing.learned.door(dc2), Some(far(2)), "the entry was never read again");
+    assert_eq!(balance(&mut c, 6), before + 1, "the delivery never arrived: {}", c.w.describe());
+}
+
 /// One 1-voter engine per DC, node `i` in DC `i + 1` with its group `i + 1`
 /// serving every vshard of its DC (`keys`' vshards active in each), and
 /// every learned table of node 1 capped at `cap` entries. Nobody knows
@@ -806,6 +838,56 @@ fn a_periodic_delivery_waits_until_its_source_holds_it_on_disk() {
     assert!(c.run_until(5_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
     assert_eq!(balance(&mut c, 1, 5, b), plinth_kvtest::INITIAL_BALANCE + 1);
     assert_eq!(balance(&mut c, 0, 6, a), plinth_kvtest::INITIAL_BALANCE - 1);
+}
+
+/// The source of a delivery records that it arrived, but nobody waits for
+/// that record: alone it starts no raft round until `COMPANY_US` passed,
+/// and a write that comes meanwhile takes it along in its own round.
+#[test]
+fn a_delivery_ack_waits_for_a_write_to_share_its_round() {
+    let mut c = Lone::new(2, |cfg| EngineConfig { voters: Voters::ONE, ..cfg });
+    let (a, b) = (key(1), key(2));
+    assert!(a.vshard() != b.vshard());
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    for (i, g, k) in [(0, G1, a), (1, G2, b)] {
+        assert_eq!(c.step(i, create(g, &[i as u64 + 1], &[])), Ok(()));
+        c.wait_serving(i, g, 5_000);
+        assert_eq!(c.step(i, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+        assert!(matches!(c.ask(i, 1, send(k, 1)), KvReply::Done { .. }));
+    }
+    let applied = |w: &TestWorld<Kv>, i: usize, g: GroupId| w.nodes[i].leader_state(g).map_or(0, |s| s.applied().0);
+    // Transfers 1 from `a` to `b` and runs until `b` has it: when that was,
+    // and what the source had applied.
+    let deliver = |c: &mut Lone, id: u64| {
+        let before = applied(&c.w, 1, G2);
+        assert!(matches!(c.ask(0, id, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+        assert!(c.run_until(1_000, |w, _| applied(w, 1, G2) > before), "{}", c.w.describe());
+        (c.w.now, applied(&c.w, 0, G1))
+    };
+    let company_ms = crate::batch::COMPANY_US / 1_000;
+
+    // Alone: its own round, once the wait is over.
+    let (at, before) = deliver(&mut c, 2);
+    assert!(!drained(&c.w, 0, G1));
+    assert!(c.run_until(1_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
+    let waited = c.w.now.0.saturating_sub(at.0) / 1_000_000;
+    assert!((company_ms..company_ms + 10).contains(&waited), "recorded after {waited} ms");
+    assert_eq!(applied(&c.w, 0, G1), before + 1);
+
+    // With a write: one round for both.
+    let (_, before) = deliver(&mut c, 3);
+    assert!(c.run_until(1_000, |w, _| w.nodes[0].groups.get_mut(&G1).and_then(|g| g.leader_mut()).is_some_and(|l| l.batch_open())), "the ack never reached the open batch");
+    assert!(!drained(&c.w, 0, G1));
+    assert!(matches!(c.ask(0, 4, send(a, 2)), KvReply::Done { .. }));
+    assert!(drained(&c.w, 0, G1), "the write left the ack behind");
+    assert_eq!(applied(&c.w, 0, G1), before + 1);
 }
 
 /// An engine refuses to start a group whose log was written under the

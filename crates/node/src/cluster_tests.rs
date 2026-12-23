@@ -272,6 +272,8 @@ fn a_member_change_must_keep_the_leader_a_voter() {
     assert!(refused(answer(&mut w, change(others.clone(), vec![]))), "removing the leader");
     assert!(refused(answer(&mut w, change(others.clone(), vec![me]))), "demoting the leader");
     assert_eq!(w.leader(), Some(l));
+    // The one that stays acknowledges the new leader's first entry.
+    w.run_until(1_000, |_| false);
     assert_eq!(answer(&mut w, change(vec![me, others[0]], vec![])), Some(Ok(())), "removing a follower");
     assert_eq!(w.leader(), Some(l));
 }
@@ -361,11 +363,49 @@ fn voter_added_back_after_a_trim(group: GroupId) {
 /// and with it every group of the process.
 #[test]
 fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
+    let (mut w, l, _) = snapshot_on_its_way_to_disk(true);
+    // The snapshot lands: two of three members are up, one of them leads.
+    w.land_held_syncs();
+    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
+}
+
+/// The same with periodic sync, and the member was made a learner meanwhile:
+/// its snapshot says so. A voter that lost its tail in a power loss asks it
+/// for a vote with a shorter log. It would campaign to hand its entries on
+/// (`removed_and_ahead`), but not before the snapshot is on disk.
+#[test]
+fn a_learner_hands_nothing_on_before_its_snapshot_is_on_disk() {
+    let (mut w, l, learner) = snapshot_on_its_way_to_disk(false);
+    let id = |i: usize| nid(i as u64 + 1);
+    let voter = 3 - l - learner;
+    let raft = |w: &World| w.nodes[learner].groups.get(&GROUP).and_then(|g| g.debug_raft()).expect("raft runs");
+    let before = raft(&w);
+    let conn = w.connect_test(learner, Listener::Peer);
+    w.send_test(conn, &to_bytes(&PeerMsg::Hello { node: id(voter), addr: String::new() }));
+    let (term, index) = (before.term + 1, before.last_index - 1);
+    let ask_vote = RaftMessage { msg_type: MessageType::MsgRequestPreVote as i32, from: id(voter).0, to: id(learner).0, term, log_term: 1, index, ..RaftMessage::default() };
+    w.send_test(conn, &to_bytes(&PeerMsg::Raft { group: GROUP, msg: ask_vote.encode_to_vec() }));
+    w.run_until(1_000, |_| false);
+    assert_eq!(raft(&w), before, "it answered nothing and did not campaign");
+
+    // The snapshot lands and the leader goes on: the learner follows it.
+    w.land_held_syncs();
+    w.thaw();
+    let committed = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("a member").commit.0;
+    assert!(w.run_until(20_000, |w| (0..3).any(|i| w.serving(i) && raft(w).commit >= committed(w, i))), "the learner stays behind: {}", w.describe());
+}
+
+/// A member cut off until the log was trimmed past all it has gets a
+/// snapshot, which its stalled disk holds up (`World::land_held_syncs`), and
+/// the leader stops. Without `sync_on_commit` it was made a learner while it
+/// was cut off. The world, the leader and that member.
+fn snapshot_on_its_way_to_disk(sync_on_commit: bool) -> (World, usize, usize) {
     let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
-    let (mut w, helpers) = created_cluster_on(World::with_tune(3, tune));
+    let (mut w, helpers) = created_cluster_on(World::with_config(3, |c| EngineConfig { sync_on_commit, tune: tune.clone(), ..c }));
     assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
     let l = w.leader().expect("leader");
-    let behind = (l + 1) % 3;
+    let (behind, third) = ((l + 1) % 3, (l + 2) % 3);
+    let id = |i: usize| nid(i as u64 + 1);
     let status = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("group on every node");
     let key = key(60);
     activate(&mut w, helpers[l], key);
@@ -373,9 +413,13 @@ fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
     let mut write = 0;
     let none = BTreeMap::new();
 
-    // One member is cut off; the log is trimmed past everything it has.
     w.cut = Some(behind);
-    let has = status(&w, behind).commit;
+    let mut has = status(&w, behind).commit;
+    if !sync_on_commit {
+        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(third)], learners: vec![id(behind)] }));
+        assert!(w.run_until(5_000, |w| admin_results(w, helpers[l]).iter().any(|(_, r)| r.is_ok())), "not made a learner: {}", w.describe());
+        has = status(&w, l).commit;
+    }
     let trimmed = w.run_until(60_000, |w| {
         write += 1;
         assert!(matches!(ask(w, client, write, send(key, write)), KvReply::Done { .. }));
@@ -384,16 +428,12 @@ fn an_election_waits_for_a_snapshot_on_its_way_to_disk() {
     });
     assert!(trimmed, "no trim: {}", w.describe());
 
-    // It is back and gets the snapshot; its disk stalls; the leader stops.
     w.hold_syncs = Some((behind, ""));
     w.cut = None;
     assert!(w.run_until(20_000, |w| status(w, behind).first_index.0 > has.0 + 1), "no snapshot: {}", w.describe());
     w.frozen = Some(l);
     w.run_until(5_000, |_| false);
-
-    // The snapshot lands: two of three members are up, one of them leads.
-    w.land_held_syncs();
-    assert!(w.run_until(20_000, |w| other_leader(w, l)), "no new leader: {}", w.describe());
+    (w, l, behind)
 }
 
 /// Periodic sync, one power loss. A follower holds the change that adds a
@@ -662,6 +702,72 @@ pub(crate) fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<Strin
     out
 }
 
+/// Send `admin` to node `at`, the test standing in for the helpers and S3
+/// (`serve_move`) until it is answered. Also gives the last export
+/// uploaded meanwhile (waited for if `admin` is an export step).
+fn move_step(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, at: usize, admin: Admin) -> (Result<(), AdminError>, Option<plinth_core::cmd::ObjectRef>) {
+    w.control(helpers[at], &ToEngine::Admin(admin.clone()));
+    let exports = matches!(admin, Admin::ExportLive { .. });
+    let (mut result, mut object) = (None, None);
+    assert!(w.run_until(5_000, |w| {
+        let f = serve_move(w, helpers, s3);
+        object = f.exports.last().map(|(_, o)| o.clone()).or(object.take());
+        result = f.done.into_iter().find(|(i, a, _)| *i == at && *a == admin).map(|(_, _, r)| r).or(result.take());
+        result.is_some() && (object.is_some() || !exports)
+    }), "{admin:?} not answered");
+    (result.expect("answered"), object)
+}
+
+/// A second group on `leased_cluster`, serving: the node that leads it.
+fn second_group(w: &mut World, helpers: &[u64], g: GroupId) -> usize {
+    for h in helpers {
+        w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
+    }
+    let mut leader = None;
+    assert!(w.run_until(20_000, |w| {
+        serve_move(w, helpers, &mut BTreeMap::new());
+        leader = (0..3).find(|i| serves(w, *i, g));
+        leader.is_some()
+    }), "{}", w.describe());
+    leader.expect("a leader")
+}
+
+/// A move gives up while its import is still fetched (a slow S3): the
+/// import never comes after its `DropImport`. It would leave a copy no
+/// move owns, and the vshard's next move here would be refused.
+#[test]
+fn an_import_still_fetched_ends_when_its_move_aborts() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let (g2, unit) = (GroupId(2), MoveUnit::VShard(key.vshard()));
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
+    assert_eq!(r, Ok(()));
+    let import = Admin::Import { group: g2, unit, object: base.expect("the base") };
+    w.control(helpers[l2], &ToEngine::Admin(import.clone()));
+    // Nobody answers the fetch yet.
+    w.run_until(100, |_| false);
+    let drop = Admin::DropImport { group: g2, unit, epoch: 2 };
+    w.control(helpers[l2], &ToEngine::Admin(drop.clone()));
+    w.run_until(100, |_| false);
+    let mut done = Vec::new();
+    w.run_until(2_000, |w| {
+        done.extend(serve_move(w, &helpers, &mut s3).done);
+        false
+    });
+    let answer = |a: &Admin| done.iter().find(|(_, x, _)| x == a).map(|(_, _, r)| r.clone());
+    assert_eq!(answer(&drop), Some(Ok(())));
+    let import = answer(&import);
+    // The next move of the vshard to group 2.
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l, Admin::Unfreeze { group: GROUP, unit, epoch: 2 }).0, Ok(()));
+    assert!(matches!(ask(&mut w, client, 3, send(key, 2)), KvReply::Done { .. }));
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 3, base: None });
+    assert_eq!(r, Ok(()));
+    let (r, _) = move_step(&mut w, &helpers, &mut s3, l2, Admin::Import { group: g2, unit, object: base.expect("the base") });
+    assert_eq!(r, Ok(()), "the next move's import; the dropped one was answered {import:?}");
+    assert!(matches!(import, Some(Err(_))), "{import:?}");
+}
+
 #[derive(Default)]
 pub(crate) struct MoveFrames {
     pub(crate) done: Vec<(usize, Admin, Result<(), AdminError>)>,
@@ -857,6 +963,11 @@ fn a_live_base_holds_snapshots_until_its_move_ends() {
     // The mover aborts: unfrozen, the hold ends.
     assert_eq!(run(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 2 }), Ok(()));
     assert!(!held(&mut w), "an aborted move holds nothing");
+    // As well when it aborts before the freeze.
+    assert_eq!(run(&mut w, Admin::ExportLive { group: GROUP, unit, epoch: 3, base: None }), Ok(()));
+    assert!(held(&mut w));
+    assert_eq!(run(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 3 }), Ok(()));
+    assert!(!held(&mut w), "it holds nothing either");
 }
 
 /// A key's move was given up while its export was stuck in the disk, and
@@ -909,6 +1020,104 @@ fn a_moves_export_is_not_answered_with_an_earlier_moves_file() {
     let file = &s3[&stored.expect("its file announced").key];
     let units = plinth_state::moves::export_units::<plinth_kvtest::KvUnitOf<Ram>>(unit, file).expect("an export");
     assert_eq!(units.iter().map(|(_, u)| u.version).collect::<Vec<_>>(), [2], "the write between the moves is missing");
+}
+
+/// The export of a move that was given up is not sent to the helper for
+/// ever when its upload never ends; while the move runs, it is.
+#[test]
+fn a_dead_moves_export_is_not_uploaded_for_ever() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let unit = MoveUnit::Key(key);
+    let ask_step = |w: &mut World, admin: Admin| w.control(helpers[l], &ToEngine::Admin(admin));
+    // The freeze and its segment are stored; then the helper answers nothing.
+    let mut s3 = BTreeMap::new();
+    ask_step(&mut w, Admin::Freeze { group: GROUP, unit, epoch: 1 });
+    w.run_until(2_000, |w| {
+        serve_move(w, &helpers, &mut s3);
+        false
+    });
+    let waiting = |w: &World| w.nodes[l].debug_uploads_waiting();
+    assert_eq!(waiting(&w), [""; 0]);
+    ask_step(&mut w, Admin::Export { group: GROUP, unit, epoch: 1 });
+    w.run_until(3 * crate::uploads::RETRY_MIN_MS, |_| false);
+    assert!(waiting(&w).iter().any(|p| p.starts_with("move/")), "its move waits for it: {:?}", waiting(&w));
+    ask_step(&mut w, Admin::Unfreeze { group: GROUP, unit, epoch: 1 });
+    w.run_until(crate::uploads::RETRY_MAX_MS, |_| false);
+    assert!(w.serving(l), "{}", w.describe());
+    assert!(!waiting(&w).iter().any(|p| p.starts_with("move/")), "nobody waits for it: {:?}", waiting(&w));
+}
+
+/// A key's first move was given up on a new leader, which took a write and
+/// froze the key for the next move. The old leader, cut off since the first
+/// freeze and not aware of it, does not export the key for the next move:
+/// its state lacks the write.
+#[test]
+fn a_leader_cut_off_does_not_export_for_a_later_move() {
+    let mut led = 0;
+    // The cut starts at different points of its election timeout.
+    for shift in 0..10u64 {
+        let (mut w, helpers, l, _client, key) = leased_cluster();
+        let unit = MoveUnit::Key(key);
+        let step = |w: &mut World, i: usize, admin: Admin| {
+            w.control(helpers[i], &ToEngine::Admin(admin.clone()));
+            let mut result = None;
+            w.run_until(5_000, |w| {
+                result = serve_move(w, &helpers, &mut BTreeMap::new()).done.into_iter().find(|(n, a, _)| *n == i && *a == admin).map(|(_, _, r)| r);
+                result.is_some()
+            });
+            result.expect("an answer")
+        };
+        let freeze = |epoch| Admin::Freeze { group: GROUP, unit, epoch };
+        assert_eq!(step(&mut w, l, freeze(1)), Ok(()));
+        w.run_until(shift * 10, |_| false);
+        w.cut = Some(l);
+        assert!(w.run_until(20_000, |w| (0..3).any(|i| i != l && w.serving(i))), "{}", w.describe());
+        let new = (0..3).find(|i| *i != l && w.serving(*i)).expect("a new leader");
+        assert_eq!(step(&mut w, new, Admin::Unfreeze { group: GROUP, unit, epoch: 1 }), Ok(()));
+        let c = w.connect_test(new, Listener::Client);
+        assert!(matches!(ask(&mut w, c, 50, send(key, 50)), KvReply::Done { .. }));
+        assert_eq!(step(&mut w, new, freeze(2)), Ok(()));
+        led += u32::from(w.serving(l));
+        let export = step(&mut w, l, Admin::Export { group: GROUP, unit, epoch: 2 });
+        assert!(export.is_err(), "cut off {shift}0 ms after the freeze: exported without the write");
+        assert_eq!(step(&mut w, new, Admin::Export { group: GROUP, unit, epoch: 2 }), Ok(()), "the leader exports it");
+    }
+    assert!(led > 0, "the old leader never led beside the new one");
+}
+
+/// A leader cut off keeps the members it last applied. Asked for exactly
+/// those, it does not answer that they are in effect: another leader may
+/// have changed them since. (After a restart a leader's own log may hold
+/// such a change, not applied yet: sim seed 25005376, `--freeze-ms 3000
+/// --no-read-lease`.)
+#[test]
+fn a_leader_cut_off_does_not_say_its_old_members_are_in_effect() {
+    let mut led = 0;
+    // The cut starts at different points of its election timeout.
+    for shift in 0..10u64 {
+        let (mut w, helpers, l) = serving_cluster();
+        let change = |w: &mut World, i: usize, voters: &[usize]| {
+            let admin = Admin::ChangeMembers { group: GROUP, voters: voters.iter().map(|v| nid(*v as u64 + 1)).collect(), learners: vec![] };
+            w.control(helpers[i], &ToEngine::Admin(admin.clone()));
+            let mut result = None;
+            w.run_until(5_000, |w| {
+                result = admin_results(w, helpers[i]).into_iter().find(|(a, _)| *a == admin).map(|(_, r)| r);
+                result.is_some()
+            });
+            result
+        };
+        assert_eq!(change(&mut w, l, &[0, 1, 2]), Some(Ok(())), "in effect");
+        w.run_until(shift * 10, |_| false);
+        w.cut = Some(l);
+        assert!(w.run_until(20_000, |w| (0..3).any(|i| i != l && w.serving(i))), "{}", w.describe());
+        let new = (0..3).find(|i| *i != l && w.serving(*i)).expect("a new leader");
+        let stays: Vec<usize> = (0..3).filter(|i| *i != l).collect();
+        // As the planner does: asked again until it is done.
+        assert!((0..50).any(|_| w.run_until(2, |_| false) || change(&mut w, new, &stays) == Some(Ok(()))), "the old leader is removed");
+        led += u32::from(w.serving(l));
+        assert_ne!(change(&mut w, l, &[0, 1, 2]), Some(Ok(())), "cut off after {shift}0 ms");
+    }
+    assert!(led > 0, "the old leader never led beside the new one");
 }
 
 /// A read under the lease that arrives while an entry is committed but not
@@ -1337,11 +1546,33 @@ fn a_batch_opened_after_the_group_stepped_is_no_idle_split() {
     assert_eq!((idle, window, split), (1, 1, 0));
 }
 
-/// The default window is 1 ms. A lone write still goes at once
-/// (`an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer`).
+/// The window is 200 us on a quiet loop and 1 ms on a busy one.
 #[test]
-fn the_default_batch_window_is_one_millisecond() {
-    assert_eq!(Tune::default().batch_close_us, 1_000);
+fn the_default_batch_windows() {
+    let t = Tune::default();
+    assert_eq!((t.batch_close_us, t.batch_close_busy_us), (200, 1_000));
+}
+
+/// A batch behind one in flight waits `batch_close_busy_us` only while the
+/// loop is busy (`Input::Load`); before and after, `batch_close_us`.
+#[test]
+fn the_batch_window_follows_the_loops_load() {
+    let tune = Tune { batch_close_us: 1_000, batch_close_busy_us: CLOSE_US, admission_budget_ms: 10_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    for (id, busy) in [(2, None), (4, Some(true)), (6, Some(false))] {
+        if let Some(busy) = busy {
+            w.queue.push_back((l, Input::Load { busy }));
+        }
+        let start = w.now;
+        write_together(&mut w, client, key, &[id, id + 1]);
+        let waits = waits_ms(&mut w, client, start, &[id, id + 1]);
+        assert!(waits[0] < 100, "busy {busy:?}: the first write waited {} ms", waits[0]);
+        assert_eq!(waits[1] >= CLOSE_US / 1_000, busy == Some(true), "busy {busy:?}: the write behind it waited {} ms", waits[1]);
+    }
 }
 
 /// Item 30 bench (10 s snapshots, -17 %): uploads that lagged one interval
@@ -1504,6 +1735,36 @@ fn a_new_leaders_first_snapshot_is_whole_so_the_stored_chain_restores_every_key(
         }), "no reply on node {}: {}", f, w.describe());
         assert_eq!(got.as_ref(), Some(want), "key {:?}", key);
     }
+}
+
+/// Simulator seed 26001463: two leaders in a row wrote a snapshot at the
+/// same index, with other bytes (the second's is whole, and names its own
+/// term). A stored one is never overwritten, so the second's upload failed
+/// for ever, and a group without writes took no other: no trim, and no new
+/// voter. A leadership's snapshots are now at indexes of its own batches.
+#[test]
+fn two_leaders_in_a_row_never_write_a_snapshot_at_one_index() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let f = (l + 1) % 3;
+    let key = key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    let first_of = |w: &mut World, n: usize| -> u64 {
+        let mut announced = Vec::new();
+        assert!(w.run_until(20_000, |w| {
+            announced.extend(verify_warm_only(w, helpers[n]));
+            !announced.is_empty()
+        }), "no snapshot on node {}: {}", n, w.describe());
+        announced[0]
+    };
+    let old = first_of(&mut w, l);
+    // Nobody writes any more: the next leader's state is the same one.
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "no move to {}: {}", f, w.describe());
+    let new = first_of(&mut w, f);
+    assert!(new > old, "node {f} wrote its snapshot at {new}, node {l} at {old}");
 }
 
 /// A subscription taken while Raft already led but before the leader side
@@ -1839,6 +2100,8 @@ fn a_removed_member_ahead_of_a_candidate_campaigns() {
     let l = w.leader().expect("leader");
     let (gone, stays) = ((l + 1) % 3, (l + 2) % 3);
     let id = |i: usize| nid(i as u64 + 1);
+    // The one that stays acknowledges the new leader's first entry.
+    w.run_until(1_000, |_| false);
     w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters: vec![id(l), id(stays)], learners: vec![] }));
     assert!(w.run_until(10_000, |w| w.nodes[gone].group_members(GROUP).len() == 2), "it applied its removal: {}", w.describe());
     // Its promise to the leader, which drops every vote request, runs out.
@@ -1865,6 +2128,51 @@ fn a_removed_member_ahead_of_a_candidate_campaigns() {
     };
     assert_eq!(asked(0), raft::StateRole::Follower);
     assert_eq!(asked(1), raft::StateRole::PreCandidate);
+}
+
+/// A front door outside the group, whose target (the group's first member)
+/// died: a forwarded delivery reaches the leader the other two elected. No
+/// Raft and no answer tells such a door, so every frame went to the dead
+/// node until it was back. `linked`: the door had a link to the dead node,
+/// which closed; else only its connects to it fail.
+#[test]
+fn a_front_door_outside_the_group_forwards_past_a_dead_member() {
+    for linked in [false, true] {
+        let g = GroupId::in_dc(DcId(1), 7).unwrap();
+        let mut w = World::new(4);
+        w.group = g;
+        let (mut w, _) = created_cluster_on(w);
+        let helper = w.connect_test(3, Listener::Control);
+        for (n, addr) in (1..4).zip(w.addrs.clone()) {
+            w.control(helper, &ToEngine::PeerAddr { node: nid(n), addr });
+        }
+        w.control(helper, &ToEngine::Members { dc: DcId(1), group: g, voters: vec![nid(1), nid(2), nid(3)] });
+        let origin = NodeId::in_dc(DcId(7), 70).unwrap();
+        let stream = plinth_core::StreamKey { src_dc: DcId(7), src_group: GroupId::in_dc(DcId(7), 77).unwrap(), dst_dc: DcId(1), dst_group: g };
+        let frame = PeerMsg::Deliveries { stream, acked: plinth_core::StreamSeq(0), epoch: 0, bases: Vec::new(), entries: Vec::new(), skipped: Vec::new(), restores: Vec::new() };
+        let forward = to_bytes(&PeerMsg::Forward { origin, addr: "far:70".into(), hops: 0, frame: Box::new(frame) });
+        let source = w.connect_test(3, Listener::Peer);
+        w.send_test(source, &to_bytes(&PeerMsg::Hello { node: origin, addr: "far:70".into() }));
+        if linked {
+            w.send_test(source, &forward);
+            w.run_until(1_000, |_| false);
+        }
+        // Node 1's process dies for good: connects to it are refused.
+        w.restart(0, config(1));
+        w.frozen = Some(0);
+        w.addrs[0] = "dead".into();
+        assert!(w.run_until(20_000, |w| (1..3).any(|i| w.serving(i))), "no leader: {}", w.describe());
+        // What a leader took of the origin's forwarded frames.
+        let taken = |w: &World| (1..3).map(|i| w.nodes[i].peer_rx.get(&origin).copied().unwrap_or(0)).sum::<u64>();
+        let before = taken(&w);
+        for _ in 0..10 {
+            w.send_test(source, &forward);
+            w.run_until(1_000, |_| false);
+        }
+        let lost = 10 - (taken(&w) - before);
+        // Not linked, the first frame finds out.
+        assert!(lost <= u64::from(!linked), "linked {linked}: {lost} of 10 frames went to the dead node: {}", w.describe());
+    }
 }
 
 /// `serving_cluster` on `DC_GROUP`, a group in the nodes' DC.

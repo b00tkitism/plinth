@@ -14,7 +14,7 @@
 
 use crate::ackgate::{AckGate, GatedAck};
 use crate::admission::{self, Load};
-use crate::batch::{Batcher, Close, Push};
+use crate::batch::{Batcher, Close, Push, COMPANY_US};
 use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
@@ -599,9 +599,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
     follow_sent: Option<(FollowerApply, u64, Mono)>,
-    /// Leader: the commit index after the last step while someone keeps a
-    /// copy, else 0. A follower may serve every entry up to it, also those
-    /// this leader has not applied, for its own disk may be the slowest.
+    /// Leader: the commit index after the last step in which someone kept a
+    /// copy (0: nobody did). A follower may have served every entry up to
+    /// it, also those this leader has not applied, for its own disk may be
+    /// the slowest.
     shown: u64,
     /// Leader: the group's own settings (`Admin::SetFollowers`,
     /// `Admin::SetReplicas`) as last proposed and not applied yet: a
@@ -632,7 +633,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_read: None,
             staging: None,
             map: None,
-            batcher: Batcher::new(tune.batch_close_us, tune.batch_close_bytes, LogTime(0)),
+            batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
             pending: Proposed::new(),
             unapplied_bytes: 0,
             prepares: Reads::new(group, Lane::Prepares),
@@ -1560,11 +1561,6 @@ impl<E: NodeEngine> Leader<E> {
         if !fx.moves.is_empty() {
             for m in &fx.moves {
                 E::cache_drop_unit(env.cache, self.group, move_unit(m));
-                // A move that ended (aborted, or released after the delta)
-                // holds snapshots no longer (item 38).
-                if matches!(m, MoveEvent::Unfrozen(_) | MoveEvent::Released(_)) && self.precopy.as_ref().is_some_and(|p| p.unit == move_unit(m)) {
-                    self.precopy = None;
-                }
             }
             // A unit imported here may hold entries to ask about.
             self.requeue_now = true;
@@ -1636,7 +1632,7 @@ impl<E: NodeEngine> Leader<E> {
             return Err((Refusal::NotReady, CoreError::NotReady));
         }
         let t = &env.cfg.tune;
-        if let Some(refused) = admission::write_refusal(&self.load(env), now, t.admission_budget_ms, t.batch_close_us) {
+        if let Some(refused) = admission::write_refusal(&self.load(env), now, t.admission_budget_ms, env.batch_close_us()) {
             return Err(refused);
         }
         // A slow destination group holds back only sends to itself, once its
@@ -1721,19 +1717,29 @@ impl<E: NodeEngine> Leader<E> {
                 if self.idle_closed_unstepped {
                     self.stats.closed.idle_split += 1;
                 }
-                let token = sink.token(tag::TIMER, self.group);
-                self.batcher.set_timer(token.seq);
-                let at = self.batcher.close_at(sink.now);
-                sink.out.push(Output::SetTimer { token, at });
+                self.close_batch_at(sink.now.plus_us(env.batch_close_us()), sink);
             }
-            Push::Added => {}
+            Push::Added | Push::Kept => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
         }
     }
 
-    /// True if commands wait in the open batch (simulations).
-    pub fn batch_open(&self) -> bool {
-        !self.batcher.is_empty()
+    /// Add a command nobody waits for to the open batch. Alone it starts
+    /// no raft round: it leaves with the next command somebody waits for,
+    /// or after `COMPANY_US`.
+    fn propose_idle(&mut self, cmd: E::Cmd, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match self.batcher.push_idle(cmd) {
+            Push::Kept => self.close_batch_at(sink.now.plus_us(COMPANY_US), sink),
+            Push::Added | Push::Opened => {}
+            Push::Full => self.close_batch(Close::Full, raw, env, sink),
+        }
+    }
+
+    /// Arm the open batch's close timer; one armed before is stale.
+    fn close_batch_at(&mut self, at: Mono, sink: &mut Sink<E>) {
+        let token = sink.token(tag::TIMER, self.group);
+        self.batcher.set_timer(token.seq);
+        sink.out.push(Output::SetTimer { token, at });
     }
 
     /// True if `seq` is the open batch's close timer.
@@ -2141,8 +2147,14 @@ impl<E: NodeEngine> Leader<E> {
                     }
                 }
                 let current = self.source_epoch(raw, env, sink);
+                // Bounced entries wait to be sent again.
+                let awaited = !bounced.is_empty() || !moved.is_empty();
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
-                    self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                    if awaited {
+                        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                    } else {
+                        self.propose_idle(cmd, raw, env, sink);
+                    }
                 }
                 self.pump(env, sink);
             }
@@ -2158,7 +2170,7 @@ impl<E: NodeEngine> Leader<E> {
                 // next one if a door passed this one on to nobody who leads.
                 env.routing.learned.leader_failed(stream.dst_group, from);
                 if let Some(door) = sent_to {
-                    env.routing.learned.door_failed(stream.dst_dc, door);
+                    env.routing.learned.door_refused(stream.dst_dc, door);
                 }
             }
             PeerMsg::Paused { stream, ms } => {
@@ -2204,6 +2216,7 @@ impl<E: NodeEngine> Leader<E> {
             | PeerMsg::Raft { .. }
             | PeerMsg::Durable { .. }
             | PeerMsg::Locate { .. }
+            | PeerMsg::Standby { .. }
             | PeerMsg::Forward { .. }
             | PeerMsg::ReadAsk { .. }
             | PeerMsg::ReadAnswer { .. }
@@ -2957,6 +2970,12 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Commands wait in the open batch (tests).
+    #[cfg(test)]
+    pub(crate) fn batch_open(&self) -> bool {
+        !self.batcher.is_empty()
+    }
+
     /// Until when the read lease holds (tests).
     #[cfg(test)]
     pub(crate) fn lease_until(&self) -> Mono {
@@ -3013,6 +3032,13 @@ impl<E: NodeEngine> Leader<E> {
             // once it is stored, rather than a whole one now.
             let wait = SNAPSHOT_VERIFY_WAIT_MS.saturating_mul(1_000_000);
             if !verified && self.own_snapshot_at.is_some_and(|at| sink.now.since(at) < wait) {
+                return;
+            }
+            // An earlier leader may have written one at an index before our
+            // first batch, and a stored one is never overwritten: ours
+            // waits for a batch of our own (`fill_past`).
+            if self.state.applied().0 <= self.ready_at {
+                self.snapshot_soon(self.ready_at + 1);
                 return;
             }
             self.snapshot_whole = !verified;
@@ -3453,6 +3479,12 @@ impl<E: NodeEngine> Leader<E> {
         self.trim.verified(object, dc);
     }
 
+    /// True while a move may still read an export of `unit` made here: the
+    /// unit is frozen for it, or its live base is open.
+    pub fn export_wanted(&self, unit: MoveUnit, now: Mono) -> bool {
+        self.state.frozen(unit) || (self.snapshot_held(now) && self.precopy.as_ref().is_some_and(|p| p.unit == unit))
+    }
+
     /// True if the trims wait for `object`'s copy in a DC other than
     /// `home` (see `TrimTracker::awaits_elsewhere`).
     pub fn awaits_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
@@ -3532,9 +3564,9 @@ impl<E: NodeEngine> Leader<E> {
         self.staging = Some(Staging { unit, object, then, step: StageStep::Fetching(request), also: Vec::new() });
     }
 
-    /// End a staging that is replaced before it finished: close its
-    /// file and answer its admin steps "retry later". Before, they were
-    /// never answered and the file stayed open.
+    /// End a staging that is replaced, or whose move aborts, before it
+    /// finished: close its file and answer its admin steps "retry later".
+    /// Before, they were never answered and the file stayed open.
     fn drop_staging(&mut self, sink: &mut Sink<E>) {
         let Some(st) = self.staging.take() else { return };
         if let StageStep::Feeding(mut feed) = st.step {
@@ -3628,8 +3660,22 @@ impl<E: NodeEngine> Leader<E> {
             Admin::Freeze { unit, epoch, .. } => mv(MoveCmd::Freeze { unit: *unit, epoch: *epoch }),
             Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
             Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),
-            Admin::Unfreeze { unit, epoch, .. } => mv(MoveCmd::Unfreeze { unit: *unit, epoch: *epoch }),
-            Admin::DropImport { unit, epoch, .. } => mv(MoveCmd::DropImport { unit: *unit, epoch: *epoch }),
+            Admin::Unfreeze { unit, epoch, .. } => {
+                // The move was given up, before or after its freeze: no
+                // delta comes, and its base holds snapshots no longer.
+                if self.precopy.as_ref().is_some_and(|p| p.unit == *unit) {
+                    self.precopy = None;
+                }
+                mv(MoveCmd::Unfreeze { unit: *unit, epoch: *epoch })
+            }
+            Admin::DropImport { unit, epoch, .. } => {
+                // Its import may still be staged: proposed after this drop,
+                // the copy would stay, owned by no move.
+                if self.staging.as_ref().is_some_and(|st| st.unit == *unit && matches!(st.then, AfterStage::Propose(_))) {
+                    self.drop_staging(sink);
+                }
+                mv(MoveCmd::DropImport { unit: *unit, epoch: *epoch })
+            }
             // The helper merged runs we listed in `IndexRuns`; apply checks
             // they are still the key's runs.
             Admin::IndexMerge { merged, keys, .. } => Some(E::Cmd::from(IndexMerge { merged: merged.clone(), keys: keys.clone() })),
@@ -3728,7 +3774,8 @@ impl<E: NodeEngine> Leader<E> {
                 Some(index) => self.state.export_delta_begin(unit, index),
                 None => Err("this leader holds no open base of that unit (exported by another leadership, or past its hold); abort the move".into()),
             },
-            _ => self.state.export_begin(unit),
+            Admin::Export { epoch, .. } => self.state.export_begin(unit, *epoch),
+            _ => Err("not an export".into()),
         }
     }
 
@@ -3990,6 +4037,25 @@ fn through_door<E: NodeEngine>(via_door: bool, frame: PeerMsg<<E as Engine>::Ite
         PeerMsg::Forward { origin: env.cfg.node, addr: env.cfg.peer_addr.clone(), hops: 0, frame: Box::new(frame) }
     } else {
         frame
+    }
+}
+
+/// A standby of `group` of another DC `dc` hears no leader: the leader's
+/// node may not have its address (only a `Hello` or a forwarded frame
+/// brings it). It names itself through a front door, the next one at each
+/// of its `tries`; after a round of them, or with none known, the DC's entry
+/// is read again.
+pub(crate) fn ask_for_leader<E: NodeEngine>(group: GroupId, dc: DcId, tries: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    let doors = env.routing.learned.doors(dc);
+    let (at, door) = match doors.len() {
+        0 => (0, None),
+        n => (tries % n, Some(doors[tries % n].0)),
+    };
+    if at == 0 {
+        discover(dc, door.is_some(), env, sink);
+    }
+    if let Some(door) = door {
+        sink.peer.push((door, through_door(true, PeerMsg::Standby { group }, env)));
     }
 }
 

@@ -96,6 +96,7 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::Paused { .. }
         | PeerMsg::DrainQuery { .. }
         | PeerMsg::Drained { .. }
+        | PeerMsg::Standby { .. }
         | PeerMsg::Durable { .. }
         | PeerMsg::ReadAsk { .. }
         | PeerMsg::ReadAnswer { .. }
@@ -636,6 +637,12 @@ impl Peers {
     #[cfg(test)]
     pub fn addr_of(&self, node: NodeId) -> Option<&str> {
         self.links.get(&node).and_then(|l| l.addr.as_deref())
+    }
+
+    /// True if the link to `node` closed, or a connect to it failed, since
+    /// it was last up: what is sent there now is likely lost.
+    pub fn is_down(&self, node: NodeId) -> bool {
+        self.links.get(&node).is_some_and(|l| l.backoff_ms > BACKOFF_MIN_MS)
     }
 
     /// True if an address of `node` is known.

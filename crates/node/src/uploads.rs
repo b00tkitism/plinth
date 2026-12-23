@@ -17,6 +17,12 @@
 //!   handed out is verified, and its side part too (S3 never
 //!   holds a snapshot without its part). A held snapshot keeps its place in
 //!   the order (snapshots are deltas; S3 needs all of them).
+//! - **Superseded snapshots**: one below the snapshot its group's log is
+//!   trimmed past is of no use to the stores' chain, and its files go
+//!   (the helper's `prune_snapshots`): it is dropped at its next retry.
+//! - **Unwanted exports**: one whose move ended, or whose leadership did,
+//!   is dropped at its next retry too: nobody waits for it, and its file
+//!   may hold a later export of the unit.
 //! - **Export rule**: an export's `Upload` is held until every warm
 //!   segment of the group this node handed out before it is verified, so a
 //!   mover that finds the export in S3 finds the segments it refers to
@@ -213,15 +219,21 @@ impl Uploads {
                 }
             }
         }
+        self.release(group, now, &mut out);
+        out
+    }
+
+    /// Send the held snapshots of `group` that wait for nothing any more,
+    /// in index order.
+    fn release(&mut self, group: GroupId, now: Mono, out: &mut Vec<FromEngine>) {
         while let Some((g, index)) = self.first_held(group) {
-            if g != group || self.snapshot_waits(group, index) {
+            if self.snapshot_waits(group, index) {
                 break;
             }
             let Some(msg) = self.held.remove(&(g, index)) else { break };
             self.track_upload(group, Obj::Snapshot(index), msg.clone(), now);
             out.push(msg);
         }
-        out
     }
 
     /// Route the reply of fetch `request` to `group` (it asked for an object
@@ -260,8 +272,9 @@ impl Uploads {
     /// `RETRY_BATCH`, to send again; each waits longer before the next
     /// time. An upload verified here that `wanted_elsewhere` no longer
     /// wants (its group's leader trims without it, or left) is dropped
-    /// instead.
-    pub fn due(&mut self, now: Mono, wanted_elsewhere: impl Fn(GroupId, &Uploaded) -> bool) -> Vec<FromEngine> {
+    /// instead, and so is an `unwanted` one (a superseded snapshot with its
+    /// side part, a dead export).
+    pub fn due(&mut self, now: Mono, wanted_elsewhere: impl Fn(GroupId, &Uploaded) -> bool, unwanted: impl Fn(GroupId, &Uploaded) -> bool) -> Vec<FromEngine> {
         let mut out = Vec::new();
         while out.len() < RETRY_BATCH {
             let Some((&at, &what)) = self.due.first_key_value() else { break };
@@ -269,10 +282,16 @@ impl Uploads {
                 break;
             }
             if let Tracked::Upload(group, obj) = what {
-                let settled = self.sent.get(&(group, obj)).is_some_and(|s| s.home && !matches!(&s.msg, FromEngine::Upload { object, .. } if wanted_elsewhere(group, object)));
-                if settled {
+                let asks = |s: &Sent, wants: &dyn Fn(GroupId, &Uploaded) -> bool| matches!(&s.msg, FromEngine::Upload { object, .. } if wants(group, object));
+                let (dead, settled) = self.sent.get(&(group, obj)).map_or((false, false), |s| (asks(s, &unwanted), s.home && !asks(s, &wanted_elsewhere)));
+                if dead || settled {
                     self.untrack(what);
                     self.sent.remove(&(group, obj));
+                    if let (true, Obj::Side(index)) = (dead, obj) {
+                        // Its snapshot waited for it, and later ones behind.
+                        self.held.remove(&(group, index));
+                        self.release(group, now, &mut out);
+                    }
                     continue;
                 }
             }
@@ -360,6 +379,16 @@ impl Uploads {
         }
     }
 
+    /// The paths of the uploads not verified in this DC, held ones too
+    /// (simulation checkers).
+    pub fn waiting(&self) -> Vec<String> {
+        let sent = self.sent.values().filter(|s| !s.home).map(|s| &s.msg);
+        sent.chain(self.held.values())
+            .chain(self.held_exports.values())
+            .filter_map(|m| if let FromEngine::Upload { path, .. } = m { Some(path.clone()) } else { None })
+            .collect()
+    }
+
     /// Uploads and fetches tracked.
     pub fn len(&self) -> usize {
         self.sent.len() + self.held.len() + self.held_exports.len() + self.fetches.len()
@@ -373,6 +402,10 @@ mod tests {
     const G: GroupId = GroupId(3);
     const DC: DcId = DcId(1);
     const T0: Mono = Mono(0);
+
+    fn never(_: GroupId, _: &Uploaded) -> bool {
+        false
+    }
 
     fn up(object: Uploaded) -> FromEngine {
         FromEngine::Upload { group: G, object, path: "p".into(), len: 1, crc: 2 }
@@ -468,6 +501,26 @@ mod tests {
     }
 
     #[test]
+    fn waiting_names_every_upload_not_verified_here() {
+        let mut u = Uploads::new(DC);
+        let named = |object, path: &str| FromEngine::Upload { group: G, object, path: path.into(), len: 1, crc: 2 };
+        let unit = MoveUnit::VShard(plinth_core::VShardId(3));
+        for (object, path) in [(warm(1), "w1"), (warm(9), "w9"), (snap(5), "s5"), (Uploaded::Export { unit }, "e")] {
+            u.outgoing(named(object, path), T0);
+        }
+        assert_eq!(u.waiting(), ["w1", "w9", "s5", "e"], "the snapshot and the export are held");
+        u.verified(G, &warm(1), DcId(2), true, T0);
+        assert_eq!(u.waiting().len(), 4, "another DC's copy is not ours");
+        // Verified here, though a copy elsewhere is still wanted.
+        u.verified(G, &warm(1), DC, true, T0);
+        u.verified(G, &warm(9), DC, true, T0);
+        assert_eq!(u.waiting(), ["s5", "e"], "both sent now");
+        u.verified(G, &snap(5), DC, false, T0);
+        u.verified(G, &Uploaded::Export { unit }, DC, false, T0);
+        assert!(u.waiting().is_empty());
+    }
+
+    #[test]
     fn reconnect_resends_unverified_uploads_and_pending_fetches() {
         let mut u = Uploads::new(DC);
         u.outgoing(up(warm(2)), T0);
@@ -512,16 +565,15 @@ mod tests {
         // nothing comes back, and no reconnect either.
         let mut u = Uploads::new(DC);
         u.outgoing(up(warm(1)), T0);
-        let never = |_: GroupId, _: &Uploaded| false;
-        assert!(u.due(at_ms(RETRY_MIN_MS - 1), never).is_empty(), "not before its wait");
-        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never), vec![up(warm(1))]);
-        assert!(u.due(at_ms(RETRY_MIN_MS), never).is_empty(), "once per timer, no spin");
+        assert!(u.due(at_ms(RETRY_MIN_MS - 1), never, never).is_empty(), "not before its wait");
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, never), vec![up(warm(1))]);
+        assert!(u.due(at_ms(RETRY_MIN_MS), never, never).is_empty(), "once per timer, no spin");
         // The next wait doubles, up to the cap.
         let mut at = RETRY_MIN_MS;
         let mut waits = Vec::new();
         for _ in 0..6 {
             let mut t = at + 1;
-            while u.due(at_ms(t), never).is_empty() {
+            while u.due(at_ms(t), never, never).is_empty() {
                 t += 1_000;
             }
             waits.push(t - at - 1);
@@ -530,7 +582,7 @@ mod tests {
         assert_eq!(waits, vec![20_000, 40_000, 80_000, 120_000, 120_000, 120_000]);
         // Verified: settled, never sent again.
         u.verified(G, &warm(1), DC, false, at_ms(at));
-        assert!(u.due(at_ms(at + 10 * RETRY_MAX_MS), never).is_empty());
+        assert!(u.due(at_ms(at + 10 * RETRY_MAX_MS), never, never).is_empty());
         assert_eq!((u.len(), u.due.len()), (0, 0));
     }
 
@@ -542,7 +594,7 @@ mod tests {
         // Verified here: the snapshot rule lets the snapshot go.
         assert_eq!(u.verified(G, &warm(1), DC, true, T0), vec![up(snap(5))]);
         let wanted = |_: GroupId, _: &Uploaded| true;
-        assert_eq!(u.due(at_ms(RETRY_MIN_MS), wanted), vec![up(warm(1)), up(snap(5))]);
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), wanted, never), vec![up(warm(1)), up(snap(5))]);
         // The backup DC verified the segment: settled.
         u.verified(G, &warm(1), DcId(2), true, at_ms(RETRY_MIN_MS));
         assert_eq!(u.len(), 1);
@@ -558,7 +610,39 @@ mod tests {
         u.outgoing(up(warm(1)), T0);
         u.verified(G, &warm(1), DC, true, T0);
         // The leader trimmed past it, or left: nothing to send.
-        assert!(u.due(at_ms(RETRY_MIN_MS), |_, _| false).is_empty());
+        assert!(u.due(at_ms(RETRY_MIN_MS), |_, _| false, never).is_empty());
+        assert_eq!((u.len(), u.due.len()), (0, 0));
+    }
+
+    /// A side part whose file is gone can never be stored: once the log is
+    /// trimmed past its snapshot, both are dropped, and the snapshots held
+    /// behind them go out.
+    #[test]
+    fn a_superseded_snapshot_is_dropped_and_what_it_held_goes_out() {
+        let mut u = Uploads::new(DC);
+        let side = |i: u64| Uploaded::Side { index: LogIndex(i), time: plinth_core::LogTime(0) };
+        assert!(u.outgoing(up(side(5)), T0).is_some());
+        assert!(u.outgoing(up(snap(5)), T0).is_none(), "waits for its side part");
+        assert!(u.outgoing(up(side(9)), T0).is_some());
+        assert!(u.outgoing(up(snap(9)), T0).is_none());
+        u.verified(G, &side(9), DC, false, T0);
+        let below_7 = |_: GroupId, o: &Uploaded| matches!(o, Uploaded::Snapshot { index } | Uploaded::Side { index, .. } if index.0 < 7);
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, never), vec![up(side(5))], "still of use: asked again");
+        assert_eq!(u.due(at_ms(10 * RETRY_MIN_MS), never, below_7), vec![up(snap(9))]);
+        assert_eq!(u.waiting(), ["p"], "only snapshot 9");
+        // A sent snapshot is dropped the same way.
+        assert!(u.due(at_ms(10 * RETRY_MAX_MS), never, |_, _| true).is_empty());
+        assert_eq!((u.len(), u.due.len()), (0, 0));
+    }
+
+    /// Nobody waits for the export of a move that ended: not asked again.
+    #[test]
+    fn an_unwanted_export_is_dropped() {
+        let mut u = Uploads::new(DC);
+        let export = Uploaded::Export { unit: MoveUnit::VShard(plinth_core::VShardId(3)) };
+        u.outgoing(up(export.clone()), T0);
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, never), vec![up(export)], "its move runs");
+        assert!(u.due(at_ms(10 * RETRY_MIN_MS), never, |_, o| matches!(o, Uploaded::Export { .. })).is_empty());
         assert_eq!((u.len(), u.due.len()), (0, 0));
     }
 
@@ -567,9 +651,9 @@ mod tests {
         let mut u = Uploads::new(DC);
         let f = FromEngine::NextSegment { request: 3, group: G, after: LogIndex(1), below: None };
         u.outgoing(f.clone(), T0);
-        assert_eq!(u.due(at_ms(RETRY_MIN_MS), |_, _| false), vec![f]);
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), |_, _| false, never), vec![f]);
         assert_eq!(u.fetched(3), Some(G));
-        assert!(u.due(at_ms(10 * RETRY_MAX_MS), |_, _| false).is_empty());
+        assert!(u.due(at_ms(10 * RETRY_MAX_MS), |_, _| false, never).is_empty());
         assert_eq!(u.due.len(), 0);
     }
 
@@ -581,22 +665,22 @@ mod tests {
             u.outgoing(up(warm(i)), T0);
         }
         let at = at_ms(RETRY_MIN_MS);
-        assert_eq!(u.due(at, |_, _| false).len(), RETRY_BATCH);
-        assert_eq!(u.due(at, |_, _| false).len(), 10, "the rest at the next tick");
-        assert!(u.due(at, |_, _| false).is_empty());
+        assert_eq!(u.due(at, |_, _| false, never).len(), RETRY_BATCH);
+        assert_eq!(u.due(at, |_, _| false, never).len(), 10, "the rest at the next tick");
+        assert!(u.due(at, |_, _| false, never).is_empty());
     }
 
     #[test]
     fn a_reconnect_starts_the_timers_again_from_the_shortest_wait() {
         let mut u = Uploads::new(DC);
         u.outgoing(up(warm(1)), T0);
-        u.due(at_ms(RETRY_MIN_MS), |_, _| false);
+        u.due(at_ms(RETRY_MIN_MS), |_, _| false, never);
         // Next retry would be 20 s later; a reconnect resends and waits
         // the shortest wait again.
         let again = at_ms(RETRY_MIN_MS + 1_000);
         assert_eq!(u.resend(again), vec![up(warm(1))]);
-        assert!(u.due(again.plus_ms(RETRY_MIN_MS - 1), |_, _| false).is_empty());
-        assert_eq!(u.due(again.plus_ms(RETRY_MIN_MS), |_, _| false), vec![up(warm(1))]);
+        assert!(u.due(again.plus_ms(RETRY_MIN_MS - 1), |_, _| false, never).is_empty());
+        assert_eq!(u.due(again.plus_ms(RETRY_MIN_MS), |_, _| false, never), vec![up(warm(1))]);
         assert_eq!(u.due.len(), 1);
     }
 
@@ -612,7 +696,7 @@ mod tests {
         assert_eq!(u.due.len(), 2);
         // A timer whose entry is gone is cleared, not spun on.
         u.due.insert((T0, 0), Tracked::Fetch(99));
-        assert!(u.due(T0, |_, _| false).is_empty());
+        assert!(u.due(T0, |_, _| false, never).is_empty());
         assert_eq!(u.due.len(), 2);
     }
 }

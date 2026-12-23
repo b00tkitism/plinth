@@ -38,6 +38,8 @@ pub(crate) const BEGIN: u8 = 7;
 pub(crate) const APPLIED: u8 = 8;
 /// The machine boot the log was last opened in.
 pub(crate) const BOOT: u8 = 9;
+/// A committed trim not done yet, and the marker that comes with it.
+pub(crate) const OWED: u8 = 10;
 
 /// One decoded record.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +64,9 @@ pub(crate) enum Record {
     Applied(u64),
     /// See [`BOOT`].
     Boot(u64),
+    /// See [`OWED`]: entries below `below` are to go; none if the log
+    /// already starts there.
+    Owed { below: u64, marker: SnapshotMarker },
 }
 
 // ----- writing -----------------------------------------------------------
@@ -177,6 +182,13 @@ pub(crate) fn write(out: &mut Vec<u8>, record: &Record) {
             put_u64(out, *boot);
             close(out, start);
         }
+        Record::Owed { below, marker } => {
+            let start = open(out, OWED);
+            put_u64(out, *below);
+            put_u64(out, marker.index.0);
+            put_u64(out, marker.term);
+            close(out, start);
+        }
     }
 }
 
@@ -265,6 +277,7 @@ fn decode_fields(kind: u8, r: &mut Reader<'_>) -> Result<Record, plinth_wire::De
         BEGIN => Ok(Record::Begin { index: r.u64()?, term: r.u64()? }),
         APPLIED => Ok(Record::Applied(r.u64()?)),
         BOOT => Ok(Record::Boot(r.u64()?)),
+        OWED => Ok(Record::Owed { below: r.u64()?, marker: SnapshotMarker { index: LogIndex(r.u64()?), term: r.u64()? } }),
         tag => Err(DecodeError::BadTag { what: "record type", tag }),
     }
 }
@@ -333,6 +346,7 @@ mod tests {
             Record::Compact { index: 4, term: 1 },
             Record::Conf { index: 8, conf: conf() },
             Record::Marker(SnapshotMarker { index: LogIndex(9), term: 2 }),
+            Record::Owed { below: 8, marker: SnapshotMarker { index: LogIndex(9), term: 2 } },
             Record::Begin { index: 1, term: 0 },
             Record::Applied(6),
         ]

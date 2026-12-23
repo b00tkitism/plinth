@@ -160,9 +160,9 @@ pub trait SimMachine: Machine {
     fn debug_feed_asks(&self) -> usize {
         0
     }
-    /// Groups this machine leads whose batch is open.
-    fn debug_open_batches(&self) -> usize {
-        0
+    /// Paths of the uploads not verified in this machine's DC yet.
+    fn debug_uploads_waiting(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Spare follower copies given up and built again (`Group::copy_give_ups`).
     fn debug_copy_give_ups(&self) -> (u64, u64) {
@@ -558,7 +558,8 @@ pub(crate) struct NodeSlot<M> {
     pub paused_until: u64,
     /// Its syncs take up to this much longer (`Extra::slow_sync_ms`), ns.
     pub slow_sync_ns: u64,
-    /// Wall clock skew in ms (bounded, never moves backwards).
+    /// Wall clock skew in ms: bounded, and it moves (backwards too) only by
+    /// `Extra::wall_step_ms`.
     pub wall_skew_ms: u64,
     /// Extra network delay while slow.
     pub slow_ns: u64,
@@ -744,8 +745,6 @@ pub struct World<M, E: SimEngine> {
     pub(crate) probing: bool,
     /// They ran: the final reads come next.
     pub(crate) probed: bool,
-    /// Crashes of a node that led a group with an open batch.
-    pub(crate) open_batch_crashes: u64,
     last_active: Vec<(NodeId, DcId, GroupId, VShardId)>,
     /// Leader completeness: the highest committed entry seen per group.
     committed: BTreeMap<GroupId, Committed>,
@@ -872,7 +871,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             closed: false,
             probing: false,
             probed: false,
-            open_batch_crashes: 0,
             last_active: Vec::new(),
             committed: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
@@ -1395,7 +1393,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.record_active();
         }
         if let Some(m) = self.nodes[i].machine.take() {
-            self.open_batch_crashes += u64::from(m.debug_open_batches() > 0);
             self.learned_gone.add(m.debug_learned_counts());
             let (g, r) = m.debug_copy_give_ups();
             self.give_ups_gone = (self.give_ups_gone.0 + g, self.give_ups_gone.1 + r);
@@ -2001,6 +1998,9 @@ fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memo
 mod extra;
 mod feed;
 mod relay;
+
+#[cfg(test)]
+mod completeness_tests;
 
 #[cfg(test)]
 mod lost_window_tests;

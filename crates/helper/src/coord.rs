@@ -31,7 +31,11 @@ pub trait Coord: Send + Sync + 'static {
     /// Set a key.
     fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send;
     /// Set `key` to `new` only if it is `expected` now (`None` = absent).
-    fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> impl Future<Output = Result<bool, CoordError>> + Send;
+    fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        self.cas_unless(key, expected, new, None)
+    }
+    /// `cas`, refused too while the key `unless` exists.
+    fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: Option<&str>) -> impl Future<Output = Result<bool, CoordError>> + Send;
     /// Create every key of `entries` in one transaction, only if none of
     /// them exists now; false (nothing written) otherwise. The caller keeps
     /// a call within etcd's ops-per-transaction limit.
@@ -59,8 +63,8 @@ impl<T: Coord> Coord for std::sync::Arc<T> {
     fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send {
         (**self).put(key, value)
     }
-    fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> impl Future<Output = Result<bool, CoordError>> + Send {
-        (**self).cas(key, expected, new)
+    fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: Option<&str>) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).cas_unless(key, expected, new, unless)
     }
     fn create_all(&self, entries: &[(String, String)]) -> impl Future<Output = Result<bool, CoordError>> + Send {
         (**self).create_all(entries)
@@ -117,14 +121,16 @@ impl Coord for EtcdCoord {
         Ok(())
     }
 
-    async fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> Result<bool, CoordError> {
+    async fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: Option<&str>) -> Result<bool, CoordError> {
         use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-        let compare = match expected {
-            // A key that never existed (or was deleted) has create revision 0.
-            None => Compare::create_revision(key, CompareOp::Equal, 0),
+        // A key that never existed (or was deleted) has create revision 0.
+        let absent = |key: &str| Compare::create_revision(key, CompareOp::Equal, 0);
+        let mut compare = vec![match expected {
+            None => absent(key),
             Some(v) => Compare::value(key, CompareOp::Equal, v),
-        };
-        let txn = Txn::new().when(vec![compare]).and_then(vec![TxnOp::put(key, new, None)]);
+        }];
+        compare.extend(unless.map(absent));
+        let txn = Txn::new().when(compare).and_then(vec![TxnOp::put(key, new, None)]);
         let mut kv = self.client.kv_client();
         Ok(kv.txn(txn).await?.succeeded())
     }
@@ -300,10 +306,10 @@ impl Coord for MemCoord {
         Ok(())
     }
 
-    async fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> Result<bool, CoordError> {
+    async fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: Option<&str>) -> Result<bool, CoordError> {
         let mut g = self.check()?;
         Self::injected(&mut g)?;
-        if g.kv.get(key).map(Vec::as_slice) != expected.map(str::as_bytes) {
+        if g.kv.get(key).map(Vec::as_slice) != expected.map(str::as_bytes) || unless.is_some_and(|u| g.kv.contains_key(u)) {
             return Ok(false);
         }
         g.set(key, new.as_bytes().to_vec());
@@ -369,6 +375,18 @@ mod tests {
         assert!(c.cas("k", Some("b"), "c").await.unwrap());
         c.delete("k").await.unwrap();
         assert_eq!(c.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mem_cas_unless_semantics() {
+        let c = MemCoord::new();
+        c.put("k", "a").await.unwrap();
+        c.put("u", "here").await.unwrap();
+        assert!(!c.cas_unless("k", Some("a"), "b", Some("u")).await.unwrap(), "`u` exists");
+        c.delete("u").await.unwrap();
+        assert!(!c.cas_unless("k", Some("x"), "b", Some("u")).await.unwrap(), "another value");
+        assert!(c.cas_unless("k", Some("a"), "b", Some("u")).await.unwrap());
+        assert_eq!(c.get("k").await.unwrap().as_deref(), Some("b"));
     }
 
     #[tokio::test]

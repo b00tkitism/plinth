@@ -1975,6 +1975,7 @@ dependencies = [
  "plinth-state",
  "plinth-wire",
  "serde",
+ "socket2 0.6.5",
  "tokio",
  "toml",
 ]

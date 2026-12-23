@@ -9,9 +9,14 @@
 //! A 1-voter group restored on another engine (its etcd record names the
 //! new group) is dropped here before anything else is sent: the engine
 //! serves nothing before its first map, so its old member never serves
-//! again. Its uploads are not passed on.
+//! again. Its uploads are not passed on. The watched view may be from
+//! before the restore (etcd was out of reach), so the engine of a 1-voter
+//! group gets its first map only after a new read of the group records
+//! (`Fence::restored_now`).
 
+use crate::coord::Coord;
 use crate::core::CoreEvent;
+use plinth_directory::keys::{parse_group_value, EtcdKeys};
 use plinth_directory::ClusterView;
 use plinth_core::control::{Admin, FromEngine, ToEngine};
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -65,6 +70,12 @@ pub struct Sent {
 }
 
 impl Sent {
+    /// The drops of the groups `restored`, with the group each was restored
+    /// as, that the engine was not told yet.
+    fn drops(&mut self, restored: impl IntoIterator<Item = (GroupId, GroupId)>) -> Vec<ToEngine> {
+        restored.into_iter().filter(|(g, _)| self.dropped.insert(*g)).map(|(group, to)| ToEngine::Admin(Admin::DropGroup { group, to })).collect()
+    }
+
     /// Messages that bring the engine from what it was told to `views`.
     /// Node ids and group ids hold their DC (`NodeId::in_dc`,
     /// `GroupId::in_dc`), so no two DCs share one: a peer or group outside
@@ -75,10 +86,7 @@ impl Sent {
     pub fn diff(&mut self, views: &Views) -> Vec<ToEngine> {
         // Drops go first: before the map that would let a dropped group
         // serve.
-        let mut out: Vec<ToEngine> = restored(views)
-            .filter(|(g, _)| self.dropped.insert(*g))
-            .map(|(group, to)| ToEngine::Admin(Admin::DropGroup { group, to }))
-            .collect();
+        let mut out = self.drops(restored(views));
         for (dc, view) in views {
             match self.maps.get(dc) {
                 Some(old) if *old == view.map => {}
@@ -151,23 +159,29 @@ fn restored(views: &Views) -> impl Iterator<Item = (GroupId, GroupId)> + '_ {
     views.values().flat_map(|v| v.groups.iter().filter_map(|(g, m)| Some((*g, m.restored?))))
 }
 
+/// Whether the engine `node` holds a 1-voter group, by `views`: one that
+/// may be restored on another engine.
+fn lone_voter(views: &Views, node: NodeId) -> bool {
+    views.values().any(|v| v.groups.values().any(|m| m.voters == [node]))
+}
+
 /// Whether the core gets `msg`: an upload of a restored group is dropped,
 /// so a returning old member never writes to S3.
-fn passed_on(msg: &FromEngine, views: &Views) -> bool {
+fn passed_on(msg: &FromEngine, sent: &Sent) -> bool {
     match msg {
-        FromEngine::Upload { group, .. } => !restored(views).any(|(g, _)| g == *group),
+        FromEngine::Upload { group, .. } => !sent.dropped.contains(group),
         _ => true,
     }
 }
 
 /// Run the link forever.
-pub async fn run(
+pub async fn run<K: Coord>(
     addr: String,
     node: NodeId,
     mut views: watch::Receiver<Arc<Views>>,
     mut outgoing: mpsc::Receiver<ToEngine>,
     events: mpsc::Sender<CoreEvent>,
-    fence: Fence,
+    fence: Fence<K>,
 ) {
     loop {
         let r = session(&addr, node, &mut views, &mut outgoing, &events, &fence).await;
@@ -192,26 +206,56 @@ pub const KEEPALIVE_MS: u64 = 1_000;
 /// cannot expire before its last renewal began, so the engine is fenced
 /// at most 3R/4 after it, before any restore starts; R/4 is left for
 /// clock drift, the 1 s keep-alive period, its tick and local delays.
-#[derive(Clone, Debug)]
-pub struct Fence {
+/// A new connection's map ends the fence, so it goes only after
+/// `restored_now`.
+pub struct Fence<K> {
     /// The silence the engine allows (0: keep-alives are not sent).
     pub silence_ms: u64,
     /// The newest renewal a keep-alive needs.
     pub fresh_ms: u64,
     /// When the last successful renewal of the registration began.
     pub renewed: watch::Receiver<Option<tokio::time::Instant>>,
+    /// This DC's etcd, for `restored_now`.
+    pub etcd: K,
+    /// Its keys.
+    pub keys: EtcdKeys,
 }
 
-impl Fence {
+impl<K: Coord> Fence<K> {
     /// The bounds for `restore_after_ms` (0: restores off, no fence).
-    pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>) -> Self {
-        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed }
+    pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>, etcd: K, keys: EtcdKeys) -> Self {
+        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, etcd, keys }
+    }
+
+    /// When the last renewal began, while a keep-alive may rely on it.
+    fn fresh(&self) -> Option<tokio::time::Instant> {
+        (*self.renewed.borrow()).filter(|at| at.elapsed() < Duration::from_millis(self.fresh_ms))
     }
 
     /// The keep-alive to send now, if any.
     fn keep_alive(&self) -> Option<ToEngine> {
-        let fresh = (*self.renewed.borrow()).is_some_and(|at| at.elapsed() < Duration::from_millis(self.fresh_ms));
-        (self.silence_ms > 0 && fresh).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
+        (self.silence_ms > 0 && self.fresh().is_some()).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
+    }
+
+    /// The groups restored so far, with the group each was restored as:
+    /// read from etcd after a renewal that is still fresh when the answer
+    /// is here, so no group is restored between the read and the engine's
+    /// next fence. Waits as long as that takes: a helper cut off from etcd
+    /// cannot tell whether its engine's groups were restored.
+    async fn restored_now(&self) -> Vec<(GroupId, GroupId)> {
+        loop {
+            if let Some(began) = self.fresh() {
+                let fresh = Duration::from_millis(self.fresh_ms);
+                match tokio::time::timeout(fresh, self.etcd.get_prefix(self.keys.groups_prefix())).await {
+                    Ok(Ok(records)) if began.elapsed() < fresh => {
+                        return records.iter().filter_map(|(k, v)| Some((self.keys.parse_group_key(k)?, parse_group_value(v)?.restored?))).collect();
+                    }
+                    Ok(Err(e)) => eprintln!("plinth-helper: reading the group records before the engine's map: {e}"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(KEEPALIVE_MS)).await;
+        }
     }
 }
 
@@ -235,13 +279,13 @@ async fn read(s: &mut TcpStream, frames: &mut FrameReader, buf: &mut [u8]) -> Re
     }
 }
 
-async fn session(
+async fn session<K: Coord>(
     addr: &str,
     node: NodeId,
     views: &mut watch::Receiver<Arc<Views>>,
     outgoing: &mut mpsc::Receiver<ToEngine>,
     events: &mpsc::Sender<CoreEvent>,
-    fence: &Fence,
+    fence: &Fence<K>,
 ) -> Result<(), String> {
     let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = s.set_nodelay(true);
@@ -253,19 +297,27 @@ async fn session(
         Some(_) => return Err("engine did not start with Hello".into()),
         None => return Err("engine closed before Hello".into()),
     }
-    // Anything queued for the previous engine (Fetched answers, Verified)
-    // refers to requests a restarted engine no longer has.
-    while outgoing.try_recv().is_ok() {}
-    events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
-    let mut sent = Sent::default();
-    let mut current = views.borrow_and_update().clone();
     // Nothing goes before the view is loaded from etcd: an empty first map
     // would let the engine serve a restored group before its drop.
+    let mut current = views.borrow_and_update().clone();
     while !loaded(&current, node) {
         views.changed().await.map_err(|_| "views gone")?;
         current = views.borrow_and_update().clone();
     }
-    for m in &sent.diff(&current) {
+    let mut sent = Sent::default();
+    let mut first = Vec::new();
+    if fence.silence_ms > 0 && lone_voter(&current, node) {
+        first = sent.drops(fence.restored_now().await);
+        // Before the map: an engine that serves knows its silence bound.
+        first.push(ToEngine::KeepAlive { silence_ms: fence.silence_ms });
+        current = views.borrow_and_update().clone();
+    }
+    first.extend(sent.diff(&current));
+    // Anything queued for the previous engine (Fetched answers, Verified)
+    // refers to requests a restarted engine no longer has.
+    while outgoing.try_recv().is_ok() {}
+    events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
+    for m in &first {
         write(&mut s, m).await?;
     }
     let mut keep = tokio::time::interval(Duration::from_millis(KEEPALIVE_MS));
@@ -277,7 +329,7 @@ async fn session(
                 }
             }
             r = read(&mut s, &mut frames, &mut buf) => match r? {
-                Some(msg) if !passed_on(&msg, &current) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
+                Some(msg) if !passed_on(&msg, &sent) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
                 Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
                 None => return Err("engine closed the connection".into()),
             },
@@ -304,6 +356,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::coord::MemCoord;
     use tokio::net::TcpListener;
 
     /// DC 1's node 1, DC 2's nodes 5 and 6.
@@ -371,9 +424,9 @@ mod tests {
         assert!(s.diff(&views).is_empty(), "dropped once");
         assert_eq!(Sent::default().diff(&views).first(), first.first(), "again on a new connection");
         let upload = |group| FromEngine::Upload { group: dc1(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
-        assert!(!passed_on(&upload(3), &views));
-        assert!(passed_on(&upload(2), &views));
-        assert!(passed_on(&FromEngine::Hello { node: N1 }, &views));
+        assert!(!passed_on(&upload(3), &s));
+        assert!(passed_on(&upload(2), &s));
+        assert!(passed_on(&FromEngine::Hello { node: N1 }, &s));
     }
 
     #[test]
@@ -467,15 +520,60 @@ mod tests {
     #[tokio::test]
     async fn keep_alives_need_a_fresh_renewal() {
         let (tx, rx) = watch::channel(None);
-        let fence = Fence::for_restores(30_000, rx);
+        let fence = Fence::for_restores(30_000, rx, MemCoord::new(), EtcdKeys::default());
         assert_eq!((fence.silence_ms, fence.fresh_ms), (15_000, 7_500));
         assert_eq!(fence.keep_alive(), None, "never renewed");
         tx.send_replace(Some(tokio::time::Instant::now()));
         assert_eq!(fence.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
         tx.send_replace(tokio::time::Instant::now().checked_sub(Duration::from_millis(7_500)));
         assert_eq!(fence.keep_alive(), None, "renewed too long ago");
-        let off = Fence::for_restores(0, watch::channel(Some(tokio::time::Instant::now())).1);
+        let off = Fence::for_restores(0, watch::channel(Some(tokio::time::Instant::now())).1, MemCoord::new(), EtcdKeys::default());
         assert_eq!(off.keep_alive(), None, "restores off");
+    }
+
+    /// A helper cut off from etcd still holds its last view, in which its
+    /// engine's 1-voter group is not restored. That engine connects (fenced,
+    /// or started again): it gets no map before the registration is renewed
+    /// and the group records are read again, and then the drop first and
+    /// its silence bound before the map, though the view is still the old
+    /// one. An engine of 3-voter groups gets its map from the last view.
+    #[tokio::test]
+    async fn a_lone_voter_gets_its_map_only_after_a_new_read_of_the_restored_groups() {
+        let old_renewal = tokio::time::Instant::now().checked_sub(Duration::from_secs(60));
+        for lone in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let mut old = view(1, dc1(2).0, 1);
+            old.helpers.insert(N1, "h1:1".into());
+            if !lone {
+                old.groups.get_mut(&dc1(2)).unwrap().voters.extend([N5, N6]);
+            }
+            let (_view_tx, view_rx) = watch::channel(Arc::new(Views::from([(DcId(1), Arc::new(old))])));
+            let (_out_tx, out_rx) = mpsc::channel(16);
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let (renewed_tx, renewed) = watch::channel(old_renewal);
+            let (etcd, keys) = (Arc::new(MemCoord::new()), EtcdKeys::default());
+            let gone = plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(3)) };
+            etcd.put(&keys.group_key(dc1(2)), &plinth_directory::keys::group_value(&gone)).await.unwrap();
+            etcd.set_down(true);
+            tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, Fence::for_restores(30_000, renewed, etcd.clone(), keys)));
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+            engine_write(&mut s, &FromEngine::Hello { node: N1 }).await;
+            let mut early = async || tokio::time::timeout(Duration::from_millis(1_500), engine_read(&mut s, &mut frames)).await.ok();
+            if !lone {
+                assert!(matches!(early().await, Some(ToEngine::Map { .. })), "no map while etcd is out of reach");
+                continue;
+            }
+            assert_eq!(early().await, None, "sent with a registration last renewed 60 s ago");
+            // Renewed, but the records cannot be read yet.
+            renewed_tx.send_replace(Some(tokio::time::Instant::now()));
+            assert_eq!(early().await, None, "sent before the group records were read");
+            etcd.set_down(false);
+            assert_eq!(early().await, Some(ToEngine::Admin(Admin::DropGroup { group: dc1(2), to: dc1(3) })));
+            assert_eq!(early().await, Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
+            assert!(matches!(early().await, Some(ToEngine::Map { .. })));
+        }
     }
 
     #[tokio::test]
@@ -486,7 +584,7 @@ mod tests {
         let (view_tx, view_rx) = watch::channel(Arc::new(Views::new()));
         let (out_tx, out_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1)));
+        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default())));
 
         // A wrong node id is refused.
         let (mut s, _) = listener.accept().await.unwrap();
@@ -497,12 +595,13 @@ mod tests {
         let (mut s, _) = listener.accept().await.unwrap();
         let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
         engine_write(&mut s, &FromEngine::Hello { node: NodeId(7) }).await;
-        assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineUp)));
         let early = tokio::time::timeout(Duration::from_millis(200), engine_read(&mut s, &mut frames)).await;
         assert!(early.is_err(), "sent before the view was loaded: {early:?}");
+        assert!(ev_rx.try_recv().is_err(), "the core is told only once the engine gets its map");
         let mut one = view(1, dc1(2).0, 1);
         one.helpers.insert(NodeId(7), "h7:1".into());
         view_tx.send_replace(Arc::new([(DcId(1), Arc::new(one.clone()))].into()));
+        assert!(matches!(ev_rx.recv().await, Some(CoreEvent::EngineUp)));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Members { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::PeerAddr { .. }));

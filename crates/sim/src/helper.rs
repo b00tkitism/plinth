@@ -263,18 +263,14 @@ pub(crate) fn side_prefix(group: GroupId, index: LogIndex) -> String {
 /// S3 key of an export (`move/<unit>/<epoch>`). Each DC has its
 /// own S3 in production; the sim keeps all of them in one map, so the key
 /// starts with a `dc<id>:` bucket name (vshard ids repeat per DC).
+/// A key's export names the key by its kind's letter where the engine has
+/// one (`u4`), else by the kind's number (`k7.4`).
 pub(crate) fn export_key<E: SimEngine>(dc: DcId, unit: MoveUnit, epoch: u64) -> String {
-    format!("{}{epoch}", export_prefix::<E>(dc, unit))
-}
-
-/// A key export's prefix names the key by its kind's letter where the
-/// engine has one (`u4`), else by the kind's number (`k7.4`).
-fn export_prefix<E: SimEngine>(dc: DcId, unit: MoveUnit) -> String {
     match unit {
-        MoveUnit::VShard(v) => format!("dc{}:move/v{}/", dc.0, v.0),
+        MoveUnit::VShard(v) => format!("dc{}:move/v{}/{epoch}", dc.0, v.0),
         MoveUnit::Key(b) => match E::kind_letter(b.kind) {
-            Some(letter) => format!("dc{}:move/{letter}{}/", dc.0, b.id),
-            None => format!("dc{}:move/k{}.{}/", dc.0, b.kind, b.id),
+            Some(letter) => format!("dc{}:move/{letter}{}/{epoch}", dc.0, b.id),
+            None => format!("dc{}:move/k{}.{}/{epoch}", dc.0, b.kind, b.id),
         },
     }
 }
@@ -621,9 +617,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// As the real helper's `jobs::prune_snapshots`: remove node `i`'s
     /// snapshot files of `s.group` below the newest base or whole delta
-    /// the log is trimmed past (S3 keeps them). Deltas newest first, then
-    /// bases, so what is left at any point still restores. Not while the
-    /// engine loads (it reads its chain). Returns how many went.
+    /// the log is trimmed past (S3 keeps them), and their side parts.
+    /// Side parts first, then deltas newest first, then bases, so what is
+    /// left at any point still restores. Not while the engine loads (it
+    /// reads its chain). Returns how many went.
     pub(crate) fn prune_snapshots(&mut self, i: usize, s: &GroupStatus) -> usize {
         let Some(limit) = s.first_index.0.checked_sub(1) else { return 0 };
         if s.loading {
@@ -648,8 +645,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let whole = |path: &str| disk.read_path(path).is_some_and(|b| plinth_state::snapfile::since(&mut b.as_slice()).is_ok_and(|x| x == LogIndex(0)));
         let start = files.iter().rev().filter(|(x, ..)| x.0 <= limit).find(|(_, base, path)| *base || whole(path)).map(|(x, ..)| *x);
         let Some(start) = start else { return 0 };
+        let sides = disk.list(&dir).unwrap_or_default().into_iter().filter(|name| {
+            let at = name.strip_suffix(".sec").and_then(|stem| stem.parse().ok()).map(LogIndex);
+            at.is_some_and(|x| x < start)
+        });
+        let sides: Vec<String> = sides.map(|name| format!("{dir}/{name}")).collect();
         let below = |base: bool| files.iter().rev().filter(move |(x, b, _)| *x < start && *b == base).map(|(.., p)| p.clone());
-        let dead: Vec<String> = below(false).chain(below(true)).collect();
+        let dead: Vec<String> = sides.into_iter().chain(below(false)).chain(below(true)).collect();
         let mut removed = 0;
         for path in &dead {
             if self.remove_file(i, path) {
@@ -764,22 +766,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(format!("helper {}: upload queue full, refusing {path} for now", i + 1));
             return;
         }
-        let Some(bytes) = self.nodes[i].disk.read_path(path) else {
-            self.note(format!("helper {}: upload of missing file {path}", i + 1));
-            return;
-        };
-        if bytes.len() as u64 != len || crc32c::crc32c(&bytes) != crc {
-            // The real helper refuses to upload a file that does not match
-            // what the engine reported; it is never marked verified.
-            self.note(format!("helper {}: upload {path} does not match its len/crc", i + 1));
-            return;
-        }
-        // As the real helper: an open or partial segment (a crashed
-        // leader's) is never uploaded.
-        if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&bytes).is_none() {
-            self.note(format!("helper {}: upload of {path} refused: not a closed segment", i + 1));
-            return;
-        }
         let dc = self.node_dc(i);
         // As the real helper: an export goes under the name of the move whose
         // step the engine answered last.
@@ -793,21 +779,38 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // and delta, each write their own object.
             key = format!("{key}-{crc:08x}");
         }
+        // As the real helper: a file that is gone, is not what the engine
+        // reported, or is an open or partial segment (a crashed leader's) is
+        // never uploaded; it is stored if S3 has what the engine reported.
+        let same = |b: &[u8]| b.len() as u64 == len && crc32c::crc32c(b) == crc;
+        let (bytes, why) = match self.nodes[i].disk.read_path(path) {
+            None => (None, "file missing"),
+            Some(b) if !same(&b) => (None, "file does not match its len/crc"),
+            Some(b) if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&b).is_none() => (None, "not a closed segment"),
+            Some(b) => (Some(b), ""),
+        };
+        let Some(bytes) = bytes else {
+            if self.s3.get(&key).is_some_and(|b| same(b)) {
+                self.helper_send(i, &ToEngine::Verified { group, object, dc });
+            } else {
+                self.note(format!("helper {}: upload of {path} refused: {why}", i + 1));
+            }
+            return;
+        };
         // Which reach of the upload's crash point holds feed records (the
         // feed's crash cases aim at one).
         let fed = matches!(object, Uploaded::Warm { .. }) && holds_feed(&bytes);
         let nth = self.points.counts.get(&Point::S3Upload).copied().unwrap_or(0) + 1;
         let fed = fed.then(|| format!("helper {}: {key} holds feed records (S3Upload #{nth})", i + 1));
-        // Segments and snapshots are create-only: an existing object must be
-        // identical (exports may be rewritten by a retried export).
-        let create_only = !matches!(object, Uploaded::Export { .. });
+        // As the real helper: every object is created once, and an existing
+        // one must be identical.
         match self.s3.get(&key) {
-            Some(old) if create_only && *old != bytes => {
+            Some(old) if *old != bytes => {
                 self.note(format!("helper {}: ALARM: {key} exists with other contents; {path} not uploaded", i + 1));
                 return;
             }
-            Some(_) if create_only => {}
-            _ => {
+            Some(_) => {}
+            None => {
                 self.s3.insert(key, bytes.clone());
             }
         }
@@ -883,15 +886,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let key = match object {
             // The engine names the export it imports.
             _ if exact.is_some() => exact.map(|o| o.key),
-            Uploaded::Export { unit } => {
-                let prefix = export_prefix::<E>(self.node_dc(i), *unit);
-                self.s3
-                    .range(prefix.clone()..)
-                    .take_while(|(k, _)| k.starts_with(&prefix))
-                    .filter_map(|(k, _)| k[prefix.len()..].parse::<u64>().ok().map(|e| (e, k.clone())))
-                    .max()
-                    .map(|(_, k)| k)
-            }
+            Uploaded::Export { .. } => None,
             other => Some(object_key::<E>(group, other, 0)),
         };
         let result = match key.and_then(|k| self.s3.get(&k).cloned()) {
@@ -2112,6 +2107,23 @@ mod tests {
         assert_eq!(w.member_changes_done, 1);
     }
 
+    /// On a healthy cluster a member change that never ends fails the run,
+    /// though the group serves without the member it waits for.
+    #[test]
+    fn a_member_change_that_never_ends_fails_the_run() {
+        let mut w = crate::kv::two_dc_world();
+        w.cfg.probe_ops = 1;
+        let (group, full) = w.groups.iter().next().map(|(g, v)| (*g, v.clone())).unwrap();
+        w.member_change = Some(MemberChange { group, victim: full[0], full, stage: MemberStage::AddBack, stage_started: 0, task: None });
+        w.final_reads();
+        assert!(!w.probing && w.history.stuck.is_empty(), "waited for");
+        w.now += 120_000 * MS;
+        w.final_reads();
+        assert!(w.probing, "not for ever");
+        w.final_reads();
+        assert_eq!(w.history.stuck.len(), 1, "{:?}", w.history.stuck);
+    }
+
     #[test]
     fn map_message_carries_one_dc() {
         let w = crate::kv::two_dc_world();
@@ -2124,6 +2136,18 @@ mod tests {
         }
         let ToEngine::Map { entries, .. } = w.map_message(DcId(9)) else { panic!("not a map") };
         assert!(entries.is_empty());
+    }
+
+    /// The probe operations are to find a healthy cluster: no move and no
+    /// member change starts beside them, as beside the workload.
+    #[test]
+    fn the_probe_operations_run_beside_no_move() {
+        let mut w = crate::kv::two_dc_world();
+        let key = w.keys()[0];
+        w.start_op(0, plinth_kvtest::KvRequest::Get { key }, false, crate::OP_DEADLINE);
+        assert!(w.faults_on_or_workload(), "a workload operation");
+        w.probing = true;
+        assert!(!w.faults_on_or_workload(), "a probe operation");
     }
 
     const LIMITS: BlockLimits = BlockLimits { head_max: 4096, page_max: 1024, pts_since: plinth_core::LogTime(0), rid_since: plinth_core::LogTime(0), act_since: plinth_core::LogTime(0), compress: true };
@@ -2198,6 +2222,41 @@ mod tests {
         up(&mut w, &sealed(b"other"));
         assert_eq!(w.s3.get(&key), Some(&full));
         assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
+
+        // An export neither: its key ends in its contents.
+        let unit = MoveUnit::VShard(VShardId(3));
+        let (export, path) = (b"an export".to_vec(), "move/v3.exp");
+        let crc = crc32c::crc32c(&export);
+        let key = format!("{}-{crc:08x}", object_key::<KvSim>(g1(), &Uploaded::Export { unit }, 0));
+        w.s3.insert(key.clone(), b"other contents".to_vec());
+        w.nodes[0].disk.put_durable(path, export.clone());
+        w.on_upload(0, g1(), Uploaded::Export { unit }, path, export.len() as u64, crc);
+        assert_eq!(w.s3.get(&key).map(Vec::as_slice), Some(&b"other contents"[..]));
+        assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
+    }
+
+    /// A segment S3 has counts as uploaded though GC removed it here, or a
+    /// part of it is here; another one is refused.
+    #[test]
+    fn an_archived_segment_counts_as_uploaded() {
+        let mut w = crate::kv::two_dc_world();
+        w.cfg.upload_refusals = 0.0;
+        let warm = Uploaded::Warm { index: LogIndex(10) };
+        let seg = sealed(b"slices 10..19");
+        w.s3.insert(object_key::<KvSim>(g1(), &warm, 0), seg.clone());
+        let path = "warm/281474976710657/00000000000000000010.seg";
+        let refused = |w: &mut crate::kv::KvWorld, crc: u32, why: &str| {
+            let before = w.history.notes.len();
+            w.on_upload(0, g1(), warm.clone(), path, seg.len() as u64, crc);
+            w.history.notes[before..].iter().any(|n| n.contains(why))
+        };
+        let crc = crc32c::crc32c(&seg);
+        assert!(!refused(&mut w, crc, "refused"));
+        assert!(refused(&mut w, crc ^ 1, "file missing"), "not what S3 has");
+        // A read copy began to write it again.
+        w.nodes[0].disk.put_durable(path, seg[..4].to_vec());
+        assert!(!refused(&mut w, crc, "refused"));
+        assert!(refused(&mut w, crc ^ 1, "len/crc"));
     }
 
     #[test]

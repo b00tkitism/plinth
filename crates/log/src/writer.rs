@@ -227,6 +227,9 @@ impl RaftLog {
         if let Some(m) = &self.state.marker {
             header.push(Record::Marker(m.clone()));
         }
+        if let Some((below, marker)) = self.state.owed.clone() {
+            header.push(Record::Owed { below, marker });
+        }
         for (index, conf) in &self.state.confs {
             header.push(Record::Conf { index: *index, conf: conf.clone() });
         }

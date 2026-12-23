@@ -7,6 +7,10 @@
 //! waiting for, and work squeezed into them delays the next ones. The share
 //! of wall time the loop spends working tells a loaded loop from one with
 //! room.
+//!
+//! The same share decides whether the loop is busy (`LoopLoad::is_busy`):
+//! waiting for more work to handle at once pays only then. Spare-time slices
+//! do not count there: nobody waits for them.
 
 /// Spare-time work runs only while the loop worked less than this share
 /// (percent) of the last whole second, its spare-time slices included:
@@ -18,6 +22,16 @@
 /// close at half rate.
 pub const SPARE_BUSY_MAX_PCT: u64 = 40;
 
+/// The loop is busy from this share (percent) of a whole second on...
+/// Measured on the test box (2026-12-22): the loop works 25-35 % of the time
+/// at a quarter of its peak rate, 43-49 % at half and 49-61 % at three
+/// quarters. At half and below, a longer batch window raised the write p50;
+/// from three quarters on, the CPU it saves is worth more than the wait.
+pub const BUSY_FROM_PCT: u64 = 50;
+/// ...until one whole second is below this. The gap is wider than what the
+/// busy waits save, so a steady load does not flip it.
+pub const BUSY_UNTIL_PCT: u64 = 42;
+
 /// The length of one measured window.
 const WINDOW_NS: u64 = 1_000_000_000;
 
@@ -26,28 +40,51 @@ const WINDOW_NS: u64 = 1_000_000_000;
 pub struct LoopLoad {
     /// When the current window began.
     since: u64,
-    /// Work in the current window so far.
+    /// Work in the current window so far, spare-time slices included.
     work_ns: u64,
+    /// Spare-time slices in the current window so far.
+    spare_ns: u64,
     /// The share of the last whole window the loop worked, in percent
     /// (0 until one window was measured).
     last_pct: u64,
+    /// See `BUSY_FROM_PCT`.
+    busy: bool,
 }
 
 impl LoopLoad {
     /// A load measure starting at `now`.
     pub fn new(now: u64) -> Self {
-        LoopLoad { since: now, work_ns: 0, last_pct: 0 }
+        LoopLoad { since: now, work_ns: 0, spare_ns: 0, last_pct: 0, busy: false }
     }
 
-    /// The loop worked `work_ns` in the turn that ends at `now`.
-    pub fn worked(&mut self, now: u64, work_ns: u64) {
+    /// `ns` of the current turn went to a spare-time slice.
+    pub fn spared(&mut self, ns: u64) {
+        self.spare_ns = self.spare_ns.saturating_add(ns);
+    }
+
+    /// The loop worked `work_ns` in the turn that ends at `now`. True if
+    /// `is_busy` changed.
+    pub fn worked(&mut self, now: u64, work_ns: u64) -> bool {
         self.work_ns = self.work_ns.saturating_add(work_ns);
         let wall = now.saturating_sub(self.since);
-        if wall >= WINDOW_NS {
-            self.last_pct = (self.work_ns.saturating_mul(100) / wall).min(100);
-            self.since = now;
-            self.work_ns = 0;
+        if wall < WINDOW_NS {
+            return false;
         }
+        let pct = |ns: u64| (ns.saturating_mul(100) / wall).min(100);
+        self.last_pct = pct(self.work_ns);
+        let asked_pct = pct(self.work_ns.saturating_sub(self.spare_ns));
+        self.since = now;
+        self.work_ns = 0;
+        self.spare_ns = 0;
+        let was = self.busy;
+        self.busy = asked_pct >= if was { BUSY_UNTIL_PCT } else { BUSY_FROM_PCT };
+        self.busy != was
+    }
+
+    /// The loop is busy: the last whole second passed `BUSY_FROM_PCT`, and
+    /// none since fell below `BUSY_UNTIL_PCT`.
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 
     /// The loop has room for spare-time work: it worked less than
@@ -95,6 +132,35 @@ mod tests {
         // It turns busy: no room from the next whole second on.
         second(&mut l, at, 9);
         assert!(!l.has_room(), "90 % busy");
+    }
+
+    /// Busy from the upper bound on, quiet again only below the lower one;
+    /// each change is told once.
+    #[test]
+    fn busy_starts_at_the_upper_bound_and_ends_below_the_lower_one() {
+        let mut l = LoopLoad::new(0);
+        let mut at = 0;
+        let mut second = |pct: u64| {
+            at += 1_000 * MS;
+            (l.worked(at, pct * 10 * MS), l.is_busy())
+        };
+        assert_eq!(second(BUSY_FROM_PCT - 1), (false, false));
+        assert_eq!(second(BUSY_FROM_PCT), (true, true));
+        assert_eq!(second(100), (false, true));
+        assert_eq!(second(BUSY_UNTIL_PCT), (false, true), "between the bounds it stays busy");
+        assert_eq!(second(BUSY_UNTIL_PCT - 1), (true, false));
+        assert_eq!(second(BUSY_FROM_PCT - 1), (false, false), "between the bounds it stays quiet");
+    }
+
+    /// Spare-time slices fill a loop without making it busy.
+    #[test]
+    fn spare_time_slices_leave_no_room_but_do_not_make_the_loop_busy() {
+        let mut l = LoopLoad::new(0);
+        l.spared(80 * 10 * MS);
+        assert!(!l.worked(1_000 * MS, 90 * 10 * MS));
+        assert!(!l.is_busy() && !l.has_room(), "10 % work and 80 % slices");
+        assert!(l.worked(2_000 * MS, 90 * 10 * MS));
+        assert!(l.is_busy(), "the slices of an earlier window do not count");
     }
 
     #[test]

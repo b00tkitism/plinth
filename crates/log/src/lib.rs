@@ -30,9 +30,10 @@
 //!
 //! Implementation notes:
 //! - More record types: `CONF` (conf history), `MARKER`, `BEGIN` (first
-//!   record of each segment), `APPLIED` (the RAM floor). Every new segment
-//!   starts with `BEGIN`, the hard state, the applied floor, the marker and
-//!   the conf history, so removing older segments loses nothing.
+//!   record of each segment), `APPLIED` (the RAM floor), `OWED` (a committed
+//!   trim not done yet). Every new segment starts with `BEGIN`, the hard
+//!   state, the applied floor, the marker, the owed trim and the conf
+//!   history, so removing older segments loses nothing.
 //! - The "truncating rewrite" of a torn tail overwrites the rest of the last
 //!   segment with zeros (and syncs) before anything is appended; zero bytes
 //!   up to the end of a segment read as a clean end.
@@ -460,20 +461,44 @@ impl RaftLog {
         self.finish(out);
     }
 
-    /// Set the marker `raft::Storage::snapshot` returns from now on
-    /// (the latest snapshot verified in S3).
+    /// A trim is committed: the entries below `below` may go, and then
+    /// `marker` (the latest snapshot verified in S3) is what
+    /// `raft::Storage::snapshot` returns. [`RaftLog::trim_owed`] does it
+    /// once nothing here reads those entries any more; a restart before
+    /// that still owes it. Call it before `set_applied` passes the trim's
+    /// own entry: raft hands out no entry again below that floor.
     ///
     /// Durable with the next `LogEvent::Persisted` (or any later sync, such
     /// as a compaction's); a crash before that may lose it. Records reach
     /// disk in call order and recovery keeps only a prefix, so whatever
     /// survives is consistent.
-    pub fn set_snapshot_marker(&mut self, marker: SnapshotMarker) {
-        // No output vector here: the record is buffered and written by the
-        // next call that has one (`compact` follows it for a `Trim`).
-        if self.usable("set_snapshot_marker") {
-            self.append(&Record::Marker(marker.clone()));
-            self.state.set_marker(marker);
+    pub fn owe_trim(&mut self, below: LogIndex, marker: SnapshotMarker) {
+        if self.usable("owe_trim") && below.0 > self.state.first {
+            self.append(&Record::Owed { below: below.0, marker: marker.clone() });
+            self.state.owe_trim(below.0, marker);
         }
+    }
+
+    /// Entries below this index are still to be trimmed.
+    pub fn owed_trim(&self) -> Option<LogIndex> {
+        self.state.owed.as_ref().map(|(below, _)| LogIndex(*below))
+    }
+
+    /// Do the owed trim. Whole segment files below it are removed.
+    pub fn trim_owed(&mut self, out: &mut Vec<Output>) {
+        if self.usable("trim_owed") {
+            if let Some((below, marker)) = self.state.owed.take() {
+                self.set_marker(marker);
+                self.compact_to(below);
+            }
+        }
+        self.finish(out);
+    }
+
+    /// `marker` is what `raft::Storage::snapshot` returns from now on.
+    pub(crate) fn set_marker(&mut self, marker: SnapshotMarker) {
+        self.append(&Record::Marker(marker.clone()));
+        self.state.set_marker(marker);
     }
 
     // The node calls it after every `RawNode::advance_apply*` with raft's
@@ -516,6 +541,11 @@ impl RaftLog {
             self.state.applied = index.0;
             self.append(&Record::Applied(index.0));
         }
+        if let Some((_, marker)) = self.state.owed.clone().filter(|(_, m)| m.index > index) {
+            // Its snapshot holds the lost entries, not those that replace them.
+            self.append(&Record::Owed { below: 0, marker });
+            self.state.owed = None;
+        }
         self.finish(out);
     }
 
@@ -531,12 +561,10 @@ impl RaftLog {
         LogIndex(self.state.applied)
     }
 
-    /// Drop entries below `index` (only called once the entries are in a verified snapshot).
-    /// Whole segment files below it are removed.
-    pub fn compact(&mut self, index: LogIndex, out: &mut Vec<Output>) {
-        if self.usable("compact") {
-            self.compact_to(index.0);
-        }
+    /// Drop entries below `index`.
+    #[cfg(test)]
+    pub(crate) fn compact(&mut self, index: LogIndex, out: &mut Vec<Output>) {
+        self.compact_to(index.0);
         self.finish(out);
     }
 

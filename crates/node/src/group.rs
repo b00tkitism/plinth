@@ -15,7 +15,7 @@ use crate::admission::UNAPPLIED_BYTES_MAX;
 use crate::env::{Env, Raw};
 use crate::fds::Lane;
 use crate::admission::MemoryLevel;
-use crate::leader::{Leader, APPLY_SLICE_BYTES};
+use crate::leader::{ask_for_leader, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::logging::raft_logger;
 use crate::sink::{ClientRef, IoSink, Sink};
@@ -77,6 +77,10 @@ const REBUILD_RESET_MS: u64 = 60_000;
 /// copy and builds none until one speaks again: it was removed while cut
 /// off (a removed member never learns of it), or it lags too far anyway.
 const REPLICA_SILENT_MS: u64 = 30_000;
+/// A standby that hears nothing from a leader for this long asks for one
+/// (`ask_for_leader`), and again after each further wait: longer than an
+/// election and a WAN round trip.
+const STANDBY_ASK_MS: u64 = 1_000;
 
 /// Interval of the Raft tick, derived from the heartbeat.
 pub(crate) fn tick_ms(tune: &Tune) -> u64 {
@@ -251,6 +255,15 @@ fn silent(raw: &Raw, tune: &Tune) -> bool {
     raw.raft.election_elapsed as u64 >= REPLICA_SILENT_MS / tick_ms(tune)
 }
 
+/// How many times in a row a standby of a group of another DC waited
+/// `STANDBY_ASK_MS` for word from a leader, at the tick such a wait ends;
+/// `None` at any other tick, and for a member removed from the group.
+fn standby_waits(raw: &Raw, tune: &Tune) -> Option<usize> {
+    let quiet = raw.raft.election_elapsed;
+    let wait = usize::try_from(STANDBY_ASK_MS / tick_ms(tune)).unwrap_or(usize::MAX).max(1);
+    (quiet > 0 && quiet % wait == 0 && raw.raft.prs().get(raw.raft.id).is_some()).then_some(quiet / wait)
+}
+
 /// What to do once the log has recovered.
 enum Start {
     /// An existing member restarting.
@@ -347,7 +360,6 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Proposed configuration changes by log index (at most one pending
     /// in raft; ordered so a lost leadership answers them in index order).
     conf_waiters: BTreeMap<u64, Admin>,
-    pending_trim: Option<(LogIndex, SnapshotMarker)>,
     read_logs: FastMap<u64, (ClientRef, LogIndex)>,
     /// Read states that arrived inside a Ready, handled after `advance`.
     read_states: Vec<ReadState>,
@@ -424,7 +436,6 @@ impl<E: NodeEngine> Group<E> {
             rebuild_queued: false,
             follower_wanted: false,
             conf_waiters: BTreeMap::new(),
-            pending_trim: None,
             read_logs: FastMap::default(),
             read_states: Vec::new(),
             soft: None,
@@ -535,6 +546,21 @@ impl<E: NodeEngine> Group<E> {
     pub fn wants_copy_elsewhere(&self, object: &Uploaded, home: DcId) -> bool {
         let Store::Running(raw) = &self.store else { return false };
         learner_match(raw, self.id, self.me.dc()).is_some() && self.leader.as_ref().is_some_and(|l| l.awaits_copy_elsewhere(object, home))
+    }
+
+    /// True if nobody needs `object`, a file made here, in the stores:
+    /// - a snapshot, or its side part, below the one this member's log is
+    ///   trimmed past (the stores hold that one);
+    /// - an export of a move that ended, or of a leadership that did (the
+    ///   mover asks the next leader for its own).
+    pub fn unwanted(&self, object: &Uploaded, now: Mono) -> bool {
+        match object {
+            Uploaded::Snapshot { index } | Uploaded::Side { index, .. } => {
+                self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+            }
+            Uploaded::Export { unit } => !self.leader.as_ref().is_some_and(|l| l.export_wanted(*unit, now)),
+            Uploaded::Warm { .. } => false,
+        }
     }
 
     /// The leader role, if this member is leader.
@@ -900,16 +926,32 @@ impl<E: NodeEngine> Group<E> {
             },
             EntryType::EntryNormal => {
                 if let Some(admin) = self.conf_waiters.remove(&e.index) {
-                    // raft turned our conf change into an empty entry (another
-                    // change was still pending).
-                    sink.admin_done(admin, Err("configuration change dropped by raft; retry".into()));
+                    self.answer_if_in_effect(admin, e.index, sink);
                 }
                 if self.trim_tag.is_some() && e.data.get(1).copied() == self.trim_tag {
                     if let Ok(EntryData::Trim { below, snapshot_index, snapshot_term }) = from_bytes::<EntryData<E::Cmd>>(&e.data) {
-                        self.pending_trim = Some((below, SnapshotMarker { index: snapshot_index, term: snapshot_term }));
+                        if let Store::Running(raw) = &mut self.store {
+                            raw.mut_store().owe_trim(below, SnapshotMarker { index: snapshot_index, term: snapshot_term });
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// The empty entry `index` applied: it was proposed for `admin`, which
+    /// changed nothing, or raft made it of its change (another one was
+    /// still pending). Done if the members it asks for are in effect now.
+    fn answer_if_in_effect(&mut self, admin: Admin, index: u64, sink: &mut Sink<E>) {
+        let (Admin::ChangeMembers { voters, learners, .. }, Store::Running(raw)) = (&admin, &self.store) else { return };
+        let current = raw.raft.prs().conf().to_conf_state();
+        if !member_change(self.id, &current, voters, learners).changes.is_empty() {
+            sink.admin_done(admin, Err("another configuration change came first; retry".into()));
+            return;
+        }
+        match self.leader.as_mut() {
+            Some(leader) => leader.answer_admin(admin, index, sink),
+            None => sink.admin_done(admin, Ok(())),
         }
     }
 
@@ -1129,7 +1171,7 @@ impl<E: NodeEngine> Group<E> {
     /// snapshot). A copy too far behind is dropped instead: the log is not
     /// kept for it.
     fn trim_if_safe(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let Some((below, marker)) = self.pending_trim.clone() else { return };
+        let Some(below) = self.raft_log().and_then(RaftLog::owed_trim) else { return };
         if let Some(l) = &self.leader {
             if l.next_apply() < below.0 {
                 return;
@@ -1144,13 +1186,7 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         let Store::Running(raw) = &mut self.store else { return };
-        self.pending_trim = None;
-        let first = raw.store().first_index().unwrap_or(1);
-        if below.0 <= first {
-            return;
-        }
-        raw.mut_store().set_snapshot_marker(marker);
-        raw.mut_store().compact(below, &mut sink.out);
+        raw.mut_store().trim_owed(&mut sink.out);
         if self.periodic_sync {
             // Past the newest change, the configuration before it is gone.
             raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
@@ -1191,7 +1227,7 @@ impl<E: NodeEngine> Group<E> {
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);
             if heartbeat == Some((raw.raft.leader_id, raw.raft.term)) {
-                self.vote_fence_ticks = election_tick(&self.tune);
+                self.vote_fence_ticks = raw.raft.election_timeout();
             }
             if hand_on {
                 let _ = raw.campaign();
@@ -1258,6 +1294,11 @@ impl<E: NodeEngine> Group<E> {
         }
         if !snapshot_waits(&self.waiting) {
             raw.tick();
+            if let Some(dc) = self.id.dc().filter(|dc| *dc != env.cfg.dc) {
+                if let Some(tries) = standby_waits(raw, &self.tune) {
+                    ask_for_leader(self.id, dc, tries, env, sink);
+                }
+            }
         }
         if !raw.raft.lost_tail {
             // Caught up with a leader (or never guarded): it holds every
@@ -1791,15 +1832,15 @@ impl<E: NodeEngine> Group<E> {
                 }
                 let current = raw.raft.prs().conf().to_conf_state();
                 let cc = member_change(self.id, &current, voters, learners);
-                if cc.changes.is_empty() {
-                    sink.admin_done(admin.clone(), Ok(()));
-                    return;
-                }
-                if adds_new_voter(&cc, &current) && raw.store().first_index().unwrap_or(1) == 1 {
+                if adds_empty_voter(&cc, raw.raft.prs()) && raw.store().first_index().unwrap_or(1) == 1 {
                     if let Some(leader) = self.leader.as_mut() {
                         leader.first_snapshot();
                     }
                     sink.admin_done(admin.clone(), Err(NEVER_TRIMMED.into()));
+                    return;
+                }
+                if !majority_holds_log(self.id, voters, raw.raft.prs()) {
+                    sink.admin_done(admin.clone(), Err(HOLDS_NOTHING.into()));
                     return;
                 }
                 if raw.raft.has_pending_conf() {
@@ -1807,7 +1848,12 @@ impl<E: NodeEngine> Group<E> {
                     return;
                 }
                 let before = raw.raft.raft_log.last_index();
-                match raw.propose_conf_change(Vec::new(), cc) {
+                // Nothing to change: an empty entry. These are the members
+                // applied here, but this log may hold a change of them not
+                // applied yet, or another member may lead by now: answered
+                // once an entry of this leadership is committed.
+                let proposed = if cc.changes.is_empty() { raw.propose(Vec::new(), Vec::new()) } else { raw.propose_conf_change(Vec::new(), cc) };
+                match proposed {
                     Ok(()) if raw.raft.raft_log.last_index() > before => {
                         self.conf_waiters.insert(raw.raft.raft_log.last_index(), admin);
                     }
@@ -2008,11 +2054,6 @@ impl<E: NodeEngine> Group<E> {
         })
     }
 
-    /// For simulations: this member leads with a batch open.
-    pub fn debug_open_batch(&self) -> bool {
-        self.leader.as_ref().is_some_and(|l| l.batch_open())
-    }
-
     /// For simulation checkers: the term of the entry at `index`, if this
     /// member's log still holds it.
     pub fn debug_term(&self, index: u64) -> Option<u64> {
@@ -2118,9 +2159,21 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
 /// knowing no members never campaigns; one knowing only itself leads alone.
 const NEVER_TRIMMED: &str = "the group's log was never trimmed, so a new voter would not learn its members; retry once its first snapshot is stored";
 
-/// Whether `cc` adds a voter that is no learner of `current` yet.
-fn adds_new_voter(cc: &ConfChangeV2, current: &ConfState) -> bool {
-    cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && !current.learners.contains(&c.node_id))
+/// Whether `cc` adds a voter that may not know the members: a new one, or
+/// a learner that acknowledged nothing of the log yet. (One that joined
+/// empty takes none of it before a snapshot told it the members.)
+fn adds_empty_voter(cc: &ConfChangeV2, prs: &raft::ProgressTracker) -> bool {
+    cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && prs.get(c.node_id).is_none_or(|p| p.matched == 0))
+}
+
+/// Nothing commits while a majority of the voters holds nothing of the log.
+const HOLDS_NOTHING: &str = "too many of these voters hold nothing of the log yet, so no write would commit; retry once they caught up";
+
+/// Whether a majority of `voters` acknowledged some of the leader's log to
+/// it. (A new leader hears that from each with its first answers.)
+fn majority_holds_log(group: GroupId, voters: &[NodeId], prs: &raft::ProgressTracker) -> bool {
+    let holds = voters.iter().filter(|v| prs.get(to_raft(group, **v)).is_some_and(|p| p.matched > 0)).count();
+    holds > voters.len() / 2
 }
 
 /// Whether a group with `voters` voters and `learners` learners fits an

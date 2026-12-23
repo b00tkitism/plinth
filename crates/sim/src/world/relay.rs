@@ -292,6 +292,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             while let Ok(Some(p)) = frames.next_payload() {
                 match plinth_wire::from_bytes::<Frame<E>>(p) {
                     Ok(ClientFrame::Reply { id, reply }) => replies.push((id, reply)),
+                    // As the shell: a leader's replies of one turn to a
+                    // connection come in one frame.
+                    Ok(ClientFrame::ReplyBatch { items }) => replies.extend(items),
                     // Pushes are not the relay's (its shell drops them too).
                     Ok(_) => {}
                     Err(e) => {

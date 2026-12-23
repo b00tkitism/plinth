@@ -198,10 +198,12 @@ pub struct Tune {
     /// its own in flight (proposed and not yet applied) closes at once and
     /// does not wait this long; one that opens behind a batch in flight
     /// waits for this time or the size.
-    // CONTRACT: default 200 -> 1,000 us (1.6): a 200 us window closed
-    // batches of 1.5-2 commands at low load, so every group ran about
-    // 1,500 raft rounds a second whatever the load.
     pub batch_close_us: u64,
+    // CONTRACT: added (load-adaptive waits).
+    /// `batch_close_us` while the engine's loop is busy (`Input::Load`).
+    /// Then commands wait for the loop anyway, and fewer, fuller rounds
+    /// leave it more time.
+    pub batch_close_busy_us: u64,
     /// A batch closes at this many bytes, or after `batch_close_us`.
     pub batch_close_bytes: usize,
     /// Log segment file size.
@@ -389,7 +391,8 @@ pub struct Tune {
 impl Default for Tune {
     fn default() -> Self {
         Self {
-            batch_close_us: 1_000,
+            batch_close_us: 200,
+            batch_close_busy_us: 1_000,
             batch_close_bytes: 1 << 20,
             log_segment_bytes: 256 << 20,
             log_ram_bytes: 8 << 20,

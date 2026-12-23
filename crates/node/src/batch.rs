@@ -1,23 +1,36 @@
 //! Group commit on the leader: commands are collected into one
-//! batch that closes after `batch_close_us` or `batch_close_bytes`, then the
+//! batch that closes after `Env::batch_close_us` or `batch_close_bytes`, then the
 //! whole batch is one Raft entry. The leader closes a batch at once when it
 //! opens on an idle group (nothing of its own in flight).
+//!
+//! Commands nobody waits for (`push_idle`: delivery acks) open no batch of
+//! their own: they stay for the next command somebody waits for, at most
+//! `COMPANY_US`, and share its round.
 
 use crate::sink::Waiter;
 use plinth_core::cmd::Batch;
-use plinth_core::{LogTime, Mono};
+use plinth_core::LogTime;
 use plinth_state::hooks::LeaderEngine;
 
 /// Most commands per batch. A schedule id is `(index << 16) | position`, so
 /// a batch must stay below 65,536 commands; this leaves a wide margin.
 pub(crate) const BATCH_CMDS_MAX: usize = 16_384;
 
+/// The longest a command nobody waits for stays in the open batch without
+/// one somebody waits for, in microseconds. Far below what acts on a late
+/// delivery ack (the source resends after a second), far above the gap
+/// between two batches of a group with work.
+pub(crate) const COMPANY_US: u64 = 5_000;
+
 /// What `push` did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Push {
-    /// First command of a new batch: the leader closes it at once if its
-    /// group is idle, else arms the close timer.
+    /// First command of a new batch that somebody waits for: the leader
+    /// closes it at once if its group is idle, else arms the close timer.
     Opened,
+    /// First command of a new batch, and nobody waits for it: the leader
+    /// arms the close timer with `COMPANY_US`.
+    Kept,
     /// Added to the open batch.
     Added,
     /// The batch reached its size limit: close it now.
@@ -29,7 +42,7 @@ pub(crate) enum Push {
 pub(crate) enum Close {
     /// Opened on an idle group: nothing to wait behind.
     Idle,
-    /// The window (`batch_close_us`) ended.
+    /// The window (`Env::batch_close_us`) ended.
     Window,
     /// The size limit was reached.
     Full,
@@ -42,24 +55,25 @@ pub(crate) struct Batcher<E: LeaderEngine> {
     cmds: Vec<E::Cmd>,
     waiters: Vec<Waiter>,
     bytes: usize,
-    close_us: u64,
     close_bytes: usize,
     timer: Option<u64>,
+    /// Somebody waits for a command of the open batch.
+    awaited: bool,
     last_time: LogTime,
 }
 
 impl<E: LeaderEngine> Batcher<E> {
     /// An empty batcher. `last_time` is the time of the last batch in the log.
-    pub fn new(close_us: u64, close_bytes: usize, last_time: LogTime) -> Self {
+    pub fn new(close_bytes: usize, last_time: LogTime) -> Self {
         Self {
             cmds: Vec::new(),
             waiters: Vec::new(),
             bytes: 0,
-            close_us,
             // A zero limit would close on every command; one command per
             // batch is the most that makes sense.
             close_bytes: close_bytes.max(1),
             timer: None,
+            awaited: false,
             last_time,
         }
     }
@@ -74,25 +88,30 @@ impl<E: LeaderEngine> Batcher<E> {
         self.bytes
     }
 
-    /// Add one command.
+    /// Add one command somebody waits for.
     #[inline]
     pub fn push(&mut self, cmd: E::Cmd, waiter: Waiter) -> Push {
-        let opened = self.cmds.is_empty();
+        let first = !std::mem::replace(&mut self.awaited, true);
+        self.add(cmd, waiter, if first { Push::Opened } else { Push::Added })
+    }
+
+    /// Add one command nobody waits for.
+    pub fn push_idle(&mut self, cmd: E::Cmd) -> Push {
+        let first = self.cmds.is_empty();
+        self.add(cmd, Waiter::Nobody, if first { Push::Kept } else { Push::Added })
+    }
+
+    /// Add one command; `Push::Full` or `did`.
+    #[inline]
+    fn add(&mut self, cmd: E::Cmd, waiter: Waiter, did: Push) -> Push {
         self.bytes += E::cmd_bytes(&cmd);
         self.cmds.push(cmd);
         self.waiters.push(waiter);
         if self.bytes >= self.close_bytes || self.cmds.len() >= BATCH_CMDS_MAX {
             Push::Full
-        } else if opened {
-            Push::Opened
         } else {
-            Push::Added
+            did
         }
-    }
-
-    /// When the batch opened at `now` must close.
-    pub fn close_at(&self, now: Mono) -> Mono {
-        now.plus_us(self.close_us)
     }
 
     /// Remember the timer armed for the open batch.
@@ -130,6 +149,7 @@ impl<E: LeaderEngine> Batcher<E> {
         self.last_time = time;
         self.bytes = 0;
         self.timer = None;
+        self.awaited = false;
         // The next batch starts at this one's size: no regrowth from empty.
         let (n, w) = (self.cmds.len(), self.waiters.len());
         let cmds = std::mem::replace(&mut self.cmds, Vec::with_capacity(n));
@@ -142,6 +162,7 @@ impl<E: LeaderEngine> Batcher<E> {
         self.cmds.clear();
         self.bytes = 0;
         self.timer = None;
+        self.awaited = false;
         std::mem::take(&mut self.waiters)
     }
 }
@@ -160,7 +181,7 @@ mod tests {
 
     #[test]
     fn first_push_opens_then_adds() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(0));
+        let mut b = Batcher::new(1 << 20, LogTime(0));
         assert!(b.is_empty());
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Added);
@@ -170,18 +191,18 @@ mod tests {
     #[test]
     fn closes_on_bytes() {
         // The limit is two commands' estimate: the first opens, the second fills.
-        let mut b = Batcher::new(200, 2 * Kv::cmd_bytes(&slice()), LogTime(0));
+        let mut b = Batcher::new(2 * Kv::cmd_bytes(&slice()), LogTime(0));
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Full);
         assert!(b.take(0).is_some());
         // A single command over the limit closes its batch at once.
-        let mut b = Batcher::new(200, 1, LogTime(0));
+        let mut b = Batcher::new(1, LogTime(0));
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Full);
     }
 
     #[test]
     fn closes_on_command_count() {
-        let mut b = Batcher::new(200, usize::MAX, LogTime(0));
+        let mut b = Batcher::new(usize::MAX, LogTime(0));
         for _ in 0..BATCH_CMDS_MAX - 1 {
             assert_ne!(b.push(slice(), Waiter::Nobody), Push::Full);
         }
@@ -192,7 +213,7 @@ mod tests {
     /// empty batch, stamped like any other, and then one with commands.
     #[test]
     fn only_take_any_closes_an_empty_batch() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(1_000));
+        let mut b = Batcher::new(1 << 20, LogTime(1_000));
         assert!(b.take(2_000).is_none());
         let (batch, waiters) = b.take_any(2_000);
         assert!(batch.cmds.is_empty() && waiters.is_empty());
@@ -205,7 +226,7 @@ mod tests {
 
     #[test]
     fn time_never_goes_back() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(1_000));
+        let mut b = Batcher::new(1 << 20, LogTime(1_000));
         b.push(slice(), Waiter::Nobody);
         let (batch, _) = b.take(500).expect("batch");
         assert_eq!(batch.time, LogTime(1_000));
@@ -219,7 +240,7 @@ mod tests {
 
     #[test]
     fn observed_time_raises_the_floor() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(0));
+        let mut b = Batcher::new(1 << 20, LogTime(0));
         b.observe_time(LogTime(9_000));
         b.observe_time(LogTime(5_000));
         assert_eq!(b.stamp(1), LogTime(9_000));
@@ -227,7 +248,7 @@ mod tests {
 
     #[test]
     fn take_returns_waiters_in_order_and_resets() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(0));
+        let mut b = Batcher::new(1 << 20, LogTime(0));
         b.push(slice(), Waiter::Slice { snapshot: false });
         b.push(slice(), Waiter::Nobody);
         b.set_timer(7);
@@ -241,7 +262,7 @@ mod tests {
 
     #[test]
     fn stale_timers_are_ignored() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(0));
+        let mut b = Batcher::new(1 << 20, LogTime(0));
         b.set_timer(3);
         assert!(b.is_timer(3));
         assert!(!b.is_timer(2));
@@ -249,7 +270,7 @@ mod tests {
 
     #[test]
     fn abandon_returns_waiters() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(0));
+        let mut b = Batcher::new(1 << 20, LogTime(0));
         b.push(slice(), Waiter::Slice { snapshot: false });
         assert_eq!(b.abandon(), vec![Waiter::Slice { snapshot: false }]);
         assert!(b.is_empty());
@@ -258,7 +279,7 @@ mod tests {
 
     #[test]
     fn the_next_batch_starts_at_the_last_batch_size() {
-        let mut b = Batcher::new(200, 1 << 20, LogTime(0));
+        let mut b = Batcher::new(1 << 20, LogTime(0));
         for _ in 0..40 {
             b.push(slice(), Waiter::Nobody);
         }
@@ -267,9 +288,28 @@ mod tests {
         assert!(b.cmds.capacity() >= 40 && b.waiters.capacity() >= 40);
     }
 
+    /// Commands nobody waits for open no batch; the first awaited one does,
+    /// with them in front of it, and so it goes in the next batch.
     #[test]
-    fn close_at_adds_close_time() {
-        let b = Batcher::new(200, 1 << 20, LogTime(0));
-        assert_eq!(b.close_at(Mono(1_000)), Mono(201_000));
+    fn commands_nobody_waits_for_stay_until_an_awaited_one_opens_the_batch() {
+        let mut b = Batcher::new(1 << 20, LogTime(0));
+        for _ in 0..2 {
+            assert_eq!(b.push_idle(slice()), Push::Kept);
+            assert_eq!(b.push_idle(slice()), Push::Added);
+            assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
+            assert_eq!(b.push(slice(), Waiter::Nobody), Push::Added);
+            assert_eq!(b.push_idle(slice()), Push::Added);
+            assert_eq!(b.take(10).expect("batch").0.cmds.len(), 5);
+        }
+        assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
+        b.abandon();
+        assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened, "an abandoned batch is over");
+    }
+
+    #[test]
+    fn commands_nobody_waits_for_fill_a_batch_too() {
+        let mut b = Batcher::new(2 * Kv::cmd_bytes(&slice()), LogTime(0));
+        assert_eq!(b.push_idle(slice()), Push::Kept);
+        assert_eq!(b.push_idle(slice()), Push::Full);
     }
 }

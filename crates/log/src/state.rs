@@ -66,6 +66,9 @@ pub(crate) struct LogState {
     pub confs: Vec<(u64, ConfState)>,
     /// Snapshot marker served to lagging followers.
     pub marker: Option<SnapshotMarker>,
+    /// A committed trim not done yet: the entries below the index are to
+    /// go, and the marker then becomes [`LogState::marker`].
+    pub owed: Option<(u64, SnapshotMarker)>,
     /// Raft's applied index as last reported (RAM floor).
     pub applied: u64,
     /// The machine boot the log was last opened in (0 = none recorded).
@@ -84,6 +87,7 @@ impl Default for LogState {
             hard: HardState::default(),
             confs: Vec::new(),
             marker: None,
+            owed: None,
             applied: 0,
             boot: 0,
         }
@@ -201,6 +205,7 @@ impl LogState {
         self.hard.commit = self.hard.commit.max(index);
         self.apply_conf(index, conf);
         self.marker = Some(marker);
+        self.owed = None;
         self.prune_confs();
     }
 
@@ -226,6 +231,7 @@ impl LogState {
         // Keep the point whose region holds `first` and everything after it.
         let keep_points = self.points.partition_point(|p| p.index <= self.first).saturating_sub(1);
         self.points.drain(..keep_points);
+        self.owed.take_if(|(below, _)| *below <= self.first);
         self.prune_confs();
         true
     }
@@ -269,6 +275,12 @@ impl LogState {
     pub fn set_marker(&mut self, marker: SnapshotMarker) {
         self.marker = Some(marker);
         self.prune_confs();
+    }
+
+    /// The entries below `below` are to go, and `marker` comes with that;
+    /// takes back what was owed before.
+    pub fn owe_trim(&mut self, below: u64, marker: SnapshotMarker) {
+        self.owed = (below > self.first).then_some((below, marker));
     }
 
     /// The configuration in effect at `index`.

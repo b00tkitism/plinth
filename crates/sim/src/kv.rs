@@ -487,6 +487,33 @@ mod tests {
         assert_eq!(check_kv(&h), Vec::<Violation>::new());
     }
 
+    /// A run's verdict holds what each of these checks found. An allowed
+    /// loss explains only the read of a lost version's value and an upload
+    /// S3 never took, not a value nobody wrote and not what
+    /// never finished.
+    #[test]
+    fn a_wrong_read_a_made_up_value_and_a_stuck_change_fail_the_run() {
+        use crate::history::{ActiveSample, AllowedLoss};
+        use plinth_core::{DcId, GroupId, NodeId};
+        let unknown = KvRecord { reply: None, ..put(1, 11, 2, (0, 9)) };
+        let ops = vec![put(1, 10, 1, (0, 1)), unknown, get_value(1, 1, 11, (4, 5)), put(2, 20, 1, (6, 7)), get_value(2, 2, 77, (8, 9))];
+        let mut h = history(ops, &[(1, fin(2, 11, INITIAL_BALANCE)), (2, fin(2, 20, INITIAL_BALANCE))]);
+        h.stuck.push(Violation("a member change still running".into()));
+        h.unstored.push(Violation("upload never finished".into()));
+        let (failed, allowed) = crate::judge::<KvSim>(&h);
+        let has = |found: &[Violation], what: &str| found.iter().any(|v| v.0.contains(what));
+        assert_eq!((failed.len(), allowed.len()), (4, 0), "{failed:?}");
+        for what in ["read value 11 at version 1, acked 10", "read value 77 at version 2, which no put asked for", "still running", "never finished"] {
+            assert!(has(&failed, what), "{what}: {failed:?}");
+        }
+        let served = |k: u64| (NodeId(1), DcId(1), GroupId(7), key(k).vshard());
+        h.active.push(ActiveSample { at_ns: 0, active: vec![served(1), served(2)] });
+        h.allowed_losses.push(AllowedLoss { group: GroupId(7), at_ns: 20, what: "lost".into() });
+        let (failed, allowed) = crate::judge::<KvSim>(&h);
+        assert_eq!((failed.len(), allowed.len()), (2, 1), "{failed:?} {allowed:?}");
+        assert!(has(&allowed, "read value 11 at version 1, acked 10"), "{allowed:?}");
+    }
+
     #[test]
     fn a_version_going_down_is_caught() {
         let h = history(vec![get(1, 3, (0, 5)), get(1, 2, (6, 7))], &[(1, fin(3, 0, 100))]);
@@ -561,6 +588,14 @@ mod tests {
         assert_eq!(written(&t), vec![key(1), key(2)]);
         assert_eq!(route_key(&t), Some(key(1)));
         assert!(written(&KvRequest::Get { key: key(1) }).is_empty());
+    }
+
+    /// An upload that never ends holds snapshots and trims back and fails no
+    /// read: the run fails for it.
+    #[test]
+    fn an_upload_that_never_ends_fails_the_run() {
+        let r = run(SimConfig { upload_refusals: 1.0, ..SimConfig::default() });
+        assert!(r.violations.iter().any(|v| v.0.contains("not stored 300 s after the faults ended")), "{:?}", r.violations);
     }
 
     /// A whole run of the kv engine through `Node<Kv>` with faults, moves

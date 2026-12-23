@@ -14,6 +14,7 @@ use plinth_core::NodeId;
 use plinth_wire::{frame_into, ClientFrame, FrameReader};
 use rand::Rng;
 
+use crate::history::Violation;
 use crate::world::{End, Event, SimEngine, SimMachine, World};
 
 const MS: u64 = 1_000_000;
@@ -27,6 +28,10 @@ const ATTEMPT_TIMEOUT: u64 = 1_000 * MS;
 const LAST_ERRORS: usize = 8;
 /// Longest wait of the final reads for a move or member change to finish.
 const FINAL_WAIT_MAX: u64 = 120_000 * MS;
+/// Longest wait of the final reads for the engines' uploads: two of the
+/// longest waits between two sends of one (`plinth_node`'s `RETRY_MAX_MS`),
+/// and room.
+const UPLOADS_WAIT_MAX: u64 = 300_000 * MS;
 
 /// A frame on a client connection of engine `E`. Clients never subscribe,
 /// so pushes carry nothing.
@@ -319,12 +324,20 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let client = op.client;
         if self.probing && reply.is_none() {
             let what = format!("{:?}: no answer in {} s from a healthy cluster; last errors {:?}", op.key, OP_DEADLINE / 1_000 / MS, op.last_errors);
-            self.history.stuck.push(crate::history::Violation(what));
+            self.history.stuck.push(Violation(what));
         }
         E::record(self, id, op, reply);
         self.clients[client].ops_done += 1;
         let think = if self.cfg.think_ms == 0 { 0 } else { self.rng.gen_range(0..self.cfg.think_ms) * MS };
         self.schedule_in(think, Event::ClientNext { client });
+    }
+
+    /// The uploads the running engines still wait for.
+    fn uploads_waiting(&self) -> Vec<String> {
+        (self.nodes.iter().enumerate())
+            .filter_map(|(i, n)| n.machine.as_ref().map(|m| (i, m.debug_uploads_waiting())))
+            .flat_map(|(i, paths)| paths.into_iter().map(move |p| format!("node {}: upload {p}", i + 1)))
+            .collect()
     }
 
     /// Start the final reads once the workload and any move or member
@@ -337,8 +350,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         // A move or member change still running would leave keys frozen
-        // or deliveries held: wait for it, but not for ever (one that never
-        // ends is reported by the reads that fail).
+        // or deliveries held: wait for it, but not for ever. The cluster is
+        // healthy again, so one that never ends fails the run: the group may
+        // serve without the member it waits for, and then no read fails.
         let due = *self.final_due.get_or_insert(self.now);
         let busy: Vec<&str> = [(self.moving.is_some(), "a move"), (self.member_change.is_some(), "a member change")]
             .into_iter()
@@ -349,10 +363,29 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule_in(1_000 * MS, Event::FinalReads);
                 return;
             }
-            self.note(format!("final reads start with {} still running", busy.join(" and ")));
+            let what = Violation(format!("{} still running {} s after the faults ended", busy.join(" and "), FINAL_WAIT_MAX / 1_000 / MS));
+            // Once, though the probe operations come back here.
+            if !self.history.stuck.contains(&what) {
+                self.note(what.0.clone());
+                self.history.stuck.push(what);
+            }
         }
         if self.cfg.probe_ops > 0 && !self.probed {
             return self.drive_probes();
+        }
+        // An upload that never ends holds its group's snapshots back, so
+        // its trims, and no read fails.
+        let waiting = self.uploads_waiting();
+        if !waiting.is_empty() {
+            if self.now.saturating_sub(due) < UPLOADS_WAIT_MAX {
+                self.schedule_in(1_000 * MS, Event::FinalReads);
+                return;
+            }
+            for what in waiting {
+                let what = Violation(format!("{what} not stored {} s after the faults ended", UPLOADS_WAIT_MAX / 1_000 / MS));
+                self.note(what.0.clone());
+                self.history.unstored.push(what);
+            }
         }
         self.note("final reads start".to_string());
         // Delivery streams still busy after the quiet period (a trace aid).

@@ -28,6 +28,10 @@ Besides the loop there is one `syncfs` thread in the periodic sync mode
 (io_uring has no opcode for it) and the kernel's io-wq workers for file work
 io_uring cannot finish inline, capped by `iowq_bounded_workers` (32).
 
+Two engines talk over two TCP connections, each used in one direction. The
+kernel would answer every small receive on them with an ACK packet of its own,
+so the loop asks it to delay ACKs there.
+
 Most components are sans-IO: the raft log, for example, emits disk operations
 as outputs and receives their completions as inputs. The runtime turns those
 into io_uring submissions, and the simulator drives the same code with a fake
@@ -122,15 +126,25 @@ bad record in the last segment is a torn write and the rest of that segment is
 zeroed and synced before new appends; a bad record anywhere earlier is fatal.
 
 A log entry is one batch of commands. The leader closes a batch after
-`batch_close_us` (1 ms) or `batch_close_bytes` (1 MiB), whichever comes
-first. A batch that opens while the group is idle, with no batch of the
+a window or `batch_close_bytes` (1 MiB), whichever comes first. The window is
+`batch_close_us` (200 µs) while the engine's loop has time to spare and
+`batch_close_busy_us` (1 ms) while it is busy. A batch that opens while the group is idle, with no batch of the
 leader's proposed and not yet applied, closes at once: a lone write at light
 load does not wait for company. Under load a batch is always in flight, so new
 commands collect behind it and close by time or size as before. The window
-sets how many raft rounds a group runs a second at any load: at 200 µs a
-batch behind one in flight held 1.5-2 commands at low load, and each round
-costs every member a log write and two messages. The leader's stats line
-counts how its batches closed (idle, window, full, other). All file work of a
+sets how many raft rounds a group runs a second, and each round costs every
+member a log write and two messages. A quiet loop spends that work to answer
+sooner; on a busy one commands wait for the loop anyway, and fewer, fuller
+rounds make that wait shorter. The runtime tells the engine which it is
+(`Input::Load`), from the share of time the loop worked in the last second:
+busy from 50 % on, quiet again below 42 %. The leader's stats line counts how
+its batches closed (idle, window, full, other).
+
+The source of a delivery records in its log that the entry arrived. Nobody
+waits for that record, so it never starts a round by itself: it goes with the
+next command somebody waits for, or alone after 5 ms. The window of a stream
+does not wait for it either: it moves when the destination's ack arrives. All
+file work of a
 log goes through one sequential queue, and records that become ready while a
 step runs are written together and share one sync: group commit falls out of
 that.
@@ -172,7 +186,11 @@ acknowledged. Until it has caught up with a leader:
   the newest configuration change removed while the log keeps the one before
   it (raft counts a member by the configuration it applied, so the old
   quorum may have committed an entry with the help of the member being
-  removed, which then still holds it). So that a removed member gone for
+  removed, which then still holds it), and every voter that a change in the
+  candidate's log adds and that is not applied there yet (the leader may
+  have applied that change and committed entries with the help of the voter
+  added, which alone holds them once the leader lost them). So that a
+  removed member gone for
   good does not hold elections up for `lost_tail_alone_ms`, the leader
   snapshots as soon as it applies such a change (or leads with one not
   yet compacted; an idle group gets an empty batch past the change, as a
@@ -341,13 +359,16 @@ count in the planner):
    part at S under G2. The restored base's header names G so G2 accepts
    that side part; G2's own later files name only G2. With no snapshot in
    S3 the restore stops here and G is untouched.
-3. **Fence.** G's etcd record loses its members and names G2, and G2's
+3. **Fence.** G's etcd record loses its members and names G2, unless the
+   old voter's helper is registered again (one etcd transaction), and G2's
    gets its engine as voter. Engines stop routing deliveries to G. If G's
    old voter returns, its helper sends `DropGroup` for G before anything
    else, and an engine serves no request before its helper's first map,
    which the helper sends only once its view is loaded from etcd (the view
-   names the helper's own registration). So the old member never serves
-   again. Its engine then stops G, writes the marker `log/<G>.dropped`
+   names the helper's own registration) and, to an engine with 1-voter
+   groups, once it read the restored groups anew ("Self-fence"). So the
+   old member never serves again. Its engine then stops G, writes the
+   marker `log/<G>.dropped`
    (G's files stay, for an operator) and exits to close G's files, and
    later starts never start G. The helper also passes on no upload of G.
    A voter seen again before the fence ends the restore. When G is due
@@ -386,8 +407,14 @@ for more than `silence_ms` (checked every engine tick) serves nothing
 (`NotReady`, for every request), proposes nothing (no leader timers, no
 deliveries taken), uploads nothing (kept for later) and closes the
 helper's connection. Only a new connection's map ends the fence, and that
-connection drops restored groups first. The bound: the registration lease
-lives at least until its last renewal began (time c), so the detector
+connection drops restored groups first. The helper's watched view may be
+from before the restore, so to an engine with 1-voter groups it sends that
+map only after a fresh renewal of its registration and then a new read of
+the group records, with a `KeepAlive` before it. While its helper cannot
+reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
+
+The bound: the registration lease lives at least until its last renewal
+began (time c), so the detector
 sees it missing from c at the earliest and restores from c + R. The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
@@ -816,7 +843,9 @@ still serves `v`:
    with data still waiting for a slice. Until the delta, A's leader starts no
    snapshot, since one would drop the dirty marks the delta needs.
 2. B commits `Import(v, base)` and holds it as inactive.
-3. A commits `Freeze(v, e)`, refused unless `e` is newer than `v`'s epoch.
+3. A commits `Freeze(v, e)`, refused unless `e` is newer than `v`'s epoch,
+   and while a key of `v` is frozen to move to another DC (the steps that end
+   that move come to A).
    From then on A answers `Moved` for `v` and items to it bounce. `Freeze`
    closes the open segment.
 4. **Delta.** A's leader exports every unit of `v` changed after the base
@@ -830,14 +859,16 @@ still serves `v`:
    so moves of other vshards never conflict.
 7. B commits `Activate(v, e+1)` and serves. A commits `Release` and drops `v`.
 
-An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A. Every step
+An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
+`DropImport` on B, which also ends an import B still fetches. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
 unit took between the two. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
 means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
-is never active in two groups.
+is never active in two groups. The planner does the same every round with a
+move of its own that failed, until its groups answer.
 
 A vshard is first assigned by creating its key as `(G, 1)` only if absent,
 then `Activate(v, 1)` on G with no import, which only works for a vshard its
@@ -990,7 +1021,9 @@ does, and tells the engine what it learned. It keeps the engine's view of the
 map, group members and peer addresses current, uploads and verifies snapshot
 files, warm segments and move exports, fetches objects, merges snapshot
 deltas, builds cold page files, keeps followers' local copies, removes local
-files no longer needed and runs vshard moves.
+files no longer needed and runs vshard moves. A fetched file
+(`fetch/<request>`) is removed 5 minutes after its download: the engine opens
+it at once and reads on through its handle.
 
 It sends the members of every DC's groups into one table in the engine,
 which is safe because group ids hold their DC. A group found in a DC's etcd

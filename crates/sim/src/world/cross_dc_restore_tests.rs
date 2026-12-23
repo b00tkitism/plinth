@@ -36,15 +36,15 @@ impl Script {
     }
 
     fn with_tune(tune: Tune) -> Self {
-        Self::with(tune, true)
+        Self::with(tune, true, 8)
     }
 
-    fn with(tune: Tune, sync_on_commit: bool) -> Self {
+    fn with(tune: Tune, sync_on_commit: bool, keys: u64) -> Self {
         let cfg = SimConfig {
             dcs: 2,
             nodes: 2,
             groups: 1,
-            keys: 8,
+            keys,
             second_keys: 0,
             clients: 0,
             faults: false,
@@ -195,7 +195,7 @@ fn an_entry_held_at_the_snapshot_and_sent_after_it_applies_once() {
 /// not 103). So a 1-voter engine refuses periodic sync: none starts.
 #[test]
 fn one_voter_engines_refuse_periodic_sync() {
-    let mut s = Script::with(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune }, false);
+    let mut s = Script::with(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune }, false, 8);
     s.run_ms(1_000);
     assert!(s.w.nodes.iter().all(|n| n.machine.is_none()), "an engine runs");
     assert!(s.w.history.notes.iter().any(|n| n.contains("exits after a fatal error")));
@@ -256,9 +256,9 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         (3, 3, 1, Voters::THREE),
         (3, 3, 2, Voters::ONE),
         (3, 3, 3, Voters::THREE),
-        // A bounce that teaches an owner is rare (6 in 2,400 seeds of three
-        // voters with the 1 ms batch window).
-        (3, 3, 828, Voters::THREE),
+        // A bounce that teaches an owner is rare (a few in 1,000 seeds of
+        // three voters).
+        (3, 3, 691, Voters::THREE),
         (3, 1, 1, Voters::ONE),
         (3, 1, 2, Voters::THREE),
         (8, 1, 1, Voters::THREE),
@@ -409,4 +409,46 @@ fn cross_dc_latency() {
     // The world's WAN delay is drawn per frame from this range (one way,
     // on top of the LAN delay); printing one draw would say nothing.
     println!("BENCH cross_dc_wan_delay {}..{} ms one way, uniform per frame", WAN_MS.start, WAN_MS.end - 1);
+}
+
+/// Bench: 4,000 transfers to another DC given at once, so the stream's
+/// window (`INFLIGHT_PER_STREAM`) stays full over the slow link: how long
+/// until all of them arrived.
+/// `cargo test --release -p plinth-sim cross_dc_full_window -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn cross_dc_full_window() {
+    const N: u64 = 4_000;
+    let mut s = Script::with(SimConfig::default().tune, true, 128);
+    assert!(s.until(10_000, |w| (0..2).any(|i| serves(w, i, G)) && (2..4).any(|i| serves(w, i, D))), "both DCs serve");
+    let keys = s.w.keys();
+    // Many sources: one key's balance pays for `INITIAL_BALANCE` transfers.
+    let from: Vec<Key> = keys.iter().copied().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    assert!(from.len() as u64 * plinth_kvtest::INITIAL_BALANCE > N + 100, "{} sources", from.len());
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    for k in &from {
+        s.done(KvRequest::Put { key: *k, value: 1, if_version: None });
+    }
+    s.done(KvRequest::Transfer { from: from[0], to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+    s.run_ms(1_000);
+    let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: G, dst_dc: DcId(2), dst_group: D };
+    let arrived = |w: &KvWorld| (2..4).filter_map(|i| Some(w.nodes[i].machine.as_ref()?.leader_state(D)?.inbound_applied(stream).0)).max().unwrap_or(0);
+    let (before, at) = (arrived(&s.w), s.w.now);
+    for i in 0..N as usize {
+        s.w.start_op(0, KvRequest::Transfer { from: from[i % from.len()], to: KeyAt { key: b, dc: DcId(2) }, amount: 1 }, false, crate::OP_DEADLINE);
+    }
+    let mut half = None;
+    loop {
+        let got = arrived(&s.w) - before;
+        let ms = (s.w.now - at) / MS;
+        if got >= N / 2 {
+            half.get_or_insert(ms);
+        }
+        if got == N || ms > 60_000 {
+            println!("BENCH cross_dc_full_window {got} of {N} arrived in {ms} ms, half of them in {half:?} ms");
+            return;
+        }
+        s.run_ms(1);
+    }
 }

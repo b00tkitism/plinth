@@ -161,10 +161,18 @@ pub enum PeerMsg<I> {
         /// `Ack::restores`).
         restores: Vec<Restore>,
     },
+    /// A standby (a learner in another DC than its group's) -> a front door
+    /// of the group's DC -> the group's leader, always in a `Forward`: it
+    /// hears no leader. The leader's node learns its address from the
+    /// `Forward`, and raft's next heartbeat goes there.
+    Standby {
+        /// The group.
+        group: GroupId,
+    },
     /// Origin -> a front door of the destination's DC -> the destination
-    /// group's leader: a `Deliveries` or `DrainQuery` frame whose sender
-    /// does not know that leader. The front door forwards it in memory; the leader answers
-    /// `origin` at `addr` directly.
+    /// group's leader: a `Deliveries`, `DrainQuery` or `Standby` frame whose
+    /// sender does not know that leader. The front door forwards it in
+    /// memory; the leader answers `origin` at `addr` directly.
     Forward {
         /// The sending process.
         origin: NodeId,
@@ -174,7 +182,7 @@ pub enum PeerMsg<I> {
         /// lead the group forwards it to the leader it knows, up to
         /// `FORWARD_HOPS_MAX` (so stale views never bounce it for ever).
         hops: u8,
-        /// The frame: `Deliveries` or `DrainQuery` (`forwarded_to`).
+        /// The frame: one that `forwarded_to` names a group for.
         frame: Box<PeerMsg<I>>,
     },
     /// Follower -> its groups' leader node, after each periodic `syncfs`
@@ -267,12 +275,12 @@ pub const FORWARD_HOPS_MAX: u8 = 2;
 
 impl<I> PeerMsg<I> {
     /// The group a frame that may be forwarded is for: a `Deliveries`
-    /// frame's destination, a `DrainQuery`'s asked group. `None` for every
-    /// other message (it is never forwarded).
+    /// frame's destination, a `DrainQuery`'s asked group, a `Standby`'s own.
+    /// `None` for every other message (it is never forwarded).
     pub fn forwarded_to(&self) -> Option<GroupId> {
         match self {
             PeerMsg::Deliveries { stream, .. } => Some(stream.dst_group),
-            PeerMsg::DrainQuery { group, .. } => Some(*group),
+            PeerMsg::DrainQuery { group, .. } | PeerMsg::Standby { group } => Some(*group),
             _ => None,
         }
     }

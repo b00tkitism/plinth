@@ -880,7 +880,7 @@ fn conf_history_answers_snapshot_metadata() {
     log.set_conf_state(LogIndex(9), voters(&[1, 2, 3]), &mut out);
     drive(&mut log, &mut disk, out);
     assert_eq!(log.newest_change(), Some((&voters(&[1, 2]), &voters(&[1, 2, 3]))));
-    log.set_snapshot_marker(SnapshotMarker { index: LogIndex(7), term: 1 });
+    log.set_marker(SnapshotMarker { index: LogIndex(7), term: 1 });
     let snap = log.snapshot(0, 2).unwrap();
     let meta = snap.metadata.clone().unwrap();
     assert_eq!((meta.index, meta.term), (7, 1));
@@ -934,7 +934,7 @@ fn a_member_added_after_the_marker_receives_itself_as_a_learner() {
     log.set_conf_state(LogIndex(4), voters(&[1, 3]), &mut out);
     log.set_conf_state(LogIndex(9), voters(&[1, 2, 3]), &mut out);
     drive(&mut log, &mut disk, out);
-    log.set_snapshot_marker(SnapshotMarker { index: LogIndex(7), term: 1 });
+    log.set_marker(SnapshotMarker { index: LogIndex(7), term: 1 });
     let conf_to = |to: u64| log.snapshot(0, to).unwrap().metadata.unwrap().conf_state.unwrap();
     assert_eq!(conf_to(2), ConfState { voters: vec![1, 3], learners: vec![2], ..ConfState::default() });
     assert_eq!(conf_to(3), voters(&[1, 3]));
@@ -948,7 +948,7 @@ fn snapshot_without_marker_is_temporarily_unavailable() {
     let (mut log, _) = open(&mut disk, 1 << 20, true);
     let unavailable: raft::Result<Snapshot> = Err(Error::Store(StorageError::SnapshotTemporarilyUnavailable));
     assert_eq!(log.snapshot(0, 2), unavailable);
-    log.set_snapshot_marker(SnapshotMarker { index: LogIndex(3), term: 1 });
+    log.set_marker(SnapshotMarker { index: LogIndex(3), term: 1 });
     // No configuration known at that index.
     assert_eq!(log.snapshot(0, 2), unavailable);
     let mut out = Vec::new();
@@ -1586,7 +1586,7 @@ fn marker_round_trip_and_errors() {
 }
 
 
-/// `set_commit`, `set_applied`, `set_conf_state` and `set_snapshot_marker`
+/// `set_commit`, `set_applied`, `set_conf_state` and `owe_trim`
 /// promise durability only with the next `Persisted` (see their docs): a
 /// crash before it may lose them, and the log stays consistent.
 #[test]
@@ -1598,13 +1598,14 @@ fn unnumbered_records_may_be_lost_before_next_persist() {
     log.set_commit(5, &mut out);
     log.set_conf_state(LogIndex(3), voters(&[1, 2]), &mut out);
     drive(&mut log, &mut disk, out);
+    log.owe_trim(LogIndex(4), SnapshotMarker { index: LogIndex(4), term: 1 });
     log.set_applied(LogIndex(4));
-    log.set_snapshot_marker(SnapshotMarker { index: LogIndex(4), term: 1 });
     tick(&mut log, &mut disk);
     // Recovery still succeeds, with either the old or the new value of each.
     let log = reopen(&mut disk, 1 << 20);
     assert!([2, 5].contains(&log.initial_state().unwrap().hard_state.commit));
     assert!([LogIndex(0), LogIndex(4)].contains(&log.applied()));
+    assert!(log.applied() == LogIndex(0) || log.owed_trim() == Some(LogIndex(4)), "written before the floor");
     assert_eq!(log.last_index().unwrap(), 5);
 }
 
@@ -2293,4 +2294,68 @@ fn write_fuzz_seeds() {
     for (i, seg) in real_segments().iter().enumerate() {
         std::fs::write(d.join(i.to_string()), seg).unwrap();
     }
+}
+
+/// A committed trim whose work waits (`owe_trim`) is still owed after a
+/// restart, also from a later segment's header, until it is done or a
+/// lowered commit takes it back.
+#[test]
+fn an_owed_trim_outlives_a_restart() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 600, true);
+    let mut out = Vec::new();
+    log.bootstrap(1, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    fill(&mut log, &mut disk, 1, 10, 1, 100);
+    let marker = SnapshotMarker { index: LogIndex(7), term: 1 };
+    assert_eq!(log.owed_trim(), None);
+    log.owe_trim(LogIndex(1), marker.clone());
+    assert_eq!(log.owed_trim(), None, "nothing lies below the first entry");
+    log.owe_trim(LogIndex(6), marker.clone());
+    log.set_applied(LogIndex(9));
+    // More segments: the last one's header carries it too.
+    fill(&mut log, &mut disk, 11, 29, 1, 100);
+    assert_eq!(persisted(&persist(&mut log, &mut disk, 30, vec![entry(30, 1, 100)], Some(hard(1, 0, 30)))), vec![30]);
+    let mut log = reopen(&mut disk, 600);
+    assert_eq!((log.owed_trim(), log.first_index().unwrap()), (Some(LogIndex(6)), 1));
+    assert!(log.snapshot(0, 2).is_err(), "the marker comes with the trim");
+
+    let mut out = Vec::new();
+    log.trim_owed(&mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!((log.owed_trim(), log.first_index().unwrap()), (None, 6));
+    assert_eq!(log.snapshot(0, 2).unwrap().metadata.unwrap().index, 7);
+    let mut log = reopen(&mut disk, 600);
+    assert_eq!((log.owed_trim(), log.first_index().unwrap()), (None, 6));
+    assert_eq!(log.snapshot(0, 2).unwrap().metadata.unwrap().index, 7);
+
+    // Periodic sync: the leader lacks entries the trim's snapshot holds.
+    log.owe_trim(LogIndex(12), SnapshotMarker { index: LogIndex(19), term: 1 });
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(19), &mut out);
+    assert_eq!(log.owed_trim(), Some(LogIndex(12)), "all of it is still committed");
+    log.lower_floors(LogIndex(18), &mut out);
+    assert_eq!(log.owed_trim(), None);
+    drive(&mut log, &mut disk, out);
+    fill(&mut log, &mut disk, 31, 32, 1, 100);
+    let log = reopen(&mut disk, 600);
+    assert_eq!((log.owed_trim(), log.first_index().unwrap()), (None, 6));
+}
+
+/// A leader's snapshot replaces the log: a trim of the old one is over.
+#[test]
+fn a_received_snapshot_ends_an_owed_trim() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    fill(&mut log, &mut disk, 1, 20, 1, 100);
+    log.owe_trim(LogIndex(15), SnapshotMarker { index: LogIndex(14), term: 1 });
+    let snap = Snapshot {
+        data: encode_marker(&SnapshotMarker { index: LogIndex(50), term: 3 }),
+        metadata: Some(SnapshotMetadata { index: 50, term: 3, conf_state: Some(voters(&[1, 2, 3])) }),
+    };
+    let mut out = Vec::new();
+    log.persist(21, Some(snap), Vec::new(), None, &mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!(log.owed_trim(), None);
+    assert_eq!(reopen(&mut disk, 1 << 20).owed_trim(), None);
 }

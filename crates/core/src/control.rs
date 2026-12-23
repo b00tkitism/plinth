@@ -157,7 +157,9 @@ pub enum AdminError {
 /// `FromEngine::AdminDone`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admin {
-    /// Bootstrap a new group with these voters (only on an empty member).
+    /// Bootstrap a new group with these voters (only on an empty member). A
+    /// learner added to a running group starts with it too, with the
+    /// members the change makes: it then takes the log from any entry.
     /// This, `JoinGroup` and `RestoreGroup` are done once they are on disk;
     /// a repeat before that is refused.
     CreateGroup {
@@ -175,8 +177,9 @@ pub enum Admin {
         group: GroupId,
     },
     /// Raft membership change, proposed by the leader. Refused while the
-    /// group's log was never trimmed if it adds a voter that is no learner:
-    /// only a snapshot tells an empty member who the members are.
+    /// group's log was never trimmed if it adds a voter that holds none of
+    /// it: only a snapshot tells an empty member who the members are. Also
+    /// refused until a majority of the new voters holds some of the log.
     ChangeMembers {
         /// Group.
         group: GroupId,

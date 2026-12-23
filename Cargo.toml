@@ -53,6 +53,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"
 etcd-client = "0.14"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1"
+socket2 = { version = "0.6", features = ["all"] }
 hdrhistogram = "7"
 clap = { version = "4", features = ["derive"] }
 

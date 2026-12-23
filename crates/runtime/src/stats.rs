@@ -8,6 +8,7 @@
 use plinth_core::io::{tag, Input};
 use plinth_core::Hist;
 use std::fmt::Write as _;
+use std::io;
 
 /// How often the counters are printed and reset.
 pub const STATS_INTERVAL_MS: u64 = 10_000;
@@ -16,6 +17,20 @@ pub const STATS_INTERVAL_MS: u64 = 10_000;
 pub trait StatsSource {
     /// Lines describing the interval since the last call; resets them.
     fn stats_lines(&mut self) -> Vec<String>;
+}
+
+/// Print counter lines to `to` (stderr) with one write. The loop waits for
+/// it, and an engine of 10,000 groups has a line for each: `eprintln!` makes
+/// three system calls per line.
+pub fn print_stats(mut to: impl io::Write, lines: &[String]) {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str("INFO stats ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    // Counters nobody can read are no reason to stop.
+    let _ = to.write_all(text.as_bytes());
 }
 
 /// The kind of one io_uring operation.
@@ -185,6 +200,7 @@ impl InputKey {
             Input::Listed { token, .. } => ("listed", Some(token)),
             Input::Done { token, .. } => ("done", Some(token)),
             Input::Timer { token } => ("timer", Some(token)),
+            Input::Load { .. } => ("load", None),
         };
         InputKey { kind, tag: token.map_or(0, |t| t.tag), group: token.map_or(0, |t| t.group) }
     }
@@ -489,6 +505,12 @@ impl LoopStats {
         self.send_ops
     }
 
+    /// Receive completions since the last report (tests).
+    #[cfg(test)]
+    pub fn receives(&self) -> u64 {
+        self.recv_cqes
+    }
+
     /// Sends that waited for room, this interval.
     #[cfg(test)]
     pub fn would_block(&self) -> u64 {
@@ -778,6 +800,28 @@ mod tests {
         s.completed_more(OpKind::Recv, 0, 500, 128);
         let r = s.op(OpKind::Recv, 0);
         assert_eq!((r.completed, r.bytes, r.in_flight), (1, 128, 1));
+    }
+
+    /// Stderr is not buffered: every write is a system call the loop waits
+    /// for.
+    #[test]
+    fn a_report_goes_out_in_one_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl io::Write for Writes {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.push(data.to_vec());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut to = Writes(Vec::new());
+        print_stats(&mut to, &["loop: a".into(), "group 7: b".into()]);
+        assert_eq!(to.0.concat(), b"INFO stats loop: a\nINFO stats group 7: b\n");
+        assert_eq!(to.0.len(), 1, "writes");
+        print_stats(&mut to, &[]);
+        assert_eq!(to.0.len(), 1, "no lines, no write");
     }
 
     #[test]
