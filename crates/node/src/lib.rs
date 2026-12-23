@@ -103,7 +103,7 @@ use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
 use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
-use plinth_core::control::{Admin, FromEngine, ToEngine};
+use plinth_core::control::{Admin, FromEngine, ToEngine, Uploaded};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
@@ -527,6 +527,12 @@ impl<E: NodeEngine> Node<E> {
     /// For simulation checkers: feed asks held (in flight or parked).
     pub fn debug_feed_asks(&self) -> usize {
         self.feeds.len()
+    }
+
+    /// For simulation checkers: the paths of the uploads not verified in
+    /// this DC yet.
+    pub fn debug_uploads_waiting(&self) -> Vec<String> {
+        self.uploads.waiting()
     }
 
     /// For simulation checkers: every running group's Raft view.
@@ -1933,7 +1939,9 @@ impl<E: NodeEngine> Node<E> {
     /// the answer dropped, they never wait for a reconnect.
     fn retry_helper_asks(&mut self, sink: &mut Sink<E>) {
         let (groups, home) = (&self.groups, self.cfg.dc);
-        let again = self.uploads.due(sink.now, |g, object| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home)));
+        let wanted = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home));
+        let superseded = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.superseded(object));
+        let again = self.uploads.due(sink.now, wanted, superseded);
         for m in again {
             self.send_helper(m, sink);
         }
@@ -2464,7 +2472,6 @@ mod tests {
     type Reply = KvReply;
     use plinth_core::config::Tune;
     use plinth_core::Key;
-    use plinth_core::control::Uploaded;
     use plinth_core::io::FileId;
     use plinth_core::{DcId, LogIndex, MapEpoch, MoveUnit, StreamKey, StreamSeq};
     use plinth_core::peer::Restore;

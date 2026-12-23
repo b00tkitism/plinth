@@ -160,6 +160,10 @@ pub trait SimMachine: Machine {
     fn debug_feed_asks(&self) -> usize {
         0
     }
+    /// Paths of the uploads not verified in this machine's DC yet.
+    fn debug_uploads_waiting(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Spare follower copies given up and built again (`Group::copy_give_ups`).
     fn debug_copy_give_ups(&self) -> (u64, u64) {
         (0, 0)

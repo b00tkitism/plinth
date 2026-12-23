@@ -2976,6 +2976,13 @@ impl<E: NodeEngine> Leader<E> {
             if !verified && self.own_snapshot_at.is_some_and(|at| sink.now.since(at) < wait) {
                 return;
             }
+            // An earlier leader may have written one at an index before our
+            // first batch, and a stored one is never overwritten: ours
+            // waits for a batch of our own (`fill_past`).
+            if self.state.applied().0 <= self.ready_at {
+                self.snapshot_soon(self.ready_at + 1);
+                return;
+            }
             self.snapshot_whole = !verified;
             self.snapshot_wanted = true;
             if soon {

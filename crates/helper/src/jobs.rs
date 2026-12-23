@@ -1220,10 +1220,9 @@ pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex, fl
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     let Some(start) = chain_start(&dir, &bases, &deltas, LogIndex(limit)) else { return Ok(vec![]) };
-    // Side parts below the newest snapshot: a restore reads only the
-    // part of its chain's last snapshot.
-    let newest = deltas.iter().chain(&bases).max().copied().unwrap_or(LogIndex(0));
-    let sides: Vec<(Kind, LogIndex)> = scan_sides(&dir)?.into_iter().filter(|i| *i < newest).map(|i| (Kind::Sec, i)).collect();
+    // Side parts too, no newer ones: a restore reads only its chain's last
+    // part, but one not stored yet holds its snapshot's upload back.
+    let sides: Vec<(Kind, LogIndex)> = scan_sides(&dir)?.into_iter().filter(|i| *i < start).map(|i| (Kind::Sec, i)).collect();
     let deltas = deltas.iter().rev().filter(|d| **d < start).map(|d| (Kind::Snap, *d));
     let bases = bases.iter().rev().filter(|b| **b < start).map(|b| (Kind::Base, *b));
     let mut removed = Vec::new();
@@ -3149,7 +3148,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_side_parts_below_the_newest_snapshot_are_pruned() {
+    async fn local_side_parts_go_with_their_snapshots() {
         let (_d, data) = data("prune-side").await;
         put(&data, "snap/1/00000000000000000002.base", b"b");
         put(&data, "snap/1/00000000000000000005.snap", b"d");
@@ -3158,8 +3157,10 @@ mod tests {
         }
         let removed = prune_snapshots(&data, GroupId(1), LogIndex(3), None).unwrap();
         let sec = |i| local_path(GroupId(1), Kind::Sec, LogIndex(i));
-        assert_eq!(removed, vec![sec(1), sec(2)]);
-        assert_eq!(scan_sides(&Path::new(&data).join("snap/1")).unwrap(), vec![LogIndex(5), LogIndex(6)]);
+        assert_eq!(removed, vec![sec(1)]);
+        // Part 2 belongs to the chain's start; it may not be stored yet, and
+        // its snapshot's upload waits for it.
+        assert_eq!(scan_sides(&Path::new(&data).join("snap/1")).unwrap(), vec![LogIndex(2), LogIndex(5), LogIndex(6)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

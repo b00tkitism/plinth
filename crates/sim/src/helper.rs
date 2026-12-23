@@ -617,9 +617,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// As the real helper's `jobs::prune_snapshots`: remove node `i`'s
     /// snapshot files of `s.group` below the newest base or whole delta
-    /// the log is trimmed past (S3 keeps them). Deltas newest first, then
-    /// bases, so what is left at any point still restores. Not while the
-    /// engine loads (it reads its chain). Returns how many went.
+    /// the log is trimmed past (S3 keeps them), and their side parts.
+    /// Side parts first, then deltas newest first, then bases, so what is
+    /// left at any point still restores. Not while the engine loads (it
+    /// reads its chain). Returns how many went.
     pub(crate) fn prune_snapshots(&mut self, i: usize, s: &GroupStatus) -> usize {
         let Some(limit) = s.first_index.0.checked_sub(1) else { return 0 };
         if s.loading {
@@ -644,8 +645,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let whole = |path: &str| disk.read_path(path).is_some_and(|b| plinth_state::snapfile::since(&mut b.as_slice()).is_ok_and(|x| x == LogIndex(0)));
         let start = files.iter().rev().filter(|(x, ..)| x.0 <= limit).find(|(_, base, path)| *base || whole(path)).map(|(x, ..)| *x);
         let Some(start) = start else { return 0 };
+        let sides = disk.list(&dir).unwrap_or_default().into_iter().filter(|name| {
+            let at = name.strip_suffix(".sec").and_then(|stem| stem.parse().ok()).map(LogIndex);
+            at.is_some_and(|x| x < start)
+        });
+        let sides: Vec<String> = sides.map(|name| format!("{dir}/{name}")).collect();
         let below = |base: bool| files.iter().rev().filter(move |(x, b, _)| *x < start && *b == base).map(|(.., p)| p.clone());
-        let dead: Vec<String> = below(false).chain(below(true)).collect();
+        let dead: Vec<String> = sides.into_iter().chain(below(false)).chain(below(true)).collect();
         let mut removed = 0;
         for path in &dead {
             if self.remove_file(i, path) {

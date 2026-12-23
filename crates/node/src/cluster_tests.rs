@@ -1685,6 +1685,36 @@ fn a_new_leaders_first_snapshot_is_whole_so_the_stored_chain_restores_every_key(
     }
 }
 
+/// Simulator seed 26001463: two leaders in a row wrote a snapshot at the
+/// same index, with other bytes (the second's is whole, and names its own
+/// term). A stored one is never overwritten, so the second's upload failed
+/// for ever, and a group without writes took no other: no trim, and no new
+/// voter. A leadership's snapshots are now at indexes of its own batches.
+#[test]
+fn two_leaders_in_a_row_never_write_a_snapshot_at_one_index() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let f = (l + 1) % 3;
+    let key = key(61);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    let first_of = |w: &mut World, n: usize| -> u64 {
+        let mut announced = Vec::new();
+        assert!(w.run_until(20_000, |w| {
+            announced.extend(verify_warm_only(w, helpers[n]));
+            !announced.is_empty()
+        }), "no snapshot on node {}: {}", n, w.describe());
+        announced[0]
+    };
+    let old = first_of(&mut w, l);
+    // Nobody writes any more: the next leader's state is the same one.
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "no move to {}: {}", f, w.describe());
+    let new = first_of(&mut w, f);
+    assert!(new > old, "node {f} wrote its snapshot at {new}, node {l} at {old}");
+}
+
 /// A subscription taken while Raft already led but before the leader side
 /// was built (`Group::leads`) ends when the member sees itself a follower,
 /// though no `Leader::abandon` runs: an `Ended` frame, once.

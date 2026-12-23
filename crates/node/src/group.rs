@@ -548,6 +548,13 @@ impl<E: NodeEngine> Group<E> {
         learner_match(raw, self.id, self.me.dc()).is_some() && self.leader.as_ref().is_some_and(|l| l.awaits_copy_elsewhere(object, home))
     }
 
+    /// True if `object` is a snapshot, or its side part, below the one this
+    /// member's log is trimmed past: the stores hold that one.
+    pub fn superseded(&self, object: &Uploaded) -> bool {
+        let (Uploaded::Snapshot { index } | Uploaded::Side { index, .. }) = object else { return false };
+        self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+    }
+
     /// The leader role, if this member is leader.
     pub fn leader_mut(&mut self) -> Option<&mut Leader<E>> {
         self.leader.as_mut()

@@ -482,9 +482,7 @@ pub enum FeedCheck {
 impl FeedHistory {
     /// An entry at `index` under `term` applied (a batch or an empty one).
     /// A run that starts at or past `index` under another term is gone: a
-    /// snapshot taken at its last batch may carry the run an empty entry
-    /// after it began, and a lost tail then wrote that index again under a
-    /// newer term. O(1) amortized.
+    /// lost tail wrote that index again under a newer term. O(1) amortized.
     #[inline]
     pub(crate) fn note(&mut self, index: LogIndex, term: u64) {
         while self.terms.last().is_some_and(|&(first, t)| first >= index && t != term) {
@@ -712,9 +710,8 @@ pub(crate) mod tests {
         assert_eq!((out, holes), before);
     }
 
-    /// A run an empty entry began past a snapshot's last batch, then that
-    /// index written again under a newer term: the newer run replaces it,
-    /// and the history still encodes and decodes.
+    /// An index written again under a newer term: the newer run replaces
+    /// the old one, and the history still encodes and decodes.
     #[test]
     fn a_term_run_written_again_from_its_start_replaces_the_old_one() {
         let mut h = FeedHistory::default();
