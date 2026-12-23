@@ -2,6 +2,10 @@
 //! batch that closes after `Env::batch_close_us` or `batch_close_bytes`, then the
 //! whole batch is one Raft entry. The leader closes a batch at once when it
 //! opens on an idle group (nothing of its own in flight).
+//!
+//! Commands nobody waits for (`push_idle`: delivery acks) open no batch of
+//! their own: they stay for the next command somebody waits for, at most
+//! `COMPANY_US`, and share its round.
 
 use crate::sink::Waiter;
 use plinth_core::cmd::Batch;
@@ -12,12 +16,21 @@ use plinth_state::hooks::LeaderEngine;
 /// a batch must stay below 65,536 commands; this leaves a wide margin.
 pub(crate) const BATCH_CMDS_MAX: usize = 16_384;
 
+/// The longest a command nobody waits for stays in the open batch without
+/// one somebody waits for, in microseconds. Far below what acts on a late
+/// delivery ack (the source resends after a second), far above the gap
+/// between two batches of a group with work.
+pub(crate) const COMPANY_US: u64 = 5_000;
+
 /// What `push` did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Push {
-    /// First command of a new batch: the leader closes it at once if its
-    /// group is idle, else arms the close timer.
+    /// First command of a new batch that somebody waits for: the leader
+    /// closes it at once if its group is idle, else arms the close timer.
     Opened,
+    /// First command of a new batch, and nobody waits for it: the leader
+    /// arms the close timer with `COMPANY_US`.
+    Kept,
     /// Added to the open batch.
     Added,
     /// The batch reached its size limit: close it now.
@@ -44,6 +57,8 @@ pub(crate) struct Batcher<E: LeaderEngine> {
     bytes: usize,
     close_bytes: usize,
     timer: Option<u64>,
+    /// Somebody waits for a command of the open batch.
+    awaited: bool,
     last_time: LogTime,
 }
 
@@ -58,6 +73,7 @@ impl<E: LeaderEngine> Batcher<E> {
             // batch is the most that makes sense.
             close_bytes: close_bytes.max(1),
             timer: None,
+            awaited: false,
             last_time,
         }
     }
@@ -72,19 +88,29 @@ impl<E: LeaderEngine> Batcher<E> {
         self.bytes
     }
 
-    /// Add one command.
+    /// Add one command somebody waits for.
     #[inline]
     pub fn push(&mut self, cmd: E::Cmd, waiter: Waiter) -> Push {
-        let opened = self.cmds.is_empty();
+        let first = !std::mem::replace(&mut self.awaited, true);
+        self.add(cmd, waiter, if first { Push::Opened } else { Push::Added })
+    }
+
+    /// Add one command nobody waits for.
+    pub fn push_idle(&mut self, cmd: E::Cmd) -> Push {
+        let first = self.cmds.is_empty();
+        self.add(cmd, Waiter::Nobody, if first { Push::Kept } else { Push::Added })
+    }
+
+    /// Add one command; `Push::Full` or `did`.
+    #[inline]
+    fn add(&mut self, cmd: E::Cmd, waiter: Waiter, did: Push) -> Push {
         self.bytes += E::cmd_bytes(&cmd);
         self.cmds.push(cmd);
         self.waiters.push(waiter);
         if self.bytes >= self.close_bytes || self.cmds.len() >= BATCH_CMDS_MAX {
             Push::Full
-        } else if opened {
-            Push::Opened
         } else {
-            Push::Added
+            did
         }
     }
 
@@ -123,6 +149,7 @@ impl<E: LeaderEngine> Batcher<E> {
         self.last_time = time;
         self.bytes = 0;
         self.timer = None;
+        self.awaited = false;
         // The next batch starts at this one's size: no regrowth from empty.
         let (n, w) = (self.cmds.len(), self.waiters.len());
         let cmds = std::mem::replace(&mut self.cmds, Vec::with_capacity(n));
@@ -135,6 +162,7 @@ impl<E: LeaderEngine> Batcher<E> {
         self.cmds.clear();
         self.bytes = 0;
         self.timer = None;
+        self.awaited = false;
         std::mem::take(&mut self.waiters)
     }
 }
@@ -258,5 +286,30 @@ mod tests {
         let _ = b.take(10).expect("batch");
         assert!(b.is_empty());
         assert!(b.cmds.capacity() >= 40 && b.waiters.capacity() >= 40);
+    }
+
+    /// Commands nobody waits for open no batch; the first awaited one does,
+    /// with them in front of it, and so it goes in the next batch.
+    #[test]
+    fn commands_nobody_waits_for_stay_until_an_awaited_one_opens_the_batch() {
+        let mut b = Batcher::new(1 << 20, LogTime(0));
+        for _ in 0..2 {
+            assert_eq!(b.push_idle(slice()), Push::Kept);
+            assert_eq!(b.push_idle(slice()), Push::Added);
+            assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
+            assert_eq!(b.push(slice(), Waiter::Nobody), Push::Added);
+            assert_eq!(b.push_idle(slice()), Push::Added);
+            assert_eq!(b.take(10).expect("batch").0.cmds.len(), 5);
+        }
+        assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
+        b.abandon();
+        assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened, "an abandoned batch is over");
+    }
+
+    #[test]
+    fn commands_nobody_waits_for_fill_a_batch_too() {
+        let mut b = Batcher::new(2 * Kv::cmd_bytes(&slice()), LogTime(0));
+        assert_eq!(b.push_idle(slice()), Push::Kept);
+        assert_eq!(b.push_idle(slice()), Push::Full);
     }
 }

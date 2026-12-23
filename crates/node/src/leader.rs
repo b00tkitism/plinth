@@ -14,7 +14,7 @@
 
 use crate::ackgate::{AckGate, GatedAck};
 use crate::admission::{self, Load};
-use crate::batch::{Batcher, Close, Push};
+use crate::batch::{Batcher, Close, Push, COMPANY_US};
 use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
@@ -1687,14 +1687,29 @@ impl<E: NodeEngine> Leader<E> {
                 if self.idle_closed_unstepped {
                     self.stats.closed.idle_split += 1;
                 }
-                let token = sink.token(tag::TIMER, self.group);
-                self.batcher.set_timer(token.seq);
-                let at = sink.now.plus_us(env.batch_close_us());
-                sink.out.push(Output::SetTimer { token, at });
+                self.close_batch_at(sink.now.plus_us(env.batch_close_us()), sink);
             }
-            Push::Added => {}
+            Push::Added | Push::Kept => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
         }
+    }
+
+    /// Add a command nobody waits for to the open batch. Alone it starts
+    /// no raft round: it leaves with the next command somebody waits for,
+    /// or after `COMPANY_US`.
+    fn propose_idle(&mut self, cmd: E::Cmd, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match self.batcher.push_idle(cmd) {
+            Push::Kept => self.close_batch_at(sink.now.plus_us(COMPANY_US), sink),
+            Push::Added | Push::Opened => {}
+            Push::Full => self.close_batch(Close::Full, raw, env, sink),
+        }
+    }
+
+    /// Arm the open batch's close timer; one armed before is stale.
+    fn close_batch_at(&mut self, at: Mono, sink: &mut Sink<E>) {
+        let token = sink.token(tag::TIMER, self.group);
+        self.batcher.set_timer(token.seq);
+        sink.out.push(Output::SetTimer { token, at });
     }
 
     /// True if commands wait in the open batch (simulations).
@@ -2107,8 +2122,14 @@ impl<E: NodeEngine> Leader<E> {
                     }
                 }
                 let current = self.source_epoch(raw, env, sink);
+                // Bounced entries wait to be sent again.
+                let awaited = !bounced.is_empty() || !moved.is_empty();
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
-                    self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                    if awaited {
+                        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                    } else {
+                        self.propose_idle(cmd, raw, env, sink);
+                    }
                 }
                 self.pump(env, sink);
             }

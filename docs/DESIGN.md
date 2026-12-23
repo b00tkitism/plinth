@@ -138,7 +138,12 @@ sooner; on a busy one commands wait for the loop anyway, and fewer, fuller
 rounds make that wait shorter. The runtime tells the engine which it is
 (`Input::Load`), from the share of time the loop worked in the last second:
 busy from 50 % on, quiet again below 42 %. The leader's stats line counts how
-its batches closed (idle, window, full, other). All
+its batches closed (idle, window, full, other).
+
+The source of a delivery records in its log that the entry arrived. Nobody
+waits for that record, so it never starts a round by itself: it goes with the
+next command somebody waits for, or alone after 5 ms. The window of a stream
+does not wait for it either: it moves when the destination's ack arrives. All
 file work of a
 log goes through one sequential queue, and records that become ready while a
 step runs are written together and share one sync: group commit falls out of

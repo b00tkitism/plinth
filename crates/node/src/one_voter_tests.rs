@@ -840,6 +840,56 @@ fn a_periodic_delivery_waits_until_its_source_holds_it_on_disk() {
     assert_eq!(balance(&mut c, 0, 6, a), plinth_kvtest::INITIAL_BALANCE - 1);
 }
 
+/// The source of a delivery records that it arrived, but nobody waits for
+/// that record: alone it starts no raft round until `COMPANY_US` passed,
+/// and a write that comes meanwhile takes it along in its own round.
+#[test]
+fn a_delivery_ack_waits_for_a_write_to_share_its_round() {
+    let mut c = Lone::new(2, |cfg| EngineConfig { voters: Voters::ONE, ..cfg });
+    let (a, b) = (key(1), key(2));
+    assert!(a.vshard() != b.vshard());
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        e.1 = G2;
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    for (i, g, k) in [(0, G1, a), (1, G2, b)] {
+        assert_eq!(c.step(i, create(g, &[i as u64 + 1], &[])), Ok(()));
+        c.wait_serving(i, g, 5_000);
+        assert_eq!(c.step(i, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+        assert!(matches!(c.ask(i, 1, send(k, 1)), KvReply::Done { .. }));
+    }
+    let applied = |w: &TestWorld<Kv>, i: usize, g: GroupId| w.nodes[i].leader_state(g).map_or(0, |s| s.applied().0);
+    // Transfers 1 from `a` to `b` and runs until `b` has it: when that was,
+    // and what the source had applied.
+    let deliver = |c: &mut Lone, id: u64| {
+        let before = applied(&c.w, 1, G2);
+        assert!(matches!(c.ask(0, id, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+        assert!(c.run_until(1_000, |w, _| applied(w, 1, G2) > before), "{}", c.w.describe());
+        (c.w.now, applied(&c.w, 0, G1))
+    };
+    let company_ms = crate::batch::COMPANY_US / 1_000;
+
+    // Alone: its own round, once the wait is over.
+    let (at, before) = deliver(&mut c, 2);
+    assert!(!drained(&c.w, 0, G1));
+    assert!(c.run_until(1_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
+    let waited = c.w.now.0.saturating_sub(at.0) / 1_000_000;
+    assert!((company_ms..company_ms + 10).contains(&waited), "recorded after {waited} ms");
+    assert_eq!(applied(&c.w, 0, G1), before + 1);
+
+    // With a write: one round for both.
+    let (_, before) = deliver(&mut c, 3);
+    assert!(c.run_until(1_000, |w, _| w.nodes[0].groups.get(&G1).is_some_and(|g| g.debug_open_batch())), "the ack never reached the open batch");
+    assert!(!drained(&c.w, 0, G1));
+    assert!(matches!(c.ask(0, 4, send(a, 2)), KvReply::Done { .. }));
+    assert!(drained(&c.w, 0, G1), "the write left the ack behind");
+    assert_eq!(applied(&c.w, 0, G1), before + 1);
+}
+
 /// An engine refuses to start a group whose log was written under the
 /// other `voters`, and stops with the reason: a 1-voter group on a
 /// `voters = 3` engine, and a 3-voter group's member on a `voters = 1` one.
