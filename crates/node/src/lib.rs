@@ -534,7 +534,7 @@ impl<E: NodeEngine> Node<E> {
 
     /// For simulation checkers: the paths of the uploads not verified in
     /// this DC yet.
-    pub fn debug_uploads_waiting(&self) -> Vec<String> {
+    pub fn debug_uploads_waiting(&self) -> Vec<(GroupId, String)> {
         self.uploads.waiting()
     }
 

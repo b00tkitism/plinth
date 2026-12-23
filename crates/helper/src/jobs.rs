@@ -1040,9 +1040,14 @@ pub(crate) fn merge_due(count: usize, base_bytes: u64, delta_bytes: u64, merge_a
     count >= merge_after.max(1) || by_bytes
 }
 
-/// Merge a group's newest base with the deltas after it into a new base,
-/// once `merge_due` says so. Blocking: run it with `spawn_blocking`.
-/// Returns the new base's index, or `None` if not due.
+/// Merge a group's newest base with the deltas after it up to `upto` into
+/// a new base, once `merge_due` says so. Blocking: run it with
+/// `spawn_blocking`. Returns the new base's index, or `None` if not due.
+///
+/// `upto` is a snapshot verified in this DC's store, so its side part and
+/// segments are there too. The base goes to the stores at once: one that
+/// took a newer local delta would reach them before that delta's side part,
+/// and a leader restoring from it would start without the part.
 ///
 /// A base at index i holds the state of the newest base before it plus every
 /// delta up to i. With no base yet, the group's first delta serves as the
@@ -1051,11 +1056,11 @@ pub(crate) fn merge_due(count: usize, base_bytes: u64, delta_bytes: u64, merge_a
 ///
 /// With `pidx` (the leader here keeps a RAM cache, `GroupStatus::snap_floor`)
 /// the new base gets its `.pidx` sidecar (`write_sidecar`).
-pub fn merge_group(data_dir: &str, group: GroupId, merge_after: usize, merge_pct: u64, pidx: bool) -> Result<Option<LogIndex>, String> {
+pub fn merge_group(data_dir: &str, group: GroupId, upto: LogIndex, merge_after: usize, merge_pct: u64, pidx: bool) -> Result<Option<LogIndex>, String> {
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     let newest_base = bases.last().copied();
-    let mut todo: Vec<LogIndex> = deltas.into_iter().filter(|d| newest_base.is_none_or(|b| *d > b)).collect();
+    let mut todo: Vec<LogIndex> = deltas.into_iter().filter(|d| *d <= upto && newest_base.is_none_or(|b| *d > b)).collect();
     let count = todo.len();
     let base_path = match newest_base {
         Some(b) => dir.join(file_name(Kind::Base, b)),
@@ -2178,6 +2183,9 @@ mod tests {
     use super::*;
     use plinth_core::DcId;
 
+    /// `merge_group` with every local delta verified.
+    const NEWEST: LogIndex = LogIndex(u64::MAX);
+
     /// The lowest counted segment name of a listing; an entry that fails
     /// to list fails the listing, whatever the others are.
     #[test]
@@ -2508,19 +2516,19 @@ mod tests {
     #[tokio::test]
     async fn merge_is_not_due_below_threshold() {
         let (_d, data) = data("merge0").await;
-        assert_eq!(merge_group(&data, GroupId(1), 2, 0, false), Ok(None));
+        assert_eq!(merge_group(&data, GroupId(1), NEWEST, 2, 0, false), Ok(None));
         put(&data, "snap/1/00000000000000000005.snap", b"x");
-        assert_eq!(merge_group(&data, GroupId(1), 3, 0, false), Ok(None));
+        assert_eq!(merge_group(&data, GroupId(1), NEWEST, 3, 0, false), Ok(None));
         // The threshold counts every delta after the newest base.
         put(&data, "snap/1/00000000000000000006.snap", b"y");
-        assert_eq!(merge_group(&data, GroupId(1), 3, 0, false), Ok(None));
+        assert_eq!(merge_group(&data, GroupId(1), NEWEST, 3, 0, false), Ok(None));
         // By bytes: the delta (1 byte) is under 25% of the base (1 byte)?
         // No: 100% of it, so due by bytes (it then fails on the garbage).
-        assert!(merge_group(&data, GroupId(1), 3, 25, false).is_err());
+        assert!(merge_group(&data, GroupId(1), NEWEST, 3, 25, false).is_err());
         // A base and nothing after it: never due.
         let (_d2, data2) = super::tests::data("merge0b").await;
         put(&data2, "snap/1/00000000000000000005.base", b"x");
-        assert_eq!(merge_group(&data2, GroupId(1), 1, 25, false), Ok(None));
+        assert_eq!(merge_group(&data2, GroupId(1), NEWEST, 1, 25, false), Ok(None));
     }
 
     /// Owner choice B (10 s snapshots): a merge is due by count, or once
@@ -2543,7 +2551,7 @@ mod tests {
         let (_d, data) = data("mergebad").await;
         put(&data, "snap/1/00000000000000000005.snap", b"not a snapshot");
         put(&data, "snap/1/00000000000000000006.snap", b"nor this");
-        assert!(merge_group(&data, GroupId(1), 1, 0, false).is_err());
+        assert!(merge_group(&data, GroupId(1), NEWEST, 1, 0, false).is_err());
         let (bases, _) = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
         assert!(bases.is_empty());
     }
@@ -3510,11 +3518,28 @@ mod tests {
             std::fs::write(snap.join(file_name(Kind::Snap, LogIndex(i))), empty_snapshot(&mut st)).unwrap();
         }
         let data = dir.to_str().unwrap();
-        assert_eq!(merge_group(data, GroupId(1), 2, 0, false), Ok(Some(LogIndex(3))));
+        assert_eq!(merge_group(data, GroupId(1), NEWEST, 2, 0, false), Ok(Some(LogIndex(3))));
         assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(snap.join(file_name(Kind::Base, LogIndex(3)))).unwrap()).is_ok());
         assert!(!snap.join(sidecar_name(LogIndex(3))).exists(), "no RAM cache: no sidecar");
         assert!(merge_snapshots(&[], &dir.join("x")).is_err(), "no input");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After a long outage the leader writes snapshot 6 whole while 5 is
+    /// still on its way, and holds 6's upload until its side part is
+    /// stored. 5 is verified first: the base its merge writes goes to the
+    /// stores at once, so it must not hold 6.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_takes_no_snapshot_past_the_verified_one() {
+        let (_d, data) = data("mergeupto").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        put(&data, &local_path(GroupId(1), Kind::Base, LogIndex(4)), &empty_snapshot(&mut st));
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &empty_snapshot(&mut st));
+        st.snapshot_whole();
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(6)), &empty_snapshot(&mut st));
+        assert_eq!(merge_group(&data, GroupId(1), LogIndex(4), 1, 0, false), Ok(None), "nothing verified after the base");
+        assert_eq!(merge_group(&data, GroupId(1), LogIndex(5), 1, 0, false), Ok(Some(LogIndex(5))));
+        assert_eq!(merge_group(&data, GroupId(1), LogIndex(6), 1, 0, false), Ok(Some(LogIndex(6))), "once it is verified");
     }
 
     #[test]
@@ -3528,7 +3553,7 @@ mod tests {
             std::fs::write(snap.join(file_name(Kind::Snap, LogIndex(i))), empty_snapshot(&mut st)).unwrap();
         }
         let data = dir.to_str().unwrap();
-        assert_eq!(merge_group(data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(3))));
+        assert_eq!(merge_group(data, GroupId(1), NEWEST, 2, 0, true), Ok(Some(LogIndex(3))));
         let base = std::fs::read(snap.join(file_name(Kind::Base, LogIndex(3)))).unwrap();
         let sidecar = std::fs::read(snap.join(sidecar_name(LogIndex(3)))).expect("the sidecar is written");
         assert_eq!(plinth_state::cache::decode_sidecar(&sidecar).unwrap(), plinth_state::cache::index_file(&mut base.as_slice()).unwrap());
@@ -3555,7 +3580,7 @@ mod tests {
         for i in 1..=3u64 {
             put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(i)), &empty_snapshot(&mut st));
         }
-        assert_eq!(merge_group(&data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(3))));
+        assert_eq!(merge_group(&data, GroupId(1), NEWEST, 2, 0, true), Ok(Some(LogIndex(3))));
         // The crash: the sidecar never made it; its temporary file did.
         std::fs::remove_file(snap.join(sidecar_name(LogIndex(3)))).unwrap();
         std::fs::write(tmp_path(&data, "pidx"), b"half a sidecar").unwrap();
@@ -3569,7 +3594,7 @@ mod tests {
         for i in 4..=5u64 {
             put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(i)), &empty_snapshot(&mut st));
         }
-        assert_eq!(merge_group(&data, GroupId(1), 2, 0, true), Ok(Some(LogIndex(5))));
+        assert_eq!(merge_group(&data, GroupId(1), NEWEST, 2, 0, true), Ok(Some(LogIndex(5))));
         let base = std::fs::read(snap.join(file_name(Kind::Base, LogIndex(5)))).unwrap();
         let sidecar = std::fs::read(snap.join(sidecar_name(LogIndex(5)))).expect("the sidecar is written");
         assert_eq!(plinth_state::cache::decode_sidecar(&sidecar).unwrap(), plinth_state::cache::index_file(&mut base.as_slice()).unwrap());

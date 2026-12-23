@@ -1626,6 +1626,48 @@ fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
     assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
 }
 
+/// The engine keeps the upload of a snapshot whose segments or side part
+/// S3 lacks in memory. A new process of an idle group would never send that
+/// snapshot, and with the machine gone the group's writes since the one
+/// before would be too: it takes one of its own. It then stays idle.
+#[test]
+fn an_idle_lone_voter_stores_a_snapshot_after_a_restart_while_one_was_held() {
+    let mut c = Lone::new(1, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.hold_warm = true;
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    let written = c.status(0, G1).applied.0;
+    let snapshot_here = |w: &TestWorld<Kv>| w.disks[0].files.keys().any(|p| p.starts_with("snap/1/") && p.ends_with(".snap"));
+    assert!(c.run_until(10_000, |w, _| snapshot_here(w)), "no local snapshot: {}", c.w.describe());
+    assert!(c.newest_snapshot(G1).is_none(), "nothing in S3 yet");
+
+    // Nobody writes from now on; the helper stores everything.
+    c.hold_warm = false;
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    c.run_until(30_000, |_, _| false);
+    let (settled, stored) = (c.status(0, G1), c.newest_snapshot(G1));
+    assert!(stored.is_some_and(|s| s >= written), "written up to {written}, S3 has {stored:?}");
+    assert!(settled.first_index.0 > written, "and the log is trimmed: {settled:?}");
+    // Stored and trimmed: the next process has nothing to make up for.
+    let mut before = settled.applied.0;
+    for _ in 0..2 {
+        c.restart(0, restore_tune(config(1)));
+        c.wait_serving(0, G1, 10_000);
+        c.run_until(300_000, |_, _| false);
+        let now = c.status(0, G1).applied.0;
+        assert!(now <= before + 2, "an idle group writes: {before} -> {now}");
+        assert_eq!(c.newest_snapshot(G1), stored, "one more snapshot of an unchanged group");
+        before = now;
+    }
+    assert!(c.conflicts.is_empty(), "{:?}", c.conflicts);
+}
+
 /// f9230bb's two-frame case, through the node's loop: frames of two groups
 /// of DC 2 restored as others (G as G2, H as H2), each naming its pair,
 /// reach node 1 in one loop turn (one read, handled before the wake), with

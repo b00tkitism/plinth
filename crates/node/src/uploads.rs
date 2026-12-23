@@ -379,13 +379,13 @@ impl Uploads {
         }
     }
 
-    /// The paths of the uploads not verified in this DC, held ones too
-    /// (simulation checkers).
-    pub fn waiting(&self) -> Vec<String> {
+    /// The group and path of each upload not verified in this DC, held ones
+    /// too (simulation checkers).
+    pub fn waiting(&self) -> Vec<(GroupId, String)> {
         let sent = self.sent.values().filter(|s| !s.home).map(|s| &s.msg);
         sent.chain(self.held.values())
             .chain(self.held_exports.values())
-            .filter_map(|m| if let FromEngine::Upload { path, .. } = m { Some(path.clone()) } else { None })
+            .filter_map(|m| if let FromEngine::Upload { group, path, .. } = m { Some((*group, path.clone())) } else { None })
             .collect()
     }
 
@@ -504,17 +504,18 @@ mod tests {
     fn waiting_names_every_upload_not_verified_here() {
         let mut u = Uploads::new(DC);
         let named = |object, path: &str| FromEngine::Upload { group: G, object, path: path.into(), len: 1, crc: 2 };
+        let paths = |u: &Uploads| u.waiting().into_iter().map(|(g, p)| (g == G).then_some(p).expect("its group")).collect::<Vec<_>>();
         let unit = MoveUnit::VShard(plinth_core::VShardId(3));
         for (object, path) in [(warm(1), "w1"), (warm(9), "w9"), (snap(5), "s5"), (Uploaded::Export { unit }, "e")] {
             u.outgoing(named(object, path), T0);
         }
-        assert_eq!(u.waiting(), ["w1", "w9", "s5", "e"], "the snapshot and the export are held");
+        assert_eq!(paths(&u), ["w1", "w9", "s5", "e"], "the snapshot and the export are held");
         u.verified(G, &warm(1), DcId(2), true, T0);
         assert_eq!(u.waiting().len(), 4, "another DC's copy is not ours");
         // Verified here, though a copy elsewhere is still wanted.
         u.verified(G, &warm(1), DC, true, T0);
         u.verified(G, &warm(9), DC, true, T0);
-        assert_eq!(u.waiting(), ["s5", "e"], "both sent now");
+        assert_eq!(paths(&u), ["s5", "e"], "both sent now");
         u.verified(G, &snap(5), DC, false, T0);
         u.verified(G, &Uploaded::Export { unit }, DC, false, T0);
         assert!(u.waiting().is_empty());
@@ -629,7 +630,7 @@ mod tests {
         let below_7 = |_: GroupId, o: &Uploaded| matches!(o, Uploaded::Snapshot { index } | Uploaded::Side { index, .. } if index.0 < 7);
         assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, never), vec![up(side(5))], "still of use: asked again");
         assert_eq!(u.due(at_ms(10 * RETRY_MIN_MS), never, below_7), vec![up(snap(9))]);
-        assert_eq!(u.waiting(), ["p"], "only snapshot 9");
+        assert_eq!(u.waiting(), [(G, "p".to_string())], "only snapshot 9");
         // A sent snapshot is dropped the same way.
         assert!(u.due(at_ms(10 * RETRY_MAX_MS), never, |_, _| true).is_empty());
         assert_eq!((u.len(), u.due.len()), (0, 0));
