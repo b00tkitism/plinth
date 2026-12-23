@@ -272,6 +272,8 @@ fn a_member_change_must_keep_the_leader_a_voter() {
     assert!(refused(answer(&mut w, change(others.clone(), vec![]))), "removing the leader");
     assert!(refused(answer(&mut w, change(others.clone(), vec![me]))), "demoting the leader");
     assert_eq!(w.leader(), Some(l));
+    // The one that stays acknowledges the new leader's first entry.
+    w.run_until(1_000, |_| false);
     assert_eq!(answer(&mut w, change(vec![me, others[0]], vec![])), Some(Ok(())), "removing a follower");
     assert_eq!(w.leader(), Some(l));
 }

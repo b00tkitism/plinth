@@ -178,7 +178,8 @@ pub enum Admin {
     },
     /// Raft membership change, proposed by the leader. Refused while the
     /// group's log was never trimmed if it adds a voter that holds none of
-    /// it: only a snapshot tells an empty member who the members are.
+    /// it: only a snapshot tells an empty member who the members are. Also
+    /// refused until a majority of the new voters holds some of the log.
     ChangeMembers {
         /// Group.
         group: GroupId,

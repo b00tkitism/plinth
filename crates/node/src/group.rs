@@ -1814,6 +1814,10 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(NEVER_TRIMMED.into()));
                     return;
                 }
+                if !majority_holds_log(self.id, voters, raw.raft.prs()) {
+                    sink.admin_done(admin.clone(), Err(HOLDS_NOTHING.into()));
+                    return;
+                }
                 if raw.raft.has_pending_conf() {
                     sink.admin_done(admin.clone(), Err("a configuration change is pending; retry".into()));
                     return;
@@ -2135,6 +2139,16 @@ const NEVER_TRIMMED: &str = "the group's log was never trimmed, so a new voter w
 /// empty takes none of it before a snapshot told it the members.)
 fn adds_empty_voter(cc: &ConfChangeV2, prs: &raft::ProgressTracker) -> bool {
     cc.changes.iter().any(|c| c.get_change_type() == ConfChangeType::AddNode && prs.get(c.node_id).is_none_or(|p| p.matched == 0))
+}
+
+/// Nothing commits while a majority of the voters holds nothing of the log.
+const HOLDS_NOTHING: &str = "too many of these voters hold nothing of the log yet, so no write would commit; retry once they caught up";
+
+/// Whether a majority of `voters` acknowledged some of the leader's log to
+/// it. (A new leader hears that from each with its first answers.)
+fn majority_holds_log(group: GroupId, voters: &[NodeId], prs: &raft::ProgressTracker) -> bool {
+    let holds = voters.iter().filter(|v| prs.get(to_raft(group, **v)).is_some_and(|p| p.matched > 0)).count();
+    holds > voters.len() / 2
 }
 
 /// Whether a group with `voters` voters and `learners` learners fits an

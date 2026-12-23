@@ -377,3 +377,27 @@ fn a_young_group_takes_a_new_voter_within_seconds() {
         assert_eq!(w.nodes[ADDED].group_members(GROUP), ids(&[0, 1, 2, ADDED]));
     }
 }
+
+/// A voter that holds nothing of the log yet cannot help to commit: the
+/// change that needs it for the majority waits until it does.
+#[test]
+fn a_change_waits_until_a_majority_of_its_voters_holds_the_log() {
+    let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
+    let key = key(7);
+    let (l, client) = first_write(&mut w, &helpers, key);
+    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let change = |voters: &[usize]| Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: vec![] };
+    done(&mut w, helpers[l], &change(&[l, a]));
+    // Node 4 is added, but its engine does not run the group yet.
+    done(&mut w, helpers[l], &change(&[l, a, ADDED]));
+    let without_a = step(&mut w, helpers[l], &change(&[l, ADDED]));
+    assert!(without_a.as_ref().is_err_and(|e| format!("{e:?}").contains("hold nothing of the log")), "{without_a:?}");
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }), "two of three go on");
+    // The empty one can leave again, or be replaced.
+    done(&mut w, helpers[l], &change(&[l, a, b]));
+    done(&mut w, helpers[l], &change(&[l, a, ADDED]));
+    let h = connect_helper(&mut w, ADDED);
+    done(&mut w, h, &Admin::JoinGroup { group: GROUP });
+    done(&mut w, helpers[l], &change(&[l, ADDED]));
+    assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }));
+}
