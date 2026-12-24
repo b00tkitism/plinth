@@ -113,6 +113,22 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 ctx.encode(out);
                 hint.encode(out);
             }
+            PeerMsg::NotMember { group, ctx } => {
+                put_tag(out, 21);
+                group.encode(out);
+                ctx.encode(out);
+            }
+            PeerMsg::MemberAsk { group, ctx } => {
+                put_tag(out, 22);
+                group.encode(out);
+                ctx.encode(out);
+            }
+            PeerMsg::Member { group, ctx, term } => {
+                put_tag(out, 23);
+                group.encode(out);
+                ctx.encode(out);
+                term.encode(out);
+            }
             PeerMsg::Follow { group, term, mode, durable } => {
                 put_tag(out, 18);
                 group.encode(out);
@@ -169,6 +185,9 @@ impl<I: Wire> Wire for PeerMsg<I> {
             15 => Ok(PeerMsg::ReadAsk { group: GroupId::decode(r)?, ctx: r.u64()? }),
             16 => Ok(PeerMsg::ReadAnswer { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()?, index: r.u64()?, time: LogTime::decode(r)? }),
             17 => Ok(PeerMsg::ReadRefused { group: GroupId::decode(r)?, ctx: r.u64()?, hint: Option::<NodeId>::decode(r)? }),
+            21 => Ok(PeerMsg::NotMember { group: GroupId::decode(r)?, ctx: r.u64()? }),
+            22 => Ok(PeerMsg::MemberAsk { group: GroupId::decode(r)?, ctx: r.u64()? }),
+            23 => Ok(PeerMsg::Member { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()? }),
             18 => Ok(PeerMsg::Follow { group: GroupId::decode(r)?, term: r.u64()?, mode: FollowerApply::decode(r)?, durable: r.u64()? }),
             19 => Ok(PeerMsg::Standby { group: GroupId::decode(r)? }),
             20 => Ok(PeerMsg::Beat { disk: DiskSpace::decode(r)?, clock_ms: r.u64()? }),
@@ -322,7 +341,17 @@ mod tests {
         let mut empty = with[..fields].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[21])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 21 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[24])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 24 }));
+    }
+
+    #[test]
+    fn the_question_of_membership_round_trips() {
+        let (group, ctx) = (GroupId(3), u64::MAX);
+        for m in [PeerMsg::MemberAsk { group, ctx }, PeerMsg::Member { group, ctx, term: 9 }, PeerMsg::NotMember { group, ctx }] {
+            let bytes = crate::to_bytes::<PeerMsg<u32>>(&m);
+            assert!((0..bytes.len()).all(|n| crate::from_bytes::<PeerMsg<u32>>(&bytes[..n]).is_err()));
+            assert_eq!(crate::from_bytes(&bytes), Ok(m));
+        }
     }
 
     /// A durable report round-trips under tag 10: the count, then each

@@ -2,7 +2,9 @@
 //! - [`heal`]: check a local file whole, and put S3's copy in its place if
 //!   it is damaged;
 //! - [`store_again`]: send the stores the files of a group that they lost
-//!   and this helper still holds.
+//!   and this helper still holds;
+//! - [`store_history`]: the same before an engine that left a group removes
+//!   its files.
 
 use crate::files::{closed_segment, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, resolve, Kind};
 use crate::jobs::{self, Backoff, PutRule};
@@ -14,6 +16,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+
+/// The disk could not read the bytes (`errno`).
+const EIO: i32 = 5;
 
 /// A file the engine reads again after it wrote it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +44,14 @@ impl LocalFile {
             _ => return None,
         };
         (local_path(group, kind, index) == rel).then_some(Self::Object(group, kind, index))
+    }
+
+    /// Its path under the data directory.
+    fn path(self) -> String {
+        match self {
+            Self::Block(id) => id.key(),
+            Self::Object(group, kind, index) => local_path(group, kind, index),
+        }
     }
 
     fn key(self) -> String {
@@ -183,6 +196,46 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
     let lacking: Vec<_> = lacking.into_iter().collect();
     let open = jobs::newest_warm(files.into_iter());
     Ok(n + jobs::sweep_files::<F, S>(stores, data_dir, &lacking, &open, backoff, slots).await)
+}
+
+/// This engine left `group` and is to remove its files: send every store
+/// what it lacks of the whole segments and block files here, which may be
+/// the last copies. Returns how many uploads were made; an error if a store
+/// may still lack one.
+pub async fn store_history<F: EngineFiles, S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    group: GroupId,
+    backoff: Backoff,
+    slots: &[Semaphore],
+) -> Result<usize, String> {
+    let segments = jobs::local_files(data_dir, Some(group)).into_iter().filter(|(_, kind, _)| *kind == Kind::Warm);
+    let blocks = jobs::local_blocks(data_dir, group).into_iter().map(LocalFile::Block);
+    let files: Vec<_> = segments.map(|(g, kind, index)| LocalFile::Object(g, kind, index)).chain(blocks).collect();
+    let mut n = 0;
+    for (store, slots) in stores.iter().zip(slots) {
+        let mut held: BTreeSet<String> = BTreeSet::new();
+        for prefix in [object_prefix(group, Kind::Warm), format!("runs/{}/", group.0)] {
+            held.extend(jobs::list_all(store.as_ref(), &prefix, None).await?);
+        }
+        for file in files.iter().filter(|f| !held.contains(&f.key())) {
+            let (key, rel) = (file.key(), file.path());
+            let path = resolve(data_dir, &rel)?;
+            let sum = match file.is_whole::<F>(&path).await {
+                Ok(true) => file_crc(&path).await.map_err(|e| format!("{rel}: {e}"))?,
+                Err(e) if e.raw_os_error() != Some(EIO) => return Err(format!("{rel}: {e}")),
+                // Damaged, or the segment that was still open: no copy of
+                // what a store held.
+                _ => {
+                    eprintln!("plinth-helper: {rel} is not whole and not in S3: not kept");
+                    continue;
+                }
+            };
+            jobs::upload_file(store.as_ref(), data_dir, &rel, &key, Some(sum), PutRule::CreateOnly, backoff, slots).await?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -370,6 +423,30 @@ mod tests {
             assert!(files.iter().all(|(_, key, bytes)| s.get(key).as_ref() == Some(bytes)));
         }
         assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(0), "nothing is missing now");
+    }
+
+    /// The engine left a group: what a store lost of its history and is
+    /// whole here goes there first. A store that fails keeps the files.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn history_is_in_every_store_before_an_engine_removes_it() {
+        let d = Dir::new("history").await;
+        let block = FileId::of(G, LogIndex(6), b"block");
+        let segment = |index: u64| (local_path(G, Kind::Warm, LogIndex(index)), object_key(G, Kind::Warm, LogIndex(index)));
+        d.put(&block.key(), b"block");
+        d.put(&segment(3).0, &sealed(b"records"));
+        d.put(&segment(5).0, &flipped(&sealed(b"damaged")));
+        d.put(&segment(9).0, b"open");
+        d.put(&local_path(G, Kind::Snap, LogIndex(8)), b"no history");
+        let stores = stores();
+        stores[1].insert(&block.key(), b"block".to_vec());
+        assert_eq!(store_history::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(3));
+        for s in &stores {
+            let mut got = s.keys();
+            got.sort();
+            assert_eq!(got, [segment(3).1, block.key()]);
+        }
+        assert_eq!(store_history::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(0));
+        assert_eq!(store_history::<Files, _>(&stores, &d.0, GroupId(2), B, &SLOTS).await, Ok(0), "no file here");
     }
 
     /// The start-up sweep reads a file's CRC from the file itself: a damaged

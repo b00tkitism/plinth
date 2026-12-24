@@ -45,6 +45,8 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     pub fenced: bool,
     /// The loop is busy (`Input::Load`).
     pub busy: bool,
+    /// What this engine knew of groups it left.
+    pub leaves: &'a crate::leave::Leaves,
 }
 
 impl<E: NodeEngine> Env<'_, E> {

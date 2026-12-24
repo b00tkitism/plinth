@@ -126,6 +126,12 @@ pub enum ToEngine {
         /// Why there is no copy.
         why: String,
     },
+    /// Every store holds what is whole here of the history files of the
+    /// group of `FromEngine::Leaving`: they may go.
+    Stored {
+        /// From the question.
+        request: u64,
+    },
     /// A peer engine process left every DC's view: drop its link and what
     /// is queued for it. A peer that comes back gets a new `PeerAddr`.
     PeerGone {
@@ -203,8 +209,9 @@ pub enum Admin {
         /// Group.
         group: GroupId,
     },
-    /// Raft membership change, proposed by the leader. Refused until a
-    /// majority of the new voters holds some of the log.
+    /// Raft membership change, proposed by the leader. A new voter that does
+    /// not hold the log is added as a learner first, and the change refused
+    /// until it caught up: repeat it until it is done.
     ChangeMembers {
         /// Group.
         group: GroupId,
@@ -458,6 +465,16 @@ pub enum FromEngine {
     Damaged {
         /// Relative path.
         path: String,
+    },
+    /// This engine is no member of `group` any more and is to remove its
+    /// files. A segment or block file here may be the last copy of one that
+    /// a store lost: please send each store what it lacks, and answer
+    /// `ToEngine::Stored`. Asked again until answered.
+    Leaving {
+        /// The engine's id for the question.
+        request: u64,
+        /// Group.
+        group: GroupId,
     },
     /// Periodic status, once per second.
     Status(Vec<GroupStatus>),

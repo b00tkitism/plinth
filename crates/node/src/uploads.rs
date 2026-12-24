@@ -325,6 +325,20 @@ impl Uploads {
         out
     }
 
+    /// This engine left `group`, whose files go: nothing of it is sent any
+    /// more.
+    pub fn forget(&mut self, group: GroupId) {
+        self.sent.retain(|(g, _), _| *g != group);
+        self.held.retain(|(g, _), _| *g != group);
+        self.held_exports.retain(|(g, _), _| *g != group);
+        self.fetches.retain(|_, a| a.group != group);
+        let (sent, fetches) = (&self.sent, &self.fetches);
+        self.due.retain(|_, what| match what {
+            Tracked::Upload(g, obj) => sent.contains_key(&(*g, *obj)),
+            Tracked::Fetch(request) => fetches.contains_key(request),
+        });
+    }
+
     /// The message of `what`, its timer set again from `now` for retry
     /// number `attempt`.
     fn rearm(&mut self, what: Tracked, now: Mono, attempt: u32) -> Option<FromEngine> {
@@ -733,5 +747,30 @@ mod tests {
         u.due.insert((T0, 0), Tracked::Fetch(99));
         assert!(u.due(T0, |_, _| false, never).is_empty());
         assert_eq!(u.due.len(), 2);
+    }
+
+    #[test]
+    fn a_forgotten_group_sends_nothing_more_and_others_do() {
+        let mut u = Uploads::new(DC);
+        let other = |msg: FromEngine| match msg {
+            FromEngine::Upload { object, path, sum, .. } => FromEngine::Upload { group: GroupId(4), object, path, sum },
+            m => m,
+        };
+        // One sent, and a snapshot held back behind it, in two groups.
+        for of in [&(|m| m) as &dyn Fn(FromEngine) -> FromEngine, &other] {
+            assert!(u.outgoing(of(up(warm(1))), T0).is_some());
+            assert!(u.outgoing(of(up(snap(2))), T0).is_none());
+        }
+        for (request, group) in [(7, G), (8, GroupId(4))] {
+            u.outgoing(FromEngine::Fetch { request, group, object: warm(1), key: None }, T0);
+        }
+        u.forget(G);
+        assert_eq!(u.fetched(7), None);
+        let later = T0.plus_ms(RETRY_MAX_MS);
+        let again = u.due(later, never, never);
+        assert_eq!(again.len(), 2, "{again:?}");
+        assert!(again.iter().all(|m| matches!(m, FromEngine::Upload { group: GroupId(4), .. } | FromEngine::Fetch { group: GroupId(4), .. })), "{again:?}");
+        assert!(u.verified(G, &warm(1), DC, false, later).is_empty(), "nothing held is let go");
+        assert_eq!(u.verified(GroupId(4), &warm(1), DC, false, later).len(), 1);
     }
 }

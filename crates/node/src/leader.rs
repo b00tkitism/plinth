@@ -297,11 +297,20 @@ enum Asked<E: NodeEngine> {
     Answered(E::Reply),
 }
 
+/// Another engine's question to the leader (`PeerMsg::ReadAsk`, or with
+/// `member` `PeerMsg::MemberAsk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ask {
+    from: NodeId,
+    ctx: u64,
+    member: bool,
+}
+
 /// `R`: what waits (`Asked`).
 struct RoundWait<R> {
     reqs: Vec<(ClientRef, R)>,
-    /// Followers' asks (`PeerMsg::ReadAsk`) the round answers: (node, ctx).
-    asks: Vec<(NodeId, u64)>,
+    /// Asks (`PeerMsg::ReadAsk`, `PeerMsg::MemberAsk`) the round answers.
+    asks: Vec<Ask>,
     at: Mono,
 }
 
@@ -344,7 +353,7 @@ impl<R> ReadQueue<R> {
     /// arrived, and is at least their own index; raft may drop a round
     /// silently). The followers' asks of those rounds go to `asks`. Returns
     /// when that round was sent; nothing if it is not out (it expired).
-    fn end_round(&mut self, ctx: u64, index: u64, now: Mono, asks: &mut Vec<(NodeId, u64)>) -> Option<Mono> {
+    fn end_round(&mut self, ctx: u64, index: u64, now: Mono, asks: &mut Vec<Ask>) -> Option<Mono> {
         let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
         // A lease read queued meanwhile may wait for a higher index: wait
         // for it too (a higher index only adds), keeping the index order.
@@ -392,7 +401,7 @@ impl<R> ReadQueue<R> {
     }
 
     /// Every read, and the followers' asks of the rounds out.
-    fn drain_all(&mut self, asks: &mut Vec<(NodeId, u64)>) -> Vec<ClientRef> {
+    fn drain_all(&mut self, asks: &mut Vec<Ask>) -> Vec<ClientRef> {
         let mut all: Vec<ClientRef> = self.queued.drain(..).map(|(c, _)| c).collect();
         all.extend(self.waiting.drain(..).map(|(_, _, c, _)| c));
         for (_, r) in self.rounds.drain(..) {
@@ -599,8 +608,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// how many the state was told of (`State::restore_open`).
     restore_files: Vec<plinth_state::cache::SnapFileId>,
     restore_opened: usize,
-    /// Leader: followers' asks (`PeerMsg::ReadAsk`) for the next round.
-    asks: Vec<(NodeId, u64)>,
+    /// Leader: asks (`PeerMsg::ReadAsk`, `PeerMsg::MemberAsk`) for the next
+    /// round.
+    asks: Vec<Ask>,
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
     follow_sent: Option<(FollowerApply, u64, Mono)>,
@@ -1949,7 +1959,7 @@ impl<E: NodeEngine> Leader<E> {
         let mut asks = Vec::new();
         let Some(at) = self.reads.end_round(ctx, rs.index, sink.now, &mut asks) else { return };
         self.renew_lease(at, raw);
-        self.answer_asks(asks, rs.index, sink);
+        self.answer_asks(asks, rs.index, raw, sink);
         self.run_reads(raw, env, sink);
     }
 
@@ -2258,6 +2268,9 @@ impl<E: NodeEngine> Leader<E> {
             | PeerMsg::ReadAsk { .. }
             | PeerMsg::ReadAnswer { .. }
             | PeerMsg::ReadRefused { .. }
+            | PeerMsg::MemberAsk { .. }
+            | PeerMsg::Member { .. }
+            | PeerMsg::NotMember { .. }
             | PeerMsg::Follow { .. } => {}
         }
     }
@@ -4095,6 +4108,26 @@ pub(crate) fn ask_for_leader<E: NodeEngine>(group: GroupId, dc: DcId, tries: usi
     }
 }
 
+/// This engine hears no leader of `group`: it asks for one whether it still
+/// is a member (`PeerMsg::MemberAsk` with `ctx`). In its own DC it asks every
+/// voter the map names, of which one leads; in another DC a front door
+/// passes it on, a different one each time.
+pub(crate) fn ask_if_member<E: NodeEngine>(group: GroupId, ctx: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    match group.dc() {
+        Some(dc) if dc != env.cfg.dc => {
+            let doors = env.routing.learned.doors(dc);
+            match doors.iter().cycle().nth(ctx as usize % doors.len().max(1)).map(|d| d.0) {
+                Some(door) => sink.peer.push((door, through_door(true, PeerMsg::MemberAsk { group, ctx }, env))),
+                None => discover(dc, false, env, sink),
+            }
+        }
+        _ => {
+            let others = env.routing.members(group).iter().filter(|n| **n != env.cfg.node);
+            sink.peer.extend(others.map(|n| (*n, PeerMsg::MemberAsk { group, ctx })));
+        }
+    }
+}
+
 /// A frame to `group` of another DC `dc`, sent to `to`, was not answered:
 /// if `to` was its leader, the next frame goes through a front door; if it
 /// was a front door, the next door is used, and once every door failed the
@@ -4238,17 +4271,17 @@ mod tests {
     #[test]
     fn a_round_hands_its_follower_asks_and_those_of_older_rounds_to_its_end() {
         let mut q = ReadQueue::new();
-        let n = |id| plinth_core::NodeId(id);
-        q.push_round(1, RoundWait { reqs: reqs(&[1]), asks: vec![(n(2), 11)], at: Mono(1) });
-        q.push_round(2, RoundWait { reqs: Vec::new(), asks: vec![(n(3), 12), (n(2), 13)], at: Mono(2) });
-        q.push_round(3, RoundWait { reqs: reqs(&[2]), asks: vec![(n(3), 14)], at: Mono(3) });
+        let ask = |from, ctx| Ask { from: NodeId(from), ctx, member: false };
+        q.push_round(1, RoundWait { reqs: reqs(&[1]), asks: vec![ask(2, 11)], at: Mono(1) });
+        q.push_round(2, RoundWait { reqs: Vec::new(), asks: vec![ask(3, 12), ask(2, 13)], at: Mono(2) });
+        q.push_round(3, RoundWait { reqs: reqs(&[2]), asks: vec![ask(3, 14)], at: Mono(3) });
         let mut asks = Vec::new();
         assert_eq!(q.end_round(2, 40, Mono(9), &mut asks), Some(Mono(2)));
-        assert_eq!(asks, vec![(n(2), 11), (n(3), 12), (n(2), 13)], "round 1's ask is covered by round 2's index");
+        assert_eq!(asks, vec![ask(2, 11), ask(3, 12), ask(2, 13)], "round 1's ask is covered by round 2's index");
         assert_eq!(q.waiting.front().map(|w| (w.0, w.1)), Some((40, Mono(9))), "reads wait with the time the index was known");
         let mut rest = Vec::new();
         assert_eq!(q.drain_all(&mut rest).len(), 2);
-        assert_eq!(rest, vec![(n(3), 14)], "a leadership that ends refuses the asks still out");
+        assert_eq!(rest, vec![ask(3, 14)], "a leadership that ends refuses the asks still out");
     }
 
     #[test]

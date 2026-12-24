@@ -101,8 +101,8 @@ fn first_write(w: &mut World, helpers: &[u64], key: Key) -> (usize, u64) {
 }
 
 /// A group on nodes 1-3 with one write, a few seconds old, then its voters
-/// changed to `voters` (given the leader's index) with node 4 joined empty,
-/// as `planner::change_members` does. World, leader, a client of it, the key.
+/// changed to `voters` (given the leader's index) with node 4, which joined
+/// empty and caught up as a learner. World, leader, a client of it, the key.
 fn with_added_voter(voters: impl Fn(usize) -> Vec<usize>) -> (World, usize, u64, Key) {
     let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
     let key = key(7);
@@ -268,7 +268,7 @@ fn a_standby_added_to_a_young_group_lets_it_trim() {
     let h = w.connect_test(ADDED, Listener::Control);
     let voters = ids(&[0, 1, 2]);
     done(&mut w, h, &Admin::CreateGroup { group: GROUP, voters: voters.clone(), learners: vec![standby()] });
-    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters, learners: vec![standby()] });
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: voters.clone(), learners: vec![standby()] });
     catch_up(&mut w, ADDED, l);
     // A voter is lost: a spare engine takes its place.
     let h = connect_helper(&mut w, SPARE);
@@ -308,6 +308,8 @@ fn a_joined_member_takes_no_log_that_does_not_name_the_members() {
     let mut w = World::with_config(3, |c| c);
     let h = connect_helper(&mut w, CRASHED);
     assert_eq!(step(&mut w, h, &Admin::JoinGroup { group: GROUP }), Ok(()));
+    // No leader is here to answer its question.
+    w.nodes[CRASHED].groups.get_mut(&GROUP).expect("joined").trust_leaders();
     let peer = w.connect_test(CRASHED, Listener::Peer);
     w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(1), addr: String::new() }));
     let (from, to) = (nid(1).0, nid(CRASHED as u64 + 1).0);
@@ -345,11 +347,34 @@ fn one_of_two_voters_that_lost_its_whole_log_heals() {
             w.restart(l, config(l as u64 + 1));
             helpers[l] = connect_helper(&mut w, l);
         }
-        assert!(w.run_until(60_000, |w| w.leader().is_some_and(|l| w.serving(l))), "{}", w.describe());
+        // (The next election has both votes; the old leader ends before.)
+        let healed = |w: &mut World| w.leader().is_some_and(|l| w.serving(l) && [l, hurt].iter().all(|i| committed(w, *i) > Some(LogIndex(4)) && committed(w, *i) >= committed(w, l)));
+        assert!(w.run_until(10_000, healed), "{leader_too}: {}", w.describe());
         let led = w.leader().expect("a leader");
         let client = w.connect_test(led, Listener::Client);
         assert!(matches!(ask(&mut w, client, 9, send(key, 9)), KvReply::Done { .. }));
         assert_eq!(history_len(&ask(&mut w, client, 10, history(key))), 2);
+    }
+}
+
+/// The logs of two of three members are damaged at once. Neither follows a
+/// leader that nobody can confirm; the next election has all three votes, and
+/// both follow that one.
+#[test]
+fn two_members_that_forgot_at_once_heal() {
+    for part in [0.0, 0.5] {
+        let (mut w, mut helpers, l, _, key) = with_writes(true, 20);
+        for i in [(l + 1) % 3, (l + 2) % 3] {
+            restart_damaged(&mut w, &mut helpers, i, true, part);
+        }
+        let healed = |w: &mut World| w.leader().is_some_and(|l| w.serving(l) && (0..3).all(|i| committed(w, i) >= committed(w, l)));
+        let since = w.now;
+        assert!(run_storing(&mut w, &helpers, 60_000, healed), "{part}: {}", w.describe());
+        assert!(w.now.since(since) < 10_000_000_000, "{part}: {} ms", w.now.since(since) / 1_000_000);
+        let led = w.leader().expect("a leader");
+        let client = w.connect_test(led, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(key, 21)), KvReply::Done { .. }));
+        assert_eq!(history_len(&ask(&mut w, client, 2, history(key))), 21, "{part}");
     }
 }
 
@@ -372,6 +397,7 @@ fn a_join_crashed_before_its_first_write_is_joined_again() {
     let h = connect_helper(&mut w, CRASHED);
     crash_before_first_write(&mut w, h, &join, config(CRASHED as u64 + 1));
     let h = connect_helper(&mut w, CRASHED);
+    w.quiesce();
     assert_eq!(step(&mut w, h, &join), Ok(()));
     assert!(runs(&w, CRASHED));
 }
@@ -409,36 +435,65 @@ fn a_young_group_takes_a_new_voter_without_a_snapshot() {
         let change = Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2, ADDED]), learners: vec![] };
         let asked = w.now;
         done(&mut w, helpers[l], &change);
-        // (Asked again after a second: the leader had not heard yet that
-        // the others hold its first entry.)
+        // (Asked again after a second: it was a learner first.)
         assert!(w.now.since(asked) < 2_000_000_000, "written: {written}");
         assert_eq!(w.nodes[l].group_status(GROUP).map(|s| s.first_index), Some(LogIndex(1)), "never trimmed");
         assert!(w.run_until(1_000, |w| w.nodes[ADDED].group_members(GROUP) == ids(&[0, 1, 2, ADDED])), "written: {written}: {}", w.describe());
     }
 }
 
-/// A voter that holds nothing of the log yet cannot help to commit: the
-/// change that needs it for the majority waits until it does.
+/// A voter that does not hold the log cannot help to commit: it is a learner
+/// until it does.
 #[test]
-fn a_change_waits_until_a_majority_of_its_voters_holds_the_log() {
+fn a_new_voter_is_a_learner_until_it_caught_up() {
     let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
     let key = key(7);
     let (l, client) = first_write(&mut w, &helpers, key);
-    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let a = (l + 1) % 3;
     let change = |voters: &[usize]| Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: vec![] };
-    done(&mut w, helpers[l], &change(&[l, a]));
-    // Node 4 is added, but its engine does not run the group yet.
-    done(&mut w, helpers[l], &change(&[l, a, ADDED]));
-    let without_a = step(&mut w, helpers[l], &change(&[l, ADDED]));
-    assert!(without_a.as_ref().is_err_and(|e| format!("{e:?}").contains("hold nothing of the log")), "{without_a:?}");
-    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }), "two of three go on");
-    // The empty one can leave again, or be replaced.
-    done(&mut w, helpers[l], &change(&[l, a, b]));
-    done(&mut w, helpers[l], &change(&[l, a, ADDED]));
+    let conf = |w: &World| w.nodes[l].groups.get(&GROUP).and_then(|g| g.raft()).map(|r| r.prs().conf().to_conf_state()).expect("runs");
+    // Its engine does not run the group yet.
+    for _ in 0..3 {
+        let r = step(&mut w, helpers[l], &change(&[l, a, ADDED]));
+        assert!(r.as_ref().is_err_and(|e| format!("{e:?}").contains("is a learner until it holds the log")), "{r:?}");
+        w.run_until(1_000, |_| false);
+        assert_eq!((conf(&w).voters.len(), conf(&w).learners), (3, vec![nid(ADDED as u64 + 1).0]));
+    }
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
     let h = connect_helper(&mut w, ADDED);
     done(&mut w, h, &Admin::JoinGroup { group: GROUP });
+    done(&mut w, helpers[l], &change(&[l, a, ADDED]));
+    assert_eq!((conf(&w).voters.len(), conf(&w).learners), (3, vec![]));
     done(&mut w, helpers[l], &change(&[l, ADDED]));
     assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }));
+}
+
+/// Two voters are left: one forgot the group, and the other was cut off since
+/// before it could learn that it is a voter. The member that was removed
+/// holds what they lack.
+#[test]
+fn a_removed_member_hands_on_what_the_voters_lack() {
+    let (mut w, mut helpers, l, client, key) = with_writes(true, 5);
+    let (gone, cut) = ((l + 1) % 3, (l + 2) % 3);
+    let change = |voters: &[usize], learners: &[usize]| Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: ids(learners) };
+    let raft = |w: &World, i: usize| w.nodes[i].groups.get(&GROUP).and_then(|g| g.raft()).map(|r| r.prs().conf().to_conf_state()).expect("runs");
+    let me = nid(cut as u64 + 1).0;
+    done(&mut w, helpers[l], &change(&[l, gone], &[cut]));
+    catch_up(&mut w, cut, l);
+    w.cut = Some(cut);
+    // It stays caught up as far as the leader knows.
+    done(&mut w, helpers[l], &change(&[l, gone, cut], &[]));
+    done(&mut w, helpers[l], &change(&[l, cut], &[]));
+    assert!(w.run_until(5_000, |w| raft(w, gone).voters.len() == 2), "{}", w.describe());
+    assert_eq!(raft(&w, cut).learners, [me]);
+    restart_damaged(&mut w, &mut helpers, l, true, 0.0);
+    w.cut = None;
+    let healed = |w: &mut World| w.leader().is_some_and(|n| n != gone && w.serving(n)) && raft(w, cut).voters.contains(&me);
+    assert!(run_storing(&mut w, &helpers, 120_000, healed), "{}", w.describe());
+    let led = w.leader().expect("a leader");
+    let client2 = w.connect_test(led, Listener::Client);
+    assert!(client2 != client && matches!(ask(&mut w, client2, 1, send(key, 6)), KvReply::Done { .. }));
+    assert_eq!(history_len(&ask(&mut w, client2, 2, history(key))), 6);
 }
 
 /// Both sync modes.
@@ -446,7 +501,7 @@ const MODES: [bool; 2] = [true, false];
 
 /// Node `i` ends, a byte of its log changes (`part` of the way into its last
 /// file), and it starts again.
-fn restart_damaged(w: &mut World, helpers: &mut [u64], i: usize, sync_on_commit: bool, part: f64) {
+pub(crate) fn restart_damaged(w: &mut World, helpers: &mut [u64], i: usize, sync_on_commit: bool, part: f64) {
     let dir = format!("log/{}/", GROUP.0);
     let log = w.disks[i].files.iter_mut().filter(|(p, _)| p.starts_with(&dir)).last().expect("a log").1;
     let end = log.iter().rposition(|b| *b != 0).expect("records");
@@ -522,6 +577,47 @@ fn a_member_with_a_damaged_log_heals_and_can_lead() {
             let client = w.connect_test(hurt, Listener::Client);
             assert_eq!(history_len(&ask(&mut w, client, 1, history(key))), 21, "sync {sync}, part {part}");
         }
+    }
+}
+
+/// The old leader stands still, and the other two elect the next one and
+/// commit a write. One of them loses the end of its log, its vote with it, as
+/// the next leader stands still and the old one goes on. It must not count
+/// for the old one, which would commit another write in the place of the first
+/// (sim seed 99707493).
+#[test]
+fn a_member_that_forgot_its_vote_does_not_help_the_old_leader() {
+    for sync in MODES {
+        let (mut w, mut helpers, old, client, key) = with_writes(sync, 100);
+        let (hurt, next) = ((old + 1) % 3, (old + 2) % 3);
+        let dir = format!("log/{}/", GROUP.0);
+        let (path, end) = w.disks[hurt].files.iter().rfind(|(p, _)| p.starts_with(&dir)).map(|(p, b)| (p.clone(), b.iter().rposition(|b| *b != 0).unwrap_or(0) as u64)).expect("a log");
+        (w.cut, w.frozen) = (Some(old), Some(old));
+        assert!(w.run_until(20_000, |w| [hurt, next].iter().any(|i| w.serving(*i))), "{}", w.describe());
+        if w.serving(hurt) {
+            w.control(helpers[hurt], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(next as u64 + 1) }));
+            assert!(w.run_until(20_000, |w| w.serving(next)), "{}", w.describe());
+        }
+        let second = w.connect_test(next, Listener::Client);
+        assert!(matches!(ask(&mut w, second, 101, send(key, 101)), KvReply::Done { .. }));
+        catch_up(&mut w, hurt, next);
+        assert!(end > 4_096, "a part of the log is kept: {end}");
+        w.disks[hurt].bad_from = Some((path, end / 4_096 * 4_096));
+        w.restart(hurt, EngineConfig { sync_on_commit: sync, ..config(hurt as u64 + 1) });
+        helpers[hurt] = connect_helper(&mut w, hurt);
+        w.thaw();
+        (w.cut, w.frozen) = (None, Some(next));
+        w.send_test(client, &to_bytes(&crate::ClientFrameFor::<plinth_kvtest::Kv>::Request { id: 200, request: send(key, 200) }));
+        // Its log had the first 100 writes, so the next commit is another.
+        let before = committed(&w, old);
+        w.run_until(5_000, |w| committed(w, old) > before);
+        assert_eq!(committed(&w, old), before, "sync {sync}: committed in the place of write 101: {}", w.describe());
+        w.thaw();
+        let healed = |w: &mut World| w.leader().is_some_and(|l| w.serving(l) && (0..3).all(|i| committed(w, i) >= committed(w, l)));
+        assert!(run_storing(&mut w, &helpers, 60_000, healed), "sync {sync}: {}", w.describe());
+        let led = w.leader().expect("a leader");
+        let client = w.connect_test(led, Listener::Client);
+        assert_eq!(history_len(&ask(&mut w, client, 1, history(key))), 101, "sync {sync}");
     }
 }
 

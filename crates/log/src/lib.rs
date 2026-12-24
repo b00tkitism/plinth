@@ -140,7 +140,11 @@ enum Phase {
     Ready,
     /// A fatal error was reported; nothing more happens.
     Failed,
+    /// `close`d: its files are to be removed.
+    Closed,
 }
+
+pub use recovery::VOTE_LOST;
 
 /// One group member's log.
 pub struct RaftLog {
@@ -374,6 +378,14 @@ impl RaftLog {
         self.state.boot == recovery::BOOT_CUT
     }
 
+    /// After `LogEvent::Recovered`: this member joined empty (`bootstrap`
+    /// with no members) and has not caught up with a leader since
+    /// (`boot_whole`). It may have been a member before and have forgotten
+    /// what it acknowledged and voted.
+    pub fn is_joining(&self) -> bool {
+        self.state.boot == recovery::BOOT_JOINED
+    }
+
     /// After `LogEvent::Recovered`: nothing was ever recorded here, not even
     /// the configuration `bootstrap` starts with.
     pub fn is_blank(&self) -> bool {
@@ -392,13 +404,16 @@ impl RaftLog {
     /// The log holds every write this member acknowledged (it caught up
     /// with a leader, or nothing was at risk): record this boot, so a
     /// later restart in the same boot is not `rebooted`. Needs no sync: a
-    /// process crash keeps the record, a power loss changes the boot.
+    /// process crash keeps the record, a power loss changes the boot. Only
+    /// the end of `is_joining` is synced: a member marked so again after a
+    /// power loss would wait for a leader that may be gone.
     /// A log without segments gets it in its first segment's header.
     pub fn boot_whole(&mut self, out: &mut Vec<Output>) {
         if !self.rebooted || !self.usable("boot_whole") {
             return;
         }
         self.rebooted = false;
+        self.need_sync |= self.is_joining();
         self.state.boot = self.boot;
         if !self.segments.is_empty() {
             self.append(&Record::Boot(self.boot));
@@ -438,19 +453,41 @@ impl RaftLog {
     }
 
     /// Bootstrap an empty log with an initial configuration (group creation
-    /// or forced learner promotion). Durable before return of
+    /// or forced learner promotion), or with none: a member that joins
+    /// (`is_joining`). Durable before return of
     /// `LogEvent::Persisted(number)`.
     pub fn bootstrap(&mut self, number: u64, conf: ConfState, out: &mut Vec<Output>) {
         if self.usable("bootstrap") {
             // On an empty log this is index 0; after a forced promotion the
             // configuration replaces the one in effect at the commit index.
             let index = self.state.hard.commit;
+            if conf.voters.is_empty() && conf.learners.is_empty() {
+                // Before the first segment, whose header names it.
+                (self.state.boot, self.rebooted) = (recovery::BOOT_JOINED, true);
+                if !self.segments.is_empty() {
+                    self.append(&Record::Boot(recovery::BOOT_JOINED));
+                }
+            }
             self.append(&Record::Conf { index, conf: conf.clone() });
             self.state.apply_conf(index, conf);
             self.pending_number = Some(number);
             self.need_sync = true;
         }
         self.finish(out);
+    }
+
+    /// This member leaves its group: close the log's files and do nothing
+    /// more, so that they can be removed. False while a file operation is
+    /// under way (or the log recovers): call again later.
+    pub fn close(&mut self, out: &mut Vec<Output>) -> bool {
+        let busy = self.in_flight.is_some() || self.behind.is_some() || self.segments.iter().any(|s| s.reads > 0 || s.allocating.is_some());
+        match self.phase {
+            Phase::New | Phase::Recovering => return false,
+            Phase::Ready if busy => return false,
+            _ => self.phase = Phase::Closed,
+        }
+        out.extend(self.segments.iter_mut().filter_map(|s| s.file.take()).map(|file| Output::CloseFile { file }));
+        true
     }
 
     /// The group's first configuration, while the log still starts at the
@@ -658,7 +695,7 @@ impl RaftLog {
     fn usable(&mut self, what: &str) -> bool {
         match self.phase {
             Phase::Ready => true,
-            Phase::Failed => false,
+            Phase::Failed | Phase::Closed => false,
             Phase::New | Phase::Recovering => {
                 self.fail(format!("{what} called before recovery finished"));
                 false

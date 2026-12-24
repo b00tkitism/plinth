@@ -248,7 +248,9 @@ A member that a longer log refused also keeps its vote for itself, and for
 any log below that one, weak: the longer log must win, not it. A member
 the group removed may hold the entries the voters lost (the removal
 itself, say); when a voter that is behind it asks for a vote, it campaigns,
-hands them on and hands leadership over.
+hands them on and hands leadership over. It does the same when no leader spoke
+to it or answered its question for 20 s ("Members that come, forget and go"):
+the voters left may not know that they are voters.
 
 The guard clears once the member's commit reaches the leader's through
 verified entries. If it cannot catch up (no quorum of intact members, and not
@@ -1123,6 +1125,43 @@ the disk is really full, and its engine then ends, as a server that died; it
 runs again once there is space. An engine without its helper keeps the last
 level it was told.
 
+## Members that come, forget and go
+
+**A new voter is a learner first.** `Admin::ChangeMembers` with a voter that
+does not hold the log yet adds it as a learner and refuses with "retry"; the
+caller repeats `JoinGroup` and the change until it is done. So a new voter
+never leaves the group with fewer working voters than before.
+
+**A member that forgot.** Terms and votes are synced in both modes, so only a
+log cut at damage, or an engine that joins empty, may have forgotten a vote.
+What such a member answers could make two leaders: it may have voted for a new
+one, and now confirm the writes of the old one. So its votes are weak, and it
+takes nothing from a leader before it asked it (`PeerMsg::MemberAsk`, at most
+once per tick) and was answered `Member`. A leader answers once it is sure that
+nobody was elected after it: others confirmed a round (or its lease holds)
+after the question came, or it was elected in a newer term than the one in
+which it first heard the question. From then on the member's term is the
+leader's and raft's own rules hold again.
+
+**Leaving.** Nobody tells an engine that it was removed: it may be away then.
+One that hears no leader for 10 s (60 s after a join) asks the members the map
+names whether it is one. A leader sure as above, with no member change under
+way and with no removed member the voters may still need, answers `NotMember`.
+Then the engine closes the group and removes its files:
+
+1. a note, the empty file `log/<group>.past-<term>-<last term>-<last index>`;
+2. the marker `log/<group>.left`: a start that finds it goes on removing;
+3. the helper is asked (`FromEngine::Leaving`) to send S3 what it lacks of the
+   whole segments and block files here, which may be the last copies. The files
+   stay until it answered `ToEngine::Stored`; other groups do not wait for it;
+4. the files, the log last, then the marker.
+
+While this goes on, a create, join or restore of the group is refused with
+"retry". The note stays for good. The engine may join the group again, empty,
+and an old member that was away since before the group moved on may still count
+it as a voter: the note makes it refuse candidates with a log older than what
+it held itself, and it does not campaign before it holds that much again.
+
 ## The helper
 
 Each engine process has a helper process on the same machine, linked over a
@@ -1198,7 +1237,8 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   lists what S3 holds once and uploads only what is missing.
 - A member that is about to remove a dead block file asks S3 for it first, and
   stores its copy again if it is not there: a unit that moved to another group
-  may still refer to the file.
+  may still refer to the file. An engine that left a group does the same with
+  every segment and block file it held.
 - If no member has it either, it is gone. A read that needs it, and a feed
   reader that comes to it, are answered "retry later" and the `ALARM` repeats:
   no one is told that the data does not exist.

@@ -1718,18 +1718,12 @@ impl<M: Machine + StatsSource> Executor<M> {
                 self.inputs.push_back(Input::Listed { token, result });
                 Ok(())
             }
-            Output::Remove { token, path } => match checked(&path) {
-                Ok(p) => {
-                    let e = opcode::UnlinkAt::new(types::Fd(self.dir.as_raw_fd()), p.as_ptr()).build();
-                    // SAFETY: the path is owned by the op; the dir fd lives
-                    // as long as the executor.
-                    unsafe { self.push(e, Op::Unlink { token, _path: p }) }
-                }
-                Err(err) => {
-                    self.inputs.push_back(Input::Done { token, result: Err(err) });
-                    Ok(())
-                }
-            },
+            Output::Remove { token, path } => self.unlink(token, &path, 0),
+            Output::RemoveDir { token, path } => {
+                // Made again for the next file in it.
+                self.made_dirs.remove(Path::new(&path));
+                self.unlink(token, &path, libc::AT_REMOVEDIR)
+            }
             Output::Rename { token, from, to } => match (checked(&from), checked(&to)) {
                 (Ok(f), Ok(t)) => {
                     if let Err(err) = self.make_parents(&to) {
@@ -2137,6 +2131,21 @@ impl<M: Machine + StatsSource> Executor<M> {
             shutdown(c.fd.as_raw_fd());
             self.closing.push(c.fd);
             self.inputs.push_back(Input::Closed { conn });
+        }
+    }
+
+    fn unlink(&mut self, token: Token, path: &str, flags: i32) -> io::Result<()> {
+        match checked(path) {
+            Ok(p) => {
+                let e = opcode::UnlinkAt::new(types::Fd(self.dir.as_raw_fd()), p.as_ptr()).flags(flags).build();
+                // SAFETY: the path is owned by the op; the dir fd lives as
+                // long as the executor.
+                unsafe { self.push(e, Op::Unlink { token, _path: p }) }
+            }
+            Err(err) => {
+                self.inputs.push_back(Input::Done { token, result: Err(err) });
+                Ok(())
+            }
         }
     }
 
@@ -3785,6 +3794,57 @@ mod tests {
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(second, "the second open never completed after {} chained reads", reads);
+    }
+
+    /// Makes a file in a directory, removes the directory with the file in
+    /// it, then the file, then the directory, and makes another file there.
+    #[derive(Default)]
+    struct DirGone {
+        /// The result of each step.
+        done: Vec<Result<(), IoError>>,
+    }
+
+    impl Machine for DirGone {
+        fn handle(&mut self, _now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => {}
+                Input::Opened { result, .. } => self.done.push(result.map(|_| ())),
+                Input::Done { result, .. } => self.done.push(result),
+                _ => return,
+            }
+            let token = Token { tag: 5, group: 0, seq: self.done.len() as u64 };
+            out.extend(match self.done.len() {
+                0 => Some(Output::Open { token, path: "d/1/a".into(), create: true }),
+                1 | 3 => Some(Output::RemoveDir { token, path: "d/1".into() }),
+                2 => Some(Output::Remove { token, path: "d/1/a".into() }),
+                4 => Some(Output::Open { token, path: "d/1/b".into(), create: true }),
+                _ => None,
+            });
+        }
+
+        fn should_exit(&self) -> bool {
+            self.done.len() >= 5
+        }
+    }
+
+    impl StatsSource for DirGone {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn only_an_empty_directory_goes_and_it_is_made_again() {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-dir-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut exec = Executor::new(DirGone::default(), &dir, &[], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        exec.run().expect("run");
+        let done = std::mem::take(&mut exec.machine.done);
+        drop(exec);
+        let left = dir.join("d/1/b").is_file() && !dir.join("d/1/a").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done, [Ok(()), Err(IoError::Os(libc::ENOTEMPTY)), Ok(()), Ok(()), Ok(())]);
+        assert!(left, "the second file is there, the first is not");
     }
 
     /// An executor running `Spinner` (never run here) with no listeners.

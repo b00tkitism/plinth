@@ -25,7 +25,7 @@
 //! applies only entries raft handed it, never reads the log back, and the
 //! group drops it.
 
-use super::{Asked, Leader, Phase, RoundWait};
+use super::{Ask, Asked, Leader, Phase, RoundWait};
 use crate::env::{Env, Raw};
 use crate::sink::{ClientRef, Sink};
 use crate::stats::Refusal;
@@ -416,26 +416,60 @@ impl<E: NodeEngine> Leader<E> {
         }
         // A group read only through followers keeps its lease too.
         self.lease_wanted = true;
-        if self.lease_holds(raw, sink.now) {
-            let index = raw.raft.raft_log.committed;
-            self.answer_asks([(from, ctx)], index, sink);
-            return;
-        }
-        self.asks.push((from, ctx));
+        self.ask(Ask { from, ctx, member: false }, raw, sink);
     }
 
-    /// Leader: tell the followers that asked that `index` is their read index.
-    pub(super) fn answer_asks(&mut self, asks: impl IntoIterator<Item = (NodeId, u64)>, index: u64, sink: &mut Sink<E>) {
-        let time = self.batcher.stamp(sink.wall_ms);
-        for (to, ctx) in asks {
-            sink.peer.push((to, PeerMsg::ReadAnswer { group: self.group, ctx, term: self.term, index, time }));
+    /// Leader: `from`, which may be no member, asks whether this node leads
+    /// and it is one (`PeerMsg::MemberAsk`). `from` may have forgotten a vote
+    /// for a newer leader. There is none if others confirm a round after the
+    /// question (`from` says nothing to this leader before the answer), or if
+    /// this node's election began after it (`elected_since`): whoever voted
+    /// with `from` for another leader then voted in this newer term. Not
+    /// answered while this leader cannot tell: `from` asks again.
+    pub fn on_member_ask(&mut self, from: NodeId, ctx: u64, elected_since: bool, raw: &mut Raw, sink: &mut Sink<E>) {
+        let ask = Ask { from, ctx, member: true };
+        if elected_since {
+            self.answer_asks([ask], 0, raw, sink);
+        } else if self.phase == Phase::Serving {
+            self.ask(ask, raw, sink);
+        }
+    }
+
+    fn ask(&mut self, ask: Ask, raw: &mut Raw, sink: &mut Sink<E>) {
+        if self.lease_holds(raw, sink.now) {
+            let index = raw.raft.raft_log.committed;
+            self.answer_asks([ask], index, raw, sink);
+            return;
+        }
+        self.asks.push(ask);
+    }
+
+    /// Leader: `index` is the read index of the followers that asked for one.
+    /// This node led after they asked, so its configuration is the group's:
+    /// one that is not in it hears that it is no member, unless a change is
+    /// under way, or the group may still need the vote of a member removed
+    /// lately (`raft.lost_tail_removed`).
+    pub(super) fn answer_asks(&mut self, asks: impl IntoIterator<Item = Ask>, index: u64, raw: &Raw, sink: &mut Sink<E>) {
+        let (group, term, time) = (self.group, self.term, self.batcher.stamp(sink.wall_ms));
+        let settled = !raw.raft.has_pending_conf() && raw.raft.lost_tail_removed.is_empty();
+        for Ask { from, ctx, member } in asks {
+            let answer = if !member {
+                PeerMsg::ReadAnswer { group, ctx, term, index, time }
+            } else if raw.raft.prs().get(to_raft(group, from)).is_some() {
+                PeerMsg::Member { group, ctx, term }
+            } else if settled {
+                PeerMsg::NotMember { group, ctx }
+            } else {
+                continue;
+            };
+            sink.peer.push((from, answer));
         }
     }
 
     /// Leader: the asks of a round that failed (or of a leadership that ended).
-    pub(super) fn refuse_asks(&mut self, asks: Vec<(NodeId, u64)>, hint: Option<NodeId>, sink: &mut Sink<E>) {
-        for (to, ctx) in asks {
-            sink.peer.push((to, PeerMsg::ReadRefused { group: self.group, ctx, hint }));
+    pub(super) fn refuse_asks(&mut self, asks: Vec<Ask>, hint: Option<NodeId>, sink: &mut Sink<E>) {
+        for Ask { from, ctx, .. } in asks.into_iter().filter(|a| !a.member) {
+            sink.peer.push((from, PeerMsg::ReadRefused { group: self.group, ctx, hint }));
         }
     }
 

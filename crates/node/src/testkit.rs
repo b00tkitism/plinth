@@ -171,6 +171,9 @@ pub struct Disk {
     pub full_under: Option<String>,
     /// Reads of files under this prefix fail with an IO error (EIO).
     pub bad_under: Option<String>,
+    /// Reads of this file at or behind this offset fail, until it is
+    /// written there.
+    pub bad_from: Option<(String, u64)>,
 }
 
 impl Disk {
@@ -309,6 +312,8 @@ impl<E: NodeEngine> World<E> {
             w.disks.push(Disk::default());
             w.queue.push_back((i, Input::Start));
         }
+        // No group starts before the engine knows what is on its disk.
+        w.quiesce();
         w
     }
 
@@ -447,6 +452,8 @@ impl<E: NodeEngine> World<E> {
             Output::Open { token, path, create } => Input::Opened { token, result: disk.open(&path, create) },
             Output::Write { token, file, offset, data } => {
                 let full = disk.open.get(&file.0).zip(disk.full_under.as_ref()).is_some_and(|(p, pre)| p.starts_with(pre.as_str()));
+                let end = offset + data.len() as u64;
+                disk.bad_from.take_if(|(bad, from)| disk.open.get(&file.0) == Some(bad) && end > *from);
                 let result = match disk.file(file) {
                     Some(_) if full => Err(IoError::NoSpace),
                     Some(f) => {
@@ -476,7 +483,9 @@ impl<E: NodeEngine> World<E> {
                 Input::Synced { token, result }
             }
             Output::Read { token, file, offset, len } => {
-                let bad = disk.open.get(&file.0).zip(disk.bad_under.as_ref()).is_some_and(|(p, pre)| p.starts_with(pre.as_str()));
+                let path = disk.open.get(&file.0);
+                let bad = path.zip(disk.bad_under.as_ref()).is_some_and(|(p, pre)| p.starts_with(pre.as_str()))
+                    || path.zip(disk.bad_from.as_ref()).is_some_and(|(p, (bad, from))| p == bad && offset + u64::from(len) > *from);
                 let result = match disk.file(file) {
                     Some(_) if bad => Err(IoError::Os(5)),
                     Some(f) => {
@@ -495,6 +504,14 @@ impl<E: NodeEngine> World<E> {
             Output::List { token, path } => Input::Listed { token, result: disk.list(&path) },
             Output::Remove { token, path } => {
                 let result = if disk.files.remove(&path).is_some() || disk.dirs.remove(&path) { Ok(()) } else { Err(IoError::NotFound) };
+                Input::Done { token, result }
+            }
+            Output::RemoveDir { token, path } => {
+                let result = match disk.list(&path) {
+                    Ok(names) if !names.is_empty() => Err(IoError::Os(39)),
+                    _ if disk.dirs.remove(&path) => Ok(()),
+                    _ => Err(IoError::NotFound),
+                };
                 Input::Done { token, result }
             }
             Output::Rename { token, from, to } => {
@@ -750,6 +767,7 @@ pub fn serve<E: NodeEngine>(w: &mut World<E>, i: usize, helper: u64, verify: boo
             Ok(FromEngine::Upload { group, object, .. }) if verify => {
                 w.control(helper, &ToEngine::Verified { group, object, dc: DcId(1) });
             }
+            Ok(FromEngine::Leaving { request, .. }) if verify => w.control(helper, &ToEngine::Stored { request }),
             Ok(FromEngine::Fetch { request, group, object, .. }) => {
                 let (bytes, covers) = match object {
                     Uploaded::Snapshot { index } => match snaps.range(index.0..).next().map(|(s, _)| *s) {

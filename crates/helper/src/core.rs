@@ -93,6 +93,15 @@ pub enum CoreEvent {
     },
     /// The files of this group are stored again (`Action::StoreAgain`).
     StoredAgain(GroupId),
+    /// `Action::StoreHistory` ended; the engine asks again if not `stored`.
+    HistoryStored {
+        /// The engine's question.
+        request: u64,
+        /// Group.
+        group: GroupId,
+        /// Every store holds the files.
+        stored: bool,
+    },
     /// A merge job ended: the new base's index, `None` if not due.
     MergeDone {
         /// Group.
@@ -244,6 +253,14 @@ pub enum Action {
     /// Send the stores what they lack of this group's files here
     /// (`heal::store_again`).
     StoreAgain(GroupId),
+    /// Send every store what it lacks of the history files here of a group
+    /// this engine left (`heal::store_history`).
+    StoreHistory {
+        /// The engine's question.
+        request: u64,
+        /// Group.
+        group: GroupId,
+    },
     /// Merge the group's snapshot deltas up to this index, just verified,
     /// if enough have piled up.
     Merge(GroupId, LogIndex),
@@ -395,6 +412,8 @@ pub struct Core {
     asked: BTreeMap<GroupId, u32>,
     /// Groups whose files are being stored again (`Action::StoreAgain`).
     storing: BTreeSet<GroupId>,
+    /// Groups with an `Action::StoreHistory` under way.
+    leaving: BTreeSet<GroupId>,
     merging: BTreeMap<GroupId, ()>,
     base_verified: BTreeMap<(GroupId, LogIndex), usize>,
     /// Groups with a reindex job running or waiting for the engine.
@@ -435,6 +454,7 @@ impl Core {
             healing: BTreeSet::new(),
             asked: BTreeMap::new(),
             storing: BTreeSet::new(),
+            leaving: BTreeSet::new(),
             merging: BTreeMap::new(),
             base_verified: BTreeMap::new(),
             reindexing: BTreeSet::new(),
@@ -479,6 +499,10 @@ impl Core {
             CoreEvent::StoredAgain(group) => {
                 self.storing.remove(&group);
                 vec![]
+            }
+            CoreEvent::HistoryStored { request, group, stored } => {
+                self.leaving.remove(&group);
+                stored.then_some(Action::ToEngine(ToEngine::Stored { request })).into_iter().collect()
             }
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
             CoreEvent::ReindexDone { group, result } => self.on_reindex_done(group, result),
@@ -571,6 +595,9 @@ impl Core {
                 vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))]
             }
             FromEngine::Damaged { path } => self.check_file(path).into_iter().collect(),
+            FromEngine::Leaving { request, group } => {
+                self.leaving.insert(group).then_some(Action::StoreHistory { request, group }).into_iter().collect()
+            }
             FromEngine::NextSegment { request, group, after, below } => {
                 vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, below }]
             }
@@ -1908,6 +1935,19 @@ mod tests {
         assert!(matches!(&out[0], Action::ToEngine(ToEngine::Verified { .. })));
         assert_eq!(out[1..], [Action::Heal { path: path.clone() }]);
         assert_eq!(stored(&mut c, Some((1, 1))).len(), 1);
+    }
+
+    #[test]
+    fn an_engine_that_leaves_hears_once_its_files_are_stored() {
+        let mut c = core();
+        let ask = |c: &mut Core, request| c.handle(CoreEvent::Engine(FromEngine::Leaving { request, group: GroupId(1) }));
+        let ended = |c: &mut Core, request, stored| c.handle(CoreEvent::HistoryStored { request, group: GroupId(1), stored });
+        let job = |request| vec![Action::StoreHistory { request, group: GroupId(1) }];
+        assert_eq!(ask(&mut c, 5), job(5));
+        assert_eq!(ask(&mut c, 5), vec![], "one at a time");
+        assert_eq!(ended(&mut c, 5, false), vec![], "a store failed: not yet");
+        assert_eq!(ask(&mut c, 5), job(5));
+        assert_eq!(ended(&mut c, 5, true), vec![Action::ToEngine(ToEngine::Stored { request: 5 })]);
     }
 
     #[test]

@@ -615,6 +615,7 @@ enum IoOp {
     Sync { inode: Result<u64, IoError>, path: Option<String> },
     Read { inode: Result<u64, IoError>, offset: u64, len: u32 },
     Remove { path: String },
+    RemoveDir { path: String },
     Rename { from: String, to: String },
     SyncDir { path: String },
     /// Periodic mode's syncfs: at completion every write up to `mark` (the
@@ -632,7 +633,7 @@ impl IoOp {
             IoOp::Open { path, create: true } => Some((DiskOp::Create, path.clone())),
             IoOp::Write { path, .. } => Some((DiskOp::Write, path.clone().unwrap_or_default())),
             IoOp::Sync { path, .. } => Some((DiskOp::Sync, path.clone().unwrap_or_default())),
-            IoOp::Remove { path } => Some((DiskOp::Remove, path.clone())),
+            IoOp::Remove { path } | IoOp::RemoveDir { path } => Some((DiskOp::Remove, path.clone())),
             IoOp::Rename { to, .. } => Some((DiskOp::Rename, to.clone())),
             IoOp::SyncDir { path } => Some((DiskOp::SyncDir, path.clone())),
             // It syncs the log writes (the only ones periodic mode leaves
@@ -660,6 +661,7 @@ fn complete_io(disk: &mut SimDisk, p: PendingIo) -> Input {
         IoOp::Sync { inode, .. } => Input::Synced { token, result: inode.and_then(|n| disk.sync_inode(n)) },
         IoOp::Read { inode, offset, len } => Input::Read { token, result: inode.and_then(|n| disk.read_inode(n, offset, len)) },
         IoOp::Remove { path } => Input::Done { token, result: disk.remove(&path) },
+        IoOp::RemoveDir { path } => Input::Done { token, result: disk.remove_dir(&path) },
         IoOp::Rename { from, to } => Input::Done { token, result: disk.rename(&from, &to) },
         IoOp::SyncDir { path } => Input::Done { token, result: disk.sync_dir(&path) },
         IoOp::SyncFs { mark } => {
@@ -1337,6 +1339,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             Output::Remove { token, path } => {
                 self.submit_io(i, token, IoOp::Remove { path }, false);
+            }
+            Output::RemoveDir { token, path } => {
+                self.submit_io(i, token, IoOp::RemoveDir { path }, false);
             }
             Output::Rename { token, from, to } => {
                 self.submit_io(i, token, IoOp::Rename { from, to }, false);

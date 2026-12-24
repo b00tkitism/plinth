@@ -102,6 +102,9 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::ReadAsk { .. }
         | PeerMsg::ReadAnswer { .. }
         | PeerMsg::ReadRefused { .. }
+        | PeerMsg::MemberAsk { .. }
+        | PeerMsg::Member { .. }
+        | PeerMsg::NotMember { .. }
         | PeerMsg::Follow { .. } => Class::Control,
     }
 }

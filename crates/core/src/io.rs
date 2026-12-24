@@ -151,7 +151,8 @@ pub enum Input {
         /// Names.
         result: Result<Vec<String>, IoError>,
     },
-    /// `Output::Remove`, `Output::Rename` or `Output::SyncDir` finished.
+    /// `Output::Remove`, `Output::RemoveDir`, `Output::Rename` or
+    /// `Output::SyncDir` finished.
     Done {
         /// From the output.
         token: Token,
@@ -278,6 +279,14 @@ pub enum Output {
     },
     /// Remove a file (relative path).
     Remove {
+        /// Returned in `Done`.
+        token: Token,
+        /// Relative path.
+        path: String,
+    },
+    /// Remove an empty directory (relative path). One that is not empty
+    /// stays, with an error.
+    RemoveDir {
         /// Returned in `Done`.
         token: Token,
         /// Relative path.

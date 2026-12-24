@@ -43,6 +43,7 @@ mod outbox;
 mod peers;
 mod raft_id;
 mod learned;
+mod leave;
 mod routing;
 mod load;
 mod sink;
@@ -74,6 +75,8 @@ mod one_voter_tests;
 #[cfg(test)]
 mod scale_bench_tests;
 #[cfg(test)]
+mod leave_tests;
+#[cfg(test)]
 mod standby_tests;
 #[cfg(test)]
 mod stream_epoch_tests;
@@ -97,6 +100,7 @@ use crate::env::{Env, SyncFsMarks};
 use crate::fds::{fd_budget, DiskReads};
 use crate::group::{conf_state, tick_ms, Group};
 use crate::groups::Groups;
+use crate::leave::{Leaves, Past, LEFT};
 use crate::peers::Peers;
 use crate::routing::Routing;
 use crate::spare::{Slice, SpareQueues};
@@ -217,6 +221,8 @@ pub struct Node<E: NodeEngine> {
     loopback: VecDeque<PeerFrame<E>>,
     list_seq: Option<u64>,
     tick_seq: Option<u64>,
+    /// Groups this engine left, whose files go.
+    leaves: Leaves,
     /// Dropped groups' log renames and syncs in flight, by token sequence.
     drops: FastMap<u64, (Admin, DropStep)>,
     /// Periodic sync (`sync_on_commit = false`): some log wrote since the
@@ -357,6 +363,7 @@ impl<E: NodeEngine> Node<E> {
             helper_pending: VecDeque::new(),
             loopback: VecDeque::new(),
             list_seq: None,
+            leaves: Leaves::default(),
             drops: FastMap::default(),
             tick_seq: None,
             sync_wanted: false,
@@ -627,6 +634,7 @@ impl<E: NodeEngine> Node<E> {
             syncfs: &mut self.syncfs_marks,
             fenced: self.fenced,
             busy: self.busy,
+            leaves: &self.leaves,
         };
         (env, &mut self.groups)
     }
@@ -695,9 +703,18 @@ impl<E: NodeEngine> Node<E> {
                 return;
             }
         };
-        let dropped: BTreeSet<&str> = names.iter().filter_map(|n| n.strip_suffix(DROPPED)).collect();
+        let marked = |suffix: &str| names.iter().filter_map(|n| n.strip_suffix(suffix)).collect::<BTreeSet<&str>>();
+        let (dropped, left) = (marked(DROPPED), marked(LEFT));
+        for (group, past) in names.iter().filter_map(|n| Past::of_name(n)) {
+            self.leaves.found(group, past);
+        }
         for name in &names {
-            if dropped.contains(name.as_str()) || name.ends_with(DROPPED) {
+            if dropped.contains(name.as_str()) || left.contains(name.as_str()) || name.ends_with(DROPPED) || Past::of_name(name).is_some() {
+                continue;
+            }
+            if let Some(id) = name.strip_suffix(LEFT).and_then(|n| n.parse().ok()) {
+                // The process ended before the last file was gone.
+                self.leaves.add(GroupId(id), Past::default(), sink);
                 continue;
             }
             let Ok(id) = name.parse::<u64>() else {
@@ -855,6 +872,18 @@ impl<E: NodeEngine> Node<E> {
                     _ => return,
                 };
                 self.drop_step_done(token.seq, result, sink);
+            } else if self.leaves.owns(token.seq) {
+                let result = match input {
+                    Input::Opened { result, .. } => result.map(|(file, _)| sink.out.push(Output::CloseFile { file })).map(|()| Vec::new()),
+                    Input::Listed { result, .. } => result,
+                    Input::Done { result, .. } => result.map(|()| Vec::new()),
+                    _ => return,
+                };
+                match self.leaves.done(result, sink) {
+                    Ok(None) => {}
+                    Ok(Some(group)) => info!(self.log, "every file of a group this engine left is gone"; "group" => group.0),
+                    Err(why) => warn!(self.log, "removing the files of a group this engine left failed; trying again"; "why" => why),
+                }
             } else if let Some(file) = orphan {
                 sink.out.push(Output::CloseFile { file });
             }
@@ -1104,8 +1133,12 @@ impl<E: NodeEngine> Node<E> {
         let mut rebuild = Vec::new();
         let budget_ns = env.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
         let mut behind = false;
+        let mut closed = Vec::new();
         for (id, g) in groups.iter_mut() {
             g.tick(second, &mut env, sink);
+            if g.leaving() && g.close(&mut env, sink) {
+                closed.push((*id, g.past()));
+            }
             if !g.rebuild_queued && g.wants_rebuild(&env, sink.now) {
                 g.rebuild_queued = true;
                 rebuild.push(*id);
@@ -1113,6 +1146,17 @@ impl<E: NodeEngine> Node<E> {
             behind |= g.spare_copy_behind(sink.now, budget_ns);
         }
         self.copies_behind = behind;
+        for (id, past) in closed {
+            self.groups.remove(&id);
+            self.uploads.forget(id);
+            self.leaves.add(id, past, sink);
+        }
+        if second {
+            self.leaves.start(sink);
+        }
+        for question in self.leaves.questions(sink.now) {
+            self.send_helper(question, sink);
+        }
         for id in rebuild {
             self.spare_work.queue_rebuild(id);
         }
@@ -1559,7 +1603,13 @@ impl<E: NodeEngine> Node<E> {
                     }
                 }
             }
-            PeerMsg::ReadAsk { group, .. } | PeerMsg::ReadAnswer { group, .. } | PeerMsg::ReadRefused { group, .. } | PeerMsg::Follow { group, .. } => {
+            PeerMsg::ReadAsk { group, .. }
+            | PeerMsg::ReadAnswer { group, .. }
+            | PeerMsg::ReadRefused { group, .. }
+            | PeerMsg::MemberAsk { group, .. }
+            | PeerMsg::Member { group, .. }
+            | PeerMsg::NotMember { group, .. }
+            | PeerMsg::Follow { group, .. } => {
                 self.follower_peer_msg(group, from, msg, sink)
             }
         }
@@ -1800,6 +1850,7 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
             ToEngine::Admin(admin) => self.admin(admin, sink),
+            ToEngine::Stored { request } => self.leaves.stored(request, sink),
             ToEngine::NotHealed { path, why } => {
                 warn!(self.log, "ALARM: a file is damaged and has no copy to replace it"; "path" => &path, "why" => why);
                 let Some(id) = files::group_of(&path) else { return };
@@ -1837,6 +1888,10 @@ impl<E: NodeEngine> Node<E> {
         let seed = self.seed;
         let log = self.log.clone();
         match &admin {
+            Admin::CreateGroup { group, .. } | Admin::JoinGroup { group } | Admin::RestoreGroup { group, .. } if !self.may_start(*group) => {
+                let why = format!("group {}: files of an earlier member may still be here; retry", group.0);
+                sink.admin_done(admin, Err(why));
+            }
             Admin::CreateGroup { group, voters, learners } => {
                 // A learner may start in a running group, which has two or
                 // four voters while one is replaced.
@@ -1948,6 +2003,13 @@ impl<E: NodeEngine> Node<E> {
         for m in self.uploads.resend(sink.now) {
             self.send_helper(m, sink);
         }
+    }
+
+    /// Whether a group may start here now: the groups on disk are known,
+    /// and no files of an earlier member of it are being removed.
+    fn may_start(&self, group: GroupId) -> bool {
+        let leaving = self.leaves.contains(group) || self.groups.get(&group).is_some_and(Group::leaving);
+        self.list_seq.is_none() && !leaving
     }
 
     /// A create, join or restore of group `id`, which is here already: done,

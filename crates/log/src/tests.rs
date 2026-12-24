@@ -1761,6 +1761,55 @@ fn a_new_boot_stays_rebooted_until_the_log_is_whole() {
 }
 
 #[test]
+fn a_member_that_joined_empty_is_joining_until_it_caught_up() {
+    for made_before in [false, true] {
+        let mut disk = FakeDisk::default();
+        let mut log = open_in_boot(&mut disk, 7);
+        assert!(!log.is_joining());
+        if made_before {
+            // The join ended half done before: a segment without a record.
+            whole(&mut log, &mut disk);
+            persist(&mut log, &mut disk, 1, Vec::new(), Some(hard(0, 0, 0)));
+        }
+        let mut out = Vec::new();
+        log.bootstrap(1, ConfState::default(), &mut out);
+        drive(&mut log, &mut disk, out);
+        assert!(log.is_joining() && log.rebooted());
+        // Durable with the join; restarts and new boots keep it.
+        disk.crash();
+        assert!(open_in_boot(&mut disk, 7).is_joining());
+        let mut log = open_in_boot(&mut disk, 8);
+        assert!(log.is_joining() && !log.is_blank());
+        persist(&mut log, &mut disk, 2, entries(1, 2, 1, 10), Some(hard(1, 2, 0)));
+        assert!(log.is_joining());
+        // Caught up: over for good, whatever happens next.
+        whole(&mut log, &mut disk);
+        assert!(!log.is_joining() && !log.rebooted());
+        disk.crash();
+        let log = open_in_boot(&mut disk, 9);
+        assert!(!log.is_joining() && log.rebooted(), "made before: {made_before}");
+    }
+}
+
+#[test]
+fn a_closed_log_has_no_open_file_and_does_nothing_more() {
+    let mut disk = FakeDisk::default();
+    let mut log = open_in_boot(&mut disk, 7);
+    persist(&mut log, &mut disk, 1, entries(1, 2, 1, 10), Some(hard(1, 2, 0)));
+    let mut out = Vec::new();
+    log.persist(2, None, entries(3, 3, 1, 10), None, &mut out);
+    let writes = out.len();
+    assert!(writes > 0 && !log.close(&mut out) && out.len() == writes, "a write is under way: {out:?}");
+    drive(&mut log, &mut disk, out);
+    let mut out = Vec::new();
+    assert!(log.close(&mut out));
+    assert!(matches!(out[..], [Output::CloseFile { .. }]), "{out:?}");
+    log.persist(3, None, entries(4, 4, 1, 10), None, &mut out);
+    log.tick(Mono(u64::MAX / 2), &mut out);
+    assert!(log.close(&mut out) && out.len() == 1, "{out:?}");
+}
+
+#[test]
 fn a_boot_recorded_before_the_first_segment_is_in_its_header() {
     let mut disk = FakeDisk::default();
     let mut log = open_in_boot(&mut disk, 3);

@@ -171,7 +171,7 @@ pub enum PeerMsg<I> {
         group: GroupId,
     },
     /// Origin -> a front door of the destination's DC -> the destination
-    /// group's leader: a `Deliveries`, `DrainQuery` or `Standby` frame whose
+    /// group's leader: a frame with a `PeerMsg::forwarded_to` whose
     /// sender does not know that leader. The front door forwards it in
     /// memory; the leader answers `origin` at `addr` directly.
     Forward {
@@ -230,6 +230,36 @@ pub enum PeerMsg<I> {
         /// The leader this node knows, if any.
         hint: Option<NodeId>,
     },
+    /// An engine with files of a group -> the group's leader: do you lead,
+    /// and am I a member? From one that hears no leader (it may have been
+    /// removed), and from one that forgot its votes (its log was damaged, or
+    /// it joined empty). The leader answers `Member` or `NotMember` once it
+    /// is sure that it leads since the ask; else nothing, and the engine
+    /// asks again.
+    MemberAsk {
+        /// Group.
+        group: GroupId,
+        /// The engine's id for the ask.
+        ctx: u64,
+    },
+    /// Leader -> the engine that asked: it is a member, and this node led in
+    /// `term` after the ask.
+    Member {
+        /// Group.
+        group: GroupId,
+        /// From the ask.
+        ctx: u64,
+        /// The leader's term.
+        term: u64,
+    },
+    /// Leader -> the engine that asked: the group removed it, or never had
+    /// it. It may remove its files of the group.
+    NotMember {
+        /// Group.
+        group: GroupId,
+        /// From the ask.
+        ctx: u64,
+    },
     /// Leader -> voters: the group's follower setting, and in periodic-sync
     /// mode the index a quorum holds on disk (a follower writes no warm
     /// file past it). Sent when either changes and about once a second.
@@ -285,12 +315,13 @@ pub const FORWARD_HOPS_MAX: u8 = 2;
 
 impl<I> PeerMsg<I> {
     /// The group a frame that may be forwarded is for: a `Deliveries`
-    /// frame's destination, a `DrainQuery`'s asked group, a `Standby`'s own.
+    /// frame's destination, a `DrainQuery`'s asked group, a `Standby`'s or
+    /// `MemberAsk`'s own.
     /// `None` for every other message (it is never forwarded).
     pub fn forwarded_to(&self) -> Option<GroupId> {
         match self {
             PeerMsg::Deliveries { stream, .. } => Some(stream.dst_group),
-            PeerMsg::DrainQuery { group, .. } | PeerMsg::Standby { group } => Some(*group),
+            PeerMsg::DrainQuery { group, .. } | PeerMsg::Standby { group } | PeerMsg::MemberAsk { group, .. } => Some(*group),
             _ => None,
         }
     }

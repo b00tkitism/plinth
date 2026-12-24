@@ -15,8 +15,9 @@ use crate::admission::UNAPPLIED_BYTES_MAX;
 use crate::env::{Env, Raw};
 use crate::fds::Lane;
 use crate::admission::MemoryLevel;
-use crate::leader::{ask_for_leader, Leader, APPLY_SLICE_BYTES};
+use crate::leader::{ask_for_leader, ask_if_member, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
+use crate::leave::Past;
 use crate::logging::raft_logger;
 use crate::sink::{ClientRef, IoSink, Sink};
 use crate::space::Disks;
@@ -31,7 +32,7 @@ use plinth_core::peer::{DurableMark, PeerMsg};
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, LogTime, Mono, NodeId};
-use plinth_log::{LogEvent, RaftLog, SnapshotMarker};
+use plinth_log::{LogEvent, RaftLog, SnapshotMarker, VOTE_LOST};
 use plinth_wire::{from_bytes, to_bytes, Wire};
 use prost::Message as _;
 use raft::eraftpb::{ConfChange, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message as RaftMessage, MessageType};
@@ -86,6 +87,17 @@ const REPLICA_SILENT_MS: u64 = 30_000;
 /// (`ask_for_leader`), and again after each further wait: longer than an
 /// election and a WAN round trip.
 const STANDBY_ASK_MS: u64 = 1_000;
+
+/// A member that hears no leader for this long asks whether it still is a
+/// member (`Group::ask_if_member`), and again after each further wait: a
+/// group without a leader has one again long before.
+pub(crate) const LEAVE_ASK_MS: u64 = 10_000;
+/// The first wait of one that knows no members yet: the change that adds it
+/// follows its join.
+pub(crate) const JOIN_WAIT_MS: u64 = 60_000;
+
+/// A time that does not come.
+const NEVER: Mono = Mono(u64::MAX);
 
 /// Interval of the Raft tick, derived from the heartbeat.
 pub(crate) fn tick_ms(tune: &Tune) -> u64 {
@@ -246,6 +258,21 @@ fn reads_here(prs: &raft::ProgressTracker, group: GroupId, home: Option<DcId>, f
     prs.conf().voters().contains(id) || (from.dc() == home && prs.conf().learners().contains(&id))
 }
 
+/// Whether this member's log is behind what the engine held as it left the
+/// group: it does not campaign, and gives its vote only to one that is not.
+fn lacks(raw: &Raw, past: Past) -> bool {
+    let log = &raw.raft.raft_log;
+    (log.last_term(), log.last_index()) < past.last
+}
+
+/// Whether this member leads, or a leader spoke to it within the election
+/// timeout. (A voter forgets its leader when it campaigns; a learner never
+/// does.)
+fn hears_leader(raw: &Raw) -> bool {
+    let r = &raw.raft;
+    r.state == StateRole::Leader || (r.leader_id != 0 && r.election_elapsed + 1 < r.election_timeout())
+}
+
 /// The read replicas of `group`: its learners in the leader's DC `home`
 /// (the planner places them on read-only engines), lowest id first.
 pub(crate) fn replicas_of(prs: &raft::ProgressTracker, group: GroupId, home: Option<DcId>) -> Vec<NodeId> {
@@ -370,6 +397,29 @@ pub(crate) struct Group<E: NodeEngine> {
     read_states: Vec<ReadState>,
     /// Soft-state change seen inside a Ready, handled after `advance`.
     soft: Option<(u64, StateRole)>,
+    /// This member forgot: its log was cut at damage, or it joined empty and
+    /// may have been a member before. It may have voted for a leader newer
+    /// than the one that speaks to it, and what it answers would let the
+    /// older one commit other entries than the newer one did, or serve old
+    /// reads (sim seed 99707493). So it takes nothing from a leader before
+    /// that one answered that it leads (`Leader::on_member_ask`). Then this
+    /// member's term is the leader's, and raft's own rules hold again. The
+    /// `ctx` of the question (`PeerMsg::MemberAsk`), and the raft id of a
+    /// leader that spoke since the last tick, which asks it.
+    unsure: Option<(u64, Option<u64>)>,
+    /// What this engine knew of the group as it left it: earlier, or now
+    /// that it is `leaving`.
+    past: Past,
+    /// The last question of each engine that asked this member as it led:
+    /// (engine, `ctx`, this member's term as it came).
+    member_asks: Vec<(NodeId, u64, u64)>,
+    /// The open question to the leader whether this member still is one, and
+    /// when the next is asked (`ask_if_member`).
+    leave_ask: Option<u64>,
+    leave_ask_at: Mono,
+    /// A leader said that this engine is no member (`PeerMsg::NotMember`):
+    /// it takes no part any more, and the node removes its files.
+    leaving: bool,
     /// The log's events of one completion (reused).
     log_events: Vec<LogEvent>,
     /// Counters since the last `take_stats`.
@@ -446,6 +496,12 @@ impl<E: NodeEngine> Group<E> {
             read_logs: FastMap::default(),
             read_states: Vec::new(),
             soft: None,
+            unsure: None,
+            past: env.leaves.past(id),
+            member_asks: Vec::new(),
+            leave_ask: None,
+            leave_ask_at: sink.now.plus_ms(JOIN_WAIT_MS),
+            leaving: false,
             log_events: Vec::new(),
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
@@ -688,7 +744,7 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         if self.tail_guard_until.is_none() {
-            if let Some(l) = self.raft_log_mut() {
+            if let Some(l) = self.raft_log_mut().filter(|l| !l.is_joining()) {
                 l.boot_whole(&mut sink.out);
             }
         }
@@ -737,6 +793,15 @@ impl<E: NodeEngine> Group<E> {
         // redelivers every committed entry above it. Never above the durable
         // commit (raft panics on that).
         let applied = first.saturating_sub(1).max(log.applied().0.min(hs_commit));
+        // A joined member has a log only from a leader it knew to lead.
+        let empty = log.last_index().is_ok_and(|i| i == 0);
+        self.unsure = (log.is_cut() || (log.is_joining() && empty)).then(|| (sink.next_id(), None));
+        if log.is_joining() {
+            // It may have been a member before, and forgot what it
+            // acknowledged: its vote is weak until it caught up, however long
+            // that takes. (It is made a voter after that; `tick` if not.)
+            (self.tail_guard_until, self.tail_alone_until) = (Some(NEVER), NEVER);
+        }
         let cfg = raft_config(self.me, self.id, self.seed, &env.cfg.tune, applied);
         match RawNode::new(&cfg, log, &raft_logger()) {
             Ok(mut raw) => {
@@ -744,6 +809,10 @@ impl<E: NodeEngine> Group<E> {
                 raw.raft.lost_tail = self.tail_guard_until.is_some();
                 raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
                 self.hard = (raw.raft.term, raw.raft.vote);
+                if raw.raft.term < self.past.term {
+                    raw.raft.become_follower(self.past.term, raft::INVALID_ID);
+                    raw.raft.vote = VOTE_LOST;
+                }
                 self.store = Store::Running(Box::new(raw));
                 self.raft_applied = applied;
                 self.conf_floor = applied;
@@ -809,6 +878,9 @@ impl<E: NodeEngine> Group<E> {
 
     /// Drive Raft and the leader until nothing is ready (or the slice ends).
     pub fn step(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            return;
+        }
         // Reads queued since the last step share one ReadIndex round, sent
         // in this step's Ready, as does a batch closed since.
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
@@ -1211,6 +1283,10 @@ impl<E: NodeEngine> Group<E> {
 
     /// A Raft message from a peer.
     pub fn on_raft_message(&mut self, msg: RaftMessage, sink: &mut Sink<E>) {
+        let votes = matches!(msg.get_msg_type(), MessageType::MsgRequestVote | MessageType::MsgRequestPreVote);
+        if self.leaving || (votes && (msg.log_term, msg.index) < self.past.last) {
+            return;
+        }
         if self.vote_fence_ticks > 0 && plain_vote(&msg) {
             // Dropped unanswered, as raft drops one inside its own lease.
             return;
@@ -1220,6 +1296,9 @@ impl<E: NodeEngine> Group<E> {
             // leader proposes here, so its sender stepped down in the turn
             // it proposed: it told the clients to try again, and prepared
             // the commands on a state that may be behind this one.
+            return;
+        }
+        if self.asks_first(&msg) {
             return;
         }
         if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() && !self.learn_first_members(&msg, sink) {
@@ -1233,7 +1312,7 @@ impl<E: NodeEngine> Group<E> {
             self.lower_lost_commit(at, sink);
         }
         if let Store::Running(raw) = &mut self.store {
-            let hand_on = removed_and_ahead(&raw.raft, &msg) && !snapshot_waits(&self.waiting);
+            let hand_on = removed_and_ahead(&raw.raft, &msg) && !lacks(raw, self.past) && !snapshot_waits(&self.waiting);
             let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
@@ -1245,6 +1324,35 @@ impl<E: NodeEngine> Group<E> {
                 let _ = raw.campaign();
             }
         }
+    }
+
+    /// Whether an `unsure` member drops `msg`, a leader's: it asks that one
+    /// first.
+    fn asks_first(&mut self, msg: &RaftMessage) -> bool {
+        let (Some((_, leader)), Store::Running(raw)) = (&mut self.unsure, &self.store) else { return false };
+        let leads = matches!(msg.get_msg_type(), MessageType::MsgHeartbeat | MessageType::MsgAppend | MessageType::MsgSnapshot);
+        if leads && msg.term >= raw.raft.term {
+            *leader = Some(msg.from);
+            return true;
+        }
+        false
+    }
+
+    /// The leader answered an `unsure` member: it led in `term` after the
+    /// ask. This member may have voted in that term.
+    fn on_member(&mut self, ctx: u64, term: u64, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &mut self.store else { return };
+        if self.unsure.is_none_or(|u| u.0 != ctx) || term < raw.raft.term {
+            return;
+        }
+        if term > raw.raft.term {
+            raw.raft.become_follower(term, raft::INVALID_ID);
+        }
+        if raw.raft.vote == raft::INVALID_ID {
+            raw.raft.vote = VOTE_LOST;
+        }
+        self.unsure = None;
+        sink.wake = true;
     }
 
     /// This member holds nothing (it joined empty, or its log was damaged
@@ -1316,6 +1424,15 @@ impl<E: NodeEngine> Group<E> {
 
     /// One Raft tick, plus leader timers.
     pub fn tick(&mut self, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            return;
+        }
+        self.ask_if_member(env, sink);
+        if let Some((ctx, leader)) = &mut self.unsure {
+            if let Some(leader) = leader.take() {
+                sink.peer.push((from_raft(self.id, leader), PeerMsg::MemberAsk { group: self.id, ctx: *ctx }));
+            }
+        }
         // Counted in ticks, like a follower's own lease: a paused process
         // only makes the fence last longer.
         self.vote_fence_ticks = self.vote_fence_ticks.saturating_sub(1);
@@ -1323,10 +1440,11 @@ impl<E: NodeEngine> Group<E> {
             log.tick(sink.now, &mut sink.out);
         }
         let Store::Running(raw) = &mut self.store else { return };
-        if campaigns_now(&raw.raft) {
+        let campaigns = campaigns_now(&raw.raft);
+        if campaigns {
             raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
         }
-        if !snapshot_waits(&self.waiting) {
+        if !snapshot_waits(&self.waiting) && !(campaigns && lacks(raw, self.past)) {
             raw.tick();
             if let Some(dc) = self.id.dc().filter(|dc| *dc != env.cfg.dc) {
                 if let Some(tries) = standby_waits(raw, &self.tune) {
@@ -1338,8 +1456,14 @@ impl<E: NodeEngine> Group<E> {
             // Caught up with a leader (or never guarded): it holds every
             // write it acknowledged. A flag check once it is recorded.
             self.tail_guard_until = None;
+            self.unsure = None;
             raw.mut_store().boot_whole(&mut sink.out);
         } else {
+            if self.tail_guard_until == Some(NEVER) && raw.raft.promotable() {
+                // Its log has the change that made it a voter, and the
+                // leader was gone before it told it the last commit.
+                (self.tail_guard_until, self.tail_alone_until) = guard_times(&self.tune, true, sink.now);
+            }
             if self.tail_guard_until.is_none() && !raw.raft.lost_tail_may_vote {
                 // raft found out by itself: the leader knew of more than
                 // this member's log holds.
@@ -1351,6 +1475,7 @@ impl<E: NodeEngine> Group<E> {
                     // Its vote counts in full; the rest of the guard (commits only
                     // what a leader verified) holds until it catches up.
                     raw.raft.lost_tail_may_vote = true;
+                    self.unsure = None;
                     self.tail_guard_until = None;
                     self.tail_unguarded = self.tail_unguarded.saturating_add(1);
                     warn!(self.log, "member restarted after a power loss votes in full without catching up: writes acked just before a power loss of two members may be lost";
@@ -1380,6 +1505,80 @@ impl<E: NodeEngine> Group<E> {
             leader.tick(raw, trim_due, env, sink);
         }
         self.follower_tick(env, sink);
+    }
+
+    /// Nobody tells a member that it was removed: one that hears no leader
+    /// for long asks. So does one that joined and was never added, and one
+    /// whose create or join step never came again (`awaits_start`).
+    fn ask_if_member(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let hears = match &self.store {
+            Store::Running(raw) => hears_leader(raw),
+            _ => !self.awaits_start,
+        };
+        // The lone voter of a group leaves only by `Admin::DropGroup`.
+        if hears || env.cfg.voters == Voters::ONE {
+            self.leave_ask = None;
+            self.leave_ask_at = sink.now.plus_ms(LEAVE_ASK_MS);
+        } else if sink.now >= self.leave_ask_at {
+            let ctx = sink.next_id();
+            if let (Some(_), Store::Running(raw)) = (self.leave_ask, &mut self.store) {
+                if alone_ahead(&raw.raft) && !lacks(raw, self.past) && !snapshot_waits(&self.waiting) {
+                    let _ = raw.campaign();
+                }
+            }
+            self.leave_ask = Some(ctx);
+            self.leave_ask_at = sink.now.plus_ms(LEAVE_ASK_MS);
+            ask_if_member(self.id, ctx, env, sink);
+        }
+    }
+
+    /// The answer to `ask_if_member`: this engine is no member. A leader that
+    /// spoke since it asked has added it again.
+    fn on_not_member(&mut self, ctx: u64) {
+        let heard = matches!(&self.store, Store::Running(raw) if hears_leader(raw));
+        if self.leave_ask == Some(ctx) && !heard {
+            info!(self.log, "no member of this group any more: removing its files here"; "group" => self.id.0);
+            self.leaving = true;
+            if let Store::Running(raw) = &self.store {
+                let log = &raw.raft.raft_log;
+                self.past = self.past.and(Past { last: (log.last_term(), log.last_index()), term: raw.raft.term });
+            }
+        }
+    }
+
+    /// Take the next leader's word for it that it leads (tests).
+    #[cfg(test)]
+    pub fn trust_leaders(&mut self) {
+        self.unsure = None;
+    }
+
+    /// A leader's answer that this is no member comes to a question asked
+    /// earlier (tests); whether it leaves now.
+    #[cfg(test)]
+    pub fn answered_no_member(&mut self) -> bool {
+        self.leave_ask = Some(1);
+        self.on_not_member(1);
+        self.leaving
+    }
+
+    /// What this engine is to remember as it leaves.
+    pub fn past(&self) -> Past {
+        self.past
+    }
+
+    /// Whether the node is to `close` this member and remove its files.
+    pub fn leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Close a member that is `leaving`. False while its log still has a file
+    /// operation under way: call again at the next tick.
+    pub fn close(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        self.drop_follower("this engine left the group", false, None, env, sink);
+        if let Some(f) = self.copy_to_end.take() {
+            f.abandon(None, env, sink);
+        }
+        self.raft_log_mut().is_none_or(|log| log.close(&mut sink.out))
     }
 
     // ----- the follower copy --------------------------------------------
@@ -1572,8 +1771,14 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// A follower-read message (`PeerMsg::ReadAsk`, `ReadAnswer`,
-    /// `ReadRefused`, `Follow`) from `from`, whatever this member's role.
+    /// `ReadRefused`, `Follow`, and the question of membership with its
+    /// answers) from `from`, whatever this member's role.
     pub fn on_follower_msg(&mut self, from: NodeId, msg: PeerFrame<E>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match msg {
+            PeerMsg::Member { ctx, term, .. } => return self.on_member(ctx, term, sink),
+            PeerMsg::NotMember { ctx, .. } => return self.on_not_member(ctx),
+            _ => {}
+        }
         let hint = self.leader_hint();
         let Store::Running(raw) = &mut self.store else { return };
         let from_leader = |term: u64, raw: &Raw| to_raft(self.id, from) == self.leader_id && term == raw.raft.term;
@@ -1582,6 +1787,17 @@ impl<E: NodeEngine> Group<E> {
                 Some(l) if !env.fenced && reads_here(raw.raft.prs(), self.id, self.me.dc(), from) => l.on_ask(from, ctx, raw, sink),
                 _ => sink.peer.push((from, PeerMsg::ReadRefused { group, ctx, hint })),
             },
+            PeerMsg::MemberAsk { ctx, .. } => {
+                let term = raw.raft.term;
+                let Some(l) = self.leader.as_mut().filter(|l| !env.fenced && raw.raft.state == StateRole::Leader && l.term() == term) else { return };
+                let known = self.member_asks.iter().position(|a| (a.0, a.1) == (from, ctx)).unwrap_or_else(|| {
+                    self.member_asks.retain(|a| a.0 != from);
+                    self.member_asks.push((from, ctx, term));
+                    self.member_asks.len() - 1
+                });
+                let elected_since = self.member_asks.get(known).is_some_and(|a| a.2 < term);
+                l.on_member_ask(from, ctx, elected_since, raw, sink);
+            }
             PeerMsg::ReadAnswer { ctx, term, index, time, .. } => {
                 // Only a fresh index from this term's leader counts.
                 if !from_leader(term, raw) {
@@ -1888,16 +2104,21 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                let current = raw.raft.prs().conf().to_conf_state();
-                let cc = member_change(self.id, &current, voters, learners);
-                if !majority_holds_log(self.id, voters, raw.raft.prs()) {
-                    sink.admin_done(admin.clone(), Err(HOLDS_NOTHING.into()));
-                    return;
-                }
                 if raw.raft.has_pending_conf() {
                     sink.admin_done(admin.clone(), Err("a configuration change is pending; retry".into()));
                     return;
                 }
+                let current = raw.raft.prs().conf().to_conf_state();
+                let behind = new_voters_behind(raw, self.id, voters);
+                if let Some(first) = behind.first() {
+                    let why = format!("node {} is a learner until it holds the log; retry", first.0);
+                    let nodes = |ids: &[u64]| ids.iter().map(|id| from_raft(self.id, *id)).collect::<Vec<_>>();
+                    let cc = member_change(self.id, &current, &nodes(&current.voters), &[nodes(&current.learners), behind].concat());
+                    let added = if cc.changes.is_empty() { Ok(()) } else { raw.propose_conf_change(Vec::new(), cc) };
+                    sink.admin_done(admin, Err(added.map_or_else(|e| e.to_string(), |()| why)));
+                    return;
+                }
+                let cc = member_change(self.id, &current, voters, learners);
                 let before = raw.raft.raft_log.last_index();
                 // Nothing to change: an empty entry. These are the members
                 // applied here, but this log may hold a change of them not
@@ -2215,14 +2436,16 @@ fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
     }
 }
 
-/// Nothing commits while a majority of the voters holds nothing of the log.
-const HOLDS_NOTHING: &str = "too many of these voters hold nothing of the log yet, so no write would commit; retry once they caught up";
-
-/// Whether a majority of `voters` acknowledged some of the leader's log to
-/// it. (A new leader hears that from each with its first answers.)
-fn majority_holds_log(group: GroupId, voters: &[NodeId], prs: &raft::ProgressTracker) -> bool {
-    let holds = voters.iter().filter(|v| prs.get(to_raft(group, **v)).is_some_and(|p| p.matched > 0)).count();
-    holds > voters.len() / 2
+/// The new ones of `voters` that do not hold the log yet. They are learners
+/// first: as voters they could not help to commit, and their votes are weak.
+fn new_voters_behind(raw: &Raw, group: GroupId, voters: &[NodeId]) -> Vec<NodeId> {
+    let prs = raw.raft.prs();
+    let last = raw.raft.raft_log.last_index();
+    let behind = |v: &&NodeId| {
+        let id = to_raft(group, **v);
+        !prs.conf().voters().contains(id) && prs.get(id).is_none_or(|p| p.matched == 0 || p.matched + TRANSFER_LAG_MAX < last)
+    };
+    voters.iter().filter(behind).copied().collect()
 }
 
 /// Whether a group with `voters` voters and `learners` learners fits an
@@ -2285,6 +2508,16 @@ pub(crate) fn member_change(group: GroupId, current: &ConfState, voters: &[NodeI
 pub(crate) fn removed_and_ahead<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) -> bool {
     let log = &raft.raft_log;
     plain_vote(m) && !raft.promotable() && (m.log_term, m.index) < (log.last_term(), log.last_index())
+}
+
+/// Sim seed 102600981: no leader spoke to this member for long, or answered
+/// its question, and raft never lets it campaign: it was removed, or is a
+/// learner. The voters may not be able to either: one forgot the group, and
+/// another does not know yet that it is a voter. This one may hold what they
+/// lack: it campaigns, as in [`removed_and_ahead`]. Voters that hear a leader
+/// refuse it (pre-vote).
+fn alone_ahead<S: Storage>(raft: &raft::Raft<S>) -> bool {
+    !raft.promotable() && !raft.lost_tail && !raft.prs().conf().to_conf_state().voters.is_empty()
 }
 
 /// Sim seed 723: after an allowed loss (two members lost a committed entry

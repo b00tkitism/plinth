@@ -47,9 +47,12 @@ const SECTOR: u64 = 512;
 const UNREADABLE: [i32; 4] = [5, 61, 74, 117];
 /// `LogState::boot` of a log that was cut at damage (`RaftLog::cut`).
 pub(crate) const BOOT_CUT: u64 = u64::MAX;
+/// `LogState::boot` of a member that joined empty and has not caught up yet
+/// (`RaftLog::is_joining`).
+pub(crate) const BOOT_JOINED: u64 = u64::MAX - 1;
 /// The vote in a term whose own vote is lost: no member has this id, so
 /// every candidate of the term is refused.
-const VOTE_LOST: u64 = u64::MAX;
+pub const VOTE_LOST: u64 = u64::MAX;
 /// A term found behind damage counts only up to this much above the log's:
 /// an entry's data may hold bytes that look like a record.
 const TERM_JUMP_MAX: u64 = 1 << 20;

@@ -347,6 +347,11 @@ impl Routing {
         self.guess.insert(group, leader);
     }
 
+    /// The voters of `group` as the helper names them.
+    pub fn members(&self, group: GroupId) -> &[NodeId] {
+        self.members.get(&group).map_or(&[], Vec::as_slice)
+    }
+
     /// The member of `group` to send to now.
     pub fn target(&self, group: GroupId) -> Option<NodeId> {
         let members = self.members.get(&group)?;

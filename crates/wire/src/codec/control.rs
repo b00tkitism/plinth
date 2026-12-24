@@ -81,6 +81,10 @@ impl Wire for ToEngine {
                 path.encode(out);
                 why.encode(out);
             }
+            ToEngine::Stored { request } => {
+                put_tag(out, 15);
+                request.encode(out);
+            }
             ToEngine::PeerGone { node } => {
                 put_tag(out, 8);
                 node.encode(out);
@@ -150,6 +154,7 @@ impl Wire for ToEngine {
             12 => Ok(ToEngine::Dc { dc: DcId::decode(r)?, doors: r.vec("ToEngine.doors", FRONT_DOORS_MAX)? }),
             13 => Ok(ToEngine::DiskSpace(DiskSpace::decode(r)?)),
             14 => Ok(ToEngine::NotHealed { path: String::decode(r)?, why: String::decode(r)? }),
+            15 => Ok(ToEngine::Stored { request: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -421,6 +426,11 @@ impl Wire for FromEngine {
                 dc.encode(out);
                 fresh.encode(out);
             }
+            FromEngine::Leaving { request, group } => {
+                put_tag(out, 10);
+                request.encode(out);
+                group.encode(out);
+            }
             FromEngine::Damaged { path } => {
                 put_tag(out, 9);
                 path.encode(out);
@@ -472,6 +482,7 @@ impl Wire for FromEngine {
             }),
             8 => Ok(FromEngine::Discover { dc: DcId::decode(r)?, fresh: r.bool()? }),
             9 => Ok(FromEngine::Damaged { path: String::decode(r)? }),
+            10 => Ok(FromEngine::Leaving { request: r.u64()?, group: GroupId::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
     }
@@ -624,6 +635,12 @@ mod tests {
         let (ask, answer) = (to_bytes(&FromEngine::Damaged { path: path() }), to_bytes(&ToEngine::NotHealed { path: path(), why: "x".into() }));
         assert!((0..ask.len()).all(|n| from_bytes::<FromEngine>(&ask[..n]).is_err()));
         assert!((0..answer.len()).all(|n| from_bytes::<ToEngine>(&answer[..n]).is_err()));
+    }
+
+    #[test]
+    fn leaving_round_trip() {
+        round(FromEngine::Leaving { request: u64::MAX, group: GroupId(3) });
+        round(ToEngine::Stored { request: 7 });
     }
 
     #[test]

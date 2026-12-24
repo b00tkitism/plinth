@@ -72,7 +72,7 @@ pub(crate) struct LogState {
     /// Raft's applied index as last reported (RAM floor).
     pub applied: u64,
     /// The machine boot the log was last opened in (0 = none recorded,
-    /// `BOOT_CUT` = cut at damage since).
+    /// `BOOT_CUT` = cut at damage since, `BOOT_JOINED` = joined empty).
     pub boot: u64,
 }
 

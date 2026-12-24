@@ -430,6 +430,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             },
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
+            FromEngine::Leaving { request, group } => {
+                self.store_again_from(i, group);
+                self.helper_send(i, &ToEngine::Stored { request });
+            }
             FromEngine::Damaged { path } => {
                 self.blocks.named += 1;
                 self.check_file(i, &path);
@@ -513,17 +517,23 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// closed segments and block files.
     fn store_again(&mut self, group: GroupId) {
         for j in self.groups.get(&group).cloned().unwrap_or_default() {
-            for top in ["warm", "runs"] {
-                let dir = format!("{top}/{}", group.0);
-                for path in self.nodes[j].disk.list(&dir).unwrap_or_default().into_iter().map(|name| format!("{dir}/{name}")) {
-                    let Some(key) = self.s3_key(&path).filter(|k| self.lost.contains(&path) && !self.s3.contains_key(k)) else { continue };
-                    let Some(Ok(bytes)) = self.nodes[j].disk.read_whole(&path) else { continue };
-                    if self.is_whole(&path, &bytes) {
-                        self.note(format!("helper {}: {key} stored again", j + 1));
-                        self.s3.insert(key, bytes);
-                        self.lost.remove(&path);
-                        self.blocks.stored_again += 1;
-                    }
+            self.store_again_from(j, group);
+        }
+    }
+
+    /// Node `j` stores what S3 lost of `group`: also as the real helpers'
+    /// `heal::store_history`, before an engine that left removes its files.
+    fn store_again_from(&mut self, j: usize, group: GroupId) {
+        for top in ["warm", "runs"] {
+            let dir = format!("{top}/{}", group.0);
+            for path in self.nodes[j].disk.list(&dir).unwrap_or_default().into_iter().map(|name| format!("{dir}/{name}")) {
+                let Some(key) = self.s3_key(&path).filter(|k| self.lost.contains(&path) && !self.s3.contains_key(k)) else { continue };
+                let Some(Ok(bytes)) = self.nodes[j].disk.read_whole(&path) else { continue };
+                if self.is_whole(&path, &bytes) {
+                    self.note(format!("helper {}: {key} stored again", j + 1));
+                    self.s3.insert(key, bytes);
+                    self.lost.remove(&path);
+                    self.blocks.stored_again += 1;
                 }
             }
         }
@@ -1788,6 +1798,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     self.set_member_stage(MemberStage::Remove);
                     self.member_change = None;
                     self.member_changes_done += 1;
+                } else {
+                    // Joined again meanwhile: it may hear only now that it
+                    // was removed, and remove its files.
+                    self.helper_send(victim, &ToEngine::Admin(Admin::JoinGroup { group: g }));
                 }
             }
         }

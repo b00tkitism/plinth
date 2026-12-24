@@ -774,15 +774,23 @@ async fn start_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &
 pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
     let old = mover.cluster.voters(g);
     let added: Vec<NodeId> = m.voters.iter().copied().filter(|n| !old.contains(n)).collect();
-    cluster::step_each(&mover.cluster, &added, &Admin::JoinGroup { group: g }, deadline).await?;
     // A read replica starts with the new members as its configuration. As a
     // learner it never votes on it. A start of a member that has the group
     // answers done.
     let replicas: Vec<NodeId> = m.learners.iter().copied().filter(|n| n.dc() == g.dc() && !old.contains(n)).collect();
     let start = Admin::CreateGroup { group: g, voters: m.voters.clone(), learners: m.learners.clone() };
-    cluster::step_each(&mover.cluster, &replicas, &start, deadline).await?;
     let change = Admin::ChangeMembers { group: g, voters: m.voters.clone(), learners: m.learners.clone() };
-    cluster::step(&mover.cluster, g, &change, deadline).await?;
+    // Started again in each round: one removed not long ago may hear only
+    // now that it was, and remove its files.
+    loop {
+        cluster::step_each(&mover.cluster, &added, &Admin::JoinGroup { group: g }, deadline).await?;
+        cluster::step_each(&mover.cluster, &replicas, &start, deadline).await?;
+        match cluster::step(&mover.cluster, g, &change, Instant::now()).await {
+            Ok(()) => break,
+            Err(e) if Instant::now() + cluster::ROUND_PAUSE > deadline => return Err(e),
+            Err(_) => tokio::time::sleep(cluster::ROUND_PAUSE).await,
+        }
+    }
     mover.map.put(&mover.keys.group_key(g), &group_value(m)).await.map_err(|e| {
         format!(
             "ALARM: group {}'s members changed in Raft but etcd was not updated ({e}); routing uses the old members until you run the same change again",

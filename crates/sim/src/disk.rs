@@ -37,6 +37,7 @@ pub(crate) const EOPNOTSUPP: i32 = 95;
 const EIO: i32 = 5;
 /// errno for an invalid argument (bad path).
 const EINVAL: i32 = 22;
+const ENOTEMPTY: i32 = 39;
 
 #[derive(Clone, Debug, Default)]
 struct Inode {
@@ -60,13 +61,15 @@ const SECTOR: usize = 512;
 enum NsOp {
     Create { path: String, inode: u64 },
     Remove { path: String },
+    /// Its files are gone already.
+    RemoveDir { path: String },
     Rename { from: String, to: String },
 }
 
 impl NsOp {
     fn touches(&self, dir: &str) -> bool {
         match self {
-            NsOp::Create { path, .. } | NsOp::Remove { path } => parent(path) == dir,
+            NsOp::Create { path, .. } | NsOp::Remove { path } | NsOp::RemoveDir { path } => parent(path) == dir,
             NsOp::Rename { from, to } => parent(from) == dir || parent(to) == dir,
         }
     }
@@ -79,6 +82,7 @@ impl NsOp {
             NsOp::Remove { path } => {
                 names.remove(path);
             }
+            NsOp::RemoveDir { .. } => {}
             NsOp::Rename { from, to } => {
                 if let Some(i) = names.remove(from) {
                     names.insert(to.clone(), i);
@@ -300,6 +304,16 @@ impl SimDisk {
         Ok(())
     }
 
+    /// Remove an empty directory (here one with no file under it).
+    pub fn remove_dir(&mut self, path: &str) -> Result<(), IoError> {
+        let prefix = format!("{path}/");
+        if self.names.range(prefix.clone()..).next().is_some_and(|(p, _)| p.starts_with(&prefix)) {
+            return Err(IoError::Os(ENOTEMPTY));
+        }
+        self.journal.push((NsOp::RemoveDir { path: path.to_string() }, false));
+        Ok(())
+    }
+
     /// Rename a file, replacing any file at `to`.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), IoError> {
         if !valid_path(to) {
@@ -381,12 +395,17 @@ impl SimDisk {
     /// Damage the log file at `path` in one place, as disks do: a changed
     /// bit, a sector of zeros, or a block that cannot be read (never the
     /// first: something of the file stays readable). Not what nobody can
-    /// tell from a last write cut short: its zeros, or its length. What was
-    /// done, or `None` if that is all there is.
+    /// tell from a last write cut short: its zeros, its length, or anything
+    /// in it if one of its sectors is all zeros. What was done, or `None` if
+    /// that is all there is.
     pub fn damage<R: Rng>(&mut self, path: &str, rng: &mut R) -> Option<String> {
         let node = self.names.get(path).and_then(|i| self.inodes.get_mut(i))?;
         let at = rng.gen_range(0..=node.data.iter().rposition(|b| *b != 0)?);
         let last = last_record(&node.data);
+        // Up to where the zeros behind the data start, or its length says.
+        let length = node.data.get(last..last + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        let end = node.data.len().min(last + 9 + length);
+        let zeros = (last / SECTOR..end.div_ceil(SECTOR)).any(|s| node.data[last.max(s * SECTOR)..end.min((s + 1) * SECTOR)].iter().all(|b| *b == 0));
         let copies = [&mut node.data, &mut node.durable];
         match rng.gen_range(0..3) {
             0 if (at / SECTOR + 1) * SECTOR <= last => {
@@ -399,7 +418,7 @@ impl SimDisk {
                 node.unreadable = block..block + BLOCK as u64;
                 Some(format!("cannot be read at {block}"))
             }
-            _ if (last..last + 4).contains(&at) => None,
+            _ if (last..last + 4).contains(&at) || (zeros && at >= last) => None,
             _ => {
                 let bit = 1 << rng.gen_range(0..8);
                 copies.into_iter().filter_map(|c| c.get_mut(at)).for_each(|b| *b ^= bit);
@@ -549,6 +568,30 @@ mod tests {
 
     fn rng() -> ChaCha8Rng {
         ChaCha8Rng::seed_from_u64(1)
+    }
+
+    /// A changed bit in a last record with a sector of zeros looks like a
+    /// write cut short (sim seed 103410279).
+    #[test]
+    fn a_last_record_with_a_sector_of_zeros_is_not_damaged() {
+        let record = |payload: &[u8]| [&(payload.len() as u32).to_le_bytes()[..], &[7; 5], payload].concat();
+        let hit = |last: &[u8]| {
+            let log = [record(&[1; 600]), record(last)].concat();
+            let mut rng = rng();
+            let mut at_last = |_| {
+                let mut d = SimDisk::new();
+                d.put_durable("log/1/1.log", log.clone());
+                let done = d.damage("log/1/1.log", &mut rng);
+                let now = d.read_whole("log/1/1.log").unwrap().unwrap_or_default();
+                done.is_some() && now.get(..609) == log.get(..609) && now != log
+            };
+            (0..400).map(&mut at_last).filter(|hit| *hit).count()
+        };
+        let mut payload = [1; 1_000];
+        assert!(hit(&payload) > 0);
+        // The file's bytes 1,024 to 1,536: the payload starts at 618.
+        payload[1_024 - 618..1_536 - 618].fill(0);
+        assert_eq!(hit(&payload), 0);
     }
 
     #[test]

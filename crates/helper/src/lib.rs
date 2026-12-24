@@ -460,6 +460,20 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::StoredAgain(group)).await;
                 });
             }
+            Action::StoreHistory { request, group } => {
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (uploads, slots) = (self.upload_slots.clone(), self.heal_slots.clone());
+                tokio::spawn(async move {
+                    let Ok(_slot) = slots.acquire_owned().await else { return };
+                    let result = heal::store_history::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await;
+                    match &result {
+                        Ok(0) => {}
+                        Ok(n) => eprintln!("plinth-helper: ALARM: S3 lacked {n} files of group {}, stored before this engine's copies go", group.0),
+                        Err(e) => eprintln!("plinth-helper: files of group {}, which this engine left, stay until S3 holds them: {e}", group.0),
+                    }
+                    let _ = events.send(CoreEvent::HistoryStored { request, group, stored: result.is_ok() }).await;
+                });
+            }
             Action::Discover { dc, fresh } => {
                 let (found, out) = (self.discovery.clone(), self.out.clone());
                 tokio::spawn(async move {

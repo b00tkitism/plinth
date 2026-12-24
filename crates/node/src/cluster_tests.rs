@@ -470,8 +470,8 @@ fn voter_added_back_after_a_trim(group: GroupId) {
     let (a, b) = ((l + 1) % 3, (l + 2) % 3);
     let id = |i: usize| nid(i as u64 + 1);
     let status = |w: &World, i: usize| w.nodes[i].groups.get(&group).map(|g| g.status()).expect("group on every node");
-    let change = |w: &mut World, voters: Vec<NodeId>| {
-        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group, voters, learners: vec![] }));
+    let change = |w: &mut World, voters: Vec<NodeId>, learners: Vec<NodeId>| {
+        w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group, voters, learners }));
         let mut r = None;
         assert!(w.run_until(5_000, |w| {
             r = admin_results(w, helpers[l]).into_iter().find(|(adm, _)| matches!(adm, Admin::ChangeMembers { .. })).map(|(_, x)| x).or(r.take());
@@ -484,7 +484,7 @@ fn voter_added_back_after_a_trim(group: GroupId) {
     let client = w.connect_test(l, Listener::Client);
 
     // b leaves; writes go on and the log is trimmed past everything b has.
-    change(&mut w, vec![id(l), id(a)]);
+    change(&mut w, vec![id(l), id(a)], vec![]);
     let removed_at = status(&w, l).commit;
     let mut n = 0;
     for _ in 0..5 {
@@ -499,12 +499,15 @@ fn voter_added_back_after_a_trim(group: GroupId) {
     assert!(status(&w, b).commit.0 + 1 < status(&w, l).first_index.0, "b is behind the trim: {}", w.describe());
 
     // b comes back: only the marker can bring it up to date.
-    change(&mut w, vec![id(l), id(a), id(b)]);
+    change(&mut w, vec![id(l), id(a)], vec![id(b)]);
     let target = status(&w, l).commit;
     assert!(w.run_until(10_000, |w| status(w, b).commit >= target), "b never caught up: {}", w.describe());
+    // The leader hears that it did.
+    w.run_until(1_000, |_| false);
+    change(&mut w, vec![id(l), id(a), id(b)], vec![]);
 
     // a leaves: every commit now needs b.
-    change(&mut w, vec![id(l), id(b)]);
+    change(&mut w, vec![id(l), id(b)], vec![]);
     n += 1;
     assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }), "{}", w.describe());
 
@@ -627,10 +630,11 @@ fn a_voter_just_added_is_asked_when_the_leader_lost_its_tail() {
         serve(w, l, helpers[l], true, &none, l);
         status(w, l).first_index.0 > 1
     }), "no trim: {}", w.describe());
-    let change = |w: &mut World, voters: Vec<NodeId>| w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: vec![] }));
+    let change = |w: &mut World, voters: Vec<NodeId>, learners: Vec<NodeId>| w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners }));
+    let voters = |w: &World, i: usize| w.nodes[i].groups.get(&GROUP).and_then(|g| g.raft()).map(|r| r.prs().conf().voters().ids().iter().count());
     // One voter leaves, and the log is trimmed past that change (until then
     // the guard asks the member it removed anyway).
-    change(&mut w, vec![id(l), id(behind)]);
+    change(&mut w, vec![id(l), id(behind)], vec![]);
     assert!(w.run_until(5_000, |w| w.nodes[behind].group_members(GROUP).len() == 2), "not removed: {}", w.describe());
     let removed_at = status(&w, l).commit;
     assert!(w.run_until(60_000, |w| {
@@ -638,20 +642,26 @@ fn a_voter_just_added_is_asked_when_the_leader_lost_its_tail() {
         [l, behind].iter().all(|i| status(w, *i).first_index > removed_at)
     }), "no trim past the removal: {}", w.describe());
 
+    // It comes back as a learner, and catches up.
+    change(&mut w, vec![id(l), id(behind)], vec![id(added)]);
+    assert!(w.run_until(5_000, |w| [l, behind].iter().all(|i| w.nodes[*i].group_members(GROUP).len() == 3)), "no learner: {}", w.describe());
+    let target = status(&w, l).commit;
+    assert!(w.run_until(5_000, |w| status(w, added).commit >= target), "never caught up: {}", w.describe());
+    w.run_until(1_000, |_| false);
     // The leader applied the change; what tells `behind` so is lost.
-    change(&mut w, vec![id(l), id(behind), id(added)]);
-    assert!(w.run_until(5_000, |w| w.nodes[l].group_members(GROUP).len() == 3), "not added: {}", w.describe());
+    change(&mut w, vec![id(l), id(behind), id(added)], vec![]);
+    assert!(w.run_until(5_000, |w| voters(w, l) == Some(3)), "not added: {}", w.describe());
     w.queue.retain(|(i, input)| *i != behind || !matches!(input, Input::Received { .. }));
     w.cut = Some(behind);
 
-    // The added voter catches up, a write is acknowledged, and a power loss
-    // takes back what the leader wrote since the change.
+    // The added voter has the change, a write is acknowledged, and a power
+    // loss takes back what the leader wrote since the change.
     w.hold_syncfs = vec![l];
     let survives = w.disks[l].files.clone();
     let target = status(&w, l).commit;
     assert!(w.run_until(5_000, |w| status(w, added).commit >= target), "never caught up: {}", w.describe());
     assert!(matches!(ask(&mut w, client, n + 1, send(key, n + 1)), KvReply::Done { .. }));
-    assert_eq!(w.nodes[behind].group_members(GROUP).len(), 2, "it does not know the change committed");
+    assert_eq!(voters(&w, behind), Some(2), "it does not know the change committed");
     w.hold_syncfs.clear();
     w.held_syncfs.clear();
     restart_member_with(&mut w, l, EngineConfig { boot_id: 2, ..with(config(l as u64 + 1)) });
