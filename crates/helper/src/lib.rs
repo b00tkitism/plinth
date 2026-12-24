@@ -80,6 +80,11 @@ const EVENTS_MAX: usize = 65_536;
 const OUTGOING_MAX: usize = 65_536;
 /// Seconds a dead helper stays registered (its entry's etcd lease).
 const HELPER_LEASE_SECS: i64 = 10;
+/// How long one try to enroll at etcd may take, and the pause after it.
+const ENROLL_TRY: Duration = Duration::from_secs(5);
+const ENROLL_PAUSE: Duration = Duration::from_secs(1);
+/// Every this many tries say what is waited for.
+const ENROLL_LOG_EVERY: u32 = 30;
 
 /// How often a helper checks its DC's discovery entry.
 const PUBLISH_EVERY: Duration = Duration::from_secs(10);
@@ -111,9 +116,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     }
     let keys = EtcdKeys::new(F::ETCD_ROOT);
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
-    disk::claim(&etcd, &keys, cfg.node, &cfg.data_dir).await?;
-    let began = tokio::time::Instant::now();
-    let lease = register(&etcd, &keys, &cfg).await.map_err(|e| e.to_string())?;
+    let (began, lease) = enroll(&etcd, &keys, &cfg).await?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
     tokio::spawn(keep_registered(etcd.clone(), node_key(keys.helpers_prefix(), cfg.node), cfg.admin_addr.clone(), lease, renewed_tx));
     // This DC's view only: no other DC is watched (docs/SCALE.md).
@@ -177,6 +180,34 @@ fn spawn_planner(cfg: &HelperConfig, keys: &EtcdKeys, etcd: EtcdCoord) {
     let step_timeout = Duration::from_millis(cfg.planner.step_timeout_ms);
     let mover = mover::Mover { cluster: cluster::HelperCluster::new(view.clone(), step_timeout), map: etcd, keys: keys.clone(), dc: cfg.dc, step_timeout };
     tokio::spawn(planner::run(planner::Driver::new(mover, view, cfg.node, cfg.planner.clone())));
+}
+
+/// Claim the disk and register, once etcd answers. After a power cut of the
+/// whole DC the helpers start before etcd has a majority again. A helper that
+/// ended then would leave its engine without the addresses of its peers, and
+/// a service manager gives up on a process that keeps ending. Returns when
+/// the attempt that succeeded began, and the lease.
+async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Result<(tokio::time::Instant, i64), String> {
+    let mut tries = 0u32;
+    loop {
+        let began = tokio::time::Instant::now();
+        let attempt = async {
+            disk::claim(etcd, keys, cfg.node, &cfg.data_dir).await?;
+            Ok::<_, disk::ClaimError>(register(etcd, keys, cfg).await?)
+        };
+        // A step cut short is done over: both only write what is not there.
+        let why = match tokio::time::timeout(ENROLL_TRY, attempt).await {
+            Ok(Ok(lease)) => return Ok((began, lease)),
+            Ok(Err(disk::ClaimError::Disk(why))) => return Err(why),
+            Ok(Err(disk::ClaimError::Etcd(e))) => e.to_string(),
+            Err(_) => "no answer".into(),
+        };
+        if tries % ENROLL_LOG_EVERY == 0 {
+            eprintln!("plinth-helper: waiting for etcd: {why}");
+        }
+        tries += 1;
+        tokio::time::sleep(ENROLL_PAUSE).await;
+    }
 }
 
 /// Register the engine's and helper's addresses in the DC's etcd. The
@@ -577,9 +608,8 @@ mod tests {
         assert!(young, "the engine may not have opened it yet");
     }
 
-    #[tokio::test]
-    async fn register_writes_three_addresses() {
-        let cfg = HelperConfig::parse(
+    fn test_config() -> HelperConfig {
+        HelperConfig::parse(
             r#"
             node = 4
             dc = 1
@@ -597,7 +627,36 @@ mod tests {
             secret_key_env = "S"
         "#,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// After a power cut of a whole DC etcd is up after the helpers.
+    #[tokio::test]
+    async fn a_helper_waits_for_etcd_at_its_start() {
+        let dir = std::env::temp_dir().join(format!("plinth-enroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        files::reset_tmp(&dir.to_string_lossy()).await.unwrap();
+        let mut cfg = test_config();
+        cfg.data_dir = dir.to_string_lossy().into_owned();
+        let (c, keys) = (MemCoord::new(), EtcdKeys::default());
+        c.set_down(true);
+        {
+            let mut start = std::pin::pin!(enroll(&c, &keys, &cfg));
+            assert!(tokio::time::timeout(ENROLL_PAUSE * 3 / 2, &mut start).await.is_err(), "it goes on trying");
+            c.set_down(false);
+            tokio::time::timeout(ENROLL_PAUSE * 4, start).await.expect("in time").expect("registered");
+        }
+        assert_eq!(c.get(&node_key(keys.helpers_prefix(), cfg.node)).await.unwrap(), Some(cfg.admin_addr.clone()));
+        // Another disk under the same node id is not waited out.
+        std::fs::remove_file(dir.join("disk-id")).unwrap();
+        assert!(enroll(&c, &keys, &cfg).await.unwrap_err().contains("belongs to another disk"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn register_writes_three_addresses() {
+        let cfg = test_config();
         let c = MemCoord::new();
         register(&c, &EtcdKeys::default(), &cfg).await.unwrap();
         let all = c.get_prefix("/plinth/").await.unwrap();

@@ -241,6 +241,39 @@ fn differential<M: KvMode>(seed: u64) {
     assert!(released > 0, "seed {seed}: some key was released");
 }
 
+/// A snapshot chain with a file missing in the middle is refused, whichever
+/// end it is read from: the changes in that file would be lost unnoticed.
+#[test]
+fn a_chain_with_a_gap_is_refused() {
+    fn refused<M: KvMode>() {
+        let mut c = C::<M>::new();
+        let mut middle = None;
+        for (value, whole) in [(1, true), (2, false), (3, false)] {
+            // Another key each time: only its own file holds it.
+            c.apply(vec![KvCmd::Put { key: key(value), value, if_version: None }]);
+            c.snapshot(whole);
+            middle = middle.or((value == 2).then_some(c.index));
+        }
+        let mut chain: Vec<SnapFileId> = c.disk.keys().copied().collect();
+        assert_eq!(chain.len(), 3);
+        chain.retain(|f| Some(f.index.0) != middle);
+        if M::EVICT != Evict::Off {
+            chain.reverse();
+        }
+        let mut s = StateOf::<M>::new(G, DC, &Tune::default());
+        let loaded = chain.iter().try_for_each(|f| {
+            if M::EVICT != Evict::Off {
+                s.restore_open(*f);
+            }
+            s.restore_chunk(&c.disk[f])
+        });
+        assert!(matches!(&loaded, Err(DecodeError::Invalid(why)) if why.contains("gap")), "{:?}: {loaded:?}", M::EVICT);
+    }
+    refused::<Ram>();
+    refused::<PerKey>();
+    refused::<IndexOnly>();
+}
+
 #[test]
 fn per_key_cache_matches_the_map_in_ram() {
     for seed in 1..=12 {

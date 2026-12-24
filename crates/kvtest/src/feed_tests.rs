@@ -207,6 +207,21 @@ fn no_snapshot_begins_inside_a_slice_pass() {
     assert!(h.s.snapshot_begin().is_ok(), "the closing slice ended the pass");
 }
 
+/// A segment is named by its batch. A second closing slice in the batch that
+/// closed one would write another file under that name, over the first: it
+/// waits for the next batch instead.
+#[test]
+fn a_batch_never_writes_two_segments_under_its_name() {
+    let mut h = H::new();
+    let put = |id| KvCmd::Put { key: key(id), value: id, if_version: None };
+    let close = || KvCmd::Core(CoreCmd::Slice(Slice { close: true }));
+    h.apply(vec![put(1), close(), put(2), close()]);
+    assert_eq!((h.files.len(), fed_states(&h)), (1, 1), "the second slice wrote");
+    assert!(h.s.eng.slice_pending(&h.s.sh).0, "what it left is still due");
+    h.slice(true);
+    assert_eq!(newest(&feed(&h.files)), h.applied());
+}
+
 #[test]
 fn a_closing_slice_writes_everything_past_the_step_budget() {
     let mut h = one_byte_steps();

@@ -5,7 +5,7 @@
 //! directory is another one does not start: an engine without its helper is
 //! given no groups.
 
-use crate::coord::Coord;
+use crate::coord::{Coord, CoordError};
 use crate::files::{publish, tmp_path};
 use plinth_core::NodeId;
 use plinth_directory::keys::{node_key, EtcdKeys};
@@ -15,23 +15,38 @@ use tokio::io::AsyncWriteExt as _;
 /// The disk id's file in the data directory.
 const DISK_FILE: &str = "disk-id";
 
+/// Why a disk is not claimed.
+#[derive(Debug)]
+pub enum ClaimError {
+    /// etcd did not answer: worth another try.
+    Etcd(CoordError),
+    /// The disk is another node's, or fails.
+    Disk(String),
+}
+
+impl From<CoordError> for ClaimError {
+    fn from(e: CoordError) -> Self {
+        ClaimError::Etcd(e)
+    }
+}
+
 /// Check that `data_dir` is the disk `node` started with, or record it as
 /// that. The file is durable before etcd names it, so a crash in between
 /// leaves nothing a restart does not finish.
-pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: &str) -> Result<(), String> {
-    let mine = disk_id(data_dir).await?;
+pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: &str) -> Result<(), ClaimError> {
+    let mine = disk_id(data_dir).await.map_err(ClaimError::Disk)?;
     let key = node_key(keys.disks_prefix(), node);
-    let held = etcd.get(&key).await.map_err(|e| e.to_string())?;
+    let held = etcd.get(&key).await?;
     let id = match (mine, held) {
         (Some(mine), Some(held)) if mine == held => return Ok(()),
-        (_, Some(_)) => return Err(other_disk(node, data_dir)),
+        (_, Some(_)) => return Err(ClaimError::Disk(other_disk(node, data_dir))),
         (Some(mine), None) => mine,
-        (None, None) => new_disk_id(data_dir).await?,
+        (None, None) => new_disk_id(data_dir).await.map_err(ClaimError::Disk)?,
     };
-    match etcd.cas(&key, None, &id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(other_disk(node, data_dir)),
-        Err(e) => Err(e.to_string()),
+    if etcd.cas(&key, None, &id).await? {
+        Ok(())
+    } else {
+        Err(ClaimError::Disk(other_disk(node, data_dir)))
     }
 }
 
@@ -98,7 +113,7 @@ mod tests {
 
         let swapped = empty_disk("swapped").await;
         let why = claim(&c, &keys, node(4), &swapped).await.unwrap_err();
-        assert!(why.contains("belongs to another disk"), "{why}");
+        assert!(matches!(&why, ClaimError::Disk(why) if why.contains("belongs to another disk")), "{why:?}");
         assert_eq!(disk_id(&swapped).await, Ok(None), "the refused disk stays blank");
         claim(&c, &keys, node(5), &swapped).await.expect("under a new node id");
         // The two disks change places.
@@ -116,7 +131,7 @@ mod tests {
         let dir = empty_disk("cut").await;
         let id = new_disk_id(&dir).await.unwrap();
         c.set_down(true);
-        assert!(claim(&c, &keys, node(4), &dir).await.is_err(), "etcd is down");
+        assert!(matches!(claim(&c, &keys, node(4), &dir).await, Err(ClaimError::Etcd(_))), "etcd is down");
         c.set_down(false);
         claim(&c, &keys, node(4), &dir).await.unwrap();
         assert_eq!(disk_id(&dir).await, Ok(Some(id.clone())), "the disk keeps its id");
