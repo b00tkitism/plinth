@@ -8,6 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// The record of an engine whose disk is below its low mark
+/// (`plinth_core::control::DiskSpace`).
+pub const SPACE_LOW: &str = "low";
+/// The record of one below its stop mark.
+pub const SPACE_STOP: &str = "stop";
+
 /// Everything a router needs to know about one DC.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterView {
@@ -23,6 +29,8 @@ pub struct ClusterView {
     pub helpers: BTreeMap<NodeId, String>,
     /// Read-only engines: they hold read replicas only (the value is empty).
     pub readers: BTreeMap<NodeId, String>,
+    /// Engines whose disk is filling up: `SPACE_LOW` or `SPACE_STOP`.
+    pub space: BTreeMap<NodeId, String>,
 }
 
 impl ClusterView {
@@ -50,6 +58,16 @@ impl ClusterView {
     /// True if `n` is a read-only engine.
     pub fn read_only(&self, n: NodeId) -> bool {
         self.readers.contains_key(&n)
+    }
+
+    /// True if the disk of `n` is filling up: nothing new is placed on it.
+    pub fn filling(&self, n: NodeId) -> bool {
+        self.space.contains_key(&n)
+    }
+
+    /// True if the disk of `n` is as good as full.
+    pub fn disk_full(&self, n: NodeId) -> bool {
+        self.space.get(&n).is_some_and(|level| level == SPACE_STOP)
     }
 
     /// Map entries sorted by vshard, as `ToEngine::Map` wants them.
@@ -80,6 +98,7 @@ impl ClusterView {
             (keys.clients_prefix(), &mut self.clients),
             (keys.helpers_prefix(), &mut self.helpers),
             (keys.readers_prefix(), &mut self.readers),
+            (keys.space_prefix(), &mut self.space),
         ] {
             if let Some(n) = keys::parse_node_key(prefix, key) {
                 return set(table, n, value.map(str::to_string));
@@ -222,6 +241,22 @@ mod tests {
         assert!(!v.read_only(NodeId(dc(1, 1))));
         assert!(v.apply(&K, &format!("/plinth/readers/{}", dc(1, 4)), None));
         assert!(!v.read_only(NodeId(dc(1, 4))));
+    }
+
+    #[test]
+    fn an_engine_whose_disk_fills_up_is_known_until_its_key_is_gone() {
+        let node = NodeId(GroupId::in_dc(plinth_core::DcId(1), 4).expect("id").0);
+        let key = format!("/plinth/space/{}", node.0);
+        let mut v = ClusterView::default();
+        assert!(!v.filling(node));
+        assert!(v.apply(&K, &key, Some("low")));
+        assert!(v.filling(node) && !v.disk_full(node));
+        assert!(v.apply(&K, &key, Some("stop")));
+        assert!(v.disk_full(node));
+        assert!(!v.apply(&K, &key, Some("stop")), "no change");
+        assert!(v.filling(node));
+        assert!(v.apply(&K, &key, None));
+        assert!(!v.filling(node));
     }
 
     #[test]

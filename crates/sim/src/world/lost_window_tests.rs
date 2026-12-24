@@ -1210,6 +1210,9 @@ fn a_member_back_with_a_lost_membership_change_goes_back_before_it() {
     assert!(s.until(120_000, |w| Script::leader(w, SRC).is_some_and(|l| l != old)), "the followers never served");
     assert!(same(&members(&s.w, old), &kept), "the old leader is back with the change");
     s.heal();
+    // The member to be removed may be the one elected: a leader stays a
+    // voter, so it hands over first.
+    s.w.add_task(Admin::TransferLeader { group: SRC, to: kept[1] }, voters.clone(), false, false);
     assert!(s.until(60_000, |w| w.task_done(change)), "the change was never done again");
     put(&mut s, 2);
     assert!(s.until(10_000, |w| same(&members(w, old), &kept) && same(&members(w, followers[0]), &kept)), "{:?}", members(&s.w, old));

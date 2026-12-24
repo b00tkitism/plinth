@@ -37,6 +37,7 @@ pub mod planner;
 pub mod proto;
 pub mod remote;
 pub mod restore;
+mod space;
 pub mod store;
 /// Internals for the tests of engine crates (feature `testkit`): not a
 /// stable API.
@@ -135,7 +136,11 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
     let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
-    tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone(), fence));
+    let marks = space::Marks { low_pct: cfg.disk_low_pct, stop_pct: cfg.disk_stop_pct };
+    let (space_tx, space) = watch::channel(marks.first(&cfg.data_dir));
+    tokio::spawn(space::watch(cfg.data_dir.clone(), marks, space_tx));
+    tokio::spawn(space::publish(etcd.clone(), node_key(keys.space_prefix(), cfg.node), space.clone()));
+    tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone(), fence, space));
 
     let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
     tokio::spawn(proto::serve(listener, events_tx.clone()));

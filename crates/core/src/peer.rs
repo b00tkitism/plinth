@@ -2,6 +2,7 @@
 //! Encoded by `plinth-wire`.
 
 use crate::config::FollowerApply;
+use crate::control::DiskSpace;
 use crate::engine::StreamEntry;
 use crate::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use serde::{Deserialize, Serialize};
@@ -241,6 +242,12 @@ pub enum PeerMsg<I> {
         mode: FollowerApply,
         /// The quorum-durable index (periodic sync); 0 with sync on commit.
         durable: u64,
+    },
+    /// Every engine -> each engine it has a link to, about once a second:
+    /// what the others' leaders need to know of it.
+    Beat {
+        /// The room on the sender's disk.
+        disk: DiskSpace,
     },
 }
 

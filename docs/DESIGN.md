@@ -1032,6 +1032,33 @@ of it the read cache shrinks; at the budget writes are refused. With a full
 pipeline or memory at the budget a leader also holds back inbound deliveries,
 unacknowledged, so each source's window fills and it waits by itself.
 
+**A disk that fills up.** A log write without space ends the engine, and the
+copies of a group grow alike, so without a limit all of them would end
+together. Once a second the helper measures the free share of the disk that
+holds the data directory. Below `disk_low_pct` (10 %) its level is `Low`,
+below `disk_stop_pct` (5 %) it is `Stop`, on a large disk below 100 and 50
+GiB; a level is left a tenth above its mark, so it does not flap. The helper logs an alarm, tells the engine and
+records the level in etcd (`space/<node>`), and every engine tells its own to
+the engines it has a link to once a second (`PeerMsg::Beat`).
+
+- `Low`: the planner puts nothing new on the engine: no group, no moved
+  vshard, no leadership, no read replica. A restore takes an engine at `Low`
+  only if none has more room.
+- `Stop` on a leader's engine: it hands its groups to a caught-up voter whose
+  disk is not at `Stop`, and leads on if there is none.
+- A group with fewer voters below `Stop` than a majority takes no new client
+  writes (`RetryLater`), and its leader holds back inbound deliveries and
+  scheduled sends. Reads go on, and so do the entries that make room:
+  snapshots, trims, and a cursor that advances or goes
+  (`LeaderEngine::frees_disk`).
+
+Writes go on by themselves within about two seconds of the space coming back:
+S3 answers again and the log is trimmed, a file is removed, the disk grows.
+One full disk of three stops nothing: its member keeps taking the log until
+the disk is really full, and its engine then ends, as a server that died; it
+runs again once there is space. An engine without its helper keeps the last
+level it was told.
+
 ## The helper
 
 Each engine process has a helper process on the same machine, linked over a

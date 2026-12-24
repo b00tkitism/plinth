@@ -50,11 +50,31 @@ pub struct HelperConfig {
     /// Placement planner (off unless `enabled`).
     #[serde(default)]
     pub planner: PlannerConfig,
+    /// Below this free share of the data directory's disk, in percent (or
+    /// 100 GiB, if that is less), nothing new is placed on the engine.
+    #[serde(default = "default_disk_low_pct")]
+    pub disk_low_pct: u8,
+    /// Below this one (or 50 GiB) the engine gives its leaderships away, and a group
+    /// with too few voters above it takes no new writes. 0: never.
+    #[serde(default = "default_disk_stop_pct")]
+    pub disk_stop_pct: u8,
+}
+
+fn default_disk_low_pct() -> u8 {
+    10
+}
+
+fn default_disk_stop_pct() -> u8 {
+    5
 }
 
 fn default_warm_window_ms() -> u64 {
     plinth_core::config::Tune::default().warm_window_ms
 }
+
+/// The highest mark of a filling disk: above it a disk half empty would
+/// count as full.
+const DISK_PCT_MAX: u8 = 50;
 
 impl HelperConfig {
     /// Parse a TOML file's contents.
@@ -66,6 +86,9 @@ impl HelperConfig {
         let r = cfg.planner.restore_after_ms;
         if r != 0 && r < RESTORE_AFTER_MIN_MS {
             return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
+        }
+        if cfg.disk_low_pct < cfg.disk_stop_pct || cfg.disk_low_pct > DISK_PCT_MAX {
+            return Err(format!("helper config: disk_low_pct = {}, disk_stop_pct = {}: the first at least the second, and at most {DISK_PCT_MAX}", cfg.disk_low_pct, cfg.disk_stop_pct));
         }
         if let Some(relay) = cfg.discovery.as_ref().and_then(|d| d.feed_relay.as_deref()) {
             reachable_addr(relay).map_err(|e| format!("helper config: [discovery] feed_relay = {relay:?}: {e}"))?;
@@ -383,6 +406,15 @@ mod tests {
         assert!(!c.home_s3.send_checksum);
         assert!(!c.home_s3.conditional_put);
         assert_eq!((c.home_s3.connect_timeout_ms, c.home_s3.read_timeout_ms), (10_000, 300_000));
+        assert_eq!((c.disk_low_pct, c.disk_stop_pct), (10, 5));
+    }
+
+    #[test]
+    fn the_marks_of_a_filling_disk_are_checked() {
+        let with = |low: u8, stop: u8| HelperConfig::parse(&HELPER.replace("node = 3", &format!("node = 3\n        disk_low_pct = {low}\n        disk_stop_pct = {stop}")));
+        assert!(with(50, 50).is_ok() && with(3, 1).is_ok() && with(0, 0).is_ok());
+        assert!(with(4, 5).unwrap_err().contains("disk_low_pct"));
+        assert!(with(51, 5).is_err());
     }
 
     /// The planner's `voters` is 3 unless set; only 1 and 3 load.

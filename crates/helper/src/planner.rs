@@ -81,6 +81,20 @@ pub struct Snapshot {
     pub groups: BTreeMap<GroupId, GroupView>,
     /// Groups named by a recorded move (never touched while it lasts).
     pub moving: BTreeSet<GroupId>,
+    /// Engines whose disk is filling up: nothing new goes to them.
+    pub filling: BTreeSet<NodeId>,
+}
+
+impl Snapshot {
+    /// Whether a unit may move to `g`: no voter's disk is filling up.
+    fn has_room(&self, g: &GroupView) -> bool {
+        !g.voters.iter().any(|v| self.filling.contains(v))
+    }
+
+    /// Whether a new group of `voters` can be placed.
+    fn fits_a_group(&self, voters: Voters) -> bool {
+        self.servers.keys().filter(|n| !self.filling.contains(n)).count() >= voters.get()
+    }
 }
 
 /// What the planner wants done.
@@ -297,7 +311,8 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
         }
     }
     let (voting, reading) = live_engines(view);
-    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving }
+    let filling = view.space.keys().copied().collect();
+    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, filling }
 }
 
 /// Read replica changes toward each led group's setting (at most one per
@@ -336,7 +351,7 @@ pub fn replica_changes(s: &Snapshot, busy: &BTreeSet<GroupId>) -> Vec<Decision> 
             let next = s
                 .readers
                 .iter()
-                .filter(|(n, _)| !g.replicas.contains(n))
+                .filter(|(n, _)| !g.replicas.contains(n) && !s.filling.contains(n))
                 .min_by_key(|(n, server)| {
                     let held = count.get(n).copied().unwrap_or(0);
                     let shared = g.leader.is_some_and(|l| led.contains(&(l, **n)));
@@ -466,7 +481,7 @@ impl Planner {
         // the hot spot to another group.
         let dedicate = led
             .iter()
-            .filter(|(id, _)| ready(&self.alone_streak, id))
+            .filter(|(id, _)| ready(&self.alone_streak, id) && s.fits_a_group(self.cfg.voters))
             .filter_map(|(id, g)| g.hot.first().map(|&(v, load)| (Reverse(load), *id, v)))
             .min();
         if let Some((_, from, vshard)) = dedicate {
@@ -490,7 +505,7 @@ impl Planner {
             let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
             let share = g.state_bytes / g.vshards as u64;
             let room = |tg: &GroupView| limit == 0 || tg.state_bytes.saturating_add(share) <= limit;
-            let target = led.iter().filter(|(t, tg)| *t != from && tg.vshards >= 2 && free.contains(t) && room(tg)).min_by_key(|(t, tg)| (tg.load, *t));
+            let target = led.iter().filter(|(t, tg)| *t != from && tg.vshards >= 2 && free.contains(t) && room(tg) && s.has_room(tg)).min_by_key(|(t, tg)| (tg.load, *t));
             let Some(&(to, tg)) = target else { continue };
             // Only if the target stays below what the source keeps, or the
             // vshard would come back next time.
@@ -524,13 +539,13 @@ impl Planner {
         let share = g.state_bytes / g.vshards as u64;
         let target = led
             .iter()
-            .filter(|(t, tg)| t != from && free.contains(t) && !dedicated(tg) && !s.moving.contains(t))
+            .filter(|(t, tg)| t != from && free.contains(t) && !dedicated(tg) && !s.moving.contains(t) && s.has_room(tg))
             .filter(|(_, tg)| tg.state_bytes.saturating_add(share) <= limit)
             .min_by_key(|(t, tg)| (tg.state_bytes, *t));
-        Some(match target {
-            Some((to, _)) => Decision::Move { vshard, from: *from, to: *to },
-            None => Decision::Split { vshard, from: *from },
-        })
+        match target {
+            Some((to, _)) => Some(Decision::Move { vshard, from: *from, to: *to }),
+            None => s.fits_a_group(self.cfg.voters).then_some(Decision::Split { vshard, from: *from }),
+        }
     }
 
     /// B1: hand leadership from crowded engines to caught-up voters on
@@ -579,7 +594,7 @@ impl Planner {
                 continue;
             }
             let (Some(&(lead_commit, _)), Some(sl)) = (g.members.get(&l), s.servers.get(&l)) else { continue };
-            for t in g.voters.iter().copied().filter(|t| *t != l) {
+            for t in g.voters.iter().copied().filter(|t| *t != l && !s.filling.contains(t)) {
                 let (Some(&(commit, loading)), Some(st)) = (g.members.get(&t), s.servers.get(&t)) else { continue };
                 if loading || commit.0.saturating_add(self.cfg.lag_max) < lead_commit.0 {
                     continue;
@@ -701,14 +716,16 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     if let Some((g, m)) = view.groups.iter().find(|(_, m)| !fits_voters(m, voters)) {
         return Err(format!("group {} has {} voters but [planner] voters = {}: one value per cluster", g.0, m.voters.len(), voters.get()));
     }
-    let servers = servers_of(&live_engines(view).0);
+    let mut live = live_engines(view).0;
+    live.retain(|n, _| !view.filling(*n));
+    let servers = servers_of(&live);
     let mut slots = slots_of(view);
     let mut pairs = pairs_of(view);
     let mut next = next_group_id(view, mover.dc)?;
     let mut made = Vec::with_capacity(count);
     for _ in 0..count {
         let n = voters.get();
-        let chosen = place_voters(&servers, &slots, &pairs, n).ok_or_else(|| format!("fewer than {n} engines with helpers"))?;
+        let chosen = place_voters(&servers, &slots, &pairs, n).ok_or_else(|| format!("fewer than {n} engines with helpers and room on their disk"))?;
         add_pairs(&mut pairs, &chosen);
         let g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
         next = GroupId::in_dc(mover.dc, g.number() + 1);
@@ -1116,7 +1133,7 @@ mod tests {
 
     fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
         let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
-        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new() }
+        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), filling: BTreeSet::new() }
     }
 
     fn transfers(d: &[Decision]) -> Vec<(u64, u64)> {
@@ -1552,6 +1569,52 @@ mod tests {
         }
     }
 
+    /// `s` with the disks of `engines` filling up.
+    fn with_filling(mut s: Snapshot, engines: &[u64]) -> Snapshot {
+        s.filling = engines.iter().map(|n| NodeId(*n)).collect();
+        s
+    }
+
+    #[test]
+    fn nothing_new_goes_to_an_engine_whose_disk_fills_up() {
+        // A leadership: engine 2 would take one, then engine 3 does.
+        let crowded = snap(vec![group(&[1, 2, 3], 1, 0, &[], 4), group(&[1, 2, 3], 1, 0, &[], 4), group(&[1, 2, 3], 3, 0, &[], 4)], 3);
+        let round = |s: &Snapshot| Planner::new(cfg(), 0).round(s, 10_000);
+        assert_eq!(transfers(&round(&crowded)), vec![(1, 2)]);
+        assert!(transfers(&round(&with_filling(crowded, &[2]))).is_empty());
+        // A hot group's vshard: the emptiest group has a voter there.
+        let hot = snap(
+            vec![group(&[1, 2, 3], 1, 900, &[(7, 300), (8, 200)], 4), group(&[1, 2, 3], 2, 100, &[], 4), group(&[1, 2, 4], 1, 50, &[], 4)],
+            3,
+        );
+        let moved = |s: &Snapshot| {
+            let mut p = Planner::new(PlannerConfig { transfer_gap_ms: u64::MAX, hot_rounds: 1, ..cfg() }, 0);
+            p.round(s, 1_000)
+        };
+        assert_eq!(moved(&hot), vec![Decision::Move { vshard: VShardId(7), from: dc1(1), to: dc1(3) }]);
+        assert_eq!(moved(&with_filling(hot.clone(), &[4])), vec![Decision::Move { vshard: VShardId(7), from: dc1(1), to: dc1(2) }]);
+        assert!(moved(&with_filling(hot, &[1])).is_empty());
+        // A replica: the other reader takes it.
+        let want = snap(vec![GroupView { want_replicas: 1, ..group(&[1, 2, 3], 1, 0, &[], 4) }], 3);
+        let s = with_filling(with_readers(want, 2, 2), &[11]);
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new())), vec![(1, 12, true)]);
+    }
+
+    #[test]
+    fn no_new_group_is_asked_for_without_enough_engines_with_room() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, ..cfg() };
+        let over = GroupView { state_bytes: 600 << 20, ..group(&[1, 2, 3], 1, 0, &[], 4) };
+        let s = snap(vec![over], 3);
+        let round = |s: &Snapshot| Planner::new(c.clone(), 0).round(s, 1_000);
+        assert_eq!(round(&s), vec![Decision::Split { vshard: VShardId(0), from: dc1(1) }]);
+        assert!(round(&with_filling(s, &[3])).is_empty());
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, dedicate_load: 500, hot_rounds: 1, ..cfg() };
+        let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 600)], 4)], 3);
+        let round = |s: &Snapshot| Planner::new(c.clone(), 0).round(s, 1_000);
+        assert_eq!(round(&s), vec![Decision::Dedicate { vshard: VShardId(7), from: dc1(1) }]);
+        assert!(round(&with_filling(s, &[3])).is_empty());
+    }
+
     #[test]
     fn hot_moves_skip_dedicated_targets_and_ping_pong() {
         let no_transfers = PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() };
@@ -1779,6 +1842,10 @@ mod tests {
         let mut small = view.clone();
         small.helpers.retain(|n, _| n.0 <= 2);
         assert!(create_groups(&m, &small, 1, Voters::THREE, deadline).await.is_err(), "fewer than 3 engines");
+        // Nor on engines whose disk is filling up.
+        let mut full = view.clone();
+        full.space = view.helpers.keys().skip(2).map(|n| (*n, plinth_directory::view::SPACE_LOW.to_string())).collect();
+        assert!(create_groups(&m, &full, 1, Voters::THREE, deadline).await.unwrap_err().contains("room"));
     }
 
     /// New groups take ids from their DC's range only, after the highest

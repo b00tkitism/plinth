@@ -28,7 +28,7 @@ pub use load::KvLoad;
 pub use probe::{KvCont, ALL, COLD, CONT, DUE, PROBE_PATH, WATCH_MAX};
 pub use types::{key, KvCmd, KvItem, KvReply, KvRequest, KV_KIND};
 
-use plinth_core::cmd::{CoreCmd, RunRef};
+use plinth_core::cmd::{CoreCmd, CursorCmd, RunRef};
 use plinth_core::request::CoreRequest;
 use plinth_core::config::{LoadConfig, Tune};
 use plinth_core::engine::{CoreAnswer, CoreError, CoreReply, Cost, Engine, Pace, ReplyClass, Route, StreamEntry, TimerId};
@@ -615,6 +615,9 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         std::mem::size_of::<KvCmd>()
     }
 
+    fn frees_disk(request: &KvRequest) -> bool {
+        matches!(request, KvRequest::Cursor { op: CursorCmd::Advance { .. } | CursorCmd::Remove { .. }, .. })
+    }
     fn write_dests(request: &KvRequest) -> &[KeyAt] {
         match request {
             KvRequest::Transfer { to, .. } => std::slice::from_ref(to),

@@ -1994,6 +1994,7 @@ dependencies = [
  "plinth-state",
  "plinth-wire",
  "proptest",
+ "rustix",
  "serde",
  "tokio",
  "toml",

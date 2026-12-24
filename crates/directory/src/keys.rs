@@ -10,6 +10,7 @@
 //! - `<root>clients/<node>` -> engine client address
 //! - `<root>helpers/<node>` -> helper admin address
 //! - `<root>readers/<node>` -> `` (the engine is read-only: read replicas only)
+//! - `<root>space/<node>` -> `low` or `stop` (the engine's disk is filling up; no key: enough room)
 //! - `<root>disks/<node>` -> random id of the data directory the node started with
 //! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`
 //! - `<root>moves/<unit>` -> move intent (see [`MoveIntent`])
@@ -37,6 +38,7 @@ pub struct EtcdKeys {
     clients: String,
     helpers: String,
     readers: String,
+    space: String,
     disks: String,
     groups: String,
     moves: String,
@@ -62,6 +64,7 @@ impl EtcdKeys {
             clients: under("clients/"),
             helpers: under("helpers/"),
             readers: under("readers/"),
+            space: under("space/"),
             disks: under("disks/"),
             groups: under("groups/"),
             moves: under("moves/"),
@@ -100,6 +103,11 @@ impl EtcdKeys {
     /// Read-only engines (`EngineConfig::read_only`).
     pub fn readers_prefix(&self) -> &str {
         &self.readers
+    }
+
+    /// Engines whose disk is filling up.
+    pub fn space_prefix(&self) -> &str {
+        &self.space
     }
 
     /// The data directory each node started with.

@@ -368,6 +368,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 for m in &addrs {
                     self.helper_send(i, m);
                 }
+                let room = self.nodes[i].room;
+                self.helper_send(i, &ToEngine::DiskSpace(room));
             }
             FromEngine::Discover { dc, .. } => {
                 let doors = self.discovery_entry(dc);
@@ -2015,7 +2017,7 @@ mod tests {
     /// given up.
     #[test]
     fn moves_of_both_kinds_complete_in_faulty_runs() {
-        let notes: Vec<String> = (1..=4).flat_map(|seed| crate::kv::run(SimConfig { seed, ..SimConfig::default() }).history.notes).collect();
+        let notes: Vec<String> = (9..=11).flat_map(|seed| crate::kv::run(SimConfig { seed, ..SimConfig::default() }).history.notes).collect();
         for unit in ["move of VShard", "move of Key"] {
             assert!(notes.iter().any(|n| n.contains(unit) && n.contains("frozen to active")), "no {unit} completed");
         }

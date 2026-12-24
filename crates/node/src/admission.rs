@@ -62,6 +62,8 @@ pub(crate) struct Load {
     pub prepares: usize,
     /// Process memory pressure.
     pub memory: MemoryLevel,
+    /// Too few of the group's voters have room on their disk.
+    pub disk_full: bool,
 }
 
 /// Decide whether a new write is admitted.
@@ -98,12 +100,12 @@ pub(crate) fn write_refusal(load: &Load, now: Mono, budget_ms: u64, close_us: u6
 }
 
 /// True if a leader must hold back proposing inbound deliveries and
-/// scheduled sends: its pipeline is full or memory is at the
-/// budget. They stay queued (or due) and the tick tries again; deliveries
-/// are not acknowledged meanwhile, so each source's window fills and it
-/// waits by itself.
+/// scheduled sends: its pipeline is full, memory is at the budget, or too
+/// few of the group's disks have room. They stay queued (or due) and the
+/// tick tries again; deliveries are not acknowledged meanwhile, so each
+/// source's window fills and it waits by itself.
 pub(crate) fn hold_background(load: &Load) -> bool {
-    load.memory == MemoryLevel::Refuse || load.unapplied_bytes >= UNAPPLIED_BYTES_MAX
+    load.disk_full || load.memory == MemoryLevel::Refuse || load.unapplied_bytes >= UNAPPLIED_BYTES_MAX
 }
 
 /// Steps of the write gate's refused share: it refuses `share / SHARE_STEPS`
@@ -264,7 +266,7 @@ mod tests {
     use super::*;
 
     fn idle() -> Load {
-        Load { oldest_unapplied: None, unapplied_bytes: 0, prepares: 0, memory: MemoryLevel::Normal }
+        Load { oldest_unapplied: None, unapplied_bytes: 0, prepares: 0, memory: MemoryLevel::Normal, disk_full: false }
     }
 
     #[test]
@@ -298,6 +300,7 @@ mod tests {
         assert!(!hold_background(&Load { memory: MemoryLevel::Shrink, prepares: PREPARES_MAX, ..idle() }));
         assert!(hold_background(&Load { memory: MemoryLevel::Refuse, ..idle() }));
         assert!(hold_background(&Load { unapplied_bytes: UNAPPLIED_BYTES_MAX, ..idle() }));
+        assert!(hold_background(&Load { disk_full: true, ..idle() }));
     }
 
     #[test]

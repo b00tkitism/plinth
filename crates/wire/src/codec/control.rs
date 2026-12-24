@@ -4,12 +4,31 @@ use super::{put_slice, put_tag, DecodeError, Reader, Wire};
 use plinth_core::cmd::{ObjectRef, RunRef};
 use plinth_core::cold::FileId;
 use plinth_core::config::FollowerApply;
-use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded, DRAIN_ASK_FILES};
+use plinth_core::control::{Admin, AdminError, BlockLimits, DiskSpace, FromEngine, GroupStatus, Role, ToEngine, Uploaded, DRAIN_ASK_FILES};
 use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VSHARDS};
 
 /// Most vshards in a map message: the map lists every vshard once.
 const MAP_ENTRIES_MAX: usize = VSHARDS as usize;
 use plinth_core::control::FRONT_DOORS_MAX;
+
+impl Wire for DiskSpace {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let tag: u8 = match self {
+            DiskSpace::Ok => 0,
+            DiskSpace::Low => 1,
+            DiskSpace::Stop => 2,
+        };
+        tag.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(DiskSpace::Ok),
+            1 => Ok(DiskSpace::Low),
+            2 => Ok(DiskSpace::Stop),
+            tag => Err(DecodeError::BadTag { what: "DiskSpace", tag }),
+        }
+    }
+}
 
 impl Wire for ToEngine {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -80,6 +99,10 @@ impl Wire for ToEngine {
                 dc.encode(out);
                 put_slice(out, doors);
             }
+            ToEngine::DiskSpace(level) => {
+                put_tag(out, 13);
+                level.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -120,6 +143,7 @@ impl Wire for ToEngine {
             11 => Ok(ToEngine::NextSegment { request: r.u64()?, result: Result::<Option<LogIndex>, String>::decode(r)? }),
             // A DC's front doors are bounded by its discovery entry.
             12 => Ok(ToEngine::Dc { dc: DcId::decode(r)?, doors: r.vec("ToEngine.doors", FRONT_DOORS_MAX)? }),
+            13 => Ok(ToEngine::DiskSpace(DiskSpace::decode(r)?)),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -619,5 +643,14 @@ mod tests {
         }
         let keep = ToEngine::KeepAlive { silence_ms: 15_000 };
         assert_eq!(from_bytes::<ToEngine>(&to_bytes(&keep)), Ok(keep));
+    }
+
+    #[test]
+    fn the_disk_levels_round_trip() {
+        for level in [DiskSpace::Ok, DiskSpace::Low, DiskSpace::Stop] {
+            let m = ToEngine::DiskSpace(level);
+            assert_eq!(from_bytes::<ToEngine>(&to_bytes(&m)), Ok(m));
+        }
+        assert_eq!(DiskSpace::decode(&mut Reader::new(&[3])), Err(DecodeError::BadTag { what: "DiskSpace", tag: 3 }));
     }
 }

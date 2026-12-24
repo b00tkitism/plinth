@@ -5,7 +5,8 @@
 
 use crate::testkit::*;
 use plinth_core::config::{EngineConfig, Tune};
-use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
+use plinth_core::cmd::CursorCmd;
+use plinth_core::control::{Admin, AdminError, DiskSpace, FromEngine, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{ConnId, Input, Listener, Machine, Token};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, Mono, MoveUnit, NodeId, VShardId, VSHARDS};
@@ -94,6 +95,106 @@ pub(crate) fn history_len(r: &Reply) -> usize {
         KvReply::Value { version, .. } => usize::try_from(*version).expect("small"),
         other => panic!("unexpected reply {:?}", other),
     }
+}
+
+/// The two nodes beside `l`, the lower first: of two voters equally caught
+/// up a leader hands over to that one, unless it cannot lead.
+fn others(l: usize) -> (usize, usize) {
+    let mut rest = (0..3).filter(|i| *i != l);
+    (rest.next().expect("two"), rest.next().expect("two"))
+}
+
+/// Let `ms` pass.
+fn pass(w: &mut World, ms: u64) {
+    w.run_until(ms, |_| false);
+}
+
+fn is_disk_refusal(r: &Reply) -> bool {
+    matches!(r, KvReply::Err(CoreError::RetryLater { .. }))
+}
+
+/// Two of three voters report a full disk: the group takes no new writes,
+/// still answers reads and takes a cursor's step (it lets the log be
+/// trimmed), and writes again once one of the two has room.
+#[test]
+fn too_few_voters_with_room_refuse_new_writes_until_there_is_room() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let cursor = |op| KvRequest::Cursor { group: GROUP, op };
+    let made = ask(&mut w, client, 10, cursor(CursorCmd::Register { name: "feed".into() }));
+    assert!(!matches!(made, KvReply::Err(_)), "{made:?}");
+    w.control(helpers[a], &ToEngine::DiskSpace(DiskSpace::Stop));
+    pass(&mut w, 2_500);
+    assert!(matches!(ask(&mut w, client, 11, send(key, 2)), KvReply::Done { .. }), "one full disk stops nothing");
+    w.control(helpers[b], &ToEngine::DiskSpace(DiskSpace::Low));
+    pass(&mut w, 2_500);
+    assert!(matches!(ask(&mut w, client, 12, send(key, 3)), KvReply::Done { .. }), "a low disk stops nothing");
+    w.control(helpers[b], &ToEngine::DiskSpace(DiskSpace::Stop));
+    pass(&mut w, 2_500);
+    let refused = ask(&mut w, client, 13, send(key, 4));
+    assert!(is_disk_refusal(&refused), "{refused:?}");
+    assert_eq!(history_len(&ask(&mut w, client, 14, history(key))), 3, "reads go on");
+    let step = ask(&mut w, client, 15, cursor(CursorCmd::Advance { name: "feed".into(), index: LogIndex(1) }));
+    assert!(!is_disk_refusal(&step), "{step:?}");
+    let new = ask(&mut w, client, 16, cursor(CursorCmd::Register { name: "other".into() }));
+    assert!(is_disk_refusal(&new), "{new:?}");
+    w.control(helpers[a], &ToEngine::DiskSpace(DiskSpace::Ok));
+    pass(&mut w, 2_500);
+    assert!(matches!(ask(&mut w, client, 17, send(key, 5)), KvReply::Done { .. }), "there is room again");
+    assert_eq!(w.leader(), Some(l), "the leader has room: it stays");
+}
+
+/// A leader whose own disk is full hands over to the voter with room, and
+/// the group takes writes all along.
+#[test]
+fn a_leader_on_a_full_disk_hands_over_to_a_voter_with_room() {
+    let (mut w, helpers, l, _, key) = leased_cluster();
+    let (full, room) = others(l);
+    w.control(helpers[l], &ToEngine::DiskSpace(DiskSpace::Low));
+    pass(&mut w, 12_000);
+    assert_eq!(w.leader(), Some(l), "a low disk moves no leader");
+    w.control(helpers[full], &ToEngine::DiskSpace(DiskSpace::Stop));
+    pass(&mut w, 2_500);
+    w.control(helpers[l], &ToEngine::DiskSpace(DiskSpace::Stop));
+    assert!(w.run_until(5_000, |w| w.serving(room)), "not handed over: {}", w.describe());
+    // Two of three are full now: refused there too, until one has room.
+    let client = w.connect_test(room, Listener::Client);
+    pass(&mut w, 2_500);
+    let refused = ask(&mut w, client, 1, send(key, 2));
+    assert!(is_disk_refusal(&refused), "{refused:?}");
+    w.control(helpers[l], &ToEngine::DiskSpace(DiskSpace::Ok));
+    pass(&mut w, 2_500);
+    assert!(matches!(ask(&mut w, client, 2, send(key, 3)), KvReply::Done { .. }));
+    assert_eq!(w.leader(), Some(room));
+}
+
+/// A voter out of touch is not asked to take over: the hand-over would
+/// only stop the writes until raft gives it up.
+#[test]
+fn a_leader_on_a_full_disk_hands_over_to_a_voter_in_touch() {
+    let (mut w, helpers, l, _, _) = leased_cluster();
+    let (gone, room) = others(l);
+    w.cut = Some(gone);
+    pass(&mut w, 5_000);
+    w.control(helpers[l], &ToEngine::DiskSpace(DiskSpace::Stop));
+    assert!(w.run_until(5_000, |w| w.serving(room)), "not handed over: {}", w.describe());
+}
+
+/// A leader on a full disk stays when nobody can take over: a voter that
+/// is gone, or full too, is never asked (raft drops proposals meanwhile).
+#[test]
+fn a_leader_on_a_full_disk_stays_when_no_other_voter_can_lead() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let (full, gone) = ((l + 1) % 3, (l + 2) % 3);
+    w.control(helpers[full], &ToEngine::DiskSpace(DiskSpace::Stop));
+    w.cut = Some(gone);
+    pass(&mut w, 5_000);
+    assert!(matches!(ask(&mut w, client, 10, send(key, 2)), KvReply::Done { .. }));
+    w.control(helpers[l], &ToEngine::DiskSpace(DiskSpace::Stop));
+    assert!(!w.run_until(15_000, |w| w.nodes[l].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.lead_transferee.is_some())), "asked a voter that cannot lead");
+    assert_eq!(w.leader(), Some(l));
+    assert!(is_disk_refusal(&ask(&mut w, client, 11, send(key, 3))));
+    assert_eq!(history_len(&ask(&mut w, client, 12, history(key))), 2);
 }
 
 /// Raft makes a member leader while the node handles a vote reply; the

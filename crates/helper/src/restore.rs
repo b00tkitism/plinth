@@ -224,10 +224,15 @@ fn stuck(from: GroupId, rec: &RestoreRecord) -> String {
     )
 }
 
-/// The engine with a helper and the fewest voter slots.
+/// The engine with a helper and the fewest voter slots, of those with room
+/// on their disk; if there is none, of those whose disk is not full yet.
 fn place(view: &ClusterView) -> Result<NodeId, String> {
     let live = crate::planner::live_engines(view).0;
-    place_voters(&servers_of(&live), &slots_of(view), &pairs_of(view), 1).and_then(|v| v.first().copied()).ok_or_else(|| "no engine with a helper to restore on".into())
+    let of = |fits: &dyn Fn(NodeId) -> bool| {
+        let some = live.iter().filter(|(n, _)| fits(**n)).map(|(n, a)| (*n, a.clone())).collect();
+        place_voters(&servers_of(&some), &slots_of(view), &pairs_of(view), 1).and_then(|v| v.first().copied())
+    };
+    of(&|n| !view.filling(n)).or_else(|| of(&|n| !view.disk_full(n))).ok_or_else(|| "no engine with a helper and room on its disk to restore on".into())
 }
 
 /// Whether `view` shows group `from` fenced for the restore `rec`.
@@ -423,6 +428,23 @@ mod tests {
             v.helpers.insert(NodeId(*n), format!("h{n}:1"));
         }
         v
+    }
+
+    #[test]
+    fn a_group_is_restored_where_there_is_room() {
+        use plinth_directory::view::{SPACE_LOW, SPACE_STOP};
+        let mut v = view(&[(1, &[1]), (2, &[2]), (3, &[2])], &[1, 2, 3]);
+        for n in 1..=3 {
+            v.peers.insert(NodeId(n), format!("h{n}:2"));
+        }
+        assert_eq!(place(&v), Ok(NodeId(3)), "the fewest voters");
+        v.space.insert(NodeId(3), SPACE_LOW.into());
+        assert_eq!(place(&v), Ok(NodeId(1)));
+        v.space.insert(NodeId(1), SPACE_STOP.into());
+        v.space.insert(NodeId(2), SPACE_STOP.into());
+        assert_eq!(place(&v), Ok(NodeId(3)), "a low disk is better than no group");
+        v.space.insert(NodeId(3), SPACE_STOP.into());
+        assert!(place(&v).is_err());
     }
 
     #[test]

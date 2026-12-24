@@ -18,7 +18,7 @@ use crate::coord::Coord;
 use crate::core::CoreEvent;
 use plinth_directory::keys::{parse_group_value, EtcdKeys};
 use plinth_directory::ClusterView;
-use plinth_core::control::{Admin, FromEngine, ToEngine};
+use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{DcId, GroupId, MapEpoch, NodeId, VShardId};
 use plinth_wire::{frame_into, FrameReader};
@@ -182,9 +182,10 @@ pub async fn run<K: Coord>(
     mut outgoing: mpsc::Receiver<ToEngine>,
     events: mpsc::Sender<CoreEvent>,
     fence: Fence<K>,
+    mut space: watch::Receiver<DiskSpace>,
 ) {
     loop {
-        let r = session(&addr, node, &mut views, &mut outgoing, &events, &fence).await;
+        let r = session(&addr, node, &mut views, &mut outgoing, &events, &fence, &mut space).await;
         if events.send(CoreEvent::EngineDown).await.is_err() {
             return;
         }
@@ -286,6 +287,7 @@ async fn session<K: Coord>(
     outgoing: &mut mpsc::Receiver<ToEngine>,
     events: &mpsc::Sender<CoreEvent>,
     fence: &Fence<K>,
+    space: &mut watch::Receiver<DiskSpace>,
 ) -> Result<(), String> {
     let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = s.set_nodelay(true);
@@ -313,6 +315,7 @@ async fn session<K: Coord>(
         current = views.borrow_and_update().clone();
     }
     first.extend(sent.diff(&current));
+    first.push(ToEngine::DiskSpace(*space.borrow_and_update()));
     // Anything queued for the previous engine (Fetched answers, Verified)
     // refers to requests a restarted engine no longer has.
     while outgoing.try_recv().is_ok() {}
@@ -339,6 +342,11 @@ async fn session<K: Coord>(
                 for m in sent.diff(&current) {
                     write(&mut s, &m).await?;
                 }
+            }
+            r = space.changed() => {
+                r.map_err(|_| "disk watch gone")?;
+                let level = *space.borrow_and_update();
+                write(&mut s, &ToEngine::DiskSpace(level)).await?;
             }
             m = outgoing.recv() => match m {
                 Some(m) => write(&mut s, &m).await?,
@@ -551,12 +559,13 @@ mod tests {
             let (_view_tx, view_rx) = watch::channel(Arc::new(Views::from([(DcId(1), Arc::new(old))])));
             let (_out_tx, out_rx) = mpsc::channel(16);
             let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let (_space_tx, space) = watch::channel(DiskSpace::Ok);
             let (renewed_tx, renewed) = watch::channel(old_renewal);
             let (etcd, keys) = (Arc::new(MemCoord::new()), EtcdKeys::default());
             let gone = plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(3)) };
             etcd.put(&keys.group_key(dc1(2)), &plinth_directory::keys::group_value(&gone)).await.unwrap();
             etcd.set_down(true);
-            tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, Fence::for_restores(30_000, renewed, etcd.clone(), keys)));
+            tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, Fence::for_restores(30_000, renewed, etcd.clone(), keys), space));
             let (mut s, _) = listener.accept().await.unwrap();
             let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
             engine_write(&mut s, &FromEngine::Hello { node: N1 }).await;
@@ -584,7 +593,8 @@ mod tests {
         let (view_tx, view_rx) = watch::channel(Arc::new(Views::new()));
         let (out_tx, out_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default())));
+        let (space_tx, space) = watch::channel(DiskSpace::Low);
+        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default()), space));
 
         // A wrong node id is refused.
         let (mut s, _) = listener.accept().await.unwrap();
@@ -605,6 +615,9 @@ mod tests {
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Members { .. }));
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::PeerAddr { .. }));
+        assert_eq!(engine_read(&mut s, &mut frames).await, ToEngine::DiskSpace(DiskSpace::Low), "on every connection");
+        space_tx.send_replace(DiskSpace::Stop);
+        assert_eq!(engine_read(&mut s, &mut frames).await, ToEngine::DiskSpace(DiskSpace::Stop), "and at a change");
 
         let two: Views = [(DcId(1), Arc::new(ClusterView { map: view(2, dc1(2).0, 1).map, ..one }))].into();
         view_tx.send_replace(Arc::new(two));

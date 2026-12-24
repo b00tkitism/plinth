@@ -37,7 +37,7 @@ use raft::eraftpb::{ConfChange, ConfChangeTransition, ConfChangeType, ConfChange
 use raft_proto::{new_conf_change_single, ConfChangeI};
 use raft::{GetEntriesContext, RawNode, ReadOnlyOption, ReadState, SnapshotStatus, StateRole, Storage};
 use crate::raft_id::{from_raft, members_of, to_raft, to_raft_all, valid_members};
-use slog::{warn, Logger};
+use slog::{info, warn, Logger};
 use std::collections::{BTreeMap, VecDeque};
 use std::marker::PhantomData;
 
@@ -55,6 +55,10 @@ const INFLIGHT_MSGS: usize = 256;
 /// this: raft drops proposals while it catches up (up to an election
 /// timeout), so a balancer must not pick a lagging member.
 const TRANSFER_LAG_MAX: u64 = 1_000;
+/// A leader on a full disk asks another voter to take over at most this
+/// often: raft drops proposals while a hand-over runs, and one the voter
+/// does not take lasts an election timeout.
+const FULL_HAND_OVER_MS: u64 = 10_000;
 
 /// A follower copy dropped (lag, memory, a failure) is built again only
 /// after a wait: this at first, doubled with each drop up to
@@ -377,6 +381,8 @@ pub(crate) struct Group<E: NodeEngine> {
     /// at every heartbeat, and at a restart, which forgets when the last
     /// one came.
     vote_fence_ticks: usize,
+    /// When a leader on a full disk may hand over next (`FULL_HAND_OVER_MS`).
+    next_hand_over: Mono,
     /// Periodic-sync mode: a member
     /// restarted after a power loss may have lost writes it acknowledged,
     /// so its votes are weak (`raft.lost_tail`) until it caught up with a
@@ -442,6 +448,7 @@ impl<E: NodeEngine> Group<E> {
             log_events: Vec::new(),
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
+            next_hand_over: Mono(0),
             tail_guard_until: None,
             copy_to_end: None,
             tail_alone_until: Mono(0),
@@ -1337,7 +1344,15 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         hand_over_if_removed(raw);
+        if sink.now >= self.next_hand_over {
+            if let Some(to) = env.disks.successor(self.me, self.id, &raw.raft, TRANSFER_LAG_MAX) {
+                self.next_hand_over = sink.now.plus_ms(FULL_HAND_OVER_MS);
+                info!(self.log, "leadership handed over: this engine's disk is full"; "group" => self.id.0, "to" => to.0);
+                raw.transfer_leader(to_raft(self.id, to));
+            }
+        }
         if let Some(leader) = self.leader.as_mut().filter(|_| !env.fenced) {
+            leader.set_disk_full(env.disks.too_full(self.id, raw.raft.prs()));
             leader.tick(raw, trim_due, env, sink);
         }
         self.follower_tick(env, sink);

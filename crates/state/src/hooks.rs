@@ -222,6 +222,11 @@ pub trait LeaderEngine: ShellEngine {
     /// The destinations of write `request` (the leader checks their
     /// outboxes' room before `prepare`). O(1), no allocation.
     fn write_dests(request: &Self::Request) -> &[KeyAt];
+    /// Whether the write lets the log be trimmed (a cursor that advances or
+    /// goes): taken even while the group's disks are full.
+    fn frees_disk(_request: &Self::Request) -> bool {
+        false
+    }
     /// The request to prepare again for `cmd` of an applied batch, if its
     /// result `reply` is a refusal because a fact its prepare read went
     /// stale; else `None`. No allocation unless it is one.

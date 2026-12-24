@@ -3,6 +3,7 @@
 use crate::admission::{MemoryLevel, WriteGate};
 use crate::fds::DiskReads;
 use crate::routing::Routing;
+use crate::space::Disks;
 use crate::subs::Subs;
 use crate::NodeEngine;
 use plinth_core::config::EngineConfig;
@@ -23,6 +24,8 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     pub routing: &'a mut Routing,
     /// Memory pressure of the process.
     pub memory: MemoryLevel,
+    /// The room on this engine's disk and its peers'.
+    pub disks: &'a Disks,
     /// The engine's client write gate.
     pub gate: &'a mut WriteGate,
     /// The engine's read cache (leaders only).

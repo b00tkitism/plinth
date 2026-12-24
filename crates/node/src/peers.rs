@@ -97,6 +97,7 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::DrainQuery { .. }
         | PeerMsg::Drained { .. }
         | PeerMsg::Standby { .. }
+        | PeerMsg::Beat { .. }
         | PeerMsg::Durable { .. }
         | PeerMsg::ReadAsk { .. }
         | PeerMsg::ReadAnswer { .. }
@@ -660,6 +661,11 @@ impl Peers {
     #[cfg(test)]
     pub fn owns_conn(&self, conn: ConnId) -> bool {
         self.by_conn.contains_key(&conn)
+    }
+
+    /// The peers whose link is up.
+    pub fn up(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.links.iter().filter(|(_, l)| matches!(l.state, State::Up(_))).map(|(n, _)| *n)
     }
 
     /// True if the link to `node` is up.

@@ -8,6 +8,7 @@ use crate::disk::{SimDisk, EOPNOTSUPP};
 use crate::helper::{HelperState, MemberChange, SimMove, SimRestore};
 use crate::history::{ActiveSample, AllowedLoss, History, Violation};
 use plinth_core::engine::EngineFiles;
+use plinth_core::control::{DiskSpace, ToEngine};
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
@@ -514,6 +515,8 @@ pub(crate) enum Heal {
     Slow(usize),
     /// Speed a node's syncs up again (`Extra::slow_sync_ms`).
     SlowSync(usize),
+    /// A node's disk has room again.
+    Room(usize),
 }
 
 #[derive(Debug)]
@@ -558,6 +561,8 @@ pub(crate) struct NodeSlot<M> {
     pub paused_until: u64,
     /// Its syncs take up to this much longer (`Extra::slow_sync_ms`), ns.
     pub slow_sync_ns: u64,
+    /// The room on its disk, as its helper tells the engine.
+    pub room: DiskSpace,
     /// Wall clock skew in ms: bounded, and it moves (backwards too) only by
     /// `Extra::wall_step_ms`.
     pub wall_skew_ms: u64,
@@ -800,6 +805,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 frozen_ns: 0,
                 paused_until: 0,
                 slow_sync_ns: 0,
+                room: DiskSpace::Ok,
                 slow_ns: 0,
                 pending: BTreeMap::new(),
                 idle_armed: false,
@@ -1652,7 +1658,23 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     self.partition(vec![pair(i, j)], vec![i, j], format!("link between nodes {} and {} cut", i + 1, j + 1));
                 }
             }
-            50..=69 => {
+            // Disks fill up together, as the copies of a group do: up to
+            // every node of one DC is out of room for a while.
+            66..=69 => {
+                let dc = self.node_dc(i);
+                let share = self.rng.gen_range(0.3..1.0);
+                for j in 0..n {
+                    if self.node_dc(j) != dc || (j != i && !self.rng.gen_bool(share)) {
+                        continue;
+                    }
+                    let level = if self.rng.gen_bool(0.8) { DiskSpace::Stop } else { DiskSpace::Low };
+                    self.note(format!("node {} disk level {level:?}", j + 1));
+                    self.set_room(j, level);
+                    let d = self.rng.gen_range(500..5_000) * MS;
+                    self.schedule_in(d, Event::Heal(Heal::Room(j)));
+                }
+            }
+            50..=65 => {
                 self.note(format!("node {} slow", i + 1));
                 self.nodes[i].slow_ns = self.rng.gen_range(5..60) * MS;
                 let d = self.rng.gen_range(500..4_000) * MS;
@@ -1672,6 +1694,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let next = self.rng.gen_range(100..800) * MS;
         self.schedule_in(next, Event::Fault);
+    }
+
+    /// The helper of node `i` finds its disk at `level` and tells the engine.
+    fn set_room(&mut self, i: usize, level: DiskSpace) {
+        self.nodes[i].room = level;
+        if self.helpers[i].ready {
+            self.helper_send(i, &ToEngine::DiskSpace(level));
+        }
     }
 
     /// Cut `pairs` of nodes apart for a while: their connections break (a
@@ -1730,6 +1760,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             Heal::Slow(i) => self.nodes[i].slow_ns = 0,
             Heal::SlowSync(i) => self.nodes[i].slow_sync_ns = 0,
+            Heal::Room(i) => self.set_room(i, DiskSpace::Ok),
         }
     }
 
@@ -1773,6 +1804,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.nodes[i].slow_ns = 0;
             self.nodes[i].slow_sync_ns = 0;
             self.nodes[i].disk.full = false;
+            self.set_room(i, DiskSpace::Ok);
         }
         let settle = self.cfg.settle_ms * MS;
         self.schedule_in(settle, Event::FinalReads);

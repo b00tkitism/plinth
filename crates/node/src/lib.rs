@@ -45,6 +45,7 @@ mod learned;
 mod routing;
 mod load;
 mod sink;
+mod space;
 mod spare;
 mod stats;
 mod subs;
@@ -98,12 +99,13 @@ use crate::peers::Peers;
 use crate::routing::Routing;
 use crate::spare::{Slice, SpareQueues};
 use crate::sink::{Class, ClientRef, Sink};
+use crate::space::Disks;
 use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
 use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
-use plinth_core::control::{Admin, FromEngine, ToEngine, Uploaded};
+use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine, Uploaded};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
@@ -264,6 +266,8 @@ pub struct Node<E: NodeEngine> {
     fenced: bool,
     /// The loop is busy (`Input::Load`).
     busy: bool,
+    /// The room on this engine's disk and its peers'.
+    disks: Disks,
     /// The engine's own periodic ticks, counted, and when the last ran: a
     /// gap above half the allowed silence is a stall, and helper frames
     /// read before the next tick after it do not count (`helper_frame_counts`).
@@ -333,6 +337,7 @@ impl<E: NodeEngine> Node<E> {
             peers: Peers::new(me, peer_addr, caps.dcs.saturating_mul(learned::DOORS_KEPT), caps.link_queue_bytes, learned_idle_ms),
             routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
+            disks: Disks::default(),
             gate,
             cache,
             disk: DiskReads { index: IndexCache::new(cache_bytes / INDEX_SHARE), ..DiskReads::new() },
@@ -608,6 +613,7 @@ impl<E: NodeEngine> Node<E> {
             cfg: &self.cfg,
             routing: &mut self.routing,
             memory: self.memory,
+            disks: &self.disks,
             gate: &mut self.gate,
             cache: &mut self.cache,
             disk: &mut self.disk,
@@ -1049,6 +1055,10 @@ impl<E: NodeEngine> Node<E> {
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
             self.peers.close_idle(sink);
+            let disk = self.disks.level(self.cfg.node);
+            for node in self.peers.up().filter(|n| n.is_in(self.cfg.dc)) {
+                sink.peer.push((node, PeerMsg::Beat { disk }));
+            }
             let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
             let budget = usize::try_from(self.cfg.memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
             let caches = E::cache_bytes(&self.cache).saturating_add(self.disk.index.bytes());
@@ -1420,6 +1430,9 @@ impl<E: NodeEngine> Node<E> {
         match msg {
             // `forwarded` learned the standby's address, all it is for.
             PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
+            PeerMsg::Beat { disk } => {
+                self.disks.set(from, disk);
+            }
             // Fenced: no delivery is taken (the source sends it again), and
             // no stream or drain message is acted on.
             PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
@@ -1690,7 +1703,15 @@ impl<E: NodeEngine> Node<E> {
             // DC, so one of another DC is a broken helper and is ignored.
             ToEngine::PeerAddr { node, addr } if node.is_in(self.cfg.dc) => self.peers.set_addr(node, addr, sink),
             ToEngine::PeerAddr { node, .. } => warn!(self.log, "peer address of a node outside this DC ignored"; "node" => node.0),
-            ToEngine::PeerGone { node } => self.peers.remove(node, sink),
+            ToEngine::PeerGone { node } => {
+                self.peers.remove(node, sink);
+                self.disks.set(node, DiskSpace::Ok);
+            }
+            ToEngine::DiskSpace(level) => {
+                if self.disks.set(self.cfg.node, level) {
+                    warn!(self.log, "room on the disk"; "level" => ?level);
+                }
+            }
             // Members of this DC's groups only: no other DC's are held.
             ToEngine::Members { dc, group, voters } => {
                 if dc == self.cfg.dc {

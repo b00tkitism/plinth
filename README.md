@@ -160,6 +160,11 @@ with: builds with it are repeatable, a new training run gives other bytes.
 - Log and data disks: xfs. io_uring writes buffered data on it inline; on a
   filesystem without async buffered writes each write goes through an io-wq
   worker thread on the engine's core.
+- Keep room on the data disks. Below 10 % free (`disk_low_pct` in the helper's
+  config; at most 100 and 50 GiB for the two marks) the helper logs an alarm and nothing new is placed on the engine;
+  below 5 % (`disk_stop_pct`) the engine gives its leaderships away, and a
+  group takes no new writes once most of its voters are that full. It heals
+  by itself when there is space again.
 - A node id belongs to one disk. An engine whose data directory was lost or
   replaced must start under a node id never used before; then replace the old
   node in its groups. The others still count a member by what it promised

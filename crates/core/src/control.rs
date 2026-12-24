@@ -14,6 +14,20 @@ use crate::{
 /// failed nodes, few enough that the entry stays small.
 pub const FRONT_DOORS_MAX: usize = 16;
 
+/// The room left on the disk that holds an engine's data directory, by its
+/// helper's marks (docs/DESIGN.md, "A disk that fills up").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiskSpace {
+    /// Enough.
+    #[default]
+    Ok,
+    /// Nothing new is placed on the engine.
+    Low,
+    /// The engine gives its leaderships away, and a group with too few
+    /// voters below this level takes no new writes.
+    Stop,
+}
+
 /// Helper -> engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToEngine {
@@ -139,6 +153,9 @@ pub enum ToEngine {
         /// Its front doors.
         doors: Vec<(NodeId, String)>,
     },
+    /// The room on the engine's disk: sent on every connection and at each
+    /// change. An engine keeps the last one while its helper is away.
+    DiskSpace(DiskSpace),
 }
 
 // CONTRACT: added (typed outcome of `FromEngine::AdminDone`).

@@ -68,6 +68,9 @@ const REPAIR_EVERY_MS: u64 = 1_000;
 pub(crate) const SLICE_CHECK_MS: u64 = 100;
 /// Wait before retrying a failed fetch (snapshot or import object).
 const FETCH_RETRY_MS: u64 = 1_000;
+/// When a client may try again a write refused for full disks: the levels
+/// change once a second at most.
+const DISK_FULL_RETRY_MS: u64 = 1_000;
 /// First wait before retrying a failed snapshot write; it doubles per
 /// failure in a row up to `SNAPSHOT_RETRY_MAX_MS` (a full disk may last).
 const SNAPSHOT_RETRY_MS: u64 = 1_000;
@@ -408,6 +411,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     log: Logger,
     state: State<E>,
     phase: Phase,
+    /// Too few voters have room on their disk (`set_disk_full`).
+    disk_full: bool,
     /// Peer frames ignored because the leader was not serving (trace counter).
     unserved_frames: u64,
     /// First index of this term; serving starts once it is applied.
@@ -625,6 +630,7 @@ impl<E: NodeEngine> Leader<E> {
             log,
             state: State::new(group, env.cfg.dc, tune),
             phase: Phase::Loading,
+            disk_full: false,
             unserved_frames: 0,
             ready_at,
             load: LoadStep::Listing(token.seq),
@@ -1608,7 +1614,17 @@ impl<E: NodeEngine> Leader<E> {
             unapplied_bytes: self.unapplied_bytes + self.batcher.bytes(),
             prepares: self.prepares.len() + self.writes.len(),
             memory: env.memory,
+            disk_full: self.disk_full,
         }
+    }
+
+    /// Whether too few of the group's voters have room on their disk
+    /// (`Disks::too_full`), as of this tick.
+    pub fn set_disk_full(&mut self, full: bool) {
+        if full != self.disk_full {
+            warn!(self.log, "too few voters with room on their disk: new writes refused"; "group" => self.group.0, "refused" => full);
+        }
+        self.disk_full = full;
     }
 
     /// A client write (or cursor op) routed to this group.
@@ -1639,6 +1655,10 @@ impl<E: NodeEngine> Leader<E> {
     fn admit_write(&self, req: &E::Request, env: &mut Env<'_, E>, now: Mono) -> Result<(), (Refusal, CoreError)> {
         if self.phase != Phase::Serving {
             return Err((Refusal::NotReady, CoreError::NotReady));
+        }
+        // What lets the log be trimmed goes on: it makes room.
+        if self.disk_full && !E::frees_disk(req) {
+            return Err((Refusal::DiskFull, admission::retry(DISK_FULL_RETRY_MS)));
         }
         let t = &env.cfg.tune;
         if let Some(refused) = admission::write_refusal(&self.load(env), now, t.admission_budget_ms, env.batch_close_us()) {
@@ -2226,6 +2246,7 @@ impl<E: NodeEngine> Leader<E> {
             | PeerMsg::Durable { .. }
             | PeerMsg::Locate { .. }
             | PeerMsg::Standby { .. }
+            | PeerMsg::Beat { .. }
             | PeerMsg::Forward { .. }
             | PeerMsg::ReadAsk { .. }
             | PeerMsg::ReadAnswer { .. }

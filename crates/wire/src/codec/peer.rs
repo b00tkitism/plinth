@@ -7,6 +7,7 @@ use plinth_core::peer::{DurableMark, MovedUnit, Owner, PeerMsg, Restore};
 /// chain of them is short.
 const RESTORES_MAX: usize = 4_096;
 use plinth_core::config::FollowerApply;
+use plinth_core::control::DiskSpace;
 use plinth_core::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 
 impl<I: Wire> Wire for PeerMsg<I> {
@@ -123,6 +124,10 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 put_tag(out, 19);
                 group.encode(out);
             }
+            PeerMsg::Beat { disk } => {
+                put_tag(out, 20);
+                disk.encode(out);
+            }
             PeerMsg::Forward { origin, addr, hops, frame } => {
                 put_tag(out, 13);
                 origin.encode(out);
@@ -165,6 +170,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
             17 => Ok(PeerMsg::ReadRefused { group: GroupId::decode(r)?, ctx: r.u64()?, hint: Option::<NodeId>::decode(r)? }),
             18 => Ok(PeerMsg::Follow { group: GroupId::decode(r)?, term: r.u64()?, mode: FollowerApply::decode(r)?, durable: r.u64()? }),
             19 => Ok(PeerMsg::Standby { group: GroupId::decode(r)? }),
+            20 => Ok(PeerMsg::Beat { disk: DiskSpace::decode(r)? }),
             // A vshard list is bounded by the vshards of one DC.
             11 => Ok(PeerMsg::Locate { asker: GroupId::decode(r)?, vshards: r.vec("PeerMsg.vshards", plinth_core::VSHARDS as usize)? }),
             12 => Ok(PeerMsg::Located {
@@ -272,6 +278,7 @@ mod tests {
                 frame: Box::new(PeerMsg::DrainQuery { group: far, unit: MoveUnit::VShard(VShardId(2)), asker: GroupId(1) }),
             },
             PeerMsg::Forward { origin: NodeId(4), addr: "a:1".into(), hops: 1, frame: Box::new(PeerMsg::Standby { group: far }) },
+            PeerMsg::Beat { disk: DiskSpace::Low },
             PeerMsg::Ack { stream: StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: far }, applied: StreamSeq(3), epoch: 1, bounced: vec![], moved: vec![], owners: vec![owner], restores: vec![Restore { from: GroupId(5), to: far }] },
         ];
         for m in msgs {
@@ -314,7 +321,7 @@ mod tests {
         let mut empty = with[..fields].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[20])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 20 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[21])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 21 }));
     }
 
     /// A durable report round-trips under tag 10: the count, then each

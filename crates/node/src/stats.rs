@@ -50,9 +50,11 @@ pub(crate) enum Refusal {
     /// A write the engine answers from the state alone, which lacked
     /// entries a follower may already serve.
     Behind,
+    /// Too few of the group's voters have room on their disk.
+    DiskFull,
 }
 
-const REFUSALS: usize = 17;
+const REFUSALS: usize = 18;
 
 impl Refusal {
     const ALL: [Refusal; REFUSALS] = [
@@ -73,6 +75,7 @@ impl Refusal {
         Refusal::ReadFeed,
         Refusal::Follower,
         Refusal::Behind,
+        Refusal::DiskFull,
     ];
 
     fn name(self) -> &'static str {
@@ -94,6 +97,7 @@ impl Refusal {
             Refusal::ReadFeed => "read_feed",
             Refusal::Follower => "follower",
             Refusal::Behind => "behind",
+            Refusal::DiskFull => "disk_full",
         }
     }
 }
