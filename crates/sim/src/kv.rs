@@ -81,7 +81,7 @@ fn route_key(r: &KvRequest) -> Option<Key> {
     match r {
         KvRequest::Get { key } | KvRequest::Put { key, .. } => Some(*key),
         KvRequest::Transfer { from, .. } => Some(*from),
-        KvRequest::Core(_) => None,
+        KvRequest::Cursor { .. } | KvRequest::Core(_) => None,
     }
 }
 
@@ -90,7 +90,7 @@ fn written(r: &KvRequest) -> Vec<Key> {
     match r {
         KvRequest::Put { key, .. } => vec![*key],
         KvRequest::Transfer { from, to, .. } => vec![*from, to.key],
-        KvRequest::Get { .. } | KvRequest::Core(_) => Vec::new(),
+        KvRequest::Get { .. } | KvRequest::Cursor { .. } | KvRequest::Core(_) => Vec::new(),
     }
 }
 

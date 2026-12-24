@@ -7,7 +7,7 @@
 
 use crate::cluster_tests::{history, history_len, send, ClientFrame, Request, World};
 use crate::testkit::{client_replies, config, nid};
-use plinth_core::cmd::ObjectRef;
+use plinth_core::cmd::{CursorCmd, ObjectRef};
 use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, GroupStatus, Role, ToEngine};
 use plinth_core::engine::CoreError;
@@ -300,6 +300,43 @@ fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() 
     assert!(refused(&c.step(0, Admin::SetReplicas { group: G1, count: 1 }), "no read replicas"), "replicas");
     assert_eq!(c.step(0, Admin::SetReplicas { group: G1, count: 0 }), Ok(()), "none is the setting it has");
     assert!(serves(&c.w, 0, G1));
+}
+
+/// The log is trimmed behind its snapshots, but never past a registered
+/// cursor: its consumer has not read those entries yet. Once the cursor
+/// moves on, so does the trim.
+#[test]
+fn a_log_is_kept_from_its_slowest_cursor_on() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 1_000, ..Tune::default() };
+    let mut c = Lone::new(1, |cfg: EngineConfig| EngineConfig { tune: tune.clone(), ..cfg });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    let mut id = 0;
+    let mut ask = |c: &mut Lone, request: Request| {
+        id += 1;
+        let r = c.ask(0, id, request);
+        assert!(matches!(r, KvReply::Done { .. }), "{r:?}: {}", c.w.describe());
+    };
+    let cursor = |name: &str, op: fn(String) -> CursorCmd| KvRequest::Cursor { group: G1, op: op(name.into()) };
+    for name in ["slow", "fast"] {
+        ask(&mut c, cursor(name, |name| CursorCmd::Register { name }));
+    }
+    let registered = c.status(0, G1).commit;
+    // Snapshots go on, each past more writes; only the fast cursor follows.
+    for n in 0..8 {
+        ask(&mut c, send(k, n));
+        let index = c.status(0, G1).commit;
+        ask(&mut c, KvRequest::Cursor { group: G1, op: CursorCmd::Advance { name: "fast".into(), index } });
+        c.run_until(2_000, |_, _| false);
+        assert!(c.status(0, G1).first_index <= registered, "trimmed past the slow cursor: {}", c.w.describe());
+    }
+    assert!(c.status(0, G1).first_index > LogIndex(1), "no trim at all: {}", c.w.describe());
+    ask(&mut c, cursor("slow", |name| CursorCmd::Remove { name }));
+    ask(&mut c, send(k, 9));
+    let trimmed = c.run_until(30_000, |w, _| w.nodes[0].groups.get(&G1).is_some_and(|g| g.status().first_index > registered));
+    assert!(trimmed, "the trim did not go on: {}", c.w.describe());
 }
 
 /// A 1-voter group restarts from its own snapshot and the log after it

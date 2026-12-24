@@ -1,7 +1,7 @@
 //! Unit tests of the kv engine: every apply branch, the delivery protocol,
 //! the encodings and the side part.
 
-use plinth_core::cmd::{CoreCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, StreamEpoch};
+use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
 use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
@@ -457,6 +457,7 @@ fn encodings_round_trip() {
     round(KvRequest::Get { key: key(1) });
     round(KvRequest::Put { key: key(1), value: 2, if_version: Some(3) });
     round(KvRequest::Transfer { from: key(1), to, amount: 4 });
+    round(KvRequest::Cursor { group: G, op: CursorCmd::Advance { name: "index".into(), index: LogIndex(4) } });
     round(KvRequest::Core(CoreRequest::Subscribe { groups: vec![G], replace: true }));
     for e in [
         CoreError::NotLeader { hint: Some(plinth_core::NodeId(3)) },
@@ -884,8 +885,21 @@ fn mv(cmd: MoveCmd) -> KvCmd {
 /// Export `unit` from `from` (frozen there at `epoch`) and import it in
 /// `to`, which then serves it at `epoch`.
 fn move_in(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
+    import_in(from, to, unit, epoch);
+    assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch })).0, KvReply::Done { version: 0 });
+}
+
+/// `move_in` without its last step: `to` holds the unit and does not
+/// serve it.
+fn import_in(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
     assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch })).0, KvReply::Done { version: 0 });
     from.s.export_begin(unit, epoch).unwrap();
+    let object = stage(from, to, unit);
+    assert_eq!(to.one(mv(MoveCmd::Import { unit, object })).0, KvReply::Done { version: 0 });
+}
+
+/// Carry the export begun in `from` over to `to`, staged there to import.
+fn stage(from: &mut H, to: &mut H, unit: MoveUnit) -> ObjectRef {
     let mut export = Vec::new();
     while let Some(chunk) = from.s.export_next(1 << 20) {
         export.extend_from_slice(&chunk);
@@ -894,9 +908,79 @@ fn move_in(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
     to.s.import_stage_begin(unit);
     to.s.import_stage_chunk(unit, &export).unwrap();
     to.s.import_stage_finish(unit, crc).unwrap();
-    let object = ObjectRef { key: "move".into(), len: export.len() as u64, crc };
-    assert_eq!(to.one(mv(MoveCmd::Import { unit, object })).0, KvReply::Done { version: 0 });
-    assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch })).0, KvReply::Done { version: 0 });
+    ObjectRef { key: "move".into(), len: export.len() as u64, crc }
+}
+
+/// A live move's delta goes on the base of the same move only. On the base
+/// of a move given up before, left where it was imported, it would lose what
+/// was written between the two bases.
+#[test]
+fn a_delta_goes_on_the_base_of_its_own_move_only() {
+    let v = key(1).vshard();
+    let unit = MoveUnit::VShard(v);
+    let done = KvReply::Done { version: 0 };
+    let mut from = H::of(OTHER, DC);
+    let mut to = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+    from.put(1, 1, None);
+    from.s.export_base_begin(unit).unwrap();
+    let object = stage(&mut from, &mut to, unit);
+    assert_eq!(to.one(mv(MoveCmd::Import { unit, object })).0, done);
+    // The move to epoch 2 is given up; the drop of its import is on its way.
+    assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 2 })).0, done);
+    assert_eq!(from.one(mv(MoveCmd::Unfreeze { unit, epoch: 2 })).0, done);
+    from.put(1, 2, None);
+    // The move to epoch 3: a base of its own, a write, and the delta.
+    let mut own = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+    let base = from.s.export_base_begin(unit).unwrap();
+    let object = stage(&mut from, &mut own, unit);
+    assert_eq!(own.one(mv(MoveCmd::Import { unit, object })).0, done);
+    from.put(1, 3, None);
+    let has = from.get(1);
+    assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 3 })).0, done);
+    for (h, taken) in [(&mut to, false), (&mut own, true)] {
+        from.s.export_delta_begin(unit, base).unwrap();
+        let object = stage(&mut from, h, unit);
+        let r = h.one(mv(MoveCmd::ImportDelta { unit, object, epoch: 3 })).0;
+        assert_eq!(r == done, taken, "{r:?}");
+    }
+    assert_eq!(own.one(mv(MoveCmd::Activate { unit, epoch: 3 })).0, done);
+    own.s.set_map(MapEpoch(1), &[v]);
+    assert_eq!(own.get(1), has);
+}
+
+/// A step of a move that was given up can still arrive, from a mover cut off
+/// since. It is refused, also while the next move has the unit in the state
+/// the step looks for: the freeze would stop a unit that no move ends, the
+/// release and the drop would remove one with everything in it.
+#[test]
+fn a_late_step_of_a_move_given_up_changes_nothing() {
+    let v = key(1).vshard();
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(v)] {
+        let done = KvReply::Done { version: 0 };
+        let refused = |h: &mut H, cmd: MoveCmd| {
+            let r = h.one(mv(cmd.clone())).0;
+            assert!(matches!(r, KvReply::Err(CoreError::Invalid(_))), "{cmd:?} was taken: {r:?}");
+        };
+        let mut from = H::of(OTHER, DC);
+        from.put(1, 7, None);
+        let has = from.get(1);
+        // The move to epoch 2 imports the unit there and is given up.
+        let mut to = match unit {
+            MoveUnit::Key(_) => H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2)),
+            MoveUnit::VShard(_) => H { s: State::new(G, DC, &Tune::default()), index: 0 },
+        };
+        import_in(&mut from, &mut to, unit, 2);
+        assert_eq!(to.one(mv(MoveCmd::DropImport { unit, epoch: 2 })).0, done);
+        assert_eq!(from.one(mv(MoveCmd::Unfreeze { unit, epoch: 2 })).0, done);
+        refused(&mut from, MoveCmd::Freeze { unit, epoch: 2 });
+        assert_eq!(from.get(1), has, "{unit:?}: served on");
+        // The next move, to epoch 3, is under way in both groups.
+        import_in(&mut from, &mut to, unit, 3);
+        refused(&mut from, MoveCmd::Release { unit, home: DcId(2), epoch: 2 });
+        refused(&mut to, MoveCmd::DropImport { unit, epoch: 2 });
+        assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch: 3 })).0, done);
+        assert_eq!(to.get(1), has, "{unit:?}: moved with all it holds");
+    }
 }
 
 /// Only the move that froze a unit exports it, also from a restored state.

@@ -2,7 +2,7 @@
 //! and their encodings. Tags stay clear of the core's (`CoreRequest`,
 //! `CoreCmd`), whose requests and commands ride inside these encodings.
 
-use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, DeliveryAck, DeliverySpan, IndexMerge, LogCmd};
+use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, DeliverySpan, IndexMerge, LogCmd};
 use plinth_core::engine::{CoreError, Item};
 use plinth_core::request::{ClientRequest, CoreRequest, CoreRequestRef};
 use plinth_core::{KeyAt, Key, GroupId, LogIndex, MapEpoch, NodeId, StreamKey, StreamSeq};
@@ -48,6 +48,13 @@ pub enum KvRequest {
         to: KeyAt,
         /// How much.
         amount: u64,
+    },
+    /// Register, advance or remove a named cursor of a group's log.
+    Cursor {
+        /// The group.
+        group: GroupId,
+        /// The operation.
+        op: CursorCmd,
     },
     /// A request the node serves itself.
     Core(CoreRequest),
@@ -284,6 +291,11 @@ impl Wire for KvRequest {
                 to.encode(out);
                 amount.encode(out);
             }
+            KvRequest::Cursor { group, op } => {
+                put_tag(out, 4);
+                group.encode(out);
+                op.encode(out);
+            }
             KvRequest::Core(r) => put_core_request(out, request_ref(r)),
         }
     }
@@ -297,6 +309,7 @@ impl Wire for KvRequest {
             1 => KvRequest::Get { key: Key::decode(r)? },
             2 => KvRequest::Put { key: Key::decode(r)?, value: r.u64()?, if_version: Option::decode(r)? },
             3 => KvRequest::Transfer { from: Key::decode(r)?, to: KeyAt::decode(r)?, amount: r.u64()? },
+            4 => KvRequest::Cursor { group: GroupId::decode(r)?, op: CursorCmd::decode(r)? },
             _ => return Err(DecodeError::Invalid("KvRequest tag")),
         })
     }

@@ -28,7 +28,7 @@ pub use load::KvLoad;
 pub use probe::{KvCont, ALL, COLD, CONT, DUE, PROBE_PATH, WATCH_MAX};
 pub use types::{key, KvCmd, KvItem, KvReply, KvRequest, KV_KIND};
 
-use plinth_core::cmd::RunRef;
+use plinth_core::cmd::{CoreCmd, RunRef};
 use plinth_core::request::CoreRequest;
 use plinth_core::config::{LoadConfig, Tune};
 use plinth_core::engine::{CoreAnswer, CoreError, CoreReply, Cost, Engine, Pace, ReplyClass, Route, StreamEntry, TimerId};
@@ -235,7 +235,7 @@ impl<M: KvMode> Engine for KvOf<M> {
             KvRequest::Transfer { from, to, .. } if to.key.kind == KV_KIND => *from,
             KvRequest::Transfer { .. } => return Route::Invalid("credit to a key of another kind"),
             // The node reads a group's log for any engine: routed by group.
-            KvRequest::Core(CoreRequest::ReadLog { group, .. }) => return Route::Group(*group),
+            KvRequest::Core(CoreRequest::ReadLog { group, .. }) | KvRequest::Cursor { group, .. } => return Route::Group(*group),
             KvRequest::Core(_) => return Route::Invalid("core requests are the node's"),
         };
         if key.kind == KV_KIND {
@@ -366,7 +366,7 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
         match request {
             KvRequest::Get { key } | KvRequest::Put { key, .. } => f(*key),
             KvRequest::Transfer { from, .. } => f(*from),
-            KvRequest::Core(_) => {}
+            KvRequest::Cursor { .. } | KvRequest::Core(_) => {}
         }
     }
 
@@ -471,6 +471,7 @@ fn prepare_now<M: KvMode>(request: KvRequest) -> Prepared<KvOf<M>> {
     match request {
         KvRequest::Put { key, value, if_version } => Prepared::Command(KvCmd::Put { key, value, if_version }),
         KvRequest::Transfer { from, to, amount } => Prepared::Command(KvCmd::Debit { from, to, group: None, amount }),
+        KvRequest::Cursor { op, .. } => Prepared::Command(KvCmd::Core(CoreCmd::Cursor(op))),
         KvRequest::Get { .. } | KvRequest::Core(_) => Prepared::Reply(KvReply::Err(CoreError::Invalid("not a write".into()))),
     }
 }
