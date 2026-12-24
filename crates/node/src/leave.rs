@@ -37,7 +37,7 @@ const PAST: &str = ".past-";
 const KINDS: [&str; 4] = ["snap", "warm", "runs", "log"];
 /// The directories looked through for groups that are not here, the one that
 /// tells which are here last: a group that starts meanwhile is seen there.
-const LOOKS: [&str; 3] = ["snap", "warm", "log"];
+const LOOKS: [&str; 4] = ["snap", "warm", "runs", "log"];
 /// How often.
 pub(crate) const LOOK_MS: u64 = 60_000;
 /// Wait before a group whose removal failed is tried again.

@@ -1178,8 +1178,8 @@ it held itself, and it does not campaign before it holds that much again.
 
 Files of the group can still come after that: the helper may have been
 downloading one for the follower it was. So once a minute an engine looks
-through `snap/` and `warm/` for groups it has no log of, and removes their
-files the same way (not those of a group with a `.dropped` marker: an operator
+through `snap/`, `warm/` and `runs/` for groups it has no log of, and removes
+their files the same way (not those of a group with a `.dropped` marker: an operator
 keeps those).
 
 ### Copies
@@ -1303,7 +1303,8 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   writes the file again from its own log, byte for byte.
 - The helpers of the group's voters are asked to send S3 what it lacks of the
   files they hold whole (`AdminRequest::StoreAgain`), at most every 30 s for a
-  group. The same happens when a fetch finds that S3 lacks a file. Each helper
+  group. The same happens when a fetch or a reindex finds that S3 lacks a file,
+  which may be another group's: then that group's helpers are asked. Each helper
   lists what S3 holds once and uploads only what is missing.
 - A member that is about to remove a dead block file asks S3 for it first, and
   stores its copy again if it is not there: a unit that moved to another group

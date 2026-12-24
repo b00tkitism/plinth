@@ -150,13 +150,18 @@ pub async fn heal_snapshots<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], d
 }
 
 /// [`heal`] `rel` and add it to `replaced` if it was; a failure is logged
-/// (the job that needs the file runs again).
-pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, rel: String, replaced: &mut Vec<String>) {
+/// (the job that needs the file runs again). False if it is damaged and no
+/// copy was found.
+pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, rel: String, replaced: &mut Vec<String>) -> bool {
     match heal::<F, S>(stores, data_dir, &rel).await {
         Ok(true) => replaced.push(rel),
         Ok(false) => {}
-        Err(e) => eprintln!("plinth-helper: {rel} not replaced: {e}"),
+        Err(e) => {
+            eprintln!("plinth-helper: {rel} not replaced: {e}");
+            return false;
+        }
     }
+    true
 }
 
 /// A store lost files of `group` that it had confirmed, or never got them:
@@ -242,7 +247,7 @@ pub async fn store_history<F: EngineFiles, S: ObjectStore>(
 mod tests {
     use super::*;
     use crate::files::{reset_tmp, sealed};
-    use crate::jobs::{merge_group, reindex, Reindex};
+    use crate::jobs::{merge_group, reindex, Reindex, Unread};
     use crate::store::MemStore;
     use plinth_core::cmd::{RunFile, RunRef};
     use plinth_core::DcId;
@@ -480,25 +485,40 @@ mod tests {
     }
 
     /// A reindex job that cannot build a key has the files it read checked.
+    /// Those that no store has are asked from the members of their groups:
+    /// no read may ever come to ask for them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reindex_heals_the_files_it_failed_on() {
         let d = Dir::new("reindex").await;
         let stores = stores();
         let (hurt, fine) = (LogIndex(3), LogIndex(4));
         let bytes = sealed(b"no run at all, whatever the reader takes it for");
-        for seg in [hurt, fine] {
-            stores[0].insert(&object_key(G, Kind::Warm, seg), bytes.clone());
+        let other = GroupId(G.0 + 1);
+        for (group, seg) in [(G, hurt), (G, fine), (other, fine)] {
+            stores[0].insert(&object_key(group, Kind::Warm, seg), bytes.clone());
         }
         d.put(&local_path(G, Kind::Warm, hurt), &flipped(&bytes));
         d.put(&local_path(G, Kind::Warm, fine), &bytes);
-        let run = |seg| RunRef { file: RunFile::Warm { group: G, seg }, offset: 0, len: 24 };
-        let keys = [(Key::new(7, 1), vec![run(hurt), run(fine)])];
+        let run = |group, seg| RunRef { file: RunFile::Warm { group, seg }, offset: 0, len: 24 };
         let since = plinth_core::LogTime(0);
         let limits = plinth_core::control::BlockLimits { head_max: 4096, page_max: 1024, pts_since: since, rid_since: since, act_since: since, compress: true };
-        let job = Reindex { group: G, gen: LogIndex(9), limits, drain: &[], jobs: &keys, carry: &[] };
-        let mut replaced = Vec::new();
-        assert!(reindex::<Files, _>(&stores, &d.0, &job, B, &SLOTS, &mut replaced).await.is_err());
-        assert_eq!(replaced, vec![local_path(G, Kind::Warm, hurt)]);
-        assert_eq!(d.get(&replaced[0]), bytes);
+        let job = async |runs: &[RunRef]| {
+            let keys = [(Key::new(7, 1), runs.to_vec())];
+            let job = Reindex { group: G, gen: LogIndex(9), limits, drain: &[], jobs: &keys, carry: &[] };
+            let mut unread = Unread::default();
+            assert!(reindex::<Files, _>(&stores, &d.0, &job, B, &SLOTS, &mut unread).await.is_err());
+            (unread.replaced, unread.lost.into_iter().collect::<Vec<_>>())
+        };
+        let path = local_path(G, Kind::Warm, hurt);
+        assert_eq!(job(&[run(G, hurt), run(G, fine)]).await, (vec![path.clone()], vec![]));
+        assert_eq!(d.get(&path), bytes);
+        // Damaged here, and the stores lost it.
+        d.put(&path, &flipped(&bytes));
+        stores[0].delete(&object_key(G, Kind::Warm, hurt)).await.unwrap();
+        assert_eq!(job(&[run(G, hurt)]).await, (vec![], vec![G]));
+        // Another group's, which was never here: downloaded, then lost too.
+        assert_eq!(job(&[run(other, fine)]).await, (vec![], vec![]));
+        stores[0].delete(&object_key(other, Kind::Warm, fine)).await.unwrap();
+        assert_eq!(job(&[run(other, fine)]).await, (vec![], vec![other]));
     }
 }

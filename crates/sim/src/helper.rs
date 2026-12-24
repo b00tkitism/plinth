@@ -441,9 +441,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 Err(e) => {
                     // As the real helper: a refused merge never applies, so
                     // its file is no state's; one whose outcome is not known
-                    // may still apply through the next leader and stays.
-                    if let (Admin::IndexMerge { group, merged, .. }, AdminError::Refused(_)) = (&admin, &e) {
-                        self.drop_orphan(i, *group, &merged.key);
+                    // may still apply through the next leader and stays. Only
+                    // its own copy goes: the next leader may have made the
+                    // same file, and that one is in use.
+                    if let (Admin::IndexMerge { merged, .. }, AdminError::Refused(_)) = (&admin, &e) {
+                        self.drop_file(i, &merged.key);
                     }
                     let why = match e {
                         AdminError::Refused(why) => why,
@@ -464,7 +466,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             FromEngine::DrainKeys { group, files, max, after } => {
                 let keys = self.drain_keys(i, group, (&files, after, max as usize)).unwrap_or_else(|| {
-                    self.check_group(i, group, "snap");
+                    self.heal_snapshots(i, group);
                     Vec::new()
                 });
                 self.helper_send(i, &ToEngine::DrainKeys { group, keys });
@@ -495,14 +497,30 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.store_again(group);
     }
 
-    /// `check_file` for the damaged files under `top` of `group`: a job that
-    /// reads them failed.
-    fn check_group(&mut self, i: usize, group: GroupId, top: &str) {
-        let dir = format!("{top}/{}", group.0);
+    /// As the real helper's `heal::heal_into`: a job could not use node
+    /// `i`'s file at `path`. If it is damaged S3's copy is put in its place;
+    /// the engine is told of nothing else. False if it is damaged or gone
+    /// and S3 has no copy.
+    fn heal_job_file(&mut self, i: usize, path: &str) -> bool {
+        let here = self.nodes[i].disk.read_whole(path);
+        if here.as_ref().is_some_and(|b| b.as_ref().is_ok_and(|b| self.is_whole(path, b))) {
+            return true;
+        }
+        let Some(bytes) = self.stored_copy(path) else { return false };
+        if here.is_some() {
+            self.note(format!("helper {}: {path} was damaged, replaced by S3's copy", i + 1));
+            self.blocks.healed += 1;
+            self.install(i, path, bytes);
+        }
+        true
+    }
+
+    /// As the real helper's `heal::heal_snapshots`.
+    fn heal_snapshots(&mut self, i: usize, group: GroupId) {
+        let dir = format!("snap/{}", group.0);
         for name in self.nodes[i].disk.list(&dir).unwrap_or_default() {
-            let path = format!("{dir}/{name}");
-            if self.nodes[i].disk.read_whole(&path).is_some_and(|b| !b.is_ok_and(|b| self.is_whole(&path, &b))) {
-                self.check_file(i, &path);
+            if name.ends_with(".snap") || name.ends_with(".base") {
+                self.heal_job_file(i, &format!("{dir}/{name}"));
             }
         }
     }
@@ -614,10 +632,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut out = Vec::new();
         let mut keys = Vec::new();
         let job = Job { group, limits, drain };
+        // The files of the keys that could not be built.
+        let mut suspects = BTreeSet::new();
         for (key, runs) in &jobs {
             let at = out.len();
+            let mut files = BTreeSet::new();
             if carry.binary_search(key).is_ok() {
-                match self.carry_key(i, runs, &mut out) {
+                match self.carry_key(i, runs, &mut out, &mut files) {
                     Ok(carried) => {
                         self.blocks.carried += 1;
                         let (offset, len, sealed, freed) = (0, 0, 0, Vec::new());
@@ -625,12 +646,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     }
                     Err(e) => {
                         out.truncate(at);
+                        suspects.append(&mut files);
                         self.note(format!("helper {}: carry of {key:?} in {group:?}: {e}", i + 1));
                     }
                 }
                 continue;
             }
-            match self.build_key(i, job, runs, &mut out) {
+            match self.build_key(i, job, runs, &mut out, &mut files) {
                 Ok((offset, len, sealed, freed)) => {
                     // Every freed file is the group's (the builder counts no other).
                     let freed = freed.into_iter().map(|(id, bytes)| PagesFreed { gen: id.gen, crc: id.crc, len: id.len, bytes }).collect();
@@ -639,13 +661,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 Err(e) => {
                     // A failed build may have written part of its block.
                     out.truncate(at);
+                    suspects.append(&mut files);
                     self.note(format!("helper {}: reindex of {key:?} in {group:?}: {e}", i + 1));
                 }
             }
         }
-        if keys.len() < jobs.len() {
-            // As the real helper: the files a failed key read are checked.
-            ["warm", "runs"].into_iter().for_each(|top| self.check_group(i, group, top));
+        // As the real helper: they are checked, and the members of a group
+        // that S3 lost one of store it again (`jobs::Unread`).
+        for path in &suspects {
+            if !self.heal_job_file(i, path) {
+                group_of(path).into_iter().for_each(|group| self.store_again(group));
+            }
         }
         if keys.is_empty() {
             return;
@@ -739,18 +765,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         true
     }
 
-    /// Remove a reindex file whose merge node `i`'s engine refused from
-    /// every node it was installed on (S3 keeps it).
-    fn drop_orphan(&mut self, i: usize, group: GroupId, key: &str) {
-        let mut holders = self.groups.get(&group).cloned().unwrap_or_default();
-        holders.push(i);
-        holders.sort_unstable();
-        holders.dedup();
-        for j in holders {
-            self.drop_file(j, key);
-        }
-    }
-
     /// Remove `path` from node `j`'s disk durably, count it and tell the
     /// engine (it drops a cached read handle). A file already gone is
     /// fine: the state lists a dead file for an hour. True if it was there.
@@ -822,9 +836,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The real helper's carry (`jobs::carry_key`): each of `runs` after
     /// the record it names, into `out`, as they are, read from node `i`'s
-    /// files (else S3).
-    fn carry_key(&self, i: usize, runs: &[RunRef], out: &mut Vec<u8>) -> Result<Vec<CarriedRun>, String> {
-        let read = |path: &str, offset: u64, len: u64| self.file_range(i, path, offset, len).ok_or_else(|| format!("{path} not readable"));
+    /// files (else S3), whose names go to `files`.
+    fn carry_key(&self, i: usize, runs: &[RunRef], out: &mut Vec<u8>, files: &mut BTreeSet<String>) -> Result<Vec<CarriedRun>, String> {
+        let mut read = |path: &str, offset: u64, len: u64| {
+            files.insert(path.to_string());
+            self.file_range(i, path, offset, len).ok_or_else(|| format!("{path} not readable"))
+        };
         let mut carried = Vec::with_capacity(runs.len());
         for r in runs {
             let run = read(&run_path(r), r.offset, r.len)?;
@@ -846,8 +863,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// record is read from its copy (`EngineFiles::carried_record`). Returns the head
     /// region's offset and length, the sealed page bytes and the old pages
     /// freed per file (`BlockDone`).
-    fn build_key(&self, i: usize, job: Job<'_>, runs: &[RunRef], out: &mut Vec<u8>) -> Result<BuiltKey, String> {
-        let read = |path: &str, offset: u64, len: u64| self.file_range(i, path, offset, len).ok_or_else(|| format!("{path} not readable"));
+    fn build_key(&self, i: usize, job: Job<'_>, runs: &[RunRef], out: &mut Vec<u8>, files: &mut BTreeSet<String>) -> Result<BuiltKey, String> {
+        let mut read = |path: &str, offset: u64, len: u64| {
+            files.insert(path.to_string());
+            self.file_range(i, path, offset, len).ok_or_else(|| format!("{path} not readable"))
+        };
         let old = match runs.first().map(|r| (&r.file, r)) {
             Some((RunFile::Merged(o), r)) => Some((FileId::parse(&o.key).ok_or("not a block file")?, r.offset, read(&o.key, r.offset, r.len)?)),
             _ => None,
@@ -2242,9 +2262,31 @@ mod tests {
         w.on_from_engine(0, FromEngine::AdminDone { admin: refused.clone(), result: Err(AdminError::Refused("key moved".into())) });
         w.on_from_engine(0, FromEngine::AdminDone { admin: unknown.clone(), result: Err(AdminError::Unknown("leadership lost".into())) });
         for &j in &holders {
-            assert!(w.nodes[j].disk.read_path(&key(&refused)).is_none(), "refused: never applies, removed");
+            // The others keep it: one may have made the same file itself, for
+            // a merge that applied.
+            assert_eq!(w.nodes[j].disk.read_path(&key(&refused)).is_none(), j == 0, "refused: never applies, removed here");
             assert!(w.nodes[j].disk.read_path(&key(&unknown)).is_some(), "may still apply: kept");
         }
+    }
+
+    /// A reindex reads a file of another group that S3 lost: that group's
+    /// members store it again, though no client reads it.
+    #[test]
+    fn a_reindex_has_a_lost_file_stored_again_by_its_group() {
+        let mut w = crate::kv::two_dc_world();
+        let other = *w.groups.keys().find(|g| !w.groups[g].contains(&0)).expect("a group of the other DC");
+        let (holder, bytes) = (w.groups[&other][1], b"a block of the other group".to_vec());
+        let id = FileId::of(other, LogIndex(4), &bytes);
+        let path = id.key();
+        w.nodes[holder].disk.put_durable(&path, bytes.clone());
+        w.lost.insert(path.clone());
+        let run = RunRef { file: RunFile::Merged(ObjectRef { key: path.clone(), len: id.len, crc: id.crc }), offset: 0, len: 8 };
+        let since = plinth_core::LogTime(0);
+        let limits = BlockLimits { head_max: 4096, page_max: 1024, pts_since: since, rid_since: since, act_since: since, compress: true };
+        let key = plinth_kvtest::key(1);
+        w.on_index_runs(0, g1(), LogIndex(9), limits, &[], vec![(key, vec![run])], &[key]);
+        assert_eq!(w.s3.get(&path), Some(&bytes));
+        assert_eq!((w.blocks.stored_again, w.blocks.named, w.blocks.not_healed), (1, 0, 0), "and the engine heard nothing");
     }
 
     /// A home move of key 1 from DC1 to DC2 that reached `stage`.

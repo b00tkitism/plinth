@@ -855,6 +855,17 @@ pub struct Reindex<'a> {
     pub carry: &'a [Key],
 }
 
+/// What a job found out about the files it could not read.
+#[derive(Debug, Default)]
+pub struct Unread {
+    /// Damaged here and replaced by S3's copy: the engine must be told.
+    pub replaced: Vec<String>,
+    /// The groups of those neither here nor in S3: another member may hold
+    /// them (`Action::AskMembers`), and no read of the engine's may come to
+    /// ask for them.
+    pub lost: BTreeSet<GroupId>,
+}
+
 /// A group's reindex job: build every key's new block
 /// (its block folded with its slice runs), or carry its slice runs (
 /// `carry_key`), into ONE block file named by
@@ -862,18 +873,17 @@ pub struct Reindex<'a> {
 /// data directory. Keys whose inputs cannot be read or built are left out;
 /// an error only if none was built. An input deleted locally meanwhile (GC)
 /// is read from S3; if that fails too the key is left out, and the engine
-/// lists it again in a later job. The files such a key read are checked, and
-/// those that were damaged and replaced (`heal::heal`) are added to
-/// `replaced`.
+/// lists it again in a later job. The files such a key read are checked
+/// (`heal::heal`), and what became of them is added to `unread`.
 pub async fn reindex<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
     job: &Reindex<'_>,
     backoff: Backoff,
     slots: &[Semaphore],
-    replaced: &mut Vec<String>,
+    unread: &mut Unread,
 ) -> Result<Reindexed, String> {
-    let mut files = Inputs { stores, data_dir, fetched: BTreeMap::new(), budget: 0, paths: BTreeSet::new() };
+    let mut files = Inputs { stores, data_dir, fetched: BTreeMap::new(), budget: 0, paths: BTreeSet::new(), lost: BTreeSet::new() };
     let (mut out, mut keys, mut failed) = (Vec::new(), Vec::new(), Vec::new());
     let mut suspects = BTreeSet::new();
     for (key, runs) in job.jobs {
@@ -897,9 +907,13 @@ pub async fn reindex<F: EngineFiles, S: ObjectStore>(
             }
         }
     }
+    unread.lost.append(&mut files.lost);
     files.clear().await;
     for path in suspects {
-        crate::heal::heal_into::<F, S>(stores, data_dir, path, replaced).await;
+        let group = crate::heal::group_of(&path);
+        if !crate::heal::heal_into::<F, S>(stores, data_dir, path, &mut unread.replaced).await {
+            unread.lost.extend(group);
+        }
     }
     if let Some(first) = failed.first() {
         eprintln!("plinth-helper: reindex of group {}: {} of {} keys left out (first: {first})", job.group.0, failed.len(), job.jobs.len());
@@ -1046,6 +1060,8 @@ struct Inputs<'a, S> {
     budget: u64,
     /// The local files the current key read.
     paths: BTreeSet<String>,
+    /// The groups of files that are not here and that no store has.
+    lost: BTreeSet<GroupId>,
 }
 
 /// Why a key is left out that needs more than the job's `REINDEX_BYTES_MAX`.
@@ -1112,6 +1128,7 @@ impl<S: ObjectStore> Inputs<'_, S> {
     async fn fetch(&mut self, path: &str) -> Result<PathBuf, String> {
         let key = s3_key(path).ok_or_else(|| format!("{path} is not a segment or block file"))?;
         let mut last = format!("{path} is not local and in no store");
+        let mut lost = true;
         for store in self.stores {
             let tmp = tmp_path(self.data_dir, &key);
             match store.get_to_file(&key, &tmp).await {
@@ -1119,12 +1136,14 @@ impl<S: ObjectStore> Inputs<'_, S> {
                     self.fetched.insert(path.to_string(), tmp.clone());
                     return Ok(tmp);
                 }
+                Ok(None) => continue,
                 Ok(Some(d)) => last = format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
-                Ok(None) => {}
                 Err(e) => last = format!("{key}: {e}"),
             }
+            lost = false;
             let _ = tokio::fs::remove_file(&tmp).await;
         }
+        self.lost.extend(crate::heal::group_of(path).filter(|_| lost));
         Err(last)
     }
 
@@ -2890,7 +2909,7 @@ mod tests {
         let blk = FileId { group: GroupId(281474976710657), gen: LogIndex(4), crc: 1, len: 4 }.key();
         s.insert(&blk, b"xxCC".to_vec());
         let stores = vec![s.clone()];
-        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new() };
+        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new(), lost: BTreeSet::new() };
         assert_eq!(f.read("warm/281474976710657/00000000000000000002.seg", 2, 4).await.unwrap(), b"AAAA");
         assert_eq!(f.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert_eq!(f.read(&blk, 2, 2).await.unwrap(), b"CC");
@@ -2922,7 +2941,7 @@ mod tests {
         put(&data, "src", b"DDDD");
         broken.put_file(&object_key(GroupId(281474976710657), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
         let both = vec![broken.clone(), s.clone()];
-        let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new() };
+        let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new(), lost: BTreeSet::new() };
         assert_eq!(g.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert!(g.read("warm/281474976710657/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
         g.clear().await;
@@ -2944,7 +2963,7 @@ mod tests {
         let s = Arc::new(MemStore::new(DcId(1)));
         s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), b"abcdef".to_vec());
         let stores = vec![s.clone()];
-        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new() };
+        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new(), lost: BTreeSet::new() };
         let (local, remote) = ("warm/1/00000000000000000002.seg".to_string(), "warm/1/00000000000000000003.seg".to_string());
         // More reads than run at once; two of a file only S3 has, among them.
         let mut wants: Vec<Want> = (0..READS_AT_ONCE as u64 + 5).map(|i| (local.clone(), i % 10, 1)).collect();

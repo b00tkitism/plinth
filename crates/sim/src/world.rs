@@ -801,6 +801,8 @@ pub struct World<M, E: SimEngine> {
     unguarded: BTreeSet<GroupId>,
     /// The latest batch time seen of each group, and when it was first seen.
     times: BTreeMap<GroupId, (LogTime, u64)>,
+    /// The latest term a leader of each group was seen in, and since when.
+    led_since: BTreeMap<GroupId, (u64, u64)>,
     /// `SimConfig::followers`: the settings still to give, by when
     /// (drawn once the groups are up).
     pub(crate) follower_plan: Option<Vec<(u64, GroupId, FollowerApply)>>,
@@ -939,6 +941,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             double_losses: BTreeMap::new(),
             unguarded: BTreeSet::new(),
             times: BTreeMap::new(),
+            led_since: BTreeMap::new(),
             follower_plan: None,
             follower_reads: 0,
             replica_plan: None,
@@ -2351,6 +2354,21 @@ pub(crate) mod tests {
         w.homes.insert(b, (DcId(2), DirEpoch(1)));
         assert_eq!(w.home_of(b), DcId(2));
         assert_eq!(w.group_of_key(b), w.group_in(DcId(2), b));
+    }
+
+    /// A batch written long before is late only if the group had a leader
+    /// for a while when it applied.
+    #[test]
+    fn an_old_batch_a_new_leader_applies_is_not_late() {
+        let late = |led_ms: u64| {
+            let mut w = two_dc_world();
+            let g = GroupId(1);
+            w.times.insert(g, (LogTime(WALL_BASE_MS + 40_000), 100_000 * MS));
+            w.led_since.insert(g, (2, led_ms * MS));
+            w.check_last_times(60_000 * MS);
+            w.history.wrong_times.len()
+        };
+        assert_eq!((late(99_000), late(90_000)), (0, 1));
     }
 
     #[test]

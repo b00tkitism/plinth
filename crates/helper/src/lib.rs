@@ -590,10 +590,10 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     // Its own pool; its uploads take the stores' slots too.
                     let Ok(_permit) = permits.acquire_owned().await else { return };
                     let job = jobs::Reindex { group, gen, limits, drain: &drain, jobs: &work, carry: &carry };
-                    let mut replaced = Vec::new();
-                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut replaced).await;
-                    tell_changed(&events, replaced).await;
-                    let _ = events.send(CoreEvent::ReindexDone { group, result }).await;
+                    let mut unread = jobs::Unread::default();
+                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut unread).await;
+                    tell_changed(&events, unread.replaced).await;
+                    let _ = events.send(CoreEvent::ReindexDone { group, result, lost: unread.lost }).await;
                 });
             }
             Action::RemoveOrphan { group, key } => {

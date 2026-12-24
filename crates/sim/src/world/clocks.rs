@@ -65,6 +65,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let now = self.now;
         let mut wrong = Vec::new();
         for (g, v) in m.debug_raft() {
+            if v.leader && self.led_since.get(&g).is_none_or(|(term, _)| v.term > *term) {
+                self.led_since.insert(g, (v.term, now));
+            }
             let (last, _) = self.times.get(&g).copied().unwrap_or_default();
             if v.time <= last {
                 continue;
@@ -82,10 +85,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// The batches written since the cluster is healthy (`due`) have the
-    /// true time: a group's time neither stands still nor lags.
+    /// true time: a group's time neither stands still nor lags. What a new
+    /// leader applies at first does not count: it may be a batch written
+    /// long before, and committed only now that the group has a quorum again.
     pub(crate) fn check_last_times(&mut self, due: u64) {
         let late: Vec<String> = (self.times.iter())
             .filter(|(_, (_, seen))| *seen > due + OFF_MAX_MS as u64 * MS)
+            .filter(|(g, (_, seen))| self.led_since.get(g).is_some_and(|(_, since)| *seen > since + APPLY_MAX_MS as u64 * MS))
             .map(|(g, (time, seen))| (g, true_ms(*seen) - time.0 as i64))
             .filter(|(_, behind)| *behind > OFF_MAX_MS + APPLY_MAX_MS)
             .map(|(g, behind)| format!("group {}: its last batch is {behind} ms behind the true time", g.0))

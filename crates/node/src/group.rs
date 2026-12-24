@@ -2348,7 +2348,7 @@ impl<E: NodeEngine> Group<E> {
             last_index: r.raft_log.last_index(),
             unguarded: self.tail_unguarded(),
             voter: r.promotable(),
-            guarded: r.lost_tail,
+            guarded: r.lost_tail || r.raft_log.persisted < r.raft_log.committed,
             time: self.leader.as_ref().or(self.follower.as_deref()).map_or(LogTime(0), |l| l.applied_time()),
         })
     }
@@ -2376,8 +2376,9 @@ pub struct RaftView {
     pub unguarded: u32,
     /// A voter of the configuration it applied.
     pub voter: bool,
-    /// It lost power and has not caught up with a leader since
-    /// (vendor/raft-lost-tail.md).
+    /// It may lack entries it acknowledged: it lost power or its log was
+    /// damaged, and it has not caught up with a leader since
+    /// (vendor/raft-lost-tail.md) or has not all of that on its disk yet.
     pub guarded: bool,
     /// The time of the last batch it applied; 0 on a member that applies
     /// none.

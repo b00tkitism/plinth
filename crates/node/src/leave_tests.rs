@@ -291,12 +291,18 @@ fn files_that_came_after_the_removal_go_too() {
     f.swap(out);
     assert!(f.run(3 * LEAVE_ASK_MS, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
     let dropped = format!("snap/{}/00000000000000000009.base", GROUP.0 + 1);
-    let late = [format!("snap/{}/00000000000000000009.base", GROUP.0), format!("warm/{}/00000000000000000009.seg", GROUP.0)];
-    for path in late.iter().chain([&dropped, &format!("log/{}.dropped", GROUP.0 + 1)]) {
+    let put = |f: &mut Four, path: &str| {
         f.w.disks[out].make_parents(path);
-        f.w.disks[out].files.insert(path.clone(), Default::default());
+        f.w.disks[out].files.insert(path.to_string(), Default::default());
+    };
+    put(&mut f, &dropped);
+    put(&mut f, &format!("log/{}.dropped", GROUP.0 + 1));
+    // Each comes alone (a block file, found by an engine's simulator).
+    for late in ["snap/{}/00000000000000000009.base", "warm/{}/00000000000000000009.seg", "runs/{}/00000000000000000009-0000000a-3.blk"] {
+        put(&mut f, &late.replace("{}", &GROUP.0.to_string()));
+        assert!(!gone(&f.w, out), "{late}");
+        assert!(f.run(2 * LOOK_MS, |w| gone(w, out)), "{late}: {:?}: {}", files(&f.w, out), f.w.describe());
     }
-    assert!(f.run(2 * LOOK_MS, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
     f.run(2 * LOOK_MS, |_| false);
     assert!(f.w.disks[out].files.contains_key(&dropped));
     assert!(!files(&f.w, f.others[1]).is_empty(), "a member keeps its files");
