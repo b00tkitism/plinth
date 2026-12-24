@@ -46,6 +46,13 @@ the reason it can be fast.
   units leave RAM under a budget and are read back from the snapshot files.
 - Admission control that refuses work early when a node is overloaded instead
   of letting queues grow.
+- Failures it handles alone: an engine that answers nothing for 10 minutes is
+  replaced in its groups, a full disk stops writes before it breaks the log, a
+  damaged file is recognized by its checksum and fetched again from another
+  copy, and a server whose clock is wrong does not date what it writes with it.
+- A group that lost two of its three replicas for good goes on from the last
+  one when an operator says so (a rescue): with all that copy had, its log
+  included, and a report of the last entry it knew.
 - A deterministic simulator that runs whole clusters in one process, with fake
   disks that can lose power, crash points at every durable step, network faults
   and shard moves. Any failing run can be replayed from its seed.
@@ -166,8 +173,9 @@ with: builds with it are repeatable, a new training run gives other bytes.
   group takes no new writes once most of its voters are that full. It heals
   by itself when there is space again.
 - A node id belongs to one disk. An engine whose data directory was lost or
-  replaced must start under a node id never used before; then replace the old
-  node in its groups. The others still count a member by what it promised
+  replaced must start under a node id never used before; the planner replaces
+  the old node in its groups after 10 minutes (`replace_after_ms` in the
+  helper's config). The others still count a member by what it promised
   before, so an empty one under its old id could help elect a leader that
   lacks committed writes. The helper writes a random `disk-id` into the data
   directory at its first start, keeps it in etcd under `disks/<node>`, and
@@ -333,7 +341,7 @@ may not be more than 2% slower in throughput or p99.
 
 ## Project status and roadmap
 
-The core is at version 1.6. Each release candidate
+The core is at version 1.7. Each release candidate
 passes the full test suite (about 1,300 tests in this repository), 1,600 simulator seeds with
 faults, a crash-point sweep over all durable steps with process crash and power
 loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
