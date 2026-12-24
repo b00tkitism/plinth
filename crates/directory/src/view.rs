@@ -31,6 +31,8 @@ pub struct ClusterView {
     pub readers: BTreeMap<NodeId, String>,
     /// Engines whose disk is filling up: `SPACE_LOW` or `SPACE_STOP`.
     pub space: BTreeMap<NodeId, String>,
+    /// Engines an operator empties (the value is empty).
+    pub drains: BTreeMap<NodeId, String>,
 }
 
 impl ClusterView {
@@ -49,9 +51,18 @@ impl ClusterView {
         self.groups.get(&g).map(|m| m.voters.as_slice()).unwrap_or(&[])
     }
 
-    /// Read replicas of a group: its learners in its own DC (empty if
-    /// none or unknown).
+    /// Read replicas of a group: its learners on read-only engines of its
+    /// own DC (empty if none or unknown).
     pub fn replicas(&self, g: GroupId) -> impl Iterator<Item = NodeId> + '_ {
+        self.learners_here(g).filter(|n| self.read_only(*n))
+    }
+
+    /// Copies of a group on their way to other engines for voters of its DC.
+    pub fn incoming(&self, g: GroupId) -> impl Iterator<Item = NodeId> + '_ {
+        self.learners_here(g).filter(|n| !self.read_only(*n))
+    }
+
+    fn learners_here(&self, g: GroupId) -> impl Iterator<Item = NodeId> + '_ {
         self.groups.get(&g).into_iter().flat_map(move |m| m.learners.iter().copied().filter(move |n| n.dc() == g.dc()))
     }
 
@@ -60,9 +71,20 @@ impl ClusterView {
         self.readers.contains_key(&n)
     }
 
-    /// True if the disk of `n` is filling up: nothing new is placed on it.
+    /// True if the disk of `n` is filling up.
     pub fn filling(&self, n: NodeId) -> bool {
         self.space.contains_key(&n)
+    }
+
+    /// True if an operator empties `n`.
+    pub fn drained(&self, n: NodeId) -> bool {
+        self.drains.contains_key(&n)
+    }
+
+    /// True if nothing new is placed on `n`: its disk is filling up, or it is
+    /// emptied.
+    pub fn closed(&self, n: NodeId) -> bool {
+        self.filling(n) || self.drained(n)
     }
 
     /// True if the disk of `n` is as good as full.
@@ -99,6 +121,7 @@ impl ClusterView {
             (keys.helpers_prefix(), &mut self.helpers),
             (keys.readers_prefix(), &mut self.readers),
             (keys.space_prefix(), &mut self.space),
+            (keys.drains_prefix(), &mut self.drains),
         ] {
             if let Some(n) = keys::parse_node_key(prefix, key) {
                 return set(table, n, value.map(str::to_string));
@@ -234,13 +257,29 @@ mod tests {
         let g = GroupId(dc(1, 5));
         let value = format!("voters={},{},{};learners={},{}", dc(1, 1), dc(1, 2), dc(1, 3), dc(1, 4), dc(2, 9));
         assert!(v.apply(&K, &format!("/plinth/groups/{}", g.0), Some(&value)));
-        assert_eq!(v.replicas(g).collect::<Vec<_>>(), vec![NodeId(dc(1, 4))], "the other DC's learner is a standby");
-        assert_eq!(v.replicas(GroupId(dc(1, 6))).count(), 0);
+        let (replicas, incoming) = (|v: &ClusterView| v.replicas(g).collect::<Vec<_>>(), |v: &ClusterView| v.incoming(g).collect::<Vec<_>>());
+        assert_eq!((replicas(&v), incoming(&v)), (vec![], vec![NodeId(dc(1, 4))]), "the other DC's learner is a standby");
+        assert_eq!(v.replicas(GroupId(dc(1, 6))).count() + v.incoming(GroupId(dc(1, 6))).count(), 0);
         assert!(v.apply(&K, &format!("/plinth/readers/{}", dc(1, 4)), Some("")));
         assert!(v.read_only(NodeId(dc(1, 4))));
         assert!(!v.read_only(NodeId(dc(1, 1))));
+        assert_eq!((replicas(&v), incoming(&v)), (vec![NodeId(dc(1, 4))], vec![]));
         assert!(v.apply(&K, &format!("/plinth/readers/{}", dc(1, 4)), None));
         assert!(!v.read_only(NodeId(dc(1, 4))));
+    }
+
+    #[test]
+    fn an_emptied_engine_gets_nothing_until_its_key_is_gone() {
+        let node = NodeId(GroupId::in_dc(plinth_core::DcId(1), 4).expect("id").0);
+        let key = format!("{}{}", K.drains_prefix(), node.0);
+        let mut v = ClusterView::default();
+        assert!(!v.drained(node) && !v.closed(node));
+        assert!(v.apply(&K, &key, Some("")));
+        assert!(v.drained(node) && v.closed(node) && !v.filling(node));
+        assert!(v.apply(&K, &key, None));
+        assert!(!v.closed(node));
+        assert!(v.apply(&K, &format!("/plinth/space/{}", node.0), Some("low")));
+        assert!(v.closed(node) && !v.drained(node));
     }
 
     #[test]

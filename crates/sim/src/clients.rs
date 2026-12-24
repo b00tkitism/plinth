@@ -32,6 +32,13 @@ const FINAL_WAIT_MAX: u64 = 120_000 * MS;
 /// longest waits between two sends of one (`plinth_node`'s `RETRY_MAX_MS`),
 /// and room.
 const UPLOADS_WAIT_MAX: u64 = 300_000 * MS;
+/// Longest wait of the final reads for deliveries between groups (one to a
+/// group that was without a leader comes with the next retry). What is still
+/// missing then is missing in the final reads.
+const DELIVERIES_WAIT_MAX: u64 = 120_000 * MS;
+/// Longest wait for the copies to be where they belong: one step a round,
+/// and a member that is out finds that out late.
+const COPIES_WAIT_MAX: u64 = 300_000 * MS;
 
 /// A frame on a client connection of engine `E`. Clients never subscribe,
 /// so pushes carry nothing.
@@ -370,6 +377,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.history.stuck.push(what);
             }
         }
+        if let Some(why) = self.copies_unsettled() {
+            if self.now.saturating_sub(due) < COPIES_WAIT_MAX {
+                self.schedule_in(1_000 * MS, Event::FinalReads);
+                return;
+            }
+            let what = Violation(format!("copies not settled {} s after the faults ended: {why}", COPIES_WAIT_MAX / 1_000 / MS));
+            if self.history.stuck.is_empty() {
+                self.note(what.0.clone());
+                self.history.stuck.push(what);
+            }
+        }
         if self.cfg.probe_ops > 0 && !self.probed {
             return self.drive_probes();
         }
@@ -386,6 +404,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.note(what.0.clone());
                 self.history.unstored.push((group, what));
             }
+        }
+        let since = *self.deliveries_due.get_or_insert(self.now);
+        let delivering = self.nodes.iter().filter_map(|n| n.machine.as_ref()).any(|m| m.debug_deliveries() > 0);
+        if delivering && self.now.saturating_sub(since) < DELIVERIES_WAIT_MAX {
+            self.schedule_in(1_000 * MS, Event::FinalReads);
+            return;
         }
         self.check_last_times(due);
         self.note("final reads start".to_string());

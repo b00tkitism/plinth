@@ -373,7 +373,7 @@ voter is its own quorum:
 - There are no learners: a learner could hold entries the voter lost to a
   power loss, and raft cannot take back entries a member has committed.
 - The planner gives each new group one voter, the engine with the fewest
-  voter slots.
+  voter slots, and moves no copies.
 - While its engine is down, the group serves nothing, until it is
   restored on another engine (below).
 
@@ -1161,6 +1161,62 @@ While this goes on, a create, join or restore of the group is refused with
 and an old member that was away since before the group moved on may still count
 it as a voter: the note makes it refuse candidates with a log older than what
 it held itself, and it does not campaign before it holds that much again.
+
+Files of the group can still come after that: the helper may have been
+downloading one for the follower it was. So once a minute an engine looks
+through `snap/` and `warm/` for groups it has no log of, and removes their
+files the same way (not those of a group with a `.dropped` marker: an operator
+keeps those).
+
+### Copies
+
+The planner (`crates/helper/src/planner.rs`) also decides which engine holds
+which copy of the groups with three voters. The rules are a pure function,
+`plinth_core::copies::plan`, and the simulator (`--copies`) runs the same one
+against real engines. There is one way to move a copy, a step a round:
+
+1. `Add`: an empty member starts on the new engine and joins as a learner;
+2. `Swap`: once it has the log, it becomes a voter and the leaving voter goes,
+   in one change (`Lead` hands leadership over first if that one leads).
+
+So a group never has fewer good copies than before, and no write waits for the
+new one. Copies move for three reasons, in this order:
+
+- **An engine is gone**: it answered nothing for `replace_after_ms` (10 min),
+  counted by one planner without a break. If more than one server and more than
+  a tenth of them are gone at once, none is replaced and an alarm is raised:
+  that is a broken network rather than broken servers. An engine that answers
+  but has no member of the group (its disk is new) gets the copy again.
+- **An operator empties an engine** (the key `drains/<node>`): it gives all its
+  copies away and gets none.
+- **To even out** (`even_copies`), while nothing else moves: one copy at a time
+  goes from the fullest engine to one with at least two fewer, such as a new
+  server.
+
+At most 8 copies are on their way at once, one per receiving engine. A copy
+goes to the engine with the fewest voters on a server without another copy of
+the group, and with room on its disk; among equals to one that shares groups
+with the others already.
+
+Nothing is remembered between rounds. A learner on an engine that is not
+read-only *is* a copy on its way, whoever added it. What a group's members are,
+its leader says (`GroupStatus::members`, absent while they change), and the
+group's key in etcd follows: a planner that ended between a change and its
+record leaves nothing the next one cannot go on with. A learner that nobody
+leaves for any more is removed (`Cancel`), and an engine finds out by itself
+that it is no member (above).
+
+One damaged log and one engine gone for good at the same time leave a single
+good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the
+engine that is gone before the damaged member votes in full, and only for a log
+at least as long as any it heard of.
+
+**The planner lock** (the key `planner`) holds `<node> <number>`, the number
+going up at each renewal, with no server's clock in it: one that ran ahead
+would hold it long after its end. Another planner takes it over once the
+holder's helper is not registered any more, or once it saw the same value for
+`lock_ttl_ms`. A planner measures time with its monotonic clock only, and
+counts every silence anew when it takes over.
 
 ## The helper
 

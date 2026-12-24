@@ -183,6 +183,10 @@ pub struct Args {
     /// Engine loops turn busy or quiet, which changes how long batches wait.
     #[arg(long)]
     pub load_flips: bool,
+    /// The planner replaces dead engines and evens copies out, in place of
+    /// member changes (with --nodes above 3).
+    #[arg(long)]
+    pub copies: bool,
 }
 
 /// `--followers` values.
@@ -303,6 +307,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             quick_restart_ms: args.quick_restart_ms,
             fresh_voters: args.fresh_voters,
             load_flips: args.load_flips,
+            copies: args.copies,
         },
         ..base
     }

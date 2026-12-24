@@ -12,6 +12,7 @@ pub mod cmd;
 pub mod cold;
 pub mod config;
 pub mod control;
+pub mod copies;
 pub mod engine;
 pub mod fast;
 pub mod feed;

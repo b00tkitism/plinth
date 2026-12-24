@@ -279,8 +279,9 @@ pub struct PlannerConfig {
     /// A vshard applying at least this many commands per status interval
     /// (1 s) for `hot_rounds` rounds gets a group of its own; 0 = never.
     pub dedicate_load: u32,
-    /// The planner lock expires this long after its last renewal (before
-    /// each action of a round); it must outlast one move.
+    /// Another planner takes the lock over once it was not renewed for this
+    /// long (it is before each action of a round), so it must outlast one
+    /// move; at once if the holder's helper is not registered any more.
     pub lock_ttl_ms: u64,
     /// Longest wait for one admin step of the planner.
     pub step_timeout_ms: u64,
@@ -294,6 +295,12 @@ pub struct PlannerConfig {
     /// With `voters = 1`: restore a group on another engine once its voter's
     /// helper has been missing from etcd this long. 0 = never.
     pub restore_after_ms: u64,
+    /// With `voters = 3`: make the copies of an engine again on others once
+    /// it did not answer for this long. 0 = never.
+    pub replace_after_ms: u64,
+    /// With `voters = 3`: move copies, one at a time, from full engines to
+    /// those with at least two fewer (a server that is new or came back).
+    pub even_copies: bool,
 }
 
 impl Default for PlannerConfig {
@@ -313,6 +320,8 @@ impl Default for PlannerConfig {
             max_group_state_mib: 512,
             voters: Voters::THREE,
             restore_after_ms: 30_000,
+            replace_after_ms: 600_000,
+            even_copies: true,
         }
     }
 }

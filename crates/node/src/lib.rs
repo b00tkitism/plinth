@@ -571,6 +571,12 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get(&group).and_then(|g| g.debug_term(index))
     }
 
+    /// For simulation checkers: the unfinished delivery streams of the
+    /// groups this node leads.
+    pub fn debug_deliveries(&self) -> usize {
+        self.groups.values().map(|g| g.debug_deliveries()).sum()
+    }
+
     /// For simulation traces: what every group this node leads has in its
     /// delivery streams that is not idle (see `Leader::debug_streams`).
     pub fn debug_streams(&self) -> Vec<String> {
@@ -884,6 +890,11 @@ impl<E: NodeEngine> Node<E> {
                     Ok(Some(group)) => info!(self.log, "every file of a group this engine left is gone"; "group" => group.0),
                     Err(why) => warn!(self.log, "removing the files of a group this engine left failed; trying again"; "why" => why),
                 }
+            } else if self.leaves.looks(token.seq) {
+                if let Input::Listed { result, .. } = input {
+                    let groups = &self.groups;
+                    self.leaves.looked(result, |g| groups.contains_key(&g), sink);
+                }
             } else if let Some(file) = orphan {
                 sink.out.push(Output::CloseFile { file });
             }
@@ -1123,7 +1134,9 @@ impl<E: NodeEngine> Node<E> {
                 warn!(self.log, "memory pressure"; "used" => used, "budget" => budget, "cache" => E::cache_bytes(&self.cache));
             }
             // Load counts reset when taken: take them only to send them.
-            if self.conns.control().is_some() {
+            // Not before every group on the disk is known: one that is
+            // missing in a status is not here.
+            if self.conns.control().is_some() && self.list_seq.is_none() {
                 let (now, wall_ms) = (sink.now, sink.wall_ms);
                 let status = self.groups.values_mut().map(|g| g.take_status(now, wall_ms)).collect();
                 self.send_helper(FromEngine::Status(status), sink);
@@ -1153,6 +1166,7 @@ impl<E: NodeEngine> Node<E> {
         }
         if second {
             self.leaves.start(sink);
+            self.leaves.look(sink);
         }
         for question in self.leaves.questions(sink.now) {
             self.send_helper(question, sink);
@@ -1949,7 +1963,7 @@ impl<E: NodeEngine> Node<E> {
                 self.drop_group(*group, admin.clone(), sink)
             }
             other => {
-                let id = admin_group(other);
+                let id = other.group();
                 self.dirty.insert(id);
                 let (mut env, groups) = self.env();
                 match groups.get_mut(&id) {
@@ -2569,30 +2583,6 @@ fn dropped_marker(group: GroupId) -> String {
 
 /// The suffix of a dropped group's marker in `log/`.
 const DROPPED: &str = ".dropped";
-
-/// The group an admin step is about.
-fn admin_group(admin: &Admin) -> GroupId {
-    match admin {
-        Admin::CreateGroup { group, .. }
-        | Admin::JoinGroup { group }
-        | Admin::RestoreGroup { group, .. }
-        | Admin::DropGroup { group, .. }
-        | Admin::ChangeMembers { group, .. }
-        | Admin::TransferLeader { group, .. }
-        | Admin::Freeze { group, .. }
-        | Admin::Export { group, .. }
-        | Admin::Import { group, .. }
-        | Admin::Activate { group, .. }
-        | Admin::Release { group, .. }
-        | Admin::Unfreeze { group, .. }
-        | Admin::DropImport { group, .. }
-        | Admin::ExportLive { group, .. }
-        | Admin::ImportDelta { group, .. }
-        | Admin::IndexMerge { group, .. }
-        | Admin::SetFollowers { group, .. }
-        | Admin::SetReplicas { group, .. } => *group,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -3484,9 +3474,9 @@ mod tests {
 
     #[test]
     fn admin_group_is_found() {
-        assert_eq!(admin_group(&Admin::DropImport { group: GroupId(3), unit: MoveUnit::VShard(VShardId(1)), epoch: 1 }), GroupId(3));
+        assert_eq!(Admin::DropImport { group: GroupId(3), unit: MoveUnit::VShard(VShardId(1)), epoch: 1 }.group(), GroupId(3));
         let merge = Admin::IndexMerge { group: GroupId(4), merged: plinth_core::cmd::ObjectRef { key: "runs/4/x.blk".into(), len: 1, crc: 2 }, keys: vec![] };
-        assert_eq!(admin_group(&merge), GroupId(4));
+        assert_eq!(merge.group(), GroupId(4));
     }
 
     #[test]

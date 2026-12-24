@@ -32,13 +32,18 @@ fn dead_doors() -> Vec<(NodeId, String)> {
 }
 
 /// Answer the lookups of DC 1 that came to `helper` with `doors`; for each,
-/// whether it asked past the helper's cache.
+/// whether it asked past the helper's cache. S3 has all an engine that leaves
+/// asks for.
 fn answer_lookups(w: &mut World, helper: u64, doors: &[(NodeId, String)]) -> Vec<bool> {
     let mut asked = Vec::new();
     for frame in w.take_frames(helper) {
-        if let Ok(FromEngine::Discover { dc: DcId(1), fresh }) = from_bytes::<FromEngine>(&frame) {
-            asked.push(fresh);
-            w.control(helper, &ToEngine::Dc { dc: DcId(1), doors: doors.to_vec() });
+        match from_bytes::<FromEngine>(&frame) {
+            Ok(FromEngine::Discover { dc: DcId(1), fresh }) => {
+                asked.push(fresh);
+                w.control(helper, &ToEngine::Dc { dc: DcId(1), doors: doors.to_vec() });
+            }
+            Ok(FromEngine::Leaving { request, .. }) => w.control(helper, &ToEngine::Stored { request }),
+            _ => {}
         }
     }
     asked
@@ -79,6 +84,38 @@ fn a_standby_finds_its_groups_leader_without_other_traffic() {
         });
         assert!(followed, "the standby gets nothing from leader {n}: {}", w.describe());
     }
+}
+
+/// Nobody tells it, and it knows no address in the group's DC but front doors:
+/// two dead ones and a follower.
+#[test]
+fn a_removed_standby_asks_through_a_front_door_and_leaves() {
+    let mut w = World::with_config(4, placed);
+    w.group = DC_GROUP;
+    let (mut w, helpers) = created_cluster_on(w);
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().expect("leader");
+    let door = (l + 1) % 3;
+    let doors = [dead_doors(), vec![(nid(door as u64 + 1), w.addrs[door].clone())]].concat();
+    let (voters, learners) = (vec![nid(1), nid(2), nid(3)], vec![standby()]);
+    let helper = w.connect_test(STANDBY, Listener::Control);
+    w.control(helper, &ToEngine::Admin(Admin::CreateGroup { group: DC_GROUP, voters: voters.clone(), learners: learners.clone() }));
+    w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: DC_GROUP, voters: voters.clone(), learners }));
+    let follows = |w: &mut World| {
+        answer_lookups(w, helper, &doors);
+        committed(w, STANDBY).is_some_and(|c| c > 0) && committed(w, STANDBY) == committed(w, l)
+    };
+    assert!(w.run_until(20_000, follows), "{}", w.describe());
+    assert!(!w.run_until(30_000, |w| {
+        answer_lookups(w, helper, &doors);
+        committed(w, STANDBY).is_none()
+    }), "a member stays");
+    w.control(helpers[l], &ToEngine::Admin(Admin::ChangeMembers { group: DC_GROUP, voters, learners: vec![] }));
+    let log = format!("log/{}/", DC_GROUP.0);
+    assert!(w.run_until(60_000, |w| {
+        answer_lookups(w, helper, &doors);
+        committed(w, STANDBY).is_none() && !w.disks[STANDBY].files.keys().any(|f| f.starts_with(&log))
+    }), "it still holds the group: {}", w.describe());
 }
 
 /// The lookups of DC 1 a lone engine `i` of the world makes in 10 s, as a

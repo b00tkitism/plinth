@@ -8,9 +8,31 @@ use plinth_core::control::{Admin, GroupStatus};
 use plinth_core::{GroupId, LogIndex, NodeId};
 use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
+
+/// Longest wait for the statuses of a DC's engines, all asked at once.
+pub const STATUS_WAIT: Duration = Duration::from_secs(2);
+
+/// Every call's answer, all running at once for `limit` at most (`None`: not
+/// in time).
+pub async fn each_within<F: Future>(limit: Duration, calls: impl Iterator<Item = F>) -> Vec<Option<F::Output>> {
+    let mut calls: Vec<_> = calls.map(|c| (Box::pin(tokio::time::timeout(limit, c)), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut all = Poll::Ready(());
+        for (call, answer) in calls.iter_mut().filter(|(_, answer)| answer.is_none()) {
+            match call.as_mut().poll(cx) {
+                Poll::Ready(r) => *answer = Some(r.ok()),
+                Poll::Pending => all = Poll::Pending,
+            }
+        }
+        all
+    })
+    .await;
+    calls.into_iter().map(|(_, answer)| answer.flatten()).collect()
+}
 
 /// One DC's engines, as an admin tool sees them.
 pub trait Cluster: Send + Sync {
@@ -95,6 +117,7 @@ impl Cluster for HelperCluster {
     async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {
         match proto::call(&self.addr(node)?, &AdminRequest::Status, self.timeout).await? {
             AdminReply::Status(s) => Ok(s),
+            AdminReply::Done(Err(e)) => Err(e),
             other => Err(format!("unexpected reply {other:?}")),
         }
     }
@@ -213,29 +236,6 @@ pub(crate) mod fake {
         pub fn steps(&self) -> Vec<Admin> {
             lock(&self.log).clone()
         }
-
-        fn group_of(a: &Admin) -> GroupId {
-            match a {
-                Admin::CreateGroup { group, .. }
-                | Admin::JoinGroup { group }
-                | Admin::ChangeMembers { group, .. }
-                | Admin::TransferLeader { group, .. }
-                | Admin::Freeze { group, .. }
-                | Admin::Export { group, .. }
-                | Admin::Import { group, .. }
-                | Admin::Activate { group, .. }
-                | Admin::Release { group, .. }
-                | Admin::Unfreeze { group, .. }
-                | Admin::DropImport { group, .. }
-                | Admin::ExportLive { group, .. }
-                | Admin::ImportDelta { group, .. }
-                | Admin::IndexMerge { group, .. }
-                | Admin::RestoreGroup { group, .. }
-                | Admin::DropGroup { group, .. }
-                | Admin::SetFollowers { group, .. }
-                | Admin::SetReplicas { group, .. } => *group,
-            }
-        }
     }
 
     impl Cluster for FakeCluster {
@@ -244,7 +244,7 @@ pub(crate) mod fake {
                 return Err("refused".into());
             }
             let per_node = matches!(admin, Admin::CreateGroup { .. } | Admin::JoinGroup { .. } | Admin::RestoreGroup { .. } | Admin::DropGroup { .. });
-            let g = Self::group_of(&admin);
+            let g = admin.group();
             if !per_node && lock(&self.leader).get(&g) != Some(&node) {
                 return Err("not leader".into());
             }
@@ -289,6 +289,22 @@ mod tests {
     use super::*;
     use crate::store::lock;
     use plinth_core::{MoveUnit, VShardId};
+
+    /// Engines that are gone cost one wait, not one after another.
+    #[tokio::test]
+    async fn every_engine_is_asked_at_once() {
+        let limit = Duration::from_millis(200);
+        let ask = |n: u64| async move {
+            if n % 2 == 0 {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(limit / 4).await;
+            n
+        };
+        let began = std::time::Instant::now();
+        assert_eq!(each_within(limit, (1..=8).map(ask)).await, [Some(1), None, Some(3), None, Some(5), None, Some(7), None]);
+        assert!(began.elapsed() < 2 * limit, "{:?}", began.elapsed());
+    }
 
     fn cluster() -> FakeCluster {
         let mut c = FakeCluster::default();

@@ -39,7 +39,7 @@ use crate::coord::Coord;
 use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_index_prefix, side_key, tmp_path, Kind};
 use crate::jobs::{list_all, merge_chain, put_and_verify, Put, PutRule};
 use crate::mover::Mover;
-use crate::planner::{next_group_id, pairs_of, place_voters, servers_of, slots_of};
+use crate::planner::{next_group_id, placement, servers_of};
 use crate::store::ObjectStore;
 use plinth_core::control::Admin;
 use plinth_core::{GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
@@ -230,9 +230,9 @@ fn place(view: &ClusterView) -> Result<NodeId, String> {
     let live = crate::planner::live_engines(view).0;
     let of = |fits: &dyn Fn(NodeId) -> bool| {
         let some = live.iter().filter(|(n, _)| fits(**n)).map(|(n, a)| (*n, a.clone())).collect();
-        place_voters(&servers_of(&some), &slots_of(view), &pairs_of(view), 1).and_then(|v| v.first().copied())
+        placement(view, &servers_of(&some)).place_group(1).and_then(|v| v.first().copied())
     };
-    of(&|n| !view.filling(n)).or_else(|| of(&|n| !view.disk_full(n))).ok_or_else(|| "no engine with a helper and room on its disk to restore on".into())
+    of(&|n| !view.closed(n)).or_else(|| of(&|n| !view.disk_full(n))).ok_or_else(|| "no engine with a helper and room on its disk to restore on".into())
 }
 
 /// Whether `view` shows group `from` fenced for the restore `rec`.

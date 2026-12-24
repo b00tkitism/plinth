@@ -1,0 +1,456 @@
+//! Which engine holds which copy of a DC's groups of three voters: the
+//! copies of an engine that is gone are made again on others, an engine an
+//! operator empties gives its copies away, and copies go from full engines
+//! to empty ones until they are about even (docs/DESIGN.md, "Copies").
+//!
+//! One way for all three, a step at a time: a new member joins as a learner
+//! (`Add`), and once it has the log it takes the place of the voter that
+//! leaves, in one change (`Swap`). So a group never has fewer good copies
+//! than before, and a write never waits for the new one. Nothing is
+//! remembered between two rounds: a learner on an engine for voters *is* the
+//! copy on its way, whoever added it. A planner that ends in between leaves
+//! nothing another one cannot go on with. A member the group no longer lists
+//! finds that out by itself and removes its files.
+//!
+//! [`plan`] is a pure function of what a planner sees; the helper's planner
+//! and the simulator's carry its steps out.
+
+use crate::control::{GroupStatus, Members, Role};
+use crate::{GroupId, NodeId};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Whether an engine is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Presence {
+    /// It answers.
+    #[default]
+    Up,
+    /// It does not, but not for long: it may be starting again.
+    Down,
+    /// Silent for so long that its copies are made again elsewhere.
+    Gone,
+}
+
+/// An engine that may hold voters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineView {
+    /// Its server: two copies of a group are never put on one.
+    pub server: String,
+    /// Whether it is there.
+    pub presence: Presence,
+    /// An operator empties it.
+    pub drained: bool,
+    /// Its disk is filling up: it gets no copy.
+    pub filling: bool,
+}
+
+/// The copies of one group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupView {
+    /// Its voters, as its leader says (etcd's record may be a change behind,
+    /// if a planner ended before it wrote that).
+    pub voters: Vec<NodeId>,
+    /// Its learners on engines for voters: copies on their way in.
+    pub incoming: Vec<NodeId>,
+    /// The member that leads.
+    pub leader: Option<NodeId>,
+    /// The members that run and have the log, but for its newest entries.
+    pub caught_up: BTreeSet<NodeId>,
+    /// Engines that answered and hold no member of the group.
+    pub absent: BTreeSet<NodeId>,
+    /// A move of a vshard runs: only a copy that is lost is made again (a
+    /// move may stay unfinished for long).
+    pub busy: bool,
+}
+
+/// What a planner sees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    /// Every engine that may hold voters, those that hold some and are gone
+    /// included.
+    pub engines: BTreeMap<NodeId, EngineView>,
+    /// Every group of the DC with three voters (two or four in a change).
+    pub groups: BTreeMap<GroupId, GroupView>,
+}
+
+/// One step for one group. Each may be done twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyStep {
+    /// Start an empty member on `node` and add it as a learner, unless it is
+    /// a voter already.
+    Add {
+        /// Group.
+        group: GroupId,
+        /// The engine that gets the copy.
+        node: NodeId,
+    },
+    /// Make the learner on `node` a voter and remove the voter on `out`, in
+    /// one change.
+    Swap {
+        /// Group.
+        group: GroupId,
+        /// The voter that leaves.
+        out: NodeId,
+        /// The learner that takes its place.
+        node: NodeId,
+    },
+    /// Remove the learner on `node`: nobody leaves for it any more, or its
+    /// engine is gone.
+    Cancel {
+        /// Group.
+        group: GroupId,
+        /// The learner's engine.
+        node: NodeId,
+    },
+    /// Hand leadership to `to`: the leader is the voter that leaves.
+    Lead {
+        /// Group.
+        group: GroupId,
+        /// The new leader.
+        to: NodeId,
+    },
+}
+
+impl CopyStep {
+    /// The group the step is for.
+    pub fn group(&self) -> GroupId {
+        match *self {
+            Self::Add { group, .. } | Self::Swap { group, .. } | Self::Cancel { group, .. } | Self::Lead { group, .. } => group,
+        }
+    }
+}
+
+/// What to do now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyPlan {
+    /// At most one step per group.
+    pub steps: Vec<CopyStep>,
+    /// Groups with a voter that is to leave and no engine for a new copy.
+    pub no_place: Vec<GroupId>,
+    /// So many servers are gone at once that their copies are not made
+    /// again (`GONE_SHARE`): rather a broken network than broken servers.
+    pub too_many_gone: Option<usize>,
+}
+
+/// Copies on their way at once for engines that are gone or emptied.
+pub const COPIES_AT_ONCE: usize = 8;
+/// Copies are made again while at most one server in so many is gone (and
+/// always for one server).
+const GONE_SHARE: usize = 10;
+/// Engines one engine should share groups with (as voters) at most;
+/// placement goes past it only to keep slots even. Every loop turn sends
+/// once per engine it has traffic for, so the fewer partners, the fewer
+/// sends per write; a dead engine's groups still get new leaders on
+/// several survivors.
+pub const PARTNERS_MAX: usize = 4;
+/// Slots past the emptiest engine's that the partner bound may cost.
+const SLOTS_APART: usize = 1;
+
+/// Groups each pair of engines shares as voters (pair `(a, b)` with
+/// `a < b`).
+pub type Pairs = BTreeMap<(NodeId, NodeId), usize>;
+
+/// Count the pairs of `voters`.
+pub fn add_pairs(pairs: &mut Pairs, voters: &[NodeId]) {
+    for (i, a) in voters.iter().enumerate() {
+        for b in &voters[i + 1..] {
+            *pairs.entry((*a.min(b), *a.max(b))).or_insert(0) += 1;
+        }
+    }
+}
+
+/// How full the engines are, and who shares groups with whom.
+pub struct Placement<'a> {
+    /// The engines a copy may go to, with their servers.
+    pub servers: BTreeMap<NodeId, &'a str>,
+    /// Copies per engine.
+    pub slots: BTreeMap<NodeId, usize>,
+    /// Copies per server.
+    per_server: BTreeMap<&'a str, usize>,
+    pairs: Pairs,
+    partners: BTreeMap<NodeId, BTreeSet<NodeId>>,
+}
+
+impl<'a> Placement<'a> {
+    /// For the engines `servers`, with the copies `slots` and `pairs` count.
+    pub fn new(servers: BTreeMap<NodeId, &'a str>, slots: BTreeMap<NodeId, usize>, pairs: Pairs) -> Self {
+        let mut per_server = BTreeMap::new();
+        for (e, s) in &servers {
+            *per_server.entry(*s).or_insert(0) += slots.get(e).copied().unwrap_or(0);
+        }
+        let mut partners: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        for (a, b) in pairs.keys() {
+            partners.entry(*a).or_default().insert(*b);
+            partners.entry(*b).or_default().insert(*a);
+        }
+        Self { servers, slots, per_server, pairs, partners }
+    }
+
+    fn slot(&self, e: NodeId) -> usize {
+        self.slots.get(&e).copied().unwrap_or(0)
+    }
+
+    fn shared(&self, e: NodeId, with: &[NodeId]) -> usize {
+        with.iter().map(|c| self.pairs.get(&(e.min(*c), e.max(*c))).copied().unwrap_or(0)).sum()
+    }
+
+    /// Whether every engine of `with` and `e` stay within `PARTNERS_MAX`.
+    fn fits(&self, e: NodeId, with: &[NodeId]) -> bool {
+        let count = |n: NodeId| self.partners.get(&n).map_or(0, BTreeSet::len);
+        with.iter().all(|c| self.partners.get(&e).is_some_and(|p| p.contains(c)) || (count(e) < PARTNERS_MAX && count(*c) < PARTNERS_MAX))
+    }
+
+    /// The engine for a copy of a group whose other copies are on `with`,
+    /// among those `open` allows: one with the fewest copies. Among engines
+    /// within `SLOTS_APART` of it, those that keep every engine within
+    /// `PARTNERS_MAX` partners come first, then the one with fewer copies,
+    /// then the one sharing the fewest groups with `with`, so groups spread
+    /// over the allowed pairs, then the one on the emptiest server. Slot
+    /// balance beats the partner bound: a full DC grows by a server whose
+    /// engines have no partners yet, and its groups must not all land on the
+    /// same few old engines.
+    pub fn best(&self, with: &[NodeId], open: impl Fn(NodeId, &str) -> bool) -> Option<NodeId> {
+        let least = self.servers.iter().filter(|(e, s)| open(**e, s)).map(|(e, _)| self.slot(*e)).min()?;
+        self.servers
+            .iter()
+            .filter(|(e, s)| open(**e, s) && self.slot(**e) <= least + SLOTS_APART)
+            .min_by_key(|(e, s)| (!self.fits(**e, with), self.slot(**e), self.shared(**e, with), self.per_server.get(*s).copied().unwrap_or(0), **e))
+            .map(|(e, _)| *e)
+    }
+
+    /// A copy went to `e`, beside those on `with`.
+    pub fn put(&mut self, e: NodeId, with: &[NodeId]) {
+        *self.slots.entry(e).or_insert(0) += 1;
+        if let Some(s) = self.servers.get(&e) {
+            *self.per_server.entry(*s).or_insert(0) += 1;
+        }
+        for c in with {
+            *self.pairs.entry((e.min(*c), e.max(*c))).or_insert(0) += 1;
+            self.partners.entry(e).or_default().insert(*c);
+            self.partners.entry(*c).or_default().insert(e);
+        }
+    }
+
+    /// `n` engines for the voters of a new group, each on a different server
+    /// while servers last. `None` with fewer than `n` engines.
+    pub fn place_group(&mut self, n: usize) -> Option<Vec<NodeId>> {
+        if self.servers.len() < n {
+            return None;
+        }
+        let mut chosen: Vec<NodeId> = Vec::with_capacity(n);
+        // On a new server while servers last, then any engine left.
+        for new_server_only in [true, false] {
+            while chosen.len() < n {
+                let used: BTreeSet<&str> = chosen.iter().filter_map(|c| self.servers.get(c).copied()).collect();
+                let open = |e: NodeId, s: &str| !chosen.contains(&e) && (!new_server_only || !used.contains(s));
+                let Some(e) = self.best(&chosen, open) else { break };
+                self.put(e, &chosen);
+                chosen.push(e);
+            }
+        }
+        Some(chosen)
+    }
+}
+
+impl Copies {
+    fn is_gone(&self, n: NodeId) -> bool {
+        self.engines.get(&n).is_some_and(|e| e.presence == Presence::Gone)
+    }
+
+    fn is_drained(&self, n: NodeId) -> bool {
+        self.engines.get(&n).is_some_and(|e| e.drained)
+    }
+
+    fn server(&self, n: NodeId) -> Option<&str> {
+        self.engines.get(&n).map(|e| e.server.as_str())
+    }
+
+    /// Whether a copy on `node` shares no server with those on `keep`.
+    fn apart(&self, node: NodeId, keep: &[NodeId]) -> bool {
+        let s = self.server(node);
+        keep.iter().all(|k| *k != node && self.server(*k) != s)
+    }
+
+    /// The servers with an engine that is gone and holds voters, and of all
+    /// that hold voters, how many there are.
+    fn gone_servers(&self) -> (usize, usize) {
+        let holding: BTreeSet<NodeId> = self.groups.values().flat_map(|g| g.voters.iter().copied()).collect();
+        let servers = |which: &dyn Fn(NodeId) -> bool| holding.iter().filter(|n| which(**n)).filter_map(|n| self.server(*n)).collect::<BTreeSet<_>>().len();
+        // One an operator empties is not a surprise.
+        (servers(&|n| self.is_gone(n) && !self.is_drained(n)), servers(&|_| true))
+    }
+}
+
+/// What the engines that answered say, by group.
+pub type Told<'a> = BTreeMap<GroupId, Vec<(NodeId, &'a GroupStatus)>>;
+
+/// The statuses of the engines that answered, by group.
+pub fn told(statuses: &[(NodeId, Vec<GroupStatus>)]) -> Told<'_> {
+    let mut told = Told::new();
+    for (node, s) in statuses.iter().flat_map(|(n, list)| list.iter().map(|s| (*n, s))) {
+        told.entry(s.group).or_default().push((node, s));
+    }
+    told
+}
+
+/// The member that leads, what it says, and the group's members: of two that
+/// say they lead, the one with the higher term. `None` while the members
+/// change.
+pub fn leader<'a>(told: &[(NodeId, &'a GroupStatus)]) -> Option<(NodeId, &'a GroupStatus, &'a Members)> {
+    let (node, s) = told.iter().filter(|(_, s)| s.role == Role::Leader).max_by_key(|(_, s)| s.term)?;
+    Some((*node, s, s.members.as_ref()?))
+}
+
+impl GroupView {
+    /// A group etcd records with the members `recorded`, from what its
+    /// members say (`told`) and which engines answered. `is_copy`: whether a
+    /// learner is a copy on its way, not a read replica or another DC's. A
+    /// member is caught up at most `lag_max` entries behind the leader.
+    pub fn new(recorded: &Members, told: &[(NodeId, &GroupStatus)], answered: &BTreeSet<NodeId>, is_copy: impl Fn(NodeId) -> bool, lag_max: u64) -> Self {
+        // Without a leader, or while its members change, it is left alone.
+        let leads = leader(told);
+        let has = leads.map_or(recorded, |(_, _, members)| members);
+        let incoming: Vec<NodeId> = has.learners.iter().copied().filter(|n| is_copy(*n)).collect();
+        let members = || has.voters.iter().chain(&incoming).copied();
+        let at = |n: NodeId| told.iter().find(|(t, _)| *t == n).map(|(_, s)| *s);
+        let whole = |s: &GroupStatus| !s.loading && !s.tail_guard && leads.is_some_and(|(_, l, _)| s.commit.0.saturating_add(lag_max) >= l.commit.0);
+        Self {
+            voters: has.voters.clone(),
+            leader: leads.map(|(n, _, _)| n),
+            caught_up: members().filter(|n| at(*n).is_some_and(whole)).collect(),
+            absent: members().filter(|n| answered.contains(n) && at(*n).is_none()).collect(),
+            busy: false,
+            incoming,
+        }
+    }
+
+    fn without(&self, out: NodeId) -> Vec<NodeId> {
+        self.voters.iter().copied().filter(|v| *v != out).collect()
+    }
+
+    /// Every voter runs and has the log: one may leave by choice.
+    fn whole(&self) -> bool {
+        self.voters.iter().all(|v| self.caught_up.contains(v))
+    }
+}
+
+/// The steps to take now. `even`: also move copies from full engines to
+/// empty ones, one at a time and only while nothing else is to be moved.
+pub fn plan(c: &Copies, even: bool) -> CopyPlan {
+    let mut out = CopyPlan::default();
+    let (gone, holding) = c.gone_servers();
+    let replace_gone = gone <= (holding / GONE_SHARE).max(1);
+    if !replace_gone {
+        out.too_many_gone = Some(gone);
+    }
+    // Nothing is lost if it leaves: it is not there, or its engine has no
+    // member of the group.
+    let lost = |g: &GroupView, v: NodeId| c.is_gone(v) || g.absent.contains(&v);
+    // The voter that is to leave, one that is lost first.
+    let leaving = |g: &GroupView| -> Option<NodeId> {
+        let find = |f: &dyn Fn(NodeId) -> bool| g.voters.iter().copied().find(|v| f(*v));
+        let first = |v| lost(g, v) && (replace_gone || c.is_drained(v) || !c.is_gone(v));
+        find(&first).or_else(|| find(&|v| c.is_drained(v)))
+    };
+    let mut slots: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut pairs = Pairs::new();
+    for g in c.groups.values() {
+        g.voters.iter().chain(&g.incoming).for_each(|v| *slots.entry(*v).or_insert(0) += 1);
+        add_pairs(&mut pairs, &g.voters);
+    }
+    let free = |e: &EngineView| e.presence == Presence::Up && !e.drained && !e.filling;
+    let servers = c.engines.iter().filter(|(_, e)| free(e)).map(|(n, e)| (*n, e.server.as_str())).collect();
+    let mut place = Placement::new(servers, slots, pairs);
+    // Engines a copy is on its way to: one at a time each.
+    let mut arriving: BTreeSet<NodeId> = c.groups.values().flat_map(|g| g.incoming.iter().copied()).collect();
+    let mut on_the_way = c.groups.values().filter(|g| !g.incoming.is_empty()).count();
+    let ready = || c.groups.iter().filter(|(_, g)| !g.busy || g.voters.iter().any(|v| lost(g, *v))).filter_map(|(id, g)| Some((*id, g, g.leader?)));
+
+    for (group, g, leader) in ready() {
+        let Some(&node) = g.incoming.last() else { continue };
+        let fits = |v: NodeId| c.apart(node, &g.without(v));
+        let nobody_waits = || {
+            // Begun to even out: the fullest engine gives, if that still helps.
+            let slot = |v: NodeId| place.slot(v);
+            g.voters.iter().copied().filter(|v| fits(*v) && slot(*v) >= slot(node)).max_by_key(|v| (slot(*v), *v))
+        };
+        let step = if g.incoming.len() > 1 || c.is_gone(node) || c.is_drained(node) || !c.engines.contains_key(&node) {
+            CopyStep::Cancel { group, node }
+        } else if !g.caught_up.contains(&node) {
+            // Its engine lost it, or never got the first step.
+            if !g.absent.contains(&node) {
+                continue;
+            }
+            CopyStep::Add { group, node }
+        } else {
+            match leaving(g).filter(|v| fits(*v)).or_else(nobody_waits) {
+                None => CopyStep::Cancel { group, node },
+                Some(v) if !lost(g, v) && !g.whole() => continue,
+                Some(v) if v == leader => {
+                    let to = g.without(v).into_iter().filter(|t| g.caught_up.contains(t)).min_by_key(|t| (c.is_drained(*t), place.slot(*t), *t));
+                    let Some(to) = to else { continue };
+                    CopyStep::Lead { group, to }
+                }
+                Some(v) => CopyStep::Swap { group, out: v, node },
+            }
+        };
+        out.steps.push(step);
+    }
+
+    let mut waiting = false;
+    for gone_first in [true, false] {
+        for (group, g, _) in ready().filter(|(_, g, _)| g.incoming.is_empty()) {
+            let Some(v) = leaving(g).filter(|v| c.is_gone(*v) == gone_first) else { continue };
+            waiting = true;
+            if g.absent.contains(&v) && !c.is_drained(v) {
+                // Never started, or not there any more.
+                out.steps.push(CopyStep::Add { group, node: v });
+                continue;
+            }
+            if on_the_way >= COPIES_AT_ONCE || (!lost(g, v) && !g.whole()) {
+                continue;
+            }
+            let keep = g.without(v);
+            let somewhere = |e: NodeId| c.apart(e, &keep) && !g.voters.contains(&e);
+            match place.best(&keep, |e, _| somewhere(e) && !arriving.contains(&e)) {
+                Some(node) => {
+                    place.put(node, &keep);
+                    arriving.insert(node);
+                    on_the_way += 1;
+                    out.steps.push(CopyStep::Add { group, node });
+                }
+                None if !place.servers.keys().any(|e| somewhere(*e)) => out.no_place.push(group),
+                None => {}
+            }
+        }
+    }
+
+    if even && replace_gone && !waiting && on_the_way == 0 {
+        out.steps.extend(even_out(c, &place).filter(|s| !out.steps.iter().any(|o| o.group() == s.group())));
+    }
+    out
+}
+
+/// The copy to move from a full engine to one with at least two fewer.
+fn even_out(c: &Copies, place: &Placement<'_>) -> Option<CopyStep> {
+    let least = place.servers.keys().map(|e| place.slot(*e)).min()?;
+    let mut full: Vec<NodeId> = place.servers.keys().copied().filter(|e| place.slot(*e) >= least + 2).collect();
+    full.sort_by_key(|e| (std::cmp::Reverse(place.slot(*e)), *e));
+    for from in full {
+        let mut groups: Vec<(&GroupId, &GroupView)> = c.groups.iter().filter(|(_, g)| !g.busy && g.leader.is_some() && g.voters.contains(&from) && g.whole()).collect();
+        // One it does not lead: no leadership has to move.
+        groups.sort_by_key(|(id, g)| (g.leader == Some(from), **id));
+        for (group, g) in groups {
+            let keep = g.without(from);
+            let node = place.best(&keep, |e, _| place.slot(e) + 2 <= place.slot(from) && c.apart(e, &keep) && !g.voters.contains(&e));
+            if let Some(node) = node {
+                return Some(CopyStep::Add { group: *group, node });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[path = "copies_tests.rs"]
+mod tests;

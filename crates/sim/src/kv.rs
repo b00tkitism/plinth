@@ -695,6 +695,25 @@ mod tests {
         assert!(seen.iter().all(|n| *n > 0), "{total:?}");
     }
 
+    /// Engines die, for good or for long, or are emptied, and the planner
+    /// (that ends now and then) moves their copies to others: the checkers
+    /// find nothing, and at the end every group has its three voters.
+    #[test]
+    fn copies_of_dead_and_emptied_engines_are_made_again() {
+        let base = SimConfig::default();
+        let mut seen = [0; 4];
+        for seed in 1..=12 {
+            let extra = crate::Extra { copies: true, ..base.extra };
+            let cfg = SimConfig { seed, nodes: 5, extra, ..base.clone() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+            for (n, what) in seen.iter_mut().zip(["dies for good", "is emptied", "moved from nodes", "the planner ends"]) {
+                *n += r.history.notes.iter().filter(|l| l.contains(what)).count();
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0) && seen[2] > 24, "{seen:?}");
+    }
+
     /// The same with one voter per group (which syncs on commit): no
     /// member changes.
     #[test]

@@ -883,6 +883,12 @@ impl<E: NodeEngine> Leader<E> {
         self.state.held_keys()
     }
 
+    /// For simulation checkers: delivery streams with entries the
+    /// destination has not applied.
+    pub fn debug_deliveries(&self) -> usize {
+        self.state.pending_streams().len()
+    }
+
     /// Delivery streams, one line each (for simulation traces): source
     /// streams with entries the destination has not applied, every
     /// destination stream heard from, and reads waiting for files.
@@ -3118,9 +3124,11 @@ impl<E: NodeEngine> Leader<E> {
 
     /// A snapshot is taken at the last applied batch, so one asked to
     /// cover an index past it (a member change, an empty entry) needs a
-    /// batch there: with none in flight, an empty one is proposed.
+    /// batch there: with none in flight, an empty one is proposed. So does
+    /// one where the last snapshot is: this leader started from it, and never
+    /// hears that it is in S3.
     fn fill_past(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let short = self.snapshot_past.is_some_and(|p| self.state.applied().0 < p);
+        let short = self.snapshot_past.is_some_and(|p| self.state.applied().0 < p.max(self.last_snapshot_index.0 + 1));
         if short && self.pending.is_empty() {
             self.close_batch(Close::Other, raw, env, sink);
         }

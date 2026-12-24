@@ -3,10 +3,11 @@
 
 use crate::cluster_tests::{activate, ask, send, World};
 use crate::group::{JOIN_WAIT_MS, LEAVE_ASK_MS};
+use crate::leave::LOOK_MS;
 use crate::testkit::*;
 use plinth_core::config::EngineConfig;
 use crate::member_start_tests::restart_damaged;
-use plinth_core::control::{Admin, AdminError, Role, ToEngine};
+use plinth_core::control::{Admin, AdminError, Members, Role, ToEngine};
 use plinth_core::io::Listener;
 use plinth_core::{DcId, MapEpoch, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvReply};
@@ -153,6 +154,19 @@ fn a_removed_voter_removes_its_files_and_may_join_again() {
     assert!(f.w.nodes[out].group_status(GROUP).is_some());
 }
 
+/// The planner goes by it, not by what etcd says.
+#[test]
+fn a_groups_leader_and_nobody_else_names_its_members() {
+    let mut f = four();
+    let out = f.others[0];
+    let mut voters = f.swap(out);
+    voters.sort_unstable();
+    let named = |w: &World| (0..4).filter_map(|i| w.nodes[i].group_status(GROUP)?.members).collect::<Vec<_>>();
+    assert!(named(&f.w).is_empty(), "they still change");
+    assert!(f.run(1_000, |w| !named(w).is_empty()));
+    assert_eq!(named(&f.w), [Members { voters: ids(&voters), learners: vec![] }]);
+}
+
 #[test]
 fn a_removed_voter_that_was_down_leaves_when_it_is_back() {
     let mut f = four();
@@ -207,7 +221,7 @@ fn a_removed_voter_stays_while_the_group_may_need_its_vote() {
     f.verify = false;
     let out = f.others[0];
     f.swap(out);
-    assert!(!f.run(5 * LEAVE_ASK_MS, |w| gone(w, out)));
+    assert!(!f.run(5 * LEAVE_ASK_MS, |w| w.nodes[out].group_status(GROUP).is_none()), "it is told to leave");
     f.verify = true;
     assert!(f.run(180_000, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
 }
@@ -236,6 +250,56 @@ fn one_that_joined_and_was_never_added_leaves_after_a_longer_wait() {
     assert_eq!(f.join(NEW), Ok(()));
     assert!(!f.run(JOIN_WAIT_MS - 1_000, |w| gone(w, NEW)), "the change that adds it may still come");
     assert!(f.run(LEAVE_ASK_MS, |w| gone(w, NEW)), "{:?}: {}", files(&f.w, NEW), f.w.describe());
+}
+
+/// The log is trimmed past a member change only once a snapshot past it is
+/// verified, and a removed voter waits for that. A leader that started from
+/// such a snapshot of the one before it never hears that it was: with no
+/// writes, too, it takes one of its own (sim seed 210367543).
+#[test]
+fn a_leader_that_started_from_a_snapshot_past_a_change_takes_its_own() {
+    let mut f = four();
+    f.verify = false;
+    let newest = |w: &World, i: usize| {
+        let name = |p: &String| p.strip_prefix("snap/1/")?.strip_suffix(".snap")?.parse::<u64>().ok();
+        w.disks[i].files.keys().filter_map(name).max().unwrap_or(0)
+    };
+    let (l, wrote) = (f.l, f.w.nodes[f.l].group_status(GROUP).expect("a leader").applied.0);
+    assert!(f.w.nodes[l].snapshot_soon(GROUP, wrote));
+    assert!(f.run(10_000, |w| newest(w, l) >= wrote), "{}", f.w.describe());
+    let taken = newest(&f.w, l);
+    let copies: Vec<_> = f.w.disks[l].files.iter().filter(|(n, _)| n.starts_with("snap/")).map(|(n, b)| (n.clone(), b.clone())).collect();
+    let next = f.others[0];
+    for (name, bytes) in copies {
+        f.w.disks[next].make_parents(&name);
+        f.w.disks[next].files.insert(name, bytes);
+    }
+    assert_eq!(f.admin(l, Admin::TransferLeader { group: GROUP, to: nid(next as u64 + 1) }), Ok(()));
+    assert!(f.run(10_000, |w| w.leader() == Some(next) && w.serving(next)), "{}", f.w.describe());
+    assert_eq!(newest(&f.w, next), taken, "it takes none by itself so soon");
+    assert!(f.w.nodes[next].snapshot_soon(GROUP, wrote));
+    f.verify = true;
+    assert!(f.run(20_000, |w| w.nodes[next].group_status(GROUP).is_some_and(|s| s.first_index.0 > taken)), "taken {taken}, now {}: {}", newest(&f.w, next), f.w.describe());
+}
+
+/// The helper was still downloading files of the group as its member left:
+/// they go later. Those of a dropped group stay, for an operator.
+#[test]
+fn files_that_came_after_the_removal_go_too() {
+    let mut f = four();
+    let out = f.others[0];
+    f.swap(out);
+    assert!(f.run(3 * LEAVE_ASK_MS, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
+    let dropped = format!("snap/{}/00000000000000000009.base", GROUP.0 + 1);
+    let late = [format!("snap/{}/00000000000000000009.base", GROUP.0), format!("warm/{}/00000000000000000009.seg", GROUP.0)];
+    for path in late.iter().chain([&dropped, &format!("log/{}.dropped", GROUP.0 + 1)]) {
+        f.w.disks[out].make_parents(path);
+        f.w.disks[out].files.insert(path.clone(), Default::default());
+    }
+    assert!(f.run(2 * LOOK_MS, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
+    f.run(2 * LOOK_MS, |_| false);
+    assert!(f.w.disks[out].files.contains_key(&dropped));
+    assert!(!files(&f.w, f.others[1]).is_empty(), "a member keeps its files");
 }
 
 /// A crash between the first file of a join and its first record.

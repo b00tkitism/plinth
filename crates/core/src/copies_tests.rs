@@ -1,0 +1,422 @@
+//! The rules one by one, then a model DC in which servers die, return, come
+//! new and are emptied at random while `plan`'s steps run.
+
+use super::*;
+
+fn n(e: u64) -> NodeId {
+    NodeId(e)
+}
+
+fn g(i: u64) -> GroupId {
+    GroupId(i)
+}
+
+fn nodes(of: &[u64]) -> Vec<NodeId> {
+    of.iter().map(|e| n(*e)).collect()
+}
+
+/// `engines` engines on `servers` servers (engine e on server e % servers),
+/// all up, and groups with these voters, each led by its first and whole.
+fn dc(engines: u64, servers: u64, groups: &[[u64; 3]]) -> Copies {
+    Copies {
+        engines: (1..=engines).map(|e| (n(e), EngineView { server: format!("s{}", e % servers), ..EngineView::default() })).collect(),
+        groups: groups.iter().zip(1..).map(|(v, id)| (g(id), group(v))).collect(),
+    }
+}
+
+fn group(v: &[u64; 3]) -> GroupView {
+    GroupView { voters: nodes(v), leader: Some(n(v[0])), caught_up: nodes(v).into_iter().collect(), ..GroupView::default() }
+}
+
+impl Copies {
+    fn engine(&mut self, e: u64) -> &mut EngineView {
+        self.engines.get_mut(&n(e)).unwrap()
+    }
+
+    fn group(&mut self, i: u64) -> &mut GroupView {
+        self.groups.get_mut(&g(i)).unwrap()
+    }
+
+    fn gone(mut self, e: u64) -> Self {
+        self.engine(e).presence = Presence::Gone;
+        for v in self.groups.values_mut() {
+            v.caught_up.remove(&n(e));
+            if v.leader == Some(n(e)) {
+                v.leader = v.voters.iter().copied().find(|x| *x != n(e));
+            }
+        }
+        self
+    }
+}
+
+#[test]
+fn a_gone_engines_copies_are_made_again_one_per_engine_at_a_time() {
+    let c = dc(6, 6, &[[1, 2, 3], [2, 1, 3], [2, 3, 1]]).gone(1);
+    let p = plan(&c, true);
+    assert_eq!(p.steps, vec![CopyStep::Add { group: g(1), node: n(4) }, CopyStep::Add { group: g(2), node: n(5) }, CopyStep::Add { group: g(3), node: n(6) }]);
+    assert!(p.no_place.is_empty() && p.too_many_gone.is_none());
+    // Not gone yet: it may be starting again.
+    let mut c = dc(6, 6, &[[1, 2, 3]]).gone(1);
+    c.engine(1).presence = Presence::Down;
+    assert_eq!(plan(&c, true), CopyPlan::default());
+    // Nothing without a leader.
+    let mut c = dc(6, 6, &[[1, 2, 3]]).gone(1);
+    c.group(1).leader = None;
+    assert_eq!(plan(&c, true).steps, vec![]);
+}
+
+#[test]
+fn the_new_copy_takes_the_place_once_it_has_the_log() {
+    let mut c = dc(4, 4, &[[1, 2, 3]]).gone(1);
+    c.group(1).incoming = nodes(&[4]);
+    assert_eq!(plan(&c, true), CopyPlan::default(), "still behind");
+    c.group(1).absent.insert(n(4));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }], "its engine lost it: again");
+    c.group(1).absent.clear();
+    c.group(1).caught_up.insert(n(4));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(1), node: n(4) }]);
+}
+
+#[test]
+fn a_copy_nobody_waits_for_or_whose_engine_went_is_given_up() {
+    // Engine 1 came back: every engine holds as many copies or fewer.
+    let mut c = dc(4, 4, &[[1, 2, 3], [4, 2, 3]]);
+    c.group(1).incoming = nodes(&[4]);
+    c.group(1).caught_up.insert(n(4));
+    let cancel = CopyStep::Cancel { group: g(1), node: n(4) };
+    c.group(2).busy = true;
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(3), node: n(4) }], "as full as it");
+    c.groups.insert(g(3), group(&[4, 2, 1]));
+    c.group(3).busy = true;
+    c.group(2).voters = nodes(&[4, 2, 1]);
+    c.group(1).voters = nodes(&[1, 2, 3]);
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(2), node: n(4) }], "the fullest one gives");
+    c.group(2).voters = nodes(&[4, 5, 6]);
+    c.group(3).voters = nodes(&[4, 5, 6]);
+    assert_eq!(plan(&c, true).steps, vec![cancel], "it is fuller than all");
+    // The new engine is gone, or emptied.
+    let mut c = dc(5, 5, &[[1, 2, 3]]).gone(1).gone(4);
+    c.group(1).incoming = nodes(&[4]);
+    assert_eq!(plan(&c, true).steps, vec![cancel]);
+    let mut c = dc(5, 5, &[[1, 2, 3]]).gone(1);
+    c.group(1).incoming = nodes(&[4]);
+    c.engine(4).drained = true;
+    assert_eq!(plan(&c, true).steps, vec![cancel]);
+    // Two at once (two planners): one stays.
+    let mut c = dc(5, 5, &[[1, 2, 3]]).gone(1);
+    c.group(1).incoming = nodes(&[4, 5]);
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Cancel { group: g(1), node: n(5) }]);
+}
+
+#[test]
+fn two_copies_never_share_a_server() {
+    // Engines 1 and 4 on one server, 2 and 5, 3 and 6: no fourth server.
+    let c = dc(6, 3, &[[1, 2, 3]]).gone(1).gone(4);
+    let p = plan(&c, true);
+    assert_eq!((p.steps, p.no_place), (vec![], vec![g(1)]));
+    // Only engine 1 is gone: its server's other engine takes the copy.
+    let c = dc(6, 3, &[[1, 2, 3]]).gone(1);
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
+}
+
+#[test]
+fn many_servers_gone_at_once_are_left_alone_but_for_one_an_operator_empties() {
+    let groups: Vec<[u64; 3]> = (0..20).map(|i| [i % 20 + 1, (i + 1) % 20 + 1, (i + 2) % 20 + 1]).collect();
+    let c = dc(25, 25, &groups).gone(1).gone(10);
+    let p = plan(&c, true);
+    assert!(p.too_many_gone.is_none() && p.steps.len() == 6, "two of twenty: {p:?}");
+    let c = c.gone(15);
+    let p = plan(&c, true);
+    assert_eq!((p.too_many_gone, p.steps.len()), (Some(3), 0), "three of twenty");
+    let mut c = c;
+    c.engine(15).drained = true;
+    assert_eq!(plan(&c, true).too_many_gone, None, "one of them on purpose");
+    // One of three always is replaced, if there is a place.
+    let c = dc(4, 4, &[[1, 2, 3]]).gone(2);
+    assert_eq!(plan(&c, true).steps.len(), 1);
+}
+
+#[test]
+fn an_emptied_engine_gives_its_copies_and_its_leadership_away() {
+    let mut c = dc(4, 4, &[[1, 2, 3]]);
+    c.engine(1).drained = true;
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
+    c.group(1).incoming = nodes(&[4]);
+    c.group(1).caught_up.insert(n(4));
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Lead { group: g(1), to: n(2) }], "the leader does not remove itself");
+    c.group(1).leader = Some(n(2));
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Swap { group: g(1), out: n(1), node: n(4) }]);
+    // By choice only while the others are whole.
+    c.group(1).caught_up.remove(&n(3));
+    assert_eq!(plan(&c, false).steps, vec![]);
+    c.group(1).incoming.clear();
+    assert_eq!(plan(&c, false).steps, vec![]);
+}
+
+#[test]
+fn copies_go_from_full_engines_to_a_new_one_one_at_a_time() {
+    let mut c = dc(4, 4, &[[1, 2, 3], [2, 3, 1], [3, 1, 2]]);
+    assert_eq!(plan(&c, false), CopyPlan::default(), "switched off");
+    // Engine 1 gives one it does not lead.
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(2), node: n(4) }]);
+    c.group(2).incoming = nodes(&[4]);
+    assert_eq!(plan(&c, true).steps, vec![], "one at a time");
+    c.group(2).caught_up.insert(n(4));
+    let p = plan(&c, true);
+    assert!(matches!(p.steps[..], [CopyStep::Swap { node, .. }] if node == n(4)), "{p:?}");
+    // A difference of one stays; a disk that fills up gets nothing.
+    let c2 = dc(4, 4, &[[1, 2, 3], [1, 2, 4]]);
+    assert_eq!(plan(&c2, true), CopyPlan::default());
+    let mut c = dc(4, 4, &[[1, 2, 3], [2, 3, 1], [3, 1, 2]]);
+    c.engine(4).filling = true;
+    assert_eq!(plan(&c, true), CopyPlan::default());
+}
+
+#[test]
+fn only_so_many_copies_are_on_their_way() {
+    let groups: Vec<[u64; 3]> = (0..30).map(|i| [1, 2 + i % 14, 2 + (i + 5) % 14]).collect();
+    let mut c = dc(45, 45, &groups).gone(1);
+    let first = plan(&c, true).steps;
+    assert_eq!(first.len(), COPIES_AT_ONCE);
+    let to: BTreeSet<NodeId> = first.iter().map(|s| if let CopyStep::Add { node, .. } = s { *node } else { panic!("{s:?}") }).collect();
+    assert_eq!(to.len(), COPIES_AT_ONCE, "each engine one");
+    for s in &first {
+        let CopyStep::Add { group, node } = s else { unreachable!() };
+        c.groups.get_mut(group).unwrap().incoming.push(*node);
+    }
+    assert_eq!(plan(&c, true).steps, vec![]);
+}
+
+/// A member never started, or its engine lost it.
+#[test]
+fn a_voter_that_is_not_there_is_started_again() {
+    let mut c = dc(5, 5, &[[1, 2, 3]]);
+    c.group(1).leader = Some(n(2));
+    c.group(1).caught_up = nodes(&[2, 3]).into_iter().collect();
+    c.group(1).absent.insert(n(1));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(1) }]);
+    c.engine(1).drained = true;
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }], "not on an engine that is emptied");
+    c.engine(1).drained = false;
+    // A copy is on its way already: it takes the place.
+    c.group(1).incoming = nodes(&[4]);
+    c.group(1).caught_up.insert(n(4));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(1), node: n(4) }]);
+}
+
+/// A move may stay unfinished for long.
+#[test]
+fn a_move_holds_up_no_copy_that_is_lost() {
+    let mut c = dc(4, 4, &[[1, 2, 3]]);
+    c.group(1).busy = true;
+    c.engine(1).drained = true;
+    assert_eq!(plan(&c, true).steps, vec![], "by choice: once the move is over");
+    c.engine(1).presence = Presence::Gone;
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
+}
+
+/// Numbers from a seed (xorshift): the crate has no dependency for it.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// A DC the steps are carried out in.
+struct Model {
+    c: Copies,
+    /// Members on each engine's disk.
+    held: BTreeMap<NodeId, BTreeSet<GroupId>>,
+    /// Engines that run.
+    up: BTreeSet<NodeId>,
+    rng: Rng,
+    swaps: usize,
+    /// Members that found out they are outside their group.
+    left: usize,
+}
+
+impl Model {
+    fn new(seed: u64, servers: u64, groups: u64) -> Self {
+        let mut c = dc(servers * 2, servers, &[]);
+        let up: BTreeSet<NodeId> = c.engines.keys().copied().collect();
+        let engines = c.engines.clone();
+        let mut place = Placement::new(engines.iter().map(|(e, v)| (*e, v.server.as_str())).collect(), BTreeMap::new(), Pairs::new());
+        let mut held: BTreeMap<NodeId, BTreeSet<GroupId>> = BTreeMap::new();
+        for id in 1..=groups {
+            let v = place.place_group(3).unwrap();
+            for e in &v {
+                held.entry(*e).or_default().insert(g(id));
+            }
+            c.groups.insert(g(id), GroupView { voters: v, ..GroupView::default() });
+        }
+        Self { c, held, up, rng: Rng(seed * 2 + 1), swaps: 0, left: 0 }
+    }
+
+    fn holds(&self, e: NodeId, id: GroupId) -> bool {
+        self.held.get(&e).is_some_and(|h| h.contains(&id))
+    }
+
+    /// What a planner would read now.
+    fn look(&mut self) {
+        let groups: Vec<GroupId> = self.c.groups.keys().copied().collect();
+        for id in groups {
+            let mut v = self.c.groups.remove(&id).unwrap();
+            let runs = |e: &NodeId| self.up.contains(e) && self.holds(*e, id);
+            let members: Vec<NodeId> = v.voters.iter().chain(&v.incoming).copied().collect();
+            v.caught_up = members.iter().copied().filter(|e| runs(e)).collect();
+            v.absent = members.iter().copied().filter(|e| self.up.contains(e) && !self.holds(*e, id)).collect();
+            let voters: Vec<NodeId> = v.voters.iter().copied().filter(|e| runs(e)).collect();
+            if v.leader.is_none_or(|l| !voters.contains(&l)) || voters.len() * 2 <= v.voters.len() {
+                v.leader = (voters.len() * 2 > v.voters.len()).then(|| voters[self.rng.below(voters.len() as u64) as usize]);
+            }
+            // A member its group does not list finds out by itself, late.
+            if v.leader.is_some() {
+                for (_, h) in self.held.iter_mut().filter(|(e, _)| self.up.contains(e) && !members.contains(e)) {
+                    if self.rng.below(6) == 0 && h.remove(&id) {
+                        self.left += 1;
+                    }
+                }
+            }
+            self.c.groups.insert(id, v);
+        }
+    }
+
+    /// Members of no group on engines that run.
+    fn outside(&self) -> usize {
+        let is_member = |e: &NodeId, id: &GroupId| self.c.groups[id].voters.contains(e) || self.c.groups[id].incoming.contains(e);
+        self.held.iter().filter(|(e, _)| self.up.contains(e)).map(|(e, h)| h.iter().filter(|id| !is_member(e, id)).count()).sum()
+    }
+
+    /// Carry `steps` out; some are lost, or half done: the member started,
+    /// but the planner ended before it was added.
+    fn run(&mut self, steps: &[CopyStep], lossy: bool) {
+        for s in steps {
+            let (lost, half) = (lossy && self.rng.below(5) == 0, self.rng.below(2) == 0);
+            if let (&CopyStep::Add { group, node }, true) = (s, !lost || half) {
+                if self.up.contains(&node) {
+                    self.held.entry(node).or_default().insert(group);
+                }
+            }
+            if lost {
+                continue;
+            }
+            let v = self.c.groups.get_mut(&s.group()).unwrap();
+            match *s {
+                CopyStep::Add { node, .. } => {
+                    if !v.incoming.contains(&node) && !v.voters.contains(&node) {
+                        v.incoming.push(node);
+                    }
+                }
+                CopyStep::Swap { out, node, .. } => {
+                    assert!(v.voters.contains(&out) && v.incoming.contains(&node) && v.leader != Some(out), "{s:?}: {v:?}");
+                    // Never fewer good copies than before, and never a voter
+                    // without the log.
+                    let good = |of: &[NodeId]| of.iter().filter(|e| v.caught_up.contains(e)).count();
+                    let voters = [v.without(out), vec![node]].concat();
+                    assert!(v.caught_up.contains(&node) && good(&voters) >= good(&v.voters) && good(&voters) >= 2, "{s:?}: {v:?}");
+                    v.voters = voters;
+                    v.incoming.retain(|e| *e != node);
+                    self.swaps += 1;
+                }
+                CopyStep::Cancel { node, .. } => v.incoming.retain(|e| *e != node),
+                CopyStep::Lead { to, .. } => v.leader = Some(to),
+            }
+        }
+    }
+
+    fn set_server(&mut self, server: &str, presence: Presence) {
+        for (e, v) in self.c.engines.iter_mut().filter(|(_, v)| v.server == server) {
+            v.presence = presence;
+            if presence == Presence::Up { self.up.insert(*e) } else { self.up.remove(e) };
+        }
+    }
+
+    fn slots(&self, e: NodeId) -> usize {
+        self.c.groups.values().filter(|g| g.voters.contains(&e)).count()
+    }
+
+    fn check_apart(&self) {
+        for (id, v) in &self.c.groups {
+            let servers: BTreeSet<Option<&str>> = v.voters.iter().map(|e| self.c.server(*e)).collect();
+            assert_eq!((v.voters.len(), servers.len()), (3, 3), "group {}: {v:?}", id.0);
+        }
+    }
+}
+
+/// One server at a time dies (for good, or for a while), comes back with
+/// its old members or is emptied; in every other run the last one never
+/// comes back. At the end every group has three good
+/// copies on three servers, the engines are about even, nothing is left of
+/// the members that were replaced, and nothing more is to do.
+#[test]
+fn whatever_happens_to_one_server_at_a_time_every_group_ends_whole_and_even() {
+    let (mut swaps, mut left, mut uneven) = (0, 0, 0);
+    for seed in 1..=30 {
+        let servers = 5 + seed % 4;
+        let mut m = Model::new(seed, servers, 10 + seed);
+        for _ in 0..6 {
+            let server = format!("s{}", m.rng.below(servers));
+            let what = m.rng.below(4);
+            match what {
+                0 => m.c.engines.values_mut().filter(|e| e.server == server).for_each(|e| e.drained = true),
+                _ => m.set_server(&server, if what == 1 { Presence::Down } else { Presence::Gone }),
+            }
+            for _ in 0..m.rng.below(60) {
+                m.look();
+                let steps = plan(&m.c, true).steps;
+                m.run(&steps, true);
+                m.check_apart();
+            }
+            m.c.engines.values_mut().for_each(|e| e.drained = false);
+            m.set_server(&server, Presence::Up);
+        }
+        if seed % 2 == 0 {
+            let server = format!("s{}", m.rng.below(servers));
+            m.set_server(&server, Presence::Gone);
+        }
+        let mut rounds = 0;
+        loop {
+            let outside = m.outside();
+            m.look();
+            let p = plan(&m.c, true);
+            if p == CopyPlan::default() && outside == 0 {
+                break;
+            }
+            m.run(&p.steps, false);
+            m.check_apart();
+            rounds += 1;
+            assert!(rounds < 2_000, "seed {seed}: never done: {p:?}");
+        }
+        for (id, v) in &m.c.groups {
+            assert!(v.whole() && v.incoming.is_empty() && v.leader.is_some(), "seed {seed}: group {}: {v:?}", id.0);
+        }
+        let slots: Vec<usize> = m.up.iter().map(|e| m.slots(*e)).collect();
+        // By two if every group of the fullest has a copy on the emptiest's server.
+        let apart = slots.iter().max().unwrap() - slots.iter().min().unwrap();
+        assert!(apart <= 2, "seed {seed}: {slots:?}");
+        uneven += usize::from(apart == 2);
+        swaps += m.swaps;
+        left += m.left;
+    }
+    assert!(swaps > 300 && left > 300 && uneven < 5, "{swaps}, {left}, {uneven}");
+}
+
+/// The first planner's placement of new groups, as before.
+#[test]
+fn new_groups_spread_over_servers_and_few_partners() {
+    let c = dc(24, 3, &[]);
+    let mut place = Placement::new(c.engines.iter().map(|(e, v)| (*e, v.server.as_str())).collect(), BTreeMap::new(), Pairs::new());
+    for _ in 0..96 {
+        let v = place.place_group(3).unwrap();
+        assert!(c.apart(v[0], &v[1..]) && c.apart(v[1], &v[2..]));
+    }
+    assert!(c.engines.keys().all(|e| place.slot(*e) == 12), "{:?}", place.slots);
+    assert!(place.partners.values().all(|p| p.len() <= PARTNERS_MAX), "{:?}", place.partners);
+    let mut two = Placement::new(c.engines.iter().take(2).map(|(e, v)| (*e, v.server.as_str())).collect(), BTreeMap::new(), Pairs::new());
+    assert_eq!(two.place_group(3), None);
+}

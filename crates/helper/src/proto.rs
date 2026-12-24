@@ -314,6 +314,7 @@ mod tests {
             tail_unguarded: 0,
             applies: false,
             replicas: 0,
+            members: Some(plinth_core::control::Members { voters: vec![plinth_core::NodeId(1)], learners: vec![plinth_core::NodeId(9)] }),
             state_bytes: 0,
         }]));
     }

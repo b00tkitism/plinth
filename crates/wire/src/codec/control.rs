@@ -4,7 +4,7 @@ use super::{put_slice, put_tag, DecodeError, Reader, Wire};
 use plinth_core::cmd::{ObjectRef, RunRef};
 use plinth_core::cold::FileId;
 use plinth_core::config::FollowerApply;
-use plinth_core::control::{Admin, AdminError, BlockLimits, DiskSpace, FromEngine, GroupStatus, Role, ToEngine, Uploaded, DRAIN_ASK_FILES};
+use plinth_core::control::{Admin, AdminError, BlockLimits, DiskSpace, FromEngine, GroupStatus, Members, Role, ToEngine, Uploaded, DRAIN_ASK_FILES};
 use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VSHARDS};
 
 /// Most vshards in a map message: the map lists every vshard once.
@@ -540,6 +540,7 @@ impl Wire for GroupStatus {
         self.tail_unguarded.encode(out);
         self.applies.encode(out);
         self.replicas.encode(out);
+        self.members.encode(out);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupStatus {
@@ -564,7 +565,18 @@ impl Wire for GroupStatus {
             tail_unguarded: r.u32()?,
             applies: r.bool()?,
             replicas: r.u8()?,
+            members: Option::<Members>::decode(r)?,
         })
+    }
+}
+
+impl Wire for Members {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_slice(out, &self.voters);
+        put_slice(out, &self.learners);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Members { voters: r.vec("Members.voters", usize::MAX)?, learners: r.vec("Members.learners", usize::MAX)? })
     }
 }
 

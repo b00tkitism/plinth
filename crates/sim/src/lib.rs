@@ -134,6 +134,9 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     fn debug_active(&self) -> Vec<(plinth_core::GroupId, plinth_core::VShardId)> {
         plinth_node::Node::<E>::debug_active(self)
     }
+    fn debug_deliveries(&self) -> usize {
+        plinth_node::Node::<E>::debug_deliveries(self)
+    }
     fn debug_streams(&self) -> Vec<String> {
         plinth_node::Node::<E>::debug_streams(self)
     }

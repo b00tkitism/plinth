@@ -39,6 +39,7 @@ pub struct EtcdKeys {
     helpers: String,
     readers: String,
     space: String,
+    drains: String,
     disks: String,
     groups: String,
     moves: String,
@@ -65,6 +66,7 @@ impl EtcdKeys {
             helpers: under("helpers/"),
             readers: under("readers/"),
             space: under("space/"),
+            drains: under("drains/"),
             disks: under("disks/"),
             groups: under("groups/"),
             moves: under("moves/"),
@@ -108,6 +110,11 @@ impl EtcdKeys {
     /// Engines whose disk is filling up.
     pub fn space_prefix(&self) -> &str {
         &self.space
+    }
+
+    /// Engines an operator empties: their copies go to others.
+    pub fn drains_prefix(&self) -> &str {
+        &self.drains
     }
 
     /// The data directory each node started with.

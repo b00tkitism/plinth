@@ -50,6 +50,9 @@ pub struct Extra {
     pub fresh_voters: bool,
     /// An engine's loop turns busy or quiet (`Input::Load`).
     pub load_flips: bool,
+    /// The planner puts copies where they belong (`world/copies.rs`), in
+    /// place of `SimConfig::members`: with `nodes` above 3.
+    pub copies: bool,
 }
 
 /// Which fault `World::extra_fault` injects.
@@ -136,7 +139,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// The files of group `g` on node `i`'s disk.
-    fn group_files(&self, g: GroupId, i: usize) -> impl Iterator<Item = &str> {
+    pub(super) fn group_files(&self, g: GroupId, i: usize) -> impl Iterator<Item = &str> {
         let g = g.0.to_string();
         self.nodes[i].disk.paths().filter(move |p| p.split('/').nth(1) == Some(g.as_str()))
     }

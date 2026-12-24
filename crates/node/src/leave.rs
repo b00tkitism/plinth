@@ -11,6 +11,10 @@
 //! the files go only once the helper answered that S3 holds them
 //! (`FromEngine::Leaving`).
 //!
+//! The helper may still be downloading a snapshot of the group meanwhile, and
+//! leave it here. So this engine looks now and then for files of groups it
+//! has no log of, and removes them the same way.
+//!
 //! What stays for good is a note, the empty file
 //! `log/<group>.past-<term>-<last term>-<last index>` ([`Past`]). The engine
 //! may join the group again, and a member that was away since before the
@@ -31,6 +35,11 @@ const PAST: &str = ".past-";
 /// Where a group has files (`<kind>/<group>/`). The log goes last: without
 /// its marker, a start would take what is left of it for a member.
 const KINDS: [&str; 4] = ["snap", "warm", "runs", "log"];
+/// The directories looked through for groups that are not here, the one that
+/// tells which are here last: a group that starts meanwhile is seen there.
+const LOOKS: [&str; 3] = ["snap", "warm", "log"];
+/// How often.
+pub(crate) const LOOK_MS: u64 = 60_000;
 /// Wait before a group whose removal failed is tried again.
 const RETRY_MS: u64 = 1_000;
 /// Wait before the helper is asked again.
@@ -114,6 +123,18 @@ pub(crate) struct Leaves {
     step: Option<(u64, Step)>,
     /// Not before this, after a failure.
     not_before: Mono,
+    look: Look,
+}
+
+/// The search for files of groups that are not here.
+#[derive(Default)]
+struct Look {
+    /// The running listing's token sequence, and of which of `LOOKS`.
+    listing: Option<(u64, usize)>,
+    /// The groups with files found so far.
+    found: BTreeSet<GroupId>,
+    /// When the next one starts, from the first call on.
+    at: Option<Mono>,
 }
 
 impl Leaves {
@@ -163,6 +184,50 @@ impl Leaves {
         let past = past.and(self.past(*group));
         let noted = past == Past::default() || self.notes.contains(&(*group, past));
         self.issue(if *marked { Step::List(0) } else if noted { Step::Mark } else { Step::Note(past) }, sink);
+    }
+
+    /// Start to look for files of groups that are not here, if it is time.
+    pub fn look(&mut self, sink: &mut IoSink) {
+        let at = *self.look.at.get_or_insert(sink.now.plus_ms(LOOK_MS));
+        if sink.now >= at && self.look.listing.is_none() {
+            self.look.at = Some(sink.now.plus_ms(LOOK_MS));
+            self.look.found.clear();
+            self.list(0, sink);
+        }
+    }
+
+    fn list(&mut self, k: usize, sink: &mut IoSink) {
+        let token = sink.token(tag::META, GroupId(0));
+        self.look.listing = Some((token.seq, k));
+        sink.out.push(Output::List { token, path: LOOKS[k].into() });
+    }
+
+    /// Whether `seq` is the token of the running listing of [`Self::look`].
+    pub fn looks(&self, seq: u64) -> bool {
+        self.look.listing.is_some_and(|(s, _)| s == seq)
+    }
+
+    /// That listing ended. Without one of `log/` nothing is removed.
+    /// `here`: whether this engine has the group (its log may be about to be
+    /// made).
+    pub fn looked(&mut self, result: Result<Vec<String>, IoError>, here: impl Fn(GroupId) -> bool, sink: &mut IoSink) {
+        let Some((_, k)) = self.look.listing.take() else { return };
+        if k + 1 < LOOKS.len() {
+            let names = result.unwrap_or_default();
+            self.look.found.extend(names.iter().filter_map(|n| n.parse().ok()).map(GroupId));
+            self.list(k + 1, sink);
+            return;
+        }
+        let Ok(names) = result else { return };
+        // A log, or the marker of a group that left or was dropped (whose
+        // files stay). A note says nothing of files.
+        let known = names.iter().filter(|n| Past::of_name(n).is_none());
+        let known: BTreeSet<GroupId> = known.filter_map(|n| n.split('.').next()?.parse().ok()).map(GroupId).collect();
+        for group in std::mem::take(&mut self.look.found) {
+            if !known.contains(&group) && !here(group) {
+                self.add(group, Past::default(), sink);
+            }
+        }
     }
 
     /// The questions to ask the helper now.

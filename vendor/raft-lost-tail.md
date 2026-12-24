@@ -93,6 +93,12 @@ on one whose log was last opened in another machine boot
    synced) learns it from the leader's heartbeat: a commit past its log is
    one it acknowledged. It sets `lost_tail` itself instead of the panic,
    which came back at every start.
+10. An append from in front of its commit verifies the entries it holds
+   too (same index, same term). A member that lost nothing comes back with
+   its commit at its last entry, answers a heartbeat with a rejection there,
+   and the leader probes from in front of that entry: always the same append,
+   so in a group without writes the guard never ended (sim seed 47 of
+   `--copies --nodes 5`). The diff is the last one below.
 
 Tests: `crates/node/src/lost_tail_tests.rs` (raft with `MemStorage`) and
 the simulator seeds pinned in `crates/sim/src/lib.rs`.
@@ -635,4 +641,31 @@ index 34115dc..48cac4e 100644
              self.lost_tail_may_vote = false;
              self.lost_tail_peer_seen = false;
          }
+```
+
+Rule 10:
+
+```diff
+--- a/vendor/raft/src/raft.rs
++++ b/vendor/raft/src/raft.rs
+@@ -2652,6 +2652,19 @@ impl<T: Storage> Raft<T> {
+             to_send.index = cmp::min(self.raft_log.committed, m.index + m.entries.len() as u64);
+             to_send.commit = self.raft_log.committed;
+             self.r.send(to_send, &mut self.msgs);
++            if self.lost_tail {
++                // An idle leader sends no other append to a member that came
++                // back with its commit (patch: vendor/raft-lost-tail.md,
++                // rule 10).
++                let held = m.entries.iter().rev();
++                let held = held.map(|e| (e.index, e.term)).chain([(m.index, m.log_term)]);
++                let mut held = held.filter(|(i, t)| self.raft_log.match_term(*i, *t));
++                if let Some((verified, _)) = held.next() {
++                    self.lost_tail_verified = cmp::max(self.lost_tail_verified, verified);
++                    self.lost_tail_commit = cmp::max(self.lost_tail_commit, m.commit);
++                    self.maybe_clear_lost_tail();
++                }
++            }
+             return;
+         }
+ 
 ```

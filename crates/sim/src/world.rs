@@ -140,6 +140,10 @@ pub trait SimMachine: Machine {
     /// (group, vshard) pairs this machine serves as leader with the vshard
     /// `Active` in that group's log.
     fn debug_active(&self) -> Vec<(GroupId, VShardId)>;
+    /// Unfinished delivery streams of the groups this machine leads.
+    fn debug_deliveries(&self) -> usize {
+        0
+    }
     /// Busy delivery streams, one line each, for `--trace` notes.
     fn debug_streams(&self) -> Vec<String> {
         Vec::new()
@@ -754,9 +758,12 @@ pub struct World<M, E: SimEngine> {
     pub(crate) move_pause_max_ms: u64,
     pub(crate) member_change: Option<MemberChange>,
     pub(crate) member_changes_done: u32,
+    pub(crate) planner: copies::SimPlanner,
     /// When final reads were first due (they wait, bounded, for a move or
     /// member change to finish).
     pub(crate) final_due: Option<u64>,
+    /// Since when they wait for deliveries only.
+    pub(crate) deliveries_due: Option<u64>,
     /// When the faults ended.
     ended_at: Option<u64>,
     pub(crate) tasks: Vec<crate::helper::AdminTask>,
@@ -808,7 +815,12 @@ pub struct World<M, E: SimEngine> {
 
 impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// A world ready to run `cfg` with machines from `factory`.
-    pub fn new(cfg: SimConfig, factory: Factory<M>) -> Self {
+    pub fn new(mut cfg: SimConfig, factory: Factory<M>) -> Self {
+        if cfg.extra.copies {
+            // One copy gone for good and another damaged: the group waits
+            // this long, and by default longer than a run lasts.
+            cfg.tune.lost_tail_alone_ms = cfg.tune.lost_tail_alone_ms.min(60_000);
+        }
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
@@ -901,7 +913,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             move_pause_max_ms: 0,
             member_change: None,
             member_changes_done: 0,
+            planner: copies::SimPlanner::default(),
             final_due: None,
+            deliveries_due: None,
             ended_at: None,
             tasks: Vec::new(),
             activation_added: false,
@@ -1132,7 +1146,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Event::Net { conn, data } => self.on_net(conn, data),
-            Event::Restart { node } => self.start_node(node),
+            Event::Restart { node } => match self.planner.dead_until(node, self.now) {
+                None => self.start_node(node),
+                Some(u64::MAX) => {}
+                Some(until) => self.schedule(until, Event::Restart { node }),
+            },
             Event::HelperConnect { node } => self.helper_connect(node),
             Event::ClientNext { client } => self.client_next(client),
             Event::OpRetry { op, attempt } => self.op_retry(op, attempt),
@@ -1497,13 +1515,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         let group = |p: &str| p.strip_prefix("log/")?.split_once('/')?.0.parse().ok().map(GroupId);
-        let whole = |g: GroupId| self.behind.range((g, 0)..=(g, usize::MAX)).all(|((_, n), _)| *n == i);
-        let logs: Vec<(GroupId, String)> = self.nodes[i].disk.paths().filter_map(|p| Some((group(p)?, p.to_string()))).filter(|(g, _)| whole(*g)).collect();
+        let logs: Vec<(GroupId, String)> = self.nodes[i].disk.paths().filter_map(|p| Some((group(p)?, p.to_string()))).filter(|(g, _)| self.others_whole(*g, i)).collect();
         let Some((g, path)) = logs.get(rng.gen_range(0..logs.len().max(1))) else { return };
         if let Some(what) = self.nodes[i].disk.damage(path, &mut rng) {
             self.note(format!("node {} file {path} damaged: {what}", i + 1));
             self.behind.entry((*g, i)).or_default().push(self.now);
         }
+    }
+
+    /// Whether every member of `g` but node `i` holds all it ever did.
+    fn others_whole(&self, g: GroupId, i: usize) -> bool {
+        self.behind.range((g, 0)..=(g, usize::MAX)).all(|((_, n), _)| *n == i)
     }
 
     // ----- network -------------------------------------------------------
@@ -1657,7 +1679,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// Nodes crashed or cut off by a partition.
     pub(crate) fn out_nodes(&self) -> BTreeSet<usize> {
-        let down = (0..self.nodes.len()).filter(|i| !self.node_up(*i));
+        // A dead one no group counts on any more is no fault.
+        let missed = |i: &usize| !self.planner.is_dead(*i) || self.groups.values().any(|v| v.contains(i));
+        let down = (0..self.nodes.len()).filter(|i| !self.node_up(*i)).filter(missed);
         down.chain(self.cut_off.keys().copied()).collect()
     }
 
@@ -1710,13 +1734,25 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         files.sort();
         files.dedup();
         let Some(path) = files.get(rng.gen_range(0..files.len().max(1))) else { return };
-        let holds = |j: &usize| self.nodes[*j].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
-        let held = crate::helper::group_of(path).and_then(|g| self.groups.get(&g)).is_some_and(|voters| voters.iter().any(holds));
-        let Some(key) = self.s3_key(path).filter(|_| held) else { return };
+        let Some(key) = self.s3_key(path).filter(|_| self.held(path, None)) else { return };
         self.s3.remove(&key);
         self.note(format!("S3 lost {key}"));
         self.lost.insert(path.clone());
         self.blocks.lost += 1;
+    }
+
+    /// Whether a voter of its group other than `but`, one that is not dead,
+    /// has the file `path` whole.
+    fn held(&self, path: &str, but: Option<usize>) -> bool {
+        let whole = |j: usize| self.nodes[j].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
+        let voters = crate::helper::group_of(path).and_then(|g| self.groups.get(&g));
+        voters.is_some_and(|v| v.iter().any(|j| Some(*j) != but && !self.planner.is_dead(*j) && whole(*j)))
+    }
+
+    /// Whether node `i` has the last copy of a file that S3 lost.
+    fn has_a_last_copy(&self, i: usize) -> bool {
+        let gone = |p: &&String| self.s3_key(p).is_some_and(|k| !self.s3.contains_key(&k));
+        self.lost.iter().filter(gone).any(|p| !self.held(p, Some(i)))
     }
 
     fn inject_fault(&mut self) {
@@ -2046,16 +2082,21 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// earlier loss it did not recover from.
     fn note_power_loss(&mut self, i: usize) {
         self.power_losses[i].push(self.now);
-        let own = self.nodes[i].machine.iter().flat_map(|m| m.debug_raft()).filter(|(_, v)| v.voter).map(|(g, _)| g);
-        let meant = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g);
         let still = self.behind.keys().filter(|(_, n)| *n == i).map(|(g, _)| *g);
-        let groups: BTreeSet<GroupId> = own.chain(meant).chain(still).collect();
+        let groups: BTreeSet<GroupId> = self.votes_in(i).into_iter().chain(still).collect();
         for g in groups {
             let first = self.behind.range((g, 0)..=(g, usize::MAX)).filter(|((_, n), _)| *n != i).flat_map(|(_, at)| at);
             let pairs: Vec<(u64, u64)> = first.map(|at| (*at, self.now)).collect();
             self.double_losses.entry(g).or_default().extend(pairs);
             self.behind.entry((g, i)).or_default().push(self.now);
         }
+    }
+
+    /// The groups node `i` votes in, by its own view or the world's.
+    fn votes_in(&self, i: usize) -> BTreeSet<GroupId> {
+        let own = self.nodes[i].machine.iter().flat_map(|m| m.debug_raft()).filter(|(_, v)| v.voter).map(|(g, _)| g);
+        let meant = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g);
+        own.chain(meant).collect()
     }
 
     /// Two of `g`'s voters lost power, the second before the first had
@@ -2167,6 +2208,7 @@ fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memo
 }
 
 mod clocks;
+mod copies;
 mod extra;
 mod feed;
 mod relay;

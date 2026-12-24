@@ -11,9 +11,9 @@ use crate::jobs::FetchFailed;
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
 use crate::proto::{AdminCall, AdminReply, AdminRequest};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
-use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Role, ToEngine, Uploaded};
+use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Members, Role, ToEngine, Uploaded};
 use plinth_core::cold::FileId;
-use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit};
+use plinth_core::{DcId, GroupId, Key, LogIndex, LogTime, MoveUnit, NodeId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio::sync::oneshot;
 
@@ -365,6 +365,10 @@ impl Pending {
 /// lists what the store holds of the group.
 const ASK_AGAIN_TICKS: u32 = 30;
 
+/// An engine sends its status every second. After this many ticks without one
+/// it counts as one that does not answer.
+const STATUS_AGE_MAX: u32 = 10;
+
 /// The helper core.
 pub struct Core {
     /// DC of each configured store, by index.
@@ -394,6 +398,8 @@ pub struct Core {
     /// here (`None` until then).
     export_gc: BTreeMap<(GroupId, MoveUnit), (Vec<String>, Option<LogIndex>)>,
     statuses: Vec<GroupStatus>,
+    /// Ticks since then; none since the engine connected: `None`.
+    status_age: Option<u32>,
     /// Uploads waiting or running, per store (index as `store_dcs`): one
     /// store's backlog never refuses another store's uploads.
     uploads_in_flight: Vec<usize>,
@@ -448,6 +454,7 @@ impl Core {
             imports: BTreeMap::new(),
             export_gc: BTreeMap::new(),
             statuses: Vec::new(),
+            status_age: None,
             uploads_in_flight: vec![0; stores],
             uploading: BTreeSet::new(),
             fetching: BTreeMap::new(),
@@ -471,6 +478,7 @@ impl Core {
                 vec![]
             }
             CoreEvent::EngineDown => {
+                self.status_age = None;
                 self.engine_down();
                 vec![]
             }
@@ -524,6 +532,7 @@ impl Core {
                 vec![]
             }
             CoreEvent::Tick => {
+                self.status_age = self.status_age.map(|age| age.saturating_add(1));
                 for (_, p) in self.pending.iter_mut() {
                     if let Pending::Reindex(waited) = p {
                         *waited += 1;
@@ -606,6 +615,7 @@ impl Core {
                 carry_dead_lists(&self.statuses, &mut list);
                 let mut out = self.export_gc_due(&list);
                 self.statuses = list.clone();
+                self.status_age = Some(0);
                 out.push(Action::Statuses(list));
                 out
             }
@@ -850,7 +860,11 @@ impl Core {
     fn on_admin(&mut self, request: AdminRequest, reply: oneshot::Sender<AdminReply>) -> Vec<Action> {
         match request {
             AdminRequest::Status => {
-                let _ = reply.send(AdminReply::Status(self.statuses.clone()));
+                // What a dead engine said last is no answer for it.
+                let _ = reply.send(match self.status_age {
+                    Some(0..STATUS_AGE_MAX) => AdminReply::Status(self.statuses.clone()),
+                    _ => AdminReply::Done(Err("the engine sends no status".into())),
+                });
                 vec![]
             }
             AdminRequest::Engine(admin) => {
@@ -926,6 +940,19 @@ impl Core {
         }
     }
 
+    /// The engine changed a group's members: whoever hears that never sees a
+    /// status from before it.
+    fn members_changed(&mut self, group: GroupId, voters: &[NodeId], learners: &[NodeId]) {
+        let sorted = |nodes: &[NodeId]| {
+            let mut nodes = nodes.to_vec();
+            nodes.sort_unstable();
+            nodes
+        };
+        if let Some(members) = self.statuses.iter_mut().find(|s| s.group == group).and_then(|s| s.members.as_mut()) {
+            *members = Members { voters: sorted(voters), learners: sorted(learners) };
+        }
+    }
+
     fn on_admin_done(&mut self, admin: &Admin, result: Result<(), AdminError>) -> Vec<Action> {
         let Some(pos) = self.pending.iter().position(|(a, _)| a == admin) else { return vec![] };
         let Some((_, pending)) = self.pending.remove(pos) else { return vec![] };
@@ -954,6 +981,9 @@ impl Core {
             // no key took is listed dead by the state.
             (Pending::Reindex(_), Ok(())) => {}
             (Pending::Done(r), result) => {
+                if let (Admin::ChangeMembers { group, voters, learners }, Ok(())) = (admin, &result) {
+                    self.members_changed(*group, voters, learners);
+                }
                 if let (Admin::Activate { group, unit, .. } | Admin::DropImport { group, unit, .. }, Ok(())) = (admin, &result) {
                     if let Some(objects) = self.imports.remove(unit) {
                         let (keys, mark) = self.export_gc.entry((*group, *unit)).or_default();
@@ -1536,6 +1566,7 @@ mod tests {
             tail_unguarded: 0,
             applies: false,
             replicas: 0,
+            members: None,
             state_bytes: 0,
         }
     }
@@ -1646,10 +1677,8 @@ mod tests {
         assert_eq!(k, "move/v4/x-10-11");
     }
 
-    #[test]
-    fn status_is_cached_and_published() {
-        let mut c = core();
-        let s = GroupStatus {
+    fn keeper_status() -> GroupStatus {
+        GroupStatus {
             group: GroupId(1),
             role: Role::Keeper,
             term: 1,
@@ -1669,11 +1698,51 @@ mod tests {
             tail_unguarded: 0,
             applies: false,
             replicas: 0,
+            members: None,
             state_bytes: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn status_is_cached_and_published() {
+        let mut c = core();
+        let s = keeper_status();
         assert_eq!(c.handle(CoreEvent::Engine(FromEngine::Status(vec![s.clone()]))), vec![Action::Statuses(vec![s.clone()])]);
-        let (_, mut rx) = call(&mut c, AdminRequest::Status);
-        assert_eq!(rx.try_recv(), Ok(AdminReply::Status(vec![s])));
+        let ask = |c: &mut Core| call(c, AdminRequest::Status).1.try_recv().unwrap();
+        let none = AdminReply::Done(Err("the engine sends no status".into()));
+        assert_eq!(ask(&mut c), AdminReply::Status(vec![s.clone()]));
+        for _ in 1..STATUS_AGE_MAX {
+            c.handle(CoreEvent::Tick);
+        }
+        assert_eq!(ask(&mut c), AdminReply::Status(vec![s.clone()]));
+        c.handle(CoreEvent::Tick);
+        assert_eq!(ask(&mut c), none, "it hangs");
+        c.handle(CoreEvent::Engine(FromEngine::Status(vec![s.clone()])));
+        assert_eq!(ask(&mut c), AdminReply::Status(vec![s.clone()]));
+        c.handle(CoreEvent::EngineDown);
+        c.handle(CoreEvent::EngineUp);
+        assert_eq!(ask(&mut c), none, "what it said before it ended");
+        assert_eq!(call(&mut core(), AdminRequest::Status).1.try_recv().unwrap(), none);
+    }
+
+    /// The next status of the engine is up to a second away.
+    #[test]
+    fn a_status_is_never_older_than_a_change_of_members_that_is_done() {
+        let mut c = core();
+        let members = |voters: &[u64], learners: &[u64]| Members { voters: voters.iter().map(|n| NodeId(*n)).collect(), learners: learners.iter().map(|n| NodeId(*n)).collect() };
+        let status = GroupStatus { role: Role::Leader, members: Some(members(&[1, 2, 3], &[4])), ..keeper_status() };
+        c.handle(CoreEvent::Engine(FromEngine::Status(vec![status.clone()])));
+        let admin = Admin::ChangeMembers { group: status.group, voters: vec![NodeId(4), NodeId(1), NodeId(2)], learners: vec![] };
+        let mut said = |result| {
+            call(&mut c, AdminRequest::Engine(admin.clone()));
+            c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result }));
+            match call(&mut c, AdminRequest::Status).1.try_recv() {
+                Ok(AdminReply::Status(list)) => list[0].members.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(said(Err(AdminError::Refused("no".into()))), Some(members(&[1, 2, 3], &[4])));
+        assert_eq!(said(Ok(())), Some(members(&[1, 2, 4], &[])));
     }
 
     #[test]
@@ -1699,6 +1768,7 @@ mod tests {
             tail_unguarded: 0,
             applies: false,
             replicas: 0,
+            members: None,
             state_bytes: 0,
         };
         let list = Some(vec!["runs/1/a.blk".to_string()]);

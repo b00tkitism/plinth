@@ -395,6 +395,32 @@ pub enum Admin {
     },
 }
 
+impl Admin {
+    /// The group the step is about.
+    pub fn group(&self) -> GroupId {
+        match self {
+            Admin::CreateGroup { group, .. }
+            | Admin::JoinGroup { group }
+            | Admin::RestoreGroup { group, .. }
+            | Admin::DropGroup { group, .. }
+            | Admin::ChangeMembers { group, .. }
+            | Admin::TransferLeader { group, .. }
+            | Admin::Freeze { group, .. }
+            | Admin::Export { group, .. }
+            | Admin::Import { group, .. }
+            | Admin::Activate { group, .. }
+            | Admin::Release { group, .. }
+            | Admin::Unfreeze { group, .. }
+            | Admin::DropImport { group, .. }
+            | Admin::ExportLive { group, .. }
+            | Admin::ImportDelta { group, .. }
+            | Admin::IndexMerge { group, .. }
+            | Admin::SetFollowers { group, .. }
+            | Admin::SetReplicas { group, .. } => *group,
+        }
+    }
+}
+
 /// A file the engine wrote and the helper uploads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Uploaded {
@@ -655,6 +681,19 @@ pub struct GroupStatus {
     /// Leader: read replicas the group wants (`GroupTune::replicas`; 0
     /// elsewhere).
     pub replicas: u8,
+    /// Leader: the group's members; `None` elsewhere, and while they change.
+    /// The group decides who they are, and etcd's record follows.
+    pub members: Option<Members>,
+}
+
+/// The members of a group, each list sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Members {
+    /// Voters.
+    pub voters: Vec<NodeId>,
+    /// Learners: read replicas, copies on their way in, and those of other
+    /// DCs.
+    pub learners: Vec<NodeId>,
 }
 
 /// Raft role of a member.

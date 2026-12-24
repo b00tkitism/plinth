@@ -230,6 +230,33 @@ fn the_guard_ends_in_a_group_without_writes() {
     assert!(!rs[1].lost_tail && !rs[2].lost_tail, "still guarded");
 }
 
+/// It came back with everything, its commit included, and nobody writes: the
+/// leader probes from in front of the last entry, which it holds.
+#[test]
+fn the_guard_of_a_member_that_lost_nothing_ends_in_a_group_without_writes() {
+    let mut rs = members([3, 3, 3]);
+    campaign(&mut rs, 0);
+    settle(&mut rs, None);
+    let last = rs[0].raft_log.last_index();
+    assert_eq!((rs[1].raft_log.committed, rs[1].raft_log.last_index()), (last, last));
+    // As after a restart in the same term.
+    rs[1].lost_tail = true;
+    for _ in 0..3 {
+        rs[0].bcast_heartbeat();
+        settle(&mut rs, None);
+    }
+    assert!(!rs[1].lost_tail);
+    // An append shows nothing of entries that are not the leader's.
+    let old = Entry { index: last, term: 1, ..Entry::default() };
+    let append = |entry: Entry| Message { msg_type: MessageType::MsgAppend.into(), from: 1, to: 2, term: rs[0].term, index: last - 1, log_term: 1, commit: last, entries: vec![entry], ..Message::default() };
+    let (stale, held) = (append(old), append(Entry { index: last, term: rs[0].term, ..Entry::default() }));
+    rs[1].lost_tail = true;
+    rs[1].step(stale).unwrap();
+    assert!(rs[1].lost_tail);
+    rs[1].step(held).unwrap();
+    assert!(!rs[1].lost_tail);
+}
+
 #[test]
 fn a_candidate_learns_that_another_member_lost_its_tail() {
     // 1 and 2 lost their tails; 2 is ahead of 1 and refuses, marked.
@@ -329,6 +356,26 @@ fn a_member_that_gave_up_does_not_win_over_a_longer_log() {
     campaign(&mut rs, 0);
     settle(&mut rs, Some(3));
     assert_eq!(rs[0].state, StateRole::Leader);
+}
+
+/// The member holding more is no voter of the configuration the lost tail
+/// left this one with, so it never refuses it, only asks (sim seed 3114 of
+/// `--copies --nodes 5`: an old voter with a shorter log asked first).
+#[test]
+fn a_member_that_gave_up_defers_to_a_longer_log_that_asked() {
+    let ask = |from, index| Message { msg_type: MessageType::MsgRequestPreVote.into(), from, to: 1, term: 2, index, log_term: 1, ..Message::default() };
+    let full = |r: &mut Raft<MemStorage>, m| {
+        r.msgs.clear();
+        r.step(m).unwrap();
+        !r.msgs[0].reject && r.msgs[0].get_context().is_empty()
+    };
+    let mut rs = members([3, 4, 3]);
+    let r = &mut rs[0];
+    r.lost_tail = true;
+    assert!(!full(r, ask(9, 5)));
+    r.lost_tail_may_vote = true;
+    assert!(!full(r, ask(2, 4)), "9 holds more");
+    assert!(full(r, ask(9, 5)));
 }
 
 #[test]

@@ -74,6 +74,12 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get_mut(&g).and_then(|x| x.leader_mut()).map(|l| l.set_units_budget(bytes)).is_some()
     }
 
+    /// Group `g`'s leader is to take a snapshot past `past`, as after a member
+    /// change there; false unless this node leads `g`.
+    pub fn snapshot_soon(&mut self, g: GroupId, past: u64) -> bool {
+        self.groups.get_mut(&g).and_then(|x| x.leader_mut()).map(|l| l.snapshot_soon(past)).is_some()
+    }
+
     /// Set the memory budget.
     pub fn set_memory_mib(&mut self, mib: u64) {
         self.cfg.memory_mib = mib;

@@ -244,10 +244,11 @@ pub struct RaftCore<T: Storage> {
     pub lost_tail_peer_seen: bool,
 
     /// With `lost_tail`: the longest log (term, index) that refused a
-    /// (pre-)vote of this one (patch: vendor/raft-lost-tail-longer-log.md).
+    /// (pre-)vote of this one or asked for one (patch:
+    /// vendor/raft-lost-tail-longer-log.md).
     /// That member holds entries this one lacks, committed ones maybe, so
     /// its own vote and its votes for a log below that one stay weak even
-    /// with `lost_tail_may_vote`. The node resets it after
+    /// with `lost_tail_may_vote`. The node resets it some time after
     /// `Tune::lost_tail_alone_ms`.
     pub lost_tail_longer: (u64, u64),
 
@@ -1549,6 +1550,12 @@ impl<T: Storage> Raft<T> {
         match m.get_msg_type() {
             MessageType::MsgHup => self.hup(false),
             MessageType::MsgRequestVote | MessageType::MsgRequestPreVote => {
+                let last = (self.raft_log.last_term(), self.raft_log.last_index());
+                if self.lost_tail && (m.log_term, m.index) > last {
+                    // It may be no voter this member knows, so never refuse it
+                    // (patch: vendor/raft-lost-tail-longer-log.md).
+                    self.lost_tail_longer = cmp::max(self.lost_tail_longer, (m.log_term, m.index));
+                }
                 // We can vote if this is a repeat of a vote we've already cast...
                 let can_vote = (self.vote == m.from) ||
                     // ...we haven't voted and we don't think there's a leader yet in this term...
@@ -2652,6 +2659,19 @@ impl<T: Storage> Raft<T> {
             to_send.index = cmp::min(self.raft_log.committed, m.index + m.entries.len() as u64);
             to_send.commit = self.raft_log.committed;
             self.r.send(to_send, &mut self.msgs);
+            if self.lost_tail {
+                // An idle leader sends no other append to a member that came
+                // back with its commit (patch: vendor/raft-lost-tail.md,
+                // rule 10).
+                let held = m.entries.iter().rev();
+                let held = held.map(|e| (e.index, e.term)).chain([(m.index, m.log_term)]);
+                let mut held = held.filter(|(i, t)| self.raft_log.match_term(*i, *t));
+                if let Some((verified, _)) = held.next() {
+                    self.lost_tail_verified = cmp::max(self.lost_tail_verified, verified);
+                    self.lost_tail_commit = cmp::max(self.lost_tail_commit, m.commit);
+                    self.maybe_clear_lost_tail();
+                }
+            }
             return;
         }
 
@@ -2755,8 +2775,8 @@ impl<T: Storage> Raft<T> {
     }
 
     /// A vote of this member for a log ending at (`term`, `index`) is weak:
-    /// `weak_votes`, or that log is below the longest one that refused this
-    /// member (patch: vendor/raft-lost-tail-longer-log.md).
+    /// `weak_votes`, or that log is below the longest one this member heard
+    /// of (patch: vendor/raft-lost-tail-longer-log.md).
     fn weak_vote_for(&self, term: u64, index: u64) -> bool {
         self.weak_votes() || (self.lost_tail && (term, index) < self.lost_tail_longer)
     }

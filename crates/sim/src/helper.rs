@@ -55,8 +55,10 @@ pub(crate) struct HelperState {
     pub ready: bool,
     /// Raft role per group from the last status.
     pub roles: BTreeMap<GroupId, Role>,
-    /// The last full status per group, for failure reports.
+    /// The last full status per group.
     pub status: BTreeMap<GroupId, GroupStatus>,
+    /// When it came on `conn`.
+    pub status_at: Option<u64>,
 }
 
 impl Default for HelperState {
@@ -67,6 +69,7 @@ impl Default for HelperState {
             ready: false,
             roles: BTreeMap::new(),
             status: BTreeMap::new(),
+            status_at: None,
         }
     }
 }
@@ -154,7 +157,13 @@ pub(crate) struct ReplicaChange {
     learners: Vec<usize>,
     changing: bool,
     tasks: Vec<usize>,
+    started: u64,
 }
+
+/// With `Extra::copies`: a change of read replicas is given up after this
+/// long, as the planner does, and tried again (the group's voters may have
+/// changed under it).
+const REPLICA_CHANGE_MAX: u64 = 20_000 * MS;
 
 /// A member change in progress: one voter is removed, then added back.
 pub(crate) struct MemberChange {
@@ -299,6 +308,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         state.conn = Some(h);
         state.frames = FrameReader::new(CLIENT_FRAME_MAX);
         state.ready = false;
+        state.status_at = None;
     }
 
     pub(crate) fn helper_net(&mut self, i: usize, conn: u64, data: Option<Vec<u8>>) {
@@ -308,6 +318,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let Some(data) = data else {
             self.helpers[i].conn = None;
             self.helpers[i].ready = false;
+            self.helpers[i].status_at = None;
             let d = self.rng.gen_range(10..60) * MS;
             self.schedule_in(d, Event::HelperConnect { node: i });
             return;
@@ -398,6 +409,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
                 self.helpers[i].roles = list.iter().map(|s| (s.group, s.role)).collect();
                 self.helpers[i].status = list.into_iter().map(|s| (s.group, s)).collect();
+                self.helpers[i].status_at = Some(self.now);
             }
             FromEngine::AdminDone { admin, result } => match result {
                 Ok(()) => {
@@ -413,7 +425,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     if let Admin::Export { unit, epoch, .. } | Admin::ExportLive { unit, epoch, .. } = &admin {
                         self.export_epochs.insert((i, *unit), epoch - 1);
                     }
+                    // As the real helper: no status it shows is from before
+                    // the change.
+                    if let Admin::ChangeMembers { group, voters, learners } = &admin {
+                        if let Some(m) = self.helpers[i].status.get_mut(group).and_then(|s| s.members.as_mut()) {
+                            (m.voters, m.learners) = (voters.clone(), learners.clone());
+                        }
+                    }
                     self.admin_done(i, &admin);
+                    self.copy_step_answered(i, &admin, true);
                 }
                 Err(e) => {
                     // As the real helper: a refused merge never applies, so
@@ -427,6 +447,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         AdminError::Unknown(why) => format!("outcome not known: {why}"),
                     };
                     self.admin_refused(i, &admin, why);
+                    self.copy_step_answered(i, &admin, false);
                 }
             },
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
@@ -1188,6 +1209,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.drive_restore();
         self.drive_followers();
         self.drive_replicas();
+        self.drive_copies();
         if !self.finished {
             self.schedule_in(300 * MS, Event::AdminTick);
         }
@@ -1284,10 +1306,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.replica_plan = Some(plan);
         }
         if let Some(rc) = self.replica_change.as_ref() {
+            let (g, learners, changing, started) = (rc.group, rc.learners.clone(), rc.changing, rc.started);
             if !rc.tasks.iter().all(|t| self.task_done(*t)) {
+                if self.cfg.extra.copies && self.now.saturating_sub(started) > REPLICA_CHANGE_MAX {
+                    self.give_up_replicas();
+                }
                 return;
             }
-            let (g, learners, changing) = (rc.group, rc.learners.clone(), rc.changing);
             if changing {
                 self.note(format!("group {} has read replicas {:?}", g.0, learners.iter().map(|n| n + 1).collect::<Vec<_>>()));
                 self.replicas.insert(g, learners);
@@ -1296,17 +1321,18 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 let voters = self.groups.get(&g).cloned().unwrap_or_default();
                 let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&voters), learners: self.node_ids(&learners) };
                 let t = self.add_task(admin, voters, false, false);
-                self.replica_change = Some(ReplicaChange { group: g, learners, changing: true, tasks: vec![t] });
+                self.replica_change = Some(ReplicaChange { group: g, learners, changing: true, tasks: vec![t], started });
             }
             return;
         }
         let Some((at, g, count)) = self.replica_plan.as_ref().and_then(|p| p.last().copied()) else { return };
-        if at > self.now || self.member_change.is_some() {
+        if at > self.now || self.member_change.is_some() || self.planner.works() || self.copy_on_its_way(g) {
             return;
         }
         if let Some(p) = self.replica_plan.as_mut() {
             p.pop();
         }
+        self.follow_members_of(g);
         let voters = self.groups.get(&g).cloned().unwrap_or_default();
         let mut learners = self.replicas.get(&g).cloned().unwrap_or_default();
         learners.truncate(usize::from(count));
@@ -1322,11 +1348,42 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for r in added {
             tasks.push(self.add_task(start.clone(), vec![r], false, false));
         }
-        self.replica_change = Some(ReplicaChange { group: g, learners, changing: false, tasks });
+        self.replica_change = Some(ReplicaChange { group: g, learners, changing: false, tasks, started: self.now });
+    }
+
+    /// The change of read replicas under way is dropped, and planned again.
+    fn give_up_replicas(&mut self) {
+        let Some(rc) = self.replica_change.take() else { return };
+        for t in rc.tasks {
+            self.tasks[t].done = true;
+        }
+        self.note(format!("group {}: the change of read replicas is given up for now", rc.group.0));
+        let entry = (self.now, rc.group, rc.learners.len() as u8);
+        self.replica_plan.get_or_insert_with(Vec::new).push(entry);
+    }
+
+    /// Whether a member of `g` says it is a learner on an engine for voters.
+    fn copy_on_its_way(&self, g: GroupId) -> bool {
+        (0..self.nodes.len()).any(|i| !self.is_reader(i) && self.helpers[i].roles.get(&g) == Some(&Role::Learner))
+    }
+
+    /// The groups of the move that runs.
+    pub(crate) fn moving_groups(&self) -> Vec<GroupId> {
+        self.moving.iter().flat_map(|m| [m.from, m.to]).collect()
+    }
+
+    /// `g` has these voters now: every engine is told, and the unfinished
+    /// steps its leader is asked for are asked of them.
+    pub(crate) fn voters_changed(&mut self, g: GroupId, voters: Vec<usize>) {
+        let old = self.groups.insert(g, voters.clone()).unwrap_or_default();
+        for t in self.tasks.iter_mut().filter(|t| !t.done && !t.every_node && t.nodes == old && t.admin.group() == g) {
+            t.nodes.clone_from(&voters);
+        }
+        self.broadcast_members(g);
     }
 
     /// The node ids of `g`'s read replicas.
-    fn replica_ids(&self, g: GroupId) -> Vec<NodeId> {
+    pub(crate) fn replica_ids(&self, g: GroupId) -> Vec<NodeId> {
         self.node_ids(&self.replicas.get(&g).cloned().unwrap_or_default())
     }
 
@@ -1701,6 +1758,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     fn maybe_change_members(&mut self) {
         let eligible = self.cfg.members
+            && !self.cfg.extra.copies
             && self.replica_change.is_none()
             && self.faults_on_or_workload()
             && self.member_changes_done < MAX_MEMBER_CHANGES
@@ -2000,6 +2058,7 @@ mod tests {
             tail_unguarded: 0,
             applies: false,
             replicas: 0,
+            members: None,
             state_bytes: 0,
         };
         let has = |w: &crate::kv::KvWorld, path: &str| holders.iter().filter(|j| w.nodes[**j].disk.read_path(path).is_some()).count();
@@ -2106,6 +2165,7 @@ mod tests {
             tail_unguarded: 0,
             applies: false,
             replicas: 0,
+            members: None,
             state_bytes: 0,
         };
         assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");

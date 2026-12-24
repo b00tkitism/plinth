@@ -25,7 +25,7 @@ use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
 use plinth_core::config::{FollowerApply, Tune, Voters};
-use plinth_core::control::{Admin, GroupStatus, Role, Uploaded};
+use plinth_core::control::{Admin, GroupStatus, Members, Role, Uploaded};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::peer::{DurableMark, PeerMsg};
@@ -1482,11 +1482,14 @@ impl<E: NodeEngine> Group<E> {
                         "group" => self.id.0, "term" => raw.raft.term, "grace_ms" => self.tune.lost_tail_grace_ms);
                 }
             }
-            if stops_deferring(sink.now, self.tail_alone_until, raw.raft.lost_tail_longer) {
-                // A longer log refused it, yet nothing caught it up for the
-                // long timeout: that member may be gone for good
-                // (vendor/raft-lost-tail-longer-log.md).
+            if stops_deferring(sink.now, self.tail_alone_until, self.tune.lost_tail_grace_ms, raw.raft.lost_tail_longer) {
+                // It heard of a longer log, yet nothing caught it up for the
+                // long timeout, nor since its vote for that log would have
+                // counted: that member may be gone for good
+                // (vendor/raft-lost-tail-longer-log.md). One that is not is
+                // heard of again, and has as long again to win.
                 raw.raft.lost_tail_longer = (0, 0);
+                self.tail_alone_until = sink.now;
                 self.tail_unguarded = self.tail_unguarded.saturating_add(1);
                 warn!(self.log, "member restarted after a power loss no longer defers to a longer log that refused it: writes only that member holds may be lost";
                     "group" => self.id.0, "term" => raw.raft.term, "alone_ms" => self.tune.lost_tail_alone_ms);
@@ -2191,7 +2194,23 @@ impl<E: NodeEngine> Group<E> {
             tail_unguarded: self.tail_unguarded(),
             applies: self.follower.is_some(),
             replicas: self.leader.as_ref().map_or(0, |l| l.replicas_setting()),
+            members: self.settled_members(),
         }
+    }
+
+    /// The group's members, if this one leads and no change of them runs.
+    fn settled_members(&self) -> Option<Members> {
+        let Store::Running(raw) = &self.store else { return None };
+        if raw.raft.state != StateRole::Leader || raw.raft.has_pending_conf() {
+            return None;
+        }
+        let conf = raw.raft.prs().conf().to_conf_state();
+        let nodes = |ids: &[u64]| {
+            let mut nodes: Vec<NodeId> = ids.iter().map(|id| from_raft(self.id, *id)).collect();
+            nodes.sort_unstable();
+            nodes
+        };
+        conf.voters_outgoing.is_empty().then(|| Members { voters: nodes(&conf.voters), learners: nodes(&conf.learners) })
     }
 
     /// `status` for the helper, once per status interval: on the leader
@@ -2280,6 +2299,11 @@ impl<E: NodeEngine> Group<E> {
             s.merge(&l.take_stats());
         }
         s
+    }
+
+    /// `Leader::debug_deliveries` of this group's leader, if it leads.
+    pub fn debug_deliveries(&self) -> usize {
+        self.leader.as_ref().map_or(0, |l| l.debug_deliveries())
     }
 
     /// Busy delivery streams of this member's leader, and its raft view of
@@ -2663,10 +2687,12 @@ fn guard_gives_up(now: Mono, until: Mono, alone_until: Mono, peer_seen: bool) ->
     now >= until && (peer_seen || now >= alone_until)
 }
 
-/// A member that lost its tail stops deferring to a longer log that
-/// refused it (`raft.lost_tail_longer`) once the long timeout ran out.
-fn stops_deferring(now: Mono, alone_until: Mono, longer: (u64, u64)) -> bool {
-    longer != (0, 0) && now >= alone_until
+/// A member that lost its tail stops deferring to a longer log it heard of
+/// (`raft.lost_tail_longer`) `grace_ms` after the long timeout ran out. Not at
+/// once: from then on its vote counts in full, and whoever holds that log
+/// needs the time to ask for it.
+fn stops_deferring(now: Mono, alone_until: Mono, grace_ms: u64, longer: (u64, u64)) -> bool {
+    longer != (0, 0) && now >= alone_until.plus_ms(grace_ms)
 }
 
 /// Since when a copy has been fresh without a break, after it was (not)
@@ -2722,10 +2748,12 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_log_is_deferred_to_until_the_long_timeout() {
-        assert!(!stops_deferring(Mono(599), Mono(600), (2, 9)), "inside the long timeout");
-        assert!(stops_deferring(Mono(600), Mono(600), (2, 9)));
-        assert!(!stops_deferring(Mono(900), Mono(600), (0, 0)), "no longer log refused it");
+    fn a_longer_log_is_deferred_to_until_a_while_after_the_long_timeout() {
+        let alone = Mono(600);
+        assert!(!stops_deferring(alone, alone, 1, (2, 9)), "its vote counts only now");
+        assert!(!stops_deferring(Mono(1_000_599), alone, 1, (2, 9)));
+        assert!(stops_deferring(Mono(1_000_600), alone, 1, (2, 9)));
+        assert!(!stops_deferring(Mono(9_000_000), alone, 1, (0, 0)), "it heard of no longer log");
     }
 
     #[test]
