@@ -353,8 +353,8 @@ fn a_feed_reader_past_the_restore_point_is_rewound_to_its_checkpoint_and_repaire
 
 /// The restore's steps crashed, a reader past S: G2's log created before
 /// its first write (a power loss), that write (a kill and a power loss),
-/// `RestoreGroup` answered, G2's base fetched for its load, and G's old
-/// engine once it dropped G. Each crash fires, the restore ends, and the
+/// `RestoreGroup` answered (both), G2's base fetched for its load, and G's
+/// old engine once it dropped G (both). Each crash fires, the restore ends, and the
 /// reader is rewound once and repaired, the feed checkers passing.
 #[test]
 fn a_feed_reader_past_the_restore_point_is_repaired_whatever_restore_step_crashed() {
@@ -363,8 +363,10 @@ fn a_feed_reader_past_the_restore_point_is_repaired_whatever_restore_step_crashe
         (Point::LogAppend, false),
         (Point::LogAppend, true),
         (Point::RestoreGroup, false),
+        (Point::RestoreGroup, true),
         (Point::MergeFetch, true),
         (Point::DropGroup, false),
+        (Point::DropGroup, true),
     ];
     for (point, power) in cases {
         let o = restore_with_reader(At::Past, Some((point, power)));
