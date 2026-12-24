@@ -323,6 +323,36 @@ fn a_marked_rejection_restarts_neither_a_snapshot_nor_a_probe_at_the_commit() {
     assert_eq!(rs[0].prs().get(2).unwrap().matched, 3);
 }
 
+/// The leader counted an entry on a member that lost it with the power; the
+/// append that brings it back is lost too, and nothing new is written. It is
+/// sent again with the next heartbeat, and once the member has it the leader
+/// probes no more (sim seed 365326765 of a restored group: never sent again,
+/// so the member could not take over the lead).
+#[test]
+fn an_entry_a_member_lost_is_sent_until_it_arrives() {
+    let mut rs = members([5, 5, 5]);
+    campaign(&mut rs, 0);
+    settle(&mut rs, None);
+    let r = &mut rs[0];
+    let (term, last) = (r.term, r.raft_log.last_index());
+    assert_eq!(r.prs().get(2).unwrap().matched, last);
+    let from_2 = |msg_type: MessageType| Message { msg_type: msg_type.into(), from: 2, to: 1, term, ..Message::default() };
+    r.mut_prs().get_mut(2).unwrap().become_probe(); // its connection closed
+    let lacks = Message { index: last, reject: true, reject_hint: last - 1, log_term: 1, ..from_2(MessageType::MsgAppendResponse) };
+    r.step(lacks).unwrap();
+    assert_eq!(appends_to_2(r), 1);
+    for _ in 0..2 {
+        r.step(from_2(MessageType::MsgHeartbeatResponse)).unwrap();
+        assert_eq!(appends_to_2(r), 1, "sent again");
+    }
+    r.step(Message { index: last, ..from_2(MessageType::MsgAppendResponse) }).unwrap();
+    let pr = r.prs().get(2).unwrap();
+    assert_eq!((pr.state, pr.matched, pr.next_idx), (raft::ProgressState::Replicate, last, last + 1));
+    r.msgs.clear();
+    r.step(from_2(MessageType::MsgHeartbeatResponse)).unwrap();
+    assert_eq!(appends_to_2(r), 0, "it has everything");
+}
+
 #[test]
 fn a_member_that_gave_up_does_not_win_over_a_longer_log() {
     // Sim seed 1555: 1 lost its tail and gave up waiting (another member

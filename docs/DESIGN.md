@@ -646,6 +646,8 @@ rename is the step that counts; a crash before it repeats the whole step. If
 the log does not go on from S, G2 starts from S alone. So what is lost is only
 what the two others had committed and the last copy had not got; the engine
 logs the last entry it has and its time as an alarm.
+A key that had just moved home to G in what is lost is in no group then: its
+old home let it go once the move was committed here.
 
 The planner refuses unless most of G's voters have no helper registered
 (checked again in the transaction of the fence), and N is a voter that hears

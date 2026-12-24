@@ -797,6 +797,9 @@ pub struct World<M, E: SimEngine> {
     strays: BTreeMap<(GroupId, VShardId), u64>,
     /// Leader completeness: the highest committed entry seen per group.
     committed: BTreeMap<GroupId, Committed>,
+    /// Keys whose home move into a group ended: the group, and what a leader
+    /// of it had reported committed by then.
+    came: BTreeMap<Key, (GroupId, LogIndex)>,
     /// Per node: when it lost power.
     power_losses: Vec<Vec<u64>>,
     /// Voters that lost power and have not caught up with a leader since
@@ -946,6 +949,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             last_active: Vec::new(),
             strays: BTreeMap::new(),
             committed: BTreeMap::new(),
+            came: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
             behind: BTreeMap::new(),
             double_losses: BTreeMap::new(),

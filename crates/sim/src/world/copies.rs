@@ -11,7 +11,7 @@ use super::{Committed, SimEngine, SimMachine, World, MS};
 use crate::history::AllowedLoss;
 use plinth_core::control::{Admin, DiskSpace, GroupStatus, Members, Role, ToEngine};
 use plinth_core::copies::{self, Copies, CopyPlan, CopyStep, EngineView, GroupView, Presence};
-use plinth_core::{DcId, GroupId, LogIndex, NodeId};
+use plinth_core::{DcId, GroupId, Key, LogIndex, MoveUnit, NodeId};
 use rand::Rng;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -242,6 +242,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         candidate.then_some(LogIndex(view.commit))
     }
 
+    /// The home move of `key` into group `to` ended.
+    pub(crate) fn note_came(&mut self, key: Key, to: GroupId) {
+        let at = self.committed.get(&to).map_or(LogIndex(0), |c| LogIndex(c.index));
+        self.came.insert(key, (to, at));
+    }
+
     /// What the rescue of `from` on node `i`, from the snapshot at `index`
     /// and that node's log, has to hold: the last entry a leader reported
     /// committed, unless neither of them has it. Then it is an allowed loss,
@@ -264,6 +270,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(format!("allowed loss: {what}"));
             self.history.allowed_losses.push(AllowedLoss { group: from, at_ns: self.now, what });
             self.history.lossy_rescue = true;
+            // Its old home let such a key go: no group has it any more.
+            let restored = known.max(index);
+            let lost: Vec<Key> = self.came.iter().filter(|(_, (g, at))| *g == from && *at > restored).map(|(key, _)| *key).collect();
+            for key in lost {
+                self.note(format!("{key:?} came to group {} after what is left of it: lost", from.0));
+                self.history.unserved.insert(MoveUnit::Key(key));
+            }
         }
     }
 

@@ -762,6 +762,10 @@ fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams()
         assert_eq!((got, on_new.outbox), (want, on_old.outbox));
         assert_eq!(on_new.files.len(), on_old.files.len());
         assert!(on_new.files.iter().all(|f| f.path.starts_with(&format!("warm/{}/", NEW.0))));
+        // Also where each key's latest entry is: a later one must not
+        // overtake it.
+        assert_eq!(r.s.sh.outbox.streams, h.s.sh.outbox.streams);
+        assert!(!r.s.sh.outbox.streams.pending.is_empty());
     }
     r.one(adopt(NEW));
     assert!(r.s.stream_group() == NEW && !r.s.names_group(G));

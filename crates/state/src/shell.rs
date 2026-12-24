@@ -21,9 +21,10 @@ pub const PAIRWISE_MAX: usize = 32;
 const OUTBOX_FULL_RETRY_MS: u32 = 1_000;
 
 impl<E: ShellEngine> Shell<E> {
-    /// This group as a stream end.
+    /// This group as a stream end: in a restored group the old one, until
+    /// it took its streams over (`StreamEpoch::Adopt`).
     pub fn me(&self) -> Dst {
-        (self.dc, self.group)
+        self.outbox.me
     }
 
     /// The DC key `key` moved home to, if it moved away from here.

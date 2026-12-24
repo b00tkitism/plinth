@@ -185,7 +185,7 @@ pub struct Disk {
 impl Disk {
     /// Rename a directory with everything in it; one with files at `to` is
     /// not replaced.
-    fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), IoError> {
+    pub fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), IoError> {
         let below = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
         if !self.dirs.contains(from) {
             return Err(IoError::NotFound);

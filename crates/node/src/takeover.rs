@@ -242,8 +242,11 @@ fn only_member(log: &RaftLog, me: u64, term: u64) -> Result<(Vec<Entry>, Confs),
         confs.push((index, now.clone()));
         Ok(())
     };
-    // What is not applied is in memory.
-    let left = log.entries(log.applied().0 + 1, last + 1, None, GetEntriesContext::empty(false)).map_err(|e| e.to_string())?;
+    // What is not applied is in memory. The log may begin behind what was
+    // applied as far as the disk knows, as in a normal start: after a state
+    // the leader sent, or a trim, with the power lost right behind it.
+    let first = log.first_index().map_err(|e| e.to_string())?.max(log.applied().0 + 1);
+    let left = log.entries(first, last + 1, None, GetEntriesContext::empty(false)).map_err(|e| e.to_string())?;
     for e in left.iter().filter(|e| !log.conf_change_above(LogIndex(e.index - 1))) {
         let change = match e.get_entry_type() {
             EntryType::EntryNormal => continue,
@@ -289,4 +292,132 @@ pub(crate) const ALONE: &str = ".alone";
 /// `log/<group>`.
 fn log_dir(group: GroupId) -> String {
     format!("log/{}", group.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Disk;
+    use plinth_core::config::Tune;
+    use plinth_core::io::IoError;
+    use plinth_core::Mono;
+    use raft::prelude::{Snapshot, SnapshotMetadata};
+    use std::collections::VecDeque;
+
+    const OLD: GroupId = GroupId(1);
+    const NEW: GroupId = GroupId(3);
+    const FILE: &str = "log/1/00000000000000000001.log";
+
+    /// Run file operations on `disk`; what they answer.
+    fn run(disk: &mut Disk, out: Vec<Output>) -> Vec<Input> {
+        let mut done = Vec::new();
+        for o in out {
+            done.push(match o {
+                Output::Open { token, path, create } => Input::Opened { token, result: disk.open(&path, create) },
+                Output::Write { token, file, offset, data } => {
+                    let f = disk.file(file).unwrap();
+                    let end = offset as usize + data.len();
+                    f.resize(f.len().max(end), 0);
+                    f[offset as usize..end].copy_from_slice(&data);
+                    Input::Written { token, result: Ok(()) }
+                }
+                Output::Read { token, file, offset, len } => {
+                    let f = disk.file(file).unwrap();
+                    let at = |n: u64| (n as usize).min(f.len());
+                    Input::Read { token, result: Ok(f[at(offset)..at(offset + u64::from(len))].to_vec()) }
+                }
+                Output::Allocate { token, .. } => Input::Allocated { token, result: Ok(()) },
+                Output::Sync { token, .. } | Output::SyncFs { token } => Input::Synced { token, result: Ok(()) },
+                Output::List { token, path } => Input::Listed { token, result: disk.list(&path) },
+                Output::SyncDir { token, .. } => Input::Done { token, result: Ok(()) },
+                Output::Rename { token, from, to } => Input::Done { token, result: disk.rename_dir(&from, &to) },
+                Output::Remove { token, path } => Input::Done { token, result: disk.files.remove(&path).map(|_| ()).ok_or(IoError::NotFound) },
+                Output::CloseFile { .. } | Output::SetTimer { .. } => continue,
+                other => panic!("{other:?}"),
+            });
+        }
+        done
+    }
+
+    /// Entries up to 10 of a group of three, all committed. Its member here
+    /// got those up to `sent` as a state from the leader; on disk it applied
+    /// `applied`.
+    fn old_log(sent: u64, applied: u64) -> Disk {
+        let mut disk = Disk::default();
+        let mut log = RaftLog::new(OLD, &Tune::default(), true);
+        let mut out = Vec::new();
+        log.start(Mono(0), &mut out);
+        let mut write = |log: &mut RaftLog, mut out: Vec<Output>| {
+            let mut inputs = VecDeque::from(run(&mut disk, std::mem::take(&mut out)));
+            while let Some(input) = inputs.pop_front() {
+                log.on_input(Mono(0), input, &mut out);
+                inputs.extend(run(&mut disk, std::mem::take(&mut out)));
+            }
+        };
+        write(&mut log, out);
+        let entry = |index| Entry { term: 1, index, data: vec![7; 40].into(), ..Default::default() };
+        let mut out = Vec::new();
+        let conf = ConfState { voters: vec![1, 2, 3], ..Default::default() };
+        log.set_conf_state(LogIndex(0), conf.clone(), &mut out);
+        if sent > 0 {
+            let metadata = SnapshotMetadata { conf_state: Some(conf), index: sent, term: 1 };
+            let hard = HardState { term: 1, vote: 1, commit: sent };
+            log.persist(sent, Some(Snapshot { data: Vec::new(), metadata: Some(metadata) }), Vec::new(), Some(hard), &mut out);
+        }
+        for i in sent + 1..=10 {
+            if i <= applied + 1 {
+                log.set_applied(LogIndex(i - 1));
+            }
+            log.persist(i, None, vec![entry(i)], Some(HardState { term: 1, vote: 1, commit: i }), &mut out);
+            write(&mut log, std::mem::take(&mut out));
+        }
+        disk
+    }
+
+    /// Take the old log over; the group's snapshot ends at 8.
+    fn take(disk: &mut Disk) -> Taken {
+        let mut sink = IoSink::new(Mono(0), 0, 0);
+        let log = RaftLog::new(OLD, &Tune::default(), true);
+        let admin = Admin::RestoreGroup { group: NEW, from: OLD, index: LogIndex(8), term: 1 };
+        let mut t = TakeOver::start(OLD, (NEW, (LogIndex(8), 1), 1), admin, Some(log), &mut sink);
+        let mut inputs = VecDeque::new();
+        for _ in 0..1_000 {
+            inputs.extend(run(disk, std::mem::take(&mut sink.out)));
+            match inputs.pop_front() {
+                Some(input) => {
+                    if let Some(taken) = t.on_input(input, &mut sink) {
+                        return taken;
+                    }
+                }
+                None => t.tick(&mut sink),
+            }
+        }
+        panic!("the takeover does not end");
+    }
+
+    /// The power goes at any point of what the takeover writes to the log:
+    /// the step run again takes it over with every entry. Also if this
+    /// member had applied less, as far as its disk knows, than the snapshot
+    /// holds, or than its log begins behind (sim seed 365204709).
+    #[test]
+    fn a_takeover_cut_off_by_a_power_loss_runs_again() {
+        for (sent, applied) in [(0, 0), (0, 3), (0, 9), (5, 0), (8, 0), (8, 9)] {
+            let before = old_log(sent, applied).files[FILE].clone();
+            let mut disk = old_log(sent, applied);
+            let whole = take(&mut disk);
+            assert!(matches!(whole, Taken::Upto(LogIndex(last)) if last > 10), "{whole:?}");
+            let after = disk.files[&FILE.replace("log/1", "log/3")].clone();
+            let differs = |i: &usize| before.get(*i).copied().unwrap_or(0) != after[*i];
+            let (first, end) = ((0..after.len()).find(differs).unwrap(), (0..after.len()).rfind(differs).unwrap() + 1);
+            for cut in first..=end {
+                let mut disk = old_log(sent, applied);
+                let mut bytes = before.clone();
+                bytes.resize(after.len(), 0);
+                bytes[..cut].copy_from_slice(&after[..cut]);
+                disk.files.insert(FILE.into(), bytes);
+                let again = take(&mut disk);
+                assert!(matches!(again, Taken::Upto(LogIndex(last)) if last > 10), "sent {sent}, applied {applied}, cut at {cut} of {first}..{end}: {again:?}");
+            }
+        }
+    }
 }

@@ -1904,7 +1904,10 @@ impl<T: Storage> Raft<T> {
         }
 
         let old_paused = pr.is_paused();
-        if !pr.maybe_update(m.index) {
+        // A probed peer that has what it had before is probed no more (patch:
+        // vendor/raft-probe-again.md).
+        let probed = pr.state == ProgressState::Probe && pr.matched == m.index;
+        if !pr.maybe_update(m.index) && !probed {
             return;
         }
 
@@ -1977,8 +1980,11 @@ impl<T: Storage> Raft<T> {
         if pr.state == ProgressState::Replicate && pr.ins.full() {
             pr.ins.free_first_one();
         }
-        // Does it request snapshot?
-        if pr.matched < self.r.raft_log.last_index() || pr.pending_request_snapshot != INVALID_INDEX
+        // Does it request snapshot? A probed peer may lack what it had (patch:
+        // vendor/raft-probe-again.md).
+        if pr.matched < self.r.raft_log.last_index()
+            || pr.state == ProgressState::Probe
+            || pr.pending_request_snapshot != INVALID_INDEX
         {
             self.r.send_append(m.from, pr, &mut self.msgs);
         }

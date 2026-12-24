@@ -1627,7 +1627,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.begin_move(MoveUnit::Key(b), (src_dc, dst_dc), (from, to), epoch.0, false);
     }
 
-    fn begin_move(&mut self, unit: MoveUnit, (src_dc, dst_dc): (DcId, DcId), (from, to): (GroupId, GroupId), epoch: u64, live: bool) {
+    pub(crate) fn begin_move(&mut self, unit: MoveUnit, (src_dc, dst_dc): (DcId, DcId), (from, to): (GroupId, GroupId), epoch: u64, live: bool) {
         let now = self.now;
         // Only a vshard moves live (item 38); a key's home as before.
         let live = live && matches!(unit, MoveUnit::VShard(_));
@@ -1946,9 +1946,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.set_stage(Stage::Unfreeze);
     }
 
-    fn finish_move(&mut self) {
+    pub(crate) fn finish_move(&mut self) {
         if let Some(m) = self.moving.take() {
             self.note(format!("move of {:?} finished", m.unit));
+            if let MoveUnit::Key(key) = m.unit {
+                self.note_came(key, self.restored_as(m.to));
+            }
             self.start_quiet_window(m.unit);
         }
         self.moves_done += 1;
