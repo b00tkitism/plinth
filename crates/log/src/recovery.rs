@@ -21,6 +21,11 @@
 //! term. A group's only copy is never cut: that is fatal. So is a segment
 //! of which nothing can be read.
 //!
+//! A segment that ends inside its first records (`RaftLog::header`) is not
+//! enough once the older ones are gone: the log goes on in it only with
+//! all of them written again behind its end, and starts empty if it is the
+//! first there is.
+//!
 //! A record with a valid CRC that cannot be decoded is fatal, too: it was
 //! written whole, by something else.
 
@@ -83,6 +88,8 @@ pub(crate) struct Recovery {
     /// The newest term in whole records behind the end of the data, and
     /// the vote in it (0: none given).
     behind: (u64, u64),
+    /// The last segment ends inside its first records (`Scan::whole`).
+    short_header: bool,
 }
 
 /// Reading one segment.
@@ -115,11 +122,13 @@ pub(crate) struct Scan {
     unread: bool,
     /// Records applied from this segment.
     records: u64,
+    /// All its first records are there (`RaftLog::header`).
+    whole: bool,
 }
 
 impl Scan {
     fn new(name: u64, file: FileId, file_len: u64) -> Self {
-        Self { name, file, file_len, buf: Vec::new(), pos: 0, buf_offset: 0, read_to: 0, asked: 0, fine_to: 0, end: None, dirty: false, lost: false, found: false, synced: 0, unread: false, records: 0 }
+        Self { name, file, file_len, buf: Vec::new(), pos: 0, buf_offset: 0, read_to: 0, asked: 0, fine_to: 0, end: None, dirty: false, lost: false, found: false, synced: 0, unread: false, records: 0, whole: false }
     }
 
     /// Forget consumed bytes so the buffer holds at most one partial record.
@@ -405,6 +414,12 @@ impl RaftLog {
             }
             scan.pos += total;
             scan.records += 1;
+            scan.whole |= matches!(decoded, Record::Boot(_));
+            if !scan.whole && matches!(decoded, Record::Conf { .. }) && !self.segments.is_empty() {
+                // The older segments said so already. One of these replaces
+                // every later one, and the rest may be cut off.
+                continue;
+            }
             let loc = Location { seg: scan.name, offset, len: total as u64 };
             self.apply_recovered(decoded, loc, &mut rec.seen_begin)
                 .map_err(|e| format!("segment {} at {offset}: {e}", scan.name))?;
@@ -468,7 +483,7 @@ impl RaftLog {
                 return;
             }
             self.damage = Some(why);
-            if self.segments.is_empty() && !self.state.can_start() {
+            if self.segments.is_empty() && !(scan.whole && self.state.can_start()) {
                 // Damaged inside the first header: the log starts empty.
                 let hard = HardState { commit: 0, ..self.state.hard.clone() };
                 self.state = LogState::default();
@@ -495,6 +510,7 @@ impl RaftLog {
                 doom: Doom::None,
                 allocating: None,
             });
+            rec.short_header = !scan.whole;
             if damaged || scan.dirty {
                 rec.repair = Some((scan.name, at, scan.file_len));
             }
@@ -517,11 +533,9 @@ impl RaftLog {
             self.push_sync();
             return;
         };
-        let mark = match offset {
-            // The group's first segment, damaged from its start.
-            0 => self.header(seg),
-            _ => vec![Record::HardState(self.state.hard.clone()), Record::Boot(BOOT_CUT)],
-        };
+        // From its start only if it is the group's first segment. Else all but
+        // `Begin`: the damage may be inside its first records.
+        let mark = self.header(seg).split_off(usize::from(offset > 0));
         let mut data = Vec::new();
         mark.iter().for_each(|rec| record::write(&mut data, rec));
         let end = offset + data.len() as u64;
@@ -592,8 +606,15 @@ impl RaftLog {
         // them obsolete is durable before any of them is removed.
         // Older segments are durable already: a segment is synced before the
         // next one is created.
-        self.doom_below(self.state.first);
         self.queued_unsynced = !self.segments.is_empty();
+        if rec.short_header && self.segments.len() > 1 && self.damage.is_none() {
+            // Cut short as it was begun. The zeros behind it are synced first.
+            self.push_sync();
+            for rec in &self.header(0)[1..] {
+                self.append(rec);
+            }
+        }
+        self.doom_below(self.state.first);
         self.push_sync();
         self.need_sync = false;
         if !rec.dropped.is_empty() {

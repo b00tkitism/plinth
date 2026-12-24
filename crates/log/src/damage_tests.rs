@@ -40,6 +40,20 @@ fn whole(log: &mut RaftLog, disk: &mut FakeDisk) {
     drive(log, disk, out);
 }
 
+/// The voters from entry `i` on.
+fn voters(i: u64) -> Vec<u64> {
+    match i {
+        0..=2 => vec![1, 2, 3],
+        3..=5 => vec![1, 2, 3, 4],
+        6..=11 => vec![1, 2, 4],
+        _ => vec![1, 4, 5],
+    }
+}
+
+fn known(log: &RaftLog) -> Vec<u64> {
+    log.initial_state().unwrap().conf_state.voters
+}
+
 /// A log of several segments: terms 1, 3 and 5, each entry with a commit
 /// behind it. With `trimmed`, its first segments are gone.
 fn voted(trimmed: bool) -> FakeDisk {
@@ -54,6 +68,11 @@ fn voted(trimmed: bool) -> FakeDisk {
         // The vote is on disk before anything of its term is.
         persist(&mut log, &mut disk, 2 * i, Vec::new(), Some(hard(term, vote, i - 1)));
         persist(&mut log, &mut disk, 2 * i + 1, vec![entry(i, term, 60)], Some(hard(term, vote, i)));
+        if voters(i) != voters(i - 1) {
+            let mut out = Vec::new();
+            log.set_conf_state(LogIndex(i), ConfState { voters: voters(i), ..ConfState::default() }, &mut out);
+            drive(&mut log, &mut disk, out);
+        }
     }
     if trimmed {
         let mut out = Vec::new();
@@ -87,9 +106,9 @@ fn last_record(seg: &[u8]) -> usize {
     record::decode_all(seg).unwrap().last().unwrap().0
 }
 
-/// What must hold of a log cut at damage, now and after more writes and
-/// restarts: no other entries than before, the newest term, no other vote
-/// in it, and the mark until the log is whole.
+/// What must hold of a log cut at damage, now and after more writes, trims
+/// and restarts: no other entries than before, the newest term, no other
+/// vote in it, the voters, and the mark until the log is whole.
 fn check_cut(log: RaftLog, disk: &mut FakeDisk, before: &[(u64, u64)], at: &str) {
     let hs = hard_state(&log);
     assert_eq!(hs.term, TERM, "{at}");
@@ -98,6 +117,9 @@ fn check_cut(log: RaftLog, disk: &mut FakeDisk, before: &[(u64, u64)], at: &str)
     assert!(kept.iter().all(|e| before.contains(e)), "{at}: {kept:?}");
     let blank = log.is_blank();
     assert!(blank || (hs.commit <= log.last_index().unwrap() && hs.commit + 1 >= log.first_index().unwrap()), "{at}: {hs:?}");
+    let members = known(&log);
+    let (first, last) = (log.first_index().unwrap(), log.last_index().unwrap());
+    assert!(if blank { members.is_empty() } else { (first - 1..=last).any(|i| voters(i) == members) }, "{at}: [{first}, {last}] with {members:?}");
     // A power loss right after the start changes nothing.
     disk.crash();
     let mut log = reopen(disk);
@@ -114,6 +136,17 @@ fn check_cut(log: RaftLog, disk: &mut FakeDisk, before: &[(u64, u64)], at: &str)
     assert!(log.is_cut() && log.damage().is_none(), "{at}: {:?}", log.damage());
     assert_eq!(log.last_index().unwrap(), next + 11, "{at}");
     assert_eq!(held(&log)[..kept.len()], kept[..], "{at}");
+    // The files in front of the cut go: the others say all there is to know.
+    let hs = HardState { commit: next, ..hs };
+    persist(&mut log, disk, 998, Vec::new(), Some(hs.clone()));
+    let mut out = Vec::new();
+    log.set_applied(LogIndex(next));
+    log.compact(LogIndex(next), &mut out);
+    drive(&mut log, disk, out);
+    persist(&mut log, disk, 999, Vec::new(), Some(hs.clone()));
+    disk.crash();
+    let mut log = reopen(disk);
+    assert_eq!((known(&log), log.is_cut(), log.first_index().unwrap()), (members, true, next), "{at}: trimmed");
     whole(&mut log, disk);
     persist(&mut log, disk, 1_000, Vec::new(), Some(hs));
     assert!(!reopen(disk).is_cut(), "{at}: whole again");
@@ -166,6 +199,36 @@ fn zeros_inside_the_log_cut_it() {
         let log = reopen(&mut disk);
         assert!(log.is_cut(), "{name} {range:?}");
         check_cut(log, &mut disk, &before, &format!("{name} {range:?}"));
+    }
+}
+
+/// A power loss as a new segment was begun: only a part of its first records
+/// is on disk. The log goes on in it, and later it is the only one left.
+#[test]
+fn a_header_that_was_cut_short_is_completed() {
+    let good = voted(false);
+    let names = good.segment_names();
+    let begun = names.last().unwrap();
+    let header = record::decode_all(&good.files[begun]).unwrap();
+    let end = header.iter().find(|(_, r)| matches!(r, Record::Entries { .. })).expect("entries").0;
+    for cut in 0..end {
+        let mut disk = good.crashed_copy();
+        disk.files.get_mut(begun).unwrap()[cut..].fill(0);
+        settle(&mut disk);
+        let mut log = reopen(&mut disk);
+        let (members, next) = (known(&log), log.last_index().unwrap() + 1);
+        assert_eq!(members, voters(next - 1), "{cut}");
+        for i in next..next + 3 {
+            persist(&mut log, &mut disk, i, vec![entry(i, TERM, 60)], Some(hard(TERM, VOTE, i)));
+        }
+        let mut out = Vec::new();
+        log.set_applied(LogIndex(next));
+        log.compact(LogIndex(next), &mut out);
+        drive(&mut log, &mut disk, out);
+        persist(&mut log, &mut disk, 99, Vec::new(), Some(hard(TERM, VOTE, next)));
+        disk.crash();
+        let log = reopen(&mut disk);
+        assert_eq!((log.first_index().unwrap(), known(&log)), (next, members), "{cut}");
     }
 }
 
@@ -308,7 +371,7 @@ fn the_only_copy_is_never_cut() {
     let good = voted(false);
     for (s, name) in good.segment_names().iter().enumerate() {
         let mut disk = good.crashed_copy();
-        disk.files.get_mut(name).unwrap()[300] ^= 0x10;
+        disk.files.get_mut(name).unwrap()[40] ^= 0x10;
         let damaged = disk.files.clone();
         for _ in 0..2 {
             let (_, events) = start(&mut disk, 1, true);

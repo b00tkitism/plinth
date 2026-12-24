@@ -11,18 +11,19 @@ use raft::{Raft, StateRole, LOST_TAIL_CONTEXT};
 
 /// Three members 1..=3; member `i` holds entries 1..=`last[i]` of term 1.
 fn members(last: [u64; 3]) -> Vec<Raft<MemStorage>> {
-    (0..3)
-        .map(|i| {
-            let store = MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
-            let entries: Vec<Entry> = (1..=last[i]).map(|index| Entry { index, term: 1, ..Entry::default() }).collect();
-            store.wl().append(&entries).unwrap();
-            let cfg = raft_config(NodeId(i as u64 + 1), GroupId(1), 7, &Tune::default(), 0);
-            let logger = slog::Logger::root(slog::Discard, slog::o!());
-            let mut r = Raft::new(&cfg, store, &logger).unwrap();
-            r.become_follower(1, 0);
-            r
-        })
-        .collect()
+    (0..3).map(|i| member(i as u64 + 1, vec![1, 2, 3], last[i])).collect()
+}
+
+/// Member `id`, which knows `voters` and holds entries up to `last`.
+fn member(id: u64, voters: Vec<u64>, last: u64) -> Raft<MemStorage> {
+    let store = MemStorage::new_with_conf_state(ConfState::from((voters, vec![])));
+    let entries: Vec<Entry> = (1..=last).map(|index| Entry { index, term: 1, ..Entry::default() }).collect();
+    store.wl().append(&entries).unwrap();
+    let cfg = raft_config(NodeId(id), GroupId(1), 7, &Tune::default(), 0);
+    let logger = slog::Logger::root(slog::Discard, slog::o!());
+    let mut r = Raft::new(&cfg, store, &logger).unwrap();
+    r.become_follower(1, 0);
+    r
 }
 
 /// Deliver messages until none is left, except to and from `down`.
@@ -480,6 +481,10 @@ fn a_voter_or_an_equal_log_does_not_make_a_removed_member_campaign() {
     rs[0].apply_conf_change(&cc).unwrap();
     assert!(removed_and_ahead(&rs[0], &vote(3, 3)));
     assert!(!removed_and_ahead(&rs[0], &vote(2, 4)), "the candidate holds as much");
+    let mut knows_nobody = member(1, vec![], 4);
+    assert!(!removed_and_ahead(&knows_nobody, &vote(3, 3)));
+    knows_nobody.campaign(raft::CAMPAIGN_PRE_ELECTION);
+    assert_eq!(knows_nobody.state, StateRole::Leader, "it would win alone");
 }
 
 /// Entry `index` of term 1: the change that removes member 1 of 1..=3.

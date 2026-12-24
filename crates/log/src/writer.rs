@@ -227,14 +227,14 @@ impl RaftLog {
     }
 
     /// The first records of segment `name`: everything recovery needs if
-    /// every older segment is gone.
+    /// every older segment is gone. `Boot` comes last: with it in place the
+    /// others are too (`Scan::whole`).
     pub(crate) fn header(&self, name: u64) -> Vec<Record> {
         let term = self.state.term_of(name.saturating_sub(1)).unwrap_or(self.state.prev_term);
         let mut header = vec![Record::Begin { index: name, term }, Record::HardState(self.state.hard.clone())];
         if self.state.applied > 0 {
             header.push(Record::Applied(self.state.applied));
         }
-        header.push(Record::Boot(self.state.boot));
         if let Some(m) = &self.state.marker {
             header.push(Record::Marker(m.clone()));
         }
@@ -244,6 +244,7 @@ impl RaftLog {
         for (index, conf) in &self.state.confs {
             header.push(Record::Conf { index: *index, conf: conf.clone() });
         }
+        header.push(Record::Boot(self.state.boot));
         header
     }
 

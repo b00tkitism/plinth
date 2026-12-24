@@ -2623,10 +2623,11 @@ pub(crate) fn member_change(group: GroupId, current: &ConfState, voters: &[NodeI
 /// gives up. A vote request from a voter whose log is behind this one
 /// shows they still count it as a member and lack its entries: it
 /// campaigns (in its own configuration), so that it can hand them on and
-/// then hand leadership over (`hand_over_if_removed`).
+/// then hand leadership over (`hand_over_if_removed`). Not one that knows no
+/// voters: with none to ask, raft lets it win.
 pub(crate) fn removed_and_ahead<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) -> bool {
     let log = &raft.raft_log;
-    plain_vote(m) && !raft.promotable() && (m.log_term, m.index) < (log.last_term(), log.last_index())
+    plain_vote(m) && !raft.promotable() && knows_voters(raft) && (m.log_term, m.index) < (log.last_term(), log.last_index())
 }
 
 /// Sim seed 102600981: no leader spoke to this member for long, or answered
@@ -2636,7 +2637,11 @@ pub(crate) fn removed_and_ahead<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessag
 /// lack: it campaigns, as in [`removed_and_ahead`]. Voters that hear a leader
 /// refuse it (pre-vote).
 fn alone_ahead<S: Storage>(raft: &raft::Raft<S>) -> bool {
-    !raft.promotable() && !raft.lost_tail && !raft.prs().conf().to_conf_state().voters.is_empty()
+    !raft.promotable() && !raft.lost_tail && knows_voters(raft)
+}
+
+fn knows_voters<S: Storage>(raft: &raft::Raft<S>) -> bool {
+    !raft.prs().conf().to_conf_state().voters.is_empty()
 }
 
 /// Sim seed 723: after an allowed loss (two members lost a committed entry
