@@ -27,6 +27,9 @@ pub const REINDEX_JOBS_MAX: usize = 64;
 /// group is free again (e.g. the leader moved on). Its file is then kept:
 /// whether the merge applied is not known.
 pub const REINDEX_WAIT_TICKS: u32 = 60;
+/// Least log time between two `Action::PruneStored` of a group and store: a
+/// busy group stores a side part a minute, and each would ask for listings.
+pub const PRUNE_EVERY_MS: u64 = 3_600_000;
 
 /// An engine refusal as the admin tool shows it.
 fn admin_error_text(e: AdminError) -> String {
@@ -275,10 +278,10 @@ pub enum Action {
         /// deleted first.
         replaces: Option<GroupId>,
     },
-    /// Delete the side parts of `group` in store `store` that the part
-    /// at `index` (log time `time`), just verified there, makes old
-    /// (`jobs::prune_sides`).
-    PruneSides {
+    /// Delete the snapshots and side parts of `group` in store `store` that
+    /// the part at `index` (log time `time`), just verified there, makes
+    /// old (`jobs::prune_stored`).
+    PruneStored {
         /// Group.
         group: GroupId,
         /// The store (index into the helper's stores).
@@ -422,6 +425,8 @@ pub struct Core {
     leaving: BTreeSet<GroupId>,
     merging: BTreeMap<GroupId, ()>,
     base_verified: BTreeMap<(GroupId, LogIndex), usize>,
+    /// Per group and store: the log time of the last `Action::PruneStored`.
+    pruned: BTreeMap<(GroupId, usize), LogTime>,
     /// Groups with a reindex job running or waiting for the engine.
     reindexing: BTreeSet<GroupId>,
     /// Restored bases being stored, (from, to), with who waits for each.
@@ -464,6 +469,7 @@ impl Core {
             leaving: BTreeSet::new(),
             merging: BTreeMap::new(),
             base_verified: BTreeMap::new(),
+            pruned: BTreeMap::new(),
             reindexing: BTreeSet::new(),
             restore_waiters: Vec::new(),
             drain_scans: BTreeSet::new(),
@@ -792,7 +798,11 @@ impl Core {
                         out.push(Action::Merge(job.group, index));
                     }
                     Uploaded::Side { index, time } => {
-                        out.push(Action::PruneSides { group: job.group, store: job.store, index, time });
+                        let last = self.pruned.entry((job.group, job.store)).or_default();
+                        if last.0 == 0 || time.0.saturating_sub(last.0) >= PRUNE_EVERY_MS {
+                            *last = time;
+                            out.push(Action::PruneStored { group: job.group, store: job.store, index, time });
+                        }
                     }
                     _ => {}
                 }
@@ -1585,9 +1595,16 @@ mod tests {
             done,
             vec![
                 Action::ToEngine(ToEngine::Verified { group: GroupId(281474976710658), object: obj, dc: DcId(2) }),
-                Action::PruneSides { group: GroupId(281474976710658), store: 1, index: LogIndex(9), time: plinth_core::LogTime(77) },
+                Action::PruneStored { group: GroupId(281474976710658), store: 1, index: LogIndex(9), time: plinth_core::LogTime(77) },
             ]
         );
+        // Another within the hour prunes nothing, one after it does.
+        let mut prunes = |ms: u64, store: usize| {
+            let what = UploadWhat::Engine(Uploaded::Side { index: LogIndex(10), time: plinth_core::LogTime(77 + ms) });
+            let job = UploadJob { what, store, ..job.clone() };
+            c.handle(CoreEvent::UploadDone { job, result: Ok((5, 6)) }).iter().any(|a| matches!(a, Action::PruneStored { .. }))
+        };
+        assert_eq!([(PRUNE_EVERY_MS - 1, 1), (PRUNE_EVERY_MS, 1), (PRUNE_EVERY_MS + 1, 1), (1, 0)].map(|(ms, store)| prunes(ms, store)), [false, true, false, true]);
         // A failed upload prunes nothing.
         let failed = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Err("x".into()) });
         assert!(matches!(failed.as_slice(), [Action::Log(_), Action::Heal { path }, Action::AskMembers(_)] if *path == job.path), "{failed:?}");

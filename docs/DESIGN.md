@@ -605,6 +605,20 @@ upload lives in the engine's memory only. So a lone voter whose log, at its
 start, still reaches below its newest local snapshot takes a new one, also
 with no write.
 
+Old snapshots are deleted from S3; segments and block files, which hold the
+history, never are. Once an hour per group and store, as a side part is
+verified there, the leader's helper finds the newest snapshot older than
+`snapshot_keep_ms` (7 days of log time, from the side parts' names) and the
+newest base at or below it. What is below that base goes: deltas first, the
+newest first, then bases, so what is left at any point still restores. That
+base stays however old it is, and so does everything after it: the newest
+complete set is never touched, and the state of any moment of the last 7 days
+can be restored. Nothing goes that a RAM-cache leader may still read, and side
+parts go after 8 days. A member that needs an older snapshot than the oldest
+base gets that base: a leader's log reaches past every stored snapshot, and a
+follower's copy waits for the entries. A helper that starts brings none of the
+deleted ones back.
+
 This order holds in the DC's own store. A backup DC's store gets each file on
 its own schedule, so its newest snapshot may come before its side part or
 segments. The trim waits for both stores, so a recovery by hand from the

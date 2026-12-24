@@ -14,7 +14,8 @@
 //! - builds the leader's key blocks (reindex jobs);
 //! - keeps keepers' and learners' local copies of their groups' objects;
 //! - removes local warm segments once archived and covered by blocks or
-//!   past the warm window, and dead block files (GC; S3 keeps everything);
+//!   past the warm window, and dead block files (GC; S3 keeps those);
+//! - deletes old snapshots from S3;
 //! - serves admin requests (moves) for the admin CLI.
 //!
 //! IO-free decisions live in [`core`]; IO jobs in [`jobs`]; etcd and S3 are
@@ -172,6 +173,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         upload_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
+        prune_slots: Arc::new(Semaphore::new(PRUNE_JOBS_MAX)),
         members,
         files: PhantomData,
     };
@@ -373,6 +375,10 @@ type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::
 /// files).
 const HEAL_JOBS_MAX: usize = 2;
 
+/// Groups whose old snapshots are deleted from S3 at once (a busy one's hour
+/// is more than a hundred deletes, one after another).
+const PRUNE_JOBS_MAX: usize = 8;
+
 /// How uploads to a failing store are repeated.
 fn backoff(cfg: &HelperConfig) -> Backoff {
     Backoff { min: Duration::from_millis(cfg.upload.retry_min_ms), max: Duration::from_millis(cfg.upload.retry_max_ms) }
@@ -400,6 +406,8 @@ struct Runtime<S, F> {
     reindex_slots: Arc<Semaphore>,
     /// Damaged files checked, and groups stored again, at once.
     heal_slots: Arc<Semaphore>,
+    /// Groups whose old snapshots are deleted from S3 at once.
+    prune_slots: Arc<Semaphore>,
     /// The other helpers of this DC.
     members: Arc<cluster::HelperCluster>,
     /// The engine whose files the jobs build and check.
@@ -536,11 +544,15 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
-            Action::PruneSides { group, store, index, time } => {
+            Action::PruneStored { group, store, index, time } => {
                 let Some(s) = self.stores.get(store).cloned() else { return };
+                let (keep, slots) = (self.cfg.upload.snapshot_keep_ms, self.prune_slots.clone());
+                // Not known what the engine still reads: in an hour again.
+                let Some(floor) = self.statuses.borrow().iter().find(|s| s.group == group && !s.loading).map(|s| s.snap_floor) else { return };
                 tokio::spawn(async move {
-                    if let Err(e) = jobs::prune_sides(s.as_ref(), group, index, time).await {
-                        eprintln!("plinth-helper: deleting old side parts of group {} in store {store}: {e}", group.0);
+                    let Ok(_slot) = slots.acquire().await else { return };
+                    if let Err(e) = jobs::prune_stored(s.as_ref(), group, (index, time), keep, floor).await {
+                        eprintln!("plinth-helper: deleting old snapshots of group {} in store {store}: {e}", group.0);
                     }
                 });
             }

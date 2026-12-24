@@ -109,6 +109,8 @@ pub enum Point {
     GcDelete,
     /// GC removed a snapshot file below the trimmed one.
     SnapshotPrune,
+    /// An old snapshot was deleted from S3.
+    StoredPrune,
     // ----- Admin steps, after the group applied them -----
     /// A group was created on its members.
     CreateGroup,
@@ -169,7 +171,7 @@ pub enum Point {
 
 impl Point {
     /// Every point, in declaration order.
-    pub const ALL: [Point; 64] = {
+    pub const ALL: [Point; 65] = {
         use Point::*;
         [
             LogCreate, LogAppend, LogSync, LogDirSync, LogSyncFs, LogSyncFsInFlight, LogTrim,
@@ -177,7 +179,7 @@ impl Point {
             SideCreate, SideWrite, SideSync, SideInstall, SideTmpRemove,
             WarmCreate, WarmAppend, WarmClose, WarmSync, WarmDirSync, WarmRemove,
             ExportCreate, ExportWrite, ExportSync, ExportInstall, ExportDirSync, ExportTmpRemove,
-            S3Upload, S3Verify, BlockWrite, MergeFetch, MergePidx, GcDelete, SnapshotPrune,
+            S3Upload, S3Verify, BlockWrite, MergeFetch, MergePidx, GcDelete, SnapshotPrune, StoredPrune,
             CreateGroup, JoinGroup, ChangeMembers, TransferLeader, ReindexSwap,
             VShardFreeze, VShardExportLive, VShardExport, VShardImport, VShardImportDelta, VShardActivate,
             VShardRelease, VShardUnfreeze, VShardDropImport, MoveSwap,

@@ -11,7 +11,7 @@ use plinth_core::engine::EngineFiles;
 use plinth_core::control::{DiskSpace, ToEngine};
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::{Key, DcId, DirEpoch, GroupId, LogTime, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
 use plinth_core::request::CoreRequest;
 use plinth_wire::{FeedAnswer, Wire};
 use std::fmt::Debug;
@@ -419,6 +419,8 @@ pub struct BlockStats {
     pub lost: u64,
     /// Of those, stored again from a member's copy.
     pub stored_again: u64,
+    /// Old snapshots deleted from S3.
+    pub pruned: u64,
 }
 
 /// Simulated time of the Unix epoch offset used for wall clocks.
@@ -710,6 +712,9 @@ pub struct World<M, E: SimEngine> {
     pub(crate) helpers: Vec<HelperState>,
     /// Simulated S3: key -> bytes.
     pub(crate) s3: BTreeMap<String, Vec<u8>>,
+    /// The oldest whole snapshot S3 kept of each group whose older ones were
+    /// deleted (`prune_stored`): the real helper's oldest base.
+    pub(crate) oldest_base: BTreeMap<GroupId, LogIndex>,
     /// Each DC's etcd map: vshard -> (group, entry epoch).
     pub(crate) maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
     /// group -> voter node indexes (all in the group's DC).
@@ -888,6 +893,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             stalls: BTreeMap::new(),
             helpers,
             s3: BTreeMap::new(),
+            oldest_base: BTreeMap::new(),
             maps: BTreeMap::new(),
             groups,
             feeds: Vec::new(),

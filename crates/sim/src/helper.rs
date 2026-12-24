@@ -24,7 +24,7 @@ use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStat
 use plinth_core::io::{Input, Listener};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::crash::Point;
-use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, MapEpoch, MoveUnit, NodeId};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId};
 use plinth_core::cold::FileId;
 use plinth_wire::{frame_into, FrameReader};
 use rand::Rng;
@@ -164,6 +164,9 @@ pub(crate) struct ReplicaChange {
 /// long, as the planner does, and tried again (the group's voters may have
 /// changed under it).
 const REPLICA_CHANGE_MAX: u64 = 20_000 * MS;
+/// Log time the sim's S3 keeps snapshots for (ms): two at the default
+/// interval.
+const STORED_KEEP_MS: u64 = 10_000;
 
 /// A member change in progress: one voter is removed, then added back.
 pub(crate) struct MemberChange {
@@ -994,7 +997,42 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if self.reach(i, Point::S3Verify) {
             return;
         }
-        self.helper_send(i, &ToEngine::Verified { group, object, dc });
+        self.helper_send(i, &ToEngine::Verified { group, object: object.clone(), dc });
+        if let Uploaded::Side { index, time } = object {
+            self.prune_stored(i, group, index, time);
+        }
+    }
+
+    /// As the real helper's `jobs::prune_stored`, but at every side part and
+    /// after `STORED_KEEP_MS`: node `i`'s helper deletes from S3 the
+    /// snapshots of `group` below the newest whole one (the real helper's
+    /// newest base) that every snapshot of that time restores from. Newest
+    /// delta first, so what is left at any point still restores. (Side
+    /// parts live 8 days: never deleted here.)
+    fn prune_stored(&mut self, i: usize, group: GroupId, index: LogIndex, time: LogTime) {
+        let Some(status) = self.helpers[i].status.get(&group).filter(|s| !s.loading) else { return };
+        let floor = status.snap_floor;
+        let prefix = format!("{}/{}/sec/", dc_of(group).0, group.0);
+        let sides = self.s3.range(prefix.clone()..).map_while(|(k, _)| k.strip_prefix(&prefix)?.split_once('-'));
+        let sides = sides.filter_map(|(i, t)| Some((LogIndex(i.parse().ok()?), t.parse::<u64>().ok()?)));
+        let cut = sides.take_while(|(i, t)| *i < index && t.saturating_add(STORED_KEEP_MS) < time.0).map(|(i, _)| i).last();
+        let Some(cut) = cut.map(|c| floor.map_or(c, |f| c.min(f))) else { return };
+        let key = |index| object_key::<E>(group, &Uploaded::Snapshot { index }, 0);
+        let old: Vec<String> = self.s3.range(key(LogIndex(0))..=key(cut)).map(|(k, _)| k.clone()).collect();
+        let whole = |k: &String| self.s3.get(k).is_some_and(|b| plinth_state::snapfile::since(&mut b.as_slice()).is_ok_and(|s| s == LogIndex(0)));
+        let Some(start) = old.iter().rposition(whole) else { return };
+        let Some(base) = old[start].rsplit('/').next().and_then(|n| n.parse().ok()).map(LogIndex) else { return };
+        if start == 0 {
+            return;
+        }
+        self.oldest_base.insert(group, base);
+        for key in old[..start].iter().rev() {
+            self.s3.remove(key);
+            self.blocks.pruned += 1;
+            if self.reach(i, Point::StoredPrune) {
+                return;
+            }
+        }
     }
 
     /// As the real helper (`jobs::next_segment`): the lower of the node's
@@ -1080,13 +1118,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// A whole snapshot (a base) of `group`, as the real helper's
     /// `jobs::fetch_base` serves it: ending at the first snapshot index S at
     /// or after `needed`, the group's deltas in S3 from its first (which
-    /// holds every key) up to S, merged; with S. The sim keeps no bases.
+    /// holds every key, or its `oldest_base`) up to S, merged; with S. The
+    /// sim keeps no other bases.
     /// Never a lone delta (it holds only the keys changed since the
     /// snapshot before, sim seed 4302100), never one ending below `needed`:
     /// "not yet" if no snapshot reaches it (the engine asks again).
     pub(crate) fn base_at(&self, group: GroupId, needed: LogIndex) -> Result<(LogIndex, Vec<u8>), String> {
         let key = |index| object_key::<E>(group, &Uploaded::Snapshot { index }, 0);
-        let (first, from, end) = (key(LogIndex(0)), key(needed), key(LogIndex(u64::MAX)));
+        // Below it no chain has a start: a deposed leader may have stored a
+        // lone old delta again.
+        let oldest = self.oldest_base.get(&group).copied().unwrap_or_default();
+        let (first, from, end) = (key(oldest), key(needed.max(oldest)), key(LogIndex(u64::MAX)));
         let Some(last) = self.s3.range(from..=end).next().map(|(k, _)| k.clone()) else {
             return Err(format!("not yet: no snapshot at or after {}", needed.0));
         };
@@ -2354,7 +2396,7 @@ mod tests {
         w.member_change = Some(MemberChange { group, victim: full[0], full, stage: MemberStage::AddBack, stage_started: 0, task: None });
         w.final_reads();
         assert!(!w.probing && w.history.stuck.is_empty(), "waited for");
-        w.now += 120_000 * MS;
+        w.now += crate::clients::FINAL_WAIT_MAX;
         w.final_reads();
         assert!(w.probing, "not for ever");
         w.final_reads();

@@ -673,7 +673,8 @@ mod tests {
 
     /// Files damaged on the nodes' disks and objects S3 loses: the checkers
     /// find nothing, and together the seeds take every way a file heals (S3's
-    /// copy, another leader that writes it again, another member's copy).
+    /// copy, another leader that writes it again, another member's copy). Old
+    /// snapshots are deleted from S3 meanwhile.
     #[test]
     fn seeds_heal_damaged_files_and_lost_objects() {
         let mut total = crate::BlockStats::default();
@@ -690,8 +691,9 @@ mod tests {
             add(&mut total.not_healed, b.not_healed);
             add(&mut total.lost, b.lost);
             add(&mut total.stored_again, b.stored_again);
+            add(&mut total.pruned, b.pruned);
         }
-        let seen = [total.damaged, total.named, total.healed, total.not_healed, total.lost, total.stored_again];
+        let seen = [total.damaged, total.named, total.healed, total.not_healed, total.lost, total.stored_again, total.pruned];
         assert!(seen.iter().all(|n| *n > 0), "{total:?}");
     }
 

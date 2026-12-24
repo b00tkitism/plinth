@@ -274,6 +274,8 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// - a snapshot or base at index I goes to a store only once that store
 ///   has every local segment below I (a snapshot never points
 ///   at a segment S3 lacks).
+/// - nor do the snapshot files below a store's first base: it deleted them
+///   (`prune_stored`), and that base serves whoever asks for one.
 ///
 /// No `Verified` is sent: the engine re-announces unverified files after
 /// `Hello` and those uploads find the object already there. Returns how
@@ -316,9 +318,19 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
         files.iter().filter(|(_, k, _)| *k != Kind::Warm).map(|&(g, k, i)| (g, i, k != Kind::Sec, k)).collect();
     snaps.sort();
     let mut parts_failed: BTreeSet<(usize, GroupId, LogIndex)> = BTreeSet::new();
+    // Per store: its first base of the group at hand (an error: none).
+    let (mut at_hand, mut first_base) = (None, vec![None; stores.len()]);
     for (group, index, _, kind) in snaps {
+        if at_hand.replace(group) != Some(group) {
+            for (store, first) in stores.iter().zip(&mut first_base) {
+                *first = first_at(store.as_ref(), group, Kind::Base, LogIndex(0)).await.unwrap_or_default();
+            }
+        }
         let mut sum = None;
         for (i, store) in stores.iter().enumerate() {
+            if first_base[i].is_some_and(|b| index < b) {
+                continue;
+            }
             if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..(group, index)).next() {
                 eprintln!("plinth-helper: {kind:?} {} of group {} not swept to store {i}: segment {} is not there", index.0, group.0, seg.0);
                 if kind == Kind::Sec {
@@ -513,7 +525,7 @@ pub const SIDE_PART_KEEP_MS: u64 = 8 * plinth_core::limits::DAY_MS;
 /// The side part of `group`'s snapshot at `index` for the engine, at
 /// `fetch/<request>`: from the first store and DC prefix holding one, else
 /// (every store answered, none holds one) an empty file. A part is missing
-/// only once deleted (`prune_sides`): restoring without it and replaying
+/// only once deleted (`prune_stored`): restoring without it and replaying
 /// the log gives the same queues. Any store error is an error (the engine
 /// asks again), never "none".
 pub async fn fetch_side<S: ObjectStore>(
@@ -550,20 +562,66 @@ pub async fn fetch_side<S: ObjectStore>(
     Ok(rel)
 }
 
-/// Delete the side parts of `group` (under `dc`'s prefix) in `store`
-/// that the part at `index`, log time `time`, verified there, makes old:
-/// lower index and more than `SIDE_PART_KEEP_MS` older. Returns how many.
-pub async fn prune_sides<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex, time: LogTime) -> Result<usize, String> {
-    let prefix = object_prefix(group, Kind::Sec);
-    let mut n = 0;
-    for key in list_all(store, &prefix, None).await? {
-        let Some((i, t)) = parse_side_key(&prefix, &key) else { continue };
-        if i < index && t.0.saturating_add(SIDE_PART_KEEP_MS) < time.0 {
-            store.delete(&key).await.map_err(|e| e.to_string())?;
-            n += 1;
+/// Delete from `store` what the side part of `group` at `index`, log time
+/// `time`, just verified there, makes old. The parts' names carry the log
+/// times, and a listing of the old ones says all:
+/// - the snapshots (deltas and bases) below the newest base that is at or
+///   below every snapshot of the last `keep_ms` and one older: a restore
+///   reads from that base on, one that asks for less gets it (`fetch_base`).
+///   Without such a base nothing goes. Deltas first, newest first, so what is
+///   left at any point still restores;
+/// - the side parts more than `SIDE_PART_KEEP_MS` older.
+///
+/// No snapshot at or above `floor` goes, nor what it is restored from
+/// (`GroupStatus::snap_floor`: damaged here, it is read again from S3).
+/// Returns how many objects went. Segments and block files stay for good.
+pub async fn prune_stored<S: ObjectStore>(
+    store: &S,
+    group: GroupId,
+    (index, time): (LogIndex, LogTime),
+    keep_ms: u64,
+    floor: Option<LogIndex>,
+) -> Result<usize, String> {
+    let older = |t: LogTime, ms: u64| t.0.saturating_add(ms) < time.0;
+    let sides = old_sides(store, group, |i, t| i < index && older(t, keep_ms.min(SIDE_PART_KEEP_MS))).await?;
+    let mut old = Vec::new();
+    if let Some(cut) = sides.iter().filter(|(_, _, t)| older(*t, keep_ms)).map(|(_, i, _)| *i).max() {
+        let cut = floor.map_or(cut, |f| cut.min(f));
+        let end = |kind, i: LogIndex| object_key(group, kind, i);
+        let bases = list_until(store, &object_prefix(group, Kind::Base), None, Some(&end(Kind::Base, LogIndex(cut.0.saturating_add(1))))).await?;
+        if let Some(start) = bases.last().and_then(|k| parse_object_key(&object_prefix(group, Kind::Base), k)) {
+            old = list_until(store, &object_prefix(group, Kind::Snap), None, Some(&end(Kind::Snap, start))).await?;
+            old.reverse();
+            old.extend(bases.into_iter().rev().skip(1));
         }
     }
-    Ok(n)
+    old.extend(sides.into_iter().filter(|(_, _, t)| older(*t, SIDE_PART_KEEP_MS)).map(|(key, ..)| key));
+    for key in &old {
+        store.delete(key).await.map_err(|e| format!("delete {key}: {e}"))?;
+    }
+    Ok(old.len())
+}
+
+/// `group`'s side parts in `store` up to the first that is not `old`: log
+/// times only grow with the index, so no young one's page is read.
+async fn old_sides<S: ObjectStore>(store: &S, group: GroupId, old: impl Fn(LogIndex, LogTime) -> bool) -> Result<Vec<(String, LogIndex, LogTime)>, String> {
+    let prefix = object_prefix(group, Kind::Sec);
+    let (mut out, mut after) = (Vec::new(), None::<String>);
+    loop {
+        let page = store.list(&prefix, after.as_deref(), LIST_PAGE).await.map_err(|e| format!("list {prefix}: {e}"))?;
+        let full = page.len() == LIST_PAGE;
+        after = page.last().cloned();
+        for key in page {
+            let Some((i, t)) = parse_side_key(&prefix, &key) else { continue };
+            if !old(i, t) {
+                return Ok(out);
+            }
+            out.push((key, i, t));
+        }
+        if !full {
+            return Ok(out);
+        }
+    }
 }
 
 /// A whole snapshot (a base) of `group` for the engine, ending at the first
@@ -618,8 +676,13 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, ne
         }
         return Err(FetchFailed::Missing(format!("{key} vanished")));
     }
-    merged_base(store, data_dir, group, index, &rel).await?;
-    Ok(Some((rel, index)))
+    match (merged_base(store, data_dir, group, index, &rel).await, based) {
+        (Ok(()), _) => Ok(Some((rel, index))),
+        // A lone old delta: those before it are deleted (`prune_stored`), and
+        // a leader of that time stored its own again.
+        (Err(FetchFailed::Missing(_)), Some(base)) if download_verified(store, data_dir, &object_key(group, Kind::Base, base), &rel, None).await? => Ok(Some((rel, base))),
+        (Err(e), _) => Err(e),
+    }
 }
 
 /// The store's chain of `group` merged up to its snapshot at `index`, at
@@ -1837,14 +1900,17 @@ pub(crate) async fn list_all<S: ObjectStore>(store: &S, prefix: &str, after: Opt
     list_until(store, prefix, after, None).await
 }
 
+/// Keys asked for in one listing (S3's most).
+const LIST_PAGE: usize = 1000;
+
 /// Every S3 key under `prefix` after `after` and below `end`, in order;
 /// listing stops at the first key at or past `end`.
 async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>, end: Option<&str>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut after = after;
     loop {
-        let page = store.list(prefix, after.as_deref(), 1000).await.map_err(|e| e.to_string())?;
-        let full = page.len() == 1000;
+        let page = store.list(prefix, after.as_deref(), LIST_PAGE).await.map_err(|e| e.to_string())?;
+        let full = page.len() == LIST_PAGE;
         after = page.last().cloned();
         for key in page {
             if end.is_some_and(|e| key.as_str() >= e) {
@@ -3308,19 +3374,151 @@ mod tests {
         assert_eq!(tmp_files(&data), 0);
     }
 
+    /// Hours of log time.
+    const H: u64 = DAY / 24;
+
+    /// A store with group 1's snapshots `(kind, index)`, each delta with a
+    /// side part of its index's hour, and another group's.
+    fn stored(snaps: &[(Kind, u64)]) -> MemStore {
+        let s = MemStore::new(DcId(1));
+        for &(kind, i) in snaps {
+            s.insert(&object_key(GroupId(1), kind, LogIndex(i)), vec![1]);
+            s.insert(&object_key(GroupId(2), kind, LogIndex(i)), vec![1]);
+            if kind == Kind::Snap {
+                s.insert(&sec_key(i, i * H), vec![1]);
+            }
+        }
+        s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(1)), vec![1]);
+        s
+    }
+
+    /// What `s` holds of group 1 as `(kind, index)`; the other group's
+    /// snapshots and the segment are all there.
+    fn left(s: &MemStore) -> Vec<(Kind, u64)> {
+        let keys = s.keys();
+        assert!(keys.contains(&object_key(GroupId(1), Kind::Warm, LogIndex(1))));
+        let of = |g, kind| {
+            let prefix = object_prefix(GroupId(g), kind);
+            keys.iter().filter_map(|k| parse_object_key(&prefix, k)).map(|i| (kind, i.0)).collect::<Vec<_>>()
+        };
+        let sides = keys.iter().filter_map(|k| parse_side_key(&object_prefix(GroupId(1), Kind::Sec), k)).map(|(i, _)| (Kind::Sec, i.0));
+        [of(1, Kind::Base), of(1, Kind::Snap), sides.collect()].concat()
+    }
+
+    /// Group 1's part at `index`, an hour of log time each, was verified.
+    async fn pruned(s: &MemStore, index: u64, keep: u64, floor: Option<u64>) -> Result<usize, String> {
+        prune_stored(s, GroupId(1), (LogIndex(index), LogTime(index * H)), keep, floor.map(LogIndex)).await
+    }
+
+    const CHAIN: [(Kind, u64); 9] = [
+        (Kind::Snap, 1),
+        (Kind::Snap, 2),
+        (Kind::Base, 2),
+        (Kind::Snap, 3),
+        (Kind::Snap, 4),
+        (Kind::Base, 4),
+        (Kind::Snap, 5),
+        (Kind::Base, 5),
+        (Kind::Snap, 6),
+    ];
+
     #[tokio::test]
     async fn old_side_parts_go_once_a_newer_one_is_8_days_younger() {
         let s = MemStore::new(DcId(1));
-        for (i, t) in [(3, 0), (4, DAY), (5, 9 * DAY), (6, 0)] {
+        for (i, t) in [(3, 0), (4, DAY), (5, 9 * DAY), (6, 9 * DAY)] {
             s.insert(&sec_key(i, t), vec![1]);
         }
         s.insert("1/2/sec/00000000000000000001-00000000000000000000", vec![1]);
-        // The part at 5 (day 9): 3 is more than 8 days older, 4 is not; 6 is
-        // newer whatever its time; another group's are not looked at.
-        assert_eq!(prune_sides(&s, GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(1));
+        // The part at 5 (day 9): 3 is more than 8 days older, 4 is not;
+        // another group's are not looked at.
+        for (keep, n) in [(7 * DAY, 1), (7 * DAY, 0), (0, 0), (20 * DAY, 0)] {
+            assert_eq!(prune_stored(&s, GroupId(1), (LogIndex(5), LogTime(9 * DAY)), keep, None).await, Ok(n));
+        }
         let left: Vec<String> = s.keys();
-        assert_eq!(left, vec![sec_key(4, DAY), sec_key(5, 9 * DAY), sec_key(6, 0), "1/2/sec/00000000000000000001-00000000000000000000".to_string()]);
-        assert_eq!(prune_sides(&s, GroupId(1), LogIndex(5), LogTime(9 * DAY)).await, Ok(0));
+        assert_eq!(left, vec![sec_key(4, DAY), sec_key(5, 9 * DAY), sec_key(6, 9 * DAY), "1/2/sec/00000000000000000001-00000000000000000000".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn stored_snapshots_go_below_the_base_that_restores_the_last_days() {
+        let sides = |n: u64| (1..=n).map(|i| (Kind::Sec, i)).collect::<Vec<_>>();
+        // The newest is of hour 6. Kept for 2 hours: a restore of hour 4 or
+        // later may need 3 (hour 3, older), which is made from the base at 2.
+        let s = stored(&CHAIN);
+        assert_eq!(pruned(&s, 6, 2 * H, None).await, Ok(1), "only the delta below it");
+        assert_eq!(left(&s), [vec![(Kind::Base, 2), (Kind::Base, 4), (Kind::Base, 5)], [2, 3, 4, 5, 6].map(|i| (Kind::Snap, i)).to_vec(), sides(6)].concat());
+        // For 1 hour: from the base at 4.
+        assert_eq!(pruned(&s, 6, H, None).await, Ok(3));
+        assert_eq!(left(&s), [vec![(Kind::Base, 4), (Kind::Base, 5)], [4, 5, 6].map(|i| (Kind::Snap, i)).to_vec(), sides(6)].concat());
+        // For no time: the newest set stays.
+        assert_eq!(pruned(&s, 6, 0, None).await, Ok(2));
+        assert_eq!(left(&s), [vec![(Kind::Base, 5), (Kind::Snap, 5), (Kind::Snap, 6)], sides(6)].concat());
+        assert_eq!(pruned(&s, 6, 0, None).await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn no_stored_snapshot_goes_without_a_base_or_above_the_floor() {
+        let s = stored(&[(Kind::Snap, 1), (Kind::Snap, 2), (Kind::Snap, 3), (Kind::Base, 3)]);
+        assert_eq!(pruned(&s, 3, 0, None).await, Ok(0), "the base is newer than the last old one");
+        // The leader still reads its file at 3: its base at 2 and all after.
+        let s = stored(&CHAIN);
+        assert_eq!(pruned(&s, 6, 0, Some(3)).await, Ok(1));
+        assert_eq!(left(&s)[..4], [(Kind::Base, 2), (Kind::Base, 4), (Kind::Base, 5), (Kind::Snap, 2)]);
+        assert_eq!(pruned(&s, 6, 0, Some(1)).await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn stored_snapshots_go_newest_delta_first_and_bases_last() {
+        let chain = [(Kind::Base, 1), (Kind::Snap, 1), (Kind::Snap, 2), (Kind::Snap, 3), (Kind::Snap, 4), (Kind::Base, 5), (Kind::Snap, 5), (Kind::Snap, 6)];
+        // Whatever a store that fails part way still holds restores: each
+        // delta has a base and every delta between.
+        for works in 0..=5 {
+            let s = stored(&chain);
+            *lock(&s.deletes_left) = Some(works);
+            assert_eq!(pruned(&s, 6, 0, None).await.is_ok(), works == 5);
+            let kept = left(&s);
+            assert_eq!(kept.iter().filter(|(kind, _)| *kind != Kind::Sec).count(), chain.len() - works as usize);
+            for d in 1..=6 {
+                if kept.contains(&(Kind::Snap, d)) {
+                    let base = (1..=d).rev().find(|b| kept.contains(&(Kind::Base, *b)));
+                    let base = base.unwrap_or_else(|| panic!("{works}: no base below {d}: {kept:?}"));
+                    assert!((base + 1..=d).all(|i| kept.contains(&(Kind::Snap, i))), "{works}: a gap below {d}: {kept:?}");
+                }
+            }
+        }
+    }
+
+    /// A server that was away has snapshots here that the stores deleted
+    /// meanwhile: the sweep does not bring them back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_stores_no_snapshot_below_a_stores_first_base() {
+        let (_d, data) = data("sweep-old").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        for (kind, i) in [(Kind::Snap, 2), (Kind::Base, 3), (Kind::Snap, 4), (Kind::Snap, 5)] {
+            put(&data, &local_path(GroupId(1), kind, LogIndex(i)), &empty_snapshot(&mut st));
+        }
+        let stores = vec![Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2)))];
+        let key = |kind, i| object_key(GroupId(1), kind, LogIndex(i));
+        stores[0].insert(&key(Kind::Base, 4), b"base".to_vec());
+        stores[0].insert(&key(Kind::Base, 9), b"base".to_vec());
+        let slots = [Semaphore::new(1), Semaphore::new(1)];
+        let backoff = Backoff { min: Duration::from_millis(1), max: Duration::from_millis(1) };
+        assert_eq!(upload_sweep::<plinth_kvtest::Kv, _>(&stores, &data, backoff, &slots).await, 2 + 4);
+        assert_eq!(stores[0].keys(), [key(Kind::Base, 4), key(Kind::Base, 9), key(Kind::Snap, 4), key(Kind::Snap, 5)]);
+        assert_eq!(stores[1].keys(), [key(Kind::Base, 3), key(Kind::Snap, 2), key(Kind::Snap, 4), key(Kind::Snap, 5)]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_side_parts_ends_at_the_first_young_one() {
+        let s = MemStore::new(DcId(1));
+        for i in 1..=2500 {
+            s.insert(&sec_key(i, i), vec![1]);
+        }
+        let old = |n: u64| move |i: LogIndex, _: LogTime| i.0 <= n;
+        assert_eq!(old_sides(&s, GroupId(1), old(10)).await.unwrap().len(), 10);
+        assert_eq!(*lock(&s.lists), 1);
+        assert_eq!(old_sides(&s, GroupId(1), old(2100)).await.unwrap().len(), 2100);
+        assert_eq!(*lock(&s.lists), 4);
+        assert_eq!(old_sides(&s, GroupId(1), old(9999)).await.unwrap().len(), 2500);
     }
 
     #[tokio::test]
@@ -3654,11 +3852,15 @@ mod tests {
         let mut want = Vec::new();
         plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut want).unwrap();
         assert_eq!(read("fetch/4"), want);
-        // A chain that is not whole is refused, never served.
-        assert!(matches!(fetch_at(5, 2).await, Err(FetchFailed::Missing(why)) if why.contains("merge")));
+        // A chain that is not whole is refused, never served: what came
+        // before delta 3 is deleted, and the next base covers it.
+        assert_eq!(fetch_at(5, 2).await, Ok(("fetch/5".into(), LogIndex(4))));
+        assert_eq!(read("fetch/5"), base4);
+        s.insert(&object_key(GroupId(2), Kind::Snap, LogIndex(3)), b"not whole".to_vec());
+        assert!(matches!(fetch_base(&stores, &data, 8, GroupId(2), LogIndex(2)).await, Err(FetchFailed::Missing(why)) if why.contains("merge")));
         // Nothing at or after `needed` yet: the engine asks again.
         assert!(matches!(fetch_at(6, 8).await, Err(FetchFailed::Missing(why)) if why.starts_with("not yet")));
-        assert!(!Path::new(&data).join("fetch/5").exists() && !Path::new(&data).join("fetch/6").exists());
+        assert!(!Path::new(&data).join("fetch/8").exists() && !Path::new(&data).join("fetch/6").exists());
         // Through `fetch`, as the core asks.
         let j = FetchJob { request: 7, keys: vec![], expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
         assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));

@@ -222,6 +222,9 @@ pub struct UploadConfig {
     /// and 10 s snapshots, base uploads outweighed delta uploads 2.5:1.6
     /// and cost ~3.5% throughput). 0 = count only.
     pub merge_delta_pct: u64,
+    /// Snapshots older than this (log time) are deleted from S3, but for the
+    /// newest base below them (`jobs::prune_stored`).
+    pub snapshot_keep_ms: u64,
     /// How often keepers look for new objects of their groups.
     pub keeper_sync_ms: u64,
     /// How often the cold archive scans local warm segments.
@@ -240,6 +243,7 @@ impl Default for UploadConfig {
             retry_max_ms: 30_000,
             merge_after_deltas: 60,
             merge_delta_pct: 100,
+            snapshot_keep_ms: 7 * plinth_core::limits::DAY_MS,
             keeper_sync_ms: 5_000,
             archive_scan_ms: 600_000,
             superseded_grace_ms: 600_000,

@@ -39,7 +39,7 @@ pub struct ObjectMeta {
 }
 
 /// An S3-like store. The core deletes only engine objects: old
-/// snapshot side parts and move exports a target has covered.
+/// snapshots with their side parts and move exports a target has covered.
 pub trait ObjectStore: Send + Sync + 'static {
     /// The DC this store is in.
     fn dc(&self) -> DcId;
@@ -110,12 +110,25 @@ pub struct MemStore {
     pub fail_gets: Mutex<u32>,
     /// Fail this many listings before succeeding.
     pub fail_lists: Mutex<u32>,
+    /// Listings answered.
+    pub lists: Mutex<u32>,
+    /// Deletes that still succeed; `None`: all.
+    pub deletes_left: Mutex<Option<u32>>,
 }
 
 impl MemStore {
     /// An empty store in `dc`.
     pub fn new(dc: DcId) -> Self {
-        Self { dc, objects: Mutex::new(BTreeMap::new()), fail_puts: Mutex::new(0), corrupt_next: Mutex::new(false), fail_gets: Mutex::new(0), fail_lists: Mutex::new(0) }
+        Self {
+            dc,
+            objects: Mutex::new(BTreeMap::new()),
+            fail_puts: Mutex::new(0),
+            corrupt_next: Mutex::new(false),
+            fail_gets: Mutex::new(0),
+            fail_lists: Mutex::new(0),
+            lists: Mutex::new(0),
+            deletes_left: Mutex::new(None),
+        }
     }
 
     /// Put bytes directly (test setup).
@@ -197,6 +210,7 @@ impl ObjectStore for MemStore {
                 return Err(StoreError("injected list failure".into()));
             }
         }
+        *lock(&self.lists) += 1;
         let objects = lock(&self.objects);
         Ok(objects
             .keys()
@@ -207,6 +221,9 @@ impl ObjectStore for MemStore {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        if let Some(left) = lock(&self.deletes_left).as_mut() {
+            *left = left.checked_sub(1).ok_or_else(|| StoreError("injected delete failure".into()))?;
+        }
         lock(&self.objects).remove(key);
         Ok(())
     }

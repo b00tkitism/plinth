@@ -26,8 +26,11 @@ pub const FINAL_DEADLINE: u64 = 60_000 * MS;
 const ATTEMPT_TIMEOUT: u64 = 1_000 * MS;
 /// Retryable errors kept per operation for a timeout report.
 const LAST_ERRORS: usize = 8;
-/// Longest wait of the final reads for a move or member change to finish.
-const FINAL_WAIT_MAX: u64 = 120_000 * MS;
+/// Longest wait of the final reads for a move or member change to finish. A
+/// group whose third member is gone and whose other two lost their log's end
+/// elects only after `Tune::lost_tail_alone_ms`, and again when the new leader
+/// finds a file its disk cannot read (`--copies` seed 220328523).
+pub(crate) const FINAL_WAIT_MAX: u64 = 300_000 * MS;
 /// Longest wait of the final reads for the engines' uploads: two of the
 /// longest waits between two sends of one (`plinth_node`'s `RETRY_MAX_MS`),
 /// and room.
