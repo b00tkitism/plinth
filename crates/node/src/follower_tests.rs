@@ -95,6 +95,73 @@ fn a_follower_that_keeps_the_log_only_sends_reads_to_the_leader() {
     assert!(log_only(&w, f));
 }
 
+/// Only the leader keeps the newest entries in RAM as far as the budget goes,
+/// for members that lag, and a copy that applies in spare time, for itself.
+/// The other members keep an eighth. A new leader keeps them all again.
+#[test]
+fn members_that_need_no_old_entries_keep_few_in_ram() {
+    const RAM: usize = 1 << 10;
+    let (mut w, helpers, l, client, key) = written(Tune { log_ram_bytes: RAM, ..Tune::default() });
+    let mut n = 1;
+    let mut write = |w: &mut World, client: u64| {
+        for _ in 0..200 {
+            n += 1;
+            assert!(matches!(ask(w, client, n, send(key, n)), KvReply::Done { .. }));
+        }
+        w.run_until(2_000, |_| false);
+    };
+    // Whether node `i` keeps as much as it may (`true`), or a short tail.
+    let whole = |w: &World, i: usize| match w.nodes[i].groups.get(&GROUP).map_or(0, |g| g.log_ram()) {
+        ram if ram <= RAM / 8 && ram > RAM / 16 => false,
+        ram if ram <= RAM && ram > RAM / 2 => true,
+        ram => panic!("node {i} ({l} led first): {ram} bytes, all {:?}", [0, 1, 2].map(|i| w.nodes[i].groups.get(&GROUP).map(|g| (g.log_ram(), g.first_index(), g.last_index())))),
+    };
+    let [f, g] = followers(l);
+    write(&mut w, client);
+    assert_eq!([l, f, g].map(|i| whole(&w, i)), [true, false, false], "log only");
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    write(&mut w, client);
+    assert_eq!([l, f, g].map(|i| whole(&w, i)), [true, false, false], "in step");
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Spare), Ok(()));
+    w.run_until(1_000, |_| false); // from its next tick on
+    write(&mut w, client);
+    let (h, o) = holder(l);
+    assert_eq!([l, h, o].map(|i| whole(&w, i)), [true, true, false], "one in spare time");
+
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(o as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.serving(o)), "transfer: {}", w.describe());
+    let client = w.connect_test(o, Listener::Client);
+    write(&mut w, client);
+    assert!(whole(&w, o), "the new leader");
+}
+
+/// A new leader that replays its log from disk reads the next chunk while it
+/// applies one, and applies every entry once and in order.
+#[test]
+fn a_new_leader_reads_its_log_ahead() {
+    const WRITES: u64 = 300;
+    let (mut w, helpers, l, client, key) = written(Tune { log_ram_bytes: 1 << 11, ..Tune::default() });
+    for n in 2..=WRITES {
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+    }
+    w.run_until(2_000, |_| false);
+    let o = followers(l)[0];
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(o as u64 + 1) }));
+    let mut ahead = 0;
+    assert!(
+        w.run_until(10_000, |w| {
+            ahead += u32::from(w.nodes[o].groups.get(&GROUP).is_some_and(|g| g.has_read_ahead()));
+            w.serving(o)
+        }),
+        "transfer: {}",
+        w.describe()
+    );
+    assert!(ahead >= 10, "read ahead {ahead} times");
+    let client = w.connect_test(o, Listener::Client);
+    assert!(matches!(ask(&mut w, client, WRITES + 1, send(key, WRITES + 1)), KvReply::Done { .. }));
+    assert_eq!(history_len(&ask(&mut w, client, WRITES + 2, history(key))) as u64, WRITES + 1);
+}
+
 #[test]
 fn a_full_follower_answers_a_read_after_a_write_acked_by_the_leader() {
     let (mut w, helpers, l, client, key) = written(Tune::default());

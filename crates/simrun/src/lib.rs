@@ -284,6 +284,9 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap),
             slice_step_bytes: args.slice_step_bytes.unwrap_or(base.tune.slice_step_bytes),
             read_lease: !args.no_read_lease,
+            // A quarter of the seeds: members keep so few entries in RAM
+            // that a new leader replays from disk, chunk by chunk.
+            log_ram_bytes: if seed % 4 == 2 { 8 << 10 } else { base.tune.log_ram_bytes },
             ..base.tune.clone()
         },
         // With faults, the helper refuses some uploads as with a full queue.

@@ -1240,6 +1240,41 @@ fn ram_budget_comes_from_tune() {
     assert_eq!(RaftLog::new(GROUP, &tune(1 << 20), true).ram_budget, 8 << 20);
 }
 
+/// A member that nobody reads the log from needs little of it in RAM. The
+/// rest goes a step at a time, and a new leader may fill it again at once.
+#[test]
+fn a_short_tail_goes_a_step_at_a_time_and_grows_back_at_once() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let most = (1..=180).map(|i| crate::ram::entry_bytes(&budget_entry(i))).max().unwrap();
+    let step = 4 * most;
+    let whole = crate::SHORT_TAIL_SHARE * step;
+    (log.ram_max, log.ram_budget) = (whole, whole);
+    let mut last = 0;
+    let mut write = |log: &mut RaftLog, count: u64| {
+        for i in last + 1..=last + count {
+            persist(log, &mut disk, i, vec![budget_entry(i)], Some(hard(budget_term(i), 1, i)));
+            log.set_applied(LogIndex(i));
+        }
+        last += count;
+    };
+    // As full as a budget lets it be: one more entry would be too much.
+    let full = |log: &RaftLog, budget: usize| log.ram_bytes() <= budget && log.ram_bytes() + most > budget;
+    log.short_tail(false);
+    write(&mut log, 80);
+    assert!(full(&log, whole), "{} of {whole}", log.ram_bytes());
+    for left in (1..crate::SHORT_TAIL_SHARE).rev() {
+        log.short_tail(true);
+        assert!(full(&log, left * step), "one step: {} of {}", log.ram_bytes(), left * step);
+    }
+    log.short_tail(true);
+    write(&mut log, 20);
+    assert!(full(&log, step), "the newest entries stay: {} of {step}", log.ram_bytes());
+    log.short_tail(false);
+    write(&mut log, 80);
+    assert!(full(&log, whole), "{} of {whole}", log.ram_bytes());
+}
+
 #[test]
 fn ram_budget_holds_under_a_slow_follower() {
     let mut disk = FakeDisk::default();

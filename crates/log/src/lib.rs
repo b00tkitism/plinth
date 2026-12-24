@@ -86,6 +86,9 @@ use writer::{InFlight, Segment, Step};
 /// Part of the budget the fetch cache may use: `budget / FETCH_SHARE`. The
 /// tail gets the rest, and at least `budget - budget / FETCH_SHARE`.
 const FETCH_SHARE: usize = 4;
+/// A short tail (`RaftLog::short_tail`) is the budget divided by this, and a
+/// whole one shrinks to it in as many steps.
+const SHORT_TAIL_SHARE: usize = 8;
 
 /// What a Raft snapshot message carries between members.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,7 +162,10 @@ pub struct RaftLog {
     /// (`Tune::log_ram_bytes`). Entries above `min(applied, commit)` are kept
     /// even past it (raft reads them synchronously); the node bounds those
     /// with `max_uncommitted_size` and its unapplied-bytes admission limit.
+    /// Below `ram_max` while the tail is a short one (`short_tail`).
     ram_budget: usize,
+    /// `Tune::log_ram_bytes`.
+    ram_max: usize,
     phase: Phase,
     /// True once `Recovered` was reported.
     recovered: bool,
@@ -253,6 +259,7 @@ impl RaftLog {
             sync_on_commit,
             // CONTRACT: `Tune.log_ram_bytes`.
             ram_budget: tune.log_ram_bytes,
+            ram_max: tune.log_ram_bytes,
             phase: Phase::New,
             recovered: false,
             now: Mono(0),
@@ -753,6 +760,20 @@ impl RaftLog {
     fn evict(&mut self) {
         let floor = self.state.applied.min(self.state.hard.commit);
         self.ram.evict(self.ram_budget.saturating_sub(self.fetched.bytes()), floor);
+    }
+
+    /// Called every tick: whether little of the tail is enough (`short`):
+    /// nobody reads older entries of a member that does not lead. If it leads
+    /// later, it reads them from disk. The RAM is given back over some ticks:
+    /// freeing it at once would hold up the engine.
+    pub fn short_tail(&mut self, short: bool) {
+        let share = self.ram_max / SHORT_TAIL_SHARE;
+        if !short {
+            self.ram_budget = self.ram_max;
+        } else if self.ram_budget > share {
+            self.ram_budget = self.ram_budget.saturating_sub(share.max(1)).max(share);
+            self.evict();
+        }
     }
 
     /// Most bytes the fetch cache may hold.

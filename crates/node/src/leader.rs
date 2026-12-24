@@ -35,7 +35,7 @@ use plinth_core::io::{tag, Input, IoError, Output};
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
-use plinth_core::config::{FollowerApply, GroupTune, Voters};
+use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
@@ -43,7 +43,7 @@ use plinth_wire::{encode_into, from_bytes, to_bytes};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use crate::raft_id::to_raft;
-use slog::{error, warn, Logger};
+use slog::{error, info, warn, Logger};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 
@@ -59,7 +59,7 @@ pub(crate) const APPLY_SLICE_BYTES: usize = 8 << 20;
 /// Bytes of a log entry beyond its commands' estimate (version byte,
 /// batch header).
 const ENTRY_HEADER_BYTES: usize = 64;
-/// Most bytes fetched from the log per apply step.
+/// Most bytes fetched from the log per apply step (`apply_chunk_bytes`).
 const APPLY_CHUNK_BYTES: usize = 4 << 20;
 /// Time between passes of the engine's optional repairs (`Pace::Pass`):
 /// a repair proposed in one pass is applied before the next looks again.
@@ -414,6 +414,31 @@ impl<R> ReadQueue<R> {
     }
 }
 
+/// Bytes fetched from the log per apply step: the chunk being applied and
+/// the one read ahead fit into the log's RAM budget together.
+fn apply_chunk_bytes(tune: &Tune) -> usize {
+    (tune.log_ram_bytes / 2).clamp(1, APPLY_CHUNK_BYTES)
+}
+
+/// A chunk of the log read from disk while the one before it is applied.
+struct Ahead {
+    request: u64,
+    /// Index of its first entry.
+    from: u64,
+    /// Empty until the read is done.
+    entries: Vec<Entry>,
+}
+
+/// When a new leader began to load, had its state, and had replayed the log
+/// (`serve` logs it).
+struct StartTimes {
+    began: Mono,
+    loaded: Mono,
+    replayed: Mono,
+    /// Log chunks read from disk for the replay.
+    reads: u32,
+}
+
 /// The leader role of one group.
 pub(crate) struct Leader<E: NodeEngine> {
     group: GroupId,
@@ -428,10 +453,14 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// First index of this term; serving starts once it is applied.
     ready_at: u64,
     load: LoadStep,
+    /// How the way to serving went, for the log.
+    start: StartTimes,
     next_apply: u64,
     /// Committed entries from raft's Readies, applied from here.
     handed: Handed,
     apply_read: Option<u64>,
+    /// The log read after that one (`read_ahead`).
+    ahead: Option<Ahead>,
     staging: Option<Staging>,
     map: Option<(MapEpoch, Vec<VShardId>)>,
     batcher: Batcher<E>,
@@ -644,6 +673,7 @@ impl<E: NodeEngine> Leader<E> {
             log,
             state: State::new(group, env.cfg.dc, tune),
             phase: Phase::Loading,
+            start: StartTimes { began: sink.now, loaded: sink.now, replayed: sink.now, reads: 0 },
             disk_full: false,
             unserved_frames: 0,
             ready_at,
@@ -651,6 +681,7 @@ impl<E: NodeEngine> Leader<E> {
             next_apply: 1,
             handed: Handed::default(),
             apply_read: None,
+            ahead: None,
             staging: None,
             map: None,
             batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
@@ -1162,6 +1193,7 @@ impl<E: NodeEngine> Leader<E> {
         if let Some((epoch, owned)) = &self.map {
             self.state.set_map(*epoch, owned);
         }
+        self.start.loaded = sink.now;
         self.next_apply = index.0 + 1;
         self.last_snapshot_index = index;
         self.phase = Phase::Replaying;
@@ -1190,12 +1222,23 @@ impl<E: NodeEngine> Leader<E> {
             if self.spare_gives_up_on_log() {
                 return;
             }
-            let (from, to) = (LogIndex(self.next_apply), LogIndex(limit + 1));
-            let Some(entries) = raw.store().committed_in_ram(from, to, APPLY_CHUNK_BYTES) else {
-                let request = sink.next_id();
-                raw.mut_store().read_committed(request, from, to, APPLY_CHUNK_BYTES, &mut sink.out);
-                self.apply_read = Some(request);
-                return;
+            let entries = match self.take_ahead() {
+                Some(Ahead { request, entries, .. }) if entries.is_empty() => {
+                    self.apply_read = Some(request);
+                    return;
+                }
+                Some(a) => {
+                    self.read_ahead(&a.entries, raw, env, sink);
+                    a.entries
+                }
+                None => {
+                    let (from, to) = (LogIndex(self.next_apply), LogIndex(limit + 1));
+                    let Some(entries) = raw.store().committed_in_ram(from, to, apply_chunk_bytes(&env.cfg.tune)) else {
+                        self.apply_read = Some(self.read_log(from, raw, env, sink));
+                        return;
+                    };
+                    entries
+                }
             };
             if entries.is_empty() {
                 break;
@@ -1205,6 +1248,8 @@ impl<E: NodeEngine> Leader<E> {
                 return;
             }
         }
+        // Entries handed over by raft went past it.
+        self.ahead.take_if(|a| a.from < self.next_apply);
         // A follower applying with spare time is called again by the
         // node when it has spare time (`Group::wants_spare`), not woken.
         if self.next_apply <= limit && !self.spare() {
@@ -1212,6 +1257,38 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.caught_up(limit);
         self.after_apply(raw, env, sink);
+    }
+
+    /// Read committed entries from `from` on from disk; the request.
+    fn read_log(&mut self, from: LogIndex, raw: &mut Raw, env: &Env<'_, E>, sink: &mut Sink<E>) -> u64 {
+        let request = sink.next_id();
+        raw.mut_store().read_committed(request, from, LogIndex(self.apply_limit + 1), apply_chunk_bytes(&env.cfg.tune), &mut sink.out);
+        self.start.reads += 1;
+        request
+    }
+
+    /// `entries` were read from disk and are applied next: read those behind
+    /// them meanwhile, unless they are in RAM.
+    fn read_ahead(&mut self, entries: &[Entry], raw: &mut Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let Some(from) = entries.last().map(|e| e.index + 1).filter(|from| *from <= self.apply_limit) else { return };
+        if raw.store().committed_in_ram(LogIndex(from), LogIndex(from + 1), 1).is_none() {
+            let request = self.read_log(LogIndex(from), raw, env, sink);
+            self.ahead = Some(Ahead { request, from, entries: Vec::new() });
+        }
+    }
+
+    /// The chunk read ahead, if apply goes on with it. Not after a chunk
+    /// applied only in part, and a copy that applies with spare time takes
+    /// less at once.
+    fn take_ahead(&mut self) -> Option<Ahead> {
+        let ahead = self.ahead.take();
+        ahead.filter(|a| a.from == self.next_apply && !self.spare())
+    }
+
+    /// Whether a chunk read ahead waits in RAM.
+    #[cfg(test)]
+    pub fn has_read_ahead(&self) -> bool {
+        self.ahead.as_ref().is_some_and(|a| !a.entries.is_empty())
     }
 
     /// Apply waits: for the load, a log read, an import to stage, or units
@@ -1252,6 +1329,12 @@ impl<E: NodeEngine> Leader<E> {
 
     /// A `read_committed` finished. Returns false if it was not ours.
     pub fn on_log_read(&mut self, request: u64, entries: Vec<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        if let Some(mut a) = self.ahead.take_if(|a| a.request == request) {
+            // Without an entry it is read again once apply is there.
+            a.entries = entries;
+            self.ahead = Some(a).filter(|a| !a.entries.is_empty());
+            return true;
+        }
         if self.apply_read != Some(request) {
             return false;
         }
@@ -1265,6 +1348,7 @@ impl<E: NodeEngine> Leader<E> {
             self.hold_read_back(entries);
             return true;
         }
+        self.read_ahead(&entries, raw, env, sink);
         if !self.apply_chunk(entries, raw, env, sink) {
             return true;
         }
@@ -1405,6 +1489,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Caught up: remove stale local segments first (`sweep`), then serve.
     fn start_serving(&mut self, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if self.sweep.is_none() {
+            self.start.replayed = sink.now;
             // The log still reaches below the snapshot restored from local
             // files, so S3 may never have got it: the process before this
             // one kept its upload in memory. With one voter nobody else
@@ -1454,6 +1539,10 @@ impl<E: NodeEngine> Leader<E> {
         if self.follow.is_some() {
             return;
         }
+        let StartTimes { began, loaded, replayed, reads } = self.start;
+        info!(self.log, "leads and serves"; "group" => self.group.0, "term" => self.term,
+            "load_us" => loaded.since(began) / 1_000, "replay_us" => replayed.since(loaded) / 1_000, "sweep_us" => sink.now.since(replayed) / 1_000,
+            "entries" => self.next_apply.saturating_sub(self.last_snapshot_index.0 + 1), "log_reads" => reads);
         // Pushed from now on: a led subscription hears it first.
         env.subs.started(self.group);
         // Periodic sync: what earlier terms sequenced waits until a quorum

@@ -41,9 +41,9 @@ impl Drain for StderrDrain {
     }
 }
 
-/// The node's logger: warnings and errors to stderr.
+/// The node's logger: what an operator should know, to stderr.
 pub(crate) fn node_logger() -> Logger {
-    Logger::root(StderrDrain { min: Level::Warning }, slog::o!())
+    Logger::root(StderrDrain { min: Level::Info }, slog::o!())
 }
 
 /// The logger handed to raft-rs: discards everything.

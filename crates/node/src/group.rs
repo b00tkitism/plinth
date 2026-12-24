@@ -1132,6 +1132,13 @@ impl<E: NodeEngine> Group<E> {
         }
         self.leader_id = leader_id;
         self.role = role;
+        if role == StateRole::Leader {
+            // Now, not at the next tick: what it writes until then is what
+            // members that lag read.
+            if let Some(log) = self.raft_log_mut() {
+                log.short_tail(false);
+            }
+        }
         if leader_id != 0 {
             env.routing.set_leader(self.id, from_raft(self.id, leader_id));
         }
@@ -1463,7 +1470,11 @@ impl<E: NodeEngine> Group<E> {
         // Counted in ticks, like a follower's own lease: a paused process
         // only makes the fence last longer.
         self.vote_fence_ticks = self.vote_fence_ticks.saturating_sub(1);
+        // Members that lag read a leader's tail; a copy that applies in spare
+        // time goes on from its own.
+        let short_tail = self.role != StateRole::Leader && !self.follower.as_ref().is_some_and(|f| f.wants_spare_time());
         if let Some(log) = self.raft_log_mut() {
+            log.short_tail(short_tail);
             log.tick(sink.now, &mut sink.out);
         }
         // Any other leader heard a voter, and with it another clock.
@@ -2324,6 +2335,18 @@ impl<E: NodeEngine> Group<E> {
     pub fn last_index(&self) -> Option<u64> {
         let Store::Running(raw) = &self.store else { return None };
         Some(raw.raft.raft_log.last_index())
+    }
+
+    /// Bytes of log this member keeps in RAM (tests).
+    #[cfg(test)]
+    pub fn log_ram(&self) -> usize {
+        self.raft_log().map_or(0, RaftLog::ram_bytes)
+    }
+
+    /// Whether its leader holds a chunk of the log read ahead (tests).
+    #[cfg(test)]
+    pub fn has_read_ahead(&self) -> bool {
+        self.leader.as_ref().is_some_and(|l| l.has_read_ahead())
     }
 
     /// The first index of this member's log (tests).

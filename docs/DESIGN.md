@@ -193,11 +193,16 @@ log goes through one sequential queue, and records that become ready while a
 step runs are written together and share one sync: group commit falls out of
 that.
 
-The newest entries stay in RAM within `log_ram_bytes`. Raft snapshots between
-members carry only a marker; the state itself is a set of files the helpers
-move through S3. A log prefix is trimmed only below a snapshot that is
-verified in S3, with every warm segment up to it verified too, and only as far
-as learners and change-stream cursors allow.
+A leader keeps the newest entries in RAM within `log_ram_bytes`, for members
+that lag; other members keep an eighth of that (`RaftLog::short_tail`), but
+one that applies in spare time as much as a leader. So a member that takes
+the lead reads part of what it has to replay from disk, the next chunk while
+it applies the one before.
+
+Raft snapshots between members carry only a marker; the state itself is a set
+of files the helpers move through S3. A log prefix is trimmed only below a
+snapshot that is verified in S3, with every warm segment up to it verified
+too, and only as far as learners and change-stream cursors allow.
 
 ## Durability modes
 
