@@ -160,7 +160,8 @@ pub struct Args {
     /// With faults: a node's syncs take up to this much longer for a while.
     #[arg(long, default_value_t = 0)]
     pub slow_sync_ms: u64,
-    /// With faults: wall clocks step within this.
+    /// With faults: a node's wall clock jumps by up to this, ahead or
+    /// behind, one of a DC at a time.
     #[arg(long, default_value_t = 0)]
     pub wall_step_ms: u64,
     /// With faults: groups are handed from leader to leader.

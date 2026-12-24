@@ -261,6 +261,8 @@ pub struct World<E: NodeEngine> {
     pub no_spare_time: bool,
     /// Spare-time slices handed out (`Machine::idle`), per node.
     pub idles: Vec<u64>,
+    /// How far each node's wall clock is ahead of `now`, in ms.
+    pub wall_ahead_ms: Vec<u64>,
 }
 
 impl<E: NodeEngine> World<E> {
@@ -298,6 +300,7 @@ impl<E: NodeEngine> World<E> {
             group: GROUP,
             no_spare_time: false,
             idles: vec![0; n],
+            wall_ahead_ms: vec![0; n],
         };
         for i in 0..n {
             let cfg = f(config(i as u64 + 1));
@@ -366,7 +369,7 @@ impl<E: NodeEngine> World<E> {
             return true;
         }
         let mut out = Vec::new();
-        let wall = self.now.0 / 1_000_000;
+        let wall = self.now.0 / 1_000_000 + self.wall_ahead_ms[i];
         let node_timer = matches!(&input, Input::Timer { token } if token.group == 0);
         self.nodes[i].handle(self.now, wall, input, &mut out);
         self.steps += 1;
@@ -392,7 +395,7 @@ impl<E: NodeEngine> World<E> {
         }
         let Some(i) = (0..self.nodes.len()).find(|i| self.frozen != Some(*i) && self.nodes[*i].wants_idle()) else { return false };
         let mut out = Vec::new();
-        let wall = self.now.0 / 1_000_000;
+        let wall = self.now.0 / 1_000_000 + self.wall_ahead_ms[i];
         self.nodes[i].idle(self.now, wall, &mut out);
         self.idles[i] += 1;
         self.steps += 1;

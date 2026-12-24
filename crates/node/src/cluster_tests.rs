@@ -1510,6 +1510,56 @@ fn a_partial_segment_left_by_a_crash_is_removed_before_serving() {
     assert_eq!(history_len(&ask(&mut w, client, 2, read)), 1);
 }
 
+/// The clock of a leader's server jumps a day, ahead or behind: its batches
+/// go on with the right time, and it leads on. An engine that starts with
+/// such a clock and is elected stamps the right time from its first batch.
+#[test]
+fn a_wrong_server_clock_reaches_no_batch() {
+    const DAY: u64 = 86_400_000;
+    let mut w = World::with_config(3, |c| c);
+    w.wall_ahead_ms = vec![10 * DAY; 3];
+    let (mut w, helpers) = created_cluster_on(w);
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
+    let l = w.leader().unwrap();
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let mut n = 0;
+    let mut write_at = |w: &mut World, i: usize| {
+        n += 1;
+        let client = w.connect_test(i, Listener::Client);
+        let answer = ask(w, client, n, send(key, n));
+        assert!(matches!(answer, KvReply::Done { .. }), "write {n}: {answer:?}: {}", w.describe());
+        let time = w.nodes[i].debug_raft().into_iter().find(|(g, _)| *g == GROUP).map(|(_, v)| v.time.0);
+        let off = time.unwrap() as i64 - (w.now.0 / 1_000_000 + 10 * DAY) as i64;
+        assert!(off.abs() < 1_000, "write {n}: {off} ms off");
+    };
+    write_at(&mut w, l);
+    for ahead in [11 * DAY, 9 * DAY] {
+        w.wall_ahead_ms[l] = ahead;
+        write_at(&mut w, l);
+        w.run_until(20_000, |_| false);
+        write_at(&mut w, l);
+        assert_eq!(w.leader(), Some(l), "it leads on");
+        w.wall_ahead_ms[l] = 10 * DAY;
+        w.run_until(2_000, |_| false);
+    }
+    let to = (l + 1) % 3;
+    w.wall_ahead_ms[to] = 11 * DAY;
+    w.restart(to, config(to as u64 + 1));
+    let helper = w.connect_test(to, Listener::Control);
+    for (j, addr) in w.addrs.clone().into_iter().enumerate().filter(|(j, _)| *j != to) {
+        w.control(helper, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
+    }
+    let entries = (0..VSHARDS as u16).map(|v| (VShardId(v), GROUP, MapEpoch(1))).collect();
+    w.control(helper, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries });
+    // Asked until it has caught up.
+    assert!((0..20).any(|_| {
+        w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(to as u64 + 1) }));
+        w.run_until(1_000, |w| w.serving(to))
+    }), "it never led: {}", w.describe());
+    write_at(&mut w, to);
+}
+
 /// After an interval whose fastest client write waited past the target
 /// above the base (the least wait of the gate's recent intervals: service
 /// time, not queue), the gate refuses 1/16 of new client writes: the

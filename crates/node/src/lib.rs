@@ -29,6 +29,7 @@ mod feed;
 /// The segment scan a leader answers `ReadFeed` with, for a feed relay
 /// that reads the same segments from S3 (`plinth-feedrelay`).
 pub use feed::{scan, QuietSpans, Scanned, Stop, FEED_READ_MIN};
+mod clock;
 mod files;
 mod framing;
 mod group;
@@ -89,6 +90,7 @@ pub mod fuzz;
 
 use crate::admission::{cache_target, memory_level, MemoryLevel, WriteGate, CLIENT_INFLIGHT_MAX};
 use crate::cache::{IndexCache, INDEX_SHARE};
+use crate::clock::{Clock, ServerClock};
 use crate::conns::{Conns, Kind};
 use crate::dirty::Dirty;
 use crate::env::{Env, SyncFsMarks};
@@ -268,6 +270,8 @@ pub struct Node<E: NodeEngine> {
     busy: bool,
     /// The room on this engine's disk and its peers'.
     disks: Disks,
+    /// The time of this engine's batches.
+    clock: Clock,
     /// The engine's own periodic ticks, counted, and when the last ran: a
     /// gap above half the allowed silence is a stall, and helper frames
     /// read before the next tick after it do not count (`helper_frame_counts`).
@@ -338,6 +342,7 @@ impl<E: NodeEngine> Node<E> {
             routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
             disks: Disks::default(),
+            clock: Clock::default(),
             gate,
             cache,
             disk: DiskReads { index: IndexCache::new(cache_bytes / INDEX_SHARE), ..DiskReads::new() },
@@ -633,7 +638,8 @@ impl<E: NodeEngine> Node<E> {
             Input::Start => self.start(sink),
             Input::Accepted { conn, listener } => self.accepted(conn, listener, sink),
             Input::Connected { token, conn } => {
-                if let Some(node) = self.peers.on_connected(token.seq, conn, sink) {
+                let beat = self.beat();
+                if let Some(node) = self.peers.on_connected(token.seq, conn, &beat, sink) {
                     self.conns.add(conn, Kind::PeerOut { to: node });
                     self.report_durable_again(node, sink);
                 }
@@ -1055,10 +1061,10 @@ impl<E: NodeEngine> Node<E> {
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
             self.peers.close_idle(sink);
-            let disk = self.disks.level(self.cfg.node);
             for node in self.peers.up().filter(|n| n.is_in(self.cfg.dc)) {
-                sink.peer.push((node, PeerMsg::Beat { disk }));
+                sink.peer.push((node, self.beat()));
             }
+            self.correct_clock(sink);
             let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
             let budget = usize::try_from(self.cfg.memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
             let caches = E::cache_bytes(&self.cache).saturating_add(self.disk.index.bytes());
@@ -1407,6 +1413,21 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
+    /// What this engine tells the others of its DC once a second.
+    fn beat<I>(&self) -> PeerMsg<I> {
+        PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms() }
+    }
+
+    /// Set the time again, for the rest of this turn too (`clock`).
+    fn correct_clock(&mut self, sink: &mut Sink<E>) {
+        match self.clock.correct(sink.now) {
+            ServerClock::Fine => {}
+            ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other engines' is used"; "ahead_ms" => ahead_ms),
+            ServerClock::RightAgain => info!(self.log, "this server's clock is right again, and used"),
+        }
+        sink.wall_ms = self.clock.time(sink.now, self.clock.server_ms());
+    }
+
     fn count_peer_rx(&mut self, node: NodeId) {
         if self.peer_rx.len() < PEER_RX_TRACKED_MAX || self.peer_rx.contains_key(&node) {
             let n = self.peer_rx.entry(node).or_insert(0);
@@ -1430,8 +1451,13 @@ impl<E: NodeEngine> Node<E> {
         match msg {
             // `forwarded` learned the standby's address, all it is for.
             PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
-            PeerMsg::Beat { disk } => {
-                self.disks.set(from, disk);
+            PeerMsg::Beat { disk, clock_ms } => {
+                if from.is_in(self.cfg.dc) {
+                    self.disks.set(from, disk);
+                    if self.clock.heard(from, clock_ms, sink.now) {
+                        self.correct_clock(sink);
+                    }
+                }
             }
             // Fenced: no delivery is taken (the source sends it again), and
             // no stream or drain message is acted on.
@@ -2343,6 +2369,7 @@ impl<E: NodeEngine> Machine for Node<E> {
         if self.exit {
             return;
         }
+        let wall_ms = self.clock.time(now, wall_ms);
         let mut sink = match self.spare.take() {
             Some(mut s) => {
                 s.reset(now, wall_ms, self.seq);
@@ -2393,6 +2420,7 @@ impl<E: NodeEngine> Machine for Node<E> {
         if self.exit {
             return;
         }
+        let wall_ms = self.clock.time(now, wall_ms);
         let mut sink = match self.spare.take() {
             Some(mut s) => {
                 s.reset(now, wall_ms, self.seq);

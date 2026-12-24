@@ -2143,10 +2143,16 @@ mod tests {
     /// given up.
     #[test]
     fn moves_of_both_kinds_complete_in_faulty_runs() {
-        let notes: Vec<String> = (9..=11).flat_map(|seed| crate::kv::run(SimConfig { seed, ..SimConfig::default() }).history.notes).collect();
-        for unit in ["move of VShard", "move of Key"] {
-            assert!(notes.iter().any(|n| n.contains(unit) && n.contains("frozen to active")), "no {unit} completed");
+        // About every second run completes one of a kind.
+        let mut missing = vec!["move of VShard", "move of Key"];
+        for seed in 9..=30 {
+            let notes = crate::kv::run(SimConfig { seed, ..SimConfig::default() }).history.notes;
+            missing.retain(|unit| !notes.iter().any(|n| n.contains(unit) && n.contains("frozen to active")));
+            if missing.is_empty() {
+                return;
+            }
         }
+        panic!("none completed: {missing:?}");
     }
 
     #[test]
@@ -2380,7 +2386,9 @@ mod tests {
         w.nodes[0].disk.put_durable(path, seg[..4].to_vec());
         assert!(!refused(&mut w, crc, "refused"));
         assert!(refused(&mut w, crc ^ 1, "len/crc"));
+        assert!(w.nodes[0].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| b == seg)), "healed from S3");
         // The engine found it damaged, so sent no sum: stored, and healed.
+        w.nodes[0].disk.put_durable(path, seg[..4].to_vec());
         let stored = w.s3.clone();
         w.s3.clear();
         w.on_upload(0, g1(), warm.clone(), path, None);

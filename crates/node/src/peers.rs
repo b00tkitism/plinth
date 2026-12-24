@@ -550,9 +550,10 @@ impl Peers {
         sink.out.push(Output::Connect { token, addr });
     }
 
-    /// A connect finished: send `Hello`, then the queued control frames,
-    /// then the queued bulk ones.
-    pub fn on_connected(&mut self, seq: u64, conn: ConnId, sink: &mut IoSink) -> Option<NodeId> {
+    /// A connect finished: send `Hello` and `beat` (`PeerMsg::Beat`: the
+    /// peer is to know this engine's clock before it leads by its vote),
+    /// then the queued control frames, then the queued bulk ones.
+    pub fn on_connected(&mut self, seq: u64, conn: ConnId, beat: &PeerMsg<()>, sink: &mut IoSink) -> Option<NodeId> {
         let node = self.by_token.remove(&seq);
         let live = node.and_then(|n| self.links.get(&n)).is_some_and(|l| l.state == State::Connecting(seq));
         let (Some(node), true) = (node, live) else {
@@ -565,6 +566,7 @@ impl Peers {
         sink.send_with(conn, |out| {
             // No stream items in a Hello: any item type encodes it alike.
             frame_value(&PeerMsg::<()>::Hello { node: me, addr: my_addr.clone() }, out);
+            frame_value(beat, out);
         });
         let link = self.links.get_mut(&node)?;
         link.state = State::Up(conn);
@@ -684,6 +686,10 @@ mod tests {
     use plinth_core::DcId;
 
     /// A small control frame (any would do).
+    fn beat() -> plinth_core::peer::PeerMsg<()> {
+        plinth_core::peer::PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, clock_ms: 7 }
+    }
+
     fn hello() -> PeerMsg {
         PeerMsg::Hello { node: NodeId(1), addr: "me:1".into() }
     }
@@ -707,8 +713,13 @@ mod tests {
         let t = connect_token(&s.out);
         assert!(p.owns_token(t.seq));
         s.out.clear();
-        assert_eq!(p.on_connected(t.seq, ConnId(5), &mut s), Some(NodeId(2)));
+        assert_eq!(p.on_connected(t.seq, ConnId(5), &beat(), &mut s), Some(NodeId(2)));
         assert_eq!(s.out.len(), 2, "hello + queued frame");
+        let Output::Send { data, .. } = &s.out[0] else { panic!("the hello") };
+        let mut first = Vec::new();
+        frame_value(&PeerMsg::Hello { node: NodeId(1), addr: "me:1".into() }, &mut first);
+        frame_value(&beat(), &mut first);
+        assert_eq!(data[..], first[..], "with this engine's clock, before anything else");
         assert!(p.is_up(NodeId(2)));
         s.out.clear();
         p.send(NodeId(2), &hello(), &mut s);
@@ -726,7 +737,7 @@ mod tests {
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         assert!(p.send(NodeId(2), &hello(), &mut s));
         let t = connect_token(&s.out);
-        p.on_connected(t.seq, ConnId(5), &mut s);
+        p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
         assert!(p.is_up(NodeId(2)));
         let e = Entry { index: 5, term: 2, data: vec![9; 40_000].into(), ..Default::default() };
         let m = RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 2, entries: vec![e], ..Default::default() };
@@ -772,7 +783,7 @@ mod tests {
         assert_eq!(addrs, vec!["own:2", "far:2"], "two links, each to its own node");
         // Up, so nothing waits on it (`a_link_with_frames_waiting_...`).
         let t2 = s.out.iter().filter_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None }).next_back().expect("far 2's connect");
-        p.on_connected(t2.seq, ConnId(3), &mut s);
+        p.on_connected(t2.seq, ConnId(3), &beat(), &mut s);
         s.out.clear();
         p.learn_addr(far(2), "far:2b", &mut s);
         assert_eq!(p.learned_links(), 1, "a changed address replaces the old one");
@@ -787,7 +798,7 @@ mod tests {
         assert!(p.send(far(5), &hello(), &mut s));
         let t = connect_token(&s.out);
         s.out.clear();
-        p.on_connected(t.seq, ConnId(9), &mut s);
+        p.on_connected(t.seq, ConnId(9), &beat(), &mut s);
         let Output::Send { data, .. } = &s.out[0] else { panic!("the hello") };
         assert!(data.windows(4).any(|w| w == b"me:1"), "the hello carries my address");
     }
@@ -823,7 +834,7 @@ mod tests {
         p.learn_addr(far(10), "far:10", &mut s);
         assert_eq!(held(&p), [8, 10], "flushed: far 9 goes");
         s.out.clear();
-        assert_eq!(p.on_connected(t8.seq, ConnId(5), &mut s), Some(far(8)));
+        assert_eq!(p.on_connected(t8.seq, ConnId(5), &beat(), &mut s), Some(far(8)));
         assert_eq!(s.out.len(), 2, "the hello and the frame that waited");
         p.flushed();
         p.learn_addr(far(11), "far:11", &mut s);
@@ -873,7 +884,7 @@ mod tests {
         assert!(p.send(far(9), &hello(), &mut s));
         let t = connect_token(&s.out);
         p.links.get_mut(&far(9)).expect("far 9").failed_connects = DEAD_AFTER_FAILS;
-        p.on_connected(t.seq, ConnId(4), &mut s);
+        p.on_connected(t.seq, ConnId(4), &beat(), &mut s);
         assert_eq!(p.links[&far(9)].failed_connects, 0);
     }
 
@@ -939,9 +950,9 @@ mod tests {
         assert!(!p.send(far(3), &ack(100), &mut s));
         assert!(s.out.iter().any(|o| matches!(o, Output::Connect { .. })), "refused, but connecting");
         // Node 4's link comes up: its bytes come back.
-        p.on_connected(t4.seq, ConnId(7), &mut s);
+        p.on_connected(t4.seq, ConnId(7), &beat(), &mut s);
         assert_eq!(p.learned_queued, frame_len(100), "node 4's queue went out");
-        p.on_connected(t2.seq, ConnId(8), &mut s);
+        p.on_connected(t2.seq, ConnId(8), &beat(), &mut s);
         p.remove(far(3), &mut s);
         assert_eq!(p.learned_queued, 0, "a dropped link gives its bytes back");
 
@@ -970,7 +981,7 @@ mod tests {
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
         let t = connect_token(&s.out);
-        p.on_connected(t.seq, ConnId(5), &mut s);
+        p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
         s.out.clear();
         p.remove(NodeId(2), &mut s);
         assert!(s.out.iter().any(|o| matches!(o, Output::Close { conn: ConnId(5) })), "{:?}", s.out);
@@ -985,7 +996,7 @@ mod tests {
         p.remove(NodeId(3), &mut s);
         assert_eq!(p.pending_bytes(), 0);
         assert!(!p.owns_token(t.seq));
-        assert_eq!(p.on_connected(t.seq, ConnId(6), &mut s), None);
+        assert_eq!(p.on_connected(t.seq, ConnId(6), &beat(), &mut s), None);
         // Nothing to reconnect later; an unknown peer is a no-op.
         let mut later = IoSink::new(Mono(u64::MAX / 2), 0, 100);
         p.tick(&mut later);
@@ -1005,7 +1016,7 @@ mod tests {
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
         let t = connect_token(&s.out);
-        p.on_connected(t.seq, ConnId(5), &mut s);
+        p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
         let mut s = IoSink::new(Mono(0), 0, 50);
         let m = RaftMessage { to: 2, from: 1, term: 3, ..Default::default() };
         assert!(p.send_raft(NodeId(2), GroupId(4), &m, &mut s));
@@ -1043,7 +1054,7 @@ mod tests {
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         p.send(NodeId(2), &hello(), &mut s);
         let t = connect_token(&s.out);
-        p.on_connected(t.seq, ConnId(5), &mut s);
+        p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
         assert!(p.owns_conn(ConnId(5)));
         assert_eq!(p.on_closed(ConnId(5), Mono(0)), Some(NodeId(2)));
         assert!(!p.is_up(NodeId(2)));
@@ -1107,7 +1118,7 @@ mod tests {
         let t = connect_token(&s.out);
         p.on_connect_failed(t.seq, Mono(0));
         s.out.clear();
-        assert_eq!(p.on_connected(t.seq, ConnId(9), &mut s), None);
+        assert_eq!(p.on_connected(t.seq, ConnId(9), &beat(), &mut s), None);
         assert_eq!(s.out, vec![Output::Close { conn: ConnId(9) }]);
     }
 
@@ -1159,7 +1170,7 @@ mod tests {
         p.send(NodeId(2), &hello(), &mut s);
         let t = connect_token(&s.out);
         let mut s = IoSink::new(Mono(0), 0, 10);
-        assert_eq!(p.on_connected(t.seq, ConnId(5), &mut s), Some(NodeId(2)));
+        assert_eq!(p.on_connected(t.seq, ConnId(5), &beat(), &mut s), Some(NodeId(2)));
     }
 
     #[test]
@@ -1245,11 +1256,12 @@ mod tests {
         p.tick(&mut s);
         let t = connect_token(&s.out);
         let mut s = IoSink::new(Mono(60_000_000), 0, 40);
-        assert_eq!(p.on_connected(t.seq, ConnId(7), &mut s), Some(NodeId(2)));
+        assert_eq!(p.on_connected(t.seq, ConnId(7), &beat(), &mut s), Some(NodeId(2)));
         assert_eq!(p.pending_bytes(), 0);
         let got: Vec<(bool, PeerMsg)> = sends(&s.out).into_iter().flat_map(|(bulk, f)| f.into_iter().map(move |m| (bulk, m))).collect();
         assert_eq!(got, vec![
             (false, PeerMsg::Hello { node: NodeId(1), addr: "me:1".into() }),
+            (false, PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, clock_ms: 7 }),
             (false, as_frame(&hb)),
             (false, ack),
             (true, as_frame(&a1)),
@@ -1272,7 +1284,7 @@ mod tests {
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
         let t = connect_token(&s.out);
         let mut s = IoSink::new(Mono(0), 0, 10);
-        p.on_connected(t.seq, ConnId(5), &mut s);
+        p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
         let kinds: Vec<bool> = sends(&s.out).into_iter().map(|(bulk, _)| bulk).collect();
         assert_eq!(kinds, vec![false, false, false, true], "hello, heartbeat, NotHere, then the bulk frame");
     }

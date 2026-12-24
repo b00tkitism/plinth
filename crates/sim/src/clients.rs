@@ -387,6 +387,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.history.unstored.push((group, what));
             }
         }
+        self.check_last_times(due);
         self.note("final reads start".to_string());
         // Delivery streams still busy after the quiet period (a trace aid).
         let busy: Vec<String> = (self.nodes.iter().enumerate())

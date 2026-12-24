@@ -161,6 +161,28 @@ rounds make that wait shorter. The runtime tells the engine which it is
 busy from 50 % on, quiet again below 42 %. The leader's stats line counts how
 its batches closed (idle, window, full, other).
 
+**Clocks.** The leader stamps each batch with its time, which is all the time
+the state machine knows. A group's time never goes back, so one batch stamped a
+year ahead by a wrong clock would stay: every timer due by then fires at once.
+An engine therefore does not take the time from its server's clock as it is. Its
+time runs on the steady clock, which never jumps, and is set again once a second
+from the clocks of the engines of its DC: each tells the others what its
+server's clock says, once a second and first thing on a new link
+(`PeerMsg::Beat`), so whoever is elected knows the clocks of those that voted.
+
+- Most of them agree, within 5 s: the engine uses its own clock if that is one
+  of them, else the middle one's time. It keeps its groups, which have the right
+  time, and logs an `ALARM` once a minute until its clock is right.
+- No majority, as with two engines left that differ, or one that hears no
+  other: the engine's time goes on as it was. One that never had a majority
+  yet, as after its start, takes the lower of two: a time that is behind waits
+  at the group's newest batch until a third engine is heard.
+- An engine that never heard another, as with one-voter groups, follows its own
+  clock.
+
+If most clocks of a DC are wrong the same way, the time follows them. Keep the
+servers' clocks in sync from more than one source.
+
 The source of a delivery records in its log that the entry arrived. Nobody
 waits for that record, so it never starts a round by itself: it goes with the
 next command somebody waits for, or alone after 5 ms. The window of a stream
@@ -1080,7 +1102,8 @@ holds the data directory. Below `disk_low_pct` (10 %) its level is `Low`,
 below `disk_stop_pct` (5 %) it is `Stop`, on a large disk below 100 and 50
 GiB; a level is left a tenth above its mark, so it does not flap. The helper logs an alarm, tells the engine and
 records the level in etcd (`space/<node>`), and every engine tells its own to
-the engines it has a link to once a second (`PeerMsg::Beat`).
+the engines it has a link to once a second (`PeerMsg::Beat`, which carries
+its clock too).
 
 - `Low`: the planner puts nothing new on the engine: no group, no moved
   vshard, no leadership, no read replica. A restore takes an engine at `Low`
@@ -1186,7 +1209,8 @@ with a fake helper per node that plays the helper's side (the map, group
 members, a simulated S3, moves). Simulated clients run the engine's workload
 with retries while vshards move and members leave and rejoin.
 Faults include process crashes and power losses of one or two nodes at once,
-cut-off nodes, broken links, slow nodes, full disks and crashed movers.
+cut-off nodes, broken links, slow nodes, full disks, wrong wall clocks and
+crashed movers.
 `sync_on_commit` is drawn per seed. Every random choice comes from one seed,
 so a failing run replays exactly.
 

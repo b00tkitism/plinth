@@ -642,9 +642,10 @@ mod tests {
     #[test]
     fn an_engine_that_keeps_dying_fails_the_run() {
         let run = |dies: bool| {
-            let cfg = SimConfig::default();
+            // Short: hardly a file gets damaged, which excuses one death each.
+            let cfg = SimConfig { duration_ms: 5_000, ..SimConfig::default() };
             // The faults have ended by then, and the last restart after them.
-            let from = crate::world::WALL_BASE_MS + 2_000 + cfg.duration_ms + 10_000;
+            let from = crate::world::WALL_BASE_MS + 2_000 + cfg.duration_ms + 4_000;
             crate::run::<_, KvSim>(cfg, move |c, seed| {
                 let from = (dies && Some(c.node) == plinth_core::NodeId::in_dc(plinth_core::DcId(1), 1)).then_some(from);
                 Dies { node: plinth_node::Node::<Kv>::new(c, seed), from, dead: false }

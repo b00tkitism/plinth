@@ -30,7 +30,8 @@ pub struct Extra {
     pub stall_ms: u64,
     /// A node's syncs take up to this much longer, for up to 4 s.
     pub slow_sync_ms: u64,
-    /// A node's wall clock steps to anywhere within this (NTP corrects it).
+    /// A node's wall clock jumps by up to this, ahead or behind, until it
+    /// is set right; of the engines of a DC one at a time.
     pub wall_step_ms: u64,
     /// A busy engine loop, in µs: the timer that ends a turn fires up to
     /// this much later, so a turn handles every input that came meanwhile
@@ -235,8 +236,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule_in(d, Event::Heal(super::Heal::SlowSync(i)));
             }
             Kind::WallStep => {
-                self.nodes[i].wall_skew_ms = self.rng.gen_range(0..x.wall_step_ms);
-                self.note(format!("node {} wall clock steps to {:+} ms", i + 1, self.nodes[i].wall_skew_ms));
+                self.step_clock(i, x.wall_step_ms);
             }
             Kind::Transfer => {
                 if let Some((l, g)) = leader {

@@ -11,7 +11,7 @@ use plinth_core::engine::EngineFiles;
 use plinth_core::control::{DiskSpace, ToEngine};
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::{Key, DcId, DirEpoch, GroupId, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LogTime, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
 use plinth_core::request::CoreRequest;
 use plinth_wire::{FeedAnswer, Wire};
 use std::fmt::Debug;
@@ -580,7 +580,9 @@ pub(crate) struct NodeSlot<M> {
     pub damaged: u64,
     /// Wall clock skew in ms: bounded, and it moves (backwards too) only by
     /// `Extra::wall_step_ms`.
-    pub wall_skew_ms: u64,
+    pub wall_skew_ms: i64,
+    /// When a wrong wall clock was last set right.
+    pub wall_right_at: Option<u64>,
     /// Extra network delay while slow.
     pub slow_ns: u64,
     /// Disk operations submitted and not completed, by id.
@@ -783,6 +785,8 @@ pub struct World<M, E: SimEngine> {
     /// Groups a member of which counted a guard expiry
     /// (`GroupStatus::tail_unguarded`).
     unguarded: BTreeSet<GroupId>,
+    /// The latest batch time seen of each group, and when it was first seen.
+    times: BTreeMap<GroupId, (LogTime, u64)>,
     /// `SimConfig::followers`: the settings still to give, by when
     /// (drawn once the groups are up).
     pub(crate) follower_plan: Option<Vec<(u64, GroupId, FollowerApply)>>,
@@ -818,6 +822,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 },
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
+                wall_right_at: None,
                 drift_ppm: draw_drift(&mut rng, cfg.extra.drift_ppm),
                 frozen_ns: 0,
                 paused_until: 0,
@@ -911,6 +916,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             behind: BTreeMap::new(),
             double_losses: BTreeMap::new(),
             unguarded: BTreeSet::new(),
+            times: BTreeMap::new(),
             follower_plan: None,
             follower_reads: 0,
             replica_plan: None,
@@ -1186,8 +1192,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         let mono = slot.mono(self.now);
+        let wall = slot.wall(self.now);
         let Some(m) = slot.machine.as_mut() else { return };
-        let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
         let mut out = Vec::new();
         m.handle(mono, wall, input, &mut out);
         self.after_turn(i, out);
@@ -1200,6 +1206,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         // Before its replies leave: a commit is seen before any client
         // hears of it, and before a power loss can take it.
         self.check_leader_completeness(i);
+        self.check_times(i);
         for o in out {
             self.execute(i, o);
         }
@@ -1252,8 +1259,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         slot.idle_armed = false;
         let mono = slot.mono(self.now);
+        let wall = slot.wall(self.now);
         let Some(m) = slot.machine.as_mut().filter(|m| m.wants_idle()) else { return };
-        let wall = WALL_BASE_MS + self.now / MS + slot.wall_skew_ms;
         let mut out = Vec::new();
         m.idle(mono, wall, &mut out);
         self.after_turn(i, out);
@@ -1896,6 +1903,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for i in 0..self.nodes.len() {
             self.nodes[i].slow_ns = 0;
             self.nodes[i].slow_sync_ns = 0;
+            self.set_clock_right(i);
             self.nodes[i].disk.full = false;
             self.set_room(i, DiskSpace::Ok);
         }
@@ -2153,6 +2161,7 @@ fn engine_config(i: usize, node: NodeId, tune: &Tune, sync_on_commit: bool, memo
     }
 }
 
+mod clocks;
 mod extra;
 mod feed;
 mod relay;

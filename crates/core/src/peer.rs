@@ -248,6 +248,9 @@ pub enum PeerMsg<I> {
     Beat {
         /// The room on the sender's disk.
         disk: DiskSpace,
+        /// What its server's clock says, in ms since the Unix epoch. Also
+        /// sent first thing on a new link.
+        clock_ms: u64,
     },
 }
 

@@ -36,7 +36,7 @@ impl SimMachine for Shown {
 /// A leader of `term` that knows `commit` committed; its log, all of term 1,
 /// ends at `last_index`.
 fn leader(term: u64, commit: u64, last_index: u64) -> Shown {
-    let view = RaftView { leader: true, term, commit, last_index, unguarded: 0, voter: true, guarded: false };
+    let view = RaftView { leader: true, term, commit, last_index, unguarded: 0, voter: true, guarded: false, time: plinth_core::LogTime(0) };
     Shown { view, log: (1..=last_index).map(|i| (i, 1)).collect() }
 }
 

@@ -30,7 +30,7 @@ use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::peer::{DurableMark, PeerMsg};
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
-use plinth_core::{DcId, FastMap, GroupId, LogIndex, Mono, NodeId};
+use plinth_core::{DcId, FastMap, GroupId, LogIndex, LogTime, Mono, NodeId};
 use plinth_log::{LogEvent, RaftLog, SnapshotMarker};
 use plinth_wire::{from_bytes, to_bytes, Wire};
 use prost::Message as _;
@@ -2104,6 +2104,7 @@ impl<E: NodeEngine> Group<E> {
             unguarded: self.tail_unguarded(),
             voter: r.promotable(),
             guarded: r.lost_tail,
+            time: self.leader.as_ref().or(self.follower.as_deref()).map_or(LogTime(0), |l| l.applied_time()),
         })
     }
 
@@ -2133,6 +2134,9 @@ pub struct RaftView {
     /// It lost power and has not caught up with a leader since
     /// (vendor/raft-lost-tail.md).
     pub guarded: bool,
+    /// The time of the last batch it applied; 0 on a member that applies
+    /// none.
+    pub time: LogTime,
 }
 
 /// The initial configuration of new group `group`, in raft ids.
@@ -2501,7 +2505,6 @@ mod tests {
     }
 
     use plinth_core::cmd::{CoreCmd, CoreCmdRef, DeliverySpan, LogCmd, Slice};
-    use plinth_core::LogTime;
     use plinth_kvtest::KvCmd;
     use plinth_wire::{DecodeError, Reader};
 

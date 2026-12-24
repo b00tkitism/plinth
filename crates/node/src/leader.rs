@@ -2838,6 +2838,11 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// The time of the last batch applied.
+    pub(crate) fn applied_time(&self) -> LogTime {
+        self.state.last_time()
+    }
+
     /// Timers in flight (tests).
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn timers_len(&self) -> usize {

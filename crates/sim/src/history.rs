@@ -48,6 +48,8 @@ pub struct History<O, F> {
     /// group (`allowed_losses`) explains one: S3 has the lost history's
     /// file.
     pub unstored: Vec<(GroupId, Violation)>,
+    /// Batches with a time far from the true one (`World::check_times`).
+    pub wrong_times: Vec<Violation>,
 }
 
 impl<O, F> Default for History<O, F> {
@@ -63,6 +65,7 @@ impl<O, F> Default for History<O, F> {
             allowed_losses: Vec::new(),
             stuck: Vec::new(),
             unstored: Vec::new(),
+            wrong_times: Vec::new(),
         }
     }
 }

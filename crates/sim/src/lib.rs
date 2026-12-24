@@ -126,7 +126,7 @@ pub(crate) fn judge<E: SimEngine>(h: &history::History<E::Record, E::Final>) -> 
         if lost { &mut allowed } else { &mut violations }.push(what.clone());
     }
     violations.extend(E::check_exact(h));
-    violations.extend(h.stuck.iter().cloned());
+    violations.extend(h.stuck.iter().chain(&h.wrong_times).cloned());
     (violations, allowed)
 }
 
