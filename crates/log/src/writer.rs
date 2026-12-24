@@ -441,7 +441,7 @@ impl RaftLog {
         if self.flush_due() {
             self.flush_buffer();
         }
-        if self.need_sync || (self.sync_on_commit && self.pending_number.is_some()) {
+        if self.need_sync || ((self.sync_on_commit || self.is_alone()) && self.pending_number.is_some()) {
             self.need_sync = false;
             self.push_sync();
         }

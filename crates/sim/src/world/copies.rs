@@ -3,12 +3,15 @@
 //! step after the other, each tried once a round. With faults, an engine
 //! dies for good or for long, others are emptied for a while, and the planner
 //! ends between any two of its steps, also after a group changed its members
-//! and before that is recorded (`World::groups` is etcd's record).
+//! and before that is recorded (`World::groups` is etcd's record). With
+//! `Extra::rescues` two engines with a vote in one group die for good at
+//! once, and the group is rescued on the third.
 
-use super::{SimEngine, SimMachine, World, MS};
-use plinth_core::control::{Admin, DiskSpace, GroupStatus, Members, ToEngine};
+use super::{Committed, SimEngine, SimMachine, World, MS};
+use crate::history::AllowedLoss;
+use plinth_core::control::{Admin, DiskSpace, GroupStatus, Members, Role, ToEngine};
 use plinth_core::copies::{self, Copies, CopyPlan, CopyStep, EngineView, GroupView, Presence};
-use plinth_core::{DcId, GroupId, NodeId};
+use plinth_core::{DcId, GroupId, LogIndex, NodeId};
 use rand::Rng;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -16,6 +19,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const ROUND: u64 = 1_000 * MS;
 /// An engine silent for this long is gone (the real planner: 10 min).
 const GONE_AFTER: u64 = 4_000 * MS;
+/// The operator helps a group without a leader for this long: longer than any
+/// wait of its members for each other.
+const NO_LEADER_MAX: u64 = 150_000 * MS;
+/// An engine the operator stopped starts again after this long.
+const STOPPED: u64 = 60_000 * MS;
 /// The planner waits this long for a step's answer.
 const ANSWER_MAX: u64 = 5_000 * MS;
 /// An engine whose last status is older does not answer.
@@ -37,6 +45,13 @@ pub(crate) struct SimPlanner {
     /// Engines that do not start again before a time (`u64::MAX`: never).
     dead: BTreeMap<usize, u64>,
     died: bool,
+    /// The learners each group's leader named last, as etcd records them.
+    learners: BTreeMap<GroupId, Vec<NodeId>>,
+    /// Since when each group has no leader.
+    leaderless: BTreeMap<GroupId, u64>,
+    /// The engines the operator stopped so that a group can be rescued, and
+    /// until when.
+    stopped: Option<(GroupId, Vec<usize>, u64)>,
     /// Engines emptied until a time.
     emptied: BTreeMap<usize, u64>,
 }
@@ -69,6 +84,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         self.copy_faults();
+        self.rescue_lost();
         if let Some(sent) = self.planner.sent {
             if self.now.saturating_sub(sent) < ANSWER_MAX {
                 return;
@@ -83,7 +99,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.planner.round_at = self.now + ROUND;
             for dc in self.group_dc.values().copied().collect::<BTreeSet<_>>() {
                 self.follow_members(dc);
+                self.stop_for_rescue(dc);
                 let plan = self.copy_plan(dc);
+                if plan.too_many_gone.is_some() {
+                    self.drain_dead(dc);
+                }
                 let steps: Vec<_> = plan.steps.iter().filter_map(|s| self.copy_step(s)).collect();
                 self.planner.steps.extend(steps);
             }
@@ -104,9 +124,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if !spare || self.is_reader(i) || !self.node_up(i) {
             return;
         }
-        if !self.planner.died && self.rng.gen_bool(0.5) {
+        if !self.planner.died && self.cfg.extra.rescues {
+            self.lose_two();
+        } else if !self.planner.died && self.rng.gen_bool(0.5) {
             // With a second copy lost, a write only the two held is gone.
-            let whole = self.votes_in(i).into_iter().all(|g| self.others_whole(g, i)) && !self.has_a_last_copy(i);
+            let whole = self.votes_in(i).into_iter().all(|g| self.others_whole(g, i)) && !self.have_a_last_copy(&[i]);
             if whole && self.out_nodes().len() < self.cfg.max_out {
                 let until = if self.rng.gen_bool(0.5) { u64::MAX } else { now + self.rng.gen_range(8_000..60_000) * MS };
                 self.note(format!("node {} dies{}", i + 1, if until == u64::MAX { " for good" } else { " for long" }));
@@ -121,6 +143,127 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note(format!("node {} is emptied", i + 1));
             let until = now + self.rng.gen_range(3_000..20_000) * MS;
             self.planner.emptied.insert(i, until);
+        }
+    }
+
+    /// Two of a group's three engines die for good at once: every group with
+    /// a vote on both is left with its last copy. Every group of theirs has a
+    /// snapshot in S3: one without cannot be rescued.
+    fn lose_two(&mut self) {
+        let three: Vec<Vec<usize>> = self.groups.values().filter(|v| v.len() == 3).cloned().collect();
+        let Some(mut pair) = three.get(self.rng.gen_range(0..three.len().max(1))).cloned() else { return };
+        pair.remove(self.rng.gen_range(0..3));
+        let lost = |g: &GroupId| pair.iter().all(|i| self.groups[g].contains(i));
+        let ready = pair.iter().all(|&i| {
+            let left = |g: GroupId| (self.groups.contains_key(&g) && lost(&g)) || self.others_whole(g, i);
+            let fits = |g: GroupId| self.newest_snapshot(g).is_some() && left(g);
+            self.node_up(i) && self.votes_in(i).into_iter().all(fits)
+        });
+        let dc = self.node_dc(pair[0]);
+        let left = (0..self.nodes.len()).filter(|i| self.node_dc(*i) == dc && !self.is_reader(*i) && !pair.contains(i)).count();
+        if !ready || left < 3 || self.have_a_last_copy(&pair) {
+            return;
+        }
+        self.note(format!("nodes {:?} die for good", one_based(&pair)));
+        self.planner.died = true;
+        for i in pair {
+            self.planner.dead.insert(i, u64::MAX);
+            self.crash(i, true);
+        }
+    }
+
+    /// As an operator: a group whose voters went during a change of its
+    /// members may have most of them left and no leader, since those left never
+    /// heard that they are most. All of them but the one that has most are
+    /// stopped, so the group can be rescued there.
+    fn stop_for_rescue(&mut self, dc: DcId) {
+        let now = self.now;
+        if self.planner.stopped.as_ref().is_some_and(|(g, _, until)| self.restored.contains_key(g) || *until <= now) {
+            // They start again.
+            self.planner.stopped = None;
+        }
+        if !self.cfg.extra.rescues || !self.planner.died || self.planner.stopped.is_some() {
+            return;
+        }
+        let statuses = self.told(dc);
+        let told = copies::told(&statuses);
+        for g in self.shared_groups(dc) {
+            let led = told.get(&g).is_none_or(|t| t.iter().any(|(_, s)| s.role == Role::Leader));
+            if led || self.restored.contains_key(&g) {
+                self.planner.leaderless.remove(&g);
+                continue;
+            }
+            if now - *self.planner.leaderless.entry(g).or_insert(now) < NO_LEADER_MAX {
+                continue;
+            }
+            let voters = &self.groups[&g];
+            let left = told[&g].iter().filter_map(|(n, s)| Some((s.commit, self.node_index(*n)?))).filter(|(_, i)| voters.contains(i));
+            let Some((_, last)) = left.max() else { continue };
+            let stop: Vec<usize> = voters.iter().copied().filter(|i| *i != last && self.node_up(*i)).collect();
+            if stop.is_empty() {
+                continue;
+            }
+            self.note(format!("group {} finds no leader: the operator stops {:?} to rescue it on node {}", g.0, one_based(&stop), last + 1));
+            let until = now + STOPPED;
+            for i in &stop {
+                self.planner.dead.insert(*i, until);
+                self.crash(*i, false);
+            }
+            self.planner.leaderless.remove(&g);
+            self.planner.stopped = Some((g, stop, until));
+            return;
+        }
+    }
+
+    /// As an operator and the planner after them: a group most of whose
+    /// voters are gone for good is rescued on the one left.
+    fn rescue_lost(&mut self) {
+        if !self.cfg.extra.rescues || self.restoring.is_some() {
+            return;
+        }
+        let stopped = |g: &GroupId, i: &usize| self.planner.stopped.as_ref().is_some_and(|(h, s, _)| h == g && s.contains(i));
+        let silent = |i: &usize| self.planner.silent.get(i).is_some_and(|at| self.now - at >= GONE_AFTER);
+        let gone = |g: &GroupId, i: &usize| silent(i) && (self.planner.dead.get(i) == Some(&u64::MAX) || stopped(g, i));
+        let lost = |g: &GroupId, v: &Vec<usize>| 2 * v.iter().filter(|i| gone(g, i)).count() > v.len();
+        let last = self.groups.iter().filter(|(g, v)| lost(g, v)).find_map(|(g, v)| {
+            let i = *v.iter().find(|i| !gone(g, i))?;
+            self.last_copy(*g, i).map(|_| (*g, i))
+        });
+        if let Some((g, i)) = last {
+            self.restore_group(g, i);
+        }
+    }
+
+    /// The commit index of `g`'s last copy, on node `i`, once that knows it
+    /// has no leader.
+    pub(crate) fn last_copy(&self, g: GroupId, i: usize) -> Option<LogIndex> {
+        let candidate = self.helpers[i].roles.get(&g) == Some(&Role::NoLeader);
+        let view = self.nodes[i].machine.as_ref()?.debug_raft().into_iter().find(|(h, _)| *h == g)?.1;
+        candidate.then_some(LogIndex(view.commit))
+    }
+
+    /// What the rescue of `from` on node `i`, from the snapshot at `index`
+    /// and that node's log, has to hold: the last entry a leader reported
+    /// committed, unless neither of them has it. Then it is an allowed loss,
+    /// and what the last copy knew to be committed has to be there.
+    pub(crate) fn note_rescue(&mut self, from: GroupId, to: GroupId, i: usize, index: LogIndex) {
+        self.behind.retain(|(g, _), _| *g != from);
+        let term = |at: u64| self.nodes[i].machine.as_ref().and_then(|m| m.debug_term(from, at));
+        let known = self.last_copy(from, i).unwrap_or(index);
+        let Some(c) = self.committed.get(&from).copied() else { return };
+        let keeps = c.index <= index.0 || term(c.index) == Some(c.term);
+        // Checked on the new group's first leader already.
+        let held = match keeps {
+            true => Some(Committed { leader_term: 0, ..c }),
+            false => term(known.0).filter(|_| known > index).map(|term| Committed { index: known.0, term, leader_term: 0, at: c.at }),
+        };
+        self.committed.remove(&from);
+        self.committed.extend(held.map(|c| (to, c)));
+        if !keeps {
+            let what = format!("group {}: entry {} (term {}) was committed without its last copy on node {} (commit {}, snapshot {})", from.0, c.index, c.term, i + 1, known.0, index.0);
+            self.note(format!("allowed loss: {what}"));
+            self.history.allowed_losses.push(AllowedLoss { group: from, at_ns: self.now, what });
+            self.history.lossy_rescue = true;
         }
     }
 
@@ -190,7 +333,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The groups of `dc` the planner looks after.
     fn shared_groups(&self, dc: DcId) -> Vec<GroupId> {
-        self.groups.iter().filter(|(g, v)| v.len() > 1 && self.group_dc.get(*g) == Some(&dc)).map(|(g, _)| *g).collect()
+        let copied = |g: &GroupId, v: &Vec<usize>| v.len() > 1 || (v.len() == 1 && self.restored.values().any(|to| to == g));
+        self.groups.iter().filter(|(g, v)| copied(g, v) && self.group_dc.get(*g) == Some(&dc)).map(|(g, _)| *g).collect()
     }
 
     /// Record the members groups have where a planner ended before it did.
@@ -198,10 +342,31 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let statuses = self.told(dc);
         let told = copies::told(&statuses);
         for g in self.shared_groups(dc) {
-            if let Some((_, _, members)) = told.get(&g).and_then(|t| copies::leader(t)) {
+            let Some(told) = told.get(&g) else { continue };
+            let leader = copies::leader(told).map(|l| l.2);
+            if let Some(m) = leader {
+                self.planner.learners.insert(g, m.learners.clone());
+            }
+            if let Some(members) = leader.or_else(|| self.last_known(g, told, &statuses)) {
                 self.record_voters(g, &members.voters);
             }
         }
+    }
+
+    /// The members of `g`, which lost voters for good, as the copy an operator
+    /// names for its rescue knows them (the one with the most committed), if
+    /// another recorded voter lives. Every such one answered (`statuses`),
+    /// perhaps that it has no copy: it left.
+    fn last_known<'a>(&self, g: GroupId, told: &[(NodeId, &'a GroupStatus)], statuses: &[(NodeId, Vec<GroupStatus>)]) -> Option<&'a Members> {
+        let voters = &self.groups[&g];
+        let gone = |i: &usize| self.planner.dead.get(i) == Some(&u64::MAX);
+        let answered = |i: &usize| statuses.iter().any(|(n, _)| self.node_index(*n) == Some(*i));
+        if !self.cfg.extra.rescues || !voters.iter().any(gone) || !voters.iter().all(|i| gone(i) || answered(i)) {
+            return None;
+        }
+        let (node, _) = told.iter().max_by_key(|(_, s)| s.commit)?;
+        let recorded = Members { voters: self.node_ids(voters), learners: self.planner.learners.get(&g).cloned().unwrap_or_default() };
+        voters.iter().any(|i| !gone(i) && self.node_id(*i) != *node).then(|| copies::last_known(told, *node, &recorded)).flatten()
     }
 
     /// The same for the DC of `g`, before another change of its members.
@@ -209,6 +374,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if let Some(dc) = self.group_dc.get(&g).copied().filter(|_| self.cfg.extra.copies) {
             self.follow_members(dc);
         }
+    }
+
+    /// So many engines are gone that the planner leaves them alone: the
+    /// operator, who knows which are gone for good, empties those.
+    fn drain_dead(&mut self, dc: DcId) {
+        let dead: Vec<usize> = self.planner.dead.iter().filter(|(i, until)| **until == u64::MAX && self.node_dc(**i) == dc).map(|(i, _)| *i).collect();
+        if dead.len() < 2 || dead.iter().all(|i| self.planner.emptied.contains_key(i)) {
+            return;
+        }
+        self.note(format!("too many engines are gone: the operator empties {:?}", one_based(&dead)));
+        self.planner.emptied.extend(dead.into_iter().map(|i| (i, u64::MAX)));
     }
 
     /// The plan for `dc` now.
@@ -271,7 +447,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             CopyStep::Swap { out, node, .. } => {
                 learners.retain(|n| *n != node);
-                voters.retain(|n| *n != out);
+                voters.retain(|n| Some(*n) != out);
                 voters.push(node);
             }
             CopyStep::Cancel { node, .. } => learners.retain(|n| *n != node),

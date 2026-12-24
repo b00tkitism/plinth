@@ -221,7 +221,7 @@ impl Leaves {
         let Ok(names) = result else { return };
         // A log, or the marker of a group that left or was dropped (whose
         // files stay). A note says nothing of files.
-        let known = names.iter().filter(|n| Past::of_name(n).is_none());
+        let known = names.iter().filter(|n| Past::of_name(n).is_none() && !n.ends_with(crate::takeover::ALONE));
         let known: BTreeSet<GroupId> = known.filter_map(|n| n.split('.').next()?.parse().ok()).map(GroupId).collect();
         for group in std::mem::take(&mut self.look.found) {
             if !known.contains(&group) && !here(group) {

@@ -24,11 +24,12 @@ use crate::space::Disks;
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
-use plinth_core::config::{FollowerApply, Tune, Voters};
+use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters};
 use plinth_core::control::{Admin, GroupStatus, Members, Role, Uploaded};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::peer::{DurableMark, PeerMsg};
+use crate::takeover::SnapEnd;
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, LogIndex, LogTime, Mono, NodeId};
@@ -273,6 +274,16 @@ fn hears_leader(raw: &Raw) -> bool {
     r.state == StateRole::Leader || (r.leader_id != 0 && r.election_elapsed + 1 < r.election_timeout())
 }
 
+/// `group`'s log on an engine configured as `cfg`, not started yet.
+pub(crate) fn new_log(group: GroupId, cfg: &EngineConfig) -> RaftLog {
+    let mut log = RaftLog::new(group, &cfg.tune, cfg.sync_on_commit);
+    log.set_boot(cfg.boot_id);
+    if cfg.voters == Voters::ONE {
+        log.set_only_copy();
+    }
+    log
+}
+
 /// The read replicas of `group`: its learners in the leader's DC `home`
 /// (the planner places them on read-only engines), lowest id first.
 pub(crate) fn replicas_of(prs: &raft::ProgressTracker, group: GroupId, home: Option<DcId>) -> Vec<NodeId> {
@@ -304,8 +315,8 @@ enum Start {
     /// `Admin::JoinGroup`: with none; the leader's snapshot brings one.
     Create(ConfState, Admin),
     /// `Admin::RestoreGroup`: start with this configuration from the
-    /// snapshot at this index (its state is the helper's base there).
-    Restore(ConfState, LogIndex, Admin),
+    /// snapshot that ends here (its state is the helper's base there).
+    Restore(ConfState, SnapEnd, Admin),
 }
 
 enum Store {
@@ -344,6 +355,9 @@ pub(crate) struct Group<E: NodeEngine> {
     log: Logger,
     store: Store,
     start: Option<Start>,
+    /// A group restored from its last copy: it may start with one voter
+    /// (`log/<group>.alone`).
+    alone: bool,
     /// A member whose log holds nothing at its restart: its create, join or
     /// restore crashed before its first write landed. It waits, raft not
     /// started, for that step again (`start_again`).
@@ -458,11 +472,7 @@ pub(crate) struct Group<E: NodeEngine> {
 
 impl<E: NodeEngine> Group<E> {
     fn new(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, start: Start, sink: &mut Sink<E>) -> Self {
-        let mut raft_log = RaftLog::new(id, &env.cfg.tune, env.cfg.sync_on_commit);
-        raft_log.set_boot(env.cfg.boot_id);
-        if env.cfg.voters == Voters::ONE {
-            raft_log.set_only_copy();
-        }
+        let mut raft_log = new_log(id, env.cfg);
         raft_log.start(sink.now, &mut sink.out);
         Self {
             id,
@@ -472,6 +482,7 @@ impl<E: NodeEngine> Group<E> {
             log,
             store: Store::Recovering(raft_log),
             start: Some(start),
+            alone: false,
             awaits_start: false,
             trim_tag: trim_tag::<E::Cmd>(),
             waiting: VecDeque::new(),
@@ -516,9 +527,10 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
-    /// An existing member found on disk at start.
-    pub fn restart(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self::new(id, env, seed, log, Start::Restart, sink)
+    /// An existing member found on disk at start. `alone`: it may have one
+    /// voter on an engine of 3-voter groups.
+    pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        Self { alone, ..Self::new(id, env, seed, log, Start::Restart, sink) }
     }
 
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
@@ -528,10 +540,10 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// `Admin::RestoreGroup` on an empty member: this engine is the lone
-    /// voter, and the log starts after a snapshot marker at `index`.
-    pub fn restore(id: GroupId, index: LogIndex, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+    /// voter, and the log starts after a snapshot marker at `end`.
+    pub fn restore(id: GroupId, end: SnapEnd, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         let conf = conf_state(id, &[env.cfg.node], &[]);
-        Self::new(id, env, seed, log, Start::Restore(conf, index, admin), sink)
+        Self { alone: true, ..Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink) }
     }
 
     /// True while this member waits for its create or restore step again
@@ -540,12 +552,12 @@ impl<E: NodeEngine> Group<E> {
         self.awaits_start
     }
 
-    /// `Admin::CreateGroup` or `Admin::JoinGroup` (with no `index`), or
+    /// `Admin::CreateGroup` or `Admin::JoinGroup` (with no `end`), or
     /// `Admin::RestoreGroup`, again on a member that [`Self::awaits_start`].
-    pub fn start_again(&mut self, conf: ConfState, index: Option<LogIndex>, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    pub fn start_again(&mut self, conf: ConfState, end: Option<SnapEnd>, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.awaits_start = false;
-        self.start = Some(match index {
-            Some(index) => Start::Restore(conf, index, admin),
+        self.start = Some(match end {
+            Some(end) => Start::Restore(conf, end, admin),
             None => Start::Create(conf, admin),
         });
         self.recovered(env, sink);
@@ -724,7 +736,13 @@ impl<E: NodeEngine> Group<E> {
         }
         let has_members = !conf.voters.is_empty() || !conf.learners.is_empty();
         if has_members {
-            if let Err(why) = members_fit(env.cfg.voters, conf.voters.len(), conf.learners.len(), false) {
+            // A group restored from its last copy has one voter until the
+            // planner added others: that one knows it (`alone`), and to a
+            // learner no other group looks like this.
+            let restored = self.alone || !conf.voters.contains(&to_raft(self.id, self.me));
+            let had = if restored { conf.voters.len() } else { 2 };
+            let fits = members_fit(env.cfg.voters, conf.voters.len(), conf.learners.len(), had.max(1));
+            if let Err(why) = fits {
                 // Written under another `voters`: one value per cluster.
                 sink.fail(format!("group {}: {}", self.id.0, why));
                 return;
@@ -735,11 +753,13 @@ impl<E: NodeEngine> Group<E> {
             // A member before this start: it may have answered a leader's
             // heartbeats a moment ago.
             self.vote_fence_ticks = election_tick(&self.tune);
-            if cut || (!env.cfg.sync_on_commit && self.raft_log().is_some_and(RaftLog::rebooted)) {
+            let synced = |l: &RaftLog| env.cfg.sync_on_commit || (l.is_alone() && !adds_voter(l));
+            if cut || self.raft_log().is_some_and(|l| l.rebooted() && !synced(l)) {
                 // The machine restarted since the log was last whole: a
                 // power loss may have taken writes it acknowledged but
-                // never synced (a process crash keeps them). What a cut
-                // took it had synced, too.
+                // never synced (a process crash keeps them, and a lone
+                // voter syncs each one, the change that ends this too).
+                // What a cut took it had synced, too.
                 (self.tail_guard_until, self.tail_alone_until) = guard_times(&self.tune, cut, sink.now);
             }
         }
@@ -756,7 +776,7 @@ impl<E: NodeEngine> Group<E> {
                 self.start_raft(env, sink);
                 sink.admin_done(admin, Ok(()));
             }
-            Start::Restore(conf, index, admin) => {
+            Start::Restore(conf, (index, term), admin) => {
                 // What a learner's log holds after the leader sent it a
                 // snapshot: a marker at `index` and everything up to it
                 // committed. The leader loads the state there from S3.
@@ -764,9 +784,9 @@ impl<E: NodeEngine> Group<E> {
                 let mut marker = raft::eraftpb::Snapshot::default();
                 let meta = marker.mut_metadata();
                 meta.index = index.0;
-                meta.term = 1;
+                meta.term = term;
                 meta.set_conf_state(conf);
-                let hard = HardState { term: 1, vote: 0, commit: index.0 };
+                let hard = HardState { term, vote: 0, commit: index.0 };
                 log.persist(0, Some(marker), Vec::new(), Some(hard), &mut sink.out);
                 self.store = Store::Bootstrapping(log, admin);
             }
@@ -1301,6 +1321,13 @@ impl<E: NodeEngine> Group<E> {
         if self.asks_first(&msg) {
             return;
         }
+        let behind = |raw: &Raw| raw.raft.lost_tail || lacks(raw, self.past);
+        if msg.get_msg_type() == MessageType::MsgTimeoutNow && matches!(&self.store, Store::Running(raw) if behind(raw)) {
+            // The leader does not know yet that this member lost a part of
+            // its log, which may even say that it is the only voter
+            // (`maybe_not_alone`). The leader gives the hand-over up.
+            return;
+        }
         if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() && !self.learn_first_members(&msg, sink) {
             return;
         }
@@ -1439,12 +1466,14 @@ impl<E: NodeEngine> Group<E> {
         if let Some(log) = self.raft_log_mut() {
             log.tick(sink.now, &mut sink.out);
         }
+        // Any other leader heard a voter, and with it another clock.
+        let waits_for_clock = !env.clock_checked && self.needs_nobody(env.cfg.voters);
         let Store::Running(raw) = &mut self.store else { return };
         let campaigns = campaigns_now(&raw.raft);
         if campaigns {
             raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
         }
-        if !snapshot_waits(&self.waiting) && !(campaigns && lacks(raw, self.past)) {
+        if !snapshot_waits(&self.waiting) && !(campaigns && (lacks(raw, self.past) || maybe_not_alone(raw) || waits_for_clock)) {
             raw.tick();
             if let Some(dc) = self.id.dc().filter(|dc| *dc != env.cfg.dc) {
                 if let Some(tries) = standby_waits(raw, &self.tune) {
@@ -1572,6 +1601,24 @@ impl<E: NodeEngine> Group<E> {
     /// Whether the node is to `close` this member and remove its files.
     pub fn leaving(&self) -> bool {
         self.leaving
+    }
+
+    /// The group was restored on another engine, or is about to be on this
+    /// one (`Admin::DropGroup`): this member stops at once, whatever it is,
+    /// and waits for its `close`. Its files stay.
+    pub fn retire(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.soft = None;
+        if let Store::Running(raw) = &mut self.store {
+            let term = raw.raft.term;
+            raw.raft.become_follower(term, raft::INVALID_ID);
+        }
+        self.on_soft_state(raft::INVALID_ID, StateRole::Follower, env, sink);
+        self.leaving = true;
+    }
+
+    /// Whether this member is the only voter of a rescued group.
+    pub fn needs_nobody(&self, voters: Voters) -> bool {
+        voters != Voters::ONE && self.raft_log().is_some_and(RaftLog::is_alone)
     }
 
     /// Close a member that is `leaving`. False while its log still has a file
@@ -2099,7 +2146,7 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                if let Err(why) = members_fit(env.cfg.voters, voters.len(), learners.len(), false) {
+                if let Err(why) = members_fit(env.cfg.voters, voters.len(), learners.len(), raw.raft.prs().conf().voters().ids().iter().count()) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -2161,9 +2208,9 @@ impl<E: NodeEngine> Group<E> {
                 let learner = raw.raft.prs().conf().learners().contains(&to_raft(self.id, self.me));
                 let role = match raw.raft.state {
                     StateRole::Leader => Role::Leader,
-                    StateRole::Candidate | StateRole::PreCandidate => Role::Candidate,
-                    StateRole::Follower if learner => Role::Learner,
-                    StateRole::Follower => Role::Keeper,
+                    _ if !hears_leader(raw) => Role::NoLeader,
+                    _ if learner => Role::Learner,
+                    _ => Role::Keeper,
                 };
                 (role, raw.raft.term, raw.raft.raft_log.committed, learner_match(raw, self.id, self.me.dc()))
             }
@@ -2194,14 +2241,17 @@ impl<E: NodeEngine> Group<E> {
             tail_unguarded: self.tail_unguarded(),
             applies: self.follower.is_some(),
             replicas: self.leader.as_ref().map_or(0, |l| l.replicas_setting()),
-            members: self.settled_members(),
+            members: self.told_members(),
+            frozen: vec![],
         }
     }
 
-    /// The group's members, if this one leads and no change of them runs.
-    fn settled_members(&self) -> Option<Members> {
+    /// `GroupStatus::members`.
+    fn told_members(&self) -> Option<Members> {
         let Store::Running(raw) = &self.store else { return None };
-        if raw.raft.state != StateRole::Leader || raw.raft.has_pending_conf() {
+        let settled = raw.raft.state == StateRole::Leader && !raw.raft.has_pending_conf();
+        // A log cut at damage may lack the newest change.
+        if !settled && (hears_leader(raw) || raw.raft.raft_log.store.is_cut()) {
             return None;
         }
         let conf = raw.raft.prs().conf().to_conf_state();
@@ -2226,6 +2276,7 @@ impl<E: NodeEngine> Group<E> {
             st.keep_warm = l.keep_warm();
             (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
             st.snap_floor = l.snap_floor();
+            st.frozen = l.frozen_keys();
         }
         st
     }
@@ -2273,6 +2324,13 @@ impl<E: NodeEngine> Group<E> {
     pub fn last_index(&self) -> Option<u64> {
         let Store::Running(raw) = &self.store else { return None };
         Some(raw.raft.raft_log.last_index())
+    }
+
+    /// The first index of this member's log (tests).
+    #[cfg(test)]
+    pub fn first_index(&self) -> Option<u64> {
+        let Store::Running(raw) = &self.store else { return None };
+        Some(raw.raft.raft_log.first_index())
     }
 
     /// The quorum-durable index the follower copy was told (tests).
@@ -2324,6 +2382,12 @@ impl<E: NodeEngine> Group<E> {
     /// Vshards served as leader (for simulation checkers).
     pub fn serving(&self) -> Vec<plinth_core::VShardId> {
         self.leader.as_ref().map_or_else(Vec::new, |l| l.serving_vshards())
+    }
+
+    /// Whether it holds `v` in any status, if it serves as leader (for the
+    /// simulator's movers).
+    pub fn holds_vshard(&self, v: plinth_core::VShardId) -> Option<bool> {
+        self.leader.as_ref().and_then(|l| l.holds_vshard(v))
     }
 
     /// `GroupStatus::tail_unguarded`: guard expiries, plus elections won
@@ -2474,23 +2538,24 @@ fn new_voters_behind(raw: &Raw, group: GroupId, voters: &[NodeId]) -> Vec<NodeId
 }
 
 /// Whether a group with `voters` voters and `learners` learners fits an
-/// engine configured with `cfg` voters per group (`new`: it is being
-/// created). One value per cluster, so 1- and 3-voter groups never mix: a
-/// new 3-voter group has three, and a running one never drops to one (a
-/// member change passes through two or four). A 1-voter group has one
-/// voter and no learners: no replication. A learner could hold entries a
-/// lone voter lost to a power loss, which raft cannot take back.
-pub(crate) fn members_fit(cfg: Voters, voters: usize, learners: usize, new: bool) -> Result<(), String> {
+/// engine configured with `cfg` voters per group (`had`: the voters it has
+/// before the change; 0: it is being created). One value per cluster, so 1-
+/// and 3-voter groups never mix: a new 3-voter group has three, and no
+/// change drops one to a single voter (a member change passes through two
+/// or four); only a group restored from its last copy has one, until its
+/// first new copy became a voter. A 1-voter group has one
+/// voter and no learners: no replication.
+pub(crate) fn members_fit(cfg: Voters, voters: usize, learners: usize, had: usize) -> Result<(), String> {
     if cfg == Voters::ONE {
         if voters == 1 && learners == 0 {
             return Ok(());
         }
         return Err(format!("this engine runs voters = 1: a group has one voter and no learners, not {voters} and {learners}"));
     }
-    match (new, voters) {
-        (true, 3) | (false, 2..) => Ok(()),
-        (true, _) => Err(format!("this engine runs voters = 3: a new group has 3 voters, not {voters}")),
-        (false, _) => Err(format!("this engine runs voters = 3: a group keeps at least 2 voters, not {voters}")),
+    match (had, voters) {
+        (0, 3) | (1.., 2..) | (1, 1) => Ok(()),
+        (0, _) => Err(format!("this engine runs voters = 3: a new group has 3 voters, not {voters}")),
+        _ => Err(format!("this engine runs voters = 3: a group keeps at least 2 voters, not {voters}")),
     }
 }
 
@@ -2589,6 +2654,31 @@ fn removed_by_newest_change(log: &RaftLog) -> Vec<u64> {
     log.newest_change().map(|(before, after)| removed_voters(before, after)).unwrap_or_default()
 }
 
+/// Whether the unapplied tail of `log` holds a change that adds a voter (or
+/// cannot be read).
+fn adds_voter(log: &RaftLog) -> bool {
+    let (from, to) = (log.applied().0 + 1, log.last_index().unwrap_or(0) + 1);
+    let from = from.max(log.first_index().unwrap_or(1));
+    from < to && log.entries(from, to, None, GetEntriesContext::empty(false)).map_or(true, |tail| added_voters(&tail).next().is_some())
+}
+
+/// The voters the changes in `entries` add.
+fn added_voters(entries: &[Entry]) -> impl Iterator<Item = u64> + '_ {
+    let changes = entries.iter().filter(|e| e.get_entry_type() == EntryType::EntryConfChangeV2);
+    let changes = changes.filter_map(|e| ConfChangeV2::decode(&e.data[..]).ok()).flat_map(|cc| cc.changes);
+    changes.filter(|c| c.get_change_type() == ConfChangeType::AddNode).map(|c| c.node_id)
+}
+
+/// The log says that this member is the only voter (a rescued group), but it
+/// was cut at damage, and what it lost may have added others. It does not
+/// elect itself while the lost-tail guard waits for them, nor while it
+/// defers to a longer log.
+fn maybe_not_alone(raw: &Raw) -> bool {
+    let (r, log) = (&raw.raft, &raw.raft.raft_log);
+    let waits = !r.lost_tail_may_vote || (log.last_term(), log.last_index()) < r.lost_tail_longer;
+    r.lost_tail && waits && raw.store().is_cut() && raw.store().is_alone()
+}
+
 /// The next tick makes this member campaign, if raft lets it.
 fn campaigns_now<S: Storage>(raft: &raft::Raft<S>) -> bool {
     raft.state != StateRole::Leader && raft.election_elapsed + 1 >= raft.randomized_election_timeout()
@@ -2603,10 +2693,9 @@ fn asked_besides_voters(raft: &raft::Raft<RaftLog>) -> Vec<u64> {
     let log = &raft.raft_log;
     let mut ids = removed_by_newest_change(raft.store());
     let unapplied = log.slice(log.applied + 1, log.last_index() + 1, None, GetEntriesContext::empty(false)).unwrap_or_default();
-    let changes = unapplied.iter().filter(|e| e.get_entry_type() == EntryType::EntryConfChangeV2);
-    for change in changes.filter_map(|e| ConfChangeV2::decode(&e.data[..]).ok()).flat_map(|cc| cc.changes) {
-        if change.get_change_type() == ConfChangeType::AddNode && !raft.prs().conf().voters().contains(change.node_id) {
-            ids.push(change.node_id);
+    for id in added_voters(&unapplied) {
+        if !raft.prs().conf().voters().contains(id) {
+            ids.push(id);
         }
     }
     ids

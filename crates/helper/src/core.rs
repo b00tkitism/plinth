@@ -9,11 +9,12 @@
 use crate::heal;
 use crate::jobs::FetchFailed;
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
-use crate::proto::{AdminCall, AdminReply, AdminRequest};
+use crate::proto::{AdminCall, AdminReply, AdminRequest, SnapEnd};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Members, Role, ToEngine, Uploaded};
 use plinth_core::cold::FileId;
 use plinth_core::{DcId, GroupId, Key, LogIndex, LogTime, MoveUnit, NodeId};
+use plinth_directory::keys::unit_name;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio::sync::oneshot;
 
@@ -123,17 +124,26 @@ pub enum CoreEvent {
         /// The groups of files it lacked that S3 lost (`jobs::Unread`).
         lost: BTreeSet<GroupId>,
     },
+    /// The move `epoch` a key is frozen for is over (`Action::FindMove`).
+    MoveOver {
+        /// Group.
+        group: GroupId,
+        /// The key.
+        unit: MoveUnit,
+        /// The move's epoch.
+        epoch: u64,
+    },
     /// An orphaned job file of this group is removed (`Action::RemoveOrphan`).
     OrphanRemoved(GroupId),
-    /// A restored base was stored (`Action::RestoreBase`): its index, or
-    /// why not.
+    /// A restored base was stored (`Action::RestoreBase`): where it ends,
+    /// or why not.
     RestoreBaseDone {
         /// The group whose voter is gone.
         from: GroupId,
         /// The new group.
         to: GroupId,
         /// Result.
-        result: Result<LogIndex, String>,
+        result: Result<SnapEnd, String>,
     },
     /// Background jobs created, replaced or removed these files under the
     /// engine's data directory (relative paths): the engine drops cached
@@ -207,6 +217,17 @@ pub struct FetchJob {
 pub enum Action {
     /// Send to the engine.
     ToEngine(ToEngine),
+    /// Look whether the move a key is frozen for is recorded still
+    /// (`moves/`): `CoreEvent::MoveOver` if not. A move is recorded before it
+    /// freezes the key, and until its last step is done.
+    FindMove {
+        /// Group.
+        group: GroupId,
+        /// The key.
+        unit: MoveUnit,
+        /// The move's epoch.
+        epoch: u64,
+    },
     /// Look up `dc`'s discovery entry and answer `ToEngine::Dc`
     /// (`discovery::Discovery::lookup`).
     Discover {
@@ -531,6 +552,16 @@ impl Core {
                 vec![Action::ToEngine(ToEngine::DrainKeys { group, keys })]
             }
             CoreEvent::FilesChanged(paths) => paths.into_iter().map(file_changed).collect(),
+            // The step that ended the move is among the writes a restore
+            // lost. One of a later move freezes at a later epoch, and refuses
+            // this one.
+            CoreEvent::MoveOver { group, unit, epoch } => {
+                let unfreeze = Admin::Unfreeze { group, unit, epoch };
+                vec![
+                    Action::Log(format!("ALARM: {} was frozen in group {} for a move that is over; served again", unit_name(unit), group.0)),
+                    Action::ToEngine(ToEngine::Admin(unfreeze)),
+                ]
+            }
             CoreEvent::OrphanRemoved(group) => {
                 self.reindexing.remove(&group);
                 vec![]
@@ -628,6 +659,9 @@ impl Core {
                 let mut out = self.export_gc_due(&list);
                 self.statuses = list.clone();
                 self.status_age = Some(0);
+                for s in &list {
+                    out.extend(s.frozen.iter().map(|(unit, epoch)| Action::FindMove { group: s.group, unit: *unit, epoch: *epoch }));
+                }
                 out.push(Action::Statuses(list));
                 out
             }
@@ -1130,9 +1164,9 @@ mod tests {
         assert!(a.is_empty(), "the running job serves the repeat");
         let (a, mut other) = call(&mut c, AdminRequest::RestoreBase { from: GroupId(2), to: GroupId(4), replaces: None });
         assert_eq!(a.len(), 1);
-        c.handle(CoreEvent::RestoreBaseDone { from: GroupId(1), to: GroupId(3), result: Ok(LogIndex(40)) });
-        assert_eq!(first.try_recv(), Ok(AdminReply::Restored(Ok(LogIndex(40)))));
-        assert_eq!(second.try_recv(), Ok(AdminReply::Restored(Ok(LogIndex(40)))));
+        c.handle(CoreEvent::RestoreBaseDone { from: GroupId(1), to: GroupId(3), result: Ok((LogIndex(40), 4)) });
+        assert_eq!(first.try_recv(), Ok(AdminReply::Restored(Ok((LogIndex(40), 4)))));
+        assert_eq!(second.try_recv(), Ok(AdminReply::Restored(Ok((LogIndex(40), 4)))));
         assert!(other.try_recv().is_err(), "still running");
         c.handle(CoreEvent::RestoreBaseDone { from: GroupId(2), to: GroupId(4), result: Err("no snapshot".into()) });
         assert_eq!(other.try_recv(), Ok(AdminReply::Restored(Err("no snapshot".into()))));
@@ -1583,6 +1617,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: None,
+            frozen: vec![],
             state_bytes: 0,
         }
     }
@@ -1700,6 +1735,19 @@ mod tests {
         assert_eq!(k, "move/v4/x-10-11");
     }
 
+    /// A key frozen for a move whose record is gone is served again. While it
+    /// is there, the mover ends the move.
+    #[test]
+    fn a_key_whose_move_is_over_is_served_again() {
+        let mut c = core();
+        let (group, unit) = (GroupId(1), MoveUnit::Key(Key::new(0, 7)));
+        let status = GroupStatus { role: Role::Leader, frozen: vec![(unit, 3)], ..keeper_status() };
+        let out = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status.clone()])));
+        assert_eq!(out, vec![Action::FindMove { group: status.group, unit, epoch: 3 }, Action::Statuses(vec![status])]);
+        let out = c.handle(CoreEvent::MoveOver { group, unit, epoch: 3 });
+        assert_eq!(out.last(), Some(&Action::ToEngine(ToEngine::Admin(Admin::Unfreeze { group, unit, epoch: 3 }))));
+    }
+
     fn keeper_status() -> GroupStatus {
         GroupStatus {
             group: GroupId(1),
@@ -1722,6 +1770,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: None,
+            frozen: vec![],
             state_bytes: 0,
         }
     }
@@ -1792,6 +1841,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: None,
+            frozen: vec![],
             state_bytes: 0,
         };
         let list = Some(vec!["runs/1/a.blk".to_string()]);

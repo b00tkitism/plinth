@@ -178,7 +178,8 @@ server's clock says, once a second and first thing on a new link
   yet, as after its start, takes the lower of two: a time that is behind waits
   at the group's newest batch until a third engine is heard.
 - An engine that never heard another, as with one-voter groups, follows its own
-  clock.
+  clock. A group rescued from its last copy has one voter too, for a while: it
+  has no leader until its engine heard another one, or for 10 s (`Clock::checked`).
 
 If most clocks of a DC are wrong the same way, the time follows them. Keep the
 servers' clocks in sync from more than one source.
@@ -350,7 +351,8 @@ groups it creates. Any other value is refused when the config loads. It is
 one value per cluster: an engine refuses to create a group of another size,
 refuses a member change that would leave its size (a 3-voter group may pass
 through 2 or 4 voters, never 1), and stops with the reason if its log holds a
-group written under the other value. A planner whose setting differs from
+group written under the other value. Only a rescued group (below) has one
+voter on an engine set to 3, until it has its other copies again. A planner whose setting differs from
 the groups recorded in etcd creates none.
 
 With 1, a group is one voter and no learners: no replication, for dev boxes,
@@ -359,11 +361,9 @@ voter is its own quorum:
 
 - The voter elects itself at its first election timeout and commits a batch
   once its own log write is synced. A 1-voter engine refuses to start with
-  `sync_on_commit = false`: restored from its S3 snapshot (below), a group
-  sends again, under new sequences, the outbox entries it held unsent at the
-  snapshot, and with periodic sync its destinations would rebase into the
-  restore epoch and apply them twice. Groups cannot shrink to one voter
-  under `voters = 3` (they keep at least 2), so no group meets it later.
+  `sync_on_commit = false`: no other voter has the writes that one power
+  loss would take. A rescued group syncs every write while it has one voter,
+  also on an engine with periodic sync.
 - The read lease holds as with three: each renewal round ends at once,
   check-quorum never steps the voter down, and no other member can be
   elected, as there is none.
@@ -403,7 +403,8 @@ count in the planner):
    placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
    snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
-   the same records under a header naming G2 and G) and copies G's side
+   the same records under a header naming G2 and G; it keeps the term of the
+   entry at S, as every snapshot's does) and copies G's side
    part at S under G2. The restored base's header names G so G2 accepts
    that side part; G2's own later files name only G2. With no snapshot in
    S3 the restore stops here and G is untouched.
@@ -417,7 +418,7 @@ count in the planner):
    groups, once it read the restored groups anew ("Self-fence"). So the
    old member never serves again. Its engine then stops G, writes the
    marker `log/<G>.dropped`
-   (G's files stay, for an operator) and exits to close G's files, and
+   (G's files stay, for an operator), closes them and goes on, and
    later starts never start G. The helper also passes on no upload of G.
    A voter seen again before the fence ends the restore. When G is due
    again, a claim that stored nothing is renewed (its time and voter, and
@@ -443,7 +444,57 @@ count in the planner):
    compare-and-swap, the commit point a move uses. G2 then serves it from
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
-   alarm.
+   alarm. One that left G after S is still in G2: the map names its new
+   group at a higher epoch, so G2 gets no request for it, and G2's leader
+   freezes it before any timer runs, then releases it. (It keeps it frozen
+   if that new group was itself lost and restored: it may be the last copy.)
+
+**Moves cut off.** A move whose source or target was lost ends at the group
+restored from it. Only the steps that end a move follow a group that way
+(`Admin::for_group`: `Release`, `Unfreeze`, `DropImport`); copying into or out
+of a lost group is refused, and the move is undone. A vshard whose move was
+committed to a group that was then lost goes to the new one like the rest of
+that group's, and a key's home move is finished there. If the import came
+after S, the vshard or key goes back to the source, which holds it frozen
+until the move ends. So does a vshard of which only the base of a live move
+came before S and the delta after it (`VShard::lacks_delta`), unless the
+source let it go already: then the base is all there is, and G2 serves it. No
+move starts between a lost group and the one restored from it.
+
+The move's own mover settles this, not the restore: the source may be a lost
+group too, and two restores that asked each other would wait for ever. While
+the mover's record (`moves/`) is there, a restore leaves a base without its
+delta alone.
+
+If the source let the unit go and G2 has nothing of it, no group has it: two
+engines died in the moments between the end of the move and the last copy's
+hearing of it. The mover ends the move with an alarm that names what was moved
+in S3. Nothing imports it from there by itself.
+
+A restored group may still hold a unit that the old one gave away after S. A
+move that brings it back finds that copy in place of an import: the import is
+refused, the move is undone, and with it goes the old copy
+(`cluster::drop_import`). The next try then works.
+
+If the source was restored from a copy without the unit, an undone move has
+nowhere to go back to, and ends with the same alarm.
+
+The step that ended a key's home move may be among the lost writes too, and
+then nobody sends it again.
+
+- *G was the source.* G2 keeps a key frozen that G had frozen for such a move:
+  the move may be committed, and a write G2 took would be thrown away with its
+  copy. The mover ends the move at G2 as it would have at G. For a move that is
+  over, the leader's helper does it: the engine tells it which keys are frozen
+  (`GroupStatus::frozen`), and one whose move has no record in `moves/` any
+  more is served again (`Action::FindMove`). The record is there from before
+  the freeze until after the last step, and a step that comes late is refused
+  by its epoch.
+- *G was the target.* An import stays one: the move may still be undone. G2
+  asks the key's old group once a second whether it is drained, as every new
+  home does. The answer also says whether that group let the key go to G2's DC,
+  which it does only after the commit (`PeerMsg::Drained::let_go`); then G2
+  serves the key.
 
 **Self-fence.** The detector sees a helper's registration missing, not
 its engine: a live engine whose helper died, hung or lost etcd would keep
@@ -488,18 +539,31 @@ group's own helper deletes its objects, and uploads never replace one.
 
 What is lost: G's writes after S, and the outbox items they made. Items
 G acknowledged after S are lost with them (G applied them after S).
-Everything else on G's streams is handed to G2, below.
+Everything else on G's streams is handed to G2, below. Three things follow
+from losing the end of the log:
+
+- An entry G *held* at S (its destination was not known yet) and sent after
+  S goes out again: that it was sent is among the lost writes. It is applied
+  twice, never lost.
+- A key whose home moved to another DC after S is still held by G2. No
+  request for it comes there, but its timers run: one that was set at S fires
+  in both DCs. The copy stays until the key moves back.
+- A change-stream cursor behind S starts again from a snapshot: G2's log
+  begins at S.
 
 **Stream handover.** Every stream of G, in either direction, becomes the
 same stream of G2: its sequences, marks and entries stay, so nothing is
 numbered again and nothing G did not acknowledge is dropped.
 
 - *G2's own streams.* A restored state names G where it names itself:
-  outbox streams from G, inbound streams to G. Once loaded
-  (`restore_finish`), G2 renames them, at both ends for its stream to
+  outbox streams from G, inbound streams to G. G2's first leader
+  proposes `StreamEpoch::Adopt { G2 }` before it serves; its apply renames
+  them, at both ends for its stream to
   itself (`Outbox::adopt`), with held entries, pending positions and
-  marks. Its outbox streams start the restore epoch 1, each with its last
-  sequence as the base. A destination D renamed its inbound stream from G
+  marks. It is an entry, not a part of the load, as a rescued group replays
+  G's own log first, which names G. Its outbox streams start the restore
+  epoch 1 (also if it has none yet: the next one it opens must not look like
+  G's), each with its last sequence as the base. A destination D renamed its inbound stream from G
   (below) and restarted it at epoch 0, so it rebases into epoch 1: its
   mark goes down to the base if above it. Entries G sent after S that D
   applied stay applied, the kept ones it applied are taken as duplicates
@@ -508,12 +572,13 @@ numbered again and nothing G did not acknowledge is dropped.
   their sources' epochs: G2 is G after losing what came after S, the case
   a destination's lost window already covers (`Raise`). G2's leaders
   start epochs at their terms as usual, above 1 (or at 1, which changes
-  nothing). Loading the same base again does the same.
+  nothing). A second `Adopt` changes nothing.
 - *Every other group.* G's etcd record names G2 from the fence on, and
   for good. Each helper sends every engine `DropGroup { G, to: G2 }` on
   every connection, before the map and before G2's voters (the fence
   writes G's record first), and the engine notes it (`Routing::restored`).
-  A leader whose state names G proposes `StreamEpoch::Retarget { G, G2 }`
+  A leader whose state does not know it yet proposes
+  `StreamEpoch::Retarget { G, G2 }`
   as soon as it learns of it, behind everything it proposed before
   (entries made for G go to G's stream first and are renamed with it).
   Until the retarget applied, entries it makes for G or G2 are held, their
@@ -521,7 +586,10 @@ numbered again and nothing G did not acknowledge is dropped.
   reaches a stream of either name before the rename (it proposes the
   retarget again every second until it applied, in case raft dropped
   it). Its apply renames every stream,
-  held entry, wait position, pending position and mark naming G. Outbox
+  held entry, wait position, pending position and mark naming G, and the
+  state remembers that G is G2: a later leader may not know it (a group of
+  another DC says so only when asked), and what it still sends to G goes to
+  G2's stream. Outbox
   entries keep their sequences and the leader sends them to G2 at once.
   G2's adopted inbound stream holds G's mark at S: entries up to it are
   duplicates (G applied them before S, even if the sender had not
@@ -538,8 +606,8 @@ numbered again and nothing G did not acknowledge is dropped.
   timeout. A frame addressed to G finds no group G on any engine
   (`NotHere`).
 
-The restore record gains no step: nothing waits for the handover. G2's
-streams are renamed by its own load, and every other group retargets
+The restore record gains no step: nothing waits for the handover. G2
+renames its own streams before it serves, and every other group retargets
 itself, whenever it learns of G's record (an engine down for a week does
 it when it is back, before its first `ForgetStreams`). Spilled records
 keep the stream name they were written under: a read checks the DCs and
@@ -558,6 +626,63 @@ is at an epoch older than the one G acknowledged: it rebases to the mark G
 acknowledged, which the sender keeps as that epoch's base (the outbox,
 "Epochs"), so every entry G did not acknowledge applies once at G2. The
 entries G acknowledged after S are lost with G's writes after S.
+
+### Rescue
+
+A group of three that lost two voters for good cannot go on: one copy is no
+majority, and no program can tell a server that is gone from one that is cut
+off. An operator can. The key `rescues/<G>` with the value `node=N` asks for
+the rescue of G on engine N, which has the last copy. The planner carries it
+out and deletes the key; while it cannot, it writes the reason behind the
+request (`waits=`).
+
+It is a restore with one difference, the steps above: G2 starts from S *and*
+from the last copy's log. That engine takes over `log/<G>`
+(`crates/node/src/takeover.rs`): if the log goes on where S ends (it has
+entries past S, and the same term at S), all of it counts as committed, the
+entries up to S go, the member changes that leave this engine alone are
+written behind the last entry, and the folder is renamed to `log/<G2>`. The
+rename is the step that counts; a crash before it repeats the whole step. If
+the log does not go on from S, G2 starts from S alone. So what is lost is only
+what the two others had committed and the last copy had not got; the engine
+logs the last entry it has and its time as an alarm.
+
+The planner refuses unless most of G's voters have no helper registered
+(checked again in the transaction of the fence), and N is a voter that hears
+no leader. With every voter gone, N may be any engine, and G2 starts from S.
+If G changed its members just before the loss, etcd may still name one that
+left and lives, and the planner would wait for it for ever. So a copy that
+hears no leader reports the members it knows, and the planner records those of
+N first if no other copy hears a leader or has more committed: committed
+entries never differ, so the copy with the most knows the newest change. Two
+kinds of copy know an older list: one whose log was cut at damage (it reports
+none) and one that was never told it left. A newcomer is recorded as a learner
+before it gets a vote, so a list with a voter etcd does not have is an older
+one and is not taken (`copies::last_known`).
+
+The other way round the group may be stuck with most of its recorded voters
+alive: the leader and a voter it had just replaced are gone, and those left
+never heard that they are most. The rescue is refused, as the others have
+helpers. Then the operator stops the engines and helpers of the voters but the
+one with the highest commit index, asks for the rescue there, and starts the
+others again once it is done.
+
+The operator must be sure that the gone servers stay off or come back with
+their helper: a helper drops G before its engine serves.
+
+G2 has one voter at first (the marker `log/<G2>.alone` lets it start so) and
+serves at once, syncing every write. The planner then makes its other copies,
+one at a time, as for any group ([Copies](#copies)); it never goes back below
+two. The other groups with one copy on the gone servers are not touched by
+the rescue. If the planner leaves them alone because too many servers are
+gone, the operator empties those (`drains/<node>`).
+
+The first member of G2 may lose the end of its log when it is no longer alone:
+to damage, or, in periodic mode, to a power loss. What is left may still say
+that it is the only voter. So it does not elect itself at once, but waits for
+the others like any member whose log may lack entries, and goes on alone only
+after `Tune::lost_tail_alone_ms` (10 min), with an alarm. If it was alone in
+truth, that wait is the price and the damaged end is lost: nobody else had it.
 
 ## The units map and snapshots
 

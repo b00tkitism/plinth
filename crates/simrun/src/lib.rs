@@ -187,6 +187,10 @@ pub struct Args {
     /// member changes (with --nodes above 3).
     #[arg(long)]
     pub copies: bool,
+    /// With --copies: two of a group's three engines die for good at once,
+    /// and the group is rescued on the third.
+    #[arg(long)]
+    pub rescues: bool,
 }
 
 /// `--followers` values.
@@ -308,6 +312,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             fresh_voters: args.fresh_voters,
             load_flips: args.load_flips,
             copies: args.copies,
+            rescues: args.rescues,
         },
         ..base
     }
@@ -390,7 +395,7 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{}{})",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{}{}{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
@@ -398,7 +403,8 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
             feed_note(&r.feed),
             learned_note(&r.learned),
             follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups),
-            damage_note(&r.blocks)
+            damage_note(&r.blocks),
+            if r.rescues > 0 { format!(", {} rescued", r.rescues) } else { String::new() }
         )?;
         return Ok(true);
     }
@@ -561,6 +567,7 @@ mod tests {
             follower_reads: 0,
             replica_reads: 0,
             copy_give_ups: (0, 0),
+            rescues: 0,
         };
         let mut out = Vec::new();
         assert!(!report(9, &r, false, &mut out).expect("written"));

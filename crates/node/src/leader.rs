@@ -37,6 +37,7 @@ use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Voters};
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
+use plinth_state::store::UnitStatus;
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes};
 use raft::eraftpb::{Entry, EntryType};
@@ -556,6 +557,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// `Routing::restored_gen` when this leader last looked for streams
     /// with a restored group (`retargets`).
     restored_seen: u64,
+    /// This leader looked for vshards its group lost to others before it
+    /// was restored (`drop_strays`).
+    strays_seen: bool,
     /// Restored groups whose `StreamEpoch::Retarget` this leader proposed
     /// and that the state still names, with the group each was restored
     /// as. Until it applies, new entries for either group are held (their
@@ -700,6 +704,7 @@ impl<E: NodeEngine> Leader<E> {
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
+            strays_seen: false,
             retargeting: Vec::new(),
             stats: GroupStats::default(),
             idle_closed_unstepped: false,
@@ -866,6 +871,16 @@ impl<E: NodeEngine> Leader<E> {
         self.check_pins();
         self.state.evict_all_clean();
         self.state.sh.units.cache_counts()
+    }
+
+    /// `GroupStatus::frozen`.
+    pub fn frozen_keys(&self) -> Vec<(MoveUnit, u64)> {
+        self.state.frozen_keys()
+    }
+
+    /// Whether the state holds `v` in any status, once it is loaded.
+    pub fn holds_vshard(&self, v: VShardId) -> Option<bool> {
+        (self.phase == Phase::Serving).then(|| self.state.vshards().any(|x| x.0 == v))
     }
 
     /// Vshards served (for simulation checkers).
@@ -1352,7 +1367,11 @@ impl<E: NodeEngine> Leader<E> {
         self.applied_behind(e.data.len());
         self.settle(e.index, e.term, results, retries, raw, env, sink);
         if self.phase == Phase::Replaying && self.next_apply > self.ready_at {
-            self.start_serving(env, sink);
+            if self.old_streams() {
+                self.adopt_streams(raw, env, sink);
+            } else {
+                self.start_serving(env, sink);
+            }
         }
         true
     }
@@ -1362,6 +1381,25 @@ impl<E: NodeEngine> Leader<E> {
             ImportNeed::Missing(object) => Some((unit, object)),
             ImportNeed::Ready => None,
         })
+    }
+
+    /// Whether this leader's state still has the streams of the group it was
+    /// restored from (a follower copy waits for its leader's step).
+    fn old_streams(&self) -> bool {
+        self.follow.is_none() && self.state.stream_group() != self.group
+    }
+
+    /// The old group's log is replayed: its streams become this group's
+    /// (`StreamEpoch::Adopt`), which serves once that applied. The tick
+    /// proposes it again in case raft dropped it. A key the old group froze
+    /// for a move stays frozen: the move may be committed
+    /// (`GroupStatus::frozen`). For a key it got by one, see
+    /// `PeerMsg::Drained::let_go`.
+    fn adopt_streams(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        warn!(self.log, "ALARM: restored group: what the old one acknowledged after this time and entry is missing";
+            "group" => self.group.0, "old_group" => self.state.stream_group().0, "time_ms" => self.state.last_time().0, "entry" => self.ready_at.saturating_sub(1));
+        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.group }));
+        self.propose(cmd, Waiter::Nobody, raw, env, sink);
     }
 
     /// Caught up: remove stale local segments first (`sweep`), then serve.
@@ -1820,7 +1858,9 @@ impl<E: NodeEngine> Leader<E> {
             Close::Full => &mut closed.full,
             Close::Other => &mut closed.other,
         } += 1;
-        if let Some(epoch) = self.epoch_due {
+        // The restore epoch first (`adopt_streams`), then this leader's.
+        let epoch = self.epoch_due.filter(|_| !self.old_streams());
+        if let Some(epoch) = epoch {
             batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch })));
             waiters.insert(0, Waiter::Nobody);
         }
@@ -1838,7 +1878,9 @@ impl<E: NodeEngine> Leader<E> {
         let before = raw.raft.raft_log.last_index();
         match raw.propose(Vec::new(), data) {
             Ok(()) if raw.raft.raft_log.last_index() > before => {
-                self.epoch_due = None;
+                if epoch.is_some() {
+                    self.epoch_due = None;
+                }
                 let index = raw.raft.raft_log.last_index();
                 self.unapplied_bytes += bytes;
                 self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch });
@@ -2241,10 +2283,10 @@ impl<E: NodeEngine> Leader<E> {
                 }
             }
             PeerMsg::DrainQuery { unit, asker, .. } => {
-                let drained = self.state.drained(unit);
-                sink.peer.push((from, PeerMsg::Drained { asker, unit, drained }));
+                let (drained, let_go) = (self.state.drained(unit), self.state.let_go(unit, asker.dc()));
+                sink.peer.push((from, PeerMsg::Drained { asker, unit, drained, let_go }));
             }
-            PeerMsg::Drained { unit, drained, .. } => {
+            PeerMsg::Drained { unit, drained, let_go, .. } => {
                 // An old group of another DC answered from its leader: the
                 // next question goes there direct.
                 let me = env.routing.my_dc();
@@ -2252,6 +2294,11 @@ impl<E: NodeEngine> Leader<E> {
                     env.routing.learned.set_leader(*group, from);
                 }
                 self.drain_asked.retain(|(u, _, _)| *u != unit);
+                // The move is over, and the step that served the key here was
+                // lost with the group this one is restored from.
+                if let Some(step) = self.state.end_import(unit).filter(|_| let_go) {
+                    self.propose(E::Cmd::from(CoreCmd::Move(step)), Waiter::Nobody, raw, env, sink);
+                }
                 if drained && !self.drained.contains(&unit) {
                     self.drained.push(unit);
                     self.requeue_now = true;
@@ -2322,12 +2369,14 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Propose a `StreamEpoch::Retarget` for every group newly known as
-    /// restored (`Routing::restored_gen`) that the state names, behind
-    /// everything proposed so far: every entry made before goes to the old
-    /// group and is renamed with it, and every entry made after is held
-    /// until the retarget applied (`retargeting`). Called before each
-    /// command's destinations are filled in, and by the tick. O(restored
-    /// groups × the state's streams), only when a restore is learned of.
+    /// restored (`Routing::restored_gen`) that the state does not know as
+    /// such, behind everything proposed so far: every entry made before goes
+    /// to the old group and is renamed with it, and every entry made after is
+    /// held until the retarget applied (`retargeting`). Also if the state
+    /// does not name the old group: a later leader may not know of the
+    /// restore, and would send to it. Called before each command's
+    /// destinations are filled in, and by the tick. O(restored groups), only
+    /// when a restore is learned of.
     fn check_restores(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let gen = env.routing.restored_gen();
         if gen == self.restored_seen {
@@ -2335,7 +2384,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.restored_seen = gen;
         for (from, to) in env.routing.restores() {
-            if from != self.group && !self.retargeting.contains(&(from, to)) && self.state.names_group(from) {
+            if from != self.group && !self.retargeting.contains(&(from, to)) && !self.state.has_replaced(from) {
                 self.retargeting.push((from, to));
                 self.propose_retarget(from, to, raw, env, sink);
             }
@@ -2347,6 +2396,39 @@ impl<E: NodeEngine> Leader<E> {
         self.propose(cmd, Waiter::Nobody, raw, env, sink);
     }
 
+    /// A restored group may hold vshards that the old one gave to others
+    /// after the state it was restored from: the map names another group at
+    /// an epoch above the one here. Their moves are over, so no step comes
+    /// for them any more: this leader freezes them (no timer of the old copy
+    /// runs) and releases them. One the map gives to a group that was itself
+    /// restored stays, frozen: that group may have lost its copy. Tried
+    /// again every second; the map may be from before a move.
+    fn drop_strays(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.strays_seen = true;
+        if self.state.feed_history().restored().is_empty() {
+            return;
+        }
+        let routing = &env.routing;
+        let home = routing.my_dc();
+        let mut steps = Vec::new();
+        for (v, status, here) in self.state.vshards() {
+            let Some(o) = routing.owner_entry(v).filter(|o| o.group != self.group && o.epoch.0 > here) else { continue };
+            let (unit, epoch) = (MoveUnit::VShard(v), o.epoch.0);
+            let lost = routing.restored_into(o.group).next().is_some();
+            match status {
+                UnitStatus::Active => steps.push(MoveCmd::Freeze { unit, epoch }),
+                UnitStatus::Inactive if !lost => steps.push(MoveCmd::DropImport { unit, epoch }),
+                UnitStatus::Frozen | UnitStatus::Inactive => {}
+            }
+            if status != UnitStatus::Inactive && !lost {
+                steps.push(MoveCmd::Release { unit, home, epoch });
+            }
+        }
+        for step in steps {
+            self.propose(E::Cmd::from(CoreCmd::Move(step)), Waiter::Nobody, raw, env, sink);
+        }
+    }
+
     /// The tick's part: retargets that applied end their hold; once a
     /// second (`again`) the others are proposed again, in case raft dropped
     /// them (a second retarget changes nothing).
@@ -2356,7 +2438,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         let state = &self.state;
-        self.retargeting.retain(|(from, _)| state.names_group(*from));
+        self.retargeting.retain(|(from, _)| !state.has_replaced(*from));
         if again {
             for (from, to) in self.retargeting.clone() {
                 self.propose_retarget(from, to, raw, env, sink);
@@ -2367,22 +2449,14 @@ impl<E: NodeEngine> Leader<E> {
     /// Whether a delivery on `stream` must wait: from a group restored as
     /// another (it sends nothing any more: a late frame would open its
     /// stream again from 0), or on a stream not known here from a group
-    /// whose voters are not known yet or that this group's state still
-    /// knows under the group it was restored from (its `Retarget` has not
-    /// applied: the frame would open the stream at 0 and apply again what
-    /// the old stream applied). The source sends again after its timeout.
-    /// Only 1-voter groups are restored.
-    ///
-    /// Restores of another DC (`Routing::learn_restores`) reach engines of
-    /// any voter count, so those are checked whenever one is known.
+    /// whose voters are not known yet or that was restored from one this
+    /// group's state still takes for alive (its `Retarget` has not applied:
+    /// the frame would open the stream at 0 and apply again what the old
+    /// stream applied). The source sends again after its timeout.
     fn delivery_waits(&self, stream: StreamKey, env: &Env<'_, E>) -> bool {
-        let routing = &env.routing;
-        let lone = env.cfg.voters == Voters::ONE;
-        if !lone && !routing.any_restored() {
-            return false;
-        }
-        let src = stream.src_group;
-        if routing.is_restored(src) {
+        let (routing, src) = (&env.routing, stream.src_group);
+        let restores = routing.any_restored();
+        if restores && routing.is_restored(src) {
             return true;
         }
         if self.state.has_inbound(stream) {
@@ -2390,8 +2464,8 @@ impl<E: NodeEngine> Leader<E> {
         }
         // A source of another DC has no members here: only this DC's are
         // checked for a route.
-        let unknown = lone && stream.src_dc == routing.my_dc() && routing.target(src).is_none();
-        unknown || routing.restored_into(src).any(|g| self.state.names_group(g))
+        let unknown = stream.src_dc == routing.my_dc() && routing.target(src).is_none();
+        unknown || (restores && routing.restored_into(src).any(|g| !self.state.has_replaced(g)))
     }
 
     /// The source epoch an ack or resume must be of: this leader's own
@@ -2562,6 +2636,9 @@ impl<E: NodeEngine> Leader<E> {
         self.spill_reads.retry_opens(&self.writer, env.disk, sink);
         self.feed_tick(env, sink);
         if self.phase != Phase::Serving {
+            if trim_due && self.phase == Phase::Replaying && self.next_apply > self.ready_at && self.old_streams() {
+                self.adopt_streams(raw, env, sink);
+            }
             return;
         }
         // A batch unapplied for a whole interval is a stall: the write
@@ -2571,6 +2648,9 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.expire_rounds(raw, env, sink);
         self.retarget_tick(trim_due, raw, env, sink);
+        if trim_due || !self.strays_seen {
+            self.drop_strays(raw, env, sink);
+        }
         for (stream, to) in self.outbox.tick(sink.now, &self.state) {
             let Some(to) = to else { continue };
             if stream.dst_dc == env.routing.my_dc() {

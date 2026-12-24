@@ -6,7 +6,9 @@
 //! One way for all three, a step at a time: a new member joins as a learner
 //! (`Add`), and once it has the log it takes the place of the voter that
 //! leaves, in one change (`Swap`). So a group never has fewer good copies
-//! than before, and a write never waits for the new one. Nothing is
+//! than before, and a write never waits for the new one. A group rescued
+//! from its last copy gets the other two the same way, one after the other,
+//! only that nobody leaves for them. Nothing is
 //! remembered between two rounds: a learner on an engine for voters *is* the
 //! copy on its way, whoever added it. A planner that ends in between leaves
 //! nothing another one cannot go on with. A member the group no longer lists
@@ -69,7 +71,8 @@ pub struct Copies {
     /// Every engine that may hold voters, those that hold some and are gone
     /// included.
     pub engines: BTreeMap<NodeId, EngineView>,
-    /// Every group of the DC with three voters (two or four in a change).
+    /// Every group of the DC that is to have three voters (`COPIES`; two or
+    /// four in a change, fewer after a rescue).
     pub groups: BTreeMap<GroupId, GroupView>,
 }
 
@@ -89,8 +92,8 @@ pub enum CopyStep {
     Swap {
         /// Group.
         group: GroupId,
-        /// The voter that leaves.
-        out: NodeId,
+        /// The voter that leaves; none if the group has too few.
+        out: Option<NodeId>,
         /// The learner that takes its place.
         node: NodeId,
     },
@@ -132,6 +135,8 @@ pub struct CopyPlan {
     pub too_many_gone: Option<usize>,
 }
 
+/// Copies a group is to have.
+const COPIES: usize = 3;
 /// Copies on their way at once for engines that are gone or emptied.
 pub const COPIES_AT_ONCE: usize = 8;
 /// Copies are made again while at most one server in so many is gone (and
@@ -301,6 +306,21 @@ pub fn leader<'a>(told: &[(NodeId, &'a GroupStatus)]) -> Option<(NodeId, &'a Gro
     Some((*node, s, s.members.as_ref()?))
 }
 
+/// The members of a group that lost its majority, as its copy on `node` knows
+/// them: that of a change etcd may not have. `None` if another copy (`told`)
+/// hears a leader or has more committed, and so may know of a newer change,
+/// or if this one is no voter as far as it knows: it left, or lost its log.
+/// `None` too if it names a voter that is not in `recorded`, etcd's members. A
+/// newcomer is recorded as a learner before it gets a vote, so that is an
+/// older list: of a copy whose log was cut, or that was never told it left.
+pub fn last_known<'a>(told: &[(NodeId, &'a GroupStatus)], node: NodeId, recorded: &Members) -> Option<&'a Members> {
+    let (_, last) = told.iter().find(|(n, _)| *n == node)?;
+    let behind = |s: &GroupStatus| s.role == Role::NoLeader && s.commit <= last.commit;
+    let known = |n: &NodeId| recorded.voters.contains(n) || recorded.learners.contains(n);
+    let members = last.members.as_ref().filter(|m| m.voters.contains(&node) && m.voters.iter().all(known))?;
+    told.iter().all(|(_, s)| behind(s)).then_some(members)
+}
+
 impl GroupView {
     /// A group etcd records with the members `recorded`, from what its
     /// members say (`told`) and which engines answered. `is_copy`: whether a
@@ -326,6 +346,11 @@ impl GroupView {
 
     fn without(&self, out: NodeId) -> Vec<NodeId> {
         self.voters.iter().copied().filter(|v| *v != out).collect()
+    }
+
+    /// A rescued group that has not got all its copies back.
+    fn short(&self) -> bool {
+        self.voters.len() < COPIES
     }
 
     /// Every voter runs and has the log: one may leave by choice.
@@ -364,7 +389,7 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     // Engines a copy is on its way to: one at a time each.
     let mut arriving: BTreeSet<NodeId> = c.groups.values().flat_map(|g| g.incoming.iter().copied()).collect();
     let mut on_the_way = c.groups.values().filter(|g| !g.incoming.is_empty()).count();
-    let ready = || c.groups.iter().filter(|(_, g)| !g.busy || g.voters.iter().any(|v| lost(g, *v))).filter_map(|(id, g)| Some((*id, g, g.leader?)));
+    let ready = || c.groups.iter().filter(|(_, g)| !g.busy || g.short() || g.voters.iter().any(|v| lost(g, *v))).filter_map(|(id, g)| Some((*id, g, g.leader?)));
 
     for (group, g, leader) in ready() {
         let Some(&node) = g.incoming.last() else { continue };
@@ -382,6 +407,11 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
                 continue;
             }
             CopyStep::Add { group, node }
+        } else if g.short() {
+            match c.apart(node, &g.voters) {
+                true => CopyStep::Swap { group, out: None, node },
+                false => CopyStep::Cancel { group, node },
+            }
         } else {
             match leaving(g).filter(|v| fits(*v)).or_else(nobody_waits) {
                 None => CopyStep::Cancel { group, node },
@@ -391,7 +421,7 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
                     let Some(to) = to else { continue };
                     CopyStep::Lead { group, to }
                 }
-                Some(v) => CopyStep::Swap { group, out: v, node },
+                Some(v) => CopyStep::Swap { group, out: Some(v), node },
             }
         };
         out.steps.push(step);
@@ -400,17 +430,21 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     let mut waiting = false;
     for gone_first in [true, false] {
         for (group, g, _) in ready().filter(|(_, g, _)| g.incoming.is_empty()) {
-            let Some(v) = leaving(g).filter(|v| c.is_gone(*v) == gone_first) else { continue };
+            // A group short of copies gets them before any voter leaves.
+            let voter = leaving(g).filter(|_| !g.short());
+            if (voter.is_none() && !g.short()) || voter.is_none_or(|v| c.is_gone(v)) != gone_first {
+                continue;
+            }
             waiting = true;
-            if g.absent.contains(&v) && !c.is_drained(v) {
+            if let Some(v) = voter.filter(|v| g.absent.contains(v) && !c.is_drained(*v)) {
                 // Never started, or not there any more.
                 out.steps.push(CopyStep::Add { group, node: v });
                 continue;
             }
-            if on_the_way >= COPIES_AT_ONCE || (!lost(g, v) && !g.whole()) {
+            if on_the_way >= COPIES_AT_ONCE || voter.is_some_and(|v| !lost(g, v) && !g.whole()) {
                 continue;
             }
-            let keep = g.without(v);
+            let keep = voter.map_or_else(|| g.voters.clone(), |v| g.without(v));
             let somewhere = |e: NodeId| c.apart(e, &keep) && !g.voters.contains(&e);
             match place.best(&keep, |e, _| somewhere(e) && !arriving.contains(&e)) {
                 Some(node) => {

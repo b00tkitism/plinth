@@ -86,6 +86,8 @@ const HELPER_LEASE_SECS: i64 = 10;
 /// How long one try to enroll at etcd may take, and the pause after it.
 const ENROLL_TRY: Duration = Duration::from_secs(5);
 const ENROLL_PAUSE: Duration = Duration::from_secs(1);
+/// How long one look for a move's record may take (`Action::FindMove`).
+const FIND_MOVE_MAX: Duration = Duration::from_secs(1);
 /// Every this many tries say what is waited for.
 const ENROLL_LOG_EVERY: u32 = 30;
 
@@ -175,6 +177,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
         prune_slots: Arc::new(Semaphore::new(PRUNE_JOBS_MAX)),
         members,
+        moves: (etcd.clone(), keys.clone()),
         files: PhantomData,
     };
     while let Some(ev) = events_rx.recv().await {
@@ -410,6 +413,8 @@ struct Runtime<S, F> {
     prune_slots: Arc<Semaphore>,
     /// The other helpers of this DC.
     members: Arc<cluster::HelperCluster>,
+    /// Where the moves of this DC are recorded.
+    moves: (EtcdCoord, EtcdKeys),
     /// The engine whose files the jobs build and check.
     files: PhantomData<fn() -> F>,
 }
@@ -577,6 +582,16 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                         Ok(Ok(removed)) => tell_changed(&events, removed).await,
                         Ok(Err(e)) => eprintln!("plinth-helper: cleanup group {}: {e}", group.0),
                         Err(e) => eprintln!("plinth-helper: cleanup task: {e}"),
+                    }
+                });
+            }
+            Action::FindMove { group, unit, epoch } => {
+                let ((etcd, keys), events) = (self.moves.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    // On an error the next status asks again.
+                    let found = tokio::time::timeout(FIND_MOVE_MAX, etcd.get(&keys.move_key(unit))).await;
+                    if let Ok(Ok(None)) = found {
+                        let _ = events.send(CoreEvent::MoveOver { group, unit, epoch }).await;
                     }
                 });
             }

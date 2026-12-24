@@ -1,7 +1,7 @@
 //! The watched cluster view of one DC: vshard map, group members and the
 //! addresses of engines and helpers, kept in sync with the DC's etcd.
 
-use crate::keys::{self, EtcdKeys, GroupMembers};
+use crate::keys::{self, EtcdKeys, GroupMembers, Rescue, RestoreRecord};
 use plinth_core::{GroupId, MapEpoch, NodeId, VShardId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -33,6 +33,10 @@ pub struct ClusterView {
     pub space: BTreeMap<NodeId, String>,
     /// Engines an operator empties (the value is empty).
     pub drains: BTreeMap<NodeId, String>,
+    /// Restores of groups that lost their voters, by the old group.
+    pub restores: BTreeMap<GroupId, RestoreRecord>,
+    /// Rescues an operator asked for, not done yet.
+    pub rescues: BTreeMap<GroupId, Rescue>,
 }
 
 impl ClusterView {
@@ -87,6 +91,20 @@ impl ClusterView {
         self.filling(n) || self.drained(n)
     }
 
+    /// The group that is `g` now: `g`, or the last one of its restores.
+    pub fn restored_as(&self, mut g: GroupId) -> GroupId {
+        while let Some(to) = self.groups.get(&g).and_then(|m| m.restored) {
+            g = to;
+        }
+        g
+    }
+
+    /// Whether `g` was restored from a group that lost its voters: it starts
+    /// with one voter.
+    pub fn was_restored(&self, g: GroupId) -> bool {
+        self.restores.values().any(|r| r.to == g)
+    }
+
     /// True if the disk of `n` is as good as full.
     pub fn disk_full(&self, n: NodeId) -> bool {
         self.space.get(&n).is_some_and(|level| level == SPACE_STOP)
@@ -114,6 +132,12 @@ impl ClusterView {
         }
         if let Some(g) = keys.parse_group_key(key) {
             return set(&mut self.groups, g, value.and_then(keys::parse_group_value));
+        }
+        if let Some(g) = keys.parse_restore_key(key) {
+            return set(&mut self.restores, g, value.and_then(keys::parse_restore_value));
+        }
+        if let Some(g) = keys.parse_rescue_key(key) {
+            return set(&mut self.rescues, g, value.and_then(keys::parse_rescue_value));
         }
         for (prefix, table) in [
             (keys.peers_prefix(), &mut self.peers),

@@ -53,6 +53,10 @@ pub struct Extra {
     /// The planner puts copies where they belong (`world/copies.rs`), in
     /// place of `SimConfig::members`: with `nodes` above 3.
     pub copies: bool,
+    /// With `copies`, in place of one engine: two of a group's three die for
+    /// good at once, and the group is rescued on the third
+    /// (`Admin::RestoreGroup` with the old group's log).
+    pub rescues: bool,
 }
 
 /// Which fault `World::extra_fault` injects.

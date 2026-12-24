@@ -139,6 +139,9 @@ pub enum PeerMsg<I> {
         unit: MoveUnit,
         /// True: nothing for `unit` is left to deliver there.
         drained: bool,
+        /// True: it released `unit`, a key, to the asker's DC, so the key's
+        /// move was committed. It knows only while it serves the key's vshard.
+        let_go: bool,
     },
     // CONTRACT: added (quorum-durable mark, plinth 1.2).
     /// A leader -> a front door of another DC: which groups serve these

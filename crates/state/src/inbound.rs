@@ -57,9 +57,7 @@ impl<E: ShellEngine> Shell<E> {
         fx: &mut Effects<E>,
         mut deliver: impl FnMut(&mut Self, T, &mut Effects<E>) -> Option<E::Reply>,
     ) -> Result<Option<E::Reply>, &'static str> {
-        if stream.dst_dc != self.dc || stream.dst_group != self.group {
-            return Err("stream into another group");
-        }
+        self.outbox.takes(&stream)?;
         let applied = self.outbox.streams.inbound.get(&stream).map_or(0, |s| s.applied.0);
         if first.0 > applied.saturating_add(1) {
             return Err("delivery out of order");
@@ -133,9 +131,7 @@ impl<E: ShellEngine> Shell<E> {
     /// `first` is at most the mark plus one (`Err`: why); the part at or
     /// below the mark was consumed already.
     pub fn skip_inbound(&mut self, stream: StreamKey, first: StreamSeq, last: StreamSeq, acked: StreamSeq, fx: &mut Effects<E>) -> Result<(), &'static str> {
-        if stream.dst_dc != self.dc || stream.dst_group != self.group {
-            return Err("stream into another group");
-        }
+        self.outbox.takes(&stream)?;
         if first.0 == 0 || last < first {
             return Err("empty skip");
         }
@@ -157,9 +153,7 @@ impl<E: ShellEngine> Shell<E> {
     /// source to resume from the mark. An epoch not above the stream's
     /// changes nothing.
     pub(crate) fn rebase_inbound(&mut self, stream: StreamKey, epoch: u64, base: Option<StreamSeq>) -> Result<(), CoreError> {
-        if stream.dst_dc != self.dc || stream.dst_group != self.group {
-            return Err(CoreError::Invalid("stream into another group".into()));
-        }
+        self.outbox.takes(&stream).map_err(|why| CoreError::Invalid(why.into()))?;
         let s = self.outbox.streams.inbound.entry(stream).or_default();
         if epoch <= s.epoch {
             return Ok(());
@@ -179,9 +173,7 @@ impl<E: ShellEngine> Shell<E> {
     /// window, and the source dropped them, so they are lost with it.
     /// Bounced entries up to the new mark go (the source recorded them).
     pub(crate) fn raise_inbound(&mut self, stream: StreamKey, applied: StreamSeq) -> Result<(), CoreError> {
-        if stream.dst_dc != self.dc || stream.dst_group != self.group {
-            return Err(CoreError::Invalid("stream into another group".into()));
-        }
+        self.outbox.takes(&stream).map_err(|why| CoreError::Invalid(why.into()))?;
         let s = self.outbox.streams.inbound.entry(stream).or_default();
         if applied > s.applied {
             s.applied = applied;

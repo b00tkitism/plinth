@@ -2,6 +2,7 @@
 //! new and are emptied at random while `plan`'s steps run.
 
 use super::*;
+use crate::LogIndex;
 
 fn n(e: u64) -> NodeId {
     NodeId(e)
@@ -49,6 +50,54 @@ impl Copies {
     }
 }
 
+/// Without a leader the copy with the most committed knows the newest change
+/// of the members. One that hears a leader, or has more, may know better.
+#[test]
+fn the_last_copy_knows_the_members() {
+    let copy = |role, commit, voters: &[u64]| GroupStatus {
+        group: g(1),
+        role,
+        term: 1,
+        commit: LogIndex(commit),
+        applied: LogIndex(0),
+        first_index: LogIndex(1),
+        learner_match: None,
+        loading: false,
+        load: 0,
+        hot: vec![],
+        keep_warm: vec![],
+        warm_floor: None,
+        snap_floor: None,
+        dead_blocks: None,
+        trim_stopped: false,
+        state_bytes: 0,
+        tail_guard: false,
+        tail_unguarded: 0,
+        applies: false,
+        replicas: 0,
+        members: Some(Members { voters: nodes(voters), learners: vec![] }),
+        frozen: vec![],
+    };
+    let last = copy(Role::NoLeader, 56, &[2, 4, 5]);
+    let left = copy(Role::NoLeader, 55, &[2, 3, 4]);
+    let told = [(n(3), &left), (n(4), &last)];
+    // 5 was on its way to 3's place.
+    let recorded = Members { voters: nodes(&[2, 3, 4]), learners: nodes(&[5]) };
+    assert_eq!(last_known(&told, n(4), &recorded), last.members.as_ref());
+    assert_eq!(last_known(&told, n(3), &recorded), None, "it is behind");
+    assert_eq!(last_known(&told, n(7), &recorded), None, "it has no copy");
+    let later = Members { voters: nodes(&[2, 4, 6]), learners: vec![] };
+    assert_eq!(last_known(&told, n(4), &later), None, "6 came in 5's place since");
+    for voters in [&[][..], &[2, 3, 5]] {
+        let none = copy(Role::NoLeader, 56, voters);
+        assert_eq!(last_known(&[(n(4), &none)], n(4), &recorded), None, "it is no voter of {voters:?}");
+    }
+    for role in [Role::Leader, Role::Keeper, Role::Learner] {
+        let hears = copy(role, 55, &[2, 3, 4]);
+        assert_eq!(last_known(&[(n(3), &hears), (n(4), &last)], n(4), &recorded), None, "{role:?}");
+    }
+}
+
 #[test]
 fn a_gone_engines_copies_are_made_again_one_per_engine_at_a_time() {
     let c = dc(6, 6, &[[1, 2, 3], [2, 1, 3], [2, 3, 1]]).gone(1);
@@ -74,7 +123,7 @@ fn the_new_copy_takes_the_place_once_it_has_the_log() {
     assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }], "its engine lost it: again");
     c.group(1).absent.clear();
     c.group(1).caught_up.insert(n(4));
-    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(1), node: n(4) }]);
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(1)), node: n(4) }]);
 }
 
 #[test]
@@ -85,12 +134,12 @@ fn a_copy_nobody_waits_for_or_whose_engine_went_is_given_up() {
     c.group(1).caught_up.insert(n(4));
     let cancel = CopyStep::Cancel { group: g(1), node: n(4) };
     c.group(2).busy = true;
-    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(3), node: n(4) }], "as full as it");
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(3)), node: n(4) }], "as full as it");
     c.groups.insert(g(3), group(&[4, 2, 1]));
     c.group(3).busy = true;
     c.group(2).voters = nodes(&[4, 2, 1]);
     c.group(1).voters = nodes(&[1, 2, 3]);
-    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(2), node: n(4) }], "the fullest one gives");
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(2)), node: n(4) }], "the fullest one gives");
     c.group(2).voters = nodes(&[4, 5, 6]);
     c.group(3).voters = nodes(&[4, 5, 6]);
     assert_eq!(plan(&c, true).steps, vec![cancel], "it is fuller than all");
@@ -145,7 +194,7 @@ fn an_emptied_engine_gives_its_copies_and_its_leadership_away() {
     c.group(1).caught_up.insert(n(4));
     assert_eq!(plan(&c, false).steps, vec![CopyStep::Lead { group: g(1), to: n(2) }], "the leader does not remove itself");
     c.group(1).leader = Some(n(2));
-    assert_eq!(plan(&c, false).steps, vec![CopyStep::Swap { group: g(1), out: n(1), node: n(4) }]);
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(1)), node: n(4) }]);
     // By choice only while the others are whole.
     c.group(1).caught_up.remove(&n(3));
     assert_eq!(plan(&c, false).steps, vec![]);
@@ -201,7 +250,44 @@ fn a_voter_that_is_not_there_is_started_again() {
     // A copy is on its way already: it takes the place.
     c.group(1).incoming = nodes(&[4]);
     c.group(1).caught_up.insert(n(4));
-    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: n(1), node: n(4) }]);
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(1)), node: n(4) }]);
+}
+
+/// A group rescued from its last copy gets the other two one after the
+/// other, before anything else.
+#[test]
+fn a_rescued_group_gets_its_other_copies_back() {
+    let mut c = dc(6, 6, &[[1, 2, 3], [4, 5, 6]]);
+    let short = |c: &mut Copies, voters: &[u64], incoming: &[u64]| {
+        let g = c.group(1);
+        (g.voters, g.incoming) = (nodes(voters), nodes(incoming));
+        g.caught_up = nodes(voters).into_iter().collect();
+    };
+    short(&mut c, &[1], &[]);
+    // A move does not hold it up, nor many servers that are gone.
+    c.group(1).busy = true;
+    let p = plan(&c, true);
+    assert!(matches!(p.steps[..], [CopyStep::Add { group, node }] if group == g(1) && node != n(1)), "{p:?}");
+    short(&mut c, &[1], &[2]);
+    assert_eq!(plan(&c, true).steps, vec![], "it has not got the log yet");
+    c.group(1).caught_up.insert(n(2));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: None, node: n(2) }]);
+    // Its last copy is on an engine an operator empties: first the others.
+    c.engine(1).drained = true;
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: None, node: n(2) }]);
+    short(&mut c, &[1, 2], &[]);
+    let p = plan(&c, true);
+    assert!(matches!(p.steps[..], [CopyStep::Add { group, node }] if group == g(1) && node != n(1) && node != n(2)), "{p:?}");
+    short(&mut c, &[1, 2], &[3]);
+    c.group(1).caught_up.insert(n(3));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: None, node: n(3) }]);
+    // Two copies on one server are not two.
+    c.engine(3).server = c.engine(2).server.clone();
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Cancel { group: g(1), node: n(3) }]);
+    // Nowhere to go.
+    let mut c = dc(2, 1, &[[1, 2, 3]]);
+    short(&mut c, &[1], &[]);
+    assert_eq!(plan(&c, true).no_place, vec![g(1)]);
 }
 
 /// A move may stay unfinished for long.
@@ -238,6 +324,8 @@ struct Model {
     swaps: usize,
     /// Members that found out they are outside their group.
     left: usize,
+    /// Groups started again from one copy.
+    rescued: usize,
 }
 
 impl Model {
@@ -254,7 +342,7 @@ impl Model {
             }
             c.groups.insert(g(id), GroupView { voters: v, ..GroupView::default() });
         }
-        Self { c, held, up, rng: Rng(seed * 2 + 1), swaps: 0, left: 0 }
+        Self { c, held, up, rng: Rng(seed * 2 + 1), swaps: 0, left: 0, rescued: 0 }
     }
 
     fn holds(&self, e: NodeId, id: GroupId) -> bool {
@@ -313,11 +401,13 @@ impl Model {
                     }
                 }
                 CopyStep::Swap { out, node, .. } => {
-                    assert!(v.voters.contains(&out) && v.incoming.contains(&node) && v.leader != Some(out), "{s:?}: {v:?}");
+                    // Nobody leaves a group that has too few.
+                    assert_eq!(out.is_none(), v.voters.len() < 3, "{s:?}: {v:?}");
+                    assert!(out.is_none_or(|o| v.voters.contains(&o) && v.leader != Some(o)) && v.incoming.contains(&node), "{s:?}: {v:?}");
                     // Never fewer good copies than before, and never a voter
                     // without the log.
                     let good = |of: &[NodeId]| of.iter().filter(|e| v.caught_up.contains(e)).count();
-                    let voters = [v.without(out), vec![node]].concat();
+                    let voters = [out.map_or_else(|| v.voters.clone(), |o| v.without(o)), vec![node]].concat();
                     assert!(v.caught_up.contains(&node) && good(&voters) >= good(&v.voters) && good(&voters) >= 2, "{s:?}: {v:?}");
                     v.voters = voters;
                     v.incoming.retain(|e| *e != node);
@@ -336,6 +426,15 @@ impl Model {
         }
     }
 
+    /// Start group `id` again from one of its copies that run, as if the
+    /// others were lost.
+    fn rescue(&mut self, id: GroupId) {
+        let v = self.c.groups.get_mut(&id).unwrap();
+        let Some(last) = v.voters.iter().copied().find(|e| v.caught_up.contains(e)) else { return };
+        *v = GroupView { voters: vec![last], ..GroupView::default() };
+        self.rescued += 1;
+    }
+
     fn slots(&self, e: NodeId) -> usize {
         self.c.groups.values().filter(|g| g.voters.contains(&e)).count()
     }
@@ -343,19 +442,21 @@ impl Model {
     fn check_apart(&self) {
         for (id, v) in &self.c.groups {
             let servers: BTreeSet<Option<&str>> = v.voters.iter().map(|e| self.c.server(*e)).collect();
-            assert_eq!((v.voters.len(), servers.len()), (3, 3), "group {}: {v:?}", id.0);
+            assert_eq!(v.voters.len(), servers.len(), "group {}: {v:?}", id.0);
+            assert!(v.voters.len() == 3 || (self.rescued > 0 && v.voters.len() < 3), "group {}: {v:?}", id.0);
         }
     }
 }
 
 /// One server at a time dies (for good, or for a while), comes back with
 /// its old members or is emptied; in every other run the last one never
-/// comes back. At the end every group has three good
+/// comes back. In every third run groups are rescued from their last copy
+/// beside that. At the end every group has three good
 /// copies on three servers, the engines are about even, nothing is left of
 /// the members that were replaced, and nothing more is to do.
 #[test]
 fn whatever_happens_to_one_server_at_a_time_every_group_ends_whole_and_even() {
-    let (mut swaps, mut left, mut uneven) = (0, 0, 0);
+    let (mut swaps, mut left, mut uneven, mut rescued) = (0, 0, 0, 0);
     for seed in 1..=30 {
         let servers = 5 + seed % 4;
         let mut m = Model::new(seed, servers, 10 + seed);
@@ -368,6 +469,11 @@ fn whatever_happens_to_one_server_at_a_time_every_group_ends_whole_and_even() {
             }
             for _ in 0..m.rng.below(60) {
                 m.look();
+                if seed % 3 == 0 && m.rng.below(10) == 0 {
+                    let id = g(1 + m.rng.below(10 + seed));
+                    m.rescue(id);
+                    m.look();
+                }
                 let steps = plan(&m.c, true).steps;
                 m.run(&steps, true);
                 m.check_apart();
@@ -383,6 +489,12 @@ fn whatever_happens_to_one_server_at_a_time_every_group_ends_whole_and_even() {
         loop {
             let outside = m.outside();
             m.look();
+            // A server took one of the two copies a rescued group had.
+            for id in m.c.groups.iter().filter(|(_, v)| v.leader.is_none()).map(|(id, _)| *id).collect::<Vec<_>>() {
+                assert!(m.c.groups[&id].voters.len() < 3, "group {} has no leader", id.0);
+                m.rescue(id);
+            }
+            m.look();
             let p = plan(&m.c, true);
             if p == CopyPlan::default() && outside == 0 {
                 break;
@@ -393,7 +505,7 @@ fn whatever_happens_to_one_server_at_a_time_every_group_ends_whole_and_even() {
             assert!(rounds < 2_000, "seed {seed}: never done: {p:?}");
         }
         for (id, v) in &m.c.groups {
-            assert!(v.whole() && v.incoming.is_empty() && v.leader.is_some(), "seed {seed}: group {}: {v:?}", id.0);
+            assert!(v.voters.len() == 3 && v.whole() && v.incoming.is_empty() && v.leader.is_some(), "seed {seed}: group {}: {v:?}", id.0);
         }
         let slots: Vec<usize> = m.up.iter().map(|e| m.slots(*e)).collect();
         // By two if every group of the fullest has a copy on the emptiest's server.
@@ -402,8 +514,9 @@ fn whatever_happens_to_one_server_at_a_time_every_group_ends_whole_and_even() {
         uneven += usize::from(apart == 2);
         swaps += m.swaps;
         left += m.left;
+        rescued += m.rescued;
     }
-    assert!(swaps > 300 && left > 300 && uneven < 5, "{swaps}, {left}, {uneven}");
+    assert!(swaps > 300 && left > 300 && uneven < 5 && rescued > 50, "{swaps}, {left}, {uneven}, {rescued}");
 }
 
 /// The first planner's placement of new groups, as before.

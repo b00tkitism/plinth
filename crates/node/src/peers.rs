@@ -668,13 +668,17 @@ impl Peers {
         self.by_conn.contains_key(&conn)
     }
 
+    /// Every peer the helper named: the engines of this DC.
+    pub fn named(&self) -> Vec<NodeId> {
+        self.links.iter().filter(|(n, l)| l.addr.is_some() && !self.learned.contains(n)).map(|(n, _)| *n).collect()
+    }
+
     /// The peers whose link is up.
     pub fn up(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.links.iter().filter(|(_, l)| matches!(l.state, State::Up(_))).map(|(n, _)| *n)
     }
 
     /// True if the link to `node` is up.
-    #[cfg(test)]
     pub fn is_up(&self, node: NodeId) -> bool {
         self.links.get(&node).is_some_and(|l| matches!(l.state, State::Up(_)))
     }
@@ -1213,7 +1217,7 @@ mod tests {
         assert_eq!(peer_class(&PeerMsg::Paused { stream, ms: 50 }), Class::Control);
         let unit = MoveUnit::VShard(VShardId(1));
         assert_eq!(peer_class(&PeerMsg::DrainQuery { group: GroupId(1), unit, asker: GroupId(2) }), Class::Control);
-        assert_eq!(peer_class(&PeerMsg::Drained { asker: GroupId(2), unit, drained: true }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::Drained { asker: GroupId(2), unit, drained: true, let_go: false }), Class::Control);
         assert_eq!(peer_class(&PeerMsg::Durable { marks: Vec::new() }), Class::Control);
         assert_eq!(peer_class(&hello()), Class::Control);
     }

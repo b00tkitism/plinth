@@ -72,11 +72,12 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 unit.encode(out);
                 asker.encode(out);
             }
-            PeerMsg::Drained { asker, unit, drained } => {
+            PeerMsg::Drained { asker, unit, drained, let_go } => {
                 put_tag(out, 8);
                 asker.encode(out);
                 unit.encode(out);
                 drained.encode(out);
+                let_go.encode(out);
             }
             PeerMsg::Durable { marks } => {
                 put_tag(out, 10);
@@ -180,7 +181,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
             5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)?, epoch: r.u64()? }),
             6 => Ok(PeerMsg::Paused { stream: StreamKey::decode(r)?, ms: r.u32()? }),
             7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
-            8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()? }),
+            8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()?, let_go: r.bool()? }),
             10 => Ok(PeerMsg::Durable { marks: r.vec("PeerMsg.marks", usize::MAX)? }),
             15 => Ok(PeerMsg::ReadAsk { group: GroupId::decode(r)?, ctx: r.u64()? }),
             16 => Ok(PeerMsg::ReadAnswer { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()?, index: r.u64()?, time: LogTime::decode(r)? }),

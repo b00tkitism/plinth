@@ -481,6 +481,10 @@ pub struct Streams<I> {
     /// This group's source epoch (`StreamEpoch::Start`): frames carry it,
     /// and only an acknowledgement of it counts.
     pub epoch: u64,
+    /// Every group known here as restored, and the one that replaced it
+    /// (`rename`). Its streams have the new name, whatever a leader still
+    /// believes: a second stream to the old one would never be consumed.
+    pub replaced: BTreeMap<GroupId, GroupId>,
 }
 
 impl<I> Default for Streams<I> {
@@ -493,6 +497,7 @@ impl<I> Default for Streams<I> {
             marks: BTreeMap::new(),
             blocked_keys: 0,
             epoch: 0,
+            replaced: BTreeMap::new(),
         }
     }
 }
@@ -623,6 +628,10 @@ impl<I> Streams<I> {
                 }
             }
         }
+        for g in self.replaced.values_mut().filter(|g| **g == from) {
+            *g = to;
+        }
+        self.replaced.insert(from, to);
         Ok(())
     }
 
@@ -764,6 +773,11 @@ impl<I> Streams<I> {
             });
         }
         put_u64(out, self.epoch);
+        put_len(out, self.replaced.len());
+        for (from, to) in &self.replaced {
+            put_u64(out, from.0);
+            put_u64(out, to.0);
+        }
     }
 
     /// Read the streams (`encode`), items through `C`.
@@ -808,6 +822,7 @@ impl<I> Streams<I> {
             s.marks.insert(unit, Mark { epoch, at });
         }
         s.epoch = d.u64()?;
+        s.replaced = d.vec("replaced groups", 16, |d| Ok((GroupId(d.u64()?), GroupId(d.u64()?))))?.into_iter().collect();
         Ok(s)
     }
 }
@@ -861,12 +876,15 @@ pub struct VShard {
     /// (deliveries for them bounce back to their source,
     /// whose ack names it).
     pub away: BTreeMap<Key, DcId>,
+    /// An import made from the base of a live move, which its delta did not
+    /// reach yet: what the source took after the base is missing.
+    pub lacks_delta: bool,
 }
 
 impl VShard {
     /// A new vshard.
     pub fn new(status: UnitStatus, epoch: u64) -> Self {
-        Self { status, epoch, away: BTreeMap::new() }
+        Self { status, epoch, away: BTreeMap::new(), lacks_delta: false }
     }
 
     /// Estimated RAM. O(1).
@@ -883,6 +901,7 @@ impl VShard {
             put_key(out, *k);
             put_u16(out, dc.0);
         }
+        put_bool(out, self.lacks_delta);
     }
 
     /// Read a vshard (`encode`).
@@ -893,6 +912,7 @@ impl VShard {
             let k = get_key(d)?;
             v.away.insert(k, DcId(d.u16()?));
         }
+        v.lacks_delta = d.bool()?;
         Ok(v)
     }
 }

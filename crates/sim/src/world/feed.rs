@@ -384,7 +384,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// position names after the point it goes back to, up to the last one
     /// read, were lost.
     fn feed_rewound(&mut self, reader: usize, g: GroupId, w: FeedRewound) {
-        let three_synced = self.sync_on_commit && self.cfg.voters.get() == 3;
+        // A rescue may lose what the last copy had not got.
+        let three_synced = self.sync_on_commit && self.cfg.voters.get() == 3 && !self.restored.contains_key(&w.group);
         let Some(r) = self.feeds.get_mut(reader) else { return };
         let Some(f) = r.groups.get_mut(&g) else { return };
         let old = f.from.pos.last.index;
@@ -495,13 +496,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for (key, fin) in finals {
             match r.docs.get(key) {
                 Some(d) if r.in_lost(d.src.0, d.src.1) => reloaded += 1,
+                // A key that had just moved to a group which was then rescued
+                // from a copy without it is gone, all of it (an allowed loss).
+                Some(_) if self.history.lossy_rescue && E::feed_untouched(fin) => {}
                 Some(d) if !E::feed_matches(&d.state, fin) => found.push(format!("feed exact: {key:?}: the feed's newest state (order {}, record {:?}) is not its final read", d.order, d.src)),
                 Some(_) => {}
                 None if !E::feed_untouched(fin) => found.push(format!("feed exact: {key:?}: changed but never in the feed")),
                 None => {}
             }
         }
-        for key in r.docs.keys().filter(|k| !finals.contains_key(k)) {
+        for key in r.docs.keys().filter(|k| !finals.contains_key(k) && !self.history.lost(**k)) {
             found.push(format!("feed exact: {key:?} is in the feed but has no final read"));
         }
         r.reloaded = reloaded;

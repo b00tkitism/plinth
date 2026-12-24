@@ -247,11 +247,12 @@ impl Wire for Admin {
                 object.encode(out);
                 epoch.encode(out);
             }
-            Admin::RestoreGroup { group, from, index } => {
+            Admin::RestoreGroup { group, from, index, term } => {
                 put_tag(out, 14);
                 group.encode(out);
                 from.encode(out);
                 index.encode(out);
+                term.encode(out);
             }
             Admin::DropGroup { group, to } => {
                 put_tag(out, 15);
@@ -326,7 +327,7 @@ impl Wire for Admin {
                 object: ObjectRef::decode(r)?,
                 epoch: r.u64()?,
             }),
-            14 => Ok(Admin::RestoreGroup { group: GroupId::decode(r)?, from: GroupId::decode(r)?, index: LogIndex::decode(r)? }),
+            14 => Ok(Admin::RestoreGroup { group: GroupId::decode(r)?, from: GroupId::decode(r)?, index: LogIndex::decode(r)?, term: r.u64()? }),
             15 => Ok(Admin::DropGroup { group: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             16 => Ok(Admin::SetFollowers { group: GroupId::decode(r)?, mode: FollowerApply::decode(r)? }),
             17 => Ok(Admin::SetReplicas { group: GroupId::decode(r)?, count: r.u8()? }),
@@ -541,6 +542,7 @@ impl Wire for GroupStatus {
         self.applies.encode(out);
         self.replicas.encode(out);
         self.members.encode(out);
+        put_slice(out, &self.frozen);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupStatus {
@@ -566,6 +568,7 @@ impl Wire for GroupStatus {
             applies: r.bool()?,
             replicas: r.u8()?,
             members: Option::<Members>::decode(r)?,
+            frozen: r.vec("GroupStatus.frozen", usize::MAX)?,
         })
     }
 }
@@ -587,7 +590,7 @@ impl Wire for Role {
             match self {
                 Role::Leader => 0,
                 Role::Keeper => 1,
-                Role::Candidate => 2,
+                Role::NoLeader => 2,
                 Role::Learner => 3,
             },
         );
@@ -596,7 +599,7 @@ impl Wire for Role {
         match r.u8()? {
             0 => Ok(Role::Leader),
             1 => Ok(Role::Keeper),
-            2 => Ok(Role::Candidate),
+            2 => Ok(Role::NoLeader),
             3 => Ok(Role::Learner),
             tag => Err(DecodeError::BadTag { what: "Role", tag }),
         }
@@ -686,7 +689,7 @@ mod tests {
 
     #[test]
     fn the_restore_admin_steps_round_trip() {
-        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40) }, Admin::DropGroup { group: GroupId(3), to: GroupId(7) }] {
+        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40), term: 6 }, Admin::DropGroup { group: GroupId(3), to: GroupId(7) }] {
             assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
             assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
         }

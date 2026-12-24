@@ -1,7 +1,7 @@
 //! Unit tests of the kv engine: every apply branch, the delivery protocol,
 //! the encodings and the side part.
 
-use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, StreamEpoch};
+use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, Slice, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
 use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
@@ -616,8 +616,8 @@ fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
     let mut again = Vec::new();
     plinth_state::snapfile::regroup(&mut &moved[..], GroupId(10), &mut again).unwrap();
     assert!(load(GroupId(10), &[&again, &side], index).is_ok());
-    // The new group's next file is a delta of its own; merged, the base
-    // no longer names the old group (its side part is the new group's).
+    // The new group's next file is a delta of its own; merged, the base no longer names the old group (its side part
+    // is the new group's).
     let mut h2 = H { s: load(NEW, &[&moved, &side], index).unwrap(), index: index.0 };
     h2.put(3, 33, None);
     h2.s.snapshot_begin().unwrap();
@@ -711,9 +711,14 @@ fn retarget(from: GroupId, to: GroupId) -> KvCmd {
     KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from, to }))
 }
 
-/// `h`'s whole state restored as group `to` (`snapfile::regroup`, then
-/// loaded with the old group's side part).
-fn restored_as(h: &mut H, to: GroupId) -> H {
+fn adopt(to: GroupId) -> KvCmd {
+    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to }))
+}
+
+/// `h`'s whole state loaded in group `to` (`snapfile::regroup`, then the
+/// old group's side part), with the old
+/// group's streams still.
+fn loaded_as(h: &mut H, to: GroupId) -> H {
     let (base, side) = whole_snapshot(h);
     let index = h.s.applied();
     let mut moved = Vec::new();
@@ -723,6 +728,52 @@ fn restored_as(h: &mut H, to: GroupId) -> H {
     s.restore_chunk(&side).unwrap();
     s.restore_finish(index).unwrap();
     H { s, index: index.0 }
+}
+
+/// `loaded_as`, and the streams taken over.
+fn restored_as(h: &mut H, to: GroupId) -> H {
+    let mut r = loaded_as(h, to);
+    r.one(adopt(to));
+    r
+}
+
+/// The log of the old group past the snapshot runs on a restored state as
+/// it ran on the old group's: this end of its streams keeps the old name,
+/// so deliveries to it and its acknowledgements are what they were, until
+/// `Adopt`. The restore epoch then starts from the last sequence replayed,
+/// not the snapshot's. The files are the new group's from the start: S3 may
+/// have others of the old one's under the same index.
+#[test]
+fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams() {
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 5, None);
+    h.put(2, 1, None);
+    h.one(debit(2, OTHER));
+    h.one(rebase(5, None));
+    h.one(credit(1, 2, 1));
+    let mut r = loaded_as(&mut h, NEW);
+    let at = r.s.applied();
+    assert_eq!(r.s.stream_group(), G, "the old group's still");
+    let slice = |close| KvCmd::Core(CoreCmd::Slice(Slice { close }));
+    for cmd in [debit(2, OTHER), credit(2, 2, 1), ack(sk(G, OTHER), 1, 0), slice(false), debit(2, OTHER), slice(true)] {
+        let (want, on_old) = h.one(cmd.clone());
+        let (got, on_new) = r.one(cmd);
+        assert_eq!((got, on_new.outbox), (want, on_old.outbox));
+        assert_eq!(on_new.files.len(), on_old.files.len());
+        assert!(on_new.files.iter().all(|f| f.path.starts_with(&format!("warm/{}/", NEW.0))));
+    }
+    r.one(adopt(NEW));
+    assert!(r.s.stream_group() == NEW && !r.s.names_group(G));
+    let s = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
+    assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(1, StreamSeq(3))]));
+    assert_eq!(r.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(2));
+    assert_eq!(r.s.feed_history().restored(), &[(G, at)]);
+    // A second one, after a leader that lost its first one's answer.
+    r.one(ack(sk(NEW, OTHER), 2, 1));
+    let before = r.s.sh.outbox.streams.clone();
+    r.one(adopt(NEW));
+    assert_eq!(r.s.sh.outbox.streams, before);
 }
 
 /// A group restored from another's snapshot takes that group's streams as
@@ -937,15 +988,48 @@ fn a_delta_goes_on_the_base_of_its_own_move_only() {
     from.put(1, 3, None);
     let has = from.get(1);
     assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 3 })).0, done);
+    // The import says that it lacks it, and does not once it came.
+    let lacks = |h: &mut H| {
+        let r = h.one(mv(MoveCmd::Unfreeze { unit, epoch: 3 })).0;
+        matches!(&r, KvReply::Err(CoreError::Invalid(why)) if why.contains("without its delta"))
+    };
+    assert!(lacks(&mut own));
     for (h, taken) in [(&mut to, false), (&mut own, true)] {
         from.s.export_delta_begin(unit, base).unwrap();
         let object = stage(&mut from, h, unit);
         let r = h.one(mv(MoveCmd::ImportDelta { unit, object, epoch: 3 })).0;
         assert_eq!(r == done, taken, "{r:?}");
+        assert_eq!(lacks(h), !taken);
     }
     assert_eq!(own.one(mv(MoveCmd::Activate { unit, epoch: 3 })).0, done);
     own.s.set_map(MapEpoch(1), &[v]);
     assert_eq!(own.get(1), has);
+}
+
+/// The last steps of a key's move may be among the writes a restored group
+/// lost. It serves the key it had frozen, at the epoch of that move. The key
+/// it had imported it serves once the old home let that go to its DC: until
+/// then the move may still be undone.
+#[test]
+fn keys_cut_off_in_a_move_are_served_again() {
+    let unit = MoveUnit::Key(key(1));
+    let done = KvReply::Done { version: 0 };
+    let mut from = H::of(OTHER, DC);
+    let mut to = H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2));
+    from.put(1, 7, None);
+    let has = from.get(1);
+    assert!(from.s.frozen_keys().is_empty() && to.s.end_import(unit).is_none());
+    import_in(&mut from, &mut to, unit, 1);
+    assert_eq!(from.s.frozen_keys(), vec![(unit, 1)]);
+    let step = MoveCmd::Activate { unit, epoch: 1 };
+    assert_eq!(to.s.end_import(unit), Some(step.clone()));
+    assert!(!from.s.let_go(unit, Some(DcId(2))), "frozen: the move may be undone");
+    assert_eq!(from.one(mv(MoveCmd::Release { unit, home: DcId(2), epoch: 1 })).0, done);
+    assert!(from.s.let_go(unit, Some(DcId(2))));
+    assert!(!from.s.let_go(unit, Some(DcId(3))) && !from.s.let_go(unit, None));
+    assert_eq!(to.one(mv(step)).0, done);
+    assert_eq!(to.get(1), has);
+    assert!(to.s.end_import(unit).is_none());
 }
 
 /// A step of a move that was given up can still arrive, from a mover cut off

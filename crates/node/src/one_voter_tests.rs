@@ -514,6 +514,30 @@ fn a_key_homed_from_another_dc(doors: Vec<(NodeId, String)>) {
     assert_eq!(history_len(&c.ask(0, 4, history(k))), 3, "every write moved: {}", c.w.describe());
 }
 
+/// The step that serves a key in its new home was lost, and nobody sends it
+/// again. The new group serves the key once the old one says that it let the
+/// key go, and not while the move may still be undone.
+#[test]
+fn a_key_whose_activation_was_lost_is_served_once_its_old_home_let_it_go() {
+    let k = key(42);
+    let (mut c, ga, gb) = two_dcs(&[k], vec![(far(2), String::new())]);
+    let unit = MoveUnit::Key(k);
+    for n in 1..=3 {
+        let r = c.ask(1, n, send(k, n));
+        assert!(matches!(r, KvReply::Done { .. }), "{r:?}");
+    }
+    assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Export { group: gb, unit, epoch: 1 }), Ok(()));
+    c.run_until(1_000, |_, _| false);
+    let object = c.exports.last().cloned().expect("an export uploaded");
+    assert_eq!(c.step(0, Admin::Import { group: ga, unit, object }), Ok(()));
+    let served = |w: &TestWorld<Kv>| w.nodes[0].leader_state(ga).is_some_and(|s| s.end_import(unit).is_none());
+    assert!(!c.run_until(5_000, |w, _| served(w)), "the move may still be undone");
+    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: DcId(1), epoch: 1 }), Ok(()));
+    assert!(c.run_until(5_000, |w, _| served(w)), "{}", c.w.describe());
+    assert_eq!(history_len(&c.ask(0, 100, history(k))), 3);
+}
+
 /// A first transfer to a key of another DC asks DC 2's front door for the
 /// key's group at once (`Locate`), not on a one-second tick: the group is
 /// learned within 50 ms of the debit's answer (925 ms with the old tick),
@@ -966,9 +990,6 @@ fn three_voter_engines_refuse_other_group_sizes() {
         assert!(refused(&c.step(0, create(G1, voters, &[])), "voters = 3: a new group has 3 voters"), "{voters:?}");
     }
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "a refused create made nothing");
-    let restore = Admin::RestoreGroup { group: G1, from: GroupId(2), index: LogIndex(5) };
-    assert!(refused(&c.step(0, restore), "only a 1-voter group is restored"));
-    assert!(c.w.nodes[0].groups.get(&G1).is_none(), "a refused restore made nothing");
 
     let (mut w, helpers, l) = crate::testkit::serving_cluster::<plinth_kvtest::Kv>();
     let me = nid(l as u64 + 1);
@@ -991,7 +1012,7 @@ fn three_voter_engines_refuse_other_group_sizes() {
 /// What the planner and the new engine's helper do for a restore of `from`
 /// as `to` at `index`: S3 gets `to`'s base there (`from`'s chain merged,
 /// under `to`'s name) and `from`'s side part there.
-fn store_restored_base(s3: &mut BTreeMap<String, Vec<u8>>, from: GroupId, to: GroupId, index: u64) {
+fn store_restored_base(s3: &mut BTreeMap<String, Vec<u8>>, from: GroupId, to: GroupId, index: u64) -> Admin {
     use plinth_core::control::Uploaded;
     let merged = crate::testkit::merged_base(&chain(s3, from), index).expect("a chain up to the index");
     let mut base = Vec::new();
@@ -1001,6 +1022,8 @@ fn store_restored_base(s3: &mut BTreeMap<String, Vec<u8>>, from: GroupId, to: Gr
     if let Some(part) = s3.get(&side(from)).cloned() {
         s3.insert(side(to), part);
     }
+    let (index, term) = plinth_state::snapfile::end(&mut &merged[..]).expect("a whole state");
+    Admin::RestoreGroup { group: to, from, index, term }
 }
 
 /// Fast slices and snapshots, `voters = 1`.
@@ -1083,9 +1106,8 @@ fn lone_group_comes_back<E: LoneEngine>() {
     let (mut c, s) = lone_with_snapshot_of::<E>(&keys);
     // The machine is gone: nothing reaches its engine any more.
     c.w.frozen = Some(0);
-    store_restored_base(&mut c.s3, G1, G3, s);
-    let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) };
-    assert_eq!(c.step(1, start.clone()), Ok(()));
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+        assert_eq!(c.step(1, start.clone()), Ok(()));
     serve_restored(&mut c, 1, &keys);
     assert_eq!(c.status(1, G3).first_index, LogIndex(s + 1), "the log starts after the snapshot");
     if <E::Unit as plinth_state::store::Unit>::EVICT != plinth_state::cache::Evict::Off {
@@ -1123,13 +1145,15 @@ fn lone_group_comes_back<E: LoneEngine>() {
     let h = c.w.connect_test(0, Listener::Control);
     c.helpers[0] = h;
     c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
-    let stopped = c.run_until(1_000, |w, _| w.nodes[0].groups.get(&G1).is_none());
-    assert!(stopped && !c.w.nodes[0].should_exit(), "stopped as the drop arrives, before its marker lands");
+    let stopped = c.run_until(1_000, |w, _| w.nodes[0].groups.get(&G1).is_none_or(|g| g.leaving()));
+    assert!(stopped, "stopped as the drop arrives, before its marker lands");
     c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(i, a, r)| *i == 0 && matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
+    assert!(matches!(c.ask(0, 152, send(keys[0], 9)), KvReply::Err(_)), "it serves nothing");
+    let dropped = c.run_until(5_000, |_, done| done.iter().any(|(i, a, r)| *i == 0 && matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
     assert!(dropped, "not dropped: {}", c.w.describe());
-    assert!(c.w.disks[0].files.contains_key("log/1.dropped"));
-    // Its supervisor starts it again: it owns nothing.
+    assert!(c.w.disks[0].files.contains_key("log/1.dropped") && !c.w.nodes[0].should_exit());
+    assert!(!c.w.disks[0].open.values().any(|p| p.starts_with("log/1/")), "its files are closed");
+    // Started again: it owns nothing.
     c.restart(0, restore_tune(config(1)));
     c.run_until(2_000, |_, _| false);
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "the dropped group stays dropped");
@@ -1163,8 +1187,7 @@ fn a_restore_crashed_at_each_step_starts_again() {
     for at in [Created, Written, Answered, BaseKept] {
         let (mut c, s) = lone_with_snapshot(&keys);
         c.w.frozen = Some(0);
-        store_restored_base(&mut c.s3, G1, G3, s);
-        let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) };
+        let start = store_restored_base(&mut c.s3, G1, G3, s);
         c.done.clear();
         c.w.control(c.helpers[1], &ToEngine::Admin(start.clone()));
         let reached = |w: &mut World, done: &[Done]| {
@@ -1293,7 +1316,7 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
     c.done.clear();
     c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
     c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    let dropped = c.run_until(5_000, |w, done| w.nodes[0].should_exit() && done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
+    let dropped = c.run_until(5_000, |_, done| done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
     assert!(dropped, "{}", c.w.describe());
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "never served again");
 }
@@ -1382,8 +1405,8 @@ fn an_engine_paused_past_the_silence_bound_answers_nothing_that_waited() {
         pause(&mut c);
         // The planner waits at least twice the silence bound.
         c.run_until(4_100, |_, _| false);
-        store_restored_base(&mut c.s3, G1, G3, s);
-        assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+        let start = store_restored_base(&mut c.s3, G1, G3, s);
+        assert_eq!(c.step(1, start), Ok(()));
         serve_restored(&mut c, 1, &[k]);
         assert_eq!(c.ask(1, 10, send(k, 4)), KvReply::Done { version: 4 }, "the restored group takes a write");
         if what == "read in the socket" {
@@ -1524,7 +1547,7 @@ fn handed_over(o: Ho) -> (Lone, Key, Key, u64, u64) {
         assert!(matches!(c.ask(1, 50 + n, transfer(b, a)), KvReply::Done { .. }), "{}", c.w.describe());
         from_2 += 1;
     }
-    store_restored_base(&mut c.s3, G1, G3, s);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
     let told: &[usize] = if lag { &[2] } else { &[1, 2] };
     let tell = |c: &mut Lone, i: usize| {
         let h = c.helpers[i];
@@ -1541,7 +1564,7 @@ fn handed_over(o: Ho) -> (Lone, Key, Key, u64, u64) {
     for i in told {
         tell(&mut c, *i);
     }
-    assert_eq!(c.step(2, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    assert_eq!(c.step(2, start), Ok(()));
     serve_restored(&mut c, 2, &[a, quiet_key()]);
     if lag {
         // Group 3 sends to group 2 before group 2 knows it.
@@ -1628,6 +1651,7 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
 /// The applied-change feed of a lone voter's group, and of a restored one.
 mod feed_info;
 mod feed_reads;
+mod rescue;
 
 /// Closed warm segments of group `g` on node `i`'s disk, by first index.
 fn local_segments(c: &Lone, i: usize, g: GroupId) -> Vec<u64> {

@@ -84,12 +84,27 @@ impl NsOp {
             }
             NsOp::RemoveDir { .. } => {}
             NsOp::Rename { from, to } => {
-                if let Some(i) = names.remove(from) {
-                    names.insert(to.clone(), i);
-                }
+                rename(names, from, to);
             }
         }
     }
+}
+
+/// Rename a file, or a directory with every file in it; false if there is
+/// neither.
+fn rename(names: &mut BTreeMap<String, u64>, from: &str, to: &str) -> bool {
+    if let Some(i) = names.remove(from) {
+        names.insert(to.to_string(), i);
+        return true;
+    }
+    let dir = format!("{from}/");
+    let below: Vec<String> = names.range(dir.clone()..).map(|(p, _)| p.clone()).take_while(|p| p.starts_with(&dir)).collect();
+    for path in &below {
+        if let Some(i) = names.remove(path) {
+            names.insert(format!("{to}/{}", &path[dir.len()..]), i);
+        }
+    }
+    !below.is_empty()
 }
 
 /// The directory part of a relative path ("" for top-level files).
@@ -314,13 +329,15 @@ impl SimDisk {
         Ok(())
     }
 
-    /// Rename a file, replacing any file at `to`.
+    /// Rename a file, replacing any file at `to`, or a directory with all
+    /// that is in it.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), IoError> {
         if !valid_path(to) {
             return Err(IoError::Os(EINVAL));
         }
-        let i = self.names.remove(from).ok_or(IoError::NotFound)?;
-        self.names.insert(to.to_string(), i);
+        if !rename(&mut self.names, from, to) {
+            return Err(IoError::NotFound);
+        }
         self.journal.push((NsOp::Rename { from: from.to_string(), to: to.to_string() }, false));
         Ok(())
     }
@@ -699,6 +716,35 @@ mod tests {
             }
         }
         assert!(vanished > 0 && kept > 0);
+    }
+
+    #[test]
+    fn a_directory_is_renamed_whole_or_not_at_all() {
+        let mut d = SimDisk::new();
+        for path in ["log/1/a", "log/1/b", "log/10/a"] {
+            let (f, _) = d.open(path, true).unwrap();
+            d.write(f, 0, path.as_bytes()).unwrap();
+            d.sync(f).unwrap();
+        }
+        d.sync_dir("log/1").unwrap();
+        d.sync_dir("log/10").unwrap();
+        d.rename("log/1", "log/7").unwrap();
+        assert_eq!(d.rename("log/1", "log/8"), Err(IoError::NotFound));
+        let at = |d: &SimDisk, path: &str| d.read_path(path).is_some();
+        let (mut old, mut new) = (0, 0);
+        for seed in 0..32 {
+            let mut c = d.clone();
+            c.power_loss(&mut ChaCha8Rng::seed_from_u64(seed), false);
+            assert!(at(&c, "log/10/a"));
+            assert_eq!((at(&c, "log/1/a"), at(&c, "log/7/a")), (at(&c, "log/1/b"), at(&c, "log/7/b")));
+            assert_ne!(at(&c, "log/1/a"), at(&c, "log/7/a"));
+            old += u32::from(at(&c, "log/1/a"));
+            new += u32::from(at(&c, "log/7/a"));
+        }
+        assert!(old > 0 && new > 0, "{old}, {new}");
+        d.sync_dir("log").unwrap();
+        d.power_loss(&mut ChaCha8Rng::seed_from_u64(1), false);
+        assert!(at(&d, "log/7/a") && at(&d, "log/7/b") && !at(&d, "log/1/a"));
     }
 
     #[test]

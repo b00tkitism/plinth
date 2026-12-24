@@ -130,6 +130,10 @@ impl Wire for StreamEpoch {
                 last.encode(out);
                 acked.encode(out);
             }
+            StreamEpoch::Adopt { to } => {
+                put_tag(out, 5);
+                to.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -138,6 +142,7 @@ impl Wire for StreamEpoch {
             1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u64()?, base: Option::decode(r)? }),
             2 => Ok(StreamEpoch::Raise { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)? }),
             3 => Ok(StreamEpoch::Retarget { from: GroupId::decode(r)?, to: GroupId::decode(r)? }),
+            5 => Ok(StreamEpoch::Adopt { to: GroupId::decode(r)? }),
             4 => Ok(StreamEpoch::Skip {
                 stream: StreamKey::decode(r)?,
                 first: StreamSeq::decode(r)?,
@@ -578,12 +583,13 @@ mod tests {
             StreamEpoch::Raise { stream, applied: StreamSeq(7) },
             StreamEpoch::Retarget { from: GroupId(3), to: GroupId(7) },
             StreamEpoch::Skip { stream, first: StreamSeq(3), last: StreamSeq(5), acked: StreamSeq(1) },
+            StreamEpoch::Adopt { to: GroupId(7) },
         ] {
             let mut out = Vec::new();
             step.encode(&mut out);
             assert_eq!(StreamEpoch::decode(&mut Reader::new(&out)), Ok(step));
         }
-        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[5])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 5 }));
+        assert_eq!(StreamEpoch::decode(&mut Reader::new(&[6])), Err(DecodeError::BadTag { what: "StreamEpoch", tag: 6 }));
     }
 
     /// A skip is step 4 under the core's `StreamEpoch` tag: stream, first,

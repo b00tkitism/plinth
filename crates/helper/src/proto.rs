@@ -60,9 +60,13 @@ pub enum AdminReply {
     Exported(Result<ObjectRef, String>),
     /// Result of `Status`.
     Status(Vec<GroupStatus>),
-    /// Result of `RestoreBase`: the snapshot index restored.
-    Restored(Result<LogIndex, String>),
+    /// Result of `RestoreBase`: the snapshot restored, by its index and the
+    /// term of the log's entry there.
+    Restored(Result<SnapEnd, String>),
 }
+
+/// Where a snapshot ends: its index and the term of the log's entry there.
+pub type SnapEnd = (LogIndex, u64);
 
 fn encode_err(r: &Result<(), String>, out: &mut Vec<u8>) {
     match r {
@@ -147,9 +151,10 @@ impl Wire for AdminReply {
             AdminReply::Restored(r) => {
                 out.push(3);
                 match r {
-                    Ok(i) => {
+                    Ok((index, term)) => {
                         out.push(0);
-                        i.encode(out);
+                        index.encode(out);
+                        term.encode(out);
                     }
                     Err(e) => {
                         out.push(1);
@@ -170,7 +175,7 @@ impl Wire for AdminReply {
             },
             2 => Ok(AdminReply::Status(Vec::<GroupStatus>::decode(r)?)),
             3 => match r.u8()? {
-                0 => Ok(AdminReply::Restored(Ok(LogIndex::decode(r)?))),
+                0 => Ok(AdminReply::Restored(Ok((LogIndex::decode(r)?, r.u64()?)))),
                 1 => Ok(AdminReply::Restored(Err(String::decode(r)?))),
                 tag => Err(DecodeError::BadTag { what: "Restored", tag }),
             },
@@ -282,7 +287,7 @@ mod tests {
         round(AdminRequest::StoreAgain { group: GroupId(7) });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
-        round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9) }));
+        round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9), term: 4 }));
         round(AdminRequest::Engine(Admin::DropGroup { group: GroupId(1), to: GroupId(5) }));
     }
 
@@ -292,7 +297,7 @@ mod tests {
         round(AdminReply::Done(Err("no".into())));
         round(AdminReply::Exported(Ok(ObjectRef { key: "k".into(), len: 3, crc: 4 })));
         round(AdminReply::Exported(Err("x".into())));
-        round(AdminReply::Restored(Ok(LogIndex(9))));
+        round(AdminReply::Restored(Ok((LogIndex(9), 4))));
         round(AdminReply::Restored(Err("none".into())));
         round(AdminReply::Status(vec![GroupStatus {
             group: GroupId(1),
@@ -315,6 +320,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: Some(plinth_core::control::Members { voters: vec![plinth_core::NodeId(1)], learners: vec![plinth_core::NodeId(9)] }),
+            frozen: vec![(plinth_core::MoveUnit::Key(plinth_core::Key::new(0, 7)), 3)],
             state_bytes: 0,
         }]));
     }

@@ -386,6 +386,13 @@ impl RaftLog {
         self.state.boot == recovery::BOOT_JOINED
     }
 
+    /// The group has one voter: a group restored from its last copy, until
+    /// it has more. Its writes are synced in periodic mode too: nobody else
+    /// has them, and a learner would hold entries this voter lost.
+    pub fn is_alone(&self) -> bool {
+        self.state.confs.last().is_some_and(|(_, c)| c.voters.len() == 1 && c.voters_outgoing.is_empty())
+    }
+
     /// After `LogEvent::Recovered`: nothing was ever recorded here, not even
     /// the configuration `bootstrap` starts with.
     pub fn is_blank(&self) -> bool {
@@ -515,8 +522,12 @@ impl RaftLog {
     /// as a compaction's); a crash before that may lose it. Records reach
     /// disk in call order and recovery keeps only a prefix, so whatever
     /// survives is consistent.
+    ///
+    /// The end of a group of one voter is synced before anything after it:
+    /// on a log that still names one voter, that one needs no other's word.
     pub fn set_conf_state(&mut self, index: LogIndex, conf: ConfState, out: &mut Vec<Output>) {
         if self.usable("set_conf_state") {
+            self.need_sync |= self.is_alone();
             self.append(&Record::Conf { index: index.0, conf: conf.clone() });
             self.state.apply_conf(index.0, conf);
         }

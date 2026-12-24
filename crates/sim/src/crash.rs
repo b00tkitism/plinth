@@ -111,6 +111,14 @@ pub enum Point {
     SnapshotPrune,
     /// An old snapshot was deleted from S3.
     StoredPrune,
+    /// An engine that is no member of a group any more removed one of its
+    /// snapshots or block files, or their directory, or synced that this is
+    /// gone (`plinth-node` leave.rs; the rest of the group's files are
+    /// `LogTrim`, `WarmRemove` and the syncs of those directories).
+    LeaveRemove,
+    /// The log of a lost group's last copy became the log of the group it is
+    /// restored as (`plinth-node` takeover.rs).
+    LogTakeOver,
     // ----- Admin steps, after the group applied them -----
     /// A group was created on its members.
     CreateGroup,
@@ -171,7 +179,7 @@ pub enum Point {
 
 impl Point {
     /// Every point, in declaration order.
-    pub const ALL: [Point; 65] = {
+    pub const ALL: [Point; 67] = {
         use Point::*;
         [
             LogCreate, LogAppend, LogSync, LogDirSync, LogSyncFs, LogSyncFsInFlight, LogTrim,
@@ -179,7 +187,7 @@ impl Point {
             SideCreate, SideWrite, SideSync, SideInstall, SideTmpRemove,
             WarmCreate, WarmAppend, WarmClose, WarmSync, WarmDirSync, WarmRemove,
             ExportCreate, ExportWrite, ExportSync, ExportInstall, ExportDirSync, ExportTmpRemove,
-            S3Upload, S3Verify, BlockWrite, MergeFetch, MergePidx, GcDelete, SnapshotPrune, StoredPrune,
+            S3Upload, S3Verify, BlockWrite, MergeFetch, MergePidx, GcDelete, SnapshotPrune, StoredPrune, LeaveRemove, LogTakeOver,
             CreateGroup, JoinGroup, ChangeMembers, TransferLeader, ReindexSwap,
             VShardFreeze, VShardExportLive, VShardExport, VShardImport, VShardImportDelta, VShardActivate,
             VShardRelease, VShardUnfreeze, VShardDropImport, MoveSwap,
@@ -239,6 +247,7 @@ impl Point {
             ("log", SyncDir) => LogDirSync,
             ("log", SyncFs) => LogSyncFs,
             ("log", Remove) => LogTrim,
+            ("log", Rename) => LogTakeOver,
             ("snap", Create) if side => SideCreate,
             ("snap", Write) if side => SideWrite,
             ("snap", Sync) if side => SideSync,
@@ -250,6 +259,7 @@ impl Point {
             ("snap", Rename) => SnapshotInstall,
             ("snap", SyncDir) => SnapshotDirSync,
             ("snap", Remove) if tmp => SnapshotTmpRemove,
+            ("snap", Remove) | ("runs", Remove | SyncDir) => LeaveRemove,
             ("warm", Create) => WarmCreate,
             ("warm", Write) if closes => WarmClose,
             ("warm", Write) => WarmAppend,
@@ -335,6 +345,7 @@ mod tests {
         let cases = [
             (Write, "log/1/00000000000000000001.log", false, Some(Point::LogAppend)),
             (Remove, "log/1/00000000000000000001.log", false, Some(Point::LogTrim)),
+            (Rename, "log/3", false, Some(Point::LogTakeOver)),
             (Write, "snap/1/00000000000000000009.sec.tmp", false, Some(Point::SideWrite)),
             (Rename, "snap/1/00000000000000000009.sec", false, Some(Point::SideInstall)),
             (Rename, "snap/1/00000000000000000009.snap", false, Some(Point::SnapshotInstall)),
@@ -342,7 +353,12 @@ mod tests {
             (Write, "warm/1/00000000000000000001.seg", true, Some(Point::WarmClose)),
             (Write, "warm/1/00000000000000000001.seg", false, Some(Point::WarmAppend)),
             (Rename, "move/vshard-3.exp", false, Some(Point::ExportInstall)),
-            (Remove, "snap/1/00000000000000000009.snap", false, None),
+            // Only a group the engine left: the helper prunes the others.
+            (Remove, "snap/1/00000000000000000009.snap", false, Some(Point::LeaveRemove)),
+            (Remove, "snap/1/00000000000000000009.sec", false, Some(Point::LeaveRemove)),
+            (Remove, "runs/1", false, Some(Point::LeaveRemove)),
+            (SyncDir, "runs", false, Some(Point::LeaveRemove)),
+            (Write, "runs/1/a.blk", false, None),
             (Write, "elsewhere/x", false, None),
         ];
         for (op, path, closes, want) in cases {

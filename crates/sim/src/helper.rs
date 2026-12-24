@@ -108,6 +108,9 @@ pub(crate) enum Stage {
     Release,
     Unfreeze,
     DropImport,
+    /// Committed, and the target group was lost: the group it is restored
+    /// as has to serve the unit before the source releases it.
+    Serve,
 }
 
 /// The move in progress: a vshard between two groups of one DC, or a
@@ -129,6 +132,12 @@ pub(crate) struct SimMove {
     base: Option<ObjectRef>,
     /// When the source froze (item 38: the pause runs to the activation).
     frozen_at: Option<u64>,
+    /// The group its source was restored as froze the key too, or the target
+    /// its old copy.
+    refrozen: bool,
+    /// The target, a restored group, holds no import but a copy from before
+    /// it gave the unit away once.
+    old_copy: bool,
     /// A live vshard move (base, freeze, delta); otherwise frozen first
     /// and exported whole (every key move, some vshard moves).
     live: bool,
@@ -145,6 +154,12 @@ enum Commit {
     Moved,
     /// Swapped back to the source at the next epoch: aborted.
     Aborted,
+    /// As `Moved`, and the target was lost: this group, which it is restored
+    /// as, serves the unit from this epoch on.
+    MovedTo(GroupId, u64),
+    /// As `Aborted`: at this group, which the source was restored as, at
+    /// this epoch.
+    AbortedTo(GroupId, u64),
     /// Anything else (another move changed it).
     Unknown,
 }
@@ -410,6 +425,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 for s in &list {
                     self.prune_snapshots(i, s);
                 }
+                // As `Action::FindMove`.
+                for (group, (unit, epoch)) in list.iter().flat_map(|s| s.frozen.iter().map(move |f| (s.group, *f))) {
+                    if self.moving.as_ref().is_none_or(|m| m.unit != unit) {
+                        self.note(format!("{unit:?} is frozen in group {} for a move that is over: served again", group.0));
+                        self.helper_send(i, &ToEngine::Admin(Admin::Unfreeze { group, unit, epoch }));
+                    }
+                }
                 self.helpers[i].roles = list.iter().map(|s| (s.group, s.role)).collect();
                 self.helpers[i].status = list.into_iter().map(|s| (s.group, s)).collect();
                 self.helpers[i].status_at = Some(self.now);
@@ -558,7 +580,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// file of `group` missing in S3: each voter stores what S3 lacks of its
     /// closed segments and block files.
     fn store_again(&mut self, group: GroupId) {
-        for j in self.groups.get(&group).cloned().unwrap_or_default() {
+        // As `HelperCluster::store_again`: of a restored group too.
+        for j in self.groups.get(&self.restored_as(group)).cloned().unwrap_or_default() {
             self.store_again_from(j, group);
         }
     }
@@ -1222,6 +1245,85 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// Note a refusal of an unfinished step once per distinct error text.
     fn admin_refused(&mut self, i: usize, admin: &Admin, e: String) {
         let mut notes = Vec::new();
+        // As the real `restore::serve`: an import whose move was committed is
+        // activated, and a vshard the state lacks is left unserved. A move
+        // whose import is lost goes back, also a key's (`HomeMover::resolve`).
+        let step = self.moving.as_ref().filter(|m| matches!(m.stage, Stage::Serve | Stage::Unfreeze | Stage::Release | Stage::DropImport)).and_then(|m| m.task);
+        let (mut back, mut let_go, mut old_copy) = (false, false, false);
+        let moving_to = self.moving.as_ref().map(|m| (m.unit, self.restored_as(m.to)));
+        let source = self.moving.as_ref().and_then(|m| match m.unit {
+            MoveUnit::VShard(v) => self.holds(self.restored_as(m.from), v),
+            MoveUnit::Key(_) => None,
+        });
+        let undone = self.moving.as_ref().is_some_and(|m| m.stage == Stage::Unfreeze);
+        let one_restored = self.moving.as_ref().is_some_and(|m| [m.from, m.to].iter().any(|g| self.was_restored(*g)));
+        for t in self.restoring.iter().flat_map(|r| r.tasks.iter().copied()).chain(step) {
+            let task = &mut self.tasks[t];
+            if task.done || task.admin != *admin {
+                continue;
+            }
+            if matches!(task.admin, Admin::Freeze { .. }) && ["WrongDc", "Moved {"].iter().any(|r| e.contains(r)) {
+                task.done = true;
+                let_go = true;
+            }
+            if e.contains("only an inactive import is dropped") {
+                old_copy = true;
+            }
+            if e.contains("activate needs an imported key") {
+                task.done = true;
+                back = true;
+            }
+            let Admin::Unfreeze { group, unit, epoch } = task.admin else { continue };
+            // Only the base of a live move: its mover asks the source, which
+            // has all of it until it lets the vshard go.
+            let base = e.contains("found an import without its delta");
+            let nothing = e.contains("found None");
+            let mut goes_back = false;
+            if nothing && Some(t) == step && undone {
+                // As the real `Mover::undone`. Without a restore it must have it.
+                if one_restored {
+                    notes.push(format!("{unit:?} is not in group {}: left unserved", group.0));
+                    self.history.unserved.insert(unit);
+                    task.done = true;
+                }
+                continue;
+            }
+            if (base || nothing) && Some(t) == step {
+                match source {
+                    None => continue, // No leader now: asked again.
+                    Some(has) => goes_back = has,
+                }
+            } else if base && moving_to == Some((unit, group)) {
+                task.done = true;
+                continue;
+            }
+            if e.contains("found Some((Inactive") || (base && !goes_back) {
+                notes.push(format!("{unit:?} is an import in group {}: activated", group.0));
+                task.admin = Admin::Activate { group, unit, epoch };
+            } else if nothing || goes_back {
+                notes.push(format!("{unit:?} is not in group {}: left unserved", group.0));
+                task.done = true;
+                match unit {
+                    _ if Some(t) == step && goes_back => back = true,
+                    MoveUnit::VShard(_) => {
+                        self.history.unserved.insert(unit);
+                        // Nobody has it: the move ends too.
+                        let_go |= Some(t) == step;
+                    }
+                    MoveUnit::Key(_) => {}
+                }
+            }
+        }
+        if back {
+            self.give_back();
+        }
+        if let_go {
+            self.finish_move();
+        }
+        if old_copy {
+            self.set_stage(Stage::DropImport);
+            self.moving.iter_mut().for_each(|m| m.old_copy = true);
+        }
         for t in self.tasks.iter_mut().filter(|t| !t.done && t.admin == *admin && t.nodes.contains(&i)) {
             if t.last_err.as_deref() != Some(e.as_str()) {
                 notes.push(format!("helper {}: {:?} refused: {}", i + 1, admin, e));
@@ -1231,6 +1333,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for n in notes {
             self.note(n);
         }
+    }
+
+    /// Whether `g` holds `v`; `None` while no node that is up leads it.
+    fn holds(&self, g: GroupId, v: plinth_core::VShardId) -> Option<bool> {
+        self.nodes.iter().filter_map(|n| n.machine.as_ref()).find_map(|m| m.debug_holds(g, v))
     }
 
     fn admin_done(&mut self, i: usize, admin: &Admin) {
@@ -1330,6 +1437,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             if let Some(p) = self.follower_plan.as_mut() {
                 p.pop();
             }
+            let g = self.restored_as(g);
             let voters = self.groups.get(&g).cloned().unwrap_or_default();
             self.note(format!("group {} followers {}", g.0, mode.name()));
             self.add_task(Admin::SetFollowers { group: g, mode }, voters, false, false);
@@ -1480,7 +1588,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let (v, from, e) = vs[self.rng.gen_range(0..vs.len())];
         // Shard moves stay inside one DC.
-        let others: Vec<GroupId> = self.group_dc.iter().filter(|(g, d)| **d == dc && **g != from).map(|(g, _)| *g).collect();
+        let others: Vec<GroupId> = self.group_dc.iter().filter(|(g, d)| **d == dc && self.restored_as(**g) != self.restored_as(from) && !self.restored.contains_key(g)).map(|(g, _)| *g).collect();
         if others.is_empty() {
             return;
         }
@@ -1535,6 +1643,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             object: None,
             base: None,
             frozen_at: None,
+            refrozen: false,
+            old_copy: false,
             live,
             stage_started: now,
             task: None,
@@ -1577,8 +1687,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         match m.task {
             Some(t) => self.task_done(t),
             None => {
-                let nodes = self.groups.get(&group).cloned().unwrap_or_default();
-                let t = self.add_task(admin, nodes, false, false);
+                // As `cluster::step`: a restored group is followed.
+                let now = self.restored_as(group);
+                let nodes = self.groups.get(&now).cloned().unwrap_or_default();
+                let t = self.add_task(admin.for_group(now), nodes, false, false);
                 if let Some(m) = self.moving.as_mut() {
                     m.task = Some(t);
                 }
@@ -1715,6 +1827,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::Release => {
+                // As `HomeMover::release`: a restored source may serve the key.
+                let heir = self.restored_as(from);
+                let again = heir != from && matches!(unit, MoveUnit::Key(_));
+                if again && !self.moving.as_ref().is_some_and(|m| m.refrozen) {
+                    if self.move_step(Admin::Freeze { group: heir, unit, epoch: epoch + 1 }, heir) {
+                        self.set_stage(Stage::Release);
+                        self.moving.iter_mut().for_each(|m| m.refrozen = true);
+                    }
+                    return;
+                }
                 if self.move_step(Admin::Release { group: from, unit, home: dst_dc, epoch: epoch + 1 }, from) {
                     self.finish_move();
                 }
@@ -1724,9 +1846,30 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     self.set_stage(Stage::DropImport);
                 }
             }
+            Stage::DropImport if self.moving.as_ref().is_some_and(|m| m.old_copy) => {
+                // As `cluster::drop_import`.
+                let heir = self.restored_as(to);
+                if !self.moving.as_ref().is_some_and(|m| m.refrozen) {
+                    if self.move_step(Admin::Freeze { group: heir, unit, epoch: epoch + 1 }, heir) {
+                        self.set_stage(Stage::DropImport);
+                        self.moving.iter_mut().for_each(|m| m.refrozen = true);
+                    }
+                } else if self.move_step(Admin::Release { group: heir, unit, home: src_dc, epoch: epoch + 1 }, heir) {
+                    self.finish_move();
+                }
+            }
             Stage::DropImport => {
                 if self.move_step(Admin::DropImport { group: to, unit, epoch: epoch + 1 }, to) {
                     self.finish_move();
+                }
+            }
+            Stage::Serve => {
+                let admin = match unit {
+                    MoveUnit::VShard(_) => Admin::Unfreeze { group: to, unit, epoch: epoch + 1 },
+                    MoveUnit::Key(_) => Admin::Activate { group: to, unit, epoch: epoch + 1 },
+                };
+                if self.move_step(admin, to) {
+                    self.set_stage(Stage::Release);
                 }
             }
         }
@@ -1738,14 +1881,20 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let (e, next) = (m.epoch, m.epoch + 1);
         match m.unit {
             MoveUnit::VShard(v) => match self.maps.get(&m.src_dc).and_then(|x| x.get(&v)).copied() {
+                Some((g, MapEpoch(x))) if g == m.to && x == next && self.restored_as(g) != g => Commit::MovedTo(self.restored_as(g), next + 1),
                 Some((g, MapEpoch(x))) if g == m.from && x == e => Commit::Before,
                 Some((g, MapEpoch(x))) if g == m.to && x == next => Commit::Moved,
                 Some((g, MapEpoch(x))) if g == m.from && x == next => Commit::Aborted,
+                Some((g, MapEpoch(x))) if g == self.restored_as(m.to) && g != m.to => Commit::MovedTo(g, x),
+                Some((g, MapEpoch(x))) if g == self.restored_as(m.from) && g != m.from => Commit::AbortedTo(g, x),
                 _ => Commit::Unknown,
             },
             MoveUnit::Key(b) => match self.homes.get(&b).copied() {
                 Some((dc, DirEpoch(x))) if dc == m.src_dc && x == e => Commit::Before,
-                Some((dc, DirEpoch(x))) if dc == m.dst_dc && x == next => Commit::Moved,
+                Some((dc, DirEpoch(x))) if dc == m.dst_dc && x == next => match self.restored_as(m.to) {
+                    heir if heir != m.to => Commit::MovedTo(heir, next),
+                    _ => Commit::Moved,
+                },
                 Some((dc, DirEpoch(x))) if dc == m.src_dc && x == next => Commit::Aborted,
                 _ => Commit::Unknown,
             },
@@ -1768,6 +1917,32 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.note(format!("directory {b:?} abort swap to DC{} epoch {next}", dc.0));
             }
         }
+        self.set_stage(Stage::Unfreeze);
+    }
+
+    /// The vshard on its way is group `g`'s from `epoch` on, if it is not
+    /// yet.
+    fn give_moved(&mut self, g: GroupId, epoch: u64) {
+        let Some((dc, MoveUnit::VShard(v))) = self.moving.as_ref().map(|m| (m.src_dc, m.unit)) else { return };
+        if self.maps.entry(dc).or_default().insert(v, (g, MapEpoch(epoch))) != Some((g, MapEpoch(epoch))) {
+            self.note(format!("map DC{} v{} -> group {} epoch {epoch} (its group was lost)", dc.0, v.0, g.0));
+            self.broadcast_map(dc);
+        }
+    }
+
+    /// The restored target of the move never got the import: the source,
+    /// which still has the vshard, serves it again.
+    fn give_back(&mut self) {
+        let Some(from) = self.moving.as_ref().map(|m| self.restored_as(m.from)) else { return };
+        let Some(m) = self.moving.as_mut() else { return };
+        m.from = from;
+        m.epoch += 1;
+        let (unit, dc, epoch) = (m.unit, m.src_dc, m.epoch + 1);
+        if let MoveUnit::Key(b) = unit {
+            self.homes.insert(b, (dc, DirEpoch(epoch)));
+            self.note(format!("directory {b:?} back to DC{} epoch {epoch} (its group was lost)", dc.0));
+        }
+        self.give_moved(from, epoch);
         self.set_stage(Stage::Unfreeze);
     }
 
@@ -1805,8 +1980,24 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.note(format!("mover crashes during {stage:?} of {unit:?}"));
         match self.commit_state() {
             Commit::Before => self.abort_swap(),
+            // `m.to` is the restored group already.
+            Commit::Moved if stage == Stage::Serve => self.set_stage(Stage::Serve),
             Commit::Moved => self.set_stage(Stage::Activate),
             Commit::Aborted => self.set_stage(Stage::Unfreeze),
+            // The map's later epoch is the move's from here on.
+            Commit::MovedTo(g, x) => {
+                if let Some(m) = self.moving.as_mut() {
+                    (m.to, m.epoch) = (g, x - 1);
+                }
+                self.give_moved(g, x);
+                self.set_stage(Stage::Serve);
+            }
+            Commit::AbortedTo(g, x) => {
+                if let Some(m) = self.moving.as_mut() {
+                    (m.from, m.epoch) = (g, x - 1);
+                }
+                self.set_stage(Stage::Unfreeze);
+            }
             Commit::Unknown => {
                 self.note(format!("move of {unit:?} left in an unknown map or directory state"));
                 self.set_stage(Stage::Freeze);
@@ -1954,6 +2145,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         g
     }
 
+    /// Whether `g` was lost and restored, or is what one was restored as.
+    fn was_restored(&self, g: GroupId) -> bool {
+        self.restored.iter().any(|(old, new)| [*old, *new].contains(&g))
+    }
+
     /// The newest snapshot index of `group` in S3.
     pub(crate) fn newest_snapshot(&self, group: GroupId) -> Option<LogIndex> {
         let dc = self.group_dc.get(&group).copied().unwrap_or(DcId(1));
@@ -1968,10 +2164,20 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let (from, to, node, stage) = (r.from, r.to, r.node, r.stage);
         let done = r.tasks.iter().all(|t| self.task_done(*t));
         match stage {
+            // The last copy says what it holds (`note_rescue`). One that does
+            // not say so now hears a leader again, perhaps: the attempt ends,
+            // as `restore::check_rescue` ends it, and other groups get theirs.
+            RestoreStage::Base if self.cfg.extra.rescues && self.last_copy(from, node).is_none() => {
+                self.note(format!("restore of group {} stopped: node {} hears a leader or is down", from.0, node + 1));
+                self.restoring = None;
+            }
             RestoreStage::Base => match self.store_restored_base(from, to) {
-                Ok(index) => {
+                Ok((index, term)) => {
+                    if self.cfg.extra.rescues {
+                        self.note_rescue(from, to, node, index);
+                    }
                     self.restore_fence(from, to, node);
-                    let t = self.add_task(Admin::RestoreGroup { group: to, from, index }, vec![node], false, false);
+                    let t = self.add_task(Admin::RestoreGroup { group: to, from, index, term }, vec![node], false, false);
                     self.set_restore(RestoreStage::Start, vec![t]);
                 }
                 Err(e) => {
@@ -2000,10 +2206,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The real helper's `restore::store_base`: `from`'s chain in S3 merged
     /// up to its newest snapshot S, stored as `to`'s base at S, and `from`'s
-    /// side part at S copied under `to`. Returns S.
-    fn store_restored_base(&mut self, from: GroupId, to: GroupId) -> Result<LogIndex, String> {
+    /// side part at S copied under `to`. Returns S and the term of its last
+    /// entry.
+    fn store_restored_base(&mut self, from: GroupId, to: GroupId) -> Result<(LogIndex, u64), String> {
         let newest = self.newest_snapshot(from).ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
         let (index, merged) = self.base_at(from, newest)?;
+        let end = plinth_state::snapfile::end(&mut merged.as_slice()).map_err(|e| format!("group {}'s snapshot at {}: {e}", from.0, index.0))?;
         let mut base = Vec::new();
         plinth_state::snapfile::regroup(&mut merged.as_slice(), to, &mut base).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
         self.s3.insert(object_key::<E>(to, &Uploaded::Snapshot { index }, 0), base);
@@ -2012,7 +2220,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if let Some((time, bytes)) = part {
             self.s3.insert(format!("{}{time}", side_prefix(to, index)), bytes);
         }
-        Ok(index)
+        Ok(end)
     }
 
     /// The fence: `from` loses its voter and names `to`, every engine of
@@ -2027,6 +2235,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.broadcast_in(dc, &ToEngine::Admin(Admin::DropGroup { group: from, to }));
         self.groups.insert(to, vec![node]);
         self.group_dc.insert(to, dc);
+        // The mover's step goes on in the new group; other steps end.
+        let step = self.moving.as_ref().and_then(|m| m.task);
+        for (n, t) in self.tasks.iter_mut().enumerate().filter(|(_, t)| !t.done && t.admin.group() == from) {
+            if Some(n) == step {
+                (t.admin, t.nodes) = (t.admin.clone().for_group(to), vec![node]);
+            } else {
+                t.done = true;
+            }
+        }
         self.broadcast_members(to);
         self.note(format!("group {} fenced, restored as group {}", from.0, to.0));
     }
@@ -2121,6 +2338,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: None,
+            frozen: vec![],
             state_bytes: 0,
         };
         let has = |w: &crate::kv::KvWorld, path: &str| holders.iter().filter(|j| w.nodes[**j].disk.read_path(path).is_some()).count();
@@ -2228,6 +2446,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: None,
+            frozen: vec![],
             state_bytes: 0,
         };
         assert_eq!(w.prune_snapshots(0, &status(5, false)), 0, "not trimmed past the whole file");

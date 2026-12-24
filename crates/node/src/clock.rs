@@ -21,6 +21,10 @@ const READING_MS: u64 = 5_000;
 /// A clock that stays wrong is logged this often.
 const ALARM_MS: u64 = 60_000;
 
+/// An engine that asked the others for this long and heard none goes on with
+/// its server's clock (`Clock::checked`).
+const UNHEARD_MS: u64 = 10_000;
+
 /// What another engine's server said its clock was.
 struct Reading {
     node: NodeId,
@@ -34,6 +38,8 @@ struct Reading {
 pub(crate) struct Clock {
     /// This engine's time. `None` before the first input.
     base: Option<i64>,
+    /// Since when this engine asks the others for their clocks (`ask`).
+    asking: Option<Mono>,
     /// `base` was once what most clocks said.
     agreed: bool,
     /// This server's clock at the last input.
@@ -78,6 +84,25 @@ impl Clock {
         self.server_ms = server_ms;
         let base = *self.base.get_or_insert_with(|| offset(server_ms, now));
         u64::try_from(base + steady_ms(now)).unwrap_or(0)
+    }
+
+    /// Whether a group that needs no other engine may use this one's time:
+    /// it was compared with another clock, or there is none to hear.
+    pub fn checked(&self, now: Mono) -> bool {
+        self.compared() || self.asking.is_some_and(|since| now.since(since) >= UNHEARD_MS * 1_000_000)
+    }
+
+    fn compared(&self) -> bool {
+        self.agreed || !self.readings.is_empty()
+    }
+
+    /// Whether to ask the others for their clocks, if a group here waits for
+    /// one (`wanted`). An engine without such a group may run for long and
+    /// have no link to hear one on.
+    pub fn ask(&mut self, now: Mono, wanted: impl FnOnce() -> bool) -> bool {
+        let ask = !self.compared() && wanted();
+        self.asking = ask.then(|| self.asking.unwrap_or(now));
+        ask
     }
 
     /// The server's clock at the last input: what the other engines are told.
@@ -332,5 +357,22 @@ mod tests {
         c.heard(NodeId(3), 0, Mono(0));
         c.correct(Mono(u64::MAX));
         c.time(Mono(0), 5);
+    }
+
+    /// A group that needs no other engine waits for another clock, for a
+    /// while from when its engine asks for one: not from its start, as it may
+    /// have run long without a reason to ask.
+    #[test]
+    fn an_engine_that_never_heard_another_asks_before_its_time_counts() {
+        let mut c = Clock::default();
+        c.time(at(0), T0);
+        assert!(!c.ask(at(60_000), || false) && !c.checked(at(60_000)), "nobody asked");
+        assert!(c.ask(at(61_000), || true) && c.ask(at(62_000), || true));
+        assert!(!c.checked(at(70_999)) && c.checked(at(71_000)), "nobody to hear");
+        // Asked anew for a later group.
+        assert!(!c.ask(at(80_000), || false) && c.ask(at(90_000), || true));
+        assert!(!c.checked(at(99_999)));
+        c.heard(NodeId(2), T0, at(99_999));
+        assert!(c.checked(at(99_999)) && !c.ask(at(100_000), || true));
     }
 }

@@ -43,6 +43,8 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     /// The engine fenced itself (its helper went silent): leaders propose
     /// nothing of their own.
     pub fenced: bool,
+    /// `Clock::checked`.
+    pub clock_checked: bool,
     /// The loop is busy (`Input::Load`).
     pub busy: bool,
     /// What this engine knew of groups it left.

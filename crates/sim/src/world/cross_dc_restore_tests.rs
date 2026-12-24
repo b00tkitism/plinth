@@ -135,9 +135,15 @@ fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
     let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
     s.done(KvRequest::Put { key: a, value: 1, if_version: None });
     s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    // Both streams are open before the cut: what is made later has its
+    // place in them at once.
+    s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+    s.done(KvRequest::Transfer { from: b, to: KeyAt { key: a, dc: DcId(1) }, amount: 1 });
+    s.run_ms(2_000);
     let start = s.balance(a) + s.balance(b);
+    assert_eq!((start, s.balance(a)), (200, 100), "both transfers arrived");
 
-    // G -> D, held at G by the cut; S covers them.
+    // G -> D, waiting at G for the cut to heal; S covers them.
     s.cut_dcs();
     for _ in 0..3 {
         s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
@@ -179,20 +185,16 @@ fn a_group_restored_in_another_dc_neither_applies_twice_nor_loses() {
 /// Transfers G made while the DCs were cut, to a key of DC 2 whose group G
 /// has not learned, are held (no stream yet) in G's snapshot S. After the
 /// cut heals G learns D, sequences them, D applies them and G records the
-/// acknowledgements, all after S. G2, restored from S, holds them again
-/// and sequences them anew in its restore epoch: D, its mark rebased
-/// down to G's base at S, must not apply them a second time.
-///
-/// Syncing on commit (the only mode of 1-voter engines) G2 numbers them
-/// as G did (no epochs), so D takes them as duplicates.
+/// acknowledgements, all after S. G2, restored from S, still holds them:
+/// that they went out is among the writes the restore lost, so they go out
+/// again (docs/DESIGN.md, "Restore", what is lost). None is ever dropped.
 #[test]
-fn an_entry_held_at_the_snapshot_and_sent_after_it_applies_once() {
+fn an_entry_held_at_the_snapshot_goes_out_again() {
     held_at_the_snapshot();
 }
 
-/// Periodic sync would let D rebase into G2's restore epoch, its mark
-/// down to G's base at S, and apply the three credits again (balance 106,
-/// not 103). So a 1-voter engine refuses periodic sync: none starts.
+/// With periodic sync one power loss would take writes a lone voter
+/// acknowledged. So a 1-voter engine refuses it: none starts.
 #[test]
 fn one_voter_engines_refuse_periodic_sync() {
     let mut s = Script::with(Tune { snapshot_interval_ms: SNAPSHOT_MS, ..SimConfig::default().tune }, false, 8);
@@ -236,8 +238,55 @@ fn held_at_the_snapshot() {
     s.run_ms(15_000);
     let (left, right) = (s.balance(a), s.balance(b));
     let tail = s.w.history.notes.iter().rev().take(60).rev().cloned().collect::<Vec<_>>().join("\n");
-    // G2 is G at S: the debits stand (S holds them), so must the credits, once.
-    assert_eq!((left, right), (start / 2 - 3, start / 2 + 3), "applied twice or lost\n{tail}");
+    // G2 is G at S: the debits stand (S holds them), and their credits go
+    // out from there.
+    assert_eq!((left, right), (start / 2 - 3, start / 2 + 3 + 3), "lost\n{tail}");
+}
+
+/// G opens its first stream to D after its snapshot S, and D applies three
+/// entries of it. G2, restored from S, knows no such stream and numbers its
+/// own first entries from 1 too: D takes them as new ones, not as the three
+/// it applied. The same when S holds other streams of G.
+#[test]
+fn a_restored_groups_first_entries_are_not_taken_for_the_old_ones() {
+    for streams in [false, true] {
+        first_entries_after_the_snapshot(streams);
+    }
+}
+
+fn first_entries_after_the_snapshot(streams: bool) {
+    let mut s = Script::new();
+    let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let new = 1 - old;
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let ours: Vec<Key> = keys.iter().copied().filter(|k| s.w.home_of(*k) == DcId(1)).collect();
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    for key in ours.iter().take(2).copied().chain([b]) {
+        s.done(KvRequest::Put { key, value: 1, if_version: None });
+    }
+    if streams {
+        s.done(KvRequest::Transfer { from: ours[0], to: KeyAt { key: ours[1], dc: DcId(1) }, amount: 1 });
+    }
+    let at = applied(&s.w, old);
+    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot S");
+    let snap = s.w.newest_snapshot(G).unwrap();
+    let send = |s: &mut Script| {
+        for _ in 0..3 {
+            s.done(KvRequest::Transfer { from: ours[0], to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+        }
+        s.run_ms(3_000);
+    };
+    send(&mut s);
+    assert_eq!(s.balance(b), 103, "D applied the old group's");
+    assert_eq!(s.w.newest_snapshot(G), Some(snap), "a newer snapshot landed: S would hold the stream");
+
+    s.w.crash(old, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == old));
+    let g2 = s.w.restore_group(G, new).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, new, g2)), "the restore did not end");
+    send(&mut s);
+    assert_eq!(s.balance(b), 106, "the new group's own transfers are lost (streams at S: {streams})");
 }
 
 /// Multi-DC faults of `plinth-sim --door-faults --discovery-outages
@@ -258,7 +307,7 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         (3, 3, 3, Voters::THREE),
         // A bounce that teaches an owner is rare (a few in 1,000 seeds of
         // three voters).
-        (3, 3, 1_561, Voters::THREE),
+        (3, 3, 26, Voters::THREE),
         (3, 1, 1, Voters::ONE),
         (3, 1, 2, Voters::THREE),
         (8, 1, 1, Voters::THREE),

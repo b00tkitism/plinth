@@ -420,6 +420,8 @@ impl<E: ShellEngine> State<E> {
             let Some(mut vs) = staged.vshard else {
                 return invalid("export without a vshard record");
             };
+            // Exported while it was served: the base of a live move.
+            vs.lacks_delta = vs.status == UnitStatus::Active;
             vs.status = UnitStatus::Inactive;
             self.sh.meta_bytes += vs.fixed_ram();
             self.sh.vshards.insert(v, vs);
@@ -478,6 +480,7 @@ impl<E: ShellEngine> State<E> {
         if let (Some(vs), Some(new)) = (self.sh.vshards.get_mut(&v), st.vshard) {
             let before = vs.fixed_ram();
             vs.away = new.away;
+            vs.lacks_delta = false;
             self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
         }
         for k in st.tombs {
@@ -507,6 +510,7 @@ impl<E: ShellEngine> State<E> {
                 Some(vs) if vs.status == UnitStatus::Inactive && epoch > vs.epoch => {
                     vs.status = UnitStatus::Active;
                     vs.epoch = epoch;
+                    vs.lacks_delta = false;
                 }
                 Some(_) => return invalid("activate needs an imported unit and a higher epoch"),
                 None if !self.sh.seen.contains(&v) => {
@@ -535,6 +539,7 @@ impl<E: ShellEngine> State<E> {
                             self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
                         }
                     }
+                    // The mover knows this text (`plinth-helper` homemove.rs).
                     _ => return invalid("activate needs an imported key and a higher epoch"),
                 }
             }
@@ -559,6 +564,8 @@ impl<E: ShellEngine> State<E> {
                     vs.status = UnitStatus::Active;
                     vs.epoch = epoch;
                 }
+                // `restore::serve` (`plinth-helper`) knows these texts.
+                Some(vs) if vs.lacks_delta => return invalid("unfreeze found an import without its delta"),
                 other => {
                     let saw = other.map(|vs| (vs.status, vs.epoch));
                     return invalid(&format!("unfreeze to epoch {epoch} needs a frozen or active unit at a lower epoch; found {saw:?}"));

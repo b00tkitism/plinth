@@ -52,6 +52,7 @@ mod spare;
 mod stats;
 mod subs;
 mod sweep;
+mod takeover;
 mod trim;
 mod unitload;
 mod uploads;
@@ -108,6 +109,7 @@ use crate::sink::{Class, ClientRef, Sink};
 use crate::space::Disks;
 use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
+use crate::takeover::{SnapEnd, TakeOver, Taken, ALONE};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
 use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
@@ -118,7 +120,7 @@ use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, To
 use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
 use plinth_core::peer::{DurableMark, Owner, PeerMsg, Restore, FORWARD_HOPS_MAX};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
-use plinth_core::{DcId, FastMap, GroupId, LogIndex, MapEpoch, Mono, NodeId, VShardId};
+use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::feed::FeedFrom;
 use plinth_wire::{from_bytes, ClientFrame, Wire};
 use prost::Message as _;
@@ -184,6 +186,9 @@ pub(crate) type ClientFrameFor<E> = ClientFrame<
 /// the request and push types take no part in its bytes.
 type ReplyFrame<R> = ClientFrame<(), R, ()>;
 
+/// Engines asked for their clock at once (`Node::ask_for_clocks`).
+const CLOCKS_ASKED: usize = 4;
+
 /// One engine process, serving engine `E`.
 pub struct Node<E: NodeEngine> {
     cfg: EngineConfig,
@@ -224,7 +229,14 @@ pub struct Node<E: NodeEngine> {
     /// Groups this engine left, whose files go.
     leaves: Leaves,
     /// Dropped groups' log renames and syncs in flight, by token sequence.
-    drops: FastMap<u64, (Admin, DropStep)>,
+    drops: FastMap<u64, (GroupId, DropStep)>,
+    /// Dropped groups on their way out, with the steps to answer.
+    dropping: BTreeMap<GroupId, Vec<Admin>>,
+    /// Dropped groups whose log is still here: a group restored from one of
+    /// them on this engine takes it over.
+    set_aside: BTreeSet<GroupId>,
+    /// The takeover under way.
+    takeover: Option<TakeOver>,
     /// Periodic sync (`sync_on_commit = false`): some log wrote since the
     /// last syncfs was issued (`LogEvent::SyncWanted`). When `sync_seq`,
     /// the engine's one sync timer, fires, one syncfs covers every log.
@@ -278,6 +290,8 @@ pub struct Node<E: NodeEngine> {
     disks: Disks,
     /// The time of this engine's batches.
     clock: Clock,
+    /// `Clock::checked` at the last tick.
+    clock_checked: bool,
     /// The engine's own periodic ticks, counted, and when the last ran: a
     /// gap above half the allowed silence is a stall, and helper frames
     /// read before the next tick after it do not count (`helper_frame_counts`).
@@ -309,10 +323,7 @@ fn config_error(config: &EngineConfig) -> Option<String> {
     } else if config.memory_mib < MEMORY_MIB_MIN {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
     } else if config.voters == Voters::ONE && !config.sync_on_commit {
-        // A 1-voter group restored from its S3 snapshot sends again, under
-        // new sequences, entries it held unsent at the snapshot, and with
-        // periodic sync its destinations rebase into the restore epoch
-        // and apply them twice (docs/DESIGN.md, "Voters").
+        // No other voter has the writes that one power loss would take.
         Some("voters = 1 needs sync_on_commit = true: periodic sync is for groups of 3 voters".into())
     } else {
         None
@@ -349,6 +360,7 @@ impl<E: NodeEngine> Node<E> {
             memory: MemoryLevel::Normal,
             disks: Disks::default(),
             clock: Clock::default(),
+            clock_checked: false,
             gate,
             cache,
             disk: DiskReads { index: IndexCache::new(cache_bytes / INDEX_SHARE), ..DiskReads::new() },
@@ -365,6 +377,9 @@ impl<E: NodeEngine> Node<E> {
             list_seq: None,
             leaves: Leaves::default(),
             drops: FastMap::default(),
+            dropping: BTreeMap::new(),
+            set_aside: BTreeSet::new(),
+            takeover: None,
             tick_seq: None,
             sync_wanted: false,
             sync_seq: None,
@@ -542,6 +557,12 @@ impl<E: NodeEngine> Node<E> {
         self.groups.iter().flat_map(|(g, grp)| grp.serving().into_iter().map(move |v| (*g, v))).collect()
     }
 
+    /// For the simulator's movers: whether `group` holds `v` in any status, if
+    /// this node serves it as leader.
+    pub fn debug_holds(&self, group: GroupId, v: VShardId) -> Option<bool> {
+        self.groups.get(&group).and_then(|g| g.holds_vshard(v))
+    }
+
     /// For the simulator's stress knob: every led group drops its clean
     /// units from RAM; the sum of their RAM caches' (loads, evictions,
     /// violations).
@@ -639,6 +660,7 @@ impl<E: NodeEngine> Node<E> {
             sync_wanted: &mut self.sync_wanted,
             syncfs: &mut self.syncfs_marks,
             fenced: self.fenced,
+            clock_checked: self.clock_checked,
             busy: self.busy,
             leaves: &self.leaves,
         };
@@ -714,8 +736,10 @@ impl<E: NodeEngine> Node<E> {
         for (group, past) in names.iter().filter_map(|n| Past::of_name(n)) {
             self.leaves.found(group, past);
         }
+        let alone = marked(ALONE);
+        self.set_aside = names.iter().filter(|n| dropped.contains(n.as_str())).filter_map(|n| n.parse().ok()).map(GroupId).collect();
         for name in &names {
-            if dropped.contains(name.as_str()) || left.contains(name.as_str()) || name.ends_with(DROPPED) || Past::of_name(name).is_some() {
+            if dropped.contains(name.as_str()) || left.contains(name.as_str()) || name.ends_with(DROPPED) || name.ends_with(ALONE) || Past::of_name(name).is_some() {
                 continue;
             }
             if let Some(id) = name.strip_suffix(LEFT).and_then(|n| n.parse().ok()) {
@@ -734,7 +758,7 @@ impl<E: NodeEngine> Node<E> {
             let seed = self.seed;
             let log = self.log.clone();
             let (env, groups) = self.env();
-            groups.insert(id, Group::restart(id, &env, seed, log, sink));
+            groups.insert(id, Group::restart(id, alone.contains(name.as_str()), &env, seed, log, sink));
         }
     }
 
@@ -857,6 +881,11 @@ impl<E: NodeEngine> Node<E> {
             | Input::Done { token, .. } => *token,
             _ => return,
         };
+        if let Some(t) = self.takeover.as_mut().filter(|t| t.owns(&token)) {
+            let taken = t.on_input(input, sink);
+            self.taken(taken, sink);
+            return;
+        }
         let orphan = match &input {
             Input::Opened { result: Ok((file, _)), .. } => Some(*file),
             _ => None,
@@ -926,6 +955,11 @@ impl<E: NodeEngine> Node<E> {
     // ----- timers -------------------------------------------------------
 
     fn timer(&mut self, token: Token, sink: &mut Sink<E>) {
+        if let Some(t) = self.takeover.as_mut().filter(|t| t.owns(&token)) {
+            let taken = t.on_input(Input::Timer { token }, sink);
+            self.taken(taken, sink);
+            return;
+        }
         if token.group != 0 {
             let id = GroupId(token.group);
             // The timer of a batch that already closed (full) is stale: it
@@ -1085,6 +1119,7 @@ impl<E: NodeEngine> Node<E> {
             self.fresh_from_tick = self.ticks + 1;
         }
         self.last_tick = Some(sink.now);
+        self.clock_checked = self.clock.checked(sink.now);
         self.fence_if_silent(sink);
         self.retry_helper_asks(sink);
         if let Some(started) = self.load.as_ref().map(|l| l.started()) {
@@ -1104,6 +1139,7 @@ impl<E: NodeEngine> Node<E> {
             for node in self.peers.up().filter(|n| n.is_in(self.cfg.dc)) {
                 sink.peer.push((node, self.beat()));
             }
+            self.ask_for_clocks(sink);
             self.correct_clock(sink);
             let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
             let budget = usize::try_from(self.cfg.memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
@@ -1162,7 +1198,14 @@ impl<E: NodeEngine> Node<E> {
         for (id, past) in closed {
             self.groups.remove(&id);
             self.uploads.forget(id);
-            self.leaves.add(id, past, sink);
+            if self.dropping.contains_key(&id) {
+                self.mark_dropped(id, sink);
+            } else {
+                self.leaves.add(id, past, sink);
+            }
+        }
+        if let Some(t) = self.takeover.as_mut() {
+            t.tick(sink);
         }
         if second {
             self.leaves.start(sink);
@@ -1476,6 +1519,21 @@ impl<E: NodeEngine> Node<E> {
         PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms() }
     }
 
+    /// A group here waits for another engine's clock (`Group::needs_nobody`),
+    /// and a link opens only if there is something to say: tell some engines
+    /// this one's, each second others.
+    fn ask_for_clocks(&mut self, sink: &mut Sink<E>) {
+        let waits = || self.groups.values().any(|g| g.needs_nobody(self.cfg.voters));
+        if !self.clock.ask(sink.now, waits) {
+            return;
+        }
+        let named = self.peers.named();
+        let turn = (sink.now.0 / 1_000_000_000) as usize * CLOCKS_ASKED;
+        for i in 0..named.len().min(CLOCKS_ASKED) {
+            sink.peer.push((named[(turn + i) % named.len()], self.beat()));
+        }
+    }
+
     /// Set the time again, for the rest of this turn too (`clock`).
     fn correct_clock(&mut self, sink: &mut Sink<E>) {
         match self.clock.correct(sink.now) {
@@ -1514,6 +1572,11 @@ impl<E: NodeEngine> Node<E> {
                     self.disks.set(from, disk);
                     if self.clock.heard(from, clock_ms, sink.now) {
                         self.correct_clock(sink);
+                    }
+                    // It may wait for this one's (`ask_for_clocks`), which
+                    // goes to those a link is up to.
+                    if !self.peers.is_up(from) {
+                        sink.peer.push((from, self.beat()));
                     }
                 }
             }
@@ -1909,8 +1972,8 @@ impl<E: NodeEngine> Node<E> {
             Admin::CreateGroup { group, voters, learners } => {
                 // A learner may start in a running group, which has two or
                 // four voters while one is replaced.
-                let new = voters.contains(&self.cfg.node);
-                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), new) {
+                let had = usize::from(!voters.contains(&self.cfg.node)) * 2;
+                if let Err(why) = group::members_fit(self.cfg.voters, voters.len(), learners.len(), had) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -1939,21 +2002,29 @@ impl<E: NodeEngine> Node<E> {
                 let g = Group::create(id, conf, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
-            Admin::RestoreGroup { group, index, .. } => {
+            Admin::RestoreGroup { group, from, index, term } => {
                 if self.cfg.read_only {
                     sink.admin_done(admin.clone(), Err(READ_ONLY_VOTER.into()));
                     return;
                 }
-                if self.cfg.voters != Voters::ONE {
-                    sink.admin_done(admin.clone(), Err("only a 1-voter group is restored (voters = 1)".into()));
+                let (id, end, conf) = (*group, (*index, *term), conf_state(*group, &[self.cfg.node], &[]));
+                if self.start_again(id, &conf, Some(end), &admin, sink) {
                     return;
                 }
-                let (id, index, conf) = (*group, *index, conf_state(*group, &[self.cfg.node], &[]));
-                if self.start_again(id, &conf, Some(index), &admin, sink) {
+                // On an engine of 3-voter groups the old group's log, if it
+                // is here, is taken over whole: not before its member
+                // stopped and was marked.
+                if self.is_dropping(*from) || self.takeover.is_some() {
+                    sink.admin_done(admin.clone(), Err(format!("group {} still stops here, or another log is taken over", from.0)));
+                    return;
+                }
+                if self.cfg.voters != Voters::ONE {
+                    let log = self.set_aside.contains(from).then(|| group::new_log(*from, &self.cfg));
+                    self.takeover = Some(TakeOver::start(*from, (id, end, raft_id::to_raft(id, self.cfg.node)), admin.clone(), log, sink));
                     return;
                 }
                 let (env, groups) = self.env();
-                let g = Group::restore(id, index, admin, &env, seed, log, sink);
+                let g = Group::restore(id, end, admin, &env, seed, log, sink);
                 groups.insert(id, g);
             }
             Admin::DropGroup { group, to } => {
@@ -2031,13 +2102,13 @@ impl<E: NodeEngine> Node<E> {
     /// (`Group::awaits_start`). Refused while it still starts: until its
     /// first write is there, a crash leaves no trace of it. False if the
     /// group is not here.
-    fn start_again(&mut self, id: GroupId, conf: &ConfState, index: Option<LogIndex>, admin: &Admin, sink: &mut Sink<E>) -> bool {
+    fn start_again(&mut self, id: GroupId, conf: &ConfState, end: Option<SnapEnd>, admin: &Admin, sink: &mut Sink<E>) -> bool {
         let Some(group) = self.groups.get(&id) else { return false };
         if group.awaits_start() {
             self.dirty.insert(id);
             let (mut env, groups) = self.env();
             if let Some(g) = groups.get_mut(&id) {
-                g.start_again(conf.clone(), index, admin.clone(), &mut env, sink);
+                g.start_again(conf.clone(), end, admin.clone(), &mut env, sink);
             }
         } else {
             let running = group.is_running();
@@ -2046,26 +2117,41 @@ impl<E: NodeEngine> Node<E> {
         true
     }
 
-    /// `Admin::DropGroup`: stop the member at once, then create the
-    /// marker `log/<group>.dropped`, which keeps every later start from
-    /// starting the group (its files stay, for an operator), and sync it
-    /// into the directory. Once durable the step is done and the process
-    /// exits, which closes the group's files; its supervisor starts it
-    /// again without the group.
+    /// `Admin::DropGroup`: stop the member at once and close its files; then
+    /// create the marker `log/<group>.dropped`, which keeps every later
+    /// start from starting the group, and sync it into the directory. Then
+    /// the step is done. The files stay: for a group restored on this engine
+    /// (`TakeOver`), or for an operator.
     fn drop_group(&mut self, group: GroupId, admin: Admin, sink: &mut Sink<E>) {
-        if self.groups.remove(&group).is_none() {
+        if self.groups.contains_key(&group) {
+            warn!(self.log, "group restored as another: dropped here"; "group" => group.0);
+            let (mut env, groups) = self.env();
+            if let Some(g) = groups.get_mut(&group) {
+                g.retire(&mut env, sink);
+            }
+        } else if !self.is_dropping(group) {
             sink.admin_done(admin, Ok(()));
             return;
         }
-        warn!(self.log, "group restored on another engine: dropped here"; "group" => group.0);
+        self.dropping.entry(group).or_default().push(admin);
+    }
+
+    /// Whether `group`'s member is here, or was and is not marked as dropped
+    /// yet.
+    fn is_dropping(&self, group: GroupId) -> bool {
+        self.groups.contains_key(&group) || self.dropping.contains_key(&group)
+    }
+
+    /// The member of a dropped group is closed: mark it.
+    fn mark_dropped(&mut self, group: GroupId, sink: &mut Sink<E>) {
         let token = sink.token(tag::META, GroupId(0));
         sink.out.push(Output::Open { token, path: dropped_marker(group), create: true });
-        self.drops.insert(token.seq, (admin, DropStep::Creating));
+        self.drops.insert(token.seq, (group, DropStep::Creating));
     }
 
     /// A step of a dropped group's marker finished.
     fn drop_step_done(&mut self, seq: u64, result: Result<(), IoError>, sink: &mut Sink<E>) {
-        let Some((admin, step)) = self.drops.remove(&seq) else { return };
+        let Some((group, step)) = self.drops.remove(&seq) else { return };
         if let Err(e) = result {
             sink.fail(format!("marking a restored group dropped: {e:?}"));
             return;
@@ -2074,13 +2160,42 @@ impl<E: NodeEngine> Node<E> {
             DropStep::Creating => {
                 let token = sink.token(tag::META, GroupId(0));
                 sink.out.push(Output::SyncDir { token, path: "log".into() });
-                self.drops.insert(token.seq, (admin, DropStep::Syncing));
+                self.drops.insert(token.seq, (group, DropStep::Syncing));
             }
             DropStep::Syncing => {
-                sink.admin_done(admin, Ok(()));
-                sink.fail("a group restored on another engine was dropped: restarting to close its files".into());
+                self.set_aside.insert(group);
+                for admin in self.dropping.remove(&group).unwrap_or_default() {
+                    sink.admin_done(admin, Ok(()));
+                }
             }
         }
+    }
+
+    /// The takeover came to an end, if `taken` is one: start the new group.
+    fn taken(&mut self, taken: Option<Taken>, sink: &mut Sink<E>) {
+        let Some(taken) = taken else { return };
+        let Some(TakeOver { from, to, admin, end, .. }) = self.takeover.take() else { return };
+        let (seed, log) = (self.seed, self.log.clone());
+        match taken {
+            Taken::Failed(why) => {
+                sink.admin_done(admin, Err(format!("taking over the log of group {}: {why}", from.0)));
+                return;
+            }
+            Taken::Upto(last) => {
+                warn!(log, "group goes on from the log of the group it was restored from";
+                    "group" => to.0, "old_group" => from.0, "snapshot" => end.0.0, "last_entry" => last.0);
+                self.set_aside.remove(&from);
+                let (env, groups) = self.env();
+                groups.insert(to, Group::restart(to, true, &env, seed, log, sink));
+                sink.admin_done(admin, Ok(()));
+            }
+            Taken::Nothing => {
+                warn!(log, "group goes on from a snapshot alone: no log of its old group goes on from there here"; "group" => to.0, "old_group" => from.0, "snapshot" => end.0.0);
+                let (env, groups) = self.env();
+                groups.insert(to, Group::restore(to, end, admin, &env, seed, log, sink));
+            }
+        }
+        self.dirty.insert(to);
     }
 
     /// Uploads and fetches the helper has not answered in time, sent

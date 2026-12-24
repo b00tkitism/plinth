@@ -342,13 +342,18 @@ pub enum Admin {
         keys: Vec<KeyMerge>,
     },
     // CONTRACT: added (restore of 1-voter groups; wire tag 14).
-    /// Restore step, on the engine the helper picked (`voters = 1` only):
-    /// start `group`, a new group with this engine as its lone voter, from
-    /// the snapshot at `index` of group `from`, whose voter is gone. The
-    /// helper stored that state in S3 as `group`'s base at `index`
-    /// (`snapfile::regroup`). The engine persists a raft snapshot marker
-    /// at `index` and a commit there; the leader then fetches that base,
-    /// as after any trim. Done at once on an engine that has `group`.
+    /// Restore step, on the engine the helper picked: start `group`, a new
+    /// group with this engine as its lone voter, from the snapshot at
+    /// `index` of group `from`, whose voter is gone (`voters = 1`) or all of
+    /// whose voters but this engine are (`voters = 3`, an operator's
+    /// rescue). The helper stored that state in S3 as `group`'s base at
+    /// `index` (`snapfile::regroup`); the leader fetches it, as after any
+    /// trim. `voters = 1`: the engine persists a raft snapshot marker at
+    /// `index` and a commit there. `voters = 3`: it takes over `from`'s log
+    /// if it has it, dropped (`DropGroup`), and the log goes on from that
+    /// snapshot: every entry in it is `group`'s; else a marker too. Refused
+    /// while `from` is not dropped here yet. Done at once on an engine that
+    /// has `group`.
     RestoreGroup {
         /// The new group.
         group: GroupId,
@@ -356,13 +361,14 @@ pub enum Admin {
         from: GroupId,
         /// The snapshot index restored.
         index: LogIndex,
+        /// The term of the old group's entry at `index`.
+        term: u64,
     },
     // CONTRACT: added (restore of 1-voter groups; wire tag 15).
-    /// Drop this engine's member of `group`, a 1-voter group restored
-    /// elsewhere as group `to`: it stops at once, its log directory is
-    /// renamed `log/<group>.dropped` (never started again, kept for an
-    /// operator) and the engine then exits to close the group's files; its
-    /// supervisor starts it again without the group. Done at once on an
+    /// Drop this engine's member of `group`, which was restored as group
+    /// `to`: it stops at once, the marker `log/<group>.dropped` is written
+    /// (it never starts again; its files stay for an operator, or for `to`
+    /// to take its log over) and its files are closed. Done at once on an
     /// engine without `group`. Every engine gets it, and from then on
     /// hands its streams with `group` to `to` (`StreamEpoch::Retarget`).
     DropGroup {
@@ -418,6 +424,17 @@ impl Admin {
             | Admin::SetFollowers { group, .. }
             | Admin::SetReplicas { group, .. } => *group,
         }
+    }
+
+    /// A step that ends a move, for group `to` in place of the one it names
+    /// (that one was restored as `to`). Other steps stay as they are: a move
+    /// does not go on with a restored group, which may lack the import. An
+    /// `Activate` of a vshard would make a new, empty one there.
+    pub fn for_group(mut self, to: GroupId) -> Self {
+        if let Admin::Release { group, .. } | Admin::Unfreeze { group, .. } | Admin::DropImport { group, .. } = &mut self {
+            *group = to;
+        }
+        self
     }
 }
 
@@ -681,9 +698,13 @@ pub struct GroupStatus {
     /// Leader: read replicas the group wants (`GroupTune::replicas`; 0
     /// elsewhere).
     pub replicas: u8,
-    /// Leader: the group's members; `None` elsewhere, and while they change.
-    /// The group decides who they are, and etcd's record follows.
+    /// Leader: the group's members, `None` while they change. The group
+    /// decides who they are, and etcd's record follows. A copy that hears no
+    /// leader: the members it knows. `None` elsewhere.
     pub members: Option<Members>,
+    /// Leader: the keys frozen for a move to another DC, each with the epoch
+    /// of that move. One whose move is over is served again.
+    pub frozen: Vec<(MoveUnit, u64)>,
 }
 
 /// The members of a group, each list sorted.
@@ -703,8 +724,9 @@ pub enum Role {
     Leader,
     /// Voter, stores the log only.
     Keeper,
-    /// Candidate or pre-candidate.
-    Candidate,
+    /// Hears no leader: a voter that asks for votes, or a copy that may not
+    /// (its log, damaged perhaps, does not make it a voter).
+    NoLeader,
     /// Non-voting standby-DC copy.
     Learner,
 }

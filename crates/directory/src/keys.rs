@@ -44,6 +44,7 @@ pub struct EtcdKeys {
     groups: String,
     moves: String,
     restores: String,
+    rescues: String,
     planner_lock: String,
 }
 
@@ -71,6 +72,7 @@ impl EtcdKeys {
             groups: under("groups/"),
             moves: under("moves/"),
             restores: under("restores/"),
+            rescues: under("rescues/"),
             planner_lock: under("planner"),
         }
     }
@@ -132,12 +134,28 @@ impl EtcdKeys {
         &self.moves
     }
 
-    /// Restores of 1-voter groups, claimed or done (one key per old group).
+    /// Restores of groups that lost their voters, claimed or done (one key
+    /// per old group).
     pub fn restores_prefix(&self) -> &str {
         &self.restores
     }
 
-    /// Key of the restore of `group` (the group whose voter is gone).
+    /// Groups an operator asked to rescue (one key per group).
+    pub fn rescues_prefix(&self) -> &str {
+        &self.rescues
+    }
+
+    /// Key of the rescue an operator asked for `group`.
+    pub fn rescue_key(&self, group: GroupId) -> String {
+        format!("{}{}", self.rescues, group.0)
+    }
+
+    /// The group of a rescue key.
+    pub fn parse_rescue_key(&self, key: &str) -> Option<GroupId> {
+        key.strip_prefix(self.rescues.as_str())?.parse().ok().map(GroupId)
+    }
+
+    /// Key of the restore of `group` (the group whose voters are gone).
     pub fn restore_key(&self, group: GroupId) -> String {
         format!("{}{}", self.restores, group.0)
     }
@@ -241,7 +259,8 @@ pub fn group_value(m: &GroupMembers) -> String {
     s
 }
 
-fn join_nodes(nodes: &[NodeId]) -> String {
+/// `1,2,3`.
+pub fn join_nodes(nodes: &[NodeId]) -> String {
     nodes.iter().map(|n| n.0.to_string()).collect::<Vec<_>>().join(",")
 }
 
@@ -301,21 +320,22 @@ pub fn parse_unit_name(s: &str) -> Option<MoveUnit> {
     }
 }
 
-/// The restore of a 1-voter group whose voter is gone, under
+/// The restore of a group whose voters are gone, under
 /// [`EtcdKeys::restore_key`]: created by the planner that claims it, kept
 /// once done (the alarm record).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreRecord {
     /// The new group.
     pub to: GroupId,
-    /// Its engine.
+    /// Its engine: in a rescue the one with the old group's last copy.
     pub node: NodeId,
-    /// The old group's voter, gone.
-    pub voter: NodeId,
+    /// The old group's voters that are gone.
+    pub gone: Vec<NodeId>,
     /// Unix ms of the claim.
     pub at_ms: u64,
-    /// The snapshot index restored, once its base is stored.
-    pub index: Option<LogIndex>,
+    /// Where the snapshot restored ends (its index and the term there),
+    /// once its base is stored.
+    pub end: Option<(LogIndex, u64)>,
     /// Every vshard is served by the new group.
     pub done: bool,
     /// The new group of a claim this one replaced (it stored a base, then
@@ -324,11 +344,11 @@ pub struct RestoreRecord {
     pub replaces: Option<GroupId>,
 }
 
-/// Value of a restore record: `to=5;node=4;voter=1;at=1700000000000[;index=42][;done=1]`.
+/// Value of a restore record: `to=5;node=4;gone=1,2;at=1700000000000[;end=42,7][;done=1]`.
 pub fn restore_value(r: &RestoreRecord) -> String {
-    let mut s = format!("to={};node={};voter={};at={}", r.to.0, r.node.0, r.voter.0, r.at_ms);
-    if let Some(i) = r.index {
-        s.push_str(&format!(";index={}", i.0));
+    let mut s = format!("to={};node={};gone={};at={}", r.to.0, r.node.0, join_nodes(&r.gone), r.at_ms);
+    if let Some((index, term)) = r.end {
+        s.push_str(&format!(";end={},{term}", index.0));
     }
     if r.done {
         s.push_str(";done=1");
@@ -341,22 +361,54 @@ pub fn restore_value(r: &RestoreRecord) -> String {
 
 /// Parse a restore record; unknown or missing fields refuse it.
 pub fn parse_restore_value(value: &str) -> Option<RestoreRecord> {
-    let (mut to, mut node, mut voter, mut at_ms) = (None, None, None, None);
-    let (mut index, mut done, mut replaces) = (None, false, None);
+    let (mut to, mut node, mut gone, mut at_ms) = (None, None, None, None);
+    let (mut end, mut done, mut replaces) = (None, false, None);
     for part in value.split(';') {
         let (name, v) = part.split_once('=')?;
         match name {
             "to" => to = Some(GroupId(v.parse().ok()?)),
             "node" => node = Some(NodeId(v.parse().ok()?)),
-            "voter" => voter = Some(NodeId(v.parse().ok()?)),
+            "gone" => gone = Some(parse_nodes(v)?),
             "at" => at_ms = Some(v.parse().ok()?),
-            "index" => index = Some(LogIndex(v.parse().ok()?)),
+            "end" => {
+                let (index, term) = v.split_once(',')?;
+                end = Some((LogIndex(index.parse().ok()?), term.parse().ok()?));
+            }
             "done" if v == "1" => done = true,
             "replaces" => replaces = Some(GroupId(v.parse().ok()?)),
             _ => return None,
         }
     }
-    Some(RestoreRecord { to: to?, node: node?, voter: voter?, at_ms: at_ms?, index, done, replaces })
+    Some(RestoreRecord { to: to?, node: node?, gone: gone?, at_ms: at_ms?, end, done, replaces })
+}
+
+/// A rescue an operator asked for, under [`EtcdKeys::rescue_key`]: start the
+/// group again from the copy on one engine, its other voters being gone for
+/// good. The planner deletes it once that is done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rescue {
+    /// The engine with the last copy. One that is no voter of the group: all
+    /// its voters are gone, and it starts from its newest snapshot.
+    pub node: NodeId,
+    /// Why the planner did not do it yet (it goes on trying).
+    pub waits: Option<String>,
+}
+
+/// Value of a rescue: `node=3[;waits=why]`.
+pub fn rescue_value(r: &Rescue) -> String {
+    match &r.waits {
+        None => format!("node={}", r.node.0),
+        Some(why) => format!("node={};waits={why}", r.node.0),
+    }
+}
+
+/// Parse a rescue.
+pub fn parse_rescue_value(value: &str) -> Option<Rescue> {
+    let (node, waits) = match value.split_once(";waits=") {
+        Some((node, why)) => (node, Some(why.to_string())),
+        None => (value, None),
+    };
+    Some(Rescue { node: NodeId(node.strip_prefix("node=")?.parse().ok()?), waits })
 }
 
 /// A move in progress, written before the first step so a new mover can
@@ -475,18 +527,34 @@ mod tests {
         assert_eq!(group_value(&gone), "voters=;learners=;restored=5");
         assert_eq!(parse_group_value(&group_value(&gone)), Some(gone));
         assert_eq!(parse_group_value("voters=;restored=x"), None);
-        let mut r = RestoreRecord { to: GroupId(5), node: NodeId(4), voter: NodeId(1), at_ms: 9, index: None, done: false, replaces: None };
-        assert_eq!(restore_value(&r), "to=5;node=4;voter=1;at=9");
+        let mut r = RestoreRecord { to: GroupId(5), node: NodeId(4), gone: vec![NodeId(1), NodeId(2)], at_ms: 9, end: None, done: false, replaces: None };
+        assert_eq!(restore_value(&r), "to=5;node=4;gone=1,2;at=9");
         assert_eq!(parse_restore_value(&restore_value(&r)), Some(r.clone()));
-        r.index = Some(LogIndex(42));
+        r.end = Some((LogIndex(42), 7));
         r.done = true;
-        assert_eq!(restore_value(&r), "to=5;node=4;voter=1;at=9;index=42;done=1");
+        assert_eq!(restore_value(&r), "to=5;node=4;gone=1,2;at=9;end=42,7;done=1");
         assert_eq!(parse_restore_value(&restore_value(&r)), Some(r));
-        assert_eq!(parse_restore_value("to=5;node=4;voter=1"), None, "no claim time");
-        assert_eq!(parse_restore_value("to=5;node=4;voter=1;at=9;done=2"), None);
-        assert_eq!(parse_restore_value("to=5;node=4;voter=1;at=9;bogus=1"), None);
+        assert_eq!(parse_restore_value("to=5;node=4;gone=1"), None, "no claim time");
+        assert_eq!(parse_restore_value("to=5;node=4;gone=1;at=9;done=2"), None);
+        assert_eq!(parse_restore_value("to=5;node=4;gone=1;at=9;bogus=1"), None);
         assert_eq!(keys().parse_restore_key(&keys().restore_key(GroupId(3))), Some(GroupId(3)));
         assert_eq!(keys().parse_restore_key(&keys().group_key(GroupId(3))), None);
+    }
+
+    #[test]
+    fn a_rescue_round_trips() {
+        for (r, text) in [
+            (Rescue { node: NodeId(3), waits: None }, "node=3"),
+            (Rescue { node: NodeId(3), waits: Some("engine 1 is back; x=1".into()) }, "node=3;waits=engine 1 is back; x=1"),
+        ] {
+            assert_eq!(rescue_value(&r), text);
+            assert_eq!(parse_rescue_value(text), Some(r));
+        }
+        for bad in ["", "3", "node=", "node=x", "waits=1"] {
+            assert_eq!(parse_rescue_value(bad), None, "{bad}");
+        }
+        assert_eq!(keys().parse_rescue_key(&keys().rescue_key(GroupId(3))), Some(GroupId(3)));
+        assert_eq!(keys().parse_rescue_key(&keys().restore_key(GroupId(3))), None);
     }
 
     #[test]

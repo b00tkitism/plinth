@@ -253,8 +253,8 @@ pub enum StreamEpoch {
     /// with `from` becomes the same stream with `to`, its sequences, marks
     /// and entries kept, and so do held entries, pending positions and
     /// marks naming `from`. An inbound stream from `from` restarts at
-    /// epoch 0, as `to` numbers its epochs anew. A stream whose new name
-    /// is taken already is left as it is.
+    /// epoch 0, as `to` numbers its epochs anew. The state remembers it: what
+    /// is still made for `from` goes to `to`, and nothing comes from `from`.
     Retarget {
         /// The restored group.
         from: GroupId,
@@ -278,6 +278,16 @@ pub enum StreamEpoch {
         last: StreamSeq,
         /// The source's recorded mark when the frame came.
         acked: StreamSeq,
+    },
+    /// This group, restored from another (`Admin::RestoreGroup`), takes the
+    /// old group's streams as its own: until then they keep the old name at
+    /// this end, as the old group's log, which it may replay past the
+    /// snapshot, names them. Its outbox streams start the restore epoch,
+    /// each with its last sequence as the base. In a group whose streams
+    /// are `to`'s already it changes nothing. (Wire sub-tag 5.)
+    Adopt {
+        /// The restored group.
+        to: GroupId,
     },
 }
 

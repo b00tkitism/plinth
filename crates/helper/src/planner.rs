@@ -26,8 +26,8 @@ use crate::cluster::{self, each_within, Cluster, STATUS_WAIT};
 use crate::config::PlannerConfig;
 use crate::coord::Coord;
 use crate::mover::{Mover, Outcome};
-use crate::restore::{self, Detector};
-use plinth_directory::keys::{group_value, node_key, parse_group_value, parse_restore_value, EtcdKeys, GroupMembers, MoveIntent};
+use crate::restore::{self, Detector, Lost};
+use plinth_directory::keys::{group_value, node_key, parse_group_value, parse_rescue_value, parse_restore_value, rescue_value, EtcdKeys, GroupMembers, MoveIntent, Rescue};
 use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Members, Role};
@@ -200,7 +200,7 @@ pub fn placement<'a>(view: &ClusterView, servers: &'a BTreeMap<NodeId, String>) 
 }
 
 /// What [`copies::plan`] decides from: the engines for voters and this DC's
-/// groups of more than one voter, per etcd (`view`), the statuses of the
+/// groups of three voters, per etcd (`view`), the statuses of the
 /// engines that answered, the groups in recorded moves, and which engines
 /// have not answered for long (`gone`).
 pub fn copies_of(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], moving: &BTreeSet<GroupId>, gone: impl Fn(NodeId) -> bool, lag_max: u64) -> Copies {
@@ -227,18 +227,30 @@ pub fn copies_of(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mo
     Copies { engines: engines.collect(), groups: groups.collect() }
 }
 
-/// This DC's groups of more than one voter.
+/// This DC's groups that are to have three voters: those with more than one,
+/// and those rescued from their last copy.
 fn shared_groups(view: &ClusterView) -> impl Iterator<Item = (&GroupId, &GroupMembers)> {
-    view.groups.iter().filter(|(_, m)| m.voters.len() > 1 && m.restored.is_none())
+    view.groups.iter().filter(|(g, m)| (m.voters.len() > 1 || (!m.voters.is_empty() && view.was_restored(**g))) && m.restored.is_none())
 }
 
 /// The groups whose members are not those etcd records, with those they
-/// have: a planner or an operator's tool ended between the two.
+/// have: a planner or an operator's tool ended between the two. The leader
+/// says so, or the last copy of a group that is to be rescued, if another
+/// recorded voter has a helper (`restore::restore` refuses then) and every
+/// such one answered.
 fn unrecorded(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)]) -> BTreeMap<GroupId, GroupMembers> {
     let told = copies::told(statuses);
     let same = |a: &[NodeId], b: &[NodeId]| a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>();
+    let last_known = |id: &GroupId, m: &GroupMembers| {
+        let (node, told) = (view.rescues.get(id)?.node, told.get(id)?);
+        let mut others = m.voters.iter().filter(|n| **n != node && view.helpers.contains_key(n)).peekable();
+        others.peek()?;
+        others.all(|n| statuses.iter().any(|(a, _)| a == n)).then(|| {
+            copies::last_known(told, node, &Members { voters: m.voters.clone(), learners: m.learners.clone() })
+        })?
+    };
     shared_groups(view)
-        .filter_map(|(id, m)| Some((*id, m, copies::leader(told.get(id)?)?.2)))
+        .filter_map(|(id, m)| Some((*id, m, copies::leader(told.get(id)?).map(|l| l.2).or_else(|| last_known(id, m))?)))
         .filter(|(_, m, has)| !same(&m.voters, &has.voters) || !same(&m.learners, &has.learners))
         .map(|(id, _, has)| (id, GroupMembers { voters: has.voters.clone(), learners: has.learners.clone(), restored: None }))
         .collect()
@@ -715,7 +727,7 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     voters: Voters,
     deadline: Instant,
 ) -> Result<Vec<GroupId>, String> {
-    if let Some((g, m)) = view.groups.iter().find(|(_, m)| !fits_voters(m, voters)) {
+    if let Some((g, m)) = view.groups.iter().find(|(g, m)| !fits_voters(m, voters) && !(voters == Voters::THREE && view.was_restored(**g))) {
         return Err(format!("group {} has {} voters but [planner] voters = {}: one value per cluster", g.0, m.voters.len(), voters.get()));
     }
     let mut live = live_engines(view).0;
@@ -1039,7 +1051,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
             CopyStep::Swap { out, node, .. } => {
                 m.learners.retain(|n| *n != node);
-                m.voters.retain(|n| *n != out && *n != node);
+                m.voters.retain(|n| Some(*n) != out && *n != node);
                 m.voters.push(node);
             }
             CopyStep::Cancel { node, .. } => m.learners.retain(|n| *n != node),
@@ -1075,21 +1087,33 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         Ok(())
     }
 
-    /// Restore the 1-voter groups whose voter is gone (`restore`): those
-    /// the detector finds due and those a restore record claims but does
-    /// not mark done (a planner stopped in the middle). True if any
-    /// finished.
+    /// Start the groups again whose voters are gone (`restore`): 1-voter
+    /// groups the detector finds due, those an operator asked to rescue, and
+    /// those a restore record claims but does not mark done (a planner
+    /// stopped in the middle). True if any finished.
     async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
-        if self.cfg.voters != Voters::ONE || self.cfg.restore_after_ms == 0 {
+        let one = self.cfg.voters == Voters::ONE;
+        if (one && self.cfg.restore_after_ms == 0) || (!one && view.rescues.is_empty() && view.restores.is_empty()) {
             return Ok(false);
         }
-        let mut due: BTreeMap<GroupId, NodeId> = self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().collect();
-        for (key, value) in self.mover.map.get_prefix(self.mover.keys.restores_prefix()).await.map_err(|e| e.to_string())? {
+        let mut due: BTreeMap<GroupId, Lost> = BTreeMap::new();
+        if one {
+            due.extend(self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().map(|(g, v)| (g, Lost { gone: vec![v], on: None })));
+        }
+        let (map, keys) = (&self.mover.map, &self.mover.keys);
+        let mut asked: BTreeMap<GroupId, String> = BTreeMap::new();
+        for (key, value) in map.get_prefix(keys.rescues_prefix()).await.map_err(|e| e.to_string())? {
+            if let (Some(g), Some(r)) = (keys.parse_rescue_key(&key), parse_rescue_value(&value)) {
+                asked.insert(g, value);
+                due.entry(g).or_insert_with(|| Lost::asked(view, g, r.node));
+            }
+        }
+        for (key, value) in map.get_prefix(keys.restores_prefix()).await.map_err(|e| e.to_string())? {
             // A stopped restore past its fence is finished; one before it
             // waits until its group is due again.
-            if let (Some(g), Some(rec)) = (self.mover.keys.parse_restore_key(&key), parse_restore_value(&value)) {
+            if let (Some(g), Some(rec)) = (keys.parse_restore_key(&key), parse_restore_value(&value)) {
                 if !rec.done && restore::fenced(view, g, &rec) {
-                    due.insert(g, rec.voter);
+                    due.insert(g, Lost { on: (!one).then_some(rec.node), gone: rec.gone });
                 }
             }
         }
@@ -1097,11 +1121,18 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         // so the restores of one round spread over the engines.
         let mut placing = view.clone();
         let mut any = false;
-        for (&g, &voter) in &due {
+        for (&g, lost) in &due {
             if !self.renewed(log).await {
                 break;
             }
-            match restore::restore(&self.mover, &placing, g, voter, wall_ms()).await {
+            let done = match one && lost.on.is_some() {
+                true => Err("groups of one voter are restored by themselves".into()),
+                false => restore::restore(&self.mover, &placing, g, lost, wall_ms()).await,
+            };
+            if let Some(text) = asked.get(&g) {
+                self.answer_rescue(g, text, done.as_ref().err()).await?;
+            }
+            match done {
                 Ok(line) => {
                     self.restored += 1;
                     any = true;
@@ -1117,6 +1148,18 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         // A restore that fails (no snapshot yet, say) does not hold up the
         // rest of the round; one that succeeded made the view stale.
         Ok(any)
+    }
+
+    /// Tell the operator who asked for the rescue of `group` (`text`, as
+    /// read) why it waits; done, the request goes.
+    async fn answer_rescue(&self, group: GroupId, text: &str, waits: Option<&String>) -> Result<(), String> {
+        let (map, key) = (&self.mover.map, self.mover.keys.rescue_key(group));
+        let told = match (parse_rescue_value(text), waits) {
+            (Some(r), Some(why)) if r.waits.as_ref() != Some(why) => map.cas(&key, Some(text), &rescue_value(&Rescue { waits: Some(why.clone()), ..r })).await,
+            (_, Some(_)) => return Ok(()),
+            (_, None) => map.delete_if(&key, text).await,
+        };
+        told.map(|_| ()).map_err(|e| e.to_string())
     }
 
     async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
@@ -1171,6 +1214,18 @@ pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drain
     .map_err(|e| e.to_string())
 }
 
+/// Ask for the rescue of `group` on engine `node`, which has its last copy,
+/// or take the request back. The planner says in it why it waits, and deletes
+/// it once the restore record is done.
+pub async fn set_rescue<K: Coord>(map: &K, keys: &EtcdKeys, group: GroupId, node: Option<NodeId>) -> Result<(), String> {
+    let key = keys.rescue_key(group);
+    match node {
+        Some(node) => map.put(&key, &rescue_value(&Rescue { node, waits: None })).await,
+        None => map.delete(&key).await,
+    }
+    .map_err(|e| e.to_string())
+}
+
 /// Unix time in ms, for people to read.
 fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -1200,7 +1255,7 @@ pub async fn run<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// [`Placement::place_group`] from counts.
     fn place_voters(servers: &BTreeMap<NodeId, String>, slots: &BTreeMap<NodeId, usize>, pairs: &BTreeMap<(NodeId, NodeId), usize>, n: usize) -> Option<Vec<NodeId>> {
         Placement::new(servers.iter().map(|(n, s)| (*n, s.as_str())).collect(), slots.clone(), pairs.clone()).place_group(n)
@@ -1233,7 +1288,7 @@ mod tests {
         servers_of(&peers)
     }
 
-    fn status(g: u64, role: Role, term: u64, commit: u64) -> GroupStatus {
+    pub(crate) fn status(g: u64, role: Role, term: u64, commit: u64) -> GroupStatus {
         GroupStatus {
             group: dc1(g),
             role,
@@ -1255,6 +1310,7 @@ mod tests {
             applies: false,
             replicas: 0,
             members: None,
+            frozen: vec![],
             state_bytes: 0,
         }
     }

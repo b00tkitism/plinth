@@ -4,7 +4,7 @@
 //! operations and final reads in the same [`History`] (its `O` and `F`)
 //! and judges them with its own checkers (`SimEngine::check`).
 
-use plinth_core::{Key, DcId, GroupId, NodeId, VShardId};
+use plinth_core::{Key, DcId, GroupId, MoveUnit, NodeId, VShardId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Which (node, DC, group, vshard) entries reported `Active` at one
@@ -39,6 +39,14 @@ pub struct History<O, F> {
     /// Committed entries lost the way periodic-sync mode allows: two
     /// members lost power within one sync window.
     pub allowed_losses: Vec<AllowedLoss>,
+    /// A rescue on a last copy lost committed entries that copy never had:
+    /// outbox entries and acknowledgements too, unlike the others in
+    /// `allowed_losses`.
+    pub lossy_rescue: bool,
+    /// Vshards a restored group's state lacks: they came to the lost group
+    /// after what is left of it. And keys that no group has any more, as one
+    /// of their move's two was restored from an older copy.
+    pub unserved: BTreeSet<MoveUnit>,
     /// What a healthy cluster never finished: operations
     /// (`SimConfig::probe_ops`), and a move or member change the final reads
     /// waited for.
@@ -52,6 +60,14 @@ pub struct History<O, F> {
     pub wrong_times: Vec<Violation>,
 }
 
+impl<O, F> History<O, F> {
+    /// Whether no group has `key` any more, which only a lossy rescue may do.
+    pub fn lost(&self, key: Key) -> bool {
+        let units = [MoveUnit::VShard(key.vshard()), MoveUnit::Key(key)];
+        self.lossy_rescue && units.iter().any(|u| self.unserved.contains(u))
+    }
+}
+
 impl<O, F> Default for History<O, F> {
     fn default() -> Self {
         History {
@@ -63,6 +79,8 @@ impl<O, F> Default for History<O, F> {
             notes: Vec::new(),
             lost_commits: Vec::new(),
             allowed_losses: Vec::new(),
+            lossy_rescue: false,
+            unserved: BTreeSet::new(),
             stuck: Vec::new(),
             unstored: Vec::new(),
             wrong_times: Vec::new(),

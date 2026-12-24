@@ -79,6 +79,8 @@ pub struct RunResult<O, F> {
     pub replica_reads: u64,
     /// Spare follower copies given up and built again.
     pub copy_give_ups: (u64, u64),
+    /// Groups restored as others.
+    pub rescues: usize,
 }
 
 /// What a run's feed reader did (`SimConfig::feed`).
@@ -106,12 +108,13 @@ pub fn run<M: SimMachine, E: SimEngine>(cfg: SimConfig, factory: impl Fn(EngineC
     let learned = world.learned_counts();
     let (follower_reads, replica_reads) = (world.follower_reads, world.replica_reads);
     let copy_give_ups = world.copy_give_ups();
+    let rescues = world.restored.len();
     let (feed, feed_violations) = world.feed_result();
     let history = world.into_history();
     let (mut violations, allowed) = judge::<E>(&history);
     // The feed's checkers allow for a lost window themselves: never excused.
     violations.extend(feed_violations);
-    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned, follower_reads, replica_reads, copy_give_ups }
+    RunResult { seed, history, violations, allowed, events, blocks, points, files, cache, feed, learned, follower_reads, replica_reads, copy_give_ups, rescues }
 }
 
 /// What the checkers find in `h`: the failures, and the findings an allowed
@@ -142,6 +145,9 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     }
     fn debug_raft(&self) -> Vec<(plinth_core::GroupId, plinth_node::RaftView)> {
         plinth_node::Node::<E>::debug_raft(self)
+    }
+    fn debug_holds(&self, group: plinth_core::GroupId, v: plinth_core::VShardId) -> Option<bool> {
+        plinth_node::Node::<E>::debug_holds(self, group, v)
     }
     fn debug_term(&self, group: plinth_core::GroupId, index: u64) -> Option<u64> {
         plinth_node::Node::<E>::debug_term(self, group, index)

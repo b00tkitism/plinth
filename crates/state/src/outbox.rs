@@ -66,7 +66,10 @@ impl<I: Item> Outbox<I> {
     /// While an older entry for the key is on its way to another DC, or held
     /// for it (the key moved home since, or the writer has an old home), `e`
     /// follows it there: that stream bounces both back in order.
+    /// One for a restored group goes to the group that replaced it: the
+    /// leader that named it may not know of the restore.
     fn place(&mut self, mut e: HeldEntry<I>, unblocks: bool, new: &mut Vec<(StreamKey, StreamSeq)>) {
+        e.group = e.group.map(|g| self.streams.replaced.get(&g).copied().unwrap_or(g));
         if let Some((dc, group)) = self.streams.unfinished_elsewhere(self.me, e.to) {
             e.to.dc = dc;
             e.group = group;
@@ -381,6 +384,19 @@ impl<I: Item> Outbox<I> {
         self.streams.recount_blocked();
     }
 
+    /// Whether this group takes something on inbound `stream` (`Err`: why
+    /// not). A restored group sends nothing any more; a late frame of it
+    /// would open its stream again, from 0.
+    pub(crate) fn takes(&self, stream: &StreamKey) -> Result<(), &'static str> {
+        if (stream.dst_dc, stream.dst_group) != self.me {
+            return Err("stream into another group");
+        }
+        if self.streams.replaced.contains_key(&stream.src_group) {
+            return Err("stream from a restored group");
+        }
+        Ok(())
+    }
+
     /// `StreamEpoch::Retarget`: group `from` was restored as `to`; every
     /// stream, held entry and position naming `from` names `to` (see
     /// `Streams::rename`). Renamed outbox streams with entries go into
@@ -395,27 +411,20 @@ impl<I: Item> Outbox<I> {
         Ok(())
     }
 
-    /// A restored state (`Admin::RestoreGroup`) names the group it was
-    /// made from where it names itself: its outbox streams come from that
-    /// group and its inbound streams go to it. Once loaded, those streams
-    /// become this group's, at both ends (`Streams::rename`), and its
-    /// outbox streams start the restore epoch `RESTORE_EPOCH`, each with
-    /// its last sequence as the base: entries the old group sent after the
-    /// snapshot and destinations applied stay applied, the kept ones apply
-    /// once (`docs/DESIGN.md`, "Stream handover"). A state of this group's
-    /// own changes nothing. O(streams); the caller recounts the totals.
-    pub(crate) fn adopt(&mut self) {
-        let me = self.me.1;
-        let mut old: Vec<GroupId> = self.streams.out.keys().map(|k| k.src_group).chain(self.streams.inbound.keys().map(|k| k.dst_group)).filter(|g| *g != me).collect();
-        if old.is_empty() {
+    /// `StreamEpoch::Adopt`: this end is group `to` from now on. Its
+    /// streams become `to`'s at both ends (`Streams::rename`), and its
+    /// outbox streams start the restore epoch `RESTORE_EPOCH`, each with its
+    /// last sequence as the base: entries the old group sent after what is
+    /// held here and destinations applied stay applied, the kept ones apply
+    /// once (`docs/DESIGN.md`, "Stream handover"). One that is `to` already
+    /// changes nothing. O(streams); the caller recounts the totals.
+    pub(crate) fn adopt(&mut self, to: GroupId) {
+        let from = std::mem::replace(&mut self.me.1, to);
+        if from == to {
             return;
         }
-        old.sort_unstable();
-        old.dedup();
-        for g in old {
-            // A new group has no stream of its own yet: nothing is taken.
-            let _ = self.streams.rename(g, me, &mut Vec::new());
-        }
+        // A new group has no stream of its own yet: nothing is taken.
+        let _ = self.streams.rename(from, to, &mut Vec::new());
         self.streams.epoch = RESTORE_EPOCH;
         for s in self.streams.out.values_mut() {
             s.epochs = vec![(RESTORE_EPOCH, s.last)];
@@ -463,6 +472,30 @@ mod tests {
         assert_eq!(o.streams.out[&key].entries.iter().map(|e| e.entry.item.clone()).collect::<Vec<_>>(), vec![Note(2)]);
         let other = StreamKey { src_group: GroupId(9), ..key };
         assert_eq!(o.ack(other, 0, StreamSeq(1), &[], |_| None), Err("unknown stream"));
+    }
+
+    /// Group 2 was restored as 3, and that as 4. A leader that does not know
+    /// it still names 2: the entry goes behind the others for 4. Nothing
+    /// comes from 2 or 3 any more. All of it after a snapshot too.
+    #[test]
+    fn a_restored_group_keeps_its_successors_name() {
+        let me = (DcId(1), GroupId(1));
+        let mut o = Outbox::<Note>::new(me);
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let mut new = Vec::new();
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(1), &mut new);
+        o.retarget(GroupId(2), GroupId(3), 0, &mut Vec::new()).unwrap();
+        o.retarget(GroupId(3), GroupId(4), 0, &mut Vec::new()).unwrap();
+        let mut out = Vec::new();
+        o.streams.encode::<Notes>(me, &mut out);
+        o.streams = Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap();
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(2), &mut new);
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(3)), Note(3), &mut new);
+        let stream = |g| stream_key(me, DcId(1), GroupId(g));
+        assert_eq!(new[1..], [(stream(4), StreamSeq(2)), (stream(4), StreamSeq(3))]);
+        assert_eq!(o.streams.out.len(), 1);
+        let from = |g| StreamKey { src_dc: DcId(1), src_group: GroupId(g), dst_dc: DcId(1), dst_group: GroupId(1) };
+        assert_eq!([2, 3, 4].map(|g| o.takes(&from(g)).is_ok()), [false, false, true]);
     }
 
     /// `(stream's DC, note)` of every entry on a stream, by DC.

@@ -1730,6 +1730,8 @@ impl<M: Machine + StatsSource> Executor<M> {
                         self.inputs.push_back(Input::Done { token, result: Err(err) });
                         return Ok(());
                     }
+                    // A directory: made again for the next file in it.
+                    self.made_dirs.remove(Path::new(&from));
                     let d = types::Fd(self.dir.as_raw_fd());
                     let e = opcode::RenameAt::new(d, f.as_ptr(), d, t.as_ptr()).build();
                     // SAFETY: both paths are owned by the op; dir fd as above.

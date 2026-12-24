@@ -183,6 +183,26 @@ pub struct Disk {
 }
 
 impl Disk {
+    /// Rename a directory with everything in it; one with files at `to` is
+    /// not replaced.
+    fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), IoError> {
+        let below = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+        if !self.dirs.contains(from) {
+            return Err(IoError::NotFound);
+        }
+        if self.files.keys().chain(&self.dirs).any(|p| below(p, to)) {
+            return Err(IoError::Os(39));
+        }
+        let moved = |path: &str| match path.strip_prefix(from) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{to}{rest}"),
+            _ => path.to_string(),
+        };
+        self.files = std::mem::take(&mut self.files).into_iter().map(|(p, f)| (moved(&p), f)).collect();
+        self.dirs = std::mem::take(&mut self.dirs).iter().map(|p| moved(p)).collect();
+        self.open.values_mut().for_each(|p| *p = moved(p));
+        Ok(())
+    }
+
     pub fn make_parents(&mut self, path: &str) {
         let mut at = 0;
         while let Some(i) = path[at..].find('/') {
@@ -251,6 +271,8 @@ pub struct World<E: NodeEngine> {
     pub cut: Option<usize>,
     /// Node paused: its inputs and timers wait in `held` (the clock goes on).
     pub frozen: Option<usize>,
+    /// Nodes gone for good: what is for them is lost.
+    pub dead: BTreeSet<usize>,
     pub held: Vec<(usize, Input)>,
     /// Log syncs issued, as (node, step, group, the step was a node-wide
     /// timer); a syncfs is group 0. A step is one `handle` call.
@@ -299,6 +321,7 @@ impl<E: NodeEngine> World<E> {
             inbox: BTreeMap::new(),
             cut: None,
             frozen: None,
+            dead: BTreeSet::new(),
             held: Vec::new(),
             log_syncs: Vec::new(),
             steps: 0,
@@ -375,6 +398,9 @@ impl<E: NodeEngine> World<E> {
                 (i, Input::Timer { token })
             }
         };
+        if self.dead.contains(&i) {
+            return true;
+        }
         if self.frozen == Some(i) {
             self.held.push((i, input));
             return true;
@@ -404,7 +430,7 @@ impl<E: NodeEngine> World<E> {
         if self.no_spare_time {
             return false;
         }
-        let Some(i) = (0..self.nodes.len()).find(|i| self.frozen != Some(*i) && self.nodes[*i].wants_idle()) else { return false };
+        let Some(i) = (0..self.nodes.len()).find(|i| self.frozen != Some(*i) && !self.dead.contains(i) && self.nodes[*i].wants_idle()) else { return false };
         let mut out = Vec::new();
         let wall = self.now.0 / 1_000_000 + self.wall_ahead_ms[i];
         self.nodes[i].idle(self.now, wall, &mut out);
@@ -532,7 +558,7 @@ impl<E: NodeEngine> World<E> {
                         }
                         Ok(())
                     }
-                    None => Err(IoError::NotFound),
+                    None => disk.rename_dir(&from, &to),
                 };
                 Input::Done { token, result }
             }

@@ -435,6 +435,39 @@ impl<E: ShellEngine> State<E> {
         out
     }
 
+    /// Every vshard here with its status and epoch.
+    pub fn vshards(&self) -> impl Iterator<Item = (VShardId, UnitStatus, u64)> + '_ {
+        self.sh.vshards.iter().map(|(v, vs)| (*v, vs.status, vs.epoch))
+    }
+
+    /// The keys frozen here for a move to another DC, each with the epoch of
+    /// that move.
+    pub fn frozen_keys(&self) -> Vec<(MoveUnit, u64)> {
+        let frozen = |unit: &MoveUnit| matches!(unit, MoveUnit::Key(k) if self.sh.units.status_of(store::bkey(*k)) == Some(UnitStatus::Frozen));
+        self.sh.outbox.streams.marks.iter().filter(|(unit, _)| frozen(unit)).map(|(unit, m)| (*unit, m.epoch)).collect()
+    }
+
+    /// The step that serves `unit`, a key imported here whose old home let it
+    /// go (`PeerMsg::Drained`). `None` if it is no import (any more). An import
+    /// has the epoch its move started from.
+    pub fn end_import(&self, unit: MoveUnit) -> Option<plinth_core::cmd::MoveCmd> {
+        use crate::store::Unit as _;
+        let MoveUnit::Key(k) = unit else { return None };
+        let k = store::bkey(k);
+        // First, as an import is always in RAM (`status_of`).
+        if self.sh.units.status_of(k) != Some(UnitStatus::Inactive) {
+            return None;
+        }
+        let epoch = self.sh.units.get(&k)?.epoch().saturating_add(1);
+        Some(plinth_core::cmd::MoveCmd::Activate { unit, epoch })
+    }
+
+    /// Whether `unit` is a key that moved home from here to DC `home`, as far
+    /// as is known here (`VShard::away`).
+    pub fn let_go(&self, unit: MoveUnit, home: Option<DcId>) -> bool {
+        matches!(unit, MoveUnit::Key(k) if home.is_some() && self.sh.moved_to(k) == home)
+    }
+
     /// Imports a batch needs before it can be applied.
     pub fn import_needs(&self, cmds: &[E::Cmd]) -> Vec<(MoveUnit, ImportNeed)> {
         self.import_needs_impl(cmds)
@@ -523,6 +556,12 @@ impl<E: ShellEngine> State<E> {
     /// that index under an older term no longer holds (`FeedHistory::check`).
     pub fn note_entry(&mut self, index: LogIndex, term: u64) {
         self.sh.feed_history.note(index, term);
+    }
+
+    /// The group this end of its streams is: in a restored group the old
+    /// one until it took them over (`StreamEpoch::Adopt`).
+    pub fn stream_group(&self) -> GroupId {
+        self.sh.outbox.me.1
     }
 
     /// Last applied index.
@@ -728,9 +767,14 @@ impl<E: ShellEngine> State<E> {
         self.out_stream(stream).map_or_else(Vec::new, |s| s.epochs.clone())
     }
 
-    /// True if a stream, held entry or position of this group names group
-    /// `g`: a `StreamEpoch::Retarget` from it would change something.
-    /// O(the group's streams and held keys).
+    /// Whether a `StreamEpoch::Retarget` from group `g` applied here: it was
+    /// restored, and nothing here names it any more.
+    pub fn has_replaced(&self, g: GroupId) -> bool {
+        self.sh.outbox.streams.replaced.contains_key(&g)
+    }
+
+    /// For checkers: whether a stream, held entry or position of this group
+    /// names group `g`. O(the group's streams and held keys).
     pub fn names_group(&self, g: GroupId) -> bool {
         self.sh.outbox.streams.names(g)
     }
@@ -1349,6 +1393,12 @@ pub mod snapfile {
     /// is refused.
     pub fn regroup(base: &mut dyn Read, to: plinth_core::GroupId, out: &mut dyn Write) -> std::io::Result<()> {
         crate::snapshot::regroup_file(base, to, out)
+    }
+
+    /// The index a snapshot file covers the log up to, and the term of the
+    /// entry there.
+    pub fn end(file: &mut dyn Read) -> std::io::Result<(plinth_core::LogIndex, u64)> {
+        crate::snapshot::file_end(file)
     }
 
     /// The newest unit record of each key in a chain read as `merge`

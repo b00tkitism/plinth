@@ -89,6 +89,11 @@ impl<E: ShellEngine> State<E> {
             CoreCmdRef::StreamEpoch(StreamEpoch::Skip { stream, first, last, acked }) => {
                 self.sh.skip_inbound(*stream, *first, *last, *acked, fx).map_err(|why| CoreError::Invalid(why.into()))
             }
+            CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { to }) => {
+                self.sh.outbox.adopt(*to);
+                self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
+                Ok(())
+            }
         }
     }
 

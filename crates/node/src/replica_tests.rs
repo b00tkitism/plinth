@@ -148,7 +148,8 @@ fn a_replica_never_votes_or_leads() {
         roles.extend(role(w, R));
         (0..3).any(|i| i != l && w.serving(i))
     }), "no new leader: {}", w.describe());
-    assert!(roles.iter().all(|r| *r == Role::Learner), "the replica took another role: {roles:?}");
+    assert!(roles.iter().all(|r| [Role::Learner, Role::NoLeader].contains(r)), "the replica took another role: {roles:?}");
+    assert!(roles.contains(&Role::NoLeader), "it does not say that it hears no leader");
     assert!(!w.serving(R));
 }
 

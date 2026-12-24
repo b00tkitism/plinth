@@ -1,11 +1,11 @@
 //! How admin tools reach engines: through each node's helper (admin
 //! protocol), behind a trait so movers and promotion are tested with fakes.
 
-use crate::proto::{self, AdminReply, AdminRequest};
+use crate::proto::{self, AdminReply, AdminRequest, SnapEnd};
 use plinth_directory::ClusterView;
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
-use plinth_core::{GroupId, LogIndex, NodeId};
+use plinth_core::{DcId, GroupId, MoveUnit, NodeId};
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
@@ -47,11 +47,13 @@ pub trait Cluster: Send + Sync {
     /// group `from`'s newest snapshot in S3, after deleting the objects of
     /// the new group `replaces` of a replaced claim, and return its index
     /// (`restore::store_base`).
-    fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> impl Future<Output = Result<LogIndex, String>> + Send;
+    fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> impl Future<Output = Result<SnapEnd, String>> + Send;
     /// One node's group status.
     fn status_of(&self, node: NodeId) -> impl Future<Output = Result<Vec<GroupStatus>, String>> + Send;
     /// Voters of a group per the DC's etcd.
     fn voters(&self, group: GroupId) -> Vec<NodeId>;
+    /// The group that is `group` now: itself, or the one it was restored as.
+    fn restored_as(&self, group: GroupId) -> GroupId;
     /// Every node with a registered helper.
     fn nodes(&self) -> Vec<NodeId>;
 }
@@ -76,7 +78,8 @@ impl HelperCluster {
     /// (`AdminRequest::StoreAgain`). One that does not answer is asked with
     /// the next file found missing.
     pub async fn store_again(&self, group: GroupId) {
-        for node in self.voters(group) {
+        // Of a restored group, the engine with its last copy still has files.
+        for node in self.voters(self.restored_as(group)) {
             let Ok(addr) = self.addr(node) else { continue };
             if let Err(e) = proto::call(&addr, &AdminRequest::StoreAgain { group }, self.timeout).await {
                 eprintln!("plinth-helper: asking node {} for files of group {}: {e}", node.0, group.0);
@@ -106,7 +109,7 @@ impl Cluster for HelperCluster {
         }
     }
 
-    async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
+    async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
         match proto::call(&self.addr(node)?, &AdminRequest::RestoreBase { from, to, replaces }, self.timeout).await? {
             AdminReply::Restored(r) => r,
             AdminReply::Done(Err(e)) => Err(e),
@@ -126,6 +129,10 @@ impl Cluster for HelperCluster {
         self.view.borrow().voters(group).to_vec()
     }
 
+    fn restored_as(&self, group: GroupId) -> GroupId {
+        self.view.borrow().restored_as(group)
+    }
+
     fn nodes(&self) -> Vec<NodeId> {
         self.view.borrow().helpers.keys().copied().collect()
     }
@@ -136,10 +143,14 @@ pub(crate) const ROUND_PAUSE: Duration = Duration::from_millis(200);
 
 /// Run a log step on whichever voter of `group` is leader, retrying over
 /// all voters until one accepts or `deadline` passes. Steps must be
-/// idempotent in the engine: a repeat of a committed step succeeds.
+/// idempotent in the engine: a repeat of a committed step succeeds. The
+/// steps that end a move follow a group that was restored
+/// (`Admin::for_group`).
 pub async fn step<C: Cluster>(c: &C, group: GroupId, admin: &Admin, deadline: Instant) -> Result<(), String> {
     let mut last = format!("group {} has no voters", group.0);
     loop {
+        let group = c.restored_as(group);
+        let admin = &admin.clone().for_group(group);
         for node in c.voters(group) {
             match c.step_on(node, admin.clone()).await {
                 Ok(()) => return Ok(()),
@@ -151,6 +162,45 @@ pub async fn step<C: Cluster>(c: &C, group: GroupId, admin: &Admin, deadline: In
         }
         tokio::time::sleep(ROUND_PAUSE).await;
     }
+}
+
+/// Run `admin` on the leader among `nodes` until it is done (`None`), refused
+/// with one of the texts `refusals` (its place there), or the deadline.
+pub(crate) async fn ask<C: Cluster>(c: &C, nodes: &[NodeId], admin: &Admin, refusals: &[&str], deadline: Instant) -> Result<Option<usize>, String> {
+    loop {
+        let mut last = "no voters".to_string();
+        for node in nodes {
+            match c.step_on(*node, admin.clone()).await {
+                Ok(()) => return Ok(None),
+                Err(e) => match refusals.iter().position(|r| e.contains(r)) {
+                    Some(at) => return Ok(Some(at)),
+                    None => last = format!("node {}: {e}", node.0),
+                },
+            }
+        }
+        if Instant::now() + ROUND_PAUSE > deadline {
+            return Err(format!("{admin:?} not done: {last}"));
+        }
+        tokio::time::sleep(ROUND_PAUSE).await;
+    }
+}
+
+/// The refusal of `DropImport` for a unit that is no import.
+const NO_IMPORT: &str = "only an inactive import is dropped";
+
+/// The target `to` of a move that was undone lets the unit go: the source
+/// serves it, in DC `home` and at `epoch`. That is the import; or, in a group
+/// restored from before it gave the unit away once, its copy from then.
+pub(crate) async fn drop_import<C: Cluster>(c: &C, to: GroupId, unit: MoveUnit, home: DcId, epoch: u64, deadline: Instant) -> Result<(), String> {
+    let group = c.restored_as(to);
+    if group == to {
+        return step(c, to, &Admin::DropImport { group: to, unit, epoch }, deadline).await;
+    }
+    if ask(c, &c.voters(group), &Admin::DropImport { group, unit, epoch }, &[NO_IMPORT], deadline).await?.is_none() {
+        return Ok(());
+    }
+    step(c, group, &Admin::Freeze { group, unit, epoch }, deadline).await?;
+    step(c, group, &Admin::Release { group, unit, home, epoch }, deadline).await
 }
 
 /// Rounds over the voters a delta export is tried for (one retry covers a
@@ -201,6 +251,7 @@ pub(crate) mod fake {
     //! An in-memory cluster: a leader per group, a record of steps.
     use super::*;
     use crate::store::lock;
+    use plinth_core::LogIndex;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -230,6 +281,10 @@ pub(crate) mod fake {
         pub asked: Mutex<Vec<NodeId>>,
         /// The replaced claims' new groups whose S3 objects were deleted.
         pub replaced: Mutex<Vec<GroupId>>,
+        /// Groups restored as others.
+        pub restored: BTreeMap<GroupId, GroupId>,
+        /// Steps that fail with this text while listed.
+        pub says: Vec<(Admin, String)>,
     }
 
     impl FakeCluster {
@@ -242,6 +297,9 @@ pub(crate) mod fake {
         async fn step_on(&self, node: NodeId, admin: Admin) -> Result<(), String> {
             if lock(&self.refuse).contains(&admin) {
                 return Err("refused".into());
+            }
+            if let Some((_, why)) = self.says.iter().find(|(a, _)| *a == admin) {
+                return Err(why.clone());
             }
             let per_node = matches!(admin, Admin::CreateGroup { .. } | Admin::JoinGroup { .. } | Admin::RestoreGroup { .. } | Admin::DropGroup { .. });
             let g = admin.group();
@@ -258,11 +316,11 @@ pub(crate) mod fake {
             Ok(export_object(&key))
         }
 
-        async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<LogIndex, String> {
+        async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
             let index = *self.snapshots.get(&from).ok_or("no snapshot")?;
             lock(&self.replaced).extend(replaces);
             lock(&self.bases).push((node, from, to));
-            Ok(index)
+            Ok((index, 4))
         }
 
         async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {
@@ -272,6 +330,10 @@ pub(crate) mod fake {
 
         fn voters(&self, group: GroupId) -> Vec<NodeId> {
             self.voters.get(&group).cloned().unwrap_or_default()
+        }
+
+        fn restored_as(&self, group: GroupId) -> GroupId {
+            self.restored.get(&group).copied().unwrap_or(group)
         }
 
         fn nodes(&self) -> Vec<NodeId> {
@@ -330,6 +392,36 @@ mod tests {
         lock(&c.refuse).push(a.clone());
         assert!(step(&c, GroupId(1), &a, Instant::now()).await.is_err());
         assert!(step(&c, GroupId(9), &a, Instant::now()).await.unwrap_err().contains("not done"));
+    }
+
+    /// The target of an undone move is a group restored from before it gave
+    /// the unit away: its copy from then goes, once the import's refusal says
+    /// there is one. Anything else it says is tried again, and a group never
+    /// restored has to say yes.
+    #[tokio::test]
+    async fn an_old_copy_goes_with_the_import() {
+        let (g, new, unit, home) = (GroupId(1), GroupId(9), MoveUnit::VShard(plinth_core::VShardId(3)), DcId(1));
+        let drop = Admin::DropImport { group: new, unit, epoch: 4 };
+        let gone = vec![Admin::Freeze { group: new, unit, epoch: 4 }, Admin::Release { group: new, unit, home, epoch: 4 }];
+        let old = "Invalid(\"only an inactive import is dropped\")";
+        let same = "Invalid(\"stale drop: the import has the move's epoch already\")";
+        for (says, steps) in [(None, vec![drop.clone()]), (Some(old), gone)] {
+            let mut c = FakeCluster::default();
+            c.restored.insert(g, new);
+            c.voters.insert(new, vec![NodeId(5)]);
+            lock(&c.leader).insert(new, NodeId(5));
+            c.says.extend(says.map(|s| (drop.clone(), s.to_string())));
+            let soon = Instant::now() + Duration::from_millis(50);
+            assert_eq!(drop_import(&c, g, unit, home, 4, soon).await, Ok(()));
+            assert_eq!(c.steps(), steps);
+            c.says = vec![(drop.clone(), same.into())];
+            assert!(drop_import(&c, g, unit, home, 4, soon).await.is_err());
+            c.restored.clear();
+            c.voters.insert(g, vec![NodeId(5)]);
+            lock(&c.leader).insert(g, NodeId(5));
+            c.says = vec![(Admin::DropImport { group: g, unit, epoch: 4 }, old.into())];
+            assert!(drop_import(&c, g, unit, home, 4, soon).await.is_err());
+        }
     }
 
     /// Item 38: a refused delta is not retried until the deadline (a new

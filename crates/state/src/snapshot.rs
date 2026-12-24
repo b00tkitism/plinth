@@ -53,7 +53,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 21;
+const SNAP_VERSION: u8 = 22;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -136,7 +136,7 @@ fn follower_apply_of(tag: u8) -> Result<FollowerApply, DecodeError> {
 #[cfg(test)]
 pub(crate) fn test_file(group: GroupId, since: LogIndex, index: LogIndex, records: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
-    put_record(&mut out, &header_record(KIND_DELTA, group, since, index));
+    put_record(&mut out, &header_record(KIND_DELTA, Header { group, since, index, term: 1, from: None }));
     put_record(&mut out, &[REC_GLOBAL]);
     for r in records {
         put_record(&mut out, r);
@@ -145,29 +145,26 @@ pub(crate) fn test_file(group: GroupId, since: LogIndex, index: LogIndex, record
     out
 }
 
-fn header_record(kind: u8, group: GroupId, since: LogIndex, index: LogIndex) -> Vec<u8> {
+fn header_record(kind: u8, h: Header) -> Vec<u8> {
     let mut out = Vec::new();
     put_u8(&mut out, REC_HEADER);
     out.extend_from_slice(SNAP_MAGIC);
     put_u8(&mut out, SNAP_VERSION);
     put_u8(&mut out, kind);
-    put_u64(&mut out, group.0);
-    put_index(&mut out, since);
-    put_index(&mut out, index);
+    put_u64(&mut out, h.group.0);
+    put_index(&mut out, h.since);
+    put_index(&mut out, h.index);
+    put_u64(&mut out, h.term);
+    if let Some(from) = h.from {
+        put_u64(&mut out, from.0);
+    }
     out
 }
 
 /// The header of a whole state `h` describes, `KIND_RESTORED` if it names
 /// the group it was restored from.
 fn base_header_record(h: Header) -> Vec<u8> {
-    match h.from {
-        None => header_record(KIND_BASE, h.group, LogIndex(0), h.index),
-        Some(from) => {
-            let mut out = header_record(KIND_RESTORED, h.group, LogIndex(0), h.index);
-            put_u64(&mut out, from.0);
-            out
-        }
-    }
+    header_record(if h.from.is_some() { KIND_RESTORED } else { KIND_BASE }, Header { since: LogIndex(0), ..h })
 }
 
 /// What a header names: the group, and the file's changes `(since, index]`.
@@ -176,6 +173,9 @@ struct Header {
     group: GroupId,
     since: LogIndex,
     index: LogIndex,
+    /// The term of the log's entry at `index`: a log with it there holds
+    /// the same entries up to there.
+    term: u64,
     /// A restored base: the group whose chain it was made from (it wrote
     /// the side part at `index`).
     from: Option<GroupId>,
@@ -208,7 +208,7 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
     if kind != KIND_DELTA && kind != KIND_BASE && kind != KIND_RESTORED {
         return Err(DecodeError::BadTag { what: "snapshot kind", tag: kind });
     }
-    let mut h = Header { group: GroupId(d.u64()?), since: get_index(d)?, index: get_index(d)?, from: None };
+    let mut h = Header { group: GroupId(d.u64()?), since: get_index(d)?, index: get_index(d)?, term: d.u64()?, from: None };
     if kind == KIND_RESTORED {
         h.from = Some(GroupId(d.u64()?));
         if h.since != LogIndex(0) {
@@ -366,7 +366,9 @@ impl<E: ShellEngine> State<E> {
             }
         }
         let mut pending = Vec::new();
-        put_record(&mut pending, &header_record(KIND_DELTA, self.sh.group, self.sh.units.snapshot_since(), self.sh.applied));
+        let (since, index) = (self.sh.units.snapshot_since(), self.sh.applied);
+        let term = self.sh.feed_history.term_at(index).unwrap_or(0);
+        put_record(&mut pending, &header_record(KIND_DELTA, Header { group: self.sh.group, since, index, term, from: None }));
         put_record(&mut pending, &self.global_record());
         self.sh.snap = Some(SnapRun { pending, written: 0, failed: None, index: self.sh.applied, count: 0, ended: false });
         self.eng.side_drop();
@@ -655,11 +657,12 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.applied = index;
         if let Some(from) = self.sh.restore.side_from.filter(|g| *g != self.sh.group) {
-            // A restored base: its history is the old group's up to here.
+            // A restored base: its history is the old group's up to here,
+            // and its streams until `StreamEpoch::Adopt`.
             self.sh.feed_history.restored_from(from, index);
+            self.sh.outbox.me.1 = from;
         }
         self.eng.restored(&mut self.sh);
-        self.sh.outbox.adopt();
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
         self.sh.meta_bytes = self.sh.vshards.values().map(VShard::fixed_ram).sum::<usize>();
         self.sh.units.cold.restored();
@@ -794,7 +797,7 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
     let mut group = None;
     let mut global = Vec::new();
     let mut index = LogIndex(0);
-    let mut from = None;
+    let (mut from, mut term) = (None, 0);
     // The last file holding every key: the files before it are not read
     // (it has no tombstone for a key removed after them).
     let mut start = 0;
@@ -811,7 +814,7 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
         }
         group = Some(h.group);
         index = h.index;
-        from = h.from;
+        (from, term) = (h.from, h.term);
         global = glob;
         let mut src = Src { index: h.index, seen: 0, last: None, head: None };
         advance(r, &mut src)?;
@@ -822,7 +825,7 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
     }
     let group = group.ok_or_else(|| invalid("no snapshot"))?;
     // The side part at `index` is the last file's writer's.
-    each(Walk::Head(Header { group, since: LogIndex(0), index, from }, &global))?;
+    each(Walk::Head(Header { group, since: LogIndex(0), index, term, from }, &global))?;
     // The smallest next key; the newest file holding it wins.
     while let Some(key) = srcs.iter().filter_map(|s| s.head.as_ref().map(|(k, _)| *k)).min() {
         let winner = srcs.iter().rposition(|s| s.head.as_ref().is_some_and(|(k, _)| *k == key));
@@ -861,7 +864,7 @@ pub(crate) fn regroup_file(base: &mut dyn Read, to: GroupId, out: &mut dyn Write
     }
     let from = h.from.unwrap_or(h.group);
     let mut buf = Vec::new();
-    put_record(&mut buf, &base_header_record(Header { group: to, since: LogIndex(0), index: h.index, from: Some(from) }));
+    put_record(&mut buf, &base_header_record(Header { group: to, from: Some(from), ..h }));
     put_record(&mut buf, &global);
     out.write_all(&buf)?;
     let mut src = Src { index: h.index, seen: 0, last: None, head: None };
@@ -886,6 +889,12 @@ pub(crate) fn file_since(file: &mut dyn Read) -> std::io::Result<LogIndex> {
     Ok(read_head(file)?.0.since)
 }
 
+/// Where a snapshot file ends: its index and the term of the entry there.
+pub(crate) fn file_end(file: &mut dyn Read) -> std::io::Result<(LogIndex, u64)> {
+    let h = read_head(file)?.0;
+    Ok((h.index, h.term))
+}
+
 /// Check structure and checksums of one snapshot file (`snapfile::verify`).
 pub(crate) fn verify_file(file: &mut dyn Read) -> std::io::Result<()> {
     let (h, _) = read_head(file)?;
@@ -903,12 +912,12 @@ mod tests {
     use super::*;
 
     fn header(since: u64, index: u64) -> Header {
-        Header { group: GroupId(1), since: LogIndex(since), index: LogIndex(index), from: None }
+        Header { group: GroupId(1), since: LogIndex(since), index: LogIndex(index), term: 3, from: None }
     }
 
     #[test]
     fn a_files_since_is_read_from_its_header() {
-        let rec = header_record(KIND_DELTA, GroupId(1), LogIndex(4), LogIndex(9));
+        let rec = header_record(KIND_DELTA, header(4, 9));
         let mut file = Vec::new();
         crate::codec::put_record(&mut file, &rec);
         crate::codec::put_record(&mut file, &[REC_GLOBAL]);
@@ -918,10 +927,10 @@ mod tests {
 
     #[test]
     fn a_header_round_trips_and_its_range_is_checked() {
-        let rec = header_record(KIND_DELTA, GroupId(1), LogIndex(4), LogIndex(9));
+        let rec = header_record(KIND_DELTA, header(4, 9));
         let h = parse_header(&mut Dec::new(&rec[1..])).unwrap();
-        assert_eq!((h.group, h.since, h.index), (GroupId(1), LogIndex(4), LogIndex(9)));
-        let upside_down = header_record(KIND_DELTA, GroupId(1), LogIndex(10), LogIndex(9));
+        assert_eq!((h.group, h.since, h.index, h.term), (GroupId(1), LogIndex(4), LogIndex(9), 3));
+        let upside_down = header_record(KIND_DELTA, header(10, 9));
         assert!(parse_header(&mut Dec::new(&upside_down[1..])).is_err());
     }
 

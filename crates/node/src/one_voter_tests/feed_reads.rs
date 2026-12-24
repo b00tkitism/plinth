@@ -241,8 +241,8 @@ fn a_restored_group_serves_its_old_groups_feed_up_to_the_restore_point() {
     let end = follow(&mut c, 0, FeedPos::start(G1), &mut before);
     assert!(end.last.index.0 <= s, "every record is at or below S");
     c.w.frozen = Some(0);
-    store_restored_base(&mut c.s3, G1, G3, s);
-    assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
     serve_restored(&mut c, 1, &keys);
     // From the start: the old group's segments from S3, then the new group's.
     let mut r = Reader::default();
@@ -880,8 +880,8 @@ fn a_position_in_a_segment_the_old_group_opened_after_the_restore_point_goes_on_
     assert!(!c.s3.contains_key(&format!("warm/{}/{:020}", G1.0, pos.seg.0)), "never closed, never uploaded");
     assert_eq!(c.newest_snapshot(G1), Some(s), "S is still the newest snapshot");
     c.w.frozen = Some(0);
-    store_restored_base(&mut c.s3, G1, G3, s);
-    assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
     serve_restored(&mut c, 1, &keys);
     let reply = c.ask(1, 13, read_feed(vec![at(pos)], 0));
     assert!(!retry_later(&reply), "the restored group refuses the position for good: {reply:?}");
@@ -1112,8 +1112,8 @@ fn a_missing_segment_of_the_old_group_goes_on_in_the_restored_group() {
     let after_end = c.s3.keys().filter_map(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok()).filter(|x| *x > end.seg.0).count();
     assert!(missing.0 <= s && after_end == 0, "{end:?} S {s}: no segment of G1 after the end's, and room below S");
     c.w.frozen = Some(0);
-    store_restored_base(&mut c.s3, G1, G3, s);
-    assert_eq!(c.step(1, Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(s) }), Ok(()));
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
     serve_restored(&mut c, 1, &keys);
     let pos = FeedPos { seg: missing, offset: 0, ..end };
     let reply = c.ask(1, 13, read_feed(vec![at(pos)], 0));

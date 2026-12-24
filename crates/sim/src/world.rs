@@ -89,7 +89,8 @@ pub trait SimEngine: Sized {
     fn check(h: &History<Self::Record, Self::Final>) -> Vec<Violation>;
     /// The checkers no allowed loss excuses (`RunResult::allowed`): what
     /// losing a sync window cannot cause, such as one stream entry applied
-    /// twice. Not part of `check`. None by default.
+    /// twice. A lossy rescue (`History::lossy_rescue`) can cause more, which
+    /// they leave out then. Not part of `check`. None by default.
     fn check_exact(_h: &History<Self::Record, Self::Final>) -> Vec<Violation> {
         Vec::new()
     }
@@ -140,6 +141,10 @@ pub trait SimMachine: Machine {
     /// (group, vshard) pairs this machine serves as leader with the vshard
     /// `Active` in that group's log.
     fn debug_active(&self) -> Vec<(GroupId, VShardId)>;
+    /// Whether `group` holds `v` in any status, if this machine leads it.
+    fn debug_holds(&self, _group: GroupId, _v: VShardId) -> Option<bool> {
+        None
+    }
     /// Unfinished delivery streams of the groups this machine leads.
     fn debug_deliveries(&self) -> usize {
         0
@@ -426,6 +431,8 @@ pub struct BlockStats {
 /// Simulated time of the Unix epoch offset used for wall clocks.
 pub const WALL_BASE_MS: u64 = 1_765_000_000_000;
 const MS: u64 = 1_000_000;
+/// A restored group lets go of vshards that are another's within this time.
+const LET_GO_MAX: u64 = 5_000 * MS;
 /// Extra one-way delay between DCs, in ms (a range).
 const WAN_MS: std::ops::Range<u64> = 5..30;
 /// Home move rule 1: after a home move ends, its key stays quiet this long
@@ -786,6 +793,8 @@ pub struct World<M, E: SimEngine> {
     /// They ran: the final reads come next.
     pub(crate) probed: bool,
     last_active: Vec<(NodeId, DcId, GroupId, VShardId)>,
+    /// Since when a restored group serves a vshard that is another's.
+    strays: BTreeMap<(GroupId, VShardId), u64>,
     /// Leader completeness: the highest committed entry seen per group.
     committed: BTreeMap<GroupId, Committed>,
     /// Per node: when it lost power.
@@ -935,6 +944,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             probing: false,
             probed: false,
             last_active: Vec::new(),
+            strays: BTreeMap::new(),
             committed: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
             behind: BTreeMap::new(),
@@ -1532,8 +1542,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// Whether every member of `g` but node `i` holds all it ever did.
+    /// Whether every member of `g` but node `i` holds all it ever did. A
+    /// group rescued on its last copy: only with three voters again, as what
+    /// it committed before may be on one node alone.
     fn others_whole(&self, g: GroupId, i: usize) -> bool {
+        let few = self.restored.values().any(|to| *to == g) && self.groups.get(&g).is_none_or(|v| v.len() < 3);
+        if self.restored.contains_key(&g) || few {
+            return false;
+        }
         self.behind.range((g, 0)..=(g, usize::MAX)).all(|((_, n), _)| *n == i)
     }
 
@@ -1743,25 +1759,25 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         files.sort();
         files.dedup();
         let Some(path) = files.get(rng.gen_range(0..files.len().max(1))) else { return };
-        let Some(key) = self.s3_key(path).filter(|_| self.held(path, None)) else { return };
+        let Some(key) = self.s3_key(path).filter(|_| self.held(path, &[])) else { return };
         self.s3.remove(&key);
         self.note(format!("S3 lost {key}"));
         self.lost.insert(path.clone());
         self.blocks.lost += 1;
     }
 
-    /// Whether a voter of its group other than `but`, one that is not dead,
-    /// has the file `path` whole.
-    fn held(&self, path: &str, but: Option<usize>) -> bool {
+    /// Whether a voter of its group, or of the one it was restored as, that
+    /// is not dead and not one of `but`, has the file `path` whole.
+    fn held(&self, path: &str, but: &[usize]) -> bool {
         let whole = |j: usize| self.nodes[j].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
-        let voters = crate::helper::group_of(path).and_then(|g| self.groups.get(&g));
-        voters.is_some_and(|v| v.iter().any(|j| Some(*j) != but && !self.planner.is_dead(*j) && whole(*j)))
+        let voters = crate::helper::group_of(path).and_then(|g| self.groups.get(&self.restored_as(g)));
+        voters.is_some_and(|v| v.iter().any(|j| !but.contains(j) && !self.planner.is_dead(*j) && whole(*j)))
     }
 
-    /// Whether node `i` has the last copy of a file that S3 lost.
-    fn has_a_last_copy(&self, i: usize) -> bool {
+    /// Whether `nodes` have the last copies of a file that S3 lost.
+    fn have_a_last_copy(&self, nodes: &[usize]) -> bool {
         let gone = |p: &&String| self.s3_key(p).is_some_and(|k| !self.s3.contains_key(&k));
-        self.lost.iter().filter(gone).any(|p| !self.held(p, Some(i)))
+        self.lost.iter().filter(gone).any(|p| !self.held(p, nodes))
     }
 
     fn inject_fault(&mut self) {
@@ -1977,6 +1993,18 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
+    /// Whether `g`, a restored group, still has to let go of `v`: the old
+    /// one gave it away after the state `g` was restored from. The map names
+    /// the other group, so no request comes here, and the leader freezes it
+    /// first thing.
+    fn lets_go(&mut self, dc: DcId, g: GroupId, v: VShardId) -> bool {
+        let owner = self.maps.get(&dc).and_then(|m| m.get(&v)).map(|(o, _)| *o);
+        if !self.restored.values().any(|r| *r == g) || owner.is_none_or(|o| self.restored_as(o) == g) {
+            return false;
+        }
+        self.now - *self.strays.entry((g, v)).or_insert(self.now) < LET_GO_MAX
+    }
+
     /// The vshards every leader serves now, if they changed.
     fn record_active(&mut self) {
         let mut active = Vec::new();
@@ -1986,8 +2014,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 // A leader cut off from its majority may still believe it
                 // leads; it cannot commit or serve linearizable reads, so it
                 // does not count.
-                if self.has_quorum(i, g) {
-                    let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(0));
+                let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(0));
+                if self.has_quorum(i, g) && !self.lets_go(dc, g, v) {
                     active.push((self.node_id(i), dc, g, v));
                 }
             }

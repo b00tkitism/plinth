@@ -209,7 +209,9 @@ impl SimEngine for KvSim {
         check_kv(h)
     }
     fn check_exact(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
-        check_no_balance_made(h)
+        // A lossy rescue loses what a quorum held on disk too: entries sent
+        // and applied whose records went with it.
+        if h.lossy_rescue { Vec::new() } else { check_no_balance_made(h) }
     }
     fn split_allowed(h: &History<KvRecord, KvFinal>, found: Vec<Violation>) -> (Vec<Violation>, Vec<Violation>) {
         let explained = explained_by_losses(h);
@@ -269,20 +271,22 @@ pub fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
 /// by a read or not), and a version seen falling, of a key whose vshard
 /// was active in a group that lost a window, up to the loss. Nothing
 /// else: an outbox entry, an acknowledgement and a move go out only once
-/// durable on a quorum, so a lost window takes no balance, makes no
-/// vshard active twice and keeps every final read.
+/// durable on a quorum, so a lost window takes no balance (but for a lossy
+/// rescue), makes no vshard active twice and keeps every final read.
 fn explained_by_losses(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     let lossy = |k: &Key| {
         let v = k.vshard();
         h.allowed_losses.iter().any(|l| h.active.iter().any(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.2 == l.group && a.3 == v)))
     };
     let per_key = check_versions_rise(h).into_iter().chain(check_acked_puts(h)).chain(check_read_values(h));
-    per_key.filter(|(k, _)| lossy(k)).map(|(_, f)| f).collect()
+    // A lossy rescue loses what a quorum held on disk too.
+    let totals = if h.lossy_rescue { check_balance(h) } else { Vec::new() };
+    per_key.filter(|(k, _)| lossy(k)).map(|(_, f)| f).chain(totals).collect()
 }
 
-/// Every key has a final read.
+/// Every key has a final read, but those in a vshard a lossy rescue lost.
 fn check_finals(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
-    h.keys.iter().filter(|k| !h.finals.contains_key(k)).map(|k| Violation(format!("{k:?}: no final read"))).collect()
+    h.keys.iter().filter(|k| !h.finals.contains_key(k) && !h.lost(**k)).map(|k| Violation(format!("{k:?}: no final read"))).collect()
 }
 
 /// The version a reply shows for the key its request routes by.
