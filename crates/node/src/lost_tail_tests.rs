@@ -101,6 +101,32 @@ fn a_heartbeat_past_a_lost_tail_asks_the_leader_to_probe() {
     assert_eq!(reply.get_context(), LOST_TAIL_CONTEXT);
 }
 
+/// A member that knows more to be committed than an append or snapshot goes
+/// to acknowledges only what that message showed it: its log may differ from
+/// the sender's behind it, and the sender would count entries it lacks.
+#[test]
+fn a_member_acknowledges_only_what_a_late_message_shows() {
+    let entry = |index| Entry { index, term: 1, ..Entry::default() };
+    let answer = |m: Message| {
+        let mut rs = members([5, 5, 5]);
+        rs[1].raft_log.commit_to(5);
+        rs[1].step(m).unwrap();
+        let reply = rs[1].msgs.iter().find(|m| m.get_msg_type() == MessageType::MsgAppendResponse).expect("an answer");
+        assert!(!reply.reject);
+        reply.index
+    };
+    let append = |index, entries| Message { msg_type: MessageType::MsgAppend.into(), from: 1, to: 2, term: 1, index, log_term: 1, entries, ..Message::default() };
+    assert_eq!(answer(append(2, vec![entry(3)])), 3);
+    assert_eq!(answer(append(2, vec![])), 2);
+    assert_eq!(answer(append(4, (5..=9).map(entry).collect())), 5, "of new entries only those it knows");
+    let mut snapshot = raft::eraftpb::Snapshot::default();
+    let meta = snapshot.mut_metadata();
+    (meta.index, meta.term) = (3, 1);
+    meta.conf_state = Some(ConfState::from((vec![1, 2, 3], vec![])));
+    let m = Message { msg_type: MessageType::MsgSnapshot.into(), from: 1, to: 2, term: 1, snapshot: Some(snapshot), ..Message::default() };
+    assert_eq!(answer(m), 3);
+}
+
 /// Member 2 of `rs` acknowledged entries 1..=5 of member 1's log, then lost
 /// 4 and 5 to a power loss; 3 never had entry 5. So 1 alone holds it, and
 /// while 1 is away nobody may lead: 5 may be acknowledged to a client.

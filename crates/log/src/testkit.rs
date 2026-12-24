@@ -18,6 +18,8 @@ pub(crate) struct FakeDisk {
     pub files: BTreeMap<String, Vec<u8>>,
     /// Content as of the last sync of each file.
     pub durable: BTreeMap<String, Vec<u8>>,
+    /// Writes since the last sync of their file: (path, offset, data).
+    unsynced: Vec<(String, usize, Vec<u8>)>,
     /// Files whose directory entry is durable.
     pub dir_durable: BTreeSet<String>,
     open: BTreeMap<u64, String>,
@@ -86,6 +88,25 @@ impl FakeDisk {
         self.files = files.clone();
         self.durable = files;
         self.open.clear();
+        self.unsynced.clear();
+    }
+
+    /// A power loss after which all that was not synced is there, only the
+    /// `lost`th write is not (the disk writes in any order). False: there
+    /// are fewer such writes.
+    pub fn crash_without(&mut self, lost: usize) -> bool {
+        let writes = std::mem::take(&mut self.unsynced);
+        let mut files: BTreeMap<String, Vec<u8>> = self.files.keys().map(|k| (k.clone(), self.durable.get(k).cloned().unwrap_or_default())).collect();
+        for (_, (path, offset, data)) in writes.iter().enumerate().filter(|(i, _)| *i != lost) {
+            let Some(f) = files.get_mut(path) else { continue };
+            f.resize(f.len().max(offset + data.len()), 0);
+            f[*offset..offset + data.len()].copy_from_slice(data);
+        }
+        self.dir_durable = files.keys().cloned().collect();
+        self.files = files.clone();
+        self.durable = files;
+        self.open.clear();
+        lost < writes.len()
     }
 
     /// Execute one output; returns the completion, if any.
@@ -116,6 +137,7 @@ impl FakeDisk {
                     }
                     self.unreadable.as_mut().expect("bad blocks").1.start = bad.end;
                 }
+                self.unsynced.push((path.clone(), offset as usize, data.to_vec()));
                 let f = self.files.entry(path).or_default();
                 let end = offset as usize + data.len();
                 if f.len() < end {
@@ -131,12 +153,14 @@ impl FakeDisk {
                 }
                 let path = self.open.get(&file.0).cloned().unwrap_or_default();
                 let data = self.files.get(&path).cloned().unwrap_or_default();
+                self.unsynced.retain(|(p, ..)| *p != path);
                 self.durable.insert(path, data);
                 Some(Input::Synced { token, result: Ok(()) })
             }
             Output::SyncFs { token } => {
                 self.syncs += 1;
                 self.durable = self.files.clone();
+                self.unsynced.clear();
                 Some(Input::Synced { token, result: Ok(()) })
             }
             Output::Read { token, file, offset, len } => {

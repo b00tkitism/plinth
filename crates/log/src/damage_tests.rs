@@ -253,6 +253,16 @@ fn an_unreadable_part_cuts_the_log_there() {
     }
 }
 
+/// How the repair of a log is cut short.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Killed,
+    /// Nothing of what was not synced is on the disk.
+    PowerLoss,
+    /// All of it is but this write.
+    LostWrite(usize),
+}
+
 /// A crash or power loss after any step of the repair finds the damage or
 /// the mark again, and the newest vote.
 #[test]
@@ -262,7 +272,7 @@ fn a_crash_during_the_repair_loses_neither_the_mark_nor_the_vote() {
         let before = held(&reopen(&mut voted(false)));
         let names = good.segment_names();
         for (name, i) in [(&names[0], 5), (&names[0], 300), (&names[1], 5), (&names[1], 300), (names.last().unwrap(), 40)] {
-            for power in [false, true] {
+            for end in [End::Killed, End::PowerLoss, End::LostWrite(0), End::LostWrite(1), End::LostWrite(2)] {
                 for steps in 0.. {
                     let mut disk = good.crashed_copy();
                     disk.files.get_mut(name).unwrap()[i] ^= 0x10;
@@ -272,11 +282,15 @@ fn a_crash_during_the_repair_loses_neither_the_mark_nor_the_vote() {
                     let mut out = Vec::new();
                     log.start(Mono(1), &mut out);
                     let done = drive_some(&mut log, &mut disk, out, steps);
-                    if power {
-                        disk.crash();
+                    match end {
+                        End::Killed => {}
+                        End::PowerLoss => disk.crash(),
+                        End::LostWrite(n) => {
+                            disk.crash_without(n);
+                        }
                     }
                     let log = reopen(&mut disk);
-                    let at = format!("trimmed {trimmed}, {name} byte {i}, {steps} steps, power loss {power}");
+                    let at = format!("trimmed {trimmed}, {name} byte {i}, {steps} steps, {end:?}");
                     assert!(log.is_cut(), "{at}");
                     check_cut(log, &mut disk, &before, &at);
                     if done {
