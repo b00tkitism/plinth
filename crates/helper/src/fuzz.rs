@@ -9,7 +9,8 @@ use crate::files::{parse_object_key, parse_side_key, parse_snap_name, parse_warm
 use crate::jobs::Floor;
 use crate::proto::{AdminReply, AdminRequest};
 use plinth_directory::keys::{
-    parse_group_value, parse_map_value, parse_node_key, parse_nodes, parse_restore_value, parse_unit_name, EtcdKeys,
+    parse_group_value, parse_map_value, parse_node_key, parse_nodes, parse_rescue_value, parse_restore_value, parse_unit_name,
+    EtcdKeys,
 };
 use plinth_core::config::EngineConfig;
 use plinth_core::control::{Admin, AdminError};
@@ -39,6 +40,8 @@ pub fn objects(data: &[u8]) {
         let _ = parse_map_value(line);
         let _ = parse_group_value(line);
         let _ = parse_restore_value(line);
+        let _ = parse_rescue_value(line);
+        let _ = keys.parse_rescue_key(line);
         let _ = keys.parse_restore_key(line);
         let _ = parse_nodes(line);
         let _ = parse_unit_name(line);
