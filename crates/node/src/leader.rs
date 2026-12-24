@@ -930,9 +930,9 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// For simulation checkers: delivery streams with entries the
-    /// destination has not applied.
+    /// destination has not applied, and keys held until a move is over.
     pub fn debug_deliveries(&self) -> usize {
-        self.state.pending_streams().len()
+        self.state.pending_streams().len() + self.state.held_keys().len()
     }
 
     /// Delivery streams, one line each (for simulation traces): source

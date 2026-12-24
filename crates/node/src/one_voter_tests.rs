@@ -501,6 +501,7 @@ fn a_key_homed_from_another_dc(doors: Vec<(NodeId, String)>) {
 
     let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map(|l| l.held_keys());
     assert!(held(&mut c.w).is_some_and(|h| !h.is_empty()), "the import holds the key until its old group answers");
+    assert!(c.w.nodes[0].debug_deliveries() > 0, "what is held is under way for the simulator");
     if discovered {
         assert!(c.run_until(3_000, |w, _| w.nodes[0].routing.learned.door(DcId(2)).is_some()), "DC 2 looked up");
         let at = c.w.now;
@@ -510,6 +511,7 @@ fn a_key_homed_from_another_dc(doors: Vec<(NodeId, String)>) {
     }
     let let_go = c.run_until(5_000, |w, _| held(w).is_some_and(|h| h.is_empty()));
     assert!(let_go, "still held: {:?}\n{}", held(&mut c.w), c.w.describe());
+    assert!(c.run_until(1_000, |w, _| w.nodes[0].debug_deliveries() == 0), "nothing is under way any more");
     assert_eq!(c.w.nodes[0].routing.learned.leader(gb), Some(far(2)), "the answer names the old group's leader");
     assert_eq!(history_len(&c.ask(0, 4, history(k))), 3, "every write moved: {}", c.w.describe());
 }

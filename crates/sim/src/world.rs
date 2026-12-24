@@ -145,7 +145,8 @@ pub trait SimMachine: Machine {
     fn debug_holds(&self, _group: GroupId, _v: VShardId) -> Option<bool> {
         None
     }
-    /// Unfinished delivery streams of the groups this machine leads.
+    /// Unfinished delivery streams and held keys of the groups this machine
+    /// leads.
     fn debug_deliveries(&self) -> usize {
         0
     }

@@ -592,8 +592,8 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get(&group).and_then(|g| g.debug_term(index))
     }
 
-    /// For simulation checkers: the unfinished delivery streams of the
-    /// groups this node leads.
+    /// For simulation checkers: the unfinished delivery streams and the held
+    /// keys of the groups this node leads.
     pub fn debug_deliveries(&self) -> usize {
         self.groups.values().map(|g| g.debug_deliveries()).sum()
     }
