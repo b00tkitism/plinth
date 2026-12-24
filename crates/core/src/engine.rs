@@ -314,14 +314,17 @@ pub trait EngineFiles: 'static {
     /// The read `need` names: path under the data directory, offset, length.
     fn need_range(need: &Self::Need) -> (&str, u64, u64);
     /// Build a unit's block into `out` from `input` and the reads `got` so
-    /// far.
+    /// far. Bytes taken over as they are must be checked first: the new
+    /// file's checksum would cover up damage for good. A failed build has
+    /// the files it read checked and healed, and is made again later.
     fn build(input: &Self::Input<'_>, got: &BTreeMap<Self::Need, Vec<u8>>, out: &mut Vec<u8>) -> Result<Self::Built, String>;
     /// A build's outcome: done, or the reads to make before calling again.
     fn built(built: Self::Built) -> Result<BlockDone, Vec<Self::Need>>;
     /// The record slice run `run` (its bytes `bytes`) needs to be carried,
     /// if any.
     fn run_record(run: &RunRef, bytes: &[u8]) -> Result<Option<Self::Need>, String>;
-    /// Append a slice run's record, then the run, to `out` as they are.
+    /// Append a slice run's record, then the run, to `out` as they are,
+    /// after a check of every byte of both (see `build`).
     fn carry_run(run: &[u8], record: Option<&[u8]>, out: &mut Vec<u8>) -> Result<CarriedRun, String>;
     /// For a carried run: the read of its record where it was written, and
     /// the read of its copy that replaces it.

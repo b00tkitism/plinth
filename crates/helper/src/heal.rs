@@ -171,7 +171,8 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
         }
         lacking.extend(files.iter().filter(|(_, kind, index)| !held.contains(&(*kind, *index))).copied());
         let keys: BTreeSet<String> = jobs::list_all(store.as_ref(), &format!("runs/{}/", group.0), None).await?.into_iter().collect();
-        for id in blocks.iter().filter(|id| !keys.contains(&id.key()) && !keys.contains(&jobs::dead_marker(id))) {
+        // Dead ones too: a key that moved to another group may need them.
+        for id in blocks.iter().filter(|id| !keys.contains(&id.key())) {
             let key = id.key();
             match jobs::upload_file(store.as_ref(), data_dir, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await {
                 Ok(_) => n += 1,
@@ -344,8 +345,8 @@ mod tests {
         for (path, _, bytes) in &files {
             d.put(path, bytes);
         }
-        // Not to go: the segment still open, damaged files, a dead block and
-        // another group's files.
+        // Not to go: the segment still open, damaged files and another
+        // group's files. A dead block goes (another group's key may need it).
         let (dead, hurt) = (FileId::of(G, LogIndex(6), b"dead"), FileId::of(G, LogIndex(7), b"hurt"));
         d.put(&dead.key(), b"dead");
         d.put(&hurt.key(), b"hurT");
@@ -359,9 +360,9 @@ mod tests {
         }
         // The second store still has the block.
         stores[1].insert(&files[0].1, files[0].2.clone());
-        assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(7));
+        assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(9));
         for s in &stores {
-            let mut want: Vec<String> = files.iter().map(|(_, key, _)| key.clone()).chain([jobs::dead_marker(&dead)]).collect();
+            let mut want: Vec<String> = files.iter().map(|(_, key, _)| key.clone()).chain([dead.key(), jobs::dead_marker(&dead)]).collect();
             want.sort();
             let mut got = s.keys();
             got.sort();

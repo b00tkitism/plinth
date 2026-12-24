@@ -654,6 +654,9 @@ pub(crate) struct DiskReads {
     pub index: crate::cache::IndexCache,
     /// The damaged files named to the helper, and when.
     pub damaged: Vec<(String, Mono)>,
+    /// The step that runs (`begin_step`): `bad_records` before it, and its
+    /// request's reads.
+    pub step: Option<(u64, Vec<FileRead>)>,
 }
 
 /// The helper is asked again after this long to heal a file that still reads
@@ -671,7 +674,7 @@ impl DiskReads {
 
     /// At most `handles` cached handles and `reads` disk reads in flight.
     pub fn with_bounds(handles: usize, reads: usize) -> Self {
-        Self { fds: FdCache::new(handles), slots: ReadSlots::new(reads, READ_QUEUE_MAX), index: crate::cache::IndexCache::default(), damaged: Vec::new() }
+        Self { fds: FdCache::new(handles), slots: ReadSlots::new(reads, READ_QUEUE_MAX), index: crate::cache::IndexCache::default(), damaged: Vec::new(), step: None }
     }
 
     /// A read of `path` found damage: the helper is to check it and put a
@@ -684,13 +687,23 @@ impl DiskReads {
         }
     }
 
-    /// The step that got the bytes of `reads` is done. If it met a record
-    /// that failed its check (`bad_records` was `before`), one of the files
-    /// is damaged.
-    pub fn check_reads(&mut self, before: u64, reads: &[FileRead], sink: &mut IoSink) {
+    /// A step of the state gets the bytes of `reads` now: the reads of its
+    /// request so far, as a step may be the first to look at bytes an
+    /// earlier one got.
+    pub fn begin_step(&mut self, reads: Vec<FileRead>, sink: &mut IoSink) {
+        self.end_step(sink);
+        self.step = Some((bad_records(), reads));
+    }
+
+    /// The step has looked at its bytes. If it met a record that failed its
+    /// check, one of its request's files is damaged. Returns the reads, for
+    /// the request's next round.
+    pub fn end_step(&mut self, sink: &mut IoSink) -> Vec<FileRead> {
+        let Some((before, reads)) = self.step.take() else { return Vec::new() };
         if bad_records() != before {
             reads.iter().for_each(|r| self.damaged(&r.path, sink));
         }
+        reads
     }
 
     /// `path` was removed, replaced or is being rewritten: drop its read

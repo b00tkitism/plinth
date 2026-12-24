@@ -222,7 +222,7 @@ pub(crate) struct ReadDone<P, C> {
     pub purpose: P,
     /// The state's continuation.
     pub cont: C,
-    /// The reads.
+    /// The reads, then those of the request's earlier rounds.
     pub reads: Vec<FileRead>,
     /// The bytes, in the order of the requested reads, or why there are none.
     pub result: Result<Vec<Vec<u8>>, ReadFail>,
@@ -233,6 +233,8 @@ struct ReadJob<P, C> {
     cont: C,
     /// The paths as the state named them (also the handle cache keys).
     reads: Vec<FileRead>,
+    /// The reads of the request's earlier rounds.
+    earlier: Vec<FileRead>,
     data: Vec<Vec<u8>>,
     left: usize,
     error: Option<ReadFail>,
@@ -360,7 +362,7 @@ impl<P, C> Reads<P, C> {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
-        reads: Vec<FileRead>,
+        mut reads: Vec<FileRead>,
         cont: C,
         purpose: P,
         round: Round,
@@ -368,8 +370,9 @@ impl<P, C> Reads<P, C> {
         disk: &mut DiskReads,
         sink: &mut IoSink,
     ) -> Option<ReadDone<P, C>> {
+        let mut earlier = if round == Round::Later { disk.end_step(sink) } else { Vec::new() };
         if reads.is_empty() {
-            return Some(ReadDone { purpose, cont, reads, result: Ok(Vec::new()) });
+            return Some(ReadDone { purpose, cont, reads: earlier, result: Ok(Vec::new()) });
         }
         // Index reads the index cache keeps are answered from it;
         // only the others go to the disk and count in the slots.
@@ -382,6 +385,7 @@ impl<P, C> Reads<P, C> {
             }
         }
         if units == 0 {
+            reads.append(&mut earlier);
             return Some(ReadDone { purpose, cont, reads, result: Ok(data) });
         }
         let later = round == Round::Later;
@@ -400,7 +404,7 @@ impl<P, C> Reads<P, C> {
         disk.slots.note_reads(units, reads.iter().zip(&data).filter(|x| from_disk(*x)).count());
         let job = sink.next_id();
         let queued_at = (!started && !later).then_some(sink.now);
-        let j = ReadJob { purpose, cont, reads, data, left: units, error: None, started, units, queued_at, fd_retries: 0 };
+        let j = ReadJob { purpose, cont, reads, earlier, data, left: units, error: None, started, units, queued_at, fd_retries: 0 };
         self.jobs.insert(job, j);
         if started {
             self.begin(job, writer, disk, sink);
@@ -663,7 +667,11 @@ impl<P, C> Reads<P, C> {
             Ok(bytes) => {
                 let j = self.jobs.get_mut(&job)?;
                 let r = &j.reads[idx];
-                if r.keep {
+                if (bytes.len() as u64) < u64::from(r.len) && plinth_core::cold::FileId::parse(&r.path).is_some() {
+                    // A block file that lost its end: the state refuses the
+                    // bytes, and nothing in them fails a check.
+                    disk.damaged(&r.path, sink);
+                } else if r.keep {
                     disk.index.put(&r.path, r.offset, r.len, &bytes);
                 }
                 j.data[idx] = bytes;
@@ -703,10 +711,11 @@ impl<P, C> Reads<P, C> {
         if self.jobs.get(&job)?.left > 0 {
             return None;
         }
-        let j = self.jobs.remove(&job)?;
+        let mut j = self.jobs.remove(&job)?;
         if j.started {
             disk.slots.release(j.units);
         }
+        j.reads.append(&mut j.earlier);
         let result = match j.error {
             Some(e) => {
                 for b in j.data {
@@ -2058,6 +2067,52 @@ mod tests {
     /// The files named to the helper as damaged.
     fn named(s: &IoSink) -> Vec<&str> {
         s.helper.iter().filter_map(|m| match m { FromEngine::Damaged { path } => Some(path.as_str()), _ => None }).collect()
+    }
+
+    /// Read the 8 bytes `read` asks of `path` for round `round`, answered with `bytes`.
+    fn round(r: &mut Reads<u8, ()>, path: &str, round: Round, bytes: &[u8], d: &mut DiskReads, s: &mut IoSink) -> ReadDone<u8, ()> {
+        assert!(r.start(vec![read(path)], (), 1, round, &idle(), d, s).is_none());
+        r.on_opened(last_token(s), Ok((FileId(3), 12)), d, s);
+        r.on_read(last_token(s), Ok(bytes.to_vec()), d, s).expect("done")
+    }
+
+    #[test]
+    fn a_step_that_meets_damage_names_the_files_of_every_round_of_its_request() {
+        // A first round's bytes may be looked at only in a later one: with
+        // only the last round's files named, the damaged one never heals.
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let first = round(&mut r, "x", Round::First, b"8 bytes.", &mut d, &mut s);
+        d.begin_step(first.reads, &mut s);
+        let second = round(&mut r, "y", Round::Later, b"8 bytes.", &mut d, &mut s);
+        assert_eq!(second.reads.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["y", "x"], "its own first");
+        d.end_step(&mut s);
+        assert_eq!(named(&s), Vec::<&str>::new());
+        d.begin_step(second.reads, &mut s);
+        plinth_state::codec::note_bad_record();
+        // Another request's step inside this one: both are looked at.
+        d.begin_step(vec![read("z")], &mut s);
+        assert_eq!(named(&s), ["y", "x"]);
+        d.end_step(&mut s);
+        assert_eq!(d.end_step(&mut s), vec![], "over");
+        assert_eq!(named(&s), ["y", "x"], "z is whole");
+        // A new request has no earlier rounds, nor has a step without reads.
+        d.begin_step(vec![read("z")], &mut s);
+        assert_eq!(round(&mut r, "x", Round::First, b"8 bytes.", &mut d, &mut s).reads.len(), 1);
+        assert_eq!(r.start(Vec::new(), (), 1, Round::Later, &idle(), &mut d, &mut s).expect("nothing to read").reads, vec![read("z")]);
+    }
+
+    #[test]
+    fn a_block_file_that_lost_its_end_is_named() {
+        let block = "runs/1/00000000000000000009-0000000a-99.blk";
+        assert!(plinth_core::cold::FileId::parse(block).is_some());
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        round(&mut r, block, Round::First, b"8 bytes.", &mut d, &mut s);
+        assert_eq!(named(&s), Vec::<&str>::new());
+        d.fds.forget_all(&mut s.out);
+        round(&mut r, block, Round::First, b"short", &mut d, &mut s);
+        assert_eq!(named(&s), [block]);
     }
 
     #[test]

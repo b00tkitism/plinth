@@ -1590,6 +1590,32 @@ pub(crate) async fn remove_local(data_dir: &str, rel: &str) -> Result<bool, Stri
     Ok(true)
 }
 
+/// Remove the local copy of the dead block file `id`, once each of `stores`
+/// holds it: a key that moved to another group may still need it, and this
+/// may be the last copy of one that S3 lost. `Ok(false)` if there is none
+/// here. An error keeps it (the next pass tries again).
+async fn remove_dead_file<'a, S: ObjectStore + 'a>(stores: impl IntoIterator<Item = &'a S>, data_dir: &str, id: &FileId) -> Result<bool, String> {
+    let key = id.key();
+    let path = resolve(data_dir, &key)?;
+    if !tokio::fs::try_exists(&path).await.map_err(|e| format!("{key}: {e}"))? {
+        return Ok(false);
+    }
+    for store in stores {
+        if verifies(store.head(&key).await.map_err(|e| format!("{key}: {e}"))?, id.len, id.crc) {
+            continue;
+        }
+        if file_crc(&path).await.map_err(|e| format!("{key}: {e}"))? != (id.len, id.crc) {
+            return Err(format!("{key} is damaged here and S3 lacks it: kept"));
+        }
+        match put_and_verify(store, &key, &path, id.len, id.crc, PutRule::CreateOnly).await {
+            Ok(Put::Done) => eprintln!("plinth-helper: {key} was not in S3: stored again"),
+            Ok(_) => return Err(format!("ALARM: {key} in S3 has other contents: kept here")),
+            Err(e) => return Err(format!("{key}: {e}")),
+        }
+    }
+    remove_local(data_dir, &key).await
+}
+
 /// The leader side of GC, one pass per GC pass
 /// ([`gc_pass`]) over the groups this node leads: remove the block files the
 /// state lists as dead (`GroupStatus.dead_blocks`, sent every 30 s and at
@@ -1662,8 +1688,9 @@ impl Collector {
     }
 
     /// Remove and mark the files of the state's full dead `list`, then
-    /// rewrite the group's dead list object if it changed. Returns how many
-    /// local files were removed.
+    /// rewrite the group's dead list object if it changed. A file that could
+    /// not be removed yet is not marked. Returns how many local files were
+    /// removed.
     async fn remove_dead<S: ObjectStore>(
         c: &mut Collected,
         changed: &mut Vec<String>,
@@ -1681,9 +1708,16 @@ impl Collector {
             if c.marked.contains(key) {
                 continue;
             }
-            if remove_local(data_dir, key).await? {
-                n += 1;
-                changed.push(key.to_string());
+            match remove_dead_file(stores.iter().map(Arc::as_ref), data_dir, &id).await {
+                Ok(true) => {
+                    n += 1;
+                    changed.push(key.to_string());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("plinth-helper: gc: {e}");
+                    continue;
+                }
             }
             for store in stores {
                 put_small(store.as_ref(), data_dir, &dead_marker(&id), b"", PutRule::CreateOnly).await?;
@@ -2049,10 +2083,19 @@ impl Keeper {
         }
         let Some(bytes) = get_small(store, data_dir, &key).await? else { return Ok(()) };
         let list = String::from_utf8_lossy(&bytes);
-        for dead in list.lines().filter(|k| FileId::parse(k).is_some_and(|id| id.group == group)) {
-            if remove_local(data_dir, dead).await? {
-                self.changed.push(dead.to_string());
+        let mut all = true;
+        for id in list.lines().filter_map(FileId::parse).filter(|id| id.group == group) {
+            match remove_dead_file([store], data_dir, &id).await {
+                Ok(true) => self.changed.push(id.key()),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("plinth-helper: gc: {e}");
+                    all = false;
+                }
             }
+        }
+        if !all {
+            return Ok(());
         }
         // Applied whole: the next change is read again (a newer list than
         // this HEAD showed is read again too, which is harmless).
@@ -3755,6 +3798,8 @@ mod tests {
         for f in [&d1, &live, &foreign] {
             put(&data, &f.key(), b"x");
         }
+        a.insert(&d1.key(), b"d1".to_vec());
+        b.insert(&d1.key(), b"d1".to_vec());
         let mut st = leader_with_dead(&[&d1, &d2, &foreign]);
         st.dead_blocks.as_mut().unwrap().push("runs/1/../x.blk".into());
         st.warm_floor = Some(LogIndex(30));
@@ -3877,6 +3922,41 @@ mod tests {
             ]
         );
         assert_eq!(gc_lines(&keeper_status(), &[]), vec!["gc: no group led here (1 statuses)".to_string()]);
+    }
+
+    /// S3 lost dead block files that a key which moved to another group
+    /// still needs. The leader and a keeper store their copy again before it
+    /// goes, and keep it while they cannot; a damaged copy is neither stored
+    /// nor removed, and holds the others back in nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_block_goes_only_once_s3_holds_it() {
+        let id = |gen, bytes: &[u8]| FileId::of(GroupId(1), LogIndex(gen), bytes);
+        let (lost, hurt, other) = (id(5, b"lost"), id(6, b"hurt"), id(7, b"other"));
+        for leader in [true, false] {
+            let (_d, data) = data(if leader { "deadlost" } else { "deadlostkeeper" }).await;
+            let local = |f: &FileId| Path::new(&data).join(f.key()).exists();
+            for (f, bytes) in [(&lost, &b"lost"[..]), (&hurt, b"hurT"), (&other, b"other")] {
+                put(&data, &f.key(), bytes);
+            }
+            let s = Arc::new(MemStore::new(DcId(1)));
+            let list: String = [&lost, &hurt, &other].iter().map(|f| f.key() + "\n").collect();
+            s.insert(&dead_list_key(GroupId(1)), list.into_bytes());
+            let (mut c, mut k) = (Collector::default(), Keeper::new(HOUR));
+            // S3 takes nothing at first: all stay.
+            *lock(&s.fail_puts) = 2;
+            for gone in [false, true] {
+                if leader {
+                    c.pass(std::slice::from_ref(&s), &data, &[leader_with_dead(&[&lost, &hurt, &other])]).await.unwrap();
+                } else {
+                    k.sync(s.as_ref(), &data, &keeper_status()).await.unwrap();
+                }
+                assert_eq!((local(&lost), local(&hurt), local(&other)), (!gone, true, !gone), "leader {leader}");
+            }
+            assert_eq!((s.get(&lost.key()), s.get(&hurt.key()), s.get(&other.key())), (Some(b"lost".to_vec()), None, Some(b"other".to_vec())));
+            if leader {
+                assert_eq!(c.groups[&GroupId(1)].marked, [lost.key(), other.key()].into_iter().collect());
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

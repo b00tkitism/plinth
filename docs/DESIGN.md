@@ -1174,12 +1174,18 @@ Every read of a segment, block file or snapshot checks the records it got. A
 read that the disk fails, or a record that fails its check, never answers a
 request: the request is asked again, and the engine names the file to its helper
 (`FromEngine::Damaged`; the same file at most every 10 s, at most 64 files in
-that time). The helper then reads the whole file. If it is damaged, the first
+that time). A request may read in several rounds and look at a record only in a
+later one, so the files of all its rounds are named. A block file that ends too
+early is named too. The helper then reads the whole file. If it is damaged, the first
 intact copy in S3 takes its place, and the engine drops what it kept of the
 old one. A base that was merged for a fetch, and so is not stored, is merged
 again from the chain. An upload that fails on its local file, and a merge, a key
 scan or a reindex that fails, have the files they read checked the same way. A
 damaged snapshot is never uploaded, as nothing there is overwritten.
+
+A merged file carries some records over as they are. Each is checked first
+(`EngineFiles::build`): the new file's own checksum would cover up damage, and
+every member would take the file as good.
 
 With no copy in S3 the file is one that never got there, or one S3 lost:
 
@@ -1190,6 +1196,9 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   files they hold whole (`AdminRequest::StoreAgain`), at most every 30 s for a
   group. The same happens when a fetch finds that S3 lacks a file. Each helper
   lists what S3 holds once and uploads only what is missing.
+- A member that is about to remove a dead block file asks S3 for it first, and
+  stores its copy again if it is not there: a unit that moved to another group
+  may still refer to the file.
 - If no member has it either, it is gone. A read that needs it, and a feed
   reader that comes to it, are answered "retry later" and the `ALARM` repeats:
   no one is told that the data does not exist.

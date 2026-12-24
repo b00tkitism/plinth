@@ -36,7 +36,6 @@ use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Voters};
-use plinth_state::codec::bad_records;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes};
@@ -2117,9 +2116,9 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         let (reads, data) = got;
-        let bad = bad_records();
+        env.disk.begin_step(reads, sink);
         self.read_step(purpose, cont, data, raw, env, sink);
-        env.disk.check_reads(bad, &reads, sink);
+        env.disk.end_step(sink);
     }
 
     fn read_step(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, data: Vec<Vec<u8>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
@@ -2518,9 +2517,9 @@ impl<E: NodeEngine> Leader<E> {
                 None
             }
         };
-        let bad = bad_records();
+        env.disk.begin_step(reads, sink);
         let entries = self.outbox.on_spill_read(stream, from, bytes.as_deref(), &self.state, sink.now);
-        env.disk.check_reads(bad, &reads, sink);
+        env.disk.end_step(sink);
         if let Some(entries) = entries {
             self.send_frame(stream, entries, env, sink);
         }

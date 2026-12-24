@@ -670,7 +670,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         for path in &dead {
             let mut removed = false;
             for &j in &holders {
-                let gone = self.drop_file(j, path);
+                let gone = self.stored_before_drop(j, path) && self.drop_file(j, path);
                 removed |= gone;
                 if gone && self.reach(j, Point::GcDelete) {
                     return;
@@ -687,6 +687,22 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
         }
+    }
+
+    /// As the real helper's `jobs::remove_dead_file`: whether S3 holds the
+    /// dead block file `path`, stored again first from node `j`'s copy if it
+    /// was lost. Not if that copy is damaged: node `j` keeps it.
+    fn stored_before_drop(&mut self, j: usize, path: &str) -> bool {
+        let Some(key) = self.s3_key(path).filter(|k| !self.s3.contains_key(k)) else { return true };
+        let Some(Ok(bytes)) = self.nodes[j].disk.read_whole(path) else { return true };
+        if !self.is_whole(path, &bytes) {
+            return false;
+        }
+        self.note(format!("helper {}: {key} stored again before its copy goes", j + 1));
+        self.s3.insert(key, bytes);
+        self.lost.remove(path);
+        self.blocks.stored_again += 1;
+        true
     }
 
     /// Remove a reindex file whose merge node `i`'s engine refused from
@@ -1025,7 +1041,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 Err("not found in S3".to_string())
             }
         };
-        self.note(format!("helper {}: fetch {request} of {group:?} {object:?}: {}", i + 1, if result.is_ok() { "ok" } else { "missing" }));
+        let what = asked.unwrap_or_else(|| format!("{object:?}"));
+        self.note(format!("helper {}: fetch {request} of {group:?} {what}: {}", i + 1, if result.is_ok() { "ok" } else { "missing" }));
         self.helper_send(i, &ToEngine::Fetched { request, result, covers: None });
     }
 
@@ -1948,6 +1965,7 @@ mod tests {
             let bytes = if i == 3 { b"other".to_vec() } else { format!("s{i}").into_bytes() };
             w.s3.insert(object_key::<KvSim>(g1(), &Uploaded::Warm { index: LogIndex(i) }, 0), bytes);
         }
+        w.s3.insert(blk(1, 5), b"blk".to_vec());
         let mut st = GroupStatus {
             group: g1(),
             role: Role::Leader,
@@ -1984,6 +2002,17 @@ mod tests {
         // more to drop.
         w.collect(0, &st);
         assert_eq!((w.blocks.dropped, w.blocks.freed), (2 * holders.len() as u64, 1));
+        // S3 lost two dead files: the whole one is stored again before it
+        // goes, the damaged one stays.
+        let whole = b"dead".to_vec();
+        let lost = FileId::of(g1(), LogIndex(8), &whole).key();
+        for &j in &holders {
+            w.nodes[j].disk.put_durable(&lost, whole.clone());
+        }
+        st.dead_blocks = Some(vec![lost.clone(), blk(1, 6)]);
+        w.collect(0, &st);
+        assert_eq!((has(&w, &lost), has(&w, &blk(1, 6))), (0, holders.len()));
+        assert_eq!((w.s3.get(&lost), w.s3.contains_key(&blk(1, 6)), w.blocks.stored_again), (Some(&whole), false, 1));
         // No key has a slice run: every closed segment is covered, but the
         // newest may be open.
         st.warm_floor = None;
