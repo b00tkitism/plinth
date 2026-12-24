@@ -213,6 +213,47 @@ fn members_that_forgot_do_not_elect_an_old_one() {
     assert!(f.run(60_000, |w| w.leader() == Some(NEW) && commit(w, l) == commit(w, NEW)), "{}", f.w.describe());
 }
 
+/// One of two voters left the group before and joined again, and its log is
+/// damaged: until it holds again what its note names, it does not campaign. It
+/// hears the leader, which ends before it sent anything. That one needs its
+/// vote to lead again, and gets it once the timeout is over, also if that was
+/// the shortest there is (sim seed 431917630).
+#[test]
+fn a_member_that_may_not_campaign_forgets_a_leader_that_ended() {
+    let mut f = four();
+    let (l, [back, other]) = (f.l, f.others);
+    f.swap(back);
+    f.write(2);
+    assert!(f.run(180_000, |w| gone(w, back)), "{:?}: {}", files(&f.w, back), f.w.describe());
+    f.run(1_000, |_| false);
+    assert_eq!(f.join(back), Ok(()));
+    assert_eq!(f.change(&[l, other, NEW], &[back]), Ok(()));
+    let two = |f: &mut Four| f.change(&[l, back], &[]).is_ok() || f.run(500, |_| false);
+    assert!((0..20).any(|_| two(&mut f)), "{}", f.w.describe());
+    f.run(1_000, |_| false);
+    assert_eq!(f.w.leader(), Some(l));
+
+    restart_damaged(&mut f.w, &mut f.helpers, back, true, 0.0);
+    f.greet(back);
+    // Stops as soon as it hears the leader.
+    let mut last = None;
+    assert!(f.w.run_until(10_000, |w| {
+        let Some(raft) = w.nodes[back].groups.get_mut(&GROUP).and_then(|g| g.raft_mut()).filter(|r| r.leader_id != 0) else { return false };
+        raft.set_randomized_election_timeout(raft.election_timeout());
+        last = Some(raft.raft_log.last_index());
+        true
+    }), "{}", f.w.describe());
+    assert_eq!(last, Some(0), "it holds nothing yet");
+    f.w.cut = Some(back);
+    f.w.restart(l, config_of(l));
+    f.run(100, |_| false);
+    f.w.cut = None;
+    f.helpers[l] = f.w.connect_test(l, Listener::Control);
+    f.greet(l);
+    let leads = |w: &World| w.nodes[l].group_status(GROUP).is_some_and(|s| s.role == Role::Leader);
+    assert!(f.run(30_000, leads), "{}", f.w.describe());
+}
+
 /// The old member may be the only one to hold writes the others lost, until
 /// the log is trimmed past the change (`raft.lost_tail_removed`).
 #[test]

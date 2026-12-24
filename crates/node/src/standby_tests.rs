@@ -119,9 +119,16 @@ fn a_removed_standby_asks_through_a_front_door_and_leaves() {
 }
 
 /// The lookups of DC 1 a lone engine `i` of the world makes in 10 s, as a
-/// member of a DC 1 group with `learners`; its doors are all dead.
-fn lookups(i: usize, learners: Vec<NodeId>) -> Vec<bool> {
+/// member of a DC 1 group with `learners`; its doors are all dead. `noted`:
+/// it was a member before, and its log lacks what it knew then.
+fn lookups(i: usize, learners: Vec<NodeId>, noted: bool) -> Vec<bool> {
     let mut w = World::with_config(4, placed);
+    if noted {
+        w.disks[i].dirs.insert("log".into());
+        w.disks[i].files.insert(format!("log/{}.past-1-1-99", DC_GROUP.0), Vec::new());
+        w.restart(i, placed(config(i as u64 + 1)));
+        w.quiesce();
+    }
     let helper = w.connect_test(i, Listener::Control);
     w.control(helper, &ToEngine::Admin(Admin::CreateGroup { group: DC_GROUP, voters: vec![nid(5), nid(6), nid(7)], learners }));
     let mut asked = Vec::new();
@@ -136,8 +143,10 @@ fn lookups(i: usize, learners: Vec<NodeId>) -> Vec<bool> {
 /// each time all of them failed.
 #[test]
 fn only_a_standby_looks_for_a_leader_in_another_dc() {
-    let asked = lookups(STANDBY, vec![standby()]);
-    assert!(asked.len() >= 3 && !asked[0] && asked[1..].iter().all(|fresh| *fresh), "{asked:?}");
-    assert_eq!(lookups(0, vec![nid(1)]), [], "a learner in the group's own DC");
-    assert_eq!(lookups(STANDBY, Vec::new()), [], "no member of the group any more");
+    for noted in [false, true] {
+        let asked = lookups(STANDBY, vec![standby()], noted);
+        assert!(asked.len() >= 3 && !asked[0] && asked[1..].iter().all(|fresh| *fresh), "{noted}: {asked:?}");
+    }
+    assert_eq!(lookups(0, vec![nid(1)], false), [], "a learner in the group's own DC");
+    assert_eq!(lookups(STANDBY, Vec::new(), false), [], "no member of the group any more");
 }

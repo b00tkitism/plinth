@@ -1484,8 +1484,14 @@ impl<E: NodeEngine> Group<E> {
         if campaigns {
             raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
         }
-        if !snapshot_waits(&self.waiting) && !(campaigns && (lacks(raw, self.past) || maybe_not_alone(raw) || waits_for_clock)) {
-            raw.tick();
+        if !snapshot_waits(&self.waiting) {
+            if campaigns && (lacks(raw, self.past) || maybe_not_alone(raw) || waits_for_clock) {
+                // It does not campaign, but time goes on: past raft's lease
+                // it votes for another, and no longer counts as led.
+                raw.raft.election_elapsed += 1;
+            } else {
+                raw.tick();
+            }
             if let Some(dc) = self.id.dc().filter(|dc| *dc != env.cfg.dc) {
                 if let Some(tries) = standby_waits(raw, &self.tune) {
                     ask_for_leader(self.id, dc, tries, env, sink);
