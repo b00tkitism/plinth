@@ -3,7 +3,8 @@
 Why: with `sync_on_commit = false` a
 member reports entries persisted before they are synced. A power loss can
 take the last `periodic_sync_ms` of them, so the member may lack entries
-it acknowledged. Plain raft then goes wrong in two ways, both seen in the
+it acknowledged. In both sync modes, so may a member whose log was damaged
+and cut in front of the damage. Plain raft then goes wrong in two ways, both seen in the
 simulator:
 
 - The leader still believes the old `matched`. Its heartbeat carries
@@ -15,8 +16,10 @@ simulator:
   member that never had the write can elect a leader without an
   acknowledged entry (lost write, replicas diverge from what clients saw).
 
-The node sets `lost_tail` on a member whose log was last opened in another
-machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
+The node sets `lost_tail` on a member whose log was cut at damage
+(`crates/node/src/group.rs`, `RaftLog::is_cut`), and in periodic-sync mode
+on one whose log was last opened in another machine boot
+(`RaftLog::rebooted`). With it:
 
 1. Its votes (and pre-votes) are weak: the response carries
    `LOST_TAIL_CONTEXT`. A candidate wins only if the votes of the other
@@ -52,7 +55,7 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    another member lost its tail as well. Without it the writes this member
    lost are held by members that may only be away; giving up early lost an
    acknowledged write after ONE power loss (sim seed 5745).
-8. `lost_tail_removed` (set by the node in periodic-sync mode: the voters
+8. `lost_tail_removed` (set by the node: the voters
    the newest configuration change removed or demoted, while the log keeps
    the configuration before it). raft counts a member by the
    configuration it applied, so the old quorum may commit an entry with
@@ -85,6 +88,11 @@ machine boot (`crates/node/src/group.rs`, `RaftLog::rebooted`). With it:
    at the last applied batch, so in an idle group an empty batch is
    proposed past the change first); learners and change-stream cursors
    can still hold it back. The diff is below the main one.
+
+9. A member that nothing told of a loss (a disk that lost writes it had
+   synced) learns it from the leader's heartbeat: a commit past its log is
+   one it acknowledged. It sets `lost_tail` itself instead of the panic,
+   which came back at every start.
 
 Tests: `crates/node/src/lost_tail_tests.rs` (raft with `MemStorage`) and
 the simulator seeds pinned in `crates/sim/src/lib.rs`.
@@ -298,6 +306,9 @@ Applied on top of the other vendor/raft-*.md patches. Nothing else changes.
      /// For a message, commit and send out heartbeat.
      pub fn handle_heartbeat(&mut self, mut m: Message) {
 -        self.raft_log.commit_to(m.commit);
++        // The leader knows this member held more (patch:
++        // vendor/raft-lost-tail.md, rule 9).
++        self.lost_tail |= m.commit > self.raft_log.last_index();
 +        if self.lost_tail {
 +            // Only what an append of this term verified may commit: the
 +            // surviving tail may hold entries the leader replaced.

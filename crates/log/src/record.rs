@@ -42,6 +42,8 @@ pub(crate) const BOOT: u8 = 9;
 pub(crate) const OWED: u8 = 10;
 /// What was committed above an index is taken back (`State::lower`).
 pub(crate) const LOWER: u8 = 11;
+/// The segment was synced up to an offset (`RaftLog::note_synced`).
+pub(crate) const SYNCED: u8 = 12;
 
 /// One decoded record.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +73,8 @@ pub(crate) enum Record {
     Owed { below: u64, marker: SnapshotMarker },
     /// See [`LOWER`].
     Lower(u64),
+    /// See [`SYNCED`].
+    Synced(u64),
 }
 
 // ----- writing -----------------------------------------------------------
@@ -198,6 +202,11 @@ pub(crate) fn write(out: &mut Vec<u8>, record: &Record) {
             put_u64(out, *index);
             close(out, start);
         }
+        Record::Synced(offset) => {
+            let start = open(out, SYNCED);
+            put_u64(out, *offset);
+            close(out, start);
+        }
     }
 }
 
@@ -287,6 +296,7 @@ fn decode_fields(kind: u8, r: &mut Reader<'_>) -> Result<Record, plinth_wire::De
         APPLIED => Ok(Record::Applied(r.u64()?)),
         BOOT => Ok(Record::Boot(r.u64()?)),
         LOWER => Ok(Record::Lower(r.u64()?)),
+        SYNCED => Ok(Record::Synced(r.u64()?)),
         OWED => Ok(Record::Owed { below: r.u64()?, marker: SnapshotMarker { index: LogIndex(r.u64()?), term: r.u64()? } }),
         tag => Err(DecodeError::BadTag { what: "record type", tag }),
     }

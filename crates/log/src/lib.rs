@@ -31,7 +31,8 @@
 //! Implementation notes:
 //! - More record types: `CONF` (conf history), `MARKER`, `BEGIN` (first
 //!   record of each segment), `APPLIED` (the RAM floor), `OWED` (a committed
-//!   trim not done yet), `LOWER` (commits taken back after a lost write).
+//!   trim not done yet), `LOWER` (commits taken back after a lost write),
+//!   `SYNCED` (how far the segment was synced; a group's only copy).
 //!   Every new segment starts with `BEGIN`, the hard
 //!   state, the applied floor, the marker, the owed trim and the conf
 //!   history, so removing older segments loses nothing.
@@ -59,6 +60,8 @@ mod writer;
 mod testkit;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod damage_tests;
 
 // Readers of stored bytes, for `cargo fuzz` and tests.
 #[cfg(any(test, fuzzing))]
@@ -205,6 +208,14 @@ pub struct RaftLog {
     boot: u64,
     /// Recovery found the log last opened in another boot (`rebooted`).
     rebooted: bool,
+    /// The group has no other copy (`set_only_copy`).
+    only_copy: bool,
+    /// With `only_copy`: how far the open segment is synced, and what of
+    /// that is on record (`note_synced`).
+    synced: u64,
+    synced_noted: u64,
+    /// The damage recovery found (`damage`).
+    damage: Option<String>,
     /// `Allocate` calls that failed (space not reserved; harmless).
     allocate_failures: u64,
 
@@ -261,6 +272,10 @@ impl RaftLog {
             need_sync: false,
             boot: 0,
             rebooted: false,
+            only_copy: false,
+            synced: 0,
+            synced_noted: 0,
+            damage: None,
             allocate_failures: 0,
             reads: BTreeMap::new(),
             waiting_reads: VecDeque::new(),
@@ -340,6 +355,25 @@ impl RaftLog {
         self.boot = boot;
     }
 
+    /// This member is the group's only one: a damaged log is not cut, as
+    /// nobody else has the entries behind the damage; opening it fails.
+    /// Call before `start`.
+    pub fn set_only_copy(&mut self) {
+        self.only_copy = true;
+    }
+
+    /// The damage this start found and cut the log at, if any.
+    pub fn damage(&self) -> Option<&str> {
+        self.damage.as_deref()
+    }
+
+    /// After `LogEvent::Recovered`: the log was cut at damage, in this start
+    /// or an earlier one, and is not whole again (`boot_whole`): it may lack
+    /// entries this member acknowledged, synced or not.
+    pub fn is_cut(&self) -> bool {
+        self.state.boot == recovery::BOOT_CUT
+    }
+
     /// After `LogEvent::Recovered`: nothing was ever recorded here, not even
     /// the configuration `bootstrap` starts with.
     pub fn is_blank(&self) -> bool {
@@ -417,6 +451,13 @@ impl RaftLog {
             self.need_sync = true;
         }
         self.finish(out);
+    }
+
+    /// The group's first configuration, while the log still starts at the
+    /// first entry: the changes in the log are changes of that one.
+    pub fn first_conf(&self) -> Option<&ConfState> {
+        let at_start = self.state.first == 1;
+        self.state.confs.first().filter(|(index, _)| at_start && *index == 0).map(|(_, conf)| conf)
     }
 
     /// The configurations before and after the newest change, while the

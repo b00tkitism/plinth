@@ -25,13 +25,16 @@
 //!   a power loss (`power_loss`) loses what was not synced.
 
 use plinth_core::io::{FileId, IoError};
-use rand::Rng;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// errno for a bad file descriptor.
 const EBADF: i32 = 9;
 /// `EOPNOTSUPP`, what `fallocate` returns where it is not supported.
 pub(crate) const EOPNOTSUPP: i32 = 95;
+/// errno for a failed read.
+const EIO: i32 = 5;
 /// errno for an invalid argument (bad path).
 const EINVAL: i32 = 22;
 
@@ -44,7 +47,14 @@ struct Inode {
     /// Writes since the last sync, in order: (disk write number, offset,
     /// bytes).
     unsynced: Vec<(u64, u64, Vec<u8>)>,
+    /// The block the disk cannot read, and so cannot write a part of
+    /// either: only a write of all of it makes it good again.
+    unreadable: std::ops::Range<u64>,
 }
+
+/// A disk block, and the smaller sector a lost write leaves as zeros.
+const BLOCK: usize = 4096;
+const SECTOR: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NsOp {
@@ -171,6 +181,13 @@ impl SimDisk {
         self.writes += 1;
         let n = self.writes;
         let node = self.node_mut(inode)?;
+        let end = offset.saturating_add(data.len() as u64);
+        if offset < node.unreadable.end && node.unreadable.start < end {
+            if node.unreadable.start < offset || end < node.unreadable.end {
+                return Err(IoError::Os(EIO));
+            }
+            node.unreadable = 0..0;
+        }
         write_at(&mut node.data, offset, data);
         node.unsynced.push((n, offset, data.to_vec()));
         Ok(())
@@ -234,6 +251,9 @@ impl SimDisk {
     /// `read` on an inode resolved earlier.
     pub fn read_inode(&self, inode: u64, offset: u64, len: u32) -> Result<Vec<u8>, IoError> {
         let node = self.inodes.get(&inode).ok_or(IoError::Os(EBADF))?;
+        if offset < node.unreadable.end && node.unreadable.start < offset.saturating_add(u64::from(len)) {
+            return Err(IoError::Os(EIO));
+        }
         let start = usize::try_from(offset).unwrap_or(usize::MAX).min(node.data.len());
         let end = start.saturating_add(len as usize).min(node.data.len());
         Ok(node.data[start..end].to_vec())
@@ -333,7 +353,7 @@ impl SimDisk {
         }
         self.next_inode += 1;
         let i = self.next_inode;
-        self.inodes.insert(i, Inode { data: bytes.clone(), durable: bytes, unsynced: Vec::new() });
+        self.inodes.insert(i, Inode { data: bytes.clone(), durable: bytes, ..Inode::default() });
         self.names.insert(path.to_string(), i);
         self.journal.push((NsOp::Create { path: path.to_string(), inode: i }, true));
         self.fold();
@@ -349,6 +369,36 @@ impl SimDisk {
         self.journal.push((NsOp::Remove { path: path.to_string() }, true));
         self.fold();
         true
+    }
+
+    /// Damage the log file at `path` in one place, as disks do: a changed
+    /// bit, a sector of zeros, or a block that cannot be read (never the
+    /// first: something of the file stays readable). Not what nobody can
+    /// tell from a last write cut short: its zeros, or its length. What was
+    /// done, or `None` if that is all there is.
+    pub fn damage<R: Rng>(&mut self, path: &str, rng: &mut R) -> Option<String> {
+        let node = self.names.get(path).and_then(|i| self.inodes.get_mut(i))?;
+        let at = rng.gen_range(0..=node.data.iter().rposition(|b| *b != 0)?);
+        let last = last_record(&node.data);
+        let copies = [&mut node.data, &mut node.durable];
+        match rng.gen_range(0..3) {
+            0 if (at / SECTOR + 1) * SECTOR <= last => {
+                let sector = at / SECTOR * SECTOR;
+                copies.into_iter().for_each(|c| c.iter_mut().skip(sector).take(SECTOR).for_each(|b| *b = 0));
+                Some(format!("zeros at {sector}"))
+            }
+            1 if at >= BLOCK => {
+                let block = (at / BLOCK * BLOCK) as u64;
+                node.unreadable = block..block + BLOCK as u64;
+                Some(format!("cannot be read at {block}"))
+            }
+            _ if (last..last + 4).contains(&at) => None,
+            _ => {
+                let bit = 1 << rng.gen_range(0..8);
+                copies.into_iter().filter_map(|c| c.get_mut(at)).for_each(|b| *b ^= bit);
+                Some(format!("a bit changed at {at}"))
+            }
+        }
     }
 
     /// The engine process dies (killed, or exits after a fatal error): its
@@ -403,8 +453,11 @@ impl SimDisk {
             let mut data = node.durable.clone();
             for (k, (_, offset, bytes)) in node.unsynced.iter().take(keep).enumerate() {
                 let torn = tear && k + 1 == keep && rng.gen_bool(0.5);
-                let n = if torn { rng.gen_range(0..bytes.len().max(1)) } else { bytes.len() };
-                write_at(&mut data, *offset, &bytes[..n.min(bytes.len())]);
+                if torn {
+                    write_some_sectors(&mut data, *offset, bytes, rng.gen_range(0..bytes.len().max(1)) as u64);
+                } else {
+                    write_at(&mut data, *offset, bytes);
+                }
             }
             node.data = data.clone();
             node.durable = data;
@@ -421,6 +474,29 @@ impl SimDisk {
         let live: BTreeSet<u64> = self.names.values().copied().collect();
         self.inodes.retain(|i, _| live.contains(i));
     }
+}
+
+/// A write cut short: any of its sectors is there or not.
+fn write_some_sectors(buf: &mut Vec<u8>, offset: u64, data: &[u8], pick: u64) {
+    let mut rng = ChaCha8Rng::seed_from_u64(pick);
+    let mut at = 0;
+    while at < data.len() {
+        let from = offset + at as u64;
+        let end = data.len().min(at + SECTOR - from as usize % SECTOR);
+        if rng.gen_bool(0.5) {
+            write_at(buf, from, &data[at..end]);
+        }
+        at = end;
+    }
+}
+
+/// Where the last record of a log file starts: `[u32 length][5 bytes][payload]`.
+fn last_record(log: &[u8]) -> usize {
+    let (mut last, mut next) = (0, 0);
+    while let Some(len) = log.get(next..next + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).filter(|n| *n > 0) {
+        (last, next) = (next, next + 9 + len);
+    }
+    last
 }
 
 fn write_at(buf: &mut Vec<u8>, offset: u64, data: &[u8]) {

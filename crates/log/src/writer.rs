@@ -111,6 +111,8 @@ pub(crate) enum Step {
     Write { seg: u64, offset: u64, data: Vec<u8> },
     /// Overwrite a torn tail with zeros.
     Zero { seg: u64, offset: u64, len: u64 },
+    /// Write the mark of a cut (`RaftLog::cut`) over damage.
+    Mark { seg: u64, offset: u64, data: Vec<u8> },
     /// fdatasync a segment.
     Sync { seg: u64 },
     /// Report `Persisted(n)`: every step before it has completed.
@@ -127,8 +129,9 @@ pub(crate) enum Doing {
     Open { seg: u64 },
     SyncDir,
     Write { seg: u64, end: u64 },
-    Zero,
-    Sync { seg: u64 },
+    Repair,
+    /// Everything written up to `to` is synced once it completes.
+    Sync { seg: u64, to: u64 },
     Remove { seg: u64 },
 }
 
@@ -217,7 +220,15 @@ impl RaftLog {
         self.steps.push_back(Step::SyncDir);
         self.segments.push(Segment::new(name));
         self.buffer_offset = 0;
-        // Header: everything recovery needs if every older segment is gone.
+        (self.synced, self.synced_noted) = (0, 0);
+        for rec in &self.header(name) {
+            self.append_raw(|buf| record::write(buf, rec));
+        }
+    }
+
+    /// The first records of segment `name`: everything recovery needs if
+    /// every older segment is gone.
+    pub(crate) fn header(&self, name: u64) -> Vec<Record> {
         let term = self.state.term_of(name.saturating_sub(1)).unwrap_or(self.state.prev_term);
         let mut header = vec![Record::Begin { index: name, term }, Record::HardState(self.state.hard.clone())];
         if self.state.applied > 0 {
@@ -233,9 +244,7 @@ impl RaftLog {
         for (index, conf) in &self.state.confs {
             header.push(Record::Conf { index: *index, conf: conf.clone() });
         }
-        for rec in &header {
-            self.append_raw(|buf| record::write(buf, rec));
-        }
+        header
     }
 
     /// Persist entries from raft (consecutive; may overwrite a divergent tail).
@@ -373,11 +382,25 @@ impl RaftLog {
             return;
         }
         let Some(seg) = self.segments.last().map(|s| s.name) else { return };
+        self.note_synced();
         let data = std::mem::take(&mut self.buffer);
         let offset = self.buffer_offset;
         self.buffer_offset += data.len() as u64;
         self.steps.push_back(Step::Write { seg, offset, data });
         self.queued_unsynced = true;
+    }
+
+    /// A group's only copy ends each write with how far the segment is
+    /// synced. Damage in front of that has lost acknowledged entries, and
+    /// nobody else has them; behind it, it is a write a power loss cut short
+    /// (`end_segment`). Other groups need no such record: a member that may
+    /// lack anything takes it from the leader.
+    fn note_synced(&mut self) {
+        if self.only_copy && self.synced > self.synced_noted {
+            self.synced_noted = self.synced;
+            let synced = Record::Synced(self.synced);
+            self.append_raw(|buf| record::write(buf, &synced));
+        }
     }
 
     /// Queue a sync of everything written so far. Obsolete segments waiting
@@ -478,7 +501,7 @@ impl RaftLog {
     /// other steps (compaction, snapshot, roll, removal, a torn-tail repair
     /// that must be durable before appends) keeps the serial queue.
     fn write_behind(&mut self, out: &mut Vec<Output>) {
-        let Some(InFlight { what: Doing::Sync { seg }, .. }) = self.in_flight else { return };
+        let Some(InFlight { what: Doing::Sync { seg, .. }, .. }) = self.in_flight else { return };
         let plain = self.sync_on_commit
             && self.phase == Phase::Ready
             && self.behind.is_none()
@@ -491,6 +514,7 @@ impl RaftLog {
             return;
         }
         let Some(file) = self.segments.last().filter(|s| s.name == seg).and_then(|s| s.file) else { return };
+        self.note_synced();
         let data = std::mem::take(&mut self.buffer);
         let offset = self.buffer_offset;
         let end = offset + data.len() as u64;
@@ -536,16 +560,19 @@ impl RaftLog {
                 (token.seq, Doing::Write { seg, end })
             }
             Step::Zero { seg, offset, len } => {
-                let Some(file) = self.file_of(seg) else {
-                    self.fail(format!("zero-fill of segment {seg} that is not open"));
-                    return;
-                };
                 let len = usize::try_from(len).unwrap_or(0);
                 let mut data = plinth_core::buf::take(len);
                 data.resize(len, 0);
+                return self.start_step(Step::Mark { seg, offset, data }, out);
+            }
+            Step::Mark { seg, offset, data } => {
+                let Some(file) = self.file_of(seg) else {
+                    self.fail(format!("repair of segment {seg} that is not open"));
+                    return;
+                };
                 let token = self.next_token();
                 out.push(Output::Write { token, file, offset, data });
-                (token.seq, Doing::Zero)
+                (token.seq, Doing::Repair)
             }
             Step::Sync { seg } => {
                 let Some(file) = self.file_of(seg) else {
@@ -554,7 +581,8 @@ impl RaftLog {
                 };
                 let token = self.next_token();
                 out.push(Output::Sync { token, file });
-                (token.seq, Doing::Sync { seg })
+                let to = self.segment_mut(seg).map_or(0, |s| s.written);
+                (token.seq, Doing::Sync { seg, to })
             }
             Step::Remove { seg } => {
                 if let Some(file) = self.file_of(seg) {
@@ -645,7 +673,7 @@ impl RaftLog {
                     self.events.push(LogEvent::SyncWanted);
                 }
             }
-            Doing::Zero => {}
+            Doing::Repair => {}
             other => self.fail(format!("write completion for {other:?}")),
         }
     }
@@ -673,7 +701,12 @@ impl RaftLog {
             }
             // The queue is serial: the repair's zero-fill, queued before its
             // sync, completed before any sync started.
-            (Doing::Sync { .. }, Ok(())) => self.repair_unsynced = false,
+            (Doing::Sync { seg, to }, Ok(())) => {
+                self.repair_unsynced = false;
+                if self.segments.last().is_some_and(|s| s.name == seg) {
+                    self.synced = to;
+                }
+            }
             (Doing::SyncDir, Ok(())) => {}
             (what, Err(e)) => self.fail(format!("{what:?} failed: {e:?}")),
             (what, Ok(())) => self.fail(format!("unexpected completion for {what:?}")),

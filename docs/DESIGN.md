@@ -121,9 +121,30 @@ a sequence of records:
 Record types include `ENTRIES` (a later record starting at index i replaces
 every earlier entry from i, which is how a divergent tail is cut), `HARD_STATE`
 and `BEGIN`, which starts every segment together with the hard state and
-configuration history, so removing older segments loses nothing. On recovery a
-bad record in the last segment is a torn write and the rest of that segment is
-zeroed and synced before new appends; a bad record anywhere earlier is fatal.
+configuration history, so removing older segments loses nothing.
+
+On recovery the last segment may end in a write that a power loss cut short.
+Its first bad record lacks at least one disk sector (space never written is
+zeros) and no whole record follows it. Nothing in it was acknowledged: the rest
+of the segment is zeroed and synced before new appends.
+
+Everything else is damage: a bad record with whole ones behind it, one that
+lacks no sector, a missing segment, a part that the disk cannot read. The log is
+cut in front of it. What is left is the log as it was at an earlier moment, and
+that is the state the lost-tail guard (below) was made for, so the member runs
+under it, in both sync modes, until a leader has sent it the rest. A log damaged
+from its start begins empty. The newest term and vote found behind the
+damage are kept, so the member never votes twice in a term, and the cut is
+marked on disk before anything behind it goes. No operator is needed; the
+engine logs an `ALARM`, as a disk that did this once may do it again. Two
+cases are left to the operator: a segment of which nothing at all can be read
+(the disk may only be away) and a group's only copy, which is never cut (its log
+notes how far it was synced, to tell damage from a write cut short).
+
+The log of a group that was never trimmed starts at the group's first entry
+and holds only the changes of its first configuration. With the append that
+starts there the leader sends that configuration too, so a member with an
+empty log, a new one or one that lost it, can take the log from its start.
 
 A log entry is one batch of commands. The leader closes a batch after
 a window or `batch_close_bytes` (1 MiB), whichever comes first. The window is
@@ -179,7 +200,9 @@ A process crash loses nothing in this mode, because the data is in the page
 cache. A power loss can. To stop that from turning into silent loss or
 diverging replicas, each log records the machine boot it was opened in. A
 member whose log was last opened in another boot may lack entries it
-acknowledged. Until it has caught up with a leader:
+acknowledged, and so, in both sync modes, may one whose log was cut at damage or
+whose leader knows of entries past its log's end (a disk that lost synced
+writes). Until it has caught up with a leader:
 
 - its votes are weak: a candidate wins only if the other members' votes make a
   quorum on their own, or if every voter granted, together with every member
@@ -210,8 +233,9 @@ verified entries. If it cannot catch up (no quorum of intact members, and not
 every member reachable), its vote counts in full again after
 `lost_tail_grace_ms` (10 s) when another member that also lost its tail
 answered it, or after `lost_tail_alone_ms` (10 min) when none did. The members
-holding what it lost may only be away, so in that case it waits much longer;
-it defers to a longer log that refused it until `lost_tail_alone_ms` too.
+holding what it lost may only be away, so in that case it waits much longer,
+and so does a member that knows that it lost writes, whoever answered it; it
+defers to a longer log that refused it until `lost_tail_alone_ms` too.
 Each such step is logged and counted in `GroupStatus::tail_unguarded`, which is
 the operator's alarm.
 

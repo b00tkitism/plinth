@@ -578,9 +578,10 @@ fn commit_more(rs: &mut [Raft<MemStorage>], who: usize, count: usize, down: Opti
     if !rs[who].raft_log.unstable_entries().is_empty() {
         persist_leader(&mut rs[who]);
     }
-    let mut entries = vec![Entry::default(); count];
-    assert!(rs[who].append_entry(&mut entries));
-    persist_leader(&mut rs[who]);
+    if count > 0 {
+        assert!(rs[who].append_entry(&mut vec![Entry::default(); count]));
+        persist_leader(&mut rs[who]);
+    }
     rs[who].bcast_append();
     settle_lowering(rs, down);
     // The next append carries the new commit.
@@ -588,11 +589,13 @@ fn commit_more(rs: &mut [Raft<MemStorage>], who: usize, count: usize, down: Opti
     settle_lowering(rs, down);
 }
 
-#[test]
-fn a_member_holding_a_committed_entry_the_leader_lost_takes_the_leaders_log() {
-    // Seed 723: entry 4 commits on 1, 2 and 3 in term 2; 1 and 2 lose it
-    // in one power loss and elect 2 in term 3 without 3, which writes its
-    // own entry 4. 3 comes back still holding entry 4 of term 2 committed.
+/// Seed 723: entry 5 commits on 1, 2 and 3 in term 2; 1 and 2 lose it in
+/// one power loss and elect 2 in term 3 without 3, which writes its own
+/// entries 4 to `last`. 3 comes back (1 is gone) still holding entries 4 and
+/// 5 of term 2, committed, and takes the leader's. The leader's log starts
+/// at `trimmed`, with a snapshot there (0: at its first entry), and it sends at
+/// most `size` bytes at once.
+fn back_with_lost_entries(trimmed: u64, last: u64, size: u64) {
     let mut rs = members([3, 3, 3]);
     campaign(&mut rs, 0);
     settle_lowering(&mut rs, None);
@@ -609,19 +612,63 @@ fn a_member_holding_a_committed_entry_the_leader_lost_takes_the_leaders_log() {
     campaign(&mut rs, 1);
     settle_lowering(&mut rs, Some(3));
     assert_eq!(rs[1].state, StateRole::Leader);
-    commit_more(&mut rs, 1, 2, Some(3));
+    commit_more(&mut rs, 1, (last - 4) as usize, Some(3));
     let leader_last = rs[1].raft_log.last_index();
-    assert!(rs[1].raft_log.term(lost).unwrap() > 2, "the leader wrote another entry there");
+    assert_eq!(leader_last, last);
+    assert!(rs[1].raft_log.term(4).unwrap() > 2, "the leader wrote another entry there");
+    rs[1].max_msg_size = size;
+    if trimmed > 0 {
+        let mut store = rs[1].mut_store().wl();
+        store.mut_hard_state().commit = trimmed;
+        store.compact(trimmed).unwrap();
+    }
     // 3 is back: it takes the leader's log and the group commits with it.
-    for _ in 0..4 {
+    for _ in 0..2 * last {
         // A heartbeat resumes the probe the leader sent while 3 was away.
         rs[1].step(Message { msg_type: MessageType::MsgBeat.into(), to: 2, ..Message::default() }).unwrap();
         settle_lowering(&mut rs, Some(1));
     }
-    assert_eq!(rs[2].raft_log.last_index(), leader_last);
-    assert_eq!(rs[2].raft_log.term(lost).unwrap(), rs[1].raft_log.term(lost).unwrap(), "3 holds the leader's entry");
+    let what = format!("trimmed {trimmed}, last {last}, size {size}");
+    assert_eq!(rs[2].raft_log.last_index(), leader_last, "{what}");
+    for i in trimmed.max(3) + 1..=last {
+        assert_eq!(rs[2].raft_log.term(i).unwrap(), rs[1].raft_log.term(i).unwrap(), "{what}: 3 holds the leader's entry {i}");
+    }
     commit_more(&mut rs, 1, 1, Some(1));
-    assert_eq!(rs[1].raft_log.committed, leader_last + 1, "committed with 3 alone");
+    assert_eq!(rs[1].raft_log.committed, leader_last + 1, "{what}: committed with 3 alone");
+}
+
+#[test]
+fn a_member_holding_a_committed_entry_the_leader_lost_takes_the_leaders_log() {
+    // Below, at and above what the member committed, also with a leader
+    // whose log ends below that.
+    for size in [u64::MAX, 0] {
+        for last in [4, 5, 6, 9] {
+            for trimmed in 0..=last {
+                back_with_lost_entries(trimmed, last, size);
+            }
+        }
+    }
+}
+
+/// 2 lost entries it acknowledged, and nothing told it (a disk that lost
+/// synced writes): the leader's heartbeat names a commit past its log. It
+/// takes the entries again, instead of ending at every start.
+#[test]
+fn a_member_that_lacks_what_the_leader_knows_it_holds_takes_it_again() {
+    let mut rs = members([3, 3, 3]);
+    campaign(&mut rs, 0);
+    settle(&mut rs, None);
+    commit_more(&mut rs, 0, 3, None);
+    let last = rs[0].raft_log.last_index();
+    let mut back = members([3, 4, 3]).remove(1);
+    back.become_follower(rs[0].term, 0);
+    rs[1] = back;
+    for _ in 0..4 {
+        rs[0].step(Message { msg_type: MessageType::MsgBeat.into(), to: 1, ..Message::default() }).unwrap();
+        assert!(rs[1].raft_log.last_index() == last || rs[1].raft_log.committed < last);
+        settle(&mut rs, None);
+    }
+    assert_eq!((rs[1].raft_log.last_index(), rs[1].raft_log.committed, rs[1].lost_tail), (last, last, false));
 }
 
 #[test]

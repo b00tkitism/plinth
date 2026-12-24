@@ -25,6 +25,10 @@ pub(crate) struct FakeDisk {
     pub fail_writes: bool,
     pub fail_syncs: bool,
     pub fail_reads: bool,
+    /// The disk cannot read the blocks these bytes of this file are in, and
+    /// so cannot write a part of one either (`EIO`): only a write of whole
+    /// blocks makes them good again.
+    pub unreadable: Option<(String, std::ops::Range<u64>)>,
     pub fail_allocates: bool,
     /// Keep `Allocate`s unanswered (in `held`) to model a slow fallocate.
     pub hold_allocates: bool,
@@ -42,6 +46,15 @@ pub(crate) struct FakeDisk {
 }
 
 impl FakeDisk {
+    /// The unreadable blocks among `len` bytes at `offset` of `path`.
+    fn bad_blocks(&self, path: &str, offset: u64, len: u64) -> Option<std::ops::Range<u64>> {
+        let (_, bad) = self.unreadable.as_ref().filter(|(p, bad)| p == path && !bad.is_empty())?;
+        let blocks = bad.start / 4096 * 4096..bad.end.div_ceil(4096).saturating_mul(4096);
+        let start = blocks.start.max(offset / 4096 * 4096);
+        let end = blocks.end.min((offset + len).div_ceil(4096) * 4096);
+        (start < end).then_some(start..end)
+    }
+
     /// A disk that holds every `Allocate` unanswered (`hold`) or fails it
     /// (`fail`).
     pub fn with_allocates(hold: bool, fail: bool) -> Self {
@@ -96,6 +109,13 @@ impl FakeDisk {
                     return Some(Input::Written { token, result: Err(IoError::Os(5)) });
                 }
                 let path = self.open.get(&file.0).cloned().unwrap_or_default();
+                if let Some(bad) = self.bad_blocks(&path, offset, data.len() as u64) {
+                    let end = offset + data.len() as u64;
+                    if offset > bad.start || end < bad.end {
+                        return Some(Input::Written { token, result: Err(IoError::Os(5)) });
+                    }
+                    self.unreadable.as_mut().expect("bad blocks").1.start = bad.end;
+                }
                 let f = self.files.entry(path).or_default();
                 let end = offset as usize + data.len();
                 if f.len() < end {
@@ -125,6 +145,9 @@ impl FakeDisk {
                     return Some(Input::Read { token, result: Err(IoError::Os(5)) });
                 }
                 let path = self.open.get(&file.0).cloned().unwrap_or_default();
+                if self.bad_blocks(&path, offset, u64::from(len)).is_some() {
+                    return Some(Input::Read { token, result: Err(IoError::Os(5)) });
+                }
                 let f = self.files.get(&path).cloned().unwrap_or_default();
                 let start = (offset as usize).min(f.len());
                 let end = (start + len as usize).min(f.len());
@@ -202,6 +225,20 @@ pub(crate) fn drive_at(log: &mut RaftLog, disk: &mut FakeDisk, out: Vec<Output>,
         }
     }
     events
+}
+
+/// Run at most `steps` outputs, then stop dead; true if none was left.
+pub(crate) fn drive_some(log: &mut RaftLog, disk: &mut FakeDisk, out: Vec<Output>, steps: usize) -> bool {
+    let mut queue: VecDeque<Output> = out.into();
+    for _ in 0..steps {
+        let Some(o) = queue.pop_front() else { return true };
+        if let Some(input) = disk.exec(o) {
+            let mut more = Vec::new();
+            log.on_input_into(Mono(1), input, &mut more, &mut Vec::new());
+            queue.extend(more);
+        }
+    }
+    queue.is_empty()
 }
 
 pub(crate) fn tune(segment_bytes: u64) -> Tune {

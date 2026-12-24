@@ -2648,7 +2648,8 @@ impl<T: Storage> Raft<T> {
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
             to_send.to = m.from;
-            to_send.index = self.raft_log.committed;
+            // Only what this append shows (patch: vendor/raft-lost-commit.md).
+            to_send.index = cmp::min(self.raft_log.committed, m.index + m.entries.len() as u64);
             to_send.commit = self.raft_log.committed;
             self.r.send(to_send, &mut self.msgs);
             return;
@@ -2707,6 +2708,9 @@ impl<T: Storage> Raft<T> {
     // TODO: revoke pub when there is a better way to test.
     /// For a message, commit and send out heartbeat.
     pub fn handle_heartbeat(&mut self, mut m: Message) {
+        // The leader knows this member held more (patch:
+        // vendor/raft-lost-tail.md, rule 9).
+        self.lost_tail |= m.commit > self.raft_log.last_index();
         if self.lost_tail {
             // Only what an append of this term verified may commit: the
             // surviving tail may hold entries the leader replaced.
@@ -2842,7 +2846,8 @@ impl<T: Storage> Raft<T> {
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
             to_send.to = m.from;
-            to_send.index = self.raft_log.committed;
+            // Only what this snapshot shows (patch: vendor/raft-lost-commit.md).
+            to_send.index = cmp::min(self.raft_log.committed, sindex);
             self.r.send(to_send, &mut self.msgs);
         }
     }

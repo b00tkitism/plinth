@@ -3,20 +3,60 @@
 //!
 //! Each segment is read in chunks and parsed as a stream. The first bad
 //! record (short, oversized, past the end of the file, bad CRC) ends the
-//! segment's data. If every byte from there to the end of the file is zero,
-//! that is a clean end (space zero-filled by an earlier repair). Otherwise
-//! it is a torn write in the last segment (repaired by zero-filling the rest
-//! before anything is appended) and corruption in any other segment.
-//! A record with a valid CRC that cannot be decoded is always corruption.
+//! segment's data; what follows is searched for whole records. If every
+//! byte there is zero, that is a clean end (space zero-filled by an earlier
+//! repair). The last segment may end in a write that a power loss cut
+//! short: then its first bad record lacks a sector (`lost_sector`), and no
+//! whole record follows, unless the log is a group's only copy and was not
+//! synced past it (`Record::Synced`). The rest is zero-filled before
+//! anything is appended.
+//!
+//! Anything else is damage, and so are a part of a file that cannot be read
+//! and a segment that does not continue the one before it. What is in front
+//! of the damage is the log as it was at an earlier moment, and the log
+//! goes on from there (`RaftLog::cut`): it may lack entries this member
+//! acknowledged, like after a power loss in periodic mode, so the node
+//! guards the member until it caught up. The newest term and vote among the
+//! whole records behind the damage are kept, so it never votes twice in a
+//! term. A group's only copy is never cut: that is fatal. So is a segment
+//! of which nothing can be read.
+//!
+//! A record with a valid CRC that cannot be decoded is fatal, too: it was
+//! written whole, by something else.
 
-use crate::record::{self, Record, HEADER_LEN, RECORD_MAX};
-use crate::state::Location;
+use crate::record::{self, Record, HEADER_LEN, RECORD_MAX, SYNCED};
+use crate::ram::RamTail;
+use crate::state::{Location, LogState};
 use crate::writer::{Doom, Segment, Step, ZERO_CHUNK};
 use crate::{Phase, RaftLog};
 use plinth_core::io::{FileId, IoError, Output};
+use raft::eraftpb::HardState;
 
 /// Bytes asked for per recovery read.
 pub(crate) const READ_CHUNK: u64 = 4 << 20;
+/// A range that cannot be read is read again in parts of this size: only
+/// those that fail again are damage.
+const FINE_CHUNK: u64 = BLOCK;
+/// A disk block: one that cannot be read cannot be written in part either.
+const BLOCK: u64 = 4 << 10;
+/// What a disk writes whole or not at all.
+const SECTOR: u64 = 512;
+/// Errno of a read the disk or its file system cannot answer: `EIO`,
+/// `ENODATA` (some disks' medium errors), `EBADMSG` and `EUCLEAN`
+/// (checksums of the file system).
+const UNREADABLE: [i32; 4] = [5, 61, 74, 117];
+/// `LogState::boot` of a log that was cut at damage (`RaftLog::cut`).
+pub(crate) const BOOT_CUT: u64 = u64::MAX;
+/// The vote in a term whose own vote is lost: no member has this id, so
+/// every candidate of the term is refused.
+const VOTE_LOST: u64 = u64::MAX;
+/// A term found behind damage counts only up to this much above the log's:
+/// an entry's data may hold bytes that look like a record.
+const TERM_JUMP_MAX: u64 = 1 << 20;
+/// Written behind the mark of a cut, in the same write: never a record, so
+/// a crash before the zeros that replace it cannot make the log go on with
+/// an old record that happens to start there.
+const STOP: [u8; HEADER_LEN] = [0xff; HEADER_LEN];
 
 /// Progress of recovery.
 #[derive(Default)]
@@ -35,6 +75,11 @@ pub(crate) struct Recovery {
     repair: Option<(u64, u64, u64)>,
     /// The last segment held no record at all: remove it.
     drop_empty: Option<(u64, FileId)>,
+    /// The segments that go because the log is damaged before them.
+    dropped: Vec<u64>,
+    /// The newest term in whole records behind the end of the data, and
+    /// the vote in it (0: none given).
+    behind: (u64, u64),
 }
 
 /// Reading one segment.
@@ -51,15 +96,27 @@ pub(crate) struct Scan {
     read_to: u64,
     /// Bytes asked for by the read in flight.
     asked: u64,
-    /// Data ended here; checking that the rest is zero.
-    zero_from: Option<u64>,
+    /// Read in `FINE_CHUNK`s up to here.
+    fine_to: u64,
+    /// The data ends here: what follows is searched for whole records.
+    end: Option<u64>,
+    /// Something but zeros follows the end.
+    dirty: bool,
+    /// The first bad record lacks a sector.
+    lost: bool,
+    /// A whole record follows the end.
+    found: bool,
+    /// The segment was synced up to here at least, by the records there.
+    synced: u64,
+    /// Part of the file cannot be read.
+    unread: bool,
     /// Records applied from this segment.
     records: u64,
 }
 
 impl Scan {
     fn new(name: u64, file: FileId, file_len: u64) -> Self {
-        Self { name, file, file_len, buf: Vec::new(), pos: 0, buf_offset: 0, read_to: 0, asked: 0, zero_from: None, records: 0 }
+        Self { name, file, file_len, buf: Vec::new(), pos: 0, buf_offset: 0, read_to: 0, asked: 0, fine_to: 0, end: None, dirty: false, lost: false, found: false, synced: 0, unread: false, records: 0 }
     }
 
     /// Forget consumed bytes so the buffer holds at most one partial record.
@@ -68,14 +125,97 @@ impl Scan {
         self.buf_offset += self.pos as u64;
         self.pos = 0;
     }
+
+    /// The disk could not read the bytes asked for: they are read again in
+    /// small parts, and a small part is damage.
+    fn unreadable(&mut self) {
+        if self.asked > FINE_CHUNK {
+            self.fine_to = self.read_to + self.asked;
+            return;
+        }
+        self.unread = true;
+        self.end.get_or_insert(self.buf_offset + self.pos as u64);
+        self.read_to += self.asked;
+        self.buf.clear();
+        self.pos = 0;
+        self.buf_offset = self.read_to;
+    }
+
+    /// Search what follows the end of the data for whole records and note
+    /// the newest term in them, up to `term_max`, in `behind`.
+    fn search(&mut self, behind: &mut (u64, u64), term_max: u64) -> Progress {
+        let more = self.read_to < self.file_len;
+        loop {
+            // A record starts at most 3 bytes before its first byte that is
+            // not zero (its length is never 0).
+            let rest = self.buf.get(self.pos..).unwrap_or(&[]);
+            let zeros = rest.iter().position(|b| *b != 0);
+            self.dirty |= zeros.is_some();
+            self.pos += zeros.unwrap_or(rest.len()).saturating_sub(3);
+            let rest = self.buf.get(self.pos..).unwrap_or(&[]);
+            let Some(h) = record::header(rest) else {
+                return if more { Progress::NeedMore((HEADER_LEN - rest.len()) as u64) } else { Progress::End };
+            };
+            let total = HEADER_LEN + h.len.min(RECORD_MAX);
+            let fits = self.buf_offset + (self.pos + total) as u64 <= self.file_len;
+            if h.len == 0 || h.len > RECORD_MAX || !(1..=SYNCED).contains(&h.kind) || !fits {
+                self.pos += 1;
+                continue;
+            }
+            let Some(whole) = rest.get(..total) else {
+                return Progress::NeedMore((total - rest.len()) as u64);
+            };
+            match record::crc_ok(&h, whole).then(|| record::decode(h.kind, &whole[HEADER_LEN..])) {
+                Some(Ok(rec)) => {
+                    self.found = true;
+                    if let Record::Synced(to) = rec {
+                        self.synced = self.synced.max(to.min(self.buf_offset + self.pos as u64));
+                    }
+                    for (term, vote) in terms_of(&rec).filter(|(term, _)| *term <= term_max) {
+                        if term > behind.0 || (term == behind.0 && vote != VOTE_LOST) {
+                            *behind = (term, vote);
+                        }
+                    }
+                    self.pos += total;
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+}
+
+/// The bad record of these bytes at `offset` lacks one of its sectors, as a
+/// write cut short does: a new log is zeros. A damaged record has them all.
+fn lost_sector(offset: u64, mut bytes: &[u8]) -> bool {
+    let mut to_next = (SECTOR - offset % SECTOR) as usize;
+    while !bytes.is_empty() {
+        let (part, rest) = bytes.split_at(to_next.min(bytes.len()));
+        if part.iter().all(|b| *b == 0) {
+            return true;
+        }
+        (bytes, to_next) = (rest, SECTOR as usize);
+    }
+    false
+}
+
+/// The terms a record shows this member was in, with its vote in each if
+/// the record tells (else `VOTE_LOST`).
+fn terms_of(rec: &Record) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let (one, entries) = match rec {
+        Record::HardState(hs) => (Some((hs.term, hs.vote)), &[][..]),
+        Record::Begin { term, .. } | Record::Snapshot { term, .. } => (Some((*term, VOTE_LOST)), &[][..]),
+        Record::Entries { entries, .. } => (None, &entries[..]),
+        _ => (None, &[][..]),
+    };
+    one.into_iter().chain(entries.iter().map(|e| (e.term, VOTE_LOST)))
 }
 
 /// What parsing the buffered bytes led to.
 enum Progress {
     /// At least this many more bytes are needed.
     NeedMore(u64),
-    /// The segment's data ends at `at`; `clean` if only zeros follow.
-    End { at: u64, clean: bool },
+    /// The whole file was read.
+    End,
 }
 
 /// Segment names are `<first index:020>.log`; anything else is ignored.
@@ -143,7 +283,12 @@ impl RaftLog {
         let name = rec.names.get(rec.at).copied().unwrap_or(0);
         match result {
             Ok((file, len)) => {
-                rec.scan = Some(Scan::new(name, file, len));
+                let mut scan = Scan::new(name, file, len);
+                if self.damage.is_some() {
+                    // Behind the damage: only searched.
+                    scan.end = Some(0);
+                }
+                rec.scan = Some(scan);
                 self.scan_step(rec, out);
             }
             Err(e) => self.fail(format!("cannot open segment {name}: {e:?}")),
@@ -169,6 +314,7 @@ impl RaftLog {
                 // The runtime took it from the pool.
                 plinth_core::buf::recycle(data);
             }
+            Err(IoError::Os(n)) if UNREADABLE.contains(&n) => scan.unreadable(),
             Err(e) => {
                 let name = scan.name;
                 self.fail(format!("cannot read segment {name}: {e:?}"));
@@ -184,7 +330,7 @@ impl RaftLog {
             self.fail("recovery without a segment".to_string());
             return;
         };
-        let progress = match self.scan_records(&mut scan, &mut rec.seen_begin) {
+        let progress = match self.scan_records(&mut scan, &mut rec) {
             Ok(p) => p,
             Err(e) => {
                 self.fail(e);
@@ -192,11 +338,11 @@ impl RaftLog {
             }
         };
         match progress {
-            Progress::End { at, clean } => self.end_segment(rec, scan, at, clean, out),
+            Progress::End => self.end_segment(rec, scan, out),
             Progress::NeedMore(need) => {
                 scan.compact();
                 let left = scan.file_len.saturating_sub(scan.read_to);
-                let len = need.max(READ_CHUNK).min(left);
+                let len = if scan.read_to < scan.fine_to { FINE_CHUNK } else { need.max(READ_CHUNK) }.min(left);
                 let Ok(len32) = u32::try_from(len) else {
                     self.fail(format!("read of {len} bytes in segment {}", scan.name));
                     return;
@@ -211,32 +357,26 @@ impl RaftLog {
         }
     }
 
-    /// Apply every whole record in the buffer.
-    fn scan_records(&mut self, scan: &mut Scan, seen_begin: &mut bool) -> Result<Progress, String> {
+    /// Apply every whole record in the buffer, up to the first bad one;
+    /// search what follows it.
+    fn scan_records(&mut self, scan: &mut Scan, rec: &mut Recovery) -> Result<Progress, String> {
         loop {
+            if scan.end.is_some() {
+                return Ok(scan.search(&mut rec.behind, self.state.hard.term.saturating_add(TERM_JUMP_MAX)));
+            }
             let offset = scan.buf_offset + scan.pos as u64;
             let avail = scan.buf.get(scan.pos..).unwrap_or(&[]);
             let more = scan.read_to < scan.file_len;
-            if let Some(zero_from) = scan.zero_from {
-                if avail.iter().any(|b| *b != 0) {
-                    return Ok(Progress::End { at: zero_from, clean: false });
-                }
-                scan.pos = scan.buf.len();
-                return Ok(if more { Progress::NeedMore(1) } else { Progress::End { at: zero_from, clean: true } });
-            }
             let Some(h) = record::header(avail) else {
                 if more {
                     return Ok(Progress::NeedMore((HEADER_LEN - avail.len()) as u64));
                 }
-                if avail.is_empty() {
-                    return Ok(Progress::End { at: offset, clean: true });
-                }
-                scan.zero_from = Some(offset);
+                (scan.end, scan.lost) = (Some(offset), true);
                 continue;
             };
             let total = HEADER_LEN + h.len.min(RECORD_MAX + 1);
             if h.len > RECORD_MAX || offset + total as u64 > scan.file_len {
-                scan.zero_from = Some(offset);
+                (scan.end, scan.lost) = (Some(offset), h.len <= RECORD_MAX || lost_sector(offset, &avail[..HEADER_LEN]));
                 continue;
             }
             if avail.len() < total {
@@ -244,18 +384,26 @@ impl RaftLog {
             }
             let whole = &avail[..total];
             if !record::crc_ok(&h, whole) {
-                scan.zero_from = Some(offset);
+                (scan.end, scan.lost) = (Some(offset), lost_sector(offset, whole));
                 continue;
             }
             let decoded = record::decode(h.kind, &whole[HEADER_LEN..])
                 .map_err(|e| format!("segment {} at {offset}: {e}", scan.name))?;
-            if scan.records == 0 && !matches!(decoded, Record::Begin { .. }) {
-                return Err(format!("segment {} does not start with BEGIN", scan.name));
+            if scan.records == 0 {
+                match decoded {
+                    // Entries before it are missing.
+                    Record::Begin { index, term } if rec.seen_begin && !self.state.continued_by(index, term) => {
+                        scan.end = Some(offset);
+                        continue;
+                    }
+                    Record::Begin { .. } => {}
+                    _ => return Err(format!("segment {} does not start with BEGIN", scan.name)),
+                }
             }
             scan.pos += total;
             scan.records += 1;
             let loc = Location { seg: scan.name, offset, len: total as u64 };
-            self.apply_recovered(decoded, loc, seen_begin)
+            self.apply_recovered(decoded, loc, &mut rec.seen_begin)
                 .map_err(|e| format!("segment {} at {offset}: {e}", scan.name))?;
         }
     }
@@ -284,23 +432,56 @@ impl RaftLog {
             Record::Boot(boot) => self.state.boot = boot,
             Record::Owed { below, marker } => self.state.owe_trim(below, marker),
             Record::Lower(index) => self.state.lower(index),
+            Record::Synced(_) => {}
         }
         Ok(())
     }
 
-    fn end_segment(&mut self, mut rec: Box<Recovery>, scan: Scan, at: u64, clean: bool, out: &mut Vec<Output>) {
+    fn end_segment(&mut self, mut rec: Box<Recovery>, mut scan: Scan, out: &mut Vec<Output>) {
+        let mut at = scan.end.unwrap_or(scan.file_len);
         let is_last = rec.at + 1 == rec.names.len();
-        if !clean && !is_last {
-            self.fail(format!("corrupt record in segment {} at offset {at}", scan.name));
+        rec.at += 1;
+        if scan.unread && scan.records == 0 && !scan.found {
+            // Not a bad spot: nothing of it can be read. It may be all
+            // there once the disk answers again.
+            self.fail(format!("cannot read segment {}", scan.name));
             return;
         }
-        if scan.records == 0 {
-            if !is_last {
-                self.fail(format!("segment {} holds no records", scan.name));
+        if self.damage.is_some() {
+            rec.dropped.push(scan.name);
+            out.push(Output::CloseFile { file: scan.file });
+            self.next_segment(rec, out);
+            return;
+        }
+        let cut_short = scan.lost && if self.only_copy { scan.synced <= at } else { !scan.found };
+        let damaged = scan.unread || if is_last { !cut_short } else { scan.dirty || scan.records == 0 };
+        if damaged {
+            let mut why = format!("segment {} is damaged at offset {at}", scan.name);
+            if is_last && !scan.unread && self.state.boot != self.boot {
+                why.push_str(", maybe by a power loss during a write");
+            }
+            if self.only_copy {
+                self.fail(why);
                 return;
             }
-            // Created but never written (crash right after creation).
-            rec.drop_empty = Some((scan.name, scan.file));
+            self.damage = Some(why);
+            if self.segments.is_empty() && !self.state.can_start() {
+                // Damaged inside the first header: the log starts empty.
+                let hard = HardState { commit: 0, ..self.state.hard.clone() };
+                self.state = LogState::default();
+                self.state.hard = hard;
+                self.ram = RamTail::default();
+                (scan.records, at) = (0, 0);
+            }
+        }
+        if scan.records == 0 && !(damaged && scan.name == 1) {
+            if damaged {
+                rec.dropped.push(scan.name);
+                out.push(Output::CloseFile { file: scan.file });
+            } else {
+                // Created but never written (crash right after creation).
+                rec.drop_empty = Some((scan.name, scan.file));
+            }
         } else {
             self.segments.push(Segment {
                 name: scan.name,
@@ -311,12 +492,47 @@ impl RaftLog {
                 doom: Doom::None,
                 allocating: None,
             });
-            if !clean {
+            if damaged || scan.dirty {
                 rec.repair = Some((scan.name, at, scan.file_len));
             }
         }
-        rec.at += 1;
         self.next_segment(rec, out);
+    }
+
+    /// The log is damaged behind what was applied (see the module comment):
+    /// it goes on from there with the newest term and vote it had, marked
+    /// as cut. That is durable before anything behind it goes: a crash in
+    /// between finds the damage again.
+    fn cut(&mut self, (term, vote): (u64, u64), stop: bool) {
+        let hard = &mut self.state.hard;
+        if term > hard.term || (term == hard.term && vote != 0) {
+            (hard.term, hard.vote) = (term, vote);
+        }
+        self.state.boot = BOOT_CUT;
+        let Some((seg, offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
+            self.create_segment(1);
+            self.push_sync();
+            return;
+        };
+        let mark = match offset {
+            // The group's first segment, damaged from its start.
+            0 => self.header(seg),
+            _ => vec![Record::HardState(self.state.hard.clone()), Record::Boot(BOOT_CUT)],
+        };
+        let mut data = Vec::new();
+        mark.iter().for_each(|rec| record::write(&mut data, rec));
+        let end = offset + data.len() as u64;
+        if stop {
+            data.extend_from_slice(&STOP);
+        }
+        // The next block may be unreadable: whole blocks only.
+        let whole = (offset + data.len() as u64).next_multiple_of(BLOCK) - offset;
+        data.resize(whole as usize, 0);
+        self.steps.push_back(Step::Mark { seg, offset, data });
+        self.steps.push_back(Step::Sync { seg });
+        if let Some(s) = self.segments.last_mut() {
+            (s.end, s.written) = (end, end);
+        }
     }
 
     fn finish_recovery(&mut self, rec: Recovery, out: &mut Vec<Output>) {
@@ -334,13 +550,19 @@ impl RaftLog {
             out.push(Output::CloseFile { file });
             self.steps.push_back(Step::Remove { seg: name });
         }
+        if self.damage.is_some() {
+            self.cut(rec.behind, rec.repair.is_some());
+        }
         let repaired = rec.repair.is_some();
         if let Some((seg, from, to)) = rec.repair {
             // The "truncating rewrite": nothing old may stay after the cut,
             // or a later crash could make it look like a newer record.
-            let mut offset = from;
+            let mut offset = self.segments.last().map_or(from, |s| s.end);
+            // The bytes of `STOP` too, and whole blocks for those that
+            // cannot be read.
+            let to = to.max(offset + STOP.len() as u64).next_multiple_of(BLOCK);
             while offset < to {
-                let len = (to - offset).min(ZERO_CHUNK);
+                let len = (to - offset).min(ZERO_CHUNK - offset % BLOCK);
                 self.steps.push_back(Step::Zero { seg, offset, len });
                 offset += len;
             }
@@ -371,6 +593,10 @@ impl RaftLog {
         self.queued_unsynced = !self.segments.is_empty();
         self.push_sync();
         self.need_sync = false;
+        if !rec.dropped.is_empty() {
+            self.steps.extend(rec.dropped.iter().map(|seg| Step::Remove { seg: *seg }));
+            self.steps.push_back(Step::SyncDir);
+        }
         self.steps.push_back(Step::Recovered);
         self.evict();
         // Opened in another machine boot than last time: a power loss (or

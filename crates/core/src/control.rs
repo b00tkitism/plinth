@@ -188,15 +188,14 @@ pub enum Admin {
         learners: Vec<NodeId>,
     },
     /// Join an existing group as an empty member. It knows no members, and
-    /// never campaigns, until the leader's snapshot names them.
+    /// never campaigns, until the leader names them: beside its log's first
+    /// entry, or in a snapshot.
     JoinGroup {
         /// Group.
         group: GroupId,
     },
-    /// Raft membership change, proposed by the leader. Refused while the
-    /// group's log was never trimmed if it adds a voter that holds none of
-    /// it: only a snapshot tells an empty member who the members are. Also
-    /// refused until a majority of the new voters holds some of the log.
+    /// Raft membership change, proposed by the leader. Refused until a
+    /// majority of the new voters holds some of the log.
     ChangeMembers {
         /// Group.
         group: GroupId,

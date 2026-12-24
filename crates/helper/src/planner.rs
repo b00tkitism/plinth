@@ -775,9 +775,7 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
     let old = mover.cluster.voters(g);
     let added: Vec<NodeId> = m.voters.iter().copied().filter(|n| !old.contains(n)).collect();
     cluster::step_each(&mover.cluster, &added, &Admin::JoinGroup { group: g }, deadline).await?;
-    // A read replica starts with the new members as its configuration: a
-    // log the leader never trimmed begins after the group's first
-    // configuration, which a member joining empty would never learn. As a
+    // A read replica starts with the new members as its configuration. As a
     // learner it never votes on it. A start of a member that has the group
     // answers done.
     let replicas: Vec<NodeId> = m.learners.iter().copied().filter(|n| n.dc() == g.dc() && !old.contains(n)).collect();

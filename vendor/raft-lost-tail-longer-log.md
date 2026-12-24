@@ -29,7 +29,7 @@ So the two effects of giving up are split by log position:
 5. A member its configuration removed (or demoted to learner) may hold
    the entries the voters lost (in seed 1555 the removal itself). raft
    never lets it campaign; the node does when a voter whose log is behind
-   it asks for a vote (`removed_and_ahead`, periodic sync only), and hands
+   it asks for a vote (`removed_and_ahead`), and hands
    leadership over once it won (`hand_over_if_removed`). `become_leader`
    no longer unwraps its own progress, which the removal deleted.
 

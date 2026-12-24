@@ -2,9 +2,10 @@
 //! or one whose first step crashed before its first write and ran again. It
 //! must learn the group's members, also from a group so young that its log
 //! still starts at the first entry: such a log holds the changes since the
-//! group's first configuration, not that one.
+//! group's first configuration, not that one. The same for a member whose log
+//! was damaged: it goes on from in front of the damage (`plinth_log`).
 
-use crate::cluster_tests::{activate, ask, send, World};
+use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
 use plinth_core::config::EngineConfig;
 use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
@@ -13,7 +14,7 @@ use plinth_core::{DcId, Key, LogIndex, MapEpoch, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvItem, KvReply};
 use plinth_wire::{from_bytes, to_bytes};
 use prost::Message as _;
-use raft::eraftpb::{Entry, Message as RaftMessage, MessageType};
+use raft::eraftpb::{ConfState, Entry, Message as RaftMessage, MessageType};
 
 type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
 
@@ -139,15 +140,17 @@ fn crash_before_first_write(w: &mut World, helper: u64, admin: &Admin, cfg: Engi
 }
 
 /// Of voters `l`, `behind` and `ahead`, only `l` and `ahead` hold the last
-/// acknowledged write; `l` stops dead. The other two are a quorum, and only
-/// `ahead` can win: it must lead.
+/// acknowledged write; `l` stops dead. The other two are a quorum: one of
+/// them must lead with that write. (`behind` can once a member removed a
+/// moment ago handed it on.)
 fn the_longer_log_leads(mut w: World, l: usize, behind: usize, ahead: usize, client: u64, key: Key) {
     w.cut = Some(behind);
     assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+    let acked = committed(&w, l);
     w.frozen = Some(l);
     w.cut = None;
     let members = w.nodes[ahead].group_members(GROUP);
-    let led = w.run_until(30_000, |w| role(w, ahead) == Some(Role::Leader));
+    let led = w.run_until(30_000, |w| [ahead, behind].into_iter().any(|i| role(w, i) == Some(Role::Leader) && committed(w, i) > acked));
     assert!(led, "two of three voters are up and none leads; node {} knows the members {members:?}: {}", ahead + 1, w.describe());
 }
 
@@ -298,9 +301,10 @@ fn a_learner_starts_while_a_voter_is_replaced() {
 }
 
 /// A leader whose own log is not trimmed yet sends a new voter that log from
-/// its first entry. The voter takes none of it and waits for a snapshot.
+/// its first entry, and beside it the members the group began with. Without
+/// them the voter takes none of it.
 #[test]
-fn a_joined_member_takes_no_log_from_its_first_entry() {
+fn a_joined_member_takes_no_log_that_does_not_name_the_members() {
     let mut w = World::with_config(3, |c| c);
     let h = connect_helper(&mut w, CRASHED);
     assert_eq!(step(&mut w, h, &Admin::JoinGroup { group: GROUP }), Ok(()));
@@ -312,6 +316,41 @@ fn a_joined_member_takes_no_log_from_its_first_entry() {
     w.send_test(peer, &to_bytes(&PeerMsg::Raft { group: GROUP, msg: append.encode_to_vec() }));
     w.run_until(1_000, |_| false);
     assert_eq!(committed(&w, CRASHED), Some(LogIndex(0)));
+    let first = ConfState { voters: ids(&[0, 1, CRASHED]).iter().map(|n| n.0).collect(), ..ConfState::default() };
+    let append = RaftMessage { context: first.encode_to_vec(), ..append };
+    w.send_test(peer, &to_bytes(&PeerMsg::Raft { group: GROUP, msg: append.encode_to_vec() }));
+    w.run_until(1_000, |_| false);
+    assert_eq!(committed(&w, CRASHED), Some(LogIndex(1)));
+    assert_eq!(w.nodes[CRASHED].group_members(GROUP), ids(&[0, 1, CRASHED]));
+    // Also after a restart.
+    w.restart(CRASHED, config(CRASHED as u64 + 1));
+    assert!(w.run_until(1_000, |w| runs(w, CRASHED)), "{}", w.describe());
+    assert_eq!(w.nodes[CRASHED].group_members(GROUP), ids(&[0, 1, CRASHED]));
+}
+
+/// A group of two voters (one is being replaced), and one's log is damaged
+/// from the start. Nothing commits without it, not even a new leader's first
+/// entry, so nothing can be snapshot either: it takes the log itself.
+#[test]
+fn one_of_two_voters_that_lost_its_whole_log_heals() {
+    for leader_too in [false, true] {
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(3, |c| c));
+        let key = key(7);
+        let (l, _) = first_write(&mut w, &helpers, key);
+        let hurt = (l + 1) % 3;
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l.min(hurt), l.max(hurt)]), learners: vec![] });
+        catch_up(&mut w, hurt, l);
+        restart_damaged(&mut w, &mut helpers, hurt, true, 0.0);
+        if leader_too {
+            w.restart(l, config(l as u64 + 1));
+            helpers[l] = connect_helper(&mut w, l);
+        }
+        assert!(w.run_until(60_000, |w| w.leader().is_some_and(|l| w.serving(l))), "{}", w.describe());
+        let led = w.leader().expect("a leader");
+        let client = w.connect_test(led, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 9, send(key, 9)), KvReply::Done { .. }));
+        assert_eq!(history_len(&ask(&mut w, client, 10, history(key))), 2);
+    }
 }
 
 /// A join is answered once it is on disk: an engine started again before
@@ -353,12 +392,10 @@ fn a_repeated_start_is_not_done_before_its_first_write_is() {
     }
 }
 
-/// A new voter waits for the group's first trim, and a trim for a snapshot.
-/// The refusal starts one: not at the next `snapshot_interval_ms` (a minute),
-/// and a group without a single write, which takes none by itself, would
-/// refuse a new voter for good.
+/// A new voter waits for no snapshot: a group without a single write, which
+/// takes none by itself, would refuse it for good.
 #[test]
-fn a_young_group_takes_a_new_voter_within_seconds() {
+fn a_young_group_takes_a_new_voter_without_a_snapshot() {
     for written in [true, false] {
         let (mut w, helpers) = created_cluster_on(World::with_config(ADDED + 1, |c| c));
         let l = if written {
@@ -369,12 +406,14 @@ fn a_young_group_takes_a_new_voter_within_seconds() {
         };
         let h = connect_helper(&mut w, ADDED);
         done(&mut w, h, &Admin::JoinGroup { group: GROUP });
+        let change = Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2, ADDED]), learners: vec![] };
         let asked = w.now;
-        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2, ADDED]), learners: vec![] });
-        let took_ms = w.now.since(asked) / 1_000_000;
-        assert!(took_ms < 10_000, "written: {written}: {took_ms} ms");
-        catch_up(&mut w, ADDED, l);
-        assert_eq!(w.nodes[ADDED].group_members(GROUP), ids(&[0, 1, 2, ADDED]));
+        done(&mut w, helpers[l], &change);
+        // (Asked again after a second: the leader had not heard yet that
+        // the others hold its first entry.)
+        assert!(w.now.since(asked) < 2_000_000_000, "written: {written}");
+        assert_eq!(w.nodes[l].group_status(GROUP).map(|s| s.first_index), Some(LogIndex(1)), "never trimmed");
+        assert!(w.run_until(1_000, |w| w.nodes[ADDED].group_members(GROUP) == ids(&[0, 1, 2, ADDED])), "written: {written}: {}", w.describe());
     }
 }
 
@@ -400,4 +439,125 @@ fn a_change_waits_until_a_majority_of_its_voters_holds_the_log() {
     done(&mut w, h, &Admin::JoinGroup { group: GROUP });
     done(&mut w, helpers[l], &change(&[l, ADDED]));
     assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }));
+}
+
+/// Both sync modes.
+const MODES: [bool; 2] = [true, false];
+
+/// Node `i` ends, a byte of its log changes (`part` of the way into its last
+/// file), and it starts again.
+fn restart_damaged(w: &mut World, helpers: &mut [u64], i: usize, sync_on_commit: bool, part: f64) {
+    let dir = format!("log/{}/", GROUP.0);
+    let log = w.disks[i].files.iter_mut().filter(|(p, _)| p.starts_with(&dir)).last().expect("a log").1;
+    let end = log.iter().rposition(|b| *b != 0).expect("records");
+    log[5 + (end as f64 * part) as usize] ^= 0x10;
+    w.restart(i, EngineConfig { sync_on_commit, ..config(i as u64 + 1) });
+    helpers[i] = connect_helper(w, i);
+}
+
+/// Nodes 1-3 with `n` writes on every one of them: the leader, a client of
+/// it and the key.
+fn with_writes(sync_on_commit: bool, n: u64) -> (World, Vec<u64>, usize, u64, Key) {
+    let (mut w, helpers) = created_cluster_on(World::with_config(3, |c| EngineConfig { sync_on_commit, ..c }));
+    let key = key(7);
+    let (l, client) = first_write(&mut w, &helpers, key);
+    for i in 2..=n {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    for i in 0..3 {
+        catch_up(&mut w, i, l);
+    }
+    (w, helpers, l, client, key)
+}
+
+/// Run until `cond`, storing every upload the engines ask for meanwhile.
+fn run_storing(w: &mut World, helpers: &[u64], ms: u64, mut cond: impl FnMut(&mut World) -> bool) -> bool {
+    w.run_until(ms, |w| {
+        for h in helpers {
+            for frame in w.take_frames(*h) {
+                if let Ok(FromEngine::Upload { group, object, .. }) = from_bytes::<FromEngine>(&frame) {
+                    for dc in [DcId(1), DcId(2)] {
+                        w.control(*h, &ToEngine::Verified { group, object: object.clone(), dc });
+                    }
+                }
+            }
+        }
+        cond(w)
+    })
+}
+
+/// A follower whose log is damaged takes what it lacks from the leader, by
+/// itself, and leads with every write once the old leader is gone: damaged
+/// half way (it keeps a part) and in its first header (it starts empty, and
+/// needs the young group's first snapshot).
+#[test]
+fn a_member_with_a_damaged_log_heals_and_can_lead() {
+    for sync in MODES {
+        for part in [0.0, 0.5] {
+            let (mut w, mut helpers, l, _, key) = with_writes(sync, 20);
+            let (hurt, other) = ((l + 1) % 3, (l + 2) % 3);
+            restart_damaged(&mut w, &mut helpers, hurt, sync, part);
+            assert!(committed(&w, hurt) < committed(&w, l), "nothing was lost");
+            let whole = |w: &mut World| committed(w, hurt) >= committed(w, l) && w.nodes[hurt].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| !r.lost_tail);
+            assert!(run_storing(&mut w, &helpers, 60_000, whole), "sync {sync}, part {part}: {}", w.describe());
+            // Only it and the old leader hold the last write: it must lead.
+            let l = w.leader().expect("a leader");
+            if l == hurt {
+                continue;
+            }
+            let client = w.connect_test(l, Listener::Client);
+            w.cut = Some(other);
+            assert!(matches!(ask(&mut w, client, 100, send(key, 100)), KvReply::Done { .. }), "sync {sync}, part {part}");
+            let acked = committed(&w, l);
+            w.frozen = Some(l);
+            w.cut = None;
+            let led = w.run_until(30_000, |w| role(w, hurt) == Some(Role::Leader) && committed(w, hurt) > acked);
+            assert!(led, "sync {sync}, part {part}: {}", w.describe());
+            if part == 0.0 {
+                // Its log is trimmed: it fetches the state, which nobody
+                // answers here.
+                continue;
+            }
+            assert!(w.run_until(5_000, |w| w.serving(hurt)), "{}", w.describe());
+            let client = w.connect_test(hurt, Listener::Client);
+            assert_eq!(history_len(&ask(&mut w, client, 1, history(key))), 21, "sync {sync}, part {part}");
+        }
+    }
+}
+
+/// Two members hold a write; one of them ends and the other's log is
+/// damaged in front of it. The third, which never got it, must not lead with
+/// that member's vote: the write is still there once the first is back. Nor
+/// when the third lost power meanwhile (sim seed 92105898): two members back
+/// from a power loss soon go on without the third, but this one knows that
+/// writes are missing.
+#[test]
+fn a_damaged_log_does_not_vote_for_one_that_lacks_its_writes() {
+    for (sync, power_loss) in [(true, false), (false, false), (false, true)] {
+        let (mut w, mut helpers, l, client, key) = with_writes(sync, 20);
+        let (hurt, behind) = ((l + 1) % 3, (l + 2) % 3);
+        w.cut = Some(behind);
+        for i in 21..=30 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, hurt, l);
+        w.frozen = Some(l);
+        w.cut = None;
+        if power_loss {
+            w.restart(behind, EngineConfig { sync_on_commit: sync, boot_id: 2, ..config(behind as u64 + 1) });
+            helpers[behind] = connect_helper(&mut w, behind);
+        }
+        restart_damaged(&mut w, &mut helpers, hurt, sync, 0.8);
+        let leads = |w: &World, i: usize| role(w, i) == Some(Role::Leader);
+        assert!(!w.run_until(60_000, |w| leads(w, behind) || leads(w, hurt)), "sync {sync}, power loss {power_loss}: leads without the writes: {}", w.describe());
+        w.thaw();
+        let healed = |w: &mut World| {
+            let whole = |i: usize| w.nodes[i].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| !r.lost_tail);
+            w.leader().is_some_and(|l| w.serving(l) && (0..3).all(|i| whole(i) && committed(w, i) >= committed(w, l)))
+        };
+        assert!(run_storing(&mut w, &helpers, 60_000, healed), "sync {sync}, power loss {power_loss}: {}", w.describe());
+        let led = w.leader().expect("a leader");
+        let client = w.connect_test(led, Listener::Client);
+        assert_eq!(history_len(&ask(&mut w, client, 1, history(key))), 30, "sync {sync}");
+    }
 }

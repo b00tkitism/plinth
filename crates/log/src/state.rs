@@ -71,7 +71,8 @@ pub(crate) struct LogState {
     pub owed: Option<(u64, SnapshotMarker)>,
     /// Raft's applied index as last reported (RAM floor).
     pub applied: u64,
-    /// The machine boot the log was last opened in (0 = none recorded).
+    /// The machine boot the log was last opened in (0 = none recorded,
+    /// `BOOT_CUT` = cut at damage since).
     pub boot: u64,
 }
 
@@ -251,13 +252,22 @@ impl LogState {
             self.since_point = 0;
             return Ok(());
         }
-        if self.last.saturating_add(1) != index {
-            return Err(format!("segment begins at {index} but the log ends at {}", self.last));
+        if !self.continued_by(index, term) {
+            return Err(format!("segment begins at {index} after term {term}, the log ends at {}", self.last));
         }
-        match self.term_of(index - 1) {
-            Ok(t) if t == term => Ok(()),
-            _ => Err(format!("segment begins after term {term}, log disagrees")),
-        }
+        Ok(())
+    }
+
+    /// Whether a segment that begins at `index` after term `term` goes on
+    /// where the log ends.
+    pub fn continued_by(&self, index: u64, term: u64) -> bool {
+        self.last.checked_add(1) == Some(index) && self.term_of(self.last).is_ok_and(|t| t == term)
+    }
+
+    /// Whether raft can start from what the log holds: the members are
+    /// known and the commit index is inside the log.
+    pub fn can_start(&self) -> bool {
+        !self.confs.is_empty() && self.hard.commit <= self.last && self.hard.commit.saturating_add(1) >= self.first
     }
 
     /// Record the configuration in effect from `index`.

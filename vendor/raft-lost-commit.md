@@ -23,13 +23,19 @@ is fatal in `RaftLog::maybe_append`. So:
    effect at that index: a configuration change can be among the lost
    entries (sim seed 83704342: the member that had applied one
    stopped its process on the leader's append, after every restart).
+4. A member answers an append that starts below its commit, and a
+   snapshot below it, with what that message showed to be the same on both
+   sides, not with its commit: the leader may lack what lies between. Told
+   of the commit, a leader whose own log ended below it believed the member
+   to hold entries it does not have itself, sent an append from beyond its
+   end, and the member panicked (or, once the leader's log had grown past
+   it, counted for entries it did not hold).
 
 The node (`crates/node/src/group.rs`, `lost_commit_at` and
-`Group::lower_lost_commit`) calls it before stepping an append of the
-current or a newer term that holds another term at or below this member's
-commit, at an index it still holds: below the first such index. raft then
-replaces the stale entries like any uncommitted tail. Only in
-periodic-sync mode; with sync on commit the node fails instead. It also
+`Group::lower_lost_commit`) calls it before stepping an append or a
+snapshot of the current or a newer term that holds another term at or below
+this member's commit, at an index it still holds: below the first such
+index. raft then replaces the stale entries like any uncommitted tail. It also
 ends a follower copy that applied the entries, lowers its durable index,
 and lowers the plinth log's commit, applied floor and configuration
 history first (`RaftLog::lower_floors`, one record written before the
@@ -81,6 +87,26 @@ applied on). Nothing else changes.
      /// Request a snapshot from a leader.
      pub fn request_snapshot(&mut self) -> Result<()> {
          if self.state == StateRole::Leader {
+@@ -2648,7 +2648,8 @@
+             let mut to_send = Message::default();
+             to_send.set_msg_type(MessageType::MsgAppendResponse);
+             to_send.to = m.from;
+-            to_send.index = self.raft_log.committed;
++            // Only what this append shows (patch: vendor/raft-lost-commit.md).
++            to_send.index = cmp::min(self.raft_log.committed, m.index + m.entries.len() as u64);
+             to_send.commit = self.raft_log.committed;
+             self.r.send(to_send, &mut self.msgs);
+             return;
+@@ -2842,7 +2846,8 @@
+             let mut to_send = Message::default();
+             to_send.set_msg_type(MessageType::MsgAppendResponse);
+             to_send.to = m.from;
+-            to_send.index = self.raft_log.committed;
++            // Only what this snapshot shows (patch: vendor/raft-lost-commit.md).
++            to_send.index = cmp::min(self.raft_log.committed, sindex);
+             self.r.send(to_send, &mut self.msgs);
+         }
+     }
 --- a/src/raw_node.rs
 +++ b/src/raw_node.rs
 @@ -20,7 +20,7 @@

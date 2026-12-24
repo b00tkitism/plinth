@@ -1446,9 +1446,29 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             self.nodes[i].disk.process_crash();
         }
+        self.damage_log(i);
         let quick = if power { None } else { self.quick_restart() };
         let back = quick.unwrap_or_else(|| self.rng.gen_range(100..RESTART_MAX_MS) * MS);
         self.schedule_in(back, Event::Restart { node: i });
+    }
+
+    /// Now and then a file of node `i`, which just ended, is damaged: the
+    /// log of a group whose other members hold all they ever did, so
+    /// nothing may be lost.
+    fn damage_log(&mut self, i: usize) {
+        // Numbers of its own: a seed without damage runs as before.
+        let mut rng = ChaCha8Rng::seed_from_u64(self.cfg.seed ^ DAMAGE_SALT ^ self.now);
+        if !self.faults_on || self.cfg.voters == Voters::ONE || !rng.gen_bool(0.15) {
+            return;
+        }
+        let group = |p: &str| p.strip_prefix("log/")?.split_once('/')?.0.parse().ok().map(GroupId);
+        let whole = |g: GroupId| self.behind.range((g, 0)..=(g, usize::MAX)).all(|((_, n), _)| *n == i);
+        let logs: Vec<(GroupId, String)> = self.nodes[i].disk.paths().filter_map(|p| Some((group(p)?, p.to_string()))).filter(|(g, _)| whole(*g)).collect();
+        let Some((g, path)) = logs.get(rng.gen_range(0..logs.len().max(1))) else { return };
+        if let Some(what) = self.nodes[i].disk.damage(path, &mut rng) {
+            self.note(format!("node {} file {path} damaged: {what}", i + 1));
+            self.behind.entry((*g, i)).or_default().push(self.now);
+        }
     }
 
     // ----- network -------------------------------------------------------
@@ -1975,6 +1995,8 @@ pub(crate) fn pair(a: usize, b: usize) -> (usize, usize) {
 /// Salt of the RNG the per-seed engine settings come from (apart from the
 /// world's, so pinning one setting replays the rest of the seed unchanged).
 const KNOB_SALT: u64 = 0x5EED_C0F1_6000_0001;
+/// Salt of the RNG that damages files.
+const DAMAGE_SALT: u64 = 0xDA3A_6ED0_F11E_0001;
 /// This seed's `sync_on_commit`: drawn from the seed, unless `cfg` pins it.
 /// One voter always syncs on commit (the engine refuses periodic sync).
 pub(crate) fn draw_sync(cfg: &SimConfig) -> bool {

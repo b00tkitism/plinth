@@ -1356,7 +1356,7 @@ impl<E: NodeEngine> Leader<E> {
             // one kept its upload in memory. With one voter nobody else
             // holds that log, and an idle group takes no other snapshot.
             if env.cfg.voters == Voters::ONE && self.announce.as_ref().is_some_and(|r| !r.is_empty()) {
-                self.first_snapshot();
+                self.snapshot_soon(self.last_snapshot_index.0 + 1);
             }
             self.sweep = Some(SegSweep::start(self.group, self.announce.take(), sink));
         }
@@ -3086,15 +3086,6 @@ impl<E: NodeEngine> Leader<E> {
     /// `past`: the change's log index, or one at or above it.
     pub(crate) fn snapshot_soon(&mut self, past: u64) {
         self.snapshot_past = Some(self.snapshot_past.map_or(past, |p| p.max(past)));
-    }
-
-    /// A new voter waits for the log's first trim (`group::NEVER_TRIMMED`),
-    /// which follows a snapshot of this leader: take the first one now. A
-    /// group without a write takes none by itself.
-    pub(crate) fn first_snapshot(&mut self) {
-        if self.own_snapshot_at.is_none() && !self.snapshot_wanted && !self.writer.has_snapshot() {
-            self.snapshot_soon(self.last_snapshot_index.0 + 1);
-        }
     }
 
     /// A snapshot is taken at the last applied batch, so one asked to

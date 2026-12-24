@@ -294,9 +294,10 @@ pub struct Tune {
     /// may be lost, and the member reports it (`GroupStatus::tail_unguarded`).
     pub lost_tail_grace_ms: u64,
     // CONTRACT: added (periodic sync).
-    /// The same when no other member that lost its tail answered it: the
-    /// members holding the writes it lost may only be away, so it waits
-    /// much longer (an operator should bring them back first).
+    /// The same when no other member that lost its tail answered it, or when
+    /// it knows that it lost writes (its log was damaged): the members
+    /// holding them may only be away, so it waits much longer (an operator
+    /// should bring them back first).
     pub lost_tail_alone_ms: u64,
     /// Outbox entries per destination (DC, group) kept in RAM; older ones
     /// move to disk at the next slice.
