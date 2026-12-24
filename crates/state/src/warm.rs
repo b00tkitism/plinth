@@ -510,12 +510,16 @@ impl<E: ShellEngine> State<E> {
     /// entries expired.
     pub(crate) fn due_slice_impl(&self, now: LogTime) -> Option<E::Cmd> {
         let interval = now >= self.sh.slice_at.plus_ms(self.sh.tune.slice_ms);
-        let (pending, bytes) = self.eng.slice_pending(&self.sh);
-        let big = bytes as u64 >= self.sh.tune.slice_bytes;
+        let pending = self.eng.slice_pending(&self.sh).0;
         // A pass under way always gets its next slice, which may find
         // nothing left (the units moved away) and end it.
-        let due = self.sh.slice_more || (pending && (interval || big)) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
+        let due = self.sh.slice_more || (pending && (interval || self.slice_big())) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
         due.then(|| CoreCmd::Slice(Slice { close: false }).into())
+    }
+
+    /// True if `tune.slice_bytes` wait in RAM for a slice.
+    pub(crate) fn slice_big(&self) -> bool {
+        self.eng.slice_pending(&self.sh).1 as u64 >= self.sh.tune.slice_bytes
     }
 
     /// True if some destination group has more RAM outbox entries than

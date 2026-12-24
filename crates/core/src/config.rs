@@ -221,9 +221,10 @@ pub struct Tune {
     /// ...or sooner, once this many bytes of entries wait in RAM.
     pub slice_bytes: u64,
     /// One slice writes about this many bytes of units at most, so its
-    /// apply stays short; what is left goes in the next slice, proposed at
-    /// once. A closing slice (snapshot) writes everything. A group setting
-    /// (`GroupTune`): every replica cuts at the same place.
+    /// apply stays short; what is left goes in the next slice, a tick later
+    /// (at once while `slice_bytes` wait). A closing slice (snapshot) writes
+    /// everything. A group setting (`GroupTune`): every replica cuts at the
+    /// same place.
     pub slice_step_bytes: u32,
     // CONTRACT: the read cache (node, one per engine).
     /// Byte budget of the engine's read cache.

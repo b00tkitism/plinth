@@ -323,8 +323,8 @@ pub struct Shell<E: ShellEngine> {
     /// is due; not encoded: after a restore a slice is due at once).
     pub(crate) slice_at: LogTime,
     /// The last slice stopped at the group's `slice_step_bytes`: its pass
-    /// goes on in the next one, due at once. Never set at a snapshot, so
-    /// never encoded.
+    /// goes on in the next one, whatever `slice_ms` says. Never set at a
+    /// snapshot, so never encoded.
     pub(crate) slice_more: bool,
     /// Counts moves (and rare by-media changes) that may change what any
     /// index lookup sees; lookups started before the latest one are asked
@@ -533,16 +533,22 @@ impl<E: ShellEngine> State<E> {
     // CONTRACT: replaces `due_warm_cut` and `warm_cut_at`.
     /// The `Slice` to propose at leader time `now`, if one is due (data in
     /// RAM and `tune.slice_ms` passed or `tune.slice_bytes` waiting, an
-    /// outbox over its RAM cap, or expired dedup entries; at once after a
+    /// outbox over its RAM cap, or expired dedup entries; always after a
     /// slice that stopped at the group's `slice_step_bytes`).
     pub fn due_slice(&self, now: LogTime) -> Option<E::Cmd> {
         self.due_slice_impl(now)
     }
 
     /// True if the last slice stopped at the group's `slice_step_bytes`: the
-    /// leader proposes the next one, which goes on there, at once.
+    /// leader proposes the next one, which goes on there, at its next tick.
     pub fn slice_more(&self) -> bool {
         self.sh.slice_more
+    }
+
+    /// `slice_more`, and the group is behind: `tune.slice_bytes` wait, or an
+    /// outbox is over its RAM cap. The next slice then goes out at once.
+    pub fn slice_behind(&self) -> bool {
+        self.sh.slice_more && (self.slice_big() || self.spill_due())
     }
 
     /// The group's settings `apply` reads (set by `SetGroupTune`).

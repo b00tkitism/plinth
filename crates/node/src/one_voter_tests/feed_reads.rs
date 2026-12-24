@@ -6,6 +6,7 @@
 //! leadership moves while a read is in flight.
 
 use super::*;
+use crate::group::tick_ms;
 use plinth_core::control::FromEngine;
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRewound};
 use plinth_core::io::{ConnId, Input};
@@ -1211,6 +1212,29 @@ fn a_slice_cut_at_its_budget_is_followed_at_once_until_nothing_waits() {
     assert_eq!(r.states[&k].changes, changes, "every change left RAM: {}", c.w.describe());
     let (slices, _) = slice_counts(&mut c.w.nodes[0]);
     assert!(slices >= changes, "one state per slice: {slices} slices for {changes} changes");
+}
+
+/// A group that is not behind (`slice_bytes` far away) leaves the ticks
+/// between two slices of a pass to its writes.
+#[test]
+fn the_slices_of_a_pass_go_one_per_tick_while_little_waits() {
+    let k = key(42);
+    let mut c = Lone::new(1, |cfg| {
+        let cfg = step_tune(cfg);
+        let tune = Tune { slice_ms: 1_000, slice_bytes: u64::MAX, ..cfg.tune.clone() };
+        EngineConfig { tune, ..cfg }
+    });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    let changes = burst(&mut c, k, 1);
+    c.run_until(1_100, |_, _| false);
+    let _ = slice_counts(&mut c.w.nodes[0]);
+    c.run_until(1_000, |_, _| false);
+    let (slices, _) = slice_counts(&mut c.w.nodes[0]);
+    let ticks = 1_000 / tick_ms(&Tune::default());
+    assert!(changes > 4 * ticks, "the pass outlasts the test: {changes} changes");
+    assert!((ticks / 2..=ticks + 1).contains(&slices), "{slices} slices in {ticks} ticks");
 }
 
 /// All the bytes waiting on a connection become one read, as from a socket.

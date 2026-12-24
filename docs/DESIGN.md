@@ -607,8 +607,10 @@ unit with something waiting, in key order, to the group's open warm segment
 `warm/<group>/<index>.seg`. The shell then appends outbox records (see the
 outbox spill below). A slice stops adding units once it wrote
 `slice_step_bytes` (256 KiB, a group setting) and leaves the rest for the next
-one, which the leader proposes as soon as it applied, so no apply holds the loop
-for long. These slices are one pass: its units are taken when it starts, so a
+one, so no apply holds the loop for long. The leader proposes that one at its
+next tick (25 ms), so no write waits behind several in a row; while
+`slice_bytes` or more wait, or an outbox is over its RAM cap, it proposes it as
+soon as the last one applied. These slices are one pass: its units are taken when it starts, so a
 unit written meanwhile waits for the next pass instead of getting a short run
 in every slice (more runs are more merges). A closing slice writes everything
 and ends the pass; no snapshot begins inside one. When several groups' slices

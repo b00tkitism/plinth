@@ -1478,8 +1478,10 @@ impl<E: NodeEngine> Leader<E> {
             Waiter::Slice { snapshot } => {
                 self.slice_inflight = false;
                 if self.state.slice_more() {
-                    // It stopped at its budget: the next one goes out at
-                    // the end of this apply (`after_apply`).
+                    // It stopped at its budget: the next one goes out at the
+                    // next tick, so no write waits behind several in a row,
+                    // or at the end of this apply when the group is behind
+                    // (`after_apply`).
                     self.next_slice_check = sink.now;
                 }
                 // A refused closing slice closed nothing: the slice
@@ -1592,7 +1594,7 @@ impl<E: NodeEngine> Leader<E> {
         if self.follow.is_none() {
             self.pump(env, sink);
             self.evict_some();
-            if self.state.slice_more() && self.phase == Phase::Serving && !env.fenced {
+            if self.state.slice_behind() && self.phase == Phase::Serving && !env.fenced {
                 self.slices(raw, env, sink);
             }
         }
