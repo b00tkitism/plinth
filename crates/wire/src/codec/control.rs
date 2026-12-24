@@ -76,6 +76,11 @@ impl Wire for ToEngine {
                 epoch.encode(out);
                 put_slice(out, entries);
             }
+            ToEngine::NotHealed { path, why } => {
+                put_tag(out, 14);
+                path.encode(out);
+                why.encode(out);
+            }
             ToEngine::PeerGone { node } => {
                 put_tag(out, 8);
                 node.encode(out);
@@ -144,6 +149,7 @@ impl Wire for ToEngine {
             // A DC's front doors are bounded by its discovery entry.
             12 => Ok(ToEngine::Dc { dc: DcId::decode(r)?, doors: r.vec("ToEngine.doors", FRONT_DOORS_MAX)? }),
             13 => Ok(ToEngine::DiskSpace(DiskSpace::decode(r)?)),
+            14 => Ok(ToEngine::NotHealed { path: String::decode(r)?, why: String::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -364,13 +370,12 @@ impl Wire for FromEngine {
                 put_tag(out, 0);
                 node.encode(out);
             }
-            FromEngine::Upload { group, object, path, len, crc } => {
+            FromEngine::Upload { group, object, path, sum } => {
                 put_tag(out, 1);
                 group.encode(out);
                 object.encode(out);
                 path.encode(out);
-                len.encode(out);
-                crc.encode(out);
+                sum.encode(out);
             }
             FromEngine::Fetch { request, group, object, key } => {
                 put_tag(out, 2);
@@ -416,6 +421,10 @@ impl Wire for FromEngine {
                 dc.encode(out);
                 fresh.encode(out);
             }
+            FromEngine::Damaged { path } => {
+                put_tag(out, 9);
+                path.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -425,8 +434,7 @@ impl Wire for FromEngine {
                 group: GroupId::decode(r)?,
                 object: Uploaded::decode(r)?,
                 path: String::decode(r)?,
-                len: r.u64()?,
-                crc: r.u32()?,
+                sum: Option::<(u64, u32)>::decode(r)?,
             }),
             2 => Ok(FromEngine::Fetch {
                 request: r.u64()?,
@@ -463,6 +471,7 @@ impl Wire for FromEngine {
                 below: Option::<LogIndex>::decode(r)?,
             }),
             8 => Ok(FromEngine::Discover { dc: DcId::decode(r)?, fresh: r.bool()? }),
+            9 => Ok(FromEngine::Damaged { path: String::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
     }
@@ -604,6 +613,17 @@ mod tests {
 
     fn file(gen: u64) -> FileId {
         FileId { group: GroupId(3), gen: LogIndex(gen), crc: 7, len: 1 << 40 }
+    }
+
+    #[test]
+    fn a_damaged_file_and_the_answer_round_trip() {
+        let path = || "warm/3/00000000000000000042.seg".to_string();
+        round(FromEngine::Damaged { path: path() });
+        round(ToEngine::NotHealed { path: path(), why: "in no store".into() });
+        // Cut anywhere, neither decodes.
+        let (ask, answer) = (to_bytes(&FromEngine::Damaged { path: path() }), to_bytes(&ToEngine::NotHealed { path: path(), why: "x".into() }));
+        assert!((0..ask.len()).all(|n| from_bytes::<FromEngine>(&ask[..n]).is_err()));
+        assert!((0..answer.len()).all(|n| from_bytes::<ToEngine>(&answer[..n]).is_err()));
     }
 
     #[test]

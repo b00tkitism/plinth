@@ -20,6 +20,9 @@
 //! - **Superseded snapshots**: one below the snapshot its group's log is
 //!   trimmed past is of no use to the stores' chain, and its files go
 //!   (the helper's `prune_snapshots`): it is dropped at its next retry.
+//! - **Damaged snapshots** with no copy in S3 are dropped once this member
+//!   no longer leads (`Uploads::give_up`): the next leader's first snapshot
+//!   is a whole one, so the stores' chain does not need them.
 //! - **Unwanted exports**: one whose move ended, or whose leadership did,
 //!   is dropped at its next retry too: nobody waits for it, and its file
 //!   may hold a later export of the unit.
@@ -308,6 +311,20 @@ impl Uploads {
         out
     }
 
+    /// The snapshot at `index` of `group` or its side part is damaged, and
+    /// the stores have no copy: neither is sent again. Returns the snapshots
+    /// that waited behind it.
+    pub fn give_up(&mut self, group: GroupId, index: LogIndex, now: Mono) -> Vec<FromEngine> {
+        for obj in [Obj::Snapshot(index), Obj::Side(index)] {
+            self.untrack(Tracked::Upload(group, obj));
+            self.sent.remove(&(group, obj));
+        }
+        self.held.remove(&(group, index));
+        let mut out = Vec::new();
+        self.release(group, now, &mut out);
+        out
+    }
+
     /// The message of `what`, its timer set again from `now` for retry
     /// number `attempt`.
     fn rearm(&mut self, what: Tracked, now: Mono, attempt: u32) -> Option<FromEngine> {
@@ -408,7 +425,7 @@ mod tests {
     }
 
     fn up(object: Uploaded) -> FromEngine {
-        FromEngine::Upload { group: G, object, path: "p".into(), len: 1, crc: 2 }
+        FromEngine::Upload { group: G, object, path: "p".into(), sum: Some((1, 2)) }
     }
 
     fn warm(i: u64) -> Uploaded {
@@ -447,7 +464,7 @@ mod tests {
         assert!(u.outgoing(up(export(b)), T0).is_none());
         // Another group's warm files do not hold it; another DC's
         // verification does not release it.
-        let other = FromEngine::Upload { group: GroupId(4), object: export(a), path: "q".into(), len: 1, crc: 2 };
+        let other = FromEngine::Upload { group: GroupId(4), object: export(a), path: "q".into(), sum: Some((1, 2)) };
         assert!(u.outgoing(other, T0).is_some());
         assert!(u.verified(G, &warm(10), DcId(2), false, T0).is_empty());
         assert!(u.verified(G, &warm(10), DC, false, T0).is_empty(), "warm 30 still unverified");
@@ -496,14 +513,14 @@ mod tests {
     fn other_groups_are_independent() {
         let mut u = Uploads::new(DC);
         u.outgoing(up(warm(10)), T0);
-        let other = FromEngine::Upload { group: GroupId(4), object: snap(20), path: "q".into(), len: 1, crc: 2 };
+        let other = FromEngine::Upload { group: GroupId(4), object: snap(20), path: "q".into(), sum: Some((1, 2)) };
         assert!(u.outgoing(other, T0).is_some());
     }
 
     #[test]
     fn waiting_names_every_upload_not_verified_here() {
         let mut u = Uploads::new(DC);
-        let named = |object, path: &str| FromEngine::Upload { group: G, object, path: path.into(), len: 1, crc: 2 };
+        let named = |object, path: &str| FromEngine::Upload { group: G, object, path: path.into(), sum: Some((1, 2)) };
         let paths = |u: &Uploads| u.waiting().into_iter().map(|(g, p)| (g == G).then_some(p).expect("its group")).collect::<Vec<_>>();
         let unit = MoveUnit::VShard(plinth_core::VShardId(3));
         for (object, path) in [(warm(1), "w1"), (warm(9), "w9"), (snap(5), "s5"), (Uploaded::Export { unit }, "e")] {
@@ -633,6 +650,23 @@ mod tests {
         assert_eq!(u.waiting(), [(G, "p".to_string())], "only snapshot 9");
         // A sent snapshot is dropped the same way.
         assert!(u.due(at_ms(10 * RETRY_MAX_MS), never, |_, _| true).is_empty());
+        assert_eq!((u.len(), u.due.len()), (0, 0));
+    }
+
+    /// A damaged snapshot given up, held behind its side part or sent, is
+    /// not asked for again, and the one behind it goes out.
+    #[test]
+    fn a_snapshot_given_up_is_dropped_and_what_waited_goes_out() {
+        let mut u = Uploads::new(DC);
+        let side = |i: u64| Uploaded::Side { index: LogIndex(i), time: plinth_core::LogTime(0) };
+        for index in [5, 9] {
+            assert!(u.outgoing(up(side(index)), T0).is_some());
+            assert!(u.outgoing(up(snap(index)), T0).is_none(), "waits for its side part");
+        }
+        u.verified(G, &side(9), DC, false, T0);
+        assert_eq!(u.give_up(G, LogIndex(5), T0), vec![up(snap(9))]);
+        assert_eq!(u.waiting(), [(G, "p".to_string())], "only snapshot 9");
+        assert!(u.give_up(G, LogIndex(9), T0).is_empty());
         assert_eq!((u.len(), u.due.len()), (0, 0));
     }
 

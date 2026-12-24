@@ -117,6 +117,15 @@ pub enum ToEngine {
         /// Relative path.
         path: String,
     },
+    /// The file of `FromEngine::Damaged` is damaged, and no copy to put in
+    /// its place was found: another member should lead its group. It holds
+    /// a copy, or writes the file again from the log.
+    NotHealed {
+        /// Relative path.
+        path: String,
+        /// Why there is no copy.
+        why: String,
+    },
     /// A peer engine process left every DC's view: drop its link and what
     /// is queued for it. A peer that comes back gets a new `PeerAddr`.
     PeerGone {
@@ -425,10 +434,11 @@ pub enum FromEngine {
         object: Uploaded,
         /// Relative path under the data directory.
         path: String,
-        /// Length.
-        len: u64,
-        /// CRC32C of the file.
-        crc: u32,
+        /// Length and CRC32C of the file. `None`: a closed segment that is
+        /// damaged here, as the engine found it at its start: S3 may lack
+        /// it. `ToEngine::Verified` once S3 has it, by another member's
+        /// copy too.
+        sum: Option<(u64, u32)>,
     },
     /// Please download an object to local disk.
     Fetch {
@@ -440,6 +450,14 @@ pub enum FromEngine {
         object: Uploaded,
         /// The exact S3 object when the engine knows it (imports).
         key: Option<ObjectRef>,
+    },
+    /// A read of this file under the data directory found damage: please
+    /// check it whole, put a good copy in its place if it is damaged, and
+    /// answer `ToEngine::FileChanged`, or `ToEngine::NotHealed`. Asked again
+    /// while its reads fail.
+    Damaged {
+        /// Relative path.
+        path: String,
     },
     /// Periodic status, once per second.
     Status(Vec<GroupStatus>),

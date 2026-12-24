@@ -584,7 +584,7 @@ pub(crate) struct FeedStats {
 }
 
 /// The names of `Stop`'s kinds, in `FeedStats::stops` order.
-pub(crate) const STOPS: [&str; 7] = ["window end", "budget", "trailer", "restore", "big", "damaged", "stale"];
+pub(crate) const STOPS: [&str; 8] = ["window end", "budget", "trailer", "restore", "big", "damaged", "stale", "gap"];
 
 impl FeedStats {
     fn merge(&mut self, o: &FeedStats) {

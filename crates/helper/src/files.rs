@@ -241,17 +241,8 @@ pub async fn reset_tmp(data_dir: &str) -> std::io::Result<()> {
 /// endian). A format change shows up as a failing `closed_segment` test.
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) fn sealed(body: &[u8]) -> Vec<u8> {
-    let mut payload = vec![23u8];
-    payload.extend_from_slice(b"MSWE");
-    payload.push(7);
-    payload.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    payload.extend_from_slice(&1u64.to_le_bytes());
-    payload.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
-    let mut out = body.to_vec();
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
-    out.extend_from_slice(&payload);
-    out
+    let end = plinth_state::segment::SegmentEnd { len: body.len() as u64, records: 1, crc: crc32c::crc32c(body) };
+    [body, &plinth_state::segment::trailer_record(&end)].concat()
 }
 
 #[cfg(test)]

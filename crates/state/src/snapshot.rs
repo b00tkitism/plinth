@@ -53,7 +53,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 20;
+const SNAP_VERSION: u8 = 21;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -311,6 +311,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.units.cold.encode_dead(&mut out);
         self.sh.feed_history.encode(&mut out);
+        self.sh.seg_link.encode(&mut out);
         out
     }
 
@@ -346,6 +347,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.units.cold.decode_dead(d)?;
         self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
+        self.sh.seg_link = crate::warm::SegLink::decode(d)?;
         Ok(())
     }
 

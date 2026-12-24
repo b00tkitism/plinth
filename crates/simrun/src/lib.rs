@@ -17,7 +17,7 @@ use plinth_kvtest::{KvReply, KvRequest};
 use plinth_core::config::{FollowerApply, Tune, Voters};
 use plinth_sim::crash::{CrashAt, Point};
 use plinth_sim::kv::{KvFinal, KvRecord};
-use plinth_sim::{Extra, RunResult, SimConfig};
+use plinth_sim::{BlockStats, Extra, RunResult, SimConfig};
 
 /// Command line. A knob left out keeps `SimConfig::default()`.
 #[derive(Parser, Debug)]
@@ -338,6 +338,15 @@ fn learned_note(l: &plinth_sim::LearnedCounts) -> String {
     )
 }
 
+/// The damaged files and lost S3 objects of a seed's line, when there were
+/// any.
+fn damage_note(b: &BlockStats) -> String {
+    if b.damaged + b.lost == 0 {
+        return String::new();
+    }
+    format!(", {} files damaged ({} named, {} healed, {} without a copy), {} objects lost ({} stored again)", b.damaged, b.named, b.healed, b.not_healed, b.lost, b.stored_again)
+}
+
 /// The follower and replica reads of a seed's line, when there were any.
 fn follower_note(reads: u64, replica_reads: u64, give_ups: (u64, u64)) -> String {
     let mut note = String::new();
@@ -375,14 +384,15 @@ pub fn report(seed: u64, r: &RunResult<KvRecord, KvFinal>, trace: bool, out: &mu
         let written = h.finals.values().filter(|f| f.version > 0).count();
         writeln!(
             out,
-            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{})",
+            "seed {seed}: ok ({sync}, {} ops, {acked} acked writes, {transfers} transfers, keys {}/{} read, {written} written, {} events{}{}{}{})",
             h.ops.len(),
             h.finals.len(),
             h.keys.len(),
             r.events,
             feed_note(&r.feed),
             learned_note(&r.learned),
-            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups)
+            follower_note(r.follower_reads, r.replica_reads, r.copy_give_ups),
+            damage_note(&r.blocks)
         )?;
         return Ok(true);
     }

@@ -431,7 +431,7 @@ mod tests {
         assert!(matches!(first.get(1), Some(ToEngine::Map { .. })));
         assert!(s.diff(&views).is_empty(), "dropped once");
         assert_eq!(Sent::default().diff(&views).first(), first.first(), "again on a new connection");
-        let upload = |group| FromEngine::Upload { group: dc1(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), len: 1, crc: 2 };
+        let upload = |group| FromEngine::Upload { group: dc1(group), object: plinth_core::control::Uploaded::Snapshot { index: plinth_core::LogIndex(4) }, path: "p".into(), sum: Some((1, 2)) };
         assert!(!passed_on(&upload(3), &s));
         assert!(passed_on(&upload(2), &s));
         assert!(passed_on(&FromEngine::Hello { node: N1 }, &s));

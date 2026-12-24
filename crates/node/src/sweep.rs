@@ -9,8 +9,7 @@
 //! here left when it crashed or lost its term, while another leader
 //! continued and closed it. A leader that restored from a snapshot taken
 //! after that close never rewrites it. Reads would find the short local
-//! file, so it is deleted: reads then fetch the closed segment from S3, and
-//! it is never announced.
+//! file, so it is deleted: reads then fetch the closed segment from S3.
 //!
 //! The sweep also finds the closed segments a leader restored from its own
 //! snapshot S must announce again. Replay rewrites (and announces) only
@@ -21,6 +20,12 @@
 //! for trims (`SegSweep::closed`). Below the log's first index everything
 //! was verified before the trim; a snapshot fetched from S3 was uploaded
 //! only once the segments below it were verified, so none is needed then.
+//! A segment in that range was closed here, so one without a valid trailer
+//! or unreadable is not stale but damaged, and S3 may lack it: it is kept
+//! and announced too (without its sum), so that no snapshot upload and no
+//! trim passes it until S3 has another member's copy, which then replaces
+//! this one. (Stale after all, if a snapshot of S3's was installed here and
+//! the process ended before this sweep: S3 has its segments then.)
 
 use crate::sink::IoSink;
 use plinth_core::io::{tag, FileId, IoError, Output};
@@ -66,15 +71,14 @@ pub(crate) struct SegSweep {
     closed: Vec<ClosedSeg>,
 }
 
-/// A closed local segment the sweep found: what its `Upload` states.
+/// A segment closed here that the sweep found: what its `Upload` states.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClosedSeg {
     pub path: String,
     /// Its first index (its name).
     pub index: LogIndex,
-    /// The whole file's length and CRC32C.
-    pub len: u64,
-    pub crc: u32,
+    /// The whole file's length and CRC32C; `None`: it is damaged.
+    pub sum: Option<(u64, u32)>,
 }
 
 impl SegSweep {
@@ -140,7 +144,7 @@ impl SegSweep {
         match result {
             Ok((file, len)) if len < TRAILER_BYTES as u64 => {
                 sink.out.push(Output::CloseFile { file });
-                self.remove(path, busy, sink);
+                self.not_whole(path, busy, sink);
             }
             Ok((file, len)) => {
                 let token = sink.token(tag::WARM, self.group);
@@ -148,9 +152,8 @@ impl SegSweep {
                 sink.out.push(Output::Read { token, file, offset: len - TRAILER_BYTES as u64, len: TRAILER_BYTES as u32 });
                 self.checks.insert(token.seq, Check::Tail { path, file, len });
             }
-            // Gone meanwhile, or unreadable: nothing to keep from serving
-            // (an unreadable file fails reads, which then retry).
-            Err(_) => {}
+            Err(IoError::NotFound) => {}
+            Err(_) => self.unreadable(path),
         }
         self.next(busy, sink);
     }
@@ -160,23 +163,44 @@ impl SegSweep {
         let Some(Check::Tail { path, file, len }) = self.checks.remove(&seq) else { return };
         sink.out.push(Output::CloseFile { file });
         // The cheap check: a partial file does not end with a trailer
-        // stating its own length. An unreadable one is kept (reads of it
-        // fail, then retry).
-        if let Ok(tail) = result {
-            match trailer(&tail, len) {
-                Some(end) => self.found_closed(path, len, end.crc, &tail),
-                None => self.remove(path, busy, sink),
-            }
+        // stating its own length.
+        match result {
+            Ok(tail) => match trailer(&tail, len) {
+                Some(end) => {
+                    if let Some(index) = self.to_announce(&path) {
+                        // The trailer's CRC is of the bytes before it.
+                        self.closed.push(ClosedSeg { path, index, sum: Some((len, crc32c::crc32c_append(end.crc, &tail))) });
+                    }
+                }
+                None => self.not_whole(path, busy, sink),
+            },
+            Err(_) => self.unreadable(path),
         }
         self.next(busy, sink);
     }
 
-    /// A closed segment: kept, and announced if its first index is in
-    /// range. `crc` is the trailer's (of the bytes before `tail`).
-    fn found_closed(&mut self, path: String, len: u64, crc: u32, tail: &[u8]) {
-        let Some((_, index)) = warm_location(&path) else { return };
-        if self.announce.as_ref().is_some_and(|r| r.contains(&index)) {
-            self.closed.push(ClosedSeg { path, index, len, crc: crc32c::crc32c_append(crc, tail) });
+    /// The first index of the segment `path`, if it is in the range to
+    /// announce: this member closed it.
+    fn to_announce(&self, path: &str) -> Option<LogIndex> {
+        warm_location(path).map(|(_, index)| index).filter(|i| self.announce.as_ref().is_some_and(|r| r.contains(i)))
+    }
+
+    /// A file without a valid trailer: damaged if it was closed here, else
+    /// stale.
+    fn not_whole(&mut self, path: String, busy: &dyn Fn(&str) -> bool, sink: &mut IoSink) {
+        match self.to_announce(&path) {
+            // The writer may have started on it since the check (replay).
+            Some(_) if busy(&path) => {}
+            Some(index) => self.closed.push(ClosedSeg { path, index, sum: None }),
+            None => self.remove(path, busy, sink),
+        }
+    }
+
+    /// A file the disk does not read: kept (reads of it fail, then retry),
+    /// and announced as damaged if it was closed here.
+    fn unreadable(&mut self, path: String) {
+        if let Some(index) = self.to_announce(&path) {
+            self.closed.push(ClosedSeg { path, index, sum: None });
         }
     }
 
@@ -282,31 +306,50 @@ mod tests {
 
     /// A leader restored from its own snapshot: the closed segments whose
     /// first index is in range are kept to announce, with the whole file's
-    /// length and CRC; one outside it is only kept, and a partial one is
-    /// still removed.
+    /// length and CRC, or without them if they are damaged; one outside it
+    /// is only kept, and a partial one there is stale and removed.
     #[test]
     fn closed_segments_in_range_are_found_to_announce() {
         use plinth_state::segment::{trailer_record, SegmentEnd};
         let mut s = IoSink::new(Mono(0), 0, 0);
         let mut sw = SegSweep::start(G, Some(LogIndex(2)..=LogIndex(6)), &mut s);
         let none = |_: &str| false;
-        let names = vec!["00000000000000000001.seg".into(), "00000000000000000005.seg".into(), "00000000000000000009.seg".into(), "00000000000000000006.seg".into()];
+        let names = [1, 2, 3, 4, 5, 6, 7, 9].map(|i| format!("{i:020}.seg")).to_vec();
         sw.on_listed(Ok(names), &none, &mut s);
         let body = b"0123456789".to_vec();
         let tail = trailer_record(&SegmentEnd { len: 10, records: 1, crc: crc32c::crc32c(&body) });
         let len = 10 + TRAILER_BYTES as u64;
+        // 2 does not open, 6 and 7 are too short for a trailer; of those
+        // read, 3 fails and 4 ends with other bytes.
+        let mut read_of = BTreeMap::new();
         for (seq, path) in opens(&s) {
-            let n = if path.ends_with("6.seg") { 3 } else { len };
-            sw.on_opened(seq, Ok((FileId(seq), n)), &none, &mut s);
+            let index = warm_location(&path).unwrap().1 .0;
+            let opened = match index {
+                2 => Err(IoError::Os(5)),
+                6 | 7 => Ok((FileId(index), 3)),
+                _ => Ok((FileId(index), len)),
+            };
+            let before = s.out.len();
+            sw.on_opened(seq, opened, &none, &mut s);
+            if let Some(Output::Read { token, .. }) = s.out[before..].first() {
+                read_of.insert(index, token.seq);
+            }
         }
-        let reads: Vec<u64> = s.out.iter().filter_map(|o| if let Output::Read { token, .. } = o { Some(token.seq) } else { None }).collect();
-        assert_eq!(reads.len(), 3, "the short file is removed unread");
-        for seq in reads {
-            sw.on_read(seq, Ok(tail.clone()), &none, &mut s);
+        assert_eq!(read_of.keys().copied().collect::<Vec<_>>(), vec![1, 3, 4, 5, 9], "a short file is not read");
+        for (index, seq) in read_of {
+            let read = match index {
+                3 => Err(IoError::Os(5)),
+                4 => Ok(vec![0; TRAILER_BYTES]),
+                _ => Ok(tail.clone()),
+            };
+            sw.on_read(seq, read, &none, &mut s);
         }
         let whole = [body.as_slice(), tail.as_slice()].concat();
-        assert_eq!(sw.closed(), &[ClosedSeg { path: A.to_string(), index: LogIndex(5), len, crc: crc32c::crc32c(&whole) }]);
+        let mut closed = sw.closed().to_vec();
+        closed.sort_by_key(|c| c.index);
+        let seg = |i: u64, sum| ClosedSeg { path: format!("warm/2/{i:020}.seg"), index: LogIndex(i), sum };
+        assert_eq!(closed, vec![seg(2, None), seg(3, None), seg(4, None), seg(5, Some((len, crc32c::crc32c(&whole)))), seg(6, None)]);
         let removes: Vec<&str> = s.out.iter().filter_map(|o| if let Output::Remove { path, .. } = o { Some(path.as_str()) } else { None }).collect();
-        assert_eq!(removes, vec!["warm/2/00000000000000000006.seg"]);
+        assert_eq!(removes, vec!["warm/2/00000000000000000007.seg"], "stale: never closed here");
     }
 }

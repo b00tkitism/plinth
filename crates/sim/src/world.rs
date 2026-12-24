@@ -403,6 +403,18 @@ pub struct BlockStats {
     /// Block files GC removed as dead (no byte of them used: emptied by
     /// reindexing or compaction), once per file.
     pub freed: u64,
+    /// History files damaged on a node's disk.
+    pub damaged: u64,
+    /// Files an engine named as damaged (a file more than once).
+    pub named: u64,
+    /// Damaged files replaced by S3's copy.
+    pub healed: u64,
+    /// Damaged files S3 had no copy of: the engine was told.
+    pub not_healed: u64,
+    /// Objects S3 lost.
+    pub lost: u64,
+    /// Of those, stored again from a member's copy.
+    pub stored_again: u64,
 }
 
 /// Simulated time of the Unix epoch offset used for wall clocks.
@@ -563,6 +575,9 @@ pub(crate) struct NodeSlot<M> {
     pub slow_sync_ns: u64,
     /// The room on its disk, as its helper tells the engine.
     pub room: DiskSpace,
+    /// History files of its disk damaged, less the times its engine ended
+    /// over one after the faults did.
+    pub damaged: u64,
     /// Wall clock skew in ms: bounded, and it moves (backwards too) only by
     /// `Extra::wall_step_ms`.
     pub wall_skew_ms: u64,
@@ -742,6 +757,8 @@ pub struct World<M, E: SimEngine> {
     ended_at: Option<u64>,
     pub(crate) tasks: Vec<crate::helper::AdminTask>,
     pub(crate) activation_added: bool,
+    /// Files whose S3 object was lost (`lose_object`).
+    pub(crate) lost: BTreeSet<String>,
     pub(crate) faults_on: bool,
     /// The global discovery etcd cannot be read: lookups answer nothing.
     pub(crate) discovery_down: bool,
@@ -806,6 +823,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 paused_until: 0,
                 slow_sync_ns: 0,
                 room: DiskSpace::Ok,
+                damaged: 0,
                 slow_ns: 0,
                 pending: BTreeMap::new(),
                 idle_armed: false,
@@ -881,6 +899,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             tasks: Vec::new(),
             activation_added: false,
             discovery_down: false,
+            lost: BTreeSet::new(),
             faults_on: false,
             finished: false,
             closed: false,
@@ -1187,9 +1206,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if exit {
             let what = format!("node {} exits after a fatal error", i + 1);
             // Its group serves without it, so no read would fail. An engine
-            // the last fault put down may still find what it left.
+            // the last fault put down may still find what it left. One that
+            // meets a damaged file late may end once over it, not again.
             if self.ended_at.is_some_and(|t| self.now > t + RESTART_MAX_MS * MS) {
-                self.history.stuck.push(Violation(format!("{what} in a healthy cluster")));
+                match self.nodes[i].damaged.checked_sub(1) {
+                    Some(left) => self.nodes[i].damaged = left,
+                    None => self.history.stuck.push(Violation(format!("{what} in a healthy cluster"))),
+                }
             }
             self.note(what);
             self.crash(i, false);
@@ -1635,10 +1658,60 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         (!free.is_empty()).then(|| free[self.rng.gen_range(0..free.len())])
     }
 
+    /// Now and then a history file of a node, up or down, is damaged: one a
+    /// good copy of which is in S3, or that another member can write again
+    /// (nothing it needs is trimmed before S3 has the file). Several nodes may
+    /// have such files at once, of one group too.
+    fn damage_history(&mut self) {
+        // Numbers of its own: a seed without damage runs as before.
+        let mut rng = ChaCha8Rng::seed_from_u64(self.cfg.seed ^ DAMAGE_SALT ^ self.now.rotate_left(32));
+        if !rng.gen_bool(0.2) {
+            return;
+        }
+        if rng.gen_bool(0.3) {
+            return self.lose_object(&mut rng);
+        }
+        let i = rng.gen_range(0..self.nodes.len());
+        let kinds = ["warm/", "runs/", "snap/"];
+        let kind = kinds[rng.gen_range(0..kinds.len())];
+        let lone = self.cfg.voters == Voters::ONE;
+        let files: Vec<String> = self.nodes[i].disk.paths().filter(|p| p.starts_with(kind) && !self.lost.contains(*p) && (!lone || self.stored_copy(p).is_some())).map(str::to_string).collect();
+        let Some(path) = files.get(rng.gen_range(0..files.len().max(1))) else { return };
+        if let Some(what) = self.nodes[i].disk.damage_checked(path, &mut rng) {
+            self.note(format!("node {} file {path} damaged: {what}", i + 1));
+            self.nodes[i].damaged += 1;
+            self.blocks.damaged += 1;
+        }
+    }
+
+    /// S3 loses a segment or a block file that a voter of its group holds
+    /// whole. That copy is spared from damage: it is the only one.
+    fn lose_object(&mut self, rng: &mut ChaCha8Rng) {
+        let mut files = Vec::new();
+        for voters in self.groups.values() {
+            for path in voters.iter().flat_map(|j| self.nodes[*j].disk.paths()) {
+                if self.s3_key(path).is_some_and(|k| self.s3.contains_key(&k)) {
+                    files.push(path.to_string());
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
+        let Some(path) = files.get(rng.gen_range(0..files.len().max(1))) else { return };
+        let holds = |j: &usize| self.nodes[*j].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
+        let held = crate::helper::group_of(path).and_then(|g| self.groups.get(&g)).is_some_and(|voters| voters.iter().any(holds));
+        let Some(key) = self.s3_key(path).filter(|_| held) else { return };
+        self.s3.remove(&key);
+        self.note(format!("S3 lost {key}"));
+        self.lost.insert(path.clone());
+        self.blocks.lost += 1;
+    }
+
     fn inject_fault(&mut self) {
         if !self.faults_on {
             return;
         }
+        self.damage_history();
         let n = self.nodes.len();
         let out = self.out_nodes();
         // How many more nodes may go out: up to `max_out` at once, so two

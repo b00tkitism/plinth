@@ -202,8 +202,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         let result = Ok(self.s3.get(&key).map(cut));
                         self.relay_later(In::Fetched { req, result });
                     }
-                    Out::List { req, owner, after, inclusive, below } => {
-                        let result = Ok(self.relay_list(owner, after, inclusive, below));
+                    Out::List { req, owner, after, below } => {
+                        let result = Ok(self.relay_list(owner, after, below));
                         self.relay_later(In::Listed { req, result });
                     }
                 }
@@ -223,12 +223,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         object_key::<E>(owner, &Uploaded::Warm { index: seg }, 0)
     }
 
-    /// The first warm segment of `owner` in S3 after `after` (or at it),
-    /// below `below`.
-    fn relay_list(&self, owner: GroupId, after: LogIndex, inclusive: bool, below: LogIndex) -> Option<LogIndex> {
+    /// The first warm segment of `owner` in S3 after `after` and below
+    /// `below`.
+    fn relay_list(&self, owner: GroupId, after: LogIndex, below: LogIndex) -> Option<LogIndex> {
         let start = self.relay_key(owner, after);
         let prefix = &start[..start.len() - 20];
-        let counts = |x: LogIndex| (x > after || (inclusive && x == after)) && x < below;
+        let counts = |x: LogIndex| x > after && x < below;
         self.s3.range(start.clone()..).take_while(|(k, _)| k.starts_with(prefix)).filter_map(|(k, _)| k[prefix.len()..].parse().ok().map(LogIndex)).find(|x| counts(*x))
     }
 
@@ -340,7 +340,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The stored bound of every info in `answer`, from node `i`: each
     /// segment on its disk named at or below `stored` that holds a record
-    /// of the history is in S3, with the same bytes.
+    /// of the history is in S3, with the same bytes. Not judged: an object
+    /// S3 lost, and a file damaged on the node.
     fn relay_check_stored(&mut self, i: usize, answer: &FeedInfoAnswer) {
         let mut found = Vec::new();
         let mut checked = 0;
@@ -355,13 +356,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 if seg > info.stored {
                     continue;
                 }
-                let Some(local) = self.nodes[i].disk.read_path(&format!("{dir}/{name}")) else { continue };
-                let pos = FeedPos { group: info.group, seg, offset: 0, last: FeedMark::default() };
+                let path = format!("{dir}/{name}");
+                let Some(local) = self.nodes[i].disk.read_path(&path) else { continue };
+                // As a reader that lacks nothing before it.
+                let pos = FeedPos { group: info.group, seg, offset: 0, last: FeedMark { index: LogIndex(u64::MAX), term: 0 } };
                 if plinth_node::scan(&local, 0, pos, None, usize::MAX, &held).records.is_empty() {
                     continue;
                 }
                 match self.s3.get(&self.relay_key(info.group, seg)) {
-                    Some(s3) if *s3 == local => {}
+                    Some(s3) if *s3 == local || !self.is_whole(&path, &local) => {}
+                    None if self.lost.contains(&path) => {}
                     Some(_) => found.push(format!("feed relay: group {} stored {:?} from node {}: S3's segment {seg:?} is not the leader's (another history's)", info.group.0, info.stored, i + 1)),
                     None => found.push(format!("feed relay: group {} stored {:?} from node {}: segment {seg:?} of the history is not in S3", info.group.0, info.stored, i + 1)),
                 }

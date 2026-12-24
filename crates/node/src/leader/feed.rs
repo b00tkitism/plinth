@@ -16,6 +16,11 @@
 //!   whole (it held nothing of the history) and the reader goes on there;
 //!   if it names the segment itself, the fault passes and the reader
 //!   retries later.
+//! - A segment missing from where the next one is looked up (S3 lost it) is
+//!   noticed by the segment after it, whose header names the last feed
+//!   record before it (`Stop::Gap`), and at the end by the state, which
+//!   knows the newest segment: the reader is sent back to it once it can
+//!   be read (`feed_back`), and retries until then.
 //!
 //! - Bytes a read found no feed record in (a stretch written with the
 //!   feed off) are noted (`QuietSpans`): a later read for a reader there
@@ -36,10 +41,9 @@
 //! segment: its scan encodes the records it sends (`crate::feed::scan`).
 
 use super::*;
-use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, QuietSpans, Scanned, Stop, FEED_REPLY_MAX};
+use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, QuietSpans, Scanned, Stop, FEED_READ_MIN, FEED_REPLY_MAX};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
-use plinth_core::limits::FEED_RECORD_MAX;
-use plinth_state::feed::{FeedCheck, FeedSource, FeedTail, Hole};
+use plinth_state::feed::{FeedCheck, FeedSource, FeedTail};
 use plinth_state::warm::segment_path;
 use plinth_state::FileRead;
 
@@ -98,28 +102,11 @@ struct FeedJob {
     /// The records scanned, waiting for attachments outside their window
     /// (`Scanned::holes`).
     scanned: Option<Scanned>,
-    /// The file offset of the one read that covers every hole
-    /// (`hole_reads`); `None`: one read each.
-    cover: Option<u64>,
     /// The window was a record's whole frame (`Stop::Big`).
     reread: bool,
-}
-
-/// Widest span of segment bytes read at once for the attachments outside
-/// a window: a record's attachments usually lie just before it, so one
-/// read takes them all and holds one read slot, not one per attachment.
-const COVER_SPAN_MAX: u64 = 4 * FEED_RECORD_MAX as u64;
-
-/// The reads for the attachments a window of segment `path` left as
-/// `holes`: one covering them all if they span at most `COVER_SPAN_MAX`
-/// bytes (and its offset), else one each.
-fn hole_reads(path: &str, holes: &[Hole]) -> (Vec<FileRead>, Option<u64>) {
-    let lo = holes.iter().map(|h| h.offset).min().unwrap_or(0);
-    let hi = holes.iter().map(|h| h.offset + u64::from(h.len)).max().unwrap_or(0);
-    if hi - lo <= COVER_SPAN_MAX {
-        return (vec![FileRead { path: path.to_string(), offset: lo, len: (hi - lo) as u32, keep: false }], Some(lo));
-    }
-    (holes.iter().map(|h| FileRead { path: path.to_string(), offset: h.offset, len: h.len, keep: false }).collect(), None)
+    /// The read only asks whether `pos.seg` can be read, for a reader that
+    /// goes back to it from a position in this group (`feed_back`).
+    back: Option<GroupId>,
 }
 
 /// What a lookup asks the helper about the position's segment.
@@ -141,6 +128,8 @@ struct Lookup {
     src: FeedSource,
     /// Records read before the segment's end, sent with the answer.
     records: FeedRecords,
+    /// The part's budget, to read on with.
+    budget: usize,
     at: Mono,
 }
 
@@ -165,6 +154,7 @@ fn stop_slot(stop: Stop) -> usize {
         Stop::Big { .. } => 4,
         Stop::Damaged => 5,
         Stop::Stale => 6,
+        Stop::Gap { .. } => 7,
     }
 }
 
@@ -228,7 +218,7 @@ impl<E: NodeEngine> Leader<E> {
             return Some(PartOut::Busy);
         }
         if pos.seg == LogIndex(0) {
-            self.feed_lookup(part, pos, src, FeedRecords::new(), Ask::After, sink);
+            self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget, at: sink.now }, sink);
             return None;
         }
         // Where reading starts: past bytes a read found no feed record in.
@@ -250,7 +240,10 @@ impl<E: NodeEngine> Leader<E> {
                         self.feed_watch(sink.now);
                         return Some(waits(pos));
                     }
-                    if let Some(out) = self.feed_from_tail(part, pos, budget, end, sink) {
+                    // At the segment's start only for a reader that lacks
+                    // no segment before it: else the header is read.
+                    let linked = pos.offset > 0 || self.state.opened_after(pos.seg).is_some_and(|l| l.before.index <= pos.last.index);
+                    if let Some(out) = linked.then(|| self.feed_from_tail(part, pos, budget, end, sink)).flatten() {
                         return Some(out);
                     }
                     if at >= end {
@@ -267,10 +260,10 @@ impl<E: NodeEngine> Leader<E> {
         };
         if trailer {
             // Nothing more in the segment: on in the next.
-            self.feed_lookup(part, pos, src, FeedRecords::new(), Ask::After, sink);
+            self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget, at: sink.now }, sink);
             return None;
         }
-        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, cover: None, reread: false }, Round::First, env, sink)
+        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None }, Round::First, env, sink)
     }
 
     /// The window of a part's next read, from file offset `at` of segment
@@ -311,7 +304,7 @@ impl<E: NodeEngine> Leader<E> {
         self.feed_watch(sink.now);
         let src = FeedSource { owner: self.group, restore: None };
         let whole = next.offset >= end;
-        let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, cover: None, reread: false };
+        let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, reread: false, back: None };
         self.feed_answer(job, records, next, stop, sink)
     }
 
@@ -331,6 +324,11 @@ impl<E: NodeEngine> Leader<E> {
     /// A feed read finished (or was refused): answer its part, or read on.
     fn feed_read_done(&mut self, done: ReadDone<FeedJob, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let ReadDone { purpose: mut job, result, .. } = done;
+        if let Some(group) = job.back {
+            let Ok(data) = result else { return Some(PartOut::Busy) };
+            data.into_iter().for_each(plinth_core::buf::recycle);
+            return Some(PartOut::Chunk(FeedChunk { group, records: FeedRecords::new(), next: job.pos, at_end: false }));
+        }
         let mut data = match result {
             Ok(data) => data,
             Err(ReadFail::Busy | ReadFail::Expired) => {
@@ -341,30 +339,24 @@ impl<E: NodeEngine> Leader<E> {
                 warn!(self.log, "feed read failed"; "group" => self.group.0, "segment" => job.pos.seg.0, "error" => why);
                 // Gone for good, or a fault that passes: the helper's
                 // listing says which (`on_next_segment`).
-                self.feed_lookup(job.part, job.pos, job.src, FeedRecords::new(), Ask::From, sink);
+                self.feed_lookup(Lookup { part: job.part, pos: job.pos, ask: Ask::From, src: job.src, records: FeedRecords::new(), budget: job.budget, at: sink.now }, sink);
                 return None;
             }
         };
         if let Some(mut scanned) = job.scanned.take() {
-            // The holes' bytes: one read covering them all, or one each in
-            // `holes` order.
-            let filled = match job.cover {
-                Some(lo) => data.first().is_some_and(|span| scanned.fill(lo, span)),
-                None => data.len() == scanned.holes.len() && data.iter().enumerate().all(|(i, bytes)| scanned.fill_one(i, bytes)),
-            };
+            let filled = data.first().is_some_and(|span| scanned.fill(span));
             data.drain(..).for_each(plinth_core::buf::recycle);
             if !filled {
-                // The segment is shorter than its records say.
-                warn!(self.log, "feed attachment past its segment's end"; "group" => self.group.0, "segment" => job.pos.seg.0);
-                return Some(PartOut::Busy);
+                return Some(self.feed_damaged(&job, "a record that fails its check", env, sink));
             }
             let (next, stop) = (scanned.next, scanned.stop);
             return self.feed_answer(job, scanned.into_records(), next, stop, sink);
         }
         let bytes = data.pop().unwrap_or_default();
         self.stats.feed.read_bytes += bytes.len() as u64;
-        // A window shorter than asked: the file ends there (at its trailer).
-        let whole = job.whole || bytes.len() < job.asked as usize;
+        // A window shorter than asked: the closed file ends there.
+        let cut = !job.whole && bytes.len() < job.asked as usize;
+        let whole = job.whole || cut;
         // A segment a lost window left closed may still be on disk or in
         // S3 under a name this history reuses later: its records are not
         // in the history (raft's log matching), so they are never served.
@@ -373,16 +365,21 @@ impl<E: NodeEngine> Leader<E> {
         let scanned = scan(&bytes, job.at, job.pos, job.src.restore.map(|(s, _)| s), job.budget, &held);
         plinth_core::buf::recycle(bytes);
         self.stats.feed.stops[stop_slot(scanned.stop)] += 1;
-        if scanned.records.is_empty() && scanned.next == job.pos {
-            self.feed.quiet.note(job.src.owner, job.pos, scanned.passed, scanned.stop == Stop::Trailer);
+        // A closed file ends with its trailer: a scan that ran past its end
+        // followed the length of a damaged frame. (Records it found are
+        // answered first: the next read, from after them, ends here again.)
+        let lost = cut && scanned.stop == Stop::WindowEnd;
+        if scanned.records.is_empty() && scanned.next == job.pos && !lost {
+            self.feed.quiet.note(job.src.owner, job.pos, &scanned);
         }
         match scanned.stop {
-            Stop::Big { .. } if job.reread => {
-                // Read whole and still cut: the file ends inside it.
-                warn!(self.log, "feed record past its segment's end"; "group" => self.group.0, "segment" => job.pos.seg.0, "offset" => scanned.next.offset);
-                Some(PartOut::Busy)
-            }
-            Stop::Big { frame } if frame <= FEED_REPLY_MAX as u64 => {
+            Stop::Gap { prev } => self.feed_back(job.part, job.pos, prev, job.budget, env, sink),
+            Stop::Damaged if scanned.records.is_empty() => Some(self.feed_damaged(&job, "a record that fails its check", env, sink)),
+            Stop::WindowEnd if lost && scanned.records.is_empty() => Some(self.feed_damaged(&job, "no trailer at the segment's end", env, sink)),
+            // Read whole and still cut: the file ends inside it. (No writer
+            // makes one longer than a reply frame: `FEED_RECORD_MAX`.)
+            Stop::Big { frame } if job.reread || frame > FEED_REPLY_MAX as u64 => Some(self.feed_damaged(&job, "a record past the segment's end", env, sink)),
+            Stop::Big { frame } => {
                 // Read the record whole, from where it starts (the scan
                 // passed the records before it).
                 job.pos = scanned.next;
@@ -392,7 +389,6 @@ impl<E: NodeEngine> Leader<E> {
                 job.whole = false;
                 self.feed_read(job, Round::Later, env, sink)
             }
-            Stop::Big { .. } => Some(PartOut::TooLarge),
             Stop::WindowEnd if scanned.records.is_empty() && scanned.next == job.pos && !whole && scanned.passed > job.at => {
                 // Only frames that are not the feed's: read on past them, in
                 // the widest window (a stretch written with the feed off has
@@ -402,26 +398,56 @@ impl<E: NodeEngine> Leader<E> {
                 job.at = scanned.passed;
                 self.feed_read(job, Round::Later, env, sink)
             }
-            Stop::Damaged => {
-                warn!(self.log, "feed record damaged"; "group" => self.group.0, "segment" => job.pos.seg.0, "offset" => scanned.next.offset);
-                Some(PartOut::Busy)
-            }
             _ if !scanned.holes.is_empty() => {
-                let (reads, cover) = hole_reads(&segment_path(job.src.owner, job.pos.seg), &scanned.holes);
-                self.stats.feed.attach_reads += reads.len() as u64;
-                self.stats.feed.attach_bytes += reads.iter().map(|r| u64::from(r.len)).sum::<u64>();
-                job.cover = cover;
+                let (lo, hi) = scanned.span;
+                let read = FileRead { path: segment_path(job.src.owner, job.pos.seg), offset: lo, len: (hi - lo) as u32, keep: false };
+                self.stats.feed.attach_reads += 1;
+                self.stats.feed.attach_bytes += hi - lo;
                 job.scanned = Some(scanned);
-                job.whole = whole;
-                let done = self.feed.reads.start(reads, (), job, Round::Later, &self.writer, env.disk, sink)?;
+                job.whole = whole && !lost;
+                let done = self.feed.reads.start(vec![read], (), job, Round::Later, &self.writer, env.disk, sink)?;
                 self.feed_read_done(done, env, sink)
             }
             _ => {
-                job.whole = whole;
+                job.whole = whole && !lost;
                 let (next, stop) = (scanned.next, scanned.stop);
                 self.feed_answer(job, scanned.into_records(), next, stop, sink)
             }
         }
+    }
+
+    /// The segment `job` read is damaged: the helper puts a good copy in its
+    /// place, and the reader asks again. What reads passed by the lengths
+    /// of its frames is forgotten: one of those may be the damage.
+    fn feed_damaged(&mut self, job: &FeedJob, what: &str, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> PartOut {
+        warn!(self.log, "feed segment damaged: {}", what; "group" => self.group.0, "of" => job.src.owner.0, "segment" => job.pos.seg.0, "offset" => job.pos.offset);
+        self.feed.quiet.forget(job.src.owner, job.pos.seg);
+        env.disk.damaged(&segment_path(job.src.owner, job.pos.seg), sink);
+        PartOut::Busy
+    }
+
+    /// Where a reader at `pos` that has read nothing yet is to start, if
+    /// not in this group: at the history's start, in the oldest group this
+    /// one was restored from.
+    fn whole_history(&self, pos: FeedPos) -> Option<FeedPos> {
+        let start = self.state.feed_history().start(self.group);
+        (pos.last.index == LogIndex(0) && pos.group != start.group).then_some(start)
+    }
+
+    /// The segment at `pos` tells of a record before it that the reader
+    /// has not read: the reader goes back to `prev`, the segment before it,
+    /// once that can be read (its own header then tells whether another
+    /// before it is missing too), and retries later until then: the read
+    /// has it fetched, and a fetch that finds it in no store has the
+    /// group's helpers store what they hold.
+    fn feed_back(&mut self, part: PartOf, pos: FeedPos, prev: (GroupId, LogIndex), budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        if let Some(start) = self.whole_history(pos) {
+            return Some(PartOut::Chunk(FeedChunk { group: pos.group, records: FeedRecords::new(), next: start, at_end: false }));
+        }
+        let Some(src) = self.feed_source(prev.0) else { return Some(PartOut::Busy) };
+        let to = FeedPos { group: prev.0, seg: prev.1, offset: 0, last: pos.last };
+        let job = FeedJob { part, pos: to, at: 0, src, budget, asked: FEED_READ_MIN as u32, whole: false, scanned: None, reread: false, back: Some(pos.group) };
+        self.feed_read(job, Round::Later, env, sink)
     }
 
     /// The part's answer from a scan: records and where to go on, or a
@@ -436,7 +462,7 @@ impl<E: NodeEngine> Leader<E> {
         match stop {
             // Read on in the segment after this one.
             Stop::Trailer | Stop::Stale => {
-                self.feed_lookup(job.part, next, job.src, records, Ask::After, sink);
+                self.feed_lookup(Lookup { part: job.part, pos: next, ask: Ask::After, src: job.src, records, budget: job.budget, at: sink.now }, sink);
                 None
             }
             Stop::Restore => match job.src.hop(next) {
@@ -449,20 +475,20 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Ask the helper for the segment after `pos.seg` (the first at 0),
+    /// Ask the helper for the segment after the lookup's `pos.seg` (the first at 0),
     /// or for the first at or after it (`Ask`).
-    fn feed_lookup(&mut self, part: PartOf, pos: FeedPos, src: FeedSource, records: FeedRecords, ask: Ask, sink: &mut Sink<E>) {
-        let after = match ask {
-            Ask::After => pos.seg,
+    fn feed_lookup(&mut self, lookup: Lookup, sink: &mut Sink<E>) {
+        let after = match lookup.ask {
+            Ask::After => lookup.pos.seg,
             // A segment read is never of segment 0 (that is a lookup).
-            Ask::From => LogIndex(pos.seg.0 - 1),
+            Ask::From => LogIndex(lookup.pos.seg.0 - 1),
         };
-        let request = sink.next_segment(self.group, src.owner, after, src.below());
-        self.feed.lookups.insert(request, Lookup { part, pos, ask, src, records, at: sink.now });
+        let request = sink.next_segment(self.group, lookup.src.owner, after, lookup.src.below());
+        self.feed.lookups.insert(request, lookup);
     }
 
     /// `ToEngine::NextSegment`. True if the request was ours.
-    pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, sink: &mut Sink<E>) -> bool {
+    pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         let Some(l) = self.feed.lookups.remove(&request) else { return false };
         let group = l.pos.group;
         // The segment whose read failed still exists, or may: the fault
@@ -482,15 +508,32 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         // A name this history has not written yet (a stale local file a
-        // lost window left), or not after the position: nothing yet.
+        // lost window left), or not after the position: none.
         let unwritten = |seg: LogIndex| seg <= l.pos.seg || (l.src.owner == self.group && seg > self.state.applied());
-        let (next, at_end) = match result {
-            Ok(Some(seg)) if unwritten(seg) => (l.pos, true),
-            Ok(Some(seg)) => (FeedPos { group: l.src.owner, seg, offset: 0, last: l.pos.last }, false),
-            Ok(None) => match l.src.hop(l.pos) {
-                Some(hop) => (hop, false),
+        let start_of = |(group, seg)| FeedPos { group, seg, offset: 0, last: l.pos.last };
+        // Records written after the position: the segment they are in.
+        let newest = self.state.newest_segment();
+        let unread = newest.prev.filter(|_| newest.before.index > l.pos.last.index);
+        if l.ask == Ask::From && unread == Some((l.pos.group, l.pos.seg)) {
+            sink.feed_done.push(PartDone { of: l.part, out: PartOut::Busy });
+            return true;
+        }
+        let (next, at_end) = match result.map(|seg| seg.filter(|s| !unwritten(*s))) {
+            // The segment that is gone is another history's, or missing:
+            // the next one tells, before the reader leaves its position.
+            Ok(Some(seg)) if l.ask == Ask::From => {
+                if let Some(out) = self.feed_part(l.part, start_of((l.src.owner, seg)), l.budget, env, sink) {
+                    sink.feed_done.push(PartDone { of: l.part, out });
+                }
+                return true;
+            }
+            Ok(Some(seg)) => (start_of((l.src.owner, seg)), false),
+            Ok(None) => match (l.src.hop(l.pos), unread) {
+                (Some(hop), _) => (hop, false),
+                // Not on disk yet, or missing.
+                (None, Some(prev)) if prev != (l.pos.group, l.pos.seg) => (self.whole_history(l.pos).unwrap_or(start_of(prev)), false),
                 // Nothing after it yet.
-                None => (l.pos, true),
+                _ => (l.pos, true),
             },
             Err(why) => {
                 warn!(self.log, "next feed segment unknown"; "group" => self.group.0, "of" => l.src.owner.0, "error" => why);
@@ -626,28 +669,5 @@ impl<E: NodeEngine> Leader<E> {
     pub(crate) fn feed_ram(&self) -> usize {
         let tails = self.feed.tail.iter().chain(&self.feed.tails_written).map(FeedTail::ram_bytes).sum::<usize>();
         self.feed.reads.ram_bytes() + tails + self.feed.quiet.ram_bytes()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hole(offset: u64, len: u32) -> Hole {
-        Hole { at: 0, offset, len }
-    }
-
-    #[test]
-    fn holes_close_together_are_read_at_once_and_far_apart_one_by_one() {
-        let near = [hole(100, 10), hole(50, 5)];
-        let (reads, cover) = hole_reads("s", &near);
-        assert_eq!(cover, Some(50));
-        assert_eq!(reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>(), vec![(50, 60)]);
-        let far = [hole(0, 10), hole(COVER_SPAN_MAX, 5)];
-        let (reads, cover) = hole_reads("s", &far);
-        assert_eq!(cover, None);
-        assert_eq!(reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>(), vec![(0, 10), (COVER_SPAN_MAX, 5)]);
-        // Exactly the widest span: still one read.
-        assert_eq!(hole_reads("s", &[hole(0, 10), hole(COVER_SPAN_MAX - 5, 5)]).1, Some(0));
     }
 }

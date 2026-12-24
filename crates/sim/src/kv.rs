@@ -670,6 +670,30 @@ mod tests {
         }
     }
 
+    /// Files damaged on the nodes' disks and objects S3 loses: the checkers
+    /// find nothing, and together the seeds take every way a file heals (S3's
+    /// copy, another leader that writes it again, another member's copy).
+    #[test]
+    fn seeds_heal_damaged_files_and_lost_objects() {
+        let mut total = crate::BlockStats::default();
+        for seed in 1..=20 {
+            // The feed's reader reads the segments back.
+            let cfg = SimConfig { seed, feed: true, ..SimConfig::default() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+            let b = r.blocks;
+            let add = |sum: &mut u64, n: u64| *sum += n;
+            add(&mut total.damaged, b.damaged);
+            add(&mut total.named, b.named);
+            add(&mut total.healed, b.healed);
+            add(&mut total.not_healed, b.not_healed);
+            add(&mut total.lost, b.lost);
+            add(&mut total.stored_again, b.stored_again);
+        }
+        let seen = [total.damaged, total.named, total.healed, total.not_healed, total.lost, total.stored_again];
+        assert!(seen.iter().all(|n| *n > 0), "{total:?}");
+    }
+
     /// The same with one voter per group (which syncs on commit): no
     /// member changes.
     #[test]

@@ -19,6 +19,7 @@ use plinth_core::control::DRAIN_ASK_FILES;
 use plinth_core::Key;
 use plinth_state::cache::{Evict, Locate, SnapFileId};
 use plinth_state::store::{bkey, BKey, Loaded as UnitLoaded, Unit};
+use plinth_state::FileRead;
 
 /// Units the CLOCK hand looks at per apply slice or tick.
 const EVICT_STEPS: usize = 256;
@@ -50,8 +51,11 @@ pub(super) enum UnitWaiter<E: NodeEngine> {
     /// A client read whose read index is applied.
     Read(ClientRef, E::Request),
     /// A step whose file reads are back (`Leader::read_continue`).
-    Cont(ReadFor<E::Then>, Continuation<E>, Vec<Vec<u8>>),
+    Cont(ReadFor<E::Then>, Continuation<E>, Got),
 }
+
+/// What a step's file reads were, and their bytes.
+pub(super) type Got = (Vec<FileRead>, Vec<Vec<u8>>);
 
 /// The units a step reads that are out of RAM.
 pub(super) enum Missing {
@@ -490,7 +494,7 @@ impl<E: NodeEngine> Leader<E> {
             match w {
                 UnitWaiter::Write(c, at, req) => self.client_write_ready(c, at, req, raw, env, sink),
                 UnitWaiter::Read(c, req) => self.serve_read(c, req, raw, env, sink),
-                UnitWaiter::Cont(purpose, cont, data) => self.read_continue(purpose, cont, data, raw, env, sink),
+                UnitWaiter::Cont(purpose, cont, got) => self.read_continue(purpose, cont, got, raw, env, sink),
             }
         }
         for (p, job) in std::mem::take(&mut self.job_waits) {

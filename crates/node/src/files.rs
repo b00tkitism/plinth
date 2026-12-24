@@ -102,6 +102,18 @@ pub(crate) fn parse_snap_name(name: &str) -> Option<(LogIndex, bool)> {
     digits.parse().ok().map(|i| (LogIndex(i), base))
 }
 
+/// The group whose file `path` is (`<kind>/<group>/<name>`).
+pub(crate) fn group_of(path: &str) -> Option<GroupId> {
+    path.split('/').nth(1)?.parse().ok().map(GroupId)
+}
+
+/// The group and index of a snapshot or its side part at `path`.
+pub(crate) fn snapshot_of(path: &str) -> Option<(GroupId, LogIndex)> {
+    let (group, name) = path.strip_prefix("snap/")?.split_once('/')?;
+    let digits = name.strip_suffix(".snap").or(name.strip_suffix(".sec"))?;
+    Some((GroupId(group.parse().ok()?), LogIndex(digits.parse().ok()?)))
+}
+
 /// The group and index of a base at `path` (`snap/<group>/<index:020>.base`).
 pub(crate) fn merged_base_of(path: &str) -> Option<(GroupId, LogIndex)> {
     let (group, name) = path.strip_prefix("snap/")?.split_once('/')?;
@@ -210,6 +222,8 @@ pub(crate) struct ReadDone<P, C> {
     pub purpose: P,
     /// The state's continuation.
     pub cont: C,
+    /// The reads.
+    pub reads: Vec<FileRead>,
     /// The bytes, in the order of the requested reads, or why there are none.
     pub result: Result<Vec<Vec<u8>>, ReadFail>,
 }
@@ -355,7 +369,7 @@ impl<P, C> Reads<P, C> {
         sink: &mut IoSink,
     ) -> Option<ReadDone<P, C>> {
         if reads.is_empty() {
-            return Some(ReadDone { purpose, cont, result: Ok(Vec::new()) });
+            return Some(ReadDone { purpose, cont, reads, result: Ok(Vec::new()) });
         }
         // Index reads the index cache keeps are answered from it;
         // only the others go to the disk and count in the slots.
@@ -368,7 +382,7 @@ impl<P, C> Reads<P, C> {
             }
         }
         if units == 0 {
-            return Some(ReadDone { purpose, cont, result: Ok(data) });
+            return Some(ReadDone { purpose, cont, reads, result: Ok(data) });
         }
         let later = round == Round::Later;
         let started = if later { disk.slots.take_later(units) } else { disk.slots.take(units) };
@@ -379,7 +393,7 @@ impl<P, C> Reads<P, C> {
                 disk.slots.enqueue(self.group, self.lane, units, sink.now)
             };
             if !queued {
-                return Some(ReadDone { purpose, cont, result: Err(ReadFail::Busy) });
+                return Some(ReadDone { purpose, cont, reads, result: Err(ReadFail::Busy) });
             }
         }
         let from_disk = |(r, d): (&FileRead, &Vec<u8>)| d.is_empty() && is_block_path(&r.path);
@@ -408,7 +422,7 @@ impl<P, C> Reads<P, C> {
             if j.queued_at.is_some_and(|at| sink.now >= at.plus_ms(READ_QUEUE_WAIT_MS)) {
                 disk.slots.expired();
                 let j = self.jobs.remove(&job)?;
-                return Some(ReadDone { purpose: j.purpose, cont: j.cont, result: Err(ReadFail::Expired) });
+                return Some(ReadDone { purpose: j.purpose, cont: j.cont, reads: j.reads, result: Err(ReadFail::Expired) });
             }
             j.started = true;
             j.queued_at = None;
@@ -571,7 +585,12 @@ impl<P, C> Reads<P, C> {
                 None
             }
             IoError::NotFound if at.is_none() => self.fetch_instead(job, idx, disk, sink),
-            e => self.fail(job, ReadFail::Io(io_text(e)), disk),
+            e => {
+                if at.is_none() {
+                    disk.damaged(&self.jobs.get(&job)?.reads[idx].path, sink);
+                }
+                self.fail(job, ReadFail::Io(io_text(e)), disk)
+            }
         }
     }
 
@@ -651,7 +670,10 @@ impl<P, C> Reads<P, C> {
                 j.left -= 1;
                 self.finish_if_done(job, disk)
             }
-            Err(e) => self.fail(job, ReadFail::Io(io_text(&e)), disk),
+            Err(e) => {
+                disk.damaged(&self.jobs.get(&job)?.reads[idx].path, sink);
+                self.fail(job, ReadFail::Io(io_text(&e)), disk)
+            }
         }
     }
 
@@ -694,7 +716,7 @@ impl<P, C> Reads<P, C> {
             }
             None => Ok(j.data),
         };
-        Some(ReadDone { purpose: j.purpose, cont: j.cont, result })
+        Some(ReadDone { purpose: j.purpose, cont: j.cont, reads: j.reads, result })
     }
 
     /// Drop every job (leadership lost): release their slots, queue places
@@ -857,9 +879,9 @@ enum Stage {
     /// bytes hold (`Writer::set_durable`): a closing append writes
     /// nothing yet, a whole file is not renamed into place yet.
     Quorum,
-    /// Removing a segment file found longer than the segment at its close
-    /// (stale bytes); the write then fails.
-    RemoveStale(u64),
+    /// Removing a segment file that cannot become the segment
+    /// (`Writer::remove_segment`); the write then fails.
+    RemoveBad(u64),
     Rename(u64),
     SyncDir(u64),
 }
@@ -884,6 +906,8 @@ struct Job {
     fd_retries: u32,
     /// Its open found no descriptor: open again at the next tick.
     reopen: bool,
+    /// Why its file goes (`Stage::RemoveBad`).
+    bad: String,
 }
 
 /// How a warm segment append ends.
@@ -1102,7 +1126,7 @@ impl Writer {
     fn lane_of(&self, seq: u64) -> Option<WriteLane> {
         let waits = |j: &Option<Job>| {
             j.as_ref().is_some_and(|j| {
-                matches!(j.stage, Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveStale(s) if s == seq)
+                matches!(j.stage, Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveBad(s) if s == seq)
             })
         };
         if waits(&self.append) {
@@ -1169,7 +1193,7 @@ impl Writer {
         };
         let token = sink.token(Self::token_tag(&kind), self.group);
         sink.out.push(Output::Remove { token, path: tmp_path(&path) });
-        self.active = Some(Job { kind, index, covers, path, bytes: None, file: None, offset: 0, done: 0, crc: 0, stage: Stage::RemoveTmp(token.seq), append: None, fd_retries: 0, reopen: false });
+        self.active = Some(Job { kind, index, covers, path, bytes: None, file: None, offset: 0, done: 0, crc: 0, stage: Stage::RemoveTmp(token.seq), append: None, fd_retries: 0, reopen: false, bad: String::new() });
         None
     }
 
@@ -1199,7 +1223,7 @@ impl Writer {
                 sink.out.push(Output::CloseFile { file: old.file });
             }
             // The file's CRC comes from the state: not computed here.
-            self.append = Some(Job { kind, index, covers, path: w.path, bytes: Some(w.bytes), file: None, offset: 0, done: 0, crc: w.crc, stage, append, fd_retries: 0, reopen: false });
+            self.append = Some(Job { kind, index, covers, path: w.path, bytes: Some(w.bytes), file: None, offset: 0, done: 0, crc: w.crc, stage, append, fd_retries: 0, reopen: false, bad: String::new() });
         } else {
             let Some(seg) = self.seg.take_if(|s| s.path == w.path && s.len == w.offset) else {
                 let had = self.seg.as_ref().map(|s| (s.path.clone(), s.len));
@@ -1220,6 +1244,7 @@ impl Writer {
                 append: append.map(|a| Append { found: seg.found, ..a }),
                 fd_retries: 0,
                 reopen: false,
+                bad: String::new(),
             });
         }
         if waits {
@@ -1295,7 +1320,7 @@ impl Writer {
                 }
                 self.write_next(lane, src, sink)
             }
-            Err(e) => self.fail(lane, io_text(&e), sink),
+            Err(e) => self.disk_failed(lane, &e, sink),
         };
         self.ended(lane, res)
     }
@@ -1310,7 +1335,7 @@ impl Writer {
                 }
                 self.write_next(lane, src, sink)
             }
-            Err(e) => self.fail(lane, io_text(&e), sink),
+            Err(e) => self.disk_failed(lane, &e, sink),
         };
         self.ended(lane, res)
     }
@@ -1328,7 +1353,7 @@ impl Writer {
     pub fn on_synced(&mut self, seq: u64, result: Result<(), IoError>, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let lane = self.lane_of(seq)?;
         if let Err(e) = result {
-            let res = self.fail(lane, io_text(&e), sink);
+            let res = self.disk_failed(lane, &e, sink);
             return self.ended(lane, res);
         }
         self.synced(lane, sink)
@@ -1454,11 +1479,9 @@ impl Writer {
                 let fed = job.append.is_some_and(|a| a.fed);
                 Some(Ok(Written { kind: job.kind, index: job.index, path: job.path, len: job.offset, crc: job.crc, closed: true, fed }))
             }
-            (Stage::RemoveStale(_), result) => {
-                let job = self.job(lane)?;
-                let found = job.append.map_or(0, |a| a.found);
+            (Stage::RemoveBad(_), result) => {
                 let removed = result.map_or_else(|e| format!("removing it failed: {}", io_text(&e)), |()| "removed".to_string());
-                let why = format!("segment closes at {} bytes but its file held {found} before: stale bytes ({removed})", job.offset);
+                let why = format!("{} ({removed})", self.job(lane)?.bad);
                 self.fail(lane, why, sink)
             }
             (_, Err(e)) => self.fail(lane, io_text(&e), sink),
@@ -1535,16 +1558,11 @@ impl Writer {
             }
             None if job.append.is_some_and(|a| !a.close) => self.append_done(),
             // Bytes past the segment's end: of a history a power loss
-            // took (periodic sync keeps unsynced appends or not). The file
-            // goes, and the write fails: the engine stops, and replay
-            // writes the segment into a new file at its next start.
+            // took (periodic sync keeps unsynced appends or not).
             None if job.append.is_some_and(|a| a.found > job.offset) => {
-                if let Some(file) = job.file.take() {
-                    sink.out.push(Output::CloseFile { file });
-                }
-                sink.out.push(Output::Remove { token, path: job.path.clone() });
-                job.stage = Stage::RemoveStale(token.seq);
-                None
+                let found = job.append.map_or(0, |a| a.found);
+                let why = format!("segment closes at {} bytes but its file held {found} before: stale bytes", job.offset);
+                self.remove_segment(lane, why, sink)
             }
             None if periodic && job.kind == WriteKind::Snapshot => {
                 job.stage = Stage::SyncFs;
@@ -1556,6 +1574,30 @@ impl Writer {
                 None
             }
         }
+    }
+
+    /// The disk failed `lane`'s job. A segment is written over the file
+    /// that is there, whose blocks may be what fails.
+    fn disk_failed(&mut self, lane: WriteLane, e: &IoError, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        match self.job(lane)?.append {
+            Some(_) if *e != IoError::NoSpace && !out_of_fds(e) => self.remove_segment(lane, io_text(e), sink),
+            _ => self.fail(lane, io_text(e), sink),
+        }
+    }
+
+    /// The segment file of `lane`'s job cannot become the segment: it goes,
+    /// then the write fails. The engine stops (a follower's copy starts over),
+    /// and replay writes the segment into a new file.
+    fn remove_segment(&mut self, lane: WriteLane, why: String, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
+        let token = sink.token(tag::WARM, self.group);
+        let job = self.slot(lane).as_mut()?;
+        if let Some(file) = job.file.take() {
+            sink.out.push(Output::CloseFile { file });
+        }
+        sink.out.push(Output::Remove { token, path: job.path.clone() });
+        job.stage = Stage::RemoveBad(token.seq);
+        job.bad = why;
+        None
     }
 
     fn fail(&mut self, lane: WriteLane, why: String, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
@@ -1571,7 +1613,7 @@ impl Writer {
     #[cfg(test)]
     fn seq(&self) -> u64 {
         let seq = |j: &Job| match j.stage {
-            Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveStale(s) => s,
+            Stage::RemoveTmp(s) | Stage::Open(s) | Stage::Write(s) | Stage::Sync(s) | Stage::Rename(s) | Stage::SyncDir(s) | Stage::RemoveBad(s) => s,
             Stage::Source | Stage::SyncFs | Stage::Quorum => panic!("waiting for the state, a syncfs or the quorum, not for an IO"),
         };
         match (&self.append, &self.active) {
@@ -2011,6 +2053,56 @@ mod tests {
         let done = r.on_opened(open2, Err(IoError::NotFound), &mut d, &mut s).pop().expect("done");
         assert!(matches!(done.result, Err(ReadFail::Io(_))));
         assert_eq!(d.slots.in_flight(), 0);
+    }
+
+    /// The files named to the helper as damaged.
+    fn named(s: &IoSink) -> Vec<&str> {
+        s.helper.iter().filter_map(|m| match m { FromEngine::Damaged { path } => Some(path.as_str()), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_read_the_disk_fails_names_the_file_to_the_helper() {
+        let eio = || IoError::Os(5);
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        // The open fails, or the read does.
+        r.start(vec![read("a")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        assert_eq!(r.on_opened(last_token(&s), Err(eio()), &mut d, &mut s).len(), 1);
+        let fail = |r: &mut Reads<u8, ()>, d: &mut DiskReads, s: &mut IoSink, path: &str| {
+            r.start(vec![read(path)], (), 1, Round::First, &idle(), d, s);
+            if matches!(s.out.last(), Some(Output::Open { .. })) {
+                r.on_opened(last_token(s), Ok((FileId(7), 100)), d, s);
+            }
+            let done = r.on_read(last_token(s), Err(eio()), d, s).expect("done");
+            assert!(matches!(done.result, Err(ReadFail::Io(_))));
+            assert_eq!(done.reads, vec![read(path)]);
+        };
+        fail(&mut r, &mut d, &mut s, "b");
+        assert_eq!(named(&s), ["a", "b"]);
+        // Named again only after a while: the helper is at it.
+        fail(&mut r, &mut d, &mut s, "b");
+        assert_eq!(named(&s), ["a", "b"]);
+        s.now = s.now.plus_ms(10_000);
+        fail(&mut r, &mut d, &mut s, "b");
+        assert_eq!(named(&s), ["a", "b", "b"]);
+        // A missing file is fetched, and a shortage is no damage.
+        r.start(vec![read("c")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Err(IoError::NotFound), &mut d, &mut s);
+        r.start(vec![read("d")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Err(IoError::Os(24)), &mut d, &mut s);
+        assert_eq!(named(&s).len(), 3);
+    }
+
+    /// A disk that fails everywhere names a bounded number of files.
+    #[test]
+    fn only_so_many_damaged_files_are_named_at_once() {
+        let (_, mut d) = reads();
+        let mut s = sink();
+        (0..100).for_each(|i| d.damaged(&format!("warm/1/{i}"), &mut s));
+        assert_eq!(named(&s).len(), 64);
+        s.now = s.now.plus_ms(10_000);
+        d.damaged("warm/1/99", &mut s);
+        assert_eq!(named(&s).last(), Some(&"warm/1/99"));
     }
 
     #[test]
@@ -2829,6 +2921,40 @@ mod tests {
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
         let failed = w.on_done(w.seq(), Err(IoError::Os(13)), &mut s).expect("result").expect_err("stale bytes");
         assert!(failed.why.contains("stale") && failed.why.contains("removing it failed"), "{}", failed.why);
+    }
+
+    /// A segment is written over the file that is there. A block of that
+    /// file that went bad fails the open, the write or the sync, now and in
+    /// every replay: the file goes before the write fails. A full disk is no
+    /// reason to remove anything.
+    #[test]
+    fn a_segment_file_the_disk_fails_on_is_removed_before_its_write_fails() {
+        for (step, error) in [(0, IoError::Os(5)), (1, IoError::Os(5)), (2, IoError::Os(5)), (1, IoError::NoSpace)] {
+            let mut w = Writer::new(GroupId(1));
+            let mut src = Chunks { snap: vec![] };
+            let mut s = sink();
+            w.push_append(append(0, b"ab", true), LogIndex(0));
+            w.kick(&mut src, &mut s);
+            let failed = if step == 0 {
+                w.on_opened(w.seq(), Err(error), &mut src, &mut s)
+            } else {
+                w.on_opened(w.seq(), Ok((FileId(3), 2)), &mut src, &mut s);
+                if step == 2 {
+                    w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+                    w.on_synced(w.seq(), Err(error), &mut s)
+                } else {
+                    w.on_written(w.seq(), Err(error), &mut src, &mut s)
+                }
+            };
+            let removes = s.out.iter().any(|o| matches!(o, Output::Remove { path, .. } if path == SEG));
+            if failed.is_some() {
+                assert!(!removes && s.out.iter().any(|o| matches!(o, Output::CloseFile { file: FileId(3) })), "a full disk");
+                continue;
+            }
+            assert!(removes, "step {step}: {:?}", s.out);
+            let failed = w.on_done(w.seq(), Ok(()), &mut s).expect("result").expect_err("failed");
+            assert!(failed.why.contains("os error 5") && failed.why.contains("(removed)"), "{}", failed.why);
+        }
     }
 
     /// Periodic sync: a closing append writes nothing until a syncfs

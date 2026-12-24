@@ -338,7 +338,7 @@ pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from:
     };
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
-        merge_chain(home.as_ref(), data_dir, from, index, &merged).await?;
+        merge_chain(home.as_ref(), data_dir, from, index, &merged).await.map_err(|e| e.to_string())?;
         tokio::task::block_in_place(|| regroup(&merged, to, &base)).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
         put_everywhere(stores, &object_key(to, Kind::Base, index), &base).await?;
         let prefix = side_index_prefix(from, index);

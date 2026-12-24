@@ -29,6 +29,7 @@ mod disk;
 pub mod discovery;
 pub mod core;
 pub mod files;
+pub mod heal;
 pub mod homemove;
 pub mod jobs;
 pub mod link;
@@ -131,6 +132,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         }
         None => None,
     };
+    let members = Arc::new(cluster::HelperCluster::new(own.clone(), Duration::from_millis(cfg.planner.step_timeout_ms)));
     let views = link::merge_views(vec![(cfg.dc, own)]);
 
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
@@ -169,6 +171,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         statuses: status_tx,
         upload_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
+        heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
+        members,
         files: PhantomData,
     };
     while let Some(ev) = events_rx.recv().await {
@@ -283,7 +287,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     events: mpsc::Sender<CoreEvent>,
 ) {
     let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
-    let backoff = Backoff { min: Duration::from_millis(cfg.upload.retry_min_ms), max: Duration::from_millis(cfg.upload.retry_max_ms) };
+    let backoff = backoff(cfg);
     tokio::spawn(async move {
         let n = jobs::upload_sweep::<F, S>(&all, &data, backoff, &upload_slots).await;
         if n > 0 {
@@ -365,6 +369,15 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 /// Opens the client of another DC's store from its entry's config.
 type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
 
+/// Damaged files checked, and groups stored again, at once (each reads whole
+/// files).
+const HEAL_JOBS_MAX: usize = 2;
+
+/// How uploads to a failing store are repeated.
+fn backoff(cfg: &HelperConfig) -> Backoff {
+    Backoff { min: Duration::from_millis(cfg.upload.retry_min_ms), max: Duration::from_millis(cfg.upload.retry_max_ms) }
+}
+
 /// Carries out the core's actions.
 struct Runtime<S, F> {
     cfg: Arc<HelperConfig>,
@@ -385,6 +398,10 @@ struct Runtime<S, F> {
     /// Reindex jobs running at once (each holds up to
     /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
     reindex_slots: Arc<Semaphore>,
+    /// Damaged files checked, and groups stored again, at once.
+    heal_slots: Arc<Semaphore>,
+    /// The other helpers of this DC.
+    members: Arc<cluster::HelperCluster>,
     /// The engine whose files the jobs build and check.
     files: PhantomData<fn() -> F>,
 }
@@ -405,11 +422,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let (cfg, events, slots) = (self.cfg.clone(), self.events.clone(), self.upload_slots.clone());
                 tokio::spawn(async move {
                     let Some(slots) = slots.get(job.store) else { return };
-                    let b = Backoff {
-                        min: Duration::from_millis(cfg.upload.retry_min_ms),
-                        max: Duration::from_millis(cfg.upload.retry_max_ms),
-                    };
-                    let result = jobs::upload(store.as_ref(), &cfg.data_dir, &job, b, slots).await;
+                    let result = jobs::upload(store.as_ref(), &cfg.data_dir, &job, backoff(&cfg), slots).await;
                     let _ = events.send(CoreEvent::UploadDone { job, result }).await;
                 });
             }
@@ -420,6 +433,31 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let others = remote::stores_for(&job.keys, cfg.dc, &remote, found.as_deref(), open).await;
                     let result = jobs::fetch(&stores, &others, &cfg.data_dir, &job).await;
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
+                });
+            }
+            Action::Heal { path } => {
+                let (cfg, events, stores, slots) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.heal_slots.clone());
+                tokio::spawn(async move {
+                    let Ok(_slot) = slots.acquire_owned().await else { return };
+                    let result = heal::heal::<F, S>(&stores, &cfg.data_dir, &path).await.map(|_| ());
+                    let _ = events.send(CoreEvent::HealDone { path, result }).await;
+                });
+            }
+            Action::AskMembers(group) => {
+                let members = self.members.clone();
+                tokio::spawn(async move { members.store_again(group).await });
+            }
+            Action::StoreAgain(group) => {
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (uploads, slots) = (self.upload_slots.clone(), self.heal_slots.clone());
+                tokio::spawn(async move {
+                    let Ok(_slot) = slots.acquire_owned().await else { return };
+                    match heal::store_again::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await {
+                        Ok(0) => {}
+                        Ok(n) => eprintln!("plinth-helper: ALARM: S3 lacked {n} files of group {}, stored again", group.0),
+                        Err(e) => eprintln!("plinth-helper: storing files of group {} again: {e}", group.0),
+                    }
+                    let _ = events.send(CoreEvent::StoredAgain(group)).await;
                 });
             }
             Action::Discover { dc, fresh } => {
@@ -446,22 +484,24 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::DrainKeys { group, files, max, after } => {
-                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 tokio::spawn(async move {
                     let data = cfg.data_dir.clone();
-                    let keys = tokio::task::spawn_blocking(move || jobs::drain_keys::<F>(&data, group, (&files, after, max as usize)))
-                        .await
-                        .unwrap_or_else(|e| Err(format!("drain keys task: {e}")))
-                        .unwrap_or_else(|e| {
+                    let scan = tokio::task::spawn_blocking(move || jobs::drain_keys::<F>(&data, group, (&files, after, max as usize)));
+                    let keys = match scan.await.unwrap_or_else(|e| Err(format!("drain keys task: {e}"))) {
+                        Ok(keys) => keys,
+                        Err(e) => {
                             // The engine asks again later.
                             eprintln!("plinth-helper: drain keys: {e}");
+                            tell_changed(&events, heal::heal_snapshots::<F, S>(&stores, &cfg.data_dir, group).await).await;
                             Vec::new()
-                        });
+                        }
+                    };
                     let _ = events.send(CoreEvent::DrainKeysDone { group, keys }).await;
                 });
             }
             Action::Merge(group, upto) => {
-                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 // The leader here keeps a RAM cache: the base needs its sidecar.
                 let pidx = self.statuses.borrow().iter().any(|s| s.group == group && s.snap_floor.is_some());
                 tokio::spawn(async move {
@@ -469,6 +509,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, upto, after, pct, pidx))
                         .await
                         .unwrap_or_else(|e| Err(format!("merge task: {e}")));
+                    if result.is_err() {
+                        tell_changed(&events, heal::heal_snapshots::<F, S>(&stores, &cfg.data_dir, group).await).await;
+                    }
                     let _ = events.send(CoreEvent::MergeDone { group, result }).await;
                 });
             }
@@ -520,12 +563,10 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 tokio::spawn(async move {
                     // Its own pool; its uploads take the stores' slots too.
                     let Ok(_permit) = permits.acquire_owned().await else { return };
-                    let b = Backoff {
-                        min: Duration::from_millis(cfg.upload.retry_min_ms),
-                        max: Duration::from_millis(cfg.upload.retry_max_ms),
-                    };
                     let job = jobs::Reindex { group, gen, limits, drain: &drain, jobs: &work, carry: &carry };
-                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, b, &slots).await;
+                    let mut replaced = Vec::new();
+                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut replaced).await;
+                    tell_changed(&events, replaced).await;
                     let _ = events.send(CoreEvent::ReindexDone { group, result }).await;
                 });
             }

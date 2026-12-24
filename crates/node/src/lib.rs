@@ -28,7 +28,7 @@ mod fds;
 mod feed;
 /// The segment scan a leader answers `ReadFeed` with, for a feed relay
 /// that reads the same segments from S3 (`plinth-feedrelay`).
-pub use feed::{scan, QuietSpans, Scanned, Stop};
+pub use feed::{scan, QuietSpans, Scanned, Stop, FEED_READ_MIN};
 mod files;
 mod framing;
 mod group;
@@ -1768,11 +1768,27 @@ impl<E: NodeEngine> Node<E> {
             }
             ToEngine::NextSegment { request, result } => {
                 let Some(id) = self.uploads.fetched(request) else { return };
-                if let Some(g) = self.groups.get_mut(&id) {
-                    g.on_next_segment(request, result, sink);
+                let (mut env, groups) = self.env();
+                if let Some(g) = groups.get_mut(&id) {
+                    g.on_next_segment(request, result, &mut env, sink);
                 }
             }
             ToEngine::Admin(admin) => self.admin(admin, sink),
+            ToEngine::NotHealed { path, why } => {
+                warn!(self.log, "ALARM: a file is damaged and has no copy to replace it"; "path" => &path, "why" => why);
+                let Some(id) = files::group_of(&path) else { return };
+                self.dirty.insert(id);
+                let leads = self.groups.get_mut(&id).is_some_and(|g| g.leader_mut().is_some());
+                if let Some((_, index)) = files::snapshot_of(&path).filter(|_| !leads) {
+                    for m in self.uploads.give_up(id, index, sink.now) {
+                        self.send_helper(m, sink);
+                    }
+                }
+                let (env, groups) = self.env();
+                if let Some(g) = groups.get_mut(&id) {
+                    g.hand_over(env.disks);
+                }
+            }
             ToEngine::DrainKeys { group, keys } => {
                 if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
                     l.drain_keys_found(keys, sink.now);
@@ -3269,7 +3285,7 @@ mod tests {
         let mut s = sink();
         s.helper.push(FromEngine::Status(vec![]));
         s.helper.push(FromEngine::Fetch { request: 1, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(1) }, key: None });
-        let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: "w".into(), len: 1, crc: 1 };
+        let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: "w".into(), sum: Some((1, 1)) };
         s.helper.push(up.clone());
         s.admin_done(Admin::JoinGroup { group: GroupId(1) }, Ok(()));
         n.flush(&mut s);
@@ -3313,8 +3329,8 @@ mod tests {
         run(&mut n, Input::Accepted { conn: ConnId(3), listener: Listener::Control });
         let mut s = sink();
         let warm = Uploaded::Warm { index: LogIndex(5) };
-        s.helper.push(FromEngine::Upload { group: GroupId(1), object: warm.clone(), path: "w".into(), len: 1, crc: 1 });
-        s.helper.push(FromEngine::Upload { group: GroupId(1), object: Uploaded::Snapshot { index: LogIndex(9) }, path: "s".into(), len: 1, crc: 1 });
+        s.helper.push(FromEngine::Upload { group: GroupId(1), object: warm.clone(), path: "w".into(), sum: Some((1, 1)) });
+        s.helper.push(FromEngine::Upload { group: GroupId(1), object: Uploaded::Snapshot { index: LogIndex(9) }, path: "s".into(), sum: Some((1, 1)) });
         n.flush(&mut s);
         assert_eq!(s.out.iter().filter(|o| matches!(o, Output::Send { .. })).count(), 1, "only the warm file");
         let mut s = sink();

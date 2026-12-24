@@ -5,14 +5,14 @@
 //! During a step the engine calls `SegmentWriter::feed` any number of
 //! times, after the records it wants to point at. Each call is one *entry*:
 //! opaque engine bytes and a list of *attachments*, byte ranges of records
-//! already in the segment. The entries of a step go into framed records,
+//! the step wrote. The entries of a step go into framed records,
 //! each at most `FEED_RECORD_MAX` bytes in the wire form readers are sent
 //! (`put_wire_record`: the record with every byte it attaches): an entry
 //! that would take the gathered ones past it first writes them as a
 //! record, and the step's end writes the rest.
 //!
 //! ```text
-//! [u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
+//! [u8 REC_FEED][u8 flags][u64 index][u64 term][u64 from][u32 len][u32 entries]
 //!   per entry: [u32 attachments][(u64 offset, u32 len)...][u32 n][n engine bytes]
 //! ```
 //!
@@ -20,7 +20,9 @@
 //! step, so every record of a step carries the same pair. `FEED_CLOSING`
 //! marks the last record of a step that closed the segment: readers keep
 //! the position after it as a checkpoint. A step without entries writes no
-//! record.
+//! record. `from` and `len` name the *span*: whole records that hold every
+//! attachment. A reader that must read attachments from the file reads the
+//! span and checks its records, so it never sends damaged bytes on.
 //!
 //! The record is part of the step's append, so it is durable exactly when
 //! the step's other records are, and a replay writes it byte for byte.
@@ -39,8 +41,14 @@ use crate::codec::{one_record, put_bytes, put_len, put_u32, put_u64, put_u8, Dec
 pub const REC_FEED: u8 = 24;
 /// Flag bit: the step closed its segment (a checkpoint for readers).
 pub const FEED_CLOSING: u8 = 1;
-/// Bytes of the record's fixed part: tag, flags, index, term, entry count.
-pub const FEED_HEAD_BYTES: usize = 1 + 1 + 8 + 8 + 4;
+/// Bytes of the record's fixed part: tag, flags, index, term, span, entry
+/// count.
+pub const FEED_HEAD_BYTES: usize = 1 + 1 + 8 + 8 + SPAN_BYTES + 4;
+/// Bytes of the span: its file offset and length.
+const SPAN_BYTES: usize = 8 + 4;
+/// Widest span of a record that attaches more than one segment record:
+/// what a reader reads at once for the attachments it lacks.
+pub const FEED_SPAN_MAX: u64 = 4 * FEED_RECORD_MAX as u64;
 /// Bytes of one attachment: offset and length.
 const ATTACH_BYTES: usize = 8 + 4;
 /// Smallest entry: its attachment count and its byte count.
@@ -49,9 +57,9 @@ const ENTRY_MIN_BYTES: usize = 4 + 4;
 /// A `feed` call the writer refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedError {
-    /// An attachment is empty, or does not end inside the segment as it
-    /// stands (it must name bytes written before the feed record).
-    OutOfSegment {
+    /// An attachment is empty, or not inside the records the step wrote
+    /// before the call.
+    OutOfStep {
         /// The attachment's file offset.
         offset: u64,
         /// Its length.
@@ -77,8 +85,21 @@ pub struct FeedBuf {
     pub(crate) entries: u32,
     /// What the record holding them would cost a reply (`entry_cost`).
     cost: usize,
+    /// The whole records that hold what they attach (file offsets).
+    span: Option<Span>,
     /// False: the group's feed is off and `feed` calls are dropped.
     pub(crate) on: bool,
+}
+
+/// A range of file offsets: from, to.
+pub(crate) type Span = (u64, u64);
+
+/// The smallest range that holds both.
+pub fn join(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    }
 }
 
 /// What a record costs a reply besides its entries: its fixed part in the
@@ -101,15 +122,14 @@ impl Default for FeedBuf {
 impl FeedBuf {
     /// An empty buffer, on or off.
     pub(crate) fn new(on: bool) -> Self {
-        Self { bytes: Vec::new(), entries: 0, cost: RECORD_COST, on }
+        Self { bytes: Vec::new(), entries: 0, cost: RECORD_COST, span: None, on }
     }
 
-    /// Check one entry against the segment's length as it stands (`end`:
-    /// every attachment must lie before it) and the record cap; returns
-    /// its cost.
-    pub(crate) fn check(end: u64, attach: &[(u64, u32)], bytes: &[u8]) -> Result<usize, FeedError> {
-        if let Some(&(offset, len)) = attach.iter().find(|&&(offset, len)| !fits(offset, len, end)) {
-            return Err(FeedError::OutOfSegment { offset, len });
+    /// Check one entry against the step's bytes so far (`step`: every
+    /// attachment must lie in them) and the record cap; returns its cost.
+    pub(crate) fn check(step: Span, attach: &[(u64, u32)], bytes: &[u8]) -> Result<usize, FeedError> {
+        if let Some(&(offset, len)) = attach.iter().find(|&&(offset, len)| !fits(offset, len, step)) {
+            return Err(FeedError::OutOfStep { offset, len });
         }
         let cost = entry_cost(attach, bytes);
         if RECORD_COST + cost > FEED_RECORD_MAX {
@@ -118,14 +138,17 @@ impl FeedBuf {
         Ok(cost)
     }
 
-    /// True if an entry of `cost` (`check`) joins the gathered ones
-    /// without taking their record past the cap.
-    pub(crate) fn room_for(&self, cost: usize) -> bool {
-        self.cost + cost <= FEED_RECORD_MAX
+    /// True if an entry of `cost` (`check`), attaching from the records in
+    /// `span`, joins the gathered ones without taking their record past the
+    /// cap, or its span past the widest.
+    pub(crate) fn room_for(&self, cost: usize, span: Option<Span>) -> bool {
+        let wide = join(self.span, span).is_some_and(|(from, to)| to - from > FEED_SPAN_MAX);
+        self.cost + cost <= FEED_RECORD_MAX && !(wide && self.has_entries())
     }
 
-    /// Append one entry `check` passed.
-    pub(crate) fn push(&mut self, cost: usize, attach: &[(u64, u32)], bytes: &[u8]) {
+    /// Append one entry `check` passed; `span`: the whole records it
+    /// attaches from.
+    pub(crate) fn push(&mut self, cost: usize, span: Option<Span>, attach: &[(u64, u32)], bytes: &[u8]) {
         let out = &mut self.bytes;
         put_u32(out, count(attach.len()));
         for &(offset, len) in attach {
@@ -136,6 +159,7 @@ impl FeedBuf {
         out.extend_from_slice(bytes);
         self.entries = self.entries.saturating_add(1);
         self.cost += cost;
+        self.span = join(self.span, span);
     }
 
     /// Write the gathered entries' record payload into `out` (tag first)
@@ -145,6 +169,9 @@ impl FeedBuf {
         put_u8(out, if closing { FEED_CLOSING } else { 0 });
         put_u64(out, index.0);
         put_u64(out, term);
+        let (from, to) = self.span.unwrap_or_default();
+        put_u64(out, from);
+        put_u32(out, u32::try_from(to - from).unwrap_or(u32::MAX));
         put_u32(out, self.entries);
         out.extend_from_slice(&self.bytes);
         self.clear();
@@ -183,6 +210,7 @@ impl FeedBuf {
         self.bytes.clear();
         self.entries = 0;
         self.cost = RECORD_COST;
+        self.span = None;
     }
 }
 
@@ -287,9 +315,9 @@ impl FeedTail {
     }
 }
 
-/// True if `len` bytes at `offset` are not empty and end at or before `end`.
-fn fits(offset: u64, len: u32, end: u64) -> bool {
-    len > 0 && offset.checked_add(u64::from(len)).is_some_and(|stop| stop <= end)
+/// True if `len` bytes at `offset` are not empty and lie in `span`.
+fn fits(offset: u64, len: u32, span: Span) -> bool {
+    len > 0 && offset >= span.0 && offset.checked_add(u64::from(len)).is_some_and(|stop| stop <= span.1)
 }
 
 fn count(n: usize) -> u32 {
@@ -321,7 +349,9 @@ pub fn feed_head(payload: &[u8]) -> Result<FeedHead, DecodeError> {
     if flags & !FEED_CLOSING != 0 {
         return Err(DecodeError::Invalid("feed record flags"));
     }
-    Ok(FeedHead { index: LogIndex(d.u64()?), term: d.u64()?, closing: flags & FEED_CLOSING != 0, entries: d.u32()? })
+    let (index, term) = (LogIndex(d.u64()?), d.u64()?);
+    d.take(SPAN_BYTES)?;
+    Ok(FeedHead { index, term, closing: flags & FEED_CLOSING != 0, entries: d.u32()? })
 }
 
 /// An attachment `put_wire_record` had no bytes for: `len` bytes of the
@@ -334,6 +364,21 @@ pub struct Hole {
     pub offset: u64,
     /// How many bytes.
     pub len: u32,
+    /// The span of whole records it lies in, to read and check
+    /// (`checked_records`).
+    pub span: (u64, u64),
+}
+
+/// True if `bytes` are whole records, each passing its check.
+pub fn checked_records(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < bytes.len() {
+        match next_frame(bytes, at) {
+            Some(Ok(f)) => at += f.frame.len(),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Append to `out` the wire form of a feed record (`FeedRecord`'s
@@ -370,7 +415,12 @@ fn put_wire_record_inner<'b>(
 ) -> Result<FeedHead, DecodeError> {
     let head = feed_head(payload)?;
     let start = out.len();
-    let mut d = Dec::new(&payload[FEED_HEAD_BYTES - 4..]);
+    let mut d = Dec::new(&payload[FEED_HEAD_BYTES - 4 - SPAN_BYTES..]);
+    let (from, len) = (d.u64()?, d.u32()?);
+    let span = (from, from.saturating_add(u64::from(len)));
+    if span.1 > at {
+        return Err(DecodeError::Invalid("feed attachments out of their segment"));
+    }
     let n = d.len("feed entries", ENTRY_MIN_BYTES)?;
     let mark = FeedMark { index: head.index, term: head.term };
     mark.encode(out);
@@ -385,8 +435,8 @@ fn put_wire_record_inner<'b>(
         for range in ranges.chunks_exact(ATTACH_BYTES) {
             let mut r = Dec::new(range);
             let (offset, len) = (r.u64()?, r.u32()?);
-            if !fits(offset, len, at) {
-                return Err(DecodeError::Invalid("feed attachment out of its segment"));
+            if !fits(offset, len, span) {
+                return Err(DecodeError::Invalid("feed attachment out of its records"));
             }
             // A writer keeps every record within the cap (`FeedBuf`): one
             // past it is damaged, refused before it grows the answer.
@@ -397,7 +447,7 @@ fn put_wire_record_inner<'b>(
             match attached(offset, len) {
                 Some(bytes) => out.extend_from_slice(bytes),
                 None => {
-                    holes.push(Hole { at: out.len(), offset, len });
+                    holes.push(Hole { at: out.len(), offset, len, span });
                     out.resize(out.len() + len as usize, 0);
                 }
             }
@@ -570,7 +620,13 @@ impl FeedHistory {
     /// checkpoint still in the history, else the history's start.
     pub fn rewind_to(&self, me: GroupId, applied: LogIndex, from: &FeedFrom) -> FeedPos {
         let held = from.checkpoints.iter().rev().find(|c| self.check(me, applied, c) == FeedCheck::Holds);
-        held.copied().unwrap_or_else(|| FeedPos::start(self.from.first().map_or(me, |&(g, _)| g)))
+        held.copied().unwrap_or_else(|| self.start(me))
+    }
+
+    /// The start of group `me`'s history: the start of the oldest group it
+    /// was restored from, or its own.
+    pub fn start(&self, me: GroupId) -> FeedPos {
+        FeedPos::start(self.from.first().map_or(me, |&(g, _)| g))
     }
 
     /// Append the history (the snapshot's global record).
@@ -630,8 +686,8 @@ pub(crate) mod tests {
 
     /// Add one entry as `SegmentWriter::feed` does, without the cut.
     fn put(b: &mut FeedBuf, end: u64, attach: &[(u64, u32)], bytes: &[u8]) -> Result<(), FeedError> {
-        let cost = FeedBuf::check(end, attach, bytes)?;
-        b.push(cost, attach, bytes);
+        let cost = FeedBuf::check((0, end), attach, bytes)?;
+        b.push(cost, attach.first().map(|_| (0, end)), attach, bytes);
         Ok(())
     }
 
@@ -658,32 +714,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn attachments_must_lie_inside_the_segment_before_the_record() {
+    fn attachments_must_lie_inside_the_step_before_the_record() {
         let mut b = FeedBuf::new(true);
-        assert_eq!(put(&mut b, 40, &[(36, 4)], b"x"), Ok(()), "ends at the segment's end");
-        assert_eq!(put(&mut b, 40, &[(36, 5)], b"x"), Err(FeedError::OutOfSegment { offset: 36, len: 5 }), "past the end");
-        assert_eq!(put(&mut b, 40, &[(1, 0)], b"x"), Err(FeedError::OutOfSegment { offset: 1, len: 0 }), "empty");
-        assert_eq!(put(&mut b, 40, &[(u64::MAX, 2)], b"x"), Err(FeedError::OutOfSegment { offset: u64::MAX, len: 2 }), "overflow");
+        assert_eq!(put(&mut b, 40, &[(36, 4)], b"x"), Ok(()), "ends at the step's end");
+        assert_eq!(put(&mut b, 40, &[(36, 5)], b"x"), Err(FeedError::OutOfStep { offset: 36, len: 5 }), "past the end");
+        assert_eq!(put(&mut b, 40, &[(1, 0)], b"x"), Err(FeedError::OutOfStep { offset: 1, len: 0 }), "empty");
+        assert_eq!(put(&mut b, 40, &[(u64::MAX, 2)], b"x"), Err(FeedError::OutOfStep { offset: u64::MAX, len: 2 }), "overflow");
+        assert_eq!(FeedBuf::check((30, 40), &[(29, 5)], b"x"), Err(FeedError::OutOfStep { offset: 29, len: 5 }), "before the step");
         assert_eq!(b.entries, 1, "a refused call adds nothing");
         // A reader refuses an attachment past the record's own offset.
         let mut payload = Vec::new();
         b.drain_into(&mut payload, LogIndex(1), 1, false);
         assert!(read_record(&payload, 40).is_ok());
-        assert_eq!(read_record(&payload, 39), Err(DecodeError::Invalid("feed attachment out of its segment")));
+        assert_eq!(read_record(&payload, 39), Err(DecodeError::Invalid("feed attachments out of their segment")));
     }
 
     #[test]
     fn an_entry_costs_its_wire_bytes_and_one_over_the_cap_is_refused() {
         let end = 1 << 40;
-        assert_eq!(FeedBuf::check(end, &[(0, 100), (200, 50)], b"abc"), Ok(4 + 3 + 4 + (4 + 100) + (4 + 50)));
+        assert_eq!(FeedBuf::check((0, end), &[(0, 100), (200, 50)], b"abc"), Ok(4 + 3 + 4 + (4 + 100) + (4 + 50)));
         // The largest entry alone fills a record exactly.
         let most = FEED_RECORD_MAX - RECORD_COST - 12;
-        assert_eq!(FeedBuf::check(end, &[(0, most as u32)], b""), Ok(most + 12));
-        assert_eq!(FeedBuf::check(end, &[(0, most as u32 + 1)], b""), Err(FeedError::TooLarge { cost: FEED_RECORD_MAX + 1 }));
+        assert_eq!(FeedBuf::check((0, end), &[(0, most as u32)], b""), Ok(most + 12));
+        assert_eq!(FeedBuf::check((0, end), &[(0, most as u32 + 1)], b""), Err(FeedError::TooLarge { cost: FEED_RECORD_MAX + 1 }));
         let big = vec![0; FEED_RECORD_MAX];
-        assert_eq!(FeedBuf::check(end, &[], &big), Err(FeedError::TooLarge { cost: RECORD_COST + 8 + FEED_RECORD_MAX }));
+        assert_eq!(FeedBuf::check((0, end), &[], &big), Err(FeedError::TooLarge { cost: RECORD_COST + 8 + FEED_RECORD_MAX }));
         // A range outside the segment is told first.
-        assert_eq!(FeedBuf::check(10, &[(20, 1)], &big), Err(FeedError::OutOfSegment { offset: 20, len: 1 }));
+        assert_eq!(FeedBuf::check((0, 10), &[(20, 1)], &big), Err(FeedError::OutOfStep { offset: 20, len: 1 }));
     }
 
     /// An attachment not at hand is a hole of zeros the caller fills; a
@@ -698,14 +755,14 @@ pub(crate) mod tests {
         let seg = (GroupId(1), LogIndex(2));
         let head = put_wire_record(&mut out, &payload, seg, (40, 80), |off, len| (off == 5).then_some(&b"xyz"[..len as usize]), &mut holes).unwrap();
         assert_eq!((head.index, head.term, head.closing), (LogIndex(3), 2, false));
-        assert_eq!(holes, vec![Hole { at: out.len() - 2, offset: 20, len: 2 }]);
+        assert_eq!(holes, vec![Hole { at: out.len() - 2, offset: 20, len: 2, span: (0, 40) }]);
         assert_eq!(&out[out.len() - 2..], &[0, 0]);
         let rec = plinth_wire::FeedRecordRef::parse(&out[1..]).unwrap();
         assert_eq!(rec.after, FeedPos { group: GroupId(1), seg: LogIndex(2), offset: 80, last: FeedMark { index: LogIndex(3), term: 2 } });
         assert_eq!(rec.items().next().unwrap().attached().next(), Some(&b"xyz"[..]));
         // An attachment past the frame's own offset, a cut payload: refused, nothing added.
         let before = (out.clone(), holes.clone());
-        assert_eq!(put_wire_record(&mut out, &payload, seg, (21, 80), |_, _| None, &mut holes), Err(DecodeError::Invalid("feed attachment out of its segment")));
+        assert_eq!(put_wire_record(&mut out, &payload, seg, (21, 80), |_, _| None, &mut holes), Err(DecodeError::Invalid("feed attachments out of their segment")));
         assert!(put_wire_record(&mut out, &payload[..payload.len() - 1], seg, (40, 80), |_, _| None, &mut holes).is_err());
         assert_eq!((out, holes), before);
     }
@@ -737,6 +794,9 @@ pub(crate) mod tests {
             let mut p = vec![REC_FEED, 0];
             p.extend_from_slice(&3u64.to_le_bytes());
             p.extend_from_slice(&2u64.to_le_bytes());
+            // The widest span.
+            p.extend_from_slice(&0u64.to_le_bytes());
+            p.extend_from_slice(&u32::MAX.to_le_bytes());
             p.extend_from_slice(&1u32.to_le_bytes());
             p.extend_from_slice(&1u32.to_le_bytes());
             p.extend_from_slice(&0u64.to_le_bytes());
@@ -773,8 +833,14 @@ pub(crate) mod tests {
         let range: Vec<u8> = [5u64.to_le_bytes().as_slice(), 3u32.to_le_bytes().as_slice()].concat();
         let at = payload.windows(range.len()).position(|w| w == range).expect("the range");
         payload[at + 8..at + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let seg = (GroupId(1), LogIndex(2));
+        let refused = put_wire_record(&mut Vec::new(), &payload, seg, (u64::MAX, u64::MAX), |_, _| None, &mut Vec::new());
+        assert_eq!(refused, Err(DecodeError::Invalid("feed attachment out of its records")));
+        // Its span as wide.
+        payload[FEED_HEAD_BYTES - 8..FEED_HEAD_BYTES - 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        payload[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
         let (mut out, mut holes) = (Vec::new(), Vec::new());
-        let r = put_wire_record(&mut out, &payload, (GroupId(1), LogIndex(2)), (u64::MAX, u64::MAX), |_, _| None, &mut holes);
+        let r = put_wire_record(&mut out, &payload, seg, (u64::MAX, u64::MAX), |_, _| None, &mut holes);
         assert_eq!(r, Err(DecodeError::Invalid("feed record over its cap")));
         assert!(out.is_empty() && out.capacity() < 1 << 20 && holes.is_empty());
     }
@@ -787,8 +853,8 @@ pub(crate) mod tests {
         let mut b = FeedBuf::new(true);
         let mut cost = RECORD_COST;
         for (attach, bytes) in entries {
-            let c = FeedBuf::check(1 << 20, attach, bytes).unwrap();
-            b.push(c, attach, bytes);
+            let c = FeedBuf::check((0, 1 << 20), attach, bytes).unwrap();
+            b.push(c, attach.first().map(|_| (0, 1 << 20)), attach, bytes);
             cost += c;
         }
         let mut payload = Vec::new();
@@ -804,16 +870,16 @@ pub(crate) mod tests {
         let mut b = FeedBuf::default();
         assert!(!b.on, "off unless the shell turns it on");
         let half = FEED_RECORD_MAX / 2;
-        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST) && !b.room_for(FEED_RECORD_MAX - RECORD_COST + 1));
-        b.push(half, &[], b"x");
-        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST - half));
-        assert!(!b.room_for(FEED_RECORD_MAX - RECORD_COST - half + 1));
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST, None) && !b.room_for(FEED_RECORD_MAX - RECORD_COST + 1, None));
+        b.push(half, None, &[], b"x");
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST - half, None));
+        assert!(!b.room_for(FEED_RECORD_MAX - RECORD_COST - half + 1, None));
         // Drained or cleared: the whole record is free again.
         b.drain_into(&mut Vec::new(), LogIndex(1), 1, false);
-        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST));
-        b.push(half, &[], b"x");
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST, None));
+        b.push(half, None, &[], b"x");
         b.clear();
-        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST) && !b.has_entries());
+        assert!(b.room_for(FEED_RECORD_MAX - RECORD_COST, None) && !b.has_entries());
     }
 
     /// No room is asked for while the feed is off or never held an entry;

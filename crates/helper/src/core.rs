@@ -6,6 +6,8 @@
 //! Keeping this pure means every branch is unit-tested without sockets or
 //! S3.
 
+use crate::heal;
+use crate::jobs::FetchFailed;
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
 use crate::proto::{AdminCall, AdminReply, AdminRequest};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
@@ -79,8 +81,18 @@ pub enum CoreEvent {
         request: u64,
         /// The relative path, and for a snapshot the index its base covers;
         /// or the error.
-        result: Result<(String, Option<LogIndex>), String>,
+        result: Result<(String, Option<LogIndex>), FetchFailed>,
     },
+    /// The check of a file that a read or an upload failed on ended (`Action::Heal`):
+    /// it is whole now, or why not.
+    HealDone {
+        /// Relative path.
+        path: String,
+        /// Result.
+        result: Result<(), String>,
+    },
+    /// The files of this group are stored again (`Action::StoreAgain`).
+    StoredAgain(GroupId),
     /// A merge job ended: the new base's index, `None` if not due.
     MergeDone {
         /// Group.
@@ -221,6 +233,17 @@ pub enum Action {
     Upload(UploadJob),
     /// Start a download.
     Fetch(FetchJob),
+    /// Check this local file and replace it if it is damaged (`heal::heal`).
+    Heal {
+        /// Relative path.
+        path: String,
+    },
+    /// The store lacks a file of this group: ask the group's helpers, this
+    /// one too, to store again what they hold of it.
+    AskMembers(GroupId),
+    /// Send the stores what they lack of this group's files here
+    /// (`heal::store_again`).
+    StoreAgain(GroupId),
     /// Merge the group's snapshot deltas up to this index, just verified,
     /// if enough have piled up.
     Merge(GroupId, LogIndex),
@@ -320,6 +343,11 @@ impl Pending {
     }
 }
 
+/// After a store lacked a file of a group, its helpers are asked to store
+/// its files again at most this often (`CoreEvent::Tick`s, a second each): each
+/// lists what the store holds of the group.
+const ASK_AGAIN_TICKS: u32 = 30;
+
 /// The helper core.
 pub struct Core {
     /// DC of each configured store, by index.
@@ -357,8 +385,16 @@ pub struct Core {
     /// not queued twice.
     uploading: BTreeSet<(usize, String)>,
     /// Fetches waiting or running, by request: one the engine asks again
-    /// meanwhile is not run twice (both would write the same file).
-    fetching: BTreeSet<u64>,
+    /// meanwhile is not run twice (both would write the same file). With
+    /// the group whose file it is, if its helpers may have it.
+    fetching: BTreeMap<u64, Option<GroupId>>,
+    /// Files being checked (`Action::Heal`).
+    healing: BTreeSet<String>,
+    /// Groups whose helpers were asked to store files again, and for how
+    /// many more ticks they are not asked again.
+    asked: BTreeMap<GroupId, u32>,
+    /// Groups whose files are being stored again (`Action::StoreAgain`).
+    storing: BTreeSet<GroupId>,
     merging: BTreeMap<GroupId, ()>,
     base_verified: BTreeMap<(GroupId, LogIndex), usize>,
     /// Groups with a reindex job running or waiting for the engine.
@@ -395,7 +431,10 @@ impl Core {
             statuses: Vec::new(),
             uploads_in_flight: vec![0; stores],
             uploading: BTreeSet::new(),
-            fetching: BTreeSet::new(),
+            fetching: BTreeMap::new(),
+            healing: BTreeSet::new(),
+            asked: BTreeMap::new(),
+            storing: BTreeSet::new(),
             merging: BTreeMap::new(),
             base_verified: BTreeMap::new(),
             reindexing: BTreeSet::new(),
@@ -419,9 +458,27 @@ impl Core {
             CoreEvent::Admin((request, reply)) => self.on_admin(request, reply),
             CoreEvent::UploadDone { job, result } => self.on_upload_done(job, result),
             CoreEvent::FetchDone { request, result } => {
-                self.fetching.remove(&request);
+                let owner = self.fetching.remove(&request).flatten();
                 let covers = result.as_ref().ok().and_then(|(_, covers)| *covers);
-                vec![Action::ToEngine(ToEngine::Fetched { request, result: result.map(|(path, _)| path), covers })]
+                let lost = matches!(result, Err(FetchFailed::Missing(_)));
+                let result = result.map(|(path, _)| path).map_err(|e| e.to_string());
+                let mut out = vec![Action::ToEngine(ToEngine::Fetched { request, result, covers })];
+                out.extend(owner.filter(|_| lost).and_then(|group| self.ask_members(group)));
+                out
+            }
+            CoreEvent::HealDone { path, result } => {
+                self.healing.remove(&path);
+                match result {
+                    Ok(()) => vec![file_changed(path)],
+                    Err(why) => {
+                        let ask = heal::group_of(&path).and_then(|group| self.ask_members(group));
+                        std::iter::once(Action::ToEngine(ToEngine::NotHealed { path, why })).chain(ask).collect()
+                    }
+                }
+            }
+            CoreEvent::StoredAgain(group) => {
+                self.storing.remove(&group);
+                vec![]
             }
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
             CoreEvent::ReindexDone { group, result } => self.on_reindex_done(group, result),
@@ -456,9 +513,28 @@ impl Core {
                     }
                 }
                 self.export_waiters.retain(|(_, r)| !r.is_closed());
+                self.asked.retain(|_, ticks| {
+                    *ticks -= 1;
+                    *ticks > 0
+                });
                 vec![]
             }
         }
+    }
+
+    /// Have `path` checked and healed, unless it is being checked.
+    fn check_file(&mut self, path: String) -> Option<Action> {
+        (heal::group_of(&path).is_some() && self.healing.insert(path.clone())).then_some(Action::Heal { path })
+    }
+
+    /// Ask the group's helpers to store its files again, unless they were
+    /// asked a moment ago.
+    fn ask_members(&mut self, group: GroupId) -> Option<Action> {
+        if self.asked.contains_key(&group) {
+            return None;
+        }
+        self.asked.insert(group, ASK_AGAIN_TICKS);
+        Some(Action::AskMembers(group))
     }
 
     fn engine_down(&mut self) {
@@ -481,11 +557,20 @@ impl Core {
         match msg {
             // The link consumed the first hello; a repeat changes nothing.
             FromEngine::Hello { .. } => vec![],
-            FromEngine::Upload { group, object, path, len, crc } => self.on_upload(group, object, path, len, crc),
-            FromEngine::Fetch { request, group, object, key } => match self.fetching.insert(request) {
-                true => vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))],
-                false => vec![],
-            },
+            FromEngine::Upload { group, object, path, sum } => self.on_upload(group, object, path, sum),
+            FromEngine::Fetch { request, group, object, key } => {
+                if self.fetching.contains_key(&request) {
+                    return vec![];
+                }
+                let owner = match (&key, &object) {
+                    (Some(o), _) => heal::group_of(&o.key),
+                    (None, Uploaded::Export { .. }) => None,
+                    (None, _) => Some(group),
+                };
+                self.fetching.insert(request, owner);
+                vec![Action::Fetch(self.fetch_job(request, group, &object, key.as_ref()))]
+            }
+            FromEngine::Damaged { path } => self.check_file(path).into_iter().collect(),
             FromEngine::NextSegment { request, group, after, below } => {
                 vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, below }]
             }
@@ -554,7 +639,7 @@ impl Core {
     }
 
     /// The S3 key of an engine upload.
-    fn upload_key(&self, group: GroupId, object: &Uploaded, len: u64, crc: u32) -> String {
+    fn upload_key(&self, group: GroupId, object: &Uploaded, (len, crc): (u64, u32)) -> String {
         match object {
             Uploaded::Snapshot { index } => object_key(group, Kind::Snap, *index),
             Uploaded::Warm { index } => object_key(group, Kind::Warm, *index),
@@ -571,11 +656,11 @@ impl Core {
         }
     }
 
-    fn on_upload(&mut self, group: GroupId, object: Uploaded, path: String, len: u64, crc: u32) -> Vec<Action> {
+    fn on_upload(&mut self, group: GroupId, object: Uploaded, path: String, sum: Option<(u64, u32)>) -> Vec<Action> {
         if !safe_relative(&path) {
             return vec![Action::Log(format!("engine asked to upload unsafe path {path:?}"))];
         }
-        let key = self.upload_key(group, &object, len, crc);
+        let key = self.upload_key(group, &object, sum.unwrap_or_default());
         let share = self.store_queue_max();
         let (mut out, mut refused) = (Vec::new(), Vec::new());
         for (store, queued) in self.uploads_in_flight.iter_mut().enumerate() {
@@ -589,7 +674,7 @@ impl Core {
             *queued += 1;
             self.uploading.insert((store, key.clone()));
             let what = UploadWhat::Engine(object.clone());
-            out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: Some((len, crc)), key: key.clone(), store }));
+            out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store }));
         }
         if !refused.is_empty() {
             // The engine sends it again on its timer.
@@ -637,13 +722,27 @@ impl Core {
         }
         let (len, crc) = match result {
             Ok(v) => v,
-            Err(e) => return vec![Action::Log(format!("upload of {} to store {} failed: {e}", job.path, job.store))],
+            Err(e) => {
+                let mut out = vec![Action::Log(format!("upload of {} to store {} failed: {e}", job.path, job.store))];
+                // Damaged here before the store had it, or lost there since:
+                // the engine sends it again for ever, and trims no log until
+                // the store has it.
+                if matches!(job.what, UploadWhat::Engine(Uploaded::Warm { .. } | Uploaded::Snapshot { .. } | Uploaded::Side { .. })) {
+                    out.extend(self.check_file(job.path));
+                    out.extend(self.ask_members(job.group));
+                }
+                return out;
+            }
         };
         let Some(dc) = self.store_dcs.get(job.store).copied() else { return vec![] };
         let home = job.store == 0;
         match job.what {
             UploadWhat::Engine(object) => {
                 let mut out = vec![Action::ToEngine(ToEngine::Verified { group: job.group, object: object.clone(), dc })];
+                // Found damaged here, and S3 has it: healed from there.
+                if job.expect.is_none() {
+                    out.extend(self.check_file(job.path));
+                }
                 match object {
                     // The export of an earlier move that ends late answers
                     // nobody: its unit has taken writes since.
@@ -745,6 +844,13 @@ impl Core {
                 vec![Action::ToEngine(ToEngine::Admin(admin))]
             }
             AdminRequest::Export { step, key } => self.export(step, key, reply),
+            AdminRequest::StoreAgain { group } => {
+                let _ = reply.send(AdminReply::Done(Ok(())));
+                match self.storing.insert(group) {
+                    true => vec![Action::StoreAgain(group)],
+                    false => vec![],
+                }
+            }
             // One job per restore; a repeat while it runs waits for it.
             AdminRequest::RestoreBase { from, to, replaces } => {
                 let running = self.restore_waiters.iter().any(|(job, _)| *job == (from, to));
@@ -967,8 +1073,7 @@ mod tests {
             group: GroupId(281474976710658),
             object: obj.clone(),
             path: "warm/281474976710658/00000000000000000009.seg".into(),
-            len: 5,
-            crc: 6,
+            sum: Some((5, 6)),
         }));
         assert_eq!(a.len(), 2);
         let Action::Upload(job) = &a[1] else { panic!("{a:?}") };
@@ -981,7 +1086,8 @@ mod tests {
         let Action::Upload(home) = &a[0] else { panic!("{a:?}") };
         assert_eq!(home.store, 0);
         let failed = c.handle(CoreEvent::UploadDone { job: home.clone(), result: Err("x".into()) });
-        assert!(matches!(failed.as_slice(), [Action::Log(_)]));
+        // Its file is checked, and another member may have it whole.
+        assert!(matches!(failed.as_slice(), [Action::Log(_), Action::Heal { path }, Action::AskMembers(_)] if *path == home.path), "{failed:?}");
         assert_eq!(c.uploads_in_flight(), 0);
     }
 
@@ -992,8 +1098,7 @@ mod tests {
             group: GroupId(1),
             object: Uploaded::Snapshot { index: LogIndex(i) },
             path: path.into(),
-            len: 1,
-            crc: 1,
+            sum: Some((1, 1)),
         };
         assert!(matches!(c.handle(CoreEvent::Engine(up(1, "../x"))).as_slice(), [Action::Log(_)]));
         for i in 1..=5 {
@@ -1006,7 +1111,7 @@ mod tests {
     fn an_upload_or_fetch_sent_again_while_in_flight_is_not_queued_twice() {
         // The engine sends an unanswered upload or fetch again on a timer.
         let mut c = core();
-        let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: "warm/1/4.seg".into(), len: 1, crc: 1 };
+        let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: "warm/1/4.seg".into(), sum: Some((1, 1)) };
         let a = c.handle(CoreEvent::Engine(up.clone()));
         assert_eq!(a.iter().filter(|x| matches!(x, Action::Upload(_))).count(), 2);
         assert!(c.handle(CoreEvent::Engine(up.clone())).is_empty(), "both stores' jobs still run");
@@ -1018,13 +1123,13 @@ mod tests {
         assert!(matches!(again.as_slice(), [Action::Upload(j)] if j.store == 0), "{again:?}");
         // An export sent again while its home job runs keeps the segments
         // it waited for when first queued.
-        let export = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v.exp".into(), len: 1, crc: 1 };
+        let export = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v.exp".into(), sum: Some((1, 1)) };
         c.handle(CoreEvent::Engine(export.clone()));
         let waits = c.export_waits.clone();
         assert_eq!(waits.get(&(GroupId(1), V)).map(|w| w.len()), Some(1), "waits for segment 4: {waits:?}");
         // Another segment starts uploading: an export queued now would
         // wait for it, the one already queued does not.
-        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(9) }, path: "warm/1/9.seg".into(), len: 1, crc: 1 }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(9) }, path: "warm/1/9.seg".into(), sum: Some((1, 1)) }));
         assert!(c.handle(CoreEvent::Engine(export)).is_empty(), "both export jobs still run");
         assert_eq!(c.export_waits, waits, "a duplicate does not recompute the wait");
         // A fetch asked again while it runs is not run twice; once it
@@ -1032,7 +1137,7 @@ mod tests {
         let f = FromEngine::Fetch { request: 7, group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, key: None };
         assert!(matches!(c.handle(CoreEvent::Engine(f.clone())).as_slice(), [Action::Fetch(_)]));
         assert!(c.handle(CoreEvent::Engine(f.clone())).is_empty());
-        c.handle(CoreEvent::FetchDone { request: 7, result: Err("no".into()) });
+        c.handle(CoreEvent::FetchDone { request: 7, result: Err(FetchFailed::Failed("no".into())) });
         assert!(matches!(c.handle(CoreEvent::Engine(f.clone())).as_slice(), [Action::Fetch(_)]));
         c.handle(CoreEvent::EngineDown);
         assert!(matches!(c.handle(CoreEvent::Engine(f)).as_slice(), [Action::Fetch(_)]));
@@ -1047,8 +1152,7 @@ mod tests {
             group: GroupId(1),
             object: Uploaded::Warm { index: LogIndex(i) },
             path: format!("warm/1/{i:020}.seg"),
-            len: 1,
-            crc: 1,
+            sum: Some((1, 1)),
         };
         for i in 1..=20 {
             let a = c.handle(CoreEvent::Engine(up(i)));
@@ -1127,7 +1231,7 @@ mod tests {
         let a = c.handle(CoreEvent::Engine(FromEngine::Fetch { request: 8, group: GroupId(1), object: Uploaded::Export { unit: V }, key: None }));
         let [Action::Fetch(f)] = a.as_slice() else { panic!() };
         assert!(f.keys.is_empty(), "an export nobody named: none is guessed");
-        let done = c.handle(CoreEvent::FetchDone { request: 8, result: Err("no".into()) });
+        let done = c.handle(CoreEvent::FetchDone { request: 8, result: Err(FetchFailed::Failed("no".into())) });
         assert_eq!(done, vec![Action::ToEngine(ToEngine::Fetched { request: 8, result: Err("no".into()), covers: None })]);
         let base = c.handle(CoreEvent::FetchDone { request: 7, result: Ok(("fetch/7".into(), Some(LogIndex(9)))) });
         assert_eq!(base, vec![Action::ToEngine(ToEngine::Fetched { request: 7, result: Ok("fetch/7".into()), covers: Some(LogIndex(9)) })]);
@@ -1208,8 +1312,7 @@ mod tests {
             group: GroupId(1),
             object: Uploaded::Export { unit: V },
             path: "move/v4.exp".into(),
-            len: 10,
-            crc: 11,
+            sum: Some((10, 11)),
         }));
         let Action::Upload(j) = &up[0] else { panic!() };
         assert_eq!(j.key, "move/v4/3-10-11");
@@ -1262,7 +1365,7 @@ mod tests {
         let written = |c: &mut Core, epoch: u64| c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: step(epoch), result: Ok(()) }));
         // The home store's job for a file of `len` bytes, if one starts.
         let upload = |c: &mut Core, len: u64| {
-            let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: G, object: Uploaded::Export { unit: U }, path: "move/kind0-5.exp".into(), len, crc: 1 }));
+            let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: G, object: Uploaded::Export { unit: U }, path: "move/kind0-5.exp".into(), sum: Some((len, 1)) }));
             a.into_iter().find_map(|a| if let Action::Upload(j) = a { (j.store == 0).then_some(j) } else { None })
         };
         let stored = |c: &mut Core, job: UploadJob| {
@@ -1307,8 +1410,7 @@ mod tests {
             group: GroupId(1),
             object: Uploaded::Warm { index: LogIndex(i) },
             path: format!("warm/1/{i:020}.seg"),
-            len: 1,
-            crc: 1,
+            sum: Some((1, 1)),
         }));
         let [Action::Upload(home), Action::Upload(backup)] = a.as_slice() else { panic!("{a:?}") };
         (home.clone(), backup.clone())
@@ -1318,7 +1420,7 @@ mod tests {
     fn export_announced(c: &mut Core, key: &str) -> oneshot::Receiver<AdminReply> {
         let (_, rx) = call(c, AdminRequest::Export { step: EXPORT, key: key.into() });
         c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: EXPORT, result: Ok(()) }));
-        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), len: 10, crc: 11 }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), sum: Some((10, 11)) }));
         rx
     }
 
@@ -1373,7 +1475,7 @@ mod tests {
         c.handle(CoreEvent::UploadDone { job: home7, result: Ok((1, 1)) });
         assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty), "move 2 got move 1's export");
         // Its own is handed out.
-        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), len: 10, crc: 11 }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), sum: Some((10, 11)) }));
         export_upload_done(&mut c, "move/v4/5");
         assert_eq!(next.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/5-10-11".into(), len: 10, crc: 11 }))));
     }
@@ -1416,7 +1518,7 @@ mod tests {
         let mut c = core();
         let obj = Uploaded::Side { index: LogIndex(9), time: plinth_core::LogTime(77) };
         let path = "snap/281474976710658/00000000000000000009.sec".to_string();
-        let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(281474976710658), object: obj.clone(), path, len: 5, crc: 6 }));
+        let a = c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(281474976710658), object: obj.clone(), path, sum: Some((5, 6)) }));
         let Action::Upload(job) = &a[1] else { panic!("{a:?}") };
         assert_eq!(job.key, "1/281474976710658/sec/00000000000000000009-00000000000000000077");
         assert_eq!(crate::jobs::put_rule(&job.what), crate::jobs::PutRule::CreateOnly);
@@ -1430,7 +1532,7 @@ mod tests {
         );
         // A failed upload prunes nothing.
         let failed = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Err("x".into()) });
-        assert!(matches!(failed.as_slice(), [Action::Log(_)]));
+        assert!(matches!(failed.as_slice(), [Action::Log(_), Action::Heal { path }, Action::AskMembers(_)] if *path == job.path), "{failed:?}");
     }
 
     #[test]
@@ -1513,7 +1615,7 @@ mod tests {
     #[test]
     fn unrequested_export_gets_a_content_key() {
         let c = core();
-        let k = c.upload_key(GroupId(1), &Uploaded::Export { unit: V }, 10, 11);
+        let k = c.upload_key(GroupId(1), &Uploaded::Export { unit: V }, (10, 11));
         assert_eq!(k, "move/v4/x-10-11");
     }
 
@@ -1768,5 +1870,85 @@ mod tests {
             assert_eq!(c.handle(index_runs(g, &[1])).len(), 1);
         }
         assert!(c.handle(index_runs(9_999, &[1])).is_empty(), "the engine asks again later");
+    }
+
+    #[test]
+    fn a_damaged_file_is_checked_once_and_the_engine_hears_how_it_ended() {
+        let mut c = core();
+        let path = "warm/1/00000000000000000004.seg".to_string();
+        let damaged = |c: &mut Core, path: &str| c.handle(CoreEvent::Engine(FromEngine::Damaged { path: path.into() }));
+        assert_eq!(damaged(&mut c, &path), vec![Action::Heal { path: path.clone() }]);
+        assert_eq!(damaged(&mut c, &path), vec![], "its check runs");
+        assert_eq!(damaged(&mut c, "log/1/00000000000000000001.log"), vec![], "not the helper's");
+        let done = c.handle(CoreEvent::HealDone { path: path.clone(), result: Ok(()) });
+        assert_eq!(done, vec![file_changed(path.clone())]);
+        // No copy: the engine hands its group over, and the members are asked
+        // to give the store theirs, not again for a while.
+        for ask in [true, false] {
+            assert_eq!(damaged(&mut c, &path), vec![Action::Heal { path: path.clone() }]);
+            let mut done = c.handle(CoreEvent::HealDone { path: path.clone(), result: Err("in no store".into()) });
+            assert_eq!(done.remove(0), Action::ToEngine(ToEngine::NotHealed { path: path.clone(), why: "in no store".into() }));
+            assert_eq!(done, if ask { vec![Action::AskMembers(GroupId(1))] } else { vec![] });
+        }
+    }
+
+    /// The engine found a closed segment damaged at its start: once the
+    /// store has it, it is healed from there too.
+    #[test]
+    fn a_segment_announced_without_its_sum_is_healed_once_it_is_stored() {
+        let mut c = core();
+        let path = "warm/1/00000000000000000004.seg".to_string();
+        let up = |sum| CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(4) }, path: path.clone(), sum });
+        let stored = |c: &mut Core, sum| {
+            let Action::Upload(job) = c.handle(up(sum)).remove(0) else { panic!("no upload") };
+            assert_eq!(job.expect, sum);
+            c.handle(CoreEvent::UploadDone { job, result: Ok((1, 1)) })
+        };
+        let out = stored(&mut c, None);
+        assert!(matches!(&out[0], Action::ToEngine(ToEngine::Verified { .. })));
+        assert_eq!(out[1..], [Action::Heal { path: path.clone() }]);
+        assert_eq!(stored(&mut c, Some((1, 1))).len(), 1);
+    }
+
+    #[test]
+    fn a_file_missing_in_the_store_is_asked_from_the_groups_members() {
+        let mut c = core();
+        let warm = |group: u64| (GroupId(group), Uploaded::Warm { index: LogIndex(4) }, None);
+        let block = FileId { group: GroupId(3), gen: LogIndex(1), crc: 5, len: 9 };
+        let named = |key: String| Some(ObjectRef { key, len: 9, crc: 5 });
+        let missed = |c: &mut Core, request, (group, object, key): (GroupId, Uploaded, Option<ObjectRef>), why| {
+            c.handle(CoreEvent::Engine(FromEngine::Fetch { request, group, object, key }));
+            let mut out = c.handle(CoreEvent::FetchDone { request, result: Err(why) });
+            assert!(matches!(out.remove(0), Action::ToEngine(ToEngine::Fetched { result: Err(_), .. })));
+            out
+        };
+        let missing = || FetchFailed::Missing("none".into());
+        assert_eq!(missed(&mut c, 1, warm(1), FetchFailed::Failed("timeout".into())), vec![], "the store may have it");
+        assert_eq!(missed(&mut c, 2, warm(1), missing()), vec![Action::AskMembers(GroupId(1))]);
+        assert_eq!(missed(&mut c, 3, warm(1), missing()), vec![], "asked a moment ago");
+        assert_eq!(missed(&mut c, 4, warm(2), missing()), vec![Action::AskMembers(GroupId(2))]);
+        // A block file's group is in its name; nobody holds an export.
+        let (g9, any) = (GroupId(9), Uploaded::Warm { index: LogIndex(0) });
+        assert_eq!(missed(&mut c, 5, (g9, any, named(block.key())), missing()), vec![Action::AskMembers(GroupId(3))]);
+        assert_eq!(missed(&mut c, 6, (g9, Uploaded::Export { unit: V }, named("move/v4/3".into())), missing()), vec![]);
+        for _ in 0..ASK_AGAIN_TICKS {
+            assert_eq!(missed(&mut c, 7, warm(1), missing()), vec![]);
+            c.handle(CoreEvent::Tick);
+        }
+        assert_eq!(missed(&mut c, 8, warm(1), missing()), vec![Action::AskMembers(GroupId(1))], "again");
+    }
+
+    #[test]
+    fn a_groups_files_are_stored_again_by_one_job_at_a_time() {
+        let mut c = core();
+        let ask = |c: &mut Core| {
+            let (a, mut rx) = call(c, AdminRequest::StoreAgain { group: GroupId(1) });
+            assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Ok(()))));
+            a
+        };
+        assert_eq!(ask(&mut c), vec![Action::StoreAgain(GroupId(1))]);
+        assert_eq!(ask(&mut c), vec![], "it runs");
+        c.handle(CoreEvent::StoredAgain(GroupId(1)));
+        assert_eq!(ask(&mut c), vec![Action::StoreAgain(GroupId(1))]);
     }
 }

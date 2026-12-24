@@ -19,6 +19,7 @@ use crate::leader::{ask_for_leader, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::logging::raft_logger;
 use crate::sink::{ClientRef, IoSink, Sink};
+use crate::space::Disks;
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
@@ -1367,8 +1368,8 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         hand_over_if_removed(raw);
-        if sink.now >= self.next_hand_over {
-            if let Some(to) = env.disks.successor(self.me, self.id, &raw.raft, TRANSFER_LAG_MAX) {
+        if sink.now >= self.next_hand_over && env.disks.stops(self.me) {
+            if let Some(to) = env.disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) {
                 self.next_hand_over = sink.now.plus_ms(FULL_HAND_OVER_MS);
                 info!(self.log, "leadership handed over: this engine's disk is full"; "group" => self.id.0, "to" => to.0);
                 raw.transfer_leader(to_raft(self.id, to));
@@ -1663,6 +1664,16 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// Hand leadership over, if this member leads and another can: a file it
+    /// needs is damaged here, and the store has no copy of it.
+    pub fn hand_over(&mut self, disks: &Disks) {
+        let Store::Running(raw) = &mut self.store else { return };
+        if let Some(to) = disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) {
+            info!(self.log, "leadership handed over: a file here is damaged"; "group" => self.id.0, "to" => to.0);
+            raw.transfer_leader(to_raft(self.id, to));
+        }
+    }
+
     /// One part of a `ReadFeed` (`crate::feed`) for this group's leader:
     /// `Some` if answered at once, else it ends in `sink.feed_done`.
     pub fn feed_part(&mut self, part: crate::feed::PartOf, from: &plinth_core::feed::FeedFrom, budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<crate::feed::PartOut> {
@@ -1697,8 +1708,8 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// `ToEngine::NextSegment` for this group's leader. True if it was ours.
-    pub fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, sink: &mut Sink<E>) -> bool {
-        self.leader.as_mut().is_some_and(|l| l.on_next_segment(request, result, sink))
+    pub fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        self.leader.as_mut().is_some_and(|l| l.on_next_segment(request, result, env, sink))
     }
 
     /// A client write or read for this group.

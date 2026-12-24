@@ -17,8 +17,10 @@
 //!    there) or, for an old group, at or below S, is read from S3 and
 //!    scanned as the leader scans it (`plinth_node::scan`), sending only
 //!    records the history holds. The next segment is the first S3 lists
-//!    below that bound, where S3 misses none; past it, the next segment
-//!    may exist only on the leader's disk, not uploaded yet. Bytes a scan
+//!    below that bound; past it, the next segment may exist only on the
+//!    leader's disk, not uploaded yet. A segment S3 lost is the leader's
+//!    to find: one that is not there when read, or that the header of the
+//!    segment after it tells of (`Stop::Gap`). Bytes a scan
 //!    found no feed record in (a stretch written with the feed off) are
 //!    noted (`QuietSpans`) and fetched once, not at every ask.
 //! 5. **Leader.** Anything else is asked of the group's leader, at most
@@ -38,17 +40,15 @@
 
 use crate::cache::{Cache, Hit, Span};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedInfo, FeedPos, FeedRecords, FeedRewound, FEED_WAIT_MS_MAX};
-use plinth_core::limits::{CLIENT_FRAME_MAX, FEED_RECORD_MAX, SUBSCRIBE_GROUPS_MAX};
+use plinth_core::limits::{CLIENT_FRAME_MAX, SUBSCRIBE_GROUPS_MAX};
 use plinth_core::{GroupId, LogIndex, NodeId};
-use plinth_node::{scan, QuietSpans, Scanned, Stop};
+use plinth_node::{scan, QuietSpans, Scanned, Stop, FEED_READ_MIN};
 use plinth_state::feed::{FeedCheck, FeedHistory, FeedSource};
 use plinth_wire::{FeedAnswer, FeedInfoAnswer, FeedRecordRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Most record bytes in one answer (the leader's reply cap).
 pub const REPLY_MAX: usize = CLIENT_FRAME_MAX - (64 << 10);
-/// The widest S3 read that fills a scan's attachments at once.
-const COVER_SPAN_MAX: u64 = 4 * FEED_RECORD_MAX as u64;
 /// A group's end is followed this long after a part last waited there.
 const TAIL_KEEP_MS: u64 = 2 * FEED_WAIT_MS_MAX as u64;
 /// Longest restore chain followed from a group to the one serving it.
@@ -242,17 +242,15 @@ pub enum Out {
         /// Length.
         len: u32,
     },
-    /// The first warm segment of `owner` in S3 after `after` (or at it,
-    /// with `inclusive`), below `below`.
+    /// The first warm segment of `owner` in S3 after `after` and below
+    /// `below`.
     List {
         /// Request.
         req: u64,
         /// The group that wrote them.
         owner: GroupId,
-        /// Lower bound.
+        /// Exclusive lower bound.
         after: LogIndex,
-        /// Count `after` itself.
-        inclusive: bool,
         /// Exclusive upper bound.
         below: LogIndex,
     },
@@ -397,7 +395,7 @@ struct Job {
     /// (`Scanned::passed`), the consumer staying at `pos`.
     at: u64,
     src: FeedSource,
-    /// Segments named below this are all in S3.
+    /// Segments named below this were all stored in S3.
     below: LogIndex,
     budget: usize,
     step: Step,
@@ -406,12 +404,10 @@ struct Job {
 enum Step {
     /// Listing the segment after `pos.seg` (its trailer, a stale record, or segment 0).
     Next,
-    /// Listing at or after `pos.seg`, which S3 did not have.
-    Gone,
     /// Reading a window at `pos`.
     Window,
-    /// Reading the span from `lo` that fills the scan's attachments.
-    Holes(Scanned, u64),
+    /// Reading the records that hold the scan's attachments.
+    Holes(Scanned),
 }
 
 /// An upstream ask in flight.
@@ -601,7 +597,7 @@ impl Relay {
         let wait_until = self.now + u64::from(wait_ms.min(FEED_WAIT_MS_MAX));
         let states = from.iter().map(|_| PartState::Pending).collect();
         let max_bytes = (max_bytes as usize).min(REPLY_MAX);
-        self.asks.insert(conn, AskState { gen, id, from, states, wait_until, budget: budget.max(1), max_bytes });
+        self.asks.insert(conn, AskState { gen, id, from, states, wait_until, budget: budget.max(FEED_READ_MIN), max_bytes });
         for i in 0..n.min(self.asks[&conn].from.len()) {
             self.resolve((conn, gen, i), out);
         }
@@ -756,15 +752,14 @@ impl Relay {
 
     fn list(&mut self, job: Job, out: &mut Vec<Out>) {
         let req = self.req();
-        let inclusive = matches!(job.step, Step::Gone);
-        out.push(Out::List { req, owner: job.src.owner, after: job.pos.seg, inclusive, below: job.below });
+        out.push(Out::List { req, owner: job.src.owner, after: job.pos.seg, below: job.below });
         self.jobs.insert(req, job);
     }
 
     fn fetch(&mut self, job: Job, len: u32, out: &mut Vec<Out>) {
         let req = self.req();
         let (offset, len) = match &job.step {
-            Step::Holes(s, lo) => (*lo, (s.holes.iter().map(|h| h.offset + u64::from(h.len)).max().unwrap_or(*lo) - lo) as u32),
+            Step::Holes(s) => (s.span.0, (s.span.1 - s.span.0) as u32),
             _ => (job.at, len),
         };
         out.push(Out::Fetch { req, owner: job.src.owner, seg: job.pos.seg, offset, len });
@@ -786,12 +781,9 @@ impl Relay {
         if !self.job_valid(&job, out) {
             return;
         }
-        match (result, &job.step) {
-            (Err(_), _) => self.done(job.part, PartOut::Retry),
-            // The segment S3 lacked is named again: a fault that passes,
-            // or not uploaded after all. The leader knows.
-            (Ok(Some(seg)), Step::Gone) if seg == job.pos.seg => self.back_job(job),
-            (Ok(Some(seg)), _) => {
+        match result {
+            Err(_) => self.done(job.part, PartOut::Retry),
+            Ok(Some(seg)) => {
                 // As after a segment's end: its records (if any) were read.
                 job.pos = FeedPos { seg, offset: 0, ..job.pos };
                 job.at = 0;
@@ -800,7 +792,7 @@ impl Relay {
                 self.fetch(job, len, out);
             }
             // Nothing below the bound: the next may be on the leader only.
-            (Ok(None), _) => self.back_job(job),
+            Ok(None) => self.back_job(job),
         }
     }
 
@@ -828,15 +820,13 @@ impl Relay {
         }
         let bytes = match result {
             Err(_) => return self.done(job.part, PartOut::Retry),
-            Ok(None) => {
-                job.step = Step::Gone;
-                return self.list(job, out);
-            }
+            // The leader has its own copy, or tells what is left of it.
+            Ok(None) => return self.back_job(job),
             Ok(Some(bytes)) => bytes,
         };
         let scanned = match std::mem::replace(&mut job.step, Step::Window) {
-            Step::Holes(mut s, lo) => {
-                if !s.fill(lo, &bytes) {
+            Step::Holes(mut s) => {
+                if !s.fill(&bytes) {
                     return self.back_job(job);
                 }
                 s
@@ -847,15 +837,10 @@ impl Relay {
                 let limit = job.src.restore.map(|(s, _)| s);
                 let s = scan(&bytes, job.at, job.pos, limit, job.budget, &held);
                 if s.records.is_empty() && s.next == job.pos {
-                    self.quiet.note(job.src.owner, job.pos, s.passed, s.stop == Stop::Trailer);
+                    self.quiet.note(job.src.owner, job.pos, &s);
                 }
                 if !s.holes.is_empty() {
-                    let lo = s.holes.iter().map(|h| h.offset).min().expect("holes");
-                    let hi = s.holes.iter().map(|h| h.offset + u64::from(h.len)).max().expect("holes");
-                    if hi - lo > COVER_SPAN_MAX {
-                        return self.back_job(job);
-                    }
-                    job.step = Step::Holes(s, lo);
+                    job.step = Step::Holes(s);
                     return self.fetch(job, 0, out);
                 }
                 s
@@ -887,7 +872,8 @@ impl Relay {
             }
             // A damaged frame, or a closed segment that ends without its
             // trailer: the leader's copy decides.
-            Stop::Damaged if empty => self.back_job(job),
+            // A segment before this one is missing: it has it found.
+            Stop::Damaged | Stop::Gap { .. } if empty => self.back_job(job),
             // Only frames that are not the feed's: read on past them. The
             // consumer stays where it is until a feed record moves it.
             Stop::WindowEnd if empty && next == job.pos && read >= job.budget.min(REPLY_MAX) && s.passed > job.at => {

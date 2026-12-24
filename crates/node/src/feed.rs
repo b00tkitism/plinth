@@ -23,12 +23,17 @@ use plinth_core::io::ConnId;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
 use plinth_state::codec::FRAME_HEADER;
-use plinth_state::feed::{feed_head, next_frame, put_wire_record, FeedHead, FeedTail, Hole, FEED_HEAD_BYTES, REC_FEED};
-use plinth_state::segment::REC_SEG_TRAILER;
+use plinth_state::feed::{checked_records, feed_head, join, next_frame, put_wire_record, FeedHead, FeedTail, Hole, FEED_HEAD_BYTES, FEED_SPAN_MAX, REC_FEED};
+use plinth_state::segment::{REC_SEG_HEADER, REC_SEG_TRAILER};
+use plinth_state::warm::SegLink;
 
 /// Smallest read window of one group's part: enough for a usual step's
 /// records, however many groups share the reply.
 pub(crate) const FEED_PART_MIN: usize = 64 << 10;
+/// Smallest read window at all, however small a reply was asked for: the
+/// frame headers and the segment's header record that a read must hold to
+/// get on (a scan takes at least one record whatever the budget).
+pub const FEED_READ_MIN: usize = 512;
 /// Bytes kept free in a reply frame for its envelope.
 pub(crate) const FEED_SLACK: usize = 64 << 10;
 /// Largest reply a reader can ask for.
@@ -73,8 +78,6 @@ pub(crate) enum PartOut {
     /// The disk reads are at their cap: the whole ask is answered "retry
     /// later".
     Busy,
-    /// A record does not fit a reply frame.
-    TooLarge,
 }
 
 /// A part answered after its reads (`Sink::feed_done`).
@@ -149,6 +152,13 @@ pub enum Stop {
     /// segment was written in a window a power loss took, and closed there.
     /// It is read no further; reading goes on in the segment after it.
     Stale,
+    /// The segment's header names a feed record before it that the reader
+    /// has not read: a segment between the two is missing where the reader
+    /// looked for its next one.
+    Gap {
+        /// The segment before this one: the group that wrote it, its name.
+        prev: (GroupId, LogIndex),
+    },
 }
 
 /// What a scan found.
@@ -165,35 +175,33 @@ pub struct Scanned {
     pub passed: u64,
     /// Why it stopped.
     pub stop: Stop,
-    /// Attachments outside the bytes scanned (an earlier step's records):
-    /// read them into `wire` before answering.
+    /// The last feed mark before the segment, if its header was read.
+    pub before: FeedMark,
+    /// Attachments outside the bytes scanned (records before them): read
+    /// `span` and `fill` them before answering.
     pub holes: Vec<Hole>,
+    /// The file offsets of whole records that hold every hole's bytes.
+    pub span: (u64, u64),
 }
 
 impl Scanned {
     fn new(pos: FeedPos, at: u64) -> Self {
-        Self { wire: Vec::new(), records: Vec::new(), next: pos, passed: at, stop: Stop::WindowEnd, holes: Vec::new() }
+        Self { wire: Vec::new(), records: Vec::new(), next: pos, passed: at, stop: Stop::WindowEnd, before: FeedMark::default(), holes: Vec::new(), span: (0, 0) }
     }
 
-    /// Fill the holes from `span`, the segment's bytes from file offset
-    /// `lo`. False if the span ends before one of them.
-    pub fn fill(&mut self, lo: u64, span: &[u8]) -> bool {
-        for h in &self.holes {
-            let Some(from) = h.offset.checked_sub(lo).and_then(|f| usize::try_from(f).ok()) else { return false };
-            let Some(bytes) = span.get(from..from + h.len as usize) else { return false };
-            self.wire[h.at..h.at + h.len as usize].copy_from_slice(bytes);
-        }
-        true
-    }
-
-    /// Fill hole `i` with `bytes`, its read. False if they are not its
-    /// length.
-    pub fn fill_one(&mut self, i: usize, bytes: &[u8]) -> bool {
-        let Some(h) = self.holes.get(i) else { return false };
-        if bytes.len() != h.len as usize {
+    /// Fill the holes from `bytes`, the segment's bytes in `span`. False if
+    /// they are not whole or a record in them fails its check: what a
+    /// reader is sent was checked, attachments included.
+    pub fn fill(&mut self, bytes: &[u8]) -> bool {
+        let (lo, hi) = self.span;
+        if bytes.len() as u64 != hi - lo || !checked_records(bytes) {
             return false;
         }
-        self.wire[h.at..h.at + bytes.len()].copy_from_slice(bytes);
+        for h in &self.holes {
+            // In the span: `put_wire_record`.
+            let from = (h.offset - lo) as usize;
+            self.wire[h.at..h.at + h.len as usize].copy_from_slice(&bytes[from..from + h.len as usize]);
+        }
         true
     }
 
@@ -234,12 +242,28 @@ pub fn scan(bytes: &[u8], at: u64, pos: FeedPos, limit: Option<LogIndex>, budget
                 return out;
             }
             None => {
-                skip_cut_frame(bytes, in_bytes, &mut out);
+                if at + in_bytes as u64 > 0 {
+                    skip_cut_frame(bytes, in_bytes, &mut out);
+                } else if bytes.len() >= FEED_READ_MIN && bytes.get(FRAME_HEADER) == Some(&REC_SEG_HEADER) {
+                    // The header is never passed unread (it may tell of a
+                    // gap), and is never this long.
+                    out.stop = Stop::Damaged;
+                }
                 return out;
             }
         };
         let offset = start + in_bytes as u64;
         let end = start + (in_bytes + frame.frame.len()) as u64;
+        if offset == 0 {
+            if let Some(link) = SegLink::of_header(frame.payload) {
+                out.before = link.before;
+                if let Some(prev) = link.prev.filter(|_| link.before.index > pos.last.index) {
+                    // Its own history's, or a lost window's.
+                    out.stop = if held(link.before) { Stop::Gap { prev } } else { Stop::Stale };
+                    return out;
+                }
+            }
+        }
         match frame.payload.first().copied() {
             Some(REC_SEG_TRAILER) => {
                 out.stop = Stop::Trailer;
@@ -266,17 +290,20 @@ pub fn scan(bytes: &[u8], at: u64, pos: FeedPos, limit: Option<LogIndex>, budget
                     if out.wire.capacity() == 0 {
                         out.wire = plinth_core::buf::take(budget.min(bytes.len().max(frame.frame.len())));
                     }
-                    let (from, holes) = (out.wire.len(), out.holes.len());
+                    let (from, from_holes) = (out.wire.len(), out.holes.len());
                     if put_wire_record(&mut out.wire, frame.payload, (pos.group, pos.seg), (offset, end), window, &mut out.holes).is_err() {
                         out.stop = Stop::Damaged;
                         return out;
                     }
-                    if !out.records.is_empty() && out.wire.len() > budget {
+                    let had = (from_holes > 0).then_some(out.span);
+                    let span = join(had, out.holes.get(from_holes).map(|h| h.span)).unwrap_or_default();
+                    if !out.records.is_empty() && (out.wire.len() > budget || span.1 - span.0 > FEED_SPAN_MAX) {
                         out.wire.truncate(from);
-                        out.holes.truncate(holes);
+                        out.holes.truncate(from_holes);
                         out.stop = Stop::Budget;
                         return out;
                     }
+                    out.span = span;
                     out.records.push((from..out.wire.len(), after));
                 }
                 out.next = after;
@@ -373,6 +400,9 @@ struct Quiet {
     from: u64,
     to: u64,
     trailer: bool,
+    /// The last feed mark before the segment, for a span from its start: a
+    /// reader there that has not read it is to read the header (`Stop::Gap`).
+    before: FeedMark,
 }
 
 /// The spans without feed records scans found, at most one per segment
@@ -403,27 +433,33 @@ impl QuietSpans {
     /// in it).
     pub fn read_from(&self, owner: GroupId, pos: FeedPos) -> (u64, bool) {
         match self.spans.get(&(owner, pos.seg)) {
-            Some(q) if (q.from..=q.to).contains(&pos.offset) => (q.to, q.trailer),
+            Some(q) if (q.from..=q.to).contains(&pos.offset) && (pos.offset > 0 || q.before.index <= pos.last.index) => (q.to, q.trailer),
             _ => (pos.offset, false),
         }
     }
 
-    /// A scan for a reader at `pos` found no feed frame up to file offset
-    /// `to`, and the trailer there if `trailer`. A span holding the
-    /// position grows; one elsewhere in the segment is replaced.
-    pub fn note(&mut self, owner: GroupId, pos: FeedPos, to: u64, trailer: bool) {
+    /// The scan `s` for a reader at `pos` found no feed frame up to file
+    /// offset `s.passed`. A span holding the position grows; one elsewhere
+    /// in the segment is replaced.
+    pub fn note(&mut self, owner: GroupId, pos: FeedPos, s: &Scanned) {
+        let (to, trailer) = (s.passed, s.stop == Stop::Trailer);
         if to <= pos.offset && !trailer {
             return;
         }
         let key = (owner, pos.seg);
         let q = match self.spans.get(&key) {
-            Some(q) if (q.from..=q.to).contains(&pos.offset) => Quiet { from: q.from, to: to.max(q.to), trailer: trailer || q.trailer },
-            _ => Quiet { from: pos.offset, to, trailer },
+            Some(q) if (q.from..=q.to).contains(&pos.offset) => Quiet { from: q.from, to: to.max(q.to), trailer: trailer || q.trailer, before: q.before },
+            _ => Quiet { from: pos.offset, to, trailer, before: s.before },
         };
         if !self.spans.contains_key(&key) && self.spans.len() >= self.max {
             self.spans.pop_first();
         }
         self.spans.insert(key, q);
+    }
+
+    /// Segment `seg` of `owner` is damaged: what was noted of it may be wrong.
+    pub fn forget(&mut self, owner: GroupId, seg: LogIndex) {
+        self.spans.remove(&(owner, seg));
     }
 
     /// Bytes held, for RAM reports.
@@ -436,6 +472,12 @@ impl QuietSpans {
 mod quiet_tests {
     use super::*;
 
+    /// A scan that found no feed record up to `to`.
+    fn found(to: u64, trailer: bool) -> Scanned {
+        let stop = if trailer { Stop::Trailer } else { Stop::WindowEnd };
+        Scanned { stop, ..Scanned::new(FeedPos::start(GroupId(1)), to) }
+    }
+
     fn at(seg: u64, offset: u64) -> FeedPos {
         FeedPos { group: GroupId(1), seg: LogIndex(seg), offset, last: FeedMark { index: LogIndex(1), term: 1 } }
     }
@@ -445,9 +487,9 @@ mod quiet_tests {
         let g = GroupId(1);
         let mut q = QuietSpans::new(8);
         assert_eq!(q.read_from(g, at(5, 10)), (10, false), "nothing noted");
-        q.note(g, at(5, 10), 10, false);
+        q.note(g, at(5, 10), &found(10, false));
         assert_eq!(q.read_from(g, at(5, 10)), (10, false), "an empty span is not noted");
-        q.note(g, at(5, 10), 100, false);
+        q.note(g, at(5, 10), &found(100, false));
         assert_eq!(q.read_from(g, at(5, 10)), (100, false));
         assert_eq!(q.read_from(g, at(5, 100)), (100, false), "its end is in it");
         assert_eq!(q.read_from(g, at(5, 9)), (9, false), "before it");
@@ -455,28 +497,38 @@ mod quiet_tests {
         assert_eq!(q.read_from(GroupId(2), at(5, 10)), (10, false), "another group's segment");
         assert_eq!(q.read_from(g, at(6, 10)), (10, false), "another segment");
         // A later read from inside it grows it, to the trailer.
-        q.note(g, at(5, 50), 200, true);
+        q.note(g, at(5, 50), &found(200, true));
         assert_eq!(q.read_from(g, at(5, 10)), (200, true));
         // A smaller later scan keeps what it knew.
-        q.note(g, at(5, 10), 150, false);
+        q.note(g, at(5, 10), &found(150, false));
         assert_eq!(q.read_from(g, at(5, 10)), (200, true));
         // A span past the old one replaces it.
-        q.note(g, at(5, 300), 400, false);
+        q.note(g, at(5, 300), &found(400, false));
         assert_eq!((q.read_from(g, at(5, 10)), q.read_from(g, at(5, 300))), ((10, false), (400, false)));
         // A trailer right at the position.
-        q.note(g, at(7, 30), 30, true);
+        q.note(g, at(7, 30), &found(30, true));
         assert_eq!(q.read_from(g, at(7, 30)), (30, true));
+        // From a segment's start: not for a reader that lacks the record
+        // before the segment, which is to read the header.
+        let mark = |index| FeedMark { index: LogIndex(index), term: 1 };
+        q.note(g, FeedPos { last: mark(4), ..at(6, 0) }, &Scanned { before: mark(4), ..found(90, false) });
+        assert_eq!(q.read_from(g, FeedPos { last: mark(4), ..at(6, 0) }), (90, false));
+        assert_eq!(q.read_from(g, FeedPos { last: mark(3), ..at(6, 0) }), (0, false));
+        assert_eq!(q.read_from(g, FeedPos { last: mark(3), ..at(6, 40) }), (90, false), "past the header");
+        // A damaged segment's is forgotten, no other's.
+        q.forget(g, LogIndex(7));
+        assert_eq!((q.read_from(g, at(7, 30)), q.read_from(g, at(5, 300))), ((30, false), (400, false)));
     }
 
     #[test]
     fn past_its_cap_the_lowest_named_segment_goes() {
         let g = GroupId(1);
         let mut q = QuietSpans::new(2);
-        q.note(g, at(5, 0), 10, false);
-        q.note(g, at(9, 0), 10, false);
-        q.note(g, at(9, 0), 20, false);
+        q.note(g, at(5, 0), &found(10, false));
+        q.note(g, at(9, 0), &found(10, false));
+        q.note(g, at(9, 0), &found(20, false));
         assert_eq!(q.read_from(g, at(5, 0)), (10, false), "a span grown in place takes no room");
-        q.note(g, at(7, 0), 10, false);
+        q.note(g, at(7, 0), &found(10, false));
         assert_eq!([5, 7, 9].map(|s| q.read_from(g, at(s, 0)).0), [0, 10, 20]);
         assert_eq!(q.ram_bytes(), 2 * (std::mem::size_of::<(GroupId, LogIndex)>() + std::mem::size_of::<Quiet>()));
     }
@@ -581,7 +633,7 @@ impl FeedAsks {
     /// share of the reply).
     pub fn parts(&self, conn: ConnId, idxs: Option<&[u32]>) -> Vec<(PartOf, FeedFrom, Option<GroupId>, usize)> {
         let Some(a) = self.asks.get(&conn) else { return Vec::new() };
-        let share = (a.max_bytes / a.from.len().max(1)).max(FEED_PART_MIN).min(a.max_bytes.max(1));
+        let share = (a.max_bytes / a.from.len().max(1)).max(FEED_PART_MIN).min(a.max_bytes.max(FEED_READ_MIN));
         let all: Vec<u32> = match idxs {
             Some(i) => i.to_vec(),
             None => (0..a.from.len() as u32).collect(),
@@ -706,7 +758,7 @@ impl Ask {
     fn news(&self) -> bool {
         self.outs.iter().zip(&self.from).any(|(o, f)| match o {
             Some(PartOut::Chunk(c)) => !c.records.is_empty() || !c.at_end || c.next != f.pos,
-            Some(PartOut::NotLeader(_) | PartOut::Rewound(_) | PartOut::Busy | PartOut::TooLarge) => true,
+            Some(PartOut::NotLeader(_) | PartOut::Rewound(_) | PartOut::Busy) => true,
             None => false,
         })
     }
@@ -726,7 +778,6 @@ impl Ask {
                 // A parked ask's part answered by nothing yet: unchanged.
                 None => chunks.push(FeedChunk { group, records: FeedRecords::new(), next: from.pos, at_end: true }),
                 Some(PartOut::Busy) => return FeedReply::Retry,
-                Some(PartOut::TooLarge) => return FeedReply::TooLarge,
                 Some(PartOut::NotLeader(hint)) => not_leader.push((group, hint)),
                 Some(PartOut::Rewound(to)) => rewound.push(FeedRewound { group, to }),
                 Some(PartOut::Chunk(mut c)) => {
@@ -775,10 +826,18 @@ mod tests {
     type Entry<'a> = (&'a [(u64, u32)], &'a [u8]);
 
     /// A feed record's payload.
-    fn feed_payload(index: u64, term: u64, closing: bool, entries: &[Entry<'_>]) -> Vec<u8> {
+    /// `ends`: where the records before it start and end.
+    fn feed_payload(index: u64, term: u64, closing: bool, ends: &[u64], entries: &[Entry<'_>]) -> Vec<u8> {
         let mut p = vec![REC_FEED, u8::from(closing)];
         p.extend_from_slice(&index.to_le_bytes());
         p.extend_from_slice(&term.to_le_bytes());
+        // The whole records it attaches from.
+        let ranges = || entries.iter().flat_map(|e| e.0);
+        let (from, to) = (ranges().map(|r| r.0).min().unwrap_or(0), ranges().map(|r| r.0 + u64::from(r.1)).max().unwrap_or(0));
+        let from = ends.iter().copied().filter(|&e| e <= from).max().unwrap_or(from);
+        let to = ends.iter().copied().filter(|&e| e >= to).min().unwrap_or(to);
+        p.extend_from_slice(&from.to_le_bytes());
+        p.extend_from_slice(&((to - from) as u32).to_le_bytes());
         p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for (attach, bytes) in entries {
             p.extend_from_slice(&(attach.len() as u32).to_le_bytes());
@@ -797,11 +856,13 @@ mod tests {
     struct Seg {
         base: u64,
         bytes: Vec<u8>,
+        /// Where its records start and end.
+        ends: Vec<u64>,
     }
 
     impl Seg {
         fn new(base: u64) -> Self {
-            Self { base, bytes: Vec::new() }
+            Self { base, bytes: Vec::new(), ends: vec![base] }
         }
         fn at(&self) -> u64 {
             self.base + self.bytes.len() as u64
@@ -812,16 +873,58 @@ mod tests {
             let mut p = vec![1];
             p.extend_from_slice(body);
             put_record(&mut self.bytes, &p);
+            self.ends.push(self.at());
             (at, (self.at() - at) as u32)
         }
         fn feed(&mut self, index: u64, term: u64, closing: bool, entries: &[Entry<'_>]) -> u64 {
-            put_record(&mut self.bytes, &feed_payload(index, term, closing, entries));
+            put_record(&mut self.bytes, &feed_payload(index, term, closing, &self.ends, entries));
+            self.ends.push(self.at());
             self.at()
         }
         fn trailer(&mut self) -> u64 {
             let at = self.at();
             self.bytes.extend_from_slice(&trailer_record(&SegmentEnd { len: at, records: 1, crc: 0 }));
             at
+        }
+    }
+
+    /// A segment's header tells a reader that lacks the record before it
+    /// where to go back to. One before it in another history is no gap:
+    /// the segment is a lost window's.
+    #[test]
+    fn a_header_tells_of_a_record_before_the_segment_not_read() {
+        use plinth_state::warm::SegmentWriter;
+        let before = FeedMark { index: LogIndex(8), term: 2 };
+        let prev = (GroupId(3), LogIndex(6));
+        let link = SegLink { prev: Some(prev), before };
+        let mut s = Seg::new(0);
+        let bytes = |w: SegmentWriter| {
+            let open = w.open_seg();
+            w.finish(open).bytes
+        };
+        s.bytes = bytes(SegmentWriter::after(G, LogIndex(10), plinth_core::LogTime(1), link));
+        let header = s.at();
+        let end = s.feed(10, 2, false, &[(&[], b"a")]);
+        let at = |index| FeedPos { last: FeedMark { index: LogIndex(index), term: 2 }, ..pos(0) };
+        let read = |from: FeedPos, held: &dyn Fn(FeedMark) -> bool| {
+            let out = scan(&s.bytes[from.offset as usize..], from.offset, from, None, usize::MAX, held);
+            (out.records.len(), out.stop, out.next, out.before)
+        };
+        assert_eq!(read(at(7), &|_| true), (0, Stop::Gap { prev }, at(7), before), "the record at 8 not read");
+        assert_eq!(read(at(7), &|m| m != before), (0, Stop::Stale, at(7), before), "not in this history");
+        let (n, stop, next, _) = read(at(8), &|_| true);
+        assert_eq!((n, stop, next.offset), (1, Stop::WindowEnd, end), "nothing missing");
+        // Past the header nothing is asked again.
+        assert_eq!(read(FeedPos { offset: header, ..at(7) }, &|_| true).0, 1);
+        // A first segment has none before it.
+        s.bytes = bytes(SegmentWriter::new(G, LogIndex(10), plinth_core::LogTime(1)));
+        s.feed(10, 2, false, &[(&[], b"a")]);
+        let out = scan(&s.bytes, 0, pos(0), None, usize::MAX, &|_| true);
+        assert_eq!((out.records.len(), out.stop), (1, Stop::WindowEnd));
+        // A header cut by the window is never passed unread.
+        for cut in 0..header as usize {
+            let out = scan(&s.bytes[..cut], 0, at(7), None, usize::MAX, &|_| true);
+            assert_eq!((out.stop, out.next, out.passed), (Stop::WindowEnd, at(7), 0), "{cut} bytes");
         }
     }
 
@@ -867,7 +970,7 @@ mod tests {
     #[test]
     fn a_mark_with_bytes_after_its_head_is_damaged() {
         let mut s = Seg::new(0);
-        let mut p = feed_payload(5, 2, false, &[]);
+        let mut p = feed_payload(5, 2, false, &[], &[]);
         p.push(0);
         put_record(&mut s.bytes, &p);
         assert_eq!(scan(&s.bytes, 0, pos(0), None, usize::MAX, &|_| true).stop, Stop::Damaged);
@@ -937,7 +1040,10 @@ mod tests {
                     // The scan of the rest of the segment, its attachments
                     // before the window filled as the leader fills them.
                     let mut read = scan(&s.bytes[(at - 100) as usize..], at, pos(at), None, budget, held);
-                    assert!(read.fill(100, &s.bytes), "the holes are in the step");
+                    if !read.holes.is_empty() {
+                        let (lo, hi) = read.span;
+                        assert!(read.fill(&s.bytes[(lo - 100) as usize..(hi - 100) as usize]), "the holes are in the step");
+                    }
                     let (next, stop) = (read.next, read.stop);
                     let from_disk = read.into_records();
                     let from_ram = scan_tail(&tail, pos(at), budget, held);
@@ -1005,15 +1111,15 @@ mod tests {
 
     #[test]
     fn a_cut_frame_is_passed_waited_for_or_read_whole() {
-        let mut s = Seg::new(0);
+        let mut s = Seg::new(100);
         let u = s.unit(&[1; 50]);
         let cut = &s.bytes[..20];
-        let out = scan(cut, 0, pos(0), None, usize::MAX, &|_| true);
-        assert_eq!((out.stop, out.next, out.passed), (Stop::WindowEnd, pos(0), u.0 + u64::from(u.1)), "an engine record is passed by its header: the read goes on, the reader stays");
-        let mut f = Seg::new(0);
-        let end = f.feed(5, 2, false, &[(&[], &[1; 50])]);
-        let out = scan(&f.bytes[..20], 0, pos(0), None, usize::MAX, &|_| true);
-        assert_eq!((out.stop, out.next.offset), (Stop::Big { frame: end }, 0), "the first feed record cut: read it whole");
+        let out = scan(cut, 100, pos(100), None, usize::MAX, &|_| true);
+        assert_eq!((out.stop, out.next, out.passed), (Stop::WindowEnd, pos(100), u.0 + u64::from(u.1)), "an engine record is passed by its header: the read goes on, the reader stays");
+        let mut f = Seg::new(100);
+        let frame = f.feed(5, 2, false, &[(&[], &[1; 50])]) - 100;
+        let out = scan(&f.bytes[..20], 100, pos(100), None, usize::MAX, &|_| true);
+        assert_eq!((out.stop, out.next.offset), (Stop::Big { frame }, 100), "the first feed record cut: read it whole");
         let mut two = Seg::new(0);
         let end1 = two.feed(5, 2, false, &[(&[], b"a")]);
         two.feed(6, 2, false, &[(&[], &[1; 50])]);
@@ -1050,17 +1156,42 @@ mod tests {
         let h = out.holes[0];
         assert_eq!((h.offset, h.len), (a.0, a.1));
         assert!(out.wire[h.at..h.at + h.len as usize].iter().all(|&b| b == 0), "zeros until read");
-        // Filled from a read: one covering it, or its own; a short read is refused.
-        assert!(!out.fill(a.0, &s.bytes[a.0 as usize..][..a.1 as usize - 1]));
-        assert!(!out.fill(a.0 + 1, &s.bytes), "a span starting after the hole");
-        assert!(!out.fill_one(0, &s.bytes[..1]) && !out.fill_one(1, &s.bytes));
-        let mut each = Scanned { wire: out.wire.clone(), records: out.records.clone(), holes: out.holes.clone(), ..Scanned::new(pos(from), from) };
-        assert!(out.fill(0, &s.bytes));
-        assert!(each.fill_one(0, &s.bytes[a.0 as usize..][..a.1 as usize]));
-        assert_eq!(out.wire, each.wire);
+        // Filled from a read of its records: a short one, or one with a
+        // record that fails its check, is refused.
+        assert_eq!(out.span, (a.0, from + u64::from(b.1)));
+        let read = s.bytes[a.0 as usize..(from + u64::from(b.1)) as usize].to_vec();
+        assert!(!out.fill(&read[..read.len() - 1]));
+        for i in 0..read.len() {
+            let mut bad = read.clone();
+            bad[i] ^= 4;
+            assert!(!out.fill(&bad), "byte {i} damaged");
+        }
+        let zeros = vec![0; read.len()];
+        assert!(!out.fill(&zeros), "zeros are no records");
+        assert!(out.fill(&read));
         let rec = &decoded(out)[0];
         let frame = |r: (u64, u32)| s.bytes[r.0 as usize..][..r.1 as usize].to_vec();
         assert_eq!(rec.items[0].attached, vec![frame(a), frame(b)]);
+    }
+
+    /// Records whose attachments lie further apart than one read takes are
+    /// not answered together.
+    #[test]
+    fn a_scan_stops_before_attachments_too_far_apart_to_read_at_once() {
+        let mut s = Seg::new(0);
+        let a = s.unit(b"early");
+        s.unit(&vec![0; FEED_SPAN_MAX as usize]);
+        let b = s.unit(b"late");
+        let from = s.at();
+        let mid = s.feed(5, 2, false, &[(&[a], b"x")]);
+        let end = s.feed(6, 2, false, &[(&[b], b"y")]);
+        let read = |at: u64| scan(&s.bytes[at as usize..], at, pos(at), None, usize::MAX, &|_| true);
+        let out = read(from);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::Budget, mid));
+        assert_eq!((out.holes.len(), out.span), (1, (a.0, a.0 + u64::from(a.1))));
+        let out = read(mid);
+        assert_eq!((out.records.len(), out.stop, out.next.offset), (1, Stop::WindowEnd, end));
+        assert_eq!(out.span, (b.0, from));
     }
 
     // ----- asks -----
@@ -1209,9 +1340,6 @@ mod tests {
         assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0)), Next::Again(C, vec![0]));
         assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None, "nothing after all: parked");
         assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])], "parked now");
-        // A record too large for a frame ends the ask.
-        let (_, reply) = answer(a.part_done(done(ask, 1, PartOut::TooLarge), Mono(0))).unwrap();
-        assert_eq!(reply, FeedReply::TooLarge);
     }
 
     #[test]

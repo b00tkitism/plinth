@@ -9,8 +9,12 @@
 //! Every operation is O(1) (hash lookups and an intrusive list). The
 //! engine is one thread: nothing here is shared with another core.
 
+use crate::sink::IoSink;
+use plinth_core::control::FromEngine;
 use plinth_core::io::{FileId, Output};
 use plinth_core::{FastMap, GroupId, Mono};
+use plinth_state::codec::bad_records;
+use plinth_state::FileRead;
 use std::collections::VecDeque;
 
 /// Open read handles kept at most (lowered by `fd_budget` when the
@@ -648,7 +652,16 @@ pub(crate) struct DiskReads {
     /// Index reads at immutable locations, kept (off until the node
     /// sets its budget).
     pub index: crate::cache::IndexCache,
+    /// The damaged files named to the helper, and when.
+    pub damaged: Vec<(String, Mono)>,
 }
+
+/// The helper is asked again after this long to heal a file that still reads
+/// as damaged.
+const DAMAGED_AGAIN_MS: u64 = 10_000;
+/// Most files it is asked to heal in that time: each is read whole and may
+/// be downloaded, and a disk that fails everywhere names all of them.
+const DAMAGED_MAX: usize = 64;
 
 impl DiskReads {
     /// Default bounds.
@@ -658,7 +671,26 @@ impl DiskReads {
 
     /// At most `handles` cached handles and `reads` disk reads in flight.
     pub fn with_bounds(handles: usize, reads: usize) -> Self {
-        Self { fds: FdCache::new(handles), slots: ReadSlots::new(reads, READ_QUEUE_MAX), index: crate::cache::IndexCache::default() }
+        Self { fds: FdCache::new(handles), slots: ReadSlots::new(reads, READ_QUEUE_MAX), index: crate::cache::IndexCache::default(), damaged: Vec::new() }
+    }
+
+    /// A read of `path` found damage: the helper is to check it and put a
+    /// good copy in its place. The read fails; its request is asked again.
+    pub fn damaged(&mut self, path: &str, sink: &mut IoSink) {
+        self.damaged.retain(|(_, at)| sink.now < at.plus_ms(DAMAGED_AGAIN_MS));
+        if self.damaged.len() < DAMAGED_MAX && self.damaged.iter().all(|(p, _)| p != path) {
+            self.damaged.push((path.to_string(), sink.now));
+            sink.helper.push(FromEngine::Damaged { path: path.to_string() });
+        }
+    }
+
+    /// The step that got the bytes of `reads` is done. If it met a record
+    /// that failed its check (`bad_records` was `before`), one of the files
+    /// is damaged.
+    pub fn check_reads(&mut self, before: u64, reads: &[FileRead], sink: &mut IoSink) {
+        if bad_records() != before {
+            reads.iter().for_each(|r| self.damaged(&r.path, sink));
+        }
     }
 
     /// `path` was removed, replaced or is being rewritten: drop its read

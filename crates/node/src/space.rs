@@ -34,7 +34,8 @@ impl Disks {
         self.short.iter().find(|(n, _)| *n == node).map_or(DiskSpace::Ok, |(_, l)| *l)
     }
 
-    fn stops(&self, node: NodeId) -> bool {
+    /// Whether the disk of `node` is at `Stop`.
+    pub fn stops(&self, node: NodeId) -> bool {
         self.level(node) == DiskSpace::Stop
     }
 
@@ -50,10 +51,10 @@ impl Disks {
     }
 
     /// The voter that takes the leadership of `group` over from this
-    /// engine, `me`, whose disk is at `Stop`: the most caught-up one in
-    /// touch with it, at most `lag` entries behind, whose disk is not.
-    pub fn successor<S: Storage>(&self, me: NodeId, group: GroupId, raft: &raft::Raft<S>, lag: u64) -> Option<NodeId> {
-        if !self.stops(me) || raft.state != StateRole::Leader || raft.lead_transferee.is_some() {
+    /// engine, if it leads: the most caught-up one in touch with it, at most
+    /// `lag` entries behind, whose disk is not at `Stop`.
+    pub fn successor<S: Storage>(&self, group: GroupId, raft: &raft::Raft<S>, lag: u64) -> Option<NodeId> {
+        if raft.state != StateRole::Leader || raft.lead_transferee.is_some() {
             return None;
         }
         let (prs, last) = (raft.prs(), raft.raft_log.last_index());

@@ -341,6 +341,13 @@ impl SimDisk {
         self.inodes.get(i).map(|n| n.data.clone())
     }
 
+    /// `read_path` as a reader sees it: an error if a block of the file
+    /// cannot be read. `None` if there is no such file.
+    pub fn read_whole(&self, path: &str) -> Option<Result<Vec<u8>, IoError>> {
+        let node = self.names.get(path).and_then(|i| self.inodes.get(i))?;
+        Some(if node.unreadable.is_empty() { Ok(node.data.clone()) } else { Err(IoError::Os(EIO)) })
+    }
+
     /// Write a whole file durably, name included (the fake helper's
     /// downloads: the real helper writes, fsyncs and renames). Only this
     /// name becomes durable: the engine's pending changes stay pending (the
@@ -396,6 +403,32 @@ impl SimDisk {
             _ => {
                 let bit = 1 << rng.gen_range(0..8);
                 copies.into_iter().filter_map(|c| c.get_mut(at)).for_each(|b| *b ^= bit);
+                Some(format!("a bit changed at {at}"))
+            }
+        }
+    }
+
+    /// Damage the file at `path`, which has its own checks, anywhere. What
+    /// was done, or `None` if nothing (an empty file, zeros over zeros).
+    pub fn damage_checked<R: Rng>(&mut self, path: &str, rng: &mut R) -> Option<String> {
+        let node = self.names.get(path).and_then(|i| self.inodes.get_mut(i))?;
+        let at = rng.gen_range(0..node.data.len().max(1));
+        let size = if rng.gen_bool(0.5) { SECTOR } else { BLOCK };
+        let range = at / size * size..(at / size * size + size).min(node.data.len());
+        match rng.gen_range(0..3) {
+            0 if node.data.get(range.clone())?.iter().any(|b| *b != 0) => {
+                [&mut node.data, &mut node.durable].into_iter().filter_map(|c| c.get_mut(range.clone())).for_each(|b| b.fill(0));
+                Some(format!("zeros at {}", range.start))
+            }
+            1 => {
+                let block = (at / BLOCK * BLOCK) as u64;
+                node.unreadable = block..block + BLOCK as u64;
+                Some(format!("cannot be read at {block}"))
+            }
+            _ => {
+                let bit = 1 << rng.gen_range(0..8);
+                node.data.get(at)?;
+                [&mut node.data, &mut node.durable].into_iter().filter_map(|c| c.get_mut(at)).for_each(|b| *b ^= bit);
                 Some(format!("a bit changed at {at}"))
             }
         }

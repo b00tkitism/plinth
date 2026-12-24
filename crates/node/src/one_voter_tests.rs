@@ -52,6 +52,8 @@ struct LoneOf<E: NodeEngine> {
     /// Discovery entries the helpers answer `FromEngine::Discover` with
     /// (none: the ask is not answered).
     discovery: BTreeMap<DcId, Vec<(NodeId, String)>>,
+    /// Files the engines named as damaged.
+    damaged: Vec<String>,
 }
 
 /// The 1-voter world of the key-value test engine.
@@ -63,7 +65,7 @@ impl<E: LoneEngine> LoneOf<E> {
     fn new(n: usize, f: impl Fn(EngineConfig) -> EngineConfig) -> Self {
         let w = TestWorld::<E>::with_config(n, |c| f(EngineConfig { voters: Voters::ONE, ..c }));
         let map = (0..VSHARDS as u16).map(|v| (VShardId(v), G1, MapEpoch(1))).collect();
-        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false, conflicts: Vec::new(), discovery: BTreeMap::new() };
+        let mut l = LoneOf { w, helpers: Vec::new(), s3: BTreeMap::new(), map, epoch: MapEpoch(1), done: Vec::new(), exports: Vec::new(), hold_warm: false, conflicts: Vec::new(), discovery: BTreeMap::new(), damaged: Vec::new() };
         for i in 0..n {
             let h = l.connect_helper(i);
             l.helpers.push(h);
@@ -95,10 +97,11 @@ impl<E: LoneEngine> LoneOf<E> {
     /// Run until `cond` holds, the helpers answering all along; `cond`
     /// also sees the admin answers so far.
     fn run_until(&mut self, ms: u64, mut cond: impl FnMut(&mut TestWorld<E>, &[Done]) -> bool) -> bool {
-        let LoneOf { w, helpers, s3, done, exports, hold_warm, conflicts, discovery, .. } = self;
+        let LoneOf { w, helpers, s3, done, exports, hold_warm, conflicts, discovery, damaged, .. } = self;
         w.run_until(ms, |w| {
             let f = serve_lone(w, helpers, s3, *hold_warm, discovery, conflicts);
             done.extend(f.done);
+            damaged.extend(f.damaged);
             exports.extend(f.exports.into_iter().map(|(_, o)| o));
             cond(w, done)
         })
@@ -168,8 +171,16 @@ fn serve_lone<E: LoneEngine>(
         for f in w.take_frames(*h) {
             match plinth_wire::from_bytes::<FromEngine>(&f) {
                 Ok(FromEngine::AdminDone { admin, result }) => out.done.push((i, admin, result)),
+                Ok(FromEngine::Damaged { path }) => out.damaged.push(path),
                 Ok(FromEngine::Upload { object: Uploaded::Warm { .. }, .. }) if hold_warm => {}
-                Ok(FromEngine::Upload { group, object, path, len, crc }) => {
+                // Damaged here: stored if S3 has it.
+                Ok(FromEngine::Upload { group, object, sum: None, .. }) => {
+                    if s3.contains_key(&s3_key(group, &object)) {
+                        w.control(*h, &ToEngine::Verified { group, object, dc: group.dc().unwrap_or(DcId(1)) });
+                    }
+                }
+                Ok(FromEngine::Upload { group, object, path, sum }) => {
+                    let (len, crc) = sum.unwrap_or_default();
                     let bytes = w.disks[i].files.get(&path).cloned().unwrap_or_default();
                     let key = match &object {
                         Uploaded::Export { .. } => format!("exp-{crc:08x}"),
@@ -1661,6 +1672,82 @@ fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
     assert_eq!(lacking(&c, trimmed), Vec::<u64>::new(), "the log is trimmed below {trimmed} past segments S3 lacks");
     let stored = c.newest_snapshot(G1).expect("a snapshot in S3");
     assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
+}
+
+/// As above, with the segment damaged meanwhile so that it looks like one
+/// left open: it was closed here, so it is not stale. It stays, and neither
+/// a trim nor a snapshot upload passes it before S3 has it.
+#[test]
+fn a_restarted_leader_keeps_a_damaged_segment_that_s3_may_lack() {
+    let mut c = Lone::new(1, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.hold_warm = true;
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    let snapshot_here = |w: &TestWorld<Kv>| w.disks[0].files.keys().any(|p| p.starts_with("snap/1/") && p.ends_with(".snap"));
+    assert!(c.run_until(10_000, |w, _| snapshot_here(w)), "no local snapshot: {}", c.w.describe());
+    let first = local_segments(&c, 0, G1)[0];
+    let path = plinth_state::warm::segment_path(G1, LogIndex(first));
+    let good = c.w.disks[0].files[&path].clone();
+    let bad = {
+        let file = c.w.disks[0].files.get_mut(&path).expect("the segment");
+        let end = file.len();
+        file[end - 8..].fill(0);
+        file.clone()
+    };
+
+    c.hold_warm = false;
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    for n in 4..=6 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    c.run_until(60_000, |_, _| false);
+    assert_eq!(c.w.disks[0].files.get(&path), Some(&bad), "kept for the helper to heal");
+    assert!(c.status(0, G1).first_index.0 <= first, "the log is trimmed past it: {}", c.w.describe());
+    assert_eq!(c.newest_snapshot(G1), None, "a snapshot in S3 past it");
+
+    // Another member's copy got there.
+    c.s3.insert(path.trim_end_matches(".seg").to_string(), good);
+    assert!(c.run_until(200_000, |w, _| w.nodes[0].groups.get(&G1).is_some_and(|g| g.status().first_index.0 > first)), "no trim: {}", c.w.describe());
+    assert!(c.newest_snapshot(G1).is_some());
+}
+
+/// The operator's way out when a lone voter's segment is damaged before S3
+/// has it (docs/DESIGN.md, "Damaged files"): without the group's local
+/// snapshots the state comes from the log, which writes the segment again,
+/// byte for byte.
+#[test]
+fn a_lone_voter_without_its_local_snapshots_writes_a_damaged_segment_again() {
+    let mut c = Lone::new(1, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.hold_warm = true;
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    let local_snapshot = |p: &String| p.starts_with("snap/1/");
+    assert!(c.run_until(10_000, |w, _| w.disks[0].files.keys().any(local_snapshot)), "no local snapshot: {}", c.w.describe());
+    let path = plinth_state::warm::segment_path(G1, LogIndex(local_segments(&c, 0, G1)[0]));
+    let good = c.w.disks[0].files[&path].clone();
+    c.w.disks[0].files.get_mut(&path).expect("the segment")[20] ^= 1;
+    c.w.disks[0].files.retain(|p, _| !local_snapshot(p));
+
+    c.hold_warm = false;
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    let stored = path.trim_end_matches(".seg").to_string();
+    assert!(c.run_until(30_000, |w, _| w.disks[0].files.get(&path) == Some(&good)), "not written again: {}", c.w.describe());
+    c.run_until(30_000, |_, _| false);
+    assert_eq!(c.s3.get(&stored), Some(&good));
+    assert!(c.conflicts.is_empty(), "{:?}", c.conflicts);
+    assert_eq!(history_len(&c.ask(0, 9, history(k))), 3);
 }
 
 /// The engine keeps the upload of a snapshot whose segments or side part

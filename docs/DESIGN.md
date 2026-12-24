@@ -656,9 +656,9 @@ file.
 **Feed records.** While a slice step writes (a `Slice`, a `Freeze`, the
 closing slice before a snapshot), the engine may also call
 `SegmentWriter::feed(attach, bytes)`: opaque bytes for readers outside the
-group, with `attach` naming byte ranges of records the step or an earlier
-step already wrote to this segment. The writer checks that each range is
-non-empty and ends inside the segment. The entries go into framed records,
+group, with `attach` naming byte ranges of records the step already wrote,
+best of the one just added. The writer checks that each range is non-empty
+and lies in the step. The entries go into framed records,
 `REC_FEED`, after the records they attach. A record's wire form (what a
 reader is sent, below) is at most `FEED_RECORD_MAX` (1 MiB) with every
 byte it attaches, counted exactly, so any record fits a reply frame (8 MiB)
@@ -668,10 +668,12 @@ step's end writes the rest. An entry over the cap on its own is the
 engine's error (`FeedError::TooLarge`); 1 MiB is far above any single
 change and an eighth of a frame, so a record cut by a read window is read
 again in one bounded read, and the split costs a 57-byte head per MiB of
-feed. On disk a record names its attachments by range:
+feed. On disk a record names its attachments by range, and the span of
+whole records (`from`, `len`) that holds them all, at most 4 MiB wide if
+it attaches more than one:
 
 ```
-[u8 REC_FEED][u8 flags][u64 index][u64 term][u32 entries]
+[u8 REC_FEED][u8 flags][u64 index][u64 term][u64 from][u32 len][u32 entries]
   per entry: [u32 attachments][(u64 offset, u32 len)...][u32 n][n bytes]
 ```
 
@@ -681,7 +683,7 @@ reader never keys on them alone. Flag `FEED_CLOSING` marks the last record
 of a step that closed the segment, and readers keep the position after it
 as a checkpoint. With the feed on, every step that writes to a segment
 ends with a feed record, after all its other records: one with no entries
-(a *mark*, 30 bytes) if it has none, and a close with nothing waiting
+(a *mark*, 42 bytes) if it has none, and a close with nothing waiting
 writes its mark before the trailer. So bytes of a step are always followed
 by a record of its entry, and a reader moves on only past a feed record
 (below): its position never lies past bytes of an entry it holds no mark
@@ -704,6 +706,12 @@ for a reader there start past it (at a closed segment's trailer, in the
 next segment). The reader's position never moves into the span. Feed records live in the warm segments, so they are kept as
 long as the segments are: on the leader's disk for `warm_window_ms`, then in
 S3 for good. There is no trim point to fall behind.
+
+**No segment is skipped unseen.** The header of each segment names the segment
+before it (a restored group's first: its old group's last) and the last feed
+record or mark before it (`SegLink`, group state carried in the snapshots). A
+reader that comes to a segment without having read that record lacks a segment
+between the two.
 
 **Feed history.** Each group keeps, as replicated state carried in its
 snapshots, the term of each run of applied entries, empty ones too (one entry per new term)
@@ -743,6 +751,13 @@ from the position, through the same bounded disk reads as everything else
   passes, and the ask is answered "retry later". A later one, or none:
   the segment is gone for good (a power loss took it whole, so it held
   nothing of the history), and the reader goes on as after its end;
+- a segment whose header names a record the reader has not read (`Stop::Gap`)
+  is not read on: one before it is missing where the next one was looked
+  up, as S3 lost it. The reader goes back to the segment the header names
+  once that can be read, and is answered "retry later" until then. With
+  no next segment found, the leader compares the reader's last record with
+  the newest one of its own state, in the same way. A new reader of a
+  restored group is sent to the start of the oldest group's history;
 - a restored group serves its old group's segments only up to the restore
   point S: listing stops below S + 1, a record past S ends the old group,
   and the reader goes on at the start of the next group of the history;
@@ -768,8 +783,9 @@ mark, closing flag and the position after it, then each entry's bytes
 with the bytes it attaches. An answer holds its records as ranges of
 buffers in that form and is sent by appending them. A scan of a segment
 encodes each record it sends into that form once (`put_wire_record`); an
-attachment outside the read window is left as a hole that its own read
-fills. Every answer moves the reader on or says it is at the end.
+attachment outside the read window is left as a hole, filled from one read
+of the record's span, whose records are checked like any other: a reader is
+never sent bytes that no checksum covered. Every answer moves the reader on or says it is at the end.
 
 While a reader waits at the group's end, each slice keeps its feed records
 in that form in RAM (`FeedTail`, at most 4 MiB a step, 2 written and 1
@@ -814,8 +830,9 @@ position of an ask is served, in this order:
   group's segments only up to S, then the next group). It reads from S3
   only segments named at or below `stored` (an old group's: at or below
   S): a snapshot is uploaded only once every segment at or below it is
-  verified, so S3 misses none there, and the next segment is the first S3
-  lists below that bound. Past it a segment may exist only on the
+  verified, so the next segment is the first S3 lists below that bound. If
+  S3 lost one since, the segment after it tells (`Stop::Gap`), and the leader
+  serves the reader from there. Past it a segment may exist only on the
   leader's disk, not uploaded yet, so the relay never lists past it. A
   segment is scanned by the leader's own scan (`plinth_node::scan`) with
   the history's terms, so a record a lost window wrote is never sent;
@@ -1120,11 +1137,46 @@ RAM, so a leader that restored from its own snapshot S announces again
 every closed local segment from its log's first index up to S before it
 serves, and tracks each for trims: replay rewrites only the segments after
 S, and an earlier process may have closed those below it unverified (its
-snapshots then not uploaded either). Below the first index all were
+snapshots then not uploaded either). One of them found without a valid
+trailer is damaged, not left open: it is kept and announced too, and healed
+once S3 has another member's copy. Below the first index all were
 verified before the trim; a snapshot fetched from S3 was uploaded only
 after the segments below it were. The helper's decisions are
 IO-free code, with etcd and S3 behind traits (`Coord`, `ObjectStore`), which
 is what lets the simulator run a fake helper against a simulated S3.
+
+### Damaged files
+
+Every read of a segment, block file or snapshot checks the records it got. A
+read that the disk fails, or a record that fails its check, never answers a
+request: the request is asked again, and the engine names the file to its helper
+(`FromEngine::Damaged`; the same file at most every 10 s, at most 64 files in
+that time). The helper then reads the whole file. If it is damaged, the first
+intact copy in S3 takes its place, and the engine drops what it kept of the
+old one. A base that was merged for a fetch, and so is not stored, is merged
+again from the chain. An upload that fails on its local file, and a merge, a key
+scan or a reindex that fails, have the files they read checked the same way. A
+damaged snapshot is never uploaded, as nothing there is overwritten.
+
+With no copy in S3 the file is one that never got there, or one S3 lost:
+
+- The engine is told (`ToEngine::NotHealed`), logs an `ALARM` and hands
+  leadership over. The log is trimmed only past files S3 has, so the next leader
+  writes the file again from its own log, byte for byte.
+- The helpers of the group's voters are asked to send S3 what it lacks of the
+  files they hold whole (`AdminRequest::StoreAgain`), at most every 30 s for a
+  group. The same happens when a fetch finds that S3 lacks a file. Each helper
+  lists what S3 holds once and uploads only what is missing.
+- If no member has it either, it is gone. A read that needs it, and a feed
+  reader that comes to it, are answered "retry later" and the `ALARM` repeats:
+  no one is told that the data does not exist.
+
+Damage in a snapshot that the RAM cache reads units from ends the engine, as the
+unit is part of the state: its next start refuses the damaged chain and takes
+the base from S3. One case is left to the operator: a group of one voter whose
+file is damaged before S3 has it. Its writes go on, its log is not trimmed
+meanwhile and the `ALARM` repeats. Stop the engine, remove `snap/<group>` and
+start it: the state comes from S3 and the log, which writes the file again.
 
 ## Testing
 

@@ -337,8 +337,30 @@ pub fn put_record_with(out: &mut Vec<u8>, put: impl FnOnce(&mut Vec<u8>)) {
     }
 }
 
+thread_local! {
+    static BAD_RECORDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many records read from files failed their check on this thread. A step
+/// of the state answers "retry" for one, without naming its file: the engine
+/// compares this around the step, and has the files the step read checked
+/// (`FromEngine::Damaged`). Good records cost nothing.
+pub fn bad_records() -> u64 {
+    BAD_RECORDS.get()
+}
+
+/// Count a record from a file that failed its check ([`bad_records`]).
+#[cold]
+pub fn note_bad_record() {
+    BAD_RECORDS.set(BAD_RECORDS.get().wrapping_add(1));
+}
+
 /// Parse a buffer that holds exactly one record; returns its payload.
 pub fn one_record(bytes: &[u8]) -> Result<&[u8], DecodeError> {
+    check_record(bytes).inspect_err(|_| note_bad_record())
+}
+
+fn check_record(bytes: &[u8]) -> Result<&[u8], DecodeError> {
     let mut d = Dec::new(bytes);
     let len = d.u32()? as usize;
     let crc = d.u32()?;
@@ -351,6 +373,10 @@ pub fn one_record(bytes: &[u8]) -> Result<&[u8], DecodeError> {
     }
     if crc32c::crc32c(payload) != crc {
         return Err(DecodeError::Invalid("record checksum"));
+    }
+    // Every record has a tag; zeros a disk lost would pass as empty ones.
+    if payload.is_empty() {
+        return Err(DecodeError::Invalid("empty record"));
     }
     Ok(payload)
 }
@@ -462,7 +488,9 @@ mod tests {
         let mut bad = out.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
+        let seen = bad_records();
         assert_eq!(one_record(&bad), Err(DecodeError::Invalid("record checksum")));
+        assert_eq!(bad_records(), seen + 1);
         assert_eq!(one_record(&out[..out.len() - 1]), Err(DecodeError::Truncated));
         let mut long = out.clone();
         long.push(0);

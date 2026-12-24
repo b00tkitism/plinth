@@ -36,6 +36,7 @@ use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Voters};
+use plinth_state::codec::bad_records;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes};
@@ -51,7 +52,7 @@ mod feed_info;
 mod follow;
 mod units;
 use crate::unitload::UnitLoads;
-use units::{Missing, UnitWaiter};
+use units::{Got, Missing, UnitWaiter};
 
 /// Most bytes of log applied per call; the rest continues on the next wake.
 pub(crate) const APPLY_SLICE_BYTES: usize = 8 << 20;
@@ -1389,7 +1390,7 @@ impl<E: NodeEngine> Leader<E> {
                 self.trim_tracker_full();
             }
             let object = Uploaded::Warm { index: seg.index };
-            sink.helper.push(FromEngine::Upload { group: self.group, object, path: seg.path, len: seg.len, crc: seg.crc });
+            sink.helper.push(FromEngine::Upload { group: self.group, object, path: seg.path, sum: seg.sum });
         }
         self.serve(env, sink);
     }
@@ -2051,7 +2052,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn read_done(&mut self, done: ReadDone<ReadFor<E::Then>, Continuation<E>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let ReadDone { purpose, cont, result } = done;
+        let ReadDone { purpose, cont, reads, result } = done;
         let data = match result {
             Ok(d) => d,
             Err(why) => {
@@ -2103,18 +2104,25 @@ impl<E: NodeEngine> Leader<E> {
                 return;
             }
         };
-        self.read_continue(purpose, cont, data, raw, env, sink);
+        self.read_continue(purpose, cont, (reads, data), raw, env, sink);
     }
 
     /// A step's reads are back: continue it, once the units it reads are
     /// in RAM (`Unit::EVICT`; else it waits for them and runs here again).
-    pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, data: Vec<Vec<u8>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, got: Got, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if Self::evicting() {
             if let Some(p) = self.cont_units(&cont, env.disk, sink) {
-                self.unit_waiters.push((p, UnitWaiter::Cont(purpose, cont, data)));
+                self.unit_waiters.push((p, UnitWaiter::Cont(purpose, cont, got)));
                 return;
             }
         }
+        let (reads, data) = got;
+        let bad = bad_records();
+        self.read_step(purpose, cont, data, raw, env, sink);
+        env.disk.check_reads(bad, &reads, sink);
+    }
+
+    fn read_step(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, data: Vec<Vec<u8>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match purpose {
             ReadFor::Prepare(w) => {
                 let p = self.state.prepare_continue(cont, data);
@@ -2500,7 +2508,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// A read of a spilled outbox record finished: send what it holds.
     fn spill_done(&mut self, done: ReadDone<(StreamKey, StreamSeq), ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let ReadDone { purpose: (stream, from), result, .. } = done;
+        let ReadDone { purpose: (stream, from), reads, result, .. } = done;
         let bytes = match result {
             Ok(mut data) => data.pop(),
             // The outbox reads again later either way.
@@ -2510,7 +2518,10 @@ impl<E: NodeEngine> Leader<E> {
                 None
             }
         };
-        if let Some(entries) = self.outbox.on_spill_read(stream, from, bytes.as_deref(), &self.state, sink.now) {
+        let bad = bad_records();
+        let entries = self.outbox.on_spill_read(stream, from, bytes.as_deref(), &self.state, sink.now);
+        env.disk.check_reads(bad, &reads, sink);
+        if let Some(entries) = entries {
             self.send_frame(stream, entries, env, sink);
         }
         if let Some(b) = bytes {
@@ -3462,7 +3473,7 @@ impl<E: NodeEngine> Leader<E> {
                         Uploaded::Export { unit: *unit }
                     }
                 };
-                sink.helper.push(FromEngine::Upload { group: self.group, object, path: w.path, len: w.len, crc: w.crc });
+                sink.helper.push(FromEngine::Upload { group: self.group, object, path: w.path, sum: Some((w.len, w.crc)) });
             }
             Err(f) => match f.kind {
                 // The slice already left RAM: without the segment this

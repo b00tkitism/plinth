@@ -255,6 +255,14 @@ pub(crate) fn object_key<E: SimEngine>(group: GroupId, object: &Uploaded, map_ep
     }
 }
 
+/// The group of the history file at `path` (`<kind>/<group>/<name>`).
+pub(crate) fn group_of(path: &str) -> Option<GroupId> {
+    let mut parts = path.split('/');
+    let kind = parts.next()?;
+    let group = parts.next()?.parse().ok().map(GroupId)?;
+    ["warm", "runs", "snap"].contains(&kind).then_some(group)
+}
+
 /// S3 key prefix of the side part of the snapshot at `index`.
 pub(crate) fn side_prefix(group: GroupId, index: LogIndex) -> String {
     format!("{}/{}/sec/{:020}-", dc_of(group).0, group.0, index.0)
@@ -375,7 +383,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 let doors = self.discovery_entry(dc);
                 self.helper_send(i, &ToEngine::Dc { dc, doors });
             }
-            FromEngine::Upload { group, object, path, len, crc } => self.on_upload(i, group, object, &path, len, crc),
+            FromEngine::Upload { group, object, path, sum } => self.on_upload(i, group, object, &path, sum),
             FromEngine::Fetch { request, group, object, key } => self.on_fetch(i, request, group, &object, key),
             FromEngine::NextSegment { request, group, after, below } => {
                 let result = Ok(self.next_segment(i, group, after, below));
@@ -422,9 +430,101 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             },
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
+            FromEngine::Damaged { path } => {
+                self.blocks.named += 1;
+                self.check_file(i, &path);
+            }
             FromEngine::DrainKeys { group, files, max, after } => {
-                let keys = self.drain_keys(i, group, (&files, after, max as usize));
+                let keys = self.drain_keys(i, group, (&files, after, max as usize)).unwrap_or_else(|| {
+                    self.check_group(i, group, "snap");
+                    Vec::new()
+                });
                 self.helper_send(i, &ToEngine::DrainKeys { group, keys });
+            }
+        }
+    }
+
+    /// As the real helper's `heal::heal`: node `i`'s file at `path`, which a
+    /// read or its upload failed on, is replaced by S3's copy if it is
+    /// damaged; with none there the engine is told, and the group's helpers
+    /// store again what S3 lacks.
+    fn check_file(&mut self, i: usize, path: &str) {
+        let Some(group) = group_of(path) else { return };
+        let whole = self.nodes[i].disk.read_whole(path).is_none_or(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
+        if whole {
+            self.helper_send(i, &ToEngine::FileChanged { path: path.to_string() });
+            return;
+        }
+        if let Some(bytes) = self.stored_copy(path) {
+            self.note(format!("helper {}: {path} was damaged, replaced by S3's copy", i + 1));
+            self.blocks.healed += 1;
+            self.install(i, path, bytes);
+            return;
+        }
+        self.note(format!("helper {}: {path} is damaged and S3 has no copy", i + 1));
+        self.blocks.not_healed += 1;
+        self.helper_send(i, &ToEngine::NotHealed { path: path.to_string(), why: "no copy".into() });
+        self.store_again(group);
+    }
+
+    /// `check_file` for the damaged files under `top` of `group`: a job that
+    /// reads them failed.
+    fn check_group(&mut self, i: usize, group: GroupId, top: &str) {
+        let dir = format!("{top}/{}", group.0);
+        for name in self.nodes[i].disk.list(&dir).unwrap_or_default() {
+            let path = format!("{dir}/{name}");
+            if self.nodes[i].disk.read_whole(&path).is_some_and(|b| !b.is_ok_and(|b| self.is_whole(&path, &b))) {
+                self.check_file(i, &path);
+            }
+        }
+    }
+
+    /// Whether `bytes`, the history file at `path`, pass their own check.
+    pub(crate) fn is_whole(&self, path: &str, bytes: &[u8]) -> bool {
+        if let Some(id) = FileId::parse(path) {
+            return (id.len, id.crc) == (bytes.len() as u64, crc32c::crc32c(bytes));
+        }
+        match path.rsplit('.').next() {
+            Some("seg") => plinth_state::segment::closed(bytes).is_some(),
+            Some("sec") => E::Files::verify_side(&mut &bytes[..]).is_ok(),
+            Some("snap" | "base") => plinth_state::snapfile::verify(&mut &bytes[..]).is_ok(),
+            _ => true,
+        }
+    }
+
+    /// S3's copy of the history file at `path`: a base is merged again from
+    /// the snapshots up to its index.
+    pub(crate) fn stored_copy(&self, path: &str) -> Option<Vec<u8>> {
+        if let Some(key) = self.s3_key(path) {
+            return self.s3.get(&key).cloned();
+        }
+        let group = group_of(path)?;
+        let (stem, kind) = path.rsplit('/').next()?.split_once('.')?;
+        let index = LogIndex(stem.parse().ok()?);
+        match kind {
+            "snap" => self.s3.get(&object_key::<E>(group, &Uploaded::Snapshot { index }, 0)).cloned(),
+            "base" => self.base_at(group, index).ok().filter(|(at, _)| *at == index).map(|(_, bytes)| bytes),
+            _ => None,
+        }
+    }
+
+    /// As the real helpers' `heal::store_again`, asked by one that found a
+    /// file of `group` missing in S3: each voter stores what S3 lacks of its
+    /// closed segments and block files.
+    fn store_again(&mut self, group: GroupId) {
+        for j in self.groups.get(&group).cloned().unwrap_or_default() {
+            for top in ["warm", "runs"] {
+                let dir = format!("{top}/{}", group.0);
+                for path in self.nodes[j].disk.list(&dir).unwrap_or_default().into_iter().map(|name| format!("{dir}/{name}")) {
+                    let Some(key) = self.s3_key(&path).filter(|k| self.lost.contains(&path) && !self.s3.contains_key(k)) else { continue };
+                    let Some(Ok(bytes)) = self.nodes[j].disk.read_whole(&path) else { continue };
+                    if self.is_whole(&path, &bytes) {
+                        self.note(format!("helper {}: {key} stored again", j + 1));
+                        self.s3.insert(key, bytes);
+                        self.lost.remove(&path);
+                        self.blocks.stored_again += 1;
+                    }
+                }
             }
         }
     }
@@ -433,7 +533,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// in node `i`'s local chain (its newest base, else its first delta,
     /// and the deltas after it) refers to one of `files`. None if the chain
     /// does not read.
-    fn drain_keys(&self, i: usize, group: GroupId, ask: (&[FileId], Option<Key>, usize)) -> Vec<Key> {
+    fn drain_keys(&self, i: usize, group: GroupId, ask: (&[FileId], Option<Key>, usize)) -> Option<Vec<Key>> {
         let dir = format!("snap/{}", group.0);
         let mut chain: Vec<(LogIndex, bool, String)> = self.nodes[i]
             .disk
@@ -452,12 +552,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if let Some(at) = chain.iter().rev().find(|(_, base, _)| *base).map(|(x, ..)| *x) {
             chain.retain(|(x, base, _)| if *base { *x == at } else { *x > at });
         }
-        let bytes: Vec<Vec<u8>> = chain.iter().filter_map(|(.., path)| self.nodes[i].disk.read_path(path)).collect();
-        let Some((first, rest)) = bytes.split_first() else { return Vec::new() };
+        let bytes: Vec<Vec<u8>> = chain.iter().map(|(.., path)| self.nodes[i].disk.read_whole(path)?.ok()).collect::<Option<_>>()?;
+        let Some((first, rest)) = bytes.split_first() else { return Some(Vec::new()) };
         let mut base = first.as_slice();
         let mut rest: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
         let mut deltas: Vec<&mut dyn std::io::Read> = rest.iter_mut().map(|r| r as &mut dyn std::io::Read).collect();
-        plinth_state::snapfile::keys_referring::<E::Files>(group, &mut base, &mut deltas, ask).unwrap_or_default()
+        plinth_state::snapfile::keys_referring::<E::Files>(group, &mut base, &mut deltas, ask).ok()
     }
 
     /// The real helper's reindex job (`jobs::reindex`), at once and with the
@@ -509,6 +609,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
         }
+        if keys.len() < jobs.len() {
+            // As the real helper: the files a failed key read are checked.
+            ["warm", "runs"].into_iter().for_each(|top| self.check_group(i, group, top));
+        }
         if keys.is_empty() {
             return;
         }
@@ -555,7 +659,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 continue;
             }
             let archived = self.s3_key(&path).and_then(|k| self.s3.get(&k));
-            if archived.is_some() && archived == self.nodes[i].disk.read_path(&path).as_ref() {
+            if archived.is_some_and(|a| self.nodes[i].disk.read_whole(&path).is_some_and(|b| b.is_ok_and(|b| b == *a))) {
                 paths.push(path);
             }
         }
@@ -727,7 +831,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// Bytes of a warm segment or block file (by path) from node `i`'s
     /// disk, else from S3.
     fn file_range(&self, i: usize, path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
-        let file = self.nodes[i].disk.read_path(path).or_else(|| self.s3.get(&self.s3_key(path)?).cloned())?;
+        let file = match self.nodes[i].disk.read_whole(path) {
+            Some(read) => read.ok()?,
+            None => self.s3.get(&self.s3_key(path)?).cloned()?,
+        };
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(usize::try_from(len).ok()?)?;
         file.get(start..end).map(<[u8]>::to_vec)
@@ -735,7 +842,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The S3 key of a file under a data directory: a block file's path is
     /// its key; a warm segment is under its group's DC.
-    fn s3_key(&self, path: &str) -> Option<String> {
+    pub(crate) fn s3_key(&self, path: &str) -> Option<String> {
         if FileId::parse(path).is_some() {
             return Some(path.to_string());
         }
@@ -755,7 +862,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.helper_send(j, &ToEngine::FileChanged { path: path.to_string() });
     }
 
-    fn on_upload(&mut self, i: usize, group: GroupId, object: Uploaded, path: &str, len: u64, crc: u32) {
+    fn on_upload(&mut self, i: usize, group: GroupId, object: Uploaded, path: &str, sum: Option<(u64, u32)>) {
         // As the real helper: nothing of a restored group is uploaded (its
         // old member may come back before it drops it).
         if self.restored.contains_key(&group) {
@@ -779,23 +886,32 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if matches!(object, Uploaded::Export { .. }) {
             // Leaders asked in turn for one export, and a live move's base
             // and delta, each write their own object.
-            key = format!("{key}-{crc:08x}");
+            key = format!("{key}-{:08x}", sum.unwrap_or_default().1);
         }
         // As the real helper: a file that is gone, is not what the engine
         // reported, or is an open or partial segment (a crashed leader's) is
-        // never uploaded; it is stored if S3 has what the engine reported.
-        let same = |b: &[u8]| b.len() as u64 == len && crc32c::crc32c(b) == crc;
-        let (bytes, why) = match self.nodes[i].disk.read_path(path) {
+        // never uploaded; it is stored if S3 has what the engine reported,
+        // or has the segment, if the engine found it damaged.
+        let same = |b: &[u8]| sum.is_none_or(|(len, crc)| b.len() as u64 == len && crc32c::crc32c(b) == crc);
+        let (bytes, why) = match self.nodes[i].disk.read_whole(path) {
             None => (None, "file missing"),
-            Some(b) if !same(&b) => (None, "file does not match its len/crc"),
-            Some(b) if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&b).is_none() => (None, "not a closed segment"),
-            Some(b) => (Some(b), ""),
+            Some(Err(_)) => (None, "file not readable"),
+            Some(Ok(b)) if !same(&b) => (None, "file does not match its len/crc"),
+            Some(Ok(b)) if matches!(object, Uploaded::Warm { .. }) && plinth_state::segment::closed(&b).is_none() => (None, "not a closed segment"),
+            Some(Ok(b)) => (Some(b), ""),
         };
         let Some(bytes) = bytes else {
             if self.s3.get(&key).is_some_and(|b| same(b)) {
                 self.helper_send(i, &ToEngine::Verified { group, object, dc });
+                if sum.is_none() {
+                    self.check_file(i, path);
+                }
             } else {
                 self.note(format!("helper {}: upload of {path} refused: {why}", i + 1));
+                if !matches!(object, Uploaded::Export { .. }) {
+                    self.check_file(i, path);
+                    self.store_again(group);
+                }
             }
             return;
         };
@@ -885,6 +1001,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.helper_send(i, &ToEngine::Fetched { request, result: Ok(path), covers: None });
             return;
         }
+        let asked = match (&exact, object) {
+            (Some(o), _) => Some(o.key.clone()),
+            (None, Uploaded::Warm { index }) => Some(plinth_state::warm::segment_path(group, *index)),
+            _ => None,
+        };
         let key = match object {
             // The engine names the export it imports.
             _ if exact.is_some() => exact.map(|o| o.key),
@@ -897,7 +1018,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.nodes[i].disk.put_durable(&path, bytes);
                 Ok(path)
             }
-            None => Err("not found in S3".to_string()),
+            None => {
+                if let Some(group) = asked.as_deref().and_then(group_of) {
+                    self.store_again(group);
+                }
+                Err("not found in S3".to_string())
+            }
         };
         self.note(format!("helper {}: fetch {request} of {group:?} {object:?}: {}", i + 1, if result.is_ok() { "ok" } else { "missing" }));
         self.helper_send(i, &ToEngine::Fetched { request, result, covers: None });
@@ -2163,16 +2289,18 @@ mod tests {
         w.s3.insert(object_key::<KvSim>(g1(), &Uploaded::Warm { index: LogIndex(2) }, 0), b"..BBBB".to_vec());
         let s3_before = w.s3.len();
         w.on_index_runs(0, g1(), LogIndex(9), LIMITS, &[], vec![(plinth_kvtest::key(5), vec![warm(1), warm(2)])], &[]);
-        assert!(w.history.notes.last().is_some_and(|n| n.contains("reindex of")), "{:?}", w.history.notes);
+        assert!(w.history.notes.iter().any(|n| n.contains("reindex of")), "{:?}", w.history.notes);
         // Past the end of the file, missing everywhere, or a first run that
         // is not in a block file: that key is left out.
         let not_block = RunRef { file: RunFile::Merged(ObjectRef { key: "runs/1/a-1.run".into(), len: 1, crc: 0 }), offset: 0, len: 1 };
         let bad = vec![(plinth_kvtest::key(6), vec![RunRef { offset: 6, ..warm(1) }]), (plinth_kvtest::key(7), vec![warm(3)]), (plinth_kvtest::key(8), vec![not_block])];
         let notes = w.history.notes.len();
         w.on_index_runs(0, g1(), LogIndex(9), LIMITS, &[], bad, &[]);
-        assert_eq!(w.history.notes.len(), notes + 3);
-        assert!(w.history.notes.iter().skip(notes).take(2).all(|n| n.contains("not readable")));
-        assert!(w.history.notes.last().is_some_and(|n| n.contains("not a block file")));
+        // The files of a job that failed are checked too: segment 1 is none.
+        let jobs: Vec<&String> = w.history.notes.iter().skip(notes).filter(|n| !n.contains("is damaged and S3 has no copy")).collect();
+        assert_eq!(jobs.len(), 3, "{jobs:?}");
+        assert!(jobs.iter().take(2).all(|n| n.contains("not readable")));
+        assert!(jobs.last().is_some_and(|n| n.contains("not a block file")));
         assert_eq!(w.s3.len(), s3_before);
         assert!(w.nodes[0].disk.list("runs").unwrap_or_default().is_empty());
         // The readable bytes come back from disk or S3 (a segment under its
@@ -2189,16 +2317,9 @@ mod tests {
 
     /// A closed segment: `body` and its trailer (format of `state::warm`).
     fn sealed(body: &[u8]) -> Vec<u8> {
-        let mut payload = vec![23u8];
-        payload.extend_from_slice(b"MSWE");
-        payload.push(7);
-        payload.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
+        let end = plinth_state::segment::SegmentEnd { len: body.len() as u64, records: 1, crc: crc32c::crc32c(body) };
         let mut out = body.to_vec();
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(&plinth_state::segment::trailer_record(&end));
         out
     }
 
@@ -2210,7 +2331,7 @@ mod tests {
         let path = "warm/281474976710657/00000000000000000010.seg";
         let up = |w: &mut crate::kv::KvWorld, bytes: &[u8]| {
             w.nodes[0].disk.put_durable(path, bytes.to_vec());
-            w.on_upload(0, g1(), warm.clone(), path, bytes.len() as u64, crc32c::crc32c(bytes));
+            w.on_upload(0, g1(), warm.clone(), path, Some((bytes.len() as u64, crc32c::crc32c(bytes))));
         };
         let full = sealed(b"slices 10..19");
         // A partial segment (a crashed leader's) is refused.
@@ -2232,7 +2353,7 @@ mod tests {
         let key = format!("{}-{crc:08x}", object_key::<KvSim>(g1(), &Uploaded::Export { unit }, 0));
         w.s3.insert(key.clone(), b"other contents".to_vec());
         w.nodes[0].disk.put_durable(path, export.clone());
-        w.on_upload(0, g1(), Uploaded::Export { unit }, path, export.len() as u64, crc);
+        w.on_upload(0, g1(), Uploaded::Export { unit }, path, Some((export.len() as u64, crc)));
         assert_eq!(w.s3.get(&key).map(Vec::as_slice), Some(&b"other contents"[..]));
         assert!(w.history.notes.last().is_some_and(|n| n.contains("ALARM")));
     }
@@ -2249,7 +2370,7 @@ mod tests {
         let path = "warm/281474976710657/00000000000000000010.seg";
         let refused = |w: &mut crate::kv::KvWorld, crc: u32, why: &str| {
             let before = w.history.notes.len();
-            w.on_upload(0, g1(), warm.clone(), path, seg.len() as u64, crc);
+            w.on_upload(0, g1(), warm.clone(), path, Some((seg.len() as u64, crc)));
             w.history.notes[before..].iter().any(|n| n.contains(why))
         };
         let crc = crc32c::crc32c(&seg);
@@ -2259,6 +2380,14 @@ mod tests {
         w.nodes[0].disk.put_durable(path, seg[..4].to_vec());
         assert!(!refused(&mut w, crc, "refused"));
         assert!(refused(&mut w, crc ^ 1, "len/crc"));
+        // The engine found it damaged, so sent no sum: stored, and healed.
+        let stored = w.s3.clone();
+        w.s3.clear();
+        w.on_upload(0, g1(), warm.clone(), path, None);
+        assert!(w.history.notes.iter().any(|n| n.contains("not a closed segment")), "S3 lacks it");
+        w.s3 = stored;
+        w.on_upload(0, g1(), warm.clone(), path, None);
+        assert!(w.nodes[0].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| b == seg)));
     }
 
     #[test]

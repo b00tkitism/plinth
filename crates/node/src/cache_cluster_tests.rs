@@ -325,7 +325,8 @@ fn serve_move<E: KvEngine>(w: &mut World<E>, helpers: &[u64], s3: &mut BTreeMap<
         for f in w.take_frames(*h) {
             match from_bytes::<FromEngine>(&f) {
                 Ok(FromEngine::AdminDone { admin, result }) => done.push((i, admin, result)),
-                Ok(FromEngine::Upload { group, object, path, len, crc }) => {
+                Ok(FromEngine::Upload { group, object, path, sum }) => {
+                    let (len, crc) = sum.unwrap_or_default();
                     if let (Uploaded::Export { .. }, Some(bytes)) = (&object, w.disks[i].files.get(&path)) {
                         let key = format!("exp-{crc:08x}");
                         s3.insert(key.clone(), bytes.clone());

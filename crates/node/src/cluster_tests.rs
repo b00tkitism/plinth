@@ -197,6 +197,67 @@ fn a_leader_on_a_full_disk_stays_when_no_other_voter_can_lead() {
     assert_eq!(history_len(&ask(&mut w, client, 12, history(key))), 2);
 }
 
+fn not_healed(g: GroupId) -> ToEngine {
+    ToEngine::NotHealed { path: format!("warm/{}/00000000000000000004.seg", g.0), why: "in no store".into() }
+}
+
+/// A leader with a damaged file that S3 has no copy of hands over: another
+/// member has its own. Told of a file of a group that is not here, or on a
+/// follower, it does nothing.
+#[test]
+fn a_leader_whose_damaged_file_has_no_copy_hands_over() {
+    let (mut w, helpers, l, _, key) = leased_cluster();
+    w.control(helpers[l], &not_healed(GroupId(99)));
+    w.control(helpers[others(l).0], &not_healed(GROUP));
+    pass(&mut w, 5_000);
+    assert_eq!(w.leader(), Some(l));
+    w.control(helpers[l], &not_healed(GROUP));
+    assert!(w.run_until(5_000, |w| w.leader().is_some_and(|now| now != l && w.serving(now))), "not handed over: {}", w.describe());
+    let client = w.connect_test(w.leader().unwrap(), Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 2)), KvReply::Done { .. }));
+}
+
+/// A damaged snapshot no store has: its leader keeps asking for the upload
+/// (it may be the only member left) and hands over. The member it was then
+/// gives it up: the next leader writes a snapshot of its own.
+#[test]
+fn a_damaged_snapshot_is_given_up_by_a_member_that_leads_no_more() {
+    let tune = Tune { snapshot_interval_ms: 500, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let client = w.connect_test(l, Listener::Client);
+    activate(&mut w, helpers[l], key(1));
+    let snapshot = |w: &World| w.nodes[l].debug_uploads_waiting().into_iter().map(|(_, p)| p).find(|p| p.ends_with(".snap"));
+    let mut n = 0;
+    while snapshot(&w).is_none() {
+        n += 1;
+        assert!(n < 50, "no snapshot: {}", w.describe());
+        assert!(matches!(ask(&mut w, client, n, send(key(1), n)), KvReply::Done { .. }));
+        pass(&mut w, 200);
+    }
+    let path = snapshot(&w).expect("one");
+    let damaged = ToEngine::NotHealed { path: path.clone(), why: "in no store".into() };
+    w.control(helpers[l], &damaged);
+    let waits = |w: &World| w.nodes[l].debug_uploads_waiting().iter().any(|(_, p)| *p == path);
+    assert!(waits(&w), "its leader needs it");
+    assert!(w.run_until(5_000, |w| w.leader().is_some_and(|now| now != l && w.serving(now))), "not handed over: {}", w.describe());
+    w.control(helpers[l], &damaged);
+    pass(&mut w, 100);
+    assert!(!waits(&w), "asked for ever");
+}
+
+/// With no other voter in touch it stays, and serves what it can.
+#[test]
+fn a_leader_whose_damaged_file_has_no_copy_stays_when_alone() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let (full, gone) = others(l);
+    w.control(helpers[full], &ToEngine::DiskSpace(DiskSpace::Stop));
+    w.cut = Some(gone);
+    pass(&mut w, 5_000);
+    w.control(helpers[l], &not_healed(GROUP));
+    assert!(!w.run_until(5_000, |w| w.nodes[l].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.lead_transferee.is_some())), "asked a voter that cannot lead");
+    assert!(matches!(ask(&mut w, client, 10, send(key, 2)), KvReply::Done { .. }));
+}
+
 /// Raft makes a member leader while the node handles a vote reply; the
 /// node builds its leader (which serves and takes admin steps) only on the
 /// turn's settle. Status must not show a serving leader in between: a
@@ -765,7 +826,8 @@ pub(crate) fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<Strin
         for f in w.take_frames(*h) {
             match from_bytes::<FromEngine>(&f) {
                 Ok(FromEngine::AdminDone { admin, result }) => out.done.push((i, admin, result)),
-                Ok(FromEngine::Upload { group, object, path, len, crc }) => {
+                Ok(FromEngine::Upload { group, object, path, sum }) => {
+                    let (len, crc) = sum.unwrap_or_default();
                     if let (Uploaded::Export { .. }, Some(bytes)) = (&object, w.disks[i].files.get(&path)) {
                         let key = format!("exp-{crc:08x}");
                         s3.insert(key.clone(), bytes.clone());
@@ -871,6 +933,8 @@ fn an_import_still_fetched_ends_when_its_move_aborts() {
 
 #[derive(Default)]
 pub(crate) struct MoveFrames {
+    /// Files named as damaged (`serve_lone` only).
+    pub damaged: Vec<String>,
     pub(crate) done: Vec<(usize, Admin, Result<(), AdminError>)>,
     pub(crate) exports: Vec<(usize, plinth_core::cmd::ObjectRef)>,
 }

@@ -176,10 +176,10 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                         let _ = tx.send(Ev::Done(In::Fetched { req, result }));
                     });
                 }
-                Out::List { req, owner, after, inclusive, below } => {
+                Out::List { req, owner, after, below } => {
                     let (store, tx) = (store.clone(), tx.clone());
                     tokio::spawn(async move {
-                        let result = list(store.as_ref(), owner, (after, inclusive), below).await;
+                        let result = list(store.as_ref(), owner, after, below).await;
                         let _ = tx.send(Ev::Done(In::Listed { req, result }));
                     });
                 }
@@ -398,16 +398,11 @@ async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &std::path::Path,
     Ok(Some(out))
 }
 
-/// The first warm segment of `owner` in S3 after `after` (or at it, with
-/// `inclusive`), below `below`.
-async fn list<S: ObjectStore>(store: &S, owner: GroupId, (after, inclusive): (LogIndex, bool), below: LogIndex) -> Result<Option<LogIndex>, String> {
+/// The first warm segment of `owner` in S3 after `after` and below `below`.
+async fn list<S: ObjectStore>(store: &S, owner: GroupId, after: LogIndex, below: LogIndex) -> Result<Option<LogIndex>, String> {
     let prefix = object_prefix(owner, Kind::Warm);
-    let start = match (inclusive, after.0.checked_sub(1)) {
-        (true, Some(before)) => Some(object_key(owner, Kind::Warm, LogIndex(before))),
-        (true, None) => None,
-        (false, _) => Some(object_key(owner, Kind::Warm, after)),
-    };
-    let keys = store.list(&prefix, start.as_deref(), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
+    let start = object_key(owner, Kind::Warm, after);
+    let keys = store.list(&prefix, Some(&start), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
     Ok(keys.first().and_then(|k| parse_object_key(&prefix, k)).filter(|s| *s < below))
 }
 
@@ -423,12 +418,10 @@ mod tests {
         for i in [3u64, 9, 20] {
             s.insert(&object_key(g, Kind::Warm, LogIndex(i)), (0..100u8).collect());
         }
-        let l = |after, inclusive, below| list(&s, g, (LogIndex(after), inclusive), LogIndex(below));
-        assert_eq!(l(0, false, 100).await, Ok(Some(LogIndex(3))));
-        assert_eq!(l(3, false, 100).await, Ok(Some(LogIndex(9))));
-        assert_eq!(l(9, true, 100).await, Ok(Some(LogIndex(9))), "at it");
-        assert_eq!(l(0, true, 100).await, Ok(Some(LogIndex(3))));
-        assert_eq!(l(9, false, 20).await, Ok(None), "below is exclusive");
+        let l = |after, below| list(&s, g, LogIndex(after), LogIndex(below));
+        assert_eq!(l(0, 100).await, Ok(Some(LogIndex(3))));
+        assert_eq!(l(3, 100).await, Ok(Some(LogIndex(9))));
+        assert_eq!(l(9, 20).await, Ok(None), "below is exclusive");
         let dir = std::env::temp_dir().join(format!("feedrelay-shell-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let files = Kept::default();

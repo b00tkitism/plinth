@@ -335,6 +335,12 @@ pub struct Shell<E: ShellEngine> {
     /// One batch opens at most one segment, so a name has one content.
     /// Not encoded: batches after a restore have higher indexes.
     pub(crate) opened_at: LogIndex,
+    /// What the next segment opened is to say of those before it: the
+    /// newest segment and the last feed mark.
+    pub(crate) seg_link: warm::SegLink,
+    /// The newest segment this replica opened, and what it says of those
+    /// before it. Not encoded.
+    pub(crate) opened: Option<(LogIndex, warm::SegLink)>,
     /// The feed buffer each slice step lends its writer (`feed`): kept so
     /// steps reuse its capacity. Empty between steps; not encoded.
     pub(crate) feed: feed::FeedBuf,
@@ -390,6 +396,8 @@ impl<E: ShellEngine> State<E> {
             slice_more: false,
             data_gen: 0,
             opened_at: LogIndex(0),
+            seg_link: warm::SegLink::default(),
+            opened: None,
             feed: feed::FeedBuf::new(true),
             step_bytes: 0,
             feed_tails: false,
@@ -593,6 +601,18 @@ impl<E: ShellEngine> State<E> {
     /// True if slices keep their feed records in RAM (`keep_feed_tails`).
     pub fn keeps_feed_tails(&self) -> bool {
         self.sh.feed_tails
+    }
+
+    /// The newest segment of the history, and its last feed mark: what the
+    /// next segment opened will say of those before it.
+    pub fn newest_segment(&self) -> warm::SegLink {
+        self.sh.seg_link
+    }
+
+    /// What segment `seg`, if this replica opened it and none since, says
+    /// of those before it.
+    pub fn opened_after(&self, seg: LogIndex) -> Option<warm::SegLink> {
+        self.sh.opened.filter(|(s, _)| *s == seg).map(|(_, link)| link)
     }
 
     /// The terms applied and the groups restored from: tells a feed
@@ -1264,6 +1284,9 @@ pub mod segment {
 
     /// Tag of the trailer record that ends a closed segment.
     pub const REC_SEG_TRAILER: u8 = crate::warm::REC_SEG_TRAILER;
+
+    /// Tag of the header record a segment starts with.
+    pub const REC_SEG_HEADER: u8 = crate::warm::REC_SEG_HEADER;
 
     /// The trailer of a whole segment file if it is a complete closed
     /// segment (trailer valid, its length and the CRC of all bytes before

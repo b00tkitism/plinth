@@ -146,6 +146,10 @@ impl World {
                     Some(n) => pos = FeedPos { seg: *n, offset: 0, ..next },
                     None => return Ok(hop_or_end(asked, src.hop(next), next)),
                 },
+                Stop::Gap { prev } => {
+                    let next = FeedPos { group: prev.0, seg: prev.1, offset: 0, last: pos.last };
+                    return Ok(FeedChunk { group: asked, records: FeedRecords::new(), next, at_end: false });
+                }
                 Stop::Restore => return Ok(FeedChunk { group: asked, records: s.into_records(), next: src.hop(next).expect("old group"), at_end: false }),
                 stop => return Ok(FeedChunk { group: asked, records: s.into_records(), next, at_end: stop == Stop::WindowEnd }),
             }
@@ -194,9 +198,9 @@ impl World {
                         let cut = |b: &Vec<u8>| b[(offset as usize).min(b.len())..((offset + u64::from(len)) as usize).min(b.len())].to_vec();
                         In::Fetched { req, result: Ok(self.s3.get(&(owner, seg)).map(cut)) }
                     }
-                    Out::List { req, owner, after, inclusive, below } => {
+                    Out::List { req, owner, after, below } => {
                         self.lists.push((after, below));
-                        let counts = |s: LogIndex| (s > after || (inclusive && s == after)) && s < below;
+                        let counts = |s: LogIndex| s > after && s < below;
                         let found = self.s3.keys().filter(|(g, s)| *g == owner && counts(*s)).map(|(_, s)| *s).next();
                         In::Listed { req, result: Ok(found) }
                     }
@@ -380,6 +384,25 @@ fn red_a_segment_only_the_leader_has_is_never_skipped_for_a_later_one_in_s3() {
     let through = follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1));
     assert_eq!(through, leader, "segment {:?} read from the leader, not skipped", segs[1]);
     assert!(w.lists.iter().all(|(_, below)| *below <= LogIndex(segs[0].0 + 1)), "S3 listed only below the stored bound: {:?}", w.lists);
+}
+
+/// S3 lost a segment it had stored: the listing names the one after it,
+/// whose header tells of the records between, and the consumer reads them
+/// from the leader's copy instead of going on without them.
+#[test]
+fn a_segment_s3_lost_is_read_from_the_leader() {
+    let wr = three_closed();
+    let segs: Vec<LogIndex> = wr.segs.keys().copied().collect();
+    for lost in 0..3 {
+        let mut w = World::of(&wr, segs[2].0);
+        w.s3.remove(&(G1, segs[lost]));
+        let leader = direct(&w, FeedPos::start(G1));
+        let mut r = relay(&[(G1, None)]);
+        // A second reader is served the same from the cache.
+        for conn in 1..=2 {
+            assert_eq!(follow(|f| ask(&mut w, &mut r, conn, f), FeedPos::start(G1)), leader, "segment {lost} lost, reader {conn}");
+        }
+    }
 }
 
 /// A, the history before a power loss (term 1 to its end), and B, the

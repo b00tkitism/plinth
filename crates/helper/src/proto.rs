@@ -42,6 +42,13 @@ pub enum AdminRequest {
         /// deleted first.
         replaces: Option<GroupId>,
     },
+    /// The store lost files of this group: store again what this helper
+    /// holds of it (`heal::store_again`). `Done` at once; it goes on in the
+    /// background.
+    StoreAgain {
+        /// The group.
+        group: GroupId,
+    },
 }
 
 /// A helper's answer.
@@ -94,6 +101,10 @@ impl Wire for AdminRequest {
                 to.encode(out);
                 replaces.encode(out);
             }
+            AdminRequest::StoreAgain { group } => {
+                out.push(4);
+                group.encode(out);
+            }
         }
     }
 
@@ -103,6 +114,7 @@ impl Wire for AdminRequest {
             1 => Ok(AdminRequest::Export { step: Admin::decode(r)?, key: String::decode(r)? }),
             2 => Ok(AdminRequest::Status),
             3 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
+            4 => Ok(AdminRequest::StoreAgain { group: GroupId::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -267,6 +279,7 @@ mod tests {
         round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base: None }, key: "move/v2/3b".into() });
         let base = Some(ObjectRef { key: "move/v2/3b".into(), len: 9, crc: 7 });
         round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base }, key: "move/v2/3d".into() });
+        round(AdminRequest::StoreAgain { group: GroupId(7) });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9) }));

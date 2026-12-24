@@ -70,7 +70,7 @@ pub fn put_rule(what: &UploadWhat) -> PutRule {
 
 /// [`upload`] of the file at `rel` under `key`.
 #[allow(clippy::too_many_arguments)]
-async fn upload_file<S: ObjectStore>(
+pub(crate) async fn upload_file<S: ObjectStore>(
     store: &S,
     data_dir: &str,
     rel: &str,
@@ -106,7 +106,13 @@ async fn upload_path<S: ObjectStore>(
         // holds the group's snapshots, so its trims, back until then.
         Err(e) => {
             let stored = store.head(key).await.map_err(|h| format!("{e}; head {key}: {h}"))?;
-            return expect.filter(|&(len, crc)| verifies(stored, len, crc)).ok_or(e);
+            return match expect {
+                Some((len, crc)) => verifies(stored, len, crc).then_some((len, crc)).ok_or(e),
+                // Damaged here before this engine knew its sum: a stored
+                // segment was whole and closed when it was stored.
+                None if rule == PutRule::Segment => stored.and_then(|m| Some((m.len, m.crc?))).ok_or(e),
+                None => Err(e),
+            };
         }
     };
     let mut attempt = 0;
@@ -201,16 +207,22 @@ pub(crate) async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &
     })
 }
 
-/// Every local snapshot (delta and base) and warm file, as
-/// (group, kind, index), sorted. Directories that are not group ids are
-/// skipped; a missing `snap/` or `warm/` is empty.
-fn local_files(data_dir: &str) -> Vec<(GroupId, Kind, LogIndex)> {
+/// Every local snapshot (delta and base) and warm file, of one group with
+/// `only`, as (group, kind, index), sorted. Directories that are not group
+/// ids are skipped; a missing `snap/` or `warm/` is empty.
+pub(crate) fn local_files(data_dir: &str, only: Option<GroupId>) -> Vec<(GroupId, Kind, LogIndex)> {
     let mut out = Vec::new();
     for top in ["snap", "warm"] {
-        let Ok(groups) = std::fs::read_dir(Path::new(data_dir).join(top)) else { continue };
-        for g in groups.flatten() {
-            let Some(group) = g.file_name().to_str().and_then(|n| n.parse().ok()).map(GroupId) else { continue };
-            let Ok(files) = std::fs::read_dir(g.path()) else { continue };
+        let top_dir = Path::new(data_dir).join(top);
+        let groups: Vec<GroupId> = match only {
+            Some(group) => vec![group],
+            None => {
+                let Ok(groups) = std::fs::read_dir(&top_dir) else { continue };
+                groups.flatten().filter_map(|g| g.file_name().to_str()?.parse().ok().map(GroupId)).collect()
+            }
+        };
+        for group in groups {
+            let Ok(files) = std::fs::read_dir(top_dir.join(group.0.to_string())) else { continue };
             for f in files.flatten() {
                 let Some(name) = f.file_name().to_str().map(str::to_string) else { continue };
                 let parsed = if top == "snap" { parse_snap_name(&name) } else { parse_warm_name(&name).map(|i| (Kind::Warm, i)) };
@@ -222,6 +234,13 @@ fn local_files(data_dir: &str) -> Vec<(GroupId, Kind, LogIndex)> {
     }
     out.sort();
     out
+}
+
+/// The block files of `group` here.
+pub(crate) fn local_blocks(data_dir: &str, group: GroupId) -> Vec<FileId> {
+    let Ok(entries) = std::fs::read_dir(Path::new(data_dir).join(format!("runs/{}", group.0))) else { return Vec::new() };
+    let paths = entries.flatten().filter_map(|e| e.file_name().to_str().map(|name| format!("runs/{}/{name}", group.0)));
+    paths.filter_map(|path| FileId::parse(&path)).collect()
 }
 
 /// True if `store` holds a verified copy under its key. A store
@@ -260,9 +279,22 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// `Hello` and those uploads find the object already there. Returns how
 /// many uploads were made.
 pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> usize {
-    let mut n = 0;
-    let files = local_files(data_dir);
+    let files = local_files(data_dir, None);
     let open = newest_warm(files.iter().copied());
+    sweep_files::<F, S>(stores, data_dir, &files, &open, backoff, slots).await
+}
+
+/// [`upload_sweep`] of the local files `files`; `open` are the segments
+/// that may still be open ([`newest_warm`]).
+pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    files: &[(GroupId, Kind, LogIndex)],
+    open: &BTreeMap<GroupId, LogIndex>,
+    backoff: Backoff,
+    slots: &[Semaphore],
+) -> usize {
+    let mut n = 0;
     // Per store: the local segments it lacks after the warm pass.
     let mut lacking: Vec<BTreeSet<(GroupId, LogIndex)>> = vec![BTreeSet::new(); stores.len()];
     for &(group, _, index) in files.iter().filter(|(_, k, _)| *k == Kind::Warm) {
@@ -373,11 +405,15 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
     if have {
         return Swept::Held;
     }
+    if matches!(kind, Kind::Snap | Kind::Base) && !crate::heal::snapshot_is_whole::<F>(data_dir, &rel).await {
+        eprintln!("plinth-helper: ALARM: {rel} is damaged, not uploaded");
+        return Swept::Failed;
+    }
     let job = UploadJob { group, what, path: rel.clone(), expect: Some((len, crc)), key, store: i };
     match upload(store, data_dir, &job, backoff, slots).await {
         Ok(_) => Swept::Uploaded,
         Err(e) => {
-            eprintln!("plinth-helper: start-up upload of {rel}: {e}");
+            eprintln!("plinth-helper: upload of {rel}: {e}");
             Swept::Failed
         }
     }
@@ -398,29 +434,51 @@ pub async fn fetch<S: ObjectStore>(
     remote: &[Arc<S>],
     data_dir: &str,
     job: &FetchJob,
-) -> Result<(String, Option<LogIndex>), String> {
+) -> Result<(String, Option<LogIndex>), FetchFailed> {
     if let Some((group, needed)) = job.base {
         let (rel, covers) = fetch_base(stores, data_dir, job.request, group, needed).await?;
         return Ok((rel, Some(covers)));
     }
     if let Some((group, index)) = job.side {
-        return fetch_side(stores, data_dir, job.request, group, index).await.map(|rel| (rel, None));
+        return Ok((fetch_side(stores, data_dir, job.request, group, index).await?, None));
     }
     let keys = &job.keys;
     let rel = format!("fetch/{}", job.request);
-    let mut last = format!("none of {keys:?} found");
+    let mut last = FetchFailed::Missing(format!("none of {keys:?} found"));
     for pass in [stores, remote] {
         for key in keys {
             for store in pass {
                 match download_verified(store.as_ref(), data_dir, key, &rel, job.expect).await {
                     Ok(true) => return Ok((rel, None)),
                     Ok(false) => {}
-                    Err(e) => last = e,
+                    Err(e) => last = FetchFailed::Failed(e),
                 }
             }
         }
     }
     Err(last)
+}
+
+/// Why a file was not fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchFailed {
+    /// Every store answered, and none has it (or all it is made of).
+    Missing(String),
+    /// Anything else.
+    Failed(String),
+}
+
+impl From<String> for FetchFailed {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl std::fmt::Display for FetchFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Missing(why) | Self::Failed(why)) = self;
+        f.write_str(why)
+    }
 }
 
 /// A fetched file is removed this long after its download. The engine
@@ -525,8 +583,8 @@ pub async fn fetch_base<S: ObjectStore>(
     request: u64,
     group: GroupId,
     needed: LogIndex,
-) -> Result<(String, LogIndex), String> {
-    let mut last = format!("not yet: no snapshot of group {} at or after {}", group.0, needed.0);
+) -> Result<(String, LogIndex), FetchFailed> {
+    let mut last = FetchFailed::Missing(format!("not yet: no snapshot of group {} at or after {}", group.0, needed.0));
     for store in stores {
         match base_from(store.as_ref(), data_dir, group, needed, request).await {
             Ok(Some(found)) => return Ok(found),
@@ -548,7 +606,7 @@ async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed:
 /// [`fetch_base`] from one store and DC prefix: the relative path written
 /// and the index it covers, or `None` if they hold no snapshot at or after
 /// `needed`.
-async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, needed: LogIndex, request: u64) -> Result<Option<(String, LogIndex)>, String> {
+async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, needed: LogIndex, request: u64) -> Result<Option<(String, LogIndex)>, FetchFailed> {
     let based = first_at(store, group, Kind::Base, needed).await?;
     let delta = first_at(store, group, Kind::Snap, needed).await?;
     let Some(index) = based.into_iter().chain(delta).min() else { return Ok(None) };
@@ -558,23 +616,43 @@ async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, ne
         if download_verified(store, data_dir, &key, &rel, None).await? {
             return Ok(Some((rel, index)));
         }
-        return Err(format!("{key} vanished"));
+        return Err(FetchFailed::Missing(format!("{key} vanished")));
     }
+    merged_base(store, data_dir, group, index, &rel).await?;
+    Ok(Some((rel, index)))
+}
+
+/// The store's chain of `group` merged up to its snapshot at `index`, at
+/// `rel`.
+async fn merged_base<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, rel: &str) -> Result<(), FetchFailed> {
     let out = tmp_path(data_dir, "base");
     let result = async {
         merge_chain(store, data_dir, group, index, &out).await?;
-        publish(&out, data_dir, &rel).await
+        Ok(publish(&out, data_dir, rel).await?)
     }
     .await;
     let _ = tokio::fs::remove_file(&out).await;
-    result.map(|()| Some((rel, index)))
+    result
+}
+
+/// The base of `group` at exactly `index`, at `rel`: the stored one, or one
+/// merged again from the chain (a base merged for a fetch is not stored).
+/// False if the store has neither.
+pub(crate) async fn base_at<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, rel: &str) -> Result<bool, String> {
+    if download_verified(store, data_dir, &object_key(group, Kind::Base, index), rel, None).await? {
+        return Ok(true);
+    }
+    if first_at(store, group, Kind::Snap, index).await? != Some(index) {
+        return Ok(false);
+    }
+    merged_base(store, data_dir, group, index, rel).await.map(|()| true).map_err(|e| e.to_string())
 }
 
 /// Merge `group`'s chain under one store and DC prefix up to `index` (a
 /// snapshot index there) into `out`, synced and verified: the newest base
 /// at or below `index` and every delta after it up to `index` (with no
 /// base, the group's deltas from its first, which holds every key).
-pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, out: &Path) -> Result<(), String> {
+pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, out: &Path) -> Result<(), FetchFailed> {
     let next = LogIndex(index.0.saturating_add(1));
     let base_prefix = object_prefix(group, Kind::Base);
     let bases = list_until(store, &base_prefix, None, Some(&object_key(group, Kind::Base, next))).await?;
@@ -590,12 +668,14 @@ pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group
             files.push(tmp.clone());
             match store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? {
                 Some(d) if d.intact() => {}
-                Some(d) => return Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
-                None => return Err(format!("{key} vanished")),
+                Some(d) => return Err(FetchFailed::Failed(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc))),
+                None => return Err(FetchFailed::Missing(format!("{key} vanished"))),
             }
         }
-        // Decodes every key: off the async threads.
-        tokio::task::block_in_place(|| merge_snapshots(&files, out)).map_err(|e| format!("merge of {} files up to {}: {e}", files.len(), index.0))
+        // Decodes every key: off the async threads. Each file is what was
+        // uploaded, so what does not merge is a chain with a gap.
+        tokio::task::block_in_place(|| merge_snapshots(&files, out))
+            .map_err(|e| FetchFailed::Missing(format!("merge of {} files up to {}: {e}", files.len(), index.0)))
     }
     .await;
     for tmp in &files {
@@ -719,19 +799,24 @@ pub struct Reindex<'a> {
 /// data directory. Keys whose inputs cannot be read or built are left out;
 /// an error only if none was built. An input deleted locally meanwhile (GC)
 /// is read from S3; if that fails too the key is left out, and the engine
-/// lists it again in a later job.
+/// lists it again in a later job. The files such a key read are checked, and
+/// those that were damaged and replaced (`heal::heal`) are added to
+/// `replaced`.
 pub async fn reindex<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
     job: &Reindex<'_>,
     backoff: Backoff,
     slots: &[Semaphore],
+    replaced: &mut Vec<String>,
 ) -> Result<Reindexed, String> {
-    let mut files = Inputs { stores, data_dir, fetched: BTreeMap::new(), budget: 0 };
+    let mut files = Inputs { stores, data_dir, fetched: BTreeMap::new(), budget: 0, paths: BTreeSet::new() };
     let (mut out, mut keys, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut suspects = BTreeSet::new();
     for (key, runs) in job.jobs {
         let at = out.len();
         files.budget = REINDEX_BYTES_MAX.saturating_sub(at as u64);
+        files.paths.clear();
         let done = if job.carry.binary_search(key).is_ok() {
             carry_key::<F, S>(&mut files, *key, runs, &mut out).await
         } else {
@@ -743,10 +828,16 @@ pub async fn reindex<F: EngineFiles, S: ObjectStore>(
                 // A failed build may have written part of its block.
                 out.truncate(at);
                 failed.push(format!("{key:?}: {e}"));
+                if e != PAST_BUDGET {
+                    suspects.append(&mut files.paths);
+                }
             }
         }
     }
     files.clear().await;
+    for path in suspects {
+        crate::heal::heal_into::<F, S>(stores, data_dir, path, replaced).await;
+    }
     if let Some(first) = failed.first() {
         eprintln!("plinth-helper: reindex of group {}: {} of {} keys left out (first: {first})", job.group.0, failed.len(), job.jobs.len());
     }
@@ -890,7 +981,12 @@ struct Inputs<'a, S> {
     fetched: BTreeMap<String, PathBuf>,
     /// Bytes the current key may still read.
     budget: u64,
+    /// The local files the current key read.
+    paths: BTreeSet<String>,
 }
+
+/// Why a key is left out that needs more than the job's `REINDEX_BYTES_MAX`.
+const PAST_BUDGET: &str = "past the job's bytes";
 
 impl<S: ObjectStore> Inputs<'_, S> {
     /// `len` bytes of the file at `path` from `offset`.
@@ -907,7 +1003,7 @@ impl<S: ObjectStore> Inputs<'_, S> {
     async fn read_all(&mut self, wants: &[Want]) -> Result<Vec<Vec<u8>>, String> {
         let total = wants.iter().fold(0u64, |n, w| n.saturating_add(w.2));
         if total > self.budget {
-            return Err(format!("past the job's {REINDEX_BYTES_MAX} bytes"));
+            return Err(PAST_BUDGET.to_string());
         }
         let mut out: Vec<Option<Vec<u8>>> = vec![None; wants.len()];
         let mut missing = Vec::new();
@@ -916,7 +1012,12 @@ impl<S: ObjectStore> Inputs<'_, S> {
             for (j, (path, offset, len)) in chunk.iter().enumerate() {
                 let file = match self.fetched.get(path) {
                     Some(copy) => copy.clone(),
-                    None => resolve(self.data_dir, path)?,
+                    None => {
+                        if !self.paths.contains(path) {
+                            self.paths.insert(path.clone());
+                        }
+                        resolve(self.data_dir, path)?
+                    }
                 };
                 let (i, offset, len) = (c * READS_AT_ONCE + j, *offset, *len);
                 reads.spawn(async move { (i, read_range(&file, offset, len).await) });
@@ -2399,6 +2500,18 @@ mod tests {
         std::fs::remove_file(Path::new(&data).join(&job.path)).unwrap();
         assert!(upload(&empty, &data, &job, B, &SLOTS[0]).await.is_err());
         assert!(empty.keys().is_empty());
+        // A segment its engine found damaged, so without its sum: done once
+        // a store has it, whatever is left of it here.
+        let damaged = UploadJob { expect: None, ..job.clone() };
+        let stored = stores[0].get(&job.key).map(|b| (b.len() as u64, crc32c::crc32c(&b)));
+        for left in [None, Some(4)] {
+            if let Some(n) = left {
+                put(&data, &job.path, &sealed(b"seg")[..n]);
+            }
+            assert_eq!(upload(stores[0].as_ref(), &data, &damaged, B, &SLOTS[0]).await.ok(), stored);
+            assert!(upload(&empty, &data, &damaged, B, &SLOTS[0]).await.is_err());
+        }
+        assert!(empty.keys().is_empty());
     }
 
     #[tokio::test]
@@ -2437,7 +2550,7 @@ mod tests {
         let id = FileId::of(GroupId(1), LogIndex(5), b"block");
         b.insert(&id.key(), b"other".to_vec());
         let j = FetchJob { request: 7, keys: vec![id.key()], expect: Some((id.len, id.crc)), base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &j).await.unwrap_err().contains("not what its name states"));
+        assert!(fetch(&stores, &[], &data, &j).await.unwrap_err().to_string().contains("not what its name states"));
         assert!(!Path::new(&data).join("fetch/7").exists());
         assert_eq!(tmp_files(&data), 0);
         a.insert(&id.key(), b"block".to_vec());
@@ -2466,9 +2579,9 @@ mod tests {
         // Unreachable: an error (the engine answers RETRY_LATER and asks again).
         let missing = job(2, 5);
         let e = fetch(&stores, &remote, &data, &missing).await.unwrap_err();
-        assert!(e.contains("injected get failure"), "{e}");
+        assert!(matches!(&e, FetchFailed::Failed(why) if why.contains("injected get failure")), "{e}");
         // Missing in every store: an error.
-        assert!(fetch(&stores, &remote, &data, &missing).await.unwrap_err().contains("found"));
+        assert!(matches!(fetch(&stores, &remote, &data, &missing).await, Err(FetchFailed::Missing(_))));
         // Only the other DC's store holds it: served from there.
         other.insert(&seg(5), b"there".to_vec());
         let only_there = FetchJob { request: 3, ..missing.clone() };
@@ -2496,7 +2609,7 @@ mod tests {
             let ask = AdminRequest::Export { step: Admin::ExportLive { group: GroupId(1), unit, epoch: 3, base: None }, key: "move/v4/3b".into() };
             c.handle(CoreEvent::Admin((ask, tokio::sync::oneshot::channel().0)));
             let (len, crc) = (export.len() as u64, crc32c::crc32c(export));
-            let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit }, path: "move/v4.exp".into(), len, crc };
+            let up = FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit }, path: "move/v4.exp".into(), sum: Some((len, crc)) };
             match c.handle(CoreEvent::Engine(up)).remove(0) {
                 Action::Upload(job) => job,
                 other => panic!("{other:?}"),
@@ -2667,7 +2780,7 @@ mod tests {
         let blk = FileId { group: GroupId(281474976710657), gen: LogIndex(4), crc: 1, len: 4 }.key();
         s.insert(&blk, b"xxCC".to_vec());
         let stores = vec![s.clone()];
-        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
+        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new() };
         assert_eq!(f.read("warm/281474976710657/00000000000000000002.seg", 2, 4).await.unwrap(), b"AAAA");
         assert_eq!(f.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert_eq!(f.read(&blk, 2, 2).await.unwrap(), b"CC");
@@ -2699,7 +2812,7 @@ mod tests {
         put(&data, "src", b"DDDD");
         broken.put_file(&object_key(GroupId(281474976710657), Kind::Warm, LogIndex(5)), &Path::new(&data).join("src"), 4, 7, false).await.unwrap();
         let both = vec![broken.clone(), s.clone()];
-        let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
+        let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new() };
         assert_eq!(g.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert!(g.read("warm/281474976710657/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
         g.clear().await;
@@ -2721,7 +2834,7 @@ mod tests {
         let s = Arc::new(MemStore::new(DcId(1)));
         s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(3)), b"abcdef".to_vec());
         let stores = vec![s.clone()];
-        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100 };
+        let mut f = Inputs { stores: &stores, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new() };
         let (local, remote) = ("warm/1/00000000000000000002.seg".to_string(), "warm/1/00000000000000000003.seg".to_string());
         // More reads than run at once; two of a file only S3 has, among them.
         let mut wants: Vec<Want> = (0..READS_AT_ONCE as u64 + 5).map(|i| (local.clone(), i % 10, 1)).collect();
@@ -3106,14 +3219,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let _guard = Dir(d.clone());
         let data = d.to_string_lossy().to_string();
-        assert_eq!(local_files(&data), vec![], "no directories yet");
+        assert_eq!(local_files(&data, None), vec![], "no directories yet");
         put(&data, "snap/2/00000000000000000004.snap", b"s");
         put(&data, "snap/2/00000000000000000003.base", b"b");
         put(&data, "warm/7/00000000000000000001.seg", b"w");
         put(&data, "warm/7/notes.txt", b"x");
         put(&data, "snap/abc/00000000000000000001.snap", b"x");
         assert_eq!(
-            local_files(&data),
+            local_files(&data, None),
             vec![
                 (GroupId(2), Kind::Snap, LogIndex(4)),
                 (GroupId(2), Kind::Base, LogIndex(3)),
@@ -3497,9 +3610,9 @@ mod tests {
         plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut want).unwrap();
         assert_eq!(read("fetch/4"), want);
         // A chain that is not whole is refused, never served.
-        assert!(fetch_at(5, 2).await.unwrap_err().contains("merge"));
+        assert!(matches!(fetch_at(5, 2).await, Err(FetchFailed::Missing(why)) if why.contains("merge")));
         // Nothing at or after `needed` yet: the engine asks again.
-        assert!(fetch_at(6, 8).await.unwrap_err().starts_with("not yet"));
+        assert!(matches!(fetch_at(6, 8).await, Err(FetchFailed::Missing(why)) if why.starts_with("not yet")));
         assert!(!Path::new(&data).join("fetch/5").exists() && !Path::new(&data).join("fetch/6").exists());
         // Through `fetch`, as the core asks.
         let j = FetchJob { request: 7, keys: vec![], expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };

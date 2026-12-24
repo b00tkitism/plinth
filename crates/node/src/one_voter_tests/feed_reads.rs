@@ -375,6 +375,10 @@ fn small_replies_read_the_same_records_in_more_steps() {
     assert_eq!(follow_in(&mut c, 0, FeedPos::start(G1), &mut small, 300), end);
     assert_eq!(small.afters, whole.afters, "the same records");
     assert_eq!(small.states, whole.states);
+    // However small: a read always holds what it needs to get on.
+    let mut least = Reader::default();
+    assert_eq!(follow_in(&mut c, 0, FeedPos::start(G1), &mut least, 1), end);
+    assert_eq!(least.afters, whole.afters);
     // One record per reply at most once it is past the budget.
     let first = one_chunk(c.ask(0, 99, read_feed_in(vec![at(FeedPos::start(G1))], 0, 1)));
     assert!(first.records.len() <= 1, "{:?}", first.records.len());
@@ -403,6 +407,149 @@ fn a_record_its_file_ends_inside_is_answered_retry_later() {
         }
     }
     panic!("never refused");
+}
+
+/// Where the frames of `file` start.
+fn frame_starts(file: &[u8]) -> Vec<usize> {
+    let (mut at, mut starts) = (0, Vec::new());
+    while let Some(Ok(f)) = plinth_state::feed::next_frame(file, at) {
+        starts.push(at);
+        at += f.frame.len();
+    }
+    starts
+}
+
+/// Damage anywhere in a closed segment, frame headers included (a frame cut
+/// by the window is passed by its length alone): a reader is never told that
+/// there is nothing more, the helper is asked to heal the file, and once it
+/// is healed the reader gets every record.
+#[test]
+fn a_damaged_segment_is_named_and_read_on_once_it_is_healed() {
+    let (mut c, _, _) = burst_step(3);
+    let mut whole = Reader::default();
+    let end = follow_in(&mut c, 0, FeedPos::start(G1), &mut whole, 16 << 10);
+    let path = plinth_state::warm::segment_path(G1, whole.afters[0].seg);
+    let good = c.w.disks[0].files[&path].clone();
+    let starts = frame_starts(&good);
+    // Bits of a frame's length, of its checksum, and of its payload.
+    let bits = [0, 5, 9, 14, 17, 21, 25, 31, 40, 80];
+    let spots: Vec<(usize, usize)> = starts.iter().step_by(starts.len().div_ceil(12)).chain(starts.last()).flat_map(|at| bits.map(|b| (*at, b))).collect();
+    let mut healed = 0;
+    for (n, (frame, bit)) in spots.into_iter().enumerate() {
+        c.w.disks[0].files.get_mut(&path).expect("the segment")[frame + bit / 8] ^= 1 << (bit % 8);
+        let control = |c: &mut Lone, msg: ToEngine| {
+            let helper = c.helpers[0];
+            c.w.control(helper, &msg);
+        };
+        control(&mut c, ToEngine::FileChanged { path: path.clone() });
+        c.damaged.clear();
+        let (mut r, mut pos, mut hurt) = (Reader::default(), FeedPos::start(G1), false);
+        for i in 0..5_000 {
+            match c.ask(0, 10_000 + i, read_feed_in(vec![at(pos)], 0, 16 << 10)) {
+                KvReply::Feed { chunks, .. } => {
+                    r.take(&chunks[0]);
+                    if chunks[0].at_end && chunks[0].records.is_empty() {
+                        break;
+                    }
+                    pos = chunks[0].next;
+                }
+                KvReply::Err(CoreError::RetryLater { .. }) if !hurt => {
+                    hurt = true;
+                    assert_eq!(c.damaged, vec![path.clone()], "frame {frame} bit {bit}: named to the helper");
+                    c.w.disks[0].files.insert(path.clone(), good.clone());
+                    control(&mut c, ToEngine::FileChanged { path: path.clone() });
+                }
+                other => panic!("frame {frame} bit {bit}: {other:?}"),
+            }
+        }
+        // (The trailer's own damage may go unseen: every record is read.)
+        assert_eq!((pos, &r.afters, &r.states), (end, &whole.afters, &whole.states), "spot {n}: frame {frame} bit {bit}, healed: {hurt}");
+        c.w.disks[0].files.insert(path.clone(), good.clone());
+        healed += usize::from(hurt);
+        // Named again only after a while.
+        c.run_until(10_001, |_, _| false);
+    }
+    assert!(healed > 80, "{healed}");
+}
+
+/// A group whose changes went to several closed segments, one per
+/// snapshot, none open: its key, and the segments' names.
+fn closed_segments(n: u64) -> (Lone, Key, Vec<LogIndex>) {
+    let mut c = Lone::new(2, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    for i in 1..=n {
+        assert!(matches!(c.ask(0, i, send(k, i)), KvReply::Done { .. }), "{}", c.w.describe());
+        let written = c.status(0, G1).applied.0;
+        let mut stored = false;
+        for _ in 0..30 {
+            let open = c.w.nodes[0].leader_state(G1).and_then(|st| st.open_segment()).is_some();
+            stored = c.newest_snapshot(G1).is_some_and(|s| s >= written) && !open;
+            if stored {
+                break;
+            }
+            c.run_until(1_000, |_, _| false);
+        }
+        assert!(stored, "write {i} is in no closed segment: {}", c.w.describe());
+    }
+    let mut segs: Vec<LogIndex> = c.w.disks[0].list(&format!("warm/{}", G1.0)).unwrap().iter().map(|f| LogIndex(f.strip_suffix(".seg").unwrap().parse().unwrap())).collect();
+    segs.sort();
+    assert_eq!(segs.len() as u64, n, "{segs:?}");
+    (c, k, segs)
+}
+
+/// Segments missing on the leader's disk and in S3, any of them: a reader
+/// gets every record before the first missing one, then "retry later",
+/// never a later record, and the rest once they are back.
+#[test]
+fn a_reader_never_goes_on_past_a_missing_segment() {
+    let (mut c, _, segs) = closed_segments(4);
+    let mut whole = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut whole);
+    assert_eq!(whole.entries, 4);
+    for mask in 1u32..1 << segs.len() {
+        let gone: Vec<LogIndex> = segs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, s)| *s).collect();
+        let mut kept = Vec::new();
+        for s in &gone {
+            let path = plinth_state::warm::segment_path(G1, *s);
+            let stored = format!("warm/{}/{:020}", G1.0, s.0);
+            kept.push((path.clone(), c.w.disks[0].files.remove(&path).expect("on disk"), stored.clone(), c.s3.remove(&stored)));
+            c.w.control(c.helpers[0], &ToEngine::FileChanged { path });
+        }
+        let (mut r, mut pos, mut refused) = (Reader::default(), FeedPos::start(G1), 0);
+        for i in 0..200 {
+            match c.ask(0, 10_000 + i, read_feed(vec![at(pos)], 0)) {
+                KvReply::Feed { chunks, .. } => {
+                    r.take(&chunks[0]);
+                    let done = chunks[0].at_end && chunks[0].records.is_empty();
+                    assert!(!done || refused > 2, "{gone:?} missing, and the reader is told it read everything, at {pos:?}");
+                    if done {
+                        break;
+                    }
+                    pos = chunks[0].next;
+                }
+                KvReply::Err(CoreError::RetryLater { .. }) => {
+                    refused += 1;
+                    let before = segs.iter().take_while(|s| **s < gone[0]).count();
+                    assert_eq!(r.entries, before, "{gone:?} missing: every record before them, none after");
+                    // (Refused for as long as it is missing.)
+                    if refused == 3 {
+                        for (path, file, stored, object) in kept.drain(..) {
+                            c.w.disks[0].files.insert(path.clone(), file);
+                            object.map(|o| c.s3.insert(stored, o));
+                            c.w.control(c.helpers[0], &ToEngine::FileChanged { path });
+                        }
+                    }
+                }
+                other => panic!("{gone:?} missing: {other:?}"),
+            }
+        }
+        assert_eq!(refused, 3, "{gone:?} missing");
+        assert_eq!((&r.afters, &r.states), (&whole.afters, &whole.states), "{gone:?} missing for a while");
+        assert_eq!(pos.last, end.last);
+    }
 }
 
 /// True if `r` is the "retry later" a refused or failed feed read gets.
@@ -894,9 +1041,7 @@ fn a_reader_at_a_segment_a_power_loss_took_whole_goes_on_after_it() {
     assert!(matches!(c.ask(0, 12, send(k, 5)), KvReply::Done { .. }), "{}", c.w.describe());
     assert!(c.run_until(1_000, |w, _| open(w).is_some()), "no segment opened: {}", c.w.describe());
     let mut r = Reader::default();
-    let moved = one_chunk(c.ask(0, 13, read_feed(vec![at(start)], 0)));
-    assert!(moved.records.is_empty() && moved.next.seg > start.seg && moved.next.offset == 0 && moved.next.last == start.last, "moved on to the next segment: {moved:?}");
-    let to = follow(&mut c, 0, moved.next, &mut r);
+    let to = follow(&mut c, 0, start, &mut r);
     let mut whole = Reader::default();
     assert_eq!(follow(&mut c, 0, FeedPos::start(G1), &mut whole), to, "the same end");
     assert_eq!(r.states.get(&k), whole.states.get(&k), "the same newest state");

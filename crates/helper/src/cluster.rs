@@ -50,6 +50,18 @@ impl HelperCluster {
         self.view.borrow().helpers.get(&node).cloned().ok_or_else(|| format!("no helper registered for node {}", node.0))
     }
 
+    /// Ask the helpers of `group`'s voters to store its files again
+    /// (`AdminRequest::StoreAgain`). One that does not answer is asked with
+    /// the next file found missing.
+    pub async fn store_again(&self, group: GroupId) {
+        for node in self.voters(group) {
+            let Ok(addr) = self.addr(node) else { continue };
+            if let Err(e) = proto::call(&addr, &AdminRequest::StoreAgain { group }, self.timeout).await {
+                eprintln!("plinth-helper: asking node {} for files of group {}: {e}", node.0, group.0);
+            }
+        }
+    }
+
     /// The current view.
     pub fn view(&self) -> Arc<ClusterView> {
         self.view.borrow().clone()
@@ -332,5 +344,27 @@ mod tests {
         assert_eq!(c.steps(), vec![ask(GroupId(1)), create.clone(), create.clone()]);
         lock(&c.refuse).push(create.clone());
         assert!(step_each(&c, &[NodeId(1)], &create, Instant::now()).await.is_err());
+    }
+
+    /// The helpers of a group's voters are asked for its files; one that is
+    /// not registered or does not answer stops nothing.
+    #[tokio::test]
+    async fn every_voters_helper_is_asked_to_store_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<proto::AdminCall>(4);
+        tokio::spawn(proto::serve(listener, tx));
+        let mut view = ClusterView::default();
+        let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+        view.groups.insert(GroupId(1), plinth_directory::keys::GroupMembers { voters, learners: vec![], restored: None });
+        view.helpers = [(NodeId(2), "127.0.0.1:1".to_string()), (NodeId(3), addr.clone()), (NodeId(4), addr)].into();
+        let (_keep, view) = watch::channel(Arc::new(view));
+        let c = HelperCluster::new(view, Duration::from_secs(2));
+        let asked = tokio::spawn(async move { c.store_again(GroupId(1)).await });
+        let (request, reply) = rx.recv().await.unwrap();
+        assert_eq!(request, AdminRequest::StoreAgain { group: GroupId(1) });
+        reply.send(AdminReply::Done(Ok(()))).unwrap();
+        asked.await.unwrap();
+        assert!(rx.try_recv().is_err(), "node 4 is no voter");
     }
 }
