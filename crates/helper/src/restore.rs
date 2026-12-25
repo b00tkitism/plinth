@@ -66,6 +66,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 /// When each 1-voter group's voter was first seen missing.
@@ -748,15 +749,18 @@ const COPY_BACKOFF: Backoff = Backoff { min: Duration::from_secs(1), max: Durati
 /// Give each of the stores but the first, on its own, what the home store has
 /// of group `to`, restored from a snapshot at `index` ([`store_base`]), until
 /// it has it. If this helper ends before, the store gets the group's next base.
-pub fn copy_to_others<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (to, index): (GroupId, LogIndex), replaces: Option<GroupId>) {
-    for store in stores.iter().skip(1) {
-        let (home, store, data) = (stores[0].clone(), store.clone(), data_dir.to_string());
+/// An attempt holds one of the store's upload `slots`.
+pub fn copy_to_others<S: ObjectStore>(stores: &[Arc<S>], slots: &Arc<Vec<Semaphore>>, data_dir: &str, restored: (GroupId, LogIndex), replaces: Option<GroupId>) {
+    for (at, store) in stores.iter().cloned().enumerate().skip(1) {
+        let (home, slots, data) = (stores[0].clone(), slots.clone(), data_dir.to_string());
         tokio::spawn(async move {
-            let mut attempt = 0;
-            while let Err(e) = copy_base(home.as_ref(), store.as_ref(), &data, (to, index), replaces).await {
-                eprintln!("plinth-helper: base of restored group {} for the store of DC {}: {e}", to.0, store.dc().0);
+            let Some(slots) = slots.get(at) else { return };
+            for attempt in 0.. {
+                let Ok(slot) = slots.acquire().await else { return };
+                let Err(e) = copy_base(home.as_ref(), store.as_ref(), &data, restored, replaces).await else { return };
+                drop(slot);
+                eprintln!("plinth-helper: base of restored group {} for the store of DC {}: {e}", restored.0.0, store.dc().0);
                 tokio::time::sleep(COPY_BACKOFF.delay(attempt)).await;
-                attempt = attempt.saturating_add(1);
             }
         });
     }
@@ -1947,7 +1951,12 @@ mod tests {
         let files = [object_key(G3, Kind::Base, LogIndex(4)), side_key(G3, LogIndex(4), LogTime(4))];
         files.iter().for_each(|key| stores[0].insert(key, key.clone().into_bytes()));
         *lock(&stores[1].fail_puts) = 1;
-        copy_to_others(&stores, &data, (G3, LogIndex(4)), None);
+        // Like any upload it waits for a slot of that store.
+        let slots = Arc::new(vec![Semaphore::new(0), Semaphore::new(0)]);
+        copy_to_others(&stores, &slots, &data, (G3, LogIndex(4)), None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*lock(&stores[1].fail_puts), 1);
+        slots[1].add_permits(1);
         let began = Instant::now();
         while stores[1].keys() != files && began.elapsed() < Duration::from_secs(30) {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -629,7 +629,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::RestoreBase { from, to, replaces } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
-                let (etcd, keys) = self.moves.clone();
+                let ((etcd, keys), uploads) = (self.moves.clone(), self.upload_slots.clone());
                 tokio::spawn(async move {
                     let result = match homemove::keys_elsewhere(&etcd, &keys, cfg.dc).await {
                         Ok(left) => {
@@ -639,7 +639,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                         Err(e) => Err(format!("the keys that live in other DCs: {e}")),
                     };
                     if let Ok((index, _)) = result {
-                        restore::copy_to_others(&stores, &cfg.data_dir, (to, index), replaces);
+                        restore::copy_to_others(&stores, &uploads, &cfg.data_dir, (to, index), replaces);
                     }
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
