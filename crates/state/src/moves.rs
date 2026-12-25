@@ -291,15 +291,14 @@ impl<E: ShellEngine> State<E> {
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
         }
-        if self.waits_for_last_move(unit) {
-            return invalid("entries of the unit still wait for an earlier move");
-        }
+        let waits = || invalid("entries of the unit still wait for an earlier move");
         match unit {
             MoveUnit::VShard(v) => {
                 match self.sh.vshards.get(&v).map(|vs| vs.status) {
                     None => return invalid("unknown vshard"),
                     Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported vshard cannot be frozen"),
+                    Some(UnitStatus::Active) if self.waits_for_last_move(unit) => return waits(),
                     Some(UnitStatus::Active) => {}
                 }
                 // A key frozen for its home move: the steps that end that
@@ -326,6 +325,7 @@ impl<E: ShellEngine> State<E> {
                 match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
                     Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported key cannot be frozen"),
+                    _ if self.waits_for_last_move(unit) => return waits(),
                     // A key never written is frozen too: its export is an empty key.
                     Some(UnitStatus::Active) | None => {
                         if !self.slice_now(ctx, true, fx) {

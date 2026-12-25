@@ -408,26 +408,30 @@ async fn take_vshards<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, 
     let coming: BTreeMap<MoveUnit, u64> =
         recorded_moves(mover).await?.iter().filter(|i| one_now(&mover.cluster, i.to, from)).map(|i| (i.unit, i.epoch)).collect();
     for (v, (g, e)) in mover.read_table().await? {
+        if g != from && g != rec.to {
+            continue;
+        }
+        // The snapshot may be from before that move, and have the vshard as it
+        // was long ago, or not at all. Its mover sees to it then: the source
+        // still has it. Not here: the source may be a lost group too, and
+        // wait for this restore. Asked before the map names the new group: an
+        // old copy is frozen by this, and nothing may be written to it.
+        let unit = MoveUnit::VShard(v);
+        let came = match coming.get(&unit) {
+            Some(began) => cluster::came(&mover.cluster, &[rec.node], rec.to, unit, *began, deadline).await?,
+            None => true,
+        };
         let epoch = if g == from {
             let next = MapEpoch(e.0 + 1);
             if !mover.swap(v, (from, e), (rec.to, next)).await? {
                 return Err(format!("vshard {} changed during the restore of group {}", v.0, from.0));
             }
             next
-        } else if g == rec.to {
-            e
         } else {
-            continue;
+            e
         };
-        // The snapshot may be from before that move, and have the vshard as it
-        // was long ago, or not at all. Its mover sees to it then: the source
-        // still has it. Not here: the source may be a lost group too, and
-        // wait for this restore.
-        let unit = MoveUnit::VShard(v);
-        if let Some(began) = coming.get(&unit) {
-            if !cluster::came(&mover.cluster, &[rec.node], rec.to, unit, *began, deadline).await? {
-                continue;
-            }
+        if !came {
+            continue;
         }
         let at = (rec.to, v, epoch);
         match serve(&mover.cluster, &[rec.node], at, deadline).await? {
@@ -898,6 +902,30 @@ mod tests {
         m.cluster.says.push(came(unit));
         restore(&m, &v, G1, &gone(1), 99).await.unwrap();
         assert_eq!(m.cluster.steps()[1..], [unfreeze(1, 2), unfreeze(2, 5)]);
+    }
+
+    /// Such an old copy is frozen before the map names the new group for the
+    /// vshard: named before, it would take writes, and they would go with it.
+    /// One that a move's freeze is refused for is not serving either once the
+    /// new group froze it itself, as a vshard that the map gives to another.
+    #[tokio::test]
+    async fn a_restore_freezes_an_old_copy_before_the_map_names_it() {
+        let unit = MoveUnit::VShard(VShardId(1));
+        for why in [None, Some("Invalid(\"entries of the unit still wait for an earlier move\")")] {
+            let (mut m, v) = cluster().await;
+            record_move(&m, unit, G1).await;
+            let ask = Admin::Freeze { group: G3, unit, epoch: 0 };
+            match why {
+                None => lock(&m.cluster.refuse).push(ask),
+                Some(why) => m.cluster.says.push((ask, why.into())),
+            }
+            assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
+            assert_eq!(map_of(&m, 1).await.0, G1, "{why:?}");
+            lock(&m.cluster.refuse).clear();
+            m.cluster.says.clear();
+            restore(&m, &v, G1, &gone(1), 99).await.unwrap();
+            assert_eq!(map_of(&m, 1).await, (G3, MapEpoch(2)));
+        }
     }
 
     /// A key of the old group is on its way to another DC. The snapshot may be

@@ -243,9 +243,11 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         // The groups that are `from` and `to` now. The target was lost with
         // the move committed to it: the group it is restored as takes its
         // place at the next epoch, as `restore::take_vshards` does (which may
-        // be over: the swap of a slow mover comes at any time).
+        // be over: the swap of a slow mover comes at any time). An old copy it
+        // has is frozen first (`cluster::came`): nothing may be written to it.
         let (source, heir) = (self.restored_as(from).await?, self.restored_as(to).await?);
         if heir != to && now == Some((to, next)) {
+            cluster::came(&self.cluster, &self.cluster.voters(heir), heir, unit, e, self.deadline()).await?;
             let later = (heir, MapEpoch(next.0 + 1));
             now = if self.swap(v, (to, next), later).await? { Some(later) } else { self.read_map(v).await? };
         }
@@ -733,8 +735,24 @@ mod tests {
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(8))))]);
         assert_eq!(map_of(&m).await, entry(A, 8));
         let freeze = |group, epoch| Admin::Freeze { group, unit: U, epoch };
-        assert_eq!(m.cluster.steps(), vec![freeze(C, 5), freeze(A, 7), unfreeze(A, 8)]);
+        // Asked before the map named it, and for the answer after.
+        assert_eq!(m.cluster.steps(), vec![freeze(C, 5), freeze(C, 5), freeze(A, 7), unfreeze(A, 8)]);
         assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    /// What a restored target has of the vshard may be old: the map names it
+    /// only once it was asked, which freezes an old copy. Named before, it would
+    /// take writes into that until then, and they would go with it.
+    #[tokio::test]
+    async fn the_map_does_not_name_a_restored_target_that_may_serve_an_old_copy() {
+        let m = restored(B);
+        let ask = Admin::Freeze { group: C, unit: U, epoch: 5 };
+        lock(&m.cluster.refuse).push(ask);
+        crashed_at(&m, (2, 6)).await;
+        assert!(m.recover().await[0].1.is_err());
+        assert_eq!(map_of(&m).await, entry(B, 6));
+        lock(&m.cluster.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(8))))]);
     }
 
     /// The target was restored from an older copy once, and still has the

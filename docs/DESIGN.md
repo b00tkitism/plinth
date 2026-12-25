@@ -503,7 +503,8 @@ that group's, and a key's home move is finished there. If the import came
 after S, the vshard or key goes back to the source, which holds it frozen
 until the move ends. G2 may then hold the unit all the same, as it was when G
 gave it away long before: what the move brought is told from that by its epoch
-(`cluster::came`), and an older copy is never served. A vshard goes back too of which only the base of a live move
+(`cluster::came`), and an older copy is never served. G2 is asked before the map
+names it, which freezes that copy. A vshard goes back too of which only the base of a live move
 came before S and the delta after it (`VShard::lacks_delta`), unless the
 source let it go already: then the base is all there is, and G2 serves it. No
 move starts between a lost group and the one restored from it.

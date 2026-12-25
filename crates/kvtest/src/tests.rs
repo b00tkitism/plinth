@@ -1655,6 +1655,20 @@ fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() 
     assert_eq!(r.one(freeze(3)).0, done, "gone");
 }
 
+/// A group is asked by a `Freeze` whether it has what a move brought. An import
+/// of a move before that one is still there, and no freeze will ever get it: the
+/// answer says so, not that something waits, which passes.
+#[test]
+fn the_freeze_of_an_older_import_says_what_it_is() {
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard())] {
+        let (mut from, mut to) = (H::new(), away_group(unit));
+        from.put(1, 7, None);
+        import_in(&mut from, &mut to, unit, 2);
+        let KvReply::Err(CoreError::Invalid(why)) = to.one(mv(MoveCmd::Freeze { unit, epoch: 9 })).0 else { panic!("an import was frozen") };
+        assert!(why.contains("cannot be frozen"), "{why}");
+    }
+}
+
 // ----- a key that left and came back --------------------------------------
 
 /// A group for `unit` to move to: one of another DC for a key, a new one of
