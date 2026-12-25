@@ -383,6 +383,9 @@ pub(crate) struct Group<E: NodeEngine> {
     leader_id: u64,
     role: StateRole,
     leader: Option<Leader<E>>,
+    /// The newest whole snapshot of the leaderships that ended here
+    /// (`whole_snapshot`).
+    led_whole: Option<LogIndex>,
     /// This member's own copy of the state while it follows a group whose
     /// followers apply (`leader::follow`); never at once with `leader`.
     follower: Option<Box<Leader<E>>>,
@@ -504,6 +507,7 @@ impl<E: NodeEngine> Group<E> {
             leader_id: 0,
             role: StateRole::Follower,
             leader: None,
+            led_whole: None,
             follower: None,
             follow_mode: FollowerApply::Off,
             rebuild_at: Mono(0),
@@ -644,19 +648,24 @@ impl<E: NodeEngine> Group<E> {
 
     /// True if nobody needs `object`, a file made here, in the stores:
     /// - a snapshot, or its side part, below the one this member's log is
-    ///   trimmed past (the stores hold that one), or below a whole one this
-    ///   leader wrote (no chain needs it, and its file goes);
+    ///   trimmed past (the stores hold that one), or below a whole one it
+    ///   wrote as leader (no chain needs it, and its file goes);
     /// - an export of a move that ended, or of a leadership that did (the
     ///   mover asks the next leader for its own).
     pub fn unwanted(&self, object: &Uploaded, now: Mono) -> bool {
         match object {
             Uploaded::Snapshot { index } | Uploaded::Side { index, .. } => {
-                let whole = self.leader.as_ref().and_then(|l| l.whole_snapshot());
-                whole.is_some_and(|w| *index < w) || self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+                self.whole_snapshot().is_some_and(|w| *index < w) || self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
             }
             Uploaded::Export { unit } => !self.leader.as_ref().is_some_and(|l| l.export_wanted(*unit, now)),
             Uploaded::Warm { .. } => false,
         }
+    }
+
+    /// The newest whole snapshot this member wrote, now or in an earlier
+    /// leadership.
+    fn whole_snapshot(&self) -> Option<LogIndex> {
+        self.leader.as_ref().and_then(|l| l.whole_snapshot()).max(self.led_whole)
     }
 
     /// The leader role, if this member is leader.
@@ -1174,6 +1183,8 @@ impl<E: NodeEngine> Group<E> {
         if !matches!(self.store, Store::Running(_)) {
             return;
         }
+        // The leader below may end.
+        self.led_whole = self.whole_snapshot();
         if !is_leader {
             if let Some(old) = self.leader.take() {
                 // The setting this member's state held, until the next

@@ -937,8 +937,8 @@ impl<I> Streams<I> {
     }
 
     /// `encode_short`, then the positions (a few: they are one piece).
-    #[cfg(test)]
-    pub(crate) fn encode<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn encode<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
         self.encode_short::<C>(out);
         let mut pending = self.pending.clone();
         pending.snapshot_begin();
@@ -946,8 +946,8 @@ impl<I> Streams<I> {
     }
 
     /// Read back `encode`.
-    #[cfg(test)]
-    pub(crate) fn decode<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn decode<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
         let mut s = Self::decode_short::<C>(d)?;
         s.pending.read_some(d)?;
         Ok(s)

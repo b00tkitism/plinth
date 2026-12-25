@@ -2025,6 +2025,39 @@ fn hours_without_the_stores_write_few_whole_snapshots() {
     assert!(whole(&w) > Some(newest));
 }
 
+/// Sim seed 760001159: a whole snapshot makes the ones before it useless, and
+/// the helper removes their files. A member that stops leading before it asked
+/// for their uploads again drops them all the same: they can never be stored,
+/// and in an idle group nothing else would end them.
+#[test]
+fn uploads_a_whole_snapshot_replaced_end_after_the_leadership_too() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 10_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(60);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let snapshots = |w: &World| -> Vec<String> { w.nodes[l].debug_uploads_waiting().into_iter().map(|(_, p)| p).filter(|p| p.ends_with(".snap")).collect() };
+    let mut n = 0;
+    while snapshots(&w).len() < 2 {
+        n += 1;
+        assert!(n < 30, "no second snapshot: {}", w.describe());
+        assert!(matches!(ask(&mut w, client, n, send(key, n)), KvReply::Done { .. }));
+        w.run_until(10_000, |w| {
+            verify_warm_only(w, helpers[l]);
+            snapshots(w).len() == 2
+        });
+    }
+    let newest = snapshots(&w).pop().expect("two");
+    let f = (l + 1) % 3;
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
+    assert!(w.run_until(5_000, |w| w.leader() == Some(f)), "not handed over: {}", w.describe());
+    w.run_until(300_000, |w| {
+        verify_warm_only(w, helpers[l]);
+        false
+    });
+    assert_eq!(snapshots(&w), vec![newest]);
+}
+
 /// The gap behind sim seeds 4400026 and 4401792: a leader's delta started
 /// after its own previous snapshot even when that file never reached the
 /// stores (written, then leadership moved before it was uploaded), so the
