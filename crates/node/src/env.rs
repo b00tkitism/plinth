@@ -50,6 +50,9 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     pub clock_checked: bool,
     /// The loop is busy (`Input::Load`).
     pub busy: bool,
+    /// Bytes of reindex jobs its groups may still hand the helper in this
+    /// second (`leader::MERGE_ROOM`; none without a helper).
+    pub merge_room: &'a mut usize,
     /// The peer address others reach this engine at.
     pub my_addr: &'a str,
     /// What this engine knew of groups it left.

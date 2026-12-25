@@ -3231,3 +3231,47 @@ fn an_ack_whose_origin_was_evicted_goes_out_on_the_resend_at_cap_1() {
     c.run_until(500, |_, _| false);
     assert!(heard(&c) > 0, "the resend was acknowledged: {}", c.w.describe());
 }
+
+/// After an outage of hours all groups have a full reindex job at once. Sent
+/// together they were more than the helper's link takes: it was closed, no job
+/// arrived, and the same groups sent together again ten minutes later. A job
+/// handed out while no helper was there was lost for as long.
+#[test]
+fn the_reindex_jobs_of_many_groups_never_overflow_the_helpers_link() {
+    use plinth_core::cmd::{RunFile, RunRef};
+    use plinth_core::control::FromEngine;
+    const GROUPS: u64 = 10;
+    let alone = |cfg| EngineConfig { voters: Voters::ONE, ..cfg };
+    for helper_is_back in [true, false] {
+        let mut c = many_written(GROUPS, alone);
+        c.w.restart(0, alone(config(1)));
+        let mut helper = helper_is_back.then(|| c.connect_helper(0));
+        assert!(c.w.run_until(5_000, |w| (1..=GROUPS).all(|g| w.nodes[0].groups.get_mut(&GroupId(g)).is_some_and(|g| g.leader_mut().is_some()))));
+        for g in 1..=GROUPS {
+            let runs = (0..300).map(|n| RunRef { file: RunFile::Warm { group: GroupId(g), seg: LogIndex(0) }, offset: n * 10, len: 10 });
+            let due = (0..1_024).map(|k| (key(k), runs.clone().collect())).collect();
+            let leader = c.w.nodes[0].groups.get_mut(&GroupId(g)).and_then(|g| g.leader_mut()).expect("a leader");
+            leader.state_mut().eng.cold = due;
+        }
+        if helper.is_none() {
+            c.w.run_until(3_000, |_| false);
+        }
+        let helper = *helper.get_or_insert_with(|| c.connect_helper(0));
+        let (mut asked, mut bytes) = (Vec::new(), 0);
+        for tenth in 0..100 {
+            c.w.run_until(100, |_| false);
+            let jobs = c.w.take_frames(helper).into_iter().filter_map(|f| match plinth_wire::from_bytes::<FromEngine>(&f) {
+                Ok(FromEngine::IndexRuns { group, .. }) => Some((group, f.len())),
+                _ => None,
+            });
+            let (groups, sizes): (Vec<GroupId>, Vec<usize>) = jobs.unzip();
+            let sent: usize = sizes.iter().sum();
+            assert!(sent <= plinth_core::limits::SEND_QUEUE_MAX / 2, "{sent} bytes of jobs in tenth {tenth}");
+            asked.extend(groups);
+            bytes += sent;
+        }
+        assert!(bytes > plinth_core::limits::SEND_QUEUE_MAX, "{bytes} bytes in all, helper there: {helper_is_back}");
+        asked.sort();
+        assert!(asked.into_iter().eq((1..=GROUPS).map(GroupId)), "a job of each");
+    }
+}

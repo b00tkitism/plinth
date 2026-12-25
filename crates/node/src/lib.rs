@@ -254,6 +254,8 @@ pub struct Node<E: NodeEngine> {
     /// last syncfs was issued (`LogEvent::SyncWanted`). When `sync_seq`,
     /// the engine's one sync timer, fires, one syncfs covers every log.
     sync_wanted: bool,
+    /// `Env::merge_room`.
+    merge_room: usize,
     sync_seq: Option<u64>,
     /// The syncfs in flight (its token sequence). At most one runs.
     syncfs_seq: Option<u64>,
@@ -426,6 +428,7 @@ impl<E: NodeEngine> Node<E> {
             takeover: None,
             tick_seq: None,
             sync_wanted: false,
+            merge_room: 0,
             sync_seq: None,
             syncfs_seq: None,
             sync_again: false,
@@ -709,6 +712,7 @@ impl<E: NodeEngine> Node<E> {
             fenced: self.fenced,
             clock_checked: self.clock_checked,
             busy: self.busy,
+            merge_room: &mut self.merge_room,
             my_addr: self.peers.my_addr(),
             leaves: &self.leaves,
         };
@@ -1202,6 +1206,7 @@ impl<E: NodeEngine> Node<E> {
         let second = sink.now >= self.next_status;
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
+            self.merge_room = if self.conns.control().is_some() { leader::MERGE_ROOM } else { 0 };
             self.disk.drop_old_copies(sink.now, &mut sink.out);
             self.peers.close_idle(sink);
             self.send_beats(sink);

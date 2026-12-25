@@ -91,6 +91,10 @@ const MERGE_JOB_KEYS: usize = 1_024;
 /// Most bytes of runs in one: a quarter of a frame, since the answer repeats
 /// them with where each went. The rest goes with the next jobs.
 const MERGE_JOB_BYTES: usize = CLIENT_FRAME_MAX / 4;
+/// Bytes of runs that all groups of an engine hand out in one second: after a
+/// long outage each has a full job, and together they are more than the
+/// helper's link takes (`SEND_QUEUE_MAX`).
+pub(crate) const MERGE_ROOM: usize = 2 * MERGE_JOB_BYTES;
 /// A reindex job with no answer for this long is handed out again (its
 /// helper went). A key that a job could not build is left out of the jobs for
 /// as long.
@@ -3471,7 +3475,9 @@ impl<E: NodeEngine> Leader<E> {
     /// the cut, from the keys actually sent); `carry` the keys whose runs
     /// are carried, not folded. The answer is `Admin::IndexMerge`.
     pub(super) fn send_index_merges(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if !self.merges.free(sink.now) {
+        // Whoever finds too little room has its turn in the next seconds: the
+        // others have a job in flight then.
+        if !self.merges.free(sink.now) || *env.merge_room < MERGE_JOB_BYTES {
             return;
         }
         let now = self.batcher.stamp(sink.wall_ms);
@@ -3497,6 +3503,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let (gen, limits) = (self.applied(), self.state.block_limits());
         self.merges.sent(sink.now, jobs.len(), gen);
+        *env.merge_room -= MERGE_JOB_BYTES - room.left;
         sink.helper.push(FromEngine::IndexRuns { group: self.group, gen, limits, drain, jobs, carry });
     }
 
