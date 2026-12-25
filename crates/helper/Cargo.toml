@@ -27,6 +27,8 @@ testkit = []
 [dev-dependencies]
 plinth-kvtest.workspace = true
 proptest.workspace = true
+# Tests of timeouts run on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints.rust]
 # `cargo fuzz` builds with `--cfg fuzzing`.

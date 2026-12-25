@@ -1044,6 +1044,60 @@ fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
     assert_eq!(again.entries, 2);
 }
 
+/// The lookups of the segment after `after` the helper was asked for.
+fn lookups_after(c: &mut Lone, after: LogIndex) -> Vec<u64> {
+    let frames = c.w.take_frames(c.helpers[0]);
+    let ours = |f: &Vec<u8>| match plinth_wire::from_bytes(f) {
+        Ok(FromEngine::NextSegment { request, group: G1, after: a, .. }) if a == after => Some(request),
+        _ => None,
+    };
+    frames.iter().filter_map(ours).collect()
+}
+
+/// S3 does not answer the helper's listing of the next segment: every
+/// reader that waits for it is answered in time, with the records read
+/// before, or "retry later" without any. The helper is asked once,
+/// however often readers ask, and its answer serves the next one, however
+/// late it came.
+#[test]
+fn readers_of_a_next_segment_s3_is_slow_to_list_are_answered_in_time() {
+    let (mut c, _, segs) = closed_segments(3);
+    let mut r = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    let in_first: Vec<FeedPos> = r.afters.iter().filter(|a| a.seg == segs[0]).copied().collect();
+    let start = FeedPos::start(G1);
+    c.w.take_frames(c.helpers[0]);
+    let readers = [send_on_new(&mut c, 0, 1, read_feed(vec![at(p0)], 0)), send_on_new(&mut c, 0, 2, read_feed(vec![at(p0)], 10_000))];
+    let at_start = send_on_new(&mut c, 0, 3, read_feed(vec![at(start)], 0));
+    let got = answers_within(&mut c, 1_000, &readers);
+    assert_eq!(got.len(), 2, "not in time: {}", c.w.describe());
+    let mut next = p0;
+    for answer in got {
+        let chunk = one_chunk(answer);
+        assert_eq!(chunk.records.with_after().map(|x| x.1).collect::<Vec<_>>(), in_first, "the records read before");
+        assert!(!chunk.at_end && chunk.next.seg == p0.seg, "{chunk:?}");
+        next = chunk.next;
+    }
+    let got = answers_within(&mut c, 100, &[at_start]);
+    assert!(got.len() == 1 && retry_later(&got[0]), "{got:?}");
+    // Asked again and again.
+    for id in 4..8 {
+        let reader = send_on_new(&mut c, 0, id, read_feed(vec![at(next)], 0));
+        let got = answers_within(&mut c, 1_000, &[reader]);
+        assert!(got.len() == 1 && retry_later(&got[0]), "{got:?}");
+    }
+    let asked = lookups_after(&mut c, segs[0]);
+    assert_eq!(asked.len(), 1, "one listing for all");
+    // It answers at last, with nobody waiting.
+    c.w.control(c.helpers[0], &ToEngine::NextSegment { request: asked[0], result: Ok(Some(segs[1])) });
+    c.w.run_until(100, |_| false);
+    let reader = send_on_new(&mut c, 0, 9, read_feed(vec![at(next)], 0));
+    let got = answers_within(&mut c, 100, &[reader]);
+    assert_eq!(got.into_iter().map(|a| one_chunk(a).next).collect::<Vec<_>>(), [FeedPos { seg: segs[1], offset: 0, ..next }]);
+    assert_eq!(lookups_after(&mut c, segs[0]), vec![], "answered by the listing asked before");
+}
+
 /// The helper answers nothing (S3 hangs, and it with it): a reader that
 /// follows the group is still sent each record soon after it is written,
 /// over closed segments too, and waits at the end between them.

@@ -52,6 +52,7 @@ use std::ops::RangeInclusive;
 pub(crate) mod feed;
 mod feed_info;
 mod follow;
+mod lookups;
 mod units;
 use crate::unitload::UnitLoads;
 use units::{Got, Missing, UnitWaiter};

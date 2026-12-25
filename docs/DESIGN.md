@@ -1036,7 +1036,12 @@ from the position, through the same bounded disk reads as everything else
   (`FromEngine::NextSegment`): the local folder's first after it if its
   header says that no record the reader lacks lies before it, without asking
   S3. Else the lower of it and S3's first, since either may lack one (a
-  segment another leader closed, one not uploaded yet);
+  segment another leader closed, one not uploaded yet). S3 may be slow to
+  list, or hang: a position waits at most 500 ms (`DOWNLOAD_WAIT_MS`, as for
+  a segment from S3) and is then answered with the records read before, or
+  is to be retried later. The lookup goes on, one for all readers that ask
+  the same, and its answer serves the next ask, so a slow listing gets a
+  reader on too. The helper gives S3 up after 5 s;
 - a segment that fails to read is looked up the same way, as the first
   at or after it. The segment itself: the fault
   passes, and the position is to be retried later, as after a lookup that
