@@ -153,6 +153,13 @@ impl MemStore {
         }
     }
 
+    /// Change a byte of the object at `key`; its metadata stays (test setup).
+    pub fn damage(&self, key: &str) {
+        if let Some(b) = lock(&self.objects).get_mut(key).and_then(|(bytes, _)| bytes.first_mut()) {
+            *b ^= 0xff;
+        }
+    }
+
     /// Bytes of an object.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         lock(&self.objects).get(key).map(|(b, _)| b.clone())

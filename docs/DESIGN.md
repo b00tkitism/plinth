@@ -1565,6 +1565,13 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   group. The same happens when a fetch or a reindex finds that S3 lacks a file,
   which may be another group's: then that group's helpers are asked. Each helper
   lists what S3 holds once and uploads only what is missing.
+- A download whose bytes do not match the CRC in the object's metadata names the
+  object in that request, at most every 30 s for each. A helper that holds the
+  same file whole reads the object back and, if it is damaged, replaces it.
+  Meanwhile a follower's mirror passes over it, and a leader that needs a
+  snapshot takes the next whole base. Damage that nobody reads is not looked
+  for: a member removes an old segment once the object's length and metadata
+  match its own.
 - A member that is about to remove a dead block file asks S3 for it first, and
   stores its copy again if it is not there: a unit that moved to another group
   may still refer to the file. An engine that left a group does the same with
