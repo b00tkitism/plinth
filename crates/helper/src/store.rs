@@ -359,8 +359,16 @@ pub struct S3Store {
     bucket: String,
     send_checksum: bool,
     conditional_put: bool,
+    /// For puts.
     client: aws_sdk_s3::Client,
+    /// For all else: it waits at most `ANSWER_MAX` for an answer to start.
+    asks: aws_sdk_s3::Client,
 }
+
+/// Longest wait for the start of an answer to a request that sends no file.
+/// Then it is sent again on another connection (three times in all). Engines
+/// have few downloads open at once: one that hangs holds up other reads.
+const ANSWER_MAX: Duration = Duration::from_secs(10);
 
 impl S3Store {
     /// Build the client. Credentials come from the environment variables
@@ -368,14 +376,14 @@ impl S3Store {
     pub async fn new(cfg: &S3Config) -> Result<Self, String> {
         let key = std::env::var(&cfg.access_key_env).map_err(|_| format!("{} is not set", cfg.access_key_env))?;
         let side = std::env::var(&cfg.secret_key_env).map_err(|_| format!("{} is not set", cfg.secret_key_env))?;
-        let client = build_s3_client(cfg, key, side).await;
-        Ok(Self { dc: cfg.dc, bucket: cfg.bucket.clone(), send_checksum: cfg.send_checksum, conditional_put: cfg.conditional_put, client })
+        let (client, asks) = build_s3_clients(cfg, key, side).await;
+        Ok(Self { dc: cfg.dc, bucket: cfg.bucket.clone(), send_checksum: cfg.send_checksum, conditional_put: cfg.conditional_put, client, asks })
     }
 }
 
-/// The one place that builds an SDK client (API written from the SDK's
-/// documented builder pattern).
-async fn build_s3_client(cfg: &S3Config, key: String, side: String) -> aws_sdk_s3::Client {
+/// The one place that builds SDK clients (API written from the SDK's
+/// documented builder pattern): the one for puts, and the one for all else.
+async fn build_s3_clients(cfg: &S3Config, key: String, side: String) -> (aws_sdk_s3::Client, aws_sdk_s3::Client) {
     let creds = aws_sdk_s3::config::Credentials::new(key, side, None, None, "plinth-helper");
     let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_sdk_s3::config::Region::new(cfg.region.clone()))
@@ -384,16 +392,18 @@ async fn build_s3_client(cfg: &S3Config, key: String, side: String) -> aws_sdk_s
         .load()
         .await;
     // RGW buckets are addressed by path, not by virtual host.
-    let conf = aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).timeout_config(timeouts(cfg)).build();
-    aws_sdk_s3::Client::from_conf(conf)
+    let put_max = Duration::from_millis(cfg.read_timeout_ms);
+    let client = |answer| aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).timeout_config(timeouts(cfg, answer)).build());
+    (client(put_max), client(put_max.min(ANSWER_MAX)))
 }
 
-/// The store's request timeouts: no call may hang for good on a stalled
-/// connection (it would hold its job, and its upload slot, forever).
-fn timeouts(cfg: &S3Config) -> aws_sdk_s3::config::timeout::TimeoutConfig {
+/// The store's request timeouts, with the longest wait until an answer
+/// starts: no call may hang for good on a stalled connection (it would hold
+/// its job, and its upload slot, forever).
+fn timeouts(cfg: &S3Config, answer: Duration) -> aws_sdk_s3::config::timeout::TimeoutConfig {
     aws_sdk_s3::config::timeout::TimeoutConfig::builder()
         .connect_timeout(Duration::from_millis(cfg.connect_timeout_ms))
-        .read_timeout(Duration::from_millis(cfg.read_timeout_ms))
+        .read_timeout(answer)
         .build()
 }
 
@@ -452,7 +462,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
-        match self.client.head_object().bucket(&self.bucket).key(key).send().await {
+        match self.asks.head_object().bucket(&self.bucket).key(key).send().await {
             Ok(out) => {
                 let modified = out.last_modified().and_then(|t| t.to_millis().ok());
                 Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC)), modified)))
@@ -468,7 +478,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
-        let out = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+        let out = match self.asks.get_object().bucket(&self.bucket).key(key).send().await {
             Ok(out) => out,
             Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
             Err(e) => return Err(StoreError(format!("get {key}: {e}"))),
@@ -488,7 +498,7 @@ impl ObjectStore for S3Store {
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
         let mut pages = self
-            .client
+            .asks
             .list_objects_v2()
             .bucket(&self.bucket)
             .prefix(prefix)
@@ -509,7 +519,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        self.client.delete_object().bucket(&self.bucket).key(key).send().await.map_err(|e| StoreError(format!("delete {key}: {e}")))?;
+        self.asks.delete_object().bucket(&self.bucket).key(key).send().await.map_err(|e| StoreError(format!("delete {key}: {e}")))?;
         Ok(())
     }
 }
@@ -567,15 +577,22 @@ mod tests {
         assert!(!home.is_away());
     }
 
-    #[test]
-    fn store_requests_have_timeouts() {
-        // Without them a half-open connection hangs a request for good.
-        let text = "dc = 1\nendpoint = \"http://x\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\nread_timeout_ms = 7000\n";
-        let cfg: S3Config = toml::from_str(text).unwrap();
-        let t = timeouts(&cfg);
-        assert_eq!(t.connect_timeout(), Some(Duration::from_secs(10)));
-        assert_eq!(t.read_timeout(), Some(Duration::from_secs(7)));
+    /// Without them a half-open connection hangs a request for good.
+    #[tokio::test]
+    async fn store_requests_have_timeouts() {
+        for (set, put, ask) in [("", 300, 10), ("read_timeout_ms = 7000", 7, 7)] {
+            let text = format!("dc = 1\nendpoint = \"http://x\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n{set}\n");
+            let (client, asks) = build_s3_clients(&toml::from_str(&text).unwrap(), "k".into(), "s".into()).await;
+            for (client, answer) in [(client, put), (asks, ask)] {
+                let limits = client.config().timeout_config().expect("limits").clone();
+                assert_eq!(limits.connect_timeout(), Some(Duration::from_secs(10)));
+                assert_eq!(limits.read_timeout(), Some(Duration::from_secs(answer)));
+            }
+        }
     }
+
+    /// The request is taken, and the connection stays open.
+    const NO_ANSWER: &str = "no answer";
 
     /// An S3 store on a loopback server that answers each request with the
     /// next of `answers`, and the requests' first lines.
@@ -588,6 +605,7 @@ mod tests {
         let seen = asked.clone();
         tokio::spawn(async move {
             let mut answers = answers.into_iter();
+            let mut silent = Vec::new();
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -597,13 +615,17 @@ mod tests {
                 }
                 lock(&seen).push(String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string());
                 let body = answers.next().expect("one request per answer");
+                if body == NO_ANSWER {
+                    silent.push(socket);
+                    continue;
+                }
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 socket.write_all((head + &body).as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
             }
         });
-        let client = build_s3_client(&cfg, "k".into(), "s".into()).await;
-        (S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: false, conditional_put: false, client }, asked)
+        let (client, asks) = build_s3_clients(&cfg, "k".into(), "s".into()).await;
+        (S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: false, conditional_put: false, client, asks }, asked)
     }
 
     fn page(keys: &[&str], next: Option<&str>) -> String {
@@ -627,6 +649,38 @@ mod tests {
         let (s, asked) = answering(vec![page(&["k/1"], Some("t1"))]).await;
         assert_eq!(s.list("k/", Some("k/0"), 1).await.unwrap(), vec!["k/1"]);
         assert_eq!(lock(&asked).len(), 1);
+    }
+
+    /// What `request` gives if S3 takes it and never answers, and answers the
+    /// next one with `body`. `None`: it still waits after 11 s.
+    async fn after_no_answer<T, F: Future<Output = T>>(body: &str, request: impl FnOnce(S3Store) -> F) -> Option<T> {
+        let (s, asked) = answering(vec![NO_ANSWER.into(), body.into()]).await;
+        let mut request = std::pin::pin!(request(s));
+        while lock(&asked).is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(1), &mut request).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), request).await.ok()
+    }
+
+    /// A gateway that went away with a request open never ends the
+    /// connection. What reads or deletes asks again soon. A put has the time
+    /// that its file needs.
+    #[tokio::test]
+    async fn a_request_that_s3_never_answers_is_sent_again() {
+        let dir = std::env::temp_dir().join(format!("plinth-no-answer-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let file = dir.join("file");
+        let got = after_no_answer("body", async |s| s.get_to_file("k", &file).await).await;
+        assert_eq!(got.expect("in time").unwrap().map(|d| d.len), Some(4));
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), b"body");
+        assert_eq!(after_no_answer("", async |s| s.head("k").await).await, Some(Ok(Some(ObjectMeta { len: 0, crc: None, modified_ms: None }))));
+        assert_eq!(after_no_answer(&page(&["k/1"], None), async |s| s.list("k/", None, 9).await).await, Some(Ok(vec!["k/1".into()])));
+        assert_eq!(after_no_answer("", async |s| s.delete("k").await).await, Some(Ok(())));
+        assert_eq!(after_no_answer("", async |s| s.put_file("k", &file, 4, 0, false).await).await, None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

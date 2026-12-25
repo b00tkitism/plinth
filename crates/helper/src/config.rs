@@ -205,11 +205,12 @@ pub struct S3Config {
     /// Longest wait to open a connection to the store.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
-    /// Longest wait from sending a request until the store's answer starts
-    /// (a put's body is sent within it: it must cover the largest file at
-    /// the slowest expected rate). A stalled body is cut sooner by the SDK's
-    /// stalled-stream protection. Without it a half-open connection hangs a
-    /// request, and the job waiting on it, for good.
+    /// Longest wait from sending a put until the store's answer starts (the
+    /// body is sent within it: it must cover the largest file at the slowest
+    /// expected rate). Requests that send no file have 10 s at most. A
+    /// stalled body is cut sooner by the SDK's stalled-stream protection.
+    /// Without a limit a half-open connection hangs a request, and the job
+    /// waiting on it, for good.
     #[serde(default = "default_read_timeout_ms")]
     pub read_timeout_ms: u64,
 }

@@ -1022,10 +1022,11 @@ deleted ones back.
 
 This order holds in the DC's own store. What that store and the DC's etcd can
 do alone never waits for the backup DC's store, another DC or the discovery
-etcd: uploads, block jobs, the start-up sweep and files that are stored again.
-The backup gets each file on its own schedule and in its own upload slots, from
-the ordinary uploads and the hourly comparison ("Damaged files"). So its newest
-snapshot may come before its side part, segments or block files. The trim of a
+etcd: uploads, fetches, block jobs, restores, the start-up sweep and files that
+are stored again. The backup gets each file on its own schedule and in its own
+upload slots, from the ordinary uploads and the hourly comparison ("Damaged
+files"). So its newest snapshot may come before its side part, segments or
+block files. The trim of a
 group with a standby waits until both stores have the first two; it does not
 wait for block files, which the members keep until both have them. A recovery
 by hand from the backup starts from the newest snapshot of which all that is
@@ -1035,6 +1036,12 @@ A file here goes only once every store has it. While the backup is away the disk
 keeps what it lacks: such a file is not removed when its time is over. One GC
 pass waits for a store that is not the home store for 30 s in all
 (`store::ForPass`).
+
+A request that sends no file waits 10 s for its answer to start, and is then
+sent again on another connection, three times in all. So one that a gateway
+took along when it died does not hold a cold read, nor its place among the
+downloads. A put waits `read_timeout_ms` (5 min), as its file is sent in that
+time.
 
 **Formats.** Plinth reads only the formats it writes: one snapshot
 format version and one encoding of each log entry and command. It
