@@ -444,6 +444,12 @@ for `restore_after_ms` (its engine may live, and is fenced only then), and
 they no longer count as gone. When few enough are gone again, the wait for
 those starts over.
 
+`restore_after_ms` = 0 switches off only that search, on the planner that has
+it. A restore past its fence (step 3) is finished whatever the value, as nobody
+serves the group, and an operator can ask for one: a rescue ([below](#rescue))
+of G on any engine but G's own. That is also the way when he does not want to
+wait, or when the old engine may serve for ever.
+
 The restore of G runs these steps, each repeatable from its record
 `restores/<G>` (the claim, and once done the alarm with a log line and a
 count in the planner):
@@ -801,7 +807,8 @@ old home let it go once the move was committed here.
 
 The planner refuses unless most of G's voters have no helper registered
 (checked again in the transaction of the fence), and N is a voter that hears
-no leader. With every voter gone, N may be any engine, and G2 starts from S.
+no leader. With every voter gone, as in a group of one voter, N may be any
+other engine, and G2 starts from S.
 If G changed its members just before the loss, etcd may still name one that
 left and lives, and the planner would wait for it for ever. So a copy that
 hears no leader reports the members it knows, and the planner records those of
@@ -820,7 +827,10 @@ one with the highest commit index, asks for the rescue there, and starts the
 others again once it is done.
 
 The operator must be sure that the gone servers stay off or come back with
-their helper: a helper drops G before its engine serves.
+their helper: a helper drops G before its engine serves. An engine that lives
+without its helper goes on serving G, one of a group of one voter until it
+fences itself ("Self-fence"), if it ever does: what it acknowledges after the
+rescue is lost. So stop such an engine first.
 
 G2 has one voter at first (the marker `log/<G2>.alone` lets it start so) and
 serves at once, syncing every write. The planner then makes its other copies,

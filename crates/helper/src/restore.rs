@@ -8,13 +8,15 @@
 //! the newest snapshot and that copy's log, and gets its other two copies
 //! as any group does (`plinth_core::copies`). It is refused while one of the
 //! other voters has a helper, or the last one hears from any: then the group
-//! may still work. The steps are a restore's, below.
+//! may still work. The steps are a restore's, below. If every voter is gone,
+//! as in a group of one, the operator names any other engine.
 //!
 //! **Detector.** A group with one voter is due once that voter's helper has
-//! been missing from etcd (its registration lease ran out) for
-//! `restore_after_ms` without a break, whether it owns vshards or not. Not
-//! while many servers are gone at once: those come back (`Detector::due`). The
-//! decision is a pure function of the etcd view and a clock.
+//! been missing from etcd (its registration lease ran out) for the
+//! `restore_after_ms` it recorded (`fence`), without a break, whether it owns
+//! vshards or not. Not while many servers are gone at once: those come back
+//! (`Detector::due`). The decision is a pure function of the etcd view and a
+//! clock.
 //!
 //! **Restore** ([`restore`]), run by the planner, every step repeatable
 //! from the restore record `restores/<G>` (the claim, then the alarm):
@@ -1298,6 +1300,60 @@ mod tests {
         crate::planner::set_rescue(&d.mover.map, &d.mover.keys, G1, Some(NodeId(3))).await.unwrap();
         d.round(1_030).await.unwrap();
         assert_eq!(asked(&d.mover).await, None);
+    }
+
+    /// A planner of groups of one voter with restores off, beside `cluster`'s
+    /// lost group.
+    async fn restores_off() -> (crate::planner::Driver<FakeCluster, MemCoord>, tokio::sync::watch::Sender<Arc<ClusterView>>) {
+        let (m, v) = cluster().await;
+        let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
+        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 0, ..Default::default() };
+        let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
+        d.clock = || 0;
+        d.wait_on_takeover = false;
+        (d, tx)
+    }
+
+    /// With restores off the planner starts none by itself. One that is past its
+    /// fence is finished all the same: nobody serves that group.
+    #[tokio::test]
+    async fn a_fenced_group_is_finished_with_restores_off() {
+        let (mut d, tx) = restores_off().await;
+        for now in [100_000, 900_000] {
+            assert_eq!(alarms(&d.round(now).await.unwrap()).len(), 0);
+        }
+        assert!(restored_groups(&d).await.is_empty());
+        // Another planner stopped after the fence.
+        lock(&d.mover.cluster.refuse).push(Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(40), term: 4 });
+        assert!(restore(&d.mover, &d.view.borrow().clone(), G1, &gone(1), 99).await.is_err());
+        lock(&d.mover.cluster.refuse).clear();
+        let mut now = loaded(&d.mover).await;
+        now.helpers = d.view.borrow().helpers.clone();
+        tx.send_replace(Arc::new(now));
+        let lines = d.round(900_010).await.unwrap();
+        assert!(matches!(alarms(&lines)[..], [line] if line.contains("on engine 3 from its snapshot at 40: its writes")), "{lines:?}");
+        assert_eq!((record(&d.mover, G1).await.map(|r| r.done), map_of(&d.mover, 1).await.0), (Some(true), G3));
+    }
+
+    /// An operator may ask for the rescue of a group of one voter: with restores
+    /// off, or when it is not to wait. It is carried out, or told why not.
+    #[tokio::test]
+    async fn a_group_of_one_voter_is_rescued_with_restores_off() {
+        let (mut d, tx) = restores_off().await;
+        crate::planner::set_rescue(&d.mover.map, &d.mover.keys, G1, Some(NodeId(3))).await.unwrap();
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.rescues.insert(G1, Rescue { node: NodeId(3), waits: None });
+            v.helpers.insert(NodeId(1), "h1:1".into());
+        });
+        d.round(100_000).await.unwrap();
+        let why = asked(&d.mover).await.and_then(|r| r.waits).unwrap_or_default();
+        assert!(why.contains("it is not gone"), "{why:?}");
+        tx.send_modify(|v| drop(Arc::make_mut(v).helpers.remove(&NodeId(1))));
+        d.mover.cluster.statuses.insert(NodeId(3), vec![]);
+        let lines = d.round(100_010).await.unwrap();
+        assert!(matches!(alarms(&lines)[..], [line] if line.contains("on engine 3 from its snapshot at 40")), "{lines:?}");
+        assert_eq!((asked(&d.mover).await, map_of(&d.mover, 1).await.0), (None, G3));
     }
 
     /// Engine 5 took the place of 2 in the group, and 1 and 5 were lost before

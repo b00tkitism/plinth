@@ -1338,16 +1338,17 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     }
 
     /// Start the groups again whose voters are gone (`restore`): 1-voter
-    /// groups the detector finds due, those an operator asked to rescue, and
-    /// those a restore record claims but does not mark done (a planner
-    /// stopped in the middle). True if any finished.
+    /// groups the detector finds due (none with `restore_after_ms` = 0), those
+    /// an operator asked to rescue, and those a restore record claims but does
+    /// not mark done (a planner stopped in the middle). True if any finished.
     async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
         let one = self.cfg.voters == Voters::ONE;
-        if (one && self.cfg.restore_after_ms == 0) || (!one && view.rescues.is_empty() && view.restores.is_empty()) {
+        let by_itself = one && self.cfg.restore_after_ms > 0;
+        if !by_itself && view.rescues.is_empty() && view.restores.is_empty() {
             return Ok(false);
         }
         let mut due: BTreeMap<GroupId, Lost> = BTreeMap::new();
-        if one {
+        if by_itself {
             due.extend(self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().map(|(g, v)| (g, Lost { gone: vec![v], on: None })));
             let alarms = self.detector.alarms();
             if !alarms.is_empty() && self.may_alarm(now_ms) {
@@ -1379,10 +1380,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             if !self.renewed(log).await {
                 break;
             }
-            let done = match one && lost.on.is_some() {
-                true => Err("groups of one voter are restored by themselves".into()),
-                false => restore::restore(&self.mover, &placing, g, lost, wall_ms()).await,
-            };
+            let done = restore::restore(&self.mover, &placing, g, lost, wall_ms()).await;
             if let Some(text) = asked.get(&g) {
                 self.answer_rescue(g, text, done.as_ref().err()).await?;
             }
@@ -1506,8 +1504,8 @@ pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drain
     .map_err(|e| e.to_string())
 }
 
-/// Ask for the rescue of `group` on engine `node`, which has its last copy,
-/// or take the request back. The planner says in it why it waits, and deletes
+/// Ask for the rescue of `group` on engine `node`, which has its last copy
+/// (any other engine if none is left), or take the request back. The planner says in it why it waits, and deletes
 /// it once the restore record is done.
 pub async fn set_rescue<K: Coord>(map: &K, keys: &EtcdKeys, group: GroupId, node: Option<NodeId>) -> Result<(), String> {
     let key = keys.rescue_key(group);
