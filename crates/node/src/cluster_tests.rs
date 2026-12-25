@@ -1927,7 +1927,8 @@ fn a_new_leaders_first_snapshot_is_whole_so_the_stored_chain_restores_every_key(
     // From here every upload is verified: the log is trimmed behind them.
     let none = BTreeMap::new();
     let trimmed = |w: &World| (0..3).all(|i| w.nodes[i].groups.get(&GROUP).is_some_and(|g| g.status().first_index > LogIndex(1)));
-    assert!(w.run_until(30_000, |w| {
+    // The others' helpers copy nothing: their trims wait a minute for it.
+    assert!(w.run_until(90_000, |w| {
         serve(w, l, helpers[l], true, &none, l);
         trimmed(w)
     }), "no trim: {}", w.describe());

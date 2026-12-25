@@ -19,13 +19,14 @@ use crate::leader::{ask_for_leader, ask_if_member, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::leave::Past;
 use crate::logging::raft_logger;
+use crate::mirror::Mirror;
 use crate::sink::{ClientRef, IoSink, Sink};
 use crate::space::Disks;
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters};
-use plinth_core::control::{Admin, GroupStatus, Members, Role, Uploaded};
+use plinth_core::control::{Admin, DiskSpace, GroupStatus, Members, Role, Uploaded};
 use plinth_core::io::Input;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::peer::{DurableMark, PeerMsg};
@@ -403,6 +404,8 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Check the follower copy against the setting and this member's role
     /// at the next step (a configuration change applied).
     follower_wanted: bool,
+    /// The snapshots the helper put on this node's disk.
+    mirror: Mirror,
     /// Proposed configuration changes by log index (at most one pending
     /// in raft; ordered so a lost leadership answers them in index order).
     conf_waiters: BTreeMap<u64, Admin>,
@@ -503,6 +506,7 @@ impl<E: NodeEngine> Group<E> {
             spare_queued: false,
             rebuild_queued: false,
             follower_wanted: false,
+            mirror: Mirror::default(),
             conf_waiters: BTreeMap::new(),
             read_logs: FastMap::default(),
             read_states: Vec::new(),
@@ -1281,12 +1285,23 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// The helper put a file of this group on the disk, or removed one.
+    pub fn file_changed(&mut self, path: &str) {
+        self.mirror.file_changed(path);
+    }
+
     /// Act on a committed `Trim` once the leader's state, or the follower
     /// copy, is past it (a loading copy still needs the entries above its
-    /// snapshot). A copy too far behind is dropped instead: the log is not
-    /// kept for it.
+    /// snapshot), and the snapshot that covers it is on this node's disk
+    /// (`Mirror::trim_waits`; a leader wrote the ones it trims for). A copy
+    /// too far behind is dropped instead: the log is not kept for it.
     fn trim_if_safe(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(below) = self.raft_log().and_then(RaftLog::owed_trim) else { return };
+        let own = self.leader.as_ref().is_some_and(|l| l.trim_proposed() >= below);
+        let room = env.disks.level(self.me) == DiskSpace::Ok;
+        if !own && self.mirror.trim_waits(below, sink.now) && room {
+            return;
+        }
         if let Some(l) = &self.leader {
             if l.next_apply() < below.0 {
                 return;
@@ -1554,6 +1569,9 @@ impl<E: NodeEngine> Group<E> {
             leader.tick(raw, trim_due, env, sink);
         }
         self.follower_tick(env, sink);
+        if !env.fenced {
+            self.trim_if_safe(env, sink);
+        }
     }
 
     /// Nobody tells a member that it was removed: one that hears no leader

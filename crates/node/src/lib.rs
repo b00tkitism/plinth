@@ -39,6 +39,7 @@ mod groups;
 mod handed;
 mod leader;
 mod logging;
+mod mirror;
 mod outbox;
 mod peers;
 mod raft_id;
@@ -69,6 +70,8 @@ mod lease_tests;
 mod replica_tests;
 #[cfg(test)]
 mod lost_tail_tests;
+#[cfg(test)]
+mod mirror_tests;
 #[cfg(test)]
 mod member_start_tests;
 #[cfg(test)]
@@ -1954,6 +1957,9 @@ impl<E: NodeEngine> Node<E> {
             // The helper replaced or removed it: never read the old file.
             ToEngine::FileChanged { path } => {
                 self.disk.invalidate(&path, &mut sink.out);
+                if let Some(g) = files::group_of(&path).and_then(|id| self.groups.get_mut(&id)) {
+                    g.file_changed(&path);
+                }
                 // A base the helper merged: a RAM cache's leader adopts it.
                 if let Some((group, index)) = files::merged_base_of(&path) {
                     if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {

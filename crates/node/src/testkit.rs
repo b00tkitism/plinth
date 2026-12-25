@@ -832,6 +832,19 @@ pub fn serve<E: NodeEngine>(w: &mut World<E>, i: usize, helper: u64, verify: boo
     bases
 }
 
+/// Stands in for the helper of node `i` (connection `helper`): puts the
+/// snapshots and side parts of node `src` on its disk, and tells it.
+pub fn mirror_snapshots<E: NodeEngine>(w: &mut World<E>, i: usize, helper: u64, src: usize) {
+    let files: Vec<(String, Vec<u8>)> = w.disks[src].files.iter().filter(|(p, _)| p.starts_with("snap/")).map(|(p, b)| (p.clone(), b.clone())).collect();
+    for (path, bytes) in files {
+        if !w.disks[i].files.contains_key(&path) {
+            w.disks[i].make_parents(&path);
+            w.disks[i].files.insert(path.clone(), bytes);
+            w.control(helper, &ToEngine::FileChanged { path });
+        }
+    }
+}
+
 /// Answer the warm segment and engine part uploads of `helper` as verified
 /// in DC 1 and leave snapshot uploads unverified. Returns the snapshot indexes
 /// announced.

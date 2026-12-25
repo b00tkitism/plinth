@@ -513,6 +513,7 @@ fn a_spare_copy_too_far_behind_is_dropped_when_a_trim_needs_its_log() {
     }
     assert!(w.run_until(30_000, |w| {
         serve(w, l, helpers[l], true, &none, l);
+        mirror_snapshots(w, f, helpers[f], l);
         first(w, f) > trimmed_from
     }), "no trim on the follower: {}", w.describe());
     assert!(log_only(&w, f), "the lagging copy was dropped, not the trim held up");
@@ -618,6 +619,7 @@ fn a_trim_held_back_for_a_copy_is_done_after_a_restart() {
     assert_eq!(first(&w, f), 1, "the copy holds the trim back");
     let trimmed = first(&w, l);
     // No later trim helps: the leader's helper is silent from here on.
+    // Its own helper is too: the trim waits a minute for the snapshot.
     restart_member(&mut w, f);
-    assert!(w.run_until(10_000, |w| first(w, f) >= trimmed), "the trim is forgotten: {}", w.describe());
+    assert!(w.run_until(70_000, |w| first(w, f) >= trimmed), "the trim is forgotten: {}", w.describe());
 }

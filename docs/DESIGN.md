@@ -204,6 +204,12 @@ of files the helpers move through S3. A log prefix is trimmed only below a
 snapshot that is verified in S3, with every warm segment up to it verified
 too, and only as far as learners and change-stream cursors allow.
 
+A member that does not lead trims once its own helper has copied that snapshot
+and its side part (`ToEngine::FileChanged`): it can then take over from its own
+disk while S3 is away, as when one machine that ran both the leader and S3 lost
+its power. It waits a minute at most, and not at all on a disk that is `Low`:
+then it needs S3 for a takeover until its helper has caught up.
+
 ## Durability modes
 
 `sync_on_commit` is a top-level setting in each engine's config.

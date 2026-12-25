@@ -1735,6 +1735,11 @@ impl<E: NodeEngine> Leader<E> {
         self.locate(env, sink);
     }
 
+    /// The highest trim this leader proposed: a snapshot it wrote covers it.
+    pub fn trim_proposed(&self) -> LogIndex {
+        self.trim.proposed_below()
+    }
+
     /// Work that follows applying: queued reads whose index is reached,
     /// and file writes.
     fn after_apply(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
