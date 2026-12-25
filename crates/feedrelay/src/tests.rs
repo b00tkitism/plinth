@@ -1239,6 +1239,34 @@ fn an_end_followed_no_more_is_asked_for_again() {
     assert_eq!(ask(p(G1, 20)), [records_to(G1, &[30], 30, true)]);
 }
 
+/// Nor is the word of a node that left the group worth anything once another
+/// one is to be asked.
+#[test]
+fn an_end_told_by_a_node_that_left_the_group_is_asked_for_again() {
+    for voters in [vec![N2], vec![]] {
+        let mut r = relay(&[(G1, None)]);
+        let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+        let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+        assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty(), "waits at the end");
+        let mut out = Vec::new();
+        r.handle(l.land(20), 1, &mut out);
+        drive(&mut r, 1, out, &mut |o| l.answer(o));
+        let known = asks(&mut r, 2, 2, &[p(G1, 20)], 0);
+        assert_eq!(known, vec![Out::Answer { conn: 2, id: 1, answer: Answer::Feed((vec![end(G1, p(G1, 20))], vec![], vec![])) }]);
+        let gone = voters.is_empty();
+        let mut out = Vec::new();
+        r.handle(In::Groups(vec![GroupView { group: G1, voters, restored_as: None }]), 3, &mut out);
+        out.extend(asks(&mut r, 4, 2, &[p(G1, 20)], 0));
+        assert!(!out.iter().any(|o| matches!(o, Out::Answer { .. })), "nobody told it yet: {out:?}");
+        if !gone {
+            l.ends.push(30);
+            l.written = 30;
+            let got = drive(&mut r, 4, out, &mut |o| l.answer(o));
+            assert_eq!(chunks(&got[0].1), [records_to(G1, &[30], 30, true)]);
+        }
+    }
+}
+
 /// The leader's answer at the followed end was cut: there is more, so a
 /// consumer that has read it is not told that it is at the end, and gets
 /// the rest. Once the leader says that nothing more is there, consumers

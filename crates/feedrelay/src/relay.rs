@@ -1528,11 +1528,12 @@ impl Relay {
                 }
             }
             // Where the group's end should be followed, if anywhere. Only a
-            // tick ends it for want of consumers. What an ask heard that is
-            // held no more says nothing about an end.
+            // tick ends it for want of consumers. What an ask heard says
+            // nothing about an end once it is held no more, or another node
+            // is asked.
             let follow = leader.zip(grp.tail);
-            grp.tail_ends &= follow.is_some();
             let held = grp.tail_at.and_then(|n| Some((n, *self.tails.get(&n)?.get(&g)?)));
+            grp.tail_ends &= follow.is_some_and(|(now, _)| held.is_none_or(|(before, _)| before == now));
             if follow != held {
                 if let Some(old) = grp.tail_at.take() {
                     self.tails.get_mut(&old).map(|t| t.remove(&g));
