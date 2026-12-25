@@ -32,6 +32,7 @@ use plinth_core::control::{Admin, FromEngine, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
 use plinth_core::io::{tag, Input, IoError, Output};
+use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
@@ -39,7 +40,7 @@ use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
-use plinth_wire::{encode_into, from_bytes, to_bytes};
+use plinth_wire::{encode_into, from_bytes, to_bytes, Wire};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use crate::raft_id::to_raft;
@@ -81,10 +82,11 @@ const SNAPSHOT_RETRY_MAX_MS: u64 = 60_000;
 const REPEATS_MAX: usize = 64;
 /// Vshards listed in `GroupStatus.hot`.
 const HOT_VSHARDS_MAX: usize = 8;
-/// Most keys in one group reindex job (`FromEngine::IndexRuns`): keeps
-/// the frame well under the control link's frame limit (a key's runs are a
-/// few hundred bytes).
+/// Most keys in one group reindex job (`FromEngine::IndexRuns`).
 const MERGE_JOB_KEYS: usize = 1_024;
+/// Most bytes of runs in one: a quarter of a frame, since the answer repeats
+/// them with where each went. The rest goes with the next jobs.
+const MERGE_JOB_BYTES: usize = CLIENT_FRAME_MAX / 4;
 /// A reindex job with no answer for this long is handed out again (the
 /// helper drops a job on error and says nothing).
 const MERGE_RETRY_MS: u64 = 600_000;
@@ -2918,7 +2920,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Hand the helper the reindex jobs that are due, if none is in flight
     /// (`FromEngine::IndexRuns`): per key, its
     /// block and slice runs, cut before the first run our writer has not
-    /// written yet. `gen`, the applied index, orders the output files;
+    /// written yet, and to what fits in one job (`MERGE_JOB_BYTES`). `gen`, the applied index, orders the output files;
     /// `limits` bound the block's head and pages; `drain` names the
     /// draining files whose pages the jobs' blocks move out (computed after
     /// the cut, from the keys actually sent); `carry` the keys whose runs
@@ -2942,7 +2944,8 @@ impl<E: NodeEngine> Leader<E> {
                 w
             }
         };
-        let ColdJobs { jobs, drain, carry } = self.state.cold_jobs_due(MERGE_JOB_KEYS, now, |runs| cut_unwritten(group, runs, &mut written));
+        let mut room = JobRoom { left: MERGE_JOB_BYTES, buf: Vec::new() };
+        let ColdJobs { jobs, drain, carry } = self.state.cold_jobs_due(MERGE_JOB_KEYS, now, |runs| cut_unwritten(group, runs, &mut written) && room.cut(runs));
         if jobs.is_empty() {
             return;
         }
@@ -4171,8 +4174,38 @@ fn cut_unwritten(group: GroupId, runs: &mut Vec<RunRef>, mut written: impl FnMut
         _ => false,
     });
     let Some(n) = unwritten else { return !runs.is_empty() };
+    cut_at(runs, n)
+}
+
+/// Keep the first `n` of a key's runs, fewer than there are. False if that
+/// leaves nothing to fold (`cut_unwritten`).
+fn cut_at(runs: &mut Vec<RunRef>, n: usize) -> bool {
     runs.truncate(n);
     !matches!(runs.as_slice(), [] | [RunRef { file: RunFile::Merged(_), .. }])
+}
+
+/// The room left in a reindex job.
+struct JobRoom {
+    left: usize,
+    /// Where a run is encoded to know its size.
+    buf: Vec<u8>,
+}
+
+impl JobRoom {
+    /// Cut a key's runs to those that fit. Once one did not, the job is
+    /// full: later keys wait for the next. As `cut_unwritten` otherwise.
+    fn cut(&mut self, runs: &mut Vec<RunRef>) -> bool {
+        for n in 0..runs.len() {
+            self.buf.clear();
+            runs[n].encode(&mut self.buf);
+            if self.buf.len() > self.left {
+                self.left = 0;
+                return cut_at(runs, n);
+            }
+            self.left -= self.buf.len();
+        }
+        true
+    }
 }
 
 /// True if a batch holds a `Slice`.

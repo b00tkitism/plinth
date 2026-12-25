@@ -133,6 +133,9 @@ pub struct KvOf<M: KvMode> {
     /// States changed since the last slice, in apply order (`feed`).
     fed: Vec<KvState>,
     watch: Vec<Key>,
+    /// The reindex jobs due, each a key's runs (no unit has any: a test sets
+    /// them here).
+    pub cold: Vec<(Key, Vec<RunRef>)>,
     mode: PhantomData<M>,
 }
 
@@ -687,11 +690,13 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         }
     }
 
-    fn cold_jobs_due(state: &StateOf<M>, _max: usize, _now: LogTime, _cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
+    fn cold_jobs_due(state: &StateOf<M>, max: usize, _now: LogTime, mut cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
         if M::PROBE & COLD != 0 {
             state.eng.watch.iter().for_each(|k| probe::look(state, *k));
         }
-        ColdJobs::default()
+        let mut jobs: Vec<_> = state.eng.cold.iter().take(max).cloned().collect();
+        jobs.retain_mut(|(_, runs)| cut(runs));
+        ColdJobs { jobs, ..ColdJobs::default() }
     }
 
     fn warm_floor(state: &StateOf<M>) -> Option<LogIndex> {
