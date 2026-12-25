@@ -552,7 +552,12 @@ impl<E: ShellEngine> State<E> {
     /// unit that is still Active (its `Freeze` never committed, e.g. the
     /// leader crashed, but the mover aborted from the map alone) takes the
     /// higher epoch. It never stopped serving, so there is no event.
+    /// Refused if a later move has frozen the unit since: that one may have
+    /// exported it already, and ends it.
     fn unfreeze(&mut self, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        if self.sh.outbox.streams.marks.get(&unit).is_some_and(|m| m.epoch > epoch) {
+            return invalid("stale unfreeze: a later move has frozen the unit");
+        }
         match unit {
             MoveUnit::VShard(v) => match self.sh.vshards.get_mut(&v) {
                 Some(vs) if vs.status == UnitStatus::Active && vs.epoch == epoch => return done0(),

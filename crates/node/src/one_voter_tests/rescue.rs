@@ -264,16 +264,20 @@ fn a_key_frozen_for_a_move_stays_frozen_after_a_rescue() {
     assert_eq!(frozen(&mut c), vec![(unit, 1)]);
     let refused = c.ask(LAST, 899, send(K, 4));
     assert!(matches!(refused, KvReply::Err(_)), "{refused:?}");
-    // The move was given up, and the unfreeze is among the lost writes.
-    assert_eq!(c.step(LAST, Admin::Unfreeze { group: G3, unit, epoch: 1 }), Ok(()));
+    // The move was given up, and the unfreeze is among the lost writes. If
+    // the key's next move is quicker, it takes the frozen key over.
+    assert_eq!(c.step(LAST, Admin::Freeze { group: G3, unit, epoch: 2 }), Ok(()));
+    assert!(c.step(LAST, Admin::Unfreeze { group: G3, unit, epoch: 1 }).is_err());
+    assert_eq!(frozen(&mut c), vec![(unit, 2)]);
+    assert_eq!(c.step(LAST, Admin::Unfreeze { group: G3, unit, epoch: 2 }), Ok(()));
     assert_eq!(frozen(&mut c), vec![]);
     write(&mut c, LAST, 4..=5);
     assert_eq!(history_len(&c.ask(LAST, 900, history(K))), 5);
     // The key's next move starts one epoch higher, and nothing that comes
     // late for the last one ends it.
-    assert_eq!(c.step(LAST, Admin::Freeze { group: G3, unit, epoch: 2 }), Ok(()));
-    assert!(c.step(LAST, Admin::Unfreeze { group: G3, unit, epoch: 1 }).is_err());
-    assert_eq!(frozen(&mut c), vec![(unit, 2)]);
+    assert_eq!(c.step(LAST, Admin::Freeze { group: G3, unit, epoch: 3 }), Ok(()));
+    assert!(c.step(LAST, Admin::Unfreeze { group: G3, unit, epoch: 2 }).is_err());
+    assert_eq!(frozen(&mut c), vec![(unit, 3)]);
 }
 
 /// Group 3 rescued on the last copy, with 5 writes.
