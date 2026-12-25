@@ -44,6 +44,7 @@
 //! reader. A reader anywhere else, or a step not kept, is answered from the
 //! segment: its scan encodes the records it sends (`crate::feed::scan`).
 
+use super::lookups::{Lookups, Question, Wanted};
 use super::*;
 use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, QuietSpans, Scanned, Stop, FEED_READ_MIN, FEED_REPLY_MAX};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
@@ -54,9 +55,6 @@ use plinth_state::FileRead;
 /// Most feed read jobs and lookups in flight per group: more is refused
 /// ("retry later", `Refusal::ReadFeed`).
 pub(crate) const FEED_JOBS_MAX: usize = 1_024;
-/// A lookup the helper never answered (its link went) is forgotten after
-/// this long; the ask it was for is answered by its own timeout.
-const LOOKUP_FORGET_MS: u64 = 60_000;
 /// Slices keep their feed records in RAM this long after a reader last
 /// asked at the group's end: past the longest wait, a reader still there
 /// has asked again.
@@ -71,8 +69,8 @@ const TAILS_IN_FLIGHT_MAX: usize = 2;
 /// The feed side of one leader.
 pub(crate) struct FeedServe {
     reads: Reads<FeedJob, ()>,
-    /// `NextSegment` requests in flight.
-    lookups: FastMap<u64, Lookup>,
+    /// Next-segment lookups, and the parts that wait for them.
+    lookups: Lookups<Lookup>,
     /// Where the last landed write that held a feed record ended: its
     /// segment and the segment's length after it.
     fed_to: Option<(LogIndex, u64)>,
@@ -138,17 +136,16 @@ struct Lookup {
     records: FeedRecords,
     /// The part's budget, to read on with.
     budget: usize,
-    at: Mono,
 }
 
 impl FeedServe {
     pub fn new(group: GroupId) -> Self {
-        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: FastMap::default(), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None, quiet: QuietSpans::new(QUIET_SEGMENTS_MAX) }
+        Self { reads: Reads::new(group, Lane::Feed).reading_written(), lookups: Lookups::new(FEED_JOBS_MAX), fed_to: None, tail: None, tails_written: VecDeque::new(), watch_until: None, quiet: QuietSpans::new(QUIET_SEGMENTS_MAX) }
     }
 
-    /// Jobs and lookups in flight.
+    /// Parts being read, or waiting for a lookup.
     fn busy(&self) -> usize {
-        self.reads.len() + self.lookups.len()
+        self.reads.len() + self.lookups.waiting()
     }
 }
 
@@ -238,8 +235,7 @@ impl<E: NodeEngine> Leader<E> {
             return Some(PartOut::Busy);
         }
         if pos.seg == LogIndex(0) {
-            self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget, at: sink.now }, sink);
-            return None;
+            return self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget }, env, sink);
         }
         // Where reading starts: past bytes a read found no feed record in.
         let (at, trailer) = self.feed.quiet.read_from(src.owner, pos);
@@ -259,7 +255,7 @@ impl<E: NodeEngine> Leader<E> {
                     // At the segment's start only for a reader that lacks
                     // no segment before it: else the header is read.
                     let linked = pos.offset > 0 || self.state.newest_opened().is_some_and(|(seg, before)| seg == pos.seg && pos.has_read(&before));
-                    if let Some(out) = linked.then(|| self.feed_from_tail(part, pos, budget, end, sink)).flatten() {
+                    if let Some(out) = linked.then(|| self.feed_from_tail(part, pos, budget, end, env, sink)).flatten() {
                         return Some(out);
                     }
                     if at >= end {
@@ -276,8 +272,7 @@ impl<E: NodeEngine> Leader<E> {
         };
         if trailer {
             // Nothing more in the segment: on in the next.
-            self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget, at: sink.now }, sink);
-            return None;
+            return self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget }, env, sink);
         }
         self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None, left: None }, Round::First, env, sink)
     }
@@ -333,7 +328,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Answer a part of this leader's own group at `pos` from the newest
     /// landed step kept in RAM, if it holds the position (`scan_tail`);
     /// `end` is how far the segment is written.
-    fn feed_from_tail(&mut self, part: PartOf, pos: FeedPos, budget: usize, end: u64, sink: &mut Sink<E>) -> Option<PartOut> {
+    fn feed_from_tail(&mut self, part: PartOf, pos: FeedPos, budget: usize, end: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let tail = self.feed.tail.as_ref()?;
         let history = self.state.feed_history();
         let held = |m: FeedMark| history.term_at(m.index) == Some(m.term);
@@ -349,7 +344,7 @@ impl<E: NodeEngine> Leader<E> {
         let src = FeedSource { owner: self.group, restore: None };
         let whole = next.offset >= end;
         let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, reread: false, back: None, left: None };
-        self.feed_answer(job, records, next, stop, sink)
+        self.feed_answer(job, records, next, stop, env, sink)
     }
 
     /// Where `group`'s segments come from for this leader: its own, or a
@@ -388,8 +383,7 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 // Gone for good, or a fault that passes: the helper's
                 // listing says which (`on_next_segment`).
-                self.feed_lookup(Lookup { part: job.part, pos: job.pos, ask: Ask::From, src: job.src, records: FeedRecords::new(), budget: job.budget, at: sink.now }, sink);
-                return None;
+                return self.feed_lookup(Lookup { part: job.part, pos: job.pos, ask: Ask::From, src: job.src, records: FeedRecords::new(), budget: job.budget }, env, sink);
             }
         };
         if let Some(mut scanned) = job.scanned.take() {
@@ -399,7 +393,7 @@ impl<E: NodeEngine> Leader<E> {
                 return Some(self.feed_damaged(&job, "a record that fails its check", env, sink));
             }
             let (next, stop) = (scanned.next, scanned.stop);
-            return self.feed_answer(job, scanned.into_records(), next, stop, sink);
+            return self.feed_answer(job, scanned.into_records(), next, stop, env, sink);
         }
         let bytes = data.pop().unwrap_or_default();
         self.stats.feed.read_bytes += bytes.len() as u64;
@@ -468,7 +462,7 @@ impl<E: NodeEngine> Leader<E> {
             _ => {
                 job.whole = whole && !lost;
                 let (next, stop) = (scanned.next, scanned.stop);
-                self.feed_answer(job, scanned.into_records(), next, stop, sink)
+                self.feed_answer(job, scanned.into_records(), next, stop, env, sink)
             }
         }
     }
@@ -522,7 +516,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The part's answer from a scan: records and where to go on, or a
     /// lookup of the next segment first.
-    fn feed_answer(&mut self, job: FeedJob, records: FeedRecords, next: FeedPos, stop: Stop, sink: &mut Sink<E>) -> Option<PartOut> {
+    fn feed_answer(&mut self, job: FeedJob, records: FeedRecords, next: FeedPos, stop: Stop, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         self.stats.feed.sent_bytes += records.wire_len() as u64;
         if records.is_empty() && next != job.pos && !matches!(stop, Stop::Trailer | Stop::Stale) {
             self.stats.feed.moved += 1;
@@ -532,12 +526,11 @@ impl<E: NodeEngine> Leader<E> {
         match stop {
             // Read on in the segment after this one.
             Stop::Trailer | Stop::Stale => {
-                let l = Lookup { part: job.part, pos: next, ask: Ask::After, src: job.src, records, budget: job.budget, at: sink.now };
+                let l = Lookup { part: job.part, pos: next, ask: Ask::After, src: job.src, records, budget: job.budget };
                 if let Some((next, at_end)) = self.feed_goes_on(l.src, l.pos) {
                     return Some(self.feed_moved(l, next, at_end));
                 }
-                self.feed_lookup(l, sink);
-                None
+                self.feed_lookup(l, env, sink)
             }
             Stop::Restore => match job.src.hop(next) {
                 Some(hop) => chunk(records, hop, false),
@@ -550,42 +543,47 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Ask the helper for the segment after the lookup's `pos.seg` (the first at 0),
-    /// or for the first at or after it (`Ask`).
-    fn feed_lookup(&mut self, lookup: Lookup, sink: &mut Sink<E>) {
+    /// or for the first at or after it (`Ask`). The part's answer if it is
+    /// known already, or cannot be asked for now.
+    fn feed_lookup(&mut self, lookup: Lookup, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let after = match lookup.ask {
             Ask::After => lookup.pos.seg,
             // A segment read is never of segment 0 (that is a lookup).
             Ask::From => LogIndex(lookup.pos.seg.0 - 1),
         };
-        let request = sink.next_segment(self.group, lookup.src.owner, after, lookup.pos.last.index, lookup.src.below());
-        self.feed.lookups.insert(request, lookup);
+        let q = Question { owner: lookup.src.owner, after, read: lookup.pos.last.index, below: lookup.src.below() };
+        let (me, now) = (self.group, sink.now);
+        match self.feed.lookups.want(q, lookup, now, || sink.next_segment(me, q.owner, q.after, q.read, q.below)) {
+            Wanted::Waits => None,
+            Wanted::Named(l, named) => self.feed_looked_up(l, &Ok(named), env, sink),
+            Wanted::Full(l) => Some(self.feed_retry(l)),
+        }
     }
 
     /// `ToEngine::NextSegment`. True if the request was ours.
     pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        let Some(l) = self.feed.lookups.remove(&request) else { return false };
-        let of = l.part;
-        if let Some(out) = self.feed_looked_up(l, result, env, sink) {
-            sink.feed_done.push(PartDone { of, out });
+        let Some(waiting) = self.feed.lookups.answered(request, &result, sink.now) else { return false };
+        if let Err(why) = &result {
+            warn!(self.log, "next feed segment unknown"; "group" => self.group.0, "error" => why);
+        }
+        for l in waiting {
+            let of = l.part;
+            if let Some(out) = self.feed_looked_up(l, &result, env, sink) {
+                sink.feed_done.push(PartDone { of, out });
+            }
         }
         true
     }
 
     /// The answer of a lookup's part, or a read of the segment it named
     /// first (`None`).
-    fn feed_looked_up(&mut self, l: Lookup, result: Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+    fn feed_looked_up(&mut self, l: Lookup, result: &Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let (group, owner) = (l.pos.group, l.src.owner);
         // Written since the lookup was sent.
         if let Some((next, at_end)) = self.feed_goes_on(l.src, l.pos) {
             return Some(self.feed_moved(l, next, at_end));
         }
-        let named = match result {
-            Ok(named) => named,
-            Err(why) => {
-                warn!(self.log, "next feed segment unknown"; "group" => self.group.0, "of" => owner.0, "after" => l.pos.seg.0, "error" => why);
-                return Some(self.feed_retry(l));
-            }
-        };
+        let Ok(named) = *result else { return Some(self.feed_retry(l)) };
         // The segment whose read failed still exists, or the segment holds a
         // record the reader lacks: the fault (disk, S3) passes, so retry
         // later. Else read on in the next one.
@@ -724,28 +722,29 @@ impl<E: NodeEngine> Leader<E> {
         self.feed.tails_written.clear();
     }
 
-    /// Reads that waited too long for a segment from S3
-    /// (`Leader::expire_downloads`).
+    /// Reads that waited too long for a segment from S3, or for the
+    /// helper to name the next one (`Leader::expire_downloads`).
     pub(crate) fn feed_expire_downloads(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         for d in self.feed.reads.expire_downloads(env.disk, sink.now) {
             self.feed_finished(d, env, sink);
         }
+        for l in self.feed.lookups.expire(sink.now) {
+            let of = l.part;
+            let out = self.feed_retry(l);
+            sink.feed_done.push(PartDone { of, out });
+        }
     }
 
-    /// Every tick: opens to send again, lookups the helper lost.
+    /// Every tick: opens to send again.
     pub(crate) fn feed_tick(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.feed.reads.retry_opens(&self.writer, env.disk, sink);
-        let now = sink.now;
-        self.feed.lookups.retain(|_, l| now.since(l.at) < LOOKUP_FORGET_MS.saturating_mul(1_000_000));
-        self.feed_unwatch_idle(now);
+        self.feed_unwatch_idle(sink.now);
     }
 
     /// Leadership is over: every part in flight is redirected.
     pub(crate) fn feed_abandon(&mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let mut parts: Vec<PartOf> = self.feed.reads.cancel_all(env.disk, sink).into_iter().map(|j| j.part).collect();
-        let mut lookups: Vec<(u64, PartOf)> = self.feed.lookups.drain().map(|(r, l)| (r, l.part)).collect();
-        lookups.sort_unstable_by_key(|(r, _)| *r);
-        parts.extend(lookups.into_iter().map(|(_, p)| p));
+        parts.extend(self.feed.lookups.abandon().into_iter().map(|l| l.part));
         for of in parts {
             sink.feed_done.push(PartDone { of, out: PartOut::NotLeader(hint) });
         }

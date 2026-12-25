@@ -1037,7 +1037,12 @@ from the position, through the same bounded disk reads as everything else
   (`FromEngine::NextSegment`): the local folder's first after it if its
   header says that no record the reader lacks lies before it, without asking
   S3. Else the lower of it and S3's first, since either may lack one (a
-  segment another leader closed, one not uploaded yet);
+  segment another leader closed, one not uploaded yet). S3 may be slow to
+  list, or hang: a position waits at most 500 ms (`DOWNLOAD_WAIT_MS`, as for
+  a segment from S3) and is then answered with the records read before, or
+  is to be retried later. The lookup goes on, one for all readers that ask
+  the same, and its answer serves the next ask, so a slow listing gets a
+  reader on too. The helper gives S3 up after 5 s;
 - a segment that fails to read is looked up the same way, as the first
   at or after it. The segment itself: the fault
   passes, and the position is to be retried later, as after a lookup that
@@ -1130,7 +1135,10 @@ position of an ask is served, in this order:
   one leader answer wakes every consumer waiting there. Consumers may wait
   at several positions of a group, before and after marks that follow its
   last record: the furthest is followed, and the others ask the leader
-  once more when it moves;
+  once more when it moves. "At the end" is told only to an ask that came
+  before the leader was asked, or while the tail ask follows that end: a kept
+  answer that said so may be old. A consumer that comes to an end nobody
+  followed waits for one tail ask that does not wait at the leader;
 - **from S3**: the relay asks each group's leader once for its history
   (`CoreRequest::FeedInfo`: the terms and restores of `FeedHistory`, the
   applied end, and `stored`, the newest snapshot of this leadership
@@ -1152,7 +1160,8 @@ position of an ask is served, in this order:
   the feed off is crossed a segment an ask. While S3 fails, or leaves a
   request unanswered for 5 s, the positions go to the leader instead, but
   for one read at a time, after 10 ms doubling to 1 s, that tries whether S3
-  answers again;
+  answers again. A segment the relay keeps a copy of is read from that
+  whatever S3 does, and such a read is no sign that S3 answers;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
   every consumer at that position.
@@ -1178,8 +1187,10 @@ position is read once for every consumer at it, and a result nobody waits for
 any more is kept in RAM. A position whose leader could not read it (it
 said "retry later" or answered it unmoved and not at its end) is read again
 only after a wait of its own, 10 ms doubling to 1 s, and is then asked of the
-leader together with others like it only, so a slow read never delays the
-positions the leader can answer at once.
+leader together with others like it only, on a connection of their own (the
+*slow* one). The leader may wait for S3 there, again and again, while it
+answers the others at once; only a position's first ask can hold the back
+connection, for as long as the leader waits for S3 (a half second a read).
 "Retry later" is the consumer's answer only if no group has anything else to
 say.
 
@@ -1187,7 +1198,8 @@ Asks to a node hold at most `SUBSCRIBE_GROUPS_MAX` groups (more followed
 ends: more tail connections). A failed upstream ask (no leader found, a lost
 node, a leader not serving yet) makes the group's next ask wait, 10 ms
 doubling to 1 s; an ask of which no group got any answer 30 s after its wait ends is
-answered "retry later". An upstream ask unanswered for as long means that the
+answered "retry later". A leader too gives up a read that long after an
+ask's wait, and answers. So an upstream ask unanswered for 35 s means that the
 node hangs (its host still answers TCP), and the node counts as lost.
 
 **Cold pages.** Over time an engine folds a unit's warm records into page

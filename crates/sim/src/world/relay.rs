@@ -5,8 +5,8 @@
 //! - **Readers** ask it in process, on one connection per reader and group
 //!   (`consumer_conn`), and get its answers at once.
 //! - **Nodes**: its `Read` and `Info` asks go to the engines framed as a
-//!   client's, on three connections per node (tail, back, info). A
-//!   connection that closes takes the node's other two with it, and the
+//!   client's, on a connection per node and lane (tail, back, slow, info). A
+//!   connection that closes takes the node's others with it, and the
 //!   relay is told `NodeLost`; so is an ask to a node that is down, a few
 //!   ms later (a refused connect).
 //! - **S3**: `Fetch` and `List` are answered from the world's S3 a few ms
@@ -16,8 +16,8 @@
 //!   whenever they change (checked at every tick).
 //!
 //! Checks (violations):
-//! - **one reader per group**: a node holds at most two feed asks (the
-//!   relay's tail and back asks), whatever the number of readers;
+//! - **one reader per group**: a node holds at most three feed asks (the
+//!   relay's tail, back and slow asks), whatever the number of readers;
 //! - **the stored bound**: whenever a leader's `FeedInfo` says S3 holds
 //!   every segment of the history named at or below `stored`, every such
 //!   segment on that leader's disk that holds a record of the history is
@@ -55,6 +55,7 @@ const CLOSE_SETTLE_MS: u64 = 1_000;
 enum Link {
     Tail(u32),
     Back,
+    Slow,
     Info,
 }
 
@@ -63,6 +64,7 @@ impl Link {
         match lane {
             Lane::Tail(k) => Link::Tail(k),
             Lane::Back => Link::Back,
+            Lane::Slow => Link::Slow,
         }
     }
 }
@@ -162,7 +164,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// One node holds at most the relay's tail and back asks, once the
+    /// One node holds at most the relay's tail, back and slow asks, once the
     /// closes of its old connections have arrived.
     fn relay_count_asks(&mut self) {
         let now = self.now;
@@ -175,8 +177,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 continue;
             }
             sr.peak_node_asks = sr.peak_node_asks.max(n);
-            if n > 2 {
-                sr.violations.push(Violation(format!("feed relay: node {} holds {n} feed asks (at most its tail and back asks)", i + 1)));
+            if n > 3 {
+                sr.violations.push(Violation(format!("feed relay: node {} holds {n} feed asks (at most its tail, back and slow asks)", i + 1)));
             }
         }
     }
@@ -197,11 +199,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         self.relay_send(ask, node, Link::of(lane), request);
                     }
                     Out::Info { ask, node, groups } => self.relay_send(ask, node, Link::Info, CoreRequest::FeedInfo { groups }),
-                    Out::Fetch { req, owner, seg, offset, len } => {
+                    // Its process keeps no copy here.
+                    Out::Fetch { req, ask: false, .. } => queue.push_back(In::Fetched { req, asked: false, result: Ok(None) }),
+                    Out::Fetch { req, ask: true, owner, seg, offset, len } => {
                         let key = self.relay_key(owner, seg);
                         let cut = |b: &Vec<u8>| b[(offset as usize).min(b.len())..(offset as usize).saturating_add(len as usize).min(b.len())].to_vec();
                         let found = self.s3.get(&key).map(cut);
-                        self.relay_s3(found, |result| In::Fetched { req, result });
+                        self.relay_s3(found, |result| In::Fetched { req, asked: true, result });
                     }
                     Out::List { req, owner, after, below } => {
                         let found = self.relay_list(owner, after, below);
@@ -331,7 +335,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// A connection to node `i` went: the other two go with it, and the
+    /// A connection to node `i` went: the others go with it, and the
     /// relay forgets the node's asks.
     fn relay_lost(&mut self, i: usize) {
         let now = self.now;

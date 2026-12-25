@@ -1614,6 +1614,12 @@ fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime)
     young.or(newest)
 }
 
+/// S3 has this long to answer the listing of a reader's next segment. An
+/// engine asks once and waits for the answer, so one that never comes would
+/// hold the reader until the store client gives up, minutes later. Less than
+/// the time after which the engine sends the question again.
+const NEXT_SEGMENT_WAIT: Duration = Duration::from_secs(5);
+
 /// The first warm segment of `group` named after `after` and below
 /// `below` (both exclusive), for a feed reader whose last record is at
 /// `read` (`FromEngine::NextSegment`): the local folder's first, if its
@@ -1635,7 +1641,8 @@ pub async fn next_segment<S: ObjectStore>(
         return Ok(local);
     }
     let start = format!("{prefix}{:020}", after.0);
-    let listed = store.list(prefix, Some(&start), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
+    let listed = tokio::time::timeout(NEXT_SEGMENT_WAIT, store.list(prefix, Some(&start), 1)).await;
+    let listed = listed.map_err(|_| format!("listing {prefix}: no answer in {NEXT_SEGMENT_WAIT:?}"))?.map_err(|e| format!("listing {prefix}: {e}"))?;
     let stored = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts);
     Ok(match (local, stored) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -4130,6 +4137,37 @@ mod tests {
         *lock(&s.fail_lists) = 0;
         assert_eq!(next(20, 25).await, Ok(Some(LogIndex(30))), "where S3 has it");
         assert_eq!(*lock(&s.lists), 1);
+    }
+
+    /// S3 that takes the listing and never answers is an error soon, not
+    /// after the store client's minutes.
+    #[tokio::test(start_paused = true)]
+    async fn next_segment_gives_up_a_listing_that_hangs() {
+        struct Hangs;
+        impl ObjectStore for Hangs {
+            fn dc(&self) -> DcId {
+                DcId(1)
+            }
+            async fn put_file(&self, _: &str, _: &Path, _: u64, _: u32, _: bool) -> Result<(), StoreError> {
+                unreachable!("only listed")
+            }
+            async fn head(&self, _: &str) -> Result<Option<ObjectMeta>, StoreError> {
+                unreachable!("only listed")
+            }
+            async fn get_to_file(&self, _: &str, _: &Path) -> Result<Option<Downloaded>, StoreError> {
+                unreachable!("only listed")
+            }
+            async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<String>, StoreError> {
+                std::future::pending().await
+            }
+            async fn delete(&self, _: &str) -> Result<(), StoreError> {
+                unreachable!("only listed")
+            }
+        }
+        let (_d, data) = data("next-seg-hangs").await;
+        let ask = next_segment(&Hangs, &data, GroupId(1), "warm/", (LogIndex(0), LogIndex(0), None));
+        let got = tokio::time::timeout(Duration::from_secs(60), ask).await.expect("no answer in a minute");
+        assert!(got.unwrap_err().contains("no answer"));
     }
 
     /// A local folder that cannot be listed is an error, not "no local
