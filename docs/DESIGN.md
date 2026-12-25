@@ -359,12 +359,11 @@ again. Engines of one cluster run one version.
 A lost sync window loses whatever its entries did, core commands included,
 but never an admin step the helper was told is done: in this mode a leader
 answers an applied step (and a member change) only once the quorum-durable
-index (above) reached its entry, so a quorum holds it on disk. The same holds
-for a step it answers from the state it has (a repeated import, `Kept`): that
-waits for everything applied so far. Its own
-`syncfs` is not enough, as a window both followers lose takes the step back
-with the next leader. That is up to one sync period later. Otherwise a lost step would
-stay lost after the helper went on with the next one; a home move would end
+index (above) reached its entry, so a quorum holds it on disk. A step it
+answers from the state it has (a repeated import, `Kept`) waits for everything
+applied so far. Its own `syncfs` is not enough, as a window both followers lose
+takes the step back with the next leader. That is up to one sync period later.
+Otherwise a lost step would stay lost after the helper went on with the next one; a home move would end
 with the key still frozen at its source, refused as moved forever. A
 leadership that ends first answers it as of unknown outcome, and the helper
 repeats it (every step is idempotent).
@@ -490,7 +489,7 @@ count in the planner):
    `Freeze` waits for (a key on its way to another DC, entries held for the
    vshard's last move) was over when G let the vshard go. G2 takes no delivery
    and fires no timer before that applied, nor while the map still names G for
-   a vshard it has: a move out of G may just be committed. What the old copy
+   a vshard it serves: a move out of G may just be committed. What the old copy
    took would be lost with it. It lets it go only when told to: it names
    it to its helper (`GroupStatus::strays`), and the planner has it released
    once the new group has the vshard for good (`Admin::Kept`, "The vshard map
@@ -506,7 +505,7 @@ after S, the vshard or key goes back to the source, which holds it frozen
 until the move ends. G2 may then hold the unit all the same, as it was when G
 gave it away long before: what the move brought is told from that by its epoch
 (`cluster::came`), and an older copy is never served. G2 is asked before the map
-names it, which freezes that copy. A vshard goes back too of which only the base of a live move
+names it, which freezes that copy whatever waits in it. A vshard goes back too of which only the base of a live move
 came before S and the delta after it (`VShard::lacks_delta`), unless the
 source let it go already: then the base is all there is, and G2 serves it. No
 move starts between a lost group and the one restored from it.

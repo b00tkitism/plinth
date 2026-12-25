@@ -906,26 +906,17 @@ mod tests {
 
     /// Such an old copy is frozen before the map names the new group for the
     /// vshard: named before, it would take writes, and they would go with it.
-    /// One that a move's freeze is refused for is not serving either once the
-    /// new group froze it itself, as a vshard that the map gives to another.
     #[tokio::test]
     async fn a_restore_freezes_an_old_copy_before_the_map_names_it() {
         let unit = MoveUnit::VShard(VShardId(1));
-        for why in [None, Some("Invalid(\"entries of the unit still wait for an earlier move\")")] {
-            let (mut m, v) = cluster().await;
-            record_move(&m, unit, G1).await;
-            let ask = Admin::Freeze { group: G3, unit, epoch: 0 };
-            match why {
-                None => lock(&m.cluster.refuse).push(ask),
-                Some(why) => m.cluster.says.push((ask, why.into())),
-            }
-            assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
-            assert_eq!(map_of(&m, 1).await.0, G1, "{why:?}");
-            lock(&m.cluster.refuse).clear();
-            m.cluster.says.clear();
-            restore(&m, &v, G1, &gone(1), 99).await.unwrap();
-            assert_eq!(map_of(&m, 1).await, (G3, MapEpoch(2)));
-        }
+        let (m, v) = cluster().await;
+        record_move(&m, unit, G1).await;
+        lock(&m.cluster.refuse).push(Admin::Freeze { group: G3, unit, epoch: 0 });
+        assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
+        assert_eq!(map_of(&m, 1).await.0, G1);
+        lock(&m.cluster.refuse).clear();
+        restore(&m, &v, G1, &gone(1), 99).await.unwrap();
+        assert_eq!(map_of(&m, 1).await, (G3, MapEpoch(2)));
     }
 
     /// A key of the old group is on its way to another DC. The snapshot may be

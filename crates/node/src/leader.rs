@@ -658,8 +658,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     strays_seen: bool,
     /// Those it found last (`GroupStatus::strays`).
     strays: Vec<VShardId>,
-    /// The map still gives a vshard here to a group this one was restored
-    /// from, or is not known yet (`unsettled`).
+    /// The map still gives a vshard served here to a group this one was
+    /// restored from, or is not known yet (`unsettled`).
     map_behind: bool,
     /// One of the strays is not frozen yet.
     stray_served: bool,
@@ -2745,11 +2745,14 @@ impl<E: NodeEngine> Leader<E> {
         self.map_behind = !env.routing.known();
         let mut steps = Vec::new();
         for (v, status, here) in self.state.vshards() {
-            let named = env.routing.group_of(v);
-            self.map_behind |= old.iter().any(|r| Some(r.group) == named);
+            let (served, named) = (status == UnitStatus::Active, env.routing.group_of(v));
+            if old.iter().any(|r| Some(r.group) == named) {
+                self.map_behind |= served;
+                continue;
+            }
             let Some(o) = env.routing.owner_entry(v).filter(|o| o.group != self.group && o.epoch.0 > here) else { continue };
             self.strays.push(v);
-            if status == UnitStatus::Active {
+            if served {
                 steps.push(MoveCmd::FreezeStray { vshard: v, epoch: o.epoch.0 });
             }
         }
@@ -4246,6 +4249,12 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mv = |cmd: MoveCmd| Some(E::Cmd::from(CoreCmd::Move(cmd)));
         let cmd = match &admin {
+            // The map is past the epoch it names: a mover asks a group restored
+            // from an older copy for what a move brought (`cluster::came` of the
+            // helper). A copy from before that move went since, too.
+            Admin::Freeze { unit: MoveUnit::VShard(v), epoch, .. } if env.routing.owner_entry(*v).is_some_and(|o| o.epoch.0 > *epoch) => {
+                mv(MoveCmd::FreezeStray { vshard: *v, epoch: *epoch })
+            }
             Admin::Freeze { unit, epoch, .. } => mv(MoveCmd::Freeze { unit: *unit, epoch: *epoch }),
             Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
             Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),

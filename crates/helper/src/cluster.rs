@@ -199,18 +199,14 @@ pub(crate) async fn kept<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, epoc
 /// first, that it has the unit as of that move or later; then, what it has
 /// otherwise (nothing, a note that the key left, an older import, or an older
 /// copy of a key).
-pub(crate) const CAME: &[&str] = &["stale freeze", "unknown vshard", "WrongDc", "cannot be frozen", WAITS];
-const WAITS: &str = "still wait for an earlier move";
+pub(crate) const CAME: &[&str] = &["stale freeze", "unknown vshard", "WrongDc", "cannot be frozen", "still wait for an earlier move"];
 
 /// Whether `group`, restored in place of the target of a move that started
 /// from `epoch`, has what that move brought: its import, or the unit served
 /// since. It may be from before that, and have the unit as it was when it gave
-/// it away once: this freezes such a copy. For a vshard that is refused while
-/// something waits in it, until the group's leader froze it all the same: the
-/// map gives it to another group (`MoveCmd::FreezeStray`).
+/// it away once: this freezes such a copy.
 pub(crate) async fn came<C: Cluster>(c: &C, nodes: &[NodeId], group: GroupId, unit: MoveUnit, epoch: u64, deadline: Instant) -> Result<bool, String> {
-    let known: Vec<&str> = CAME.iter().copied().filter(|why| *why != WAITS || matches!(unit, MoveUnit::Key(_))).collect();
-    Ok(ask(c, nodes, &Admin::Freeze { group, unit, epoch }, &known, deadline).await? == Some(0))
+    Ok(ask(c, nodes, &Admin::Freeze { group, unit, epoch }, CAME, deadline).await? == Some(0))
 }
 
 /// The refusal of `DropImport` for a unit that is no import.

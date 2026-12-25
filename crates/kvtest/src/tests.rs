@@ -1652,7 +1652,7 @@ fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() 
     assert_eq!(r.one(freeze(3)).0, done);
     assert_eq!(r.one(mv(MoveCmd::Release { unit: vshard, home: DC, epoch: 3 })).0, done);
     assert!(r.s.frozen_keys().is_empty() && !r.s.sh.vshards.contains_key(&key(1).vshard()));
-    assert_eq!(r.one(freeze(3)).0, done, "gone");
+    assert!(matches!(r.one(freeze(3)).0, KvReply::Err(CoreError::Invalid(_))), "gone");
 }
 
 /// A group is asked by a `Freeze` whether it has what a move brought. An import
