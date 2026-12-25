@@ -729,13 +729,11 @@ async fn old_sides<S: ObjectStore>(store: &S, group: GroupId, old: impl Fn(LogIn
 /// snapshot index S at or after `needed` (the log may start below a
 /// snapshot index: a learner or cursor holds the trim lower), at
 /// `fetch/<request>`, with S (`ToEngine::Fetched::covers`): the base stored
-/// at S if there is one, else the newest base
-/// below S merged with every delta after it up to S (with no base, the
-/// group's deltas from its first, which holds every key). Tried per store,
-/// then per DC prefix (never mixing them). Never a lone delta (it holds
-/// only the keys changed since the snapshot before), never a base ending
-/// below `needed`; "not yet" if no snapshot reaches it (the engine asks
-/// again).
+/// at S if there is one, else the chain up to S merged ([`merge_chain`]).
+/// Tried per store, then per DC prefix (never mixing them). Never a lone
+/// delta (it holds only the keys changed since the snapshot before), never
+/// a base ending below `needed`; "not yet" if no snapshot reaches it (the
+/// engine asks again).
 pub async fn fetch_base<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -821,39 +819,75 @@ pub(crate) async fn base_at<S: ObjectStore>(store: &S, data_dir: &str, group: Gr
 }
 
 /// Merge `group`'s chain under one store and DC prefix up to `index` (a
-/// snapshot index there) into `out`, synced and verified: the newest base
-/// at or below `index` and every delta after it up to `index` (with no
-/// base, the group's deltas from its first, which holds every key).
+/// snapshot index there) into `out`, synced and verified: the newest file at
+/// or below `index` that holds every key (a base, or a whole delta) and
+/// every delta after it up to `index`.
 pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, out: &Path) -> Result<(), FetchFailed> {
-    let next = LogIndex(index.0.saturating_add(1));
-    let base_prefix = object_prefix(group, Kind::Base);
-    let bases = list_until(store, &base_prefix, None, Some(&object_key(group, Kind::Base, next))).await?;
-    let base = bases.last().filter(|k| parse_object_key(&base_prefix, k).is_some()).cloned();
-    let snap_prefix = object_prefix(group, Kind::Snap);
-    let after = base.as_ref().and_then(|k| parse_object_key(&base_prefix, k)).map(|b| object_key(group, Kind::Snap, b));
-    let deltas = list_until(store, &snap_prefix, after, Some(&object_key(group, Kind::Snap, next))).await?;
-    let keys: Vec<String> = base.into_iter().chain(deltas).collect();
-    let mut files = Vec::with_capacity(keys.len());
+    let mut files = Vec::new();
     let result = async {
-        for key in &keys {
-            let tmp = tmp_path(data_dir, key);
-            files.push(tmp.clone());
-            match store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? {
-                Some(d) if d.intact() => {}
-                Some(d) => return Err(FetchFailed::damaged(key, &d)),
-                None => return Err(FetchFailed::Missing(format!("{key} vanished"))),
-            }
-        }
+        let passed = fetch_chain(store, data_dir, group, index, &mut files).await?;
+        files.reverse();
         // Decodes every key: off the async threads. Each file is what was
         // uploaded, so what does not merge is a chain with a gap.
         tokio::task::block_in_place(|| merge_snapshots(&files, out))
-            .map_err(|e| FetchFailed::Missing(format!("merge of {} files up to {}: {e}", files.len(), index.0)))
+            .map_err(|e| passed.unwrap_or(FetchFailed::Missing(format!("merge of {} files up to {}: {e}", files.len(), index.0))))
     }
     .await;
     for tmp in &files {
         let _ = tokio::fs::remove_file(tmp).await;
     }
     result
+}
+
+/// Download the files [`merge_chain`] merges, the newest first, and add their
+/// paths to `files`: back to the first that holds every key, so nothing that
+/// is wrong with an older one refuses the chain. A base that is damaged or
+/// gone is passed, as the one before it and the deltas after that hold the
+/// same; returns what was wrong with it.
+async fn fetch_chain<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, files: &mut Vec<PathBuf>) -> Result<Option<FetchFailed>, FetchFailed> {
+    let past = |kind, i: LogIndex| object_key(group, kind, LogIndex(i.0.saturating_add(1)));
+    let (base_prefix, snap_prefix) = (object_prefix(group, Kind::Base), object_prefix(group, Kind::Snap));
+    let listed = list_until(store, &base_prefix, None, Some(&past(Kind::Base, index))).await?;
+    let mut bases: Vec<LogIndex> = listed.iter().filter_map(|k| parse_object_key(&base_prefix, k)).collect();
+    let (mut last, mut passed) = (index, None);
+    loop {
+        let base = bases.pop();
+        let after = base.map(|b| object_key(group, Kind::Snap, b));
+        for key in list_until(store, &snap_prefix, after, Some(&past(Kind::Snap, last))).await?.iter().rev() {
+            let file = match fetch_part(store, data_dir, key).await {
+                Ok(file) => file,
+                Err(e @ FetchFailed::Failed(_)) => return Err(e),
+                Err(e) => return Err(passed.unwrap_or(e)),
+            };
+            files.push(file.clone());
+            if tokio::task::block_in_place(|| is_whole(&file)) {
+                return Ok(passed);
+            }
+        }
+        let Some(base) = base else { return Ok(passed) };
+        match fetch_part(store, data_dir, &object_key(group, Kind::Base, base)).await {
+            Ok(file) => {
+                files.push(file);
+                return Ok(passed);
+            }
+            Err(e @ FetchFailed::Failed(_)) => return Err(e),
+            Err(e) => _ = passed.get_or_insert(e),
+        }
+        last = base;
+    }
+}
+
+/// Download the chain file `key` whole; returns where it is.
+async fn fetch_part<S: ObjectStore>(store: &S, data_dir: &str, key: &str) -> Result<PathBuf, FetchFailed> {
+    let tmp = tmp_path(data_dir, key);
+    let failed = match store.get_to_file(key, &tmp).await {
+        Ok(Some(d)) if d.intact() => return Ok(tmp),
+        Ok(Some(d)) => FetchFailed::damaged(key, &d),
+        Ok(None) => FetchFailed::Missing(format!("{key} vanished")),
+        Err(e) => format!("{key}: {e}").into(),
+    };
+    let _ = tokio::fs::remove_file(&tmp).await;
+    Err(failed)
 }
 
 /// Merge snapshot files into `out`, synced and verified: the first a base
@@ -4380,6 +4414,56 @@ mod tests {
         assert!(matches!(fetch_at(4, 5).await, Err(FetchFailed::Failed(_))));
         *lock(&s.fail_gets) = 1;
         assert!(matches!(fetch_at(4, 6).await, Err(FetchFailed::Failed(_))));
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// A fetch reads the chain back to its newest file that holds every key:
+    /// a whole delta, or a base. A damaged base is passed: the base before
+    /// it and the deltas after that one hold the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_fetch_reads_back_to_the_newest_whole_file() {
+        let (_d, data) = data("newestwhole").await;
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = vec![s.clone()];
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let mut chain = Vec::new();
+        for at in 2..=6 {
+            st.apply(LogIndex(at), 1, LogTime(at), &[], &mut plinth_state::Effects::default());
+            if at == 6 {
+                st.snapshot_whole();
+            }
+            chain.push(empty_snapshot(&mut st));
+        }
+        let merged = |files: std::ops::RangeInclusive<usize>| {
+            let mut files = chain[files].iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let (first, deltas) = files.split_first_mut().unwrap();
+            let (mut deltas, mut out): (Vec<_>, _) = (deltas.iter_mut().map(|d| d as &mut dyn std::io::Read).collect(), Vec::new());
+            plinth_state::snapfile::merge(first, &mut deltas, &mut out).unwrap();
+            out
+        };
+        let key = |kind, i| object_key(GroupId(1), kind, LogIndex(i));
+        // Base 2, deltas 3 to 5 with a base at 4, a whole snapshot at 6.
+        s.insert(&key(Kind::Base, 2), chain[0].clone());
+        s.insert(&key(Kind::Base, 4), merged(0..=2));
+        (3..=6).for_each(|i| s.insert(&key(Kind::Snap, i), chain[i as usize - 2].clone()));
+        let fetch_at = |needed| fetch_base(&stores, &data, 1, GroupId(1), LogIndex(needed));
+        let read = || std::fs::read(Path::new(&data).join("fetch/1")).unwrap();
+        assert_eq!(fetch_at(5).await, Ok(("fetch/1".into(), LogIndex(5))));
+        assert_eq!(read(), merged(0..=3), "base 4 and delta 5");
+        s.damage(&key(Kind::Base, 4));
+        assert_eq!(fetch_at(5).await, Ok(("fetch/1".into(), LogIndex(5))));
+        assert_eq!(read(), merged(0..=3), "base 2 and deltas 3 to 5");
+        s.damage(&key(Kind::Snap, 4));
+        let e = fetch_at(5).await.unwrap_err();
+        assert!(matches!(&e, FetchFailed::Damaged { key: k, .. } if *k == key(Kind::Base, 4)), "{e}");
+        s.insert(&key(Kind::Snap, 4), chain[2].clone());
+        // Nothing before it holds every key: the base is what is missing.
+        s.delete(&key(Kind::Base, 2)).await.unwrap();
+        s.delete(&key(Kind::Snap, 3)).await.unwrap();
+        let e = fetch_at(5).await.unwrap_err();
+        assert!(matches!(&e, FetchFailed::Damaged { key: k, .. } if *k == key(Kind::Base, 4)), "{e}");
+        assert_eq!(fetch_at(6).await, Ok(("fetch/1".into(), LogIndex(6))), "the whole snapshot needs none of them");
+        assert_eq!(read(), merged(4..=4));
         assert_eq!(tmp_files(&data), 0);
     }
 

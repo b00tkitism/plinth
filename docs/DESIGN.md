@@ -806,8 +806,11 @@ refuses a record above 1 GiB. The unit records are the units changed since the p
 snapshot. The header names the index the file covers and the index its changes
 start after (0 for a full base). A chain restores only if it starts with a base
 and each file follows the one before; restore and merge refuse any other
-chain, since a missing delta would silently drop units. A restored base
-(see [Restore](#restore)) also names the group it was made from.
+chain, since a missing delta would silently drop units. A chain in S3 is read
+from its end back to the newest file that holds every unit, a base or a whole
+snapshot, so nothing older can refuse it. A base that is damaged or gone is
+passed: the base before it and the deltas after that hold the same. A restored
+base (see [Restore](#restore)) also names the group it was made from.
 
 The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
 the open warm segment, so a snapshot point is always a segment boundary. The

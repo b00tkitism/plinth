@@ -1458,6 +1458,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The newest snapshot holds every key: an older file that the store
+    /// damaged or lost does not refuse the restore, and is not read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_needs_nothing_from_before_a_whole_snapshot() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        crate::files::reset_tmp(&d.to_string_lossy()).await.unwrap();
+        let data = d.to_string_lossy().to_string();
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut files = Vec::new();
+        for at in [4, 5, 6, 7] {
+            st.apply(LogIndex(at), 1, LogTime(at), &[], &mut plinth_state::Effects::default());
+            if at == 7 {
+                st.snapshot_whole();
+            }
+            st.snapshot_begin().unwrap();
+            files.push((object_key(G1, Kind::Snap, LogIndex(at)), std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()));
+        }
+        files.push((side_key(G1, LogIndex(7), LogTime(7)), b"side".to_vec()));
+        for (what, old, lost) in [("a damaged delta", 1, false), ("a lost delta", 1, true), ("the start lost", 0, true)] {
+            let store = Arc::new(crate::store::MemStore::new(DcId(1)));
+            for (key, bytes) in &files {
+                store.insert(key, bytes.clone());
+            }
+            if lost {
+                store.delete(&files[old].0).await.unwrap();
+            } else {
+                store.damage(&files[old].0);
+            }
+            let claim = Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+            assert_eq!(store_base(std::slice::from_ref(&store), &data, (G1, G3), None, &[], claim).await, Ok((LogIndex(7), 1)), "{what}");
+            let base = store.get(&object_key(G3, Kind::Base, LogIndex(7))).unwrap();
+            let mut want = Vec::new();
+            plinth_state::snapfile::regroup(&mut files[3].1.as_slice(), G3, &[], &mut want).unwrap();
+            assert_eq!(base, want, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A restore past its fence whose new group's engine is gone waits for
     /// it with a clear alarm, and goes on once it is back.
     #[tokio::test]
