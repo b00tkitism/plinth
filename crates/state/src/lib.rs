@@ -1425,12 +1425,13 @@ impl<E: LeaderEngine> State<E> {
     // CONTRACT: added (blocks reindex jobs).
     /// Leader: the reindex jobs due, at most `max` units, as one
     /// `FromEngine::IndexRuns` takes them (with `block_limits`): per unit,
-    /// the runs to fold. `cut` trims each list to the runs the segment
+    /// the runs to fold. Units that `skip` names are passed over, and count
+    /// for nothing. `cut` trims each list to the runs the segment
     /// writer has synced and drops a unit with none (returns false);
     /// `drain` and `carry` are then the engine's for the jobs that remain.
     /// The answer is one `IndexMerge` command. O(answer).
-    pub fn cold_jobs_due(&self, max: usize, now: LogTime, cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
-        E::cold_jobs_due(self, max, now, cut)
+    pub fn cold_jobs_due(&self, max: usize, now: LogTime, skip: impl Fn(plinth_core::Key) -> bool, cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
+        E::cold_jobs_due(self, max, now, skip, cut)
     }
 
     // CONTRACT: added (liveness GC).

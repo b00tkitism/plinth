@@ -3,6 +3,7 @@
 
 use super::{put_bytes, put_slice, put_tag, DecodeError, Reader, Wire};
 use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, StreamEpoch, HeldKey, HeldRecord, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
+use plinth_core::cold::FileId;
 use plinth_core::config::{FollowerApply, GroupTune};
 use plinth_core::engine::StreamEntry;
 use plinth_core::limits::CURSOR_NAME_MAX;
@@ -335,13 +336,11 @@ impl Wire for CarriedRun {
 
 impl Wire for PagesFreed {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.gen.encode(out);
-        self.crc.encode(out);
-        self.len.encode(out);
+        self.file.encode(out);
         self.bytes.encode(out);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(PagesFreed { gen: LogIndex::decode(r)?, crc: r.u32()?, len: r.u64()?, bytes: r.u64()? })
+        Ok(PagesFreed { file: FileId::decode(r)?, bytes: r.u64()? })
     }
 }
 

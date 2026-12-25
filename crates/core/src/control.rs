@@ -160,6 +160,17 @@ pub enum ToEngine {
         /// The keys found.
         keys: Vec<crate::Key>,
     },
+    /// The job of `FromEngine::IndexRuns` left these keys out: they could not
+    /// be built. The leader lists them again after a while only, so they
+    /// hold back no other key.
+    IndexRunsFailed {
+        /// Group.
+        group: GroupId,
+        /// The keys. Empty: the job failed by no key's fault.
+        keys: Vec<crate::Key>,
+        /// No `Admin::IndexMerge` follows: the job is over.
+        over: bool,
+    },
     /// The answer to `FromEngine::Discover`: the front doors of `dc` from
     /// its discovery entry (node, peer address). Empty: no entry, or
     /// discovery could not be read; the engine asks again later.
@@ -562,8 +573,9 @@ pub enum FromEngine {
     /// (its block first, if it has one, then its slice runs), into a new
     /// block (`the engine's block builder`), every key into one
     /// block file named by `gen` (`plinth_core::cold::FileId`), and answer with
-    /// `Admin::IndexMerge`. Repeated until applied; the helper runs one job
-    /// per group at a time.
+    /// `Admin::IndexMerge`, and `ToEngine::IndexRunsFailed` for the keys left
+    /// out. Repeated until applied; the helper runs one job per group at a
+    /// time.
     IndexRuns {
         /// Group.
         group: GroupId,

@@ -1014,7 +1014,8 @@ pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &s
 
 /// Most bytes a reindex job holds at once: the block file so far plus one
 /// key's inputs (runs, records, pages). A key past it with a single slice
-/// run is left out of this job, and the keys after it still get their turn.
+/// run is left out of this job, and the keys after it still get their turn:
+/// it may fit the next one.
 pub const REINDEX_BYTES_MAX: u64 = 768 << 20;
 /// Most input bytes of one key with several slice runs (`fold_key`).
 const KEY_BYTES_MAX: u64 = 128 << 20;
@@ -1038,9 +1039,13 @@ pub struct Reindex<'a> {
     pub carry: &'a [Key],
 }
 
-/// What a job found out about the files it could not read.
+/// What a job found out about the files it could not read, and the keys it
+/// could not build.
 #[derive(Debug, Default)]
 pub struct Unread {
+    /// The keys whose build failed. One that only did not fit beside the keys
+    /// before it is not among them.
+    pub failed: Vec<Key>,
     /// Damaged here and replaced by S3's copy: the engine must be told.
     pub replaced: Vec<String>,
     /// Those neither here nor whole in S3: another member may hold them
@@ -1081,6 +1086,9 @@ pub async fn reindex<F: EngineFiles, S: ObjectStore>(
                 failed.push(format!("{key:?}: {e}"));
                 if e != PAST_BUDGET {
                     suspects.append(&mut files.paths);
+                }
+                if e != PAST_BUDGET || at == 0 {
+                    unread.failed.push(*key);
                 }
             }
         }
@@ -1176,9 +1184,7 @@ async fn build_key<F: EngineFiles, S: ObjectStore>(
         // Folding decodes and encodes every entry: off the async threads.
         match F::built(tokio::task::block_in_place(|| F::build(&input, &got, out))?) {
             Ok(BlockDone { offset, len, sealed, freed }) => {
-                // Every freed file is the job group's (the builder counts
-                // no other group's), so the group is left out.
-                let freed = freed.into_iter().map(|(id, bytes)| PagesFreed { gen: id.gen, crc: id.crc, len: id.len, bytes }).collect();
+                let freed = freed.into_iter().map(|(file, bytes)| PagesFreed { file, bytes }).collect();
                 return Ok(KeyMerge { key, replaces: runs.to_vec(), offset, len, sealed, freed, carried: Vec::new() });
             }
             Err(needs) => {

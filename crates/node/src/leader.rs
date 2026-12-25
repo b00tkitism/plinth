@@ -35,7 +35,7 @@ use plinth_core::io::{tag, Input, IoError, Output};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
-use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, SourceEpoch, StreamKey, StreamSeq, VShardId};
+use plinth_core::{DcId, FastMap, FastSet, GroupId, Key, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::gc::DeadAt;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
@@ -89,9 +89,14 @@ const MERGE_JOB_KEYS: usize = 1_024;
 /// Most bytes of runs in one: a quarter of a frame, since the answer repeats
 /// them with where each went. The rest goes with the next jobs.
 const MERGE_JOB_BYTES: usize = CLIENT_FRAME_MAX / 4;
-/// A reindex job with no answer for this long is handed out again (the
-/// helper drops a job on error and says nothing).
+/// A reindex job with no answer for this long is handed out again (its
+/// helper went). A key that a job could not build is left out of the jobs for
+/// as long.
 const MERGE_RETRY_MS: u64 = 600_000;
+/// The wait after a reindex job that failed by no key's fault.
+const MERGE_PAUSE_MS: u64 = 60_000;
+/// Most keys left out of the reindex jobs at a time (`MergeJob::held`).
+const MERGE_HELD_MAX: usize = 4 * MERGE_JOB_KEYS;
 /// Time between two log lines of a leader about writes refused because a
 /// destination's outbox is full: the log is written on the loop.
 const CAP_LINE_EVERY_MS: u64 = 10_000;
@@ -743,7 +748,7 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// (`ToEngine::DrainKeys`): read back before the next reindex jobs.
     drain_found: Vec<plinth_state::store::BKey>,
     /// The last key of the last full answer: the next ask goes on after it.
-    drain_after: Option<plinth_core::Key>,
+    drain_after: Option<Key>,
     /// Delivery streams whose next entry waits for a unit.
     unit_streams: Vec<(StreamKey, plinth_state::store::BKey)>,
     /// The newest base the helper merged whose sidecar is not read yet
@@ -3377,13 +3382,20 @@ impl<E: NodeEngine> Leader<E> {
             }
         };
         let mut room = JobRoom { left: MERGE_JOB_BYTES, buf: Vec::new() };
-        let ColdJobs { jobs, drain, carry } = self.state.cold_jobs_due(MERGE_JOB_KEYS, now, |runs| cut_unwritten(group, runs, &mut written) && room.cut(runs));
+        let (merges, at) = (&self.merges, sink.now);
+        let ColdJobs { jobs, drain, carry } = self.state.cold_jobs_due(MERGE_JOB_KEYS, now, |k| merges.holds(k, at), |runs| cut_unwritten(group, runs, &mut written) && room.cut(runs));
         if jobs.is_empty() {
             return;
         }
         let (gen, limits) = (self.applied(), self.state.block_limits());
         self.merges.sent(sink.now, jobs.len(), gen);
         sink.helper.push(FromEngine::IndexRuns { group: self.group, gen, limits, drain, jobs, carry });
+    }
+
+    /// The helper could not build `keys` of the reindex job
+    /// (`ToEngine::IndexRunsFailed`).
+    pub fn index_runs_failed(&mut self, keys: Vec<Key>, over: bool, now: Mono) {
+        self.merges.failed(now, keys, over);
     }
 
     fn retry_fetches(&mut self, sink: &mut Sink<E>) {
@@ -4636,7 +4648,8 @@ impl Staging {
 
 /// The group's reindex job (one in flight per group):
 /// when it was handed to the helper. Unanswered for `MERGE_RETRY_MS`, it
-/// is handed out again.
+/// is handed out again. A key it could not build waits that long, not the
+/// others.
 #[derive(Default)]
 struct MergeJob {
     sent: Option<Mono>,
@@ -4645,12 +4658,21 @@ struct MergeJob {
     /// The `gen` of the first job handed out since the last answer: the
     /// state does not know the files from there on yet.
     gen: Option<LogIndex>,
+    /// No job goes out before this.
+    paused: Mono,
+    /// The keys that could not be built, with when the jobs list each again.
+    held: BTreeMap<Key, Mono>,
 }
 
 impl MergeJob {
     /// True if a new job may go out now.
     fn free(&self, now: Mono) -> bool {
-        self.sent.is_none_or(|at| now.since(at) >= MERGE_RETRY_MS.saturating_mul(1_000_000))
+        now >= self.paused && self.sent.is_none_or(|at| now.since(at) >= MERGE_RETRY_MS.saturating_mul(1_000_000))
+    }
+
+    /// True if `key` is left out of the jobs now.
+    fn holds(&self, key: Key, now: Mono) -> bool {
+        self.held.get(&key).is_some_and(|until| now < *until)
     }
 
     /// Job `gen`, of `keys` keys, went out.
@@ -4662,7 +4684,23 @@ impl MergeJob {
 
     /// The helper's `IndexMerge` was settled.
     fn answered(&mut self) {
-        *self = Self::default();
+        (self.sent, self.keys, self.gen) = (None, 0, None);
+    }
+
+    /// The job could not build `keys`, and is `over` if none was built. The
+    /// next one goes out at once if these keys were the reason and all of them
+    /// are left out of it.
+    fn failed(&mut self, now: Mono, keys: Vec<Key>, over: bool) {
+        self.held.retain(|_, until| now < *until);
+        let room = MERGE_HELD_MAX.saturating_sub(self.held.len());
+        let without_them = !keys.is_empty() && keys.len() <= room;
+        self.held.extend(keys.into_iter().take(room).map(|k| (k, now.plus_ms(MERGE_RETRY_MS))));
+        if over {
+            self.answered();
+            if !without_them {
+                self.paused = now.plus_ms(MERGE_PAUSE_MS);
+            }
+        }
     }
 }
 
@@ -5105,6 +5143,37 @@ mod tests {
         m.answered();
         assert!(m.free(t0.plus_ms(MERGE_RETRY_MS)));
         assert_eq!((m.keys, m.gen), (0, None));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_folded_holds_back_no_other() {
+        let mut m = MergeJob::default();
+        let (t0, k) = (Mono(1), |id| Key::new(1, id));
+        // Some keys of the job failed: its `IndexMerge` still comes.
+        m.sent(t0, 3, LogIndex(7));
+        m.failed(t0, vec![k(1)], false);
+        assert!(!m.free(t0) && m.holds(k(1), t0) && !m.holds(k(2), t0));
+        m.answered();
+        assert!(m.free(t0) && m.holds(k(1), t0), "an answer for the others changes nothing for it");
+        // None was built: the next job goes out at once, without them.
+        m.sent(t0, 1, LogIndex(8));
+        m.failed(t0, vec![k(2)], true);
+        assert!(m.free(t0) && m.holds(k(2), t0));
+        assert_eq!((m.keys, m.gen), (0, None));
+        let later = t0.plus_ms(MERGE_RETRY_MS);
+        assert!(!m.holds(k(1), later) && !m.holds(k(2), later), "listed again after a while");
+        // No key's fault: a short wait for the whole group.
+        m.sent(later, 1, LogIndex(9));
+        m.failed(later, vec![], true);
+        assert!(!m.free(later) && m.free(later.plus_ms(MERGE_PAUSE_MS)));
+        assert!(m.held.is_empty(), "keys listed again are forgotten");
+        // So many keys fail that it cannot be theirs: the same wait, and no
+        // more are kept than `MERGE_HELD_MAX`.
+        let many = later.plus_ms(MERGE_PAUSE_MS);
+        m.sent(many, 1, LogIndex(10));
+        m.failed(many, (0..MERGE_HELD_MAX as u64 + 1).map(k).collect(), true);
+        assert!(!m.free(many) && m.free(many.plus_ms(MERGE_PAUSE_MS)));
+        assert_eq!(m.held.len(), MERGE_HELD_MAX);
     }
 
     #[test]

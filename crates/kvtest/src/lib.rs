@@ -603,7 +603,7 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         }
     }
 
-    fn cold_touches(state: &StateOf<M>, _max: usize, _now: LogTime, f: impl FnMut(Key)) {
+    fn cold_touches(state: &StateOf<M>, _max: usize, _now: LogTime, _skip: impl Fn(Key) -> bool, f: impl FnMut(Key)) {
         if M::PROBE & COLD != 0 {
             state.eng.watch.iter().copied().for_each(f);
         }
@@ -697,11 +697,11 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         }
     }
 
-    fn cold_jobs_due(state: &StateOf<M>, max: usize, _now: LogTime, mut cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
+    fn cold_jobs_due(state: &StateOf<M>, max: usize, _now: LogTime, skip: impl Fn(Key) -> bool, mut cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs {
         if M::PROBE & COLD != 0 {
             state.eng.watch.iter().for_each(|k| probe::look(state, *k));
         }
-        let mut jobs: Vec<_> = state.eng.cold.iter().take(max).cloned().collect();
+        let mut jobs: Vec<_> = state.eng.cold.iter().filter(|(k, _)| !skip(*k)).take(max).cloned().collect();
         jobs.retain_mut(|(_, runs)| cut(runs));
         ColdJobs { jobs, ..ColdJobs::default() }
     }

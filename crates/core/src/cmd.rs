@@ -8,6 +8,7 @@
 //!   leader first. Applying a command never reads disk, so replay is pure.
 //! - Applying the same log always gives the same state on every member.
 
+use crate::cold::FileId;
 use crate::config::GroupTune;
 use crate::engine::StreamEntry;
 use crate::peer::MovedUnit;
@@ -440,7 +441,7 @@ pub struct KeyMerge {
     /// (`block::Built::Done::sealed`).
     pub sealed: u64,
     /// Sealed pages of the key's old block that the new one no longer
-    /// refers to, per file of this group (`block::Built::Done::freed`).
+    /// refers to, per file (`block::Built::Done::freed`).
     pub freed: Vec<PagesFreed>,
     // CONTRACT: added (carried runs).
     /// Empty for a fold. A carry (no new block: `offset`, `len` and
@@ -461,17 +462,13 @@ pub struct CarriedRun {
     pub record: u32,
 }
 
-/// Bytes of sealed pages a new block no longer refers to in one block file
-/// of the group applying the `IndexMerge` (`plinth_core::cold::FileId` without its
-/// group).
+/// Bytes of sealed pages a new block no longer refers to in one block file:
+/// one of the group applying the `IndexMerge`, or of the group a moved key
+/// came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PagesFreed {
-    /// The file's `FileId::gen`.
-    pub gen: LogIndex,
-    /// The file's `FileId::crc`.
-    pub crc: u32,
-    /// The file's `FileId::len`.
-    pub len: u64,
+    /// The file.
+    pub file: FileId,
     /// Bytes freed in it.
     pub bytes: u64,
 }

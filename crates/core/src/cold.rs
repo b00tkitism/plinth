@@ -3,9 +3,10 @@
 //! unit reports; the page layout inside is the engine's.
 
 use crate::{GroupId, LogIndex};
+use serde::{Deserialize, Serialize};
 
 /// A block file of one group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FileId {
     /// The group whose helper wrote it.
     pub group: GroupId,

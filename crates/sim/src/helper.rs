@@ -712,8 +712,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let mut out = Vec::new();
         let mut keys = Vec::new();
         let job = Job { group, limits, drain };
-        // The files of the keys that could not be built.
-        let mut suspects = BTreeSet::new();
+        // The keys that could not be built, and their files.
+        let (mut failed, mut suspects) = (Vec::new(), BTreeSet::new());
         for (key, runs) in &jobs {
             let at = out.len();
             let mut files = BTreeSet::new();
@@ -726,6 +726,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     }
                     Err(e) => {
                         out.truncate(at);
+                        failed.push(*key);
                         suspects.append(&mut files);
                         self.note(format!("helper {}: carry of {key:?} in {group:?}: {e}", i + 1));
                     }
@@ -734,13 +735,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             match self.build_key(i, job, runs, &mut out, &mut files) {
                 Ok((offset, len, sealed, freed)) => {
-                    // Every freed file is the group's (the builder counts no other).
-                    let freed = freed.into_iter().map(|(id, bytes)| PagesFreed { gen: id.gen, crc: id.crc, len: id.len, bytes }).collect();
+                    let freed = freed.into_iter().map(|(file, bytes)| PagesFreed { file, bytes }).collect();
                     keys.push(KeyMerge { key: *key, replaces: runs.clone(), offset, len, sealed, freed, carried: Vec::new() });
                 }
                 Err(e) => {
                     // A failed build may have written part of its block.
                     out.truncate(at);
+                    failed.push(*key);
                     suspects.append(&mut files);
                     self.note(format!("helper {}: reindex of {key:?} in {group:?}: {e}", i + 1));
                 }
@@ -752,6 +753,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             if !self.heal_job_file(i, path) {
                 group_of(path).into_iter().for_each(|group| self.store_again(group));
             }
+        }
+        if !failed.is_empty() {
+            self.helper_send(i, &ToEngine::IndexRunsFailed { group, keys: failed, over: keys.is_empty() });
         }
         if keys.is_empty() {
             return;

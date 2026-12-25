@@ -127,6 +127,8 @@ pub enum CoreEvent {
         group: GroupId,
         /// Result.
         result: Result<Reindexed, String>,
+        /// The keys it could not build (`jobs::Unread`).
+        failed: Vec<Key>,
         /// The files it lacked that S3 does not give (`jobs::Unread`).
         lost: BTreeSet<Gap>,
     },
@@ -557,8 +559,8 @@ impl Core {
                 stored.then_some(Action::ToEngine(ToEngine::Stored { request })).into_iter().collect()
             }
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
-            CoreEvent::ReindexDone { group, result, lost } => {
-                let mut out = self.on_reindex_done(group, result);
+            CoreEvent::ReindexDone { group, result, failed, lost } => {
+                let mut out = self.on_reindex_done(group, result, failed);
                 out.extend(lost.into_iter().filter_map(|gap| self.ask_members(gap)));
                 out
             }
@@ -752,12 +754,13 @@ impl Core {
         vec![Action::Reindex { group, gen, limits, drain, jobs, carry }]
     }
 
-    fn on_reindex_done(&mut self, group: GroupId, result: Result<Reindexed, String>) -> Vec<Action> {
+    fn on_reindex_done(&mut self, group: GroupId, result: Result<Reindexed, String>, failed: Vec<Key>) -> Vec<Action> {
+        let left_out = |keys, over| Action::ToEngine(ToEngine::IndexRunsFailed { group, keys, over });
         let Reindexed { merged, keys } = match result {
             Ok(done) => done,
             Err(e) => {
                 self.reindexing.remove(&group);
-                return vec![Action::Log(format!("reindex of group {}: {e}", group.0))];
+                return vec![Action::Log(format!("reindex of group {}: {e}", group.0)), left_out(failed, true)];
             }
         };
         // The job published the block file locally, whatever happens next.
@@ -766,7 +769,11 @@ impl Core {
             // Never sent: the file is no state's. The engine asks again.
             out.push(Action::Log(format!("reindex of group {} not sent: {e}", group.0)));
             out.push(Action::RemoveOrphan { group, key: merged.key });
+            out.push(left_out(Vec::new(), true));
             return out;
+        }
+        if !failed.is_empty() {
+            out.push(left_out(failed, false));
         }
         let admin = Admin::IndexMerge { group, merged, keys };
         self.pending.push_back((admin.clone(), Pending::Reindex(0)));
@@ -2076,8 +2083,12 @@ mod tests {
     }
 
     fn key_merge(b: u64, replaces: Vec<RunRef>) -> KeyMerge {
-        let freed = vec![PagesFreed { gen: LogIndex(7), crc: 1, len: 9, bytes: 3 }];
+        let freed = vec![PagesFreed { file: FileId { group: GroupId(1), gen: LogIndex(7), crc: 1, len: 9 }, bytes: 3 }];
         KeyMerge { key: Key::new(0, b), replaces, offset: 0, len: 1, sealed: 2, freed, carried: vec![] }
+    }
+
+    fn left_out(keys: Vec<Key>, over: bool) -> Action {
+        Action::ToEngine(ToEngine::IndexRunsFailed { group: GroupId(1), keys, over })
     }
 
     #[test]
@@ -2089,12 +2100,12 @@ mod tests {
         assert!(c.handle(index_runs(1, &[7])).is_empty(), "one job per group");
         assert_eq!(c.handle(index_runs(2, &[5])).len(), 1, "other groups run alongside");
         assert!(c.handle(CoreEvent::Engine(FromEngine::IndexRuns { group: GroupId(3), gen: LogIndex(1), limits: LIMITS, drain: vec![], jobs: vec![], carry: vec![] })).is_empty());
-        // Key 6 failed in the job: the admin lists key 5 only. The file was
-        // published before the engine hears of it.
+        // Key 6 failed in the job: the admin lists key 5 only, and the engine
+        // hears why. The file was published before it hears of it.
         let keys = vec![key_merge(5, runs(2))];
-        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(keys.clone())), lost: BTreeSet::new() });
+        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(keys.clone())), failed: vec![Key::new(0, 6)], lost: BTreeSet::new() });
         let admin = Admin::IndexMerge { group: GroupId(1), merged: merged(BLK), keys };
-        assert_eq!(done, vec![changed(BLK), Action::ToEngine(ToEngine::Admin(admin.clone()))]);
+        assert_eq!(done, vec![changed(BLK), left_out(vec![Key::new(0, 6)], false), Action::ToEngine(ToEngine::Admin(admin.clone()))]);
         assert!(c.handle(index_runs(1, &[5])).is_empty(), "still waiting for the engine");
         assert!(c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) })).is_empty());
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "free again once applied");
@@ -2111,7 +2122,7 @@ mod tests {
         let orphan = Action::RemoveOrphan { group: GroupId(1), key: BLK.into() };
         for result in [Err(AdminError::Refused("key moved".into())), Ok(()), Err(AdminError::Unknown("leadership lost".into()))] {
             assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
-            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
+            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), failed: vec![], lost: BTreeSet::new() });
             let Action::ToEngine(ToEngine::Admin(admin)) = &done[1] else { panic!("{done:?}") };
             let answer = c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result: result.clone() }));
             match result {
@@ -2131,19 +2142,19 @@ mod tests {
     fn failed_or_orphaned_reindex_jobs_free_the_group() {
         let mut c = core();
         c.handle(index_runs(1, &[5]));
-        let failed = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Err("no key built".into()), lost: BTreeSet::new() });
-        assert!(matches!(failed.as_slice(), [Action::Log(_)]));
+        let failed = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Err("no key built".into()), failed: vec![Key::new(0, 5)], lost: BTreeSet::new() });
+        assert!(matches!(failed.as_slice(), [Action::Log(_), told] if *told == left_out(vec![Key::new(0, 5)], true)), "the engine hears that the job is over: {failed:?}");
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
         // The engine is away when the job ends: its answer is dropped.
         c.handle(CoreEvent::EngineDown);
-        let orphan = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), lost: BTreeSet::new() });
+        let orphan = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), failed: vec![], lost: BTreeSet::new() });
         let removed = Action::RemoveOrphan { group: GroupId(1), key: BLK.into() };
-        assert!(matches!(orphan.as_slice(), [file, Action::Log(_), o] if *file == changed(BLK) && *o == removed), "published, never sent: removed: {orphan:?}");
+        assert!(matches!(orphan.as_slice(), [file, Action::Log(_), o, told] if *file == changed(BLK) && *o == removed && *told == left_out(vec![], true)), "published, never sent: removed: {orphan:?}");
         c.handle(CoreEvent::OrphanRemoved(GroupId(1)));
         // No AdminDone ever comes (leader moved on): free after the wait.
         c.handle(CoreEvent::EngineUp);
         c.handle(index_runs(1, &[5]));
-        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), lost: BTreeSet::new() }).len(), 2);
+        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), failed: vec![], lost: BTreeSet::new() }).len(), 2);
         for _ in 0..REINDEX_WAIT_TICKS - 1 {
             c.handle(CoreEvent::Tick);
         }
@@ -2164,7 +2175,7 @@ mod tests {
         running += c.handle(index_runs(1, &[5])).len();
         let mut merges = 0;
         for _ in 0..running {
-            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
+            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), failed: vec![], lost: BTreeSet::new() });
             assert!(!done.iter().any(|a| matches!(a, Action::RemoveOrphan { .. })), "{done:?}");
             for a in done {
                 if let Action::ToEngine(ToEngine::Admin(admin)) = a {
@@ -2177,7 +2188,7 @@ mod tests {
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "free again");
         // A break while the merge waits for its answer frees the group: no
         // answer comes.
-        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() }).len(), 2);
+        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), failed: vec![], lost: BTreeSet::new() }).len(), 2);
         c.handle(CoreEvent::EngineDown);
         c.handle(CoreEvent::EngineUp);
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
@@ -2191,8 +2202,8 @@ mod tests {
         for _ in 0..PENDING_MAX {
             keep.push(call(&mut c, AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) })).1);
         }
-        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
-        assert!(matches!(done.as_slice(), [Action::ToEngine(ToEngine::FileChanged { .. }), Action::Log(_), Action::RemoveOrphan { key, .. }] if key == BLK), "{done:?}");
+        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), failed: vec![], lost: BTreeSet::new() });
+        assert!(matches!(done.as_slice(), [Action::ToEngine(ToEngine::FileChanged { .. }), Action::Log(_), Action::RemoveOrphan { key, .. }, told] if key == BLK && *told == left_out(vec![], true)), "{done:?}");
         assert!(c.handle(index_runs(1, &[5])).is_empty(), "busy until the file is gone");
         c.handle(CoreEvent::OrphanRemoved(GroupId(1)));
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
@@ -2300,9 +2311,10 @@ mod tests {
         assert_eq!(c.handle(CoreEvent::Gaps(met.into())), ask("c"));
         // A reindex job lacked files of two groups.
         let lost = [1, 5].map(|g| Gap::lost(GroupId(g))).into();
-        let mut out = c.handle(CoreEvent::ReindexDone { group: GroupId(9), result: Err("no key built".into()), lost });
+        let mut out = c.handle(CoreEvent::ReindexDone { group: GroupId(9), result: Err("no key built".into()), failed: vec![], lost });
         assert!(matches!(out.remove(0), Action::Log(_)));
-        assert_eq!(out, vec![Action::AskMembers(Gap::lost(GroupId(5)))], "1 was asked a moment ago");
+        let over = Action::ToEngine(ToEngine::IndexRunsFailed { group: GroupId(9), keys: vec![], over: true });
+        assert_eq!(out, vec![over, Action::AskMembers(Gap::lost(GroupId(5)))], "1 was asked a moment ago");
     }
 
     #[test]

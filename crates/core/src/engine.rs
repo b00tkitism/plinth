@@ -264,8 +264,7 @@ pub enum CoreAnswer<C> {
 
 /// A block build that finished (`EngineFiles::build`): where its head
 /// region is in the file being written, the sealed page bytes written
-/// before it, and per file of the group the old pages it no longer refers
-/// to (sorted).
+/// before it, and per file the old pages it no longer refers to (sorted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockDone {
     /// Offset of the head region.
@@ -274,7 +273,7 @@ pub struct BlockDone {
     pub len: u64,
     /// Bytes of the sealed pages written before it.
     pub sealed: u64,
-    /// Per file of the group (sorted): old page bytes no longer referred to.
+    /// Per file (sorted): old page bytes no longer referred to.
     pub freed: Vec<(FileId, u64)>,
 }
 
