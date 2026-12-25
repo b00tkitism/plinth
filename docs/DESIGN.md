@@ -289,6 +289,11 @@ and gets the leadership. A local chain that a restore refused as damaged does
 not count again, so two members never pass the leadership back and forth. If
 nobody can, or the group has one voter, the leader goes on asking S3.
 
+What a load fetched, the whole snapshot and its side part, stays beside the
+group's own snapshots, so the next start needs S3 no more. A snapshot whose side
+part is not there is never loaded without it: the part is asked for again, and
+only the helper knows that it is so old that nothing in it counts.
+
 ## Durability modes
 
 `sync_on_commit` is a top-level setting in each engine's config. The members
@@ -1760,7 +1765,9 @@ restored group.
 An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
 `DropImport` on B, which also ends an import B still fetches. A step whose
 answer was lost is sent again and answers the same: B notes with the inactive
-unit which export it came from, and does not fetch that again. Every step
+unit which export it came from, and does not fetch that again. B refuses an
+import of a unit it has before it fetches the export. What it fetched is in RAM
+until the import is applied, and goes with an import that fails. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
@@ -2186,7 +2193,8 @@ Once a minute, whether the engine runs or not, the helper removes them by the
 time of their last write:
 
 - a fetched file (`fetch/<request>`) 5 minutes after its download: the engine
-  opens it within 4, and reads on through its handle;
+  opens it within 4, or moves it to `snap/<group>/`, as soon as it comes if a
+  load needs it, and reads on through its handle;
 - an unfinished file (`snap/<group>/*.tmp`, `move/*.tmp`) after 10 minutes. The
   engine writes one without a pause and removes it itself if the write fails or
   the leadership ends, so what is left is a crash's;

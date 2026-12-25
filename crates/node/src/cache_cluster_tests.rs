@@ -478,7 +478,17 @@ fn an_import_past_the_units_budget_aborts_the_move() {
         let (exported, stored) = step(&mut w, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
         assert_eq!(exported, Ok(()));
         let object = stored.last().cloned().expect("an export uploaded");
-        step(&mut w, l2, Admin::Import { group: g2, unit, object }).0
+        let import = Admin::Import { group: g2, unit, object };
+        let imported = step(&mut w, l2, import.clone()).0;
+        let state = w.nodes[l2].leader_state(g2).expect("the leader");
+        assert!(state.sh.staged.is_none(), "a copy stays in RAM: {imported:?}");
+        if imported.is_err() {
+            // With room again it is taken.
+            assert_eq!(step(&mut w, l2, Admin::DropImport { group: g2, unit, epoch: 2 }).0, Ok(()));
+            assert!(w.nodes[l2].set_units_budget(g2, 1 << 30));
+            assert_eq!(step(&mut w, l2, import).0, Ok(()));
+        }
+        imported
     }
     fn both<E: KvEngine>() {
         assert_eq!(run::<E>(None), Ok(()), "no bound: imported");

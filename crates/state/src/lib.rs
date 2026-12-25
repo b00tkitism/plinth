@@ -1327,6 +1327,17 @@ impl<E: ShellEngine> State<E> {
         self.import_stage_chunk_impl(unit, chunk)
     }
 
+    /// Forget the import being staged: it failed, or its move was given up.
+    pub fn import_stage_abort(&mut self) {
+        self.sh.staged = None;
+    }
+
+    /// The import step of `object` for `unit` was answered: its staged copy
+    /// goes, if it is still here. A copy of another export stays.
+    pub fn import_stage_drop(&mut self, unit: MoveUnit, object: &plinth_core::cmd::ObjectRef) {
+        self.sh.staged.take_if(|s| s.is_of(unit, object));
+    }
+
     /// True if the staged import's units fit in the RAM cache's budget
     /// beside the units changed since the last snapshot (`Unit::EVICT`;
     /// always with no bound). O(units changed).

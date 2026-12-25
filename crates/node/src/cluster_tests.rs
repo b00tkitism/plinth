@@ -1022,6 +1022,125 @@ fn an_import_still_fetched_ends_when_its_move_aborts() {
     assert!(matches!(import, Some(Err(_))), "{import:?}");
 }
 
+/// Node `i` leads group `g` and holds the copy of an export to import.
+fn has_staged(w: &World, i: usize, g: GroupId) -> bool {
+    w.nodes[i].leader_state(g).expect("the leader").sh.staged.is_some()
+}
+
+/// The copy that an import is made from takes as much RAM as the unit. It goes
+/// with the import: one whose file is damaged, whose move aborts while the file
+/// is read, or that raft did not take. The next one is imported.
+#[test]
+fn an_import_that_ends_leaves_no_copy_in_ram() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let (g2, unit) = (GroupId(2), MoveUnit::VShard(key.vshard()));
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
+    assert_eq!(r, Ok(()));
+    let import = Admin::Import { group: g2, unit, object: base.expect("the base") };
+    let staged_by = |w: &mut World, s3: &mut BTreeMap<String, Vec<u8>>| {
+        w.control(helpers[l2], &ToEngine::Admin(import.clone()));
+        w.run_until(5_000, |w| {
+            serve_move(w, &helpers, s3);
+            has_staged(w, l2, g2)
+        })
+    };
+
+    let mut damaged = s3.clone();
+    damaged.values_mut().for_each(|file| *file.last_mut().expect("bytes") ^= 1);
+    assert!(staged_by(&mut w, &mut damaged));
+    assert!(w.run_until(100, |w| !has_staged(w, l2, g2)), "of a damaged file");
+
+    assert!(staged_by(&mut w, &mut s3));
+    w.control(helpers[l2], &ToEngine::Admin(Admin::DropImport { group: g2, unit, epoch: 2 }));
+    assert!(w.run_until(100, |w| !has_staged(w, l2, g2)), "of a move that aborts");
+    assert!(!w.nodes[l2].leader_state(g2).expect("the leader").sh.vshards.contains_key(&key.vshard()));
+
+    // The answers to the steps so far.
+    assert!(w.run_until(5_000, |w| serve_move(w, &helpers, &mut s3).done.iter().any(|(_, a, _)| matches!(a, Admin::DropImport { .. }))));
+
+    // Raft takes no entry while it hands the leadership to a member that does
+    // not answer.
+    let away = (0..3).find(|i| *i != l2 && *i != l).expect("a third node");
+    w.cut = Some(away);
+    w.control(helpers[l2], &ToEngine::Admin(Admin::TransferLeader { group: g2, to: nid(away as u64 + 1) }));
+    let (r, _) = move_step(&mut w, &helpers, &mut s3, l2, import.clone());
+    assert!(matches!(&r, Err(AdminError::Refused(why)) if why.contains("RetryLater")), "{r:?}");
+    assert!(!has_staged(&w, l2, g2), "of an import that raft dropped");
+    w.cut = None;
+
+    // The member that was away may lead now.
+    w.run_until(3_000, |_| false);
+    let l2 = (0..3).find(|i| serves(&w, *i, g2)).expect("a leader");
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, import).0, Ok(()));
+    assert!(!has_staged(&w, l2, g2));
+}
+
+/// The mover repeats a refused import step until its time is over. The leader
+/// refuses it before it fetches the export: nothing is staged or logged.
+#[test]
+fn an_import_of_a_unit_that_is_here_is_refused_unfetched() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let unit = MoveUnit::VShard(key.vshard());
+    let object = plinth_core::cmd::ObjectRef { key: "exp-other".into(), len: 10, crc: 1 };
+    let last = |w: &World| w.nodes[l].groups.get(&GROUP).expect("the group").status().commit;
+    // What the first writes left to do is logged.
+    w.run_until(1_000, |_| false);
+    let before = last(&w);
+    // A fetch would fail with another answer.
+    let (r, _) = move_step(&mut w, &helpers, &mut BTreeMap::new(), l, Admin::Import { group: GROUP, unit, object });
+    assert_eq!(r, Err(AdminError::Refused("Invalid(\"vshard already present\")".into())));
+    w.run_until(100, |_| false);
+    w.run_until(1_000, |_| false);
+    assert_eq!(last(&w), before);
+}
+
+/// A move aborts while its export is fetched. The copy in RAM is that of another
+/// unit's import, whose entry is not committed yet: it stays, and that import is
+/// done without another fetch.
+#[test]
+fn an_aborted_import_leaves_the_copy_of_another() {
+    let (mut w, helpers, l, _client, first) = leased_cluster();
+    let second = key(7);
+    assert_ne!(first.vshard(), second.vshard());
+    activate(&mut w, helpers[l], second);
+    let g2 = GroupId(2);
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let [first, second] = [first, second].map(|k| {
+        let unit = MoveUnit::VShard(k.vshard());
+        let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
+        assert_eq!(r, Ok(()));
+        w.control(helpers[l], &ToEngine::Admin(Admin::Unfreeze { group: GROUP, unit, epoch: 2 }));
+        (unit, base.expect("the base"))
+    });
+    let import = |(unit, object): &(MoveUnit, plinth_core::cmd::ObjectRef)| Admin::Import { group: g2, unit: *unit, object: object.clone() };
+    w.control(helpers[l2], &ToEngine::Admin(import(&first)));
+    assert!(w.run_until(1_000, |w| {
+        serve_move(w, &helpers, &mut s3);
+        has_staged(w, l2, g2)
+    }));
+    // Its entry commits only once the others answer again.
+    w.cut = Some(l2);
+    w.run_until(20, |_| false);
+    w.control(helpers[l2], &ToEngine::Admin(import(&second)));
+    w.control(helpers[l2], &ToEngine::Admin(Admin::DropImport { group: g2, unit: second.0, epoch: 2 }));
+    w.run_until(20, |_| false);
+    assert!(has_staged(&w, l2, g2));
+    w.cut = None;
+    let mut done = Vec::new();
+    assert!(w.run_until(5_000, |w| {
+        // Nothing to fetch any more.
+        done.extend(serve_move(w, &helpers, &mut BTreeMap::new()).done);
+        done.iter().any(|(_, a, _)| *a == import(&first))
+    }), "{}", w.describe());
+    let answer = |a: Admin| done.iter().find(|(_, x, _)| *x == a).map(|(_, _, r)| r.clone());
+    assert_eq!(answer(import(&first)), Some(Ok(())));
+    assert!(matches!(answer(import(&second)), Some(Err(_))), "{done:?}");
+    assert!(!has_staged(&w, l2, g2));
+}
+
 /// The mover repeats an import step whose answer was lost: the leader says
 /// that it is done, without fetching the export again (S3 has it no more).
 #[test]

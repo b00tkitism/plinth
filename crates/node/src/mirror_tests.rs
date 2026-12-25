@@ -218,6 +218,36 @@ fn a_member_with_its_whole_log_loads_without_a_side_part() {
     assert_eq!(history_len(&ask(&mut w, client, 1, history(key))) as u64, WRITES);
 }
 
+/// A fetched file is gone after a while, and the side part is read last: it is
+/// there all the same, however long the snapshots before it take. Its snapshot
+/// is fetched too, or was here.
+#[test]
+fn a_load_reads_the_side_part_it_fetched_however_long_it_takes() {
+    for copied in [false, true] {
+        let (mut w, helpers, l, key, first) = trimmed_leader();
+        let o = (l + 1) % 3;
+        w.control(helpers[o], &ToEngine::DiskSpace(DiskSpace::Low));
+        assert!(w.run_until(1_000, |w| first_index(w, o) >= first), "no trim: {}", w.describe());
+        if copied {
+            copy_snapshots(&mut w, l, o);
+        }
+        let stored = snapshots_of(&w, l);
+        w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(o as u64 + 1) }));
+        let mut reads = false;
+        assert!(w.run_until(10_000, |w| {
+            serve(w, o, helpers[o], false, &stored, l);
+            if w.disks[o].open.values().any(|p| p.starts_with("snap/")) {
+                reads = true;
+                w.disks[o].files.retain(|p, _| !p.starts_with("fetch/"));
+            }
+            w.serving(o)
+        }), "not loaded: {}", w.describe());
+        assert!(reads);
+        let client = w.connect_test(o, Listener::Client);
+        assert_eq!(history_len(&ask(&mut w, client, 1, history(key))) as u64, WRITES);
+    }
+}
+
 /// The store lost the side part of the snapshot a new leader has, and no
 /// member has it any more. A newer snapshot is there, with its own.
 #[test]
