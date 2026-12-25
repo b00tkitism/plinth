@@ -216,12 +216,18 @@ pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>],
     None
 }
 
-/// The files of `group` here that `store` lacks, by one listing of each kind.
-async fn lacking<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<Vec<LocalFile>, String> {
+/// The files of `group` here: those with an S3 key of their own, and its block
+/// files.
+fn files_here(data_dir: &str, group: GroupId) -> Vec<LocalFile> {
     let (objects, blocks) = tokio::task::block_in_place(|| (jobs::local_files(data_dir, Some(group)), jobs::local_blocks(data_dir, group)));
     let objects = objects.into_iter().map(|(group, kind, index)| LocalFile::Object(group, kind, index));
+    objects.chain(blocks.into_iter().map(LocalFile::Block)).collect()
+}
+
+/// Those of `files`, of `group`, that `store` lacks, by one listing of each kind.
+async fn lacking<S: ObjectStore>(store: &S, group: GroupId, files: Vec<LocalFile>) -> Result<Vec<LocalFile>, String> {
     let mut by_prefix: BTreeMap<String, Vec<(LogIndex, LocalFile)>> = BTreeMap::new();
-    for file in objects.chain(blocks.into_iter().map(LocalFile::Block)) {
+    for file in files {
         let (prefix, index) = file.place();
         by_prefix.entry(prefix).or_default().push((index, file));
     }
@@ -272,7 +278,7 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
 ) -> Result<usize, String> {
     let (mut objects, mut n) = (BTreeSet::new(), 0);
     for (store, slots) in stores.iter().zip(slots) {
-        for file in lacking(store.as_ref(), data_dir, group).await? {
+        for file in lacking(store.as_ref(), group, files_here(data_dir, group)).await? {
             // Dead ones too: a key that moved to another group may need them.
             let id = match file {
                 LocalFile::Block(id) => id,
@@ -368,7 +374,7 @@ impl Comparison {
 /// written before `until`, and when they were. Not those that it is to lack:
 /// what `jobs::prune_stored` deleted there, and a segment still written.
 async fn overdue<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, until: SystemTime, now: SystemTime) -> Result<BTreeMap<LocalFile, SystemTime>, String> {
-    let files = lacking(store, data_dir, group).await?;
+    let files = lacking(store, group, files_here(data_dir, group)).await?;
     if files.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -424,16 +430,11 @@ pub async fn store_history<F: EngineFiles, S: ObjectStore>(
     backoff: Backoff,
     slots: &[Semaphore],
 ) -> Result<usize, String> {
-    let segments = jobs::local_files(data_dir, Some(group)).into_iter().filter(|(_, kind, _)| *kind == Kind::Warm);
-    let blocks = jobs::local_blocks(data_dir, group).into_iter().map(LocalFile::Block);
-    let files: Vec<_> = segments.map(|(g, kind, index)| LocalFile::Object(g, kind, index)).chain(blocks).collect();
+    let mut files = files_here(data_dir, group);
+    files.retain(|file| matches!(file, LocalFile::Block(_) | LocalFile::Object(_, Kind::Warm, _)));
     let mut n = 0;
     for (store, slots) in stores.iter().zip(slots) {
-        let mut held: BTreeSet<String> = BTreeSet::new();
-        for prefix in [object_prefix(group, Kind::Warm), format!("runs/{}/", group.0)] {
-            held.extend(jobs::list_all(store.as_ref(), &prefix, None).await?);
-        }
-        for file in files.iter().filter(|f| !held.contains(&f.key())) {
+        for file in lacking(store.as_ref(), group, files.clone()).await? {
             let (key, rel) = (file.key(), file.path());
             let path = resolve(data_dir, &rel)?;
             let sum = match file.is_whole::<F>(&path).await {
@@ -645,7 +646,7 @@ mod tests {
             here.iter().for_each(|gen| d.put(&block(*gen).key(), b"block"));
             let lost: Vec<LocalFile> = here.iter().filter(|gen| [1000, 4000, 5001].contains(*gen)).map(|gen| LocalFile::Block(block(*gen))).collect();
             let lists = *crate::store::lock(&store.lists);
-            assert_eq!(lacking(&store, &d.0, G).await.unwrap(), lost, "{here:?}");
+            assert_eq!(lacking(&store, G, files_here(&d.0, G)).await.unwrap(), lost, "{here:?}");
             assert!(*crate::store::lock(&store.lists) - lists <= 2, "{here:?}");
             here.iter().for_each(|gen| std::fs::remove_file(Path::new(&d.0).join(block(*gen).key())).unwrap());
         }
@@ -887,6 +888,27 @@ mod tests {
         }
         assert_eq!(store_history::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(0));
         assert_eq!(store_history::<Files, _>(&stores, &d.0, GroupId(2), B, &SLOTS).await, Ok(0), "no file here");
+    }
+
+    /// The stores keep every segment and block file for good: to list them all
+    /// takes minutes and gigabytes for a group that is a year old.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_that_leaves_is_listed_only_around_the_files_here() {
+        let d = Dir::new("leaves").await;
+        let store = MemStore::new(DcId(1));
+        let block = |gen| FileId::of(G, LogIndex(gen), b"block").key();
+        let segment = |index: u64| (local_path(G, Kind::Warm, LogIndex(index)), object_key(G, Kind::Warm, LogIndex(index)));
+        let lost = [block(19_990), segment(19_991).1];
+        for key in (1..=20_000).flat_map(|n| [block(n), segment(n).1]).filter(|key| !lost.contains(key)) {
+            store.insert(&key, b"block".to_vec());
+        }
+        [19_990, 20_000].iter().for_each(|gen| d.put(&block(*gen), b"block"));
+        [19_991, 20_000].iter().for_each(|index| d.put(&segment(*index).0, &sealed(b"records")));
+        let stores = [Arc::new(store)];
+        assert_eq!(store_history::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(2));
+        assert!(lost.iter().all(|key| stores[0].keys().contains(key)));
+        let lists = *crate::store::lock(&stores[0].lists);
+        assert!(lists <= 4, "{lists} pages");
     }
 
     /// The start-up sweep reads a file's CRC from the file itself: a damaged

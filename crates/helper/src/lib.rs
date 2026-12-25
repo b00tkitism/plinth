@@ -1270,7 +1270,7 @@ mod tests {
     /// Storing files again waits as long as a store refuses them (it is full,
     /// say). A damaged file whose good copy is in the other store is replaced
     /// meanwhile, and so is a damaged object whose good copy is here.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_that_refuses_writes_never_stops_the_repair_of_files() {
         use plinth_core::cold::FileId;
         use plinth_core::{DcId, GroupId, LogIndex};
