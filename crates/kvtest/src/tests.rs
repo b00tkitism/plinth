@@ -585,6 +585,61 @@ fn whole_snapshot(h: &mut H) -> (Vec<u8>, Vec<u8>) {
     (file, side)
 }
 
+/// The records of a snapshot file.
+fn snapshot_records(mut file: &[u8]) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| plinth_state::codec::read_record_io(&mut file).unwrap()).collect()
+}
+
+/// While a destination is away its entries pile up in the outbox, which a
+/// snapshot holds outside its units: no record of the file grows with it (a
+/// reader refuses one too long), nor does a chunk. The file still merges and
+/// loads with every entry; one that lacks a piece of it does not.
+#[test]
+fn a_snapshot_with_a_long_outbox_has_no_long_record() {
+    const RECORD: usize = 2 << 20;
+    let mut h = H::new();
+    h.put(1, 7, None);
+    let item = KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 1 };
+    for i in 0..90_000 {
+        h.s.sh.outbox.enqueue(key(1), KeyAt { key: key(1_000 + i), dc: DC }, Some(OTHER), item.clone(), &mut Vec::new());
+    }
+    h.s.snapshot_begin().unwrap();
+    let chunks: Vec<Vec<u8>> = std::iter::from_fn(|| h.s.snapshot_next(1 << 18)).collect();
+    assert!(chunks.iter().all(|c| c.len() < RECORD), "{:?}", chunks.iter().map(Vec::len).max());
+    let file = chunks.concat();
+    assert!(file.len() > 2 * RECORD, "{} bytes", file.len());
+    let records = snapshot_records(&file);
+    assert!(records.iter().all(|r| r.len() < RECORD), "{:?}", records.iter().map(Vec::len).max());
+
+    h.put(1, 8, None);
+    h.s.snapshot_begin().unwrap();
+    let delta: Vec<u8> = std::iter::from_fn(|| h.s.snapshot_next(1 << 18)).flatten().collect();
+    let mut merged = Vec::new();
+    plinth_state::snapfile::merge(&mut &file[..], &mut [&mut &delta[..] as &mut dyn std::io::Read], &mut merged).unwrap();
+    plinth_state::snapfile::verify(&mut &merged[..]).unwrap();
+    let load = |files: &[&[u8]]| {
+        let mut s = State::new(G, DC, &Tune::default());
+        files.iter().try_for_each(|f| s.restore_chunk(f)).map(|()| s)
+    };
+    for files in [&[&file[..], &delta[..]][..], &[&merged[..]][..]] {
+        let mut s = load(files).unwrap();
+        s.restore_finish(h.s.applied()).unwrap();
+        assert_eq!(s.sh.outbox.streams, h.s.sh.outbox.streams);
+        assert_eq!(read(&s, 1), value(2, 8, INITIAL_BALANCE));
+    }
+
+    // Record 0 is the header; the outbox's last piece is the one before the
+    // unit's record and the end.
+    let mut short = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        if i != records.len() - 3 {
+            put_record(&mut short, r);
+        }
+    }
+    assert!(load(&[&short]).is_err());
+    assert!(plinth_state::snapfile::verify(&mut &short[..]).is_err());
+}
+
 /// A restored base (`snapfile::regroup`) loads into the new group with the
 /// old group's side part, and into no other group; merged with the new
 /// group's deltas it is a plain base of the new group. A delta cannot be

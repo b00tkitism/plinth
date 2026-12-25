@@ -708,12 +708,13 @@ counts.
 A snapshot file is a sequence of records:
 
 ```
-header, global, (unit | tombstone)..., end
+header, global..., (unit | tombstone)..., end
 ```
 
 `global` holds everything outside the units (vshards with their streams and
 outbox, cursors, the newest batch time, the group settings) and is written
-whole each time. The unit records are the units changed since the previous
+whole each time, in records of 1 MiB: the outbox may be long, and a reader
+refuses a record above 1 GiB. The unit records are the units changed since the previous
 snapshot. The header names the index the file covers and the index its changes
 start after (0 for a full base). A chain restores only if it starts with a base
 and each file follows the one before; restore and merge refuse any other
