@@ -1304,6 +1304,12 @@ impl<E: ShellEngine> State<E> {
         self.export_next_impl(max_bytes)
     }
 
+    /// The running export's file was not written: forget it, so that the
+    /// repeat of its step, or the next move's, can start one.
+    pub fn export_abort(&mut self) {
+        self.sh.export = None;
+    }
+
     /// True if the import step of `object` (`delta`: of a live move's delta)
     /// for `unit` is done and the unit does not serve yet: a repeat of it
     /// changes nothing.

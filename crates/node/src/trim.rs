@@ -137,53 +137,64 @@ fn stored(dcs: &BTreeSet<DcId>, home: DcId, need_backup: bool) -> bool {
     dcs.contains(&home) && (!need_backup || dcs.iter().any(|d| *d != home))
 }
 
-/// The standbys that lack entries of the leader, and whether its log is still
-/// kept for them.
+/// Something in another DC that the log is kept for: a standby, or the store
+/// there. What there is when a wait begins is to be there when it is over,
+/// whether nothing arrives until then or less than the group writes.
 #[derive(Default)]
-pub(crate) struct Standbys {
-    behind: Vec<Behind>,
-}
-
-struct Behind {
-    node: NodeId,
-    /// The last entry it took, and since when that is so.
-    matched: LogIndex,
+pub(crate) struct Awaited {
+    /// The last index there was as the wait began, and when that was.
+    end: LogIndex,
     since: Mono,
     let_go: bool,
 }
 
+impl Awaited {
+    /// It has all up to `has` now, of what goes up to `last`. Whether the log
+    /// is kept for it, if that changed: no longer once the wait took
+    /// `wait_ms`, and again when it has what it was to have.
+    pub fn look(&mut self, has: LogIndex, last: LogIndex, wait_ms: u64, now: Mono) -> Option<bool> {
+        if has >= self.end {
+            (self.end, self.since) = (last, now);
+            return std::mem::take(&mut self.let_go).then_some(true);
+        }
+        if self.let_go || now < self.since.plus_ms(wait_ms) {
+            return None;
+        }
+        self.let_go = true;
+        Some(false)
+    }
+
+    /// Whether the log is kept for it.
+    pub fn holds(&self) -> bool {
+        !self.let_go
+    }
+}
+
+/// The standbys of the group, and whether the leader's log is still kept for
+/// them.
+#[derive(Default)]
+pub(crate) struct Standbys(Vec<(NodeId, Awaited)>);
+
 impl Standbys {
     /// Look at `all` standbys, each with the last entry it holds, again; the
-    /// leader's log ends at `last`. One that lacks entries and took none for
-    /// `wait_ms` is let go, until it takes one. Returns those whose state
-    /// changed, and whether the log is kept for them now.
+    /// leader's log ends at `last`. Returns those whose state changed, and
+    /// whether the log is kept for them now ([`Awaited::look`]).
     pub fn look(&mut self, all: &[(NodeId, LogIndex)], last: LogIndex, wait_ms: u64, now: Mono) -> Vec<(NodeId, bool)> {
+        self.0.retain(|(node, _)| all.iter().any(|(n, _)| n == node));
         let mut changed = Vec::new();
-        self.behind.retain(|b| {
-            let holds = all.iter().find(|(node, _)| *node == b.node).map(|(_, matched)| *matched);
-            let stays = holds == Some(b.matched) && b.matched < last;
-            if !stays && b.let_go && holds.is_some() {
-                changed.push((b.node, true));
-            }
-            stays
-        });
-        for (node, matched) in all.iter().copied().filter(|(_, m)| *m < last) {
-            let at = self.behind.iter().position(|b| b.node == node).unwrap_or_else(|| {
-                self.behind.push(Behind { node, matched, since: now, let_go: false });
-                self.behind.len() - 1
+        for (node, matched) in all.iter().copied() {
+            let at = self.0.iter().position(|(n, _)| *n == node).unwrap_or_else(|| {
+                self.0.push((node, Awaited::default()));
+                self.0.len() - 1
             });
-            let b = &mut self.behind[at];
-            if !b.let_go && now >= b.since.plus_ms(wait_ms) {
-                b.let_go = true;
-                changed.push((node, false));
-            }
+            changed.extend(self.0[at].1.look(matched, last, wait_ms, now).map(|held| (node, held)));
         }
         changed
     }
 
     /// Whether the log is kept for standby `node`.
     pub fn holds(&self, node: NodeId) -> bool {
-        !self.behind.iter().any(|b| b.node == node && b.let_go)
+        self.0.iter().all(|(n, standby)| *n != node || standby.holds())
     }
 }
 
@@ -243,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_standby_that_takes_nothing_is_let_go_until_it_takes_an_entry() {
+    fn a_standby_that_takes_nothing_is_let_go_until_it_has_what_it_lacked() {
         const WAIT: u64 = 1_000;
         let (a, b) = (NodeId(7), NodeId(8));
         let ms = |n: u64| Mono(n * 1_000_000);
@@ -267,6 +278,38 @@ mod tests {
         // Removed from the group, and added again later.
         assert_eq!(s.look(&[], LogIndex(9), WAIT, ms(12_001)), vec![]);
         assert!(s.holds(a));
+    }
+
+    /// One index more each ms, and it gets what `has` says by then: when it is
+    /// let go within 100 s.
+    fn let_go_at(wait_ms: u64, has: impl Fn(u64) -> u64) -> Option<u64> {
+        let mut store = Awaited::default();
+        (1..100_000).find(|ms| store.look(LogIndex(has(*ms)), LogIndex(*ms), wait_ms, Mono(ms * 1_000_000)) == Some(false))
+    }
+
+    #[test]
+    fn what_gets_less_than_is_written_is_let_go_and_what_gets_it_late_is_not() {
+        assert_eq!(let_go_at(1_000, |ms| ms.saturating_sub(900)), None);
+        for slow in [0, 1, 50, 90] {
+            let ms = let_go_at(1_000, |ms| ms * slow / 100).expect("let go");
+            let lacks = ms - ms * slow / 100;
+            assert!((1_000..=2_001).contains(&lacks), "at {slow}%: let go after {ms} ms, as it lacked {lacks}");
+        }
+    }
+
+    /// A disk fills up while the log is kept: the time that passed counts.
+    #[test]
+    fn a_shorter_wait_ends_one_that_has_lasted_as_long() {
+        let ms = |n: u64| Mono(n * 1_000_000);
+        let mut store = Awaited::default();
+        assert_eq!(store.look(LogIndex(5), LogIndex(9), 10_000, ms(0)), None);
+        assert_eq!(store.look(LogIndex(8), LogIndex(20), 10_000, ms(2_000)), None);
+        assert_eq!(store.look(LogIndex(8), LogIndex(20), 1_000, ms(2_001)), Some(false));
+        assert!(!store.holds());
+        // It counts again once it has what it was to have, and no sooner.
+        assert_eq!(store.look(LogIndex(8), LogIndex(20), 10_000, ms(2_002)), None);
+        assert_eq!(store.look(LogIndex(9), LogIndex(20), 10_000, ms(2_003)), Some(true));
+        assert!(store.holds());
     }
 
     #[test]

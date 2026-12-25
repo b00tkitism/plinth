@@ -7,17 +7,18 @@
 
 use crate::cluster_tests::{history, history_len, send, ClientFrame, Request, World};
 use crate::testkit::{client_replies, config, nid};
-use plinth_core::cmd::{CursorCmd, ObjectRef};
+use plinth_core::cmd::{CursorCmd, EntryData, ObjectRef};
 use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, DiskSpace, GroupStatus, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{Input, Listener, Machine as _};
 use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
-use plinth_kvtest::{key, KvReply, KvRequest};
+use plinth_kvtest::{key, KvCmd, KvReply, KvRequest};
 use plinth_wire::to_bytes;
 use crate::testkit::World as TestWorld;
 use crate::NodeEngine;
 use plinth_kvtest::Kv;
+use raft::eraftpb::{Entry, Message, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An engine the 1-voter tests drive: the key-value test engine's
@@ -470,6 +471,80 @@ fn a_log_is_kept_from_its_slowest_cursor_on() {
     ask(&mut c, send(k, 9));
     let trimmed = c.run_until(30_000, |w, _| w.nodes[0].groups.get(&G1).is_some_and(|g| g.status().first_index > registered));
     assert!(trimmed, "the trim did not go on: {}", c.w.describe());
+}
+
+/// The config of a lone voter with a snapshot every `snapshot_interval_ms`.
+fn snapshots_every(snapshot_interval_ms: u64) -> impl Fn(EngineConfig) -> EngineConfig {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms, ..Tune::default() };
+    move |cfg| EngineConfig { tune: tune.clone(), voters: Voters::ONE, ..cfg }
+}
+
+/// Node 1 starts again with a `Trim` of the entries below `below` in the log of
+/// `G1` that nobody obeyed yet: it says that a stored snapshot covers them. The
+/// disk is at `level`.
+fn restart_with_a_trim(c: &mut Lone, below: LogIndex, level: DiskSpace) {
+    c.w.hold_syncs = Some((0, "log/"));
+    let raft = c.w.nodes[0].groups.get_mut(&G1).and_then(|g| g.raft_mut()).expect("runs");
+    let snapshot_index = LogIndex(below.0 - 1);
+    let snapshot_term = raft.raft_log.term(snapshot_index.0).expect("an entry");
+    let data = to_bytes(&EntryData::<KvCmd>::Trim { below, snapshot_index, snapshot_term }).into();
+    let (from, to, entries) = (raft.id, raft.id, vec![Entry { data, ..Entry::default() }]);
+    raft.step(Message { msg_type: MessageType::MsgPropose as i32, from, to, entries, ..Message::default() }).expect("leads");
+    let at = raft.raft_log.last_index();
+    assert!(c.w.run_until(1_000, |w| !w.held_syncs.is_empty()), "not written: {}", c.w.describe());
+    (c.w.hold_syncs, c.w.held_syncs) = (None, Vec::new());
+    c.restart(0, snapshots_every(HOUR)(config(1)));
+    c.w.control(c.helpers[0], &ToEngine::DiskSpace(level));
+    c.wait_serving(0, G1, 10_000);
+    assert!(c.status(0, G1).commit > LogIndex(at), "the trim is lost: {}", c.w.describe());
+}
+
+fn first_of_g1(w: &TestWorld<Kv>) -> LogIndex {
+    w.nodes[0].groups.get(&G1).map_or(LogIndex(0), |g| g.status().first_index)
+}
+
+/// A log written by a converter names snapshots that are nowhere. The voter
+/// keeps the entries, however long it takes, however full the disk is and also
+/// before it leads: they are all there is of the state. It trims them once a
+/// snapshot of its own is stored.
+#[test]
+fn a_lone_voter_keeps_what_no_snapshot_covers_whatever_the_log_says() {
+    for level in [DiskSpace::Ok, DiskSpace::Low] {
+        let mut c = Lone::new(1, snapshots_every(HOUR));
+        let k = key(42);
+        create_for(&mut c, G1, k);
+        for n in 1..=5 {
+            assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+        }
+        let below = c.status(0, G1).commit;
+        restart_with_a_trim(&mut c, below, level);
+        c.run_until(180_000, |_, _| false);
+        assert_eq!(first_of_g1(&c.w), LogIndex(1), "{level:?}: trimmed");
+        // The trim is known from the start now.
+        c.restart(0, snapshots_every(2_000)(config(1)));
+        c.w.control(c.helpers[0], &ToEngine::DiskSpace(level));
+        c.wait_serving(0, G1, 10_000);
+        assert_eq!(history_len(&c.ask(0, 7, history(k))), 5, "{}", c.w.describe());
+        let trimmed = c.run_until(30_000, |w, _| first_of_g1(w) >= below);
+        assert!(trimmed, "{level:?}: no trim with a stored snapshot: {}", c.w.describe());
+    }
+}
+
+/// A lone voter ended between the commit of a trim and the trim: it goes on
+/// with it at once, as it starts from a snapshot that covers it.
+#[test]
+fn a_leader_trims_up_to_the_snapshot_it_started_from() {
+    let mut c = Lone::new(1, snapshots_every(2_000));
+    let k = key(42);
+    create_for(&mut c, G1, k);
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    // The upload of the snapshot is not confirmed.
+    let written = |w: &TestWorld<Kv>| -> Option<u64> { w.disks[0].files.keys().filter_map(|p| p.strip_prefix("snap/1/")?.strip_suffix(".snap")?.parse().ok()).max() };
+    assert!(c.w.run_until(10_000, |w| written(w).is_some()), "no snapshot: {}", c.w.describe());
+    let below = LogIndex(written(&c.w).expect("a snapshot") + 1);
+    assert_eq!(first_of_g1(&c.w), LogIndex(1));
+    restart_with_a_trim(&mut c, below, DiskSpace::Ok);
+    assert!(c.w.run_until(1_000, |w| first_of_g1(w) == below), "not trimmed: {}", c.w.describe());
 }
 
 /// A 1-voter group restarts from its own snapshot and the log after it

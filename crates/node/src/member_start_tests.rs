@@ -322,21 +322,40 @@ fn a_standby_added_to_a_young_group_lets_it_trim() {
     assert!(settled, "the members are not {members:?}: {}", w.describe());
 }
 
+/// `Tune::cursor_cap_ms` of the tests that follow.
+const CAP_MS: u64 = 300_000;
+
+/// How full the disk of a voter other than the leader is, and how long the
+/// log is kept for what is missing in another DC then.
+const KEPT_MS: [(DiskSpace, u64); 2] = [(DiskSpace::Ok, CAP_MS), (DiskSpace::Low, 60_000)];
+
+/// `with_standby` with short intervals, and the disk of a voter other than the
+/// leader at `level`.
+fn with_standby_at(level: DiskSpace, tune: Tune) -> (World, Vec<u64>, usize, u64) {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, cursor_cap_ms: CAP_MS, ..tune };
+    let (mut w, helpers, l, client) = with_standby(ADDED + 1, tune);
+    w.control(helpers[(l + 1) % 3], &ToEngine::DiskSpace(level));
+    (w, helpers, l, client)
+}
+
+fn first_index(w: &World, i: usize) -> LogIndex {
+    w.nodes[i].group_status(GROUP).expect("member").first_index
+}
+
+/// The first entry node `i` still needs, if it has all it committed.
+fn needs(w: &World, i: usize) -> LogIndex {
+    LogIndex(committed(w, i).expect("member").0 + 1)
+}
+
 /// The DC of a standby goes dark, with its store. The group's log is kept for
 /// it as long as the setting says, then trimmed on; with little room left on
 /// a voter's disk, for a minute only. Back again, the standby takes a snapshot,
 /// and holds back trims as before.
 #[test]
 fn a_dark_standby_holds_back_the_log_for_a_while_only() {
-    const CAP_MS: u64 = 300_000;
     let home = [DcId(1)];
-    let first = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("member").first_index;
-    // The first entry a member that has all it committed still needs.
-    let needs = |w: &World, i: usize| LogIndex(committed(w, i).expect("member").0 + 1);
-    for (level, kept_ms) in [(DiskSpace::Ok, CAP_MS), (DiskSpace::Low, 60_000)] {
-        let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, cursor_cap_ms: CAP_MS, ..Tune::default() };
-        let (mut w, helpers, l, client) = with_standby(ADDED + 1, tune);
-        w.control(helpers[(l + 1) % 3], &ToEngine::DiskSpace(level));
+    for (level, kept_ms) in KEPT_MS {
+        let (mut w, helpers, l, client) = with_standby_at(level, Tune::default());
         w.cut = Some(ADDED);
         let needed = needs(&w, ADDED);
         let mut id = 1;
@@ -349,18 +368,18 @@ fn a_dark_standby_holds_back_the_log_for_a_while_only() {
         while w.now < dark.plus_ms(kept_ms - 5_000) {
             write(&mut w);
             run_storing_in(&home, &mut w, &helpers, 3_000, |_| false);
-            assert!(first(&w, l) <= needed, "trimmed after {} ms", w.now.since(dark) / 1_000_000);
+            assert!(first_index(&w, l) <= needed, "trimmed after {} ms", w.now.since(dark) / 1_000_000);
         }
         for _ in 0..3 {
-            let before = first(&w, l);
+            let before = first_index(&w, l);
             write(&mut w);
-            let trimmed = run_storing_in(&home, &mut w, &helpers, 30_000, |w| first(w, l) > before.max(needed));
+            let trimmed = run_storing_in(&home, &mut w, &helpers, 30_000, |w| first_index(w, l) > before.max(needed));
             assert!(trimmed, "{level:?}: the log is not trimmed: {}", w.describe());
         }
         w.cut = None;
         let target = committed(&w, l);
         let caught_up = run_storing(&mut w, &helpers, 60_000, |w| committed(w, ADDED) >= target);
-        assert!(caught_up && first(&w, ADDED) > needed, "no snapshot taken: {}", w.describe());
+        assert!(caught_up && first_index(&w, ADDED) > needed, "no snapshot taken: {}", w.describe());
         // It counts again.
         w.cut = Some(ADDED);
         let needed = needs(&w, ADDED);
@@ -368,7 +387,88 @@ fn a_dark_standby_holds_back_the_log_for_a_while_only() {
             write(&mut w);
             run_storing(&mut w, &helpers, 5_000, |_| false);
         }
-        assert!(first(&w, l) <= needed, "not kept for the standby: {}", w.describe());
+        assert!(first_index(&w, l) <= needed, "not kept for the standby: {}", w.describe());
+    }
+}
+
+/// The last entry that leader `l` knows the standby to have.
+fn standby_has(w: &World, l: usize) -> LogIndex {
+    let raft = w.nodes[l].groups.get(&GROUP).and_then(|g| g.raft()).expect("leads");
+    LogIndex(raft.prs().get(standby().0).expect("a member").matched)
+}
+
+/// The line between the DCs works until the standby has a little more. What is
+/// on its way to it then is lost.
+fn takes_a_little(w: &mut World, l: usize) {
+    let had = standby_has(w, l);
+    w.cut = None;
+    assert!(w.run_until(5_000, |w| standby_has(w, l) > had), "it takes nothing: {}", w.describe());
+    w.cut = Some(ADDED);
+    w.queue.retain(|(to, input)| *to != ADDED || !matches!(input, Input::Received { .. }));
+}
+
+/// A standby that takes entries, but fewer than the group writes, is no
+/// reason to fill a voter's disk either: the log is trimmed past it, and it
+/// takes a snapshot once the line is good again. With room on the disks the
+/// log is kept.
+#[test]
+fn a_slow_standby_does_not_fill_a_disk_that_is_short_of_room() {
+    for level in [DiskSpace::Ok, DiskSpace::Low] {
+        // An append holds one entry.
+        let tune = Tune { batch_close_bytes: 1, ..Tune::default() };
+        let (mut w, helpers, l, client) = with_standby_at(level, tune);
+        w.cut = Some(ADDED);
+        let (start, mut id, mut passed) = (w.now, 1, false);
+        while w.now < start.plus_ms(CAP_MS - 60_000) && !passed {
+            for _ in 0..3 {
+                id += 1;
+                assert!(matches!(ask(&mut w, client, id, send(key(7), id)), KvReply::Done { .. }), "{}", w.describe());
+            }
+            run_storing(&mut w, &helpers, 3_000, |_| false);
+            passed = first_index(&w, l).0 > standby_has(&w, l).0 + 1;
+            assert!(!passed || w.now >= start.plus_ms(60_000), "trimmed at once");
+            if !passed {
+                takes_a_little(&mut w, l);
+            }
+        }
+        assert_eq!(passed, level == DiskSpace::Low, "{level:?}: the log starts at {}, the standby has {}", first_index(&w, l).0, standby_has(&w, l).0);
+        w.cut = None;
+        let target = committed(&w, l);
+        assert!(run_storing(&mut w, &helpers, 60_000, |w| committed(w, ADDED) >= target), "{level:?}: {}", w.describe());
+    }
+}
+
+/// The store of the standby's DC takes nothing, while the standby has every
+/// entry. The log is kept for that store as for a dark standby, then trimmed
+/// on by what the home store has. Once it has the files it counts again.
+#[test]
+fn a_store_in_another_dc_holds_back_the_log_for_a_while_only() {
+    let home = [DcId(1)];
+    for (level, kept_ms) in KEPT_MS {
+        let (mut w, helpers, l, client) = with_standby_at(level, Tune::default());
+        let mut id = 1;
+        let mut write = |w: &mut World| {
+            id += 1;
+            assert!(matches!(ask(w, client, id, send(key(7), id)), KvReply::Done { .. }), "{}", w.describe());
+        };
+        for _ in 0..2 {
+            let (start, before) = (w.now, first_index(&w, l));
+            while w.now < start.plus_ms(kept_ms - 5_000) {
+                write(&mut w);
+                run_storing_in(&home, &mut w, &helpers, 3_000, |_| false);
+                // It had confirmed the last files before that.
+                assert!(first_index(&w, l).0 <= before.0 + 6, "trimmed after {} ms", w.now.since(start) / 1_000_000);
+            }
+            for _ in 0..3 {
+                let before = first_index(&w, l);
+                write(&mut w);
+                let trimmed = run_storing_in(&home, &mut w, &helpers, 30_000, |w| first_index(w, l) > before);
+                assert!(trimmed, "{level:?}: the log is not trimmed: {}", w.describe());
+            }
+            assert!(standby_has(&w, l) >= committed(&w, l).expect("leads"), "it is not the standby that lacks something");
+            write(&mut w);
+            run_storing(&mut w, &helpers, 30_000, |_| false);
+        }
     }
 }
 

@@ -43,6 +43,7 @@ mod logging;
 mod mirror;
 mod outbox;
 mod peers;
+mod probes;
 mod raft_id;
 mod learned;
 mod leave;

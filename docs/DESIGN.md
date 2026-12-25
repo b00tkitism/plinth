@@ -86,6 +86,14 @@ randomised up to twice that. A batch is committed once two of the three
 members hold it (with one voter, once its own log write is done: see
 [One voter](#one-voter)).
 
+Frames for an engine whose link is down wait for it, up to 8 MiB a class.
+Those that only say what holds now do not: heartbeats, their answers, the
+order to lead now, and what an engine tells of its disk and clock. So a member
+that was away hears one heartbeat when it is back, not each one it missed. A
+member that lacks entries, and whose end of the log the leader does not know,
+is sent them again only once nothing came of them for an election timeout, not
+for every heartbeat it answers.
+
 **Followers do not apply**, unless the group asks for it (`SetFollowers`; a
 read replica always does). They store log entries and act only on
 configuration changes and trim records, reading just the tag byte of other
@@ -235,19 +243,36 @@ Raft snapshots between members carry only a marker; the state itself is a set
 of files the helpers move through S3. A log prefix is trimmed only below a
 snapshot that is verified in S3, with every warm segment up to it verified
 too, and only as far as the group's copies in other DCs (learners there) and
-change-stream cursors allow. None of them holds it back for ever: a cursor that
-does not move for `cursor_cap_ms` (7 days) ends, and such a copy that lacks
-entries and takes none for as long is let go with an `ALARM` that names it. The
-trims then need no copy of the files in another DC's store, and the learner gets
-a snapshot once it is back. If the disk of one of the voters is `Low` the log is
-kept for it for a minute only: the group's writes come first. A new leader
+change-stream cursors allow. None of them holds it back for ever. A cursor that
+does not move for `cursor_cap_ms` (7 days) ends. A copy in another DC is to have
+by then what the log held when the wait began: one that takes nothing, or less
+than the group writes, is let go, and gets a snapshot if it needs one. For a
+group with such a copy the files are to be in another DC's store too, and that
+store is let go in the same way. An `ALARM` names what is let go; it counts
+again once it has what it lacked. If the disk of one of the voters is `Low`, a
+copy and a store have a minute only: the group's writes come first. A new leader
 counts from its start.
+
+While the other DC's store is let go, that DC cannot bring back the newest state
+alone: the store there lacks the last snapshots, side parts and segments, and the
+copy there trims the log before them. They are in the home store and on the
+voters' disks. As long as the home DC is there nothing else needs them: a member
+whose own store lacks a file gets it from the home store. Once the other store
+takes files again it gets the newest ones when they are sent again, and the rest
+from the hourly comparison ("Damaged files").
 
 A member that does not lead trims once its own helper has copied that snapshot
 and its side part (`ToEngine::FileChanged`): it can then take over from its own
 disk while S3 is away, as when one machine that ran both the leader and S3 lost
 its power. It waits a minute at most, and not at all on a disk that is `Low`:
 then it needs S3 for a takeover until its helper has caught up.
+
+A `Trim` in the log does not prove that its snapshot exists: the log may be a
+converted one, or an earlier leader's. So a leader obeys it only if it started
+from a snapshot that covers it, its helper copied one, or one of its own is
+stored; so does a member while the group has no leader. Until then the log stays,
+however long that takes and however full the disk is: it may be all there is of
+the state.
 
 A leader that needs S3 to load asks the voters once a fetch fails, or gets no
 answer for a minute, whether one of them can load from its own disk
@@ -1129,7 +1154,8 @@ are stored again. The backup gets each file on its own schedule and in its own
 upload slots, from the ordinary uploads and the hourly comparison ("Damaged
 files"). So its newest snapshot may come before its side part, segments or
 block files. The trim of a
-group with a standby waits until both stores have the first two; it does not
+group with a standby waits until both stores have the first two, though not for
+ever ("The raft log"); it does not
 wait for block files, which the members keep until both have them. A recovery
 by hand from the backup starts from the newest snapshot of which all that is
 there.

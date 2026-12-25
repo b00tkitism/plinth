@@ -22,6 +22,7 @@ use crate::{answer_reply, error_reply, NodeEngine};
 use crate::leave::Past;
 use crate::logging::raft_logger;
 use crate::mirror::Mirror;
+use crate::probes::Probes;
 use crate::sink::{ClientRef, IoSink, Sink};
 use crate::space::{DiskWait, Disks, SLOW_MS};
 use crate::stats::{GroupStats, RamReport, Refusal};
@@ -468,6 +469,7 @@ pub(crate) struct Group<E: NodeEngine> {
     /// one came.
     vote_fence_ticks: usize,
     answered: Answered,
+    probes: Probes,
     /// When a leader that should not lead (its disk is full or slow, or it
     /// cannot load) may next try to hand over (`HAND_OVER_EVERY_MS`).
     next_hand_over: Mono,
@@ -549,6 +551,7 @@ impl<E: NodeEngine> Group<E> {
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
             answered: Answered::default(),
+            probes: Probes::default(),
             next_hand_over: Mono(0),
             disk_wait: DiskWait::default(),
             own_files: OwnFiles::default(),
@@ -1377,16 +1380,29 @@ impl<E: NodeEngine> Group<E> {
         self.mirror.file_changed(path);
     }
 
+    /// Whether a snapshot covers the log below `below`, which a `Trim` says is
+    /// to go. The one that has to load the group's state next does not take the
+    /// entry's word for it, neither as the leader nor while there is none: it
+    /// may come from a converted log, whose snapshots are nowhere, and what is
+    /// trimmed then is lost. A follower does so in the end, after it waited a
+    /// while for its helper's copy (`Mirror::trim_waits`): its leader keeps the
+    /// log until a snapshot covers it.
+    fn trim_covered(&mut self, below: LogIndex, env: &Env<'_, E>, now: Mono) -> bool {
+        if let Some(l) = &self.leader {
+            return l.covers(below) || self.mirror.covers(below);
+        }
+        let led = self.leader_hint().is_some_and(|leader| leader != self.me);
+        let waits = self.mirror.trim_waits(below, now) && env.disks.level(self.me) == DiskSpace::Ok;
+        self.mirror.covers(below) || (led && !waits)
+    }
+
     /// Act on a committed `Trim` once the leader's state, or the follower
     /// copy, is past it (a loading copy still needs the entries above its
-    /// snapshot), and the snapshot that covers it is on this node's disk
-    /// (`Mirror::trim_waits`; a leader wrote the ones it trims for). A copy
-    /// too far behind is dropped instead: the log is not kept for it.
+    /// snapshot), and a snapshot covers it (`trim_covered`). A copy too far
+    /// behind is dropped instead: the log is not kept for it.
     fn trim_if_safe(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(below) = self.raft_log().and_then(RaftLog::owed_trim) else { return };
-        let own = self.leader.as_ref().is_some_and(|l| l.trim_proposed() >= below);
-        let room = env.disks.level(self.me) == DiskSpace::Ok;
-        if !own && self.mirror.trim_waits(below, sink.now) && room {
+        if !self.trim_covered(below, env, sink.now) {
             return;
         }
         if let Some(l) = &self.leader {
@@ -1450,6 +1466,10 @@ impl<E: NodeEngine> Group<E> {
         if let Store::Running(raw) = &mut self.store {
             let hand_on = removed_and_ahead(&raw.raft, &msg) && !lacks(raw, self.past) && !snapshot_waits(&self.waiting);
             let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
+            if msg.get_msg_type() == MessageType::MsgHeartbeatResponse {
+                self.probes.step_answer(raw, msg, sink.now, self.tune.election_ms);
+                return;
+            }
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);

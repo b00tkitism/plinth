@@ -30,14 +30,18 @@ impl Mirror {
         }
     }
 
+    /// Whether the helper copied a snapshot that covers the log below `below`.
+    pub fn covers(&self, below: LogIndex) -> bool {
+        self.snapshot.min(self.side).0 + 1 >= below.0
+    }
+
     /// Whether the log below `below` must stay for now: the store alone has
     /// the snapshot that covers it, and this member could not take over
     /// while the store is away (one machine may run both the leader and the
     /// store). Asked again until it says no.
     pub fn trim_waits(&mut self, below: LogIndex, now: Mono) -> bool {
-        let covered = self.snapshot.min(self.side).0 + 1 >= below.0;
         let since = *self.waits_since.get_or_insert(now);
-        let waits = !covered && now < since.plus_ms(TRIM_WAIT_MS);
+        let waits = !self.covers(below) && now < since.plus_ms(TRIM_WAIT_MS);
         if !waits {
             self.waits_since = None;
         }
