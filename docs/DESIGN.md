@@ -517,9 +517,12 @@ snapshot had. The mover ends the move with an alarm that names what was moved
 in S3. Nothing imports it from there by itself.
 
 A restored group may still hold a unit that the old one gave away after S. A
-move that brings it back finds that copy in place of an import: the import is
-refused, the move is undone, and with it goes the old copy
-(`cluster::drop_import`). The next try then works.
+move that brings it back finds that copy in place of an import, whether the
+group was restored since the move began or long before: the import is refused
+and the move is undone. It ends there (`cluster::drop_import`): the old copy is
+none of its business. A vshard's is a stray like any other, which the planner
+has released once the vshard's group has it for good. A key's goes at once,
+unless the source turns out to have none. The next try then works.
 
 If the source was restored from a copy without the unit, an undone move has
 nowhere to go back to, and ends with the same alarm.

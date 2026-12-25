@@ -1317,8 +1317,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     false => task.done = gone || e.contains("stale freeze") || NOT_FROZEN.iter().any(|r| e.contains(r)),
                 }
             }
-            if e.contains("only an inactive import is dropped") {
-                old_copy = true;
+            if let (Admin::DropImport { unit, .. }, true) = (&task.admin, e.contains("only an inactive import is dropped")) {
+                // As the two movers: a vshard's older copy is a stray
+                // (`drive_strays`). A key's goes now, if the source has the key.
+                old_copy = matches!(unit, MoveUnit::Key(_)) && !self.history.unserved.contains(unit);
+                task.done = !old_copy;
             }
             if e.contains("activate needs an imported key") {
                 task.done = true;
@@ -1923,7 +1926,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::DropImport if self.moving.as_ref().is_some_and(|m| m.old_copy) => {
-                // As `cluster::drop_import`.
+                // As `cluster::let_go`.
                 let heir = self.restored_as(to);
                 if !self.moving.as_ref().is_some_and(|m| m.refrozen) {
                     if self.move_step(Admin::Freeze { group: heir, unit, epoch: epoch + 1 }, heir) {

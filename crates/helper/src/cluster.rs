@@ -211,23 +211,20 @@ pub(crate) async fn came<C: Cluster>(c: &C, nodes: &[NodeId], group: GroupId, un
 /// The refusal of `DropImport` for a unit that is no import.
 const NO_IMPORT: &str = "only an inactive import is dropped";
 
-/// The target `to` of a move that was undone, `group` by now, lets the unit
-/// go: the source serves it, in DC `home` and at `epoch`.
-pub(crate) async fn drop_import<C: Cluster>(c: &C, to: GroupId, group: GroupId, unit: MoveUnit, home: DcId, epoch: u64, deadline: Instant) -> Result<(), String> {
-    let dropped = if group == to {
-        step(c, to, &Admin::DropImport { group: to, unit, epoch }, deadline).await
-    } else {
-        let_go(c, group, unit, home, epoch, deadline).await
-    };
-    match dropped {
+/// The target of a move that was undone, `group` by now, drops the import.
+/// True if it has the unit, and not as an import: one restored from an older
+/// copy, for this move or long before it, may have the unit as it was before it
+/// gave it away. It took no import then, and that copy is not this move's.
+pub(crate) async fn drop_import<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, epoch: u64, deadline: Instant) -> Result<bool, String> {
+    match ask(c, &c.voters(group), &Admin::DropImport { group, unit, epoch }, &[NO_IMPORT], deadline).await {
         // Its engines may be gone for good, and the unit may not move while
         // this move is recorded. Nobody serves an import that comes back with
         // one of them, and the next move there drops it.
         Err(e) if no_helper(c, group) => {
             eprintln!("admin: the end of a move of {} goes on without group {}: {e}", unit_name(unit), group.0);
-            Ok(())
+            Ok(false)
         }
-        dropped => dropped,
+        dropped => Ok(dropped?.is_some()),
     }
 }
 
@@ -449,43 +446,40 @@ mod tests {
     /// has a helper. One whose voters are not known may be there.
     #[tokio::test]
     async fn a_target_that_is_gone_drops_nothing() {
-        let (g, new, unit) = (GroupId(1), GroupId(9), MoveUnit::VShard(VShardId(3)));
-        for (to, voters, ok) in [(g, vec![NodeId(5)], true), (new, vec![NodeId(5)], true), (g, vec![], false), (new, vec![], false), (g, vec![NodeId(5), NodeId(6)], false)] {
+        let (g, unit) = (GroupId(1), MoveUnit::VShard(VShardId(3)));
+        for (voters, ok) in [(vec![NodeId(5)], true), (vec![], false), (vec![NodeId(5), NodeId(6)], false)] {
             let mut c = FakeCluster::default();
-            c.voters.insert(to, voters.clone());
+            c.voters.insert(g, voters.clone());
             c.gone = vec![NodeId(5)];
-            let dropped = drop_import(&c, g, to, unit, DcId(1), 4, Instant::now()).await;
-            assert_eq!(dropped.is_ok(), ok, "{to:?} {voters:?}: {dropped:?}");
+            let dropped = drop_import(&c, g, unit, 4, Instant::now()).await;
+            assert_eq!(dropped.ok(), ok.then_some(false), "{voters:?}");
         }
     }
 
-    /// The target of an undone move is a group restored from before it gave
-    /// the unit away: its copy from then goes, once the import's refusal says
-    /// there is one. Anything else it says is tried again, and a group never
-    /// restored has to say yes.
+    /// A target that says it has the unit, but no import of it, is done with
+    /// the move, and is told to let that older copy go only by `let_go`.
+    /// Anything else it says is tried again.
     #[tokio::test]
-    async fn an_old_copy_goes_with_the_import() {
-        let (g, new, unit, home) = (GroupId(1), GroupId(9), MoveUnit::VShard(plinth_core::VShardId(3)), DcId(1));
-        let drop = Admin::DropImport { group: new, unit, epoch: 4 };
-        let gone = vec![Admin::Freeze { group: new, unit, epoch: 4 }, Admin::Release { group: new, unit, home, epoch: 4 }];
+    async fn an_old_copy_is_no_import() {
+        let (g, unit, home) = (GroupId(9), MoveUnit::VShard(VShardId(3)), DcId(1));
+        let drop = Admin::DropImport { group: g, unit, epoch: 4 };
+        let gone = vec![Admin::Freeze { group: g, unit, epoch: 4 }, Admin::Release { group: g, unit, home, epoch: 4 }];
         let old = "Invalid(\"only an inactive import is dropped\")";
         let same = "Invalid(\"stale drop: the import has the move's epoch already\")";
-        for (says, steps) in [(None, vec![drop.clone()]), (Some(old), gone)] {
+        let soon = Instant::now() + Duration::from_millis(50);
+        for (says, older, dropped, let_go_too) in [(None, Ok(false), vec![drop.clone()], vec![drop.clone()]), (Some(old), Ok(true), vec![], gone)] {
             let mut c = FakeCluster::default();
-            c.restored.insert(g, new);
-            c.voters.insert(new, vec![NodeId(5)]);
-            lock(&c.leader).insert(new, NodeId(5));
-            c.says.extend(says.map(|s| (drop.clone(), s.to_string())));
-            let soon = Instant::now() + Duration::from_millis(50);
-            assert_eq!(drop_import(&c, g, c.restored_as(g), unit, home, 4, soon).await, Ok(()));
-            assert_eq!(c.steps(), steps);
-            c.says = vec![(drop.clone(), same.into())];
-            assert!(drop_import(&c, g, c.restored_as(g), unit, home, 4, soon).await.is_err());
-            c.restored.clear();
             c.voters.insert(g, vec![NodeId(5)]);
             lock(&c.leader).insert(g, NodeId(5));
-            c.says = vec![(Admin::DropImport { group: g, unit, epoch: 4 }, old.into())];
-            assert!(drop_import(&c, g, c.restored_as(g), unit, home, 4, soon).await.is_err());
+            c.says.extend(says.map(|s| (drop.clone(), s.to_string())));
+            assert_eq!(drop_import(&c, g, unit, 4, soon).await, older);
+            assert_eq!(c.steps(), dropped);
+            lock(&c.log).clear();
+            assert_eq!(let_go(&c, g, unit, home, 4, soon).await, Ok(()));
+            assert_eq!(c.steps(), let_go_too);
+            c.says = vec![(drop.clone(), same.into())];
+            assert!(drop_import(&c, g, unit, 4, soon).await.is_err());
+            assert!(let_go(&c, g, unit, home, 4, soon).await.is_err());
         }
     }
 

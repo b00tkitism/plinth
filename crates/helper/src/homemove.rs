@@ -347,7 +347,11 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             let source = self.src.restored_as(from);
             let unfreeze = Admin::Unfreeze { group: source, unit, epoch: home.epoch.0 };
             let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
-            cluster::drop_import(&self.dst, to, heir, unit, self.src_dc, home.epoch.0, self.deadline()).await?;
+            let older = cluster::drop_import(&self.dst, heir, unit, home.epoch.0, self.deadline()).await?;
+            // What it has may be the last copy if the source has none.
+            if older && !lost {
+                cluster::let_go(&self.dst, heir, unit, self.src_dc, home.epoch.0, self.deadline()).await?;
+            }
             self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
             if lost {
                 return Err(self.in_no_group(intent).await);
@@ -873,19 +877,24 @@ mod tests {
     }
 
     /// The source was restored from a copy that had let the key go once: it
-    /// cannot serve it again. The move ends, and says so.
+    /// cannot serve it again. The move ends, and says so. An older copy in the
+    /// target may be the last one, and stays.
     #[tokio::test]
     async fn a_move_from_a_group_that_lost_the_key_ends() {
-        let mut m = mover("lost-source");
         let none = "Invalid(\"unfreeze to epoch 4 needs a frozen or active key at a lower epoch; found None\")";
-        m.src.says.push((Admin::Unfreeze { group: A, unit: U, epoch: 4 }, none.into()));
-        crashed(&m, 1, 4).await;
-        let why = m.recover().await.remove(0).1.unwrap_err();
-        assert!(why.starts_with("ALARM") && why.contains("in no group"), "{why}");
-        let h = m.dir.home(KEY).await.unwrap();
-        assert_eq!((h.dc, h.epoch, h.moving), (DcId(1), DirEpoch(4), false));
-        assert_eq!((m.src.steps(), m.dst.steps()), (vec![], vec![Admin::DropImport { group: B, unit: U, epoch: 4 }]));
-        assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
+        let drop = Admin::DropImport { group: B, unit: U, epoch: 4 };
+        for (name, says, steps) in [("lost-source", None, vec![drop.clone()]), ("lost-source-old", Some("Invalid(\"only an inactive import is dropped\")"), vec![])] {
+            let mut m = mover(name);
+            m.src.says.push((Admin::Unfreeze { group: A, unit: U, epoch: 4 }, none.into()));
+            m.dst.says.extend(says.map(|s| (drop.clone(), s.into())));
+            crashed(&m, 1, 4).await;
+            let why = m.recover().await.remove(0).1.unwrap_err();
+            assert!(why.starts_with("ALARM") && why.contains("in no group"), "{why}");
+            let h = m.dir.home(KEY).await.unwrap();
+            assert_eq!((h.dc, h.epoch, h.moving), (DcId(1), DirEpoch(4), false));
+            assert_eq!((m.src.steps(), m.dst.steps()), (vec![], steps));
+            assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
+        }
     }
 
     /// The source was lost after the commit. The group restored from it

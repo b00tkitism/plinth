@@ -304,7 +304,9 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         let unit = intent.unit;
         let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
         let lost = cluster::ask(&self.cluster, &self.cluster.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
-        cluster::drop_import(&self.cluster, intent.to, heir, unit, self.dc, epoch.0, self.deadline()).await?;
+        // An older copy there may be the last one, or the only sure one: it goes
+        // like that of any restored group (`Driver::settle_strays`).
+        cluster::drop_import(&self.cluster, heir, unit, epoch.0, self.deadline()).await?;
         if lost {
             return Err(self.in_no_group(intent).await);
         }
@@ -721,7 +723,8 @@ mod tests {
 
     /// The target was restored from before the move, and from before it gave
     /// the vshard away once: what it has is old. The source, which has all of
-    /// it, serves it again, and the old copy goes.
+    /// it, serves it again, and the move ends. The old copy is the planner's to
+    /// see to: it goes once the source has the vshard for good.
     #[tokio::test]
     async fn a_restored_target_with_an_older_copy_gives_the_vshard_back() {
         let mut m = restored(B);
@@ -730,7 +733,42 @@ mod tests {
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(8))))]);
         assert_eq!(map_of(&m).await, entry(A, 8));
         let freeze = |group, epoch| Admin::Freeze { group, unit: U, epoch };
-        assert_eq!(m.cluster.steps(), vec![freeze(C, 5), freeze(A, 7), unfreeze(A, 8), freeze(C, 8), release(C, 8)]);
+        assert_eq!(m.cluster.steps(), vec![freeze(C, 5), freeze(A, 7), unfreeze(A, 8)]);
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    /// The target was restored from an older copy once, and still has the
+    /// vshard as it was before it gave it away: it takes no import. The move
+    /// ends all the same, and the source serves the vshard. The old copy is the
+    /// planner's to see to.
+    #[tokio::test]
+    async fn a_move_to_a_group_that_still_has_an_older_copy_ends() {
+        let mut m = mover();
+        put_entry(&m, V, 1, 5).await;
+        let import = Admin::Import { group: B, unit: U, object: crate::cluster::fake::export_object("move/2/v7/6b") };
+        m.cluster.says.push((import, "Invalid(\"vshard already present\")".into()));
+        m.cluster.says.push((Admin::DropImport { group: B, unit: U, epoch: 6 }, "Invalid(\"only an inactive import is dropped\")".into()));
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
+        assert_eq!(map_of(&m).await, entry(A, 6));
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None, "the vshard can move again");
+        assert_eq!(m.cluster.steps(), vec![Admin::ExportLive { group: A, unit: U, epoch: 6, base: None }, unfreeze(A, 6)]);
+    }
+
+    /// As above, and the source, restored since from before it got the vshard,
+    /// has nothing: the old copy may be the last one. The move ends with the
+    /// alarm, and nothing takes that copy away.
+    #[tokio::test]
+    async fn an_older_copy_stays_when_the_source_has_nothing() {
+        for (mut m, to) in [(restored(A), B), (restored(B), C)] {
+            let source = m.cluster.restored_as(A);
+            m.cluster.says.push((unfreeze(source, 6), "Invalid(\"unfreeze to epoch 6 needs a frozen or active unit at a lower epoch; found None\")".into()));
+            m.cluster.says.push((Admin::DropImport { group: to, unit: U, epoch: 6 }, "Invalid(\"only an inactive import is dropped\")".into()));
+            crashed_at(&m, (source.0, 6)).await;
+            let why = m.recover().await.remove(0).1.unwrap_err();
+            assert!(why.starts_with("ALARM"), "{why}");
+            assert_eq!(m.cluster.steps(), vec![]);
+            assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+        }
     }
 
     /// From the lost group to the one restored from it: no move, the restore
