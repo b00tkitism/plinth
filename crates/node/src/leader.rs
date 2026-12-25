@@ -3073,7 +3073,11 @@ impl<E: NodeEngine> Leader<E> {
     /// Hand the helper the reindex jobs that are due, if none is in flight
     /// (`FromEngine::IndexRuns`): per key, its
     /// block and slice runs, cut before the first run our writer has not
-    /// written yet, and to what fits in one job (`MERGE_JOB_BYTES`). `gen`, the applied index, orders the output files;
+    /// written yet, and to what fits in one job (`MERGE_JOB_BYTES`). `gen`, the
+    /// index of the last entry applied, orders the output files. It is past the
+    /// empty entry this leadership began with, which the state does not count,
+    /// so no two leaderships write a file of the same name: a job of an earlier
+    /// one that ends now has a file no state refers to (`remove_orphan`).
     /// `limits` bound the block's head and pages; `drain` names the
     /// draining files whose pages the jobs' blocks move out (computed after
     /// the cut, from the keys actually sent); `carry` the keys whose runs
@@ -3103,7 +3107,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         self.merges.sent(sink.now, jobs.len());
-        let (gen, limits) = (self.state.applied(), self.state.block_limits());
+        let (gen, limits) = (self.applied(), self.state.block_limits());
         sink.helper.push(FromEngine::IndexRuns { group: self.group, gen, limits, drain, jobs, carry });
     }
 

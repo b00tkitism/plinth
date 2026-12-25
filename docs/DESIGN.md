@@ -1142,7 +1142,10 @@ running time; a stop of the whole group counts as 10 minutes of it. The leader's
 helper also leaves a small marker in S3 for each dead file, and for the file of a
 job that never applied. The other members' helpers look for the marker of every
 block file they hold, after a start and once a day, so a member that was away for
-longer than the list reaches back still drops its copies.
+longer than the list reaches back still drops its copies. A file's name starts
+with the last log entry its leader had applied, which is past the empty entry
+that every leadership begins with. So a job of an earlier leader, whose helper
+may end it late and mark its file, never has the name of a later leader's file.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are

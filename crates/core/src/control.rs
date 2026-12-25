@@ -532,8 +532,8 @@ pub enum FromEngine {
     IndexRuns {
         /// Group.
         group: GroupId,
-        /// The leader's applied index when it listed the job: orders the
-        /// group's block files (`plinth_core::cold::FileId::gen`).
+        /// The leader's last applied entry when it listed the job: orders
+        /// the group's block files (`plinth_core::cold::FileId::gen`).
         gen: LogIndex,
         /// Sizes and windows for the builder (`block::Limits`).
         limits: BlockLimits,

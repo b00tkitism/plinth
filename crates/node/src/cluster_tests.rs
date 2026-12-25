@@ -1477,6 +1477,37 @@ fn a_reindex_job_fits_a_frame_whatever_is_due() {
     assert!(sent.into_iter().eq(due), "every run once, in order");
 }
 
+/// The leader of an idle group changes while a reindex job is due: the next
+/// leader's job has a later gen, so its file is not the one that the first
+/// leader's helper may still write, and then marks as nobody's.
+#[test]
+fn the_next_leader_never_names_its_reindex_file_as_the_last_one() {
+    use plinth_core::cmd::{RunFile, RunRef};
+    let (mut w, helpers, l) = serving_cluster();
+    let next = (l + 1) % 3;
+    let run = |n: u64| RunRef { file: RunFile::Warm { group: GROUP, seg: LogIndex(0) }, offset: n * 10, len: 10 };
+    let job = |w: &mut World, i: usize| {
+        let leader = w.nodes[i].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("a leader");
+        leader.state_mut().eng.cold = vec![(key(1), vec![run(0), run(1)])];
+        let applied = leader.state_mut().applied();
+        let mut gen = None;
+        assert!(w.run_until(5_000, |w| {
+            gen = w.take_frames(helpers[i]).iter().find_map(|f| match from_bytes::<FromEngine>(f) {
+                Ok(FromEngine::IndexRuns { gen, .. }) => Some(gen),
+                _ => None,
+            });
+            gen.is_some()
+        }), "no job: {}", w.describe());
+        (gen, applied)
+    };
+    let (first, idle) = job(&mut w, l);
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(next as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.serving(next)), "no transfer: {}", w.describe());
+    let (second, still) = job(&mut w, next);
+    assert_eq!(still, idle, "nothing was written meanwhile");
+    assert!(second > first, "{second:?} after {first:?}");
+}
+
 /// GC parts of the status: only a loaded leader knows its warm floor
 /// (others say unknown: delete nothing). The leader sends its full dead
 /// list (empty: no block file is dead yet) at once, then not until the

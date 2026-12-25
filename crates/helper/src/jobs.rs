@@ -1857,7 +1857,9 @@ async fn mark_dead<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, id: &FileI
 
 /// Remove the local copy of block file `key`, written by a job that never
 /// applied, and mark it as dead, so that the members that mirrored it drop
-/// theirs. S3 keeps the file. `Ok(false)` if there is none here.
+/// theirs. No other leader's job writes a file of this name (`FileId::gen`),
+/// and one of the same leader comes later (`Action::RemoveOrphan`) and removes
+/// the mark. S3 keeps the file. `Ok(false)` if there is none here.
 pub async fn remove_orphan<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, key: &str) -> Result<bool, String> {
     let removed = remove_local(data_dir, key).await?;
     if let Some(id) = FileId::parse(key) {
