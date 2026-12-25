@@ -819,11 +819,11 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
 
 /// B5: move `v` into a group of its own. A group of the view that owns no
 /// vshard (left by an earlier attempt) is started again and reused if every
-/// voter's helper is registered and the start works; otherwise a new group
-/// is created on the emptiest engines. An empty group that cannot start (a
-/// voter is gone) is skipped, so it never blocks B5. Group ids are
-/// recorded before their start (`create_groups`) so an id is never given
-/// twice: an engine answers `CreateGroup` of a group it has as done.
+/// voter's helper is registered, its engine takes new groups and the start
+/// works; otherwise a new group is created on the emptiest engines. An empty
+/// group that cannot start (a voter is gone) is skipped, so it never blocks
+/// B5. Group ids are recorded before their start (`create_groups`) so an id is
+/// never given twice: an engine answers `CreateGroup` of a group it has as done.
 pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, voters: Voters, deadline: Instant) -> Result<GroupId, String> {
     let from = view.group_of(v).ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
     let mut owned: BTreeMap<GroupId, usize> = BTreeMap::new();
@@ -833,9 +833,12 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     if owned.get(&from).copied().unwrap_or(0) < 2 {
         return Err(format!("vshard {} is already alone in group {}", v.0, from.0));
     }
-    let live = |m: &GroupMembers| !m.voters.is_empty() && m.voters.iter().all(|n| view.helpers.contains_key(n));
+    // A restore under way starts its new group itself, from a snapshot.
+    let restoring: BTreeSet<GroupId> = view.restores.values().filter(|r| !r.done).map(|r| r.to).collect();
+    let open = |n: &NodeId| view.helpers.contains_key(n) && !view.closed(*n);
+    let live = |m: &GroupMembers| !m.voters.is_empty() && m.voters.iter().all(open);
     let mut to = None;
-    for (g, m) in view.groups.iter().filter(|(g, m)| !owned.contains_key(*g) && live(m)) {
+    for (g, m) in view.groups.iter().filter(|(g, m)| !owned.contains_key(*g) && !restoring.contains(*g) && live(m)) {
         match start_group(mover, *g, m, deadline).await {
             Ok(()) => {
                 to = Some(*g);
@@ -1376,7 +1379,7 @@ pub(crate) mod tests {
     use crate::cluster::fake::FakeCluster;
     use crate::coord::MemCoord;
     use crate::store::lock;
-    use plinth_directory::keys::{intent_value, map_value, parse_group_value, EtcdKeys};
+    use plinth_directory::keys::{intent_value, map_value, parse_group_value, EtcdKeys, RestoreRecord};
     use plinth_core::{DcId, MapEpoch};
 
     fn cfg() -> PlannerConfig {
@@ -2092,6 +2095,36 @@ pub(crate) mod tests {
         put_map(&m, &[(2, 1, 1)]).await;
         assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, Instant::now() + Duration::from_secs(1)).await, Ok(dc1(5)));
         assert_eq!(m.map.get(&m.keys.group_key(dc1(6))).await.unwrap(), None, "no new group");
+    }
+
+    /// A group the view shows empty is not always free: a restore under way
+    /// fills the one its record names, and nothing new goes to an engine that
+    /// is emptied or whose disk fills up.
+    #[tokio::test]
+    async fn dedicate_leaves_a_group_of_a_restore_and_of_a_closed_engine_alone() {
+        let one_voter = || {
+            let mut c = fake();
+            c.voters.extend([(dc1(1), vec![NodeId(1)]), (dc1(5), vec![NodeId(3)])]);
+            c
+        };
+        let c = one_voter();
+        let (mut restoring, mut restored, mut emptied, mut filling) = (view_for(&c), view_for(&c), view_for(&c), view_for(&c));
+        let mut record = RestoreRecord { to: dc1(5), node: NodeId(3), gone: vec![NodeId(9)], at_ms: 1, end: None, done: false, replaces: None };
+        restoring.restores.insert(dc1(9), record.clone());
+        record.done = true;
+        restored.restores.insert(dc1(9), record);
+        emptied.drains.insert(NodeId(3), String::new());
+        filling.space.insert(NodeId(3), "low".into());
+        for (name, view, to) in [("restoring", restoring, 6), ("restored", restored, 5), ("emptied", emptied, 6), ("filling", filling, 6)] {
+            let mut c = one_voter();
+            c.voters.insert(dc1(6), vec![NodeId(4)]);
+            lock(&c.leader).extend([(dc1(5), NodeId(3)), (dc1(6), NodeId(4))]);
+            let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            put_map(&m, &[(2, 1, 1)]).await;
+            assert_eq!(dedicate(&m, &view, VShardId(2), Voters::ONE, deadline_in(1)).await, Ok(dc1(to)), "{name}");
+            let started: Vec<GroupId> = m.cluster.steps().iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).map(Admin::group).collect();
+            assert_eq!(started, [dc1(to)], "{name}");
+        }
     }
 
     #[tokio::test]
