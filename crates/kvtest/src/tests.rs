@@ -1,6 +1,8 @@
 //! Unit tests of the kv engine: every apply branch, the delivery protocol,
 //! the encodings and the side part.
 
+use std::collections::BTreeMap;
+
 use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, Slice, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
@@ -351,6 +353,28 @@ fn a_recorded_bounce_is_kept_for_a_while_only() {
     assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 2, 6), "none that is not recorded goes");
     bounce(&mut h, MOST + 8, MOST);
     assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 1, 8));
+}
+
+/// A batch may hold deliveries of thousands of source groups (a data centre
+/// comes back and all its leaders send at once): each costs the same, however
+/// many there are. The last thing said of a stream is its mark.
+#[test]
+fn deliveries_of_many_streams_in_one_batch_cost_the_same_each() {
+    let of = |group: u64, seq| D { stream: StreamKey { src_group: GroupId(100 + group), ..inbound() }, ..d(seq, 2, 1) }.cmd();
+    let mut h = H::new();
+    h.put(2, 1, None);
+    let mut run = |groups: std::ops::Range<u64>| {
+        let cmds: Vec<KvCmd> = groups.clone().map(|g| of(g, 1)).chain(groups.map(|g| of(g, 2))).collect();
+        let start = std::time::Instant::now();
+        let fx = h.apply(cmds);
+        (start.elapsed(), fx.applied)
+    };
+    const MANY: u64 = 32_768;
+    let few: std::time::Duration = (0..MANY / 256).map(|i| run(i * 256..(i + 1) * 256).0).sum();
+    let (all_at_once, applied) = run(MANY..2 * MANY);
+    let marks: BTreeMap<StreamKey, StreamSeq> = applied.into_iter().collect();
+    assert_eq!((marks.len() as u64, marks.values().all(|seq| *seq == StreamSeq(2))), (MANY, true));
+    assert!(all_at_once < few * 10, "one batch: {all_at_once:?}, in batches of 256 streams: {few:?}");
 }
 
 /// A skip consumes its sequences with no item and no engine call: the

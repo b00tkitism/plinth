@@ -1288,9 +1288,13 @@ impl<I: Item> Inbound<I> {
     }
 
     /// Entries of `stream` applied up to `seq`: acknowledge them to the
-    /// source, then propose what the queue holds next.
+    /// source, then propose what the queue holds next. Nothing for a run that
+    /// a later one of the same batch goes on from (`Effects::applied`).
     pub fn on_applied<T: DeliveryTarget<Item = I>>(&mut self, stream: StreamKey, seq: StreamSeq, target: &T, acts: &mut Vec<InAction<T>>) {
         let applied = target.applied(stream).0;
+        if seq.0 < applied {
+            return;
+        }
         let hold = self.hold;
         let Some(i) = self.index.get(&stream).copied() else { return };
         let Some((_, s)) = self.streams.get_mut(i) else { return };
@@ -2982,6 +2986,20 @@ mod tests {
         // A stream not heard from: nothing to acknowledge.
         i.on_applied(SK, StreamSeq(2), &Dst::new(2), &mut acts);
         assert_eq!(acts.len(), 1);
+    }
+
+    /// A batch names a stream again for a later run of it: one
+    /// acknowledgement, of the newest mark.
+    #[test]
+    fn a_stream_named_twice_in_a_batch_is_acknowledged_once() {
+        let mut i = Inbound::new();
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(1), credit(2)], Vec::new(), NodeId(7), &Dst::new(0), &mut acts);
+        acts.clear();
+        for seq in [1, 2] {
+            i.on_applied(SK, StreamSeq(seq), &Dst::new(2), &mut acts);
+        }
+        assert!(matches!(acts[..], [InAction::Ack { applied: StreamSeq(2), .. }]));
     }
 
     // ----- merged sends (`Item::merge_key`) ---------------------------------

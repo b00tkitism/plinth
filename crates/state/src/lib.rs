@@ -169,7 +169,8 @@ pub struct Effects<E: Engine> {
     /// covers them.
     pub outbox: Vec<(StreamKey, StreamSeq)>,
     /// Streams whose `applied` mark advanced in this batch (destination side);
-    /// the node acknowledges them to the source.
+    /// the node acknowledges them to the source. One for each run of a
+    /// stream's deliveries: the last one of a stream has its mark.
     pub applied: Vec<(StreamKey, StreamSeq)>,
     /// Warm segment writes from `Slice` and `Freeze`, in order. Write them
     /// in order; a snapshot waits until every closed segment is uploaded.
