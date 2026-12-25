@@ -14,6 +14,8 @@ use super::*;
 const DC: DcId = DcId(1);
 const G: GroupId = GroupId(1);
 const OTHER: GroupId = GroupId(2);
+/// `OTHER` restored.
+const RESTORED: GroupId = GroupId(9);
 
 struct H {
     s: State,
@@ -43,6 +45,12 @@ impl H {
         let mut fx = Effects::default();
         self.s.apply(LogIndex(self.index), 1, LogTime(1_000 + self.index), &cmds, &mut fx);
         fx
+    }
+
+    /// The log time goes on by `ms`.
+    fn later(&mut self, ms: u64) {
+        self.index += ms;
+        self.s.apply(LogIndex(self.index), 1, LogTime(1_000 + self.index), &[], &mut Effects::default());
     }
 
     fn one(&mut self, cmd: KvCmd) -> (KvReply, Effects<Kv>) {
@@ -248,12 +256,87 @@ fn an_acknowledgement_cut_at_its_size_goes_on_with_the_next_one() {
     assert_eq!(h.s.inbound_ack(inbound(), StreamSeq(1), usize::MAX).1.len(), 2);
 }
 
+/// How long a bounced entry stays at least once its source recorded it.
+const KEPT_MS: u64 = 10 * 60_000;
+
+/// The sequences of the bounced entries kept on the inbound stream.
+fn kept(h: &H) -> Vec<u64> {
+    h.s.sh.outbox.streams.inbound[&inbound()].bounced.iter().map(|e| e.seq.0).collect()
+}
+
+/// A source records that an entry bounced, and is then restored from a
+/// snapshot that has the entry on its stream still. It names the lower mark
+/// and gets the entry back: it holds no other copy of it.
+#[test]
+fn a_restored_source_gets_the_bounced_entries_back_it_had_recorded() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(credit(1, 2, 1));
+    h.one(D { unresolved: true, ..d(2, 3, 5) }.cmd());
+    h.one(D { unresolved: true, ..d(3, 4, 5) }.cmd());
+    h.one(D { acked: 3, ..d(4, 2, 1) }.cmd());
+    assert_eq!(h.s.inbound_ack(inbound(), StreamSeq(3), usize::MAX), (StreamSeq(4), vec![]), "its source has them");
+    // The snapshot has entries 2 and 3, and mark 1 as recorded.
+    h.one(retarget(OTHER, RESTORED));
+    let stream = sk(RESTORED, G);
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream, epoch: restored_epoch(RESTORED), base: Some(StreamSeq(3)) })));
+    let (mark, bounced) = h.s.inbound_ack(stream, StreamSeq(1), usize::MAX);
+    assert_eq!((mark, bounced.iter().map(|e| e.seq.0).collect::<Vec<_>>()), (StreamSeq(3), vec![2, 3]));
+    // It records them one by one: what it has not stays, however long.
+    h.one(D { stream, acked: 2, ..d(4, 2, 1) }.cmd());
+    h.later(KEPT_MS);
+    h.one(D { stream, acked: 2, ..d(5, 2, 1) }.cmd());
+    assert_eq!(h.s.inbound_ack(stream, StreamSeq(1), usize::MAX).1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), [3]);
+}
+
+/// A bounced entry its source recorded stays for a while, then goes with the
+/// next entry of the stream. Too many go before that, the oldest first; those
+/// the source has not recorded all stay.
+#[test]
+fn a_recorded_bounce_is_kept_for_a_while_only() {
+    let mut h = H::new();
+    let bounce = |h: &mut H, seq, acked| {
+        h.one(D { unresolved: true, acked, ..d(seq, 3, 5) }.cmd());
+    };
+    bounce(&mut h, 1, 0);
+    h.later(KEPT_MS);
+    bounce(&mut h, 2, 0);
+    assert_eq!(kept(&h), [1, 2], "not recorded: however long");
+    bounce(&mut h, 3, 1);
+    h.later(KEPT_MS - 10);
+    bounce(&mut h, 4, 3);
+    assert_eq!(kept(&h), [1, 2, 3, 4]);
+    // It survives a snapshot, and so does the time of 1.
+    let mut h = restored_as(&mut h, G);
+    h.later(10);
+    bounce(&mut h, 5, 4);
+    assert_eq!(kept(&h), [2, 3, 4, 5]);
+    // 2 to 4 were recorded by then: they go together.
+    h.later(KEPT_MS);
+    bounce(&mut h, 6, 4);
+    bounce(&mut h, 7, 5);
+    assert_eq!(kept(&h), [5, 6, 7]);
+    // Of a quiet stream they go with a slice.
+    let mut quiet = restored_as(&mut h, G);
+    quiet.later(KEPT_MS);
+    quiet.one(slice());
+    assert_eq!(kept(&quiet), [6, 7]);
+    const MOST: u64 = 1_024;
+    for seq in 8..=MOST + 7 {
+        bounce(&mut h, seq, 5);
+    }
+    assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 2, 6), "none that is not recorded goes");
+    bounce(&mut h, MOST + 8, MOST);
+    assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 1, 8));
+}
+
 /// A skip consumes its sequences with no item and no engine call: the
 /// mark moves to its last, the leader hears of it (`applied`), a blocked
 /// key stays blocked and nothing bounces; the next entry applies after
 /// it. One past the mark plus one is refused; one at or below the mark
 /// changes nothing; an empty one or one into another group is refused.
-/// The bounces the source recorded (up to `acked`) go, as for a delivery.
+/// The bounces the source recorded (up to `acked`) go after a while, as for a
+/// delivery.
 #[test]
 fn a_skip_consumes_its_sequences_without_the_engine() {
     let mut h = H::new();
@@ -282,9 +365,13 @@ fn a_skip_consumes_its_sequences_without_the_engine() {
     let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: StreamKey { dst_group: OTHER, ..inbound() }, first: StreamSeq(7), last: StreamSeq(7), acked: StreamSeq(0) }));
     assert_eq!(h.one(wrong).0, KvReply::Err(CoreError::Invalid("stream into another group".into())));
     assert_eq!(applied(&h), 6);
-    // The source recorded the bounce of entry 1: it goes.
+    // The source recorded the bounce of entry 1: it stays for a while, and
+    // goes with the first skip after that.
     h.one(skip(7, 7, 1));
-    assert!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.is_empty());
+    assert_eq!(kept(&h), [1]);
+    h.later(KEPT_MS);
+    h.one(skip(8, 8, 1));
+    assert_eq!(kept(&h), [0; 0]);
     // A skip that opens a stream (its first sequence 1) makes it.
     let fresh = StreamKey { src_group: GroupId(5), ..inbound() };
     h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: fresh, first: StreamSeq(1), last: StreamSeq(2), acked: StreamSeq(0) })));
@@ -332,8 +419,9 @@ fn a_rebase_lowers_the_mark_to_the_base_and_renumbered_entries_apply() {
 }
 
 /// A raise lifts the mark to the source's recorded one if below it (this
-/// group lost a window the source dropped) and drops the bounces up to
-/// it; never lowers it; a stream into another group is refused.
+/// group lost a window the source dropped); never lowers it; a stream into
+/// another group is refused. The bounces up to it stay for a while, as they do
+/// when a delivery names it.
 #[test]
 fn a_raise_lifts_the_mark_to_the_sources_and_never_lowers_it() {
     let mut h = H::new();
@@ -344,9 +432,10 @@ fn a_raise_lifts_the_mark_to_the_sources_and_never_lowers_it() {
     assert_eq!(h.one(raise(1)).0, KvReply::Done { version: 0 });
     assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (2, 2), "below the mark: nothing");
     h.one(raise(4));
-    assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (4, 0));
-    h.one(credit(5, 2, 1));
-    assert_eq!(applied(&h), 5, "the next entry applies");
+    assert_eq!((applied(&h), kept(&h)), (4, vec![1, 2]));
+    h.later(KEPT_MS);
+    h.one(credit(5, 4, 1));
+    assert_eq!((applied(&h), kept(&h)), (5, vec![]), "the next entry applies");
     let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Raise { stream: StreamKey { dst_group: OTHER, ..inbound() }, applied: StreamSeq(9) }));
     assert!(matches!(h.one(wrong).0, KvReply::Err(CoreError::Invalid(_))));
 }
@@ -382,7 +471,7 @@ fn an_unresolved_delivery_bounces_and_blocks_its_key_until_the_requeue() {
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE));
     h.one(D { unblocks: true, acked: 2, ..d(3, 2, 5) }.cmd());
     let s = &h.s.sh.outbox.streams.inbound[&inbound()];
-    assert!(s.blocked.is_empty() && s.bounced.is_empty(), "acked bounces are pruned");
+    assert!(s.blocked.is_empty());
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 5));
 }
 

@@ -570,12 +570,22 @@ group's own helper deletes its objects, and uploads never replace one.
 
 What is lost: G's writes after S, and the outbox items they made. Items
 G acknowledged after S are lost with them (G applied them after S).
-Everything else on G's streams is handed to G2, below. Two things follow
+Everything else on G's streams is handed to G2, below. A few things follow
 from losing the end of the log:
 
 - An entry G *held* at S (its destination was not known yet) and sent after
   S goes out again: that it was sent is among the lost writes. It is applied
   twice, never lost.
+- An entry on G's stream at S that *bounced* after S goes back to G2, which
+  sends it to where its key is now ("Bounces"). If G had done so before the
+  loss, it is applied twice.
+- Entries of one key may change places if the *destination* was lost. It bounced
+  one and acknowledged it; the next one was on the stream by then, and the
+  destination died before it came. Restored from before the bounce, it serves
+  the key and does not know that the second has to wait for the first. The
+  source would have to say so in every frame, and the destination to record it,
+  for a machine that dies in the round trip after a bounce. So this is a known
+  limit; neither entry is lost.
 - A change-stream cursor behind S starts again from a snapshot: G2's log
   begins at S.
 
@@ -1280,7 +1290,11 @@ key is not served there, its unit is frozen, or the entry was prepared while
 the key was not served. Bounced entries go back in every acknowledgement
 until a frame names a recorded mark past them, so a lost ack loses nothing,
 and neither does a source that loses the record with its sync window: it
-names a mark only once that cannot happen. One acknowledgement holds at most
+names a mark only once that cannot happen. The destination keeps a bounced
+entry for 10 minutes more, at most 1,024 on a stream: a source restored from a
+snapshot older than the record has the entry on its stream again, at a sequence
+consumed here, and no other copy. It names its lower mark, and gets the entry
+back. One acknowledgement holds at most
 4 MiB of them; its mark then stops before the first one left out, and the next
 one, after the source named that mark, goes on from there. The key is
 then blocked on that stream: every later entry for it bounces too, until one

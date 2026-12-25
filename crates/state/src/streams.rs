@@ -358,10 +358,12 @@ impl<I> OutStream<I> {
 pub struct InStream<I> {
     /// Highest consumed sequence (applied or bounced).
     pub applied: StreamSeq,
-    /// Entries consumed as bounced that the source has not recorded yet,
-    /// ascending: every ack carries them again, so a lost ack loses none.
-    /// Dropped once a delivery says the source's `acked` covers them.
+    /// Entries consumed as bounced, ascending. Every ack carries those the
+    /// source has not recorded yet, so a lost ack loses none; the others stay
+    /// for a while (`source_recorded`).
     pub bounced: Vec<StreamEntry<I>>,
+    /// The bounced entries up to this sequence go at this time.
+    pub drop_at: Option<(StreamSeq, LogTime)>,
     /// Keys with an entry bounced on this stream, and when the last one
     /// did: every later entry for one bounces too, until an entry marked
     /// `unblocks` arrives (the bounced one, requeued). So no entry
@@ -378,6 +380,14 @@ pub struct InStream<I> {
 /// the key's new home, so nothing here says when the last of them came.
 const BLOCK_KEEP_MS: u64 = 7 * DAY_MS;
 
+/// How long a bounced entry stays once the source recorded it: well above the
+/// time between two snapshots of the source (`Tune::snapshot_interval_ms`).
+const BOUNCE_KEEP_MS: u64 = 10 * 60_000;
+
+/// Bounced entries kept on a stream, unless the source has not recorded more
+/// than these. A key that is away for long bounces again every second.
+const BOUNCED_KEPT_MAX: usize = 1_024;
+
 /// A prune over no more than this is done at every slice (`prune_due`).
 const PRUNE_FREE: u64 = 4_096;
 /// A prune is due after this long, however little was consumed.
@@ -391,7 +401,38 @@ thread_local! {
 
 impl<I> Default for InStream<I> {
     fn default() -> Self {
-        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeMap::new(), epoch: 0 }
+        Self { applied: StreamSeq(0), bounced: Vec::new(), drop_at: None, blocked: BTreeMap::new(), epoch: 0 }
+    }
+}
+
+impl<I> InStream<I> {
+    /// The source says at `now` that it recorded what bounced up to `acked`. It
+    /// has those entries itself, but a group restored from an older snapshot of
+    /// it has not: that one sends them again, and gets them back from here. So
+    /// they go only once a newer snapshot has them, or if there are too many.
+    #[inline]
+    pub(crate) fn source_recorded(&mut self, acked: StreamSeq, now: LogTime) {
+        self.drop_due(now);
+        if self.bounced.first().is_none_or(|e| e.seq > acked) {
+            return;
+        }
+        self.drop_at.get_or_insert((acked, now.plus_ms(BOUNCE_KEEP_MS)));
+        let over = self.bounced.len().saturating_sub(BOUNCED_KEPT_MAX);
+        if over > 0 {
+            let recorded = self.bounced.partition_point(|e| e.seq <= acked);
+            self.bounced.drain(..over.min(recorded));
+        }
+    }
+
+    /// Drop the bounced entries whose time has come (`drop_at`).
+    #[inline]
+    fn drop_due(&mut self, now: LogTime) {
+        let Some((seq, _)) = self.drop_at.filter(|(_, at)| now >= *at) else { return };
+        self.drop_at = None;
+        self.bounced.retain(|e| e.seq > seq);
+        if self.bounced.is_empty() {
+            self.bounced = Vec::new();
+        }
     }
 }
 
@@ -661,14 +702,16 @@ impl<I> Streams<I> {
     }
 
     /// Drop the blocks at `now` of keys that left (`left`) and did not
-    /// bounce for `BLOCK_KEEP_MS`, unless the source has not recorded their
-    /// bounce yet. O(blocked keys).
+    /// bounce for `BLOCK_KEEP_MS`, unless their entry is still kept
+    /// (`InStream::bounced`). O(blocked keys).
     pub(crate) fn prune_blocked(&mut self, now: LogTime, left: impl Fn(Key) -> bool) {
         if self.blocked_keys == 0 {
             return;
         }
         let old = now.minus_ms(BLOCK_KEEP_MS);
-        for InStream { blocked, bounced, .. } in self.inbound.values_mut() {
+        for s in self.inbound.values_mut() {
+            s.drop_due(now);
+            let InStream { blocked, bounced, .. } = s;
             blocked.retain(|k, at| *at > old || !left(*k) || bounced.iter().any(|e| e.key == *k));
         }
         self.recount_blocked();
@@ -798,6 +841,10 @@ impl<I> Streams<I> {
             put_stream_key(out, *k);
             put_u64(out, s.applied.0);
             put_vec(out, &s.bounced, put_entry::<C>);
+            put_option(out, &s.drop_at, |o, (seq, at)| {
+                put_u64(o, seq.0);
+                put_time(o, *at);
+            });
             put_len(out, s.blocked.len());
             for (b, at) in &s.blocked {
                 put_key(out, *b);
@@ -865,15 +912,16 @@ impl<I> Streams<I> {
             let k = get_stream_key(d)?;
             s.out.insert(k, OutStream::decode::<C>(d)?);
         }
-        // Key, applied 8, two counts 4, epoch 16.
-        let n = d.len("in streams", STREAM_KEY_BYTES + 32)?;
+        // Key, applied 8, two counts 4, option 1, epoch 16.
+        let n = d.len("in streams", STREAM_KEY_BYTES + 33)?;
         for _ in 0..n {
             let k = get_stream_key(d)?;
             let applied = StreamSeq(d.u64()?);
             let bounced = d.vec("bounced", ENTRY_SHELL_MIN + C::MIN_BYTES, get_entry::<C>)?;
+            let drop_at = d.option(|d| Ok((StreamSeq(d.u64()?), get_time(d)?)))?;
             let blocked = d.vec("blocked", 17, |d| Ok((get_key(d)?, get_time(d)?)))?.into_iter().collect();
             let epoch = d.u128()?;
-            s.inbound.insert(k, InStream { applied, bounced, blocked, epoch });
+            s.inbound.insert(k, InStream { applied, bounced, drop_at, blocked, epoch });
         }
         s.recount_blocked();
         let n = d.len("held", 15)?;
@@ -1149,8 +1197,8 @@ mod tests {
         }
         let mut out = Vec::new();
         s.encode::<Notes>(&mut out);
-        // Per group: an out stream (20 + 28) and an in stream (20 + 32).
-        assert!(out.len() <= 1000 * 100 + 64, "{} bytes", out.len());
+        // Per group: an out stream (20 + 28) and an in stream (20 + 33).
+        assert!(out.len() <= 1000 * 101 + 64, "{} bytes", out.len());
         assert!(s.fixed_ram() < 1000 * 512);
     }
 

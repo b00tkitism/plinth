@@ -352,6 +352,52 @@ fn first_entries_after_the_snapshot(streams: bool) {
     assert_eq!(s.balance(b), 106, "the new group's own transfers are lost (streams at S: {streams})");
 }
 
+/// A transfer waits on G's stream when snapshot S is taken. D bounces it then,
+/// as the key's vshard is frozen, and G records that. G is lost before the key
+/// is served again: G2, restored from S, has the transfer on its stream once
+/// more, at a place D has consumed. D gives it back, and it lands.
+#[test]
+fn a_bounce_recorded_after_the_snapshot_is_not_lost_with_the_group() {
+    use plinth_core::control::Admin;
+    let mut s = Script::new();
+    let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let far = (2..4).find(|i| s.until(10_000, |w| serves(w, *i, D))).expect("D serves on DC 2");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let frozen = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    let open = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2) && k.vshard() != frozen.vshard()).expect("a key of another vshard");
+    for key in [a, frozen, open] {
+        s.done(KvRequest::Put { key, value: 1, if_version: None });
+    }
+    let transfer = |to| KvRequest::Transfer { from: a, to: KeyAt { key: to, dc: DcId(2) }, amount: 1 };
+    for to in [frozen, open] {
+        s.done(transfer(to));
+    }
+    s.run_ms(2_000);
+    let unit = MoveUnit::VShard(frozen.vshard());
+    let freeze = s.w.add_task(Admin::Freeze { group: D, unit, epoch: 2 }, vec![far], false, false);
+    assert!(s.until(10_000, |w| w.task_done(freeze)), "the freeze was not done");
+
+    let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: G, dst_dc: DcId(2), dst_group: D };
+    let recorded = |w: &KvWorld| w.nodes[old].machine.as_ref().and_then(|m| m.leader_state(G)).map(|st| st.outbox_acked(stream).0);
+    s.cut_dcs();
+    s.done(transfer(frozen));
+    let snap = s.snapshot_of(G, old);
+    assert_eq!((recorded(&s.w), s.holds(G, old)), (Some(2), false), "S has the transfer on the stream");
+    s.heal();
+    assert!(s.until(5_000, |w| recorded(w) >= Some(3)), "the bounce was not recorded");
+    s.done(transfer(open));
+    s.run_ms(1_000);
+    assert_eq!((s.balance(open), s.w.newest_snapshot(G)), (102, Some(snap)), "D has heard that G recorded it");
+
+    s.lose(G, old, 1 - old);
+    s.run_ms(2_000);
+    let unfreeze = s.w.add_task(Admin::Unfreeze { group: D, unit, epoch: 2 }, vec![far], false, false);
+    assert!(s.until(10_000, |w| w.task_done(unfreeze)), "the unfreeze was not done");
+    s.run_ms(10_000);
+    assert_eq!([a, frozen, open].map(|k| s.balance(k)), [97, 102, 102], "the debit of the last transfer is lost with G, its credit is not");
+}
+
 /// G is restored as G2 and that as G3 while D's engine is down, so D hears of
 /// both at once. It had taken entries of G that no snapshot has, and G2 gave
 /// their numbers to its own: G3 has those of G2's snapshot, and D takes them.

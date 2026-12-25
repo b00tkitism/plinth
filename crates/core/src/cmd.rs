@@ -241,7 +241,7 @@ pub enum StreamEpoch {
     /// Destination: inbound `stream`'s applied mark goes up to `applied`,
     /// the source's recorded acknowledgement mark, if below it: the
     /// destination lost a window of entries it had acknowledged, and the
-    /// source dropped them. Bounced entries up to the new mark go.
+    /// source dropped them.
     Raise {
         /// The stream.
         stream: StreamKey,
