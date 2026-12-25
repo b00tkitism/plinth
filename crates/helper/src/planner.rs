@@ -4902,6 +4902,134 @@ pub(crate) mod tests {
         }
     }
 
+    /// A read-only engine answers without a replica etcd lists for it (power
+    /// cut before sync, or a remove/re-add race): the planner starts it again;
+    /// if that keeps failing for `replace_after_ms`, it is marked stuck,
+    /// replaced, and no longer blocks draining another read-only engine.
+    #[tokio::test]
+    async fn an_absent_read_replica_is_started_again_and_replaced_if_that_keeps_failing() {
+        let after = cfg().replace_after_ms;
+        let wants = |replicas: u8, learners: &[u64]| leads(1, &[1, 2, 3], learners).into_iter().map(|s| GroupStatus { replicas, ..s }).collect::<Vec<_>>();
+        // Part A: healthy engine lost the group and gets `CreateGroup` again.
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        d.mover.cluster.voters.insert(dc1(1), vec![e(1), e(2), e(3)]);
+        let members = GroupMembers { voters: vec![e(1), e(2), e(3)], learners: vec![e(5)], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&members)).await.unwrap();
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            for n in [5, 6] {
+                v.peers.insert(e(n), format!("h{n}:1"));
+                v.helpers.insert(e(n), format!("h{n}:2"));
+                v.readers.insert(e(n), String::new());
+            }
+            v.groups.insert(dc1(1), members.clone());
+        });
+        d.mover.cluster.statuses.insert(e(1), wants(1, &[5]));
+        d.mover.cluster.statuses.insert(e(5), vec![]);
+        d.mover.cluster.statuses.insert(e(6), vec![]);
+        d.round(1_000).await.unwrap();
+        let start = Admin::CreateGroup { group: dc1(1), voters: vec![e(1), e(2), e(3)], learners: vec![e(5)] };
+        assert!(new_steps(&d).contains(&start), "absent read replica must be started again");
+
+        // Part B: start keeps failing on 5 while 6 is drained (want = 2):
+        // after `replace_after_ms`, 5 is alarmed, replaced by 8, and both 5 and 6 leave.
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        d.mover.cluster.voters.insert(dc1(1), vec![e(1), e(2), e(3)]);
+        d.mover.cluster.left = vec![(e(5), dc1(1))];
+        let members = GroupMembers { voters: vec![e(1), e(2), e(3)], learners: vec![e(5), e(6)], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&members)).await.unwrap();
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            for n in [5, 6, 7, 8] {
+                v.peers.insert(e(n), format!("h{n}:1"));
+                v.helpers.insert(e(n), format!("h{n}:2"));
+                v.readers.insert(e(n), String::new());
+            }
+            v.groups.insert(dc1(1), members.clone());
+            v.drains.insert(e(6), String::new());
+        });
+        d.mover.cluster.statuses.insert(e(1), wants(2, &[5, 6]));
+        d.mover.cluster.statuses.insert(e(5), vec![]);
+        d.mover.cluster.statuses.insert(e(6), vec![status(1, Role::Learner, 1, 5_000)]);
+        d.mover.cluster.statuses.insert(e(7), vec![]);
+        d.mover.cluster.statuses.insert(e(8), vec![]);
+        d.round(1_000).await.unwrap();
+        assert_eq!(recorded(&d, &tx).await, (vec![1, 2, 3], vec![5, 6, 7]));
+        new_steps(&d);
+        d.mover.cluster.statuses.insert(e(1), wants(2, &[5, 6, 7]));
+        d.mover.cluster.statuses.insert(e(7), vec![status(1, Role::Learner, 1, 5_000)]);
+        let lines = d.round(999 + after).await.unwrap();
+        assert!(!lines.iter().any(|l| l.starts_with("ALARM")), "not stuck yet: {lines:?}");
+        let lines = d.round(1_000 + after).await.unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("ALARM") && l.contains(&e(5).0.to_string()) && l.contains("get nothing new")), "{lines:?}");
+        assert!(new_steps(&d).contains(&change(&[1, 2, 3], &[5, 6, 7, 8])), "replacement for stuck 5");
+        assert_eq!(recorded(&d, &tx).await, (vec![1, 2, 3], vec![5, 6, 7, 8]));
+        d.mover.cluster.statuses.insert(e(1), wants(2, &[5, 6, 7, 8]));
+        d.mover.cluster.statuses.insert(e(8), vec![status(1, Role::Learner, 1, 5_000)]);
+        for now in [1_001 + after, 1_002 + after] {
+            d.round(now).await.unwrap();
+            let (_, learners) = recorded(&d, &tx).await;
+            d.mover.cluster.statuses.insert(e(1), wants(2, &learners));
+        }
+        assert_eq!(recorded(&d, &tx).await, (vec![1, 2, 3], vec![7, 8]));
+    }
+
+    /// A voter whose engine answers without the group and refuses `JoinGroup`
+    /// for `replace_after_ms` is marked stuck and replaced on another server.
+    #[tokio::test]
+    async fn an_absent_voter_whose_start_keeps_failing_is_replaced() {
+        let after = cfg().replace_after_ms;
+        let (mut d, _tx) = dc_of_four(cfg()).await;
+        d.mover.cluster.left = vec![(e(3), dc1(1))];
+        d.mover.cluster.statuses.insert(e(3), vec![]);
+        d.round(1_000).await.unwrap();
+        assert_eq!(new_steps(&d), vec![], "engine 3 refused JoinGroup");
+        let lines = d.round(1_000 + after).await.unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("ALARM") && l.contains(&e(3).0.to_string()) && l.contains("get nothing new")), "{lines:?}");
+        assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1, 2, 3], &[4])]);
+    }
+
+    /// Too many read-only servers stuck at once (with none, or fewer than the
+    /// limit, silent) suppresses stuck replacement and logs the `Waits::Replicas`
+    /// alarm.
+    #[tokio::test]
+    async fn many_stuck_read_replicas_raise_the_replicas_alarm() {
+        let after = cfg().replace_after_ms;
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        d.mover.cluster.voters.insert(dc1(1), vec![e(1), e(2), e(3)]);
+        let replicas = [11, 12, 13];
+        let with_them = GroupMembers { voters: vec![e(1), e(2), e(3)], learners: replicas.map(e).to_vec(), restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&with_them)).await.unwrap();
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.groups.insert(dc1(1), with_them);
+            for n in [11, 12, 13, 14] {
+                v.peers.insert(e(n), format!("h{n}:1"));
+                v.helpers.insert(e(n), format!("h{n}:2"));
+                v.readers.insert(e(n), String::new());
+            }
+        });
+        let c = &mut d.mover.cluster;
+        c.statuses.insert(e(1), leads(1, &[1, 2, 3], &replicas).into_iter().map(|s| GroupStatus { replicas: 3, ..s }).collect());
+        c.statuses.insert(e(11), vec![status(1, Role::Learner, 1, 0)]);
+        c.statuses.insert(e(12), vec![status(1, Role::Learner, 1, 0)]);
+        c.statuses.insert(e(13), vec![status(1, Role::Learner, 1, 5_000)]);
+        c.statuses.insert(e(14), vec![]);
+        d.round(1_000).await.unwrap();
+        assert_eq!(new_steps(&d), vec![]);
+        // 0 gone, 2 stuck of 3: replacement suppressed AND alarm logged.
+        let lines = d.round(1_000 + after).await.unwrap();
+        assert_eq!(new_steps(&d), vec![]);
+        assert!(lines.iter().any(|l| l.contains("ALARM: 2 servers with read replicas are gone or cut off at once")), "{lines:?}");
+        // 1 gone (11) + 1 stuck (12) of 3: gone 11 IS replaced on 14, AND alarm logged for 2.
+        d.mover.cluster.statuses.remove(&e(11));
+        d.round(1_000 + after + 10_000).await.unwrap();
+        assert_eq!(new_steps(&d), vec![]);
+        let lines = d.round(1_000 + 2 * after + 10_000).await.unwrap();
+        assert!(lines.iter().any(|l| l.contains("ALARM: 2 servers with read replicas are gone or cut off at once")), "{lines:?}");
+        assert!(new_steps(&d).contains(&change(&[1, 2, 3], &[11, 12, 13, 14])));
+    }
+
     #[test]
     fn read_only_engines_gone_at_once_are_not_replaced() {
         let mut view = view_of_four();

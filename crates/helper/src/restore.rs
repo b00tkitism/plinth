@@ -2798,6 +2798,69 @@ mod tests {
         assert_eq!(record(&m, G1).await.map(|r| (r.to, r.at_ms, r.gone)), Some((G3, 200, vec![NodeId(1)])));
     }
 
+    /// An overlapping planner that stalled before writing `restores/<G>` (in
+    /// `base`, `claim` renewal, or marking `done`) fails its CAS instead of
+    /// overwriting a newer or fenced record.
+    #[tokio::test]
+    async fn a_stalled_planner_does_not_overwrite_a_newer_restore_record() {
+        // 1. Stalled in `base`: another planner replaces the claim with G4 and
+        // fences G1 -> G4 before this one writes `end`.
+        let (m, v) = cluster_of_five().await;
+        let map = Arc::new(m.map);
+        let mut m = Mover { cluster: m.cluster, map: map.clone(), keys: m.keys, dc: m.dc, step_timeout: m.step_timeout };
+        let newer = RestoreRecord { to: G4, node: NodeId(4), gone: vec![NodeId(1)], at_ms: 100, end: Some((LogIndex(44), 4)), done: false, replaces: Some(G3) };
+        let (etcd, keys, rec_cb) = (map.clone(), m.keys.clone(), newer.clone());
+        m.cluster.meanwhile = Some(Box::new(move || {
+            etcd.seed(&keys.restore_key(G1), &restore_value(&rec_cb));
+            etcd.seed(&keys.group_key(G1), &group_value(&GroupMembers { voters: vec![], learners: vec![], restored: Some(G4) }));
+            etcd.seed(&keys.group_key(G4), &group_value(&GroupMembers { voters: vec![NodeId(4)], learners: vec![], restored: None }));
+        }));
+        assert!(super::restore(&m, &v, G1, &gone(1), &mut Refused::default(), 99).await.is_err());
+        assert_eq!(read_record(&m.map, &m.keys, G1).await.unwrap(), Some(newer.clone()));
+        // A later round finishes the restore cleanly on G4.
+        m.cluster.meanwhile = None;
+        m.cluster.voters.insert(G4, vec![NodeId(4)]);
+        let mut now = ClusterView::default();
+        for (key, value) in m.map.get_prefix("").await.unwrap() {
+            now.apply(&m.keys, &key, Some(&value));
+        }
+        let now_v = ClusterView { groups: now.groups, map: now.map, restores: now.restores, rescues: now.rescues, ..v.clone() };
+        assert!(super::restore(&m, &now_v, G1, &gone(1), &mut Refused::default(), 101).await.is_ok());
+        for vs in [1, 2] {
+            let (owner, _) = parse_map_value(&m.map.get(&m.keys.map_key(VShardId(vs))).await.unwrap().unwrap()).unwrap();
+            assert_eq!(owner, G4, "vshard {vs}");
+        }
+        assert_eq!(read_record(&m.map, &m.keys, G1).await.unwrap().map(|r| (r.to, r.done)), Some((G4, true)));
+
+        // 2. Stalled in `claim` renewal: another planner finishes the restore
+        // before this one renews the unfenced `end: None` claim.
+        let (m, v) = cluster().await;
+        let old = RestoreRecord { to: G3, node: NodeId(3), gone: vec![NodeId(1)], at_ms: 5, end: None, done: false, replaces: None };
+        let completed = RestoreRecord { at_ms: 100, end: Some((LogIndex(40), 4)), done: true, ..old.clone() };
+        m.map.put(&m.keys.restore_key(G1), &restore_value(&old)).await.unwrap();
+        m.map.put(&m.keys.group_key(G3), &group_value(&RESERVED)).await.unwrap();
+        m.map.race_next_cas(&m.keys.restore_key(G1), &restore_value(&completed));
+        assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
+        assert_eq!(record(&m, G1).await, Some(completed));
+        assert!(lock(&m.cluster.bases).is_empty());
+
+        // 3. Stalled before marking `done = true`: another planner already
+        // changed the record.
+        let (m, v) = cluster().await;
+        let fenced_rec = RestoreRecord { to: G3, node: NodeId(3), gone: vec![NodeId(1)], at_ms: 5, end: Some((LogIndex(40), 4)), done: false, replaces: None };
+        let other_done = RestoreRecord { at_ms: 100, done: true, ..fenced_rec.clone() };
+        m.map.put(&m.keys.restore_key(G1), &restore_value(&fenced_rec)).await.unwrap();
+        m.map.put(&m.keys.group_key(G1), &group_value(&GroupMembers { voters: vec![], learners: vec![], restored: Some(G3) })).await.unwrap();
+        m.map.put(&m.keys.group_key(G3), &group_value(&GroupMembers { voters: vec![NodeId(3)], learners: vec![], restored: None })).await.unwrap();
+        for vs in [1, 2] {
+            m.map.put(&m.keys.map_key(VShardId(vs)), &map_value(G3, MapEpoch(5))).await.unwrap();
+        }
+        let v = now_without(&m, &v, 1).await;
+        m.map.race_next_cas(&m.keys.restore_key(G1), &restore_value(&other_done));
+        assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
+        assert_eq!(record(&m, G1).await, Some(other_done));
+    }
+
     /// Every group of `m`'s etcd, as a helper loads it.
     async fn loaded(m: &Mover<FakeCluster, MemCoord>) -> ClusterView {
         let mut v = ClusterView::default();
