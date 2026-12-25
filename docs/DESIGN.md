@@ -559,15 +559,13 @@ count in the planner):
    the base is G's newest snapshot. The new claim names the old one's G2:
    with its own base it deletes that G2's base and side part from S3 and
    releases its id (removes its member-less record).
-   After the fence the new group's engine stays the record's: if it is
-   gone, the restore stops with the alarm `restore of group G as group G2
-   is stuck` each round (two engines must never start G2). The operator
-   brings that engine back, and the restore goes on. If it is lost for
-   good: check that it never started G2 (no `RestoreGroup` answered in its
-   log, or its disk is gone), then set the engine in both records with
-   etcdctl, `restores/<G>` (`node=M`) and G2's group record (`voters=M`),
-   M an engine with a helper. The next round starts G2 on M from its base
-   in S3.
+   After the fence the new group's engine stays the record's, as two engines
+   must never start G2. If it is gone, the restore stops with the alarm
+   `restore of group G as group G2 is stuck` each round, and goes on once that
+   engine is back. If it does not come back, G2 is a group that lost its voter
+   like any other. With one voter per group it is restored in turn, as G3, from
+   its base in S3. Else, or to not wait, an operator asks for its rescue on an
+   engine M: `etcdctl put /plinth/rescues/<G2> 'node=<M>'`. See step 5.
 4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
    snapshot marker at S and a commit there, as a learner's log holds
    after the leader sent it a snapshot. The leader then fetches G2's base
@@ -599,6 +597,11 @@ count in the planner):
    and live moves"). Until then the planner moves that vshard nowhere: G2 takes
    no import of it, and `Kept` is asked anew after every move, also one that was
    undone.
+   If G2 was lost before this step is done and restored in turn, as G3 or
+   further, the last group of that chain takes G2's place here, once it runs: its
+   own restore is over. It gets each vshard that the map still gives G or a group
+   between. The record of G keeps naming G2. If G2 got other voters meanwhile, as
+   a rescued group does, the steps go to whichever of them leads.
 
 **Moves cut off.** A move whose source or target was lost ends at the group
 restored from it. Only the steps that end a move follow a group that way

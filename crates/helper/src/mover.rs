@@ -321,6 +321,25 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         }
     }
 
+    /// `g` and the groups it was restored as since, one after the other, by etcd's
+    /// records. A new group has a higher id than any before it: a record that
+    /// says otherwise was written by hand, and would be followed in a circle.
+    pub(crate) async fn restores_of(&self, g: GroupId) -> Result<Vec<GroupId>, String> {
+        let (mut chain, mut last) = (vec![g], g);
+        loop {
+            let key = self.keys.group_key(last);
+            let record = self.map.get(&key).await.map_err(|e| e.to_string())?;
+            match record.as_deref().and_then(parse_group_value).and_then(|m| m.restored) {
+                Some(to) if to <= last => return Err(format!("{key} is wrong: group {} cannot have been restored as group {}, which is no later one", last.0, to.0)),
+                Some(to) => {
+                    chain.push(to);
+                    last = to;
+                }
+                None => return Ok(chain),
+            }
+        }
+    }
+
     /// `source`, the move's or the group restored from it, serves the vshard of
     /// an undone move again, at `epoch`, and the target, `heir` now, drops what
     /// it has. A restored source may never have had it.

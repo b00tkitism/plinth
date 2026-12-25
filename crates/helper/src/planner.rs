@@ -990,8 +990,9 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     if owned.get(&from).copied().unwrap_or(0) < 2 {
         return Err(format!("vshard {} is already alone in group {}", v.0, from.0));
     }
-    // A restore under way starts its new group itself, from a snapshot.
-    let restoring: BTreeSet<GroupId> = view.restores.values().filter(|r| !r.done).map(|r| r.to).collect();
+    // A restore under way starts its new group itself, from a snapshot, and
+    // gives it vshards. If that one was lost in turn, the last one gets them.
+    let restoring: BTreeSet<GroupId> = view.restores.values().filter(|r| !r.done).map(|r| view.restored_as(r.to)).collect();
     let open = |n: &NodeId| view.helpers.contains_key(n) && !view.closed(*n);
     let live = |m: &GroupMembers| !m.voters.is_empty() && m.voters.iter().all(open);
     let mut to = None;
@@ -1536,7 +1537,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 }
             }
             let key = self.mover.keys.restore_key(g);
-            if let Some(rec) = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| parse_restore_value(&t)) {
+            let rec = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| parse_restore_value(&t));
+            // One that was lost in turn holds no engine's place any more.
+            if let Some(rec) = rec.filter(|r| view.restored_as(r.to) == r.to) {
                 claimed.insert(rec.to, GroupMembers { voters: vec![rec.node], learners: vec![], restored: None });
             }
         }
@@ -2542,13 +2545,17 @@ pub(crate) mod tests {
         };
         let c = one_voter();
         let (mut restoring, mut restored, mut emptied, mut filling) = (view_for(&c), view_for(&c), view_for(&c), view_for(&c));
+        let mut in_turn = view_for(&c);
         let mut record = RestoreRecord { to: dc1(5), node: NodeId(3), gone: vec![NodeId(9)], at_ms: 1, end: None, done: false, replaces: None };
         restoring.restores.insert(dc1(9), record.clone());
+        // The group of that restore was lost in turn, and goes on as group 5.
+        in_turn.restores.insert(dc1(9), RestoreRecord { to: dc1(4), ..record.clone() });
+        in_turn.groups.insert(dc1(4), GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(5)) });
         record.done = true;
         restored.restores.insert(dc1(9), record);
         emptied.drains.insert(NodeId(3), String::new());
         filling.space.insert(NodeId(3), "low".into());
-        for (name, view, to) in [("restoring", restoring, 6), ("restored", restored, 5), ("emptied", emptied, 6), ("filling", filling, 6)] {
+        for (name, view, to) in [("restoring", restoring, 6), ("restored in turn", in_turn, 6), ("restored", restored, 5), ("emptied", emptied, 6), ("filling", filling, 6)] {
             let mut c = one_voter();
             c.voters.insert(dc1(6), vec![NodeId(4)]);
             lock(&c.leader).extend([(dc1(5), NodeId(3)), (dc1(6), NodeId(4))]);
