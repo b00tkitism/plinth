@@ -6,11 +6,11 @@
 //! copies. A file is dead once that is 0: from the end of that
 //! batch, it is listed for deletion after `Tune::gc_grace_ms` and forgotten
 //! `DEAD_KEPT_MS` after it died, not counting the time the whole group was
-//! stopped (deletes are idempotent, so nothing acknowledges them; a member
-//! away for longer asks S3 for the files' dead markers). A file under half live (`2 * bytes < len`) is
-//! draining: the next reindex of each key still referring to it rewrites
-//! those pages into its new file (`State::cold_jobs_due`), so its count falls
-//! to 0.
+//! stopped. Nobody acknowledges a delete: what a member kept, as S3 or the
+//! member was away, goes when it hears which files to keep (`kept`). A file
+//! under half live (`2 * bytes < len`) is draining: the next reindex of each
+//! key still referring to it rewrites those pages into its new file
+//! (`State::cold_jobs_due`), so its count falls to 0.
 //!
 //! The counts follow the units (`store::Units` calls `add` and `sub` on
 //! every change of a unit's cold-file refs), so a restore rebuilds them; the dead list
@@ -274,6 +274,19 @@ impl BlockFiles {
         self.dead_order.range((from, Bound::Unbounded)).take_while(move |(t, _)| *t <= cutoff).copied()
     }
 
+    /// The files a member keeps a copy of, in order from the one after
+    /// `after` on, at most `max`: those blocks refer to, and those that died
+    /// after `cutoff` (they are not in `dead_by` yet).
+    pub(crate) fn kept(&self, cutoff: LogTime, after: Option<FileId>, max: usize) -> Vec<FileId> {
+        let from = (after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded);
+        let live = self.live.range(from).map(|(f, _)| *f).take(max);
+        let dying = self.dead.range(from).filter(|(_, t)| **t > cutoff).map(|(f, _)| *f).take(max);
+        let mut files: Vec<FileId> = live.chain(dying).collect();
+        files.sort_unstable();
+        files.truncate(max);
+        files
+    }
+
     /// Entries kept, for `Keys::sets_ram`.
     pub fn len(&self) -> usize {
         self.live.len() + self.draining.len() + 2 * self.dead.len() + self.links + self.out.len()
@@ -433,6 +446,26 @@ mod tests {
         t.settle(LogTime(4));
         assert_eq!(t.dead_list(), vec![(LogTime(3), f(1))]);
         assert!(t.matches(&[(f(2), 60)].into_iter().collect()));
+    }
+
+    #[test]
+    fn a_member_keeps_live_files_and_those_that_just_died() {
+        let mut t = BlockFiles::default();
+        for gen in 1..=6 {
+            t.add(f(gen), 60);
+        }
+        for (gen, at) in [(2, 100), (5, 200)] {
+            t.sub(f(gen), 60);
+            t.settle(LogTime(at));
+        }
+        let kept = |cutoff, after: Option<u64>, max| t.kept(LogTime(cutoff), after.map(f), max).iter().map(|f| f.gen.0).collect::<Vec<_>>();
+        assert_eq!(kept(99, None, 10), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(kept(100, None, 10), [1, 3, 4, 5, 6], "2 is listed as dead by now");
+        assert_eq!(dead(&t, 100), [2]);
+        assert_eq!(kept(200, None, 10), [1, 3, 4, 6]);
+        // In parts, each from the one after the last of the part before.
+        assert_eq!([kept(100, None, 2), kept(100, Some(3), 2), kept(100, Some(5), 2)], [vec![1, 3], vec![4, 5], vec![6]]);
+        assert_eq!(kept(100, Some(6), 2), [0; 0]);
     }
 
     #[test]

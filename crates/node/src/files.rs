@@ -1648,11 +1648,22 @@ impl Writer {
     }
 
     fn fail(&mut self, lane: WriteLane, why: String, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
-        let job = self.slot(lane).take()?;
-        if let Some(file) = job.file {
+        let mut job = self.slot(lane).take()?;
+        self.give_up(&mut job, sink);
+        Some(Err(WriteFailed { kind: job.kind, path: job.path, why }))
+    }
+
+    /// `job` ends before its file is whole. The unfinished file of a whole one
+    /// goes: the next has another name, and it may be what fills the disk. A
+    /// segment stays, as its next leader or replay goes on with it.
+    fn give_up(&self, job: &mut Job, sink: &mut IoSink) {
+        if let Some(file) = job.file.take() {
             sink.out.push(Output::CloseFile { file });
         }
-        Some(Err(WriteFailed { kind: job.kind, path: job.path, why }))
+        if job.append.is_none() {
+            let token = sink.token(Self::token_tag(&job.kind), self.group);
+            sink.out.push(Output::Remove { token, path: tmp_path(&job.path) });
+        }
     }
 
     /// The token the only job being written waits for (tests drive one
@@ -1676,10 +1687,8 @@ impl Writer {
         if let Some(seg) = self.seg.take() {
             sink.out.push(Output::CloseFile { file: seg.file });
         }
-        for job in [self.append.take(), self.active.take()].into_iter().flatten() {
-            if let Some(file) = job.file {
-                sink.out.push(Output::CloseFile { file });
-            }
+        for mut job in [self.append.take(), self.active.take()].into_iter().flatten() {
+            self.give_up(&mut job, sink);
             if let WriteKind::Export { admin, .. } = job.kind {
                 admins.push(admin);
             }

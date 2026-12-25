@@ -584,6 +584,25 @@ pub enum FromEngine {
         /// key of a full answer before (`None`: from the first).
         after: Option<crate::Key>,
     },
+    /// Leader: the block files of `group` that every member keeps a copy of,
+    /// sorted, as its state tells: when it begins to lead, then once an hour,
+    /// a long list in parts. Any other file of the group from before `below`
+    /// goes, here and on the other members: one that died and one of a job
+    /// that never applied, however long S3, a member or a helper was away.
+    KeptBlocks {
+        /// Group.
+        group: GroupId,
+        /// A file from there on (`plinth_core::cold::FileId::gen`) may be of
+        /// a job the list knows nothing of: the last entry applied when it
+        /// began, or the job that ran then.
+        below: LogIndex,
+        /// The last file of the part before; `None`: the first part.
+        after: Option<crate::cold::FileId>,
+        /// The files.
+        files: Vec<crate::cold::FileId>,
+        /// Another part follows.
+        more: bool,
+    },
     // CONTRACT: added (the applied-change feed).
     /// Leader: please name the warm segment of `group` where a feed reader
     /// goes on after segment `after` (exclusive), and answer

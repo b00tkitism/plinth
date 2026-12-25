@@ -1479,7 +1479,7 @@ fn a_reindex_job_fits_a_frame_whatever_is_due() {
 
 /// The leader of an idle group changes while a reindex job is due: the next
 /// leader's job has a later gen, so its file is not the one that the first
-/// leader's helper may still write, and then marks as nobody's.
+/// leader's helper may still write, and then removes as nobody's.
 #[test]
 fn the_next_leader_never_names_its_reindex_file_as_the_last_one() {
     use plinth_core::cmd::{RunFile, RunRef};
@@ -1523,6 +1523,61 @@ fn only_the_leader_reports_a_warm_floor_and_dead_list() {
         assert_eq!(st.dead_blocks, want, "node {}", i);
         assert_eq!(g.take_status(Mono(2), 0, &mut 1).dead_blocks, None, "node {}: not sent again yet", i);
     }
+}
+
+/// The list of the block files to keep: from a leader only, as soon as it
+/// serves and there is room for it, then once an hour.
+#[test]
+fn the_leader_tells_the_block_files_to_keep_once_an_hour() {
+    let (mut w, _, l) = serving_cluster();
+    for i in 0..3 {
+        let Some(g) = w.nodes[i].groups.get_mut(&GROUP) else { panic!("no group on node {}", i) };
+        assert_eq!(g.leader_mut().is_some(), i == l, "node {i}");
+    }
+    let leader = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("leads");
+    leader.list_dead_soon();
+    let start = w.now;
+    let hour = 3_600_000;
+    let mut told = |ms: u64, room: usize| leader.kept_blocks(start.plus_ms(ms), 0, &mut { room }).is_some();
+    let asked = [(0, 0), (1, 1), (2, 1), (hour, 1), (hour + 1, 1)].map(|(ms, room)| told(ms, room));
+    assert_eq!(asked, [false, true, false, false, true]);
+}
+
+/// The file of a reindex job is on no list of the files to keep until its
+/// merge is applied: until then the list is one from before the job.
+#[test]
+fn a_list_of_the_block_files_to_keep_never_drops_the_file_of_a_running_job() {
+    use plinth_core::cmd::{ObjectRef, RunFile, RunRef};
+    let (mut w, helpers, l, client, written) = leased_cluster();
+    let run = |n: u64| RunRef { file: RunFile::Warm { group: GROUP, seg: LogIndex(0) }, offset: n * 10, len: 10 };
+    fn leader(w: &mut World, l: usize) -> &mut crate::leader::Leader<KvOf<Ram>> {
+        w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("a leader")
+    }
+    let listed = |w: &mut World| {
+        leader(w, l).list_dead_soon();
+        let now = w.now;
+        let Some(FromEngine::KeptBlocks { below, .. }) = leader(w, l).kept_blocks(now, 0, &mut 1) else { panic!("no list") };
+        (below, leader(w, l).state_mut().applied())
+    };
+    leader(&mut w, l).state_mut().eng.cold = vec![(key(1), vec![run(0), run(1)])];
+    let mut gen = None;
+    assert!(w.run_until(5_000, |w| {
+        gen = w.take_frames(helpers[l]).iter().find_map(|f| match from_bytes::<FromEngine>(f) {
+            Ok(FromEngine::IndexRuns { gen, .. }) => Some(gen),
+            _ => None,
+        });
+        gen.is_some()
+    }), "no job: {}", w.describe());
+    let gen = gen.unwrap_or_default();
+    leader(&mut w, l).state_mut().eng.cold.clear();
+    assert!(matches!(ask(&mut w, client, 3, send(written, 2)), KvReply::Done { .. }));
+    let (below, applied) = listed(&mut w);
+    assert!(below == gen && applied > gen, "{below:?} {applied:?}, job {gen:?}");
+    let merged = ObjectRef { key: "runs/1/x.blk".into(), len: 9, crc: 1 };
+    w.control(helpers[l], &ToEngine::Admin(Admin::IndexMerge { group: GROUP, merged, keys: vec![] }));
+    assert!(w.run_until(5_000, |w| listed(w).0 > gen), "answered: {}", w.describe());
+    let (below, applied) = listed(&mut w);
+    assert_eq!(below, applied);
 }
 
 #[test]
@@ -1596,6 +1651,52 @@ fn a_failed_snapshot_write_is_retried_and_the_chain_keeps_every_message() {
     let read = history(key);
     assert_eq!(history_len(&ask(&mut w, client, 3, read)), 2);
     assert!(!w.nodes[l].should_exit());
+}
+
+/// The unfinished files under `snap/` of node `i`.
+fn unfinished_snapshots(w: &World, i: usize) -> Vec<&str> {
+    w.disks[i].files.keys().filter(|p| p.starts_with("snap/") && p.ends_with(".tmp")).map(String::as_str).collect()
+}
+
+/// A snapshot that runs into a full disk gives back what it wrote: the next
+/// one has another name, and nobody would come back to this file.
+#[test]
+fn a_snapshot_that_fails_on_a_full_disk_leaves_no_file() {
+    let tune = Tune { snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    w.disks[l].full_under = Some("snap/".into());
+    for i in 1..=3 {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        assert!(w.run_until(10_000, |w| !unfinished_snapshots(w, l).is_empty()), "no attempt {i}: {}", w.describe());
+        assert!(w.run_until(1_000, |w| unfinished_snapshots(w, l).is_empty()), "attempt {i} left {:?}", unfinished_snapshots(&w, l));
+    }
+    w.disks[l].full_under = None;
+    let written = |w: &World| w.disks[l].files.keys().any(|p| p.starts_with("snap/1/") && p.ends_with(".snap"));
+    assert!(w.run_until(70_000, |w| written(w)), "no snapshot: {}", w.describe());
+    assert_eq!(unfinished_snapshots(&w, l), [""; 0]);
+}
+
+/// The leadership moves while the leader writes a snapshot: the file it
+/// does not finish goes.
+#[test]
+fn a_leader_that_steps_down_leaves_no_unfinished_snapshot() {
+    let tune = Tune { snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    w.hold_syncs = Some((l, "snap/"));
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    assert!(w.run_until(10_000, |w| !unfinished_snapshots(w, l).is_empty()), "no snapshot begun: {}", w.describe());
+    let f = (l + 1) % 3;
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "no move to {f}: {}", w.describe());
+    w.land_held_syncs();
+    w.run_until(1_000, |_| false);
+    assert_eq!(unfinished_snapshots(&w, l), [""; 0]);
 }
 
 /// A member that crashed with an open segment left a partial file (no

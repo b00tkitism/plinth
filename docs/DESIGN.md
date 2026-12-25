@@ -807,8 +807,11 @@ refuses a record above 1 GiB. The unit records are the units changed since the p
 snapshot. The header names the index the file covers and the index its changes
 start after (0 for a full base). A chain restores only if it starts with a base
 and each file follows the one before; restore and merge refuse any other
-chain, since a missing delta would silently drop units. A restored base
-(see [Restore](#restore)) also names the group it was made from.
+chain, since a missing delta would silently drop units. A chain in S3 is read
+from its end back to the newest file that holds every unit, a base or a whole
+snapshot, so nothing older can refuse it. A base that is damaged or gone is
+passed: the base before it and the deltas after that hold the same. A restored
+base (see [Restore](#restore)) also names the group it was made from.
 
 The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
 the open warm segment, so a snapshot point is always a segment boundary. The
@@ -1220,13 +1223,20 @@ pages into its new file. The count is rebuilt on restore, and the dead list
 travels in the snapshot. A dead file stays listed for an hour of the group's
 running time; a stop of the whole group counts as 10 minutes of it. A status
 names 16,384 dead files at most, so that it fits in a frame: a longer list, and
-the lists of many groups, go out over several statuses. The leader's helper also leaves a small marker in S3 for each dead file, and for the file of a
-job that never applied. The other members' helpers look for the marker of every
-block file they hold, after a start and once a day, so a member that was away for
-longer than the list reaches back still drops its copies. A file's name starts
-with the last log entry its leader had applied, which is past the empty entry
-that every leadership begins with. So a job of an earlier leader, whose helper
-may end it late and mark its file, never has the name of a later leader's file.
+the lists of many groups, go out over several statuses.
+
+A dead file can miss that hour: S3 did not answer, or a member was away. The
+file of a job that never applied is never listed at all. So the leader also
+tells its helper which block files its state keeps (`FromEngine::KeptBlocks`),
+when it begins to lead and once an hour, at most 16,384 names a second. The
+helper writes that list to S3 (`runs/<group>/kept`), and every member's helper
+removes the local files that are older than the list and not on it, each once S3
+holds it. The other members' helpers read the list after a start and once an
+hour. A file's name starts with the last log entry its leader had applied when
+it handed out the job, so the file of a job that still runs counts as newer than
+the list. That entry is past the empty entry that every leadership begins with.
+So a job of an earlier leader, whose helper may end it late and remove its file,
+never has the name of a later leader's file.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are
@@ -1612,9 +1622,20 @@ does, and tells the engine what it learned. It keeps the engine's view of the
 map, group members and peer addresses current, uploads and verifies snapshot
 files, warm segments and move exports, fetches objects, merges snapshot
 deltas, builds cold page files, keeps followers' local copies, removes local
-files no longer needed and runs vshard moves. A fetched file
-(`fetch/<request>`) is removed 5 minutes after its download: the engine opens
-it within 4, and reads on through its handle.
+files no longer needed and runs vshard moves.
+
+Some files no group's state names, so nothing in it tells when they may go.
+Once a minute, whether the engine runs or not, the helper removes them by the
+time of their last write:
+
+- a fetched file (`fetch/<request>`) 5 minutes after its download: the engine
+  opens it within 4, and reads on through its handle;
+- an unfinished file (`snap/<group>/*.tmp`, `move/*.tmp`) after 10 minutes. The
+  engine writes one without a pause and removes it itself if the write fails or
+  the leadership ends, so what is left is a crash's;
+- a move's export (`move/<unit>.exp`) after an hour. Only its upload reads it,
+  every later reader takes S3's copy, and a mover that still waits by then asks
+  for a new one.
 
 It sends the members of every DC's groups into one table in the engine,
 which is safe because group ids hold their DC. A group found in a DC's etcd

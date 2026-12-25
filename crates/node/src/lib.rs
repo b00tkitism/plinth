@@ -1193,6 +1193,11 @@ impl<E: NodeEngine> Node<E> {
                 let mut dead_room = leader::DEAD_NAMES_MAX;
                 let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms, &mut dead_room)).collect();
                 self.send_helper(FromEngine::Status(status), sink);
+                let mut kept_room = leader::KEPT_BLOCKS_MAX;
+                let kept: Vec<_> = self.groups.values_mut().filter_map(|g| g.leader_mut()?.kept_blocks(now, wall_ms, &mut kept_room)).collect();
+                for list in kept {
+                    self.send_helper(list, sink);
+                }
             }
         }
         let (mut env, groups) = self.env();

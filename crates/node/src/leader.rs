@@ -137,6 +137,14 @@ const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
 /// the next statuses.
 pub(crate) const DEAD_NAMES_MAX: usize = 1 << 14;
 
+/// How often a leader tells which block files the members keep. A dead file
+/// is listed for an hour (`gc::DEAD_KEPT_MS`): a member that missed that
+/// drops it by this.
+const KEPT_BLOCKS_EVERY_MS: u64 = 3_600_000;
+/// Most block files an engine tells of in one second (about half a MiB); the
+/// rest of a group's list, and the other groups' lists, go in the next ones.
+pub(crate) const KEPT_BLOCKS_MAX: usize = 1 << 14;
+
 #[cfg(test)]
 thread_local! {
     /// Held units `Leader::locate_dc` looked at.
@@ -629,6 +637,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     dead_blocks: Cadence,
     /// The last file listed, while the rest of the list is still to go.
     dead_listed: Option<DeadAt>,
+    /// When the next list of the block files to keep begins (`kept_blocks`).
+    kept_blocks: Cadence,
+    /// The `below` and the last file of a list that goes on.
+    kept_listed: Option<(LogIndex, plinth_core::cold::FileId)>,
     /// The stale-segment sweep run once before serving.
     sweep: Option<SegSweep>,
     /// First indexes of the closed local segments the sweep announces
@@ -816,6 +828,8 @@ impl<E: NodeEngine> Leader<E> {
             merges: MergeJob::default(),
             dead_blocks: Cadence::default(),
             dead_listed: None,
+            kept_blocks: Cadence::default(),
+            kept_listed: None,
             sweep: None,
             announce: None,
             old_commit: 0,
@@ -927,10 +941,29 @@ impl<E: NodeEngine> Leader<E> {
         (st.dead_blocks, st.dead_goes_on) = (Some(files), goes_on);
     }
 
+    /// The next part of the list of the block files the members keep
+    /// (`FromEngine::KeptBlocks`), if one is due: as this leader begins to
+    /// serve, then every `KEPT_BLOCKS_EVERY_MS`. `room`: how many files may
+    /// still be told of now.
+    pub fn kept_blocks(&mut self, now: Mono, wall_ms: u64, room: &mut usize) -> Option<FromEngine> {
+        let goes_on = self.kept_listed.is_some();
+        if *room == 0 || self.phase != Phase::Serving || !(goes_on || self.kept_blocks.due(now, KEPT_BLOCKS_EVERY_MS)) {
+            return None;
+        }
+        let begins = (self.merges.gen.unwrap_or(self.applied()), None);
+        let (below, after) = self.kept_listed.map_or(begins, |(below, last)| (below, Some(last)));
+        let files = self.state.block_files_kept(self.batcher.stamp(wall_ms), after, *room);
+        let more = files.len() == *room;
+        *room -= files.len();
+        self.kept_listed = files.last().filter(|_| more).map(|last| (below, *last));
+        Some(FromEngine::KeptBlocks { group: self.group, below, after, files, more })
+    }
+
     /// List the dead block files with the next status (tests).
     #[cfg(test)]
     pub fn list_dead_soon(&mut self) {
         self.dead_blocks = Cadence::default();
+        self.kept_blocks = Cadence::default();
     }
 
     /// Approximate RAM of the leader: every part `ram_parts` reports (
@@ -3241,8 +3274,8 @@ impl<E: NodeEngine> Leader<E> {
         if jobs.is_empty() {
             return;
         }
-        self.merges.sent(sink.now, jobs.len());
         let (gen, limits) = (self.applied(), self.state.block_limits());
+        self.merges.sent(sink.now, jobs.len(), gen);
         sink.helper.push(FromEngine::IndexRuns { group: self.group, gen, limits, drain, jobs, carry });
     }
 
@@ -4466,6 +4499,9 @@ struct MergeJob {
     sent: Option<Mono>,
     /// Keys in the job in flight.
     keys: usize,
+    /// The `gen` of the first job handed out since the last answer: the
+    /// state does not know the files from there on yet.
+    gen: Option<LogIndex>,
 }
 
 impl MergeJob {
@@ -4474,16 +4510,16 @@ impl MergeJob {
         self.sent.is_none_or(|at| now.since(at) >= MERGE_RETRY_MS.saturating_mul(1_000_000))
     }
 
-    /// A job of `keys` keys went out.
-    fn sent(&mut self, now: Mono, keys: usize) {
+    /// Job `gen`, of `keys` keys, went out.
+    fn sent(&mut self, now: Mono, keys: usize, gen: LogIndex) {
         self.sent = Some(now);
         self.keys = keys;
+        self.gen.get_or_insert(gen);
     }
 
     /// The helper's `IndexMerge` was settled.
     fn answered(&mut self) {
-        self.sent = None;
-        self.keys = 0;
+        *self = Self::default();
     }
 }
 
@@ -4917,14 +4953,15 @@ mod tests {
         let mut m = MergeJob::default();
         let t0 = Mono(1);
         assert!(m.free(t0));
-        m.sent(t0, 3);
+        m.sent(t0, 3, LogIndex(7));
         assert!(!m.free(t0.plus_ms(1_000)), "one in flight");
         assert_eq!(m.keys, 3);
         assert!(m.free(t0.plus_ms(MERGE_RETRY_MS)), "unanswered: sent again");
-        m.sent(t0.plus_ms(MERGE_RETRY_MS), 5);
+        m.sent(t0.plus_ms(MERGE_RETRY_MS), 5, LogIndex(9));
+        assert_eq!(m.gen, Some(LogIndex(7)), "the first may still run");
         m.answered();
         assert!(m.free(t0.plus_ms(MERGE_RETRY_MS)));
-        assert_eq!(m.keys, 0);
+        assert_eq!((m.keys, m.gen), (0, None));
     }
 
     #[test]
