@@ -1954,6 +1954,12 @@ good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the
 engine that is gone before the damaged member votes in full, and only for a log
 at least as long as any it heard of.
 
+Every helper runs a planner unless its config says `[planner] enabled = false`,
+and one at a time works. What only the planner carries out (an engine to be
+emptied, a rescue) is refused at once where none is at work: the lock below is
+free, or its holder's helper is not registered (`planner::at_work`). A helper
+that comes back without a planner lets go of the lock it had.
+
 **The planner lock** (the key `planner`) holds `<node> <number>`, the number
 going up at each renewal, with no server's clock in it: one that ran ahead
 would hold it long after its end. Another planner takes it over once the

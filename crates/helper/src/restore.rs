@@ -1414,10 +1414,11 @@ mod tests {
     async fn the_planner_answers_a_rescue_and_finishes_a_stopped_one() {
         let (mut m, mut v) = lost_two().await;
         last_copy(&mut m, Some(Role::Keeper));
+        crate::planner::tests::works_on(&m.map, &m.keys, NodeId(4));
         crate::planner::set_rescue(&m.map, &m.keys, G1, Some(NodeId(3))).await.unwrap();
         v.rescues.insert(G1, Rescue { node: NodeId(3), waits: None });
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let mut d = crate::planner::Driver::new(m, rx, NodeId(2), crate::config::PlannerConfig::default());
+        let mut d = crate::planner::Driver::new(m, rx, NodeId(4), crate::config::PlannerConfig::default());
         d.clock = || 0;
         d.wait_on_takeover = false;
         d.round(1_000).await.unwrap();
@@ -1484,6 +1485,7 @@ mod tests {
     #[tokio::test]
     async fn a_group_of_one_voter_is_rescued_with_restores_off() {
         let (mut d, tx) = restores_off().await;
+        crate::planner::tests::works_on(&d.mover.map, &d.mover.keys, NodeId(2));
         crate::planner::set_rescue(&d.mover.map, &d.mover.keys, G1, Some(NodeId(3))).await.unwrap();
         tx.send_modify(|v| {
             let v = Arc::make_mut(v);
@@ -1511,6 +1513,7 @@ mod tests {
         };
         v.helpers.insert(NodeId(2), "h2:1".into());
         m.cluster.statuses.insert(NodeId(3), copy(50, &[1, 3, 5]));
+        crate::planner::tests::works_on(&m.map, &m.keys, NodeId(2));
         crate::planner::set_rescue(&m.map, &m.keys, G1, Some(NodeId(3))).await.unwrap();
         v.rescues.insert(G1, Rescue { node: NodeId(3), waits: None });
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));

@@ -47,7 +47,7 @@ pub struct HelperConfig {
     /// every configured S3 (engine `tune.warm_window_ms`).
     #[serde(default = "default_warm_window_ms")]
     pub warm_window_ms: u64,
-    /// Placement planner (off unless `enabled`).
+    /// Placement planner (on unless `enabled = false`).
     #[serde(default)]
     pub planner: PlannerConfig,
     /// Below this free share of the data directory's disk, in percent (or
@@ -288,7 +288,9 @@ pub const RESTORE_AFTER_MIN_MS: u64 = 20_000;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlannerConfig {
-    /// Run the planner in this helper (it competes for the DC's lock).
+    /// Run the planner in this helper (default). Every helper of a DC may: one
+    /// at a time works, chosen by a lock in etcd. Where none does, no lost
+    /// server is replaced and no group restored.
     pub enabled: bool,
     /// Pause between rounds.
     pub interval_ms: u64,
@@ -329,18 +331,19 @@ pub struct PlannerConfig {
     /// is longer than a server's reboot. 0 = never; nor does this helper's
     /// planner then look for groups to restore.
     pub restore_after_ms: u64,
-    /// Of groups with three voters: make the copies of an engine again on others once
-    /// it did not answer for this long. 0 = never.
+    /// Of groups with three voters: make the copies of an engine again on
+    /// others once it did not answer for this long. 0 = never.
     pub replace_after_ms: u64,
-    /// Of groups with three voters: move copies, one at a time, from full engines to
-    /// those with at least two fewer (a server that is new or came back).
+    /// Of groups with three voters: move copies, one at a time, from full
+    /// engines to those with at least two fewer (a server that is new or came
+    /// back).
     pub even_copies: bool,
 }
 
 impl Default for PlannerConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             interval_ms: 10_000,
             transfers_per_round: 4,
             transfer_gap_ms: 60_000,
@@ -446,7 +449,7 @@ mod tests {
         assert!(c.backup_s3.is_none());
         assert_eq!(c.upload, UploadConfig::default());
         assert_eq!(c.planner, PlannerConfig::default());
-        assert!(!c.planner.enabled);
+        assert!(c.planner.enabled, "nobody else replaces a lost server");
         assert_eq!(c.home_s3.region, "us-east-1");
         assert!(!c.home_s3.send_checksum);
         assert!(!c.home_s3.conditional_put);
@@ -496,8 +499,8 @@ mod tests {
 
     #[test]
     fn planner_section_overrides_defaults() {
-        let c = HelperConfig::parse(&format!("{HELPER}\n[planner]\nenabled = true\nhot_pct = 300\n")).unwrap();
-        assert!(c.planner.enabled);
+        let c = HelperConfig::parse(&format!("{HELPER}\n[planner]\nenabled = false\nhot_pct = 300\n")).unwrap();
+        assert!(!c.planner.enabled);
         assert_eq!(c.planner.hot_pct, 300);
         assert_eq!(c.planner.hot_rounds, PlannerConfig::default().hot_rounds);
         assert!(HelperConfig::parse(&format!("{HELPER}\n[planner]\nbogus = 1\n")).is_err());

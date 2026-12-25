@@ -17,9 +17,11 @@
 //! can bring one back (`Driver::settle_left`). In a DC without a planner one
 //! helper does only that ([`settle_notes`]).
 //!
-//! One planner runs per DC: helpers with `[planner] enabled` compete for a
-//! lock in etcd (`<root>planner`) holding the holder and an expiry, renewed
-//! every round and before each action of a round (`Coord` has no leases).
+//! One planner runs per DC: all helpers but those with `[planner] enabled =
+//! false` compete for a lock in etcd (`<root>planner`) with the holder and a
+//! number that goes up, renewed every round and before each action of a round
+//! (`Coord` has no leases). What an operator asks of the planner is refused
+//! where none is at work ([`at_work`]).
 //! Two planners for a while are harmless: moves and group records are
 //! CAS-guarded, and a transfer only hands leadership to a caught-up voter.
 //!
@@ -500,14 +502,17 @@ impl Readers {
 /// The number goes up with each renewal. No server's clock is in it: one
 /// that ran ahead would hold the lock long after its end.
 pub fn take_lock(current: Option<&str>, me: NodeId, idle: bool, gone: impl Fn(NodeId) -> bool) -> Option<String> {
-    let held = current.and_then(|v| {
-        let (node, number) = v.split_once(' ')?;
-        Some((NodeId(node.parse().ok()?), number.parse::<u64>().ok()?))
-    });
+    let held = current.and_then(parse_lock);
     match held {
         Some((node, _)) if node != me && !idle && !gone(node) => None,
         _ => Some(format!("{} {}", me.0, held.map_or(0, |(_, n)| n).wrapping_add(1))),
     }
+}
+
+/// Who holds the lock, and its number.
+fn parse_lock(value: &str) -> Option<(NodeId, u64)> {
+    let (node, number) = value.split_once(' ')?;
+    Some((NodeId(node.parse().ok()?), number.parse().ok()?))
 }
 
 /// Whether `me` wrote this lock value.
@@ -1097,7 +1102,8 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         Ok(won)
     }
 
-    /// Let the lock go, if this planner holds it (the admin tool at its end).
+    /// Let the lock go, if this planner holds it (the admin tool at its end, a
+    /// helper that no longer runs one).
     pub async fn release_lock(&mut self) -> Result<(), String> {
         self.held = false;
         let key = self.mover.keys.planner_lock();
@@ -1666,12 +1672,29 @@ fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
     }
 }
 
+/// An error if no planner of this DC is at work: nobody has its lock, or the
+/// helper that has it is gone. For all that only a planner carries out, so that
+/// an operator does not wait for nothing.
+pub async fn at_work<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<(), String> {
+    let get = async |key: &str| map.get(key).await.map_err(|e| e.to_string());
+    let there = match get(keys.planner_lock()).await?.as_deref().and_then(parse_lock) {
+        // The admin tool (node 0) has no registration.
+        Some((node, _)) => node.0 == 0 || get(&node_key(keys.helpers_prefix(), node)).await?.is_some(),
+        None => false,
+    };
+    there.then_some(()).ok_or_else(|| {
+        "no planner is at work in this DC, and nobody else does this: take `enabled = false` out of [planner] in the helpers' configs and restart them; \
+         if the server of the last one was just lost, another takes over within a minute: try again then"
+            .into()
+    })
+}
+
 /// Empty engine `node`, or no longer: the planner gives its copies to others,
 /// and nothing new goes there. It may be switched off once it holds none.
-/// Refused where nobody would do that: for an engine this DC never had, and
-/// for one that runs with one voter per group. Of one that is gone the mark
-/// says that it will not come back: its groups of one voter are restored,
-/// however many servers are gone (`Detector::due`).
+/// Refused where nobody would do that: without a planner at work, for an engine
+/// this DC never had, and for one that runs with one voter per group. Of one
+/// that is gone the mark says that it will not come back: its groups of one
+/// voter are restored, however many servers are gone (`Detector::due`).
 pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drained: bool) -> Result<(), String> {
     let key = node_key(keys.drains_prefix(), node);
     if !drained {
@@ -1684,16 +1707,21 @@ pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drain
     if record(keys.peers_prefix()).await?.is_none() {
         return Err(format!("no engine {} ever registered in this DC", node.0));
     }
+    at_work(map, keys).await?;
     map.put(&key, "").await.map_err(|e| e.to_string())
 }
 
 /// Ask for the rescue of `group` on engine `node`, which has its last copy
-/// (any other engine if none is left), or take the request back. The planner says in it why it waits, and deletes
-/// it once the restore record is done.
+/// (any other engine if none is left), or take the request back. The planner
+/// says in it why it waits, and deletes it once the restore record is done.
+/// Refused without a planner at work.
 pub async fn set_rescue<K: Coord>(map: &K, keys: &EtcdKeys, group: GroupId, node: Option<NodeId>) -> Result<(), String> {
     let key = keys.rescue_key(group);
     match node {
-        Some(node) => map.put(&key, &rescue_value(&Rescue { node, waits: None })).await,
+        Some(node) => {
+            at_work(map, keys).await?;
+            map.put(&key, &rescue_value(&Rescue { node, waits: None })).await
+        }
         None => map.delete(&key).await,
     }
     .map_err(|e| e.to_string())
@@ -1725,9 +1753,12 @@ pub async fn run<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
 const NOTES_EVERY: Duration = Duration::from_secs(60);
 
 /// In a helper that runs no planner: see to the notes of keys whose home left
-/// the DC, which would stay for ever if no helper of the DC runs one.
+/// the DC, which would stay for ever if no helper of the DC runs one. The lock
+/// it had before it was started again goes, or it looks like a planner at work.
 pub async fn settle_notes<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
+    eprintln!("planner: this helper runs none ([planner] enabled = false); if no other of this DC does, no lost server is replaced and no group restored");
     loop {
+        report(driver.release_lock().await.map(|()| Vec::new()));
         tokio::time::sleep(NOTES_EVERY).await;
         report(driver.notes_round(steady_ms()).await);
     }
@@ -2442,6 +2473,12 @@ pub(crate) mod tests {
         for t in [1_000, 1_100, 1_200] {
             assert!(p.round(&alone, t).is_empty());
         }
+    }
+
+    /// The planner of node `n`'s helper is at work.
+    pub(crate) fn works_on(map: &MemCoord, keys: &EtcdKeys, n: NodeId) {
+        map.seed(&node_key(keys.helpers_prefix(), n), "h:2");
+        map.seed(keys.planner_lock(), &format!("{} 1", n.0));
     }
 
     /// Every engine of `view` runs with `voters` voters per group.
@@ -3516,6 +3553,7 @@ pub(crate) mod tests {
     async fn an_emptied_engine_gives_its_copies_away_and_gets_none() {
         let (mut d, tx) = dc_of_four(cfg()).await;
         d.mover.map.seed(&node_key(d.mover.keys.peers_prefix(), e(1)), "h1:1");
+        works_on(&d.mover.map, &d.mover.keys, d.me);
         set_drained(&d.mover.map, &d.mover.keys, e(1), true).await.unwrap();
         let key = node_key(d.mover.keys.drains_prefix(), e(1));
         assert_eq!(d.mover.map.get(&key).await.unwrap(), Some(String::new()));
@@ -3660,6 +3698,7 @@ pub(crate) mod tests {
     async fn an_engine_is_emptied_only_if_it_exists_and_its_copies_can_go() {
         let (map, keys) = (MemCoord::new(), EtcdKeys::default());
         let key = node_key(keys.drains_prefix(), e(4));
+        works_on(&map, &keys, e(5));
         let why = set_drained(&map, &keys, e(4), true).await.unwrap_err();
         assert!(why.contains("no engine"), "{why}");
         map.seed(&node_key(keys.peers_prefix(), e(4)), "h4:1");
@@ -3681,6 +3720,66 @@ pub(crate) mod tests {
         map.delete(&node_key(keys.peers_prefix(), e(4))).await.unwrap();
         set_drained(&map, &keys, e(4), false).await.unwrap();
         assert_eq!(map.get(&key).await.unwrap(), None);
+    }
+
+    /// A drain and a rescue are the planner's work: where none is there the
+    /// operator hears it at once, and no request stays behind.
+    #[tokio::test]
+    async fn a_drain_and_a_rescue_are_refused_where_no_planner_is_at_work() {
+        let (map, keys) = (MemCoord::new(), EtcdKeys::default());
+        map.seed(&node_key(keys.peers_prefix(), e(4)), "h4:1");
+        map.seed(&node_key(keys.helpers_prefix(), e(5)), "h5:2");
+        let (drain, rescue) = (node_key(keys.drains_prefix(), e(4)), keys.rescue_key(dc1(1)));
+        for lock in [None, Some(String::new()), Some(format!("{} 3", e(6).0))] {
+            lock.iter().for_each(|v| map.seed(keys.planner_lock(), v));
+            for refused in [set_drained(&map, &keys, e(4), true).await, set_rescue(&map, &keys, dc1(1), Some(e(5))).await] {
+                assert!(refused.as_ref().is_err_and(|why| why.contains("[planner]")), "{lock:?}: {refused:?}");
+            }
+            assert_eq!((map.get(&drain).await.unwrap(), map.get(&rescue).await.unwrap()), (None, None));
+        }
+        // The helper of engine 5 has the lock, or the admin tool.
+        for holder in [e(5), NodeId(0)] {
+            map.seed(keys.planner_lock(), &format!("{} 3", holder.0));
+            set_drained(&map, &keys, e(4), true).await.unwrap();
+            set_rescue(&map, &keys, dc1(1), Some(e(5))).await.unwrap();
+        }
+        // Nobody has to be there to take them back.
+        map.delete(keys.planner_lock()).await.unwrap();
+        set_drained(&map, &keys, e(4), false).await.unwrap();
+        set_rescue(&map, &keys, dc1(1), None).await.unwrap();
+        assert_eq!((map.get(&drain).await.unwrap(), map.get(&rescue).await.unwrap()), (None, None));
+    }
+
+    /// A helper that held the lock comes back with its planner off: it is not
+    /// taken for one at work.
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_without_a_planner_lets_its_old_lock_go() {
+        let map = Arc::new(MemCoord::new());
+        let keys = EtcdKeys::default();
+        for (holder, kept) in [(e(5), false), (e(6), true)] {
+            let lock = format!("{} 3", holder.0);
+            map.seed(keys.planner_lock(), &lock);
+            let m = Mover { cluster: FakeCluster::default(), map: map.clone(), keys: keys.clone(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            let d = Driver::new(m, plinth_directory::static_view(ClusterView::default()).1, e(5), cfg());
+            let _ = tokio::time::timeout(Duration::from_secs(5), settle_notes(d)).await;
+            assert_eq!(map.get(keys.planner_lock()).await.unwrap(), Some(if kept { lock } else { String::new() }));
+        }
+    }
+
+    /// Engines that differ in the voters of a group: an operator is on the way
+    /// from one to three, or made a mistake. He hears of it each minute.
+    #[tokio::test]
+    async fn engines_that_differ_in_the_voters_of_a_group_are_an_alarm_each_minute() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        tx.send_modify(|v| Arc::make_mut(v).runs_with.extend([(e(4), Voters::ONE)]));
+        let mut alarms = Vec::new();
+        for now in [100_000, 130_000, 160_000] {
+            let lines = d.round(now).await.unwrap();
+            alarms.push(lines.iter().filter(|l| l.starts_with("ALARM") && l.contains(&format!("[{}] run voters = 1", e(4).0))).count());
+        }
+        assert_eq!(alarms, [1, 0, 1]);
+        tx.send_modify(|v| Arc::make_mut(v).runs_with.extend([(e(4), Voters::THREE)]));
+        assert!(!d.round(300_000).await.unwrap().iter().any(|l| l.contains("voters = 1")));
     }
 
     #[test]
