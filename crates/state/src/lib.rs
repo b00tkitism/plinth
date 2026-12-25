@@ -699,9 +699,14 @@ impl<E: ShellEngine> State<E> {
     /// refers to (no head region, no page), for at least
     /// `tune.gc_grace_ms` before `now`, oldest first. A file stays listed
     /// until an hour after it died: deleting it again is a no-op. At most
-    /// `max` of them.
-    pub fn block_files_dead(&self, now: LogTime, max: usize) -> Vec<String> {
-        self.sh.units.cold.dead_by(now.minus_ms(self.sh.tune.gc_grace_ms)).take(max).map(|f| f.key()).collect()
+    /// `max` of them, from the one after `after` on; also the last one, if
+    /// there may be more.
+    pub fn block_files_dead(&self, now: LogTime, after: Option<gc::DeadAt>, max: usize) -> (Vec<String>, Option<gc::DeadAt>) {
+        let cutoff = now.minus_ms(self.sh.tune.gc_grace_ms);
+        let mut last = None;
+        let files: Vec<String> = self.sh.units.cold.dead_by(cutoff, after).take(max).inspect(|f| last = Some(*f)).map(|(_, f)| f.key()).collect();
+        let more = files.len() == max;
+        (files, last.filter(|_| more))
     }
 
     // ----- outbox (source side) ---------------------------------------

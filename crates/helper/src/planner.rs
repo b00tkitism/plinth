@@ -1408,6 +1408,7 @@ pub(crate) mod tests {
             warm_floor: None,
             snap_floor: None,
             dead_blocks: None,
+            dead_goes_on: false,
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,

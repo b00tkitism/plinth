@@ -28,7 +28,7 @@ use crate::sweep::SegSweep;
 use crate::trim::{trim_point, TrimTracker};
 use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
-use plinth_core::control::{Admin, FromEngine, Uploaded};
+use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
 use plinth_core::io::{tag, Input, IoError, Output};
@@ -37,6 +37,7 @@ use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
+use plinth_state::gc::DeadAt;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
@@ -121,10 +122,9 @@ const PRECOPY_HOLD_MS: u64 = 120_000;
 /// up to an hour of deaths (thousands of keys), and a deleted file stays
 /// listed, so a slow cadence loses nothing.
 const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
-/// Most dead block files one list names (about 1 MiB), and as many in a
-/// status are enough: the other groups' lists go with the next ones, so a
-/// status fits in a frame. A list cut here names the oldest files: each
-/// stays on it until it is forgotten, and the next ones follow.
+/// Most dead block files a status names (about 1 MiB), so that it fits in a
+/// frame. The rest of a group's list, and the other groups' lists, go with
+/// the next statuses.
 pub(crate) const DEAD_NAMES_MAX: usize = 1 << 14;
 
 #[cfg(test)]
@@ -607,6 +607,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     merges: MergeJob,
     /// When a status next lists the dead block files (`gc_status`).
     dead_blocks: Cadence,
+    /// The last file listed, while the rest of the list is still to go.
+    dead_listed: Option<DeadAt>,
     /// The stale-segment sweep run once before serving.
     sweep: Option<SegSweep>,
     /// First indexes of the closed local segments the sweep announces
@@ -779,6 +781,7 @@ impl<E: NodeEngine> Leader<E> {
             invalidating: BTreeSet::new(),
             merges: MergeJob::default(),
             dead_blocks: Cadence::default(),
+            dead_listed: None,
             sweep: None,
             announce: None,
             old_commit: 0,
@@ -871,18 +874,20 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// The GC parts of a status (`GroupStatus.warm_floor`, `.dead_blocks`):
-    /// the floor every time; the list of dead block files (up to an hour of
-    /// deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`, `None`
-    /// (not sent) between. `room`: how many files the lists of this status
-    /// may still name; with none left, this one goes with the next status.
-    pub fn gc_status(&mut self, now: Mono, wall_ms: u64, room: &mut usize) -> (Option<LogIndex>, Option<Vec<String>>) {
-        let floor = self.state.warm_floor();
-        if *room == 0 || !self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS) {
-            return (floor, None);
+    /// the floor every time; the full list of dead block files (up to an
+    /// hour of deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`,
+    /// `None` (not sent) between. `room`: how many files this status may
+    /// still name; the rest of the list goes with the next ones.
+    pub fn gc_status(&mut self, now: Mono, wall_ms: u64, room: &mut usize, st: &mut GroupStatus) {
+        st.warm_floor = self.state.warm_floor();
+        let goes_on = self.dead_listed.is_some();
+        if *room == 0 || !(goes_on || self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS)) {
+            return;
         }
-        let dead = self.state.block_files_dead(self.batcher.stamp(wall_ms), DEAD_NAMES_MAX);
-        *room = room.saturating_sub(dead.len());
-        (floor, Some(dead))
+        let (files, last) = self.state.block_files_dead(self.batcher.stamp(wall_ms), self.dead_listed, *room);
+        *room -= files.len();
+        self.dead_listed = last;
+        (st.dead_blocks, st.dead_goes_on) = (Some(files), goes_on);
     }
 
     /// List the dead block files with the next status (tests).

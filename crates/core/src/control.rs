@@ -666,13 +666,15 @@ pub struct GroupStatus {
     /// file a unit read may still need. Pruning keeps every file at or
     /// above it. `None`: no cache, or not a leader (prune as before).
     pub snap_floor: Option<LogIndex>,
-    /// Leader, at a slow cadence: the current list of local block files of
-    /// this group no block is in any more, past their grace; if there are
-    /// very many, the oldest of them
+    /// Leader, at a slow cadence: the full current list of local block
+    /// files of this group no block is in any more, past their grace
     /// (`State::block_files_dead`, paths under the data directory; possibly
     /// empty). `None`: not sent in this status (no change). Deleting is
     /// idempotent.
     pub dead_blocks: Option<Vec<String>>,
+    /// `dead_blocks` goes on from the list in the statuses before: a long
+    /// one comes in parts, each in its own status.
+    pub dead_goes_on: bool,
     /// Leader: its trim tracker is full (the helper has not verified its
     /// uploads for a long time) and log trimming stopped. Operator action:
     /// fix the uploads, then transfer the group's leadership.

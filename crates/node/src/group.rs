@@ -2295,6 +2295,7 @@ impl<E: NodeEngine> Group<E> {
             warm_floor: None,
             snap_floor: None,
             dead_blocks: None,
+            dead_goes_on: false,
             trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
             state_bytes: self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.state_bytes()),
             tail_guard: self.tail_guard_until.is_some(),
@@ -2335,7 +2336,7 @@ impl<E: NodeEngine> Group<E> {
             st.load = load;
             st.hot = hot;
             st.keep_warm = l.keep_warm();
-            (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms, dead_room);
+            l.gc_status(now, wall_ms, dead_room, &mut st);
             st.snap_floor = l.snap_floor();
             st.frozen = l.frozen_keys();
         }

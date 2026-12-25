@@ -28,6 +28,7 @@
 //! again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use plinth_core::cold::FileId;
 use plinth_core::{GroupId, LogTime};
@@ -60,6 +61,9 @@ pub const DEAD_KEPT_MS: u64 = 60 * 60_000;
 /// file has been dead. A longer one may be a stop of the whole group, when
 /// no leader listed anything.
 const GAP_COUNTED_MS: u64 = 10 * 60_000;
+
+/// A dead file and when it died: its place in the dead list.
+pub type DeadAt = (LogTime, FileId);
 
 /// The liveness table of one group's block files.
 #[derive(Debug, Default)]
@@ -263,9 +267,11 @@ impl BlockFiles {
         self.released.clear();
     }
 
-    /// Files dead at or before `cutoff`, oldest first.
-    pub(crate) fn dead_by(&self, cutoff: LogTime) -> impl Iterator<Item = FileId> + '_ {
-        self.dead_order.iter().take_while(move |(t, _)| *t <= cutoff).map(|(_, f)| *f)
+    /// Files dead at or before `cutoff`, with their time, oldest first; from
+    /// the one after `after` on.
+    pub(crate) fn dead_by(&self, cutoff: LogTime, after: Option<DeadAt>) -> impl Iterator<Item = DeadAt> + '_ {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.dead_order.range((from, Bound::Unbounded)).take_while(move |(t, _)| *t <= cutoff).copied()
     }
 
     /// Entries kept, for `Keys::sets_ram`.
@@ -347,7 +353,7 @@ mod tests {
     }
 
     fn dead(t: &BlockFiles, at: u64) -> Vec<u64> {
-        t.dead_by(LogTime(at)).map(|x| x.gen.0).collect()
+        t.dead_by(LogTime(at), None).map(|(_, x)| x.gen.0).collect()
     }
 
     #[test]

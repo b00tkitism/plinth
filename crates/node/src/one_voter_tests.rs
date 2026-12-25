@@ -604,12 +604,10 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
 }
 
 /// Very many dead block files, in one group and in all together: each status
-/// still fits in a frame, every group's list goes out within some statuses,
-/// and one that is cut names the oldest files, the others once those are
-/// forgotten.
+/// still fits in a frame, and every group's whole list goes out, over
+/// several statuses, however many files died at the same time.
 #[test]
 fn a_status_fits_a_frame_however_many_files_are_dead() {
-    use crate::leader::DEAD_NAMES_MAX;
     use plinth_core::{cold::FileId, control::FromEngine, limits::CLIENT_FRAME_MAX};
     // By group: more than a frame holds, then some that fill half of one together.
     let dead = [150_000, 16_000, 16_000, 16_000, 16_000];
@@ -629,20 +627,25 @@ fn a_status_fits_a_frame_however_many_files_are_dead() {
     for i in 0..dead.len() {
         c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads").list_dead_soon();
     }
-    let mut lists = BTreeMap::new();
-    for _ in 0..4 {
+    let mut lists: BTreeMap<GroupId, Vec<String>> = BTreeMap::new();
+    for _ in 0..16 {
         c.w.run_until(1_000, |_| false);
         for frame in c.w.take_frames(c.helpers[0]) {
             assert!(frame.len() < CLIENT_FRAME_MAX / 3, "a frame of {} bytes", frame.len());
             if let Ok(FromEngine::Status(groups)) = plinth_wire::from_bytes(&frame) {
-                lists.extend(groups.into_iter().filter_map(|s| Some((s.group, s.dead_blocks?))));
+                for s in groups {
+                    let Some(part) = s.dead_blocks else { continue };
+                    let list = lists.entry(s.group).or_default();
+                    assert!(s.dead_goes_on != list.is_empty(), "group {:?}: a new list or the next part", s.group);
+                    list.extend(part);
+                }
             }
         }
     }
     for (i, n) in dead.into_iter().enumerate() {
         let list = lists.remove(&group(i)).unwrap_or_else(|| panic!("no list of group {i}"));
-        let oldest: Vec<String> = (n / 2..n).chain(0..n / 2).take(DEAD_NAMES_MAX).map(|k| file(group(i), k).key()).collect();
-        assert!(list == oldest, "group {i}: {} files, from {:?}", list.len(), list.first());
+        let all: Vec<String> = (n / 2..n).chain(0..n / 2).map(|k| file(group(i), k).key()).collect();
+        assert!(list == all, "group {i}: {} files, from {:?}", list.len(), list.first());
     }
 }
 
