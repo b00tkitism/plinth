@@ -1616,7 +1616,9 @@ While this goes on, a create, join or restore of the group is refused with
 "retry". The note stays for good. The engine may join the group again, empty,
 and an old member that was away since before the group moved on may still count
 it as a voter: the note makes it refuse candidates with a log older than what
-it held itself, and it does not campaign before it holds that much again.
+it held itself, and it does not campaign before it holds that much again. Its
+helper fetches the group's files from the start then: the question of step 3
+has it forget how far it was.
 
 Files of the group can still come after that: the helper may have been
 downloading one for the follower it was. So once a minute an engine looks

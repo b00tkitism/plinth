@@ -1830,6 +1830,9 @@ impl KeptBlocks {
 /// Per group led here, the list to work on in the next GC pass.
 pub type KeptLists = Arc<Mutex<BTreeMap<GroupId, KeptBlocks>>>;
 
+/// The groups this engine left since the keeper last asked.
+pub type LeftGroups = Arc<Mutex<BTreeSet<GroupId>>>;
+
 /// S3 key of a group's warm floor ([`Floor`]), which the leader writes for
 /// its keepers.
 pub fn floor_key(group: GroupId) -> String {
@@ -2263,7 +2266,8 @@ async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<Strin
 /// downloaded again; the block cursor starts where the leader's list of the
 /// files to keep ends (`look`). Of a group led here only the block files on
 /// that list are fetched: a leader may take over before it has them all, and
-/// writes the rest itself.
+/// writes the rest itself. What is remembered of a group goes when this
+/// engine leaves it.
 pub struct Keeper {
     /// The archive window (`warm_window_ms`).
     window: Duration,
@@ -2376,10 +2380,27 @@ impl Keeper {
         }
     }
 
-    /// One pass over the groups. Returns how many files were downloaded; a
-    /// group's error does not stop the others (the first is returned after
-    /// the pass).
+    /// This engine left these groups, and their files go with it: one that it
+    /// joins again is mirrored from the start.
+    pub fn forget(&mut self, left: &BTreeSet<GroupId>) {
+        self.retain(|group| !left.contains(&group));
+    }
+
+    /// Forget how far it is with the groups that are not to `stay`.
+    fn retain(&mut self, stay: impl Fn(GroupId) -> bool) {
+        self.cursors.retain(|(group, _), _| stay(*group));
+        self.blocks.retain(|group, _| stay(*group));
+        self.dead_lists.retain(|group, _| stay(*group));
+        self.looks.retain(|group, _| stay(*group));
+        self.floors.retain(|group, _| stay(*group));
+    }
+
+    /// One pass over the groups; what it knew of any other is forgotten.
+    /// Returns how many files were downloaded; a group's error does not stop
+    /// the others (the first is returned after the pass).
     pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
+        let here: BTreeSet<GroupId> = statuses.iter().map(|s| s.group).collect();
+        self.retain(|group| here.contains(&group));
         let (mut n, mut first_err) = (0, None);
         for s in statuses {
             let synced = match s.role {
@@ -3699,6 +3720,36 @@ mod tests {
         s.insert(&object_key(g, Kind::Base, LogIndex(16)), b"b16".to_vec());
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![lp(Kind::Base, 16), lp(Kind::Base, 10), lp(Kind::Snap, 12)]);
+    }
+
+    /// This node leaves a group, which takes its files along, and joins it
+    /// again empty while the helper runs on: everything is fetched again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_that_left_and_came_back_is_mirrored_from_the_start() {
+        let (_d, data) = data("cameback").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        for (kind, i) in [(Kind::Base, 10), (Kind::Snap, 12), (Kind::Snap, 14), (Kind::Warm, 1), (Kind::Warm, 2)] {
+            s.insert(&object_key(g, kind, LogIndex(i)), sealed(b"bytes"));
+        }
+        s.insert(&sec_key(14, 14), b"part".to_vec());
+        let [old, new] = stored_blocks(&s, [5, 9]);
+        s.insert(&kept_blocks_key(g), kept(8, &[&old]).encode());
+        let here = |data: &str| (local_files(data, None), local_gens(data));
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
+        let all = here(&data);
+        assert_eq!(all.1, [old.gen.0, new.gen.0]);
+        let leave = || ["snap", "warm", "runs"].map(|kind| std::fs::remove_dir_all(Path::new(&data).join(kind).join("1")).unwrap());
+        leave();
+        assert_eq!(k.sync(&s, &data, &[]).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
+        assert_eq!(here(&data), all);
+        // It left and came back while one pass ran: no pass saw it gone.
+        leave();
+        k.forget(&BTreeSet::from([g]));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
+        assert_eq!(here(&data), all);
     }
 
     /// A damaged object is passed over: what comes after it is mirrored, and
