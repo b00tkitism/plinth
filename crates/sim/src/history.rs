@@ -30,6 +30,9 @@ pub struct History<O, F> {
     pub finals: BTreeMap<Key, F>,
     /// Keys whose home moved to another DC.
     pub moved_homes: BTreeSet<Key>,
+    /// Home DC timeline per key: `(at_ns, dc)` in chronological order, from
+    /// bootstrap (`at_ns = 0`) through each home move.
+    pub key_homes: BTreeMap<Key, Vec<(u64, DcId)>>,
     /// Active-vshard samples (only when the set changed).
     pub active: Vec<ActiveSample>,
     /// Fault and phase notes, for replaying a failure by eye.
@@ -75,6 +78,7 @@ impl<O, F> Default for History<O, F> {
             keys: Vec::new(),
             finals: BTreeMap::new(),
             moved_homes: BTreeSet::new(),
+            key_homes: BTreeMap::new(),
             active: Vec::new(),
             notes: Vec::new(),
             lost_commits: Vec::new(),

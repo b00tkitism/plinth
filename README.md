@@ -10,9 +10,9 @@ is laid out on disk. plinth runs everything underneath that: the event loop,
 replication, the log, snapshots, moving data between machines, and getting
 messages from one shard to another without losing or duplicating them.
 
-It came out of a messaging backend, where one engine stores chat history for
-millions of users. That engine still runs on plinth and is the main thing it is
-tested against. The core itself knows nothing about messages.
+It grew out of a production storage engine serving millions of keys, which
+still runs on plinth and is the main thing it is tested against. The core
+itself knows nothing about the data an engine stores.
 
 plinth is not a general database. There is no query language, no secondary
 index across keys and no transaction that spans keys. Every operation touches

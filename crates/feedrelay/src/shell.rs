@@ -106,13 +106,51 @@ type Writer = mpsc::UnboundedSender<Vec<u8>>;
 /// An upstream connection: the node, and the lane (`None`: info asks).
 type Link = (NodeId, Option<Lane>);
 
+/// The open upstream connections, each tagged with a monotonic id so a stale
+/// `Ev::Lost` from an earlier connection cannot drop a newer one.
+#[derive(Default)]
+struct Links {
+    open: HashMap<Link, (u64, Writer)>,
+    next: u64,
+}
+
+impl Links {
+    /// Send `bytes` on `link` if its current connection is still open; returns
+    /// `bytes` back if a new connection is needed.
+    fn try_send(&self, link: &Link, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+        match self.open.get(link) {
+            Some((_, w)) => w.send(bytes).map_err(|e| e.0),
+            None => Err(bytes),
+        }
+    }
+
+    /// Replace `link` with a new connection id and channel holding `bytes`.
+    fn open(&mut self, link: Link, bytes: Vec<u8>) -> (u64, mpsc::UnboundedReceiver<Vec<u8>>) {
+        self.next += 1;
+        let cid = self.next;
+        let (w, r) = mpsc::unbounded_channel();
+        let _ = w.send(bytes);
+        self.open.insert(link, (cid, w));
+        (cid, r)
+    }
+
+    /// Drop `link` only if its current connection is `cid`; true if it was.
+    fn lost(&mut self, link: &Link, cid: u64) -> bool {
+        if self.open.get(link).is_some_and(|(cur, _)| *cur == cid) {
+            self.open.remove(link);
+            return true;
+        }
+        false
+    }
+}
+
 enum Ev<C: FeedCodec> {
     Conn(u64, Writer),
     /// A consumer's request: its connection, the request's id, the request.
     Ask(u64, u64, C::Request),
     Closed(u64),
     Reply(Link, u64, C::Reply),
-    Lost(Link),
+    Lost(Link, u64),
     Done(In),
 }
 
@@ -126,7 +164,7 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
     let start = Instant::now();
     let mut relay = Relay::new(cfg.relay.clone());
     let mut consumers: HashMap<u64, Writer> = HashMap::new();
-    let mut links: HashMap<Link, Writer> = HashMap::new();
+    let mut links = Links::default();
     let files = Arc::new(Kept::default());
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     let mut out = Vec::new();
@@ -143,7 +181,12 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                     None => In::Info { ask: id, result: C::info_answer(reply) },
                     Some(_) => In::Read { ask: id, result: C::feed_answer(reply) },
                 },
-                Some(Ev::Lost(link)) => { links.remove(&link); In::NodeLost { node: link.0 } }
+                Some(Ev::Lost(link, cid)) => {
+                    if !links.lost(&link, cid) {
+                        continue;
+                    }
+                    In::NodeLost { node: link.0 }
+                }
                 Some(Ev::Done(i)) => i,
             },
             changed = view.changed() => {
@@ -285,19 +328,23 @@ async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<E
 /// `got`, until either side ends.
 async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Vec<u8>>, mut got: impl FnMut(Frame<C>) -> bool) {
     let (mut rd, mut wr) = sock.into_split();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(bytes) = out.recv().await {
             if wr.write_all(&bytes).await.is_err() {
                 return;
             }
         }
+        let _ = wr.shutdown().await;
     });
     let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
     let mut buf = vec![0u8; 64 << 10];
     'read: loop {
-        let n = match rd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let n = tokio::select! {
+            r = rd.read(&mut buf) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            },
+            _ = &mut writer => break,
         };
         frames.push(&buf[..n]);
         loop {
@@ -319,20 +366,15 @@ async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Ve
 }
 
 /// Send a request on an upstream link, connecting it first if needed.
-fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut HashMap<Link, Writer>, tx: &mpsc::UnboundedSender<Ev<C>>) {
+fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut Links, tx: &mpsc::UnboundedSender<Ev<C>>) {
     let bytes = framed::<C>(&ClientFrame::Request { id, request });
-    if let Some(w) = links.get(&link) {
-        if w.send(bytes.clone()).is_ok() {
-            return;
-        }
-    }
+    let Err(bytes) = links.try_send(&link, bytes) else { return };
     let Some(addr) = view.clients.get(&link.0).cloned() else {
-        let _ = tx.send(Ev::Lost(link));
+        links.open.remove(&link);
+        let _ = tx.send(Ev::Done(In::NodeLost { node: link.0 }));
         return;
     };
-    let (w, r) = mpsc::unbounded_channel();
-    let _ = w.send(bytes);
-    links.insert(link, w);
+    let (cid, r) = links.open(link, bytes);
     let tx = tx.clone();
     tokio::spawn(async move {
         if let Ok(sock) = connect(&addr).await {
@@ -349,7 +391,7 @@ fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &Cluste
             })
             .await;
         }
-        let _ = tx.send(Ev::Lost(link));
+        let _ = tx.send(Ev::Lost(link, cid));
     });
 }
 
@@ -1020,6 +1062,39 @@ mod tests {
         let mut b = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut b)).await.expect("peer saw no close").unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// A stale `Ev::Lost` from an earlier connection must not drop a newer
+    /// reconnected link or report `NodeLost`, while the current link's loss
+    /// does; a node missing from the cluster view drops any dead link and
+    /// reports `NodeLost` once.
+    #[tokio::test]
+    async fn stale_lost_event_keeps_the_reconnected_link() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut view = ClusterView::default();
+        view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
+        let link: Link = (NodeId(1), Some(Lane::Back));
+        let mut links = Links::default();
+        let (tx, _rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        // First connection opens as cid1, then dies (its receiver drops).
+        let (cid1, r1) = links.open(link, vec![1]);
+        drop(r1);
+        // Before `Ev::Lost(link, cid1)` is processed, `send_up` reconnects.
+        send_up::<KvCodec>(link, 2, read_feed(), &view, &mut links, &tx);
+        let (_peer, _) = tokio::time::timeout(Duration::from_secs(2), up.accept()).await.expect("reconnected").unwrap();
+        // Stale loss from cid1 is ignored and leaves the new link open.
+        assert!(!links.lost(&link, cid1));
+        assert!(links.try_send(&link, vec![]).is_ok(), "reconnected link was dropped");
+        // Current link's loss removes it and reports NodeLost.
+        let cid2 = links.open[&link].0;
+        assert_ne!(cid2, cid1);
+        assert!(links.lost(&link, cid2));
+        assert!(!links.open.contains_key(&link));
+        // Missing address in cluster view reports NodeLost via Ev::Done.
+        view.clients.clear();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        send_up::<KvCodec>(link, 3, read_feed(), &view, &mut links, &tx2);
+        assert!(matches!(rx2.try_recv(), Ok(Ev::Done(In::NodeLost { node })) if node == NodeId(1)));
     }
 
     /// Run the futures at once on this task, results in order.

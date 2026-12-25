@@ -985,6 +985,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             replica_reads: 0,
         };
         w.homes = w.keys().into_iter().map(|b| (b, (home_dc(b, w.cfg.dcs), DirEpoch(0)))).collect();
+        w.history.key_homes = w.homes.iter().map(|(b, (dc, _))| (*b, vec![(0, *dc)])).collect();
         w.assign_vshards();
         w
     }

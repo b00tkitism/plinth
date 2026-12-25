@@ -1941,6 +1941,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     MoveUnit::Key(b) => {
                         self.homes.insert(b, (dst_dc, DirEpoch(epoch + 1)));
                         self.history.moved_homes.insert(b);
+                        self.history.key_homes.entry(b).or_default().push((self.now, dst_dc));
                         self.note(format!("directory {b:?} -> DC{} epoch {}", dst_dc.0, epoch + 1));
                     }
                 }
@@ -2106,6 +2107,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if let MoveUnit::Key(b) = unit {
             self.left.remove(&(dc, b));
             self.homes.insert(b, (dc, DirEpoch(epoch)));
+            self.history.key_homes.entry(b).or_default().push((self.now, dc));
             self.note(format!("directory {b:?} back to DC{} epoch {epoch} (its group was lost)", dc.0));
         }
         self.give_moved(from, epoch);

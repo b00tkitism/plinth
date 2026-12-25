@@ -269,14 +269,21 @@ pub fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
 
 /// The findings an allowed loss explains: a lost acknowledged put (seen
 /// by a read or not), and a version seen falling, of a key whose vshard
-/// was active in a group that lost a window, up to the loss. Nothing
+/// was active in a group that lost a window, up to the loss, while the key
+/// was homed in that group's DC. Nothing
 /// else: an outbox entry, an acknowledgement and a move go out only once
 /// durable on a quorum, so a lost window takes no balance (but for a lossy
 /// rescue), makes no vshard active twice and keeps every final read.
 fn explained_by_losses(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
+    let homed_in = |k: &Key, dc: plinth_core::DcId, at_ns: u64| match h.key_homes.get(k) {
+        Some(dcs) => dcs.iter().any(|&(at, home)| at <= at_ns && home == dc),
+        None => h.key_homes.is_empty(),
+    };
     let lossy = |k: &Key| {
         let v = k.vshard();
-        h.allowed_losses.iter().any(|l| h.active.iter().any(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.2 == l.group && a.3 == v)))
+        h.allowed_losses
+            .iter()
+            .any(|l| h.active.iter().any(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.2 == l.group && a.3 == v && homed_in(k, a.1, l.at_ns))))
     };
     let per_key = check_versions_rise(h).into_iter().chain(check_acked_puts(h)).chain(check_read_values(h));
     // A lossy rescue loses what a quorum held on disk too.
@@ -580,6 +587,25 @@ mod tests {
         let (failed, allowed) = KvSim::split_allowed(&own, check_kv(&own));
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(allowed.len(), 2, "{allowed:?}");
+    }
+
+    /// A home move into DC 2 explains a loss in DC 2 only at or after the move,
+    /// never an earlier loss in DC 2 before the key lived there.
+    #[test]
+    fn an_allowed_loss_explains_a_moved_key_only_after_it_moved_there() {
+        use crate::history::{ActiveSample, AllowedLoss};
+        use plinth_core::{DcId, GroupId, NodeId};
+        let mut h = history(vec![put(1, 10, 2, (0, 1))], &[(1, fin(1, 10, INITIAL_BALANCE))]);
+        let g2 = GroupId::in_dc(DcId(2), 1).expect("group 1 in DC 2");
+        let n2 = NodeId::in_dc(DcId(2), 1).expect("node 1 in DC 2");
+        h.key_homes.insert(key(1), vec![(0, DcId(1)), (10, DcId(2))]);
+        h.active.push(ActiveSample { at_ns: 0, active: vec![(n2, DcId(2), g2, key(1).vshard())] });
+        h.allowed_losses.push(AllowedLoss { group: g2, at_ns: 5, what: "early dc2 lost".into() });
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (2, 0), "{failed:?} {allowed:?}");
+        h.allowed_losses[0].at_ns = 10;
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
     }
 
     #[test]

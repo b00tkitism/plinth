@@ -531,11 +531,20 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The term of group `g`'s entry at `index` in its leader's log, if
     /// a running leader still holds it (a follower may hold entries of a
-    /// lost term it has not replaced yet).
+    /// lost term it has not replaced yet). An index past the leader's
+    /// `last_index` is `Some(0)` (never in the log, distinct from `None`
+    /// for trimmed entries below `first_index`).
     fn final_term(&self, g: GroupId, index: u64) -> Option<u64> {
         let voters = self.groups.get(&g)?;
-        let leads = |m: &M| m.debug_raft().iter().any(|(x, v)| *x == g && v.leader);
-        voters.iter().find_map(|n| self.nodes[*n].machine.as_ref().filter(|m| leads(m)).and_then(|m| m.debug_term(g, index)))
+        let (m, v) = voters
+            .iter()
+            .filter_map(|n| {
+                let m = self.nodes[*n].machine.as_ref()?;
+                let (_, v) = m.debug_raft().into_iter().find(|(x, v)| *x == g && v.leader)?;
+                Some((m, v))
+            })
+            .max_by_key(|(_, v)| v.term)?;
+        if v.last_index < index { Some(0) } else { m.debug_term(g, index) }
     }
 }
 
