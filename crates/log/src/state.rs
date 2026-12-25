@@ -76,6 +76,9 @@ pub(crate) struct LogState {
     pub boot: u64,
     /// Every write since was synced before it was reported persisted.
     pub synced: bool,
+    /// The group was made for one voter and never had more: nobody else has
+    /// what is here. A log says so in each segment (`Record::Synced`).
+    pub only_copy: bool,
 }
 
 impl Default for LogState {
@@ -94,8 +97,14 @@ impl Default for LogState {
             applied: 0,
             boot: 0,
             synced: false,
+            only_copy: false,
         }
     }
+}
+
+/// Whether a group with the members `conf` has one voter.
+pub(crate) fn one_voter(conf: &ConfState) -> bool {
+    conf.voters.len() == 1 && conf.voters_outgoing.is_empty()
 }
 
 /// Why `term_of` has no answer.
@@ -280,6 +289,7 @@ impl LogState {
         while self.confs.last().is_some_and(|(i, _)| *i >= index) {
             self.confs.pop();
         }
+        self.only_copy &= one_voter(&conf);
         self.confs.push((index, conf));
         self.prune_confs();
     }

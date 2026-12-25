@@ -148,8 +148,10 @@ damage are kept, so the member never votes twice in a term, and the cut is
 marked on disk before anything behind it goes. No operator is needed; the
 engine logs an `ALARM`, as a disk that did this once may do it again. Two
 cases are left to the operator: a segment of which nothing at all can be read
-(the disk may only be away) and a group's only copy, which is never cut (its log
-notes how far it was synced, to tell damage from a write cut short).
+(the disk may only be away) and a group's only copy, which is never cut. Its log
+says so at the start of each segment, and notes how far it was synced, to tell
+damage from a write cut short. Once the group has more voters the next segment
+begins at the next write, and does not say so any more.
 
 A starting engine reads the logs of its groups back 16 at a time, the lowest
 group number first. A log takes about 12 MiB of RAM while it is read, so 16 of
@@ -435,14 +437,15 @@ group's members on separate power feeds.
 ### One voter
 
 `voters` is a top-level setting in each engine's config, 1 or 3 (the
-default), and the helper's `[planner]` section has the same setting for the
-groups it creates. Any other value is refused when the config loads. It is
-one value per cluster: an engine refuses to create a group of another size,
-refuses a member change that would leave its size (a 3-voter group may pass
-through 2 or 4 voters, never 1), and stops with the reason if its log holds a
-group written under the other value. Only a rescued group (below) has one
-voter on an engine set to 3, until it has its other copies again. A planner whose setting differs from
-the groups recorded in etcd creates none.
+default). Any other value is refused when the config loads. It is the only such
+setting: each engine tells its helper (`FromEngine::Hello`), the helper records
+it in etcd (`voters/<node>`), and the planner gives a new group as many voters
+as the engines of its DC run with. It is one value per DC. While the engines
+differ no group is created, and the planner says so once a minute (`ALARM`).
+An engine refuses to create a group of another size, and a member change that
+would leave its size (a 3-voter group may pass through 2 or 4 voters, never 1).
+A group changes from one voter to three, but never back ("From one voter to
+three", below).
 
 With 1, a group is one voter and no learners: no replication, for dev boxes,
 small installs and data that can be rebuilt. raft runs unchanged, as a single
@@ -451,8 +454,8 @@ voter is its own quorum:
 - The voter elects itself at its first election timeout and commits a batch
   once its own log write is synced. A 1-voter engine refuses to start with
   `sync_on_commit = false`: no other voter has the writes that one power
-  loss would take. A rescued group syncs every write while it has one voter,
-  also on an engine with periodic sync.
+  loss would take. With `voters = 3` a group syncs every write too while it has
+  one voter, also on an engine with periodic sync.
 - The read lease holds as with three: each renewal round ends at once,
   check-quorum never steps the voter down, and no other member can be
   elected, as there is none.
@@ -474,6 +477,48 @@ What can be lost, and to what:
 | Power loss or machine reboot | nothing, if the machine is back within `restore_after_ms` (10 min); after that it counts as lost |
 | Power loss of many machines | nothing, however long it takes: none is restored elsewhere by itself |
 | Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) |
+
+#### From one voter to three
+
+A deployment may begin with one server and `voters = 1`, and get its replicas
+later, with its data and while it serves:
+
+1. Add two servers, with `voters = 3`.
+2. Set `voters = 3` on the engines that were there, and restart them one after
+   the other.
+
+The rest is the planner's. An engine with `voters = 3` whose log names it as the
+only voter starts the group and serves it, with an `ALARM` that there is one
+copy only. The planner makes the others one at a time, as after a rescue
+([Copies](#copies)). To an engine with `voters = 1` it gives none: that one would
+refuse. An engine with `voters = 3` may make copies while others still say 1, and
+its groups of one voter need not wait for them.
+
+- *The way back.* A group with more than one voter or a learner stays so. An
+  engine set back to 1 with such a group stops, and says that it needs
+  `voters = 3`. Before the first copy was begun it may go back.
+- *How it syncs.* A group syncs every write while it has one voter, also on an
+  engine with `sync_on_commit = false`. The change to two voters is synced
+  before anything after it.
+- *Never twice.* As long as an engine may fence itself ("Self-fence", below), a
+  planner may restore its groups elsewhere. One with `voters = 3` never fences
+  itself. So its helper lets it serve a group of one voter only after it removed
+  the engine's time from etcd (`fences/<node>`) and recorded `voters/<node>` = 3,
+  and then read the restored groups anew: either the restore's fence came first
+  and the engine drops the group, or no restore of it begins any more. If etcd is
+  away at that moment the engine waits for it, once.
+- *A server lost meanwhile.* With one voter left on a gone engine with
+  `voters = 3`, nothing restores the group by itself, as that engine may serve
+  without its helper; the planner says so once a minute, and an operator asks for
+  a rescue on another engine. With two voters the group waits for the lost one,
+  or an operator rescues it on the other. With three it goes on.
+- *Damage.* What was on the only copy's log alone is not cut after the restart
+  with 3 either: the log itself says that it had no other. Once others have it,
+  the log is cut and made whole by them like any other.
+
+With only one server added a group gets two voters, and serves only while both
+are there: the write is on two disks. The planner says which copies have no
+place. Add the third server soon.
 
 ### Restore
 
@@ -903,8 +948,7 @@ without its helper goes on serving G, one of a group of one voter until it
 fences itself ("Self-fence"), if it ever does: what it acknowledges after the
 rescue is lost. So stop such an engine first.
 
-G2 has one voter at first (the marker `log/<G2>.alone` lets it start so) and
-serves at once, syncing every write. The planner then makes its other copies,
+G2 has one voter at first and serves at once, syncing every write. The planner then makes its other copies,
 one at a time, as for any group ([Copies](#copies)); it never goes back below
 two. The other groups with one copy on the gone servers are not touched by
 the rescue. If the planner leaves them alone because too many servers are
@@ -1853,7 +1897,7 @@ keeps those).
 ### Copies
 
 The planner (`crates/helper/src/planner.rs`) also decides which engine holds
-which copy of the groups with three voters. The rules are a pure function,
+which copy of the groups on engines with `voters = 3`. The rules are a pure function,
 `plinth_core::copies::plan`, and the simulator (`--copies`) runs the same one
 against real engines. There is one way to move a copy, a step a round:
 

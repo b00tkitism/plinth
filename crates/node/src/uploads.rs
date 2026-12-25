@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn other_messages_pass_through_untracked() {
         let mut u = Uploads::new(DC);
-        let m = FromEngine::Hello { node: plinth_core::NodeId(1) };
+        let m = FromEngine::Hello { node: plinth_core::NodeId(1), voters: Default::default() };
         assert_eq!(u.outgoing(m.clone(), T0), Some(m));
         assert_eq!(u.len(), 0);
     }

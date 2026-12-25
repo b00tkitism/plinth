@@ -42,7 +42,8 @@ pub struct EngineView {
     pub presence: Presence,
     /// An operator empties it.
     pub drained: bool,
-    /// Its disk is filling up: it gets no copy.
+    /// It gets no copy: its disk is filling up, or it runs with one voter per
+    /// group.
     pub filling: bool,
 }
 

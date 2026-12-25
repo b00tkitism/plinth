@@ -3,7 +3,7 @@
 use super::{put_slice, put_tag, DecodeError, Reader, Wire};
 use plinth_core::cmd::{ObjectRef, RunRef};
 use plinth_core::cold::FileId;
-use plinth_core::config::FollowerApply;
+use plinth_core::config::{FollowerApply, Voters};
 use plinth_core::control::{Admin, AdminError, BlockLimits, DiskSpace, FromEngine, GroupStatus, Members, Role, ToEngine, Uploaded, DRAIN_ASK_FILES};
 use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VSHARDS};
 
@@ -394,9 +394,10 @@ impl Wire for Uploaded {
 impl Wire for FromEngine {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            FromEngine::Hello { node } => {
+            FromEngine::Hello { node, voters } => {
                 put_tag(out, 0);
                 node.encode(out);
+                u64::from(*voters).encode(out);
             }
             FromEngine::Upload { group, object, path, sum } => {
                 put_tag(out, 1);
@@ -475,7 +476,7 @@ impl Wire for FromEngine {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
-            0 => Ok(FromEngine::Hello { node: NodeId::decode(r)? }),
+            0 => Ok(FromEngine::Hello { node: NodeId::decode(r)?, voters: Voters::try_from(r.u64()?).map_err(|_| DecodeError::Invalid("voters"))? }),
             1 => Ok(FromEngine::Upload {
                 group: GroupId::decode(r)?,
                 object: Uploaded::decode(r)?,
@@ -763,6 +764,18 @@ mod tests {
         assert_eq!(from_bytes::<ToEngine>(&to_bytes(&keep)), Ok(keep));
         let kept = FromEngine::KeptAlive { silence_ms: 15_000 };
         assert_eq!(from_bytes::<FromEngine>(&to_bytes(&kept)), Ok(kept));
+    }
+
+    #[test]
+    fn an_engine_says_how_many_voters_its_groups_have() {
+        for voters in [Voters::ONE, Voters::THREE] {
+            let hello = FromEngine::Hello { node: NodeId(4), voters };
+            assert_eq!(from_bytes::<FromEngine>(&to_bytes(&hello)), Ok(hello));
+        }
+        let mut two = vec![0];
+        NodeId(4).encode(&mut two);
+        2u64.encode(&mut two);
+        assert_eq!(FromEngine::decode(&mut Reader::new(&two)), Err(DecodeError::Invalid("voters")));
     }
 
     #[test]

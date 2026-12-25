@@ -145,8 +145,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
     let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
-    let fences_key = node_key(keys.fences_prefix(), cfg.node);
-    tokio::spawn(fence::once_kept(etcd.clone(), fences_key, cfg.planner.restore_after_ms, fence.kept.subscribe()));
+    let of_engine = (node_key(keys.fences_prefix(), cfg.node), node_key(keys.voters_prefix(), cfg.node));
+    tokio::spawn(fence::record(etcd.clone(), of_engine, cfg.planner.restore_after_ms, fence.told.clone()));
     let marks = space::Marks { low_pct: cfg.disk_low_pct, stop_pct: cfg.disk_stop_pct };
     let (space_tx, space) = watch::channel(marks.first(&cfg.data_dir));
     tokio::spawn(space::watch(cfg.data_dir.clone(), marks, space_tx));

@@ -14,6 +14,7 @@
 //! - `<root>disks/<node>` -> random id of the data directory the node started with
 //! - `<root>fences/<node>` -> how long, in ms, the engine's groups of one voter wait for a missing helper before
 //!   they are restored elsewhere: the engine serves them no longer by then (no key: it may for ever)
+//! - `<root>voters/<node>` -> `1` or `3`: the voters per group the engine runs with
 //! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`
 //! - `<root>moves/<unit>` -> move intent (see [`MoveIntent`])
 //! - `<root>left/<unit>` -> a key whose home left the DC (see [`left_value`])
@@ -46,6 +47,7 @@ pub struct EtcdKeys {
     drains: String,
     disks: String,
     fences: String,
+    voters: String,
     groups: String,
     moves: String,
     left: String,
@@ -77,6 +79,7 @@ impl EtcdKeys {
             drains: under("drains/"),
             disks: under("disks/"),
             fences: under("fences/"),
+            voters: under("voters/"),
             groups: under("groups/"),
             moves: under("moves/"),
             left: under("left/"),
@@ -141,6 +144,11 @@ impl EtcdKeys {
     /// How long the groups of each 1-voter engine wait for a missing helper.
     pub fn fences_prefix(&self) -> &str {
         &self.fences
+    }
+
+    /// The voters per group each engine runs with (`EngineConfig::voters`).
+    pub fn voters_prefix(&self) -> &str {
+        &self.voters
     }
 
     /// Group membership.

@@ -18,8 +18,9 @@
 //! acknowledged, like after a power loss in periodic mode, so the node
 //! guards the member until it caught up. The newest term and vote among the
 //! whole records behind the damage are kept, so it never votes twice in a
-//! term. A group's only copy is never cut: that is fatal. So is a segment
-//! of which nothing can be read.
+//! term. A group's only copy is never cut: that is fatal. The engine knows
+//! one, or the newest record that tells, also behind the damage
+//! (`tells_only_copy`). A segment of which nothing can be read is fatal too.
 //!
 //! A segment that ends inside its first records (`RaftLog::header`) is not
 //! enough once the older ones are gone: the log goes on in it only with
@@ -31,7 +32,7 @@
 
 use crate::record::{self, Record, HEADER_LEN, RECORD_MAX, SYNCED};
 use crate::ram::RamTail;
-use crate::state::{Location, LogState};
+use crate::state::{one_voter, Location, LogState};
 use crate::writer::{Doom, Segment, Step, ZERO_CHUNK};
 use crate::{Phase, RaftLog};
 use plinth_core::io::{FileId, IoError, Output};
@@ -94,6 +95,8 @@ pub(crate) struct Recovery {
     /// The newest term in whole records behind the end of the data, and
     /// the vote in it (0: none given).
     behind: (u64, u64),
+    /// Whether the log is its group's only copy, by those records.
+    behind_only_copy: Option<bool>,
     /// The last segment ends inside its first records (`Scan::whole`).
     short_header: bool,
     /// Part of the last segment cannot be read.
@@ -162,8 +165,9 @@ impl Scan {
     }
 
     /// Search what follows the end of the data for whole records and note
-    /// the newest term in them, up to `term_max`, in `behind`.
-    fn search(&mut self, behind: &mut (u64, u64), term_max: u64) -> Progress {
+    /// the newest term in them, up to `term_max`, in `behind`, and in
+    /// `only_copy` what the newest one that tells says of that.
+    fn search(&mut self, behind: &mut (u64, u64), only_copy: &mut Option<bool>, term_max: u64) -> Progress {
         let more = self.read_to < self.file_len;
         loop {
             // A record starts at most 3 bytes before its first byte that is
@@ -191,6 +195,7 @@ impl Scan {
                     if let Record::Synced(to) = rec {
                         self.synced = self.synced.max(to.min(self.buf_offset + self.pos as u64));
                     }
+                    *only_copy = tells_only_copy(&rec).or(*only_copy);
                     for (term, vote) in terms_of(&rec).filter(|(term, _)| *term <= term_max) {
                         if term > behind.0 || (term == behind.0 && vote != VOTE_LOST) {
                             *behind = (term, vote);
@@ -229,6 +234,16 @@ fn terms_of(rec: &Record) -> impl Iterator<Item = (u64, u64)> + '_ {
         _ => (None, &[][..]),
     };
     one.into_iter().chain(entries.iter().map(|e| (e.term, VOTE_LOST)))
+}
+
+/// Whether the log is its group's only copy, if `rec` tells.
+fn tells_only_copy(rec: &Record) -> Option<bool> {
+    match rec {
+        Record::Synced(_) => Some(true),
+        Record::Boot { boot: BOOT_CUT, .. } => Some(false),
+        Record::Conf { conf, .. } | Record::Snapshot { conf, .. } if !one_voter(conf) => Some(false),
+        _ => None,
+    }
 }
 
 /// What parsing the buffered bytes led to.
@@ -383,10 +398,10 @@ impl RaftLog {
     fn scan_records(&mut self, scan: &mut Scan, rec: &mut Recovery) -> Result<Progress, String> {
         // Where the others have the entries, damage is guarded against when
         // in doubt. The only copy would not start (`Synced` tells it).
-        let end_tells = if self.only_copy { 1 } else { ZEROS_TELL };
+        let end_tells = if self.is_only_copy() { 1 } else { ZEROS_TELL };
         loop {
             if scan.end.is_some() {
-                return Ok(scan.search(&mut rec.behind, self.state.hard.term.saturating_add(TERM_JUMP_MAX)));
+                return Ok(scan.search(&mut rec.behind, &mut rec.behind_only_copy, self.state.hard.term.saturating_add(TERM_JUMP_MAX)));
             }
             let offset = scan.buf_offset + scan.pos as u64;
             let avail = scan.buf.get(scan.pos..).unwrap_or(&[]);
@@ -448,6 +463,7 @@ impl RaftLog {
                     return Err(format!("segment {} says it begins at {index}", loc.seg));
                 }
                 self.state.apply_begin(index, term, !*seen_begin)?;
+                self.segment_says_so = false;
                 *seen_begin = true;
             }
             Record::Entries { first, entries } => {
@@ -461,10 +477,14 @@ impl RaftLog {
             Record::Conf { index, conf } => self.state.apply_conf(index, conf),
             Record::Marker(m) => self.state.set_marker(m),
             Record::Applied(index) => self.state.applied = index,
-            Record::Boot { boot, synced } => (self.state.boot, self.state.synced) = (boot, synced),
+            Record::Boot { boot, synced } => {
+                (self.state.boot, self.state.synced) = (boot, synced);
+                // Others had what was cut.
+                self.state.only_copy &= boot != BOOT_CUT;
+            }
             Record::Owed { below, marker } => self.state.owe_trim(below, marker),
             Record::Lower(index) => self.state.lower(index),
-            Record::Synced(_) => {}
+            Record::Synced(_) => (self.state.only_copy, self.segment_says_so) = (true, true),
         }
         Ok(())
     }
@@ -485,23 +505,20 @@ impl RaftLog {
             self.next_segment(rec, out);
             return;
         }
-        let cut_short = scan.lost && if self.only_copy { scan.synced <= at } else { !scan.found };
+        let cut_short = scan.lost && if self.was_only_copy(&rec) { scan.synced <= at } else { !scan.found };
         let damaged = scan.unread || if is_last { !cut_short } else { scan.dirty || scan.records == 0 };
         if damaged {
             let mut why = format!("segment {} is damaged at offset {at}", scan.name);
             if is_last && !scan.unread && self.state.boot != self.boot {
                 why.push_str(", maybe by a power loss during a write");
             }
-            if self.only_copy {
-                self.fail(why);
-                return;
-            }
             self.damage = Some(why);
             if self.segments.is_empty() && !(scan.whole && self.state.can_start()) {
                 // Damaged inside the first header: the log starts empty.
                 let hard = HardState { commit: 0, ..self.state.hard.clone() };
+                let only_copy = self.state.only_copy;
                 self.state = LogState::default();
-                self.state.hard = hard;
+                (self.state.hard, self.state.only_copy) = (hard, only_copy);
                 self.ram = RamTail::default();
                 (scan.records, at) = (0, 0);
             }
@@ -543,6 +560,7 @@ impl RaftLog {
             (hard.term, hard.vote) = (term, vote);
         }
         (self.state.boot, self.state.synced) = (BOOT_CUT, false);
+        self.state.only_copy = false;
         let Some((seg, offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
             self.create_segment(1);
             self.push_sync();
@@ -575,7 +593,17 @@ impl RaftLog {
         }
     }
 
+    /// Whether nobody else has what was here, by the newest of all that is
+    /// left of the log.
+    fn was_only_copy(&self, rec: &Recovery) -> bool {
+        self.only_copy || rec.behind_only_copy.unwrap_or(self.state.only_copy)
+    }
+
     fn finish_recovery(&mut self, rec: Recovery, out: &mut Vec<Output>) {
+        if let Some(why) = self.damage.clone().filter(|_| self.was_only_copy(&rec)) {
+            self.fail(format!("{why}, and nobody else has this group's newest writes"));
+            return;
+        }
         let commit = self.state.hard.commit;
         // raft-rs panics in `load_state` unless first - 1 <= commit <= last.
         if commit > self.state.last || commit.saturating_add(1) < self.state.first {

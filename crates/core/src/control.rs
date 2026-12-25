@@ -5,7 +5,7 @@
 //! connection. Encoded by `plinth-wire`.
 
 use crate::cmd::{KeyMerge, ObjectRef, RunRef};
-use crate::config::FollowerApply;
+use crate::config::{FollowerApply, Voters};
 use crate::{
     DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId,
 };
@@ -515,6 +515,8 @@ pub enum FromEngine {
     Hello {
         /// This process.
         node: NodeId,
+        /// Its `EngineConfig::voters`.
+        voters: Voters,
     },
     /// Answer of a 1-voter engine to each `ToEngine::KeepAlive`: from now on
     /// it fences itself after that silence, no longer after one it was told

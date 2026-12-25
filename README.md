@@ -305,9 +305,13 @@ matter more than the time without a leader. The `tail_unguarded` metric records
 that a group went on and the newest writes may be gone. Place the three replicas
 of a group on separate power feeds and this case needs a whole-site outage.
 
-With `voters = 1` a group has no replicas: a crash loses nothing with
-`sync_on_commit = true`, a power loss may take the last sync window without
-it, and a lost disk loses the group (see [docs/DESIGN.md](docs/DESIGN.md#one-voter)).
+With `voters = 1` a group has no replicas. It syncs every write, so a crash or
+a power loss loses nothing, and a lost disk loses the writes since the newest
+snapshot in S3 (see [docs/DESIGN.md](docs/DESIGN.md#one-voter)). So you may begin
+with one server, and have three copies of everything later: add two servers,
+set `voters = 3` in the config of every engine, and restart one engine after the
+other. The planner makes the copies while the groups serve. There is no way
+back to one copy.
 
 Snapshots and cold pages are uploaded to S3 and only referenced once the upload
 has finished. Files are deleted only when nothing refers to them.

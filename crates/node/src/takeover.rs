@@ -17,9 +17,7 @@
 //!    other, so a copy made later comes to the same members. The entries up
 //!    to the snapshot go: every copy starts from it, as in a group restored
 //!    from the snapshot alone.
-//! 3. Close it, and create the marker `log/<new>.alone`: only a group with
-//!    it starts with one voter on such an engine (`members_fit`).
-//! 4. Rename the log to `log/<new>` and sync `log/`.
+//! 3. Close it, rename it to `log/<new>` and sync `log/`.
 //!
 //! The rename is the step that counts: a crash before it leaves a dropped
 //! group's log, and the whole step runs again; after it the new group is
@@ -46,8 +44,7 @@ pub(crate) type SnapEnd = (LogIndex, u64);
 pub(crate) enum Taken {
     /// `log/<new>` is there: it holds the old group's log up to this entry.
     Upto(LogIndex),
-    /// There is no log, or it has nothing past the snapshot and stays as it
-    /// is.
+    /// It has nothing past the snapshot and stays as it is.
     Nothing,
     /// A file operation failed; the step may be run again.
     Failed(String),
@@ -61,10 +58,6 @@ enum Step {
     Writing,
     /// The log closes: to be taken, or not.
     Closing(bool),
-    /// The marker is being created, then synced; then the log is taken or
-    /// not. The operation's token.
-    Marking(u64, bool),
-    Marked(u64, bool),
     /// The rename's token.
     Renaming(u64),
     /// The token of the sync of `log/`.
@@ -81,8 +74,8 @@ pub(crate) struct TakeOver {
     pub end: SnapEnd,
     /// This engine's raft id: the only voter.
     me: u64,
-    /// The old group's log, if it is here.
-    log: Option<RaftLog>,
+    /// The old group's log.
+    log: RaftLog,
     last: LogIndex,
     /// The last entry this copy knew as committed; 0 if an earlier run
     /// wrote its own commit already.
@@ -93,23 +86,18 @@ pub(crate) struct TakeOver {
 }
 
 impl TakeOver {
-    /// Open `from`'s log (`log`, new; `None`: it is not here). `end` is
-    /// where the snapshot the group `to` is restored from ends, `me` this
-    /// engine's raft id.
-    pub fn start(from: GroupId, (to, end, me): (GroupId, SnapEnd, u64), admin: Admin, log: Option<RaftLog>, sink: &mut IoSink) -> Self {
-        let mut t = Self { from, to, admin, end, me, log, last: LogIndex(0), committed: LogIndex(0), damage: None, step: Step::Reading };
-        match t.log.as_mut() {
-            Some(log) => log.start(sink.now, &mut sink.out),
-            None => t.mark(false, sink),
-        }
-        t
+    /// Open `from`'s log (`log`, new). `end` is where the snapshot the group
+    /// `to` is restored from ends, `me` this engine's raft id.
+    pub fn start(from: GroupId, (to, end, me): (GroupId, SnapEnd, u64), admin: Admin, mut log: RaftLog, sink: &mut IoSink) -> Self {
+        log.start(sink.now, &mut sink.out);
+        Self { from, to, admin, end, me, log, last: LogIndex(0), committed: LogIndex(0), damage: None, step: Step::Reading }
     }
 
     /// Whether `token` is of a file operation of this.
     pub fn owns(&self, token: &Token) -> bool {
         match self.step {
-            Step::Marking(seq, _) | Step::Marked(seq, _) | Step::Renaming(seq) | Step::Syncing(seq) => token.group == 0 && token.seq == seq,
-            _ => token.group == self.from.0 && self.log.as_ref().is_some_and(|l| l.owns(token)),
+            Step::Renaming(seq) | Step::Syncing(seq) => token.group == 0 && token.seq == seq,
+            _ => token.group == self.from.0 && self.log.owns(token),
         }
     }
 
@@ -118,23 +106,16 @@ impl TakeOver {
         if matches!(self.step, Step::Reading | Step::Writing | Step::Closing(_)) {
             return self.on_log(input, sink);
         }
-        let result = match input {
-            Input::Opened { result, .. } => result.map(|(file, _)| sink.out.push(Output::CloseFile { file })),
-            Input::Done { result, .. } => result,
-            _ => return None,
-        };
+        let Input::Done { result, .. } = input else { return None };
         if let Err(e) = result {
             return Some(Taken::Failed(format!("a step in log/ failed: {e:?}")));
         }
         match self.step {
-            Step::Marking(_, take) => self.step = Step::Marked(sync_log_dir(sink), take),
-            Step::Marked(_, false) => return Some(Taken::Nothing),
-            Step::Marked(_, true) => {
+            Step::Renaming(_) => {
                 let token = sink.token(tag::META, GroupId(0));
-                sink.out.push(Output::Rename { token, from: log_dir(self.from), to: log_dir(self.to) });
-                self.step = Step::Renaming(token.seq);
+                sink.out.push(Output::SyncDir { token, path: "log".into() });
+                self.step = Step::Syncing(token.seq);
             }
-            Step::Renaming(_) => self.step = Step::Syncing(sync_log_dir(sink)),
             Step::Syncing(_) => return Some(Taken::Upto(self.last)),
             Step::Reading | Step::Writing | Step::Closing(_) => {}
         }
@@ -142,38 +123,35 @@ impl TakeOver {
     }
 
     fn on_log(&mut self, input: Input, sink: &mut IoSink) -> Option<Taken> {
-        let events = self.log.as_mut()?.on_input(sink.now, input, &mut sink.out);
+        let events = self.log.on_input(sink.now, input, &mut sink.out);
         for event in events {
             match event {
                 LogEvent::Recovered => {
                     if let Err(why) = self.recovered(sink) {
-                        self.log.as_mut()?.close(&mut sink.out);
+                        self.log.close(&mut sink.out);
                         return Some(Taken::Failed(why));
                     }
                 }
                 LogEvent::Persisted(WRITTEN) => self.step = Step::Closing(true),
                 LogEvent::Fatal(why) => {
                     // Failed: closing it closes its files.
-                    self.log.as_mut()?.close(&mut sink.out);
+                    self.log.close(&mut sink.out);
                     return Some(Taken::Failed(why));
                 }
                 _ => {}
             }
         }
-        self.close(sink);
-        None
+        self.close(sink)
     }
 
     /// The log's timers, and a close that had to wait.
-    pub fn tick(&mut self, sink: &mut IoSink) {
-        if let Some(log) = self.log.as_mut() {
-            log.tick(sink.now, &mut sink.out);
-        }
-        self.close(sink);
+    pub fn tick(&mut self, sink: &mut IoSink) -> Option<Taken> {
+        self.log.tick(sink.now, &mut sink.out);
+        self.close(sink)
     }
 
     fn recovered(&mut self, sink: &mut IoSink) -> Result<(), String> {
-        let Some(log) = self.log.as_mut() else { return Ok(()) };
+        let log = &mut self.log;
         self.damage = log.damage().map(str::to_string);
         let (last, (index, snapshot_term)) = (log.last_index().unwrap_or(0), self.end);
         // With the same term at the snapshot's end both hold the same
@@ -210,18 +188,20 @@ impl TakeOver {
         Ok(())
     }
 
-    fn close(&mut self, sink: &mut IoSink) {
-        if let (Step::Closing(take), Some(log)) = (self.step, self.log.as_mut()) {
-            if log.close(&mut sink.out) {
-                self.mark(take, sink);
-            }
+    /// The log's last step closes it, once that can be; then it is renamed if
+    /// it is taken.
+    fn close(&mut self, sink: &mut IoSink) -> Option<Taken> {
+        let Step::Closing(take) = self.step else { return None };
+        if !self.log.close(&mut sink.out) {
+            return None;
         }
-    }
-
-    fn mark(&mut self, take: bool, sink: &mut IoSink) {
+        if !take {
+            return Some(Taken::Nothing);
+        }
         let token = sink.token(tag::META, GroupId(0));
-        sink.out.push(Output::Open { token, path: format!("{}{ALONE}", log_dir(self.to)), create: true });
-        self.step = Step::Marking(token.seq, take);
+        sink.out.push(Output::Rename { token, from: log_dir(self.from), to: log_dir(self.to) });
+        self.step = Step::Renaming(token.seq);
+        None
     }
 }
 
@@ -287,16 +267,6 @@ fn only_member(log: &RaftLog, me: u64, term: u64) -> Result<(Vec<Entry>, Confs),
         false => Err(format!("its members would be {now:?}")),
     }
 }
-
-fn sync_log_dir(sink: &mut IoSink) -> u64 {
-    let token = sink.token(tag::META, GroupId(0));
-    sink.out.push(Output::SyncDir { token, path: "log".into() });
-    token.seq
-}
-
-/// The suffix of the marker in `log/` of a group that may start with one
-/// voter.
-pub(crate) const ALONE: &str = ".alone";
 
 /// `log/<group>`.
 fn log_dir(group: GroupId) -> String {
@@ -392,17 +362,16 @@ mod tests {
         let mut sink = IoSink::new(Mono(0), 0, 0);
         let log = RaftLog::new(OLD, &Tune::default(), true);
         let admin = Admin::RestoreGroup { group: NEW, from: OLD, index: LogIndex(8), term: 1 };
-        let mut t = TakeOver::start(OLD, (NEW, (LogIndex(8), 1), 1), admin, Some(log), &mut sink);
+        let mut t = TakeOver::start(OLD, (NEW, (LogIndex(8), 1), 1), admin, log, &mut sink);
         let mut inputs = VecDeque::new();
         for _ in 0..1_000 {
             inputs.extend(run(disk, std::mem::take(&mut sink.out)));
-            match inputs.pop_front() {
-                Some(input) => {
-                    if let Some(taken) = t.on_input(input, &mut sink) {
-                        return (taken, t);
-                    }
-                }
+            let taken = match inputs.pop_front() {
+                Some(input) => t.on_input(input, &mut sink),
                 None => t.tick(&mut sink),
+            };
+            if let Some(taken) = taken {
+                return (taken, t);
             }
         }
         panic!("the takeover does not end");

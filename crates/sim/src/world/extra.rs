@@ -61,6 +61,9 @@ pub struct Extra {
     /// good at once, and the group is rescued on the third
     /// (`Admin::RestoreGroup` with the old group's log).
     pub rescues: bool,
+    /// With `copies`: groups have one voter at first, and get to three
+    /// (`world/grow.rs`).
+    pub grows: bool,
 }
 
 /// Which fault `World::extra_fault` injects.
