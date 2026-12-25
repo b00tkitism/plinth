@@ -1065,6 +1065,43 @@ fn a_delta_goes_on_the_base_of_its_own_move_only() {
     assert_eq!(own.get(1), has);
 }
 
+/// The mover repeats an import step whose answer it lost, also to a new
+/// leader, which has nothing staged: the unit is here, so the step is done.
+/// Another export of the unit is another move's: refused, as is a repeat
+/// that comes after the unit serves.
+#[test]
+fn a_repeated_import_is_done() {
+    let done = KvReply::Done { version: 0 };
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard())] {
+        let mut from = H::new();
+        from.put(1, 7, None);
+        let has = from.get(1);
+        let mut to = away_group(unit);
+        assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 2 })).0, done);
+        from.s.export_begin(unit, 2).unwrap();
+        let object = stage(&mut from, &mut to, unit);
+        let import = mv(MoveCmd::Import { unit, object: object.clone() });
+        assert!(!to.s.imported(unit, &object));
+        let twice = to.apply(vec![import.clone(), import.clone()]).results;
+        assert_eq!(twice, vec![done.clone(), done.clone()], "{unit:?}");
+        let (me, dc) = (to.s.sh.group, to.s.sh.dc);
+        let (file, side) = whole_snapshot(&mut to);
+        let mut s = State::new(me, dc, &Tune::default());
+        [file, side].iter().for_each(|f| s.restore_chunk(f).unwrap());
+        s.restore_finish(to.s.applied()).unwrap();
+        let mut to = H { s, index: to.index };
+        assert!(to.s.imported(unit, &object));
+        assert!(matches!(to.s.import_needs(std::slice::from_ref(&import))[..], [(_, plinth_state::ImportNeed::Ready)]), "{unit:?}: fetched again");
+        assert_eq!(to.one(import.clone()).0, done, "{unit:?}");
+        let other = MoveCmd::Import { unit, object: ObjectRef { crc: object.crc ^ 1, ..object.clone() } };
+        assert!(matches!(to.one(mv(other)).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: another move's");
+        assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch: 2 })).0, done);
+        assert_eq!(to.get(1), has, "{unit:?}");
+        assert!(!to.s.imported(unit, &object));
+        assert!(matches!(to.one(import).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: it serves");
+    }
+}
+
 /// The last steps of a key's move may be among the writes a restored group
 /// lost. It serves the key it had frozen, at the epoch of that move. The key
 /// it had imported it serves once the old home let that go to its DC: until

@@ -1085,7 +1085,9 @@ still serves `v`:
 7. B commits `Activate(v, e+1)` and serves. A commits `Release` and drops `v`.
 
 An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
-`DropImport` on B, which also ends an import B still fetches. Every step
+`DropImport` on B, which also ends an import B still fetches. A step whose
+answer was lost is sent again and answers the same: B notes with the inactive
+unit which export it came from, and does not fetch that again. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the

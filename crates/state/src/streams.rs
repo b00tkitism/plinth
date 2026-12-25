@@ -424,6 +424,9 @@ pub struct Held<I> {
     /// For a `Src` key: the group the unit came from (asked whether it is
     /// drained). `None` for `Dst` keys.
     pub from: Option<GroupId>,
+    /// For a `Src` key: `(crc, len)` of the export imported last, the base
+    /// or its delta (`State::imported`).
+    pub object: Option<(u32, u64)>,
     /// Bounced entries, in stream order.
     pub bounced: VecDeque<HeldEntry<I>>,
     /// Entries held when made or requeued, in order.
@@ -438,7 +441,7 @@ pub struct Held<I> {
 
 impl<I> Default for Held<I> {
     fn default() -> Self {
-        Self { from: None, bounced: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
+        Self { from: None, object: None, bounced: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
     }
 }
 
@@ -810,6 +813,10 @@ impl<I> Streams<I> {
         for (k, h) in &self.held {
             put_held_key(out, *k);
             put_option(out, &h.from, |o, g| put_u64(o, g.0));
+            put_option(out, &h.object, |o, (crc, len)| {
+                put_u32(o, *crc);
+                put_u64(o, *len);
+            });
             put_len(out, h.bounced.len());
             for e in &h.bounced {
                 put_held_entry::<C>(out, e);
@@ -873,14 +880,15 @@ impl<I> Streams<I> {
             s.inbound.insert(k, InStream { applied, bounced, blocked, epoch });
         }
         s.recount_blocked();
-        let n = d.len("held", 14)?;
+        let n = d.len("held", 15)?;
         for _ in 0..n {
             let k = get_held_key(d)?;
             let from = d.option(|d| Ok(GroupId(d.u64()?)))?;
+            let object = d.option(|d| Ok((d.u32()?, d.u64()?)))?;
             let bounced = d.vec("held bounced", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
             let later = d.vec("held later", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
-            s.held.insert(k, Held { from, bounced, later, wait });
+            s.held.insert(k, Held { from, object, bounced, later, wait });
         }
         let n = d.len("pending", 27)?;
         for _ in 0..n {
@@ -1046,7 +1054,7 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     h.bounced.push_back(held_entry(Some(1), Some(3)));
     h.later.push_back(held_entry(None, None));
     s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
-    s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), ..Held::default() });
+    s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), object: Some((7, 90)), ..Held::default() });
     s.pending.insert(Key::new(0, 6), (DcId(2), GroupId(2), StreamSeq(1)));
     s.marks.insert(MoveUnit::VShard(VShardId(8)), Mark { epoch: 4, at: vec![(key(3), StreamSeq(5))] });
     s.consumed = 3;

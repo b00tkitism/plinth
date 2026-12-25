@@ -3930,6 +3930,11 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 None
             }
+            Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } if self.state.imported(*unit, object) => {
+                // Its first answer was lost.
+                sink.admin_done(admin.clone(), Ok(()));
+                None
+            }
             Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } => {
                 let same = self.staging.as_ref().filter(|st| st.unit == *unit && st.object == *object);
                 if let Some(applying) = same.map(|st| matches!(st.then, AfterStage::Apply)) {

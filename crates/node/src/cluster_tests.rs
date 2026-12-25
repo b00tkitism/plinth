@@ -941,6 +941,29 @@ fn an_import_still_fetched_ends_when_its_move_aborts() {
     assert!(matches!(import, Some(Err(_))), "{import:?}");
 }
 
+/// The mover repeats an import step whose answer was lost: the leader says
+/// that it is done, without fetching the export again (S3 has it no more).
+#[test]
+fn a_repeated_import_step_is_answered_without_a_fetch() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let (g2, unit) = (GroupId(2), MoveUnit::VShard(key.vshard()));
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let live = |base| Admin::ExportLive { group: GROUP, unit, epoch: 2, base };
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, live(None));
+    assert_eq!(r, Ok(()));
+    let import = Admin::Import { group: g2, unit, object: base.clone().expect("the base") };
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, import.clone()).0, Ok(()));
+    assert_eq!(move_step(&mut w, &helpers, &mut BTreeMap::new(), l2, import).0, Ok(()), "the base again");
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l, Admin::Freeze { group: GROUP, unit, epoch: 2 }).0, Ok(()));
+    let (r, delta) = move_step(&mut w, &helpers, &mut s3, l, live(base));
+    assert_eq!(r, Ok(()));
+    let import = Admin::ImportDelta { group: g2, unit, object: delta.expect("the delta"), epoch: 2 };
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, import.clone()).0, Ok(()));
+    assert_eq!(move_step(&mut w, &helpers, &mut BTreeMap::new(), l2, import).0, Ok(()), "the delta again");
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, Admin::Activate { group: g2, unit, epoch: 2 }).0, Ok(()));
+}
+
 #[derive(Default)]
 pub(crate) struct MoveFrames {
     /// Files named as damaged (`serve_lone` only).

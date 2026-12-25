@@ -241,7 +241,8 @@ pub enum PreparedDelivery<E: LeaderEngine> {
 
 /// Status of a unit an `Import` needs.
 pub enum ImportNeed {
-    /// The staged data for this unit is ready; the command can be applied.
+    /// The staged data for this unit is ready, or the import is done
+    /// already; the command can be applied.
     Ready,
     /// Stage it first (fetch the object, then `import_stage_*`).
     Missing(plinth_core::cmd::ObjectRef),
@@ -1111,6 +1112,12 @@ impl<E: ShellEngine> State<E> {
     /// Next export chunk, `None` when done.
     pub fn export_next(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
         self.export_next_impl(max_bytes)
+    }
+
+    /// True if the import step of `object` for `unit` is done and the unit
+    /// does not serve yet: a repeat of it changes nothing.
+    pub fn imported(&self, unit: MoveUnit, object: &plinth_core::cmd::ObjectRef) -> bool {
+        self.imported_impl(unit, object)
     }
 
     /// Start staging an import (before its `Import` command is applied).
