@@ -2109,9 +2109,12 @@ impl<E: NodeEngine> Leader<E> {
         self.locate(env, sink);
     }
 
-    /// The highest trim this leader proposed: a snapshot it wrote covers it.
-    pub fn trim_proposed(&self) -> LogIndex {
-        self.trim.proposed_below()
+    /// Whether a snapshot that this leader started from covers the log below
+    /// `below`, or one that it wrote and knows to be stored: it proposes no
+    /// trim before that.
+    pub fn covers(&self, below: LogIndex) -> bool {
+        let started_past = self.own_snapshot_at.is_none() && self.last_snapshot_index.0 + 1 >= below.0;
+        started_past || self.trim.proposed_below() >= below
     }
 
     /// Work that follows applying: queued reads whose index is reached,

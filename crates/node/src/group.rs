@@ -1380,16 +1380,29 @@ impl<E: NodeEngine> Group<E> {
         self.mirror.file_changed(path);
     }
 
+    /// Whether a snapshot covers the log below `below`, which a `Trim` says is
+    /// to go. The one that has to load the group's state next does not take the
+    /// entry's word for it, neither as the leader nor while there is none: it
+    /// may come from a converted log, whose snapshots are nowhere, and what is
+    /// trimmed then is lost. A follower does so in the end, after it waited a
+    /// while for its helper's copy (`Mirror::trim_waits`): its leader keeps the
+    /// log until a snapshot covers it.
+    fn trim_covered(&mut self, below: LogIndex, env: &Env<'_, E>, now: Mono) -> bool {
+        if let Some(l) = &self.leader {
+            return l.covers(below) || self.mirror.covers(below);
+        }
+        let led = self.leader_hint().is_some_and(|leader| leader != self.me);
+        let waits = self.mirror.trim_waits(below, now) && env.disks.level(self.me) == DiskSpace::Ok;
+        self.mirror.covers(below) || (led && !waits)
+    }
+
     /// Act on a committed `Trim` once the leader's state, or the follower
     /// copy, is past it (a loading copy still needs the entries above its
-    /// snapshot), and the snapshot that covers it is on this node's disk
-    /// (`Mirror::trim_waits`; a leader wrote the ones it trims for). A copy
-    /// too far behind is dropped instead: the log is not kept for it.
+    /// snapshot), and a snapshot covers it (`trim_covered`). A copy too far
+    /// behind is dropped instead: the log is not kept for it.
     fn trim_if_safe(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(below) = self.raft_log().and_then(RaftLog::owed_trim) else { return };
-        let own = self.leader.as_ref().is_some_and(|l| l.trim_proposed() >= below);
-        let room = env.disks.level(self.me) == DiskSpace::Ok;
-        if !own && self.mirror.trim_waits(below, sink.now) && room {
+        if !self.trim_covered(below, env, sink.now) {
             return;
         }
         if let Some(l) = &self.leader {

@@ -267,6 +267,13 @@ disk while S3 is away, as when one machine that ran both the leader and S3 lost
 its power. It waits a minute at most, and not at all on a disk that is `Low`:
 then it needs S3 for a takeover until its helper has caught up.
 
+A `Trim` in the log does not prove that its snapshot exists: the log may be a
+converted one, or an earlier leader's. So a leader obeys it only if it started
+from a snapshot that covers it, its helper copied one, or one of its own is
+stored; so does a member while the group has no leader. Until then the log stays,
+however long that takes and however full the disk is: it may be all there is of
+the state.
+
 A leader that needs S3 to load asks the voters once a fetch fails, or gets no
 answer for a minute, whether one of them can load from its own disk
 (`PeerMsg::LoadAsk`). One whose snapshot, side part and log fit together says so

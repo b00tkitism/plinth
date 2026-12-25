@@ -74,6 +74,32 @@ fn a_follower_on_a_disk_that_fills_up_trims_at_once() {
     assert!(w.run_until(1_000, |w| first_index(w, o) >= first), "no trim: {}", w.describe());
 }
 
+/// A new leader with its whole log and no snapshot: the last leader's trims
+/// wait until it has one, its helper's copy or one of its own that is stored.
+/// Without, it could not start again while the store is away.
+#[test]
+fn a_new_leader_trims_once_it_has_a_snapshot() {
+    for copied in [true, false] {
+        let (mut w, helpers, l, key, first) = trimmed_leader();
+        let o = (l + 1) % 3;
+        w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(o as u64 + 1) }));
+        assert!(w.run_until(10_000, |w| w.serving(o)), "no takeover: {}", w.describe());
+        w.run_until(180_000, |_| false);
+        assert_eq!(first_index(&w, o), 1, "trimmed without a snapshot");
+        if copied {
+            mirror_snapshots(&mut w, o, helpers[o], l);
+            assert!(w.run_until(1_000, |w| first_index(w, o) >= first), "no trim: {}", w.describe());
+        } else {
+            assert!(w.run_until(30_000, |w| {
+                serve(w, o, helpers[o], true, &BTreeMap::new(), o);
+                first_index(w, o) >= first
+            }), "no trim: {}", w.describe());
+        }
+        let client = w.connect_test(o, Listener::Client);
+        assert_eq!(history_len(&ask(&mut w, client, 1, history(key))) as u64, WRITES);
+    }
+}
+
 /// A group whose leader cannot load (`leader_without_a_snapshot`).
 struct Stranded {
     w: World,
