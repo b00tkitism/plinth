@@ -16,7 +16,7 @@ use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit, NodeI
 use plinth_kvtest::{key, KvCmd, KvReply, KvRequest};
 use plinth_wire::to_bytes;
 use crate::testkit::World as TestWorld;
-use crate::NodeEngine;
+use crate::{files, NodeEngine};
 use plinth_kvtest::Kv;
 use raft::eraftpb::{Entry, Message, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1741,12 +1741,16 @@ fn store_restored_base(s3: &mut BTreeMap<String, Vec<u8>>, from: GroupId, to: Gr
     let mut base = Vec::new();
     plinth_state::snapfile::regroup(&mut &merged[..], to, &[], &mut base).expect("a whole state");
     s3.insert(s3_key(to, &Uploaded::Snapshot { index: LogIndex(index) }), base);
-    let side = |g| s3_key(g, &Uploaded::Side { index: LogIndex(index), time: plinth_core::LogTime(0) });
-    if let Some(part) = s3.get(&side(from)).cloned() {
-        s3.insert(side(to), part);
+    if let Some(part) = s3.get(&side_key(from, index)).cloned() {
+        s3.insert(side_key(to, index), part);
     }
     let (index, term) = plinth_state::snapfile::end(&mut &merged[..]).expect("a whole state");
     Admin::RestoreGroup { group: to, from, index, term }
+}
+
+/// The S3 key of the side part of group `g`'s snapshot at `index`.
+fn side_key(g: GroupId, index: u64) -> String {
+    s3_key(g, &plinth_core::control::Uploaded::Side { index: LogIndex(index), time: plinth_core::LogTime(0) })
 }
 
 /// Fast slices and snapshots, `voters = 1`.
@@ -1940,6 +1944,8 @@ enum RestoreCrash {
     Answered,
     /// The fetched base is kept on disk (`.base`, written as it installs).
     BaseKept,
+    /// Its side part too.
+    SideKept,
 }
 
 /// Crash points of `Admin::RestoreGroup` and of the install of its base:
@@ -1950,7 +1956,7 @@ enum RestoreCrash {
 fn a_restore_crashed_at_each_step_starts_again() {
     use RestoreCrash::*;
     let keys = [key(42)];
-    for at in [Created, Written, Answered, BaseKept] {
+    for at in [Created, Written, Answered, BaseKept, SideKept] {
         let (mut c, s) = lone_with_snapshot(&keys);
         c.w.frozen = Some(0);
         let start = store_restored_base(&mut c.s3, G1, G3, s);
@@ -1963,6 +1969,7 @@ fn a_restore_crashed_at_each_step_starts_again() {
                 Written => in_log(w).iter().any(|n| *n > 0) && done.is_empty(),
                 Answered => !done.is_empty(),
                 BaseKept => w.disks[1].files.keys().any(|p| p.starts_with("snap/3/") && p.ends_with(".base")),
+                SideKept => w.disks[1].files.keys().any(|p| p.starts_with("snap/3/") && p.ends_with(".sec")),
             }
         };
         assert!(c.run_until(10_000, reached), "{at:?} never reached: {}", c.w.describe());
@@ -1975,6 +1982,65 @@ fn a_restore_crashed_at_each_step_starts_again() {
         assert_eq!(history_len(&c.ask(1, 10, history(keys[0]))), 3, "{at:?}: {}", c.w.describe());
         assert!(matches!(c.ask(1, 11, send(keys[0], 4)), KvReply::Done { .. }), "{at:?}");
     }
+}
+
+/// The base of a restored group and its side part stay on its engine's disk.
+/// With both the group starts again while the stores are away. With the base
+/// alone it waits for them: what is queued in the part is not lost.
+#[test]
+fn a_restored_group_starts_again_without_the_stores_once_it_has_both_files() {
+    let keys = [key(42)];
+    for has_side in [false, true] {
+        let (mut c, s) = lone_with_snapshot(&keys);
+        c.w.frozen = Some(0);
+        let start = store_restored_base(&mut c.s3, G1, G3, s);
+        c.w.control(c.helpers[1], &ToEngine::Admin(start));
+        let (base, side) = (files::base_path(G3, LogIndex(s)), files::side_path(G3, LogIndex(s)));
+        assert!(c.run_until(10_000, |w, _| w.disks[1].files.contains_key(if has_side { &side } else { &base })), "{}", c.w.describe());
+        assert_eq!(c.w.disks[1].files.contains_key(&side), has_side);
+        c.restart(1, restore_tune(config(2)));
+        // Nobody answers a fetch.
+        assert_eq!(c.w.run_until(20_000, |w| serves(w, 1, G3)), has_side, "{}", c.w.describe());
+        c.wait_serving(1, G3, 10_000);
+        let part = &c.s3[&side_key(G3, s)];
+        assert!(!part.is_empty() && c.w.disks[1].files.get(&side) == Some(part), "{}", c.w.describe());
+    }
+}
+
+/// A side part that is gone before the engine opened it is fetched again.
+#[test]
+fn a_side_part_that_does_not_open_is_fetched_again() {
+    let (mut c, s) = lone_with_snapshot(&[key(42)]);
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    c.w.control(c.helpers[1], &ToEngine::Admin(start));
+    let base = files::base_path(G3, LogIndex(s));
+    let gone = c.run_until(10_000, |w, _| {
+        let files = &mut w.disks[1].files;
+        let all = files.len();
+        if files.contains_key(&base) {
+            files.retain(|path, _| !path.starts_with("fetch/"));
+        }
+        files.len() < all
+    });
+    assert!(gone, "never fetched: {}", c.w.describe());
+    c.wait_serving(1, G3, 10_000);
+    assert_eq!(c.w.disks[1].files.get(&files::side_path(G3, LogIndex(s))), Some(&c.s3[&side_key(G3, s)]));
+}
+
+/// The stores have no side part of an old snapshot any more, and nothing in it
+/// counted: the empty one that the helper answers with is not kept as the
+/// snapshot's.
+#[test]
+fn an_empty_side_part_is_not_kept() {
+    let (mut c, s) = lone_with_snapshot(&[key(42)]);
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    c.s3.remove(&side_key(G3, s)).expect("the part");
+    assert_eq!(c.step(1, start), Ok(()));
+    c.wait_serving(1, G3, 10_000);
+    let kept = |path: String| c.w.disks[1].files.contains_key(&path);
+    assert!(kept(files::base_path(G3, LogIndex(s))) && !kept(files::side_path(G3, LogIndex(s))));
 }
 
 /// A 1-voter `CreateGroup` crashed after its log's first file is created,

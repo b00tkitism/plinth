@@ -33,7 +33,7 @@ use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoc
 use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
-use plinth_core::io::{tag, Input, IoError, Output};
+use plinth_core::io::{tag, FileId, Input, IoError, Output};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
@@ -215,6 +215,9 @@ enum LoadStep {
     /// The chain's files are known but the side part of its last
     /// snapshot is not local: it is being fetched.
     FetchingSide { request: u64, files: Vec<String>, index: LogIndex, chain: Chain },
+    /// The fetched side part, at `part`, is being opened (`Open` with this
+    /// token).
+    OpeningSide { token: u64, part: String, files: Vec<String>, index: LogIndex, chain: Chain },
     /// Restoring a chain that covers the index.
     Feeding(FileFeed, LogIndex, Chain),
     Retry(Mono),
@@ -1276,7 +1279,7 @@ impl<E: NodeEngine> Leader<E> {
             Some(part) => {
                 let mut files = chain;
                 files.push(part);
-                self.start_feed(files, index, Chain::Local { needed }, env, sink);
+                self.start_feed(files, None, index, Chain::Local { needed }, env, sink);
             }
             None => self.fetch_side(chain, index, Chain::Local { needed }, env, sink),
         }
@@ -1290,12 +1293,41 @@ impl<E: NodeEngine> Leader<E> {
     /// none.
     fn fetch_side(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if files.is_empty() {
-            self.start_feed(files, index, chain, env, sink);
+            self.start_feed(files, None, index, chain, env, sink);
             return;
         }
         self.stores_late_at.get_or_insert(sink.now.plus_ms(STORES_LATE_MS));
         let request = sink.fetch(self.group, Uploaded::Side { index, time: LogTime(0) }, None);
         self.load = LoadStep::FetchingSide { request, files, index, chain };
+    }
+
+    /// The side part came, to `part`. It is read after the snapshots, which may
+    /// take longer than a fetched file stays: opened now, it is there then.
+    fn on_side_fetched(&mut self, part: String, files: Vec<String>, index: LogIndex, chain: Chain, sink: &mut Sink<E>) {
+        let token = sink.token(tag::SNAPSHOT, self.group);
+        sink.out.push(Output::Open { token, path: part.clone(), create: false });
+        self.load = LoadStep::OpeningSide { token: token.seq, part, files, index, chain };
+    }
+
+    /// The fetched side part is open (or not: the load starts over). It is
+    /// kept beside its snapshot, so that the next start needs no store. Should
+    /// that fail, the next start fetches it again. An empty one is not kept: it
+    /// only says that nothing in the part counted when it was asked for.
+    fn on_side_opened(&mut self, result: Result<(FileId, u64), IoError>, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        let LoadStep::OpeningSide { part, files, index, chain, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return };
+        match result {
+            Ok(side) => {
+                if side.1 > 0 {
+                    let token = sink.token(tag::SNAPSHOT, self.group);
+                    sink.out.push(Output::Rename { token, from: part, to: files::side_path(self.group, index) });
+                }
+                self.start_feed(files, Some(side), index, chain, env, sink);
+            }
+            Err(e) => {
+                warn!(self.log, "opening the fetched side part failed, retrying"; "group" => self.group.0, "error" => format!("{:?}", e));
+                self.load_again(sink);
+            }
+        }
     }
 
     /// The side part of the snapshot at `index` did not come. The whole log
@@ -1369,7 +1401,8 @@ impl<E: NodeEngine> Leader<E> {
         self.refused_chain
     }
 
-    fn start_feed(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
+    /// Read `files`, then the open file `side`.
+    fn start_feed(&mut self, files: Vec<String>, side: Option<(FileId, u64)>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if files.is_empty() {
             // A group with no snapshot yet: the state starts empty and the
             // log replays from index 1. `restore_finish` is only for a state
@@ -1379,7 +1412,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         let files = if Self::evicting() { self.newest_first(files) } else { files };
-        let mut feed = FileFeed::new(self.group, files);
+        let mut feed = FileFeed::new(self.group, files, side);
         let ev = feed.advance(sink);
         self.load = LoadStep::Feeding(feed, index, chain);
         if let Some(ev) = ev {
@@ -4003,6 +4036,12 @@ impl<E: NodeEngine> Leader<E> {
                 return true;
             }
         }
+        if matches!(self.load, LoadStep::OpeningSide { token, .. } if token == seq) {
+            if let Input::Opened { result, .. } = input {
+                self.on_side_opened(result, env, sink);
+            }
+            return true;
+        }
         if let LoadStep::Feeding(feed, ..) = &mut self.load {
             if feed.owns(seq) {
                 let ev = match input {
@@ -4403,12 +4442,9 @@ impl<E: NodeEngine> Leader<E> {
     /// A helper fetch finished. Returns false if not ours.
     pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, covers: Option<LogIndex>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         if matches!(self.load, LoadStep::FetchingSide { request: r, .. } if r == request) {
-            let LoadStep::FetchingSide { mut files, index, chain, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return true };
+            let LoadStep::FetchingSide { files, index, chain, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return true };
             match result {
-                Ok(part) => {
-                    files.push(part);
-                    self.start_feed(files, index, chain, env, sink);
-                }
+                Ok(part) => self.on_side_fetched(part, files, index, chain, sink),
                 Err(e) => self.side_failed(index, chain, e, sink),
             }
             return true;
@@ -4425,7 +4461,7 @@ impl<E: NodeEngine> Leader<E> {
                 match result {
                     Ok(path) => {
                         self.state.import_stage_begin(st.unit);
-                        let mut feed = FileFeed::new(self.group, vec![path]);
+                        let mut feed = FileFeed::new(self.group, vec![path], None);
                         let ev = feed.advance(sink);
                         st.step = StageStep::Feeding(feed);
                         if let Some(ev) = ev {

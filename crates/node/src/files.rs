@@ -1770,15 +1770,18 @@ pub(crate) enum FeedEvent {
 pub(crate) struct FileFeed {
     group: GroupId,
     files: VecDeque<String>,
+    /// The file to read after `files`, open already, and its length.
+    last: Option<(FileId, u64)>,
     current: Option<(FileId, u64, u64)>,
     waiting: Option<u64>,
     opened: usize,
 }
 
 impl FileFeed {
-    /// A feed over `files`, in order. Nothing happens until `advance`.
-    pub fn new(group: GroupId, files: Vec<String>) -> Self {
-        Self { group, files: files.into(), current: None, waiting: None, opened: 0 }
+    /// A feed over `files`, in order, then the open file `last` (its length
+    /// with it). Nothing happens until `advance`.
+    pub fn new(group: GroupId, files: Vec<String>, last: Option<(FileId, u64)>) -> Self {
+        Self { group, files: files.into(), last, current: None, waiting: None, opened: 0 }
     }
 
     /// Files opened so far: the chunks that come now are of file
@@ -1813,19 +1816,25 @@ impl FileFeed {
                 self.waiting = Some(token.seq);
                 None
             }
-            None => Some(FeedEvent::Done),
+            None => match self.last.take() {
+                Some(file) => self.begin(file, sink),
+                None => Some(FeedEvent::Done),
+            },
         }
+    }
+
+    /// Go on with an open file.
+    fn begin(&mut self, (file, len): (FileId, u64), sink: &mut IoSink) -> Option<FeedEvent> {
+        self.current = Some((file, len, 0));
+        self.opened += 1;
+        self.advance(sink)
     }
 
     /// `Opened` for the feed.
     pub fn on_opened(&mut self, result: Result<(FileId, u64), IoError>, sink: &mut IoSink) -> Option<FeedEvent> {
         self.waiting = None;
         match result {
-            Ok((file, len)) => {
-                self.current = Some((file, len, 0));
-                self.opened += 1;
-                self.advance(sink)
-            }
+            Ok(file) => self.begin(file, sink),
             Err(e) => Some(FeedEvent::Failed(io_text(&e))),
         }
     }
@@ -1858,9 +1867,10 @@ impl FileFeed {
         }
     }
 
-    /// Close the open file (the feed is dropped).
+    /// Close the open files (the feed is dropped).
     pub fn close(&mut self, sink: &mut IoSink) {
-        if let Some((file, _, _)) = self.current.take() {
+        let current = self.current.take().map(|(file, ..)| file);
+        for file in current.into_iter().chain(self.last.take().map(|(file, _)| file)) {
             sink.out.push(Output::CloseFile { file });
         }
     }
@@ -3546,7 +3556,7 @@ mod tests {
 
     #[test]
     fn feed_reads_files_in_slices() {
-        let mut f = FileFeed::new(GroupId(1), vec!["a".into(), "b".into()]);
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into(), "b".into()], None);
         let mut s = sink();
         assert!(f.advance(&mut s).is_none());
         assert!(f.owns(last_token(&s)));
@@ -3559,9 +3569,34 @@ mod tests {
         assert_eq!(f.on_opened(Ok((FileId(2), 0)), &mut s), Some(FeedEvent::Done));
     }
 
+    /// The last file was opened before the others: it is read after them, and
+    /// closed with a feed that ends before.
+    #[test]
+    fn feed_ends_with_an_open_file() {
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()], Some((FileId(9), 2)));
+        let mut s = sink();
+        assert!(f.advance(&mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "a"));
+        f.on_opened(Ok((FileId(1), 3)), &mut s);
+        f.on_read(Ok(b"abc".to_vec()), &mut s);
+        assert!(f.advance(&mut s).is_none());
+        assert!(matches!(s.out.last(), Some(Output::Read { file: FileId(9), offset: 0, len: 2, .. })));
+        assert_eq!(f.on_read(Ok(b"de".to_vec()), &mut s), Some(FeedEvent::Chunk(b"de".to_vec())));
+        assert_eq!(f.advance(&mut s), Some(FeedEvent::Done));
+        let closed = |s: &IoSink| s.out.iter().filter_map(|o| if let Output::CloseFile { file } = o { Some(file.0) } else { None }).collect::<Vec<_>>();
+        assert_eq!(closed(&s), [1, 9]);
+
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()], Some((FileId(9), 2)));
+        let mut s = sink();
+        f.advance(&mut s);
+        f.on_opened(Ok((FileId(1), 3)), &mut s);
+        f.close(&mut s);
+        assert_eq!(closed(&s), [1, 9]);
+    }
+
     #[test]
     fn feed_reports_short_file() {
-        let mut f = FileFeed::new(GroupId(1), vec!["a".into()]);
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()], None);
         let mut s = sink();
         f.advance(&mut s);
         f.on_opened(Ok((FileId(1), 10)), &mut s);
@@ -3574,7 +3609,7 @@ mod tests {
     #[test]
     fn feed_reads_the_next_slice_ahead() {
         let chunk = CHUNK_BYTES as u64;
-        let mut f = FileFeed::new(GroupId(1), vec!["a".into()]);
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()], None);
         let mut s = sink();
         f.advance(&mut s);
         f.on_opened(Ok((FileId(1), chunk + 5)), &mut s);
@@ -3593,7 +3628,7 @@ mod tests {
 
     #[test]
     fn feed_reports_open_error() {
-        let mut f = FileFeed::new(GroupId(1), vec!["a".into()]);
+        let mut f = FileFeed::new(GroupId(1), vec!["a".into()], None);
         let mut s = sink();
         f.advance(&mut s);
         assert!(matches!(f.on_opened(Err(IoError::NotFound), &mut s), Some(FeedEvent::Failed(_))));
