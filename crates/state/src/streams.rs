@@ -706,7 +706,8 @@ impl<I> Streams<I> {
 
     /// Drop the blocks at `now` of keys that left (`left`) and did not
     /// bounce for `BLOCK_KEEP_MS`, unless their entry is still kept
-    /// (`InStream::bounced`). O(blocked keys).
+    /// (`InStream::bounced`): a source restored without the record gets it
+    /// back, and may have later ones for the key. O(blocked keys).
     pub(crate) fn prune_blocked(&mut self, now: LogTime, left: impl Fn(Key) -> bool) {
         if self.blocked_keys == 0 {
             return;

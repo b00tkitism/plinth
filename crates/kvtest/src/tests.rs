@@ -1697,8 +1697,9 @@ fn an_entry_does_not_overtake_one_that_bounced_while_its_key_was_away() {
 }
 
 /// A key that left for good does not stay blocked for ever: a week after
-/// its last bounce the block goes, unless the source has not heard of the
-/// bounce yet. A key served here stays blocked.
+/// its last bounce the block goes, unless its entry is still kept, for a
+/// source that has not heard of the bounce or that may be lost and restored. A
+/// key served here stays blocked.
 #[test]
 fn a_key_that_left_is_not_blocked_for_ever() {
     const WEEK_MS: u64 = 7 * 24 * 3_600 * 1_000;
@@ -1709,15 +1710,16 @@ fn a_key_that_left_is_not_blocked_for_ever() {
     move_over(&mut h, &mut away_group(unit), unit, 2);
     h.one(credit(1, 1, 5));
     h.one(D { unresolved: true, ..d(2, 2, 5) }.cmd());
-    let slice_at = |h: &mut H, ms: u64| {
+    let blocked_after = |h: &mut H, ms: u64, cmds: &[KvCmd]| {
         h.index += 1;
-        h.s.apply(LogIndex(h.index), 1, LogTime(ms), &[slice()], &mut Effects::default());
+        h.s.apply(LogIndex(h.index), 1, LogTime(ms), cmds, &mut Effects::default());
         [1, 2].map(|id| h.s.sh.outbox.streams.is_blocked(&inbound(), key(id)))
     };
-    assert_eq!(slice_at(&mut h, WEEK_MS / 2), [true, true]);
-    assert_eq!(slice_at(&mut h, 2 * WEEK_MS), [true, true], "the source has not heard of the bounces");
+    assert_eq!(blocked_after(&mut h, WEEK_MS / 2, &[slice()]), [true, true]);
+    assert_eq!(blocked_after(&mut h, 2 * WEEK_MS, &[slice()]), [true, true], "the source has not heard of the bounces");
     h.one(skip(3, 3, 2));
-    assert_eq!(slice_at(&mut h, 3 * WEEK_MS), [false, true]);
+    assert_eq!(blocked_after(&mut h, 3 * WEEK_MS, &[slice()]), [true, true], "the source says nothing more: is it lost?");
+    assert_eq!(blocked_after(&mut h, 3 * WEEK_MS, &[skip(4, 4, 2), slice()]), [false, true]);
 }
 
 /// While a group is away the positions of the entries for it stay. A slice
