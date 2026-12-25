@@ -1819,6 +1819,11 @@ new one. Copies move for three reasons, in this order:
   goes from the fullest engine to one with at least two fewer, such as a new
   server.
 
+While a vshard moves between groups, the last two leave its groups alone. The home
+move of a key does not count: it may wait for another DC for as long as that is
+cut off, and its steps go to whoever leads the group. Only the key's vshard stays
+where it is until then, as it cannot be frozen.
+
 The read replicas of a group (`SetReplicas`) leave a read-only engine for the
 first two reasons too, a new one first (`replica_changes`). With no engine left
 for a new one, those on an emptied engine go all the same: the voters have the

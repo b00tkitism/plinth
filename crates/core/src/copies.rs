@@ -60,8 +60,8 @@ pub struct GroupView {
     pub caught_up: BTreeSet<NodeId>,
     /// Engines that answered and hold no member of the group.
     pub absent: BTreeSet<NodeId>,
-    /// A move of a vshard runs: only a copy that is lost is made again (a
-    /// move may stay unfinished for long).
+    /// A move of a vshard between groups runs: only a copy that is lost is made
+    /// again (a move may stay unfinished for long).
     pub busy: bool,
 }
 
