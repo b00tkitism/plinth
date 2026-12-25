@@ -538,3 +538,70 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         voters.iter().find_map(|n| self.nodes[*n].machine.as_ref().filter(|m| leads(m)).and_then(|m| m.debug_term(g, index)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::KvSim;
+    use crate::world::{RaftView, SimConfig};
+    use plinth_core::io::{Machine, Output};
+    use plinth_core::{LogTime, Mono, VShardId};
+
+    const G: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
+
+    struct Shown {
+        view: RaftView,
+        log: BTreeMap<u64, u64>,
+    }
+
+    impl Machine for Shown {
+        fn handle(&mut self, _: Mono, _: u64, _: Input, _: &mut Vec<Output>) {}
+        fn should_exit(&self) -> bool {
+            false
+        }
+    }
+
+    impl SimMachine for Shown {
+        fn debug_active(&self) -> Vec<(GroupId, VShardId)> {
+            Vec::new()
+        }
+        fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
+            vec![(G, self.view)]
+        }
+        fn debug_term(&self, _: GroupId, index: u64) -> Option<u64> {
+            self.log.get(&index).copied()
+        }
+    }
+
+    fn leader(term: u64, last_index: u64, first_index: u64) -> Shown {
+        let view = RaftView { leader: true, term, commit: last_index, last_index, unguarded: 0, voter: true, guarded: false, time: LogTime(0) };
+        Shown { view, log: (first_index..=last_index).map(|i| (i, term)).collect() }
+    }
+
+    /// A feed record seen past the final leader's `last_index` is no longer in
+    /// the log (truncated tail): without a rewind reporting it lost,
+    /// `feed_check` must flag it. Trimmed entries (`index <= last_index` with
+    /// `debug_term == None`) stay valid.
+    #[test]
+    fn feed_check_catches_unrewound_record_past_leader_last_index() {
+        let mut w = World::<Shown, KvSim>::new(SimConfig::default(), Box::new(|_, _| leader(1, 0, 1)));
+        let voters = w.groups[&G].clone();
+        // Leader has trimmed entries 1..50 and ends at last_index = 96.
+        w.nodes[voters[0]].machine = Some(leader(2, 96, 50));
+        let mut reader = FeedReader::new(1, 0, std::iter::once(G));
+        // Index 10 is trimmed (<= 96, debug_term == None): valid.
+        reader.seen.push((G, FeedMark { index: LogIndex(10), term: 1 }));
+        // Index 100 is past last_index (96): lost tail, never rewound.
+        reader.seen.push((G, FeedMark { index: LogIndex(100), term: 2 }));
+        w.feeds.push(reader);
+        w.feed_check(0);
+        let violations = &w.feeds[0].violations;
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].0.contains("100"), "{violations:?}");
+        // Once a rewind reports (90, 100] lost, the same record is accepted.
+        w.feeds[0].violations.clear();
+        w.feeds[0].lost.insert(G, vec![(LogIndex(90), LogIndex(100))]);
+        w.feed_check(0);
+        assert!(w.feeds[0].violations.is_empty(), "{:?}", w.feeds[0].violations);
+    }
+}

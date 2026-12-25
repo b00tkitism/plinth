@@ -1006,6 +1006,22 @@ mod tests {
         b.stop();
     }
 
+    /// Dropping a link's writer must close the socket and end `pipe` instead
+    /// of leaking the read task and open TCP connection while the peer is idle.
+    #[tokio::test]
+    async fn dropping_the_writer_ends_pipe_and_closes_the_socket() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = TcpStream::connect(up.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = up.accept().await.unwrap();
+        let (w, r) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move { pipe::<KvCodec>(sock, r, |_| true).await });
+        drop(w);
+        tokio::time::timeout(Duration::from_secs(2), task).await.expect("pipe did not exit after its writer dropped").unwrap();
+        let mut b = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut b)).await.expect("peer saw no close").unwrap();
+        assert_eq!(n, 0);
+    }
+
     /// Run the futures at once on this task, results in order.
     async fn futures_join<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
         let mut set = Vec::new();

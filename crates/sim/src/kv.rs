@@ -553,6 +553,35 @@ mod tests {
         assert_eq!((failed.len(), allowed.len()), (5, 0), "{failed:?}");
     }
 
+    /// Every DC serves every workload vshard so keys can move home across DCs:
+    /// an allowed loss in another DC must not excuse violations on a key that
+    /// was never homed there.
+    #[test]
+    fn an_allowed_loss_in_another_dc_does_not_excuse_a_key() {
+        use crate::history::{ActiveSample, AllowedLoss};
+        use plinth_core::{DcId, NodeId};
+        let mut w = world(SimConfig { dcs: 2, nodes: 3, groups: 1, keys: 1, second_keys: 0, ..SimConfig::default() });
+        assert_eq!(w.home_of(key(1)), DcId(1));
+        let g1 = w.group_in(DcId(1), key(1)).expect("key 1 vshard in DC 1");
+        let g2 = w.group_in(DcId(2), key(1)).expect("key 1 vshard in DC 2");
+        w.history.ops.push(put(1, 10, 2, (0, 1)));
+        w.history.finals.insert(key(1), fin(1, 10, INITIAL_BALANCE));
+        let n1 = NodeId::in_dc(DcId(1), 1).expect("node 1 in DC 1");
+        let n2 = NodeId::in_dc(DcId(2), 1).expect("node 1 in DC 2");
+        w.history.active.push(ActiveSample { at_ns: 0, active: vec![(n1, DcId(1), g1, key(1).vshard()), (n2, DcId(2), g2, key(1).vshard())] });
+        w.history.allowed_losses.push(AllowedLoss { group: g2, at_ns: 5, what: "dc2 lost".into() });
+        let h = w.into_history();
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert!(allowed.is_empty(), "DC 2 loss excused DC 1 key: {allowed:?}");
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        // A loss in key 1's own home DC does explain them.
+        let mut own = h;
+        own.allowed_losses[0].group = g1;
+        let (failed, allowed) = KvSim::split_allowed(&own, check_kv(&own));
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(allowed.len(), 2, "{allowed:?}");
+    }
+
     #[test]
     fn a_lost_or_changed_acked_put_is_caught() {
         let lost = history(vec![put(1, 10, 2, (0, 1))], &[(1, fin(1, 10, 100))]);
