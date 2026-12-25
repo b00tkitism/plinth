@@ -1627,10 +1627,16 @@ new one. Copies move for three reasons, in this order:
   that is a broken network rather than broken servers. An engine that answers
   but has no member of the group (its disk is new) gets the copy again.
 - **An operator empties an engine** (the key `drains/<node>`): it gives all its
-  copies away and gets none.
+  copies away and gets none. Refused for an engine that never registered, and
+  with one voter per group, where no copy leaves by itself.
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time
   goes from the fullest engine to one with at least two fewer, such as a new
   server.
+
+The read replicas of a group (`SetReplicas`) leave a read-only engine for the
+first two reasons too, a new one first (`replica_changes`). With no engine left
+for a new one, those on an emptied engine go all the same: the voters have the
+data. Those on a silent one stay, as it may come back.
 
 At most 8 copies are on their way at once, one per receiving engine. A copy
 goes to the engine with the fewest voters on a server without another copy of

@@ -142,6 +142,12 @@ pub const COPIES_AT_ONCE: usize = 8;
 /// Copies are made again while at most one server in so many is gone (and
 /// always for one server).
 const GONE_SHARE: usize = 10;
+/// Whether of `holding` servers that have copies so `few` are gone that those
+/// copies are to be made again. More at once are rather a broken network.
+pub fn few_gone(few: usize, holding: usize) -> bool {
+    few <= (holding / GONE_SHARE).max(1)
+}
+
 /// Engines one engine should share groups with (as voters) at most;
 /// placement goes past it only to keep slots even. Every loop turn sends
 /// once per engine it has traffic for, so the fewer partners, the fewer
@@ -364,7 +370,7 @@ impl GroupView {
 pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     let mut out = CopyPlan::default();
     let (gone, holding) = c.gone_servers();
-    let replace_gone = gone <= (holding / GONE_SHARE).max(1);
+    let replace_gone = few_gone(gone, holding);
     if !replace_gone {
         out.too_many_gone = Some(gone);
     }
