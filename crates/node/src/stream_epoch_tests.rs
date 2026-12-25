@@ -10,7 +10,7 @@ use plinth_core::config::EngineConfig;
 use plinth_core::control::{Admin, ToEngine};
 use plinth_core::engine::StreamEntry;
 use plinth_core::io::{Input, Listener};
-use plinth_core::{DcId, GroupId, Key, KeyAt, MapEpoch, StreamKey, StreamSeq};
+use plinth_core::{DcId, GroupId, Key, KeyAt, MapEpoch, MoveUnit, StreamKey, StreamSeq};
 use plinth_kvtest::{key, KvItem, KvReply, KvRequest};
 use plinth_wire::{from_bytes, to_bytes, FrameReader};
 
@@ -217,4 +217,51 @@ fn an_ack_leaves_out_the_bounced_entries_the_source_recorded() {
     assert_eq!(answer(0, 1), Some((3, vec![1, 2, 3])));
     assert_eq!(answer(1, 2), Some((3, vec![2, 3])), "the source has the first");
     assert_eq!(answer(3, 3), Some((3, vec![])), "and now all");
+}
+
+/// A leader paused while another was elected holds a state from before a
+/// vshard came, sent something and left again: nothing of it is left to
+/// deliver there. The vshard's next group asks it, and the question is the
+/// first thing it finds when it goes on. It leaves the answer to the leader
+/// of now, which says when the last entry was consumed.
+#[test]
+fn a_leader_replaced_while_it_was_paused_does_not_answer_that_a_unit_is_drained() {
+    let moved = key(44);
+    let unit = MoveUnit::VShard(moved.vshard());
+    let (mut w, helpers, old) = world(true);
+    let from_far = connect(&mut w, old);
+    w.run_until(100, |_| false);
+    (w.cut, w.frozen) = (Some(old), Some(old));
+    let new_leader = |w: &World| (0..3).find(|i| *i != old && w.serving(*i));
+    assert!(w.run_until(20_000, |w| new_leader(w).is_some()), "no other leader: {}", w.describe());
+    let new = new_leader(&w).expect("a leader");
+    activate(&mut w, helpers[new], moved);
+    let client = w.connect_test(new, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, KvRequest::Put { key: moved, value: 1, if_version: None }), KvReply::Done { .. }));
+    let transfer = KvRequest::Transfer { from: moved, to: KeyAt { key: there(), dc: DcId(1) }, amount: 1 };
+    assert!(matches!(ask(&mut w, client, 2, transfer), KvReply::Done { .. }));
+    w.control(helpers[new], &ToEngine::Admin(Admin::Freeze { group: GROUP, unit, epoch: 2 }));
+    assert!(w.run_until(5_000, |w| admin_results(w, helpers[new]).iter().any(|(_, r)| r.is_ok())), "not frozen: {}", w.describe());
+
+    // The other end asks, and stands still again to hear the answers.
+    let question = to_bytes(&PeerMsg::DrainQuery { group: GROUP, unit, asker: FAR });
+    let answers = |w: &mut World| -> Vec<bool> {
+        w.run_until(1_000, |_| false);
+        let drained = |m| if let PeerMsg::Drained { drained, .. } = m { Some(drained) } else { None };
+        received(w).into_iter().filter_map(drained).collect()
+    };
+    w.send_test(from_far, &question);
+    w.thaw();
+    (w.cut, w.frozen) = (None, Some(OTHER));
+    assert_eq!(answers(&mut w), Vec::<bool>::new(), "from the leader of before");
+    let from_far = connect(&mut w, new);
+    w.send_test(from_far, &question);
+    assert_eq!(answers(&mut w), vec![false]);
+    let stream = StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: FAR };
+    let epoch = w.nodes[new].leader_state(GROUP).map_or(0, |st| st.outbox_epoch());
+    let ack = PeerMsg::Ack { stream, applied: StreamSeq(1), epoch, bounced: vec![], moved: vec![], owners: vec![], restores: vec![] };
+    w.send_test(from_far, &to_bytes(&ack));
+    w.run_until(1_000, |_| false);
+    w.send_test(from_far, &question);
+    assert_eq!(answers(&mut w), vec![true]);
 }

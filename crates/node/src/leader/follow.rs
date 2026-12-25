@@ -25,7 +25,7 @@
 //! applies only entries raft handed it, never reads the log back, and the
 //! group drops it.
 
-use super::{Ask, Asked, Leader, Phase, RoundWait};
+use super::{Ask, Asked, Leader, Phase, Question, RoundWait};
 use crate::env::{Env, Raw};
 use crate::sink::{ClientRef, Sink};
 use crate::stats::Refusal;
@@ -418,7 +418,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         // A group read only through followers keeps its lease too.
         self.lease_wanted = true;
-        self.ask(Ask { from, ctx, member: false }, raw, sink);
+        self.ask(Ask { from, what: Question::ReadIndex(ctx) }, raw, sink);
     }
 
     /// Leader: `from`, which may be no member, asks whether this node leads
@@ -429,7 +429,7 @@ impl<E: NodeEngine> Leader<E> {
     /// with `from` for another leader then voted in this newer term. Not
     /// answered while this leader cannot tell: `from` asks again.
     pub fn on_member_ask(&mut self, from: NodeId, ctx: u64, elected_since: bool, raw: &mut Raw, sink: &mut Sink<E>) {
-        let ask = Ask { from, ctx, member: true };
+        let ask = Ask { from, what: Question::Member(ctx) };
         if elected_since {
             self.answer_asks([ask], 0, raw, sink);
         } else if self.phase == Phase::Serving {
@@ -437,7 +437,7 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    fn ask(&mut self, ask: Ask, raw: &mut Raw, sink: &mut Sink<E>) {
+    pub(super) fn ask(&mut self, ask: Ask, raw: &mut Raw, sink: &mut Sink<E>) {
         if self.lease_holds(raw, sink.now) {
             let index = raw.raft.raft_log.committed;
             self.answer_asks([ask], index, raw, sink);
@@ -450,28 +450,33 @@ impl<E: NodeEngine> Leader<E> {
     /// This node led after they asked, so its configuration is the group's:
     /// one that is not in it hears that it is no member, unless a change is
     /// under way, or the group may still need the vote of a member removed
-    /// lately (`raft.lost_tail_removed`).
+    /// lately (`raft.lost_tail_removed`). And its state has the step that took
+    /// a unit away, which came before the unit's new group could ask.
     pub(super) fn answer_asks(&mut self, asks: impl IntoIterator<Item = Ask>, index: u64, raw: &Raw, sink: &mut Sink<E>) {
         let (group, term, time) = (self.group, self.term, self.batcher.stamp(sink.wall_ms));
         let settled = !raw.raft.has_pending_conf() && raw.raft.lost_tail_removed.is_empty();
-        for Ask { from, ctx, member } in asks {
-            let answer = if !member {
-                PeerMsg::ReadAnswer { group, ctx, term, index, time }
-            } else if raw.raft.prs().get(to_raft(group, from)).is_some() {
-                PeerMsg::Member { group, ctx, term }
-            } else if settled {
-                PeerMsg::NotMember { group, ctx }
-            } else {
-                continue;
+        for Ask { from, what } in asks {
+            let answer = match what {
+                Question::ReadIndex(ctx) => PeerMsg::ReadAnswer { group, ctx, term, index, time },
+                Question::Member(ctx) if raw.raft.prs().get(to_raft(group, from)).is_some() => PeerMsg::Member { group, ctx, term },
+                Question::Member(ctx) if settled => PeerMsg::NotMember { group, ctx },
+                Question::Member(_) => continue,
+                Question::Drained { unit, asker } => {
+                    let (drained, let_go) = (self.state.drained(unit), self.state.let_go(unit, asker.dc()));
+                    PeerMsg::Drained { asker, unit, drained, let_go }
+                }
             };
             sink.peer.push((from, answer));
         }
     }
 
-    /// Leader: the asks of a round that failed (or of a leadership that ended).
+    /// Leader: the asks of a round that failed (or of a leadership that
+    /// ended). Those for no read are asked again by themselves.
     pub(super) fn refuse_asks(&mut self, asks: Vec<Ask>, hint: Option<NodeId>, sink: &mut Sink<E>) {
-        for Ask { from, ctx, .. } in asks.into_iter().filter(|a| !a.member) {
-            sink.peer.push((from, PeerMsg::ReadRefused { group: self.group, ctx, hint }));
+        for Ask { from, what } in asks {
+            if let Question::ReadIndex(ctx) = what {
+                sink.peer.push((from, PeerMsg::ReadRefused { group: self.group, ctx, hint }));
+            }
         }
     }
 
