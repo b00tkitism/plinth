@@ -1293,15 +1293,34 @@ the lists of many groups, go out over several statuses.
 A dead file can miss that hour: S3 did not answer, or a member was away. The
 file of a job that never applied is never listed at all. So the leader also
 tells its helper which block files its state keeps (`FromEngine::KeptBlocks`),
-when it begins to lead and once an hour, at most 16,384 names a second. The
-helper writes that list to S3 (`runs/<group>/kept`), and every member's helper
-removes the local files that are older than the list and not on it, each once S3
-holds it. The other members' helpers read the list after a start and once an
-hour. A file's name starts with the last log entry its leader had applied when
-it handed out the job, so the file of a job that still runs counts as newer than
-the list. That entry is past the empty entry that every leadership begins with.
-So a job of an earlier leader, whose helper may end it late and remove its file,
-never has the name of a later leader's file.
+when it begins to lead and once an hour, at most 16,384 names a second. These
+rules hold for that list:
+
+- **It is true for every file from before it.** A file's name starts with the
+  last log entry its leader had applied when it handed out the job. A file from
+  the entry on at which the list began may be one the list knows nothing of, so
+  it is kept. A job that ran as the list began lowers that entry to its own: a
+  job of this leadership in the engine, and in the helper one that goes on over
+  a restart of the engine and that the next leader does not know of. That holds
+  until the job's merge is settled. What the list says of older files stays
+  right however old it is, but for a file in use again since a key came back;
+  the next list has it. A list that S3 or a broken link cut short is dropped,
+  as the next is a whole one.
+- **The leader's helper** takes the newest list at its next GC pass, removes the
+  local files that are not on it, each once every store holds it, and then
+  writes the list to S3 (`runs/<group>/kept`). It writes the dead list and the
+  warm floor again with it, so that no member waits longer for one that a store
+  lost or damaged.
+- **Every member's helper**, the leader's too, reads it from there after a start
+  and once an hour. It fetches the files on it that are not here (not one on
+  the dead list, which died since), and members that do not lead remove those
+  not on it. Newer files they find by listing S3 from the list's entry on. What
+  a failure of S3 left to do goes on in the next pass. A member that finds no
+  list yet (the group is new) lists all there is.
+
+The entry in a file's name is past the empty entry that every leadership begins
+with. So a job of an earlier leader, whose helper may end it late and remove its
+file, never has the name of a later leader's file.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are
@@ -1662,7 +1681,9 @@ While this goes on, a create, join or restore of the group is refused with
 "retry". The note stays for good. The engine may join the group again, empty,
 and an old member that was away since before the group moved on may still count
 it as a voter: the note makes it refuse candidates with a log older than what
-it held itself, and it does not campaign before it holds that much again.
+it held itself, and it does not campaign before it holds that much again. Its
+helper fetches the group's files from the start then: the question of step 3
+has it forget how far it was.
 
 Files of the group can still come after that: the helper may have been
 downloading one for the follower it was. So once a minute an engine looks
@@ -1807,6 +1828,20 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   group. The same happens when a fetch or a reindex finds that S3 lacks a file,
   which may be another group's: then that group's helpers are asked. Each helper
   lists what S3 holds once and uploads only what is missing.
+- A store can lose files that nobody asks for before a restore does, and a group
+  that takes no writes sends it nothing any more. So each member's helper compares
+  once an hour, for each of its groups and each store on its own, the files it
+  has with those the store lists, and sends what is missing. That is one listing
+  for each kind of file, which skips what is not here. Left out are files
+  younger than an hour, whose upload may still run, snapshots below the store's
+  first base and side parts whose time is over, which the store deleted, and a
+  segment that no local snapshot covers, which may still be written. A base
+  that was merged for a restore goes too: with it the store has a whole
+  snapshot whatever it lost of the chain. If the
+  store had one of the missing files an hour before, the helper logs an `ALARM`
+  with their number. Only what a member still has can be sent: segments that
+  left every member's window may be gone from that store too, and have to be
+  copied from the other store by hand.
 - A download whose bytes do not match the CRC in the object's metadata names the
   object in that request, at most every 30 s for each. A helper that holds the
   same file whole reads the object back and, if it is damaged, replaces it.

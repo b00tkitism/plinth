@@ -165,8 +165,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let slots = cfg.upload.concurrency.max(1);
     let upload_slots: Arc<Vec<Semaphore>> = Arc::new(stores.iter().map(|_| Semaphore::new(slots)).collect());
     let (status_tx, status_rx) = watch::channel(Vec::<GroupStatus>::new());
-    let kept = jobs::KeptLists::default();
-    spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, kept.clone(), events_tx.clone());
+    let (kept, left) = (jobs::KeptLists::default(), jobs::LeftGroups::default());
+    spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, kept.clone(), left.clone(), events_tx.clone());
 
     let store_dcs = stores.iter().map(|s| s.dc()).collect();
     let mut core = Core::new(store_dcs, cfg.upload.queue_max);
@@ -180,6 +180,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         out: out_tx,
         statuses: status_tx,
         kept,
+        left,
         upload_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
@@ -290,18 +291,33 @@ async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -
     }
 }
 
-/// The start-up upload sweep, keeper downloads, GC (dead block files and
-/// the warm archive), the removal of fetched files and the core's tick.
+/// The start-up upload sweep, the hourly comparison with the stores, keeper
+/// downloads, GC (dead block files and the warm archive), the removal of
+/// fetched files and the core's tick.
 fn spawn_background<F: EngineFiles, S: ObjectStore>(
     cfg: &HelperConfig,
     stores: &[Arc<S>],
     upload_slots: Arc<Vec<Semaphore>>,
     statuses: watch::Receiver<Vec<GroupStatus>>,
     kept: jobs::KeptLists,
+    left: jobs::LeftGroups,
     events: mpsc::Sender<CoreEvent>,
 ) {
-    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
     let backoff = backoff(cfg);
+    // Each store on its own: one that is away holds up no other.
+    for (i, store) in stores.iter().cloned().enumerate() {
+        let (data, slots, statuses) = (cfg.data_dir.clone(), upload_slots.clone(), statuses.clone());
+        tokio::spawn(async move {
+            let (Some(slots), mut comparison) = (slots.get(i), heal::Comparison::default()) else { return };
+            loop {
+                tokio::time::sleep(COMPARE_EVERY).await;
+                let groups = statuses.borrow().iter().map(|s| s.group).collect();
+                comparison.pass::<F, S>(&store, &data, &groups, std::time::SystemTime::now(), backoff, slots).await;
+            }
+        });
+    }
+
+    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
     tokio::spawn(async move {
         let n = jobs::upload_sweep::<F, S>(&all, &data, backoff, &upload_slots).await;
         if n > 0 {
@@ -322,6 +338,8 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         let mut keeper = jobs::Keeper::new(keeper_window).with_leads(leads);
         loop {
             tokio::time::sleep(every).await;
+            // First: a group on a list read after this is there again.
+            keeper.forget(&std::mem::take(&mut *store::lock(&left)));
             let list = statuses.borrow().clone();
             if let Err(e) = keeper.sync(home.as_ref(), &data, &list).await {
                 eprintln!("plinth-helper: keeper sync: {e}");
@@ -403,6 +421,9 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 /// Opens the client of another DC's store from its entry's config.
 type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
 
+/// How often the files here are compared with what each store holds.
+const COMPARE_EVERY: Duration = Duration::from_secs(3600);
+
 /// How often snapshot files no restore reads any more are removed.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
@@ -438,6 +459,8 @@ struct Runtime<S, F> {
     statuses: watch::Sender<Vec<GroupStatus>>,
     /// For the next GC pass: which block files the groups led here keep.
     kept: jobs::KeptLists,
+    /// For the keeper's next pass: the groups this engine left.
+    left: jobs::LeftGroups,
     /// Upload slots per store (index as `stores`); an upload holds one
     /// while it reads and sends, never while it waits to retry.
     upload_slots: Arc<Vec<Semaphore>>,
@@ -519,6 +542,11 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::StoreHistory { request, group } => {
+                // The status first: the keeper that forgot the group reads
+                // none from before it left, or it would fetch files that go
+                // now and count them as here when the group is back.
+                self.statuses.send_modify(|list| list.retain(|s| s.group != group));
+                store::lock(&self.left).insert(group);
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
                 tokio::spawn(async move {
@@ -748,7 +776,7 @@ mod tests {
         let slots = Arc::new(vec![Semaphore::new(1)]);
         let (_statuses, statuses) = watch::channel(Vec::new());
         let (events, _core) = mpsc::channel(16);
-        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, jobs::KeptLists::default(), events);
+        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, jobs::KeptLists::default(), jobs::LeftGroups::default(), events);
         let left = |files: &[(&'static str, Duration)]| files.iter().map(|(name, _)| *name).filter(|name| dir.join(name).exists()).collect::<Vec<_>>();
         let began = std::time::Instant::now();
         while !left(&old).is_empty() && began.elapsed() < Duration::from_secs(5) {
@@ -825,6 +853,7 @@ mod tests {
             out: mpsc::channel(16).0,
             statuses: watch::channel(Vec::new()).0,
             kept: jobs::KeptLists::default(),
+            left: jobs::LeftGroups::default(),
             reindex_slots: Arc::new(Semaphore::new(1)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
             store_slots: Arc::new(Semaphore::new(STORE_JOBS_MAX)),
@@ -911,6 +940,20 @@ mod tests {
         let left = files.map(|id| dir.join(id.key()).exists());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((passes, left), (vec![Ok(0), Ok(0), Ok(1)], [false, true]));
+    }
+
+    /// The engine asks for a group's history before it removes the files: the
+    /// keeper hears of it, and finds no status from before it.
+    #[tokio::test]
+    async fn the_keeper_hears_of_a_group_that_left() {
+        let statuses = [1, 2].map(|group| planner::tests::status(group, Role::Keeper, 1, 1));
+        let [gone, stays] = [statuses[0].group, statuses[1].group];
+        let dir = std::env::temp_dir().join(format!("plinth-left-{}", std::process::id()));
+        let (rt, _reported) = runtime(&dir, vec![]).await;
+        rt.execute(Action::Statuses(statuses.to_vec()));
+        rt.execute(Action::StoreHistory { request: 1, group: gone });
+        assert_eq!(rt.statuses.borrow().iter().map(|s| s.group).collect::<Vec<_>>(), [stays]);
+        assert_eq!(*store::lock(&rt.left), [gone].into());
     }
 
     /// A helper that starts has not read its DC's view yet: the entry the

@@ -117,6 +117,8 @@ pub struct MemStore {
     pub corrupt_next: Mutex<bool>,
     /// Fail this many downloads before succeeding.
     pub fail_gets: Mutex<u32>,
+    /// Fail the next download of this object.
+    pub fail_get_of: Mutex<Option<String>>,
     /// Fail this many listings before succeeding.
     pub fail_lists: Mutex<u32>,
     /// Listings answered.
@@ -134,6 +136,7 @@ impl MemStore {
             fail_puts: Mutex::new(0),
             corrupt_next: Mutex::new(false),
             fail_gets: Mutex::new(0),
+            fail_get_of: Mutex::new(None),
             fail_lists: Mutex::new(0),
             lists: Mutex::new(0),
             deletes_left: Mutex::new(None),
@@ -163,6 +166,11 @@ impl MemStore {
     /// Bytes of an object.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         lock(&self.objects).get(key).map(|(b, _)| b.clone())
+    }
+
+    /// The store loses `key`.
+    pub fn remove(&self, key: &str) {
+        lock(&self.objects).remove(key);
     }
 
     /// Every key.
@@ -215,6 +223,9 @@ impl ObjectStore for MemStore {
                 *fails -= 1;
                 return Err(StoreError("injected get failure".into()));
             }
+        }
+        if lock(&self.fail_get_of).take_if(|of| of == key).is_some() {
+            return Err(StoreError("injected get failure".into()));
         }
         let Some((bytes, meta)) = lock(&self.objects).get(key).cloned() else {
             return Ok(None);

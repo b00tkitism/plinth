@@ -454,8 +454,8 @@ pub struct Core {
     /// Per group and store: the log time of the last `Action::PruneStored`.
     pruned: BTreeMap<(GroupId, usize), LogTime>,
     /// Groups with a reindex job running, or its merge waiting for the
-    /// engine, or its unused file being removed.
-    reindexing: BTreeSet<GroupId>,
+    /// engine, or its unused file being removed, and the job's gen.
+    reindexing: BTreeMap<GroupId, LogIndex>,
     /// Lists of block files to keep whose parts are still coming.
     kept: BTreeMap<GroupId, KeptBlocks>,
     /// Restored bases being stored, (from, to), with who waits for each.
@@ -497,7 +497,7 @@ impl Core {
             merging: BTreeMap::new(),
             base_verified: BTreeMap::new(),
             pruned: BTreeMap::new(),
-            reindexing: BTreeSet::new(),
+            reindexing: BTreeMap::new(),
             kept: BTreeMap::new(),
             restore_waiters: Vec::new(),
             drain_scans: BTreeSet::new(),
@@ -696,10 +696,15 @@ impl Core {
     /// A part of the list of a group's block files to keep. One that does not
     /// go on where the part before ended is of a list that began while the
     /// link was down: the next list is a whole one.
+    ///
+    /// A job goes on over a restart of its engine and a change of leader, and
+    /// the leader of the list may know nothing of it. Its file may still
+    /// become the state's, so a list that began before the job is settled is
+    /// one from before the job.
     fn on_kept_blocks(&mut self, group: GroupId, below: LogIndex, after: Option<FileId>, files: Vec<FileId>, more: bool) -> Vec<Action> {
         let before = self.kept.remove(&group);
         let mut kept = match after {
-            None => KeptBlocks { below, files: Vec::new() },
+            None => KeptBlocks { below: self.reindexing.get(&group).map_or(below, |gen| below.min(*gen)), files: Vec::new() },
             Some(last) => match before.filter(|k| k.files.last() == Some(&last)) {
                 Some(kept) => kept,
                 None => return vec![],
@@ -723,10 +728,10 @@ impl Core {
         jobs: Vec<(Key, Vec<RunRef>)>,
         carry: Vec<Key>,
     ) -> Vec<Action> {
-        if jobs.is_empty() || self.reindexing.contains(&group) || self.reindexing.len() >= REINDEX_JOBS_MAX {
+        if jobs.is_empty() || self.reindexing.contains_key(&group) || self.reindexing.len() >= REINDEX_JOBS_MAX {
             return vec![];
         }
-        self.reindexing.insert(group);
+        self.reindexing.insert(group, gen);
         vec![Action::Reindex { group, gen, limits, drain, jobs, carry }]
     }
 
@@ -1028,9 +1033,10 @@ impl Core {
     fn on_admin_done(&mut self, admin: &Admin, result: Result<(), AdminError>) -> Vec<Action> {
         let Some(pos) = self.pending.iter().position(|(a, _)| a == admin) else { return vec![] };
         let Some((_, pending)) = self.pending.remove(pos) else { return vec![] };
-        if let Admin::IndexMerge { group, .. } = admin {
-            self.reindexing.remove(group);
-        }
+        let job = match admin {
+            Admin::IndexMerge { group, .. } => self.reindexing.remove_entry(group),
+            _ => None,
+        };
         match (pending, result) {
             // An error drops the job; the engine asks again if still due.
             // A refused merge never applies, so its file is no state's. One
@@ -1044,7 +1050,7 @@ impl Core {
             (Pending::Reindex(_), Err(AdminError::Refused(e))) => {
                 let mut out = vec![Action::Log(format!("reindex refused by the engine: {e}"))];
                 if let Admin::IndexMerge { group, merged, .. } = admin {
-                    self.reindexing.insert(*group);
+                    self.reindexing.extend(job);
                     out.push(Action::RemoveOrphan { group: *group, key: merged.key.clone() });
                 }
                 return out;
@@ -1967,6 +1973,31 @@ mod tests {
         c.handle(CoreEvent::EngineUp);
         assert_eq!(c.handle(part(Some(1), &[3], false)), vec![]);
         assert_eq!(c.handle(part(None, &[], false)), list(100, &[]), "a group without files");
+    }
+
+    /// A reindex job goes on over a restart of the engine, and the leader that
+    /// follows knows nothing of it. Until its merge is settled no list says
+    /// that its file goes, not even one that only began before.
+    #[test]
+    fn a_list_of_kept_blocks_is_from_before_the_job_that_runs() {
+        let mut c = core();
+        let file = FileId { group: GroupId(1), gen: LogIndex(7), crc: 1, len: 4 };
+        let part = |after, files, more| CoreEvent::Engine(FromEngine::KeptBlocks { group: GroupId(1), below: LogIndex(150), after, files, more });
+        let below = |out: Vec<Action>| match &out[..] {
+            [Action::KeptBlocks(_, kept)] => kept.below.0,
+            _ => panic!("{out:?}"),
+        };
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
+        c.handle(CoreEvent::EngineDown);
+        c.handle(CoreEvent::EngineUp);
+        assert_eq!(below(c.handle(part(None, vec![file], false))), 40, "the job's gen");
+        assert_eq!(c.handle(part(None, vec![file], true)), vec![]);
+        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
+        let Action::ToEngine(ToEngine::Admin(admin)) = &done[1] else { panic!("{done:?}") };
+        let settled = CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result: Ok(()) });
+        c.handle(settled);
+        assert_eq!(below(c.handle(part(Some(file), vec![], false))), 40, "the job ran as it began");
+        assert_eq!(below(c.handle(part(None, vec![file], false))), 150);
     }
 
     #[test]

@@ -594,7 +594,8 @@ pub enum FromEngine {
         group: GroupId,
         /// A file from there on (`plinth_core::cold::FileId::gen`) may be of
         /// a job the list knows nothing of: the last entry applied when it
-        /// began, or the job that ran then.
+        /// began, or the job that ran then. The helper lowers it to the gen
+        /// of a job of an earlier leadership that it still runs.
         below: LogIndex,
         /// The last file of the part before; `None`: the first part.
         after: Option<crate::cold::FileId>,

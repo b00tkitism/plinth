@@ -54,6 +54,9 @@ pub async fn upload<S: ObjectStore>(store: &S, data_dir: &str, job: &UploadJob, 
 pub enum PutRule {
     /// Written, or replaced if it differs (GC's floor and dead lists).
     Replace,
+    /// Written whatever is there: the metadata of a damaged object still
+    /// match.
+    Rewrite,
     /// Created once: an existing object must be identical, else nothing is
     /// written and the upload fails with an alarm. Snapshots, bases and
     /// exports (named by their contents).
@@ -194,9 +197,10 @@ pub(crate) enum Put {
 }
 
 pub(crate) async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &Path, len: u64, crc: u32, rule: PutRule) -> Result<Put, StoreError> {
-    let create_only = rule != PutRule::Replace;
+    let create_only = matches!(rule, PutRule::CreateOnly | PutRule::Segment);
+    let there = if rule == PutRule::Rewrite { None } else { store.head(key).await? };
     // Already there from an earlier attempt or helper run: nothing to send.
-    match store.head(key).await? {
+    match there {
         Some(m) if verifies(Some(m), len, crc) => return Ok(Put::Done),
         Some(m) if create_only => return Ok(Put::Differs(m)),
         _ => {}
@@ -271,11 +275,11 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// lacks, so a file whose upload an engine or helper restart cut short
 /// still reaches S3. Rules:
 /// - warm segments first, and only closed ones: an open or partial segment
-///   (a crashed leader's) is never uploaded, and each group's newest
-///   segment is skipped (it may still be open; the engine announces it);
+///   (a crashed leader's) is never uploaded, and one that the engine may
+///   still write is skipped ([`open_segments`]; the engine announces it);
 /// - nothing is overwritten: an object with other contents is an alarm;
 /// - a snapshot or base at index I goes to a store only once that store
-///   has every local segment below I (a snapshot never points
+///   has every local segment at or below I (a snapshot never points
 ///   at a segment S3 lacks).
 /// - nor do the snapshot files below a store's first base: it deleted them
 ///   (`prune_stored`), and that base serves whoever asks for one;
@@ -287,12 +291,12 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// many uploads were made.
 pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> usize {
     let files = local_files(data_dir, None);
-    let open = newest_warm(files.iter().copied());
+    let open = open_segments(&files);
     sweep_files::<F, S>(stores, data_dir, &files, &open, backoff, slots).await
 }
 
 /// [`upload_sweep`] of the local files `files`; `open` are the segments
-/// that may still be open ([`newest_warm`]).
+/// that may still be open ([`open_segments`]).
 pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -338,19 +342,19 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
             if first_base[i].is_some_and(|b| index < b) {
                 continue;
             }
-            if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..(group, index)).next() {
-                eprintln!("plinth-helper: {kind:?} {} of group {} not swept to store {i}: segment {} is not there", index.0, group.0, seg.0);
+            if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..=(group, index)).next() {
+                eprintln!("plinth-helper: {kind:?} {} of group {} not swept to the store of DC {}: segment {} is not there", index.0, group.0, store.dc().0, seg.0);
                 if kind == Kind::Sec {
                     parts_failed.insert((i, group, index));
                 }
                 continue;
             }
             if kind == Kind::Snap && parts_failed.contains(&(i, group, index)) {
-                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is not there", index.0, group.0);
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is not there", index.0, group.0, store.dc().0);
                 continue;
             }
             if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
-                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is lost", index.0, group.0);
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is lost", index.0, group.0, store.dc().0);
                 continue;
             }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
@@ -621,7 +625,7 @@ pub(crate) fn side_is_over(snapshot: &Path, now: LogTime) -> bool {
 }
 
 /// [`side_is_over`] for the part of `group`'s snapshot at `index`, here.
-fn local_side_is_over(data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
+pub(crate) fn local_side_is_over(data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
     [Kind::Snap, Kind::Base].iter().any(|kind| side_is_over(&Path::new(data_dir).join(local_path(group, *kind, index)), now))
 }
 
@@ -789,7 +793,7 @@ pub async fn fetch_base<S: ObjectStore>(
 }
 
 /// The first `kind` object index at or after `needed` under one prefix.
-async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
+pub(crate) async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
     let prefix = object_prefix(group, kind);
     let after = needed.0.checked_sub(1).map(|i| object_key(group, kind, LogIndex(i)));
     let page = store.list(&prefix, after.as_deref(), 1).await.map_err(|e| format!("list {prefix}: {e}"))?;
@@ -1830,6 +1834,9 @@ impl KeptBlocks {
 /// Per group led here, the list to work on in the next GC pass.
 pub type KeptLists = Arc<Mutex<BTreeMap<GroupId, KeptBlocks>>>;
 
+/// The groups this engine left since the keeper last asked.
+pub type LeftGroups = Arc<Mutex<BTreeSet<GroupId>>>;
+
 /// S3 key of a group's warm floor ([`Floor`]), which the leader writes for
 /// its keepers.
 pub fn floor_key(group: GroupId) -> String {
@@ -1918,23 +1925,27 @@ async fn get_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str) -> Resu
     result
 }
 
-/// The [`KeptBlocks`] of `group` as its leader last wrote them. `None` if
-/// there are none, or damaged ones: the leader writes them again.
-async fn read_kept<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<Option<KeptBlocks>, String> {
-    match get_small(store, data_dir, &kept_blocks_key(group)).await {
-        Err(FetchFailed::Damaged { .. }) => Ok(None),
-        bytes => Ok(bytes?.and_then(|b| KeptBlocks::decode(group, &b))),
-    }
+/// The [`KeptBlocks`] of `group` as its leader last wrote them; `None` if it
+/// wrote none yet.
+async fn read_kept<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<Option<KeptBlocks>, FetchFailed> {
+    let bytes = get_small(store, data_dir, &kept_blocks_key(group)).await?;
+    Ok(bytes.and_then(|b| KeptBlocks::decode(group, &b)))
+}
+
+/// The block files on the dead list of `group` in `store`.
+async fn read_dead<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<BTreeSet<FileId>, FetchFailed> {
+    let bytes = get_small(store, data_dir, &dead_list_key(group)).await?.unwrap_or_default();
+    Ok(String::from_utf8_lossy(&bytes).lines().filter_map(FileId::parse).filter(|id| id.group == group).collect())
 }
 
 /// Put a small object once, over one with other contents (no retry loop:
 /// the caller's next pass tries again), through a temp file.
-async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8]) -> Result<(), String> {
+async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8], rule: PutRule) -> Result<(), String> {
     let tmp = tmp_path(data_dir, key);
     let result = async {
         tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("write {key}: {e}"))?;
         let crc = crc32c::crc32c(bytes);
-        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, PutRule::Replace).await.map_err(|e| format!("{key}: {e}"))? {
+        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, rule).await.map_err(|e| format!("{key}: {e}"))? {
             Put::Done => Ok(()),
             Put::Differs(_) | Put::NotVisible => Err(format!("{key} not visible after the put")),
         }
@@ -2001,11 +2012,12 @@ async fn drop_block<'a, S: ObjectStore + 'a>(stores: impl IntoIterator<Item = &'
     }
 }
 
-/// The local block files of `group` that its members do not keep.
-fn unkept_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> Vec<FileId> {
+/// The local block files of `group`, sorted: those its members keep and the
+/// others.
+fn split_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> (Vec<FileId>, Vec<FileId>) {
     let mut files = tokio::task::block_in_place(|| local_blocks(data_dir, group));
-    files.retain(|id| !keep.keeps(id));
-    files
+    files.sort_unstable();
+    files.into_iter().partition(|id| keep.keeps(id))
 }
 
 /// The leader side of GC, one pass per GC pass
@@ -2076,16 +2088,24 @@ impl Collector {
     }
 
     /// Remove the block files of `group` that are not in `keep`, each once
-    /// every store holds it, and give the keepers the list. What fails waits
-    /// for the next one. Returns how many local files were removed.
+    /// every store holds it, and give the keepers the list. What else they
+    /// read is written again with it, as a store may have lost or damaged it.
+    /// What fails waits for the next one. Returns how many local files were
+    /// removed.
     async fn drop_unkept<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, group: GroupId, keep: &KeptBlocks) -> Result<usize, String> {
         let before = self.changed.len();
-        for id in unkept_blocks(data_dir, group, keep) {
+        for id in split_blocks(data_dir, group, keep).1 {
             drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, &mut self.changed).await;
         }
-        let bytes = keep.encode();
+        let mut objects = vec![(kept_blocks_key(group), keep.encode())];
+        if let Some(c) = self.groups.get(&group) {
+            objects.extend(c.list.iter().map(|list| (dead_list_key(group), list.clone())));
+            objects.extend(c.floor.iter().map(|floor| (floor_key(group), floor.clone())));
+        }
         for store in stores {
-            put_small(store.as_ref(), data_dir, &kept_blocks_key(group), &bytes).await?;
+            for (key, bytes) in &objects {
+                put_small(store.as_ref(), data_dir, key, bytes, PutRule::Rewrite).await?;
+            }
         }
         Ok(self.changed.len() - before)
     }
@@ -2100,7 +2120,7 @@ impl Collector {
         let floor = Floor::for_keepers(s).encode();
         if let Some(bytes) = floor.filter(|b| c.floor.as_ref() != Some(b)) {
             for store in stores {
-                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes).await?;
+                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes, PutRule::Replace).await?;
             }
             c.floor = Some(bytes);
         }
@@ -2136,7 +2156,7 @@ impl Collector {
         }
         if c.list.as_ref() != Some(&bytes) {
             for store in stores {
-                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes).await?;
+                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes, PutRule::Replace).await?;
             }
             c.list = Some(bytes);
         }
@@ -2224,7 +2244,7 @@ pub(crate) async fn list_all<S: ObjectStore>(store: &S, prefix: &str, after: Opt
 }
 
 /// Keys asked for in one listing (S3's most).
-const LIST_PAGE: usize = 1000;
+pub(crate) const LIST_PAGE: usize = 1000;
 
 /// Every S3 key under `prefix` after `after` and below `end`, in order;
 /// listing stops at the first key at or past `end`.
@@ -2255,7 +2275,11 @@ async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<Strin
 /// cursor (per group for block files). Cursors are in memory: after a
 /// restart the warm cursor starts from the local files (see
 /// `warm_start`), so segments archived past the window are not
-/// downloaded again; the block cursor starts at the newest local block file.
+/// downloaded again; the block cursor starts where the leader's list of the
+/// files to keep ends (`look`). Of a group led here only the block files on
+/// that list are fetched: a leader may take over before it has them all, and
+/// writes the rest itself. What is remembered of a group goes when this
+/// engine leaves it.
 pub struct Keeper {
     /// The archive window (`warm_window_ms`).
     window: Duration,
@@ -2277,7 +2301,7 @@ pub struct Keeper {
     leads: Option<Leads>,
 }
 
-/// How often a keeper reads which block files a group keeps (its leader
+/// How often a member reads which block files a group keeps (its leader
 /// writes that as often).
 const KEPT_LOOK_EVERY: Duration = Duration::from_secs(3600);
 
@@ -2285,12 +2309,15 @@ const KEPT_LOOK_EVERY: Duration = Duration::from_secs(3600);
 /// files the other groups do not wait.
 const UNKEPT_PER_PASS: usize = 16;
 
-/// A keeper's look at the [`KeptBlocks`] of a group.
+/// What a look at the [`KeptBlocks`] of a group left to do. It outlives a
+/// pass that S3 cuts short.
 struct KeptLook {
     /// When the next look is due.
     due: Instant,
-    /// Local files the last one found that are still to be removed.
+    /// Local files not on the list, still to be removed.
     left: Vec<FileId>,
+    /// Files on the list that are not here, still to be fetched, last first.
+    missing: Vec<FileId>,
 }
 
 /// Reads the newest status: true if this node leads the group.
@@ -2365,13 +2392,34 @@ impl Keeper {
         }
     }
 
-    /// One pass over the groups this node does not lead. Returns how many
-    /// files were downloaded; a group's error does not stop the others (the
-    /// first is returned after the pass).
+    /// This engine left these groups, and their files go with it: one that it
+    /// joins again is mirrored from the start.
+    pub fn forget(&mut self, left: &BTreeSet<GroupId>) {
+        self.retain(|group| !left.contains(&group));
+    }
+
+    /// Forget how far it is with the groups that are not to `stay`.
+    fn retain(&mut self, stay: impl Fn(GroupId) -> bool) {
+        self.cursors.retain(|(group, _), _| stay(*group));
+        self.blocks.retain(|group, _| stay(*group));
+        self.dead_lists.retain(|group, _| stay(*group));
+        self.looks.retain(|group, _| stay(*group));
+        self.floors.retain(|group, _| stay(*group));
+    }
+
+    /// One pass over the groups; what it knew of any other is forgotten.
+    /// Returns how many files were downloaded; a group's error does not stop
+    /// the others (the first is returned after the pass).
     pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
+        let here: BTreeSet<GroupId> = statuses.iter().map(|s| s.group).collect();
+        self.retain(|group| here.contains(&group));
         let (mut n, mut first_err) = (0, None);
-        for s in statuses.iter().filter(|s| s.role != Role::Leader) {
-            match self.sync_group(store, data_dir, s.group, s.applies).await {
+        for s in statuses {
+            let synced = match s.role {
+                Role::Leader => self.sync_led(store, data_dir, s.group).await,
+                _ => self.sync_group(store, data_dir, s.group, s.applies).await,
+            };
+            match synced {
                 Ok(k) => n += k,
                 Err(e) => {
                     first_err.get_or_insert(format!("group {}: {e}", s.group.0));
@@ -2480,8 +2528,15 @@ impl Keeper {
     /// The group's block files: drop the dead ones, download the new ones.
     async fn sync_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         self.drop_dead(store, data_dir, group).await?;
-        let kept = self.drop_unkept(store, data_dir, group).await?;
-        self.mirror_blocks(store, data_dir, group, kept.as_ref()).await
+        self.look(store, data_dir, group).await?;
+        self.drop_unkept(store, data_dir, group).await;
+        Ok(self.fetch_kept(store, data_dir, group).await? + self.mirror_blocks(store, data_dir, group).await?)
+    }
+
+    /// The block files that a group led here is to have and has not.
+    async fn sync_led<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
+        self.look(store, data_dir, group).await?;
+        self.fetch_kept(store, data_dir, group).await
     }
 
     /// The group's floor as its leader last wrote it, read again only when
@@ -2509,10 +2564,8 @@ impl Keeper {
         if self.dead_lists.get(&group) == Some(&meta) {
             return Ok(());
         }
-        let Some(bytes) = get_small(store, data_dir, &key).await? else { return Ok(()) };
-        let list = String::from_utf8_lossy(&bytes);
         let mut all = true;
-        for id in list.lines().filter_map(FileId::parse).filter(|id| id.group == group) {
+        for id in read_dead(store, data_dir, group).await? {
             all &= drop_block([store], data_dir, &id, &mut self.changed).await;
         }
         if !all {
@@ -2524,36 +2577,81 @@ impl Keeper {
         Ok(())
     }
 
-    /// Remove local copies of the block files that the group's members do not
-    /// keep: those that died while this member was away or cut off from S3,
-    /// or its leader was, and those of jobs that never applied. Looked at
-    /// after a start and then once per `KEPT_LOOK_EVERY`; returns the list
-    /// if this pass read it.
-    async fn drop_unkept<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<Option<KeptBlocks>, String> {
+    /// Read which block files the group's members keep, if that is due: after
+    /// a start and then once per `KEPT_LOOK_EVERY`. The list says of every
+    /// file from before `below` whether it is kept, so the listing for new
+    /// ones goes on from there. There is none before the leader wrote its
+    /// first: then the listing finds them all.
+    async fn look<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
         let now = Instant::now();
-        let look = self.looks.entry(group).or_insert(KeptLook { due: now, left: Vec::new() });
-        let mut kept = None;
-        if look.due <= now {
-            kept = read_kept(store, data_dir, group).await?;
-            look.left = kept.as_ref().map_or(Vec::new(), |keep| unkept_blocks(data_dir, group, keep));
-            look.due = now + KEPT_LOOK_EVERY;
+        if self.looks.get(&group).is_some_and(|look| now < look.due) {
+            return Ok(());
         }
+        let keep = match read_kept(store, data_dir, group).await {
+            Ok(Some(keep)) => keep,
+            Ok(None) => {
+                self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, left: Vec::new(), missing: Vec::new() });
+                return Ok(());
+            }
+            // What the last look left to do stays right.
+            Err(FetchFailed::Damaged { .. }) if self.looks.contains_key(&group) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let (here, left) = split_blocks(data_dir, group, &keep);
+        let mut missing: Vec<FileId> = keep.files.iter().rev().filter(|id| here.binary_search(id).is_err()).copied().collect();
+        if !missing.is_empty() {
+            // They died since the leader wrote the list.
+            let dead = read_dead(store, data_dir, group).await?;
+            missing.retain(|id| !dead.contains(id));
+        }
+        self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, left, missing });
+        let cursor = self.blocks.entry(group).or_default();
+        if cursor.gen < keep.below {
+            *cursor = BlockCursor { gen: keep.below, handled: BTreeSet::new() };
+        }
+        Ok(())
+    }
+
+    /// Download what the last look found on the list and not here: a new
+    /// member lacks them all, others one that came to S3 after the listing
+    /// went past its gen, was damaged there, or is in use again since a key
+    /// came back.
+    async fn fetch_kept<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
+        let mut n = 0;
+        while let Some(id) = self.looks.get(&group).and_then(|look| look.missing.last().copied()) {
+            let result = download_block(store, data_dir, &id).await;
+            if result == Ok(false) {
+                self.gaps.insert(Gap::lost(group));
+            }
+            if self.got(group, result)? {
+                n += 1;
+                self.changed.push(id.key());
+            }
+            if let Some(look) = self.looks.get_mut(&group) {
+                look.missing.pop();
+            }
+        }
+        Ok(n)
+    }
+
+    /// Remove local copies of the block files that the last look did not find
+    /// on the list: those that died while this member was away or cut off from S3,
+    /// or its leader was, and those of jobs that never applied.
+    async fn drop_unkept<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) {
+        let Some(look) = self.looks.get_mut(&group) else { return };
         for id in look.left.split_off(look.left.len().saturating_sub(UNKEPT_PER_PASS)) {
             drop_block([store], data_dir, &id, &mut self.changed).await;
         }
-        Ok(kept)
     }
 
-    /// Download the group's block files that are not local: they hold its
-    /// folded history, so a takeover reads them
-    /// locally. Names sort by `gen`, so a cursor finds the new ones; the
-    /// listing restarts at the cursor's gen ([`BlockCursor`]). A file that
-    /// shows up at a lower `gen` is from a deposed leader's job, which never
-    /// applies: not needed (a read that wants it anyway fetches it). After a
-    /// restart the cursor starts at the newest local block file. A file that
-    /// the members do not keep is not downloaded: `kept` is the list, in a
-    /// pass that read it; between two, only new files are met here.
-    async fn mirror_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId, kept: Option<&KeptBlocks>) -> Result<usize, String> {
+    /// Download the group's new block files: they hold its folded history, so
+    /// a takeover reads them locally. Names sort by `gen`, so a cursor finds
+    /// the new ones; the listing restarts at the cursor's gen
+    /// ([`BlockCursor`]). A file that shows up at a lower `gen` is from an
+    /// earlier leader's job, which most often never applies: if it did, the
+    /// next look finds it. Without a list of the files to keep the cursor
+    /// starts at the newest local block file.
+    async fn mirror_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.blocks.entry(group) {
             // No cursor (first pass or a restart): one directory scan,
             // kept even if S3 has nothing newer, so no rescan next pass.
@@ -2577,7 +2675,7 @@ impl Keeper {
                 continue;
             }
             let missing = tokio::fs::metadata(resolve(data_dir, &key)?).await.is_err();
-            if missing && kept.is_none_or(|k| k.keeps(&id)) {
+            if missing {
                 let result = download_block(store, data_dir, &id).await;
                 if self.got(group, result)? {
                     n += 1;
@@ -2675,7 +2773,7 @@ impl Keeper {
 
 /// The newest local warm segment of each group: the only one that can be
 /// open (appended to in 1 s slices until closed; a closed one is announced
-/// by the engine). Sweep and archive never touch it.
+/// by the engine). Archive never touches it.
 pub fn newest_warm(files: impl Iterator<Item = (GroupId, Kind, LogIndex)>) -> BTreeMap<GroupId, LogIndex> {
     let mut newest: BTreeMap<GroupId, LogIndex> = BTreeMap::new();
     for (g, _, i) in files.filter(|(_, k, _)| *k == Kind::Warm) {
@@ -2683,6 +2781,19 @@ pub fn newest_warm(files: impl Iterator<Item = (GroupId, Kind, LogIndex)>) -> BT
         *n = (*n).max(i);
     }
     newest
+}
+
+/// The segments of `files` that the engine may still write: the newest of a
+/// group, unless a snapshot at or after it is here. None is open when a
+/// snapshot begins, and no replay goes back past the newest one here.
+pub(crate) fn open_segments(files: &[(GroupId, Kind, LogIndex)]) -> BTreeMap<GroupId, LogIndex> {
+    let mut open = newest_warm(files.iter().copied());
+    for (group, _, index) in files.iter().filter(|(_, kind, _)| matches!(kind, Kind::Snap | Kind::Base)) {
+        if open.get(group).is_some_and(|segment| segment <= index) {
+            open.remove(group);
+        }
+    }
+    open
 }
 
 /// What [`archive`] may remove of one group's local warm segments.
@@ -3639,6 +3750,36 @@ mod tests {
         assert_eq!(k.take_changed(), vec![lp(Kind::Base, 16), lp(Kind::Base, 10), lp(Kind::Snap, 12)]);
     }
 
+    /// This node leaves a group, which takes its files along, and joins it
+    /// again empty while the helper runs on: everything is fetched again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_that_left_and_came_back_is_mirrored_from_the_start() {
+        let (_d, data) = data("cameback").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        for (kind, i) in [(Kind::Base, 10), (Kind::Snap, 12), (Kind::Snap, 14), (Kind::Warm, 1), (Kind::Warm, 2)] {
+            s.insert(&object_key(g, kind, LogIndex(i)), sealed(b"bytes"));
+        }
+        s.insert(&sec_key(14, 14), b"part".to_vec());
+        let [old, new] = stored_blocks(&s, [5, 9]);
+        s.insert(&kept_blocks_key(g), kept(8, &[&old]).encode());
+        let here = |data: &str| (local_files(data, None), local_gens(data));
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
+        let all = here(&data);
+        assert_eq!(all.1, [old.gen.0, new.gen.0]);
+        let leave = || ["snap", "warm", "runs"].map(|kind| std::fs::remove_dir_all(Path::new(&data).join(kind).join("1")).unwrap());
+        leave();
+        assert_eq!(k.sync(&s, &data, &[]).await, Ok(0));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
+        assert_eq!(here(&data), all);
+        // It left and came back while one pass ran: no pass saw it gone.
+        leave();
+        k.forget(&BTreeSet::from([g]));
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
+        assert_eq!(here(&data), all);
+    }
+
     /// A damaged object is passed over: what comes after it is mirrored, and
     /// the members hear of it.
     #[tokio::test(flavor = "multi_thread")]
@@ -4044,6 +4185,23 @@ mod tests {
         assert_eq!(stores[1].keys(), [key(Kind::Base, 3), key(Kind::Snap, 2), key(Kind::Snap, 4), key(Kind::Snap, 5)]);
     }
 
+    /// The only write of a group made its segment and its snapshot, both named
+    /// by its entry: the sweep stores the newest segment too, as it is closed,
+    /// and the snapshot only after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_stores_the_newest_segment_before_the_snapshot_at_it() {
+        let (_d, data) = data("sweep-newest").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let segment = local_path(GroupId(1), Kind::Warm, LogIndex(5));
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &empty_snapshot(&mut st));
+        put(&data, &segment, b"cut short by a crash");
+        let (stores, slots) = ([Arc::new(MemStore::new(DcId(1)))], [Semaphore::new(1)]);
+        assert_eq!(upload_sweep::<plinth_kvtest::Kv, _>(&stores, &data, B, &slots).await, 0);
+        put(&data, &segment, &sealed(b"records"));
+        assert_eq!(upload_sweep::<plinth_kvtest::Kv, _>(&stores, &data, B, &slots).await, 2);
+        assert_eq!(stores[0].keys(), [Kind::Snap, Kind::Warm].map(|kind| object_key(GroupId(1), kind, LogIndex(5))));
+    }
+
     #[tokio::test]
     async fn a_listing_of_side_parts_ends_at_the_first_young_one() {
         let s = MemStore::new(DcId(1));
@@ -4091,6 +4249,20 @@ mod tests {
         s.insert(&sec_key(9, 90), b"p9".to_vec());
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![sec(9)]);
+    }
+
+    #[test]
+    fn a_segment_at_or_below_a_snapshot_is_not_open() {
+        let open = |snapshot| {
+            let warm = [2, 6].map(|i| (GroupId(1), Kind::Warm, LogIndex(i)));
+            let other = [(GroupId(1), Kind::Sec, LogIndex(9)), (GroupId(2), Kind::Snap, LogIndex(9))];
+            open_segments(&[&warm[..], &other, &[snapshot]].concat())
+        };
+        let newest = BTreeMap::from([(GroupId(1), LogIndex(6))]);
+        for kind in [Kind::Snap, Kind::Base] {
+            assert_eq!(open((GroupId(1), kind, LogIndex(5))), newest);
+            assert_eq!(open((GroupId(1), kind, LogIndex(6))), BTreeMap::new());
+        }
     }
 
     #[test]
@@ -4297,7 +4469,7 @@ mod tests {
         let s = MemStore::new(DcId(1));
         let status = |g, role| GroupStatus { group: GroupId(g), role, ..keeper_status().remove(0) };
         let leader = GroupStatus { warm_floor: Some(LogIndex(30)), keep_warm: vec![LogIndex(20)], ..status(1, Role::Leader) };
-        put_small(&s, &data, &floor_key(GroupId(2)), b"all").await.unwrap();
+        put_small(&s, &data, &floor_key(GroupId(2)), b"all", PutRule::Replace).await.unwrap();
         let rules = warm_rules(&s, &data, &[leader, status(2, Role::Keeper), status(3, Role::Learner)]).await;
         assert_eq!(rules[&GroupId(1)], WarmRule { floor: Floor::Below(LogIndex(30)), keep: BTreeSet::from([LogIndex(20)]) });
         assert_eq!(rules[&GroupId(2)], WarmRule { floor: Floor::All, keep: BTreeSet::new() });
@@ -4306,7 +4478,7 @@ mod tests {
         *lock(&s.fail_gets) = 1;
         assert!(read_floor(&s, &data, GroupId(2)).await.unwrap_err().contains("injected"));
         *lock(&s.corrupt_next) = true;
-        put_small(&s, &data, &floor_key(GroupId(4)), b"5").await.unwrap();
+        put_small(&s, &data, &floor_key(GroupId(4)), b"5", PutRule::Replace).await.unwrap();
         assert!(read_floor(&s, &data, GroupId(4)).await.unwrap_err().contains("CRC"));
         assert_eq!(warm_rules(&s, &data, &[status(4, Role::Keeper)]).await[&GroupId(4)], WarmRule::default());
         assert_eq!(tmp_files(&data), 0);
@@ -4698,10 +4870,10 @@ mod tests {
         assert!(remove_local(&data, "../x").await.is_err());
         let s = MemStore::new(DcId(1));
         *lock(&s.fail_puts) = 1;
-        assert!(put_small(&s, &data, "n", b"").await.unwrap_err().contains("injected"));
+        assert!(put_small(&s, &data, "n", b"", PutRule::Replace).await.unwrap_err().contains("injected"));
         assert_eq!(get_small(&s, &data, "n").await, Ok(None));
         for bytes in [&b"one"[..], b"other"] {
-            put_small(&s, &data, "n", bytes).await.unwrap();
+            put_small(&s, &data, "n", bytes, PutRule::Replace).await.unwrap();
             assert_eq!(get_small(&s, &data, "n").await, Ok(Some(bytes.to_vec())), "written over");
         }
         s.damage("n");
@@ -4989,6 +5161,87 @@ mod tests {
         assert!(!held(live) && held(young));
     }
 
+    /// The gens of the block files of group 1 in `data`, sorted.
+    fn local_gens(data: &str) -> Vec<u64> {
+        let mut gens: Vec<u64> = local_blocks(data, GroupId(1)).iter().map(|id| id.gen.0).collect();
+        gens.sort_unstable();
+        gens
+    }
+
+    /// Block files of group 1 with these gens in `s`.
+    fn stored_blocks<const N: usize>(s: &MemStore, gens: [u64; N]) -> [FileId; N] {
+        gens.map(|gen| {
+            let id = FileId::of(GroupId(1), LogIndex(gen), b"block");
+            s.insert(&id.key(), b"block".to_vec());
+            id
+        })
+    }
+
+    /// S3 fails in the middle of a new member's first pass: the next one goes
+    /// on with the files that are kept, and fetches none that died.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_whose_pass_was_cut_short_fetches_no_dead_file() {
+        let (_d, data) = data("keepercut").await;
+        let s = MemStore::new(DcId(1));
+        let files = stored_blocks(&s, [1, 2, 3, 4, 5, 6, 7, 8]);
+        s.insert(&kept_blocks_key(GroupId(1)), kept(7, &[&files[0], &files[2], &files[5]]).encode());
+        *lock(&s.fail_get_of) = Some(files[2].key());
+        let mut k = Keeper::new(HOUR);
+        assert!(k.sync(&s, &data, &keeper_status()).await.unwrap_err().contains("injected"));
+        assert_eq!(local_gens(&data), [1]);
+        let second = k.sync(&s, &data, &keeper_status()).await;
+        assert_eq!((second, local_gens(&data)), (Ok(4), vec![1, 3, 6, 7, 8]));
+    }
+
+    /// Every member, the leader too, fetches what the list names and it has
+    /// not, whatever the listing went past: a file that came to S3 late, one
+    /// that was damaged there, one in use again. Not one that died since the
+    /// list was written. One that S3 lost is asked from the members.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_fetches_the_kept_files_it_has_not() {
+        for role in [Role::Learner, Role::Leader] {
+            let (_d, data) = data(&format!("keptfetch{role:?}")).await;
+            let s = MemStore::new(DcId(1));
+            let g = GroupId(1);
+            let statuses = [GroupStatus { role, ..keeper_status().remove(0) }];
+            let look = |files: &[&FileId]| s.insert(&kept_blocks_key(g), kept(30, files).encode());
+            let [hurt, there] = stored_blocks(&s, [10, 20]);
+            s.damage(&hurt.key());
+            look(&[&hurt, &there]);
+            let mut k = Keeper::new(HOUR);
+            assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
+            assert_eq!(k.take_gaps(), BTreeSet::from([Gap { group: g, damaged: Some(hurt.key()) }]));
+            let [late, dead, mended] = stored_blocks(&s, [5, 6, 10]);
+            let lost = FileId::of(g, LogIndex(7), b"lost");
+            s.insert(&dead_list_key(g), format!("{}\n", dead.key()).into_bytes());
+            look(&[&late, &dead, &lost, &mended, &there]);
+            assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0), "looked at once an hour");
+            k.looks.get_mut(&g).unwrap().due = Instant::now();
+            assert_eq!(k.sync(&s, &data, &statuses).await, Ok(2));
+            assert_eq!(local_gens(&data), [5, 10, 20]);
+            assert_eq!(k.take_gaps(), BTreeSet::from([Gap::lost(g)]));
+            assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
+            assert_eq!(k.take_gaps(), BTreeSet::new(), "asked once a look");
+        }
+    }
+
+    /// A list that cannot be read says nothing: a member that never read one
+    /// waits for the next, as it cannot tell the dead files from the others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_member_waits_for_a_list_it_can_read() {
+        let (_d, data) = data("keptdamaged").await;
+        let s = MemStore::new(DcId(1));
+        let files = stored_blocks(&s, [1, 2]);
+        let list = kept(3, &[&files[1]]).encode();
+        s.insert(&kept_blocks_key(GroupId(1)), list.clone());
+        s.damage(&kept_blocks_key(GroupId(1)));
+        let mut k = Keeper::new(HOUR);
+        assert!(k.sync(&s, &data, &keeper_status()).await.unwrap_err().contains("damaged"));
+        s.insert(&kept_blocks_key(GroupId(1)), list);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
+        assert_eq!(local_gens(&data), [2]);
+    }
+
     /// The file of a job that never applied leaves the members that mirrored
     /// it too. A later job may write a file of the same name: it is kept.
     #[tokio::test(flavor = "multi_thread")]
@@ -5009,6 +5262,35 @@ mod tests {
         s.insert(&kept_blocks_key(GroupId(1)), kept(6, &[&id]).encode());
         assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
         assert!(held());
+    }
+
+    /// What the members read of a group stays readable, also if it takes no
+    /// writes: a store that lost or damaged it gets it again with the next
+    /// list of files to keep.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_keepers_read_is_written_again_with_every_list() {
+        let (_d, data) = data("rewritten").await;
+        let (stores, lists) = ([Arc::new(MemStore::new(DcId(1)))], KeptLists::default());
+        let s = &stores[0];
+        let [dead, live] = stored_blocks(s, [5, 6]);
+        let statuses = [GroupStatus { warm_floor: Some(LogIndex(20)), ..leader_with_dead(&[&dead]) }];
+        let mut c = Collector::new(lists.clone());
+        let mut pass = async |list: Option<KeptBlocks>| {
+            lock(&lists).extend(list.map(|list| (GroupId(1), list)));
+            assert_eq!(c.pass(&stores, &data, &statuses).await, Ok(0));
+        };
+        let keys = [kept_blocks_key, dead_list_key, floor_key].map(|key| key(GroupId(1)));
+        let list = || Some(kept(9, &[&live]));
+        pass(list()).await;
+        let written = keys.clone().map(|key| s.get(&key).unwrap());
+        for hurt in [MemStore::damage, MemStore::remove] {
+            keys.iter().for_each(|key| hurt(s, key));
+            pass(None).await;
+            pass(list()).await;
+            for (key, bytes) in keys.iter().zip(&written) {
+                assert_eq!(get_small(&**s, &data, key).await, Ok(Some(bytes.clone())), "{key}");
+            }
+        }
     }
 
     /// S3 is away for longer than the state lists a dead file. Afterwards it
