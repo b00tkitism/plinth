@@ -2252,25 +2252,14 @@ impl Keeper {
 
         // The newest base after it; older ones are never needed.
         let mut floor = start.unwrap_or(LogIndex(0));
-        let mut newest: Option<(LogIndex, String)> = None;
-        let mut listed = None;
         let prefix = object_prefix(group, Kind::Base);
         let keys = list_all(store, &prefix, self.cursors.get(&(group, Kind::Base)).cloned()).await?;
-        for k in &keys {
-            if let Some(i) = parse_object_key(&prefix, k) {
-                if i > floor && newest.as_ref().is_none_or(|(b, _)| i > *b) {
-                    newest = Some((i, k.clone()));
-                }
-            }
-        }
-        if let Some(last) = keys.last() {
-            listed = Some(last.clone());
-        }
-        if let Some((index, key)) = newest {
+        let mut newer: Vec<(LogIndex, &String)> = keys.iter().filter_map(|k| Some((parse_object_key(&prefix, k)?, k))).filter(|(i, _)| *i > floor).collect();
+        while let Some((index, key)) = newer.pop() {
             let rel = local_path(group, Kind::Base, index);
             // An error leaves the cursors where they were: the base is
             // listed again next pass, never skipped.
-            let result = download_verified(store, data_dir, &key, &rel, None).await;
+            let result = download_verified(store, data_dir, key, &rel, None).await;
             if result == Ok(false) {
                 // Listed but gone: list again next pass.
                 self.cursors.remove(&(group, Kind::Base));
@@ -2281,10 +2270,11 @@ impl Keeper {
                 self.changed.push(rel);
                 floor = index;
                 self.supersede(data_dir, group, index, start);
+                break;
             }
         }
-        if let Some(last) = listed {
-            self.cursors.insert((group, Kind::Base), last);
+        if let Some(last) = keys.last() {
+            self.cursors.insert((group, Kind::Base), last.clone());
         }
 
         // Every delta after the base that is not local.
@@ -3523,7 +3513,7 @@ mod tests {
             s.damage(&key);
             damaged.insert(Gap { group: g, damaged: Some(key) });
         };
-        for (kind, i) in [(Kind::Base, 5), (Kind::Snap, 6), (Kind::Snap, 7), (Kind::Warm, 1), (Kind::Warm, 2)] {
+        for (kind, i) in [(Kind::Snap, 2), (Kind::Base, 3), (Kind::Base, 5), (Kind::Snap, 6), (Kind::Snap, 7), (Kind::Warm, 1), (Kind::Warm, 2)] {
             s.insert(&object_key(g, kind, LogIndex(i)), sealed(b"bytes"));
         }
         s.insert(&sec_key(7, 7), b"part".to_vec());
@@ -3534,8 +3524,8 @@ mod tests {
             hurt(key);
         }
         let mut k = Keeper::new(HOUR);
-        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(3));
-        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Snap, LogIndex(7)), local_path(g, Kind::Warm, LogIndex(2)), second.key()]);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(4));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(3)), local_path(g, Kind::Snap, LogIndex(7)), local_path(g, Kind::Warm, LogIndex(2)), second.key()]);
         assert_eq!(k.take_gaps(), damaged);
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         assert_eq!(k.take_gaps(), BTreeSet::new(), "not read again");
