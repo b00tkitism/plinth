@@ -17,7 +17,7 @@ use plinth_core::cold::FileId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Semaphore;
 
 /// Retry delays of a failing store.
@@ -1198,6 +1198,9 @@ pub(crate) async fn read_range(path: &Path, offset: u64, len: u64) -> std::io::R
 /// the engine is told of it exactly then, and a crash in between leaves at
 /// most an object in S3 that no key refers to (a retry of the same job
 /// finds it identical; a later job has another `gen`, so another name).
+/// An earlier job of the same name that never applied left a dead marker
+/// (`remove_orphan`): it goes first, so that keepers keep this file. If it
+/// cannot, they only read the file from S3 when they need it.
 /// `slots` are the stores' upload slots (index as `stores`).
 pub async fn store_block<S: ObjectStore>(
     stores: &[Arc<S>],
@@ -1222,6 +1225,9 @@ pub async fn store_block<S: ObjectStore>(
             return Err(format!("{key}: no upload slots for every store"));
         }
         for (store, slots) in stores.iter().zip(slots) {
+            if let Err(e) = store.delete(&dead_marker(id)).await {
+                eprintln!("plinth-helper: {key} may stay marked as dead: {e}");
+            }
             // The key names the CRC: an existing object is the same file.
             upload_path(store.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
         }
@@ -1561,7 +1567,8 @@ async fn download_block<S: ObjectStore>(store: &S, data_dir: &str, id: &FileId) 
 
 /// S3 key of the marker that says block file `id` is dead:
 /// `runs/<group>/dead/<name>`. Keepers never download a marked
-/// file. Markers stay: nothing is deleted from S3.
+/// file and drop their copy of it. Markers stay (one goes only if a job
+/// writes a file of that name again, `store_block`).
 pub fn dead_marker(id: &FileId) -> String {
     let dir = format!("runs/{}/", id.group.0);
     id.key().replacen(&dir, &format!("{dir}dead/"), 1)
@@ -1569,7 +1576,8 @@ pub fn dead_marker(id: &FileId) -> String {
 
 /// S3 key of a group's dead list: the block files the leader's state lists
 /// as dead (at most the last hour's), one key per line. The leader rewrites
-/// it as it changes; running keepers delete their copies from it. A name
+/// it as it changes; running keepers delete their copies from it, and find
+/// what it no longer lists by the markers (`Keeper::drop_marked`). A name
 /// cursor over the markers would miss files that die out of `gen` order (a
 /// quiet key keeps an old file alive long after newer ones died).
 pub fn dead_list_key(group: GroupId) -> String {
@@ -1724,6 +1732,27 @@ async fn remove_dead_file<'a, S: ObjectStore + 'a>(stores: impl IntoIterator<Ite
     remove_local(data_dir, &key).await
 }
 
+/// Mark block file `id` as dead in every store.
+async fn mark_dead<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, id: &FileId) -> Result<(), String> {
+    for store in stores {
+        put_small(store.as_ref(), data_dir, &dead_marker(id), b"", PutRule::CreateOnly).await?;
+    }
+    Ok(())
+}
+
+/// Remove the local copy of block file `key`, written by a job that never
+/// applied, and mark it as dead, so that the members that mirrored it drop
+/// theirs. S3 keeps the file. `Ok(false)` if there is none here.
+pub async fn remove_orphan<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, key: &str) -> Result<bool, String> {
+    let removed = remove_local(data_dir, key).await?;
+    if let Some(id) = FileId::parse(key) {
+        if let Err(e) = mark_dead(stores, data_dir, &id).await {
+            eprintln!("plinth-helper: other members may keep {key}: {e}");
+        }
+    }
+    Ok(removed)
+}
+
 /// The leader side of GC, one pass per GC pass
 /// ([`gc_pass`]) over the groups this node leads: remove the block files the
 /// state lists as dead (`GroupStatus.dead_blocks`, sent every 30 s and at
@@ -1827,9 +1856,7 @@ impl Collector {
                     continue;
                 }
             }
-            for store in stores {
-                put_small(store.as_ref(), data_dir, &dead_marker(&id), b"", PutRule::CreateOnly).await?;
-            }
+            mark_dead(stores, data_dir, &id).await?;
             c.marked.insert(key.to_string());
         }
         // Only marked files are listed: a keeper never meets a listed file
@@ -1986,6 +2013,8 @@ pub struct Keeper {
     blocks: BTreeMap<GroupId, BlockCursor>,
     /// Per group, the dead list last applied (its length and CRC).
     dead_lists: BTreeMap<GroupId, ObjectMeta>,
+    /// Per group, the look at its files' dead markers.
+    marks: BTreeMap<GroupId, MarkCheck>,
     /// Per group, the floor object last read (its length and CRC) and its value.
     floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
     /// Files created, replaced or removed since the last `take_changed`.
@@ -1993,6 +2022,21 @@ pub struct Keeper {
     /// True if this node leads a group now (the newest status, read live;
     /// `None`: only the pass's statuses count).
     leads: Option<Leads>,
+}
+
+/// How often a keeper looks at the dead marker of every block file it holds.
+const MARKS_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Block files of one group looked at in one pass: with many files the
+/// other groups do not wait.
+const MARKS_PER_PASS: usize = 16;
+
+/// A keeper's look at the dead markers of a group's block files.
+struct MarkCheck {
+    /// When the next look starts.
+    due: Instant,
+    /// Files of the running look that are still to be asked for.
+    left: Vec<FileId>,
 }
 
 /// Reads the newest status: true if this node leads the group.
@@ -2032,7 +2076,7 @@ impl BlockCursor {
 impl Keeper {
     /// A keeper with no cursors; `window` is the archive window.
     pub fn new(window: Duration) -> Self {
-        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), leads: None }
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), marks: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), leads: None }
     }
 
     /// Check the newest status with `leads` before removing a group's
@@ -2131,9 +2175,7 @@ impl Keeper {
         n += self.newest_side(store, data_dir, group).await?;
 
         if applies {
-            self.drop_dead(store, data_dir, group).await?;
-            n += self.mirror_blocks(store, data_dir, group).await?;
-            return Ok(n);
+            return Ok(n + self.sync_blocks(store, data_dir, group).await?);
         }
         // Every warm segment that is not local and not covered by the
         // leader's floor (a new keeper back-fills the rest; covered ones
@@ -2162,8 +2204,14 @@ impl Keeper {
         // Only a `Below` floor: a stale `All` would cover a segment
         // written since, and the cursor would pass it for good.
         n += self.fetch_missing(store, data_dir, (group, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
+        Ok(n + self.sync_blocks(store, data_dir, group).await?)
+    }
+
+    /// The group's block files: drop the dead ones, download the new ones.
+    async fn sync_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         self.drop_dead(store, data_dir, group).await?;
-        n += self.mirror_blocks(store, data_dir, group).await?;
+        let n = self.mirror_blocks(store, data_dir, group).await?;
+        self.drop_marked(store, data_dir, group).await?;
         Ok(n)
     }
 
@@ -2184,8 +2232,7 @@ impl Keeper {
 
     /// Remove local copies of the block files the leader lists as dead
     /// (its dead list object), when that list changed since the last pass.
-    /// A keeper down longer than the list holds a file (an hour) keeps its
-    /// copy: a leak, never a loss.
+    /// What the list no longer names goes by its marker (`drop_marked`).
     async fn drop_dead<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
         let key = dead_list_key(group);
         let Some(meta) = store.head(&key).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(()) };
@@ -2211,6 +2258,32 @@ impl Keeper {
         // Applied whole: the next change is read again (a newer list than
         // this HEAD showed is read again too, which is harmless).
         self.dead_lists.insert(group, meta);
+        Ok(())
+    }
+
+    /// Remove local copies of block files with a dead marker, whatever the
+    /// dead list names: files that died while this keeper was away or cut off
+    /// from S3, and files of jobs that never applied. Every local file is
+    /// looked at after a start and then once per `MARKS_EVERY`,
+    /// `MARKS_PER_PASS` in one pass.
+    async fn drop_marked<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
+        let now = Instant::now();
+        let check = self.marks.entry(group).or_insert(MarkCheck { due: now, left: Vec::new() });
+        if check.due <= now {
+            check.left = tokio::task::block_in_place(|| local_blocks(data_dir, group));
+            check.due = now + MARKS_EVERY;
+        }
+        for _ in 0..MARKS_PER_PASS {
+            let Some(id) = check.left.last() else { break };
+            if is_dead(store, id).await? {
+                match remove_dead_file([store], data_dir, id).await {
+                    Ok(true) => self.changed.push(id.key()),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("plinth-helper: gc: {e}"),
+                }
+            }
+            check.left.pop();
+        }
         Ok(())
     }
 
@@ -4322,6 +4395,69 @@ mod tests {
         let blocks = list_until(&s, "runs/1/", None, Some("runs/1/:")).await.unwrap();
         assert_eq!(blocks, vec![old.key(), dead.key(), live.key()]);
         assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// A member that was away while files died finds the dead list without
+    /// them: it asks S3 for the marker of every block file it holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_drops_files_that_died_while_it_was_away() {
+        let (_d, data) = data("keeperaway").await;
+        let s = MemStore::new(DcId(1));
+        let held = |id: &FileId| Path::new(&data).join(id.key()).exists();
+        let files: Vec<FileId> = (1..=MARKS_PER_PASS as u64 + 3).map(|gen| FileId::of(GroupId(1), LogIndex(gen), b"block")).collect();
+        let (live, dead) = files.split_last().unwrap();
+        for id in &files {
+            put(&data, &id.key(), b"block");
+            s.insert(&id.key(), b"block".to_vec());
+        }
+        for id in dead {
+            s.insert(&dead_marker(id), vec![]);
+        }
+        s.insert(&dead_list_key(GroupId(1)), Vec::new());
+        // One is damaged here and S3 lost it: kept, and the others still go.
+        put(&data, &dead[1].key(), b"bl?ck");
+        s.delete(&dead[1].key()).await.unwrap();
+        let mut k = Keeper::new(HOUR);
+        for _ in 0..2 {
+            assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        }
+        let left: Vec<&FileId> = files.iter().filter(|id| held(id)).collect();
+        assert_eq!(left, vec![&dead[1], live]);
+        assert_eq!(k.take_changed().len(), dead.len() - 1);
+        // One that dies while S3 cannot be reached goes with the next check.
+        s.insert(&dead_marker(live), vec![]);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert!(held(live), "looked at once a day");
+        k.marks.get_mut(&GroupId(1)).unwrap().due = Instant::now();
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert!(!held(live));
+    }
+
+    /// The file of a job that never applied leaves the members that mirrored
+    /// it too. A later job may write a file of the same name: it is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keepers_drop_the_file_of_a_job_that_never_applied() {
+        let (_l, leader) = data("keeperorphanleader").await;
+        let (_d, data) = data("keeperorphan").await;
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = [s.clone()];
+        let id = FileId::of(GroupId(1), LogIndex(5), b"block");
+        let held = || Path::new(&data).join(id.key()).exists();
+        store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
+        assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
+        assert_eq!(remove_orphan(&stores, &leader, &id.key()).await, Ok(true));
+        assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(0));
+        assert!(!held());
+        store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
+        assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
+        assert!(held());
+        // A store that refuses the marker, or to delete it, stops neither
+        // the removal here nor the next job.
+        *lock(&s.fail_puts) = 1;
+        assert_eq!(remove_orphan(&stores, &leader, &id.key()).await, Ok(true));
+        assert_eq!(s.get(&dead_marker(&id)), None);
+        *lock(&s.deletes_left) = Some(0);
+        store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

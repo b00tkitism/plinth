@@ -5,8 +5,9 @@
 //! (`RunMeta::pages`), and the carried runs in it with their records'
 //! copies. A file is dead once that is 0: from the end of that
 //! batch, it is listed for deletion after `Tune::gc_grace_ms` and forgotten
-//! `DEAD_KEPT_MS` after it died (deletes are idempotent, so nothing
-//! acknowledges them). A file under half live (`2 * bytes < len`) is
+//! `DEAD_KEPT_MS` after it died, not counting the time the whole group was
+//! stopped (deletes are idempotent, so nothing acknowledges them; a member
+//! away for longer asks S3 for the files' dead markers). A file under half live (`2 * bytes < len`) is
 //! draining: the next reindex of each key still referring to it rewrites
 //! those pages into its new file (`State::cold_jobs_due`), so its count falls
 //! to 0.
@@ -54,6 +55,11 @@ pub const FILE_ID_BYTES: usize = 8 + 8 + 4 + 8;
 /// How long a dead file stays listed after it died. `Tune::gc_grace_ms`
 /// must be shorter, or the file is never listed.
 pub const DEAD_KEPT_MS: u64 = 60 * 60_000;
+
+/// The most of the time between two batches that counts for how long a
+/// file has been dead. A longer one may be a stop of the whole group, when
+/// no leader listed anything.
+const GAP_COUNTED_MS: u64 = 10 * 60_000;
 
 /// The liveness table of one group's block files.
 #[derive(Debug, Default)]
@@ -214,6 +220,19 @@ impl BlockFiles {
     /// True if `f` is draining.
     pub fn is_draining(&self, f: &FileId) -> bool {
         self.draining.contains(f)
+    }
+
+    /// A batch at `time` starts, the one before was at `last`: of a long gap
+    /// only `GAP_COUNTED_MS` count, so a file that died shortly before the
+    /// whole group stopped is still listed after the start. O(1) without
+    /// such a gap.
+    #[inline]
+    pub(crate) fn pass_gap(&mut self, last: LogTime, time: LogTime) {
+        let skipped = time.0.saturating_sub(last.0).saturating_sub(GAP_COUNTED_MS);
+        if skipped > 0 && !self.dead.is_empty() {
+            self.dead.values_mut().for_each(|t| *t = t.plus_ms(skipped));
+            self.dead_order = self.dead.iter().map(|(f, t)| (*t, *f)).collect();
+        }
     }
 
     /// End of a batch at `time`: files released in it (and not taken again)

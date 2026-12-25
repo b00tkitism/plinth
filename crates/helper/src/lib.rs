@@ -608,12 +608,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::RemoveOrphan { group, key } => {
-                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 tokio::spawn(async move {
-                    // Only locally: S3 keeps it, and no marker, as a later
-                    // job of the same gen and keys writes the same name. A
-                    // keeper that mirrored it keeps it (a leak, never a loss).
-                    match jobs::remove_local(&cfg.data_dir, &key).await {
+                    match jobs::remove_orphan(&stores, &cfg.data_dir, &key).await {
                         Ok(true) => tell_changed(&events, vec![key]).await,
                         Ok(false) => {}
                         Err(e) => eprintln!("plinth-helper: orphaned job file {key}: {e}"),

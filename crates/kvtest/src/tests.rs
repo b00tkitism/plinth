@@ -1158,3 +1158,26 @@ fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
         assert_eq!(h.one(freeze).0, KvReply::Done { version: 0 }, "{unit:?}");
     }
 }
+
+/// A block file that dies just before every server of the group stops for
+/// longer than dead files stay listed: the members still hear of it after
+/// the start, and it is forgotten once the group ran for that long.
+#[test]
+fn a_dead_block_file_is_still_listed_after_a_long_stop() {
+    const MIN: u64 = 60_000;
+    let mut h = H::new();
+    let at = |h: &mut H, time: u64| {
+        h.index += 1;
+        h.s.apply(LogIndex(h.index), 1, LogTime(time), &[], &mut Effects::default());
+        h.s.block_files_dead(LogTime(time))
+    };
+    let start = 100 * MIN;
+    at(&mut h, start - 1);
+    let file = plinth_core::cold::FileId::of(G, LogIndex(3), b"block");
+    h.s.sh.units.cold.written(file);
+    assert!(at(&mut h, start).is_empty(), "reads in flight may still need it");
+    let back = start + 600 * MIN;
+    assert_eq!(at(&mut h, back), vec![file.key()]);
+    let listed = (1..=60).take_while(|m| !at(&mut h, back + m * MIN).is_empty()).count();
+    assert_eq!(listed, 49, "the stop counts as 10 minutes of the hour");
+}

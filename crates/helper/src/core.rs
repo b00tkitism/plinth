@@ -342,8 +342,9 @@ pub enum Action {
     },
     /// Remove a local block file whose `IndexMerge` never applied (not
     /// sent, or refused): no state refers to it or ever lists it dead. S3
-    /// keeps its copy. The group runs no new job until `OrphanRemoved`, so
-    /// the removal never meets a new file of the same name.
+    /// keeps its copy, marked as dead for the members that mirrored it. The
+    /// group runs no new job until `OrphanRemoved`, so the removal never
+    /// meets a new file of the same name.
     RemoveOrphan {
         /// Group.
         group: GroupId,
