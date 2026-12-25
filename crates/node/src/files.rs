@@ -2776,6 +2776,29 @@ mod tests {
         assert_eq!(d.slots.take_counts().expired, 0);
     }
 
+    /// Cancelling queued read jobs on leadership loss must remove their
+    /// entries from `ReadSlots` so a stale ghost at the FIFO front cannot
+    /// poison `enqueue` once `READ_QUEUE_WAIT_MS` elapses.
+    #[test]
+    fn cancelled_read_jobs_do_not_poison_the_read_queue() {
+        let mut d = DiskReads::with_bounds(16, 4);
+        let mut s = sink();
+        assert!(d.slots.take(4));
+        let mut r1 = Reads::<u8, ()>::new(GroupId(1), Lane::Prepares);
+        let three = vec![read("a"), read("b"), read("c")];
+        assert!(r1.start(three, (), 1, Round::First, &idle(), &mut d, &mut s).is_none());
+        assert_eq!(d.slots.queued(), 1);
+        assert_eq!(r1.cancel_all(&mut d, &mut s), vec![1]);
+        assert_eq!(d.slots.queued(), 0);
+        d.slots.release(2);
+        assert_eq!(d.slots.next_waiter(), None);
+        assert!(d.slots.take(2));
+        s.now = Mono(0).plus_ms(READ_QUEUE_WAIT_MS);
+        let mut r2 = Reads::<u8, ()>::new(GroupId(2), Lane::Prepares);
+        assert!(r2.start(vec![read("x")], (), 2, Round::First, &idle(), &mut d, &mut s).is_none(), "cancelled job poisoned ReadSlots::enqueue");
+        assert_eq!(d.slots.queued(), 1);
+    }
+
     /// `EMFILE` is a shortage, not a failed read: idle handles are closed
     /// and the open is sent again at the next tick; only after many ticks
     /// is the job answered `Busy`.

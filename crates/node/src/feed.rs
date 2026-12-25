@@ -963,6 +963,43 @@ mod tests {
         }
     }
 
+    /// A continuation window from `at > 0` for a reader at `pos.offset == 0`
+    /// never read the segment header (`s.before` is `None`): if the earlier
+    /// span from offset 0 was replaced meanwhile, `QuietSpans::note` must not
+    /// insert a span starting at 0 with a fabricated `before = 0` that skips
+    /// `Stop::Gap` for a lagging reader.
+    #[test]
+    fn continuation_window_from_offset_zero_never_fabricates_zero_before() {
+        use plinth_state::warm::SegmentWriter;
+        let prev = (G, LogIndex(6));
+        let before = FeedPos { group: prev.0, seg: prev.1, offset: 70, last: FeedMark { index: LogIndex(8), term: 2 } };
+        let mut s = Seg::new(0);
+        let w = SegmentWriter::after(G, LogIndex(10), plinth_core::LogTime(1), before);
+        let open = w.open_seg();
+        s.bytes = w.finish(open).bytes;
+        let u1 = s.unit(b"first non-feed window");
+        let w1 = u1.0 + u64::from(u1.1);
+        let u2 = s.unit(b"second non-feed window");
+        let w2 = u2.0 + u64::from(u2.1);
+        let after_r1 = s.feed(11, 2, false, &[(&[], b"r1")]);
+        s.unit(b"trailing quiet stretch");
+        let _ = s.trailer();
+        let at_start = |index| FeedPos { group: G, seg: LogIndex(10), offset: 0, last: FeedMark { index: LogIndex(index), term: 2 } };
+        let pos_a = at_start(8);
+        let mut q = QuietSpans::new(8);
+        let s1 = scan(&s.bytes[..w1 as usize], 0, pos_a, None, usize::MAX, &|_| true);
+        assert_eq!((s1.records.len(), s1.passed, s1.before), (0, w1, Some(before)));
+        q.note(G, pos_a, &s1);
+        let pos_b = FeedPos { group: G, seg: LogIndex(10), offset: after_r1, last: FeedMark { index: LogIndex(11), term: 2 } };
+        let s_b = scan(&s.bytes[after_r1 as usize..], after_r1, pos_b, None, usize::MAX, &|_| true);
+        assert_eq!(s_b.stop, Stop::Trailer);
+        q.note(G, pos_b, &s_b);
+        let s2 = scan(&s.bytes[w1 as usize..w2 as usize], w1, pos_a, None, usize::MAX, &|_| true);
+        assert_eq!((s2.records.len(), s2.passed, s2.before), (0, w2, None));
+        q.note(G, pos_a, &s2);
+        assert_eq!(q.read_from(G, at_start(5)), (0, false), "must not skip header with fabricated before=0");
+    }
+
     /// A mark (a record without entries) moves the reader on, marked
     /// with its entry, and is not sent; frames that are not the feed's move
     /// only `passed`, so a window of them alone leaves the reader where it

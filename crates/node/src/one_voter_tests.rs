@@ -3309,3 +3309,169 @@ fn the_reindex_jobs_of_many_groups_never_overflow_the_helpers_link() {
         assert!(asked.into_iter().eq((1..=GROUPS).map(GroupId)), "a job of each");
     }
 }
+
+/// A self-fenced 1-voter engine whose in-flight unit load finishes while
+/// fenced must not apply the committed write or acknowledge the client via
+/// `unit_in` (if the group was restored elsewhere and dropped before `Map`,
+/// the client must never see `Done`; if the fence ends without drop, apply
+/// resumes cleanly).
+#[test]
+fn a_fenced_lone_voter_does_not_apply_committed_writes_when_unit_loads_finish() {
+    fn run<E: LoneEngine>(drop_group: bool) {
+        let k = key(42);
+        let (mut c, _) = lone_with_snapshot_of::<E>(&[k]);
+        c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+        c.run_until(500, |_, _| false);
+        let client = c.w.connect_test(0, Listener::Client);
+        let syncs = c.w.log_syncs.len();
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: send(k, 9) }));
+        assert!((0..5_000).any(|_| { c.w.step(); c.w.log_syncs.len() > syncs }), "write never persisted: {}", c.w.describe());
+        assert!(client_replies(&mut c.w, client).is_empty(), "answered before apply");
+        c.w.nodes[0].debug_evict();
+        assert!(c.w.nodes[0].leader_state(G1).is_some_and(|st| st.sh.units.out_of_ram(plinth_state::store::bkey(k))), "unit not evicted");
+        let waits = |w: &TestWorld<E>| w.nodes[0].groups.get(&G1).and_then(|g| g.leader_side()).is_some_and(|l| l.apply_waits_for_units());
+        assert!((0..5_000).any(|_| { c.w.step(); waits(&c.w) }), "apply never waited for unit: {}", c.w.describe());
+        let applied = c.status(0, G1).applied;
+        c.w.now = c.w.now.plus_ms(2_500);
+        c.w.run_until(1_000, |_| false);
+        assert!(c.w.nodes[0].fenced, "engine must fence past silence bound");
+        assert_eq!(c.status(0, G1).applied, applied, "fenced engine applied committed write via unit_in");
+        assert!(client_replies(&mut c.w, client).is_empty(), "fenced engine acknowledged write via unit_in");
+        if drop_group {
+            let h = c.w.connect_test(0, Listener::Control);
+            c.helpers[0] = h;
+            c.done.clear();
+            c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
+            c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+            let dropped = c.run_until(5_000, |_, done| done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
+            assert!(dropped, "{}", c.w.describe());
+            let replies = client_replies(&mut c.w, client);
+            assert!(!replies.iter().any(|(_, r)| matches!(r, KvReply::Done { .. })), "dropped write was acknowledged: {replies:?}");
+        } else {
+            c.helpers[0] = c.connect_helper(0);
+            let mut got = None;
+            assert!(c.run_until(5_000, |w, _| {
+                got = client_replies(w, client).into_iter().find(|(i, _)| *i == 1).map(|(_, r)| r).or(got.take());
+                got.is_some()
+            }), "write never applied after fence ended: {}", c.w.describe());
+            assert!(matches!(got, Some(KvReply::Done { .. })), "expected Done after fence ended: {got:?}");
+        }
+    }
+    run::<plinth_kvtest::KvCache>(true);
+    run::<plinth_kvtest::KvIndexed>(false);
+}
+
+/// A self-fenced 1-voter engine must refuse in-flight cold reads
+/// (`ReadFor::Query`) and in-flight disk `ReadLog` reads with `NotReady`
+/// instead of returning stale values when their IO completes after fencing.
+#[test]
+fn a_fenced_lone_voter_refuses_in_flight_cold_reads_and_log_reads() {
+    type ProbeCont = plinth_kvtest::KvProbe<true, { plinth_kvtest::CONT }>;
+    let k = key(42);
+    let mut c = LoneOf::<ProbeCont>::new(2, restore_tune);
+    for d in &mut c.w.disks {
+        d.files.insert(plinth_kvtest::PROBE_PATH.to_string(), vec![1]);
+    }
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    c.run_until(500, |_, _| false);
+    let client = c.w.connect_test(0, Listener::Client);
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 2, request: history(k) }));
+    let query_io = |w: &TestWorld<ProbeCont>| {
+        w.queue.iter().any(|(to, inp)| {
+            *to == 0 && matches!(inp, Input::Opened { token, .. } | Input::Read { token, .. } if token.tag == plinth_core::io::tag::QUERY)
+        })
+    };
+    assert!((0..5_000).any(|_| { c.w.step(); query_io(&c.w) }), "cold read never issued IO: {}", c.w.describe());
+    assert!(client_replies(&mut c.w, client).is_empty(), "cold read answered before IO");
+    c.w.now = c.w.now.plus_ms(2_500);
+    let mut got = None;
+    c.w.run_until(1_000, |w| {
+        got = client_replies(w, client).into_iter().find(|(i, _)| *i == 2).map(|(_, r)| r).or(got.take());
+        got.is_some()
+    });
+    assert!(c.w.nodes[0].fenced, "engine must fence");
+    assert_eq!(got, Some(KvReply::Err(CoreError::NotReady)), "fenced engine answered in-flight cold read: {got:?}");
+
+    let mut c = Lone::new(2, |cfg| EngineConfig {
+        voters: Voters::ONE,
+        tune: Tune { log_ram_bytes: 1, snapshot_interval_ms: HOUR, ..cfg.tune },
+        ..cfg
+    });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    for n in 1..=5 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }));
+    }
+    c.run_until(500, |_, _| false);
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    c.run_until(500, |_, _| false);
+    let client = c.w.connect_test(0, Listener::Client);
+    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, after: Default::default(), max_bytes: 1 << 20 });
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 10, request: read_log }));
+    let log_io = |w: &TestWorld<Kv>| {
+        w.queue.iter().any(|(to, inp)| {
+            *to == 0 && matches!(inp, Input::Opened { token, .. } | Input::Read { token, .. } if token.tag == plinth_core::io::tag::LOG)
+        })
+    };
+    assert!((0..5_000).any(|_| { c.w.step(); log_io(&c.w) }), "ReadLog never issued disk IO: {}", c.w.describe());
+    assert!(client_replies(&mut c.w, client).is_empty(), "ReadLog answered before IO");
+    c.w.now = c.w.now.plus_ms(2_500);
+    let mut got = None;
+    c.w.run_until(1_000, |w| {
+        got = client_replies(w, client).into_iter().find(|(i, _)| *i == 10).map(|(_, r)| r).or(got.take());
+        got.is_some()
+    });
+    assert!(c.w.nodes[0].fenced, "engine must fence");
+    assert_eq!(got, Some(KvReply::Err(CoreError::NotReady)), "fenced engine answered in-flight ReadLog: {got:?}");
+}
+
+/// During a sustained cross-DC outage, spilled outbox segments across led
+/// groups must not grow `FromEngine::Status` past `CLIENT_FRAME_MAX`, and
+/// omitted `keep_warm` entries must remain protected by a lowered `warm_floor`.
+#[test]
+fn a_long_outages_keep_warm_never_overflows_the_status_frame() {
+    use plinth_core::control::FromEngine;
+    use plinth_core::limits::CLIENT_FRAME_MAX;
+    use plinth_core::{StreamKey, StreamSeq};
+    use plinth_state::streams::{OutboxTally, SpillRef};
+    use plinth_state::warm::WarmRef;
+    const GROUPS: u64 = 10;
+    const PER_GROUP: u64 = 120_000;
+    let alone = |cfg| EngineConfig { voters: Voters::ONE, ..cfg };
+    let mut c = many_written(GROUPS, alone);
+    for g in 1..=GROUPS {
+        let group = GroupId(g);
+        let leader = c.w.nodes[0].groups.get_mut(&group).and_then(|g| g.leader_mut()).expect("a leader");
+        let out = &mut leader.state_mut().sh.outbox;
+        let sk = StreamKey { src_dc: DcId(1), src_group: group, dst_dc: DcId(2), dst_group: GroupId(99) };
+        let stream = out.streams.out.entry(sk).or_default();
+        for seg in 10..10 + PER_GROUP {
+            stream.spilled.push_back(SpillRef { first: StreamSeq(seg), last: StreamSeq(seg), at: WarmRef { group, seg: LogIndex(seg), offset: 0, len: 1 } });
+        }
+        out.tally = OutboxTally::default();
+        out.tally.count(&out.streams);
+    }
+    let _ = c.w.take_frames(c.helpers[0]);
+    c.w.run_until(1_500, |_| false);
+    let mut found = None;
+    for f in c.w.take_frames(c.helpers[0]) {
+        if let Ok(FromEngine::Status(statuses)) = plinth_wire::from_bytes::<FromEngine>(&f) {
+            found = Some((f.len(), statuses));
+        }
+    }
+    let (len, statuses) = found.expect("no Status frame emitted");
+    assert!(len <= CLIENT_FRAME_MAX, "Status frame {len} bytes exceeds CLIENT_FRAME_MAX ({CLIENT_FRAME_MAX})");
+    assert_eq!(statuses.len(), GROUPS as usize);
+    for st in &statuses {
+        let kept: BTreeSet<LogIndex> = st.keep_warm.iter().copied().collect();
+        if kept.len() < PER_GROUP as usize {
+            let first_omitted = (10..10 + PER_GROUP).map(LogIndex).find(|s| !kept.contains(s)).expect("omitted");
+            assert!(st.warm_floor.is_some_and(|w| w <= first_omitted), "group {:?}: warm_floor {:?} does not protect omitted segment {:?}", st.group, st.warm_floor, first_omitted);
+        }
+    }
+}

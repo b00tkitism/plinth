@@ -663,3 +663,60 @@ fn a_leader_asks_for_a_draining_files_keys_out_of_ram_one_ask_at_a_time() {
     run::<KvCache>();
     run::<KvIndexed>();
 }
+
+/// A live vshard export (`Admin::ExportLive { base: None }`) loads clean
+/// units of an active vshard into RAM before `begin_export`: eviction while
+/// loading must keep those units instead of livelocking the export.
+#[test]
+fn live_export_keeps_its_active_units_from_eviction_while_loading() {
+    fn run<E: KvEngine>() {
+        let tune = Tune { snapshot_interval_ms: 1_000, ..Tune::default() };
+        let (mut w, helpers, l) = serving_cluster_with::<E>(tune);
+        let v = key(1).vshard();
+        let ids: Vec<u64> = (1..).filter(|id| key(*id).vshard() == v).take(6).collect();
+        let other = (1..).find(|id| key(*id).vshard() != v).expect("another vshard");
+        activate(&mut w, helpers[l], key(ids[0]));
+        activate(&mut w, helpers[l], key(other));
+        let client = w.connect_test(l, Listener::Client);
+        for (n, &id) in ids.iter().chain(std::iter::once(&other)).enumerate() {
+            let put = KvRequest::Put { key: key(id), value: id, if_version: None };
+            assert!(matches!(ask(&mut w, client, n as u64 + 1, put), KvReply::Done { .. }));
+        }
+        assert!(matches!(ask(&mut w, client, 50, KvRequest::Get { key: key(other) }), KvReply::Value { .. }));
+        let all: Vec<u64> = ids.iter().copied().chain(std::iter::once(other)).collect();
+        all_out_of(&mut w, l, &all);
+        assert!(w.nodes[l].set_units_budget(GROUP, 1));
+        w.nodes[l].set_disk_bounds(64, 1);
+        let admin = Admin::ExportLive { group: GROUP, unit: MoveUnit::VShard(v), epoch: 2, base: None };
+        w.control(helpers[l], &ToEngine::Admin(admin.clone()));
+        let mut s3 = BTreeMap::new();
+        let mut result = None;
+        let mut next_id = 100u64;
+        let mut waiting_miss = false;
+        let mut steps = 0usize;
+        w.run_until(5_000, |w| {
+            steps += 1;
+            let (done, _) = serve_move(w, &helpers, &mut s3);
+            result = done.into_iter().find(|(i, a, _)| *i == l && *a == admin).map(|(_, _, r)| r).or(result.take());
+            if !client_replies(w, client).is_empty() {
+                waiting_miss = false;
+            }
+            let mid_load = w.nodes[l].leader_state(GROUP).is_some_and(|st| {
+                let in_ram = ids.iter().filter(|id| !st.sh.units.out_of_ram(bkey(key(**id)))).count();
+                in_ram > 0 && in_ram < ids.len()
+            });
+            if mid_load {
+                w.nodes[l].debug_evict();
+                if !waiting_miss {
+                    next_id += 1;
+                    waiting_miss = true;
+                    w.send_test(client, &to_bytes(&ClientFrame::<KvRequest, KvReply, ()>::Request { id: next_id, request: KvRequest::Get { key: key(other) } }));
+                }
+            }
+            result.is_some() || steps >= 2_000
+        });
+        assert_eq!(result, Some(Ok(())), "ExportLive livelocked under eviction after {steps} steps: {}", w.describe());
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}

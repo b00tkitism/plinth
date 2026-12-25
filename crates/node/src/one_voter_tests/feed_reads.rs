@@ -1947,3 +1947,21 @@ fn a_replay_does_not_stop_at_each_slice() {
     follow(&mut c, 0, FeedPos::start(G1), &mut r);
     assert_eq!(r.states[&k].changes, changes, "the replay wrote every change: {}", c.w.describe());
 }
+
+/// A parked `ReadFeed` ask whose engine fences itself before the wait ends
+/// must be refused with `NotReady`, never answered with a stale `Feed` reply.
+#[test]
+fn a_fenced_lone_voter_refuses_parked_feed_asks() {
+    let (mut c, _) = lone_with_snapshot(&[key(42)]);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 500 });
+    c.run_until(100, |_, _| false);
+    let client = send_on_new(&mut c, 0, 1, read_feed(vec![at(end)], 2_000));
+    c.w.run_until(50, |_| false);
+    assert_eq!(c.w.nodes[0].debug_feed_asks(), 1, "ask should be parked");
+    assert!(client_replies(&mut c.w, client).is_empty(), "answered before fence");
+    let got = answers_within(&mut c, 2_500, &[client]);
+    assert!(c.w.nodes[0].fenced, "engine must fence");
+    assert_eq!(got, vec![KvReply::Err(CoreError::NotReady)], "parked ReadFeed answered while fenced: {got:?}");
+}

@@ -549,4 +549,24 @@ mod tests {
         l.close_all(&mut d, &mut s);
         assert_eq!((d.slots.in_flight(), d.slots.queued()), (0, 0));
     }
+
+    /// Closing unit loads on leadership loss must remove their queued entries
+    /// from `ReadSlots` so a ghost entry cannot poison `enqueue` once
+    /// `READ_QUEUE_WAIT_MS` elapses.
+    #[test]
+    fn closing_unit_loads_removes_their_queued_slot_entries() {
+        let mut d = DiskReads::with_bounds(8, 2);
+        let mut s = sink();
+        assert!(d.slots.take(2));
+        let mut l1 = UnitLoads::new(GroupId(1));
+        let r = SpanRead { file: file(9), offset: 0, len: 1 };
+        assert!(l1.unit(bk(1), r, Asker::Client, &mut d, &mut s));
+        assert_eq!(d.slots.queued(), 1);
+        l1.close_all(&mut d, &mut s);
+        assert_eq!(d.slots.queued(), 0);
+        s.now = Mono(0).plus_ms(crate::fds::READ_QUEUE_WAIT_MS);
+        let mut l2 = UnitLoads::new(GroupId(2));
+        assert!(l2.unit(bk(2), r, Asker::Client, &mut d, &mut s), "closed unit load poisoned ReadSlots::enqueue");
+        assert_eq!(d.slots.queued(), 1);
+    }
 }
