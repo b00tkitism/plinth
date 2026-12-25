@@ -4290,6 +4290,7 @@ impl<E: NodeEngine> Leader<E> {
                     warn!(self.log, "snapshot write failed; retrying"; "group" => self.group.0, "error" => f.why, "in_ms" => wait);
                 }
                 WriteKind::Export { admin, .. } => {
+                    self.state.export_abort();
                     if matches!(admin, Admin::ExportLive { base: None, .. }) {
                         self.precopy = None;
                     }

@@ -958,7 +958,7 @@ pub(crate) fn serve_move(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<Strin
 
 /// Send `admin` to node `at`, the test standing in for the helpers and S3
 /// (`serve_move`) until it is answered. Also gives the last export
-/// uploaded meanwhile (waited for if `admin` is an export step).
+/// uploaded meanwhile (waited for if `admin` is an export step that is done).
 fn move_step(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>, at: usize, admin: Admin) -> (Result<(), AdminError>, Option<plinth_core::cmd::ObjectRef>) {
     w.control(helpers[at], &ToEngine::Admin(admin.clone()));
     let exports = matches!(admin, Admin::ExportLive { .. });
@@ -967,7 +967,7 @@ fn move_step(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>,
         let f = serve_move(w, helpers, s3);
         object = f.exports.last().map(|(_, o)| o.clone()).or(object.take());
         result = f.done.into_iter().find(|(i, a, _)| *i == at && *a == admin).map(|(_, _, r)| r).or(result.take());
-        result.is_some() && (object.is_some() || !exports)
+        result.as_ref().is_some_and(|r| r.is_err() || object.is_some() || !exports)
     }), "{admin:?} not answered");
     (result.expect("answered"), object)
 }
@@ -1354,6 +1354,37 @@ fn a_moves_export_is_not_answered_with_an_earlier_moves_file() {
     let file = &s3[&stored.expect("its file announced").key];
     let units = plinth_state::moves::export_units::<plinth_kvtest::KvUnitOf<Ram>>(unit, file).expect("an export");
     assert_eq!(units.iter().map(|(_, u)| u.version).collect::<Vec<_>>(), [2], "the write between the moves is missing");
+}
+
+/// The disk is full for a moment as an export is written: asked again, as the
+/// mover does, it is written. So are the exports of later moves.
+#[test]
+fn an_export_that_found_the_disk_full_is_written_when_asked_again() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let mut s3 = BTreeMap::new();
+    let mut export = |w: &mut World, admin: Admin| {
+        w.disks[l].full_under = Some("move/".into());
+        w.control(helpers[l], &ToEngine::Admin(admin.clone()));
+        let mut result = None;
+        w.run_until(5_000, |w| {
+            result = serve_move(w, &helpers, &mut BTreeMap::new()).done.into_iter().find(|(_, a, _)| *a == admin).map(|(_, _, r)| r);
+            result.is_some()
+        });
+        assert!(matches!(result, Some(Err(_))), "{admin:?} on a full disk: {result:?}");
+        w.disks[l].full_under = None;
+        let (result, file) = move_step(w, &helpers, &mut s3, l, admin.clone());
+        assert_eq!(result, Ok(()), "{admin:?} asked again");
+        file
+    };
+    let frozen = |w: &mut World, admin: Admin| assert_eq!(move_step(w, &helpers, &mut BTreeMap::new(), l, admin).0, Ok(()));
+    let (group, unit) = (GROUP, MoveUnit::VShard(key.vshard()));
+    let base = export(&mut w, Admin::ExportLive { group, unit, epoch: 2, base: None });
+    frozen(&mut w, Admin::Freeze { group, unit, epoch: 2 });
+    export(&mut w, Admin::ExportLive { group, unit, epoch: 2, base });
+    frozen(&mut w, Admin::Unfreeze { group, unit, epoch: 2 });
+    let unit = MoveUnit::Key(key);
+    frozen(&mut w, Admin::Freeze { group, unit, epoch: 1 });
+    export(&mut w, Admin::Export { group, unit, epoch: 1 });
 }
 
 /// The export of a move that was given up is not sent to the helper for
