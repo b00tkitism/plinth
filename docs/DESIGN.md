@@ -702,9 +702,9 @@ map only after a fresh renewal of its registration and then a new read of
 the group records, with a `KeepAlive` before it. While its helper cannot
 reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
 
-The bound: the registration lease lives at least until its last renewal
-began (time c), so the detector
-sees it missing from c at the earliest and restores from c + R (a helper that
+The bound: a renewal counts only if etcd still has the helper's entry under its
+own lease after it. So the entry was there when the last one began (time c), and
+the detector sees it missing from c at the earliest and restores from c + R (a helper that
 registered since has another lease, and its own c). The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
@@ -717,6 +717,19 @@ later normal tick. The helper refuses `restore_after_ms` below
 20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
 3-voter groups never fence.
 
+The lease alone would not do: it lives on when somebody deletes the entry or
+writes it anew, and then nobody but this helper brings the entry back. So a
+helper that finds it lost, whatever took it, registers again within seconds, as
+at its start, and logs `ALARM: the registration of node N in etcd was lost` with
+the likely cause. The new lease starts a planner's wait over. An engine has one
+helper: a second one finds the data directory locked (`helper.lock`) or the
+admin address taken, and ends before it touches a file or etcd; one with another
+data directory is not that node's (`disk-id`). Even if two ran with one R and
+took the entry from each other for long, no group would be restored and no
+engine would serve beside a restored one: each time the entry is written its
+lease changes, and each helper sends keep-alives only on a renewal that found
+its own entry.
+
 R is one value on both sides, though every helper has its own and an operator
 changes them one after another. The helper records its R in etcd without a
 lease (`fences/<node>`), and the detector waits for the recorded one. The record
@@ -724,7 +737,9 @@ is never shorter than what the engine keeps to (`fence`). A longer R is recorded
 before the helper registers, so before the engine hears of it; with 0 the record
 goes. A shorter one, or the first, is recorded once the engine answered a
 `KeepAlive` that names it (`KeptAlive`): until then it keeps to the last
-helper's. A helper with restores off sends `KeepAlive { silence_ms: 0 }`, or an
+helper's. That goes in one transaction with a look at the helper's own entry: a
+planner that missed the entry before may have waited that long already. A helper
+with restores off sends `KeepAlive { silence_ms: 0 }`, or an
 engine that had another one before would fence itself again and again.
 
 While fenced, a disk read or a unit load that finishes can still propose

@@ -4,6 +4,9 @@
 //! first start, etcd keeps the id each node started with, and a helper whose
 //! directory is another one does not start: an engine without its helper is
 //! given no groups.
+//!
+//! And one helper per disk, so one per node: two would take the node's
+//! registration in etcd from each other. The second start ends at the lock.
 
 use crate::coord::{Coord, CoordError};
 use crate::files::{publish, tmp_path};
@@ -14,6 +17,24 @@ use tokio::io::AsyncWriteExt as _;
 
 /// The disk id's file in the data directory.
 const DISK_FILE: &str = "disk-id";
+
+/// The file a running helper holds locked in its data directory.
+const LOCK_FILE: &str = "helper.lock";
+
+/// Take `data_dir` for this helper, until the file returned is closed or the
+/// process ends.
+pub fn lock(data_dir: &str) -> Result<std::fs::File, String> {
+    use rustix::fs::{flock, FlockOperation};
+    let path = Path::new(data_dir).join(LOCK_FILE);
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    std::fs::create_dir_all(data_dir).map_err(failed)?;
+    let file = std::fs::File::options().write(true).create(true).truncate(false).open(&path).map_err(failed)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(format!("another helper runs on {data_dir} ({} is locked): this one does not start", path.display())),
+        Err(e) => Err(failed(e.into())),
+    }
+}
 
 /// Why a disk is not claimed.
 #[derive(Debug)]
@@ -112,6 +133,19 @@ mod tests {
         let dir = dir.to_string_lossy().into_owned();
         reset_tmp(&dir).await.unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn one_helper_runs_on_a_disk() {
+        let dir = empty_disk("lock").await;
+        let first = lock(&dir).unwrap();
+        assert!(lock(&dir).unwrap_err().contains("another helper runs"));
+        drop(first);
+        let _again = lock(&dir).expect("the first is gone");
+        std::fs::create_dir(Path::new(&dir).join("full")).unwrap();
+        std::fs::create_dir(Path::new(&dir).join("full").join(LOCK_FILE)).unwrap();
+        assert!(lock(&format!("{dir}/full")).unwrap_err().contains(LOCK_FILE), "it cannot be made");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
