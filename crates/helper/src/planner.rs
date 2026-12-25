@@ -9,7 +9,7 @@
 //! on several survivors, which load them in parallel.
 //!
 //! The decisions are pure functions of a [`Snapshot`] ([`Planner::round`],
-//! [`place_voters`], [`servers_of`], [`snapshot`]). [`Driver`] reads the
+//! [`placement`], [`servers_of`], [`snapshot`]). [`Driver`] reads the
 //! cluster and carries them out with the existing steps: `TransferLeader`
 //! and the vshard [`Mover`].
 //!
