@@ -401,7 +401,7 @@ fn entries_of_a_unit_that_moved_here_come_back_from_disk() {
 
 /// A restored group is frozen in a vshard that went to another group since.
 /// Entries of it waited for its last move, and later ones of a key for the
-/// key's own; most are on disk. No answer is needed for any: they all go, in
+/// key's own, most of them on disk. No answer is needed for any: they all go, in
 /// order, and the vshard is drained once they are delivered, not before.
 #[test]
 fn a_stray_vshards_entries_all_come_back_from_disk() {
@@ -409,7 +409,8 @@ fn a_stray_vshards_entries_all_come_back_from_disk() {
     let mut h = H::new();
     let vshard = plinth_state::streams::VShard::new(plinth_state::store::UnitStatus::Active, 1);
     h.s.sh.vshards.insert(key(1).vshard(), vshard);
-    for (unit, made) in [(v, 0..20_000), (MoveUnit::Key(key(1)), 20_000..40_000)] {
+    // The vshard's stay in RAM and fill the first part alone.
+    for (unit, made) in [(v, 0..8_000), (MoveUnit::Key(key(1)), 8_000..40_000)] {
         let held = plinth_state::streams::Held { from: Some(GroupId(7)), ..Default::default() };
         h.s.sh.outbox.streams.held.insert(HeldKey::Src(unit), held);
         for n in made {

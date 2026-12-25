@@ -226,6 +226,16 @@ impl BlockFiles {
         self.draining.contains(f)
     }
 
+    /// True if `f` is draining, or would be once `leaving` more of the bytes
+    /// referred to are gone and some are left. A reindex that moves them out
+    /// takes what its keys keep in `f` along: left for the next one, those pages
+    /// would take the keys' heads out of the file written now, which may drain
+    /// in its turn, and so on for ever.
+    pub fn drains_without(&self, f: &FileId, leaving: u64) -> bool {
+        let left = self.live.get(f).copied().unwrap_or(0).saturating_sub(leaving);
+        self.is_draining(f) || (left > 0 && draining(f, left))
+    }
+
     /// A batch at `time` starts, the one before was at `last`: of a long gap
     /// only `GAP_COUNTED_MS` count, so a file that died shortly before the
     /// whole group stopped is still listed after the start. O(1) without
@@ -410,6 +420,19 @@ mod tests {
         t.settle(LogTime(1));
         assert_eq!(dead(&t, 1), vec![1]);
         assert!(t.matches(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_file_would_drain_once_enough_of_it_leaves() {
+        let mut t = BlockFiles::default();
+        // `len` 99.
+        t.add(f(1), 80);
+        assert!(!t.drains_without(&f(1), 0) && !t.drains_without(&f(1), 30), "50 of 99 stay");
+        assert!(t.drains_without(&f(1), 31), "49 of 99");
+        assert!(!t.drains_without(&f(1), 80), "nothing would be left to move");
+        t.sub(f(1), 60);
+        assert!(t.drains_without(&f(1), 0), "it is draining");
+        assert!(!t.drains_without(&f(2), 0), "not known");
     }
 
     #[test]
