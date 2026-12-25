@@ -475,6 +475,26 @@ fn out_of_ram(c: &mut LoneOf<plinth_kvtest::KvIndexed>, k: Key) {
     assert!(out, "the key never left RAM: {}", c.w.describe());
 }
 
+/// A whole snapshot reads the units out of RAM from the files before it. With
+/// a damaged one none would ever end, and nothing after it were stored: the
+/// engine ends, and starts again from the copy in S3.
+#[test]
+fn a_damaged_snapshot_file_does_not_end_the_snapshots() {
+    let (k, other) = (key(42), key(43));
+    let (mut c, _) = lone_with_snapshot_of::<plinth_kvtest::KvIndexed>(&[k, other]);
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    assert!(matches!(c.ask(0, 4, send(other, 4)), KvReply::Done { .. }), "{}", c.w.describe());
+    out_of_ram(&mut c, k);
+    for (_, bytes) in c.w.disks[0].files.iter_mut().filter(|(p, _)| p.starts_with("snap/1/")) {
+        bytes.fill(0);
+    }
+    assert!(c.run_until(20_000, |w, _| w.nodes[0].exit), "no snapshot can end: {}", c.w.describe());
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    wait_kept(&mut c, 0, &Admin::Kept { group: G1, unit: MoveUnit::Key(k), epoch: 0 }, 20_000);
+}
+
 /// Two 1-voter engines, node 1 in DC 1 and node 2 in DC 2, each DC's
 /// group serving every vshard of its DC (`keys`' vshards active in both)
 /// and node 1 knowing DC 2 only by its discovery entry, `doors` (none:

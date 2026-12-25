@@ -3833,6 +3833,12 @@ impl<E: NodeEngine> Leader<E> {
                 // The snapshot queued after it goes too: a snapshot file
                 // never exists without its part.
                 WriteKind::Snapshot | WriteKind::Side(_) => {
+                    // It reads the units out of RAM from the files before it.
+                    // With a bad one no snapshot would ever end: a new start
+                    // fetches that file again.
+                    if let Some(why) = self.state.snapshot_failed() {
+                        return sink.fail(format!("group {}: a snapshot file on this disk does not decode: {why}", self.group.0));
+                    }
                     self.writer.drop_queued_snapshot();
                     self.state.snapshot_abort();
                     let wait = self.snapshot_retry.map_or(SNAPSHOT_RETRY_MS, |(_, w)| w.saturating_mul(2)).min(SNAPSHOT_RETRY_MAX_MS);
