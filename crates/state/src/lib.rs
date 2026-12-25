@@ -877,9 +877,25 @@ impl<E: ShellEngine> State<E> {
         !self.sh.outbox.streams.held.is_empty()
     }
 
-    /// The destination of every `Dst` key held, without allocating.
-    pub fn held_dsts(&self) -> impl Iterator<Item = (DcId, MoveUnit)> + '_ {
-        self.sh.outbox.streams.held.keys().filter_map(|k| match *k {
+    /// Goes up whenever entries become held under a key that held none.
+    pub fn new_held(&self) -> u64 {
+        self.sh.outbox.new_held
+    }
+
+    /// The first DC from `from` on that entries are held for (`Dst` keys).
+    pub fn next_held_dc(&self, from: DcId) -> Option<DcId> {
+        self.held_from(from).next().map(|(dc, _)| dc)
+    }
+
+    /// The destination of every `Dst` key held for `dc`.
+    pub fn held_dsts(&self, dc: DcId) -> impl Iterator<Item = MoveUnit> + '_ {
+        self.held_from(dc).take_while(move |(d, _)| *d == dc).map(|(_, unit)| unit)
+    }
+
+    /// The `Dst` keys held for `from` and the DCs after it.
+    fn held_from(&self, from: DcId) -> impl Iterator<Item = (DcId, MoveUnit)> + '_ {
+        let first = HeldKey::Dst(from, MoveUnit::VShard(VShardId(0)));
+        self.sh.outbox.streams.held.range(first..).filter_map(|(k, _)| match *k {
             HeldKey::Dst(dc, unit) => Some((dc, unit)),
             HeldKey::Src(_) => None,
         })

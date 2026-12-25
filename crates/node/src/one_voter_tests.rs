@@ -603,6 +603,89 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
 }
 
+/// Credits held for many vshards of a DC that does not answer: the units are
+/// looked at when it may be asked again, not after each batch and at each
+/// tick. One held meanwhile is asked for with the others, and all go once a
+/// door answers.
+#[test]
+fn units_held_for_a_dc_that_is_away_are_not_walked_for_every_batch() {
+    use crate::leader::HELD_WALKED;
+    const HELD: u64 = 50;
+    let a = key(42);
+    let bs: Vec<Key> = (1_000..1_000 + HELD + 1).map(key).collect();
+    let keys: Vec<Key> = std::iter::once(a).chain(bs.iter().copied()).collect();
+    let (mut c, ga, _) = two_dcs(&keys, vec![(far(9), "dead:9".into())]);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    for (id, b) in (400..).zip(&bs) {
+        assert!(matches!(c.ask(1, id, send(*b, 1)), KvReply::Done { .. }));
+    }
+    let credit = |c: &mut Lone, id, b: Key| {
+        let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+        assert!(matches!(c.ask(0, id, transfer), KvReply::Done { .. }));
+    };
+    for (id, b) in (2..).zip(&bs[..HELD as usize]) {
+        credit(&mut c, id, *b);
+    }
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len() as u64);
+    assert_eq!(held(&mut c.w), HELD);
+    let walked = HELD_WALKED.get();
+    for id in 100..200 {
+        assert!(matches!(c.ask(0, id, send(a, id)), KvReply::Done { .. }));
+    }
+    credit(&mut c, 200, bs[HELD as usize]);
+    c.run_until(1_000, |_, _| false);
+    // It is asked after 200, 400 and 800 ms.
+    let walks = (HELD_WALKED.get() - walked) as u64 / HELD;
+    assert!((1..=4).contains(&walks), "{walks} walks");
+
+    let door = c.w.addrs[1].clone();
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), door)] });
+    assert!(c.run_until(10_000, |w, _| held(w) == 0), "still held: {}", c.w.describe());
+    c.run_until(1_000, |_, _| false);
+    for (id, b) in (300..).zip(&bs) {
+        let r = c.ask(1, id, history(*b));
+        let KvReply::Value { balance, .. } = r else { panic!("{r:?}") };
+        assert_eq!(balance, plinth_kvtest::INITIAL_BALANCE + 1, "a credit is missing");
+    }
+}
+
+/// Credits held behind those still on their way to the vshard's old group in
+/// a DC that is away: each has an owner, so nothing is asked, and they are
+/// looked at once a second. One whose owner is not known any more is asked
+/// for then.
+#[test]
+fn held_units_with_a_known_owner_are_looked_at_once_a_second() {
+    use crate::leader::HELD_WALKED;
+    let (a, b) = (key(42), key(43));
+    let dc2 = DcId(2);
+    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(2), String::new())]);
+    let transfer = || KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: dc2 }, amount: 1 };
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, transfer()), KvReply::Done { .. }));
+    c.run_until(1_000, |_, _| false);
+    // The DC is away with the next credit; the vshard has another group by now.
+    c.w.frozen = Some(1);
+    assert!(matches!(c.ask(0, 3, transfer()), KvReply::Done { .. }));
+    let other = plinth_core::peer::Owner { vshard: b.vshard(), group: GroupId::in_dc(dc2, 2).unwrap(), epoch: MapEpoch(9) };
+    assert!(c.w.nodes[0].routing.learned.learn(dc2, &[other]));
+    assert!(matches!(c.ask(0, 4, transfer()), KvReply::Done { .. }));
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len());
+    assert_eq!(held(&mut c.w), 1, "behind the one on its way");
+    let walked = HELD_WALKED.get();
+    for id in 100..200 {
+        assert!(matches!(c.ask(0, id, send(a, id)), KvReply::Done { .. }));
+    }
+    c.run_until(3_000, |_, _| false);
+    let walks = HELD_WALKED.get() - walked;
+    assert!((2..=5).contains(&walks), "{walks} walks in 3 s");
+    assert!(!c.w.nodes[0].routing.learned.locating(dc2), "nothing to ask");
+
+    // The learned table lost it.
+    c.w.nodes[0].routing.learned = crate::learned::Learned::new(crate::learned::Caps::of(64));
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: dc2, doors: vec![(far(9), "dead:9".into())] });
+    assert!(c.run_until(1_500, |w, _| w.nodes[0].routing.learned.locating(dc2)), "not asked for");
+}
+
 /// A front door that finds no leader for the group (nobody told node 3 its
 /// members, and an old member may know only old ones) refuses every frame:
 /// the next one goes through the next door.

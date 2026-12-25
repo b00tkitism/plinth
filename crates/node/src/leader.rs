@@ -45,7 +45,7 @@ use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use crate::raft_id::to_raft;
 use slog::{error, info, warn, Logger};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 
 pub(crate) mod feed;
@@ -90,6 +90,9 @@ const MERGE_JOB_BYTES: usize = CLIENT_FRAME_MAX / 4;
 /// A reindex job with no answer for this long is handed out again (the
 /// helper drops a job on error and says nothing).
 const MERGE_RETRY_MS: u64 = 600_000;
+/// How often the units held for another DC are looked at again for one with
+/// no owner known while no new one is held (a learned owner may be evicted).
+const LOCATE_LOOK_MS: u64 = 1_000;
 /// Most held keys one `Requeue` names; the rest go next time.
 const REQUEUE_KEYS_MAX: usize = 1_024;
 /// Inbound marks of a source group absent from every map this long are
@@ -115,6 +118,12 @@ const PRECOPY_HOLD_MS: u64 = 120_000;
 /// up to an hour of deaths (thousands of keys), and a deleted file stays
 /// listed, so a slow cadence loses nothing.
 const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Held units `Leader::locate_dc` looked at.
+    pub(crate) static HELD_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Why a disk read was started; `T`: what a query's answer still does
 /// (the engine's `LeaderEngine::Then`).
@@ -519,8 +528,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// unanswered at the next round, the node is likely not the group's
     /// leader: the target moves on (`Routing::rotate_from`).
     drain_asked: Vec<(MoveUnit, GroupId, NodeId)>,
-    /// `locate`'s buffer of (DC, vshard) to ask about, kept between calls.
-    locate_wanted: Vec<(DcId, VShardId)>,
+    /// `locate`'s buffer of vshards to ask about, kept between calls.
+    locate_wanted: Vec<VShardId>,
+    /// DCs whose held units all had an owner when they were looked at last:
+    /// when, and `State::new_held` then.
+    located: BTreeMap<DcId, (Mono, u64)>,
     /// A map or a unit changed: look for held keys to requeue at the next
     /// tick, not only at the once-a-second one.
     requeue_now: bool,
@@ -728,6 +740,7 @@ impl<E: NodeEngine> Leader<E> {
             drained: Vec::new(),
             drain_asked: Vec::new(),
             locate_wanted: Vec::new(),
+            located: BTreeMap::new(),
             requeue_now: true,
             absent: FastMap::default(),
             fx: Effects::default(),
@@ -2986,34 +2999,64 @@ impl<E: NodeEngine> Leader<E> {
         if !self.state.has_held() {
             return;
         }
-        let me = env.routing.my_dc();
+        if let Some(dc) = only {
+            self.locate_dc(dc, env, sink);
+            return;
+        }
+        let mut next = self.state.next_held_dc(DcId(0));
+        while let Some(dc) = next {
+            self.locate_dc(dc, env, sink);
+            next = dc.0.checked_add(1).and_then(|n| self.state.next_held_dc(DcId(n)));
+        }
+    }
+
+    /// `locate`, for `dc`. The units held for it are looked at only when
+    /// something may come of it, as there may be thousands: not while the
+    /// DC has yet to answer, nor right after each of them had an owner.
+    fn locate_dc(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if dc == env.routing.my_dc() || env.routing.learned.locate_waits(dc, sink.now) {
+            return;
+        }
+        let held = self.state.new_held();
+        if self.located.get(&dc).is_some_and(|(at, seen)| *seen == held && sink.now.since(*at) < LOCATE_LOOK_MS * 1_000_000) {
+            return;
+        }
         let mut wanted = std::mem::take(&mut self.locate_wanted);
         wanted.clear();
-        for (dc, unit) in self.state.held_dsts() {
+        for unit in self.state.held_dsts(dc) {
+            #[cfg(test)]
+            HELD_WALKED.set(HELD_WALKED.get() + 1);
             let v = match unit {
                 MoveUnit::VShard(v) => v,
                 MoveUnit::Key(k) => k.vshard(),
             };
-            if dc != me && only.is_none_or(|o| o == dc) && env.routing.dest_group(dc, v).is_none() {
-                wanted.push((dc, v));
+            if env.routing.dest_group(dc, v).is_none() {
+                wanted.push(v);
             }
         }
         wanted.sort_unstable();
         wanted.dedup();
-        for run in wanted.chunk_by(|a, b| a.0 == b.0) {
-            let dc = run[0].0;
-            match env.routing.learned.locate(dc, sink.now) {
-                LocateNow::Ask { door, rediscover } => {
-                    if rediscover {
-                        discover(dc, true, env, sink);
-                    }
-                    sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: run.iter().map(|(_, v)| *v).collect() }));
-                }
-                LocateNow::Wait => {}
-                LocateNow::Discover => discover(dc, false, env, sink),
-            }
+        if wanted.is_empty() {
+            self.located.insert(dc, (sink.now, held));
+        } else {
+            self.located.remove(&dc);
+            self.ask_located(dc, &wanted, env, sink);
         }
         self.locate_wanted = wanted;
+    }
+
+    /// Ask `dc` for the owners of `wanted`, if its turn has come.
+    fn ask_located(&mut self, dc: DcId, wanted: &[VShardId], env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match env.routing.learned.locate(dc, sink.now) {
+            LocateNow::Ask { door, rediscover } => {
+                if rediscover {
+                    discover(dc, true, env, sink);
+                }
+                sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: wanted.to_vec() }));
+            }
+            LocateNow::Wait => {}
+            LocateNow::Discover => discover(dc, false, env, sink),
+        }
     }
 
     /// Forget the inbound marks of source groups no map has listed for
