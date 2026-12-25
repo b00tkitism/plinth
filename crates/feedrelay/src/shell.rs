@@ -718,7 +718,9 @@ mod tests {
         }
         let id_of = |f: &Option<KvFrame>| if let Some(ClientFrame::Reply { id, .. }) = f { *id } else { u64::MAX };
         got.sort_by_key(id_of);
-        assert!(is_feed_answer(&got[0], 1), "{:?}", got[0]);
+        // The third request took the first's place, perhaps before it was
+        // known that the group is at its end.
+        assert!(matches!(&got[0], Some(ClientFrame::Reply { id: 1, reply: KvReply::Feed { chunks, .. } }) if chunks[0].next == plinth_core::feed::FeedPos::start(GroupId(4))), "{:?}", got[0]);
         assert!(matches!(got[1], Some(ClientFrame::Reply { id: 2, reply: KvReply::Err(_) })), "{:?}", got[1]);
         assert!(is_feed_answer(&got[2], 3), "{:?}", got[2]);
         b.stop();
