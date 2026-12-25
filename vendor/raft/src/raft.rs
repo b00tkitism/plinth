@@ -1541,6 +1541,16 @@ impl<T: Storage> Raft<T> {
                     "msg term" => m.term
                 );
             }
+            if self.lost_tail
+                && (m.get_msg_type() == MessageType::MsgRequestVote
+                    || m.get_msg_type() == MessageType::MsgRequestPreVote)
+                && (m.log_term, m.index) > (self.raft_log.last_term(), self.raft_log.last_index())
+            {
+                // A lower-term member holding more may still be catching up to
+                // our term (patch: vendor/raft-lost-tail-request-weak-vote.md).
+                self.lost_tail_longer = cmp::max(self.lost_tail_longer, (m.log_term, m.index));
+                self.prs.record_weak_vote(self.id);
+            }
             return Ok(());
         }
 
@@ -1555,6 +1565,9 @@ impl<T: Storage> Raft<T> {
                     // It may be no voter this member knows, so never refuse it
                     // (patch: vendor/raft-lost-tail-longer-log.md).
                     self.lost_tail_longer = cmp::max(self.lost_tail_longer, (m.log_term, m.index));
+                    // Weaken our own vote in an active election too (patch:
+                    // vendor/raft-lost-tail-request-weak-vote.md).
+                    self.prs.record_weak_vote(self.id);
                 }
                 // We can vote if this is a repeat of a vote we've already cast...
                 let can_vote = (self.vote == m.from) ||

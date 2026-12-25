@@ -647,6 +647,7 @@ impl RaftLog {
         if self.usable("lower_floors") {
             self.append(&Record::Lower(index.0));
             self.state.lower(index.0);
+            self.invalidate_committed(index.0.saturating_add(1));
         }
         self.finish(out);
     }
@@ -814,6 +815,7 @@ impl RaftLog {
             self.ram.truncate_from(from);
             self.fetched.truncate_from(from);
             self.truncations += 1;
+            self.invalidate_committed(from);
         }
         for e in entries.by_ref().take(count).skip(appended.skip) {
             self.ram.push(e);
@@ -828,6 +830,7 @@ impl RaftLog {
         self.ram.clear();
         self.fetched.clear();
         self.truncations += 1;
+        self.invalidate_committed(0);
     }
 
     /// Apply a compaction (live or recovered).

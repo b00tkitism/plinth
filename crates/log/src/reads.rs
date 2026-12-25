@@ -65,6 +65,10 @@ pub(crate) struct ReadJob {
     /// `RaftLog::truncations` when the job took its first entries. A
     /// truncation since then may have replaced some of `got`.
     truncations: u64,
+    /// `Purpose::Committed`: entries in `[start, end)` were taken back
+    /// (`lower_floors`) or replaced (`on_entries`, `on_snapshot`) since the
+    /// job was queued.
+    stale: bool,
 }
 
 impl ReadJob {
@@ -78,7 +82,7 @@ impl ReadJob {
     }
 
     fn new(purpose: Purpose, start: u64, end: u64, max: u64) -> Self {
-        Self { purpose, start, next: start, end, max, size: 0, got: Vec::new(), full: false, reading: None, truncations: 0 }
+        Self { purpose, start, next: start, end, max, size: 0, got: Vec::new(), full: false, reading: None, truncations: 0, stale: false }
     }
 
     fn done(&self) -> bool {
@@ -172,13 +176,24 @@ impl RaftLog {
         }
     }
 
+    /// Mark in-flight and waiting `read_committed` jobs whose range reaches
+    /// `from` or above as stale: those entries were taken back (`lower_floors`)
+    /// or replaced (`on_entries`, `on_snapshot`).
+    pub(crate) fn invalidate_committed(&mut self, from: u64) {
+        for job in self.reads.values_mut().chain(self.waiting_reads.iter_mut()) {
+            if matches!(job.purpose, Purpose::Committed { .. }) && job.end > from {
+                job.stale = true;
+            }
+        }
+    }
+
     /// Serve what RAM holds, or start the disk read of the next region.
     pub(crate) fn issue_read(&mut self, mut job: ReadJob, out: &mut Vec<Output>) {
         if job.got.is_empty() {
             // Nothing taken yet, so nothing in the job can be stale.
             job.truncations = self.truncations;
         }
-        if job.next < self.state.first || job.done() {
+        if job.next < self.state.first || job.done() || self.replaced_since(&job) {
             self.complete_read(job);
             return;
         }
@@ -204,7 +219,7 @@ impl RaftLog {
             return;
         };
         let end = match next {
-            Some(n) if n.seg == point.seg => n.offset,
+            Some(n) if n.seg == point.seg => n.offset.min(seg.written),
             _ => seg.written,
         };
         let (Some(file), Some(len)) = (seg.file, end.checked_sub(point.offset).and_then(|l| u32::try_from(l).ok()))
@@ -286,12 +301,13 @@ impl RaftLog {
         self.issue_read(job, out);
     }
 
-    /// True if a fetch's entries may have been replaced by a divergent tail
-    /// overwrite (or a snapshot) since it took them. Committed reads never
-    /// are: committed entries are never overwritten, and a snapshot that
-    /// drops them shows as compaction.
+    /// True if the job's entries may have been replaced by a divergent tail
+    /// overwrite, snapshot, or `lower_floors` since it started.
     fn replaced_since(&self, job: &ReadJob) -> bool {
-        matches!(job.purpose, Purpose::Fetch { .. }) && job.truncations != self.truncations
+        match job.purpose {
+            Purpose::Fetch { .. } => job.truncations != self.truncations,
+            Purpose::Committed { .. } => job.stale,
+        }
     }
 
     /// Deliver a finished job.
@@ -315,7 +331,7 @@ impl RaftLog {
                 }
             }
             Purpose::Committed { request } => {
-                let entries = if compacted { Vec::new() } else { job.got };
+                let entries = if compacted || stale { Vec::new() } else { job.got };
                 self.events.push(LogEvent::ReadDone { request, entries });
             }
         }

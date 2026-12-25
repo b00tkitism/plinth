@@ -2249,9 +2249,37 @@ impl<M: Machine + StatsSource> Executor<M> {
             if c.client {
                 self.clients = self.clients.saturating_sub(1);
             }
+            if !c.put_off.is_empty() {
+                for data in c.put_off {
+                    plinth_core::buf::recycle(data);
+                }
+                self.drop_received(conn);
+            }
             shutdown(c.fd.as_raw_fd());
             self.closing.push(c.fd);
             self.inputs.push_back(Input::Closed { conn });
+        }
+    }
+
+    /// Discard queued receives of `conn` (and their timestamps) so nothing
+    /// sent after dropped `put_off` bytes is handed to the machine.
+    fn drop_received(&mut self, conn: ConnId) {
+        for _ in 0..self.inputs.len() {
+            let Some(input) = self.inputs.pop_front() else { break };
+            match input {
+                Input::Received { conn: id, data } => {
+                    let at = self.received_at.pop_front();
+                    if id == conn {
+                        plinth_core::buf::recycle(data);
+                    } else {
+                        self.inputs.push_back(Input::Received { conn: id, data });
+                        if let Some(at) = at {
+                            self.received_at.push_back(at);
+                        }
+                    }
+                }
+                other => self.inputs.push_back(other),
+            }
         }
     }
 
