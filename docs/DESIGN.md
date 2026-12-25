@@ -151,6 +151,15 @@ cases are left to the operator: a segment of which nothing at all can be read
 (the disk may only be away) and a group's only copy, which is never cut (its log
 notes how far it was synced, to tell damage from a write cut short).
 
+A starting engine reads the logs of its groups back 16 at a time, the lowest
+group number first. A log takes about 12 MiB of RAM while it is read, so 16 of
+them fit any engine where the logs of thousands of groups would not, and a disk
+gains nothing from more. As every member goes through the groups in the same
+order, a group has its quorum, and serves, long before the last log is read. A
+member that waits for its turn answers nobody, like one that is down. What is
+read back stays in RAM as a short tail (an eighth of `log_ram_bytes`, and all
+that is not applied yet); a leader keeps the whole.
+
 The log of a group that was never trimmed starts at the group's first entry
 and holds only the changes of its first configuration. With the append that
 starts there the leader sends that configuration too, so a member with an
@@ -189,9 +198,14 @@ those of its own server.
 - No majority, as with two servers left that differ, or one that hears no
   other: the engine's time goes on as it was. One that never had a majority
   yet, as after its start, takes the lower of two: a time that is behind waits
-  at the group's newest batch until a third server is heard.
+  at the group's newest batch until a third server is heard. Nobody can say
+  which of two clocks is right, so the `ALARM` of both servers says only that
+  they differ.
 - An engine that never heard another server, as with one-voter groups, follows
-  its own clock. A group rescued from its last copy has one voter too, for a
+  its own clock. Its groups have that time, so after 10 s alone it goes on by
+  it, whatever a second server says. One that hears a second server earlier,
+  as after a restart, takes the clock that is nearer to the newest time in its
+  groups (`Clock::settle`). A group rescued from its last copy has one voter too, for a
   while: it has no leader until its engine heard another server, or for 10 s
   (`Clock::checked`).
 
@@ -234,7 +248,9 @@ nobody can, or the group has one voter, the leader goes on asking S3.
 
 ## Durability modes
 
-`sync_on_commit` is a top-level setting in each engine's config.
+`sync_on_commit` is a top-level setting in each engine's config. The members
+of a group may differ in it, so it can be changed one server after the other
+("Changing the mode", below).
 
 | | `sync_on_commit = true` (default) | `sync_on_commit = false` |
 |---|---|---|
@@ -254,9 +270,10 @@ filesystem flush each other's data too; an idle engine issues no syncs.
 
 A process crash loses nothing in this mode, because the data is in the page
 cache. A power loss can. To stop that from turning into silent loss or
-diverging replicas, each log records the machine boot it was opened in. A
-member whose log was last opened in another boot may lack entries it
-acknowledged, and so, in both sync modes, may one whose log was cut at damage or
+diverging replicas, each log records the machine boot it was opened in and
+whether it was synced on commit then. A member whose log was last opened in
+another boot, and not synced on commit there, may lack entries it
+acknowledged, whatever its setting is now, and so, in both sync modes, may one whose log was cut at damage or
 whose leader knows of entries past its log's end (a disk that lost synced
 writes). Until it has caught up with a leader:
 
@@ -345,9 +362,8 @@ an export wait for it, after their syncfs or their own sync, before they
 are written or renamed into place; so nothing above it is uploaded, and
 followers' keeper copies, which come only from S3, never are either. Any
 pair of voters that can still elect a leader then holds the entries of
-every closed object. Syncing on commit (always, with one voter) it is the
-commit index, which every such file is at
-or below already, so nothing waits.
+every closed object. While every voter syncs on commit (always, with one
+voter) all that is committed is on the disks of a quorum, so nothing waits.
 Outbox entries wait for it the same way: a frame holds only entries whose
 sequencing batch it reached.
 
@@ -357,6 +373,34 @@ not stall anything. Two do, by design: the leader alone would hold what
 it closes. Snapshots, uploads and trims then wait (the log grows) until
 one reports; no timeout counts a silent voter, which is the lost window
 again. Engines of one cluster run one version.
+
+**Changing the mode.** What must wait for the quorum-durable index is decided
+by the group's voters, not by the leader's own setting. Every engine says how
+it syncs in its `PeerMsg::Beat`, the first message on a new link, so a leader
+knows it of each voter before that one acknowledges anything. While all voters
+sync on commit nothing waits. A leader with a voter that does not (itself
+included) is gated: outbox entries, acknowledgements of streams, answers to
+admin steps, closing segments and whole files wait for the index. If a voter's
+engine comes back with periodic sync the leader is gated from then on; what it
+let go before was on a quorum's disks. It stays gated to the end of its
+leadership.
+
+In the index a voter that syncs on commit counts with all it acknowledged.
+One that starts again with another setting may have acknowledged more to the
+same leader than its disk holds. So each member tells the first leader it
+follows after a start how far its log is on disk: its durable index, or, on an
+engine that syncs on commit, "all I acknowledged" (index `u64::MAX`), which a
+member under the lost-tail guard says only once it has caught up. Until then
+the leader counts what the member had reported before. Nothing so waits for a
+write that an idle group never gets.
+
+A log's record of how it is synced changes once the log is whole: to "synced on
+commit" after recovery synced all of it, and to the other on disk before the
+first write that is not synced. So a power loss at any moment of the change is
+taken for what it is by the next start (the lost-tail guard, above).
+
+A copy of the state goes by what the leader of its term says in
+`PeerMsg::Follow`: an index, or `u64::MAX` for all it commits.
 
 A lost sync window loses whatever its entries did, core commands included,
 but never an admin step the helper was told is done: in this mode a leader
@@ -1380,8 +1424,8 @@ second, and no disk read.
 its next entries again from the end of its shorter log. Entries go out only
 once durable (above), so no destination's mark counts a lost entry; a
 restored group (below) is behind its destinations' marks the same way, and
-they would take its new entries for duplicates. So in periodic mode each new
-leader starts a source epoch (its term, `StreamEpoch::Start`) in front of the
+they would take its new entries for duplicates. So each new leader that is
+gated ("Changing the mode") starts a source epoch (its term, `StreamEpoch::Start`) in front of the
 first batch raft takes from it, before anything it sequences, and a restored
 group starts one when it takes over. Epochs are ordered by group, then by term
 (`SourceEpoch`; a group that was never restored counts as 0). Each stream records its last sequence as the
@@ -1398,7 +1442,7 @@ destination acknowledged the source's current epoch), drops bounced entries
 above the new mark and asks the source to resume there. Without a loss the
 mark is never above the base, so nothing changes; after one, the renumbered
 entries apply once, and the lost ones applied before stay applied.
-Sync-on-commit mode starts no epochs but those of a restore.
+A leader that is not gated starts no epochs but those of a restore.
 
 A destination can lose its window too. In periodic mode its leader
 acknowledges a mark only once a quorum holds on disk the log up to where

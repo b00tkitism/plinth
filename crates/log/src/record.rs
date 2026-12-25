@@ -67,7 +67,7 @@ pub(crate) enum Record {
     /// See [`APPLIED`].
     Applied(u64),
     /// See [`BOOT`].
-    Boot(u64),
+    Boot { boot: u64, synced: bool },
     /// See [`OWED`]: entries below `below` are to go; none if the log
     /// already starts there.
     Owed { below: u64, marker: SnapshotMarker },
@@ -185,9 +185,10 @@ pub(crate) fn write(out: &mut Vec<u8>, record: &Record) {
             put_u64(out, *index);
             close(out, start);
         }
-        Record::Boot(boot) => {
+        Record::Boot { boot, synced } => {
             let start = open(out, BOOT);
             put_u64(out, *boot);
+            out.push(u8::from(*synced));
             close(out, start);
         }
         Record::Owed { below, marker } => {
@@ -294,7 +295,7 @@ fn decode_fields(kind: u8, r: &mut Reader<'_>) -> Result<Record, plinth_wire::De
         MARKER => Ok(Record::Marker(SnapshotMarker { index: LogIndex(r.u64()?), term: r.u64()? })),
         BEGIN => Ok(Record::Begin { index: r.u64()?, term: r.u64()? }),
         APPLIED => Ok(Record::Applied(r.u64()?)),
-        BOOT => Ok(Record::Boot(r.u64()?)),
+        BOOT => Ok(Record::Boot { boot: r.u64()?, synced: r.bool()? }),
         LOWER => Ok(Record::Lower(r.u64()?)),
         SYNCED => Ok(Record::Synced(r.u64()?)),
         OWED => Ok(Record::Owed { below: r.u64()?, marker: SnapshotMarker { index: LogIndex(r.u64()?), term: r.u64()? } }),

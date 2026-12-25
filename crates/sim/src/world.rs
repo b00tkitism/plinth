@@ -742,7 +742,8 @@ pub struct World<M, E: SimEngine> {
     pub homes: BTreeMap<Key, (DcId, DirEpoch)>,
     /// Each DC's etcd: the keys noted as gone to another DC.
     pub(crate) left: BTreeMap<(DcId, Key), LeftKey>,
-    /// This seed's `sync_on_commit` (drawn or pinned).
+    /// This seed's `sync_on_commit` (drawn or pinned), if every engine
+    /// keeps it; false if they change it (`Extra::sync_changes`).
     pub(crate) sync_on_commit: bool,
     /// The engines' memory budget in MiB.
     pub(crate) memory_mib: u64,
@@ -850,6 +851,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
+        let always_synced = sync_on_commit && !cfg.extra.sync_changes;
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
         let voting = per_dc * usize::from(dcs);
         let mut nodes = (0..voting + cfg.readers * usize::from(dcs))
@@ -924,7 +926,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             group_dc,
             homes: BTreeMap::new(),
             left: BTreeMap::new(),
-            sync_on_commit,
+            sync_on_commit: always_synced,
             memory_mib,
             clients,
             work: E::Work::default(),
@@ -1532,6 +1534,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             self.nodes[i].disk.process_crash();
+        }
+        if self.cfg.extra.sync_changes && self.cfg.voters != Voters::ONE && self.rng.gen_bool(0.5) {
+            let sync = &mut self.nodes[i].config.sync_on_commit;
+            *sync = !*sync;
+            self.note(format!("node {} comes back with sync_on_commit={}", i + 1, self.nodes[i].config.sync_on_commit));
         }
         self.damage_log(i);
         let quick = if power { None } else { self.quick_restart() };

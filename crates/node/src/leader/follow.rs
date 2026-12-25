@@ -78,12 +78,22 @@ pub(crate) struct Follow {
     /// Entries read back from the log for a spare-time apply, from
     /// `next_apply` on.
     read_back: VecDeque<Entry>,
-    /// Periodic sync: the index the leader says a quorum holds on disk
+    /// The highest index a leader said a quorum holds on disk
     /// (`PeerMsg::Follow`); no warm write goes past it.
-    pub(super) quorum_mark: u64,
+    quorum_mark: u64,
+    /// The term whose leader said that this is so of all it commits.
+    all_durable_in: Option<u64>,
     /// Why this copy cannot go on (a failed warm write, a refused fetched
     /// snapshot): the group drops it.
     pub(super) broken: Option<String>,
+}
+
+impl Follow {
+    /// The index a quorum holds on disk, as far as the leader of `term`, or
+    /// one before it, said.
+    pub(super) fn quorum_mark(&self, term: u64) -> u64 {
+        if self.all_durable_in == Some(term) { u64::MAX } else { self.quorum_mark }
+    }
 }
 
 impl<E: NodeEngine> Leader<E> {
@@ -103,12 +113,10 @@ impl<E: NodeEngine> Leader<E> {
             gave_up: false,
             read_back: VecDeque::new(),
             quorum_mark: 0,
+            all_durable_in: None,
             broken: None,
         }));
-        // No source epoch, no held admin answers: a leader's.
-        l.epoch_due = None;
-        l.epoch_start = 0;
-        l.held = None;
+        l.writer.wait_for_quorum();
         l.state.never_snapshot();
         l
     }
@@ -172,8 +180,8 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Follower: the quorum-durable index it was told (tests).
     #[cfg(test)]
-    pub fn quorum_mark(&self) -> Option<u64> {
-        self.follow.as_ref().map(|f| f.quorum_mark)
+    pub fn quorum_mark(&self, term: u64) -> Option<u64> {
+        self.follow.as_ref().map(|f| f.quorum_mark(term))
     }
 
     /// Leader: the quorum-durable index last sent in `Follow` (tests).
@@ -188,9 +196,12 @@ impl<E: NodeEngine> Leader<E> {
         self.durable.reported(to_raft(self.group, id))
     }
 
-    /// Follower: the leader's quorum-durable index (periodic sync).
-    pub fn set_quorum_mark(&mut self, mark: u64) {
-        if let Some(f) = self.follow.as_mut() {
+    /// Follower: the quorum-durable index of the leader of `term`;
+    /// `u64::MAX` for all it commits.
+    pub fn set_quorum_mark(&mut self, term: u64, mark: u64) {
+        let Some(f) = self.follow.as_mut() else { return };
+        f.all_durable_in = (mark == u64::MAX).then_some(term);
+        if mark != u64::MAX {
             f.quorum_mark = f.quorum_mark.max(mark);
         }
     }
@@ -481,7 +492,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Leader: tell the other voters the follower setting, and the read
-    /// replicas too; in periodic sync with the quorum-durable index (`own`
+    /// replicas too, with the quorum-durable index (`own`
     /// is this member's durable index and its entry's term). Sent when
     /// either changed and every `FOLLOW_EVERY_MS`, and only while someone
     /// keeps a copy: followers that apply, or read replicas. Notes what
@@ -511,7 +522,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         self.shown = raw.raft.raft_log.committed;
-        let durable = if env.cfg.sync_on_commit { 0 } else { self.quorum_durable(raw, own, env.cfg.node) };
+        let durable = if self.is_gated() { self.quorum_durable(raw, own, env) } else { u64::MAX };
         let due = match self.follow_sent {
             Some((m, d, at)) => m != mode || d != durable || sink.now.since(at) >= FOLLOW_EVERY_MS * 1_000_000,
             None => true,

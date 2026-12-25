@@ -21,11 +21,13 @@ use std::collections::BTreeMap;
 const AGREE_MS: u64 = 5_000;
 /// A reading older than this is not used: the engine is gone, or silent.
 const READING_MS: u64 = 5_000;
-/// A clock that stays wrong is logged this often.
+/// A clock that stays wrong, or clocks that stay apart, are logged this
+/// often.
 const ALARM_MS: u64 = 60_000;
 
 /// An engine that asked the others for this long and heard none goes on with
-/// its server's clock (`Clock::checked`).
+/// its server's clock (`Clock::checked`), as does one whose groups went by it
+/// alone for this long (`Clock::settle`).
 const UNHEARD_MS: u64 = 10_000;
 
 /// What another engine's server said its clock was.
@@ -43,8 +45,11 @@ pub(crate) struct Clock {
     base: Option<i64>,
     /// Since when this engine asks the others for their clocks (`ask`).
     asking: Option<Mono>,
-    /// `base` was once what most clocks said.
+    /// `base` was once what most clocks said, or the one the groups here go by
+    /// (`settle`): with no majority it goes on.
     agreed: bool,
+    /// The first input.
+    started: Option<Mono>,
     /// This server's clock at the last input.
     server_ms: u64,
     /// What the other engines said, those of this server too.
@@ -60,7 +65,12 @@ pub(crate) struct Clock {
 pub(crate) enum ServerClock {
     /// Used, or as it was when last told.
     Fine,
-    /// Not used, and time to say so: it is this many ms ahead.
+    /// Too few of the clocks known agree to tell which is wrong, and time to
+    /// say so: they are `apart_ms` apart, this server's is `ahead_ms` ahead
+    /// of the time used.
+    Unclear { apart_ms: u64, ahead_ms: i64 },
+    /// Most others agree on another time, which is used, and time to say so:
+    /// this server's clock is this many ms ahead of it.
     Wrong(i64),
     /// Used again.
     RightAgain,
@@ -87,6 +97,7 @@ impl Clock {
     /// `server_ms`.
     pub fn time(&mut self, now: Mono, server_ms: u64) -> u64 {
         self.server_ms = server_ms;
+        self.started.get_or_insert(now);
         let base = *self.base.get_or_insert_with(|| offset(server_ms, now));
         u64::try_from(base + steady_ms(now)).unwrap_or(0)
     }
@@ -146,11 +157,13 @@ impl Clock {
     }
 
     /// Set the time again from the clocks known. `server` as in `others`.
-    pub fn correct<S: Ord>(&mut self, now: Mono, server: impl Fn(NodeId) -> Option<S>) -> ServerClock {
+    /// `newest`: the newest time in the groups that this engine leads
+    /// without having to hear another clock, if they have any (`settle`).
+    pub fn correct<S: Ord>(&mut self, now: Mono, server: impl Fn(NodeId) -> Option<S>, newest: impl FnOnce() -> Option<u64>) -> ServerClock {
         self.readings.retain(|r| now.since(r.at) <= READING_MS * 1_000_000);
         let own = offset(self.server_ms, now);
         let mut all = self.others(server);
-        self.heard_other = !all.is_empty();
+        let alone_before = !std::mem::replace(&mut self.heard_other, !all.is_empty());
         all.push(own);
         all.sort_unstable();
         // The lower one of two middle ones: a time behind ends by itself,
@@ -158,23 +171,44 @@ impl Clock {
         let middle = all[(all.len() - 1) / 2];
         // One that hears no other is no majority.
         let most = all.len() > 1 && all.iter().filter(|c| agree(**c, middle)).count() * 2 > all.len();
-        let base = match self.base {
+        let apart = !most && self.heard_other;
+        let known_time = self.agreed;
+        let settled = if apart && !known_time { self.settle(now, (own, middle), alone_before, newest) } else { None };
+        let base = match (self.base, settled) {
             // No clock has a majority, but this engine's time once had: it
             // goes on, with the server's clock unless that jumped.
-            Some(base) if !most && self.agreed => if agree(own, base) { own } else { base },
+            (Some(base), _) if !most && known_time => if agree(own, base) { own } else { base },
             _ if agree(own, middle) => own,
+            (_, Some(base)) => base,
             _ => middle,
         };
         self.base = Some(base);
-        self.agreed |= most;
-        if base == own {
+        self.agreed |= most || settled.is_some();
+        if base == own && !apart {
             return if self.alarmed.take().is_some() { ServerClock::RightAgain } else { ServerClock::Fine };
         }
         if self.alarmed.is_some_and(|at| now.since(at) < ALARM_MS * 1_000_000) {
             return ServerClock::Fine;
         }
         self.alarmed = Some(now);
-        ServerClock::Wrong(own - base)
+        let ahead_ms = own - base;
+        if most {
+            ServerClock::Wrong(ahead_ms)
+        } else {
+            ServerClock::Unclear { apart_ms: all[0].abs_diff(all[all.len() - 1]), ahead_ms }
+        }
+    }
+
+    /// The clock to go by when too few agree to tell which is right, and this
+    /// engine's time was never what most said: its server's (`own`) or the
+    /// lower `other`. The groups of an engine that ran alone for a while went
+    /// by its own. After a start it is the one nearer to what they have.
+    /// `None` if they have no time yet: then a time that is behind does no
+    /// harm, and one ahead stays.
+    fn settle(&self, now: Mono, (own, other): (i64, i64), alone_before: bool, newest: impl FnOnce() -> Option<u64>) -> Option<i64> {
+        let stamped = offset(newest()?, now);
+        let ran_alone = alone_before && self.started.is_some_and(|since| now.since(since) >= UNHEARD_MS * 1_000_000);
+        Some(if ran_alone || stamped.abs_diff(own) < stamped.abs_diff(other) { own } else { other })
     }
 }
 
@@ -184,6 +218,9 @@ mod tests {
 
     const T0: u64 = 1_800_000_000_000;
     const HOUR: i64 = 3_600_000;
+    /// Two clocks, an hour apart: this server's is not used, and is.
+    const NOT_USED: ServerClock = ServerClock::Unclear { apart_ms: HOUR as u64, ahead_ms: HOUR };
+    const USED: ServerClock = ServerClock::Unclear { apart_ms: HOUR as u64, ahead_ms: 0 };
 
     fn at(ms: u64) -> Mono {
         Mono(ms * 1_000_000)
@@ -192,6 +229,11 @@ mod tests {
     /// Every engine on a server of its own.
     fn apart(node: NodeId) -> Option<u64> {
         Some(node.0)
+    }
+
+    /// No group here is led without hearing another clock.
+    fn no_group() -> Option<u64> {
+        None
     }
 
     /// Engines whose servers' clocks are off by `off` ms, each telling the
@@ -222,7 +264,7 @@ mod tests {
                 }
             }
             for i in (0..self.off.len()).filter(|i| self.up[*i]) {
-                self.clocks[i].correct(at(self.now), apart);
+                self.clocks[i].correct(at(self.now), apart, no_group);
             }
         }
 
@@ -287,16 +329,18 @@ mod tests {
         let wrong = T0 + HOUR as u64;
         assert_eq!(c.time(at(0), wrong), wrong, "nobody else known");
         assert!(c.heard(NodeId(2), T0, at(0)));
-        assert_eq!(c.correct(at(0), apart), ServerClock::Wrong(HOUR));
+        assert_eq!(c.correct(at(0), apart, no_group), NOT_USED);
         assert_eq!(c.time(at(10), wrong + 10), T0 + 10, "the lower one of two");
         assert!(!c.heard(NodeId(2), T0 + 900, at(900)), "known");
         // Its own is the lower one: behind until a third speaks.
         let mut c = Clock::default();
         c.time(at(0), T0);
         c.heard(NodeId(2), wrong, at(0));
-        assert_eq!(c.correct(at(0), apart), ServerClock::Fine);
+        assert_eq!(c.correct(at(0), apart, no_group), USED);
+        // Told a minute ago, and it is this one that is wrong.
+        c.alarmed = None;
         c.heard(NodeId(3), wrong, at(0));
-        assert_eq!(c.correct(at(0), apart), ServerClock::Wrong(-HOUR));
+        assert_eq!(c.correct(at(0), apart, no_group), ServerClock::Wrong(-HOUR));
         assert_eq!(c.time(at(0), T0), wrong);
     }
 
@@ -352,7 +396,7 @@ mod tests {
         c.heard(NodeId(3), T0 + HOUR as u64, at(0));
         let late = READING_MS + 1;
         c.time(at(late), T0 + late);
-        assert_eq!(c.correct(at(late), apart), ServerClock::Fine);
+        assert_eq!(c.correct(at(late), apart, no_group), ServerClock::Fine);
         assert_eq!(c.time(at(late), T0 + late), T0 + late);
     }
 
@@ -366,7 +410,7 @@ mod tests {
             for n in [2, 3] {
                 c.heard(NodeId(n), T0 + s * 1_000, at(s * 1_000));
             }
-            match c.correct(at(s * 1_000), apart) {
+            match c.correct(at(s * 1_000), apart, no_group) {
                 ServerClock::Fine => {}
                 what => told.push((s, what)),
             }
@@ -381,7 +425,7 @@ mod tests {
         assert_eq!(c.time(Mono(u64::MAX), 0), 0);
         c.heard(NodeId(2), u64::MAX, Mono(u64::MAX));
         c.heard(NodeId(3), 0, Mono(0));
-        c.correct(Mono(u64::MAX), apart);
+        c.correct(Mono(u64::MAX), apart, no_group);
         c.time(Mono(0), 5);
     }
 
@@ -399,7 +443,7 @@ mod tests {
         assert!(!c.ask(at(80_000), || false) && c.ask(at(90_000), || true));
         assert!(!c.checked(at(99_999)));
         assert!(c.heard(NodeId(2), T0, at(99_999)));
-        c.correct(at(99_999), apart);
+        c.correct(at(99_999), apart, no_group);
         assert!(c.checked(at(99_999)) && !c.ask(at(100_000), || true));
     }
 
@@ -415,10 +459,10 @@ mod tests {
         for n in 12..19 {
             c.heard(NodeId(n), wrong, at(0));
         }
-        c.correct(at(0), server(1));
+        c.correct(at(0), server(1), no_group);
         assert!(!c.checked(at(0)), "it heard nobody of another server");
         c.heard(NodeId(21), T0, at(0));
-        assert_eq!(c.correct(at(0), server(1)), ServerClock::Wrong(HOUR));
+        assert_eq!(c.correct(at(0), server(1), no_group), NOT_USED);
         assert!(c.checked(at(0)));
         assert_eq!(c.time(at(0), wrong), T0);
         // On server 2, which hears all of server 1 and one of server 3.
@@ -427,8 +471,54 @@ mod tests {
         for n in (11..19).chain([31]) {
             c.heard(NodeId(n), if n < 20 { wrong } else { T0 }, at(0));
         }
-        assert_eq!(c.correct(at(0), server(2)), ServerClock::Fine);
+        assert_eq!(c.correct(at(0), server(2), no_group), ServerClock::Fine);
         assert_eq!(c.time(at(0), T0), T0);
+    }
+
+    /// The seconds `from..to`, server 2 heard in each if it says something.
+    /// The groups here have batches of the time used, or `newest`.
+    fn seconds(c: &mut Clock, (from, to): (u64, u64), own: i64, other: Option<i64>, newest: Option<u64>) -> Vec<ServerClock> {
+        let said = |off: i64, s: u64| (T0 + s * 1_000).checked_add_signed(off).unwrap();
+        (from..to).map(|s| {
+            let time = c.time(at(s * 1_000), said(own, s));
+            if let Some(off) = other {
+                c.heard(NodeId(2), said(off, s), at(s * 1_000));
+            }
+            c.correct(at(s * 1_000), apart, || newest.or(Some(time)))
+        }).filter(|told| *told != ServerClock::Fine).collect()
+    }
+
+    /// The groups went by this server's clock, and nobody can say whether it
+    /// is right: a second one does not move them, though they had no write for
+    /// long, and the alarm calls neither right. Its word gone, the time goes on.
+    #[test]
+    fn an_engine_that_ran_alone_keeps_its_time_when_a_second_server_comes() {
+        let had = Some(T0 - 3 * HOUR as u64);
+        for ahead in [HOUR, -HOUR] {
+            let mut c = Clock::default();
+            assert_eq!(seconds(&mut c, (0, 60), 0, None, had), vec![]);
+            assert_eq!(seconds(&mut c, (60, 170), 0, Some(ahead), had), vec![USED, USED]);
+            assert_eq!(c.time(at(170_000), T0 + 170_000), T0 + 170_000);
+            assert_eq!(seconds(&mut c, (170, 200), 0, None, had), vec![ServerClock::RightAgain]);
+            assert_eq!(c.time(at(200_000), T0 + 200_000), T0 + 200_000);
+        }
+    }
+
+    /// Started again a moment ago, it goes by what its groups have: a clock
+    /// that is wrong since the start is not used, nor is the other one if it
+    /// is behind them. It stays with that when the other server is gone.
+    #[test]
+    fn after_a_start_the_clock_nearer_to_the_groups_time_is_used() {
+        let had = T0 - 60_000;
+        for (own, other, used) in [(HOUR, 0, 0), (0, -HOUR, 0), (0, HOUR, 0)] {
+            let mut c = Clock::default();
+            seconds(&mut c, (0, 3), own, Some(other), Some(had));
+            for (from, to, other) in [(3, 30, Some(other)), (30, 60, None)] {
+                seconds(&mut c, (from, to), own, other, None);
+                let said = (T0 + to * 1_000).checked_add_signed(own).unwrap();
+                assert_eq!(c.time(at(to * 1_000), said) as i64 - (T0 + to * 1_000) as i64, used, "own {own}, other {other:?}");
+            }
+        }
     }
 
     /// The clock of a server was set right: its engine that said so last
@@ -443,7 +533,7 @@ mod tests {
             }
             c.heard(NodeId(first), T0 - HOUR as u64, at(1));
             c.heard(NodeId(last), T0, at(2));
-            c.correct(at(2), |n| Some(n.0 / 10));
+            c.correct(at(2), |n| Some(n.0 / 10), no_group);
             assert_eq!(c.time(at(2), T0), T0, "{first} then {last}");
         }
     }

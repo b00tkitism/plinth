@@ -1,6 +1,10 @@
 //! Periodic sync's quorum-durable index: how far a quorum of a group's
 //! voters holds its log on disk.
 //!
+//! Engines may differ in how they sync (`EngineConfig::sync_on_commit`),
+//! each time for its whole process. A voter that syncs on commit holds on
+//! disk what it acknowledged. The others report it, as follows.
+//!
 //! After each `syncfs` lands, a follower reports to its group's leader
 //! the last log index it covered, with that entry's term
 //! (`PeerMsg::Durable`). The leader counts a report only of its own term
@@ -12,13 +16,45 @@
 //! of any members that leaves a quorum able to elect a leader never
 //! leaves a closed object of a history the group lost.
 
-use plinth_core::FastMap;
-use raft::JointConfig;
+use crate::raft_id::from_raft;
+use plinth_core::{FastMap, GroupId, NodeId};
+use raft::{JointConfig, ProgressTracker};
+
+/// The engines that sync now and then: this one, if it does, and those that
+/// said so of themselves (`PeerMsg::Beat`), which they do on every new link
+/// before they acknowledge anything there. Mostly empty, or all.
+#[derive(Debug, Default)]
+pub(crate) struct PeriodicNodes(Vec<NodeId>);
+
+impl PeriodicNodes {
+    /// Note how `node` syncs. True if that changed.
+    pub fn set(&mut self, node: NodeId, periodic: bool) -> bool {
+        if self.contains(node) == periodic {
+            return false;
+        }
+        self.0.retain(|n| *n != node);
+        if periodic {
+            self.0.push(node);
+        }
+        true
+    }
+
+    pub fn contains(&self, node: NodeId) -> bool {
+        self.0.contains(&node)
+    }
+
+    /// Whether a voter of `group` is one of them: then an entry may be
+    /// committed and on the disks of too few.
+    pub fn votes_in(&self, group: GroupId, voters: &ProgressTracker) -> bool {
+        !self.0.is_empty() && voters.conf().voters().ids().iter().any(|id| self.contains(from_raft(group, id)))
+    }
+}
 
 /// The reports of this leadership's followers.
 #[derive(Debug, Default)]
 pub(crate) struct DurableReports {
-    /// By member: the highest index it reported durable in this term.
+    /// By member: the highest index it reported durable in this term
+    /// (`u64::MAX`: all it acknowledges).
     by_member: FastMap<u64, u64>,
 }
 
@@ -34,6 +70,20 @@ impl DurableReports {
         *at = (*at).max(index);
     }
 
+    /// Member `id`, which acknowledged the log up to `matched` to this
+    /// leader, runs again and syncs now and then (`periodic`) or on commit.
+    /// What it acknowledges from now on is on its disk only if it says so;
+    /// or, if it changed the other way, what it did before.
+    pub fn sync_changed(&mut self, id: u64, periodic: bool, matched: u64) {
+        if matched == 0 {
+            self.by_member.remove(&id);
+            return;
+        }
+        let before = if periodic { matched } else { 0 };
+        let held = self.by_member.entry(id).or_insert(before);
+        *held = (*held).min(matched);
+    }
+
     /// The durable index `id` last reported (tests).
     #[cfg(test)]
     pub fn reported(&self, id: u64) -> Option<u64> {
@@ -45,15 +95,17 @@ impl DurableReports {
     /// of a joint configuration (0 with no voters). The leader holds `own`
     /// (an index and its entry's term), counted only as an entry of `term`
     /// (else it may be of a tail it held as a follower that its log has
-    /// since replaced); every other voter holds what it reported, capped at
-    /// its `matched` index. Runs on every step while something waits, so it
-    /// allocates nothing.
-    pub fn mark(&self, me: u64, own: (u64, u64), term: u64, voters: &JointConfig, matched: impl Fn(u64) -> u64) -> u64 {
+    /// since replaced); every other voter holds what it reported, or, if it
+    /// syncs on commit and had nothing to report, all it acknowledged, capped
+    /// at its `matched` index. Runs on every step while something waits, so
+    /// it allocates nothing.
+    pub fn mark(&self, me: u64, own: (u64, u64), term: u64, voters: &JointConfig, periodic: impl Fn(u64) -> bool, matched: impl Fn(u64) -> u64) -> u64 {
         let durable = |id: u64| {
             if id == me {
                 return if own.1 == term { own.0 } else { 0 };
             }
-            self.by_member.get(&id).copied().unwrap_or(0).min(matched(id))
+            let silent = || if periodic(id) { 0 } else { u64::MAX };
+            self.by_member.get(&id).copied().unwrap_or_else(silent).min(matched(id))
         };
         // The library does not export its vote results: this one is "won".
         let won = voters.vote_result(|_| Some(true));
@@ -85,7 +137,7 @@ mod tests {
         for (id, index) in at.iter().enumerate().skip(2) {
             r.report(id as u64, *index, 2, 2);
         }
-        r.mark(1, (at[1], 2), 2, &conf(voters, outgoing), |_| u64::MAX)
+        r.mark(1, (at[1], 2), 2, &conf(voters, outgoing), |_| true, |_| u64::MAX)
     }
 
     /// A majority's index: the middle of three, the leader's own with one
@@ -130,19 +182,53 @@ mod tests {
     fn reports_count_in_the_leaders_term_up_to_the_match() {
         let mut r = DurableReports::default();
         r.report(2, 30, 1, 2);
-        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 0, "an older term's report");
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 40), 0, "an older term's report");
         r.report(2, 20, 2, 2);
         r.report(2, 12, 2, 2);
-        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 20, "the highest report");
-        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 15), 15, "capped at the match");
-        assert_eq!(r.mark(1, (10, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 10, "the leader's own is lower");
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 40), 20, "the highest report");
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 15), 15, "capped at the match");
+        assert_eq!(r.mark(1, (10, 2), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 40), 10, "the leader's own is lower");
         // One silent voter of three: the other two still make the mark.
         r.report(3, 25, 2, 2);
-        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 40), 25);
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 40), 25);
         // The leader's own index counts only as an entry of its term.
-        assert_eq!(r.mark(1, (40, 1), 2, &conf(&[1, 2, 3], &[]), |_| 40), 20, "the leader's own of an older term");
+        assert_eq!(r.mark(1, (40, 1), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 40), 20, "the leader's own of an older term");
         // A learner's report does not count: only voters make the mark.
         r.report(4, 99, 2, 2);
-        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| 99), 25);
+        assert_eq!(r.mark(1, (40, 2), 2, &conf(&[1, 2, 3], &[]), |_| true, |_| 99), 25);
+    }
+    /// A voter that syncs on commit holds what it acknowledged. When its
+    /// engine changes the setting, that is so up to where it was; changed
+    /// back, once it says so.
+    #[test]
+    fn a_voter_that_syncs_on_commit_holds_what_it_acknowledged() {
+        let mark = |r: &DurableReports, periodic: bool, matched: u64| r.mark(1, (40, 2), 2, &conf(&[1, 2], &[]), |_| periodic, |_| matched);
+        let mut r = DurableReports::default();
+        assert_eq!((mark(&r, false, 10), mark(&r, true, 10)), (10, 0));
+        r.sync_changed(2, true, 10);
+        assert_eq!(mark(&r, true, 20), 10);
+        r.report(2, 12, 2, 2);
+        r.sync_changed(2, false, 20);
+        assert_eq!(mark(&r, false, 20), 12, "it may have lost what it did not sync");
+        r.sync_changed(2, true, 20);
+        assert_eq!(mark(&r, true, 20), 12, "and still may");
+        r.sync_changed(2, false, 20);
+        r.report(2, u64::MAX, 2, 2);
+        assert_eq!(mark(&r, false, 30), 30);
+        // It acknowledged nothing to this leader yet.
+        let mut r = DurableReports::default();
+        r.sync_changed(2, false, 0);
+        assert_eq!(mark(&r, false, 10), 10);
+        r.report(2, u64::MAX, 2, 2);
+        r.sync_changed(2, true, 0);
+        assert_eq!(mark(&r, true, 10), 0);
+    }
+
+    #[test]
+    fn a_node_is_noted_until_it_syncs_on_commit_again() {
+        let mut p = PeriodicNodes::default();
+        assert!(!p.set(NodeId(1), false) && p.set(NodeId(1), true) && !p.set(NodeId(1), true));
+        assert!(p.contains(NodeId(1)) && !p.contains(NodeId(2)));
+        assert!(p.set(NodeId(1), false) && !p.contains(NodeId(1)));
     }
 }

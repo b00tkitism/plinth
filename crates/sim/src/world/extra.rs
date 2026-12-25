@@ -50,6 +50,10 @@ pub struct Extra {
     pub fresh_voters: bool,
     /// An engine's loop turns busy or quiet (`Input::Load`).
     pub load_flips: bool,
+    /// Of the engines that crash, half come back with the other
+    /// `sync_on_commit`, so the members of a group differ in it. Not with one
+    /// voter, which must sync on commit.
+    pub sync_changes: bool,
     /// The planner puts copies where they belong (`world/copies.rs`), in
     /// place of `SimConfig::members`: with `nodes` above 3.
     pub copies: bool,
@@ -298,6 +302,19 @@ mod tests {
         }
         let up: Vec<DcId> = (0..w.nodes.len()).filter(|i| w.node_up(*i)).map(|i| w.node_dc(i)).collect();
         assert_eq!(up, vec![up[0]; w.nodes.len() / 2]);
+    }
+
+    /// The members of a group sync differently, each of them otherwise after
+    /// a crash: nothing is lost that periodic sync does not allow, no closed
+    /// object is of a history the group lost, and no group stands still.
+    #[test]
+    fn engines_that_change_how_they_sync_lose_nothing_more() {
+        for seed in 1..=16 {
+            let extra = Extra { sync_changes: true, transfers: seed % 2 == 0, slow_sync_ms: if seed % 3 == 0 { 300 } else { 0 }, ..Extra::default() };
+            let r = crate::kv::run(SimConfig { seed, extra, ..SimConfig::default() });
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+            assert!(r.history.notes.iter().any(|n| n.contains("comes back with sync_on_commit")), "seed {seed}");
+        }
     }
 
     #[test]

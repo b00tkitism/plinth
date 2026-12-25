@@ -428,7 +428,7 @@ impl RaftLog {
             }
             scan.pos += total;
             scan.records += 1;
-            scan.whole |= matches!(decoded, Record::Boot(_));
+            scan.whole |= matches!(decoded, Record::Boot { .. });
             if !scan.whole && matches!(decoded, Record::Conf { .. }) && !self.segments.is_empty() {
                 // The older segments said so already. One of these replaces
                 // every later one, and the rest may be cut off.
@@ -461,7 +461,7 @@ impl RaftLog {
             Record::Conf { index, conf } => self.state.apply_conf(index, conf),
             Record::Marker(m) => self.state.set_marker(m),
             Record::Applied(index) => self.state.applied = index,
-            Record::Boot(boot) => self.state.boot = boot,
+            Record::Boot { boot, synced } => (self.state.boot, self.state.synced) = (boot, synced),
             Record::Owed { below, marker } => self.state.owe_trim(below, marker),
             Record::Lower(index) => self.state.lower(index),
             Record::Synced(_) => {}
@@ -542,7 +542,7 @@ impl RaftLog {
         if term > hard.term || (term == hard.term && vote != 0) {
             (hard.term, hard.vote) = (term, vote);
         }
-        self.state.boot = BOOT_CUT;
+        (self.state.boot, self.state.synced) = (BOOT_CUT, false);
         let Some((seg, offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
             self.create_segment(1);
             self.push_sync();
@@ -555,7 +555,7 @@ impl RaftLog {
         let mark = match (offset, rec.short_header) {
             (0, _) => self.header(seg),
             (_, true) => self.header(seg).split_off(1),
-            (_, false) => vec![Record::Boot(BOOT_CUT), Record::HardState(self.state.hard.clone())],
+            (_, false) => vec![Record::Boot { boot: BOOT_CUT, synced: false }, Record::HardState(self.state.hard.clone())],
         };
         let mut data = Vec::new();
         mark.iter().for_each(|rec| record::write(&mut data, rec));
@@ -646,12 +646,6 @@ impl RaftLog {
         }
         self.steps.push_back(Step::Recovered);
         self.evict();
-        // Opened in another machine boot than last time: a power loss (or
-        // a reboot) may have taken writes that were never synced. The new
-        // boot is recorded only once the node says the log is whole again
-        // (`boot_whole`): a process crash before that restarts as
-        // `rebooted` again.
-        self.rebooted = self.state.boot != self.boot;
         self.phase = Phase::Ready;
     }
 }

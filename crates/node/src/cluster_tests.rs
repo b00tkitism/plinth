@@ -681,7 +681,7 @@ pub(crate) fn restart_member(w: &mut World, i: usize) -> u64 {
     restart_member_with(w, i, config(i as u64 + 1))
 }
 
-fn restart_member_with(w: &mut World, i: usize, cfg: EngineConfig) -> u64 {
+pub(crate) fn restart_member_with(w: &mut World, i: usize, cfg: EngineConfig) -> u64 {
     w.restart(i, cfg);
     let h = w.connect_test(i, Listener::Control);
     for (j, addr) in w.addrs.clone().into_iter().enumerate() {
@@ -892,7 +892,7 @@ fn move_step(w: &mut World, helpers: &[u64], s3: &mut BTreeMap<String, Vec<u8>>,
 }
 
 /// A second group on `leased_cluster`, serving: the node that leads it.
-fn second_group(w: &mut World, helpers: &[u64], g: GroupId) -> usize {
+pub(crate) fn second_group(w: &mut World, helpers: &[u64], g: GroupId) -> usize {
     for h in helpers {
         w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group: g, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] }));
     }

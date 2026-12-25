@@ -921,8 +921,7 @@ enum Stage {
     /// its own sync; a closing segment append waits for one issued after
     /// the close was applied, before it writes anything.
     SyncFs,
-    /// Periodic sync: written (and a whole file synced), waiting for the
-    /// group's quorum-durable index to reach the log index the job's
+    /// Written (and a whole file synced), waiting for the group's quorum-durable index to reach the log index the job's
     /// bytes hold (`Writer::set_durable`): a closing append writes
     /// nothing yet, a whole file is not renamed into place yet.
     Quorum,
@@ -1034,7 +1033,10 @@ pub(crate) struct Writer {
     /// after the loss would write another segment under its name, refused
     /// as stale here and, uploaded already, never verified in S3.
     periodic: bool,
-    /// Periodic sync: the group's quorum-durable index, the highest log
+    /// A voter of the group syncs its log now and then, maybe not this
+    /// engine: whole files and closes wait for `durable`.
+    quorum: bool,
+    /// With `quorum`: the group's quorum-durable index, the highest log
     /// index a quorum of its voters holds on disk (`set_durable`). No
     /// segment closes, and no whole file is renamed into place (so none
     /// is uploaded), above it: a pair of voters that can still elect a
@@ -1056,6 +1058,7 @@ impl Writer {
             appends_ended: 0,
             snapshot_whole: false,
             periodic: false,
+            quorum: false,
             durable: LogIndex(0),
         }
     }
@@ -1063,6 +1066,18 @@ impl Writer {
     /// Idle, for an engine syncing periodically if `periodic`.
     pub fn with_sync(group: GroupId, periodic: bool) -> Self {
         Self { periodic, ..Self::new(group) }
+    }
+
+    /// From now on nothing is closed or put in place above the
+    /// quorum-durable index (`set_durable`).
+    pub fn wait_for_quorum(&mut self) {
+        self.quorum = true;
+    }
+
+    /// The quorum-durable index is not known to be above `mark` any more: a
+    /// new leader has not said how far it is.
+    pub fn lower_durable(&mut self, mark: LogIndex) {
+        self.durable = self.durable.min(mark);
     }
 
     /// Queue a warm segment write (`FileWrite`: offset 0 starts the file
@@ -1259,10 +1274,10 @@ impl Writer {
     fn start_append(&mut self, w: FileWrite, covers: LogIndex, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let index = warm_location(&w.path).map_or(LogIndex(0), |(_, i)| i);
         let kind = WriteKind::Warm(index);
-        let waits = self.periodic && w.close;
         let append = Some(Append { close: w.close, found: 0, fed: w.fed });
         // Every append starts as waiting for a syncfs; only a periodic-sync
-        // close stays so (`periodic`), the others issue their first IO below.
+        // close stays so (`periodic`), or waits for the quorum at once; the
+        // others issue their first IO below.
         let stage = Stage::SyncFs;
         if w.offset == 0 {
             if let Some(old) = self.seg.take() {
@@ -1294,7 +1309,7 @@ impl Writer {
                 bad: String::new(),
             });
         }
-        if waits {
+        if w.close && (self.periodic || (self.quorum && self.below_quorum(WriteLane::Append))) {
             return None;
         }
         self.append_io(src, sink)
@@ -1430,7 +1445,7 @@ impl Writer {
         }
     }
 
-    /// Periodic sync: true (and the job waits at `Stage::Quorum`) if
+    /// True (and the job waits at `Stage::Quorum`) if
     /// `lane`'s job holds entries above the quorum-durable index.
     fn below_quorum(&mut self, lane: WriteLane) -> bool {
         let durable = self.durable;
@@ -1443,8 +1458,7 @@ impl Writer {
         }
     }
 
-    /// The group's quorum-durable index is now `mark` (periodic sync:
-    /// see `durable`). Jobs waiting for it go on: a closing append
+    /// The group's quorum-durable index is now `mark` (see `durable`). Jobs waiting for it go on: a closing append
     /// writes, a whole file is renamed into place. Call for each lane
     /// until `None`.
     pub fn set_durable(&mut self, mark: LogIndex, lane: WriteLane, src: &mut impl ChunkSource, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
@@ -1468,11 +1482,11 @@ impl Writer {
     }
 
     /// `lane`'s file is durable: close it, then rename it into place (or
-    /// sync the directory of a segment written in place). In periodic
-    /// sync a whole file first waits for the quorum-durable index.
+    /// sync the directory of a segment written in place). With `quorum` a
+    /// whole file first waits for the quorum-durable index.
     fn synced(&mut self, lane: WriteLane, sink: &mut IoSink) -> Option<Result<Written, WriteFailed>> {
         let whole = self.job(lane)?.append.is_none();
-        if self.periodic && whole && self.below_quorum(lane) {
+        if self.quorum && whole && self.below_quorum(lane) {
             return None;
         }
         self.placed(lane, sink)
@@ -2851,6 +2865,7 @@ mod tests {
     #[test]
     fn a_periodic_snapshot_waits_for_a_syncfs_instead_of_its_own_sync() {
         let mut w = Writer::with_sync(GroupId(4), true);
+        w.wait_for_quorum();
         let mut src = Chunks { snap: vec![b"ab".to_vec()] };
         let mut s = sink();
         assert!(w.syncfs_landed(WriteLane::File, &mut src, &mut s).is_none() && s.out.is_empty(), "nothing waits");
@@ -2884,6 +2899,7 @@ mod tests {
     #[test]
     fn a_periodic_side_part_syncs_on_its_own() {
         let mut w = Writer::with_sync(GroupId(4), true);
+        w.wait_for_quorum();
         let mut src = Chunks { snap: vec![b"sec".to_vec()] };
         let mut s = sink();
         w.push_side(LogIndex(12), LogTime(7));
@@ -2907,6 +2923,9 @@ mod tests {
     fn a_periodic_export_waits_for_the_quorum() {
         for periodic in [true, false] {
             let mut w = Writer::with_sync(GroupId(4), periodic);
+            if periodic {
+                w.wait_for_quorum();
+            }
             let mut src = Chunks { snap: vec![b"ex".to_vec()] };
             let mut s = sink();
             let unit = MoveUnit::VShard(VShardId(1));
@@ -3255,6 +3274,7 @@ mod tests {
     #[test]
     fn a_periodic_close_writes_only_after_a_syncfs() {
         let mut w = Writer::with_sync(GroupId(1), true);
+        w.wait_for_quorum();
         let mut src = Chunks { snap: vec![] };
         let mut s = sink();
         w.push_append(append(0, b"ab", false), LogIndex(0));

@@ -44,7 +44,7 @@ use plinth_state::{Continuation, Effects, HeldRead, HeldTurns, ImportNeed, MoveE
 use plinth_wire::{encode_into, from_bytes, to_bytes, Wire};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
-use crate::raft_id::to_raft;
+use crate::raft_id::{from_raft, to_raft};
 use slog::{error, info, warn, Logger};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
@@ -570,8 +570,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Spare buffer for the actions of inbound deliveries, so a frame or an
     /// applied batch allocates none; empty between uses.
     in_acts: Vec<InAction<State<E>>>,
-    /// Periodic sync: acknowledgements of inbound streams wait until a
-    /// quorum holds what they acknowledge on disk. `None` syncing on commit.
+    /// Gated (`gate`): acknowledgements of inbound streams wait until a
+    /// quorum holds what they acknowledge on disk.
     acks: Option<AckGate>,
     /// Spare buffer of the acknowledgements `acks` lets go; empty between uses.
     acks_due: Vec<GatedAck>,
@@ -602,10 +602,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Periodic sync: the syncfs calls issued when each writer lane's job
     /// began waiting for one, appends then files (`writer_syncfs`).
     syncfs_after: [Option<u64>; 2],
-    /// Periodic sync: how far this term's followers reported their logs
-    /// durable (`on_durable`).
+    /// How far this term's followers hold their logs on disk
+    /// (`on_durable`).
     durable: DurableReports,
-    /// Periodic sync: admin steps applied whose "done" waits until their
+    /// Gated (`gate`): admin steps applied whose "done" waits until their
     /// entries are durable (`answer_admin`).
     held: Option<HeldAnswers>,
     /// Repeats of the running `Export` step, answered with its result.
@@ -677,12 +677,12 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// each after `old_commit`, or after the snapshot if that is later. What
     /// the replay adds may never have been committed (`adopt_streams`).
     shared: FastMap<StreamKey, StreamSeq>,
-    /// Periodic-sync mode: the term whose source epoch to start in front
+    /// Gated from its start (`start_gated`): the term whose source epoch to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
     epoch_due: Option<u64>,
-    /// Periodic-sync mode: the term of this leader's source epoch (0 with
-    /// sync on commit). Until its `StreamEpoch::Start` applies, the state
+    /// Gated from its start: the term of this leader's source epoch (else
+    /// 0). Until its `StreamEpoch::Start` applies, the state
     /// is still in an older epoch, and an ack of that epoch would apply
     /// after the start and be ignored (see [`Self::source_epoch`]).
     epoch_start: u64,
@@ -815,10 +815,10 @@ impl<E: NodeEngine> Leader<E> {
             lease_until: Mono(0),
             lease_ns: crate::group::lease_ns(tune),
             lease_wanted: false,
-            outbox: if env.cfg.sync_on_commit { Outbox::new() } else { Outbox::gated() },
+            outbox: Outbox::new(),
             inbound: Inbound::new(),
             in_acts: Vec::new(),
-            acks: (!env.cfg.sync_on_commit).then(AckGate::default),
+            acks: None,
             acks_due: Vec::new(),
             drained: Vec::new(),
             drain_asked: Vec::new(),
@@ -831,7 +831,7 @@ impl<E: NodeEngine> Leader<E> {
             writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
             syncfs_after: [None, None],
             durable: DurableReports::default(),
-            held: (!env.cfg.sync_on_commit).then(HeldAnswers::default),
+            held: None,
             export_also: Vec::new(),
             precopy: None,
             trim: TrimTracker::new(),
@@ -861,8 +861,8 @@ impl<E: NodeEngine> Leader<E> {
             announce: None,
             old_commit: 0,
             shared: FastMap::default(),
-            epoch_due: (!env.cfg.sync_on_commit).then_some(term),
-            epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
+            epoch_due: None,
+            epoch_start: 0,
             restored_seen: 0,
             strays_seen: false,
             strays: Vec::new(),
@@ -895,6 +895,29 @@ impl<E: NodeEngine> Leader<E> {
             own_wanted: None,
             follow: None,
         }
+    }
+
+    /// A voter syncs its log now and then, so an entry may be committed and
+    /// on the disks of too few: from now on nothing that relies on an entry
+    /// leaves before a quorum holds it on disk. What left until now was on
+    /// a quorum's disks once it was committed.
+    pub fn gate(&mut self) {
+        let state = &self.state;
+        self.outbox.gate(|stream| (state.outbox_last(stream), state.outbox_acked(stream)));
+        self.acks = Some(AckGate::default());
+        self.held = Some(HeldAnswers::default());
+        self.writer.wait_for_quorum();
+    }
+
+    /// Gated from the first entry on, which starts a source epoch.
+    pub fn start_gated(&mut self) {
+        self.gate();
+        self.epoch_due = Some(self.term);
+        self.epoch_start = self.term;
+    }
+
+    pub fn is_gated(&self) -> bool {
+        self.held.is_some()
     }
 
     /// Counters since the last call, then reset.
@@ -1833,8 +1856,7 @@ impl<E: NodeEngine> Leader<E> {
             "entries" => self.next_apply.saturating_sub(self.last_snapshot_index.0 + 1), "log_reads" => reads);
         // Pushed from now on: a led subscription hears it first.
         env.subs.started(self.group);
-        // Periodic sync: what earlier terms sequenced and recorded waits
-        // until a quorum holds this leader's log up to here on disk.
+        // Gated: what earlier terms sequenced and recorded waits until a quorum holds this leader's log up to here on disk.
         let applied = self.state.applied().0;
         for stream in self.state.pending_streams() {
             self.outbox.track(stream);
@@ -2647,7 +2669,7 @@ impl<E: NodeEngine> Leader<E> {
                 // Bounced entries wait to be sent again.
                 let awaited = !bounced.is_empty() || !moved.is_empty();
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
-                    let waiter = if env.cfg.sync_on_commit { Waiter::Nobody } else { Waiter::Recorded(stream) };
+                    let waiter = Waiter::Recorded(stream);
                     if awaited {
                         self.propose(cmd, waiter, raw, env, sink);
                     } else {
@@ -2731,8 +2753,7 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Acknowledge inbound `stream` to `to`: at once syncing on commit; in
-    /// periodic mode once a quorum holds the state applied so far on disk,
+    /// Acknowledge inbound `stream` to `to`: at once, or gated once a quorum holds the state applied so far on disk,
     /// with the mark the stream has now (`AckGate`).
     fn send_ack(&mut self, to: NodeId, stream: StreamKey, routing: &crate::routing::Routing, sink: &mut Sink<E>) {
         let Some(gate) = self.acks.as_mut() else {
@@ -3921,11 +3942,15 @@ impl<E: NodeEngine> Leader<E> {
     /// ask for one, note the calls issued so far, and go on once a later
     /// one landed.
     ///
-    /// Then, in a group of any size, a closing segment or a whole file
-    /// goes on only once the quorum-durable index (`durable`; `own` is
+    /// Then, gated or in a follower's copy, a closing segment or a whole
+    /// file goes on only once the quorum-durable index (`durable`; `own` is
     /// this member's durable index and its entry's term) reaches the
     /// entries it holds.
     pub(crate) fn writer_syncfs(&mut self, raw: &mut Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let told = self.follow.as_ref().map(|f| f.quorum_mark(raw.raft.term));
+        if let Some(mark) = told {
+            self.writer.lower_durable(LogIndex(mark));
+        }
         let mut went_on = false;
         for (lane, after) in [(WriteLane::Append, 0), (WriteLane::File, 1)] {
             if !self.writer.waits_syncfs(lane) {
@@ -3946,10 +3971,7 @@ impl<E: NodeEngine> Leader<E> {
                 continue;
             }
             // A follower goes by what the leader says a quorum holds.
-            let mark = match &self.follow {
-                Some(f) => f.quorum_mark,
-                None => self.quorum_durable(raw, own, env.cfg.node),
-            };
+            let mark = told.unwrap_or_else(|| self.quorum_durable(raw, own, env));
             if let Some(res) = self.writer.set_durable(LogIndex(mark), lane, &mut self.state, sink) {
                 self.write_result(res, raw, env, sink);
             }
@@ -3964,24 +3986,34 @@ impl<E: NodeEngine> Leader<E> {
     /// member's `own`, the followers' reports, each counted only as an
     /// entry of this term. Its own durable index may be of a tail it held
     /// as a follower and the log has since replaced; an entry of its own
-    /// term is in its log.
-    fn quorum_durable(&self, raw: &Raw, own: (u64, u64), me: NodeId) -> u64 {
+    /// term is in its log. A member that syncs on commit holds what raft
+    /// counts as persisted.
+    fn quorum_durable(&self, raw: &Raw, own: (u64, u64), env: &Env<'_, E>) -> u64 {
+        let own = if env.cfg.sync_on_commit { (raw.raft.raft_log.persisted, self.term) } else { own };
         let prs = raw.raft.prs();
-        self.durable.mark(to_raft(self.group, me), own, self.term, prs.conf().voters(), |id| prs.get(id).map_or(0, |p| p.matched))
+        let periodic = |id| env.periodic.contains(from_raft(self.group, id));
+        self.durable.mark(to_raft(self.group, env.cfg.node), own, self.term, prs.conf().voters(), periodic, |id| prs.get(id).map_or(0, |p| p.matched))
     }
 
-    /// Periodic sync: follower `from` holds its log up to `index`, an
+    /// The engine of `node` started again and syncs otherwise than before
+    /// (`PeerMsg::Beat`).
+    pub(crate) fn sync_changed(&mut self, node: NodeId, periodic: bool, raw: &Raw) {
+        let id = to_raft(self.group, node);
+        self.durable.sync_changed(id, periodic, raw.raft.prs().get(id).map_or(0, |p| p.matched));
+    }
+
+    /// Follower `from` holds its log up to `index`, an
     /// entry of `term`, on disk (`PeerMsg::Durable`).
     pub(crate) fn on_durable(&mut self, from: NodeId, index: u64, term: u64) {
         self.durable.report(to_raft(self.group, from), index, term, self.term);
     }
 
-    /// Periodic sync: something waits for the quorum-durable index.
+    /// Something waits for the quorum-durable index.
     fn waits_durable(&self) -> bool {
         self.outbox.waits_durable() || self.acks.as_ref().is_some_and(AckGate::waits)
     }
 
-    /// Periodic sync: let the outbox send the entries the quorum-durable
+    /// Gated: let the outbox send the entries the quorum-durable
     /// index now covers and send the acknowledgements it covers (`own` is
     /// this member's durable index and its entry's term), and ask for a
     /// syncfs while any waits. An acknowledgement of an epoch the stream
@@ -3990,7 +4022,7 @@ impl<E: NodeEngine> Leader<E> {
         if !self.waits_durable() {
             return;
         }
-        let quorum = self.quorum_durable(raw, own, env.cfg.node);
+        let quorum = self.quorum_durable(raw, own, env);
         if self.outbox.durable(quorum) {
             sink.wake = true;
         }
@@ -4005,14 +4037,12 @@ impl<E: NodeEngine> Leader<E> {
             self.acks_due = due;
         }
         if self.waits_durable() {
-            env.syncfs.wait_for(self.group);
-            *env.sync_wanted = true;
+            env.wait_for_syncfs(self.group);
         }
     }
 
     /// Answer "done" to `admin`, applied at log index `index` or answered from
-    /// the state as of it: at once
-    /// when the log syncs on commit; in periodic mode once a quorum holds
+    /// the state as of it: at once, or gated once a quorum holds
     /// the entry on disk, as a power loss would take back the step with its
     /// sync window after the helper went on with the next one
     /// (`release_answers`).
@@ -4023,19 +4053,19 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Periodic sync: send the held answers the quorum-durable index
+    /// Gated: send the held answers the quorum-durable index
     /// covers (`own` is this member's durable index and its entry's term),
     /// and ask for a syncfs while any waits.
     pub(crate) fn release_answers(&mut self, raw: &Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if self.held.as_ref().is_none_or(HeldAnswers::is_empty) {
             return;
         }
-        let quorum = self.quorum_durable(raw, own, env.cfg.node);
+        let quorum = self.quorum_durable(raw, own, env);
         let Some(held) = self.held.as_mut() else { return };
         let mut done = Vec::new();
-        held.release(quorum, env.syncfs, self.group, &mut done);
+        held.release(quorum, &mut done);
         if !held.is_empty() {
-            *env.sync_wanted = true;
+            env.wait_for_syncfs(self.group);
         }
         for admin in done {
             sink.admin_done(admin, Ok(()));

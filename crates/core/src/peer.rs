@@ -286,7 +286,8 @@ pub enum PeerMsg<I> {
         term: u64,
         /// `GroupTune::followers`, as applied by the leader.
         mode: FollowerApply,
-        /// The quorum-durable index (periodic sync); 0 with sync on commit.
+        /// The quorum-durable index; `u64::MAX` while every voter syncs on
+        /// commit (what is committed is on a quorum's disks).
         durable: u64,
     },
     /// Every engine -> each engine it has a link to, about once a second:
@@ -297,6 +298,9 @@ pub enum PeerMsg<I> {
         /// What its server's clock says, in ms since the Unix epoch. Also
         /// sent first thing on a new link.
         clock_ms: u64,
+        /// It syncs its logs now and then (`EngineConfig::sync_on_commit`
+        /// off): what it acknowledges may not be on its disk yet.
+        periodic: bool,
     },
 }
 
@@ -308,9 +312,10 @@ pub enum PeerMsg<I> {
 pub struct DurableMark {
     /// The group.
     pub group: GroupId,
-    /// The last durable log index.
+    /// The last durable log index. `u64::MAX` from an engine that syncs on
+    /// commit: all it has acknowledged, and all it will.
     pub index: u64,
-    /// The term of the entry at `index`.
+    /// The term of the entry at `index` (of the leader, with `u64::MAX`).
     pub term: u64,
 }
 

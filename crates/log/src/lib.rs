@@ -87,7 +87,7 @@ use writer::{InFlight, Segment, Step};
 /// tail gets the rest, and at least `budget - budget / FETCH_SHARE`.
 const FETCH_SHARE: usize = 4;
 /// A short tail (`RaftLog::short_tail`) is the budget divided by this, and a
-/// whole one shrinks to it in as many steps.
+/// whole one shrinks to it in as many steps. Every log starts with one.
 const SHORT_TAIL_SHARE: usize = 8;
 
 /// What a Raft snapshot message carries between members.
@@ -216,8 +216,6 @@ pub struct RaftLog {
     need_sync: bool,
     /// This machine boot (`EngineConfig::boot_id`; `set_boot`).
     boot: u64,
-    /// Recovery found the log last opened in another boot (`rebooted`).
-    rebooted: bool,
     /// The group has no other copy (`set_only_copy`).
     only_copy: bool,
     /// With `only_copy`: how far the open segment is synced, and what of
@@ -282,7 +280,6 @@ impl RaftLog {
             queued_unsynced: false,
             need_sync: false,
             boot: 0,
-            rebooted: false,
             only_copy: false,
             synced: 0,
             synced_noted: 0,
@@ -305,7 +302,15 @@ impl RaftLog {
             return;
         }
         self.phase = Phase::Recovering;
+        // Many logs may be read back at once, each from its first entry.
+        self.ram_budget = self.ram_max / SHORT_TAIL_SHARE;
         self.begin_recovery(out);
+    }
+
+    /// The segments are being read back: up to two times
+    /// `recovery::READ_CHUNK` and a record are in RAM for it.
+    pub fn is_reading(&self) -> bool {
+        self.phase == Phase::Recovering
     }
 
     /// True if `token` belongs to this log.
@@ -361,7 +366,7 @@ impl RaftLog {
 
     /// The machine boot this process runs in (`EngineConfig::boot_id`).
     /// Call before `start`; the log records it, and recovery compares it
-    /// with the boot the log was last opened in (`rebooted`).
+    /// with the boot the log was last opened in (`may_lack_writes`).
     pub fn set_boot(&mut self, boot: u64) {
         self.boot = boot;
     }
@@ -406,31 +411,33 @@ impl RaftLog {
         self.state.confs.is_empty() && self.state.last == 0
     }
 
-    /// After `LogEvent::Recovered`: the log was last opened in another
-    /// machine boot (or never recorded one), so a power loss may have taken
-    /// writes this member reported persisted but never synced (periodic
-    /// mode). A process crash keeps them: same boot.
-    /// Stays true across restarts in this boot until `boot_whole`.
-    pub fn rebooted(&self) -> bool {
-        self.rebooted
+    /// After `LogEvent::Recovered`: the log was written without a sync at
+    /// each commit, whatever the mode is now, and last opened in another
+    /// machine boot (or never recorded one). So a power loss may have taken
+    /// writes this member reported persisted. A process crash keeps them:
+    /// same boot. Stays true across restarts in this boot until
+    /// `boot_whole`.
+    pub fn may_lack_writes(&self) -> bool {
+        self.state.boot != self.boot && !self.state.synced
     }
 
     /// The log holds every write this member acknowledged (it caught up
-    /// with a leader, or nothing was at risk): record this boot, so a
-    /// later restart in the same boot is not `rebooted`. Needs no sync: a
-    /// process crash keeps the record, a power loss changes the boot. Only
-    /// the end of `is_joining` is synced: a member marked so again after a
-    /// power loss would wait for a leader that may be gone.
+    /// with a leader, or nothing was at risk): record this boot and mode, so
+    /// a later restart in the same boot does not say `may_lack_writes`.
+    /// Needs no sync: a process crash keeps the record, a power loss changes
+    /// the boot. But the end of `is_joining` is synced: a member marked so
+    /// again after a power loss would wait for a leader that may be gone.
+    /// And so is the end of syncing on commit, before any write that is not.
     /// A log without segments gets it in its first segment's header.
     pub fn boot_whole(&mut self, out: &mut Vec<Output>) {
-        if !self.rebooted || !self.usable("boot_whole") {
+        let now = (self.boot, self.sync_on_commit);
+        if (self.state.boot, self.state.synced) == now || !self.usable("boot_whole") {
             return;
         }
-        self.rebooted = false;
-        self.need_sync |= self.is_joining();
-        self.state.boot = self.boot;
+        self.need_sync |= self.is_joining() || (self.state.synced && !self.sync_on_commit);
+        (self.state.boot, self.state.synced) = now;
         if !self.segments.is_empty() {
-            self.append(&Record::Boot(self.boot));
+            self.append(&Record::Boot { boot: self.boot, synced: self.sync_on_commit });
         }
         self.finish(out);
     }
@@ -477,9 +484,9 @@ impl RaftLog {
             let index = self.state.hard.commit;
             if conf.voters.is_empty() && conf.learners.is_empty() {
                 // Before the first segment, whose header names it.
-                (self.state.boot, self.rebooted) = (recovery::BOOT_JOINED, true);
+                (self.state.boot, self.state.synced) = (recovery::BOOT_JOINED, false);
                 if !self.segments.is_empty() {
-                    self.append(&Record::Boot(recovery::BOOT_JOINED));
+                    self.append(&Record::Boot { boot: recovery::BOOT_JOINED, synced: false });
                 }
             }
             self.append(&Record::Conf { index, conf: conf.clone() });
@@ -492,11 +499,11 @@ impl RaftLog {
 
     /// This member leaves its group: close the log's files and do nothing
     /// more, so that they can be removed. False while a file operation is
-    /// under way (or the log recovers): call again later.
+    /// under way (or the log is read back): call again later.
     pub fn close(&mut self, out: &mut Vec<Output>) -> bool {
         let busy = self.in_flight.is_some() || self.behind.is_some() || self.segments.iter().any(|s| s.reads > 0 || s.allocating.is_some());
         match self.phase {
-            Phase::New | Phase::Recovering => return false,
+            Phase::Recovering => return false,
             Phase::Ready if busy => return false,
             _ => self.phase = Phase::Closed,
         }

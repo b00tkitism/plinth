@@ -481,20 +481,22 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Periodic sync: the last log index a landed syncfs covered, and its
     /// entry's term (`durable_landed`).
     durable: (u64, u64),
+    /// Since this member started, no leader was told how far its log is on
+    /// disk (`tell_durable`).
+    untold: bool,
     engine: PhantomData<fn() -> E>,
 }
 
 impl<E: NodeEngine> Group<E> {
-    fn new(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, start: Start, sink: &mut Sink<E>) -> Self {
-        let mut raft_log = new_log(id, env.cfg);
-        raft_log.start(sink.now, &mut sink.out);
+    /// Nothing is read before `recover_log`.
+    fn new(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, start: Start, sink: &Sink<E>) -> Self {
         Self {
             id,
             me: env.cfg.node,
             seed,
             tune: env.cfg.tune.clone(),
             log,
-            store: Store::Recovering(raft_log),
+            store: Store::Recovering(new_log(id, env.cfg)),
             start: Some(start),
             alone: false,
             old_commit: LogIndex(0),
@@ -541,33 +543,53 @@ impl<E: NodeEngine> Group<E> {
             tail_unguarded: 0,
             sync_noted: false,
             durable: (0, 0),
+            untold: true,
             engine: PhantomData,
         }
     }
 
-    /// An existing member found on disk at start. `alone`: it may have one
-    /// voter on an engine of 3-voter groups.
-    pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+    /// An existing member found on disk at start, its log still to be read
+    /// (`recover_log`). `alone`: it may have one voter on an engine of 3-voter
+    /// groups.
+    pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &Sink<E>) -> Self {
         Self { alone, ..Self::new(id, env, seed, log, Start::Restart, sink) }
+    }
+
+    /// Read the log back, and start with what it holds.
+    pub fn recover_log(&mut self, sink: &mut Sink<E>) {
+        let now = sink.now;
+        if let Some(log) = self.raft_log_mut() {
+            log.start(now, &mut sink.out);
+        }
+    }
+
+    /// The log is being read back.
+    pub fn recovers_log(&self) -> bool {
+        self.raft_log().is_some_and(RaftLog::is_reading)
+    }
+
+    fn recovering(mut self, sink: &mut Sink<E>) -> Self {
+        self.recover_log(sink);
+        self
     }
 
     /// A group that took over the log of the group it was restored from,
     /// which had entries up to `committed` committed (`TakeOver`).
     pub fn rescued(id: GroupId, committed: LogIndex, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self { old_commit: committed, ..Self::restart(id, true, env, seed, log, sink) }
+        Self { old_commit: committed, ..Self::restart(id, true, env, seed, log, sink) }.recovering(sink)
     }
 
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
     /// empty for `Admin::JoinGroup`.
     pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
+        Self::new(id, env, seed, log, Start::Create(conf, admin), sink).recovering(sink)
     }
 
     /// `Admin::RestoreGroup` on an empty member: this engine is the lone
     /// voter, and the log starts after a snapshot marker at `end`.
     pub fn restore(id: GroupId, end: SnapEnd, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         let conf = conf_state(id, &[env.cfg.node], &[]);
-        Self { alone: true, ..Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink) }
+        Self { alone: true, ..Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink) }.recovering(sink)
     }
 
     /// True while this member waits for its create or restore step again
@@ -784,8 +806,8 @@ impl<E: NodeEngine> Group<E> {
             // A member before this start: it may have answered a leader's
             // heartbeats a moment ago.
             self.vote_fence_ticks = election_tick(&self.tune);
-            let synced = |l: &RaftLog| env.cfg.sync_on_commit || (l.is_alone() && !adds_voter(l));
-            if cut || self.raft_log().is_some_and(|l| l.rebooted() && !synced(l)) {
+            let alone = |l: &RaftLog| l.is_alone() && !adds_voter(l);
+            if cut || self.raft_log().is_some_and(|l| l.may_lack_writes() && !alone(l)) {
                 // The machine restarted since the log was last whole: a
                 // power loss may have taken writes it acknowledged but
                 // never synced (a process crash keeps them, and a lone
@@ -864,6 +886,9 @@ impl<E: NodeEngine> Group<E> {
                     raw.raft.become_follower(self.past.term, raft::INVALID_ID);
                     raw.raft.vote = VOTE_LOST;
                 }
+                // Recovery synced what it read.
+                let last = raw.raft.raft_log.last_index();
+                self.durable = (last, raw.raft.raft_log.term(last).unwrap_or(0));
                 self.store = Store::Running(Box::new(raw));
                 self.raft_applied = applied;
                 self.conf_floor = applied;
@@ -947,6 +972,7 @@ impl<E: NodeEngine> Group<E> {
             f.send_ask(to, sink);
         }
         for _ in 0..READY_ROUNDS_MAX {
+            self.gate_leader(env);
             let Store::Running(raw) = &mut self.store else { return };
             if !raw.has_ready() {
                 break;
@@ -976,6 +1002,16 @@ impl<E: NodeEngine> Group<E> {
         let now = sink.now;
         if let Store::Running(raw) = &mut self.store {
             raw.mut_store().tick(now, &mut sink.out);
+        }
+    }
+
+    /// Once a voter syncs its log now and then, the leader here holds back
+    /// what relies on entries that may be on too few disks (`Leader::gate`):
+    /// before it handles any entry that such a voter helped to commit.
+    fn gate_leader(&mut self, env: &Env<'_, E>) {
+        let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &self.store) else { return };
+        if !leader.is_gated() && env.periodic.votes_in(self.id, raw.raft.prs()) {
+            leader.gate();
         }
     }
 
@@ -1217,6 +1253,9 @@ impl<E: NodeEngine> Group<E> {
         let ready_at = raw.raft.raft_log.last_index();
         let mut leader = Leader::new(self.id, raw.raft.term, ready_at, env, self.log.clone(), sink);
         leader.old_commit = self.old_commit.0;
+        if env.periodic.votes_in(self.id, raw.raft.prs()) {
+            leader.start_gated();
+        }
         if env.routing.known() {
             leader.set_map(env.routing.epoch(), env.routing.owned_by(self.id));
         }
@@ -1590,6 +1629,8 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         hand_over_if_removed(raw);
+        self.tell_durable(env, sink);
+        let Store::Running(raw) = &mut self.store else { return };
         if sink.now >= self.next_hand_over && env.disks.stops(self.me) {
             if let Some(to) = env.disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) {
                 self.next_hand_over = sink.now.plus_ms(HAND_OVER_EVERY_MS);
@@ -1700,6 +1741,13 @@ impl<E: NodeEngine> Group<E> {
         }
         self.on_soft_state(raft::INVALID_ID, StateRole::Follower, env, sink);
         self.leaving = true;
+    }
+
+    /// The time of the newest batch in a group that is led here, in ms.
+    /// `None` while its state loads, or with no batch.
+    pub fn newest_time(&self) -> Option<u64> {
+        let leader = self.leader.as_ref().filter(|l| !l.loading())?;
+        Some(leader.applied_time().0).filter(|ms| *ms > 0)
     }
 
     /// Whether this member is the only voter of a rescued group.
@@ -1970,7 +2018,7 @@ impl<E: NodeEngine> Group<E> {
                     return;
                 }
                 if let Some(f) = self.follower.as_mut() {
-                    f.set_quorum_mark(durable);
+                    f.set_quorum_mark(term, durable);
                 }
                 if mode != self.follow_mode || self.follower.is_none() {
                     self.follow_mode = mode;
@@ -2166,9 +2214,38 @@ impl<E: NodeEngine> Group<E> {
     /// This member's durable index, for a report to `node` sent again
     /// once the link to it reconnects (a report lost with the link would
     /// otherwise wait for the group's next write).
-    pub fn durable_for(&self, node: NodeId) -> Option<DurableMark> {
-        let (index, term) = self.durable;
-        (index > 0 && self.report_to() == Some(node)).then_some(DurableMark { group: self.id, index, term })
+    pub fn durable_for(&self, node: NodeId, sync_on_commit: bool) -> Option<DurableMark> {
+        self.durable_mark(sync_on_commit).filter(|_| self.report_to() == Some(node))
+    }
+
+    /// How far this member's log is on disk. On an engine that syncs on
+    /// commit that is all it acknowledges; also what an earlier process
+    /// did, once it has caught up after a power loss.
+    fn durable_mark(&self, sync_on_commit: bool) -> Option<DurableMark> {
+        let Store::Running(raw) = &self.store else { return None };
+        let (index, term) = if sync_on_commit { (u64::MAX, raw.raft.term) } else { self.durable };
+        let known = if sync_on_commit { !raw.raft.lost_tail } else { index > 0 };
+        known.then_some(DurableMark { group: self.id, index, term })
+    }
+
+    /// Tell the first leader after a start how far this member's log is on
+    /// disk. The engine may sync otherwise than before (`Leader::sync_changed`)
+    /// or have ended before a report, and an idle group writes nothing that
+    /// would bring one.
+    fn tell_durable(&mut self, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.untold {
+            return;
+        }
+        let (Some(leader), Some(mark)) = (self.report_to(), self.durable_mark(env.cfg.sync_on_commit)) else { return };
+        self.untold = false;
+        sink.peer.push((leader, PeerMsg::Durable { marks: vec![mark] }));
+    }
+
+    /// The engine of `node` syncs otherwise than before.
+    pub fn sync_changed(&mut self, node: NodeId, periodic: bool) {
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &self.store) {
+            leader.sync_changed(node, periodic, raw);
+        }
     }
 
     /// Follower `from` reported its log durable up to `index` (of `term`).
@@ -2483,7 +2560,8 @@ impl<E: NodeEngine> Group<E> {
     /// The quorum-durable index the follower copy was told (tests).
     #[cfg(test)]
     pub fn copy_quorum_mark(&self) -> Option<u64> {
-        self.follower.as_ref().and_then(|f| f.quorum_mark())
+        let term = self.raft()?.term;
+        self.follower.as_ref().and_then(|f| f.quorum_mark(term))
     }
 
     /// The leader side, if built (tests).

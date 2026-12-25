@@ -1291,6 +1291,25 @@ fn a_short_tail_goes_a_step_at_a_time_and_grows_back_at_once() {
     assert!(full(&log, whole), "{} of {whole}", log.ram_bytes());
 }
 
+/// Many logs may start at once, and most of them will not lead: each keeps
+/// a short tail.
+#[test]
+fn a_log_starts_with_a_short_tail() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    for i in 1..=80 {
+        persist(&mut log, &mut disk, i, vec![budget_entry(i)], Some(hard(budget_term(i), 1, i)));
+        log.set_applied(LogIndex(i));
+    }
+    let whole = log.ram_bytes();
+    persist(&mut log, &mut disk, 81, vec![], Some(hard(budget_term(80), 2, 80)));
+    let mut log = RaftLog::new(GROUP, &Tune { log_ram_bytes: whole, ..tune(1 << 20) }, true);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut disk, out)));
+    assert!(log.ram_bytes() > 0 && log.ram_bytes() <= whole / crate::SHORT_TAIL_SHARE, "{} of {whole}", log.ram_bytes());
+}
+
 #[test]
 fn ram_budget_holds_under_a_slow_follower() {
     let mut disk = FakeDisk::default();
@@ -1762,7 +1781,12 @@ fn periodic_mode_recovery_syncs_what_a_crashed_process_left_unsynced() {
 /// Open the log in periodic mode in machine boot `boot` (without losing
 /// anything first: a process restart, unless the caller crashed the disk).
 fn open_in_boot(disk: &mut FakeDisk, boot: u64) -> RaftLog {
-    let mut log = RaftLog::new(GROUP, &tune(1 << 20), false);
+    open_synced(disk, boot, false)
+}
+
+/// `open_in_boot`, in either mode.
+fn open_synced(disk: &mut FakeDisk, boot: u64, sync_on_commit: bool) -> RaftLog {
+    let mut log = RaftLog::new(GROUP, &tune(1 << 20), sync_on_commit);
     log.set_boot(boot);
     let mut out = Vec::new();
     log.start(Mono(1), &mut out);
@@ -1781,34 +1805,59 @@ fn whole(log: &mut RaftLog, disk: &mut FakeDisk) {
 fn a_new_boot_stays_rebooted_until_the_log_is_whole() {
     let mut disk = FakeDisk::default();
     let mut log = open_in_boot(&mut disk, 7);
-    assert!(log.rebooted(), "a log that never recorded a boot");
+    assert!(log.may_lack_writes(), "a log that never recorded a boot");
     whole(&mut log, &mut disk);
-    assert!(!log.rebooted());
+    assert!(!log.may_lack_writes());
     persist(&mut log, &mut disk, 1, entries(1, 2, 1, 10), Some(hard(1, 2, 0)));
     // A process restart in the same boot: nothing was lost.
-    assert!(!open_in_boot(&mut disk, 7).rebooted(), "the segment header holds the boot");
+    assert!(!open_in_boot(&mut disk, 7).may_lack_writes(), "the segment header holds the boot");
     // The machine restarts: rebooted, and still so after a process crash
     // before the node said the log is whole.
     disk.crash();
     let log = open_in_boot(&mut disk, 8);
-    assert!(log.rebooted());
+    assert!(log.may_lack_writes());
     drop(log);
     let mut log = open_in_boot(&mut disk, 8);
-    assert!(log.rebooted(), "a process crash must not clear the guard");
+    assert!(log.may_lack_writes(), "a process crash must not clear the guard");
     // Whole again: the record needs no sync; it is written with the next
     // records (until then a process crash only makes the guard wait again),
     // and a process restart keeps it.
     let synced = disk.syncs;
     whole(&mut log, &mut disk);
-    assert!(!log.rebooted());
+    assert!(!log.may_lack_writes());
     whole(&mut log, &mut disk);
     persist(&mut log, &mut disk, 2, entries(3, 3, 1, 10), None);
     assert_eq!(disk.syncs, synced, "no sync for the boot record");
     drop(log);
-    assert!(!open_in_boot(&mut disk, 8).rebooted());
+    assert!(!open_in_boot(&mut disk, 8).may_lack_writes());
     // Unsynced, a power loss may take it; the next boot differs anyway.
     disk.crash();
-    assert!(open_in_boot(&mut disk, 9).rebooted());
+    assert!(open_in_boot(&mut disk, 9).may_lack_writes());
+}
+
+/// Whether a power loss may have taken writes the log reported is a matter
+/// of how it was synced then, not of how it is opened now. It is on record
+/// before the first write that is not synced.
+#[test]
+fn a_log_says_whether_a_power_loss_could_take_reported_writes() {
+    for (before, after) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut disk = FakeDisk::default();
+        let mut log = open_synced(&mut disk, 7, before);
+        whole(&mut log, &mut disk);
+        persist(&mut log, &mut disk, 1, entries(1, 2, 1, 10), Some(hard(1, 2, 0)));
+        assert_eq!(open_synced(&mut disk, 8, after).may_lack_writes(), !before, "{before} then {after}");
+        // Opened in the other mode in the same boot: nothing is lost.
+        let mut log = open_synced(&mut disk, 7, after);
+        assert!(!log.may_lack_writes());
+        whole(&mut log, &mut disk);
+        persist(&mut log, &mut disk, 2, entries(3, 3, 1, 10), None);
+        disk.crash();
+        let log = open_synced(&mut disk, 8, before);
+        assert_eq!(log.may_lack_writes(), !after, "{before} then {after}, a write and a power loss");
+        assert_eq!(log.last_index().unwrap(), if after { 3 } else { 2 });
+        // Nor does another process say otherwise before it is whole.
+        assert_eq!(open_synced(&mut disk, 8, true).may_lack_writes(), !after);
+    }
 }
 
 #[test]
@@ -1825,7 +1874,7 @@ fn a_member_that_joined_empty_is_joining_until_it_caught_up() {
         let mut out = Vec::new();
         log.bootstrap(1, ConfState::default(), &mut out);
         drive(&mut log, &mut disk, out);
-        assert!(log.is_joining() && log.rebooted());
+        assert!(log.is_joining() && log.may_lack_writes());
         // Durable with the join; restarts and new boots keep it.
         disk.crash();
         assert!(open_in_boot(&mut disk, 7).is_joining());
@@ -1835,10 +1884,10 @@ fn a_member_that_joined_empty_is_joining_until_it_caught_up() {
         assert!(log.is_joining());
         // Caught up: over for good, whatever happens next.
         whole(&mut log, &mut disk);
-        assert!(!log.is_joining() && !log.rebooted());
+        assert!(!log.is_joining() && !log.may_lack_writes());
         disk.crash();
         let log = open_in_boot(&mut disk, 9);
-        assert!(!log.is_joining() && log.rebooted(), "made before: {made_before}");
+        assert!(!log.is_joining() && log.may_lack_writes(), "made before: {made_before}");
     }
 }
 
@@ -1867,7 +1916,7 @@ fn a_boot_recorded_before_the_first_segment_is_in_its_header() {
     whole(&mut log, &mut disk);
     persist(&mut log, &mut disk, 1, entries(1, 1, 1, 10), Some(hard(1, 0, 0)));
     drop(log);
-    assert!(!open_in_boot(&mut disk, 3).rebooted());
+    assert!(!open_in_boot(&mut disk, 3).may_lack_writes());
 }
 
 /// Safe mode: a persist made while a sync step runs is written beside it

@@ -9,8 +9,8 @@ use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
 use plinth_core::config::EngineConfig;
 use plinth_core::control::{Admin, AdminError, FromEngine, GroupStatus, Role, ToEngine};
-use plinth_core::io::Listener;
-use plinth_core::{DcId, Key, LogIndex, MapEpoch, NodeId, VShardId, VSHARDS};
+use plinth_core::io::{Input, Listener, Machine as _, Output};
+use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvItem, KvReply};
 use plinth_wire::{from_bytes, to_bytes};
 use prost::Message as _;
@@ -685,4 +685,66 @@ fn a_damaged_log_does_not_vote_for_one_that_lacks_its_writes() {
         let client = w.connect_test(led, Listener::Client);
         assert_eq!(history_len(&ask(&mut w, client, 1, history(key))), 30, "sync {sync}");
     }
+}
+
+/// Run node 1 until every log is read or nothing happens any more, a disk
+/// that answers the oldest read only once nothing else is left to do, and
+/// needs 50 ms for each. Calls `seen` with how many reads are
+/// under way, before each answer.
+fn read_slowly(w: &mut World, mut seen: impl FnMut(&mut World, usize)) {
+    let mut reads = std::collections::VecDeque::new();
+    loop {
+        while let Some((i, input)) = w.queue.pop_front() {
+            let mut out = Vec::new();
+            w.nodes[i].handle(w.now, 0, input, &mut out);
+            for o in out {
+                match o {
+                    Output::Read { .. } => reads.push_back(o),
+                    o => w.output(i, o),
+                }
+            }
+        }
+        seen(w, reads.len());
+        let Some(read) = reads.pop_front() else { return };
+        w.output(0, read);
+        w.now = w.now.plus_ms(50);
+        while let Some(due) = w.timers.first_entry().filter(|t| t.key().0 <= w.now) {
+            let (i, token) = due.remove();
+            w.queue.push_back((i, Input::Timer { token }));
+        }
+    }
+}
+
+/// An engine with many groups reads their logs back a few at a time: each
+/// needs several times the memory it takes later. The first groups run long
+/// before the last log is read, a damaged log holds none up, and a group
+/// dropped before its turn needs none.
+#[test]
+fn many_logs_are_read_back_a_few_at_a_time() {
+    const GROUPS: u64 = 4 * crate::LOGS_READ_MAX as u64;
+    let mut w = World::with_config(1, |c| c);
+    let h = connect_helper(&mut w, 0);
+    for g in 1..=GROUPS {
+        assert_eq!(step(&mut w, h, &Admin::CreateGroup { group: GroupId(g), voters: ids(&[0, 1, 2]), learners: vec![] }), Ok(()));
+    }
+    let log = w.disks[0].files.iter_mut().find(|(p, _)| p.starts_with("log/3/")).expect("a log").1;
+    log[12] ^= 0x10;
+    w.restart(0, config(1));
+    let running = |w: &World, g: u64| w.nodes[0].groups.get(&GroupId(g)).is_some_and(|g| g.is_running());
+    let count = |w: &World| (1..=GROUPS).filter(|g| running(w, *g)).count();
+    let marked = |w: &World| w.disks[0].files.contains_key(&format!("log/{GROUPS}.dropped"));
+    let (mut most, mut early, mut dropped) = (0, false, false);
+    read_slowly(&mut w, |w, reads| {
+        most = most.max(reads);
+        dropped |= marked(w) && count(w) < GROUPS as usize - 1;
+        if !early && running(w, 1) && count(w) < GROUPS as usize / 2 {
+            early = true;
+            let h = connect_helper(w, 0);
+            w.control(h, &ToEngine::Admin(Admin::DropGroup { group: GroupId(GROUPS), to: GroupId(GROUPS + 1) }));
+        }
+    });
+    assert_eq!(most, crate::LOGS_READ_MAX, "logs read at once");
+    assert!(early, "the first group waited for the others");
+    assert!(dropped, "the drop waited for the logs");
+    assert_eq!(count(&w), GROUPS as usize - 1, "{}", w.describe());
 }

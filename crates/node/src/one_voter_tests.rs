@@ -28,6 +28,8 @@ impl<E: NodeEngine<Request = Request, Reply = KvReply>> LoneEngine for E {}
 const G1: GroupId = GroupId(1);
 const G2: GroupId = GroupId(2);
 
+type PeerMsg = plinth_core::peer::PeerMsg<()>;
+
 /// An admin answer: node, step, result.
 type Done = (usize, Admin, Result<(), AdminError>);
 
@@ -314,6 +316,34 @@ fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() 
     assert!(refused(&c.step(0, Admin::SetReplicas { group: G1, count: 1 }), "no read replicas"), "replicas");
     assert_eq!(c.step(0, Admin::SetReplicas { group: G1, count: 0 }), Ok(()), "none is the setting it has");
     assert!(serves(&c.w, 0, G1));
+}
+
+/// An engine that served alone hears a second server, whose clock is an hour
+/// behind, and again right after a restart of its own. Its groups' time goes
+/// on: there is nothing to say that it was wrong until now.
+#[test]
+fn a_second_servers_clock_does_not_stop_the_time_of_groups_that_were_there() {
+    const HOUR: u64 = 3_600_000;
+    let mut c = Lone::new(2, |cfg| cfg);
+    c.w.wall_ahead_ms[0] = HOUR;
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.run_until(60_000, |_, _| false);
+    for n in 1..=2 {
+        // The first word opens the links; from then on both tell theirs.
+        let clock_ms = c.w.now.0 / 1_000_000;
+        let peer = c.w.connect_test(0, Listener::Peer);
+        c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
+        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms, periodic: false }));
+        c.run_until(10_000, |_, _| false);
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+        let late = (c.w.now.0 / 1_000_000 + HOUR).abs_diff(c.w.nodes[0].leader_state(G1).expect("it leads").last_time().0);
+        assert!(late < 1_000, "write {n}: {late} ms late");
+        c.restart(0, EngineConfig { voters: Voters::ONE, ..config(1) });
+        c.wait_serving(0, G1, 5_000);
+    }
 }
 
 /// The log is trimmed behind its snapshots, but never past a registered
