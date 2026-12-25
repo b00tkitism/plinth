@@ -1764,7 +1764,9 @@ restored group.
 An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
 `DropImport` on B, which also ends an import B still fetches. A step whose
 answer was lost is sent again and answers the same: B notes with the inactive
-unit which export it came from, and does not fetch that again. Every step
+unit which export it came from, and does not fetch that again. B refuses an
+import of a unit it has before it fetches the export. What it fetched is in RAM
+until the import is applied, and goes with an import that fails. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the

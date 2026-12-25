@@ -1453,6 +1453,7 @@ fn a_delta_goes_on_the_base_of_its_own_move_only() {
         let r = h.one(mv(MoveCmd::ImportDelta { unit, object: object.clone(), epoch: 3 })).0;
         assert_eq!(r == done, taken, "{r:?}");
         assert_eq!(h.s.imported(unit, &object, true), taken);
+        assert!(h.s.sh.staged.is_none(), "taken or not, the copy goes");
         assert_eq!(lacks(h), !taken);
     }
     assert_eq!(own.one(mv(MoveCmd::Activate { unit, epoch: 3 })).0, done);
@@ -1495,6 +1496,41 @@ fn a_repeated_import_is_done() {
         assert!(!to.s.imported(unit, &object, false));
         assert!(matches!(to.one(import).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: it serves");
     }
+}
+
+/// A refused import leaves no copy of the export in any member's RAM. It goes
+/// by its own export: the copy that another import waits for stays.
+#[test]
+fn a_refused_import_leaves_no_copy() {
+    let done = KvReply::Done { version: 0 };
+    let (here, moving) = (MoveUnit::VShard(key(1).vshard()), MoveUnit::VShard(key(2).vshard()));
+    assert_ne!(here, moving);
+    let mut from = H::of(OTHER, DC);
+    let mut to = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+    from.put(1, 7, None);
+    from.put(2, 7, None);
+    let mut import = |to: &mut H, unit| {
+        from.s.export_base_begin(unit).unwrap();
+        mv(MoveCmd::Import { unit, object: stage(&mut from, to, unit) })
+    };
+    assert_eq!(to.s.import_allowed(here), Ok(()));
+    let first = import(&mut to, here);
+    assert_eq!(to.one(first.clone()).0, done);
+    // Here already, and as another export's import.
+    let mut elsewhere = H::of(G, DC);
+    elsewhere.put(1, 8, None);
+    elsewhere.s.export_base_begin(here).unwrap();
+    let again = mv(MoveCmd::Import { unit: here, object: stage(&mut elsewhere, &mut to, here) });
+    let why = to.s.import_allowed(here).unwrap_err();
+    assert_eq!(to.one(again.clone()).0, KvReply::Err(why));
+    assert!(to.s.sh.staged.is_none());
+    // Both steps come again while the other vshard is staged.
+    let other = import(&mut to, moving);
+    assert_eq!(to.one(first).0, done);
+    assert_ne!(to.one(again).0, done);
+    assert!(to.s.sh.staged.is_some());
+    assert_eq!(to.one(other).0, done);
+    assert!(to.s.sh.staged.is_none());
 }
 
 /// A vshard frozen for a move whose record etcd lost was served by nobody, and

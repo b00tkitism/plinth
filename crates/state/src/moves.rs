@@ -136,6 +136,11 @@ impl<U: Unit> Staged<U> {
         }
     }
 
+    /// True if it is the whole export `object` of `unit`.
+    pub(crate) fn is_of(&self, unit: MoveUnit, object: &ObjectRef) -> bool {
+        self.unit == unit && self.ready == Some((object.crc, object.len))
+    }
+
     /// Estimated RAM held by the staged data.
     pub fn ram(&self) -> usize {
         self.ram
@@ -246,12 +251,14 @@ impl<E: ShellEngine> State<E> {
             MoveCmd::Freeze { unit, epoch } => self.freeze(ctx, *unit, *epoch, false, fx),
             MoveCmd::Import { unit, object } => {
                 let r = self.import(*unit, object);
+                self.import_stage_drop(*unit, object);
                 // Index lookups in flight do not know the new keys.
                 self.sh.data_gen = self.sh.data_gen.wrapping_add(1);
                 r
             }
             MoveCmd::ImportDelta { unit, object, epoch } => {
                 let r = self.import_delta(*unit, object, *epoch);
+                self.import_stage_drop(*unit, object);
                 // Index lookups in flight do not know the replaced keys.
                 self.sh.data_gen = self.sh.data_gen.wrapping_add(1);
                 r
@@ -428,20 +435,14 @@ impl<E: ShellEngine> State<E> {
         }
     }
 
-    fn import(&mut self, unit: MoveUnit, object: &ObjectRef) -> CoreReply {
-        if self.imported_impl(unit, object, false) {
-            return self.imported_again(unit);
-        }
-        let ready = self
-            .sh.staged
-            .as_ref()
-            .is_some_and(|s| s.unit == unit && s.ready == Some((object.crc, object.len)));
-        if !ready {
-            return invalid("import not staged");
-        }
-        if self.sh.staged.as_ref().is_some_and(|s| s.delta.is_some()) {
-            return invalid("a delta export is applied by ImportDelta");
-        }
+    /// The staged copy of `object` for `unit`, once it is whole.
+    fn staged(&self, unit: MoveUnit, object: &ObjectRef) -> Option<&Staged<E::Unit>> {
+        self.sh.staged.as_ref().filter(|s| s.is_of(unit, object))
+    }
+
+    /// Whether this group takes an import of `unit` now, or why not. Its
+    /// `Import` says the same before it looks at the export.
+    pub fn import_allowed(&self, unit: MoveUnit) -> CoreReply {
         match unit {
             MoveUnit::VShard(v) => {
                 if self.sh.vshards.contains_key(&v) {
@@ -463,9 +464,20 @@ impl<E: ShellEngine> State<E> {
         if self.sh.outbox.streams.held.contains_key(&HeldKey::Src(unit)) {
             return invalid("entries of the unit still wait for an earlier move");
         }
-        let Some(staged) = self.sh.staged.take() else {
+        done0()
+    }
+
+    fn import(&mut self, unit: MoveUnit, object: &ObjectRef) -> CoreReply {
+        if self.imported_impl(unit, object, false) {
+            return done0();
+        }
+        self.import_allowed(unit)?;
+        let Some(staged) = self.sh.staged.take_if(|s| s.is_of(unit, object)) else {
             return invalid("import not staged");
         };
+        if staged.delta.is_some() {
+            return invalid("a delta export is applied by ImportDelta");
+        }
         if let MoveUnit::VShard(v) = unit {
             let Some(mut vs) = staged.vshard else {
                 return invalid("export without a vshard record");
@@ -491,13 +503,6 @@ impl<E: ShellEngine> State<E> {
         done0()
     }
 
-    /// A repeat of the import step applied last. A copy of the export staged
-    /// for it is not needed.
-    fn imported_again(&mut self, unit: MoveUnit) -> CoreReply {
-        self.sh.staged.take_if(|s| s.unit == unit);
-        done0()
-    }
-
     /// Apply a staged delta to the inactive vshard its base made (item 38).
     /// Refused unless the import here is the one this move's base made:
     /// the delta was exported at the import's epoch (bases and deltas of
@@ -505,19 +510,12 @@ impl<E: ShellEngine> State<E> {
     /// from the import's source group, and the move's epoch is above it.
     fn import_delta(&mut self, unit: MoveUnit, object: &ObjectRef, epoch: u64) -> CoreReply {
         if self.imported_impl(unit, object, true) {
-            return self.imported_again(unit);
+            return done0();
         }
-        let ready = self
-            .sh.staged
-            .as_ref()
-            .is_some_and(|s| s.unit == unit && s.ready == Some((object.crc, object.len)));
-        if !ready {
-            return invalid("delta not staged");
-        }
+        let Some(st) = self.staged(unit, object) else { return invalid("delta not staged") };
         let MoveUnit::VShard(v) = unit else {
             return invalid("only a vshard moves live");
         };
-        let Some(st) = self.sh.staged.as_ref() else { return invalid("delta not staged") };
         let (Some(_), Some(delta_vs)) = (st.delta, st.vshard.as_ref()) else {
             return invalid("not a delta export");
         };
@@ -993,8 +991,7 @@ impl<E: ShellEngine> State<E> {
         cmds.iter()
             .filter_map(|c| match c.core() {
                 Some(CoreCmdRef::Move(step @ (MoveCmd::Import { unit, object } | MoveCmd::ImportDelta { unit, object, .. }))) => {
-                    let staged = self.sh.staged.as_ref().is_some_and(|s| s.unit == *unit && s.ready == Some((object.crc, object.len)));
-                    let ready = staged || self.imported_impl(*unit, object, matches!(step, MoveCmd::ImportDelta { .. }));
+                    let ready = self.staged(*unit, object).is_some() || self.imported_impl(*unit, object, matches!(step, MoveCmd::ImportDelta { .. }));
                     Some((*unit, if ready { ImportNeed::Ready } else { ImportNeed::Missing(object.clone()) }))
                 }
                 _ => None,

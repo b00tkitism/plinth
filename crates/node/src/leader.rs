@@ -2016,7 +2016,13 @@ impl<E: NodeEngine> Leader<E> {
                     self.merges.answered();
                 }
                 match E::reply_error(&reply) {
-                    Some(why) => sink.admin_done(a, Err(why)),
+                    Some(why) => {
+                        // Dropped by raft: the import never applies.
+                        if let Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } = &a {
+                            self.state.import_stage_drop(*unit, object);
+                        }
+                        sink.admin_done(a, Err(why));
+                    }
                     // A reply with no entry of its own answers the state
                     // applied so far.
                     None => self.answer_admin(a, self.state.applied().0, sink),
@@ -4503,12 +4509,13 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// End a staging that is replaced, or whose move aborts, before it
-    /// finished: close its file and answer its admin steps "retry later".
-    /// Before, they were never answered and the file stayed open.
+    /// finished: close its file, forget what was read and answer its admin
+    /// steps "retry later".
     fn drop_staging(&mut self, sink: &mut Sink<E>) {
         let Some(st) = self.staging.take() else { return };
         if let StageStep::Feeding(mut feed) = st.step {
             feed.close(sink);
+            self.state.import_stage_abort();
         }
         if let AfterStage::Propose(admin) = st.then {
             for a in std::iter::once(admin).chain(st.also) {
@@ -4569,6 +4576,11 @@ impl<E: NodeEngine> Leader<E> {
 
     fn stage_failed(&mut self, why: String, sink: &mut Sink<E>) {
         let Some(st) = self.staging.take() else { return };
+        // A staging that is still fetching has no copy yet: one that is here is
+        // another import's, whose entry is still to be applied.
+        if matches!(st.step, StageStep::Feeding(_)) {
+            self.state.import_stage_abort();
+        }
         match st.then {
             AfterStage::Propose(admin) => {
                 for a in st.also {
@@ -4668,6 +4680,10 @@ impl<E: NodeEngine> Leader<E> {
                     }
                 } else if self.staging.is_some() {
                     sink.admin_done(admin.clone(), Err("an import is already staging".into()));
+                } else if let Some(why) = self.import_refused(&admin) {
+                    // The mover repeats a refused step until its time is over:
+                    // its export is not fetched, and by every member, each time.
+                    sink.admin_done(admin.clone(), Err(why));
                 } else {
                     self.start_staging(*unit, object.clone(), AfterStage::Propose(admin.clone()), sink);
                 }
@@ -4721,6 +4737,14 @@ impl<E: NodeEngine> Leader<E> {
         if let Some(cmd) = cmd {
             self.propose(cmd, Waiter::Admin(admin), raw, env, sink);
         }
+    }
+
+    /// Why the import step `admin` would be refused now, whatever its export
+    /// holds. (That of a delta depends on it.)
+    fn import_refused(&self, admin: &Admin) -> Option<String> {
+        let Admin::Import { unit, .. } = admin else { return None };
+        let why = self.state.import_allowed(*unit).err()?;
+        E::reply_error(&error_reply::<E>(why))
     }
 
     /// `admin` starts again once the units it needs are in RAM
