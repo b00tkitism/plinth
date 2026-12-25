@@ -1253,7 +1253,10 @@ removes the local files that are older than the list and not on it, each once S3
 holds it. The other members' helpers read the list after a start and once an
 hour. A file's name starts with the last log entry its leader had applied when
 it handed out the job, so the file of a job that still runs counts as newer than
-the list. That entry is past the empty entry that every leadership begins with.
+the list. A job goes on over a restart of the engine, and the next leader does
+not know of it: the helper that runs it takes a list that comes before the job's
+merge is settled for one from before the job.
+That entry is past the empty entry that every leadership begins with.
 So a job of an earlier leader, whose helper may end it late and remove its file,
 never has the name of a later leader's file.
 
