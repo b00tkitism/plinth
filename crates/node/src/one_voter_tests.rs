@@ -516,6 +516,41 @@ fn a_key_homed_from_another_dc(doors: Vec<(NodeId, String)>) {
     assert_eq!(history_len(&c.ask(0, 4, history(k))), 3, "every write moved: {}", c.w.describe());
 }
 
+/// As above, but the old group's machine is gone before it answered, and the
+/// group was restored as another one of its DC. Nothing else goes between the
+/// two DCs: the front door names the new group, which answers.
+#[test]
+fn a_key_homed_from_a_group_restored_since_is_let_go_by_the_new_one() {
+    let k = key(42);
+    let (mut c, ga, gb) = two_dcs_of(3, &[k], vec![(far(3), String::new())], 0);
+    for i in [1, 2] {
+        c.w.nodes[i].cfg.tune = restore_tune(c.w.nodes[i].cfg.clone()).tune;
+    }
+    let unit = MoveUnit::Key(k);
+    for n in 1..=3 {
+        assert!(matches!(c.ask(1, n, send(k, n)), KvReply::Done { .. }));
+    }
+    assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Export { group: gb, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: DcId(1), epoch: 1 }), Ok(()));
+    let released = c.status(1, gb).applied.0;
+    assert!((0..30).any(|_| c.newest_snapshot(gb).is_some_and(|s| s >= released) || c.run_until(1_000, |_, _| false)), "no snapshot");
+    let s = c.newest_snapshot(gb).unwrap();
+    let object = c.exports.last().cloned().expect("an export uploaded");
+    c.w.frozen = Some(1);
+    assert_eq!(c.step(0, Admin::Import { group: ga, unit, object }), Ok(()));
+    assert_eq!(c.step(0, Admin::Activate { group: ga, unit, epoch: 1 }), Ok(()));
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len());
+
+    let new = GroupId::in_dc(DcId(2), 2).unwrap();
+    assert_eq!(c.step(2, Admin::DropGroup { group: gb, to: new }), Ok(()));
+    let start = store_restored_base(&mut c.s3, gb, new, s);
+    assert_eq!(c.step(2, start), Ok(()));
+    c.wait_serving(2, new, 10_000);
+    assert_eq!(held(&mut c.w), 1, "the import holds the key until its old group answers");
+    assert!(c.run_until(5_000, |w, _| held(w) == 0), "still held: {}", c.w.describe());
+}
+
 /// The step that serves a key in its new home was lost, and nobody sends it
 /// again. The new group serves the key once the old one says that it let the
 /// key go, and not while the move may still be undone.

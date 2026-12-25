@@ -89,7 +89,8 @@ Every node of a DC is a front door, so there is no single machine.
   whether every entry for it was delivered; until then the key's entries
   are held) and `Standby` (see "Links"). A
   delivery frame that finds no leader is answered `NotHere`; a drain
-  question is dropped and asked again on the asker's next round. A front
+  question is dropped and asked again on the asker's next round (one for a
+  restored group is answered with the restore, see "Restores"). A front
   door that does not answer, or whose frame is refused, is replaced by the
   next one of the entry; after as many unanswered frames as it has doors
   the entry is read again (a refusal is an answer: a group without a leader
@@ -200,6 +201,9 @@ uses.
   learned that G2 replaced G (it would open a new stream that G2's adopted
   mark swallows). The source retargets its stream to G (entries made for G
   or G2 are held until then) and sends the same sequences to G2.
+- **G2 as an old home.** A group of another DC that asks G whether a key it
+  took over is drained hears `Located` naming the restores and no owner. It
+  retargets what it holds and asks G2 on its next round.
 - A chain of restores (G restored as G2, then G2 as G3) is passed whole:
   every pair whose chain ends at the group named.
 - These records of other DCs' restores are held as this DC's are: one

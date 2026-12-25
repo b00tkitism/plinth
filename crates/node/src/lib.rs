@@ -1671,6 +1671,9 @@ impl<E: NodeEngine> Node<E> {
             }
             PeerMsg::Forward { origin, addr, hops, frame } => self.forwarded(from, (origin, addr, hops), *frame, sink),
             // A source unit's new group asks its old group.
+            PeerMsg::DrainQuery { group, asker, .. } if !self.groups.contains_key(&group) => {
+                sink.peer.extend(self.restored_since(group, asker).map(|answer| (from, answer)));
+            }
             PeerMsg::DrainQuery { group, .. } => self.group_peer_msg(group, from, msg, sink),
             PeerMsg::Drained { asker, .. } => self.group_peer_msg(asker, from, msg, sink),
             // Counted even while fenced: it only lets files already
@@ -1719,7 +1722,8 @@ impl<E: NodeEngine> Node<E> {
     /// `FORWARD_HOPS_MAX` times; past
     /// that, or with no leader known, `origin` hears `NotHere` for a
     /// delivery frame and sends through a front door again (a drain
-    /// question is dropped: the asker asks again).
+    /// question is dropped, but for a group restored as another: the asker
+    /// asks again).
     fn forwarded(&mut self, from: NodeId, (origin, addr, hops): (NodeId, String, u8), frame: PeerFrame<E>, sink: &mut Sink<E>) {
         let Some(group) = frame.forwarded_to() else { return };
         self.peers.learn_addr(origin, &addr, sink);
@@ -1749,8 +1753,21 @@ impl<E: NodeEngine> Node<E> {
             (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, self.not_here(*stream))),
             // A drain question or a standby's is asked again on the asker's
             // next round, through the next front door.
+            (None, PeerMsg::DrainQuery { asker, .. }) => sink.peer.extend(self.restored_since(group, *asker).map(|answer| (origin, answer))),
             (None, _) => {}
         }
+    }
+
+    /// The answer to the drain question of `asker` for `group`, which is
+    /// not here: if the group was restored as another, that one, to another
+    /// DC (it holds no record of this DC's restores). The asker retargets
+    /// what it holds and asks the new group.
+    fn restored_since(&self, group: GroupId, asker: GroupId) -> Option<PeerFrame<E>> {
+        if asker.dc() == Some(self.cfg.dc) || !self.routing.is_restored(group) {
+            return None;
+        }
+        let restores = self.routing.restores_into(&[self.routing.successor(group)]);
+        Some(PeerMsg::Located { asker, dc: self.cfg.dc, owners: Vec::new(), restores })
     }
 
     /// The refusal of a delivery on `stream` that no group here takes:
@@ -3336,8 +3353,9 @@ mod tests {
     /// Restores across DCs (docs/SCALE.md, "Restores"). As DC 1's front
     /// door: a `Locate` names the group a restored one was restored as,
     /// with the restore; a delivery from another DC to the restored group
-    /// is answered `Restored` (from this DC, `NotHere`). As a node hearing
-    /// DC 7: restores it names of its own groups are noted, and the owner
+    /// is answered `Restored` (from this DC, `NotHere`), and a question for
+    /// it whether a unit is drained, `Located` with the restore. As a node
+    /// hearing DC 7: restores it names of its own groups are noted, and the owner
     /// learned for a vshard is followed to its successor; restores naming
     /// groups of another DC than the sender's are ignored.
     #[test]
@@ -3371,6 +3389,17 @@ mod tests {
                 (door, PeerMsg::NotHere { stream: not_restored }),
             ]
         );
+        let ask = |group, asker| PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker };
+        let forward = |origin, frame| PeerMsg::Forward { origin, addr: String::new(), hops: 0, frame: Box::new(frame) };
+        let located = PeerMsg::Located { asker: a7, dc: DcId(1), owners: Vec::new(), restores: restored.clone() };
+        s.peer.clear();
+        n.peer_msg(door, ask(g1, a7), &mut s);
+        n.peer_msg(door, forward(door, ask(g1, a7)), &mut s);
+        assert_eq!(s.peer, vec![(door, located.clone()), (door, located)]);
+        s.peer.clear();
+        n.peer_msg(nid(2), ask(g1, from_here.src_group), &mut s);
+        n.peer_msg(door, ask(not_restored.dst_group, a7), &mut s);
+        assert_eq!(s.peer, Vec::new(), "this DC knows its restores; no group to name");
 
         // DC 7 names its restores.
         let wrong_dc = Restore { from: GroupId::in_dc(DcId(8), 1).unwrap(), to: GroupId::in_dc(DcId(8), 2).unwrap() };
