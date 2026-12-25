@@ -3488,10 +3488,10 @@ impl<E: NodeEngine> Leader<E> {
     /// nothing to do, or its reads.
     fn timer_step(&mut self, timer: TimerId, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
-            Prepared::Command(mut cmd) => {
-                self.check_restores(raw, env, sink);
-                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
-                self.propose(cmd, Waiter::Timer(timer), raw, env, sink);
+            Prepared::Command(cmd) => {
+                if !self.propose_own(cmd, Waiter::Timer(timer), raw, env, sink) {
+                    self.timers.remove(&timer);
+                }
             }
             Prepared::Reply(_) => {
                 self.timers.remove(&timer);
@@ -3502,6 +3502,19 @@ impl<E: NodeEngine> Leader<E> {
                 }
             }
         }
+    }
+
+    /// Propose a timer's or a repair's command, its destinations' groups
+    /// filled in. False if a destination has no room in the outbox: apply
+    /// would refuse it, so it costs no log write; its turn comes again.
+    fn propose_own(&mut self, mut cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        self.check_restores(raw, env, sink);
+        fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
+        let room = self.state.outbox_check(&cmd).is_ok();
+        if room {
+            self.propose(cmd, waiter, raw, env, sink);
+        }
+        room
     }
 
     /// The engine's optional repairs (`Pace::Pass`). Optional work, like a cache fill:
@@ -3544,10 +3557,8 @@ impl<E: NodeEngine> Leader<E> {
     /// behind every waiting client).
     fn repaired(&mut self, p: Prepared<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
-            Prepared::Command(mut cmd) => {
-                self.check_restores(raw, env, sink);
-                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
-                self.propose(cmd, Waiter::Nobody, raw, env, sink);
+            Prepared::Command(cmd) => {
+                self.propose_own(cmd, Waiter::Nobody, raw, env, sink);
             }
             Prepared::Reply(_) => {}
             Prepared::NeedRead { reads, cont } => {
