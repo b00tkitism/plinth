@@ -1664,9 +1664,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         (0..self.nodes.len()).any(|i| !self.is_reader(i) && self.helpers[i].roles.get(&g) == Some(&Role::Learner))
     }
 
-    /// The groups of the move that runs.
+    /// The groups of the vshard move that runs, if one does.
     pub(crate) fn moving_groups(&self) -> Vec<GroupId> {
-        self.moving.iter().flat_map(|m| [m.from, m.to]).collect()
+        self.moving.iter().filter(|m| matches!(m.unit, MoveUnit::VShard(_))).flat_map(|m| [m.from, m.to]).collect()
     }
 
     /// `g` has these voters now: every engine is told, and the unfinished

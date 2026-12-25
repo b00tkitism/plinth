@@ -28,6 +28,9 @@ pub struct ClusterView {
     pub clients: BTreeMap<NodeId, String>,
     /// node -> helper admin address.
     pub helpers: BTreeMap<NodeId, String>,
+    /// node -> the lease of its helper's last registration. It stays when that
+    /// ends: another one tells that the helper was back since.
+    pub leases: BTreeMap<NodeId, String>,
     /// Read-only engines: they hold read replicas only (the value is empty).
     pub readers: BTreeMap<NodeId, String>,
     /// Engines whose disk is filling up: `SPACE_LOW` or `SPACE_STOP`.
@@ -153,6 +156,7 @@ impl ClusterView {
             (keys.peers_prefix(), &mut self.peers),
             (keys.clients_prefix(), &mut self.clients),
             (keys.helpers_prefix(), &mut self.helpers),
+            (keys.leases_prefix(), &mut self.leases),
             (keys.readers_prefix(), &mut self.readers),
             (keys.space_prefix(), &mut self.space),
             (keys.drains_prefix(), &mut self.drains),

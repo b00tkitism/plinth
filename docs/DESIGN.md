@@ -490,6 +490,15 @@ given all its vshards away is due too: it may still have to deliver what they
 sent, and until it says that it has (`Drained`), their new groups hold back what
 they send since. Only one with no vshard and nothing in S3 is left alone.
 
+The wait is one without a break, also where nobody looked. A helper registers
+under a new etcd lease each time, and writes which one it is beside its entry in
+the same transaction (`leases/<node>`); that record stays when the lease ends.
+With another lease than at the last look the voter was back since, and the wait
+starts over. While etcd is away, or older than the groups that run ("An older
+etcd"), a server that is up cannot say so: the time from the planner's last look
+before that to its first one after it does not count. A round that restores many
+groups may take long, so each is looked at again when its turn comes.
+
 Servers that are gone together are in their boot after a power cut, or cut
 off, with all their data. So while more than max(1, a tenth) of the servers
 that hold 1-voter groups are gone at once, no group is due by itself; the
@@ -499,7 +508,9 @@ the ones that will not come back an operator drains their engines
 (`drains/<node>`): their groups are due all the same, once the voter was gone
 for `restore_after_ms` (its engine may live, and is fenced only then), and
 they no longer count as gone. When few enough are gone again, the wait for
-those starts over.
+those starts over. A server counts, there or gone, only for a group that owns a
+vshard and has something in S3: one that is gone for good may leave others
+behind for ever, and does not hold up the restores after the next loss.
 
 `restore_after_ms` = 0 switches off only that search, on the planner that has
 it. A restore past its fence (step 3) is finished whatever the value, as nobody
@@ -529,8 +540,9 @@ count in the planner):
    elsewhere. With no snapshot in
    S3 the restore stops here and G is untouched.
 3. **Fence.** G's etcd record loses its members and names G2, unless the
-   old voter's helper is registered again (one etcd transaction), and G2's
-   gets its engine as voter. Engines stop routing deliveries to G. If G's
+   old voter's helper is registered again or was since G was found due (one etcd
+   transaction, which compares its lease too), and G2's gets its engine as
+   voter. Engines stop routing deliveries to G. If G's
    old voter returns, its helper sends `DropGroup` for G before anything
    else, and an engine serves no request before its helper's first map,
    which the helper sends only once its view is loaded from etcd (the view
@@ -691,7 +703,8 @@ reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
 
 The bound: the registration lease lives at least until its last renewal
 began (time c), so the detector
-sees it missing from c at the earliest and restores from c + R. The last
+sees it missing from c at the earliest and restores from c + R (a helper that
+registered since has another lease, and its own c). The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
 period and local delays. A keep-alive may also wait in the socket while
@@ -1493,7 +1506,11 @@ mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
 unit took between the two. The source's helper answers a repeated export step
 with the object it stored until the move ends there or its engine leads the
-group no longer; then it forgets it. An export stays in S3 as long as a kept snapshot of
+group no longer; then it forgets it. Each step is asked of the group's voters
+one after another, as all but the leader refuse at once. One that does not
+answer within half a second may be dead: its call goes on, and the next voters
+are asked beside it, so it does not keep the vshard frozen. An export stays in S3
+as long as a kept snapshot of
 the importing group may be older than its import (see the snapshots' deletion):
 a member that starts there replays the import. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
@@ -1831,6 +1848,11 @@ new one. Copies move for three reasons, in this order:
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time
   goes from the fullest engine to one with at least two fewer, such as a new
   server.
+
+While a vshard moves between groups, the last two leave its groups alone. The home
+move of a key does not count: it may wait for another DC for as long as that is
+cut off, and its steps go to whoever leads the group. Only the key's vshard stays
+where it is until then, as it cannot be frozen.
 
 The read replicas of a group (`SetReplicas`) leave a read-only engine for the
 first two reasons too, a new one first (`replica_changes`). With no engine left

@@ -1206,9 +1206,10 @@ fn a_live_move_under_load_pauses_under_a_second_and_loses_nothing() {
     // The pause: freeze, delta, its import, the map swap, activation.
     let frozen_at = w.now;
     assert_eq!(step(&mut w, &mut load, &mut frames, l, Admin::Freeze { group: GROUP, unit, epoch: 2 }), Ok(()));
-    // Another base's delta is refused.
+    // Another base's delta is refused, with words the mover gives up on.
     let wrong = Admin::ExportLive { group: GROUP, unit, epoch: 2, base: Some(ObjectRef { crc: base.crc ^ 1, ..base.clone() }) };
-    assert!(step(&mut w, &mut load, &mut frames, l, wrong).is_err());
+    let refused = step(&mut w, &mut load, &mut frames, l, wrong);
+    assert!(format!("{refused:?}").contains("holds no open base"), "{refused:?}");
     assert_eq!(step(&mut w, &mut load, &mut frames, l, delta_step), Ok(()));
     let delta = export(&frames);
     let now = w.now;
