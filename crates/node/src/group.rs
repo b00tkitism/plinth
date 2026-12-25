@@ -16,6 +16,7 @@ use crate::env::{Env, Raw};
 use crate::fds::Lane;
 use crate::handover::OwnFiles;
 use crate::admission::MemoryLevel;
+use crate::clock::GroupTimes;
 use crate::leader::{ask_for_leader, ask_if_member, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
 use crate::leave::Past;
@@ -1746,11 +1747,16 @@ impl<E: NodeEngine> Group<E> {
         self.leaving = true;
     }
 
-    /// The time of the newest batch in a group that is led here, in ms.
-    /// `None` while its state loads, or with no batch.
-    pub fn newest_time(&self) -> Option<u64> {
-        let leader = self.leader.as_ref().filter(|l| !l.loading())?;
-        Some(leader.applied_time().0).filter(|ms| *ms > 0)
+    /// Add to `times` what this group tells of the time, on an engine of
+    /// one-voter groups: it leads each of them.
+    pub fn tell_times(&self, times: &mut GroupTimes) {
+        if self.leaving || self.awaits_start {
+            return;
+        }
+        match self.leader.as_ref().filter(|l| !l.loading()) {
+            Some(leader) => leader.tell_times(times),
+            None => times.loading = true,
+        }
     }
 
     /// Whether this member is the only voter of a rescued group.

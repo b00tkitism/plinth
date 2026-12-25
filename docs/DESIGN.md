@@ -202,12 +202,15 @@ those of its own server.
   which of two clocks is right, so the `ALARM` of both servers says only that
   they differ.
 - An engine that never heard another server, as with one-voter groups, follows
-  its own clock. Its groups have that time, so after 10 s alone it goes on by
-  it, whatever a second server says. One that hears a second server earlier,
-  as after a restart, takes the clock that is nearer to the newest time in its
-  groups (`Clock::settle`). A group rescued from its last copy has one voter too, for a
-  while: it has no leader until its engine heard another server, or for 10 s
-  (`Clock::checked`).
+  its own clock. Its groups have that time, so once they were served for 10 s
+  alone it goes on by it, whatever a second server says. One that hears a second
+  server earlier, as after a restart, takes the clock that is nearest to the
+  newest batch its groups had as they were loaded (`Clock::choose`). What it
+  stamped itself since it started does not count, and as long as a group still
+  loads it looks again every second: a group that had no write for long says
+  little about the clocks. A group rescued from its last copy has one voter too,
+  for a while: it has no leader until its engine heard another server, or for
+  10 s (`Clock::checked`).
 
 If most clocks of a DC are wrong the same way, the time follows them. Keep the
 servers' clocks in sync from more than one source.

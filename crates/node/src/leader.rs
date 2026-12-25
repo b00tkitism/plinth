@@ -15,6 +15,7 @@
 use crate::ackgate::{AckGate, GatedAck};
 use crate::admission::{self, Load};
 use crate::batch::{Batcher, Close, Push, COMPANY_US};
+use crate::clock::GroupTimes;
 use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
@@ -502,6 +503,8 @@ struct StartTimes {
     replayed: Mono,
     /// Log chunks read from disk for the replay.
     reads: u32,
+    /// The time of the newest batch then, before any of this leader's own.
+    had: Option<LogTime>,
 }
 
 /// The leader role of one group.
@@ -787,7 +790,7 @@ impl<E: NodeEngine> Leader<E> {
             log,
             state: State::new(group, env.cfg.dc, tune),
             phase: Phase::Loading,
-            start: StartTimes { began: sink.now, loaded: sink.now, replayed: sink.now, reads: 0 },
+            start: StartTimes { began: sink.now, loaded: sink.now, replayed: sink.now, reads: 0, had: None },
             disk_full: false,
             unserved_frames: 0,
             ready_at,
@@ -1747,6 +1750,7 @@ impl<E: NodeEngine> Leader<E> {
             self.shared = self.state.outbox_lasts();
         }
         if self.next_apply > self.ready_at {
+            self.start.had.get_or_insert(self.state.last_time());
             if old_streams {
                 self.adopt_streams(raw, env, sink);
             } else {
@@ -1850,7 +1854,7 @@ impl<E: NodeEngine> Leader<E> {
         if self.follow.is_some() {
             return;
         }
-        let StartTimes { began, loaded, replayed, reads } = self.start;
+        let StartTimes { began, loaded, replayed, reads, .. } = self.start;
         info!(self.log, "leads and serves"; "group" => self.group.0, "term" => self.term,
             "load_us" => loaded.since(began) / 1_000, "replay_us" => replayed.since(loaded) / 1_000, "sweep_us" => sink.now.since(replayed) / 1_000,
             "entries" => self.next_apply.saturating_sub(self.last_snapshot_index.0 + 1), "log_reads" => reads);
@@ -3467,6 +3471,15 @@ impl<E: NodeEngine> Leader<E> {
     /// The time of the last batch applied.
     pub(crate) fn applied_time(&self) -> LogTime {
         self.state.last_time()
+    }
+
+    /// Add to `times` what the group of this leader, which serves, tells of
+    /// the time: nothing before its first batch.
+    pub(crate) fn tell_times(&self, times: &mut GroupTimes) {
+        if self.applied_time() > LogTime(0) {
+            let had = self.start.had.unwrap_or(LogTime(0));
+            times.serves(self.start.replayed, (had.0, self.start.began));
+        }
     }
 
     /// Timers in flight (tests).

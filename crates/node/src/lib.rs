@@ -101,7 +101,7 @@ pub mod fuzz;
 
 use crate::admission::{cache_target, memory_level, MemoryLevel, WriteGate, CLIENT_INFLIGHT_MAX};
 use crate::cache::{IndexCache, INDEX_SHARE};
-use crate::clock::{Clock, ServerClock};
+use crate::clock::{Clock, GroupTimes, ServerClock};
 use crate::conns::{Conns, Kind};
 use crate::dirty::Dirty;
 use crate::durable::PeriodicNodes;
@@ -1612,8 +1612,13 @@ impl<E: NodeEngine> Node<E> {
     /// Set the time again, for the rest of this turn too (`clock`).
     fn correct_clock(&mut self, sink: &mut Sink<E>) {
         // Groups of three voters hear another clock before they have a leader.
-        let newest = || (self.cfg.voters == Voters::ONE).then(|| self.groups.values().filter_map(Group::newest_time).max()).flatten();
-        match self.clock.correct(sink.now, |node| self.peers.other_server(node), newest) {
+        let times = || (self.cfg.voters == Voters::ONE).then(|| {
+            let mut times = GroupTimes::default();
+            times.loading = self.list_seq.is_some();
+            self.groups.values().for_each(|g| g.tell_times(&mut times));
+            times
+        });
+        match self.clock.correct(sink.now, |node| self.peers.other_server(node), times) {
             ServerClock::Fine => {}
             ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other servers' is used"; "ahead_ms" => ahead_ms),
             ServerClock::Unclear { apart_ms, ahead_ms } => {
