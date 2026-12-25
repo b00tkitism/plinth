@@ -30,7 +30,7 @@ use crate::cluster::{self, each_within, Cluster, STATUS_WAIT};
 use crate::config::PlannerConfig;
 use crate::coord::Coord;
 use crate::homemove::{left_keys, LET_GO, SERVED_AGAIN};
-use crate::mover::{Mover, Outcome};
+use crate::mover::{record_of, Mover, Outcome};
 use crate::restore::{self, Detector, Lost};
 use plinth_directory::keys::{group_value, left_value, node_key, parse_group_value, parse_rescue_value, parse_restore_value, rescue_value, unit_name, EtcdKeys, GroupMembers, MoveIntent, Rescue};
 use plinth_directory::ClusterView;
@@ -908,16 +908,23 @@ async fn start_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &
     cluster::step_each(&mover.cluster, &m.voters, &create, deadline).await
 }
 
+/// Whether group `g` can get the members `m`, as far as etcd tells: its voters
+/// now, or why not. Asked before anything is started for the change.
+pub async fn check_members<K: Coord>(map: &K, keys: &EtcdKeys, g: GroupId, m: &GroupMembers) -> Result<Vec<NodeId>, String> {
+    let old = record_of(map, keys, g).await?.1.voters;
+    if old.len() == 1 && !m.voters.contains(&old[0]) {
+        return Err(format!("node {} is group {}'s one voter and has to stay: move the group's vshards to a group on another engine, or, where groups have three voters, add others first", old[0].0, g.0));
+    }
+    Ok(old)
+}
+
 /// Change a group's members: join the added voters, commit the change in
 /// Raft, then record it in etcd. Raft decides; etcd only follows. A failure
 /// between the two leaves them different (an operator case): the
 /// error says so and to run the same change again, which is idempotent
 /// (joins and a change already in effect answer done).
 pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
-    let old = mover.record_of(g).await?.1.voters;
-    if old.len() == 1 && !m.voters.contains(&old[0]) {
-        return Err(format!("node {} is group {}'s one voter and has to stay: move the group's vshards to a group on another engine, or, where groups have three voters, add others first", old[0].0, g.0));
-    }
+    let old = check_members(&mover.map, &mover.keys, g, m).await?;
     let added: Vec<NodeId> = m.voters.iter().copied().filter(|n| !old.contains(n)).collect();
     // A read replica starts with the new members as its configuration. As a
     // learner it never votes on it. A start of a member that has the group

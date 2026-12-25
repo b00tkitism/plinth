@@ -58,6 +58,20 @@ pub struct Mover<C, K> {
     pub step_timeout: Duration,
 }
 
+/// Etcd's record of `g`, with its text. An error if `g` has no voters by it: no
+/// step for it would ever be done, nor undone. Asked before a command names `g`
+/// anywhere. (The cluster's view may be behind.)
+pub(crate) async fn record_of<K: Coord>(map: &K, keys: &EtcdKeys, g: GroupId) -> Result<(String, GroupMembers), String> {
+    let text = map.get(&keys.group_key(g)).await.map_err(|e| e.to_string())?;
+    let text = text.ok_or_else(|| format!("group {} does not exist", g.0))?;
+    let members = parse_group_value(&text).ok_or_else(|| format!("the record of group {} is unreadable: {text:?}", g.0))?;
+    match members.restored {
+        Some(to) => Err(format!("group {} was lost and goes on as group {}: name that one", g.0, to.0)),
+        None if members.voters.is_empty() => Err(format!("group {} has no voters yet: it is being restored", g.0)),
+        None => Ok((text, members)),
+    }
+}
+
 impl<C: Cluster, K: Coord> Mover<C, K> {
     fn deadline(&self) -> Instant {
         Instant::now() + self.step_timeout
@@ -85,18 +99,9 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         }
     }
 
-    /// Etcd's record of `g`, with its text. An error if `g` has no voters by
-    /// it: no step for it would ever be done, nor undone. Asked before a
-    /// command names `g` anywhere. (The cluster's view may be behind.)
+    /// [`record_of`] this mover's DC.
     pub(crate) async fn record_of(&self, g: GroupId) -> Result<(String, GroupMembers), String> {
-        let text = self.map.get(&self.keys.group_key(g)).await.map_err(|e| e.to_string())?;
-        let text = text.ok_or_else(|| format!("group {} does not exist", g.0))?;
-        let members = parse_group_value(&text).ok_or_else(|| format!("the record of group {} is unreadable: {text:?}", g.0))?;
-        match members.restored {
-            Some(to) => Err(format!("group {} was lost and goes on as group {}: name that one", g.0, to.0)),
-            None if members.voters.is_empty() => Err(format!("group {} has no voters yet: it is being restored", g.0)),
-            None => Ok((text, members)),
-        }
+        record_of(&self.map, &self.keys, g).await
     }
 
     /// Set `v`'s entry to `new` if it is `old` now: one compare-and-swap of

@@ -206,7 +206,7 @@ impl MemCoord {
     }
 
     /// Write `key` in the setup of a test, which may not be async.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn seed(&self, key: &str, value: &str) {
         crate::store::lock(&self.inner).set(key, value.into());
     }
