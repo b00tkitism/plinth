@@ -520,9 +520,9 @@ impl<E: NodeEngine> Node<E> {
         r.add("learned other DCs (groups, leaders, front doors)", self.routing.learned.ram_bytes());
         r.add("replies of this call (est.)", self.conns.reply_room() * size_of::<(u64, E::Reply)>());
         r.add("helper queue (est.)", self.helper_pending.len() * size_of::<FromEngine>());
-        // Uploads until verified and fetches until answered (up to
-        // TRACKED_MAX entries): a slow helper grows this.
-        r.add("helper uploads and fetches tracked (est.)", self.uploads.len() * (size_of::<FromEngine>() + 64));
+        // Uploads until verified and fetches until answered, each with its
+        // path and three map entries: S3 away for long grows this.
+        r.add("helper uploads and fetches tracked (est.)", self.uploads.len() * (size_of::<FromEngine>() + 256));
         r.add("loopback queue (est.)", self.loopback.len() * size_of::<PeerFrame<E>>());
         let scratch = self.spare.as_ref().map_or(0, |s| s.ram_bytes())
             + self.raft_scratch.capacity() * size_of::<(GroupId, RaftMessage)>()
@@ -788,7 +788,7 @@ impl<E: NodeEngine> Node<E> {
                 // announce unverified files and ask pending fetches again
                 // (a fenced engine does once its fence ends).
                 if !self.fenced {
-                    self.uploads.resend(sink.now);
+                    self.uploads.resend();
                     self.retry_helper_asks(sink);
                 }
                 while let Some(m) = self.helper_pending.pop_front() {
@@ -2145,7 +2145,7 @@ impl<E: NodeEngine> Node<E> {
         self.keep_alive(sink.now);
         self.fenced = false;
         self.dirty.insert_all();
-        self.uploads.resend(sink.now);
+        self.uploads.resend();
         self.retry_helper_asks(sink);
     }
 
