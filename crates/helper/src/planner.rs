@@ -174,8 +174,22 @@ pub enum Decision {
     },
 }
 
-/// A line about what waits for an operator is logged at most this often.
+/// A line about what waits for an operator is logged at most this often, each
+/// on its own.
 const ALARM_EVERY_MS: u64 = 60_000;
+
+/// What may wait for an operator, for as long as he takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Waits {
+    /// The planner, for the records an older etcd lacks.
+    Etcd,
+    /// Copies of groups of several voters.
+    Copies,
+    /// Read replicas.
+    Replicas,
+    /// Groups of one voter that lost it.
+    Restores,
+}
 
 /// Read replica changes at most per round (each is a Raft membership
 /// change and a join).
@@ -1029,8 +1043,8 @@ pub struct Driver<C, K> {
     planner: Planner,
     detector: Detector,
     silent: Silent,
-    /// When a line about what waits for an operator was last logged.
-    alarmed_at: u64,
+    /// When a line about each thing that waits for an operator was last logged.
+    alarmed_at: BTreeMap<Waits, u64>,
     held: bool,
     /// The lock as last read, and since when it is that.
     lock_seen: Option<(String, u64)>,
@@ -1049,7 +1063,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -1111,7 +1125,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let statuses = statuses_of(&self.mover.cluster).await;
         let view = self.view.borrow().clone();
         if !self.etcd_is_current(&view, &statuses).await? {
-            let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(now_ms));
+            let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(Waits::Etcd, now_ms));
             return Ok(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")).into_iter().collect());
         }
         self.finish_moves(&mut log).await?;
@@ -1223,7 +1237,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let gone = |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms);
         let copies = copies_of(view, statuses, moving, gone, self.cfg.lag_max);
         let plan = copies::plan(&copies, self.cfg.even_copies);
-        if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && self.may_alarm(now_ms) {
+        if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && self.may_alarm(Waits::Copies, now_ms) {
             if let Some(n) = plan.too_many_gone {
                 log.push(format!("ALARM: {n} servers are gone at once: their copies are not made again by themselves; drain the engines that will not come back"));
             }
@@ -1234,12 +1248,13 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         (plan.steps, copies)
     }
 
-    /// Whether an alarm that lasts is to be logged now, and not again for a
-    /// while.
-    fn may_alarm(&mut self, now_ms: u64) -> bool {
-        let due = now_ms.saturating_sub(self.alarmed_at) >= ALARM_EVERY_MS;
+    /// Whether an alarm about `what`, which lasts, is to be logged now, and not
+    /// again for a while.
+    fn may_alarm(&mut self, what: Waits, now_ms: u64) -> bool {
+        let last = self.alarmed_at.entry(what).or_insert(0);
+        let due = now_ms.saturating_sub(*last) >= ALARM_EVERY_MS;
         if due {
-            self.alarmed_at = now_ms;
+            *last = now_ms;
         }
         due
     }
@@ -1249,7 +1264,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     fn gone_readers(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> BTreeSet<NodeId> {
         match gone_readers(view, |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms)) {
             Ok(gone) => return gone,
-            Err(n) if self.may_alarm(now_ms) => {
+            Err(n) if self.may_alarm(Waits::Replicas, now_ms) => {
                 log.push(format!("ALARM: {n} servers with read replicas are gone at once: their replicas are not made again by themselves; drain the engines that will not come back"));
             }
             Err(_) => {}
@@ -1447,7 +1462,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 found.insert(g);
             }
             let alarms = self.detector.alarms();
-            if !alarms.is_empty() && self.may_alarm(now_ms) {
+            if !alarms.is_empty() && self.may_alarm(Waits::Restores, now_ms) {
                 log.extend(alarms);
             }
         }
@@ -3474,6 +3489,41 @@ pub(crate) mod tests {
         assert_eq!(gone(&view, 3).map(|g| g.len()), Ok(3));
         view.drains.insert(e(14), String::new());
         assert_eq!(gone(&view, 4).map(|g| g.len()), Ok(3));
+    }
+
+    /// A server of voters is gone and there is no other, for as long as that
+    /// takes. So are two of three servers with read replicas: the operator is
+    /// told of both, each once a minute.
+    #[tokio::test]
+    async fn an_alarm_that_lasts_does_not_silence_another() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let replicas = [11, 12, 13];
+        let with_them = GroupMembers { voters: vec![e(1), e(2), e(3)], learners: replicas.map(e).to_vec(), restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&with_them)).await.unwrap();
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.peers.remove(&e(4));
+            v.helpers.remove(&e(4));
+            v.groups.insert(dc1(1), with_them);
+            for n in replicas {
+                v.peers.insert(e(n), format!("h{n}:1"));
+                v.helpers.insert(e(n), format!("h{n}:2"));
+                v.readers.insert(e(n), String::new());
+            }
+        });
+        let c = &mut d.mover.cluster;
+        c.statuses.insert(e(1), leads(1, &[1, 2, 3], &replicas).into_iter().map(|s| GroupStatus { replicas: 3, ..s }).collect());
+        c.statuses.insert(e(13), vec![status(1, Role::Learner, 1, 5_000)]);
+        c.statuses.retain(|n, _| ![e(3), e(4)].contains(n));
+        d.round(1_000).await.unwrap();
+        let mut said = [0, 0];
+        for ten_s in 0..13 {
+            for line in d.round(1_000 + cfg().replace_after_ms + ten_s * 10_000).await.unwrap() {
+                said[0] += usize::from(line.contains("no engine on another server"));
+                said[1] += usize::from(line.contains("2 servers with read replicas are gone"));
+            }
+        }
+        assert_eq!(said, [3, 3], "at 0, 60 and 120 s");
     }
 
     /// What nobody would carry out is refused, and leaves no mark behind.
