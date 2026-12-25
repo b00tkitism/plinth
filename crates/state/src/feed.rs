@@ -1074,4 +1074,49 @@ pub(crate) mod tests {
         assert_eq!(h.source_of(g3, g2).unwrap().restore, Some((LogIndex(40), g3)), "the newest goes on in the group itself");
         assert_eq!(h.source_of(g3, GroupId(9)), None);
     }
+
+    /// Repeated elections on an idle group (empty entries via `State::note_entry`
+    /// without any intervening batch) must coalesce instead of growing
+    /// `FeedHistory::terms` unboundedly, while preserving exact `term_at` for
+    /// every applied batch and rejecting lost-window records at the empty indices.
+    #[test]
+    fn idle_empty_entries_do_not_grow_feed_history_terms() {
+        use crate::tiny::TinyEngine;
+        use crate::{Effects, State};
+        use plinth_core::config::Tune;
+        use plinth_core::{DcId, LogTime};
+
+        let mut s = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+        // Term 1 applies a batch at index 1.
+        s.apply(LogIndex(1), 1, LogTime(1), &[], &mut Effects::default());
+        assert_eq!(s.feed_history().terms(), &[(LogIndex(1), 1)]);
+
+        // 1,000 idle leader elections commit empty entries without any batch.
+        for i in 2..=1_001u64 {
+            s.note_entry(LogIndex(i), i);
+        }
+        assert!(
+            s.feed_history().terms().len() <= 2,
+            "idle empty entries grew terms to {}",
+            s.feed_history().terms().len(),
+        );
+        // Committed batch at index 1 still matches term 1.
+        assert_eq!(s.feed_history().term_at(LogIndex(1)), Some(1));
+        // Any lost-window record from earlier terms at indices 2..=1001 is rejected.
+        assert_ne!(s.feed_history().term_at(LogIndex(2)), Some(1));
+        assert_ne!(s.feed_history().term_at(LogIndex(500)), Some(499));
+
+        // Next batch in term 1002 coalesces the empty-only tail and records term 1002.
+        s.apply(LogIndex(1_002), 1_002, LogTime(2), &[], &mut Effects::default());
+        assert_eq!(s.feed_history().terms(), &[(LogIndex(1), 1), (LogIndex(2), 1_002)]);
+        assert_eq!(s.feed_history().term_at(LogIndex(1)), Some(1));
+        assert_eq!(s.feed_history().term_at(LogIndex(1_002)), Some(1_002));
+        assert_ne!(s.feed_history().term_at(LogIndex(500)), Some(500));
+
+        // A later batch in term 1003 preserves term 1002 at index 1002.
+        s.apply(LogIndex(1_003), 1_003, LogTime(3), &[], &mut Effects::default());
+        assert_eq!(s.feed_history().terms(), &[(LogIndex(1), 1), (LogIndex(2), 1_002), (LogIndex(1_003), 1_003)]);
+        assert_eq!(s.feed_history().term_at(LogIndex(1_002)), Some(1_002));
+        assert_eq!(s.feed_history().term_at(LogIndex(1_003)), Some(1_003));
+    }
 }

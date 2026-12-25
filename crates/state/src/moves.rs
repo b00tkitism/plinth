@@ -1085,4 +1085,99 @@ mod tests {
         run::<1>();
         run::<2>();
     }
+
+    /// A leaving key in a vshard that is `Inactive` (imported, not yet
+    /// activated) in a restored snapshot must still be frozen by `FreezeStray`,
+    /// so activating the vshard afterwards does not serve the leaving key.
+    #[test]
+    fn freeze_stray_key_succeeds_in_inactive_vshard_and_stays_frozen_after_activate() {
+        use plinth_core::LogTime;
+
+        let key = Key::new(0, 7);
+        let v = key.vshard();
+        let unit = MoveUnit::Key(key);
+        let vunit = MoveUnit::VShard(v);
+        let mut state = State::<TinyEngine<0>>::new(GroupId(2), DcId(1), &Tune::default());
+        state.sh.vshards.insert(v, VShard::new(UnitStatus::Inactive, 1));
+        state.sh.units.edit(bkey(key), |u| u.n = 42);
+
+        // An ordinary Freeze still refuses an inactive vshard with Moved.
+        let mut fx = Effects::default();
+        state.apply(LogIndex(1), 1, LogTime(1), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit, epoch: 1 }))], &mut fx);
+        assert!(matches!(fx.results[0], Err(CoreError::Moved { .. })));
+
+        // FreezeStray must freeze the leaving key while its vshard is Inactive.
+        let mut fx = Effects::default();
+        state.apply(LogIndex(2), 1, LogTime(2), &[TinyCmd::from(CoreCmd::Move(MoveCmd::FreezeStray { unit, epoch: 1 }))], &mut fx);
+        assert_eq!(fx.results[0], Ok(()), "FreezeStray must freeze a leaving key in an Inactive vshard");
+        assert!(state.frozen(unit));
+
+        // Activating the vshard afterwards serves the vshard while keeping the key frozen.
+        let mut fx = Effects::default();
+        state.apply(LogIndex(3), 1, LogTime(3), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Activate { unit: vunit, epoch: 2 }))], &mut fx);
+        assert_eq!(fx.results[0], Ok(()));
+        assert!(state.frozen(unit) && !state.sh.key_served(key));
+
+        // A key whose vshard is absent is still rejected with Moved.
+        let absent = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() != v).unwrap();
+        let mut fx = Effects::default();
+        state.apply(LogIndex(4), 1, LogTime(4), &[TinyCmd::from(CoreCmd::Move(MoveCmd::FreezeStray { unit: MoveUnit::Key(absent), epoch: 1 }))], &mut fx);
+        assert!(matches!(fx.results[0], Err(CoreError::Moved { .. })));
+    }
+
+    /// After a key moves away from a group whose vshard still waits under an
+    /// unbegun `HeldKey::Src(VShard(v))` for the vshard's previous group to
+    /// drain, `State::drained(Key(k))` must stay `false` until that vshard
+    /// source hold finishes draining (preventing the key's new home from
+    /// overtaking undelivered entries on the vshard's old group).
+    #[test]
+    fn released_key_is_not_drained_while_vshard_source_hold_waits() {
+        use plinth_core::LogTime;
+
+        let key = Key::new(0, 7);
+        let v = key.vshard();
+        let unit = MoveUnit::Key(key);
+        let vunit = MoveUnit::VShard(v);
+        let mut state = State::<TinyEngine<0>>::new(GroupId(2), DcId(1), &Tune::default());
+        state.sh.vshards.insert(v, VShard::new(UnitStatus::Active, 2));
+        state.sh.units.edit(bkey(key), |u| u.n = 10);
+        // Vshard `v` came from GroupId(1), which may still have undelivered
+        // outbox entries for `key` even though `key` wrote nothing on GroupId(2).
+        state.sh.outbox.streams.held.insert(
+            HeldKey::Src(vunit),
+            Held { from: Some(GroupId(1)), ..Held::default() },
+        );
+
+        // Key moves to DC 2 while `v` still waits for GroupId(1) to drain.
+        let mut fx = Effects::default();
+        state.apply(
+            LogIndex(1),
+            1,
+            LogTime(1),
+            &[
+                TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit, epoch: 1 })),
+                TinyCmd::from(CoreCmd::Move(MoveCmd::Release { unit, home: DcId(2), epoch: 1 })),
+            ],
+            &mut fx,
+        );
+        assert_eq!(fx.results, vec![Ok(()), Ok(())]);
+
+        // GroupId(2) must NOT report `key` drained while `v`'s source hold waits.
+        assert!(
+            !state.drained(unit),
+            "released key must not report drained while its vshard's source hold still waits on the old group",
+        );
+
+        // A key in a different vshard is unaffected by `v`'s source hold.
+        let other = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() != v).unwrap();
+        assert!(state.drained(MoveUnit::Key(other)));
+
+        // Once GroupId(1) answers `Drained(v)` and GroupId(2) requeues `v`'s
+        // source hold, `key` becomes drained.
+        let requeue = state.requeue_due(|_, _| Some(GroupId(3)), &[vunit], 16).expect("requeue for drained vshard");
+        let mut fx = Effects::default();
+        state.apply(LogIndex(2), 1, LogTime(2), &[requeue], &mut fx);
+        assert_eq!(fx.results, vec![Ok(())]);
+        assert!(state.drained(unit));
+    }
 }

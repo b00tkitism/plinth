@@ -1203,4 +1203,160 @@ mod tests {
         assert_eq!(new2, vec![(stream(4), StreamSeq(2))]);
         assert_eq!(o2.streams.out.len(), 1);
     }
+
+    /// Bounced entries accumulating while `Held::wait` pins requeue must spill
+    /// to warm segments under `outbox_ram_cap`, keep `snapshot_begin` bounded,
+    /// round-trip across snapshots, and deliver in exact FIFO order even if
+    /// the first requeued wave bounces a second time.
+    #[test]
+    fn bounced_entries_spill_to_disk_bound_snapshots_and_keep_order() {
+        use std::collections::BTreeMap;
+        use plinth_core::cmd::{CoreCmd, Slice};
+        use plinth_core::config::Tune;
+        use plinth_core::LogIndex;
+        use crate::streams::ENTRIES_ENCODED;
+        use crate::tiny::{TinyCmd, TinyEngine};
+        use crate::{Effects, HeldTurns, OutboxNext, State};
+
+        let mut state = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut index = 0u64;
+
+        let apply_one = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: &mut u64, cmd: TinyCmd| {
+            *index += 1;
+            let mut fx = Effects::default();
+            s.apply(LogIndex(*index), 1, LogTime(*index * 1_000), &[cmd], &mut fx);
+            for f in fx.files.drain(..) {
+                let file = files.entry(f.path).or_default();
+                assert_eq!(file.len() as u64, f.offset);
+                file.extend_from_slice(&f.bytes);
+            }
+            fx
+        };
+        let run_slices = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: &mut u64| {
+            while let Some(cmd) = s.due_slice(LogTime((*index + 1) * 1_000), false) {
+                apply_one(s, files, index, cmd);
+            }
+        };
+        let read_stream = |s: &State<TinyEngine<0>>, files: &BTreeMap<String, Vec<u8>>, stream: StreamKey| -> Vec<StreamEntry<Note>> {
+            let mut out: Vec<StreamEntry<Note>> = Vec::new();
+            loop {
+                let from = StreamSeq(out.last().map_or(0, |e| e.seq.0) + 1);
+                match s.outbox_next(stream, from, usize::MAX) {
+                    OutboxNext::Read(r) => {
+                        let bytes = &files[&r.path][r.offset as usize..r.offset as usize + r.len as usize];
+                        out.extend(s.outbox_spilled(stream, from, usize::MAX, bytes).expect("spilled stream record"));
+                    }
+                    OutboxNext::Entries(ram) => {
+                        out.extend(ram);
+                        return out;
+                    }
+                }
+            }
+        };
+
+        apply_one(
+            &mut state,
+            &mut files,
+            &mut index,
+            TinyCmd::from(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 64, ..GroupTune::default() })),
+        );
+
+        let (src, k) = (Key::new(0, 1), Key::new(0, 7));
+        let to = KeyAt { key: k, dc: DcId(2) };
+        let mut new = Vec::new();
+        const SENT: u32 = 1_500;
+        const LATER: u32 = 300;
+        for n in 0..SENT {
+            state.sh.outbox.enqueue(src, to, Some(GroupId(9)), Note(n), &mut new);
+            if n % 64 == 63 {
+                run_slices(&mut state, &mut files, &mut index);
+            }
+        }
+        run_slices(&mut state, &mut files, &mut index);
+        let old_stream = new[0].0;
+
+        // Bounce all but the last entry so `Held::wait` keeps requeue blocked.
+        let all_sent = read_stream(&state, &files, old_stream);
+        assert_eq!(all_sent.len(), SENT as usize);
+        for chunk in all_sent[..SENT as usize - 1].chunks(64) {
+            let applied = chunk.last().unwrap().seq;
+            state.sh.outbox.ack(old_stream, 0, applied, chunk, |_| None).unwrap();
+            run_slices(&mut state, &mut files, &mut index);
+        }
+        // Enqueue newer writes while bouncing so both `bounced` and `later` spill.
+        for n in SENT..SENT + LATER {
+            state.sh.outbox.enqueue(src, to, Some(GroupId(9)), Note(n), &mut new);
+            if n % 64 == 63 {
+                run_slices(&mut state, &mut files, &mut index);
+            }
+        }
+        run_slices(&mut state, &mut files, &mut index);
+
+        assert_eq!(state.sh.outbox.tally.held_total(), u64::from(SENT - 1 + LATER));
+        assert!(
+            state.sh.outbox.tally.held_in_ram() <= 64,
+            "bounced entries bypassed outbox_ram_cap: {} held in RAM",
+            state.sh.outbox.tally.held_in_ram(),
+        );
+
+        // Snapshot begins with bounded RAM entries encoded and restores identically.
+        apply_one(&mut state, &mut files, &mut index, TinyCmd::from(CoreCmd::Slice(Slice { close: true })));
+        state.snapshot_whole();
+        ENTRIES_ENCODED.set(0);
+        state.snapshot_begin().unwrap();
+        assert!(
+            ENTRIES_ENCODED.get() <= 128,
+            "snapshot_begin synchronously encoded {} entries",
+            ENTRIES_ENCODED.get(),
+        );
+        let snap: Vec<u8> = std::iter::from_fn(|| state.snapshot_next(1 << 20)).flatten().collect();
+        let mut restored = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+        restored.restore_chunk(&snap).unwrap();
+        restored.restore_finish(state.applied()).unwrap();
+        assert_eq!(restored.sh.outbox.streams, state.sh.outbox.streams);
+        assert_eq!((&restored.sh.outbox.tally, restored.sh.outbox.bytes), (&state.sh.outbox.tally, state.sh.outbox.bytes));
+
+        // Finish draining the old stream so `Held::wait` clears.
+        let last_entry = all_sent.last().unwrap().clone();
+        restored.sh.outbox.ack(old_stream, 0, last_entry.seq, &[last_entry], |_| None).unwrap();
+        run_slices(&mut restored, &mut files, &mut index);
+
+        // Requeue to GroupId(8), bouncing the first requeued wave once more to
+        // verify re-bounce ordering ahead of remaining spilled bounce records.
+        let new_stream = stream_key((DcId(1), GroupId(1)), DcId(2), GroupId(8));
+        let group_of = |_, _| Some(GroupId(8));
+        let mut turns = HeldTurns::default();
+        let mut rebounced = false;
+        let mut steps = 0;
+        while restored.has_held() {
+            steps += 1;
+            assert!(steps < 500, "requeue stuck with {} held", restored.sh.outbox.tally.held_total());
+            let due = restored.requeue_due(group_of, &[], 64);
+            let read = restored.requeue_read(&mut turns, group_of).map(|r| {
+                let bytes: Vec<Vec<u8>> = r.reads().iter().map(|f| files[&f.path][f.offset as usize..f.offset as usize + f.len as usize].to_vec()).collect();
+                restored.requeue_records(&mut turns, r, Some(bytes), group_of).expect("whole held records")
+            });
+            assert!(due.is_some() || read.is_some() || restored.due_slice(LogTime((index + 1) * 1_000), false).is_some());
+            for cmd in due.into_iter().chain(read) {
+                apply_one(&mut restored, &mut files, &mut index, cmd);
+            }
+            run_slices(&mut restored, &mut files, &mut index);
+            if !rebounced && restored.outbox_last(new_stream).0 > 0 {
+                rebounced = true;
+                let first_wave = read_stream(&restored, &files, new_stream);
+                let applied = first_wave.last().unwrap().seq;
+                restored.sh.outbox.ack(new_stream, 0, applied, &first_wave, |_| None).unwrap();
+                run_slices(&mut restored, &mut files, &mut index);
+            }
+        }
+        assert!(rebounced, "expected first requeued batch to rebounce");
+        let delivered = read_stream(&restored, &files, new_stream);
+        let notes: Vec<u32> = delivered.iter().map(|e| e.item.0).collect();
+        assert!(notes.into_iter().eq(0..SENT + LATER), "entries must arrive once in exact order");
+        assert!(
+            delivered.iter().enumerate().all(|(i, e)| e.unblocks == (i == 0)),
+            "only the first entry must carry unblocks",
+        );
+    }
 }
