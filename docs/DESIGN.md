@@ -1273,8 +1273,9 @@ etcd: uploads, fetches, block jobs, restores, the start-up sweep and files that
 are stored again. The backup gets each file on its own schedule and in its own
 upload slots, from the ordinary uploads and the hourly comparison ("Damaged
 files"). So its newest snapshot may come before its side part, segments or
-block files. What a move waits for while its unit is frozen, the export and the
-segments before it, has upload slots of its own too. The trim of a
+block files. Two more upload slots per store are kept for what a move waits for
+while its unit is frozen: the export, and from the move's first export until its
+end every segment of the group it takes from, also one that waits already. The trim of a
 group with a standby waits until both stores have the first two, though not for
 ever ("The raft log"); it does not
 wait for block files, which the members keep until both have them. A recovery

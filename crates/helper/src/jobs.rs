@@ -6,7 +6,7 @@
 use crate::core::{FetchJob, Reindexed, UploadJob, UploadWhat};
 use crate::files::{
     closed_segment, export_prefix, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
-    resolve, side_index_prefix, sync_dir, tmp_path, Kind,
+    resolve, side_index_prefix, sync_dir, tmp_path, write_synced, Kind,
 };
 use crate::heal::Gap;
 use crate::store::{lock, unix_ms, verifies, Downloaded, ForPass, ObjectMeta, ObjectStore, StoreError};
@@ -22,7 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, AcquireError, Semaphore, SemaphorePermit};
 
 /// Retry delays of a failing store.
 #[derive(Clone, Copy, Debug)]
@@ -46,8 +46,58 @@ impl Backoff {
 /// ([`PutRule`]): a warm segment must be closed, and segments, snapshots
 /// and bases are never overwritten. `slots` are the store's upload slots:
 /// one is held while reading and sending, never while waiting to retry.
-pub async fn upload<S: ObjectStore>(store: &S, data_dir: &str, job: &UploadJob, backoff: Backoff, slots: &Semaphore) -> Result<(u64, u32), String> {
-    upload_file(store, data_dir, &job.path, &job.key, job.expect, put_rule(&job.what), backoff, slots).await
+pub async fn upload<'a, S: ObjectStore>(store: &S, data_dir: &str, job: &UploadJob, backoff: Backoff, slots: impl Into<Slots<'a>>) -> Result<(u64, u32), String> {
+    upload_file(store, data_dir, &job.path, &job.key, job.expect, put_rule(&job.what), backoff, slots.into()).await
+}
+
+/// The upload slots of a store that one upload may take.
+#[derive(Clone, Copy)]
+pub struct Slots<'a> {
+    /// Those of every upload.
+    pub all: &'a Semaphore,
+    /// Those kept for moves (`UploadJob::of_move`).
+    pub of_moves: Option<MoveSlots<'a>>,
+}
+
+/// The slots of a store kept for what moves wait for. An upload of `group` may
+/// take one while a move takes from that group.
+#[derive(Clone, Copy)]
+pub struct MoveSlots<'a> {
+    /// The slots.
+    pub slots: &'a Semaphore,
+    /// The group of the upload.
+    pub group: GroupId,
+    /// The groups that moves take from now (`Core::moving`).
+    pub moving: &'a watch::Receiver<BTreeSet<GroupId>>,
+}
+
+impl<'a> From<&'a Semaphore> for Slots<'a> {
+    fn from(all: &'a Semaphore) -> Self {
+        Self { all, of_moves: None }
+    }
+}
+
+impl<'a> Slots<'a> {
+    /// Wait for a slot.
+    async fn take(self) -> Result<SemaphorePermit<'a>, String> {
+        let slot = tokio::select! {
+            biased;
+            slot = self.all.acquire() => slot,
+            slot = self.take_of_moves() => slot,
+        };
+        slot.map_err(|_| "upload slots closed".to_string())
+    }
+
+    /// Wait for a slot kept for moves, and first for a move that takes from the
+    /// group: it may begin while the upload waits.
+    async fn take_of_moves(self) -> Result<SemaphorePermit<'a>, AcquireError> {
+        let Some(MoveSlots { slots, group, moving }) = self.of_moves else { return std::future::pending().await };
+        if moving.clone().wait_for(|groups| groups.contains(&group)).await.is_err() {
+            // The helper ends.
+            return std::future::pending().await;
+        }
+        slots.acquire().await
+    }
 }
 
 /// How an object may be written to S3.
@@ -85,7 +135,7 @@ pub(crate) async fn upload_file<S: ObjectStore>(
     expect: Option<(u64, u32)>,
     rule: PutRule,
     backoff: Backoff,
-    slots: &Semaphore,
+    slots: Slots<'_>,
 ) -> Result<(u64, u32), String> {
     upload_path(store, &resolve(data_dir, rel)?, rel, key, expect, rule, backoff, slots).await
 }
@@ -100,10 +150,10 @@ async fn upload_path<S: ObjectStore>(
     expect: Option<(u64, u32)>,
     rule: PutRule,
     backoff: Backoff,
-    slots: &Semaphore,
+    slots: Slots<'_>,
 ) -> Result<(u64, u32), String> {
     let path = path.to_path_buf();
-    let slot = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+    let slot = slots.take().await?;
     let (file, len, crc) = match local_file(&path, rel, expect, rule).await {
         Ok(f) => f,
         // Our copy is no use, but another member's may be stored: GC removes
@@ -130,7 +180,7 @@ async fn upload_path<S: ObjectStore>(
             let _slot = match first.take() {
                 Some(s) => s,
                 None => {
-                    let s = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+                    let s = slots.take().await?;
                     // A unit's next export takes the place of the last one:
                     // its bytes must not go out under this one's key.
                     if file_id(&path).await.ok() != Some(file) {
@@ -1396,18 +1446,11 @@ pub async fn store_block<S: ObjectStore>(
 ) -> Result<ObjectRef, String> {
     let key = id.key();
     let tmp = tmp_path(data_dir, &key);
-    let written = async {
-        use tokio::io::AsyncWriteExt;
-        let mut f = tokio::fs::File::create(&tmp).await?;
-        f.write_all(bytes).await?;
-        f.sync_all().await
-    }
-    .await;
     let result = async {
-        written.map_err(|e| format!("write {key}: {e}"))?;
+        write_synced(&tmp, bytes).await.map_err(|e| format!("write {key}: {e}"))?;
         let (Some(home), Some(slots)) = (stores.first(), slots.first()) else { return Err(format!("{key}: no home store")) };
         // The key names the CRC: an existing object is the same file.
-        upload_path(home.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
+        upload_path(home.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots.into()).await?;
         publish(&tmp, data_dir, &key).await
     }
     .await;
@@ -3063,13 +3106,13 @@ mod tests {
         };
         let a = {
             let (s, data, slots, job) = (s.clone(), data.clone(), slots.clone(), snap("snap/1/a.snap", "a"));
-            tokio::spawn(async move { upload(s.as_ref(), &data, &job, slow, &slots).await })
+            tokio::spawn(async move { upload(s.as_ref(), &data, &job, slow, &*slots).await })
         };
         // `a` failed once and now waits a minute before its retry.
         while *lock(&s.fail_puts) > 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let b = tokio::time::timeout(Duration::from_secs(5), upload(s.as_ref(), &data, &snap("snap/1/b.snap", "b"), slow, &slots)).await;
+        let b = tokio::time::timeout(Duration::from_secs(5), upload(s.as_ref(), &data, &snap("snap/1/b.snap", "b"), slow, &*slots)).await;
         assert_eq!(b.expect("the other job got the slot"), Ok((1, crc32c::crc32c(b"b"))));
         assert!(!a.is_finished(), "still waiting to retry");
         assert_eq!(slots.available_permits(), 1);
@@ -3589,6 +3632,23 @@ mod tests {
         a.insert(&other.key(), b"other".to_vec());
         assert!(store_block(&stores, &data, &other, b"abc", B, &SLOTS).await.unwrap_err().contains("ALARM"));
         assert!(!Path::new(&data).join(other.key()).exists());
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// The store has the file from an earlier attempt of the job, so nothing
+    /// is read back from here.
+    #[tokio::test]
+    async fn a_block_file_that_the_disk_has_no_room_for_is_not_published() {
+        if !crate::files::without_room("jobs::tests::a_block_file_that_the_disk_has_no_room_for_is_not_published") {
+            return;
+        }
+        let (_d, data) = data("storeblock-full").await;
+        let id = FileId::of(GroupId(1), LogIndex(9), b"abc");
+        let s = Arc::new(MemStore::new(DcId(1)));
+        s.insert(&id.key(), b"abc".to_vec());
+        let stored = store_block(&[s], &data, &id, b"abc", B, &SLOTS).await;
+        assert!(!Path::new(&data).join(id.key()).exists(), "{stored:?}");
+        assert!(matches!(&stored, Err(e) if e.contains("too large")), "{stored:?}");
         assert_eq!(tmp_files(&data), 0);
     }
 
@@ -4338,6 +4398,24 @@ mod tests {
         s.insert(&sec_key(9, 90), b"p9".to_vec());
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![sec(9)]);
+    }
+
+    /// Empty, it would say that nothing was queued at the snapshot, and this
+    /// member would lead without those entries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_does_not_keep_a_side_part_that_the_disk_has_no_room_for() {
+        if !crate::files::without_room("jobs::tests::a_keeper_does_not_keep_a_side_part_that_the_disk_has_no_room_for") {
+            return;
+        }
+        let (_d, data) = data("keeper-side-full").await;
+        let s = MemStore::new(DcId(1));
+        s.insert(&sec_key(7, 70), b"p7".to_vec());
+        let mut k = Keeper::new(HOUR);
+        let synced = k.sync(&s, &data, &keeper_status()).await;
+        assert!(!Path::new(&data).join(local_path(GroupId(1), Kind::Sec, LogIndex(7))).exists(), "{synced:?}");
+        assert!(matches!(&synced, Err(e) if e.contains("too large")), "{synced:?}");
+        assert!(k.take_changed().is_empty());
+        assert_eq!(tmp_files(&data), 0);
     }
 
     #[test]

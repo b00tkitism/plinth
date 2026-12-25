@@ -10,7 +10,7 @@ use plinth_directory::keys::unit_name;
 use plinth_core::{GroupId, LogIndex, LogTime, MoveUnit};
 use plinth_state::segment::{SegmentEnd, TRAILER_BYTES};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Directory for files being written, relative to the data directory.
 pub const TMP_DIR: &str = "helper-tmp";
@@ -214,6 +214,20 @@ pub fn tmp_path(data_dir: &str, label: &str) -> PathBuf {
     Path::new(data_dir).join(TMP_DIR).join(format!("{}-{n}-{label}", std::process::id()))
 }
 
+/// Write `bytes` to a new file at `path`, synced.
+pub async fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = tokio::fs::File::create(path).await?;
+    f.write_all(bytes).await?;
+    sync_written(f).await
+}
+
+/// fsync a file that was just written. tokio's `sync_all` alone does not say
+/// that the last write failed, as on a full disk: only a flush does.
+pub async fn sync_written(mut f: tokio::fs::File) -> std::io::Result<()> {
+    f.flush().await?;
+    f.sync_all().await
+}
+
 /// fsync a directory, so a rename or create in it survives a crash.
 pub async fn sync_dir(dir: &Path) -> std::io::Result<()> {
     tokio::fs::File::open(dir).await?.sync_all().await
@@ -245,6 +259,24 @@ pub async fn reset_tmp(data_dir: &str) -> std::io::Result<()> {
 pub(crate) fn sealed(body: &[u8]) -> Vec<u8> {
     let end = plinth_state::segment::SegmentEnd { len: body.len() as u64, records: 1, crc: crc32c::crc32c(body) };
     [body, &plinth_state::segment::trailer_record(&end)].concat()
+}
+
+/// Test support: true in a process whose files take no byte, as on a full
+/// disk. In any other the test `name`, which asks, runs once more in such a
+/// process, where it has to pass.
+#[cfg(test)]
+pub(crate) fn without_room(name: &str) -> bool {
+    const LIMITED: &str = "PLINTH_TEST_WITHOUT_ROOM";
+    if std::env::var_os(LIMITED).is_some() {
+        return true;
+    }
+    // Ignored, the signal of the limit leaves the write an error.
+    let script = "trap '' XFSZ && ulimit -f 0 && exec \"$0\" --exact \"$1\"";
+    let run = std::process::Command::new("sh").args(["-c", script]).arg(std::env::current_exe().unwrap()).arg(name).env(LIMITED, "1").output().unwrap();
+    let said = [run.stdout, run.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    assert!(run.status.success() && said.contains("1 passed"), "without room: {said}");
+    false
 }
 
 #[cfg(test)]
