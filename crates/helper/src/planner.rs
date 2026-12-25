@@ -150,7 +150,7 @@ pub enum Decision {
     },
 }
 
-/// A line about copies that cannot be made is logged at most this often.
+/// A line about what waits for an operator is logged at most this often.
 const ALARM_EVERY_MS: u64 = 60_000;
 
 /// Read replica changes at most per round (each is a Raft membership
@@ -170,12 +170,16 @@ const SPREAD_HOSTS: usize = 3;
 /// itself when fewer than `SPREAD_HOSTS` (3) hosts exist. A 1-voter group
 /// needs no spread: its voter is the engine with the fewest slots.
 pub fn servers_of(peers: &BTreeMap<NodeId, String>) -> BTreeMap<NodeId, String> {
-    let host = |addr: &str| addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string();
-    let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host(a))).collect();
+    let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host_of(a).to_string())).collect();
     if hosts.values().collect::<BTreeSet<_>>().len() >= SPREAD_HOSTS {
         return hosts;
     }
     peers.keys().map(|n| (*n, format!("node{}", n.0))).collect()
+}
+
+/// The host part of an address.
+pub(crate) fn host_of(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(h, _)| h)
 }
 
 /// Voter slots per engine (every group of the view).
@@ -891,7 +895,7 @@ pub struct Driver<C, K> {
     planner: Planner,
     detector: Detector,
     silent: Silent,
-    /// When a line about copies that cannot be made was last logged.
+    /// When a line about what waits for an operator was last logged.
     alarmed_at: u64,
     held: bool,
     /// The lock as last read, and since when it is that.
@@ -1075,8 +1079,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let gone = |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms);
         let copies = copies_of(view, statuses, moving, gone, self.cfg.lag_max);
         let plan = copies::plan(&copies, self.cfg.even_copies);
-        if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && now_ms.saturating_sub(self.alarmed_at) >= ALARM_EVERY_MS {
-            self.alarmed_at = now_ms;
+        if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && self.may_alarm(now_ms) {
             if let Some(n) = plan.too_many_gone {
                 log.push(format!("ALARM: {n} servers are gone at once: their copies are not made again by themselves; drain the engines that will not come back"));
             }
@@ -1085,6 +1088,16 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
         }
         (plan.steps, copies)
+    }
+
+    /// Whether an alarm that lasts is to be logged now, and not again for a
+    /// while.
+    fn may_alarm(&mut self, now_ms: u64) -> bool {
+        let due = now_ms.saturating_sub(self.alarmed_at) >= ALARM_EVERY_MS;
+        if due {
+            self.alarmed_at = now_ms;
+        }
+        due
     }
 
     /// Etcd's record of `group`, if it is still the one in `view`.
@@ -1270,6 +1283,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let mut due: BTreeMap<GroupId, Lost> = BTreeMap::new();
         if one {
             due.extend(self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().map(|(g, v)| (g, Lost { gone: vec![v], on: None })));
+            if let Some(n) = self.detector.held_back().filter(|_| self.may_alarm(now_ms)) {
+                log.push(format!("ALARM: {n} servers with groups of one voter are gone at once: none of these groups is restored by itself, as the servers have the newest writes; bring them back, or drain the engines that will not come back"));
+            }
         }
         let (map, keys) = (&self.mover.map, &self.mover.keys);
         let mut asked: BTreeMap<GroupId, String> = BTreeMap::new();
@@ -1411,7 +1427,9 @@ fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
 }
 
 /// Empty engine `node`, or no longer: the planner gives its copies to others,
-/// and nothing new goes there. It may be switched off once it holds none.
+/// and nothing new goes there. It may be switched off once it holds none. Of an
+/// engine that is gone this says that it will not come back: its groups of one
+/// voter are restored, however many servers are gone (`Detector::due`).
 pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drained: bool) -> Result<(), String> {
     let key = node_key(keys.drains_prefix(), node);
     match drained {

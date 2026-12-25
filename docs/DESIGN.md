@@ -414,7 +414,8 @@ What can be lost, and to what:
 | | one voter (syncing on commit) |
 |---|---|
 | Process crash | nothing |
-| Power loss or machine reboot | nothing |
+| Power loss or machine reboot | nothing, if the machine is back within `restore_after_ms` (10 min); after that it counts as lost |
+| Power loss of many machines | nothing, however long it takes: none is restored elsewhere by itself |
 | Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) |
 
 ### Restore
@@ -422,10 +423,24 @@ What can be lost, and to what:
 A 1-voter group whose engine is gone is restored on another engine as a
 new group, from its newest snapshot in S3. The planner's detector finds it
 due once its voter's helper has been missing from etcd for `[planner]
-restore_after_ms` (30 s; 0 turns restores off). So is a group that has given
+restore_after_ms` (10 min, longer than a reboot, since a restore gives up the
+writes after the snapshot; 0 turns restores off). So is a group that has given
 all its vshards away: it may still have to deliver what they sent, and until it
 says that it has (`Drained`), their new groups hold back what they send since.
-Only one with no vshard and nothing in S3 is left alone. The restore of G runs these steps, each repeatable from its record
+Only one with no vshard and nothing in S3 is left alone.
+
+Servers that are gone together are in their boot after a power cut, or cut
+off, with all their data. So while more than max(1, a tenth) of the servers
+that hold 1-voter groups are gone at once, no group is due by itself; the
+planner says so once a minute (`ALARM: N servers with groups of one voter are
+gone at once`), and the groups of a server that comes back go on there. For
+the ones that will not come back an operator drains their engines
+(`drains/<node>`): their groups are due all the same, once the voter was gone
+for `restore_after_ms` (its engine may live, and is fenced only then), and
+they no longer count as gone. When few enough are gone again, the wait for
+those starts over.
+
+The restore of G runs these steps, each repeatable from its record
 `restores/<G>` (the claim, and once done the alarm with a log line and a
 count in the planner):
 

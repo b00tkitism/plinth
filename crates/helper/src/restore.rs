@@ -12,8 +12,9 @@
 //!
 //! **Detector.** A group with one voter is due once that voter's helper has
 //! been missing from etcd (its registration lease ran out) for
-//! `restore_after_ms` without a break, whether it owns vshards or not. The decision is a pure function of
-//! the etcd view and a clock.
+//! `restore_after_ms` without a break, whether it owns vshards or not. Not
+//! while many servers are gone at once: those come back (`Detector::due`). The
+//! decision is a pure function of the etcd view and a clock.
 //!
 //! **Restore** ([`restore`]), run by the planner, every step repeatable
 //! from the restore record `restores/<G>` (the claim, then the alarm):
@@ -51,10 +52,11 @@ use crate::coord::Coord;
 use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_key, tmp_path, Kind};
 use crate::jobs::{list_all, merge_chain, put_and_verify, side_is_over, stored_side, Put, PutRule};
 use crate::mover::Mover;
-use crate::planner::{next_group_id, placement, servers_of};
+use crate::planner::{host_of, next_group_id, placement, servers_of};
 use crate::proto::SnapEnd;
 use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
+use plinth_core::copies;
 use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, EtcdKeys, GroupMembers, MoveIntent, RestoreRecord};
 use plinth_directory::ClusterView;
@@ -69,6 +71,10 @@ pub struct Detector {
     missing_since: BTreeMap<GroupId, (NodeId, u64)>,
     /// Those that own no vshard and never stored anything (`nothing_stored`).
     empty: BTreeSet<GroupId>,
+    /// When too many servers were last gone at once (`too_many_gone`).
+    many_at: Option<u64>,
+    /// So many are, and a group waits longer than its time for that.
+    held_back: Option<usize>,
 }
 
 impl Detector {
@@ -78,25 +84,40 @@ impl Detector {
     /// that owns no vshard is due too: what those it had sent may still wait
     /// in its queues, and until that is delivered their new groups hold back
     /// all they send since (`Drained`).
+    ///
+    /// Servers that are gone together are in their boot after a power cut, or
+    /// cut off: they have all their data, which a restore would give up. While
+    /// more are gone than break at once no group is due, but those of an engine
+    /// an operator drains: it will not come back. After that the wait starts
+    /// over: the last servers of a power cut need no longer than the others.
     pub fn due(&mut self, view: &ClusterView, now_ms: u64, after_ms: u64) -> Vec<(GroupId, NodeId)> {
-        let lone_missing: BTreeMap<GroupId, NodeId> = view
-            .groups
-            .iter()
-            .filter_map(|(g, m)| match m.voters.as_slice() {
-                [v] if !view.helpers.contains_key(v) => Some((*g, *v)),
-                _ => None,
-            })
-            .collect();
+        let lone_missing: BTreeMap<GroupId, NodeId> = lone_voters(view).filter(|(_, v)| !view.helpers.contains_key(v)).collect();
+        let many = too_many_gone(view);
+        if many.is_some() {
+            self.many_at = Some(now_ms);
+        }
+        let few_for_long = self.many_at.is_none_or(|at| now_ms.saturating_sub(at) >= after_ms);
+        self.held_back = None;
         self.missing_since.retain(|g, (v, _)| lone_missing.get(g) == Some(v));
         self.empty.retain(|g| lone_missing.contains_key(g) && !owns_any(view, *g));
         let mut due = Vec::new();
         for (g, v) in lone_missing {
             let (_, since) = *self.missing_since.entry(g).or_insert((v, now_ms));
-            if now_ms.saturating_sub(since) >= after_ms && !self.empty.contains(&g) {
-                due.push((g, v));
+            if now_ms.saturating_sub(since) < after_ms || self.empty.contains(&g) {
+                continue;
+            }
+            match few_for_long || view.drained(v) {
+                true => due.push((g, v)),
+                false => self.held_back = many,
             }
         }
         due
+    }
+
+    /// So many servers are gone at once that groups which would be due now are
+    /// not.
+    pub fn held_back(&self) -> Option<usize> {
+        self.held_back
     }
 
     /// `group` owns no vshard and has nothing in S3 to start it from: it is not
@@ -104,6 +125,26 @@ impl Detector {
     pub fn nothing_stored(&mut self, group: GroupId) {
         self.empty.insert(group);
     }
+}
+
+/// The groups of one voter, with that voter.
+fn lone_voters(view: &ClusterView) -> impl Iterator<Item = (GroupId, NodeId)> + '_ {
+    view.groups.iter().filter_map(|(g, m)| match m.voters.as_slice() {
+        [v] => Some((*g, *v)),
+        _ => None,
+    })
+}
+
+/// How many of the servers that hold groups of one voter are gone, if those are
+/// more than break at once. A server is a host here, also in a small DC
+/// (`planner::servers_of`): its engines go together.
+fn too_many_gone(view: &ClusterView) -> Option<usize> {
+    let holding: BTreeSet<NodeId> = lone_voters(view).map(|(_, v)| v).collect();
+    let server = |n: &NodeId| view.peers.get(n).map_or_else(|| format!("node{}", n.0), |a| host_of(a).to_string());
+    let servers = |which: &dyn Fn(&NodeId) -> bool| holding.iter().filter(|n| which(n)).map(server).collect::<BTreeSet<_>>().len();
+    // One an operator empties is not a surprise.
+    let gone = servers(&|n| !view.helpers.contains_key(n) && !view.drained(*n));
+    copies::too_many_gone(gone, servers(&|_| true)).then_some(gone)
 }
 
 /// Whether the map gives `group` a vshard.
@@ -1247,6 +1288,99 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("restore")), "{lines:?}");
         assert_eq!(d.mover.cluster.steps().len(), steps);
         assert!(!lock(&d.mover.cluster.asked).is_empty(), "it planned");
+    }
+
+    /// Five servers with a group of one voter each, `engines` engines on every
+    /// one, and a planner on engine 1 that waits for 10 ms.
+    async fn five_servers(engines: u64) -> (crate::planner::Driver<FakeCluster, MemCoord>, tokio::sync::watch::Sender<Arc<ClusterView>>) {
+        let mut c = FakeCluster::default();
+        let mut v = ClusterView::default();
+        let (map, keys) = (MemCoord::new(), EtcdKeys::default());
+        for n in 1..=5 * engines {
+            let one = GroupMembers { voters: vec![NodeId(n)], learners: vec![], restored: None };
+            map.put(&keys.group_key(dc1(n)), &group_value(&one)).await.unwrap();
+            v.groups.insert(dc1(n), one);
+            v.map.insert(VShardId(n as u16), (dc1(n), MapEpoch(1)));
+            v.peers.insert(NodeId(n), format!("server{}:{n}", n.div_ceil(engines)));
+            v.helpers.insert(NodeId(n), format!("server{}:h{n}", n.div_ceil(engines)));
+            c.snapshots.insert(dc1(n), LogIndex(40));
+            lock(&c.leader).insert(dc1(5 * engines + n), NodeId(1));
+        }
+        let m = Mover { cluster: c, map, keys, dc: DcId(1), step_timeout: Duration::ZERO };
+        let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
+        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let mut d = crate::planner::Driver::new(m, rx, NodeId(1), cfg);
+        d.clock = || 0;
+        d.wait_on_takeover = false;
+        (d, tx)
+    }
+
+    /// The helpers of these engines are missing, all others are there.
+    fn only_missing(tx: &tokio::sync::watch::Sender<Arc<ClusterView>>, gone: &[u64]) {
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.helpers = v.peers.iter().filter(|(n, _)| !gone.contains(&n.0)).map(|(n, a)| (*n, a.clone())).collect();
+        });
+    }
+
+    async fn restored_groups(d: &crate::planner::Driver<FakeCluster, MemCoord>) -> Vec<GroupId> {
+        let entries = d.mover.map.get_prefix(d.mover.keys.restores_prefix()).await.unwrap();
+        entries.iter().filter_map(|(k, _)| d.mover.keys.parse_restore_key(k)).collect()
+    }
+
+    fn alarms(lines: &[String]) -> Vec<&String> {
+        lines.iter().filter(|l| l.starts_with("ALARM")).collect()
+    }
+
+    /// After a power cut one server is up first. The others are in their boot,
+    /// with all their data: no group of theirs is restored from an older copy.
+    /// Once the others are back, the one that is still missing is waited for as
+    /// long as any.
+    #[tokio::test]
+    async fn no_group_is_restored_while_many_servers_are_gone_at_once() {
+        let (mut d, tx) = five_servers(1).await;
+        only_missing(&tx, &[2, 3, 4, 5]);
+        assert_eq!(alarms(&d.round(100_000).await.unwrap()).len(), 0, "they may be back in time");
+        let lines = d.round(100_010).await.unwrap();
+        assert!(restored_groups(&d).await.is_empty(), "{lines:?}");
+        assert_eq!(d.restored, 0);
+        assert_eq!(members(&d.mover, dc1(2)).await.unwrap().voters, [NodeId(2)]);
+        assert!(matches!(alarms(&lines)[..], [line] if line.contains("4 servers") && line.contains("drain")), "{lines:?}");
+        assert_eq!(alarms(&d.round(100_020).await.unwrap()).len(), 0, "said once a minute");
+        only_missing(&tx, &[5]);
+        d.round(100_025).await.unwrap();
+        assert!(restored_groups(&d).await.is_empty(), "missing alone for a moment");
+        d.round(100_030).await.unwrap();
+        assert_eq!(restored_groups(&d).await, [dc1(5)]);
+        assert_eq!(members(&d.mover, dc1(4)).await.unwrap().voters, [NodeId(4)], "a server that came back serves again");
+    }
+
+    /// The operator names a server that will not come back: its group is
+    /// restored, those of the others wait on.
+    #[tokio::test]
+    async fn a_drained_server_that_is_gone_has_its_groups_restored_among_many() {
+        let (mut d, tx) = five_servers(1).await;
+        only_missing(&tx, &[2, 3, 4]);
+        d.round(100_000).await.unwrap();
+        d.round(100_010).await.unwrap();
+        tx.send_modify(|v| drop(Arc::make_mut(v).drains.insert(NodeId(3), String::new())));
+        let lines = d.round(100_020).await.unwrap();
+        assert_eq!(restored_groups(&d).await, [dc1(3)], "{lines:?}");
+        // One that is only just gone may be back: its engine is not fenced yet.
+        only_missing(&tx, &[2, 4, 5]);
+        tx.send_modify(|v| drop(Arc::make_mut(v).drains.insert(NodeId(5), String::new())));
+        d.round(100_025).await.unwrap();
+        assert_eq!(restored_groups(&d).await, [dc1(3)]);
+    }
+
+    /// The engines of one server go with it: that is one server.
+    #[tokio::test]
+    async fn the_engines_of_one_server_count_once() {
+        let (mut d, tx) = five_servers(2).await;
+        only_missing(&tx, &[9, 10]);
+        d.round(100_000).await.unwrap();
+        d.round(100_010).await.unwrap();
+        assert_eq!(restored_groups(&d).await, [dc1(9), dc1(10)]);
     }
 
     /// A restore leaves a vshard that never came to the restored group to the

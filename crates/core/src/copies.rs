@@ -359,12 +359,18 @@ impl GroupView {
     }
 }
 
+/// Whether `gone` servers of the `holding` ones with copies are more than break
+/// at once: rather a broken network, or a power cut.
+pub fn too_many_gone(gone: usize, holding: usize) -> bool {
+    gone > (holding / GONE_SHARE).max(1)
+}
+
 /// The steps to take now. `even`: also move copies from full engines to
 /// empty ones, one at a time and only while nothing else is to be moved.
 pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     let mut out = CopyPlan::default();
     let (gone, holding) = c.gone_servers();
-    let replace_gone = gone <= (holding / GONE_SHARE).max(1);
+    let replace_gone = !too_many_gone(gone, holding);
     if !replace_gone {
         out.too_many_gone = Some(gone);
     }

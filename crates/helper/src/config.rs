@@ -308,7 +308,9 @@ pub struct PlannerConfig {
     /// (default). The engines refuse a group of another size.
     pub voters: Voters,
     /// With `voters = 1`: restore a group on another engine once its voter's
-    /// helper has been missing from etcd this long. 0 = never.
+    /// helper has been missing from etcd this long. That gives up the writes
+    /// since its last snapshot, so it is longer than a server's reboot. 0 =
+    /// never.
     pub restore_after_ms: u64,
     /// With `voters = 3`: make the copies of an engine again on others once
     /// it did not answer for this long. 0 = never.
@@ -334,7 +336,7 @@ impl Default for PlannerConfig {
             step_timeout_ms: 60_000,
             max_group_state_mib: 512,
             voters: Voters::THREE,
-            restore_after_ms: 30_000,
+            restore_after_ms: 600_000,
             replace_after_ms: 600_000,
             even_copies: true,
         }
@@ -458,7 +460,7 @@ mod tests {
     #[test]
     fn restore_after_is_off_or_long_enough_for_the_fence() {
         let with = |n: u64| HelperConfig::parse(&format!("{HELPER}\n[planner]\nrestore_after_ms = {n}\n"));
-        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.restore_after_ms, 30_000);
+        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.restore_after_ms, 600_000);
         for ok in [0, RESTORE_AFTER_MIN_MS, 60_000] {
             assert_eq!(with(ok).unwrap().planner.restore_after_ms, ok);
         }
