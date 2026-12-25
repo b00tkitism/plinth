@@ -1097,6 +1097,96 @@ mod tests {
         assert!(matches!(rx2.try_recv(), Ok(Ev::Done(In::NodeLost { node })) if node == NodeId(1)));
     }
 
+    /// Replacing a dead link in `send_up` (whose receiver dropped before its
+    /// `Ev::Lost` was processed) must report `In::NodeLost` instead of silently
+    /// overwriting the link and letting the stale `Ev::Lost` be dropped, which
+    /// leaves replaced `Lane::Tail` asks orphaned in `Relay::upstream` until
+    /// `Relay::tick` falsely resets the healthy leader `FEED_WAIT_MS_MAX + HUNG_MS`
+    /// later.
+    #[tokio::test]
+    async fn dead_link_in_send_up_reports_node_lost_and_clears_replaced_tail_ask() {
+        use plinth_core::feed::{FeedChunk, FeedFrom, FeedInfo, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
+        use plinth_kvtest::KvRequest;
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (g1, g2, n1, n2) = (GroupId(1), GroupId(2), NodeId(1), NodeId(2));
+        let mut view = ClusterView::default();
+        view.clients.insert(n1, up.local_addr().unwrap().to_string());
+        let mut relay = Relay::new(Config::default());
+        let mut out = Vec::new();
+        relay.handle(
+            In::Groups(vec![
+                GroupView { group: g1, voters: vec![n1, n2], restored_as: None },
+                GroupView { group: g2, voters: vec![n1, n2], restored_as: None },
+            ]),
+            0,
+            &mut out,
+        );
+        let drive_to_tail = |relay: &mut Relay, mut queue: Vec<Out>| -> (u64, Vec<FeedFrom>) {
+            let mut tail = None;
+            while !queue.is_empty() {
+                let mut next = Vec::new();
+                for o in queue {
+                    let input = match o {
+                        Out::Info { ask, groups, .. } => {
+                            let infos = groups.into_iter().map(|g| FeedInfo { group: g, term: 1, ..FeedInfo::default() }).collect();
+                            In::Info { ask, result: Ok((infos, vec![])) }
+                        }
+                        Out::List { req, .. } => In::Listed { req, result: Ok(None) },
+                        Out::Read { ask, lane: Lane::Back, from, .. } => {
+                            let chunks = from.into_iter().map(|f| FeedChunk { group: f.pos.group, records: FeedRecords::new(), next: f.pos, at_end: true }).collect();
+                            In::Read { ask, result: Ok((chunks, vec![], vec![])) }
+                        }
+                        Out::Read { ask, lane: Lane::Tail(0), from, .. } => {
+                            tail = Some((ask, from));
+                            continue;
+                        }
+                        other => panic!("unexpected output: {other:?}"),
+                    };
+                    relay.handle(input, 0, &mut next);
+                }
+                queue = next;
+            }
+            tail.expect("tail ask")
+        };
+        let ask_from = |g| vec![FeedFrom { pos: FeedPos::start(g), checkpoints: vec![] }];
+        // Park ask1 on Lane::Tail(0) for g1.
+        relay.handle(In::Ask { conn: 1, id: 1, from: ask_from(g1), wait_ms: FEED_WAIT_MS_MAX, max_bytes: 1 << 20 }, 0, &mut out);
+        let (ask1, _) = drive_to_tail(&mut relay, std::mem::take(&mut out));
+        let link: Link = (n1, Some(Lane::Tail(0)));
+        let mut links = Links::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        // cid1 carries ask1, then dies before Ev::Lost(link, cid1) is processed.
+        let (cid1, r1) = links.open(link, vec![1]);
+        drop(r1);
+        // Adding g2 replaces ask1 with ask2 on Lane::Tail(0) while ask1 stays in Relay::upstream.
+        relay.handle(In::Ask { conn: 2, id: 1, from: ask_from(g2), wait_ms: FEED_WAIT_MS_MAX, max_bytes: 1 << 20 }, 0, &mut out);
+        let (ask2, from2) = drive_to_tail(&mut relay, std::mem::take(&mut out));
+        assert_ne!(ask2, ask1);
+        let req2 = KvRequest::Core(CoreRequest::ReadFeed { from: from2, wait_ms: FEED_WAIT_MS_MAX, max_bytes: 1 << 20 });
+        send_up::<KvCodec>(link, ask2, req2, &view, &mut links, &tx);
+        // Process the pending Ev::Lost(link, cid1) and any Ev::Done queued by send_up.
+        let mut lost_reported = false;
+        if links.lost(&link, cid1) {
+            lost_reported = true;
+            relay.handle(In::NodeLost { node: n1 }, 10, &mut out);
+        }
+        while let Ok(ev) = rx.try_recv() {
+            if let Ev::Done(input) = ev {
+                if matches!(input, In::NodeLost { node } if node == n1) {
+                    lost_reported = true;
+                }
+                relay.handle(input, 10, &mut out);
+            }
+        }
+        assert!(lost_reported, "dead link replacement in send_up must report In::NodeLost");
+        let resets_after_loss = relay.stats().resets;
+        // Advancing past FEED_WAIT_MS_MAX + HUNG_MS must not trigger a delayed
+        // reset from an orphaned ask1.
+        out.clear();
+        relay.handle(In::Tick, u64::from(FEED_WAIT_MS_MAX) + crate::relay::HUNG_MS + 100, &mut out);
+        assert_eq!(relay.stats().resets, resets_after_loss, "orphaned ask1 triggered a delayed reset");
+    }
+
     /// Run the futures at once on this task, results in order.
     async fn futures_join<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
         let mut set = Vec::new();

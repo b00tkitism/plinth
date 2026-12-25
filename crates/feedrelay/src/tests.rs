@@ -1352,6 +1352,120 @@ fn at_the_end_is_not_told_to_a_consumer_that_came_after_the_leader_was_asked() {
     assert_eq!(chunks(&got[&2]), [records_to(G1, &[10], 10, false)]);
 }
 
+/// A consumer that arrives while a tail `look` ask (`wait_ms = 0`) is already
+/// in flight must not be settled as `at_end: true` on that earlier look's
+/// reply; a fresh look must confirm the end for it so records committed before
+/// its request are not missed.
+#[test]
+fn tail_look_does_not_settle_consumers_that_arrived_after_it_was_sent() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    // Cache span ending at p(G1, 10) with grp.tail == None.
+    let out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+    assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 1);
+    // Consumer 1 triggers a wait_ms = 0 tail look at p(G1, 10).
+    let out = asks(&mut r, 1, 1, &[p(G1, 10)], 0);
+    let [Out::Read { ask: look_ask, lane: Lane::Tail(0), wait_ms: 0, .. }] = &out[..] else {
+        panic!("expected look tail ask, got {out:?}");
+    };
+    let look_ask = *look_ask;
+    // Leader processed look_ask before record 20 committed; then record 20 commits.
+    l.ends.push(20);
+    l.written = 20;
+    // Consumer 2 arrives after record 20 committed, while look_ask is still in flight.
+    assert_eq!(asks(&mut r, 2, 2, &[p(G1, 10)], 0), vec![], "waits behind in-flight look");
+    // Reply to look_ask arrives saying nothing was after p(G1, 10) when look_ask ran.
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: look_ask, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) }, 3, &mut out);
+    let got: BTreeMap<u64, Answer> = drive(&mut r, 3, out, &mut |o| l.answer(o)).into_iter().collect();
+    assert_eq!(chunks(&got[&1]), [end(G1, p(G1, 10))]);
+    assert_eq!(chunks(&got[&2]), [records_to(G1, &[20], 20, true)]);
+}
+
+/// A tail `look` reply that delivers records with `at_end: true` must not set
+/// `tail_ends = true` while a consumer that arrived after the look was sent is
+/// parked, lest that consumer receive `at_end: true` missing records committed
+/// before its request.
+#[test]
+fn tail_chunk_with_newer_parked_consumer_does_not_set_tail_ends() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+    assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 1);
+    let out = asks(&mut r, 1, 1, &[p(G1, 10)], 0);
+    let [Out::Read { ask: look_ask, lane: Lane::Tail(0), wait_ms: 0, .. }] = &out[..] else {
+        panic!("expected look tail ask, got {out:?}");
+    };
+    let look_ask = *look_ask;
+    // Leader processed look_ask seeing record 20, then record 30 commits before consumer 2 asks.
+    l.ends.extend([20, 30]);
+    l.written = 30;
+    assert_eq!(asks(&mut r, 2, 2, &[p(G1, 10)], 0), vec![]);
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: look_ask, result: Ok((vec![records_to(G1, &[20], 20, true)], vec![], vec![])) }, 3, &mut out);
+    let got: BTreeMap<u64, Answer> = drive(&mut r, 3, out, &mut |o| l.answer(o)).into_iter().collect();
+    assert_eq!(chunks(&got[&1]), [records_to(G1, &[20], 20, true)]);
+    assert_eq!(chunks(&got[&2]), [records_to(G1, &[20], 20, false)]);
+}
+
+/// A late reply to a superseded `Lane::Tail` ask must not confirm `at_end` for
+/// a group that stopped being followed and was later re-followed after new
+/// records committed.
+#[test]
+fn superseded_tail_reply_does_not_confirm_at_end_after_unfollow() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let old_tail = two_at_their_ends(&mut r, &mut l);
+    // Populate a cached span ending at p(G1, 10) so re-asking p(G1, 10) after
+    // unfollow re-follows it via Hit::AtEnd.
+    let out = asks(&mut r, 0, 4, &[p(G1, 5)], 0);
+    assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 1);
+    // Conn 1 closes; G1's tail expires while G2 stays followed, superseding
+    // old_tail on Lane::Tail(0) with a tail ask for G2 only.
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 1 }, 1, &mut out);
+    let late = 3 * u64::from(plinth_core::feed::FEED_WAIT_MS_MAX);
+    let out = tick(&mut r, late);
+    let new_tail = out.iter().find_map(|o| match o {
+        Out::Read { ask, lane: Lane::Tail(0), from, .. } if from.len() == 1 && from[0].pos.group == G2 => Some(*ask),
+        _ => None,
+    });
+    assert!(new_tail.is_some_and(|a| a != old_tail), "old_tail must be superseded: {out:?}");
+    // Record 20 commits on G1 after the leader flushed old_tail.
+    l.ends.push(20);
+    l.written = 20;
+    // Conn 3 asks G1@10: G1 re-follows p(G1, 10) and issues a fresh look ask.
+    let out = asks(&mut r, late + 1, 3, &[p(G1, 10)], 0);
+    assert!(!out.iter().any(|o| matches!(o, Out::Answer { .. })), "must ask leader: {out:?}");
+    let look_ask = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Read { ask, lane: Lane::Tail(0), wait_ms: 0, .. } => Some(*ask),
+            _ => None,
+        })
+        .expect("fresh look on Lane::Tail(0)");
+    // Late reply to superseded old_tail arrives saying G1@10 is at_end.
+    let mut out = Vec::new();
+    r.handle(
+        In::Read { ask: old_tail, result: Ok((vec![end(G1, p(G1, 10)), end(G2, p(G2, 5))], vec![], vec![])) },
+        late + 2,
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|o| matches!(o, Out::Answer { conn: 3, .. })),
+        "superseded tail reply must not answer conn 3 at_end: {out:?}",
+    );
+    // Answering the fresh look delivers record 20 to conn 3.
+    let mut out = Vec::new();
+    r.handle(
+        In::Read { ask: look_ask, result: Ok((vec![records_to(G1, &[20], 20, true), end(G2, p(G2, 5))], vec![], vec![])) },
+        late + 3,
+        &mut out,
+    );
+    let got: BTreeMap<u64, Answer> = drive(&mut r, late + 3, out, &mut |o| l.answer(o)).into_iter().collect();
+    assert_eq!(chunks(&got[&3]), [records_to(G1, &[20], 20, true)]);
+}
+
 /// The leader refuses the ask at a followed end: until it is asked again
 /// nobody follows the end, and a consumer that comes then hears of it only
 /// once the leader has said so again.

@@ -608,6 +608,32 @@ mod tests {
         assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
     }
 
+    /// A home move out of DC 1 stops later DC 1 losses from excusing violations
+    /// on the key (which is now homed in DC 2).
+    #[test]
+    fn an_allowed_loss_in_old_dc_after_home_move_does_not_excuse_a_key() {
+        use crate::history::{ActiveSample, AllowedLoss};
+        use plinth_core::{DcId, GroupId, NodeId};
+        let mut h = history(vec![put(1, 10, 2, (0, 1))], &[(1, fin(1, 10, INITIAL_BALANCE))]);
+        let g1 = GroupId::in_dc(DcId(1), 1).expect("group 1 in DC 1");
+        let n1 = NodeId::in_dc(DcId(1), 1).expect("node 1 in DC 1");
+        h.key_homes.insert(key(1), vec![(0, DcId(1)), (10, DcId(2))]);
+        h.active.push(ActiveSample { at_ns: 0, active: vec![(n1, DcId(1), g1, key(1).vshard())] });
+        // Loss in old DC 1 at t = 50 (after key moved to DC 2 at t = 10): must not excuse.
+        h.allowed_losses.push(AllowedLoss { group: g1, at_ns: 50, what: "late dc1 lost".into() });
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (2, 0), "{failed:?} {allowed:?}");
+        // Loss in old DC 1 at t = 5 (before key moved at t = 10): does excuse.
+        h.allowed_losses[0].at_ns = 5;
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
+        // Key moves back to DC 1 at t = 30; loss in DC 1 at t = 50 excuses again.
+        h.key_homes.get_mut(&key(1)).unwrap().push((30, DcId(1)));
+        h.allowed_losses[0].at_ns = 50;
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
+    }
+
     #[test]
     fn a_lost_or_changed_acked_put_is_caught() {
         let lost = history(vec![put(1, 10, 2, (0, 1))], &[(1, fin(1, 10, 100))]);

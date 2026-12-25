@@ -515,3 +515,73 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 fn one_based(nodes: &[usize]) -> Vec<usize> {
     nodes.iter().map(|n| n + 1).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(group: GroupId, role: Role, commit: u64, members: Option<Members>) -> GroupStatus {
+        GroupStatus {
+            group,
+            role,
+            term: 1,
+            commit: LogIndex(commit),
+            applied: LogIndex(commit),
+            first_index: LogIndex(1),
+            learner_match: None,
+            loading: false,
+            load: 0,
+            hot: vec![],
+            keep_warm: vec![],
+            warm_floor: None,
+            snap_floor: None,
+            snap_whole: None,
+            dead_blocks: None,
+            dead_goes_on: false,
+            trim_stopped: false,
+            state_bytes: 0,
+            tail_guard: false,
+            tail_unguarded: 0,
+            applies: false,
+            replicas: 0,
+            members,
+            frozen: vec![],
+            strays: vec![],
+        }
+    }
+
+    /// An engine that answers `status` without a group whose voter it still is
+    /// becomes stuck after `GONE_AFTER` and is replaced on a spare engine,
+    /// matching `plinth-helper`'s planner (`Behind::look_at`).
+    #[test]
+    fn absent_voter_on_answering_engine_becomes_stuck_and_is_replaced() {
+        let extra = crate::Extra { copies: true, ..crate::Extra::default() };
+        let cfg = crate::SimConfig { dcs: 1, nodes: 4, groups: 1, extra, ..crate::SimConfig::default() };
+        let mut w = crate::kv::world(cfg);
+        let dc = DcId(1);
+        let g = *w.groups.keys().next().expect("one group");
+        let voters = w.groups[&g].clone();
+        assert_eq!(voters.len(), 3);
+        let spare = (0..w.nodes.len()).find(|i| !voters.contains(i)).expect("spare node");
+        let absent = voters[2];
+        let members = Members { voters: w.node_ids(&voters), learners: vec![] };
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+            w.helpers[i].ready = true;
+            w.helpers[i].status_at = Some(w.now);
+        }
+        w.helpers[voters[0]].status.insert(g, status(g, Role::Leader, 50, Some(members)));
+        w.helpers[voters[1]].status.insert(g, status(g, Role::Keeper, 50, None));
+        // `absent` answers without `g` (e.g. its JoinGroup keeps failing).
+        let first = w.copy_plan(dc);
+        assert_eq!(first.steps, vec![CopyStep::Add { group: g, node: w.node_id(absent) }], "before GONE_AFTER, retries JoinGroup on the absent voter");
+        // After GONE_AFTER with `absent` still answering without `g`, the
+        // planner marks it stuck and replaces it on `spare`.
+        w.now += GONE_AFTER;
+        for i in 0..w.nodes.len() {
+            w.helpers[i].status_at = Some(w.now);
+        }
+        let after = w.copy_plan(dc);
+        assert_eq!(after.steps, vec![CopyStep::Add { group: g, node: w.node_id(spare) }], "stuck absent voter must be replaced on spare");
+    }
+}
