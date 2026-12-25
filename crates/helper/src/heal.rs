@@ -3,6 +3,7 @@
 //!   it is damaged;
 //! - [`store_again`]: send the stores the files of a group that they lost
 //!   and this helper still holds;
+//! - [`Comparison`]: find out that a store lost some, once an hour;
 //! - [`replace_damaged`]: replace an object that a store damaged;
 //! - [`store_history`]: the same before an engine that left a group removes
 //!   its files.
@@ -12,10 +13,11 @@ use crate::jobs::{self, Backoff, FetchFailed, PutRule};
 use crate::store::ObjectStore;
 use plinth_core::cold::FileId;
 use plinth_core::engine::EngineFiles;
-use plinth_core::{GroupId, LogIndex};
-use std::collections::BTreeSet;
+use plinth_core::{GroupId, LogIndex, LogTime};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
 /// A file of a group that the stores do not give: its members are asked to
@@ -50,7 +52,7 @@ impl Gap {
 const EIO: i32 = 5;
 
 /// A file the engine reads again after it wrote it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LocalFile {
     /// `runs/<group>/<gen>-<crc>-<len>.blk`.
     Block(FileId),
@@ -99,6 +101,15 @@ impl LocalFile {
         match self {
             Self::Block(id) => id.key(),
             Self::Object(group, kind, index) => object_key(group, kind, index),
+        }
+    }
+
+    /// The S3 prefix of the files of its kind and group, and the index that
+    /// follows it in its key: they sort by that.
+    fn place(self) -> (String, LogIndex) {
+        match self {
+            Self::Block(id) => (format!("runs/{}/", id.group.0), id.gen),
+            Self::Object(group, kind, index) => (object_prefix(group, kind), index),
         }
     }
 
@@ -205,9 +216,53 @@ pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>],
     None
 }
 
+/// The files of `group` here that `store` lacks, by one listing of each kind.
+async fn lacking<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<Vec<LocalFile>, String> {
+    let (objects, blocks) = tokio::task::block_in_place(|| (jobs::local_files(data_dir, Some(group)), jobs::local_blocks(data_dir, group)));
+    let objects = objects.into_iter().map(|(group, kind, index)| LocalFile::Object(group, kind, index));
+    let mut by_prefix: BTreeMap<String, Vec<(LogIndex, LocalFile)>> = BTreeMap::new();
+    for file in objects.chain(blocks.into_iter().map(LocalFile::Block)) {
+        let (prefix, index) = file.place();
+        by_prefix.entry(prefix).or_default().push((index, file));
+    }
+    let mut lacking = Vec::new();
+    for (prefix, mut files) in by_prefix {
+        files.sort_unstable();
+        not_listed(store, group, &prefix, files, &mut lacking).await?;
+    }
+    Ok(lacking)
+}
+
+/// Add to `lacking` those of `files`, sorted and all under `prefix`, that
+/// `store` lacks. S3 keeps segments and block files for good, so the listing
+/// skips what lies before the next file here: a file costs a page at most,
+/// however many the group had over the years.
+async fn not_listed<S: ObjectStore>(store: &S, group: GroupId, prefix: &str, mut files: Vec<(LogIndex, LocalFile)>, lacking: &mut Vec<LocalFile>) -> Result<(), String> {
+    let mut read: Option<String> = None;
+    while let Some((next, _)) = files.first() {
+        let before = next.0.checked_sub(1).map(|i| format!("{prefix}{i:020}"));
+        let after = read.max(before);
+        let page = store.list(prefix, after.as_deref(), jobs::LIST_PAGE).await.map_err(|e| format!("list {prefix}: {e}"))?;
+        let held: BTreeSet<LocalFile> = page.iter().filter_map(|key| LocalFile::stored_as(group, key)).collect();
+        files.retain(|(_, file)| !held.contains(file));
+        // A full page ends somewhere: more files of its last index may follow.
+        let end = held.last().filter(|_| page.len() == jobs::LIST_PAGE).map(|file| file.place().1);
+        let passed = files.partition_point(|(index, _)| end.is_none_or(|end| *index < end));
+        lacking.extend(files.drain(..passed).map(|(_, file)| file));
+        read = page.into_iter().next_back();
+    }
+    Ok(())
+}
+
+/// The segment of `group` here that the engine may still write.
+fn open_segment(data_dir: &str, group: GroupId) -> Option<LogIndex> {
+    let files = tokio::task::block_in_place(|| jobs::local_files(data_dir, Some(group)));
+    jobs::open_segments(&files).remove(&group)
+}
+
 /// A store lost files of `group` that it had confirmed, or never got them:
-/// send every store what it lacks of what is here, after one listing of what
-/// it holds. Only whole files go. Returns how many uploads were made.
+/// send every store what it lacks of what is here. Only whole files go.
+/// Returns how many uploads were made.
 pub async fn store_again<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -215,23 +270,17 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
     backoff: Backoff,
     slots: &[Semaphore],
 ) -> Result<usize, String> {
-    let files = jobs::local_files(data_dir, Some(group));
-    let blocks = jobs::local_blocks(data_dir, group);
-    let (mut lacking, mut n) = (BTreeSet::new(), 0);
+    let (mut objects, mut n) = (BTreeSet::new(), 0);
     for (store, slots) in stores.iter().zip(slots) {
-        let mut held = BTreeSet::new();
-        for kind in [Kind::Warm, Kind::Snap, Kind::Base, Kind::Sec] {
-            let prefix = object_prefix(group, kind);
-            let keys = jobs::list_all(store.as_ref(), &prefix, None).await?;
-            held.extend(keys.iter().filter_map(|key| match kind {
-                Kind::Sec => parse_side_key(&prefix, key).map(|(index, _)| (kind, index)),
-                _ => parse_object_key(&prefix, key).map(|index| (kind, index)),
-            }));
-        }
-        lacking.extend(files.iter().filter(|(_, kind, index)| !held.contains(&(*kind, *index))).copied());
-        let keys: BTreeSet<String> = jobs::list_all(store.as_ref(), &format!("runs/{}/", group.0), None).await?.into_iter().collect();
-        // Dead ones too: a key that moved to another group may need them.
-        for id in blocks.iter().filter(|id| !keys.contains(&id.key())) {
+        for file in lacking(store.as_ref(), data_dir, group).await? {
+            // Dead ones too: a key that moved to another group may need them.
+            let id = match file {
+                LocalFile::Block(id) => id,
+                LocalFile::Object(group, kind, index) => {
+                    objects.insert((group, kind, index));
+                    continue;
+                }
+            };
             let key = id.key();
             match jobs::upload_file(store.as_ref(), data_dir, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await {
                 Ok(_) => n += 1,
@@ -239,9 +288,103 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
             }
         }
     }
-    let lacking: Vec<_> = lacking.into_iter().collect();
-    let open = jobs::newest_warm(files.into_iter());
-    Ok(n + jobs::sweep_files::<F, S>(stores, data_dir, &lacking, &open, backoff, slots).await)
+    let objects: Vec<_> = objects.into_iter().collect();
+    let open = open_segment(data_dir, group).map(|index| (group, index));
+    Ok(n + jobs::sweep_files::<F, S>(stores, data_dir, &objects, &open.into_iter().collect(), backoff, slots).await)
+}
+
+/// A store is to hold a file this long after it was written: the engine asks
+/// for its upload, and that is repeated until it is there.
+const STORED_WITHIN: Duration = Duration::from_secs(3600);
+
+/// The hourly comparison of what is here with what one store holds. A store
+/// confirms a file once, and the log is trimmed by that. If it loses the file
+/// later, nothing else asks for it before a restore does.
+#[derive(Default)]
+pub struct Comparison {
+    /// What the last one of each group found.
+    last: BTreeMap<GroupId, Compared>,
+}
+
+/// What a comparison found: of the files written before `until`, the store
+/// held all but `lacked`.
+struct Compared {
+    until: SystemTime,
+    lacked: BTreeSet<LocalFile>,
+}
+
+impl Comparison {
+    /// Compare the files here of `groups`, all that this engine has, with
+    /// `store`, and send it what it lacks. Returns how many it had lost.
+    pub async fn pass<F: EngineFiles, S: ObjectStore>(
+        &mut self,
+        store: &Arc<S>,
+        data_dir: &str,
+        groups: &BTreeSet<GroupId>,
+        now: SystemTime,
+        backoff: Backoff,
+        slots: &Semaphore,
+    ) -> usize {
+        self.last.retain(|group, _| groups.contains(group));
+        let (dc, mut lost) = (store.dc().0, 0);
+        for &group in groups {
+            match self.compare(store.as_ref(), data_dir, group, now).await {
+                Ok(None) => continue,
+                Ok(Some(n)) => lost += n,
+                Err(e) => {
+                    eprintln!("plinth-helper: files of group {} not compared with the store of DC {dc}: {e}", group.0);
+                    continue;
+                }
+            }
+            match store_again::<F, S>(std::slice::from_ref(store), data_dir, group, backoff, std::slice::from_ref(slots)).await {
+                Ok(n) => eprintln!("plinth-helper: {n} files of group {} that the store of DC {dc} lacked are there now", group.0),
+                Err(e) => eprintln!("plinth-helper: storing files of group {} again: {e}", group.0),
+            }
+        }
+        lost
+    }
+
+    /// If `store` lacks files of `group` that it is to hold at `now`: how many
+    /// of them the last comparison found there.
+    async fn compare<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId, now: SystemTime) -> Result<Option<usize>, String> {
+        let until = now.checked_sub(STORED_WITHIN).unwrap_or(UNIX_EPOCH);
+        let files = overdue(store, data_dir, group, until, now).await?;
+        let last = self.last.insert(group, Compared { until, lacked: files.keys().copied().collect() });
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let lost = last.map_or(0, |last| files.iter().filter(|(file, written)| **written < last.until && !last.lacked.contains(file)).count());
+        if lost > 0 {
+            eprintln!(
+                "plinth-helper: ALARM: the store of DC {} lost {lost} files of group {} that it had. They are sent again from here; older ones may be gone too",
+                store.dc().0, group.0
+            );
+        }
+        Ok(Some(lost))
+    }
+}
+
+/// The files of `group` here that `store` lacks at `now` although they were
+/// written before `until`, and when they were. Not those that it is to lack:
+/// what `jobs::prune_stored` deleted there, and a segment still written.
+async fn overdue<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, until: SystemTime, now: SystemTime) -> Result<BTreeMap<LocalFile, SystemTime>, String> {
+    let files = lacking(store, data_dir, group).await?;
+    if files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let first_base = jobs::first_at(store, group, Kind::Base, LogIndex(0)).await?;
+    let open = open_segment(data_dir, group);
+    let now = LogTime(now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
+    let wanted = |file: &LocalFile| match *file {
+        LocalFile::Block(_) => true,
+        LocalFile::Object(_, Kind::Warm, index) => Some(index) != open,
+        LocalFile::Object(_, kind, index) => first_base.is_none_or(|b| index >= b) && (kind != Kind::Sec || !jobs::local_side_is_over(data_dir, group, index, now)),
+    };
+    let written = |file: LocalFile| {
+        let time = std::fs::metadata(Path::new(data_dir).join(file.path())).and_then(|m| m.modified()).ok()?;
+        (time < until).then_some((file, time))
+    };
+    Ok(tokio::task::block_in_place(|| files.into_iter().filter(wanted).filter_map(written).collect()))
 }
 
 /// A download found the object `key` of `group` damaged: replace it in every
@@ -318,7 +461,7 @@ mod tests {
     use crate::store::MemStore;
     use plinth_core::cmd::{RunFile, RunRef};
     use plinth_core::DcId;
-    use plinth_core::{Key, LogTime};
+    use plinth_core::Key;
     use std::time::Duration;
 
     type Files = plinth_kvtest::Kv;
@@ -370,6 +513,142 @@ mod tests {
         let at = bad.len() / 2;
         bad[at] ^= 0x10;
         bad
+    }
+
+    /// A group that takes no writes any more: a whole snapshot at 4, a delta
+    /// at 8, their side parts, the segments before them, both closed, and a
+    /// block file. Its files here, and their S3 keys.
+    fn idle_group(d: &Dir) -> Vec<String> {
+        let mut st = plinth_kvtest::State::new(G, DcId(1), &plinth_core::config::Tune::default());
+        let block = FileId::of(G, LogIndex(3), b"block");
+        d.put(&block.key(), b"block");
+        let mut keys = vec![block.key()];
+        for i in [4, 8] {
+            let (index, time) = (LogIndex(i), LogTime(crate::store::unix_ms().unwrap()));
+            st.apply(index, 1, time, &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            let snapshot: Vec<u8> = std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect();
+            st.side_begin();
+            let side: Vec<u8> = std::iter::from_fn(|| st.side_next(1 << 20)).flatten().collect();
+            for (kind, at, bytes) in [(Kind::Warm, LogIndex(i - 2), sealed(b"records")), (Kind::Sec, index, side), (Kind::Snap, index, snapshot)] {
+                d.put(&local_path(G, kind, at), &bytes);
+            }
+            keys.extend([object_key(G, Kind::Warm, LogIndex(i - 2)), object_key(G, Kind::Snap, index), crate::files::side_key(G, index, time)]);
+        }
+        keys.sort();
+        keys
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The comparisons of the files of `G` with a store, `hour` hours on.
+    struct Hourly<'a>(&'a Dir, Arc<MemStore>, Comparison);
+
+    impl Hourly<'_> {
+        async fn pass(&mut self, hour: u32) -> usize {
+            self.2.pass::<Files, _>(&self.1, &self.0 .0, &[G].into(), SystemTime::now() + hour * HOUR, B, &SLOTS[0]).await
+        }
+
+        /// The store loses the objects that `gone` names.
+        fn lose(&self, gone: impl Fn(&str) -> bool) {
+            for key in self.1.keys().iter().filter(|key| gone(key)) {
+                self.1.remove(key);
+            }
+        }
+    }
+
+    /// A store loses what it held while the helper runs on, and the group
+    /// takes no more writes: within an hour it holds everything again, and
+    /// the loss is told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_lost_files_of_an_idle_group_gets_them_within_an_hour() {
+        let d = Dir::new("wiped").await;
+        let keys = idle_group(&d);
+        let mut hourly = Hourly(&d, Arc::new(MemStore::new(DcId(1))), Comparison::default());
+        assert_eq!(hourly.pass(0).await, 0);
+        assert_eq!(hourly.1.keys(), [""; 0], "just written: their uploads may still run");
+        assert_eq!(hourly.pass(2).await, 0, "they never got there, so none is lost");
+        assert_eq!(hourly.1.keys(), keys);
+        assert_eq!(hourly.pass(3).await, 0);
+        hourly.lose(|_| true);
+        assert_eq!(hourly.pass(4).await, keys.len());
+        assert_eq!(hourly.1.keys(), keys);
+        assert_eq!(hourly.pass(5).await, 0);
+        // A file that is damaged here cannot be sent.
+        let block = keys.last().unwrap();
+        d.put(block, b"hurt!");
+        hourly.lose(|key| key == block);
+        assert_eq!(hourly.pass(6).await, 1);
+        assert_eq!(hourly.pass(7).await, 0, "told once");
+        assert_eq!(hourly.1.keys(), keys[..keys.len() - 1]);
+        d.put(block, b"block");
+        assert_eq!(hourly.pass(8).await, 0);
+        assert_eq!(hourly.1.keys(), keys);
+    }
+
+    /// What a store is to lack is not sent there: the segment that the engine
+    /// writes, snapshots below the store's first base, whatever is of a side
+    /// part whose time is over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_comparison_leaves_what_a_store_is_to_lack() {
+        let d = Dir::new("tolack").await;
+        let keys = idle_group(&d);
+        let mut hourly = Hourly(&d, Arc::new(MemStore::new(DcId(1))), Comparison::default());
+        hourly.pass(2).await;
+        hourly.lose(|key| key.contains("/sec/"));
+        assert_eq!(hourly.pass(24 * 9).await, 0, "the parts are over");
+        assert!(!hourly.1.keys().iter().any(|key| key.contains("/sec/")));
+        d.put(&local_path(G, Kind::Warm, LogIndex(9)), &sealed(b"the engine may go on here"));
+        let base = object_key(G, Kind::Base, LogIndex(8));
+        hourly.1.insert(&base, b"base".to_vec());
+        hourly.lose(|key| key == object_key(G, Kind::Snap, LogIndex(4)));
+        let before = hourly.1.keys();
+        assert_eq!(hourly.pass(24 * 9 + 1).await, 0);
+        assert_eq!(hourly.1.keys(), before);
+        hourly.lose(|key| key == base);
+        assert_eq!(hourly.pass(24 * 9 + 2).await, 1, "no base makes it old any more");
+        assert!(keys.iter().filter(|key| !key.contains("/sec/")).all(|key| hourly.1.keys().contains(key)));
+    }
+
+    /// S3 fails for one group: the others are compared, and it is next time.
+    /// A group that left is no longer known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_comparison_goes_on_past_a_group_that_s3_fails_for() {
+        let d = Dir::new("comparefail").await;
+        let store = Arc::new(MemStore::new(DcId(1)));
+        let blocks = [1, 2].map(|g| FileId::of(GroupId(g), LogIndex(3), b"block"));
+        blocks.iter().for_each(|id| d.put(&id.key(), b"block"));
+        let (mut comparison, now) = (Comparison::default(), SystemTime::now());
+        let [first, second] = blocks.map(|id| id.group);
+        let mut pass = async |groups: &[GroupId], hour: u32| {
+            let lost = comparison.pass::<Files, _>(&store, &d.0, &groups.iter().copied().collect(), now + hour * HOUR, B, &SLOTS[0]).await;
+            (lost, store.keys())
+        };
+        *crate::store::lock(&store.fail_lists) = 1;
+        assert_eq!(pass(&[first, second], 2).await, (0, vec![blocks[1].key()]));
+        assert_eq!(pass(&[first, second], 3).await, (0, blocks.map(|id| id.key()).to_vec()));
+        assert_eq!(pass(&[first, second], 4).await.0, 0);
+        assert_eq!(pass(&[first], 5).await.0, 0);
+        blocks.iter().for_each(|id| store.remove(&id.key()));
+        assert_eq!(pass(&[first, second], 6).await.0, 1);
+    }
+
+    /// S3 keeps every block file for good: the listing skips the many that
+    /// are not here, and still finds each that S3 lacks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_comparison_lists_only_around_the_files_here() {
+        let d = Dir::new("skips").await;
+        let store = MemStore::new(DcId(1));
+        let block = |gen| FileId::of(G, LogIndex(gen), b"block");
+        (1..=5000).filter(|gen| ![1000, 4000].contains(gen)).for_each(|gen| store.insert(&block(gen).key(), b"block".to_vec()));
+        for here in [vec![1, 4000, 4500], vec![1, 999, 1000, 1001], vec![5001], vec![5000]] {
+            here.iter().for_each(|gen| d.put(&block(*gen).key(), b"block"));
+            let lost: Vec<LocalFile> = here.iter().filter(|gen| [1000, 4000, 5001].contains(*gen)).map(|gen| LocalFile::Block(block(*gen))).collect();
+            let lists = *crate::store::lock(&store.lists);
+            assert_eq!(lacking(&store, &d.0, G).await.unwrap(), lost, "{here:?}");
+            assert!(*crate::store::lock(&store.lists) - lists <= 2, "{here:?}");
+            here.iter().for_each(|gen| std::fs::remove_file(Path::new(&d.0).join(block(*gen).key())).unwrap());
+        }
     }
 
     /// A side part of the test engine and its index.

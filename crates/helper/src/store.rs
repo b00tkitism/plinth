@@ -168,6 +168,11 @@ impl MemStore {
         lock(&self.objects).get(key).map(|(b, _)| b.clone())
     }
 
+    /// The store loses `key`.
+    pub fn remove(&self, key: &str) {
+        lock(&self.objects).remove(key);
+    }
+
     /// Every key.
     pub fn keys(&self) -> Vec<String> {
         lock(&self.objects).keys().cloned().collect()

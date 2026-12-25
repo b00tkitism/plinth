@@ -291,8 +291,9 @@ async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -
     }
 }
 
-/// The start-up upload sweep, keeper downloads, GC (dead block files and
-/// the warm archive), the removal of fetched files and the core's tick.
+/// The start-up upload sweep, the hourly comparison with the stores, keeper
+/// downloads, GC (dead block files and the warm archive), the removal of
+/// fetched files and the core's tick.
 fn spawn_background<F: EngineFiles, S: ObjectStore>(
     cfg: &HelperConfig,
     stores: &[Arc<S>],
@@ -302,8 +303,21 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     left: jobs::LeftGroups,
     events: mpsc::Sender<CoreEvent>,
 ) {
-    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
     let backoff = backoff(cfg);
+    // Each store on its own: one that is away holds up no other.
+    for (i, store) in stores.iter().cloned().enumerate() {
+        let (data, slots, statuses) = (cfg.data_dir.clone(), upload_slots.clone(), statuses.clone());
+        tokio::spawn(async move {
+            let (Some(slots), mut comparison) = (slots.get(i), heal::Comparison::default()) else { return };
+            loop {
+                tokio::time::sleep(COMPARE_EVERY).await;
+                let groups = statuses.borrow().iter().map(|s| s.group).collect();
+                comparison.pass::<F, S>(&store, &data, &groups, std::time::SystemTime::now(), backoff, slots).await;
+            }
+        });
+    }
+
+    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
     tokio::spawn(async move {
         let n = jobs::upload_sweep::<F, S>(&all, &data, backoff, &upload_slots).await;
         if n > 0 {
@@ -406,6 +420,9 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 
 /// Opens the client of another DC's store from its entry's config.
 type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
+
+/// How often the files here are compared with what each store holds.
+const COMPARE_EVERY: Duration = Duration::from_secs(3600);
 
 /// How often snapshot files no restore reads any more are removed.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);

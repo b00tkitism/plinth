@@ -1763,6 +1763,20 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   group. The same happens when a fetch or a reindex finds that S3 lacks a file,
   which may be another group's: then that group's helpers are asked. Each helper
   lists what S3 holds once and uploads only what is missing.
+- A store can lose files that nobody asks for before a restore does, and a group
+  that takes no writes sends it nothing any more. So each member's helper compares
+  once an hour, for each of its groups and each store on its own, the files it
+  has with those the store lists, and sends what is missing. That is one listing
+  for each kind of file, which skips what is not here. Left out are files
+  younger than an hour, whose upload may still run, snapshots below the store's
+  first base and side parts whose time is over, which the store deleted, and a
+  segment that no local snapshot covers, which may still be written. A base
+  that was merged for a restore goes too: with it the store has a whole
+  snapshot whatever it lost of the chain. If the
+  store had one of the missing files an hour before, the helper logs an `ALARM`
+  with their number. Only what a member still has can be sent: segments that
+  left every member's window may be gone from that store too, and have to be
+  copied from the other store by hand.
 - A download whose bytes do not match the CRC in the object's metadata names the
   object in that request, at most every 30 s for each. A helper that holds the
   same file whole reads the object back and, if it is damaged, replaces it.

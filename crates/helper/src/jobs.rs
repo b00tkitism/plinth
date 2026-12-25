@@ -271,11 +271,11 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// lacks, so a file whose upload an engine or helper restart cut short
 /// still reaches S3. Rules:
 /// - warm segments first, and only closed ones: an open or partial segment
-///   (a crashed leader's) is never uploaded, and each group's newest
-///   segment is skipped (it may still be open; the engine announces it);
+///   (a crashed leader's) is never uploaded, and one that the engine may
+///   still write is skipped ([`open_segments`]; the engine announces it);
 /// - nothing is overwritten: an object with other contents is an alarm;
 /// - a snapshot or base at index I goes to a store only once that store
-///   has every local segment below I (a snapshot never points
+///   has every local segment at or below I (a snapshot never points
 ///   at a segment S3 lacks).
 /// - nor do the snapshot files below a store's first base: it deleted them
 ///   (`prune_stored`), and that base serves whoever asks for one;
@@ -287,12 +287,12 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// many uploads were made.
 pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> usize {
     let files = local_files(data_dir, None);
-    let open = newest_warm(files.iter().copied());
+    let open = open_segments(&files);
     sweep_files::<F, S>(stores, data_dir, &files, &open, backoff, slots).await
 }
 
 /// [`upload_sweep`] of the local files `files`; `open` are the segments
-/// that may still be open ([`newest_warm`]).
+/// that may still be open ([`open_segments`]).
 pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -338,19 +338,19 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
             if first_base[i].is_some_and(|b| index < b) {
                 continue;
             }
-            if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..(group, index)).next() {
-                eprintln!("plinth-helper: {kind:?} {} of group {} not swept to store {i}: segment {} is not there", index.0, group.0, seg.0);
+            if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..=(group, index)).next() {
+                eprintln!("plinth-helper: {kind:?} {} of group {} not swept to the store of DC {}: segment {} is not there", index.0, group.0, store.dc().0, seg.0);
                 if kind == Kind::Sec {
                     parts_failed.insert((i, group, index));
                 }
                 continue;
             }
             if kind == Kind::Snap && parts_failed.contains(&(i, group, index)) {
-                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is not there", index.0, group.0);
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is not there", index.0, group.0, store.dc().0);
                 continue;
             }
             if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
-                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is lost", index.0, group.0);
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is lost", index.0, group.0, store.dc().0);
                 continue;
             }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
@@ -621,7 +621,7 @@ pub(crate) fn side_is_over(snapshot: &Path, now: LogTime) -> bool {
 }
 
 /// [`side_is_over`] for the part of `group`'s snapshot at `index`, here.
-fn local_side_is_over(data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
+pub(crate) fn local_side_is_over(data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
     [Kind::Snap, Kind::Base].iter().any(|kind| side_is_over(&Path::new(data_dir).join(local_path(group, *kind, index)), now))
 }
 
@@ -789,7 +789,7 @@ pub async fn fetch_base<S: ObjectStore>(
 }
 
 /// The first `kind` object index at or after `needed` under one prefix.
-async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
+pub(crate) async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed: LogIndex) -> Result<Option<LogIndex>, String> {
     let prefix = object_prefix(group, kind);
     let after = needed.0.checked_sub(1).map(|i| object_key(group, kind, LogIndex(i)));
     let page = store.list(&prefix, after.as_deref(), 1).await.map_err(|e| format!("list {prefix}: {e}"))?;
@@ -2232,7 +2232,7 @@ pub(crate) async fn list_all<S: ObjectStore>(store: &S, prefix: &str, after: Opt
 }
 
 /// Keys asked for in one listing (S3's most).
-const LIST_PAGE: usize = 1000;
+pub(crate) const LIST_PAGE: usize = 1000;
 
 /// Every S3 key under `prefix` after `after` and below `end`, in order;
 /// listing stops at the first key at or past `end`.
@@ -2568,8 +2568,8 @@ impl Keeper {
     /// Read which block files the group's members keep, if that is due: after
     /// a start and then once per `KEPT_LOOK_EVERY`. The list says of every
     /// file from before `below` whether it is kept, so the listing for new
-    /// ones goes on from there. Before the leader wrote its first list there
-    /// is none, and it is looked for again in the next pass.
+    /// ones goes on from there. There is none before the leader wrote its
+    /// first: then the listing finds them all.
     async fn look<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
         let now = Instant::now();
         if self.looks.get(&group).is_some_and(|look| now < look.due) {
@@ -2577,7 +2577,10 @@ impl Keeper {
         }
         let keep = match read_kept(store, data_dir, group).await {
             Ok(Some(keep)) => keep,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, left: Vec::new(), missing: Vec::new() });
+                return Ok(());
+            }
             // What the last look left to do stays right.
             Err(FetchFailed::Damaged { .. }) if self.looks.contains_key(&group) => return Ok(()),
             Err(e) => return Err(e.to_string()),
@@ -2758,7 +2761,7 @@ impl Keeper {
 
 /// The newest local warm segment of each group: the only one that can be
 /// open (appended to in 1 s slices until closed; a closed one is announced
-/// by the engine). Sweep and archive never touch it.
+/// by the engine). Archive never touches it.
 pub fn newest_warm(files: impl Iterator<Item = (GroupId, Kind, LogIndex)>) -> BTreeMap<GroupId, LogIndex> {
     let mut newest: BTreeMap<GroupId, LogIndex> = BTreeMap::new();
     for (g, _, i) in files.filter(|(_, k, _)| *k == Kind::Warm) {
@@ -2766,6 +2769,19 @@ pub fn newest_warm(files: impl Iterator<Item = (GroupId, Kind, LogIndex)>) -> BT
         *n = (*n).max(i);
     }
     newest
+}
+
+/// The segments of `files` that the engine may still write: the newest of a
+/// group, unless a snapshot at or after it is here. None is open when a
+/// snapshot begins, and no replay goes back past the newest one here.
+pub(crate) fn open_segments(files: &[(GroupId, Kind, LogIndex)]) -> BTreeMap<GroupId, LogIndex> {
+    let mut open = newest_warm(files.iter().copied());
+    for (group, _, index) in files.iter().filter(|(_, kind, _)| matches!(kind, Kind::Snap | Kind::Base)) {
+        if open.get(group).is_some_and(|segment| segment <= index) {
+            open.remove(group);
+        }
+    }
+    open
 }
 
 /// What [`archive`] may remove of one group's local warm segments.
@@ -4157,6 +4173,23 @@ mod tests {
         assert_eq!(stores[1].keys(), [key(Kind::Base, 3), key(Kind::Snap, 2), key(Kind::Snap, 4), key(Kind::Snap, 5)]);
     }
 
+    /// The only write of a group made its segment and its snapshot, both named
+    /// by its entry: the sweep stores the newest segment too, as it is closed,
+    /// and the snapshot only after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_stores_the_newest_segment_before_the_snapshot_at_it() {
+        let (_d, data) = data("sweep-newest").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let segment = local_path(GroupId(1), Kind::Warm, LogIndex(5));
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &empty_snapshot(&mut st));
+        put(&data, &segment, b"cut short by a crash");
+        let (stores, slots) = ([Arc::new(MemStore::new(DcId(1)))], [Semaphore::new(1)]);
+        assert_eq!(upload_sweep::<plinth_kvtest::Kv, _>(&stores, &data, B, &slots).await, 0);
+        put(&data, &segment, &sealed(b"records"));
+        assert_eq!(upload_sweep::<plinth_kvtest::Kv, _>(&stores, &data, B, &slots).await, 2);
+        assert_eq!(stores[0].keys(), [Kind::Snap, Kind::Warm].map(|kind| object_key(GroupId(1), kind, LogIndex(5))));
+    }
+
     #[tokio::test]
     async fn a_listing_of_side_parts_ends_at_the_first_young_one() {
         let s = MemStore::new(DcId(1));
@@ -4204,6 +4237,20 @@ mod tests {
         s.insert(&sec_key(9, 90), b"p9".to_vec());
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![sec(9)]);
+    }
+
+    #[test]
+    fn a_segment_at_or_below_a_snapshot_is_not_open() {
+        let open = |snapshot| {
+            let warm = [2, 6].map(|i| (GroupId(1), Kind::Warm, LogIndex(i)));
+            let other = [(GroupId(1), Kind::Sec, LogIndex(9)), (GroupId(2), Kind::Snap, LogIndex(9))];
+            open_segments(&[&warm[..], &other, &[snapshot]].concat())
+        };
+        let newest = BTreeMap::from([(GroupId(1), LogIndex(6))]);
+        for kind in [Kind::Snap, Kind::Base] {
+            assert_eq!(open((GroupId(1), kind, LogIndex(5))), newest);
+            assert_eq!(open((GroupId(1), kind, LogIndex(6))), BTreeMap::new());
+        }
     }
 
     #[test]
