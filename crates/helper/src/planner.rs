@@ -63,7 +63,7 @@ pub struct GroupView {
     pub vshards: usize,
     /// Leader's state bytes (`GroupStatus::state_bytes`).
     pub state_bytes: u64,
-    /// The lowest vshards the map gives this group (at most
+    /// The lowest vshards the map gives this group that may move (at most
     /// `OWNED_LISTED`): candidates for a size split.
     pub owned: Vec<VShardId>,
     /// Read replicas per etcd: learners in this DC.
@@ -90,12 +90,21 @@ pub struct Snapshot {
     /// Engines whose disk is filling up or that are emptied: nothing new goes
     /// to them.
     pub closed: BTreeSet<NodeId>,
+    /// Vshards a restored group still has an old copy of
+    /// (`GroupStatus::strays`): it takes no import of one, and every move of one
+    /// puts off the end of that copy (`Driver::settle_strays`). None is moved.
+    pub strays: BTreeSet<VShardId>,
 }
 
 impl Snapshot {
     /// Whether a unit may move to `g`: no voter's engine is closed.
     fn has_room(&self, g: &GroupView) -> bool {
         !g.voters.iter().any(|v| self.closed.contains(v))
+    }
+
+    /// The hottest vshard of `g` and its load, if it may move.
+    fn hottest(&self, g: &GroupView) -> Option<(VShardId, u32)> {
+        g.hot.first().copied().filter(|(v, _)| !self.strays.contains(v))
     }
 
     /// Whether a new group of `voters` can be placed.
@@ -150,7 +159,7 @@ pub enum Decision {
     },
 }
 
-/// A line about copies that cannot be made is logged at most this often.
+/// A line about what waits for an operator is logged at most this often.
 const ALARM_EVERY_MS: u64 = 60_000;
 
 /// Read replica changes at most per round (each is a Raft membership
@@ -170,12 +179,16 @@ const SPREAD_HOSTS: usize = 3;
 /// itself when fewer than `SPREAD_HOSTS` (3) hosts exist. A 1-voter group
 /// needs no spread: its voter is the engine with the fewest slots.
 pub fn servers_of(peers: &BTreeMap<NodeId, String>) -> BTreeMap<NodeId, String> {
-    let host = |addr: &str| addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string();
-    let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host(a))).collect();
+    let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host_of(a).to_string())).collect();
     if hosts.values().collect::<BTreeSet<_>>().len() >= SPREAD_HOSTS {
         return hosts;
     }
     peers.keys().map(|n| (*n, format!("node{}", n.0))).collect()
+}
+
+/// The host part of an address.
+pub(crate) fn host_of(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(h, _)| h)
 }
 
 /// Voter slots per engine (every group of the view).
@@ -301,7 +314,8 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
             (*g, GroupView { voters: m.voters.clone(), vshards: vshards.get(g).copied().unwrap_or(0), replicas, ..GroupView::default() })
         })
         .collect();
-    for (v, (g, _)) in &view.map {
+    let strays: BTreeSet<VShardId> = statuses.iter().flat_map(|(_, list)| list).flat_map(|s| s.strays.iter().copied()).collect();
+    for (v, (g, _)) in view.map.iter().filter(|(v, _)| !strays.contains(v)) {
         if let Some(gv) = groups.get_mut(g).filter(|gv| gv.owned.len() < OWNED_LISTED) {
             gv.owned.push(*v);
         }
@@ -328,7 +342,7 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
     }
     let (voting, reading) = live_engines(view);
     let closed = view.space.keys().chain(view.drains.keys()).copied().collect();
-    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed }
+    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed, strays }
 }
 
 /// Read replica changes toward each led group's setting (at most one per
@@ -506,7 +520,7 @@ impl Planner {
         let dedicate = led
             .iter()
             .filter(|(id, _)| ready(&self.alone_streak, id) && s.fits_a_group(self.cfg.voters))
-            .filter_map(|(id, g)| g.hot.first().map(|&(v, load)| (Reverse(load), *id, v)))
+            .filter_map(|(id, g)| s.hottest(g).map(|(v, load)| (Reverse(load), *id, v)))
             .min();
         if let Some((_, from, vshard)) = dedicate {
             self.settle(&[from], now);
@@ -522,7 +536,7 @@ impl Planner {
         let mut hot: Vec<(GroupId, &GroupView)> = led.iter().filter(|(id, g)| g.vshards >= 2 && ready(&self.hot_streak, id)).copied().collect();
         hot.sort_by_key(|(id, g)| (Reverse(g.load), *id));
         for (from, g) in hot {
-            let Some(&(vshard, v_load)) = g.hot.first().filter(|(_, l)| *l > 0) else { continue };
+            let Some((vshard, v_load)) = s.hottest(g).filter(|(_, l)| *l > 0) else { continue };
             // A group with one vshard is dedicated (or left empty for a
             // dedicated vshard): never a target.
             // Never past the state limit (it would only move back).
@@ -729,7 +743,8 @@ fn pair_key(total: i64, a: &Move<'_>, b: &Move<'_>) -> (i64, GroupId, NodeId, Gr
 
 /// Create `count` groups of `voters` voters each, evenly placed (B2), and
 /// no learners; returns their ids. Group ids continue after the highest in
-/// the view, inside this DC's range (`next_group_id`).
+/// the view, inside this DC's range (`next_group_id`), and after the last one
+/// the stores have an object of (`restore::free_group_id`).
 pub async fn create_groups<C: Cluster, K: Coord>(
     mover: &Mover<C, K>,
     view: &ClusterView,
@@ -744,12 +759,19 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     live.retain(|n, _| !view.closed(*n));
     let servers = servers_of(&live);
     let mut place = placement(view, &servers);
+    let statuses = statuses_of(&mover.cluster).await;
+    if let Some(why) = older_etcd(&unknown_groups(mover, view, running(&statuses)).await?) {
+        return Err(why);
+    }
     let mut next = next_group_id(view, mover.dc)?;
     let mut made = Vec::with_capacity(count);
     for _ in 0..count {
         let n = voters.get();
         let chosen = place.place_group(n).ok_or_else(|| format!("fewer than {n} engines with helpers and room on their disk"))?;
-        let g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
+        let mut g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
+        if let (true, Some(node)) = (made.is_empty(), chosen.first()) {
+            g = mover.cluster.free_group_on(*node, g).await?;
+        }
         next = GroupId::in_dc(mover.dc, g.number() + 1);
         let m = GroupMembers { voters: chosen, learners: vec![], restored: None };
         if !mover.map.cas(&mover.keys.group_key(g), None, &group_value(&m)).await.map_err(|e| e.to_string())? {
@@ -759,6 +781,43 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         made.push(g);
     }
     Ok(made)
+}
+
+/// What every engine says of its groups. One that does not answer is left out.
+async fn statuses_of<C: Cluster>(cluster: &C) -> Vec<(NodeId, Vec<GroupStatus>)> {
+    let nodes = cluster.nodes();
+    let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| cluster.status_of(*n))).await;
+    nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect()
+}
+
+/// The groups that run, each with an engine that has it.
+fn running(statuses: &[(NodeId, Vec<GroupStatus>)]) -> BTreeMap<GroupId, NodeId> {
+    statuses.iter().flat_map(|(n, groups)| groups.iter().map(|s| (s.group, *n))).collect()
+}
+
+/// Those of `running` that etcd does not know. A group of this DC is recorded
+/// with its members before it starts, and the record stays: so etcd was put back
+/// from an older copy. `view` may lag behind it, so etcd itself is asked.
+async fn unknown_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, mut running: BTreeMap<GroupId, NodeId>) -> Result<BTreeMap<GroupId, NodeId>, String> {
+    let started = |m: &GroupMembers| !m.voters.is_empty() || m.restored.is_some();
+    running.retain(|g, _| g.is_in(mover.dc) && !view.groups.get(g).is_some_and(started));
+    let mut unknown = BTreeMap::new();
+    for (g, node) in running {
+        let record = mover.map.get(&mover.keys.group_key(g)).await.map_err(|e| e.to_string())?;
+        if !record.as_deref().and_then(parse_group_value).as_ref().is_some_and(started) {
+            unknown.insert(g, node);
+        }
+    }
+    Ok(unknown)
+}
+
+/// What these `unknown` groups say, if there are any.
+fn older_etcd(unknown: &BTreeMap<GroupId, NodeId>) -> Option<String> {
+    let (g, node) = unknown.first_key_value()?;
+    Some(format!(
+        "etcd does not know {} of the groups that run (group {} on engine {} is one): it was put back from an older copy; bring its records up to date (docs/DESIGN.md, \"An older etcd\")",
+        unknown.len(), g.0, node.0
+    ))
 }
 
 /// The first group id of `dc`'s range after the highest in `view` (this
@@ -891,7 +950,7 @@ pub struct Driver<C, K> {
     planner: Planner,
     detector: Detector,
     silent: Silent,
-    /// When a line about copies that cannot be made was last logged.
+    /// When a line about what waits for an operator was last logged.
     alarmed_at: u64,
     held: bool,
     /// The lock as last read, and since when it is that.
@@ -903,13 +962,15 @@ pub struct Driver<C, K> {
     foreign: BTreeMap<VShardId, Foreign>,
     /// The keys noted as gone from this DC, as far as this driver knows.
     left: BTreeMap<Key, Left>,
+    /// The groups that run and etcd does not know, with an engine of each.
+    unknown: BTreeMap<GroupId, NodeId>,
 }
 
 impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -967,13 +1028,18 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             self.detector = Detector::default();
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
         }
+        let statuses = statuses_of(&self.mover.cluster).await;
+        let view = self.view.borrow().clone();
+        if !self.etcd_is_current(&view, &statuses).await? {
+            let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(now_ms));
+            return Ok(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")).into_iter().collect());
+        }
         self.finish_moves(&mut log).await?;
         let view = self.view.borrow().clone();
         if self.restore_due(&view, now_ms, &mut log).await? {
             // The view is stale now: plan from the next one.
             return Ok(log);
         }
-        let statuses = self.statuses().await;
         if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
             log.push(format!("the keys that left this DC: {e}"));
         }
@@ -1023,12 +1089,16 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         Ok(log)
     }
 
-    /// What every engine says of its groups. One that does not answer is left
-    /// out.
-    async fn statuses(&self) -> Vec<(NodeId, Vec<GroupStatus>)> {
-        let nodes = self.mover.cluster.nodes();
-        let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| self.mover.cluster.status_of(*n))).await;
-        nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect()
+    /// Whether etcd knows every group that runs. If it is older than that, all
+    /// else in it may be too: a group restored since would be restored again,
+    /// under an id in use, from its old snapshot.
+    async fn etcd_is_current(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)]) -> Result<bool, String> {
+        // An engine that does not answer now still has what it had.
+        let mut runs = self.unknown.clone();
+        runs.retain(|_, node| !statuses.iter().any(|(n, _)| n == node));
+        runs.extend(running(statuses));
+        self.unknown = unknown_groups(&self.mover, view, runs).await?;
+        Ok(self.unknown.is_empty())
     }
 
     /// A round of a helper that runs no planner, at `now_ms`: the first of the
@@ -1046,7 +1116,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let idle = self.lock_seen.as_ref().map(|(v, _)| v) == lock.as_ref();
         self.lock_seen = lock.map(|v| (v, now_ms));
         if idle && !left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty() {
-            let statuses = self.statuses().await;
+            let statuses = statuses_of(&self.mover.cluster).await;
             self.settle_left(&view, &statuses, &mut log).await?;
         }
         Ok(log)
@@ -1075,8 +1145,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let gone = |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms);
         let copies = copies_of(view, statuses, moving, gone, self.cfg.lag_max);
         let plan = copies::plan(&copies, self.cfg.even_copies);
-        if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && now_ms.saturating_sub(self.alarmed_at) >= ALARM_EVERY_MS {
-            self.alarmed_at = now_ms;
+        if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && self.may_alarm(now_ms) {
             if let Some(n) = plan.too_many_gone {
                 log.push(format!("ALARM: {n} servers are gone at once: their copies are not made again by themselves; drain the engines that will not come back"));
             }
@@ -1085,6 +1154,16 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
         }
         (plan.steps, copies)
+    }
+
+    /// Whether an alarm that lasts is to be logged now, and not again for a
+    /// while.
+    fn may_alarm(&mut self, now_ms: u64) -> bool {
+        let due = now_ms.saturating_sub(self.alarmed_at) >= ALARM_EVERY_MS;
+        if due {
+            self.alarmed_at = now_ms;
+        }
+        due
     }
 
     /// Etcd's record of `group`, if it is still the one in `view`.
@@ -1259,17 +1338,22 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     }
 
     /// Start the groups again whose voters are gone (`restore`): 1-voter
-    /// groups the detector finds due, those an operator asked to rescue, and
-    /// those a restore record claims but does not mark done (a planner
-    /// stopped in the middle). True if any finished.
+    /// groups the detector finds due (none with `restore_after_ms` = 0), those
+    /// an operator asked to rescue, and those a restore record claims but does
+    /// not mark done (a planner stopped in the middle). True if any finished.
     async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
         let one = self.cfg.voters == Voters::ONE;
-        if (one && self.cfg.restore_after_ms == 0) || (!one && view.rescues.is_empty() && view.restores.is_empty()) {
+        let by_itself = one && self.cfg.restore_after_ms > 0;
+        if !by_itself && view.rescues.is_empty() && view.restores.is_empty() {
             return Ok(false);
         }
         let mut due: BTreeMap<GroupId, Lost> = BTreeMap::new();
-        if one {
+        if by_itself {
             due.extend(self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().map(|(g, v)| (g, Lost { gone: vec![v], on: None })));
+            let alarms = self.detector.alarms();
+            if !alarms.is_empty() && self.may_alarm(now_ms) {
+                log.extend(alarms);
+            }
         }
         let (map, keys) = (&self.mover.map, &self.mover.keys);
         let mut asked: BTreeMap<GroupId, String> = BTreeMap::new();
@@ -1296,10 +1380,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             if !self.renewed(log).await {
                 break;
             }
-            let done = match one && lost.on.is_some() {
-                true => Err("groups of one voter are restored by themselves".into()),
-                false => restore::restore(&self.mover, &placing, g, lost, wall_ms()).await,
-            };
+            let done = restore::restore(&self.mover, &placing, g, lost, wall_ms()).await;
             if let Some(text) = asked.get(&g) {
                 self.answer_rescue(g, text, done.as_ref().err()).await?;
             }
@@ -1411,7 +1492,9 @@ fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
 }
 
 /// Empty engine `node`, or no longer: the planner gives its copies to others,
-/// and nothing new goes there. It may be switched off once it holds none.
+/// and nothing new goes there. It may be switched off once it holds none. Of an
+/// engine that is gone this says that it will not come back: its groups of one
+/// voter are restored, however many servers are gone (`Detector::due`).
 pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drained: bool) -> Result<(), String> {
     let key = node_key(keys.drains_prefix(), node);
     match drained {
@@ -1421,8 +1504,8 @@ pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drain
     .map_err(|e| e.to_string())
 }
 
-/// Ask for the rescue of `group` on engine `node`, which has its last copy,
-/// or take the request back. The planner says in it why it waits, and deletes
+/// Ask for the rescue of `group` on engine `node`, which has its last copy
+/// (any other engine if none is left), or take the request back. The planner says in it why it waits, and deletes
 /// it once the restore record is done.
 pub async fn set_rescue<K: Coord>(map: &K, keys: &EtcdKeys, group: GroupId, node: Option<NodeId>) -> Result<(), String> {
     let key = keys.rescue_key(group);
@@ -1565,7 +1648,7 @@ pub(crate) mod tests {
 
     fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
         let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
-        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new() }
+        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new(), strays: BTreeSet::new() }
     }
 
     fn transfers(d: &[Decision]) -> Vec<(u64, u64)> {
@@ -2336,6 +2419,34 @@ pub(crate) mod tests {
         assert_eq!(create_groups(&m, &full, 1, Voters::ONE, deadline).await, Err("DC 2's group ids are exhausted".into()));
     }
 
+    /// The stores have objects of groups etcd does not know, from before it
+    /// lost its data: no new group gets an id of theirs.
+    #[tokio::test]
+    async fn create_groups_gives_out_no_id_with_objects_in_the_stores() {
+        let view = view_for(&FakeCluster::default());
+        let c = FakeCluster { last_stored: Some(dc1(40)), ..FakeCluster::default() };
+        let mut m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        assert_eq!(create_groups(&m, &view, 2, Voters::ONE, deadline_in(1)).await, Ok(vec![dc1(41), dc1(42)]));
+        // A store that cannot tell may have some.
+        m.cluster.gone = view.peers.keys().copied().collect();
+        assert!(create_groups(&m, &view, 1, Voters::ONE, deadline_in(1)).await.is_err());
+        assert_eq!(m.map.get_prefix(m.keys.groups_prefix()).await.unwrap().len(), 2);
+    }
+
+    /// An engine runs a group etcd does not know: etcd is older than the
+    /// engines, and what it calls a free id may be in use.
+    #[tokio::test]
+    async fn create_groups_refuses_an_etcd_older_than_the_engines() {
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![]);
+        c.statuses.insert(NodeId(3), vec![status(101, Role::Leader, 1, 100)]);
+        let view = view_for(&fake());
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let e = create_groups(&m, &view, 1, Voters::THREE, deadline_in(1)).await.unwrap_err();
+        assert!(e.contains(&format!("group {}", dc1(101).0)) && e.contains("engine 3"), "{e}");
+        assert!(m.map.get_prefix("").await.unwrap().is_empty() && m.cluster.steps().is_empty());
+    }
+
     /// With `voters = 1` each new group gets one voter, the engine with the
     /// fewest slots: groups spread evenly, also with fewer engines than a
     /// 3-voter group needs, and every engine on one host.
@@ -2725,6 +2836,51 @@ pub(crate) mod tests {
             Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 8 },
         ];
         assert_eq!(d.mover.cluster.steps(), steps, "{log:?}");
+    }
+
+    /// A vshard that a restored group still has an old copy of does not move:
+    /// that group takes no import of it, and every undone move starts the wait
+    /// for the copy's end anew. The full group gives another one, if it has any.
+    #[tokio::test]
+    async fn a_vshard_with_a_stray_copy_does_not_move() {
+        // Group 2 serves a vshard, or none: then a split would take it again.
+        for (serves, strays, moved) in [(true, vec![1], Some(2)), (false, vec![1], Some(2)), (true, vec![1, 2], None), (false, vec![1, 2], None)] {
+            let mut c = fake();
+            c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(dc1(2), NodeId(1));
+            let full = GroupStatus { state_bytes: 2 << 20, ..status(1, Role::Leader, 1, 100) };
+            let restored = GroupStatus { strays: strays.iter().map(|v| VShardId(*v)).collect(), ..status(2, Role::Leader, 1, 100) };
+            c.statuses.insert(NodeId(1), vec![full, restored]);
+            for v in &strays {
+                let kept = Admin::Kept { group: dc1(1), unit: MoveUnit::VShard(VShardId(*v)), epoch: 1 };
+                c.says.push((kept, "no stored snapshot covers entry 5 yet; ask again".into()));
+            }
+            let mut view = view_for(&c);
+            view.map.extend(serves.then_some((VShardId(3), (dc1(2), MapEpoch(1)))));
+            let (_tx, rx) = plinth_directory::static_view(view);
+            let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+            put_map(&m, &[(1, 1, 1), (2, 1, 1), (3, 2, 1)]).await;
+            let cfg = PlannerConfig { max_group_state_mib: 1, transfers_per_round: 0, ..cfg() };
+            let mut d = Driver { wait_on_takeover: false, clock: || 100_000, ..Driver::new(m, rx, NodeId(7), cfg) };
+            let log = d.round(100_000).await.unwrap();
+            let table = d.mover.read_table().await.unwrap();
+            let left: Vec<u16> = [1, 2].into_iter().filter(|v| table[&VShardId(*v)] != (dc1(1), MapEpoch(1))).collect();
+            assert_eq!(left, moved.into_iter().collect::<Vec<u16>>(), "{serves} {strays:?}: {log:?}");
+        }
+    }
+
+    /// Nor does a hot one.
+    #[test]
+    fn a_hot_vshard_with_a_stray_copy_does_not_move() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() };
+        let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 300)], 4), group(&[1, 2, 3], 2, 100, &[], 4), group(&[1, 2, 3], 3, 50, &[], 4)], 3);
+        for c in [PlannerConfig { dedicate_load: 200, ..c.clone() }, c] {
+            let mut p = Planner::new(c, 0);
+            let stray = Snapshot { strays: [VShardId(7)].into(), ..s.clone() };
+            assert!(p.round(&stray, 1_000).is_empty() && p.round(&stray, 1_100).is_empty());
+            let moved = p.round(&s, 1_200);
+            assert!(matches!(moved[..], [Decision::Move { vshard: VShardId(7), .. } | Decision::Dedicate { vshard: VShardId(7), .. }]), "{moved:?}");
+        }
     }
 
     /// Without its leader's word nobody knows where a group's log ends or

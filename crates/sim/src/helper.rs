@@ -96,6 +96,10 @@ pub(crate) struct AdminTask {
 /// import from another move (`cluster::CAME`).
 const NOT_FROZEN: [&str; 4] = ["unknown vshard", "WrongDc", "cannot be frozen", "still wait for an earlier move"];
 
+/// How it refuses to freeze a leaving key that it does not have
+/// (`restore::freeze_leaving_keys`).
+const NOT_THERE: [&str; 4] = ["stale freeze", "WrongDc", "cannot be frozen", "Moved {"];
+
 /// Stage of the simulated move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
@@ -409,6 +413,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     fn on_from_engine(&mut self, i: usize, msg: FromEngine) {
         match msg {
+            // It answers keep-alives, which are not simulated.
+            FromEngine::KeptAlive { .. } => {}
             FromEngine::Hello { .. } => {
                 self.helpers[i].ready = true;
                 // Its own DC only, as the real helper: no other DC's map,
@@ -1361,11 +1367,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             if matches!(task.admin, Admin::Freeze { .. }) {
                 let gone = ["WrongDc", "Moved {"].iter().any(|r| e.contains(r));
-                match Some(t) == step {
-                    true => (task.done, let_go) = (gone, let_go || gone),
-                    // Asked by a restore: nothing to freeze.
-                    false => task.done = gone || e.contains("stale freeze") || NOT_FROZEN.iter().any(|r| e.contains(r)),
-                }
+                (task.done, let_go) = (gone, let_go || gone);
+            }
+            if matches!(task.admin, Admin::FreezeStray { .. }) {
+                task.done = NOT_THERE.iter().any(|r| e.contains(r));
             }
             if let (Admin::DropImport { unit, .. }, true) = (&task.admin, e.contains("only an inactive import is dropped")) {
                 // As the two movers: a vshard's older copy is a stray
@@ -2342,7 +2347,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             },
             RestoreStage::Start if done => {
                 let leaving = self.moving.as_ref().filter(|m| m.src_dc != m.dst_dc && self.restored_as(m.from) == to).map(|m| (m.unit, m.epoch + 1));
-                let tasks = leaving.map(|(unit, epoch)| self.add_task(Admin::Freeze { group: to, unit, epoch }, vec![node], false, false));
+                let tasks = leaving.map(|(unit, epoch)| self.add_task(Admin::FreezeStray { group: to, unit, epoch }, vec![node], false, false));
                 self.set_restore(RestoreStage::Hold, tasks.into_iter().collect());
             }
             RestoreStage::Hold if done => {

@@ -2847,7 +2847,7 @@ impl<E: NodeEngine> Leader<E> {
             let Some(o) = env.routing.owner_entry(v).filter(|o| o.group != self.group && o.epoch.0 > here) else { continue };
             self.strays.push(v);
             if served {
-                steps.push(MoveCmd::FreezeStray { vshard: v, epoch: o.epoch.0 });
+                steps.push(MoveCmd::FreezeStray { unit: MoveUnit::VShard(v), epoch: o.epoch.0 });
             }
         }
         self.stray_served = !steps.is_empty();
@@ -4396,9 +4396,10 @@ impl<E: NodeEngine> Leader<E> {
             // The map is past the epoch it names: a mover asks a group restored
             // from an older copy for what a move brought (`cluster::came` of the
             // helper). A copy from before that move went since, too.
-            Admin::Freeze { unit: MoveUnit::VShard(v), epoch, .. } if env.routing.owner_entry(*v).is_some_and(|o| o.epoch.0 > *epoch) => {
-                mv(MoveCmd::FreezeStray { vshard: *v, epoch: *epoch })
+            Admin::Freeze { unit: unit @ MoveUnit::VShard(v), epoch, .. } if env.routing.owner_entry(*v).is_some_and(|o| o.epoch.0 > *epoch) => {
+                mv(MoveCmd::FreezeStray { unit: *unit, epoch: *epoch })
             }
+            Admin::FreezeStray { unit, epoch, .. } => mv(MoveCmd::FreezeStray { unit: *unit, epoch: *epoch }),
             Admin::Freeze { unit, epoch, .. } => mv(MoveCmd::Freeze { unit: *unit, epoch: *epoch }),
             Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
             Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),

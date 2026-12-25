@@ -1957,6 +1957,9 @@ impl<E: NodeEngine> Node<E> {
             ToEngine::KeepAlive { silence_ms } => {
                 self.keep_alive(sink.now);
                 self.helper_silence_ms = silence_ms;
+                if self.cfg.voters == Voters::ONE {
+                    sink.helper.push(FromEngine::KeptAlive { silence_ms });
+                }
             }
             ToEngine::MapChanges { dc, epoch, entries } => {
                 if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
@@ -4093,19 +4096,29 @@ mod tests {
     // ----- periodic syncfs --------------------------
 
     /// A started periodic-mode engine; `nop` is an input that steps it.
-    /// Only 1-voter engines fence themselves, and only past the silence
-    /// their helper's keep-alive allows.
+    /// Only 1-voter engines fence themselves, and only past the silence their
+    /// helper's last keep-alive allows; they say which that is. After a helper
+    /// without restores none is too long.
     #[test]
     fn only_lone_voter_engines_fence_themselves_past_the_bound() {
         for voters in [Voters::THREE, Voters::ONE] {
             let mut n = Node::new(EngineConfig { voters, ..config(1) }, 1);
             run(&mut n, Input::Start);
-            n.control(ToEngine::KeepAlive { silence_ms: 1_000 }, &mut sink());
+            for silence_ms in [0, 1_000] {
+                let mut s = sink();
+                n.control(ToEngine::KeepAlive { silence_ms }, &mut s);
+                let told = (voters == Voters::ONE).then_some(FromEngine::KeptAlive { silence_ms });
+                assert_eq!(s.helper, Vec::from_iter(told), "{voters:?}");
+            }
             let at = |ms| Sink::new(Mono(0).plus_ms(ms), 0, 1_000_000);
             n.fence_if_silent(&mut at(1_000));
             assert!(!n.fenced, "{voters:?}: at the bound");
             n.fence_if_silent(&mut at(1_001));
             assert_eq!(n.fenced, voters == Voters::ONE, "{voters:?}: past it");
+            n.fenced = false;
+            n.control(ToEngine::KeepAlive { silence_ms: 0 }, &mut sink());
+            n.fence_if_silent(&mut at(1_000_000));
+            assert!(!n.fenced, "{voters:?}: without restores");
         }
     }
 

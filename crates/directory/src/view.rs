@@ -34,6 +34,9 @@ pub struct ClusterView {
     pub space: BTreeMap<NodeId, String>,
     /// Engines an operator empties (the value is empty).
     pub drains: BTreeMap<NodeId, String>,
+    /// How long, in ms, the groups of a 1-voter engine wait for a missing
+    /// helper before they are restored elsewhere, as that helper recorded it.
+    pub fences: BTreeMap<NodeId, String>,
     /// Restores of groups that lost their voters, by the old group.
     pub restores: BTreeMap<GroupId, RestoreRecord>,
     /// Rescues an operator asked for, not done yet.
@@ -84,6 +87,12 @@ impl ClusterView {
     /// True if an operator empties `n`.
     pub fn drained(&self, n: NodeId) -> bool {
         self.drains.contains_key(&n)
+    }
+
+    /// How long after the helper of `n` went missing its engine surely serves
+    /// no group of one voter any more, in ms; `None`: it may for ever.
+    pub fn fenced_after(&self, n: NodeId) -> Option<u64> {
+        self.fences.get(&n)?.parse().ok().filter(|ms| *ms > 0)
     }
 
     /// True if nothing new is placed on `n`: its disk is filling up, or it is
@@ -147,6 +156,7 @@ impl ClusterView {
             (keys.readers_prefix(), &mut self.readers),
             (keys.space_prefix(), &mut self.space),
             (keys.drains_prefix(), &mut self.drains),
+            (keys.fences_prefix(), &mut self.fences),
         ] {
             if let Some(n) = keys::parse_node_key(prefix, key) {
                 return set(table, n, value.map(str::to_string));
@@ -408,6 +418,20 @@ mod tests {
         assert!(!v.closed(node));
         assert!(v.apply(&K, &format!("/plinth/space/{}", node.0), Some("low")));
         assert!(v.closed(node) && !v.drained(node));
+    }
+
+    #[test]
+    fn an_engine_without_a_readable_fence_record_may_serve_for_ever() {
+        let node = NodeId(GroupId::in_dc(plinth_core::DcId(1), 4).expect("id").0);
+        let key = format!("/plinth/fences/{}", node.0);
+        let mut v = ClusterView::default();
+        assert_eq!(v.fenced_after(node), None);
+        for (value, after) in [("30000", Some(30_000)), ("0", None), ("soon", None)] {
+            assert!(v.apply(&K, &key, Some(value)));
+            assert_eq!(v.fenced_after(node), after, "{value}");
+        }
+        assert!(v.apply(&K, &key, None));
+        assert_eq!(v, ClusterView::default());
     }
 
     #[test]

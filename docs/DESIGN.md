@@ -460,7 +460,8 @@ What can be lost, and to what:
 | | one voter (syncing on commit) |
 |---|---|
 | Process crash | nothing |
-| Power loss or machine reboot | nothing |
+| Power loss or machine reboot | nothing, if the machine is back within `restore_after_ms` (10 min); after that it counts as lost |
+| Power loss of many machines | nothing, however long it takes: none is restored elsewhere by itself |
 | Lost disk or machine | the writes after the newest snapshot in S3 (restored elsewhere, below) |
 
 ### Restore
@@ -468,17 +469,42 @@ What can be lost, and to what:
 A 1-voter group whose engine is gone is restored on another engine as a
 new group, from its newest snapshot in S3. The planner's detector finds it
 due once its voter's helper has been missing from etcd for `[planner]
-restore_after_ms` (30 s; 0 turns restores off). So is a group that has given
-all its vshards away: it may still have to deliver what they sent, and until it
-says that it has (`Drained`), their new groups hold back what they send since.
-Only one with no vshard and nothing in S3 is left alone. The restore of G runs these steps, each repeatable from its record
+restore_after_ms` (10 min, longer than a reboot, since a restore gives up the
+writes after the snapshot; 0 turns restores off). The value is that of the
+voter's helper, which records it (`fences/<node>`, "Self-fence"), not the
+planner's. Without a record the old engine may serve for ever: its groups are
+not restored by themselves, and the planner says so once a minute (`ALARM: the
+engines [N] have groups of one voter and lost their helpers`). A group that has
+given all its vshards away is due too: it may still have to deliver what they
+sent, and until it says that it has (`Drained`), their new groups hold back what
+they send since. Only one with no vshard and nothing in S3 is left alone.
+
+Servers that are gone together are in their boot after a power cut, or cut
+off, with all their data. So while more than max(1, a tenth) of the servers
+that hold 1-voter groups are gone at once, no group is due by itself; the
+planner says so once a minute (`ALARM: N servers with groups of one voter are
+gone at once`), and the groups of a server that comes back go on there. For
+the ones that will not come back an operator drains their engines
+(`drains/<node>`): their groups are due all the same, once the voter was gone
+for `restore_after_ms` (its engine may live, and is fenced only then), and
+they no longer count as gone. When few enough are gone again, the wait for
+those starts over.
+
+`restore_after_ms` = 0 switches off only that search, on the planner that has
+it. A restore past its fence (step 3) is finished whatever the value, as nobody
+serves the group, and an operator can ask for one: a rescue ([below](#rescue))
+of G on any engine but G's own. That is also the way when he does not want to
+wait, or when the old engine may serve for ever.
+
+The restore of G runs these steps, each repeatable from its record
 `restores/<G>` (the claim, and once done the alarm with a log line and a
 count in the planner):
 
 1. **Claim.** Create the record (the new group G2, its engine with the
    fewest voter slots, G's voter) and G2's etcd record with no members, in
    one transaction: the id is G2's alone, at the first one free in this
-   DC's range after the highest in its etcd, and
+   DC's range after the highest in its etcd and the last one with an object in
+   any store ("An older etcd"), and
    nothing else uses G2 yet. Restores of one round each count the groups
    placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
@@ -523,7 +549,14 @@ count in the planner):
    after the leader sent it a snapshot. The leader then fetches G2's base
    at S. A crash before that write landed leaves an empty log. A 1-voter
    member with an empty log waits for its create or restore step again.
-5. **Map.** Each vshard of G goes from `(G, e)` to `(G2, e+1)` by
+5. **Map.** First G2 freezes each key whose move from G to another DC is
+   recorded (`Admin::FreezeStray`): that DC may have it already, and what G2
+   took for it would be lost. S may be from before that move, so nothing in it
+   refuses this: not a freeze of the key's vshard for a move that was given up
+   since, nor entries of the key that wait until its last home is drained. Those
+   go once the move is over (G was rid of them before it let the key go), or, if
+   it is undone, as they would have. The key's mover ends the move.
+   Then each vshard of G goes from `(G, e)` to `(G2, e+1)` by
    compare-and-swap, the commit point a move uses. G2 then serves it from
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
@@ -539,7 +572,9 @@ count in the planner):
    took would be lost with it. It lets it go only when told to: it names
    it to its helper (`GroupStatus::strays`), and the planner has it released
    once the new group has the vshard for good (`Admin::Kept`, "The vshard map
-   and live moves").
+   and live moves"). Until then the planner moves that vshard nowhere: G2 takes
+   no import of it, and `Kept` is asked anew after every move, also one that was
+   undone.
 
 **Moves cut off.** A move whose source or target was lost ends at the group
 restored from it. Only the steps that end a move follow a group that way
@@ -656,6 +691,16 @@ engine thus stays fenced, or fences, until a keep-alive arrives in a
 later normal tick. The helper refuses `restore_after_ms` below
 20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
 3-voter groups never fence.
+
+R is one value on both sides, though every helper has its own and an operator
+changes them one after another. The helper records its R in etcd without a
+lease (`fences/<node>`), and the detector waits for the recorded one. The record
+is never shorter than what the engine keeps to (`fence`). A longer R is recorded
+before the helper registers, so before the engine hears of it; with 0 the record
+goes. A shorter one, or the first, is recorded once the engine answered a
+`KeepAlive` that names it (`KeptAlive`): until then it keeps to the last
+helper's. A helper with restores off sends `KeepAlive { silence_ms: 0 }`, or an
+engine that had another one before would fence itself again and again.
 
 While fenced, a disk read or a unit load that finishes can still propose
 its write. A lone voter commits it, but the reply waits until the fence
@@ -808,7 +853,8 @@ old home let it go once the move was committed here.
 
 The planner refuses unless most of G's voters have no helper registered
 (checked again in the transaction of the fence), and N is a voter that hears
-no leader. With every voter gone, N may be any engine, and G2 starts from S.
+no leader. With every voter gone, as in a group of one voter, N may be any
+other engine, and G2 starts from S.
 If G changed its members just before the loss, etcd may still name one that
 left and lives, and the planner would wait for it for ever. So a copy that
 hears no leader reports the members it knows, and the planner records those of
@@ -827,7 +873,10 @@ one with the highest commit index, asks for the rescue there, and starts the
 others again once it is done.
 
 The operator must be sure that the gone servers stay off or come back with
-their helper: a helper drops G before its engine serves.
+their helper: a helper drops G before its engine serves. An engine that lives
+without its helper goes on serving G, one of a group of one voter until it
+fences itself ("Self-fence"), if it ever does: what it acknowledges after the
+rescue is lost. So stop such an engine first.
 
 G2 has one voter at first (the marker `log/<G2>.alone` lets it start so) and
 serves at once, syncing every write. The planner then makes its other copies,
@@ -842,6 +891,46 @@ that it is the only voter. So it does not elect itself at once, but waits for
 the others like any member whose log may lack entries, and goes on alone only
 after `Tune::lost_tail_alone_ms` (10 min), with an alarm. If it was alone in
 truth, that wait is the price and the damaged end is lost: nobody else had it.
+
+### An older etcd
+
+Etcd's data may be lost, and put back from an older copy. That one lacks the
+groups made since and names voters that are long gone. Taken for the truth, it
+would have a restored group restored a second time, from the snapshot of then
+and under an id in use, whose objects in S3 would go. So each round the planner
+first compares it with what the engines report. A group is recorded with its
+members before it starts, and its record stays: an engine that runs a group of
+this DC without one shows that etcd is older. Then the planner makes no step at
+all, and says once a minute `ALARM: etcd does not know N of the groups that
+run`; `create_groups` refuses too. The planner goes on once every group that
+runs has its record.
+
+The best way out is a newer copy: the data of any etcd member. Without one an
+operator writes what is missing:
+- A group made since: `groups/<G2>` (`voters=N;learners=`) and the vshards that
+  moved there, `map/<v>` = `<G2>:<epoch>`, one above the epoch in the copy for
+  each move since.
+- A group G restored since as G2 on engine N, which the planner's alarm of then
+  names: `groups/<G>` = `voters=;learners=;restored=<G2>`, `restores/<G>` =
+  `to=<G2>;node=N;gone=<old voter>;at=0;end=<snapshot>,0`, and
+  `groups/<G2>` last. The planner then finishes that restore again: G2 runs, and
+  gets every vshard the copy still gives G.
+
+With any copy restart the helpers after that, one by one: each writes its
+addresses and its time without a helper (`fences/<node>`, "Self-fence") again.
+
+An id is used once. The planner takes the next one by count from etcd, and
+etcd may have lost that count. Objects in S3 are named by group and log index,
+so a second group under an id would take the first one's snapshot for its own,
+and serve it after a restore. So for a new id (`create_groups`, a restore's G2)
+the helper of the new group's engine looks in every store, and the first id
+after the last one with an object is taken (`restore::free_group_id`). A helper
+whose disk has an id that etcd does not know logs an alarm at its start
+(`disk::claim`).
+
+Moves since the copy between groups that it knows are not noticed: the map names
+the old group, which answers `Moved`. So take a copy after every change of the
+map that matters, and keep the log lines of the planner.
 
 ## The units map and snapshots
 

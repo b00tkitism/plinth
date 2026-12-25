@@ -50,6 +50,9 @@ pub trait Cluster: Send + Sync {
     /// the new group `replaces` of a replaced claim, and return its index
     /// (`restore::store_base`).
     fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> impl Future<Output = Result<SnapEnd, String>> + Send;
+    /// On one node's helper: the first group id from `from` on that no store
+    /// has an object of, nor of a later one (`restore::free_group_id`).
+    fn free_group_on(&self, node: NodeId, from: GroupId) -> impl Future<Output = Result<GroupId, String>> + Send;
     /// One node's group status.
     fn status_of(&self, node: NodeId) -> impl Future<Output = Result<Vec<GroupStatus>, String>> + Send;
     /// Voters of a group per the DC's etcd.
@@ -114,6 +117,14 @@ impl Cluster for HelperCluster {
     async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
         match proto::call(&self.addr(node)?, &AdminRequest::RestoreBase { from, to, replaces }, self.timeout).await? {
             AdminReply::Restored(r) => r,
+            AdminReply::Done(Err(e)) => Err(e),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
+    async fn free_group_on(&self, node: NodeId, from: GroupId) -> Result<GroupId, String> {
+        match proto::call(&self.addr(node)?, &AdminRequest::FreeGroup(from), self.timeout).await? {
+            AdminReply::Free(r) => r,
             AdminReply::Done(Err(e)) => Err(e),
             other => Err(format!("unexpected reply {other:?}")),
         }
@@ -319,6 +330,8 @@ pub(crate) mod fake {
         /// The newest snapshot index of each group in the fake S3, and the
         /// restored bases stored: (node, from, to).
         pub snapshots: BTreeMap<GroupId, LogIndex>,
+        /// The last group with anything in the fake S3.
+        pub last_stored: Option<GroupId>,
         pub bases: Mutex<Vec<(NodeId, GroupId, GroupId)>>,
         /// Engines asked for their status, in order.
         pub asked: Mutex<Vec<NodeId>>,
@@ -369,6 +382,13 @@ pub(crate) mod fake {
             lock(&self.replaced).extend(replaces);
             lock(&self.bases).push((node, from, to));
             Ok((index, 4))
+        }
+
+        async fn free_group_on(&self, node: NodeId, from: GroupId) -> Result<GroupId, String> {
+            match self.gone.contains(&node) {
+                true => Err(format!("no helper registered for node {}", node.0)),
+                false => Ok(self.last_stored.map_or(from, |g| from.max(GroupId(g.0 + 1)))),
+            }
         }
 
         async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {

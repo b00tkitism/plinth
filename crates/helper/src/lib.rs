@@ -29,6 +29,7 @@ pub mod coord;
 mod disk;
 pub mod discovery;
 pub mod core;
+mod fence;
 pub mod files;
 pub mod heal;
 pub mod homemove;
@@ -144,6 +145,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
     let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
+    let fences_key = node_key(keys.fences_prefix(), cfg.node);
+    tokio::spawn(fence::once_kept(etcd.clone(), fences_key, cfg.planner.restore_after_ms, fence.kept.subscribe()));
     let marks = space::Marks { low_pct: cfg.disk_low_pct, stop_pct: cfg.disk_stop_pct };
     let (space_tx, space) = watch::channel(marks.first(&cfg.data_dir));
     tokio::spawn(space::watch(cfg.data_dir.clone(), marks, space_tx));
@@ -215,7 +218,9 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
     loop {
         let began = tokio::time::Instant::now();
         let attempt = async {
-            disk::claim(etcd, keys, cfg.node, &cfg.data_dir).await?;
+            if let Some(line) = disk::claim(etcd, keys, cfg.node, &cfg.data_dir).await? {
+                eprintln!("plinth-helper: {line}");
+            }
             Ok::<_, disk::ClaimError>(register(etcd, keys, cfg).await?)
         };
         // A step cut short is done over: both only write what is not there.
@@ -233,12 +238,14 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
     }
 }
 
-/// Register the engine's and helper's addresses in the DC's etcd. The
+/// Register the engine's and helper's addresses in the DC's etcd, and how long
+/// the engine may serve without this helper, before it hears of that. The
 /// helper's entry is leased: it goes away within
 /// `HELPER_LEASE_SECS` of this helper dying, so placement stops counting
 /// the node. The engine's entries stay (the engine outlives a helper
 /// restart). Returns the lease.
 async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Result<i64, coord::CoordError> {
+    fence::before(etcd, &node_key(keys.fences_prefix(), cfg.node), cfg.planner.restore_after_ms).await?;
     etcd.put(&node_key(keys.peers_prefix(), cfg.node), &cfg.engine_peer_addr).await?;
     etcd.put(&node_key(keys.clients_prefix(), cfg.node), &cfg.engine_client_addr).await?;
     let reader = node_key(keys.readers_prefix(), cfg.node);
@@ -629,6 +636,13 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
+            Action::FreeGroup(from) => {
+                let (events, stores) = (self.events.clone(), self.stores.clone());
+                tokio::spawn(async move {
+                    let result = restore::free_group_id(&stores, from).await;
+                    let _ = events.send(CoreEvent::FreeGroupFound(from, result)).await;
+                });
+            }
             Action::PruneStored { group, store, index, time } => {
                 let Some(s) = self.stores.get(store).cloned() else { return };
                 let (keep, slots) = (self.cfg.upload.snapshot_keep_ms, self.prune_slots.clone());
@@ -997,6 +1011,16 @@ mod tests {
         assert_eq!(left, vec!["/plinth/clients/281474976710660".to_string(), "/plinth/peers/281474976710660".to_string()]);
         c.set_down(true);
         assert!(register(&c, &EtcdKeys::default(), &cfg).await.is_err());
+    }
+
+    /// The engine hears of a longer time only from a registered helper.
+    #[tokio::test]
+    async fn a_longer_time_without_a_helper_is_recorded_with_the_registration() {
+        let (c, cfg) = (MemCoord::new(), test_config());
+        let key = "/plinth/fences/281474976710660";
+        c.put(key, "30000").await.unwrap();
+        register(&c, &EtcdKeys::default(), &cfg).await.unwrap();
+        assert_eq!(c.get(key).await.unwrap(), Some(cfg.planner.restore_after_ms.to_string()));
     }
 
     #[tokio::test]

@@ -151,6 +151,8 @@ pub enum CoreEvent {
         /// Result.
         result: Result<SnapEnd, String>,
     },
+    /// The first free group id from this one on (`Action::FreeGroup`).
+    FreeGroupFound(GroupId, Result<GroupId, String>),
     /// Background jobs created, replaced or removed these files under the
     /// engine's data directory (relative paths): the engine drops cached
     /// read handles of them.
@@ -310,6 +312,9 @@ pub enum Action {
         /// deleted first.
         replaces: Option<GroupId>,
     },
+    /// Look in the stores for the first free group id from this one on
+    /// (`restore::free_group_id`), then report `CoreEvent::FreeGroupFound`.
+    FreeGroup(GroupId),
     /// Delete the snapshots and side parts of `group` in store `store` that
     /// the part at `index` (log time `time`), just verified there, makes
     /// old (`jobs::prune_stored`).
@@ -460,6 +465,8 @@ pub struct Core {
     kept: BTreeMap<GroupId, KeptBlocks>,
     /// Restored bases being stored, (from, to), with who waits for each.
     restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
+    /// Requests waiting for a free group id, by the id asked from.
+    free_waiters: Vec<(GroupId, oneshot::Sender<AdminReply>)>,
     /// Groups whose `FromEngine::DrainKeys` scan runs.
     drain_scans: BTreeSet<GroupId>,
 }
@@ -500,6 +507,7 @@ impl Core {
             reindexing: BTreeMap::new(),
             kept: BTreeMap::new(),
             restore_waiters: Vec::new(),
+            free_waiters: Vec::new(),
             drain_scans: BTreeSet::new(),
         }
     }
@@ -581,6 +589,14 @@ impl Core {
                 }
                 vec![]
             }
+            CoreEvent::FreeGroupFound(from, result) => {
+                let (done, waiting) = std::mem::take(&mut self.free_waiters).into_iter().partition(|(asked, _)| *asked == from);
+                self.free_waiters = waiting;
+                for (_, reply) in done {
+                    let _ = reply.send(AdminReply::Free(result.clone()));
+                }
+                vec![]
+            }
             CoreEvent::Tick => {
                 self.status_age = self.status_age.map(|age| age.saturating_add(1));
                 for (_, p) in self.pending.iter_mut() {
@@ -642,7 +658,8 @@ impl Core {
     fn on_engine(&mut self, msg: FromEngine) -> Vec<Action> {
         match msg {
             // The link consumed the first hello; a repeat changes nothing.
-            FromEngine::Hello { .. } => vec![],
+            // Keep-alives are the link's too.
+            FromEngine::Hello { .. } | FromEngine::KeptAlive { .. } => vec![],
             FromEngine::Upload { group, object, path, sum } => self.on_upload(group, object, path, sum),
             FromEngine::Fetch { request, group, object, key } => {
                 if self.fetching.contains_key(&request) {
@@ -969,6 +986,10 @@ impl Core {
                     false => vec![],
                 }
             }
+            AdminRequest::FreeGroup(from) => {
+                self.free_waiters.push((from, reply));
+                vec![Action::FreeGroup(from)]
+            }
             // One job per restore; a repeat while it runs waits for it.
             AdminRequest::RestoreBase { from, to, replaces } => {
                 let running = self.restore_waiters.iter().any(|(job, _)| *job == (from, to));
@@ -1200,6 +1221,23 @@ mod tests {
         assert!(other.try_recv().is_err(), "still running");
         c.handle(CoreEvent::RestoreBaseDone { from: GroupId(2), to: GroupId(4), result: Err("no snapshot".into()) });
         assert_eq!(other.try_recv(), Ok(AdminReply::Restored(Err("no snapshot".into()))));
+    }
+
+    /// Everyone who asked from the same id gets the answer.
+    #[test]
+    fn a_free_group_id_answers_who_asked() {
+        let mut c = core();
+        let (a, mut first) = call(&mut c, AdminRequest::FreeGroup(GroupId(3)));
+        assert_eq!(a, vec![Action::FreeGroup(GroupId(3))]);
+        let (_, mut second) = call(&mut c, AdminRequest::FreeGroup(GroupId(3)));
+        let (_, mut other) = call(&mut c, AdminRequest::FreeGroup(GroupId(4)));
+        c.handle(CoreEvent::FreeGroupFound(GroupId(3), Ok(GroupId(7))));
+        assert_eq!(first.try_recv(), Ok(AdminReply::Free(Ok(GroupId(7)))));
+        assert_eq!(second.try_recv(), Ok(AdminReply::Free(Ok(GroupId(7)))));
+        assert!(other.try_recv().is_err());
+        c.handle(CoreEvent::FreeGroupFound(GroupId(3), Ok(GroupId(7))));
+        c.handle(CoreEvent::FreeGroupFound(GroupId(4), Err("no store".into())));
+        assert_eq!(other.try_recv(), Ok(AdminReply::Free(Err("no store".into()))));
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub enum AdminRequest {
     /// helper holds (`Action::StoreAgain`). `Done` at once; it goes on in
     /// the background.
     StoreAgain(Gap),
+    /// The first group id from this one on that no store has an object of
+    /// (`restore::free_group_id`).
+    FreeGroup(GroupId),
 }
 
 /// A helper's answer.
@@ -61,6 +64,8 @@ pub enum AdminReply {
     /// Result of `RestoreBase`: the snapshot restored, by its index and the
     /// term of the log's entry there.
     Restored(Result<SnapEnd, String>),
+    /// Result of `FreeGroup`.
+    Free(Result<GroupId, String>),
 }
 
 /// Where a snapshot ends: its index and the term of the log's entry there.
@@ -108,6 +113,10 @@ impl Wire for AdminRequest {
                 group.encode(out);
                 damaged.encode(out);
             }
+            AdminRequest::FreeGroup(from) => {
+                out.push(5);
+                from.encode(out);
+            }
         }
     }
 
@@ -118,6 +127,7 @@ impl Wire for AdminRequest {
             2 => Ok(AdminRequest::Status),
             3 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
             4 => Ok(AdminRequest::StoreAgain(Gap { group: GroupId::decode(r)?, damaged: Option::<String>::decode(r)? })),
+            5 => Ok(AdminRequest::FreeGroup(GroupId::decode(r)?)),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -161,6 +171,19 @@ impl Wire for AdminReply {
                     }
                 }
             }
+            AdminReply::Free(r) => {
+                out.push(4);
+                match r {
+                    Ok(group) => {
+                        out.push(0);
+                        group.encode(out);
+                    }
+                    Err(e) => {
+                        out.push(1);
+                        e.encode(out);
+                    }
+                }
+            }
         }
     }
 
@@ -177,6 +200,11 @@ impl Wire for AdminReply {
                 0 => Ok(AdminReply::Restored(Ok((LogIndex::decode(r)?, r.u64()?)))),
                 1 => Ok(AdminReply::Restored(Err(String::decode(r)?))),
                 tag => Err(DecodeError::BadTag { what: "Restored", tag }),
+            },
+            4 => match r.u8()? {
+                0 => Ok(AdminReply::Free(Ok(GroupId::decode(r)?))),
+                1 => Ok(AdminReply::Free(Err(String::decode(r)?))),
+                tag => Err(DecodeError::BadTag { what: "Free", tag }),
             },
             tag => Err(DecodeError::BadTag { what: "AdminReply", tag }),
         }
@@ -285,6 +313,7 @@ mod tests {
         round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base }, key: "move/v2/3d".into() });
         round(AdminRequest::StoreAgain(Gap::lost(GroupId(7))));
         round(AdminRequest::StoreAgain(Gap { group: GroupId(7), damaged: Some("dc1/7/warm/1".into()) }));
+        round(AdminRequest::FreeGroup(GroupId(7)));
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9), term: 4 }));
@@ -299,6 +328,8 @@ mod tests {
         round(AdminReply::Exported(Err("x".into())));
         round(AdminReply::Restored(Ok((LogIndex(9), 4))));
         round(AdminReply::Restored(Err("none".into())));
+        round(AdminReply::Free(Ok(GroupId(9))));
+        round(AdminReply::Free(Err("no store".into())));
         round(AdminReply::Status(vec![GroupStatus {
             group: GroupId(1),
             role: Role::Leader,

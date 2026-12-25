@@ -260,7 +260,7 @@ impl<E: ShellEngine> State<E> {
             MoveCmd::Release { unit, home, epoch } => self.release(*unit, *home, *epoch, fx),
             MoveCmd::Unfreeze { unit, epoch } => self.unfreeze(*unit, *epoch, fx),
             MoveCmd::DropImport { unit, epoch } => self.drop_import(*unit, *epoch, fx),
-            MoveCmd::FreezeStray { vshard, epoch } => self.freeze(ctx, MoveUnit::VShard(*vshard), *epoch, true, fx),
+            MoveCmd::FreezeStray { unit, epoch } => self.freeze(ctx, *unit, *epoch, true, fx),
         }
     }
 
@@ -287,10 +287,11 @@ impl<E: ShellEngine> State<E> {
     /// active here or the step is stale; a repeat freeze answers Ok and only
     /// notes a later move's epoch. A closing slice runs first (see the module
     /// docs), then the unit's stream positions are noted (`drained`).
-    /// `gone`: a vshard that went to another group after the state this group was
-    /// restored from. What a move has to wait for was over when the old group let
-    /// it go, so it refuses nothing here: a key frozen in that state goes with the
-    /// vshard, and entries held in it go on.
+    /// `gone`: a unit that left after the state this group was restored from
+    /// (`MoveCmd::FreezeStray`). What a move has to wait for was over when the
+    /// old group let a vshard go, so it refuses nothing here: a key frozen in
+    /// that state goes with the vshard, and entries held in it go on. A key's
+    /// move may still be undone: its entries go on with its `Release`.
     fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, gone: bool, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
@@ -323,7 +324,10 @@ impl<E: ShellEngine> State<E> {
                 }
             }
             MoveUnit::Key(key) => {
-                if !self.key_unit_vshard_active(key) {
+                // That state may be from inside a move of the vshard that was
+                // given up since.
+                let here = self.key_unit_vshard_active(key) || gone && self.frozen(MoveUnit::VShard(key.vshard()));
+                if !here {
                     return Err(CoreError::Moved { epoch: self.sh.map_epoch });
                 }
                 if self.sh.vshards.get(&key.vshard()).is_some_and(|v| v.away.contains_key(&key)) {
@@ -332,7 +336,7 @@ impl<E: ShellEngine> State<E> {
                 match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
                     Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported key cannot be frozen"),
-                    _ if self.waits_for_last_move(unit) => return waits(),
+                    _ if !gone && self.waits_for_last_move(unit) => return waits(),
                     // A key never written is frozen too: its export is an empty key.
                     Some(UnitStatus::Active) | None => {
                         if !self.slice_now(ctx, true, fx) {
@@ -700,6 +704,8 @@ impl<E: ShellEngine> State<E> {
                     Some(UnitStatus::Frozen) if self.sh.vshards.contains_key(&key.vshard()) => {
                         self.remove_key(bkey(key));
                         self.note_away(key, home);
+                        // Of a `FreezeStray`: over, as the move is.
+                        self.sh.outbox.let_go(&[unit], &mut fx.outbox);
                     }
                     _ => return invalid("only a frozen key is released"),
                 }
@@ -784,13 +790,13 @@ impl<E: ShellEngine> State<E> {
     pub(crate) fn move_touches(&self, m: &MoveCmd, f: &mut impl FnMut(BKey)) {
         let unit = match m {
             MoveCmd::Freeze { unit, .. }
+            | MoveCmd::FreezeStray { unit, .. }
             | MoveCmd::Import { unit, .. }
             | MoveCmd::Activate { unit, .. }
             | MoveCmd::Release { unit, .. }
             | MoveCmd::Unfreeze { unit, .. }
             | MoveCmd::DropImport { unit, .. }
             | MoveCmd::ImportDelta { unit, .. } => *unit,
-            MoveCmd::FreezeStray { vshard, .. } => MoveUnit::VShard(*vshard),
         };
         match unit {
             MoveUnit::Key(k) => f(bkey(k)),

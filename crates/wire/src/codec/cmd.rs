@@ -6,7 +6,7 @@ use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCm
 use plinth_core::config::{FollowerApply, GroupTune};
 use plinth_core::engine::StreamEntry;
 use plinth_core::limits::CURSOR_NAME_MAX;
-use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 
 /// Encode a core command with its tag, inside an engine's command encoding.
 pub fn put_core_cmd(out: &mut Vec<u8>, cmd: CoreCmdRef<'_>) {
@@ -396,9 +396,9 @@ impl Wire for MoveCmd {
                 object.encode(out);
                 epoch.encode(out);
             }
-            MoveCmd::FreezeStray { vshard, epoch } => {
+            MoveCmd::FreezeStray { unit, epoch } => {
                 put_tag(out, 7);
-                vshard.encode(out);
+                unit.encode(out);
                 epoch.encode(out);
             }
         }
@@ -412,7 +412,7 @@ impl Wire for MoveCmd {
             4 => Ok(MoveCmd::Unfreeze { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             5 => Ok(MoveCmd::DropImport { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             6 => Ok(MoveCmd::ImportDelta { unit: MoveUnit::decode(r)?, object: ObjectRef::decode(r)?, epoch: r.u64()? }),
-            7 => Ok(MoveCmd::FreezeStray { vshard: VShardId::decode(r)?, epoch: r.u64()? }),
+            7 => Ok(MoveCmd::FreezeStray { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "MoveCmd", tag }),
         }
     }
@@ -623,7 +623,7 @@ mod tests {
             MoveCmd::Unfreeze { unit, epoch },
             MoveCmd::DropImport { unit, epoch },
             MoveCmd::ImportDelta { unit, object, epoch },
-            MoveCmd::FreezeStray { vshard: VShardId(5), epoch },
+            MoveCmd::FreezeStray { unit, epoch },
         ];
         for (tag, step) in (0u8..).zip(steps) {
             let mut out = Vec::new();

@@ -201,16 +201,16 @@ pub const KEEPALIVE_MS: u64 = 1_000;
 
 /// The self-fence of 1-voter engines (`ToEngine::KeepAlive`). The planner
 /// restores a group once its voter's helper has been missing from etcd for
-/// `restore_after_ms` (R). The link sends keep-alives only while its
-/// registration was renewed within `fresh_ms` = R/4, and the engine fences
-/// itself after `silence_ms` = R/2 without one. The registration lease
-/// cannot expire before its last renewal began, so the engine is fenced
-/// at most 3R/4 after it, before any restore starts; R/4 is left for
-/// clock drift, the 1 s keep-alive period, its tick and local delays.
+/// that helper's `restore_after_ms` (R, as recorded: `fence`). The link sends
+/// keep-alives only while its registration was renewed within `fresh_ms` =
+/// R/4, and the engine fences itself after `silence_ms` = R/2 without one. The
+/// registration lease cannot expire before its last renewal began, so the
+/// engine is fenced at most 3R/4 after it, before any restore starts; R/4 is
+/// left for clock drift, the 1 s keep-alive period, its tick and local delays.
 /// A new connection's map ends the fence, so it goes only after
 /// `restored_now`.
 pub struct Fence<K> {
-    /// The silence the engine allows (0: keep-alives are not sent).
+    /// The silence the engine allows (0: any).
     pub silence_ms: u64,
     /// The newest renewal a keep-alive needs.
     pub fresh_ms: u64,
@@ -220,12 +220,14 @@ pub struct Fence<K> {
     pub etcd: K,
     /// Its keys.
     pub keys: EtcdKeys,
+    /// The engine said that it keeps to `silence_ms`.
+    pub kept: watch::Sender<bool>,
 }
 
 impl<K: Coord> Fence<K> {
     /// The bounds for `restore_after_ms` (0: restores off, no fence).
     pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>, etcd: K, keys: EtcdKeys) -> Self {
-        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, etcd, keys }
+        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, etcd, keys, kept: watch::Sender::new(false) }
     }
 
     /// When the last renewal began, while a keep-alive may rely on it.
@@ -233,9 +235,10 @@ impl<K: Coord> Fence<K> {
         (*self.renewed.borrow()).filter(|at| at.elapsed() < Duration::from_millis(self.fresh_ms))
     }
 
-    /// The keep-alive to send now, if any.
+    /// The keep-alive to send now, if any. With restores off it is for an
+    /// engine whose last helper had them on: no silence counts any more.
     fn keep_alive(&self) -> Option<ToEngine> {
-        (self.silence_ms > 0 && self.fresh().is_some()).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
+        (self.silence_ms == 0 || self.fresh().is_some()).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
     }
 
     /// The groups restored so far, with the group each was restored as:
@@ -332,6 +335,7 @@ async fn session<K: Coord>(
                 }
             }
             r = read(&mut s, &mut frames, &mut buf) => match r? {
+                Some(FromEngine::KeptAlive { silence_ms }) if silence_ms == fence.silence_ms => drop(fence.kept.send_replace(true)),
                 Some(msg) if !passed_on(&msg, &sent) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
                 Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
                 None => return Err("engine closed the connection".into()),
@@ -524,7 +528,8 @@ mod tests {
     }
 
     /// Keep-alives go only while the registration was renewed within
-    /// `fresh_ms`, and never with restores off.
+    /// `fresh_ms`. With restores off no engine fences itself, nor one that had
+    /// another helper before.
     #[tokio::test]
     async fn keep_alives_need_a_fresh_renewal() {
         let (tx, rx) = watch::channel(None);
@@ -535,8 +540,8 @@ mod tests {
         assert_eq!(fence.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
         tx.send_replace(tokio::time::Instant::now().checked_sub(Duration::from_millis(7_500)));
         assert_eq!(fence.keep_alive(), None, "renewed too long ago");
-        let off = Fence::for_restores(0, watch::channel(Some(tokio::time::Instant::now())).1, MemCoord::new(), EtcdKeys::default());
-        assert_eq!(off.keep_alive(), None, "restores off");
+        let off = Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default());
+        assert_eq!(off.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 0 }), "restores off");
     }
 
     /// A helper cut off from etcd still holds its last view, in which its
@@ -565,7 +570,9 @@ mod tests {
             let gone = plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(3)) };
             etcd.put(&keys.group_key(dc1(2)), &plinth_directory::keys::group_value(&gone)).await.unwrap();
             etcd.set_down(true);
-            tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, Fence::for_restores(30_000, renewed, etcd.clone(), keys), space));
+            let fence = Fence::for_restores(30_000, renewed, etcd.clone(), keys);
+            let mut kept = fence.kept.subscribe();
+            tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, fence, space));
             let (mut s, _) = listener.accept().await.unwrap();
             let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
             engine_write(&mut s, &FromEngine::Hello { node: N1 }).await;
@@ -582,6 +589,11 @@ mod tests {
             assert_eq!(early().await, Some(ToEngine::Admin(Admin::DropGroup { group: dc1(2), to: dc1(3) })));
             assert_eq!(early().await, Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
             assert!(matches!(early().await, Some(ToEngine::Map { .. })));
+            // Only the engine knows which silence it keeps to.
+            engine_write(&mut s, &FromEngine::KeptAlive { silence_ms: 60_000 }).await;
+            assert!(tokio::time::timeout(Duration::from_millis(100), kept.wait_for(|k| *k)).await.is_err(), "of the helper before");
+            engine_write(&mut s, &FromEngine::KeptAlive { silence_ms: 15_000 }).await;
+            assert!(kept.wait_for(|k| *k).await.is_ok());
         }
     }
 
@@ -594,7 +606,7 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
         let (space_tx, space) = watch::channel(DiskSpace::Low);
-        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default()), space));
+        tokio::spawn(run(addr, NodeId(7), view_rx, out_rx, ev_tx, Fence::for_restores(30_000, watch::channel(None).1, MemCoord::new(), EtcdKeys::default()), space));
 
         // A wrong node id is refused.
         let (mut s, _) = listener.accept().await.unwrap();

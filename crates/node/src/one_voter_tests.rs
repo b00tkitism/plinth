@@ -2273,6 +2273,51 @@ fn a_restored_group_takes_nothing_for_a_vshard_it_gave_away() {
     assert_eq!(c.step(2, Admin::Release { group: G3, unit, home: DcId(1), epoch: 2 }), Ok(()));
 }
 
+/// Group 1's snapshot is from inside a move of key `a`'s vshard: it is frozen
+/// there. The move was given up, and `a` began to go to another DC. The restore
+/// freezes the key all the same: what group 2 has on its way to it is not taken,
+/// or it would go with the copy here. That move is undone in the end, and each
+/// credit lands once.
+#[test]
+fn a_restored_group_takes_nothing_for_a_key_that_is_leaving() {
+    let (a, b) = (key(42), key(7));
+    let (mut c, _, from_1, from_2) = handover_world(a, b, Ho { lag: false, restart: false, spill: false });
+    let (unit, leaving) = (MoveUnit::VShard(a.vshard()), MoveUnit::Key(a));
+    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit, epoch: 2 }), Ok(()));
+    let frozen = c.status(0, G1).applied.0;
+    assert!((0..30).any(|_| c.newest_snapshot(G1).is_some_and(|s| s >= frozen) || c.run_until(1_000, |_, _| false)), "no snapshot");
+    let s = c.newest_snapshot(G1).unwrap_or(0);
+    assert_eq!(c.step(0, Admin::Unfreeze { group: G1, unit, epoch: 2 }), Ok(()));
+
+    c.w.frozen = Some(0);
+    c.w.cut = None;
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    members(&mut c, G1, &[]);
+    for i in [1, 2] {
+        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+    }
+    members(&mut c, G3, &[3]);
+    assert_eq!(c.step(2, start), Ok(()));
+    c.wait_serving(2, G3, 10_000);
+    assert_eq!(c.step(2, Admin::FreezeStray { group: G3, unit: leaving, epoch: 1 }), Ok(()));
+    let balance_here = |c: &Lone| {
+        let state = c.w.nodes[2].leader_state(G3).expect("leads");
+        state.sh.units.get(&plinth_state::store::bkey(a)).expect("the key is here").balance
+    };
+    let before = balance_here(&c);
+    serve_restored(&mut c, 2, &[a, quiet_key()]);
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    c.run_until(5_000, |_, _| false);
+    assert_eq!(balance_here(&c), before, "taken for a key that is leaving: {}", c.w.describe());
+
+    assert_eq!(c.step(2, Admin::Unfreeze { group: G3, unit: leaving, epoch: 1 }), Ok(()));
+    assert!(c.run_until(20_000, |w, _| drained(w, 1, G2) && drained(w, 2, G3)), "queues not drained: {}", c.w.describe());
+    c.run_until(5_000, |_, _| false);
+    let start = plinth_kvtest::INITIAL_BALANCE;
+    assert_eq!(balance(&mut c, 2, 60, a), start - from_1 + from_2, "every credit from group 2 once: {}", c.w.describe());
+    assert_eq!(balance(&mut c, 1, 61, b), start - from_2 + from_1, "every credit from group 1 once");
+}
+
 /// A restored group serves a vshard as soon as the map gives it that one. Its
 /// timers wait until the map names the old group for none any more: one of them
 /// may go to another group still, with a move that is just being committed. They

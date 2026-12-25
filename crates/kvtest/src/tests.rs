@@ -1684,7 +1684,7 @@ fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() 
     assert_eq!(h.one(mv(MoveCmd::Freeze { unit: MoveUnit::Key(leaving), epoch: 1 })).0, done);
 
     let mut r = restored_as(&mut h, NEW);
-    let freeze = |epoch| mv(MoveCmd::FreezeStray { vshard: key(1).vshard(), epoch });
+    let freeze = |epoch| mv(MoveCmd::FreezeStray { unit: vshard, epoch });
     assert!(matches!(r.one(freeze(2)).0, KvReply::Err(CoreError::Invalid(_))), "served here since that move");
     assert!(r.s.sh.key_served(key(1)));
     assert_eq!(r.one(freeze(3)).0, done);
@@ -1700,6 +1700,63 @@ fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() 
     assert_eq!(r.one(mv(MoveCmd::Release { unit: vshard, home: DC, epoch: 3 })).0, done);
     assert!(r.s.frozen_keys().is_empty() && !r.s.sh.vshards.contains_key(&key(1).vshard()));
     assert!(matches!(r.one(freeze(3)).0, KvReply::Err(CoreError::Invalid(_))), "gone");
+}
+
+/// A key began to go to another DC after the state a group was restored from.
+/// Its vshard is frozen in that state, for a move that was given up since. The key
+/// is frozen all the same, and stays so once the vshard is served.
+#[test]
+fn a_key_that_is_leaving_is_frozen_in_a_frozen_vshard_of_a_restored_group() {
+    let done = KvReply::Done { version: 0 };
+    let (unit, vshard) = (MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard()));
+    let mut h = H::new();
+    h.put(1, 7, None);
+    assert_eq!(h.one(mv(MoveCmd::Freeze { unit: vshard, epoch: 2 })).0, done);
+    let mut r = restored_as(&mut h, GroupId(9));
+    assert!(matches!(r.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, KvReply::Err(CoreError::Moved { .. })), "an ordinary move waits");
+    assert_eq!(r.one(mv(MoveCmd::FreezeStray { unit, epoch: 1 })).0, done);
+    assert_eq!(r.one(mv(MoveCmd::Unfreeze { unit: vshard, epoch: 2 })).0, done);
+    assert!(r.s.frozen(unit) && !r.s.sh.key_served(key(1)));
+    assert_eq!(r.s.frozen_keys(), [(unit, 1)], "so that its move is looked for");
+    let gone = MoveUnit::Key(key(2));
+    r.one(mv(MoveCmd::Freeze { unit: MoveUnit::VShard(key(2).vshard()), epoch: 2 }));
+    assert_eq!(r.one(mv(MoveCmd::Release { unit: MoveUnit::VShard(key(2).vshard()), home: DC, epoch: 2 })).0, done);
+    assert!(matches!(r.one(mv(MoveCmd::FreezeStray { unit: gone, epoch: 1 })).0, KvReply::Err(CoreError::Moved { .. })), "not here");
+}
+
+/// As above, but in that state the key had just come from yet another DC, and
+/// entries of it wait until its home there is drained. They wait on while the
+/// key's move may be undone; they go once it is over, as the old group had to be
+/// rid of them to let the key go. Only then is the key drained.
+#[test]
+fn a_key_that_is_leaving_is_frozen_while_entries_of_it_wait_in_a_restored_group() {
+    let done = KvReply::Done { version: 0 };
+    let unit = MoveUnit::Key(key(3));
+    for undone in [true, false] {
+        let mut far = H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2));
+        far.put(3, 1, None);
+        let mut h = H::new();
+        move_in(&mut far, &mut h, unit, 2);
+        let debit = KvCmd::Debit { from: key(3), to: KeyAt { key: key(2), dc: DC }, group: Some(OTHER), amount: 1 };
+        assert!(h.one(debit).1.outbox.is_empty(), "the credit waits");
+
+        let mut r = restored_as(&mut h, GroupId(9));
+        let (reply, fx) = r.one(mv(MoveCmd::FreezeStray { unit, epoch: 3 }));
+        assert_eq!((reply, fx.outbox.len()), (done.clone(), 0));
+        assert!(r.s.frozen(unit) && !r.s.drained(unit));
+        if undone {
+            assert_eq!(r.one(mv(MoveCmd::Unfreeze { unit, epoch: 3 })).1.outbox.len(), 0, "the home before may still send some");
+            let requeue = r.s.requeue_due(|_, _| Some(OTHER), &[unit], 16).expect("that one answered");
+            assert_eq!(r.one(requeue).1.outbox.len(), 1);
+            continue;
+        }
+        let (reply, fx) = r.one(mv(MoveCmd::Release { unit, home: DcId(2), epoch: 3 }));
+        assert_eq!((reply, fx.outbox.len()), (done.clone(), 1));
+        assert!(!r.s.drained(unit), "it is on its way");
+        let stream = sk(GroupId(9), OTHER);
+        r.one(ack(stream, r.s.sh.outbox.streams.out[&stream].last.0, restored_epoch(GroupId(9))));
+        assert!(r.s.drained(unit), "its new home waits for ever");
+    }
 }
 
 /// A group is asked by a `Freeze` whether it has what a move brought. An import

@@ -464,7 +464,7 @@ fn a_stray_vshards_entries_all_come_back_from_disk() {
     let all = |_, v: VShardId| Some(group_of(v));
     assert!(h.s.requeue_due(all, &[], 16).is_none() && h.read_back(all).is_none(), "the old groups did not answer");
 
-    let sent = h.one(KvCmd::Core(CoreCmd::Move(MoveCmd::FreezeStray { vshard: key(1).vshard(), epoch: 2 }))).outbox.len();
+    let sent = h.one(KvCmd::Core(CoreCmd::Move(MoveCmd::FreezeStray { unit: v, epoch: 2 }))).outbox.len();
     assert!(sent <= 4_096, "{sent} in one step");
     let mut h = h.restored();
     h.let_go(|h| assert!(!h.s.drained(v), "they are on their way"));
