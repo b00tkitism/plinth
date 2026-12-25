@@ -1223,6 +1223,8 @@ is never active in two groups. The planner does the same every round with a
 move of its own that failed, until its groups answer. An undone move does not
 wait for a target of which no voter has a helper any more: nobody serves the
 import that such an engine may come back with, and the next move there drops it.
+A vshard move that somebody else began, and that got no further for
+`[planner] lock_ttl_ms` (10 min), has lost its mover: the planner ends it too.
 
 A vshard is first assigned by creating its key as `(G, 1)` only if absent,
 then `Activate(v, 1)` on G with no import, which only works for a vshard its

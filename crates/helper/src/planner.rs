@@ -36,7 +36,7 @@ use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Members, Role};
 use plinth_core::copies::{self, add_pairs, Copies, CopyStep, EngineView, Placement, Presence};
-use plinth_core::{DcId, GroupId, Key, LeftKey, LogIndex, MoveUnit, NodeId, VShardId};
+use plinth_core::{DcId, GroupId, Key, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -898,6 +898,8 @@ pub struct Driver<C, K> {
     /// Vshards whose move is still recorded because a step failed: tried
     /// again every round.
     unfinished: BTreeSet<VShardId>,
+    /// The recorded vshard moves of others (`take_abandoned`).
+    foreign: BTreeMap<VShardId, Foreign>,
     /// The keys noted as gone from this DC, as far as this driver knows.
     left: BTreeMap<Key, Left>,
 }
@@ -906,7 +908,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), left: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -960,6 +962,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             self.held = true;
             // Nobody looked for a while: what is missing now counts anew.
             self.silent = Silent::default();
+            self.foreign.clear();
             self.detector = Detector::default();
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
         }
@@ -979,7 +982,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if let Err(e) = self.settle_strays(&statuses, &mut log).await {
             log.push(format!("the vshards that restored groups have too much: {e}"));
         }
-        let mut busy = self.moving().await?;
+        let open = self.intents().await?;
+        self.take_abandoned(&open, &view, now_ms, &mut log);
+        let mut busy: BTreeSet<GroupId> = open.iter().flat_map(|i| [i.from, i.to]).collect();
         if self.cfg.voters == Voters::THREE {
             let unrecorded = unrecorded(&view, &statuses);
             for (group, members) in &unrecorded {
@@ -1105,7 +1110,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// nobody serves the vshard, and its groups stay out of balancing. Each
     /// step is tried once a round, so a group without a leader holds up
     /// neither transfers nor restores. A move an operator runs is not ours
-    /// and goes on.
+    /// and goes on, while somebody runs it (`take_abandoned`).
     async fn finish_moves(&mut self, log: &mut Vec<String>) -> Result<(), String> {
         if self.unfinished.is_empty() {
             return Ok(());
@@ -1123,6 +1128,27 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
         self.mover.step_timeout = wait;
         Ok(())
+    }
+
+    /// The mover of a vshard may be gone: an operator's tool that was stopped.
+    /// Then nobody serves the vshard, or both its groups stay as they are, until
+    /// somebody ends the move. This planner does, from the next round on, once
+    /// the move got no further for `lock_ttl_ms`, which outlasts any that runs.
+    /// (Were it alive, one map swap would win.)
+    fn take_abandoned(&mut self, open: &[MoveIntent], view: &ClusterView, now_ms: u64, log: &mut Vec<String>) {
+        let mut before = std::mem::take(&mut self.foreign);
+        for i in open {
+            let Some(v) = vshard_of(i).filter(|v| !self.unfinished.contains(v)) else { continue };
+            let owner = view.map.get(&v).copied();
+            let same = before.remove(&v).filter(|f| f.intent == *i && f.owner == owner);
+            let seen = same.unwrap_or_else(|| Foreign { intent: i.clone(), owner, since: now_ms });
+            if now_ms.saturating_sub(seen.since) >= self.cfg.lock_ttl_ms {
+                log.push(format!("the move of vshard {} from group {} to {} was left unfinished: this planner ends it", v.0, i.from.0, i.to.0));
+                self.unfinished.insert(v);
+            } else {
+                self.foreign.insert(v, seen);
+            }
+        }
     }
 
     /// See to the keys whose home left this DC (`HomeMover::note_left`). A
@@ -1322,11 +1348,15 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let entries = self.mover.map.get_prefix(self.mover.keys.moves_prefix()).await.map_err(|e| e.to_string())?;
         Ok(entries.iter().filter_map(|(k, v)| self.mover.keys.parse_intent(k, v)).collect())
     }
+}
 
-    /// Groups named by a recorded move (either side).
-    async fn moving(&self) -> Result<BTreeSet<GroupId>, String> {
-        Ok(self.intents().await?.iter().flat_map(|i| [i.from, i.to]).collect())
-    }
+/// A vshard move that somebody else runs, or ran.
+struct Foreign {
+    /// Its record, and the vshard's owner in the map.
+    intent: MoveIntent,
+    owner: Option<(GroupId, MapEpoch)>,
+    /// Since when both are the same.
+    since: u64,
 }
 
 /// The end of `group`'s log, as far as any copy that answered knows; `None`
@@ -2377,6 +2407,45 @@ pub(crate) mod tests {
         assert!(steps.ends_with(&[activate, Admin::Kept { group: dc1(2), unit, epoch: 2 }, Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 2 }]), "vshard 1 is served by nobody: {steps:?}");
         assert_eq!(d.mover.map.get(&ours).await.unwrap(), None, "finished");
         assert_eq!(d.mover.read_map(VShardId(9)).await, Ok(Some((dc1(1), MapEpoch(1)))), "the operator's move goes on");
+    }
+
+    /// An operator's tool was stopped in the middle of a move: nobody serves
+    /// the vshard. The planner ends the move once it got no further for the time
+    /// the lock allows a silent planner, counted anew whenever it did.
+    #[tokio::test]
+    async fn the_planner_ends_a_move_whose_mover_is_gone() {
+        const V: VShardId = VShardId(9);
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(2), NodeId(2));
+        let mut view = view_for(&c);
+        view.map.insert(V, (dc1(1), MapEpoch(4)));
+        let (tx, rx) = tokio::sync::watch::channel(Arc::new(view.clone()));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+        put_map(&m, &[(V.0, 1, 4)]).await;
+        let mut d = Driver { clock: || 0, ..Driver::new(m, rx, NodeId(7), cfg()) };
+        d.round(0).await.unwrap();
+        let unit = MoveUnit::VShard(V);
+        let key = d.mover.keys.move_key(unit);
+        let theirs = |epoch| MoveIntent { unit, from: dc1(1), to: dc1(2), epoch, dcs: None, object: None };
+        let limit = cfg().lock_ttl_ms;
+        d.mover.map.put(&key, &intent_value(&theirs(3))).await.unwrap();
+        d.round(1_000).await.unwrap();
+        // Another move of it, and then the map changed.
+        d.mover.map.put(&key, &intent_value(&theirs(4))).await.unwrap();
+        d.round(limit).await.unwrap();
+        view.map.insert(V, (dc1(1), MapEpoch(5)));
+        tx.send(Arc::new(view)).unwrap();
+        put_map(&d.mover, &[(V.0, 1, 5)]).await;
+        d.round(limit + 2_000).await.unwrap();
+        let log = d.round(2 * limit + 1_999).await.unwrap();
+        assert!(!log.iter().any(|l| l.contains("vshard 9")) && d.mover.cluster.steps().is_empty(), "{log:?}");
+        let log = d.round(2 * limit + 2_000).await.unwrap();
+        assert!(log.iter().any(|l| l.starts_with("the move of vshard 9")), "{log:?}");
+        let log = d.round(2 * limit + 3_000).await.unwrap();
+        assert!(log.iter().any(|l| l.starts_with("recovered vshard 9: Ok(Aborted")), "{log:?}");
+        assert_eq!(d.mover.cluster.steps(), vec![Admin::Unfreeze { group: dc1(1), unit, epoch: 5 }, Admin::DropImport { group: dc1(2), unit, epoch: 5 }]);
+        assert_eq!(d.mover.map.get(&key).await.unwrap(), None);
     }
 
     /// What a previous planner left and the takeover could not finish is
