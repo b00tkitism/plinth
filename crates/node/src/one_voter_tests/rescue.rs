@@ -4,6 +4,7 @@
 use super::*;
 use plinth_core::feed::{FeedFrom, FeedPos};
 use plinth_core::request::CoreRequest;
+use plinth_core::StreamKey;
 use plinth_state::store::UnitStatus;
 
 /// Three engines with group 1 and two more, slices and snapshots as fast as
@@ -68,6 +69,11 @@ fn lose_two(c: &mut Lone) {
     let all = last(&c.w, 0, G1);
     assert!(c.run_until(1_000, |w, _| last(w, LAST, G1) == all), "{}", c.w.describe());
     c.w.dead = [0, 1].into();
+    no_leader(c);
+}
+
+/// The last copy hears no leader any more.
+fn no_leader(c: &mut Lone) {
     assert!(c.run_until(5_000, |w, _| w.nodes[LAST].groups.get(&G1).is_some_and(|g| g.status().role == Role::NoLeader)), "{}", c.w.describe());
 }
 
@@ -509,6 +515,107 @@ fn a_log_that_went_another_way_than_the_snapshot_is_not_taken() {
     assert_eq!(c.step(LAST, Admin::RestoreGroup { group, from, index, term: term + 1 }), Ok(()));
     serve_restored(&mut c, LAST, &[K]);
     assert_eq!(history_len(&c.ask(LAST, 100, history(K))), 3, "{}", c.w.describe());
+}
+
+/// `three`, and group 2 on nodes 3 to 5 (node 4 leads it), which serves `K1`
+/// and got one transfer from `K` already: S3 has group 1 with it.
+fn three_and_a_destination(sync_on_commit: bool) -> Lone {
+    let mut c = three(sync_on_commit);
+    super::members(&mut c, G1, &[1, 2, 3]);
+    super::members(&mut c, G2, &[3, 4, 5]);
+    for e in c.map.iter_mut().filter(|e| e.0 == K1.vshard()) {
+        e.1 = G2;
+    }
+    tell_map(&mut c);
+    for i in 2..5 {
+        assert_eq!(c.step(i, create(G2, &[3, 4, 5], &[])), Ok(()));
+    }
+    lead_on(&mut c, G2, 3);
+    assert_eq!(c.step(3, Admin::Activate { group: G2, unit: MoveUnit::VShard(K1.vshard()), epoch: 1 }), Ok(()));
+    write(&mut c, 0, 1..=1);
+    assert!(matches!(c.ask(3, 1, send(K1, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, transfer_of(1)), KvReply::Done { .. }), "{}", c.w.describe());
+    assert!(c.run_until(5_000, |w, _| drained(w, 0, G1)), "{}", c.w.describe());
+    snapshot_of_all(&mut c, 0);
+    c
+}
+
+fn tell_map(c: &mut Lone) {
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+}
+
+/// A transfer of `amount` from `K` to `K1`.
+fn transfer_of(amount: u64) -> Request {
+    KvRequest::Transfer { from: K, to: KeyAt { key: K1, dc: DcId(1) }, amount }
+}
+
+/// The mark of group 1's stream to group 2 there.
+fn arrived(w: &TestWorld<Kv>) -> u64 {
+    let stream = StreamKey { src_dc: DcId(1), src_group: G1, dst_dc: DcId(1), dst_group: G2 };
+    w.nodes[3].leader_state(G2).map_or(0, |s| s.inbound_applied(stream).0)
+}
+
+/// Nodes 1 and 2 are gone. Group 1 is rescued as group 3 from the snapshot
+/// `s`, and group 2 hears of it. Runs until everything group 3 has for group
+/// 2 arrived there.
+fn rescue_and_deliver(c: &mut Lone, s: u64) {
+    c.w.dead = [0, 1].into();
+    no_leader(c);
+    assert_eq!(c.step(LAST, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(LAST, start), Ok(()));
+    serve_restored(c, LAST, &[K]);
+    for i in [3, 4] {
+        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+    }
+    super::members(c, G1, &[]);
+    super::members(c, G3, &[3]);
+    tell_map(c);
+    assert!(c.run_until(20_000, |w, _| drained(w, LAST, G3)), "{}", c.w.describe());
+}
+
+/// The last copy led its group, was cut off, and wrote a transfer nobody
+/// else got; the two others went on with one of their own, which arrived.
+/// Both carry the same sequence of the stream. Rescued, the group has the
+/// last copy's transfer: it arrives too, and is not taken for the others'.
+#[test]
+fn a_transfer_only_the_last_copy_has_arrives_after_a_rescue() {
+    for sync_on_commit in [true, false] {
+        let mut c = three_and_a_destination(sync_on_commit);
+        lead_on(&mut c, G1, LAST);
+        let s = c.newest_snapshot(G1).unwrap();
+        c.w.cut = Some(LAST);
+        let before = last(&c.w, LAST, G1);
+        let client = c.w.connect_test(LAST, Listener::Client);
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 3, request: transfer_of(20) }));
+        assert!(c.run_until(500, |w, _| last(w, LAST, G1) > before), "{}", c.w.describe());
+        assert!(c.run_until(20_000, |w, _| serves(w, 0, G1) || serves(w, 1, G1)), "{}", c.w.describe());
+        let l = if serves(&c.w, 0, G1) { 0 } else { 1 };
+        assert!(matches!(c.ask(l, 4, transfer_of(10)), KvReply::Done { .. }), "{}", c.w.describe());
+        assert!(c.run_until(5_000, |w, _| arrived(w) == 2), "{}", c.w.describe());
+        c.w.cut = None;
+        rescue_and_deliver(&mut c, s);
+        assert_eq!(balance(&mut c, LAST, 100, K), 100 - 1 - 20, "{}", c.w.describe());
+        assert_eq!(balance(&mut c, 3, 101, K1), 100 + 1 + 10 + 20, "sync on commit {sync_on_commit}: {}", c.w.describe());
+    }
+}
+
+/// The two others are lost right after a transfer arrived, before its source
+/// recorded that. The last copy knows the transfer was committed: it is
+/// sent again under its sequence, and taken for the one that arrived.
+#[test]
+fn a_committed_transfer_is_not_applied_again_after_a_rescue() {
+    let mut c = three_and_a_destination(true);
+    let s = c.newest_snapshot(G1).unwrap();
+    assert!(matches!(c.ask(0, 3, transfer_of(10)), KvReply::Done { .. }), "{}", c.w.describe());
+    let debit = c.status(0, G1).applied.0;
+    assert!(c.run_until(5_000, |w, _| arrived(w) == 2), "{}", c.w.describe());
+    let has = c.w.nodes[LAST].groups.get(&G1).map(|g| (g.status().commit.0, g.last_index()));
+    assert_eq!(has, Some((debit, Some(debit))), "the last copy has the transfer and no record of its arrival");
+    rescue_and_deliver(&mut c, s);
+    assert_eq!(balance(&mut c, 3, 101, K1), 100 + 1 + 10, "{}", c.w.describe());
 }
 
 /// Vshards that left the old group after the state the new one starts from

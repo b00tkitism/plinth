@@ -710,6 +710,18 @@ impl<E: ShellEngine> State<E> {
         self.out_stream(stream).map_or(StreamSeq(0), |s| s.last)
     }
 
+    /// Every outbox stream's last sequence. O(streams).
+    pub fn outbox_lasts(&self) -> FastMap<StreamKey, StreamSeq> {
+        self.sh.outbox.lasts()
+    }
+
+    /// The bases of `StreamEpoch::Adopt`, given what `outbox_lasts` was
+    /// after the last entry the old group is known to have committed.
+    /// O(streams).
+    pub fn restored_bases(&self, shared: &FastMap<StreamKey, StreamSeq>) -> Vec<(StreamKey, StreamSeq)> {
+        self.sh.outbox.bases_from(shared)
+    }
+
     /// Outbox entries of `stream` in RAM from `from`, at most `max`. Empty
     /// while `from` is in the part moved to disk: read that first through
     /// `outbox_spill_read` (so entries are never sent out of order).

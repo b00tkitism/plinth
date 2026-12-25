@@ -2177,7 +2177,7 @@ impl<E: NodeEngine> Node<E> {
     /// The takeover came to an end, if `taken` is one: start the new group.
     fn taken(&mut self, taken: Option<Taken>, sink: &mut Sink<E>) {
         let Some(taken) = taken else { return };
-        let Some(TakeOver { from, to, admin, end, damage, .. }) = self.takeover.take() else { return };
+        let Some(TakeOver { from, to, admin, end, committed, damage, .. }) = self.takeover.take() else { return };
         let (seed, log) = (self.seed, self.log.clone());
         if let Some(why) = damage {
             warn!(log, "ALARM: the last copy's log is damaged: writes it held behind the damage are lost"; "group" => to.0, "old_group" => from.0, "why" => why);
@@ -2192,7 +2192,7 @@ impl<E: NodeEngine> Node<E> {
                     "group" => to.0, "old_group" => from.0, "snapshot" => end.0.0, "last_entry" => last.0);
                 self.set_aside.remove(&from);
                 let (env, groups) = self.env();
-                groups.insert(to, Group::restart(to, true, &env, seed, log, sink));
+                groups.insert(to, Group::rescued(to, committed, &env, seed, log, sink));
                 sink.admin_done(admin, Ok(()));
             }
             Taken::Nothing => {

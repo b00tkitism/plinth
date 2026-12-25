@@ -574,6 +574,13 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// again: from the log's first index up to the snapshot restored from
     /// local files (`sweep` module).
     announce: Option<RangeInclusive<LogIndex>>,
+    /// Rescued: the last entry the old group's last copy knew as committed
+    /// (`TakeOver::committed`; 0: not known).
+    pub old_commit: u64,
+    /// While the streams are still the old group's: the last sequence of
+    /// each after `old_commit`, or after the snapshot if that is later. What
+    /// the replay adds may never have been committed (`adopt_streams`).
+    shared: FastMap<StreamKey, StreamSeq>,
     /// Periodic-sync mode: the source epoch (this term) to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
@@ -732,6 +739,8 @@ impl<E: NodeEngine> Leader<E> {
             dead_blocks: Cadence::default(),
             sweep: None,
             announce: None,
+            old_commit: 0,
+            shared: FastMap::default(),
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
@@ -1193,6 +1202,9 @@ impl<E: NodeEngine> Leader<E> {
         if let Some((epoch, owned)) = &self.map {
             self.state.set_map(*epoch, owned);
         }
+        if self.old_streams() {
+            self.shared = self.state.outbox_lasts();
+        }
         self.start.loaded = sink.now;
         self.next_apply = index.0 + 1;
         self.last_snapshot_index = index;
@@ -1450,14 +1462,25 @@ impl<E: NodeEngine> Leader<E> {
         self.next_apply = e.index + 1;
         self.applied_behind(e.data.len());
         self.settle(e.index, e.term, results, retries, raw, env, sink);
-        if self.phase == Phase::Replaying && self.next_apply > self.ready_at {
-            if self.old_streams() {
+        if self.phase == Phase::Replaying {
+            self.replayed(e.index, raw, env, sink);
+        }
+        true
+    }
+
+    /// Entry `index` applied before this leader serves.
+    fn replayed(&mut self, index: u64, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let old_streams = self.old_streams();
+        if index == self.old_commit && old_streams {
+            self.shared = self.state.outbox_lasts();
+        }
+        if self.next_apply > self.ready_at {
+            if old_streams {
                 self.adopt_streams(raw, env, sink);
             } else {
                 self.start_serving(env, sink);
             }
         }
-        true
     }
 
     fn missing_import(&self, batch: &Batch<E::Cmd>) -> Option<(MoveUnit, ObjectRef)> {
@@ -1478,11 +1501,14 @@ impl<E: NodeEngine> Leader<E> {
     /// proposes it again in case raft dropped it. A key the old group froze
     /// for a move stays frozen: the move may be committed
     /// (`GroupStatus::frozen`). For a key it got by one, see
-    /// `PeerMsg::Drained::let_go`.
+    /// `PeerMsg::Drained::let_go`. Entries of the log's end that the old
+    /// group may never have committed are sent as new ones: its other
+    /// copies may have gone on without them and used their sequences.
     fn adopt_streams(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         warn!(self.log, "ALARM: restored group: what the old one acknowledged after this time and entry is missing";
             "group" => self.group.0, "old_group" => self.state.stream_group().0, "time_ms" => self.state.last_time().0, "entry" => self.ready_at.saturating_sub(1));
-        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.group }));
+        let bases = self.state.restored_bases(&self.shared);
+        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.group, bases }));
         self.propose(cmd, Waiter::Nobody, raw, env, sink);
     }
 

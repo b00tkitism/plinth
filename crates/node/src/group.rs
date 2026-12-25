@@ -358,6 +358,9 @@ pub(crate) struct Group<E: NodeEngine> {
     /// A group restored from its last copy: it may start with one voter
     /// (`log/<group>.alone`).
     alone: bool,
+    /// The last entry the old group's last copy knew as committed
+    /// (`TakeOver::committed`), until a restart.
+    old_commit: LogIndex,
     /// A member whose log holds nothing at its restart: its create, join or
     /// restore crashed before its first write landed. It waits, raft not
     /// started, for that step again (`start_again`).
@@ -483,6 +486,7 @@ impl<E: NodeEngine> Group<E> {
             store: Store::Recovering(raft_log),
             start: Some(start),
             alone: false,
+            old_commit: LogIndex(0),
             awaits_start: false,
             trim_tag: trim_tag::<E::Cmd>(),
             waiting: VecDeque::new(),
@@ -531,6 +535,12 @@ impl<E: NodeEngine> Group<E> {
     /// voter on an engine of 3-voter groups.
     pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         Self { alone, ..Self::new(id, env, seed, log, Start::Restart, sink) }
+    }
+
+    /// A group that took over the log of the group it was restored from,
+    /// which had entries up to `committed` committed (`TakeOver`).
+    pub fn rescued(id: GroupId, committed: LogIndex, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+        Self { old_commit: committed, ..Self::restart(id, true, env, seed, log, sink) }
     }
 
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
@@ -1183,6 +1193,7 @@ impl<E: NodeEngine> Group<E> {
         E::cache_drop_group(env.cache, self.id);
         let ready_at = raw.raft.raft_log.last_index();
         let mut leader = Leader::new(self.id, raw.raft.term, ready_at, env, self.log.clone(), sink);
+        leader.old_commit = self.old_commit.0;
         if env.routing.known() {
             leader.set_map(env.routing.epoch(), env.routing.owned_by(self.id));
         }

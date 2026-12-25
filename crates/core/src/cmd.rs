@@ -283,11 +283,17 @@ pub enum StreamEpoch {
     /// old group's streams as its own: until then they keep the old name at
     /// this end, as the old group's log, which it may replay past the
     /// snapshot, names them. Its outbox streams start the restore epoch,
-    /// each with its last sequence as the base. In a group whose streams
-    /// are `to`'s already it changes nothing. (Wire sub-tag 5.)
+    /// each with its last sequence as the base, or the one in `bases`. In a
+    /// group whose streams are `to`'s already it changes nothing. (Wire
+    /// sub-tag 5.)
     Adopt {
         /// The restored group.
         to: GroupId,
+        /// The outbox streams (under their old names) with entries the old
+        /// group may never have committed, each with the last sequence
+        /// before those: their destinations may have got others under the
+        /// same sequences, so they take what comes after it.
+        bases: Vec<(StreamKey, StreamSeq)>,
     },
 }
 

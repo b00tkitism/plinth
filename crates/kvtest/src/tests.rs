@@ -712,7 +712,7 @@ fn retarget(from: GroupId, to: GroupId) -> KvCmd {
 }
 
 fn adopt(to: GroupId) -> KvCmd {
-    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to }))
+    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to, bases: Vec::new() }))
 }
 
 /// `h`'s whole state loaded in group `to` (`snapfile::regroup`, then the
