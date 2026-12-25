@@ -14,7 +14,7 @@
 //! It is sans-IO like the rest: `take` says which read it needs, the node
 //! does it and hands the bytes to `feed`.
 
-use plinth_core::{FastMap, FastSet, Key};
+use plinth_core::{FastMap, Key};
 use plinth_wire::DecodeError;
 
 use super::{BKey, Units, Unit};
@@ -49,8 +49,6 @@ pub(crate) struct WholeRun {
     /// next one to merge.
     outs: Vec<(BKey, u32)>,
     out_at: usize,
-    /// Keys removed (not yet in any file) when it began.
-    removed: FastSet<Key>,
     /// Units read back meanwhile, ahead of the merge: their bytes then.
     saved: FastMap<Key, Vec<u8>>,
     /// The last key written.
@@ -72,7 +70,6 @@ impl<U: Unit> Units<U> {
     /// Start merging a whole snapshot (after `snapshot_start` of a
     /// `mark_all_dirty` state), if the map has a base to merge with.
     pub(crate) fn whole_begin(&mut self) {
-        let removed = std::mem::take(&mut self.whole_removed);
         let Some((base, base_slot, at, end)) = self.cache.base_extent() else { return };
         let cache = &self.cache;
         let base_file = cache.file_of(base_slot);
@@ -94,7 +91,6 @@ impl<U: Unit> Units<U> {
             head: None,
             outs,
             out_at: 0,
-            removed,
             saved: FastMap::default(),
             last: None,
             want: None,
@@ -181,6 +177,8 @@ impl<U: Unit> Units<U> {
             if pending == Some(k) {
                 w.passed(k);
                 return match self.snapshot_take_keyed() {
+                    // A removed key: a whole file just lacks it.
+                    Some((_, payload)) if payload.first() == Some(&REC_TOMB) => continue,
                     Some((k, payload)) => Ok(WholeStep::Record(k, payload)),
                     None => Ok(WholeStep::Done),
                 };
@@ -209,7 +207,7 @@ impl<U: Unit> Units<U> {
             // its newest bytes there.
             let keep = match U::EVICT {
                 Evict::PerKey => matches!(self.cache.out.get(&k.1), Some(Out::In(s)) if self.cache.file_of(*s) == self.cache.file_of(w.base_slot)),
-                _ => !self.cache.out.contains_key(&k.1) && !w.removed.contains(&k.1),
+                _ => !self.cache.out.contains_key(&k.1),
             };
             let head = w.head.take();
             w.passed(k);
