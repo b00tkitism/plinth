@@ -1129,7 +1129,10 @@ position of an ask is served, in this order:
   one leader answer wakes every consumer waiting there. Consumers may wait
   at several positions of a group, before and after marks that follow its
   last record: the furthest is followed, and the others ask the leader
-  once more when it moves;
+  once more when it moves. "At the end" is told only to an ask that came
+  before the leader was asked, or while the tail ask follows that end: a kept
+  answer that said so may be old. A consumer that comes to an end nobody
+  followed waits for one tail ask that does not wait at the leader;
 - **from S3**: the relay asks each group's leader once for its history
   (`CoreRequest::FeedInfo`: the terms and restores of `FeedHistory`, the
   applied end, and `stored`, the newest snapshot of this leadership

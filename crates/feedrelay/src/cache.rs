@@ -27,8 +27,10 @@ pub struct Span {
     pub records: FeedRecords,
     /// Where the leader said to go on.
     pub next: FeedPos,
-    /// The leader had nothing more written.
-    pub at_end: bool,
+    /// `next` was the end of what the leader had written: known to the
+    /// consumer asks up to this number, which had come before the leader was
+    /// asked. (0: there was more. Asks are numbered from 1.)
+    pub at_end: u64,
 }
 
 /// What the cache holds after a position.
@@ -36,8 +38,8 @@ pub struct Span {
 pub enum Hit {
     /// Records after it (at most the budget, the first always; none if the
     /// leader moved the reader on without one), the position after them,
-    /// and whether that is the end the leader had.
-    Records(FeedRecords, FeedPos, bool),
+    /// and to which asks that is the end (`Span::at_end`).
+    Records(FeedRecords, FeedPos, u64),
     /// It is the end of what the leader had written when last asked.
     AtEnd,
 }
@@ -156,7 +158,7 @@ impl Cache {
             out.reserve(span.records.len() - i);
             for (k, (bytes, after)) in span.records.with_after().enumerate().skip(i) {
                 if !out.is_empty() && used + bytes.len() > budget {
-                    return Some(Hit::Records(out, next, false));
+                    return Some(Hit::Records(out, next, 0));
                 }
                 used += bytes.len();
                 out.push_from(&span.records, k);
@@ -166,7 +168,7 @@ impl Cache {
             next = span.next;
             match self.span_at(&span.next).filter(|&n| n != s) {
                 Some(n) => (s, i) = (n, 0),
-                None if out.is_empty() && next == *pos => return span.at_end.then_some(Hit::AtEnd),
+                None if out.is_empty() && next == *pos => return (span.at_end > 0).then_some(Hit::AtEnd),
                 // No records, but the leader moved the reader on (past
                 // other records, or to the next group of a restore).
                 None => return Some(Hit::Records(out, next, span.at_end)),
@@ -174,7 +176,7 @@ impl Cache {
         }
         // Every span passed and none ended the walk: answers of different
         // times that lead in a circle. The leader tells where to go on.
-        (!out.is_empty()).then_some(Hit::Records(out, next, false))
+        (!out.is_empty()).then_some(Hit::Records(out, next, 0))
     }
 }
 
@@ -203,8 +205,10 @@ mod tests {
         FeedPos { group: GroupId(1), seg: LogIndex(5), offset, last: FeedMark { index: LogIndex(offset), term: 1 } }
     }
 
+    const ASKS: u64 = 9;
+
     /// A span at `from` with records of `sizes` bytes, each ending 10
-    /// further on.
+    /// further on; `at_end`: for the asks up to `ASKS`.
     fn span(from: u64, sizes: &[usize], next: u64, at_end: bool) -> Span {
         let buf = FeedBytes::new(vec![7; sizes.iter().sum()]);
         let mut records = FeedRecords::new();
@@ -214,7 +218,7 @@ mod tests {
             records.push(&buf, at..at + n, pos(off));
             at += n;
         }
-        Span { from: pos(from), records, next: pos(next), at_end }
+        Span { from: pos(from), records, next: pos(next), at_end: if at_end { ASKS } else { 0 } }
     }
 
     fn afters(hit: &Hit) -> Vec<u64> {
@@ -231,7 +235,7 @@ mod tests {
         c.insert(span(25, &[4], 35, true));
         let all = c.after(&pos(0), 100).unwrap();
         assert_eq!(afters(&all), vec![10, 20, 35]);
-        assert!(matches!(all, Hit::Records(_, next, true) if next == pos(35)), "to the newest end known");
+        assert!(matches!(all, Hit::Records(_, next, ASKS) if next == pos(35)), "to the newest end known");
         assert_eq!(afters(&c.after(&pos(10), 100).unwrap()), vec![20, 35], "after a record");
         assert_eq!(afters(&c.after(&pos(20), 100).unwrap()), vec![35], "between records: the span's next goes on");
         assert_eq!(c.after(&pos(35), 100), Some(Hit::AtEnd), "the end the leader had");
@@ -239,17 +243,17 @@ mod tests {
         let other_mark = FeedPos { last: FeedMark { index: LogIndex(10), term: 2 }, ..pos(10) };
         assert_eq!(c.after(&other_mark, 100), None, "the same offset under another mark is another history");
         let Some(Hit::Records(r, next, end)) = c.after(&pos(0), 4) else { panic!() };
-        assert_eq!((r.len(), next, end), (1, pos(10), false), "cut to the budget, the first record always");
+        assert_eq!((r.len(), next, end), (1, pos(10), 0), "cut to the budget, the first record always");
     }
 
     #[test]
     fn a_span_not_at_the_end_whose_next_is_unknown_ends_the_walk() {
         let mut c = Cache::new(1 << 20);
         c.insert(span(0, &[], 40, false));
-        assert_eq!(c.after(&pos(0), 100), Some(Hit::Records(FeedRecords::new(), pos(40), false)), "no records, moved on as the leader said");
+        assert_eq!(c.after(&pos(0), 100), Some(Hit::Records(FeedRecords::new(), pos(40), 0)), "no records, moved on as the leader said");
         c.insert(span(50, &[2], 60, false));
         let Some(Hit::Records(_, next, end)) = c.after(&pos(50), 100) else { panic!() };
-        assert_eq!((next, end), (pos(60), false));
+        assert_eq!((next, end), (pos(60), 0));
         // An empty span that goes on elsewhere is walked through.
         c.insert(span(40, &[], 50, false));
         assert_eq!(afters(&c.after(&pos(0), 100).unwrap()), vec![60]);
@@ -267,7 +271,7 @@ mod tests {
         // Records on the way into it are served.
         c.insert(span(50, &[2], 0, false));
         let Some(Hit::Records(r, _, end)) = c.after(&pos(50), 100) else { panic!() };
-        assert_eq!((r.len(), end), (1, false));
+        assert_eq!((r.len(), end), (1, 0));
     }
 
     #[test]
