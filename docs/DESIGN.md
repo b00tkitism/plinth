@@ -1185,8 +1185,10 @@ position is read once for every consumer at it, and a result nobody waits for
 any more is kept in RAM. A position whose leader could not read it (it
 said "retry later" or answered it unmoved and not at its end) is read again
 only after a wait of its own, 10 ms doubling to 1 s, and is then asked of the
-leader together with others like it only, so a slow read never delays the
-positions the leader can answer at once.
+leader together with others like it only, on a connection of their own (the
+*slow* one). The leader may wait for S3 there, again and again, while it
+answers the others at once; only a position's first ask can hold the back
+connection, for as long as the leader waits for S3 (a half second a read).
 "Retry later" is the consumer's answer only if no group has anything else to
 say.
 
@@ -1194,7 +1196,8 @@ Asks to a node hold at most `SUBSCRIBE_GROUPS_MAX` groups (more followed
 ends: more tail connections). A failed upstream ask (no leader found, a lost
 node, a leader not serving yet) makes the group's next ask wait, 10 ms
 doubling to 1 s; an ask of which no group got any answer 30 s after its wait ends is
-answered "retry later". An upstream ask unanswered for as long means that the
+answered "retry later". A leader too gives up a read that long after an
+ask's wait, and answers. So an upstream ask unanswered for 35 s means that the
 node hangs (its host still answers TCP), and the node counts as lost.
 
 **Cold pages.** Over time an engine folds a unit's warm records into page

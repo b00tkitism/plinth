@@ -6,8 +6,8 @@
 //!   relay serves only the feed). A frame only an engine sends closes the
 //!   consumer's connection.
 //! - **Leaders** are reached at their engines' client addresses from the
-//!   cluster view, on three connections per engine: the tail lane, the
-//!   back lane and info asks. Their replies come alone or batched; any
+//!   cluster view, on a connection per engine and lane, and one for info
+//!   asks. Their replies come alone or batched; any
 //!   other frame closes the connection. A connection that fails is
 //!   `NodeLost`.
 //! - **S3**: a segment is downloaded whole into `cache_dir` once, and its
