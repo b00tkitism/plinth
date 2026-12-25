@@ -477,10 +477,29 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// Note that the key left at the move's `epoch`, before its group hears
     /// of it: a group restored in that one's place from an older copy lets
     /// the key go too. The planner drops the note once no older copy can come
-    /// back (`Driver::settle_left`).
+    /// back (`Driver::settle_left`). A late mover does not overwrite a newer
+    /// note or recreate one after its move's record is gone.
     async fn note_left(&self, key: Key, epoch: DirEpoch) -> Result<(), String> {
+        let name = self.keys.left_key(key);
+        let move_key = self.keys.move_key(MoveUnit::Key(key));
         let note = left_value(&LeftKey { key, dc: self.dst_dc, epoch });
-        self.intents.put(&self.keys.left_key(key), &note).await.map_err(|e| e.to_string())
+        loop {
+            let intent = self.intents.get(&move_key).await.map_err(|e| e.to_string())?;
+            if !intent
+                .as_deref()
+                .and_then(|v| self.keys.parse_intent(&move_key, v))
+                .is_some_and(|i| i.epoch.checked_add(1) == Some(epoch.0) && i.dcs == Some((self.src_dc, self.dst_dc)))
+            {
+                return Ok(());
+            }
+            let old = self.intents.get(&name).await.map_err(|e| e.to_string())?;
+            if old.as_deref().and_then(|v| self.keys.parse_left(&name, v)).is_some_and(|l| l.epoch >= epoch) {
+                return Ok(());
+            }
+            if self.intents.cas_if(&name, old.as_deref(), &note, &[(move_key.clone(), intent)]).await.map_err(|e| e.to_string())? {
+                return Ok(());
+            }
+        }
     }
 
     /// The source, which still has the key, is to serve it again: a mover that

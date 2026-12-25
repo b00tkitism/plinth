@@ -2655,7 +2655,11 @@ impl Keeper {
         // ~130k segments), so a pass costs O(new segments).
         let window = self.window;
         let floor = self.floor(store, data_dir, group).await?;
-        let after = match self.cursors.get(&(group, Kind::Warm)) {
+        let floor_after = match floor {
+            Floor::Below(f) => f.0.checked_sub(1).map(|i| object_key(group, Kind::Warm, LogIndex(i))),
+            _ => None,
+        };
+        let mut after = match self.cursors.get(&(group, Kind::Warm)) {
             Some(c) => c.clone(),
             None => {
                 // No cursor (first pass or a restart): one directory
@@ -2663,14 +2667,16 @@ impl Keeper {
                 let s = tokio::task::block_in_place(|| warm_start(data_dir, group, window, SystemTime::now()))?;
                 // Listing is "after a key": start one below, so the
                 // start segment itself is checked (it may be partial).
-                let after = s.and_then(|i| i.0.checked_sub(1)).map(|i| object_key(group, Kind::Warm, LogIndex(i))).unwrap_or_default();
-                if !after.is_empty() {
-                    // Kept even if S3 has nothing yet: no rescan next pass.
-                    self.cursors.insert((group, Kind::Warm), after.clone());
-                }
-                after
+                s.and_then(|i| i.0.checked_sub(1)).map(|i| object_key(group, Kind::Warm, LogIndex(i))).unwrap_or_default()
             }
         };
+        if let Some(fa) = floor_after.filter(|fa| *fa > after) {
+            after = fa;
+        }
+        if !after.is_empty() {
+            // Kept even if S3 has nothing yet: no rescan next pass.
+            self.cursors.insert((group, Kind::Warm), after.clone());
+        }
         // Only a `Below` floor: a stale `All` would cover a segment
         // written since, and the cursor would pass it for good.
         let n = self.fetch_missing(store, data_dir, (group, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
@@ -2890,7 +2896,7 @@ impl Keeper {
         let after = if after.is_empty() { None } else { Some(after) };
         let mut n = 0;
         for key in list_all(store, prefix, after).await? {
-            if let Some(index) = parse_object_key(prefix, &key) {
+            if let Some(index) = parse_object_key(prefix, &key).filter(|i| !have(*i)) {
                 let rel = local_path(group, kind, index);
                 // Not local and not written meanwhile by the engine (it may
                 // have become leader).

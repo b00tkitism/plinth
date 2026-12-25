@@ -650,6 +650,24 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
         }
     }
 
+    // An absent stuck voter that cannot be replaced elsewhere (no spare server
+    // or too many cut off at once) is still retried on its own engine so it
+    // recovers once the engine accepts `JoinGroup` again.
+    for (group, g, _) in ready() {
+        if !g.incoming.is_empty() || out.steps.iter().any(|s| s.group() == group) {
+            continue;
+        }
+        let absent = g.voters.iter().copied().find(|v| {
+            g.absent.contains(v)
+                && !c.is_drained(*v)
+                && !c.is_gone(*v)
+                && (!replace_stuck || !place.servers.keys().any(|e| c.may_go(g, &g.without(*v), *e)))
+        });
+        if let Some(node) = absent {
+            out.steps.push(CopyStep::Add { group, node });
+        }
+    }
+
     if even && replace_gone && due.is_empty() && on_the_way == 0 {
         out.steps.extend(even_out(c, &place).filter(|s| !out.steps.iter().any(|o| o.group() == s.group())));
     }

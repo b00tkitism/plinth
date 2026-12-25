@@ -512,6 +512,15 @@ pub fn replica_changes(s: &Snapshot, busy: &BTreeSet<GroupId>, lag_max: u64) -> 
             false if staying.len() == want => readers.fullest(&leaving),
             false => leaving.iter().copied().find(|n| s.drained.contains(n)),
         };
+        let retry_stuck = (staying.len() < want)
+            .then(|| {
+                leaving
+                    .iter()
+                    .copied()
+                    .filter(|n| !s.drained.contains(n) && !s.gone.contains(n) && s.answered.contains(n) && !g.members.contains_key(n))
+                    .min_by_key(|n| (s.refused.to_copy(*id, *n), *n))
+            })
+            .flatten();
         if let Some(node) = next {
             readers.add(node, g.leader);
             out.push(Decision::Replica { group: *id, node, add: true });
@@ -520,6 +529,8 @@ pub fn replica_changes(s: &Snapshot, busy: &BTreeSet<GroupId>, lag_max: u64) -> 
         } else if let Some(node) = not_needed {
             *readers.count.entry(node).or_insert(1) -= 1;
             out.push(Decision::Replica { group: *id, node, add: false });
+        } else if let Some(node) = retry_stuck {
+            out.push(Decision::Replica { group: *id, node, add: true });
         }
     }
     out.sort_by_key(|d| matches!(d, Decision::Replica { group, node, add: true } if s.refused.to_copy(*group, *node)));
