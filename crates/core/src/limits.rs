@@ -19,6 +19,9 @@ pub const CLIENT_FRAME_MAX: usize = 8 << 20;
 pub const FEED_RECORD_MAX: usize = 1 << 20;
 /// Largest peer frame (Raft messages carry batches of up to `batch_close_bytes`).
 pub const PEER_FRAME_MAX: usize = 8 << 20;
+/// Largest `Tune::batch_close_bytes`: an append of that many bytes of
+/// entries fits a peer frame with what the framing of each entry adds.
+pub const BATCH_CLOSE_MAX: usize = PEER_FRAME_MAX / 2;
 /// Most bytes queued for sending on one connection. Past it, `Send` bytes
 /// (client replies, small control frames between engines) close the
 /// connection as slow; a `SendBulk` buffer (appends and delivery runs

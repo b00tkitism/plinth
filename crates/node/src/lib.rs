@@ -117,7 +117,7 @@ use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine, Uploaded};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
+use plinth_core::limits::{BATCH_CLOSE_MAX, CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
 use plinth_core::peer::{DurableMark, Owner, PeerMsg, Restore, FORWARD_HOPS_MAX};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
@@ -322,6 +322,8 @@ fn config_error(config: &EngineConfig) -> Option<String> {
         Some(format!("node id {} is not in DC {}'s range: node ids are dc << 48 | n, n from 1 (NodeId::in_dc)", config.node.0, config.dc.0))
     } else if config.memory_mib < MEMORY_MIB_MIN {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
+    } else if config.tune.batch_close_bytes > BATCH_CLOSE_MAX {
+        Some(format!("batch_close_bytes = {} is above the most a peer frame has room for, {BATCH_CLOSE_MAX}", config.tune.batch_close_bytes))
     } else if config.voters == Voters::ONE && !config.sync_on_commit {
         // No other voter has the writes that one power loss would take.
         Some("voters = 1 needs sync_on_commit = true: periodic sync is for groups of 3 voters".into())
@@ -2729,6 +2731,7 @@ mod tests {
     use plinth_core::config::Tune;
     use plinth_core::Key;
     use plinth_core::io::FileId;
+    use plinth_core::limits::PEER_FRAME_MAX;
     use plinth_core::{DcId, LogIndex, MapEpoch, MoveUnit, StreamKey, StreamSeq};
     use plinth_core::peer::Restore;
     use plinth_wire::{frame_into, to_bytes};
@@ -2830,6 +2833,17 @@ mod tests {
         let mut floor = config(1);
         floor.memory_mib = MEMORY_MIB_MIN;
         assert_eq!(config_error(&floor), None, "the floor itself starts");
+    }
+
+    /// One append carries up to `batch_close_bytes` of entries, and a
+    /// follower closes the link at a frame above `PEER_FRAME_MAX`.
+    #[test]
+    fn a_batch_size_no_peer_frame_holds_exits_at_start() {
+        let with = |batch_close_bytes| EngineConfig { tune: Tune { batch_close_bytes, ..Tune::default() }, ..config(1) };
+        let why = config_error(&with(PEER_FRAME_MAX)).expect("refused");
+        assert!(why.contains("batch_close_bytes = 8388608"), "{why}");
+        assert!(config_error(&with(BATCH_CLOSE_MAX + 1)).is_some());
+        assert_eq!(config_error(&with(BATCH_CLOSE_MAX)), None);
     }
 
     #[test]
