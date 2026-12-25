@@ -654,6 +654,9 @@ impl ReadSlots {
     /// their entries from the FIFOs so cancelled entries cannot stay at a
     /// queue's front and trip the `READ_QUEUE_WAIT_MS` check.
     pub fn cancel(&mut self, group: GroupId, lane: Lane, n: usize) {
+        if n == 0 {
+            return;
+        }
         self.queued = self.queued.saturating_sub(n);
         let keep = |w: &SlotWaiter| !(w.group == group && w.lane == lane);
         self.later.retain(keep);

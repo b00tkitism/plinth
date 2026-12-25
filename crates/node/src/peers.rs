@@ -1358,8 +1358,8 @@ mod tests {
         assert_eq!(peer_class(&PeerMsg::Resume { stream, applied: StreamSeq(1), epoch: 0 }), Class::Control);
         assert_eq!(peer_class(&PeerMsg::Paused { stream, ms: 50 }), Class::Control);
         let unit = MoveUnit::VShard(VShardId(1));
-        assert_eq!(peer_class(&PeerMsg::DrainQuery { group: GroupId(1), unit, asker: GroupId(2) }), Class::Control);
-        assert_eq!(peer_class(&PeerMsg::Drained { asker: GroupId(2), unit, drained: true, let_go: false }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::DrainQuery { group: GroupId(1), unit, asker: GroupId(2), ctx: 1 }), Class::Control);
+        assert_eq!(peer_class(&PeerMsg::Drained { asker: GroupId(2), unit, ctx: 1, drained: true, let_go: false }), Class::Control);
         assert_eq!(peer_class(&PeerMsg::Durable { marks: Vec::new() }), Class::Control);
         assert_eq!(peer_class(&hello()), Class::Control);
     }

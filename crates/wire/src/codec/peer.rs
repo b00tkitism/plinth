@@ -68,16 +68,18 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 stream.encode(out);
                 ms.encode(out);
             }
-            PeerMsg::DrainQuery { group, unit, asker } => {
+            PeerMsg::DrainQuery { group, unit, asker, ctx } => {
                 put_tag(out, 7);
                 group.encode(out);
                 unit.encode(out);
                 asker.encode(out);
+                ctx.encode(out);
             }
-            PeerMsg::Drained { asker, unit, drained, let_go } => {
+            PeerMsg::Drained { asker, unit, ctx, drained, let_go } => {
                 put_tag(out, 8);
                 asker.encode(out);
                 unit.encode(out);
+                ctx.encode(out);
                 drained.encode(out);
                 let_go.encode(out);
             }
@@ -193,8 +195,8 @@ impl<I: Wire> Wire for PeerMsg<I> {
             4 => Ok(PeerMsg::NotHere { stream: StreamKey::decode(r)? }),
             5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)?, epoch: r.u128()? }),
             6 => Ok(PeerMsg::Paused { stream: StreamKey::decode(r)?, ms: r.u32()? }),
-            7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
-            8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()?, let_go: r.bool()? }),
+            7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)?, ctx: r.u64()? }),
+            8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, ctx: r.u64()?, drained: r.bool()?, let_go: r.bool()? }),
             10 => Ok(PeerMsg::Durable { marks: r.vec("PeerMsg.marks", usize::MAX)? }),
             15 => Ok(PeerMsg::ReadAsk { group: GroupId::decode(r)?, ctx: r.u64()? }),
             16 => Ok(PeerMsg::ReadAnswer { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()?, index: r.u64()?, time: LogTime::decode(r)? }),
@@ -316,7 +318,7 @@ mod tests {
                 origin: NodeId(4),
                 addr: "a:1".into(),
                 hops: 0,
-                frame: Box::new(PeerMsg::DrainQuery { group: far, unit: MoveUnit::VShard(VShardId(2)), asker: GroupId(1) }),
+                frame: Box::new(PeerMsg::DrainQuery { group: far, unit: MoveUnit::VShard(VShardId(2)), asker: GroupId(1), ctx: 9 }),
             },
             PeerMsg::Forward { origin: NodeId(4), addr: "a:1".into(), hops: 1, frame: Box::new(PeerMsg::Standby { group: far }) },
             PeerMsg::Beat { disk: DiskSpace::Low, slow: true, unfit: true, clock_ms: 1_800_000_000_000, periodic: true },

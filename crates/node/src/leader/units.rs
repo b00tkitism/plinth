@@ -426,9 +426,9 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Close the snapshot files a newer base replaced (about once per
     /// second).
-    pub(super) fn close_replaced_files(&mut self, sink: &mut Sink<E>) {
+    pub(super) fn close_replaced_files(&mut self, disk: &mut DiskReads, sink: &mut Sink<E>) {
         if let Some(floor) = self.snap_floor() {
-            self.loads.close_below(floor, sink);
+            self.loads.close_below(floor, disk, sink);
         }
     }
 

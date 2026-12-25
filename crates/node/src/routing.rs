@@ -53,6 +53,11 @@ pub(crate) struct Routing {
     /// 1-voter groups restored as another group (`Admin::DropGroup`), with
     /// that group: streams with them go to it (`StreamEpoch::Retarget`).
     restored: FastMap<GroupId, GroupId>,
+    /// Reverse index of `restored`: chain end (`successor(from)`) -> every
+    /// restored `from` whose chain ends there. Keeps `restores_into` and
+    /// `restored_into` O(1) for non-restored groups instead of scanning all
+    /// permanent restores.
+    by_successor: FastMap<GroupId, Vec<GroupId>>,
     /// The entries of `restored` learned from other DCs, oldest first: at
     /// most `remote_restores_max`, the oldest dropped past it (each frame
     /// that needs a pair carries it again, `PeerMsg::Restored`). This DC's
@@ -76,6 +81,7 @@ impl Routing {
             members: FastMap::default(),
             guess: FastMap::default(),
             restored: FastMap::default(),
+            by_successor: FastMap::default(),
             remote_restores: VecDeque::new(),
             remote_restores_max: caps.leaders.max(1),
             restored_gen: 0,
@@ -85,8 +91,36 @@ impl Routing {
 
     /// Group `from` was restored as group `to` (`Admin::DropGroup`).
     pub fn set_restored(&mut self, from: GroupId, to: GroupId) {
-        if from != to && self.restored.insert(from, to) != Some(to) {
-            self.restored_gen += 1;
+        if from == to {
+            return;
+        }
+        let prev = self.restored.insert(from, to);
+        if prev == Some(to) {
+            return;
+        }
+        self.restored_gen += 1;
+        if prev.is_some() {
+            self.rebuild_by_successor();
+            return;
+        }
+        let dest = self.successor(from);
+        if self.restored.contains_key(&dest) {
+            self.rebuild_by_successor();
+            return;
+        }
+        if let Some(mut chain) = self.by_successor.remove(&from) {
+            chain.push(from);
+            self.by_successor.entry(dest).or_default().extend(chain);
+        } else {
+            self.by_successor.entry(dest).or_default().push(from);
+        }
+    }
+
+    fn rebuild_by_successor(&mut self) {
+        self.by_successor.clear();
+        for &from in self.restored.keys() {
+            let dest = self.successor(from);
+            self.by_successor.entry(dest).or_default().push(from);
         }
     }
 
@@ -124,26 +158,36 @@ impl Routing {
     }
 
     /// The restored groups whose chain of restores ends at `group`
-    /// (`successor`). Nothing to walk when no group was restored.
+    /// (`successor`). O(1) when no group was restored into `group`.
     pub fn restored_into(&self, group: GroupId) -> impl Iterator<Item = GroupId> + '_ {
-        self.restored.keys().copied().filter(move |g| self.successor(*g) == group)
+        self.by_successor.get(&group).into_iter().flat_map(|v| v.iter().copied())
     }
 
     /// Every restore of this DC whose chain ends at one of `groups`
     /// (`successor`): what a node of another DC needs to retarget its
     /// streams with them (`PeerMsg::Deliveries::restores`). Empty, with no
-    /// allocation, when no group of this DC was restored.
+    /// allocation, when no group of this DC was restored into `groups`.
     pub fn restores_into(&self, groups: &[GroupId]) -> Vec<Restore> {
-        if self.restored.is_empty() {
+        if self.by_successor.is_empty() || groups.is_empty() {
             return Vec::new();
         }
-        let mut out: Vec<Restore> = self
-            .restored
-            .keys()
-            .filter(|g| g.is_in(self.my_dc))
-            .map(|g| Restore { from: *g, to: self.successor(*g) })
-            .filter(|r| groups.contains(&r.to))
-            .collect();
+        if groups.len() == 1 {
+            let to = groups[0];
+            let Some(froms) = self.by_successor.get(&to) else { return Vec::new() };
+            let mut out: Vec<Restore> = froms.iter().filter(|g| g.is_in(self.my_dc)).map(|g| Restore { from: *g, to }).collect();
+            out.sort_unstable_by_key(|r| r.from);
+            return out;
+        }
+        let mut seen = FastSet::default();
+        let mut out = Vec::new();
+        for &to in groups {
+            if !seen.insert(to) {
+                continue;
+            }
+            if let Some(froms) = self.by_successor.get(&to) {
+                out.extend(froms.iter().filter(|g| g.is_in(self.my_dc)).map(|g| Restore { from: *g, to }));
+            }
+        }
         out.sort_unstable_by_key(|r| r.from);
         out
     }
@@ -174,10 +218,16 @@ impl Routing {
     /// that the new group's adopted mark takes as duplicates. A dropped pair
     /// is named again by the next frame that needs it.
     pub fn trim_restores(&mut self) {
+        let mut changed = false;
         while self.remote_restores.len() > self.remote_restores_max {
             if let Some(old) = self.remote_restores.pop_front() {
-                self.restored.remove(&old);
+                if self.restored.remove(&old).is_some() {
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            self.rebuild_by_successor();
         }
     }
 

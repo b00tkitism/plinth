@@ -130,6 +130,9 @@ pub enum PeerMsg<I> {
         unit: MoveUnit,
         /// The asking group.
         asker: GroupId,
+        /// The asker's id for this import/hold, echoed in `Drained` so a late
+        /// reply from an earlier move is ignored.
+        ctx: u64,
     },
     // CONTRACT: added (source moves).
     /// Old owner -> new owner: the answer to a `DrainQuery`.
@@ -138,6 +141,8 @@ pub enum PeerMsg<I> {
         asker: GroupId,
         /// The unit.
         unit: MoveUnit,
+        /// From the `DrainQuery`.
+        ctx: u64,
         /// True: nothing for `unit` is left to deliver there.
         drained: bool,
         /// True: it released `unit`, a key, to the asker's DC, so the key's

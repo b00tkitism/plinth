@@ -400,6 +400,7 @@ impl<E: NodeEngine> Leader<E> {
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
+        self.loads.retry_opens(env.disk, sink);
         self.expire_downloads(raw, env, sink);
         let ask_ns = env.cfg.tune.election_ms.saturating_mul(1_000_000) / 2;
         while let Some(r) = self.reads.expire_oldest(sink.now, ask_ns) {
@@ -472,9 +473,9 @@ impl<E: NodeEngine> Leader<E> {
                 Question::Member(ctx) if raw.raft.prs().get(to_raft(group, from)).is_some() => PeerMsg::Member { group, ctx, term },
                 Question::Member(ctx) if settled => PeerMsg::NotMember { group, ctx },
                 Question::Member(_) => continue,
-                Question::Drained { unit, asker } => {
+                Question::Drained { unit, asker, ctx } => {
                     let (drained, let_go) = (self.state.drained(unit), self.state.let_go(unit, asker.dc()));
-                    PeerMsg::Drained { asker, unit, drained, let_go }
+                    PeerMsg::Drained { asker, unit, ctx, drained, let_go }
                 }
             };
             sink.peer.push((from, answer));

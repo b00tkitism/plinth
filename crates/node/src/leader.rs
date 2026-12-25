@@ -402,8 +402,8 @@ enum Question {
     ReadIndex(u64),
     /// `PeerMsg::MemberAsk`, by its `ctx`.
     Member(u64),
-    /// `PeerMsg::DrainQuery` of group `asker`.
-    Drained { unit: MoveUnit, asker: GroupId },
+    /// `PeerMsg::DrainQuery` of group `asker`, by its `ctx`.
+    Drained { unit: MoveUnit, asker: GroupId, ctx: u64 },
 }
 
 /// `R`: what waits (`Asked`).
@@ -621,6 +621,10 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// unanswered at the next round, the node is likely not the group's
     /// leader: the target moves on (`Routing::rotate_from`).
     drain_asked: Vec<(MoveUnit, GroupId, NodeId)>,
+    /// Current `DrainQuery` context per held source unit: `(from_group, ctx)`.
+    /// Allocated once per import/hold and cleared whenever the hold ends or
+    /// changes so a late `PeerMsg::Drained` from an earlier move is ignored.
+    drain_ctx: FastMap<MoveUnit, (GroupId, u64)>,
     /// When the log may say again that a destination's outbox is full.
     next_cap_line: Mono,
     /// `locate`'s buffer of vshards to ask about, kept between calls.
@@ -870,6 +874,7 @@ impl<E: NodeEngine> Leader<E> {
             acks_due: Vec::new(),
             drained: Vec::new(),
             drain_asked: Vec::new(),
+            drain_ctx: FastMap::default(),
             next_cap_line: Mono(0),
             locate_wanted: Vec::new(),
             located: BTreeMap::new(),
@@ -1801,6 +1806,9 @@ impl<E: NodeEngine> Leader<E> {
                     self.state.apply(LogIndex(e.index), e.term, batch.time, &batch.cmds, &mut fx);
                     self.batcher.observe_time(batch.time);
                     if self.follow.is_none() {
+                        if !self.drain_ctx.is_empty() || !self.drained.is_empty() || !self.drain_asked.is_empty() {
+                            self.sync_drain_ctx(&batch.cmds);
+                        }
                         retries = conflict_retries::<E>(&batch.cmds, &fx.results);
                         results = Some(std::mem::take(&mut fx.results));
                         self.effects(&mut fx, raw, env, sink);
@@ -2860,13 +2868,17 @@ impl<E: NodeEngine> Leader<E> {
                     self.pump(env, sink);
                 }
             }
-            PeerMsg::DrainQuery { unit, asker, .. } => self.ask(Ask { from, what: Question::Drained { unit, asker } }, raw, sink),
-            PeerMsg::Drained { unit, drained, let_go, .. } => {
+            PeerMsg::DrainQuery { unit, asker, ctx, .. } => self.ask(Ask { from, what: Question::Drained { unit, asker, ctx } }, raw, sink),
+            PeerMsg::Drained { unit, ctx, drained, let_go, .. } => {
+                let Some(&(group, want_ctx)) = self.drain_ctx.get(&unit) else { return };
+                if ctx != want_ctx {
+                    return;
+                }
                 // An old group of another DC answered from its leader: the
                 // next question goes there direct.
                 let me = env.routing.my_dc();
-                for (_, group, _) in self.drain_asked.iter().filter(|(u, g, _)| *u == unit && g.dc().is_some_and(|dc| dc != me)) {
-                    env.routing.learned.set_leader(*group, from);
+                if group.dc().is_some_and(|dc| dc != me) {
+                    env.routing.learned.set_leader(group, from);
                 }
                 self.drain_asked.retain(|(u, _, _)| *u != unit);
                 // The move is over, and the step that served the key here was
@@ -3253,6 +3265,7 @@ impl<E: NodeEngine> Leader<E> {
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
         self.spill_reads.retry_opens(&self.writer, env.disk, sink);
+        self.loads.retry_opens(env.disk, sink);
         self.feed_tick(env, sink);
         if self.phase != Phase::Serving {
             if trim_due && self.phase == Phase::Replaying && self.next_apply > self.ready_at && self.old_streams() {
@@ -3291,7 +3304,7 @@ impl<E: NodeEngine> Leader<E> {
         if trim_due {
             self.trim_check(raw, env, sink);
             self.send_index_merges(env, sink);
-            self.close_replaced_files(sink);
+            self.close_replaced_files(env.disk, sink);
         }
         // A bounded slice per tick (it goes round), not every stream at once.
         self.inbound.forget_idle();
@@ -3372,9 +3385,32 @@ impl<E: NodeEngine> Leader<E> {
         self.ask_drained(None, env, sink);
     }
 
+    /// Invalidate cached `DrainQuery` contexts when an import/drop/release,
+    /// requeue, or retarget changes `HeldKey::Src`.
+    fn sync_drain_ctx(&mut self, cmds: &[E::Cmd]) {
+        let mut prune = false;
+        for cmd in cmds {
+            match cmd.core() {
+                Some(CoreCmdRef::Move(MoveCmd::Import { unit, .. } | MoveCmd::DropImport { unit, .. } | MoveCmd::Release { unit, .. })) => {
+                    self.drain_ctx.remove(unit);
+                    self.drain_asked.retain(|(u, _, _)| u != unit);
+                    self.drained.retain(|u| u != unit);
+                }
+                Some(CoreCmdRef::Requeue(_) | CoreCmdRef::StreamEpoch(_)) => prune = true,
+                _ => {}
+            }
+        }
+        if prune {
+            let held = &self.state.sh.outbox.streams.held;
+            self.drain_ctx.retain(|u, (g, _)| held.get(&HeldKey::Src(*u)).and_then(|h| h.from.filter(|_| !h.begun)) == Some(*g));
+        }
+    }
+
     /// Ask the old groups of the held source units whether they are
     /// drained (`PeerMsg::DrainQuery`); with `only`, those of that DC alone.
     fn ask_drained(&mut self, only: Option<DcId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let held = &self.state.sh.outbox.streams.held;
+        self.drain_ctx.retain(|u, (g, _)| held.get(&HeldKey::Src(*u)).and_then(|h| h.from.filter(|_| !h.begun)) == Some(*g));
         let me = env.routing.my_dc();
         for (key, from) in self.state.held_keys() {
             let (HeldKey::Src(unit), Some(group)) = (key, from) else { continue };
@@ -3386,7 +3422,15 @@ impl<E: NodeEngine> Leader<E> {
             }
             let (target, via_door) = route(dc, group, env, sink);
             if let Some(to) = target {
-                let ask = PeerMsg::DrainQuery { group, unit, asker: self.group };
+                let ctx = match self.drain_ctx.get(&unit) {
+                    Some(&(g, ctx)) if g == group => ctx,
+                    _ => {
+                        let ctx = sink.next_id();
+                        self.drain_ctx.insert(unit, (group, ctx));
+                        ctx
+                    }
+                };
+                let ask = PeerMsg::DrainQuery { group, unit, asker: self.group, ctx };
                 sink.peer.push((to, through_door(via_door, ask, env)));
                 self.drain_asked.push((unit, group, to));
             }

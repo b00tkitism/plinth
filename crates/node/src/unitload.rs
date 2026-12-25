@@ -68,8 +68,9 @@ struct SidecarRead {
 /// The reads of one leadership.
 pub(crate) struct UnitLoads {
     group: GroupId,
-    /// Files opened, kept open (`close_below`).
-    files: FastMap<SnapFileId, FileId>,
+    /// Snapshot files this leadership opened in the shared `FdCache`, so
+    /// `close_below` and `close_all` can invalidate them.
+    opened: FastSet<SnapFileId>,
     /// Opens in flight: seq -> file.
     opening: FastMap<u64, SnapFileId>,
     /// Reads waiting for a disk read slot.
@@ -78,8 +79,10 @@ pub(crate) struct UnitLoads {
     held: usize,
     /// Reads waiting for their file's open.
     parked: Vec<(LoadOf, SpanRead)>,
-    /// Reads in flight: seq -> what.
-    reads: FastMap<u64, (LoadOf, SpanRead)>,
+    /// Reads whose open hit `EMFILE`/`ENFILE`, retried on the next tick.
+    retry: Vec<(LoadOf, SpanRead)>,
+    /// Reads in flight: seq -> (pinned handle, what, read).
+    reads: FastMap<u64, (FileId, LoadOf, SpanRead)>,
     /// Units asked for and not back yet.
     units: FastSet<Key>,
     /// A whole-snapshot read is in flight.
@@ -88,6 +91,8 @@ pub(crate) struct UnitLoads {
     spans: FastSet<VShardId>,
     /// A base's sidecar being read.
     sidecar: Option<SidecarRead>,
+    /// A base's sidecar open that hit `EMFILE`/`ENFILE`, retried next tick.
+    sidecar_retry: Option<LogIndex>,
 }
 
 /// `snap/<group>/<index:020>.base.pidx`: the page index and key filter of
@@ -108,7 +113,21 @@ pub(crate) fn snap_file_path(group: GroupId, f: SnapFileId) -> String {
 impl UnitLoads {
     /// Nothing open, nothing asked.
     pub fn new(group: GroupId) -> Self {
-        Self { group, files: FastMap::default(), opening: FastMap::default(), waiting: VecDeque::new(), held: 0, parked: Vec::new(), reads: FastMap::default(), units: FastSet::default(), whole: false, spans: FastSet::default(), sidecar: None }
+        Self {
+            group,
+            opened: FastSet::default(),
+            opening: FastMap::default(),
+            waiting: VecDeque::new(),
+            held: 0,
+            parked: Vec::new(),
+            retry: Vec::new(),
+            reads: FastMap::default(),
+            units: FastSet::default(),
+            whole: false,
+            spans: FastSet::default(),
+            sidecar: None,
+            sidecar_retry: None,
+        }
     }
 
     /// True if unit `k` is being read.
@@ -130,7 +149,7 @@ impl UnitLoads {
     /// Read the sidecar of the base at `index` (one file of a few KiB per
     /// merge: it takes no disk read slot). False if one is being read.
     pub fn sidecar(&mut self, index: LogIndex, sink: &mut IoSink) -> bool {
-        if self.sidecar.is_some() {
+        if self.sidecar.is_some() || self.sidecar_retry.is_some() {
             return false;
         }
         let token = sink.token(tag::QUERY, self.group);
@@ -140,7 +159,7 @@ impl UnitLoads {
     }
 
     /// The sidecar read's IO `input` finished: its result, once there is one.
-    fn on_sidecar(&mut self, input: Input, sink: &mut IoSink) -> Option<Loaded> {
+    fn on_sidecar(&mut self, input: Input, disk: &mut DiskReads, sink: &mut IoSink) -> Option<Loaded> {
         let r = self.sidecar.take()?;
         let index = r.index;
         let failed = |why: String| Some(Loaded::NoSidecar(index, why));
@@ -153,6 +172,11 @@ impl UnitLoads {
                 let token = sink.token(tag::QUERY, self.group);
                 sink.out.push(Output::Read { token, file, offset: 0, len });
                 self.sidecar = Some(SidecarRead { index, seq: token.seq, file: Some(file) });
+                None
+            }
+            Input::Opened { result: Err(e), .. } if crate::files::out_of_fds(&e) => {
+                disk.fds.shed(&mut sink.out);
+                self.sidecar_retry = Some(index);
                 None
             }
             Input::Opened { result: Err(e), .. } => failed(format!("opening: {e:?}")),
@@ -191,7 +215,7 @@ impl UnitLoads {
         let Some((what, read)) = self.waiting.pop_front() else { return false };
         disk.slots.dequeued(1);
         self.held += 1;
-        self.start(what, read, sink);
+        self.start(what, read, disk, sink);
         true
     }
 
@@ -217,7 +241,7 @@ impl UnitLoads {
             disk.slots.force(1);
         }
         self.held += 1;
-        self.start(what, read, sink);
+        self.start(what, read, disk, sink);
         true
     }
 
@@ -247,24 +271,38 @@ impl UnitLoads {
         }
     }
 
-    fn start(&mut self, what: LoadOf, read: SpanRead, sink: &mut IoSink) {
-        if let Some(file) = self.files.get(&read.file) {
-            let file = *file;
+    fn start(&mut self, what: LoadOf, read: SpanRead, disk: &mut DiskReads, sink: &mut IoSink) {
+        let path = snap_file_path(self.group, read.file);
+        if let Some(file) = disk.fds.get(&path) {
+            self.opened.insert(read.file);
             self.read(file, what, read, sink);
             return;
         }
         if !self.opening.values().any(|f| *f == read.file) {
+            disk.fds.begin_open(&path);
             let token = sink.token(tag::QUERY, self.group);
-            sink.out.push(Output::Open { token, path: snap_file_path(self.group, read.file), create: false });
+            sink.out.push(Output::Open { token, path, create: false });
             self.opening.insert(token.seq, read.file);
         }
         self.parked.push((what, read));
     }
 
+    /// Retry opens that hit `EMFILE`/`ENFILE` on the previous tick.
+    pub fn retry_opens(&mut self, disk: &mut DiskReads, sink: &mut IoSink) {
+        if let Some(index) = self.sidecar_retry.take() {
+            if !self.sidecar(index, sink) {
+                self.sidecar_retry = Some(index);
+            }
+        }
+        for (what, read) in std::mem::take(&mut self.retry) {
+            self.start(what, read, disk, sink);
+        }
+    }
+
     fn read(&mut self, file: FileId, what: LoadOf, read: SpanRead, sink: &mut IoSink) {
         let token = sink.token(tag::QUERY, self.group);
         sink.out.push(Output::Read { token, file, offset: read.offset, len: read.len });
-        self.reads.insert(token.seq, (what, read));
+        self.reads.insert(token.seq, (file, what, read));
     }
 
     fn ended(&mut self, what: LoadOf) {
@@ -283,32 +321,47 @@ impl UnitLoads {
     pub fn on_input(&mut self, seq: u64, input: Input, disk: &mut DiskReads, sink: &mut IoSink) -> Vec<Loaded> {
         let mut out = Vec::new();
         if self.sidecar.as_ref().is_some_and(|r| r.seq == seq) {
-            out.extend(self.on_sidecar(input, sink));
+            out.extend(self.on_sidecar(input, disk, sink));
             return out;
         }
         match input {
             Input::Opened { result, .. } => {
                 let Some(id) = self.opening.remove(&seq) else { return out };
+                let path = snap_file_path(self.group, id);
                 let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(_, r)| r.file == id);
                 self.parked = later;
                 match result {
                     Ok((file, _)) => {
-                        self.files.insert(id, file);
-                        for (what, read) in now {
+                        let file = disk.fds.opened(&path, file, false, &mut sink.out);
+                        self.opened.insert(id);
+                        if now.is_empty() {
+                            disk.fds.unpin(file, &mut sink.out);
+                        }
+                        for (n, (what, read)) in now.into_iter().enumerate() {
+                            if n > 0 {
+                                disk.fds.pin(file);
+                            }
                             self.read(file, what, read, sink);
                         }
                     }
                     Err(e) => {
-                        for (what, _) in now {
-                            self.release(disk);
-                            self.ended(what);
-                            out.push(Loaded::Failed(what, format!("opening {id:?}: {e:?}")));
+                        disk.fds.open_ended(&path);
+                        if crate::files::out_of_fds(&e) {
+                            disk.fds.shed(&mut sink.out);
+                            self.retry.extend(now);
+                        } else {
+                            for (what, _) in now {
+                                self.release(disk);
+                                self.ended(what);
+                                out.push(Loaded::Failed(what, format!("opening {id:?}: {e:?}")));
+                            }
                         }
                     }
                 }
             }
             Input::Read { result, .. } => {
-                let Some((what, read)) = self.reads.remove(&seq) else { return out };
+                let Some((file, what, read)) = self.reads.remove(&seq) else { return out };
+                disk.fds.unpin(file, &mut sink.out);
                 self.release(disk);
                 self.ended(what);
                 out.push(match result {
@@ -325,38 +378,60 @@ impl UnitLoads {
     /// The oldest file a read asked for and not back yet needs. O(such
     /// reads).
     pub fn oldest_read(&self) -> Option<LogIndex> {
-        let asked = self.waiting.iter().chain(&self.parked).chain(self.reads.values());
-        asked.map(|(_, read)| read.file.index).min()
+        self.waiting
+            .iter()
+            .chain(&self.parked)
+            .chain(&self.retry)
+            .map(|(_, read)| read.file.index)
+            .chain(self.reads.values().map(|(_, _, read)| read.file.index))
+            .min()
     }
 
     /// Close the files below `floor`, which nothing reads any more: the
     /// helper deletes them, and an open one would keep its disk space.
-    /// O(files open).
-    pub fn close_below(&mut self, floor: LogIndex, sink: &mut IoSink) {
-        self.files.retain(|id, file| {
+    /// O(files opened).
+    pub fn close_below(&mut self, floor: LogIndex, disk: &mut DiskReads, sink: &mut IoSink) {
+        let mut drop_ids = Vec::new();
+        self.opened.retain(|id| {
             let needed = id.index >= floor;
             if !needed {
-                sink.out.push(Output::CloseFile { file: *file });
+                drop_ids.push(*id);
             }
             needed
         });
+        drop_ids.sort_unstable_by_key(|id| (id.index, id.base));
+        for id in drop_ids {
+            disk.fds.invalidate(&snap_file_path(self.group, id), &mut sink.out);
+        }
     }
 
-    /// The leadership ended: close the files.
+    /// The leadership ended: release pins, end opens and invalidate handles.
     pub fn close_all(&mut self, disk: &mut DiskReads, sink: &mut IoSink) {
-        for (_, file) in self.files.drain() {
-            sink.out.push(Output::CloseFile { file });
+        let mut reads: Vec<(u64, FileId)> = self.reads.drain().map(|(seq, (f, _, _))| (seq, f)).collect();
+        reads.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, file) in reads {
+            disk.fds.unpin(file, &mut sink.out);
+        }
+        let mut opening: Vec<(u64, SnapFileId)> = self.opening.drain().collect();
+        opening.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, id) in opening {
+            disk.fds.open_ended(&snap_file_path(self.group, id));
+        }
+        let mut opened: Vec<SnapFileId> = self.opened.drain().collect();
+        opened.sort_unstable_by_key(|id| (id.index, id.base));
+        for id in opened {
+            disk.fds.invalidate(&snap_file_path(self.group, id), &mut sink.out);
         }
         if let Some(file) = self.sidecar.take().and_then(|r| r.file) {
             sink.out.push(Output::CloseFile { file });
         }
+        self.sidecar_retry = None;
         disk.slots.release(self.held);
         disk.slots.cancel(self.group, Lane::Units, self.waiting.len());
         self.held = 0;
         self.waiting.clear();
-        self.opening.clear();
         self.parked.clear();
-        self.reads.clear();
+        self.retry.clear();
         self.units.clear();
         self.spans.clear();
         self.whole = false;
@@ -468,9 +543,9 @@ mod tests {
         for read in reads {
             l.on_input(read.seq, Input::Read { token: read, result: Ok(vec![1]) }, &mut d, &mut s);
         }
-        l.close_below(LogIndex(4), &mut s);
+        l.close_below(LogIndex(4), &mut d, &mut s);
         assert!(s.out.is_empty(), "each still needed: {:?}", s.out);
-        l.close_below(LogIndex(9), &mut s);
+        l.close_below(LogIndex(9), &mut d, &mut s);
         assert!(matches!(s.out[..], [Output::CloseFile { file: FileId(40) }]), "{:?}", s.out);
         s.out.clear();
         l.close_all(&mut d, &mut s);
@@ -614,5 +689,15 @@ mod tests {
         assert!(done.is_empty(), "EMFILE must not return Loaded::Failed: {done:?}");
         assert_eq!(d.fds.take_counts().fd_limit, 1, "FdCache::shed must be called on EMFILE");
         assert!(l.loading(bk(2).1), "unit load must remain pending for retry");
+        // Retrying on the next tick re-opens and completes the read cleanly.
+        s.out.clear();
+        l.retry_opens(&mut d, &mut s);
+        assert_eq!(s.out.len(), 1);
+        let retry_open = token_of(&s.out[0]);
+        s.out.clear();
+        assert!(l.on_input(retry_open.seq, Input::Opened { token: retry_open, result: Ok((FileId(9), 8)) }, &mut d, &mut s).is_empty());
+        let read = token_of(&s.out[0]);
+        let done = l.on_input(read.seq, Input::Read { token: read, result: Ok(vec![1, 2, 3, 4]) }, &mut d, &mut s);
+        assert_eq!(done, vec![Loaded::Done(LoadOf::Unit(bk(2)), r, vec![1, 2, 3, 4])]);
     }
 }

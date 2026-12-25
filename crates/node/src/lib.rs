@@ -1446,15 +1446,40 @@ impl<E: NodeEngine> Node<E> {
 
     /// `Request::FeedInfo`: each group led here with its info, the others
     /// with the leader known here. As every request: nothing before the
-    /// helper's first map, nor while fenced.
+    /// helper's first map, nor while fenced. The reply is kept within
+    /// `CLIENT_FRAME_MAX`: groups past the budget are returned in
+    /// `not_leader` naming this node so the relay fetches them next.
     fn feed_info(&self, groups: &[GroupId]) -> E::Reply {
         if !self.routing.known() || self.fenced {
             return error_reply::<E>(CoreError::NotReady);
         }
+        // Reserve 17 bytes per requested group for a worst-case `not_leader`
+        // entry (`GroupId` + `Some(NodeId)`) so the whole frame stays under
+        // `CLIENT_FRAME_MAX`.
+        let budget = feed::FEED_REPLY_MAX.saturating_sub(groups.len().saturating_mul(17));
+        let mut used = 0usize;
         let (mut infos, mut not_leader) = (Vec::new(), Vec::new());
         for &g in groups {
             match self.groups.get(&g).map_or(Err(None), |grp| grp.feed_info(self.cfg.dc)) {
-                Ok(info) => infos.push(info),
+                Ok(mut info) => {
+                    if info.restored.len() > plinth_wire::FEED_INFO_ENTRIES_MAX {
+                        let drop = info.restored.len() - plinth_wire::FEED_INFO_ENTRIES_MAX;
+                        info.restored.drain(..drop);
+                    }
+                    let base = 40 + info.restored.len().saturating_mul(56);
+                    let cap_terms = (budget.saturating_sub(base) / 16).min(plinth_wire::FEED_INFO_ENTRIES_MAX);
+                    if info.terms.len() > cap_terms {
+                        let drop = info.terms.len() - cap_terms;
+                        info.terms.drain(..drop);
+                    }
+                    let size = base + info.terms.len().saturating_mul(16);
+                    if used.saturating_add(size) <= budget {
+                        used += size;
+                        infos.push(info);
+                    } else {
+                        not_leader.push((g, Some(self.cfg.node)));
+                    }
+                }
                 Err(hint) => not_leader.push((g, hint)),
             }
         }
@@ -1569,11 +1594,11 @@ impl<E: NodeEngine> Node<E> {
             // drops the groups restored elsewhere (`Admin::DropGroup`).
             _ if !self.routing.known() || self.fenced => return Err(CoreError::NotReady),
             Route::Key(key) => key,
-            Route::Group(group) => return if self.groups.contains_key(&group) { Ok(group) } else { Err(moved()) },
+            Route::Group(group) => return if self.groups.get(&group).is_some_and(|g| !g.leaving()) { Ok(group) } else { Err(moved()) },
         };
         // A key whose home moved away is refused by its group (`WrongDc`).
         match self.routing.group_of(key.vshard()) {
-            Some(g) if self.groups.contains_key(&g) => Ok(g),
+            Some(g) if self.groups.get(&g).is_some_and(|g| !g.leaving()) => Ok(g),
             _ => Err(moved()),
         }
     }
@@ -3576,7 +3601,7 @@ mod tests {
         assert_eq!(s.peer, vec![(far(DcId(7), 70), PeerMsg::NotHere { stream: StreamKey { dst_group: g9, ..stream } })], "no leader known");
         // A drain question goes the same way; with no leader known it is
         // dropped (the asker asks again through the next door).
-        let ask = |group, hops| PeerMsg::Forward { origin: far(DcId(7), 70), addr: "far:70".into(), hops, frame: Box::new(PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker: g77 }) };
+        let ask = |group, hops| PeerMsg::Forward { origin: far(DcId(7), 70), addr: "far:70".into(), hops, frame: Box::new(PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker: g77, ctx: 1 }) };
         s.peer.clear();
         n.peer_msg(far(DcId(7), 70), ask(g8, 0), &mut s);
         assert_eq!(s.peer, vec![(nid(5), ask(g8, 1))]);
@@ -3663,7 +3688,7 @@ mod tests {
                 (door, PeerMsg::NotHere { stream: not_restored }),
             ]
         );
-        let ask = |group, asker| PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker };
+        let ask = |group, asker| PeerMsg::DrainQuery { group, unit: MoveUnit::VShard(VShardId(4)), asker, ctx: 1 };
         let forward = |origin, frame| PeerMsg::Forward { origin, addr: String::new(), hops: 0, frame: Box::new(frame) };
         let located = PeerMsg::Located { asker: a7, dc: DcId(1), owners: Vec::new(), restores: restored.clone() };
         s.peer.clear();

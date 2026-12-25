@@ -308,7 +308,7 @@ fn a_leader_replaced_while_it_was_paused_does_not_answer_that_a_unit_is_drained(
     assert!(w.run_until(5_000, |w| admin_results(w, helpers[new]).iter().any(|(_, r)| r.is_ok())), "not frozen: {}", w.describe());
 
     // The other end asks, and stands still again to hear the answers.
-    let question = to_bytes(&PeerMsg::DrainQuery { group: GROUP, unit, asker: FAR });
+    let question = to_bytes(&PeerMsg::DrainQuery { group: GROUP, unit, asker: FAR, ctx: 1 });
     let answers = |w: &mut World| -> Vec<bool> {
         w.run_until(1_000, |_| false);
         let drained = |m| if let PeerMsg::Drained { drained, .. } = m { Some(drained) } else { None };

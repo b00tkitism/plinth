@@ -1228,6 +1228,7 @@ impl<E: NodeEngine> Group<E> {
         if !matches!(self.store, Store::Running(_)) {
             return;
         }
+        self.abandon_copy_to_end(hint, env, sink);
         // The leader below may end.
         self.led_whole = self.whole_snapshot();
         if !is_leader {
@@ -1282,6 +1283,8 @@ impl<E: NodeEngine> Group<E> {
     }
 
     fn drive_leader(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let hint = self.leader_hint();
+        self.abandon_copy_to_end(hint, env, sink);
         if std::mem::take(&mut self.follower_wanted) {
             self.update_follower(env, sink);
         }
@@ -1795,6 +1798,18 @@ impl<E: NodeEngine> Group<E> {
         }
         self.on_soft_state(raft::INVALID_ID, StateRole::Follower, env, sink);
         self.leaving = true;
+        self.fail_read_logs(env.routing.epoch(), sink);
+    }
+
+    fn fail_read_logs(&mut self, epoch: plinth_core::MapEpoch, sink: &mut Sink<E>) {
+        if self.read_logs.is_empty() {
+            return;
+        }
+        let mut pending: Vec<(u64, ClientRef)> = self.read_logs.drain().map(|(req, (c, _))| (req, c)).collect();
+        pending.sort_unstable_by_key(|(req, _)| *req);
+        for (_, c) in pending {
+            sink.replies.push((c, error_reply::<E>(CoreError::Moved { epoch })));
+        }
     }
 
     /// Add to `times` what this group tells of the time, on an engine of
@@ -1817,11 +1832,22 @@ impl<E: NodeEngine> Group<E> {
     /// Close a member that is `leaving`. False while its log still has a file
     /// operation under way: call again at the next tick.
     pub fn close(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        self.fail_read_logs(env.routing.epoch(), sink);
         self.drop_follower("this engine left the group", false, None, env, sink);
         if let Some(f) = self.copy_to_end.take() {
             f.abandon(None, env, sink);
         }
         self.raft_log_mut().is_none_or(|log| log.close(&mut sink.out))
+    }
+
+    /// Abandon a follower copy deferred by `lower_lost_commit` before any new
+    /// follower or leader copy can be built for this group.
+    fn abandon_copy_to_end(&mut self, hint: Option<NodeId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some(f) = self.copy_to_end.take() {
+            warn!(self.log, "follower copy dropped"; "group" => self.id.0, "why" => "it applied entries the leader lacks");
+            f.abandon(hint, env, sink);
+            E::cache_drop_group(env.cache, self.id);
+        }
     }
 
     // ----- the follower copy --------------------------------------------
@@ -1831,11 +1857,7 @@ impl<E: NodeEngine> Group<E> {
     /// one dropped earlier is built again once its wait is over.
     fn follower_tick(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let hint = self.leader_hint();
-        if let Some(f) = self.copy_to_end.take() {
-            warn!(self.log, "follower copy dropped"; "group" => self.id.0, "why" => "it applied entries the leader lacks");
-            f.abandon(hint, env, sink);
-            E::cache_drop_group(env.cache, self.id);
-        }
+        self.abandon_copy_to_end(hint, env, sink);
         if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
             f.follower_tick(hint, raw, env, sink);
             let broken = f.take_broken();
@@ -1893,6 +1915,7 @@ impl<E: NodeEngine> Group<E> {
         copies
             && !Leader::<E>::evicting()
             && self.leader.is_none()
+            && self.copy_to_end.is_none()
             && raw.raft.state != StateRole::Leader
             && !env.fenced
             && env.memory == MemoryLevel::Normal
@@ -1974,6 +1997,7 @@ impl<E: NodeEngine> Group<E> {
     /// and this member's role.
     fn update_follower(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let hint = self.leader_hint();
+        self.abandon_copy_to_end(hint, env, sink);
         if !self.may_follow(env) {
             self.drop_follower("followers keep the log only here", false, hint, env, sink);
             return;
@@ -2211,7 +2235,7 @@ impl<E: NodeEngine> Group<E> {
     /// A client write or read for this group.
     pub fn client_request(&mut self, c: ClientRef, req: E::Request, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if let Some(CoreRequestRef::ReadLog { after, max_bytes, .. }) = req.core() {
-            self.read_log(c, after, max_bytes, sink);
+            self.read_log(c, after, max_bytes, env, sink);
             return;
         }
         let hint = self.leader_hint();
@@ -2329,7 +2353,11 @@ impl<E: NodeEngine> Group<E> {
     /// Answer the committed entries after `after`. One this member has not
     /// applied yet may still come to it: nothing new, for now. One it has
     /// applied with another term is of a history the group lost.
-    fn read_log(&mut self, c: ClientRef, after: FeedMark, max_bytes: u32, sink: &mut Sink<E>) {
+    fn read_log(&mut self, c: ClientRef, after: FeedMark, max_bytes: u32, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            sink.replies.push((c, error_reply::<E>(CoreError::Moved { epoch: env.routing.epoch() })));
+            return;
+        }
         let hint = self.leader_hint();
         let Store::Running(raw) = &mut self.store else {
             sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
@@ -2369,6 +2397,10 @@ impl<E: NodeEngine> Group<E> {
                 sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
                 return;
             }
+            if self.leaving {
+                sink.replies.push((c, error_reply::<E>(CoreError::Moved { epoch: env.routing.epoch() })));
+                return;
+            }
             // Trimmed while the disk was read.
             let reply = if entries.is_empty() {
                 CoreAnswer::Log { entries: Vec::new(), last: self.raft_log().map_or(after, log_start), trimmed: true }
@@ -2376,6 +2408,9 @@ impl<E: NodeEngine> Group<E> {
                 log_reply(after, entries)
             };
             sink.replies.push((c, answer_reply::<E>(Ok(reply))));
+            return;
+        }
+        if self.leaving {
             return;
         }
         // A snapshot from the leader replaced the log a follower copy was
