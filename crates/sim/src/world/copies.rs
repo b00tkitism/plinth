@@ -431,7 +431,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             engines.insert(node, EngineView { server: format!("s{i}"), presence, drained: emptied, filling });
         }
         let told = copies::told(&statuses);
-        self.planner.behind.entry(dc).or_default().look(&told, now);
+        self.planner.behind.entry(dc).or_default().look_at(&told, &answered, now);
         let stuck = self.planner.behind[&dc].stuck(now, GONE_AFTER);
         let moving = self.moving_groups();
         let groups = self.shared_groups(dc).into_iter().map(|g| {

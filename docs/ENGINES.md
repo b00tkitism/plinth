@@ -285,8 +285,8 @@ engine, and the harness adds faults, crashes, power losses and vshard moves
 around your workload. The worked example is `crates/sim/src/kv.rs`, a
 test-only module that runs kvtest.
 `SimConfig::voters` runs it with one voter per group: there are no member
-changes then, and in the periodic sync mode the harness allows the loss of
-the last sync window when the voter loses power.
+changes then, and every engine syncs on commit (the engine refuses periodic
+sync with one voter).
 
 Start `check` with the harness's own checks (`h.lost_commits` and
 `check_single_active`), then add the engine's invariants. kvtest's are:

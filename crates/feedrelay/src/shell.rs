@@ -369,8 +369,14 @@ async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Ve
 fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut Links, tx: &mpsc::UnboundedSender<Ev<C>>) {
     let bytes = framed::<C>(&ClientFrame::Request { id, request });
     let Err(bytes) = links.try_send(&link, bytes) else { return };
+    if links.open.remove(&link).is_some() {
+        // The previous connection ended before its `Ev::Lost` was processed:
+        // report `NodeLost` so `Relay` drops asks sent on it instead of
+        // overwriting the entry and swallowing the stale loss.
+        let _ = tx.send(Ev::Done(In::NodeLost { node: link.0 }));
+        return;
+    }
     let Some(addr) = view.clients.get(&link.0).cloned() else {
-        links.open.remove(&link);
         let _ = tx.send(Ev::Done(In::NodeLost { node: link.0 }));
         return;
     };
@@ -1075,12 +1081,16 @@ mod tests {
         view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
         let link: Link = (NodeId(1), Some(Lane::Back));
         let mut links = Links::default();
-        let (tx, _rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
         // First connection opens as cid1, then dies (its receiver drops).
         let (cid1, r1) = links.open(link, vec![1]);
         drop(r1);
-        // Before `Ev::Lost(link, cid1)` is processed, `send_up` reconnects.
+        // First `send_up` sees the dead entry, removes it, and reports `NodeLost`.
         send_up::<KvCodec>(link, 2, read_feed(), &view, &mut links, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Ev::Done(In::NodeLost { node })) if node == NodeId(1)));
+        assert!(!links.open.contains_key(&link));
+        // Next `send_up` opens cid2 before the delayed `Ev::Lost(link, cid1)` is processed.
+        send_up::<KvCodec>(link, 3, read_feed(), &view, &mut links, &tx);
         let (_peer, _) = tokio::time::timeout(Duration::from_secs(2), up.accept()).await.expect("reconnected").unwrap();
         // Stale loss from cid1 is ignored and leaves the new link open.
         assert!(!links.lost(&link, cid1));
@@ -1093,7 +1103,7 @@ mod tests {
         // Missing address in cluster view reports NodeLost via Ev::Done.
         view.clients.clear();
         let (tx2, mut rx2) = mpsc::unbounded_channel::<Ev<KvCodec>>();
-        send_up::<KvCodec>(link, 3, read_feed(), &view, &mut links, &tx2);
+        send_up::<KvCodec>(link, 4, read_feed(), &view, &mut links, &tx2);
         assert!(matches!(rx2.try_recv(), Ok(Ev::Done(In::NodeLost { node })) if node == NodeId(1)));
     }
 

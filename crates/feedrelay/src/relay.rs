@@ -426,6 +426,9 @@ struct Group {
     read_at: u64,
     /// Where the relay follows the group's end, and until when (`tick`).
     tail: Option<FeedPos>,
+    /// Bumped whenever the followed end drops or moves to another node: a
+    /// stale tail reply from an earlier follow cannot confirm `tail_ends`.
+    tail_gen: u64,
     /// The answer to a tail ask said that nothing is written after `tail`,
     /// and it is asked there again since: what comes next is heard of.
     tail_ends: bool,
@@ -630,6 +633,8 @@ struct Asked {
     /// The group's followed end then: "at the end" to an ask from before it
     /// moved may be from before the records that moved it.
     tail: Option<FeedPos>,
+    /// The group's `tail_gen` when this ask was sent.
+    tail_gen: u64,
     /// The newest consumer ask then (`Relay::gens`): "at the end" holds for
     /// the asks up to it.
     asks: u64,
@@ -1437,7 +1442,9 @@ impl Relay {
     fn read_done(&mut self, ask: u64, result: Result<FeedAnswer, Upstream>, out: &mut Vec<Out>) {
         let Some(up) = self.upstream.remove(&ask) else { return };
         let tail = matches!(up.lane, Some(Lane::Tail(_)));
-        if self.lanes.get(&(up.node, up.lane)) == Some(&ask) {
+        let active = self.lanes.get(&(up.node, up.lane)) == Some(&ask);
+        let look = up.wait_ms == 0;
+        if active {
             self.lanes.remove(&(up.node, up.lane));
         }
         if tail {
@@ -1473,7 +1480,7 @@ impl Relay {
         }
         for c in chunks {
             if let Some(asked) = current(self, c.group) {
-                self.chunk(asked, tail, c, out);
+                self.chunk(asked, tail, active, look, c, out);
             }
         }
     }
@@ -1529,8 +1536,9 @@ impl Relay {
         self.resolve_all(others, out);
     }
 
-    /// A leader's chunk for the position `asked` (`tail`: at a followed end).
-    fn chunk(&mut self, asked: Asked, tail: bool, c: FeedChunk, out: &mut Vec<Out>) {
+    /// A leader's chunk for the position `asked` (`tail`: at a followed end;
+    /// `active`: still the current ask on its lane; `look`: `wait_ms == 0`).
+    fn chunk(&mut self, asked: Asked, tail: bool, active: bool, look: bool, c: FeedChunk, out: &mut Vec<Out>) {
         let Some(grp) = self.groups.get_mut(&asked.group) else { return };
         grp.answered();
         let moved = !c.records.is_empty() || c.next != asked.pos;
@@ -1540,7 +1548,13 @@ impl Relay {
         grp.refused.remove(&key(&asked.pos));
         let mut again = if tail { Vec::new() } else { grp.take_back(&asked.pos).map_or(Vec::new(), |(_, parts)| parts) };
         if !moved {
-            return if tail { self.tail_ends(asked) } else { self.at_end(asked, again, out) };
+            return if tail {
+                if active {
+                    self.tail_ends(asked);
+                }
+            } else {
+                self.at_end(asked, again, out)
+            };
         }
         // A record of a newer term than the info: a new leadership.
         let newer = c.records.iter().any(|r| FeedRecordRef::parse(r).is_ok_and(|r| grp.info.as_ref().is_some_and(|i| r.mark.term > i.term)));
@@ -1548,7 +1562,9 @@ impl Relay {
             again.extend(grp.reset(&mut self.stats));
         }
         if grp.tail.is_some_and(|t| t == asked.pos || later(&c.next, &t)) {
-            grp.follow(c.next, c.at_end && tail);
+            let newer_parked = look && grp.parked.iter().any(|p| p.1 > asked.asks && holds(&self.asks, *p));
+            let same_follow = grp.tail_gen == asked.tail_gen;
+            grp.follow(c.next, c.at_end && tail && same_follow && !newer_parked);
             again.append(&mut grp.parked);
         }
         let span = Span { from: asked.pos, records: c.records, next: c.next, at_end: if c.at_end { asked.asks } else { 0 } };
@@ -1557,13 +1573,29 @@ impl Relay {
         self.resolve_all(again, out);
     }
 
-    /// The leader has nothing after the followed end `asked`: the parts
-    /// there are at the end.
+    /// The leader has nothing after the followed end `asked`: the parts that
+    /// arrived before `asked` was sent are at the end; if any later part waits
+    /// here, another look must confirm the end for it first.
     fn tail_ends(&mut self, asked: Asked) {
         let Some(grp) = self.groups.get_mut(&asked.group).filter(|grp| grp.tail == Some(asked.pos) && !grp.tail_ends) else { return };
-        grp.tail_ends = true;
-        grp.look = false;
-        for p in grp.parked.clone() {
+        grp.parked.retain(|p| holds(&self.asks, *p));
+        let mut ready = Vec::new();
+        let mut later = false;
+        for &p in &grp.parked {
+            if p.1 <= asked.asks {
+                ready.push(p);
+            } else {
+                later = true;
+            }
+        }
+        if !later {
+            grp.tail_ends = true;
+            grp.look = false;
+        } else {
+            grp.look = true;
+            self.tails_changed.extend(grp.tail_at);
+        }
+        for p in ready {
             self.settle(p, PartState::Parked);
         }
     }
@@ -1628,6 +1660,9 @@ impl Relay {
             let follow = leader.zip(grp.tail);
             let held = grp.tail_at.and_then(|n| Some((n, *self.tails.get(&n)?.get(&g)?)));
             grp.tail_ends &= follow.is_some_and(|(now, _)| held.is_none_or(|(before, _)| before == now));
+            if follow.is_none_or(|(now, _)| held.is_some_and(|(before, _)| before != now)) {
+                grp.tail_gen += 1;
+            }
             if follow != held {
                 if let Some(old) = grp.tail_at.take() {
                     self.tails.get_mut(&old).map(|t| t.remove(&g));
@@ -1716,7 +1751,7 @@ impl Relay {
         let ask = self.req();
         self.stats.infos += 1;
         self.lanes.insert((node, None), ask);
-        let asked = groups.iter().map(|g| Asked { group: *g, pos: FeedPos::start(*g), epoch: 0, tail: None, asks: 0 }).collect();
+        let asked = groups.iter().map(|g| Asked { group: *g, pos: FeedPos::start(*g), epoch: 0, tail: None, tail_gen: 0, asks: 0 }).collect();
         self.upstream.insert(ask, Upstreaming::new(node, None, asked, 0, self.now));
         out.push(Out::Info { ask, node, groups });
     }
@@ -1755,12 +1790,12 @@ impl Relay {
             Lane::Back | Lane::Slow => self.stats.back_positions += parts.len() as u64,
         }
         self.lanes.insert((node, Some(lane)), ask);
-        let now_of = |g: &GroupId| self.groups.get(g).map_or((0, None), |grp| (grp.epoch, grp.tail));
+        let now_of = |g: &GroupId| self.groups.get(g).map_or((0, None, 0), |grp| (grp.epoch, grp.tail, grp.tail_gen));
         let asked = parts
             .iter()
             .map(|(g, f)| {
-                let (epoch, tail) = now_of(g);
-                Asked { group: *g, pos: f.pos, epoch, tail, asks: self.gens }
+                let (epoch, tail, tail_gen) = now_of(g);
+                Asked { group: *g, pos: f.pos, epoch, tail, tail_gen, asks: self.gens }
             })
             .collect();
         self.upstream.insert(ask, Upstreaming::new(node, Some(lane), asked, wait_ms, self.now));

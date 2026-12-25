@@ -276,7 +276,7 @@ pub fn check_kv(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
 /// rescue), makes no vshard active twice and keeps every final read.
 fn explained_by_losses(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
     let homed_in = |k: &Key, dc: plinth_core::DcId, at_ns: u64| match h.key_homes.get(k) {
-        Some(dcs) => dcs.iter().any(|&(at, home)| at <= at_ns && home == dc),
+        Some(dcs) => dcs.iter().rfind(|&&(at, _)| at <= at_ns).is_some_and(|&(_, home)| home == dc),
         None => h.key_homes.is_empty(),
     };
     let lossy = |k: &Key| {
