@@ -362,7 +362,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.units.cold.encode_dead(&mut out);
         self.sh.feed_history.encode(&mut out);
-        self.sh.seg_link.encode(&mut out);
+        crate::feed::put_feed_pos(&mut out, &self.sh.last_fed);
         out
     }
 
@@ -411,7 +411,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.units.cold.decode_dead(d)?;
         self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
-        self.sh.seg_link = crate::warm::SegLink::decode(d)?;
+        self.sh.last_fed = crate::feed::get_feed_pos(d)?;
         Ok(())
     }
 
@@ -728,7 +728,7 @@ impl<E: ShellEngine> State<E> {
         if let Some(from) = self.sh.restore.side_from.take().filter(|o| o.group != self.sh.group) {
             // A restored base: its history is the old group's up to here,
             // and its streams and keys until `StreamEpoch::Adopt`.
-            self.sh.feed_history.restored_from(from.group, index);
+            self.sh.feed_history.restored_from(from.group, index, self.sh.last_fed);
             self.sh.outbox.me.1 = from.group;
             self.sh.left = from.left;
         }

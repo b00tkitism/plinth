@@ -552,6 +552,187 @@ fn a_reader_never_goes_on_past_a_missing_segment() {
     }
 }
 
+/// Warm segments taken from node `i`'s disk and from S3 (`take_away`).
+struct Away {
+    i: usize,
+    /// Path and bytes of the local files, S3 key and bytes of the objects.
+    files: Vec<(String, Vec<u8>)>,
+    objects: Vec<(String, Vec<u8>)>,
+}
+
+/// Take the segments `segs` of group `g` from node `i`'s disk and from S3.
+fn take_away(c: &mut Lone, i: usize, g: GroupId, segs: &[LogIndex]) -> Away {
+    let mut away = Away { i, files: Vec::new(), objects: Vec::new() };
+    for s in segs {
+        let path = plinth_state::warm::segment_path(g, *s);
+        let stored = format!("warm/{}/{:020}", g.0, s.0);
+        away.objects.extend(c.s3.remove(&stored).map(|o| (stored, o)));
+        away.files.extend(c.w.disks[i].files.remove(&path).map(|f| (path.clone(), f)));
+        c.w.control(c.helpers[i], &ToEngine::FileChanged { path });
+    }
+    away
+}
+
+fn put_back(c: &mut Lone, away: Away) {
+    c.s3.extend(away.objects);
+    for (path, file) in away.files {
+        c.w.disks[away.i].files.insert(path.clone(), file);
+        c.w.control(c.helpers[away.i], &ToEngine::FileChanged { path });
+    }
+}
+
+/// `burst_step(132)`, whose last step takes many feed records, read whole:
+/// the world, and each record's position after it.
+fn long_step() -> (Lone, Vec<FeedPos>) {
+    let (mut c, _, _) = burst_step(132);
+    let mut whole = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut whole);
+    let last = *whole.afters.last().expect("records");
+    let step: Vec<FeedPos> = whole.afters.iter().filter(|a| a.last == last.last).copied().collect();
+    assert!(step.len() > 8 && step.iter().all(|a| a.seg == last.seg), "one step in several records: {step:?}");
+    (c, whole.afters)
+}
+
+/// A change of another key, in a segment of its own once `freeze` closes it.
+fn write_in_next_segment(c: &mut Lone) -> Key {
+    let k = (43..).map(key).find(|k| k.vshard() != key(42).vshard()).expect("another vshard");
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 7_000, send(k, 1)), KvReply::Done { .. }));
+    k
+}
+
+/// A reader between two records of one step, whose segment is gone from the
+/// leader's disk and from S3, is answered "retry later": as long as the
+/// segment is the newest, and when another follows it. It reads the rest
+/// of the step once the segment is back. A reader that has read the segment
+/// to its end goes on without it.
+#[test]
+fn a_reader_inside_a_step_of_a_missing_segment_never_loses_the_rest_of_it() {
+    let (mut c, afters) = long_step();
+    let end = *afters.last().expect("records");
+    let inside = *afters.iter().find(|a| a.last == end.last).expect("the step's first record");
+    let away = take_away(&mut c, 0, G1, &[end.seg]);
+    for n in 0..3 {
+        let r = c.ask(0, 1 + n, read_feed(vec![at(inside)], 0));
+        assert!(retry_later(&r), "the newest segment is missing: {r:?}");
+    }
+    let k = write_in_next_segment(&mut c);
+    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+    for n in 0..3 {
+        let r = c.ask(0, 10 + n, read_feed(vec![at(inside)], 0));
+        assert!(retry_later(&r), "a segment follows the missing one: {r:?}");
+    }
+    let mut past = Reader::default();
+    follow(&mut c, 0, end, &mut past);
+    assert_eq!((past.entries, past.afters[0].seg > end.seg), (1, true), "nothing left to read in the missing one");
+    put_back(&mut c, away);
+    let mut rest = Reader::default();
+    follow(&mut c, 0, inside, &mut rest);
+    let unread = afters.iter().skip_while(|a| **a != inside).skip(1);
+    assert_eq!(rest.afters, unread.chain(&past.afters).copied().collect::<Vec<_>>(), "the rest of the step, then the next segment");
+}
+
+/// As above, while the segment after the missing one cannot tell yet: its
+/// read fails, or its first write has not landed. Never answered as if the
+/// reader were at the end or in the next segment.
+#[test]
+fn a_reader_stays_in_a_missing_segment_until_the_next_one_can_be_read() {
+    let (mut c, _, _) = burst_step(3);
+    let end = c.w.nodes[0].leader_state(G1).expect("leader").last_fed();
+    let k = write_in_next_segment(&mut c);
+    take_away(&mut c, 0, G1, &[end.seg]);
+    // Step by step until the slice of the freeze is applied: its write is
+    // on its way.
+    let unit = MoveUnit::VShard(k.vshard());
+    let client = c.w.connect_test(0, Listener::Client);
+    c.run_until(10, |_, _| false);
+    c.w.control(c.helpers[0], &ToEngine::Admin(Admin::Freeze { group: G1, unit, epoch: 2 }));
+    let next = |c: &Lone| c.w.nodes[0].leader_state(G1).map(|st| st.last_fed().seg).filter(|s| *s > end.seg);
+    while next(&c).is_none() {
+        assert!(c.w.step(), "never sliced: {}", c.w.describe());
+    }
+    let seg = next(&c).expect("the next segment");
+    let landing = std::mem::take(&mut c.w.queue);
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(end)], 0) }));
+    let mut got = None;
+    c.run_until(1_000, |w, _| {
+        got = client_replies(w, client).into_iter().next().map(|(_, r)| r);
+        got.is_some()
+    });
+    assert!(got.as_ref().is_some_and(retry_later), "its first write has not landed: {got:?}");
+    c.w.queue.extend(landing);
+    c.run_until(1_000, |_, _| false);
+    c.w.disks[0].bad_under = Some(plinth_state::warm::segment_path(G1, seg));
+    let r = c.ask(0, 2, read_feed(vec![at(end)], 0));
+    assert!(retry_later(&r), "it cannot be read: {r:?}");
+    c.w.disks[0].bad_under = None;
+    let mut past = Reader::default();
+    follow(&mut c, 0, end, &mut past);
+    assert_eq!(past.entries, 1);
+}
+
+/// A restored group whose old group's segments S3 lost, all or any one of
+/// them: a reader is answered "retry later" within a few asks, wherever it
+/// starts, never sent round between the two groups, and has every record
+/// once they are back.
+#[test]
+fn a_reader_of_a_restored_group_waits_for_its_old_groups_missing_segments() {
+    let keys = [key(42)];
+    let (mut c, _) = lone_with_snapshot(&keys);
+    // A second segment of the old group.
+    assert!(matches!(c.ask(0, 10, send(keys[0], 4)), KvReply::Done { .. }));
+    let written = c.status(0, G1).applied.0;
+    for _ in 0..30 {
+        if c.newest_snapshot(G1).is_some_and(|s| s >= written) {
+            break;
+        }
+        c.run_until(1_000, |_, _| false);
+    }
+    let s = c.newest_snapshot(G1).filter(|s| *s >= written).expect("a snapshot after the write");
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
+    serve_restored(&mut c, 1, &keys);
+    // The new group's own segment.
+    assert!(matches!(c.ask(1, 1, send(keys[0], 9)), KvReply::Done { .. }));
+    c.run_until(1_000, |_, _| false);
+    let mut whole = Reader::default();
+    let end = follow(&mut c, 1, FeedPos::start(G1), &mut whole);
+    assert!(end.group == G3 && whole.afters.last().is_some_and(|a| a.group == G3), "{end:?}");
+    let mut segs: Vec<LogIndex> = whole.afters.iter().filter(|a| a.group == G1).map(|a| a.seg).collect();
+    segs.dedup();
+    assert!(segs.len() > 1, "{segs:?}");
+    let some: Vec<Vec<LogIndex>> = segs.iter().map(|s| vec![*s]).chain([segs.clone()]).collect();
+    for gone in some {
+        let away = take_away(&mut c, 1, G1, &gone);
+        let [(mut r, pos), _] = [FeedPos::start(G1), FeedPos::start(G3)].map(|from| {
+            let (mut r, mut pos) = (Reader::default(), from);
+            let mut asks = 0;
+            loop {
+                asks += 1;
+                assert!(asks < 20, "{gone:?} missing, from {from:?}: never told to retry, at {pos:?}");
+                match c.ask(1, 100 + asks, read_feed(vec![at(pos)], 0)) {
+                    KvReply::Feed { chunks, .. } => {
+                        r.take(&chunks[0]);
+                        assert!(!chunks[0].at_end, "{gone:?} missing, from {from:?}: told it is at the end");
+                        pos = chunks[0].next;
+                    }
+                    other => {
+                        assert!(retry_later(&other), "{other:?}");
+                        break;
+                    }
+                }
+            }
+            let before: Vec<FeedPos> = whole.afters.iter().filter(|a| a.group == G1 && a.seg < gone[0]).copied().collect();
+            assert_eq!(r.afters, before, "{gone:?} missing, from {from:?}: every record before it, none after");
+            (r, pos)
+        });
+        put_back(&mut c, away);
+        assert_eq!(follow(&mut c, 1, pos, &mut r), end);
+        assert_eq!(r.afters, whole.afters, "{gone:?} back");
+    }
+}
+
 /// True if `r` is the "retry later" a refused or failed feed read gets.
 fn retry_later(r: &KvReply) -> bool {
     matches!(r, KvReply::Err(CoreError::RetryLater { .. }))

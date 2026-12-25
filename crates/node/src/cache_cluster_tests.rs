@@ -130,6 +130,66 @@ fn a_client_miss_is_refused_while_waiting_steps_hold_the_budget() {
     run::<KvIndexed>();
 }
 
+/// A new leader replays its log from disk while most batches wait for a
+/// unit out of RAM: each chunk of the log is read once, whatever the waits,
+/// and every write is there.
+#[test]
+fn a_replay_that_waits_for_units_reads_each_log_chunk_once() {
+    fn run<E: KvEngine>() {
+        const KEYS: u64 = 200;
+        let tune = Tune { snapshot_interval_ms: 8_000, log_ram_bytes: 4 << 10, ..Tune::default() };
+        let (mut w, helpers, l) = serving_cluster_with::<E>(tune);
+        let v = key(1).vshard();
+        let ids: Vec<u64> = (1..).filter(|id| key(*id).vshard() == v).take(KEYS as usize).collect();
+        activate(&mut w, helpers[l], key(ids[0]));
+        let client = w.connect_test(l, Listener::Client);
+        let write = |w: &mut World<E>, id: u64, k: u64, value: u64| {
+            let put = KvRequest::Put { key: key(k), value, if_version: None };
+            assert!(matches!(ask(w, client, id, put), KvReply::Done { .. }));
+        };
+        for (n, k) in ids.iter().enumerate() {
+            write(&mut w, n as u64 + 1, *k, 1);
+        }
+        // Every key in a snapshot, then in the log behind it once more.
+        all_out_of(&mut w, l, &ids);
+        let chain = snap_files(&w, l);
+        for (n, k) in ids.iter().enumerate() {
+            write(&mut w, 1_000 + n as u64, *k, 2);
+        }
+        assert_eq!(snap_files(&w, l).len(), chain.len(), "no snapshot since");
+        // Away and back: the leader builds again, from its snapshot and log.
+        let away = (l + 1) % 3;
+        w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(away as u64 + 1) }));
+        assert!(w.run_until(10_000, |w| w.serving(away) && w.leader() == Some(away)), "no move: {}", w.describe());
+        w.control(helpers[away], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(l as u64 + 1) }));
+        // The indexes the replay waited at for a unit.
+        let mut waits = std::collections::BTreeSet::new();
+        let mut applied = LogIndex(0);
+        let served = w.run_until(20_000, |w| {
+            // What the replay has not changed leaves RAM after each batch.
+            let now = w.nodes[l].leader_state(GROUP).map_or(applied, |st| st.applied());
+            if now != std::mem::replace(&mut applied, now) {
+                w.nodes[l].debug_evict();
+            }
+            if w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).is_some_and(|x| x.apply_waits_for_units()) {
+                waits.insert(now);
+            }
+            w.serving(l)
+        });
+        assert!(served, "never served: {}", w.describe());
+        assert!(waits.len() > 100, "the replay waited for units {} times", waits.len());
+        let reads = w.nodes[l].groups.get(&GROUP).map_or(0, |g| g.log_reads());
+        assert!((3..=40).contains(&reads), "{reads} chunks read, {} waits", waits.len());
+        let client = w.connect_test(l, Listener::Client);
+        for (n, k) in ids.iter().enumerate() {
+            let r = ask(&mut w, client, 2_000 + n as u64, KvRequest::Get { key: key(*k) });
+            assert!(matches!(r, KvReply::Value { value: 2, .. }), "key {k}: {r:?}");
+        }
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}
+
 /// The leader's snapshot files on its disk, by index (deltas; the first
 /// holds every key).
 fn snap_files<E: KvEngine>(w: &World<E>, l: usize) -> BTreeMap<u64, Vec<u8>> {

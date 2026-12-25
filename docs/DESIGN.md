@@ -197,7 +197,8 @@ A leader keeps the newest entries in RAM within `log_ram_bytes`, for members
 that lag; other members keep an eighth of that (`RaftLog::short_tail`), but
 one that applies in spare time as much as a leader. So a member that takes
 the lead reads part of what it has to replay from disk, the next chunk while
-it applies the one before.
+it applies the one before. A batch that waits, for a unit out of RAM say,
+leaves the rest of its chunk in RAM: each chunk is read once.
 
 Raft snapshots between members carry only a marker; the state itself is a set
 of files the helpers move through S3. A log prefix is trimmed only below a
@@ -911,16 +912,18 @@ next segment). The reader's position never moves into the span. Feed records liv
 long as the segments are: on the leader's disk for `warm_window_ms`, then in
 S3 for good. There is no trim point to fall behind.
 
-**No segment is skipped unseen.** The header of each segment names the segment
-before it (a restored group's first: its old group's last) and the last feed
-record or mark before it (`SegLink`, group state carried in the snapshots). A
-reader that comes to a segment without having read that record lacks a segment
-between the two.
+**No segment is skipped unseen.** The header of each segment tells where the
+last feed record or mark before it ends: its segment (for a restored group's
+first segment, one of its old group), its offset there and its `(index, term)`
+(`fed_before`, group state carried in the snapshots). A reader that comes to a
+segment without having read that record lacks a segment between the two. The
+records of one step all carry one `(index, term)`: the offset tells a reader
+that stands between two of them.
 
 **Feed history.** Each group keeps, as replicated state carried in its
 snapshots, the term of each run of applied entries, empty ones too (one entry per new term)
-and the groups it was restored from, each with its restore point
-(`FeedHistory`). A reader's position names the `(index, term)` of the last
+and the groups it was restored from, each with its restore point and where
+its last feed record up to there ends (`FeedHistory`). A reader's position names the `(index, term)` of the last
 record it read. The position is still in the group's history if the term
 applied at that index is the same (raft's log matching: two histories that
 agree on an entry agree on everything before it). It is lost if not: after a
@@ -954,14 +957,20 @@ from the position, through the same bounded disk reads as everything else
   at or after it. The segment itself, or a listing that fails: the fault
   passes, and the ask is answered "retry later". A later one, or none:
   the segment is gone for good (a power loss took it whole, so it held
-  nothing of the history), and the reader goes on as after its end;
+  nothing of the history), and the reader goes on as after its end. If
+  the later one's header (or, with none, the leader's own state) names a
+  record further on in the segment that is gone, S3 lost that: the reader
+  stays where it is, and is answered "retry later";
 - a segment whose header names a record the reader has not read (`Stop::Gap`)
   is not read on: one before it is missing where the next one was looked
   up, as S3 lost it. The reader goes back to the segment the header names
   once that can be read, and is answered "retry later" until then. With
   no next segment found, the leader compares the reader's last record with
-  the newest one of its own state, in the same way. A new reader of a
-  restored group is sent to the start of the oldest group's history;
+  the newest one of its own state, in the same way, and in an old group
+  with the last one up to its restore point (`RestoredFrom::end`, part of
+  the feed history): it sends no reader on to the next group before that
+  record is read. A new reader of a restored group is sent to the start of
+  the oldest group's history;
 - a restored group serves its old group's segments only up to the restore
   point S: listing stops below S + 1, a record past S ends the old group,
   and the reader goes on at the start of the next group of the history;

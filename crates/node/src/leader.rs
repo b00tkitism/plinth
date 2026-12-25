@@ -463,6 +463,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     apply_read: Option<u64>,
     /// The log read after that one (`read_ahead`).
     ahead: Option<Ahead>,
+    /// What is left of the chunk being applied, from the entry that waits
+    /// (`apply_chunk`).
+    chunk_rest: VecDeque<Entry>,
     staging: Option<Staging>,
     map: Option<(MapEpoch, Vec<VShardId>)>,
     batcher: Batcher<E>,
@@ -691,6 +694,7 @@ impl<E: NodeEngine> Leader<E> {
             handed: Handed::default(),
             apply_read: None,
             ahead: None,
+            chunk_rest: VecDeque::new(),
             staging: None,
             map: None,
             batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
@@ -1226,9 +1230,16 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mut budget = budget;
         while self.next_apply <= limit && budget > 0 {
+            if !self.chunk_rest.is_empty() {
+                let rest = std::mem::take(&mut self.chunk_rest);
+                if !self.apply_chunk(rest, raw, env, sink) {
+                    return;
+                }
+                break;
+            }
             if let Some(e) = self.take_held(limit) {
                 budget = budget.saturating_sub(e.data.len().max(1));
-                if !self.apply_entry(e, raw, env, sink) {
+                if !self.apply_entry(&e, raw, env, sink) {
                     return;
                 }
                 continue;
@@ -1258,7 +1269,7 @@ impl<E: NodeEngine> Leader<E> {
                 break;
             }
             budget = budget.saturating_sub(entries.iter().map(|e| e.data.len().max(1)).sum());
-            if !self.apply_chunk(entries, raw, env, sink) {
+            if !self.apply_chunk(entries.into(), raw, env, sink) {
                 return;
             }
         }
@@ -1291,12 +1302,23 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// The chunk read ahead, if apply goes on with it. Not after a chunk
-    /// applied only in part, and a copy that applies with spare time takes
-    /// less at once.
+    /// The chunk read ahead, if apply goes on with it. A copy that applies
+    /// with spare time takes less at once.
     fn take_ahead(&mut self) -> Option<Ahead> {
         let ahead = self.ahead.take();
         ahead.filter(|a| a.from == self.next_apply && !self.spare())
+    }
+
+    /// Log chunks read from disk for apply.
+    #[cfg(test)]
+    pub fn log_reads(&self) -> u32 {
+        self.start.reads
+    }
+
+    /// Whether apply waits for units out of RAM.
+    #[cfg(test)]
+    pub fn apply_waits_for_units(&self) -> bool {
+        self.apply_wait.is_some()
     }
 
     /// Whether a chunk read ahead waits in RAM.
@@ -1327,13 +1349,15 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Apply a chunk of the log, its slices without waiting: this member is
-    /// behind, and each wait would drop the rest of the chunk and fetch it
-    /// again. False if apply waits for something else.
-    fn apply_chunk(&mut self, entries: Vec<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+    /// behind. False if apply waits for something else: the rest of the
+    /// chunk is kept, and `apply` goes on with it.
+    fn apply_chunk(&mut self, mut entries: VecDeque<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         let earlier = sink.slice_applied;
-        for e in entries {
+        while let Some(e) = entries.pop_front() {
             sink.slice_applied = false;
-            if !self.apply_entry(e, raw, env, sink) {
+            if !self.apply_entry(&e, raw, env, sink) {
+                entries.push_front(e);
+                self.chunk_rest = entries;
                 return false;
             }
         }
@@ -1363,7 +1387,7 @@ impl<E: NodeEngine> Leader<E> {
             return true;
         }
         self.read_ahead(&entries, raw, env, sink);
-        if !self.apply_chunk(entries, raw, env, sink) {
+        if !self.apply_chunk(entries.into(), raw, env, sink) {
             return true;
         }
         sink.wake = true;
@@ -1374,7 +1398,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Apply one entry. Returns false if applying must stop here (an import
     /// must be staged first, a slice was already applied in this input, or
     /// a fatal error).
-    fn apply_entry(&mut self, e: Entry, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+    fn apply_entry(&mut self, e: &Entry, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         if e.index < self.next_apply {
             return true;
         }
@@ -3995,7 +4019,9 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 None
             }
-            Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } if self.state.imported(*unit, object) => {
+            Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. }
+                if self.state.imported(*unit, object, matches!(admin, Admin::ImportDelta { .. })) =>
+            {
                 // Its first answer was lost.
                 sink.admin_done(admin.clone(), Ok(()));
                 None

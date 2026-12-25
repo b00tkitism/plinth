@@ -852,7 +852,7 @@ fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams()
     let s = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
     assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(1, StreamSeq(3))]));
     assert_eq!(r.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(2));
-    assert_eq!(r.s.feed_history().restored(), &[(G, at)]);
+    assert_eq!(r.s.feed_history().restored().iter().map(|r| (r.group, r.at)).collect::<Vec<_>>(), [(G, at)]);
     // A second one, after a leader that lost its first one's answer.
     r.one(ack(sk(NEW, OTHER), 2, 1));
     let before = r.s.sh.outbox.streams.clone();
@@ -1138,8 +1138,8 @@ fn a_delta_goes_on_the_base_of_its_own_move_only() {
     // The move to epoch 3: a base of its own, a write, and the delta.
     let mut own = H { s: State::new(G, DC, &Tune::default()), index: 0 };
     let base = from.s.export_base_begin(unit).unwrap();
-    let object = stage(&mut from, &mut own, unit);
-    assert_eq!(own.one(mv(MoveCmd::Import { unit, object })).0, done);
+    let first = stage(&mut from, &mut own, unit);
+    assert_eq!(own.one(mv(MoveCmd::Import { unit, object: first.clone() })).0, done);
     from.put(1, 3, None);
     let has = from.get(1);
     assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 3 })).0, done);
@@ -1149,11 +1149,15 @@ fn a_delta_goes_on_the_base_of_its_own_move_only() {
         matches!(&r, KvReply::Err(CoreError::Invalid(why)) if why.contains("without its delta"))
     };
     assert!(lacks(&mut own));
+    // The base's bytes are no delta: the step is not taken for done.
+    assert!(own.s.imported(unit, &first, false) && !own.s.imported(unit, &first, true));
+    assert_ne!(own.one(mv(MoveCmd::ImportDelta { unit, object: first, epoch: 3 })).0, done);
     for (h, taken) in [(&mut to, false), (&mut own, true)] {
         from.s.export_delta_begin(unit, base).unwrap();
         let object = stage(&mut from, h, unit);
-        let r = h.one(mv(MoveCmd::ImportDelta { unit, object, epoch: 3 })).0;
+        let r = h.one(mv(MoveCmd::ImportDelta { unit, object: object.clone(), epoch: 3 })).0;
         assert_eq!(r == done, taken, "{r:?}");
+        assert_eq!(h.s.imported(unit, &object, true), taken);
         assert_eq!(lacks(h), !taken);
     }
     assert_eq!(own.one(mv(MoveCmd::Activate { unit, epoch: 3 })).0, done);
@@ -1177,7 +1181,7 @@ fn a_repeated_import_is_done() {
         from.s.export_begin(unit, 2).unwrap();
         let object = stage(&mut from, &mut to, unit);
         let import = mv(MoveCmd::Import { unit, object: object.clone() });
-        assert!(!to.s.imported(unit, &object));
+        assert!(!to.s.imported(unit, &object, false));
         let twice = to.apply(vec![import.clone(), import.clone()]).results;
         assert_eq!(twice, vec![done.clone(), done.clone()], "{unit:?}");
         let (me, dc) = (to.s.sh.group, to.s.sh.dc);
@@ -1186,14 +1190,14 @@ fn a_repeated_import_is_done() {
         [file, side].iter().for_each(|f| s.restore_chunk(f).unwrap());
         s.restore_finish(to.s.applied()).unwrap();
         let mut to = H { s, index: to.index };
-        assert!(to.s.imported(unit, &object));
+        assert!(to.s.imported(unit, &object, false));
         assert!(matches!(to.s.import_needs(std::slice::from_ref(&import))[..], [(_, plinth_state::ImportNeed::Ready)]), "{unit:?}: fetched again");
         assert_eq!(to.one(import.clone()).0, done, "{unit:?}");
         let other = MoveCmd::Import { unit, object: ObjectRef { crc: object.crc ^ 1, ..object.clone() } };
         assert!(matches!(to.one(mv(other)).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: another move's");
         assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch: 2 })).0, done);
         assert_eq!(to.get(1), has, "{unit:?}");
-        assert!(!to.s.imported(unit, &object));
+        assert!(!to.s.imported(unit, &object, false));
         assert!(matches!(to.one(import).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: it serves");
     }
 }

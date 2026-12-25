@@ -3,7 +3,7 @@
 //! (`put_feed_answer`, `get_feed_answer`).
 
 use super::{put_bytes, put_len, put_slice, DecodeError, Reader, Wire};
-use plinth_core::feed::{FeedBytes, FeedChunk, FeedFrom, FeedInfo, FeedItem, FeedMark, FeedPos, FeedRecord, FeedRecords, FeedRewound, FEED_CHECKPOINTS_MAX};
+use plinth_core::feed::{FeedBytes, FeedChunk, FeedFrom, FeedInfo, FeedItem, FeedMark, FeedPos, FeedRecord, FeedRecords, FeedRewound, RestoredFrom, FEED_CHECKPOINTS_MAX};
 use plinth_core::limits::{CLIENT_FRAME_MAX, SUBSCRIBE_GROUPS_MAX};
 use plinth_core::{GroupId, LogIndex, NodeId};
 
@@ -246,6 +246,17 @@ pub fn get_feed_answer(r: &mut Reader<'_>) -> Result<FeedAnswer, DecodeError> {
 /// above a group's elections and restores, and within a reply frame.
 pub const FEED_INFO_ENTRIES_MAX: usize = 1 << 18;
 
+impl Wire for RestoredFrom {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group.encode(out);
+        self.at.encode(out);
+        self.end.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(RestoredFrom { group: GroupId::decode(r)?, at: LogIndex::decode(r)?, end: FeedPos::decode(r)? })
+    }
+}
+
 impl Wire for FeedInfo {
     fn encode(&self, out: &mut Vec<u8>) {
         self.group.encode(out);
@@ -322,7 +333,7 @@ mod tests {
             applied: LogIndex(90),
             stored: LogIndex(60),
             terms: vec![(LogIndex(1), 1), (LogIndex(40), 7)],
-            restored: vec![(GroupId(1), LogIndex(33))],
+            restored: vec![RestoredFrom { group: GroupId(1), at: LogIndex(33), end: pos(1, 30) }],
         };
         let not_leader = vec![(GroupId(3), Some(NodeId(1)))];
         let mut out = Vec::new();

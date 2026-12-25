@@ -383,9 +383,13 @@ impl<E: ShellEngine> State<E> {
 
     /// True if `object` is the export the inactive import of `unit` here
     /// came from (of a live move: its delta, once that is applied). Its step
-    /// is done then: a repeat has nothing to do.
-    pub(crate) fn imported_impl(&self, unit: MoveUnit, object: &ObjectRef) -> bool {
+    /// is done then: a repeat has nothing to do. The step of a `delta` is not
+    /// done while the import lacks it, whatever the base was: the two may
+    /// have the same bytes.
+    pub(crate) fn imported_impl(&self, unit: MoveUnit, object: &ObjectRef, delta: bool) -> bool {
+        let lacks = matches!(unit, MoveUnit::VShard(v) if self.sh.vshards.get(&v).is_some_and(|vs| vs.lacks_delta));
         self.unit_inactive(unit)
+            && !(delta && lacks)
             && self.sh.outbox.streams.held.get(&HeldKey::Src(unit)).is_some_and(|h| h.object == Some((object.crc, object.len)))
     }
 
@@ -397,7 +401,7 @@ impl<E: ShellEngine> State<E> {
     }
 
     fn import(&mut self, unit: MoveUnit, object: &ObjectRef) -> CoreReply {
-        if self.imported_impl(unit, object) {
+        if self.imported_impl(unit, object, false) {
             return self.imported_again(unit);
         }
         let ready = self
@@ -472,7 +476,7 @@ impl<E: ShellEngine> State<E> {
     /// one move share the source's epoch; another move's are at another)
     /// from the import's source group, and the move's epoch is above it.
     fn import_delta(&mut self, unit: MoveUnit, object: &ObjectRef, epoch: u64) -> CoreReply {
-        if self.imported_impl(unit, object) {
+        if self.imported_impl(unit, object, true) {
             return self.imported_again(unit);
         }
         let ready = self
@@ -929,9 +933,9 @@ impl<E: ShellEngine> State<E> {
     pub(crate) fn import_needs_impl(&self, cmds: &[E::Cmd]) -> Vec<(MoveUnit, ImportNeed)> {
         cmds.iter()
             .filter_map(|c| match c.core() {
-                Some(CoreCmdRef::Move(MoveCmd::Import { unit, object } | MoveCmd::ImportDelta { unit, object, .. })) => {
+                Some(CoreCmdRef::Move(step @ (MoveCmd::Import { unit, object } | MoveCmd::ImportDelta { unit, object, .. }))) => {
                     let staged = self.sh.staged.as_ref().is_some_and(|s| s.unit == *unit && s.ready == Some((object.crc, object.len)));
-                    let ready = staged || self.imported_impl(*unit, object);
+                    let ready = staged || self.imported_impl(*unit, object, matches!(step, MoveCmd::ImportDelta { .. }));
                     Some((*unit, if ready { ImportNeed::Ready } else { ImportNeed::Missing(object.clone()) }))
                 }
                 _ => None,

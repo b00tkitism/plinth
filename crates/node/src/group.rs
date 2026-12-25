@@ -2389,6 +2389,12 @@ impl<E: NodeEngine> Group<E> {
         self.raft_log().map_or(0, RaftLog::ram_bytes)
     }
 
+    /// Log chunks its leader read from disk for apply (tests).
+    #[cfg(test)]
+    pub fn log_reads(&self) -> u32 {
+        self.leader.as_ref().map_or(0, |l| l.log_reads())
+    }
+
     /// Whether its leader holds a chunk of the log read ahead (tests).
     #[cfg(test)]
     pub fn has_read_ahead(&self) -> bool {

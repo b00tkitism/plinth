@@ -25,7 +25,7 @@ use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
 use plinth_state::codec::FRAME_HEADER;
 use plinth_state::feed::{checked_records, feed_head, join, next_frame, put_wire_record, FeedHead, FeedTail, Hole, FEED_HEAD_BYTES, FEED_SPAN_MAX, REC_FEED};
 use plinth_state::segment::{REC_SEG_HEADER, REC_SEG_TRAILER};
-use plinth_state::warm::SegLink;
+use plinth_state::warm::fed_before;
 
 /// Smallest read window of one group's part: enough for a usual step's
 /// records, however many groups share the reply.
@@ -156,7 +156,7 @@ pub enum Stop {
     /// has not read: a segment between the two is missing where the reader
     /// looked for its next one.
     Gap {
-        /// The segment before this one: the group that wrote it, its name.
+        /// The segment of that record: the group that wrote it, its name.
         prev: (GroupId, LogIndex),
     },
 }
@@ -175,8 +175,9 @@ pub struct Scanned {
     pub passed: u64,
     /// Why it stopped.
     pub stop: Stop,
-    /// The last feed mark before the segment, if its header was read.
-    pub before: FeedMark,
+    /// Where the last feed record before the segment ends, if the segment's
+    /// header was read (`fed_before`).
+    pub before: Option<FeedPos>,
     /// Attachments outside the bytes scanned (records before them): read
     /// `span` and `fill` them before answering.
     pub holes: Vec<Hole>,
@@ -186,7 +187,7 @@ pub struct Scanned {
 
 impl Scanned {
     fn new(pos: FeedPos, at: u64) -> Self {
-        Self { wire: Vec::new(), records: Vec::new(), next: pos, passed: at, stop: Stop::WindowEnd, before: FeedMark::default(), holes: Vec::new(), span: (0, 0) }
+        Self { wire: Vec::new(), records: Vec::new(), next: pos, passed: at, stop: Stop::WindowEnd, before: None, holes: Vec::new(), span: (0, 0) }
     }
 
     /// Fill the holes from `bytes`, the segment's bytes in `span`. False if
@@ -255,13 +256,11 @@ pub fn scan(bytes: &[u8], at: u64, pos: FeedPos, limit: Option<LogIndex>, budget
         let offset = start + in_bytes as u64;
         let end = start + (in_bytes + frame.frame.len()) as u64;
         if offset == 0 {
-            if let Some(link) = SegLink::of_header(frame.payload) {
-                out.before = link.before;
-                if let Some(prev) = link.prev.filter(|_| link.before.index > pos.last.index) {
-                    // Its own history's, or a lost window's.
-                    out.stop = if held(link.before) { Stop::Gap { prev } } else { Stop::Stale };
-                    return out;
-                }
+            out.before = fed_before(frame.payload);
+            if let Some(unread) = out.before.filter(|b| b.last.index > pos.last.index) {
+                // Its own history's, or a lost window's.
+                out.stop = if held(unread.last) { Stop::Gap { prev: (unread.group, unread.seg) } } else { Stop::Stale };
+                return out;
             }
         }
         match frame.payload.first().copied() {
@@ -449,7 +448,7 @@ impl QuietSpans {
         let key = (owner, pos.seg);
         let q = match self.spans.get(&key) {
             Some(q) if (q.from..=q.to).contains(&pos.offset) => Quiet { from: q.from, to: to.max(q.to), trailer: trailer || q.trailer, before: q.before },
-            _ => Quiet { from: pos.offset, to, trailer, before: s.before },
+            _ => Quiet { from: pos.offset, to, trailer, before: s.before.unwrap_or_default().last },
         };
         if !self.spans.contains_key(&key) && self.spans.len() >= self.max {
             self.spans.pop_first();
@@ -511,7 +510,7 @@ mod quiet_tests {
         // From a segment's start: not for a reader that lacks the record
         // before the segment, which is to read the header.
         let mark = |index| FeedMark { index: LogIndex(index), term: 1 };
-        q.note(g, FeedPos { last: mark(4), ..at(6, 0) }, &Scanned { before: mark(4), ..found(90, false) });
+        q.note(g, FeedPos { last: mark(4), ..at(6, 0) }, &Scanned { before: Some(FeedPos { last: mark(4), ..at(5, 80) }), ..found(90, false) });
         assert_eq!(q.read_from(g, FeedPos { last: mark(4), ..at(6, 0) }), (90, false));
         assert_eq!(q.read_from(g, FeedPos { last: mark(3), ..at(6, 0) }), (0, false));
         assert_eq!(q.read_from(g, FeedPos { last: mark(3), ..at(6, 40) }), (90, false), "past the header");
@@ -894,15 +893,14 @@ mod tests {
     #[test]
     fn a_header_tells_of_a_record_before_the_segment_not_read() {
         use plinth_state::warm::SegmentWriter;
-        let before = FeedMark { index: LogIndex(8), term: 2 };
         let prev = (GroupId(3), LogIndex(6));
-        let link = SegLink { prev: Some(prev), before };
+        let before = FeedPos { group: prev.0, seg: prev.1, offset: 70, last: FeedMark { index: LogIndex(8), term: 2 } };
         let mut s = Seg::new(0);
         let bytes = |w: SegmentWriter| {
             let open = w.open_seg();
             w.finish(open).bytes
         };
-        s.bytes = bytes(SegmentWriter::after(G, LogIndex(10), plinth_core::LogTime(1), link));
+        s.bytes = bytes(SegmentWriter::after(G, LogIndex(10), plinth_core::LogTime(1), before));
         let header = s.at();
         let end = s.feed(10, 2, false, &[(&[], b"a")]);
         let at = |index| FeedPos { last: FeedMark { index: LogIndex(index), term: 2 }, ..pos(0) };
@@ -910,8 +908,8 @@ mod tests {
             let out = scan(&s.bytes[from.offset as usize..], from.offset, from, None, usize::MAX, held);
             (out.records.len(), out.stop, out.next, out.before)
         };
-        assert_eq!(read(at(7), &|_| true), (0, Stop::Gap { prev }, at(7), before), "the record at 8 not read");
-        assert_eq!(read(at(7), &|m| m != before), (0, Stop::Stale, at(7), before), "not in this history");
+        assert_eq!(read(at(7), &|_| true), (0, Stop::Gap { prev }, at(7), Some(before)), "the record at 8 not read");
+        assert_eq!(read(at(7), &|m| m != before.last), (0, Stop::Stale, at(7), Some(before)), "not in this history");
         let (n, stop, next, _) = read(at(8), &|_| true);
         assert_eq!((n, stop, next.offset), (1, Stop::WindowEnd, end), "nothing missing");
         // Past the header nothing is asked again.
