@@ -241,31 +241,54 @@ pub async fn connect_etcd(endpoints: &[String]) -> Result<etcd_client::Client, B
 /// any has, an answer is still within what the client takes (4 MiB).
 const PAGE: i64 = 4_096;
 
+/// True if `header` belongs to a different or rolled-back etcd store than the
+/// one last read at `(revision, cluster_id)`.
+fn store_changed(header: &etcd_client::ResponseHeader, revision: i64, cluster_id: u64) -> bool {
+    header.cluster_id() != cluster_id || header.revision() < revision
+}
+
 /// Hand every record under `prefix` (not empty) to `each`, in the order of the
 /// keys, all as of one revision, which is returned. Read in pages: the records
 /// of a large DC are more than the client takes in one answer. If etcd forgets
-/// the revision meanwhile, that is an error, and the read starts over.
-pub async fn read_prefix(client: &etcd_client::Client, prefix: &str, mut each: impl FnMut(&str, &str)) -> Result<i64, Box<etcd_client::Error>> {
+/// the revision or changes cluster meanwhile, that is an error, and the read
+/// starts over.
+pub async fn read_prefix(client: &etcd_client::Client, prefix: &str, each: impl FnMut(&str, &str)) -> Result<i64, Box<etcd_client::Error>> {
+    read_prefix_at(client, prefix, each).await.map(|(revision, _)| revision)
+}
+
+/// Like [`read_prefix`], returning `(revision, cluster_id)` of the snapshot.
+async fn read_prefix_at(
+    client: &etcd_client::Client,
+    prefix: &str,
+    mut each: impl FnMut(&str, &str),
+) -> Result<(i64, u64), Box<etcd_client::Error>> {
     // The first key after all that begin with `prefix`.
     let mut end = prefix.as_bytes().to_vec();
     if let Some(last) = end.last_mut() {
         *last += 1;
     }
-    let (mut kv, mut from, mut revision) = (client.kv_client(), prefix.as_bytes().to_vec(), 0);
+    let (mut kv, mut from, mut at) = (client.kv_client(), prefix.as_bytes().to_vec(), None);
     loop {
+        let revision = at.map_or(0, |(r, _)| r);
         let page = etcd_client::GetOptions::new().with_range(end.clone()).with_limit(PAGE).with_revision(revision);
         let resp = kv.get(from, Some(page)).await?;
+        if let Some(h) = resp.header() {
+            match at {
+                None => at = Some((h.revision(), h.cluster_id())),
+                Some((rev, cid)) if store_changed(h, rev, cid) => {
+                    return Err(Box::new(etcd_client::Error::EndpointError("etcd store changed during read".into())));
+                }
+                _ => {}
+            }
+        }
         for kv in resp.kvs() {
             if let (Ok(k), Ok(v)) = (kv.key_str(), kv.value_str()) {
                 each(k, v);
             }
         }
-        if revision == 0 {
-            revision = resp.header().map_or(0, |h| h.revision());
-        }
         match resp.kvs().last() {
             Some(last) if resp.more() => from = [last.key(), b"\0"].concat(),
-            _ => return Ok(revision),
+            _ => return Ok(at.unwrap_or((0, 0))),
         }
     }
 }
@@ -307,9 +330,24 @@ async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, etcd_cl
     }
 }
 
+/// Ask `client` for the store's current header (a quorum read) and return
+/// true if the store changed cluster or rolled back since `(revision, cluster_id)`.
+async fn store_reset(
+    client: &mut etcd_client::Client,
+    key: &str,
+    check: Duration,
+    revision: i64,
+    cluster_id: u64,
+) -> Result<bool, String> {
+    let count = etcd_client::GetOptions::new().with_count_only();
+    let resp = within(check, client.get(key, Some(count))).await?;
+    Ok(resp.header().is_some_and(|h| store_changed(h, revision, cluster_id)))
+}
+
 /// Follow the keys at one server until it fails, nobody reads the view, or
 /// everything is to be read again. `read` is the view as of the revision
-/// beside it, kept from server to server; `None`: everything is read first.
+/// and cluster id beside it, kept from server to server; `None`: everything
+/// is read first.
 ///
 /// The watch alone does not tell a quiet etcd from a server that is gone,
 /// or that is cut off from the others and hears of no change. So every
@@ -318,22 +356,27 @@ async fn follow(
     endpoint: &str,
     keys: &EtcdKeys,
     check: Duration,
-    read: &mut Option<(ClusterView, i64)>,
+    read: &mut Option<(ClusterView, i64, u64)>,
     tx: &watch::Sender<Arc<ClusterView>>,
 ) -> Result<(), String> {
-    use etcd_client::{GetOptions, WatchOptions};
+    use etcd_client::WatchOptions;
     let mut client = connect_etcd(&[endpoint.to_string()]).await.map_err(|e| e.to_string())?;
+    if let Some((revision, cluster_id)) = read.as_ref().map(|(_, r, c)| (*r, *c)) {
+        if store_reset(&mut client, keys.root(), check, revision, cluster_id).await? {
+            *read = None;
+        }
+    }
     if read.is_none() {
         let mut view = ClusterView::default();
-        let revision = read_prefix(&client, keys.root(), |k, v| {
+        let (revision, cluster_id) = read_prefix_at(&client, keys.root(), |k, v| {
             view.apply(keys, k, Some(v));
         })
         .await
         .map_err(|e| e.to_string())?;
         tx.send_replace(Arc::new(view.clone()));
-        *read = Some((view, revision));
+        *read = Some((view, revision, cluster_id));
     }
-    let Some((view, revision)) = read.as_mut() else { return Ok(()) };
+    let Some((view, revision, cluster_id)) = read.as_mut() else { return Ok(()) };
     let options = WatchOptions::new().with_prefix().with_start_revision(*revision + 1);
     // `_watcher` must stay alive: dropping it ends the watch.
     let (_watcher, mut stream) = within(check, client.watch(keys.root(), Some(options))).await?;
@@ -345,10 +388,8 @@ async fn follow(
                 if tx.is_closed() {
                     return Ok(());
                 }
-                let count = GetOptions::new().with_count_only();
-                let resp = within(check, client.get(keys.root(), Some(count))).await?;
                 // A store put back from a backup: nothing read holds.
-                if resp.header().is_some_and(|h| h.revision() < *revision) {
+                if store_reset(&mut client, keys.root(), check, *revision, *cluster_id).await? {
                     *read = None;
                     return Ok(());
                 }
@@ -357,8 +398,9 @@ async fn follow(
             }
         };
         let Some(resp) = resp else { return Err("the watch ended".into()) };
-        if resp.canceled() {
-            // The changes since `revision` are compacted away.
+        if resp.canceled() || resp.header().is_some_and(|h| store_changed(h, *revision, *cluster_id)) {
+            // The changes since `revision` are compacted away, or the store
+            // was put back from a backup.
             *read = None;
             return Ok(());
         }
