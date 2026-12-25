@@ -358,7 +358,9 @@ async fn cas_group<C: Cluster, K: Coord>(
 async fn take_vshards<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &RestoreRecord, deadline: Instant) -> Result<Vec<u16>, String> {
     let mut unserved = Vec::new();
     let moves = mover.map.get_prefix(mover.keys.moves_prefix()).await.map_err(|e| e.to_string())?;
-    let moving: Vec<_> = moves.iter().filter_map(|(k, t)| mover.keys.parse_intent(k, t)).filter(|i| i.to == from).map(|i| i.unit).collect();
+    // Moves to `from`, or to a group it was restored from.
+    let here = |to| [from, rec.to].contains(&mover.cluster.restored_as(to));
+    let moving: Vec<_> = moves.iter().filter_map(|(k, t)| mover.keys.parse_intent(k, t)).filter(|i| here(i.to)).map(|i| i.unit).collect();
     for (v, (g, e)) in mover.read_table().await? {
         let epoch = if g == from {
             let next = MapEpoch(e.0 + 1);
@@ -693,22 +695,24 @@ mod tests {
     /// Of a live move to the old group only the base is there. While the move
     /// is open the restore leaves it to the mover, without a word to the
     /// source: that may be a lost group too, which waits for this restore.
-    /// Once the move is over the base is all there is, and is served.
+    /// Once the move is over the base is all there is, and is served. The old
+    /// group may be the restore of the one the move went to.
     #[tokio::test]
     async fn a_restore_leaves_half_a_move_to_its_mover() {
-        let unit = MoveUnit::VShard(VShardId(1));
+        let (unit, lost_before) = (MoveUnit::VShard(VShardId(1)), dc1(8));
         let import = Admin::Activate { group: G3, unit, epoch: 2 };
-        for (open, steps) in [(true, vec![]), (false, vec![import])] {
+        for (open, steps) in [(Some(G1), vec![]), (Some(lost_before), vec![]), (None, vec![import])] {
             let (mut m, v) = cluster().await;
+            m.cluster.restored.insert(lost_before, G1);
             m.cluster.says = vec![(unfreeze(1, 2), "Invalid(\"unfreeze found an import without its delta\")".into())];
-            if open {
-                let intent = MoveIntent { unit, from: G2, to: G1, epoch: 0, dcs: None, object: None };
+            if let Some(to) = open {
+                let intent = MoveIntent { unit, from: G2, to, epoch: 0, dcs: None, object: None };
                 m.map.put(&m.keys.move_key(unit), &intent_value(&intent)).await.unwrap();
             }
             let line = restore(&m, &v, G1, &gone(1), 99).await.unwrap();
             assert!(!line.contains("unserved"), "{line}");
             let after: Vec<Admin> = m.cluster.steps().into_iter().skip(1).filter(|a| *a != unfreeze(2, 5)).collect();
-            assert_eq!(after, steps, "open {open}");
+            assert_eq!(after, steps, "open {open:?}");
         }
     }
 
