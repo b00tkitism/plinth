@@ -2165,6 +2165,23 @@ good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the
 engine that is gone before the damaged member votes in full, and only for a log
 at least as long as any it heard of.
 
+### Full groups
+
+A new leader loads its group's state, so a group with more than
+`max_group_state_mib` of it gives vshards away, one a round: to the group with
+the least state, if that stays under the limit with it, else to a new group.
+The leaders tell the state of their groups, not of single vshards. So a vshard
+counts for an average one until it was moved once: its new group then grew by its
+size, which the planner remembers for as long as it runs. One known to be much
+larger than the others goes only where its real size fits. It goes first, also if
+it is among the hottest, when it is over the limit itself, and so to be alone, or
+when all its bytes have to go anyway; else it stays, as less has to move without
+it. While no new group can be made (servers or a store are missing) the vshards
+that fit elsewhere go, and it ends alone where it is. A vshard whose move failed
+waits a round, and the others have their turn.
+
+### The planner at work
+
 Every helper runs a planner unless its config says `[planner] enabled = false`,
 and one at a time works. What only the planner carries out (an engine to be
 emptied, a rescue) is refused at once where none is at work: the lock below is
@@ -2177,6 +2194,10 @@ would hold it long after its end. Another planner takes it over once the
 holder's helper is not registered any more, or once it saw the same value for
 `lock_ttl_ms`. A planner measures time with its monotonic clock only, and
 counts every silence anew when it takes over.
+
+A round logs its lines, one a step, when it ends, also if it ends early because
+etcd does not answer. No later round comes back to a step that is done: that a
+group was restored without its last writes is told once.
 
 ## The helper
 
