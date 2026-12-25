@@ -298,7 +298,13 @@ async fn serve_conn<T: From<AdminCall>>(mut s: TcpStream, calls: mpsc::Sender<T>
         };
         let (tx, rx) = oneshot::channel();
         calls.send(T::from((request, tx))).await.map_err(|_| "helper is shutting down".to_string())?;
-        let reply = match tokio::time::timeout(SERVE_TIMEOUT, rx).await {
+        let answer = tokio::select! {
+            answer = tokio::time::timeout(SERVE_TIMEOUT, rx) => answer,
+            // The caller is gone, or does not wait for its answer: whoever
+            // works on it hears that (`oneshot::Sender::is_closed`).
+            _ = s.read(&mut buf) => return Ok(()),
+        };
+        let reply = match answer {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => AdminReply::Done(Err("helper dropped the request".into())),
             Err(_) => AdminReply::Done(Err("timed out in the helper".into())),
@@ -412,6 +418,20 @@ mod tests {
         let e = AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) });
         assert_eq!(call(&addr, &e, t).await, Ok(AdminReply::Done(Err("nope".into()))));
         assert!(call("127.0.0.1:1", &AdminRequest::Status, t).await.is_err());
+    }
+
+    /// Whoever waits for an answer hears it when the caller is gone: an export
+    /// whose mover gave up is no step of its move any more.
+    #[tokio::test]
+    async fn a_caller_that_gave_up_is_noticed_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, mut rx) = mpsc::channel::<Call>(4);
+        tokio::spawn(serve(listener, tx));
+        let e = call(&addr, &AdminRequest::Status, Duration::from_millis(200)).await.unwrap_err();
+        assert!(e.contains(NO_ANSWER), "{e}");
+        let Call((_, mut reply)) = rx.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reply.closed()).await.expect("nobody waits any more");
     }
 
     /// Only a helper that got the request may still be at it.
