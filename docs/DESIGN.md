@@ -954,13 +954,21 @@ from the position, through the same bounded disk reads as everything else
 - a closed segment in windows of the reply's share; a short read that ends
   at the segment's trailer is its end, and a segment gone from the local
   disk is fetched from S3 under the group that wrote it;
-- at a trailer, or at segment 0, the helper names the next segment
-  (`FromEngine::NextSegment`): the lower of the local folder's and S3's
-  first after it, since either may lack one (a segment another leader
-  closed, one not uploaded yet);
+- the leader's own state names the end and the newest segment without a
+  file or a store: a reader that has read the group's last feed record is at
+  the end (in an old group: goes on at the start of the next), and one that
+  has read all before the newest segment, as that one's header says, goes on
+  there. What the leader writes so reaches its readers whatever S3 does, and
+  a stretch written with the feed off is not read for one before it;
+- at any other trailer, or at segment 0, the helper names the next segment
+  (`FromEngine::NextSegment`): the local folder's first after it if its
+  header says that no record the reader lacks lies before it, without asking
+  S3. Else the lower of it and S3's first, since either may lack one (a
+  segment another leader closed, one not uploaded yet);
 - a segment that fails to read is looked up the same way, as the first
-  at or after it. The segment itself, or a listing that fails: the fault
-  passes, and the position is to be retried later. A later one, or none:
+  at or after it. The segment itself: the fault
+  passes, and the position is to be retried later, as after a lookup that
+  fails (never "at the end": nobody knows). A later one, or none:
   the segment is gone for good (a power loss took it whole, so it held
   nothing of the history), and the reader goes on as after its end. If
   the later one's header (or, with none, the leader's own state) names a
@@ -970,7 +978,8 @@ from the position, through the same bounded disk reads as everything else
   is not read on: one before it is missing where the next one was looked
   up, as S3 lost it. The reader goes back to the segment the header names
   once that can be read, and retries later until then. With
-  no next segment found, the leader compares the reader's last record with
+  no next segment found, or at a segment outside the history (a lost
+  window's, past the applied end), the leader compares the reader's last record with
   the newest one of its own state, in the same way, and in an old group
   with the last one up to its restore point (`RestoredFrom::end`, part of
   the feed history): it sends no reader on to the next group before that

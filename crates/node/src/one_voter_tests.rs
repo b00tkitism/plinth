@@ -220,14 +220,17 @@ fn serve_lone<E: LoneEngine>(
                     };
                     w.control(*h, &ToEngine::Fetched { request, result, covers });
                 }
-                // As the helper: the lower of the local folder's and S3's.
-                Ok(FromEngine::NextSegment { request, group, after, below }) => {
+                // As the helper: the local folder's first if it follows the
+                // reader's last record, else the lower of it and S3's.
+                Ok(FromEngine::NextSegment { request, group, after, read, below }) => {
                     let counts = |x: &u64| *x > after.0 && below.is_none_or(|b| *x < b.0);
                     let local = w.disks[i].list(&format!("warm/{}", group.0)).unwrap_or_default();
                     let local = local.iter().filter_map(|n| n.strip_suffix(".seg")?.parse::<u64>().ok()).filter(counts).min();
                     let prefix = format!("warm/{}/", group.0);
                     let stored = s3.keys().filter_map(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok()).filter(counts).min();
-                    let next = local.into_iter().chain(stored).min().map(LogIndex);
+                    let head = |n: &u64| w.disks[i].files.get(&plinth_state::warm::segment_path(group, LogIndex(*n)));
+                    let follows = local.as_ref().and_then(head).is_some_and(|file| plinth_state::warm::follows(file, read));
+                    let next = local.into_iter().chain(stored.filter(|_| !follows)).min().map(LogIndex);
                     w.control(*h, &ToEngine::NextSegment { request, result: Ok(next) });
                 }
                 Ok(FromEngine::Discover { dc, .. }) => {

@@ -414,8 +414,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             FromEngine::Upload { group, object, path, sum } => self.on_upload(i, group, object, &path, sum),
             FromEngine::Fetch { request, group, object, key } => self.on_fetch(i, request, group, &object, key),
-            FromEngine::NextSegment { request, group, after, below } => {
-                let result = Ok(self.next_segment(i, group, after, below));
+            FromEngine::NextSegment { request, group, after, read, below } => {
+                let result = Ok(self.next_segment(i, group, after, read, below));
                 self.helper_send(i, &ToEngine::NextSegment { request, result });
             }
             FromEngine::Status(list) => {
@@ -1080,14 +1080,18 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// As the real helper (`jobs::next_segment`): the lower of the node's
-    /// local folder's and S3's first segment of `group` after `after` and
-    /// below `below`.
-    pub(crate) fn next_segment(&self, i: usize, group: GroupId, after: LogIndex, below: Option<LogIndex>) -> Option<LogIndex> {
+    /// As the real helper (`jobs::next_segment`): the first segment of
+    /// `group` after `after` and below `below` in the node's local folder if
+    /// it follows the record at `read`, else the lower of it and S3's.
+    pub(crate) fn next_segment(&self, i: usize, group: GroupId, after: LogIndex, read: LogIndex, below: Option<LogIndex>) -> Option<LogIndex> {
         let counts = |x: &LogIndex| *x > after && below.is_none_or(|b| *x < b);
         let names = self.nodes[i].disk.list(&format!("warm/{}", group.0)).unwrap_or_default();
         let index = |n: &String| n.strip_suffix(".seg").filter(|d| d.len() == 20).and_then(|d| d.parse().ok()).map(LogIndex);
         let local = names.iter().filter_map(index).filter(counts).min();
+        let head = |seg| self.nodes[i].disk.read_path(&plinth_state::warm::segment_path(group, seg));
+        if local.and_then(head).is_some_and(|file| plinth_state::warm::follows(&file, read)) {
+            return local;
+        }
         let prefix = format!("{}/{}/warm/", dc_of(group).0, group.0);
         let start = object_key::<E>(group, &Uploaded::Warm { index: after }, 0);
         let stored = self

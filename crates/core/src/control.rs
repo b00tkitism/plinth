@@ -571,10 +571,12 @@ pub enum FromEngine {
         after: Option<crate::Key>,
     },
     // CONTRACT: added (the applied-change feed).
-    /// Leader: please name the first warm segment of `group` after `after`
-    /// (exclusive), looking in the local `warm/<group>/` folder and in S3,
-    /// and answer `ToEngine::NextSegment` with the lower of the two (the
-    /// local folder may lack segments another leader closed). With `below`,
+    /// Leader: please name the warm segment of `group` where a feed reader
+    /// goes on after segment `after` (exclusive), and answer
+    /// `ToEngine::NextSegment`: the first in the local `warm/<group>/`
+    /// folder, without asking S3, if its header says that no feed record
+    /// after `read` lies before it; else the lower of it and the first in
+    /// S3 (the local folder may lack segments another leader closed). With `below`,
     /// only segments named below it (exclusive) count: a restored group
     /// reads its old group's segments only up to its restore point.
     NextSegment {
@@ -584,6 +586,8 @@ pub enum FromEngine {
         group: GroupId,
         /// Only segments named after this index (0: the first).
         after: LogIndex,
+        /// The last feed record the reader has read (0: none).
+        read: LogIndex,
         /// Only segments named below this index.
         below: Option<LogIndex>,
     },

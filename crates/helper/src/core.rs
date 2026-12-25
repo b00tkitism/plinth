@@ -249,7 +249,7 @@ pub enum Action {
         /// Only keys after this one.
         after: Option<Key>,
     },
-    /// Name the group's first warm segment after `after` and below `below`
+    /// Name the group's warm segment where a feed reader goes on
     /// (`jobs::next_segment`), from the local folder and the S3 listing
     /// under `prefix`, and answer `ToEngine::NextSegment`.
     NextSegment {
@@ -261,6 +261,8 @@ pub enum Action {
         prefix: String,
         /// Only after this index.
         after: LogIndex,
+        /// The reader's last feed record.
+        read: LogIndex,
         /// Only below this index.
         below: Option<LogIndex>,
     },
@@ -638,8 +640,8 @@ impl Core {
             FromEngine::Leaving { request, group } => {
                 self.leaving.insert(group).then_some(Action::StoreHistory { request, group }).into_iter().collect()
             }
-            FromEngine::NextSegment { request, group, after, below } => {
-                vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, below }]
+            FromEngine::NextSegment { request, group, after, read, below } => {
+                vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, read, below }]
             }
             FromEngine::Discover { dc, fresh } => vec![Action::Discover { dc, fresh }],
             FromEngine::Status(mut list) => {
@@ -1266,9 +1268,9 @@ mod tests {
     #[test]
     fn a_segment_lookup_lists_the_groups_warm_prefix() {
         let mut c = core();
-        let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), below: Some(LogIndex(20)) }));
+        let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), read: LogIndex(8), below: Some(LogIndex(20)) }));
         let prefix = object_prefix(GroupId(2), Kind::Warm);
-        assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), below: Some(LogIndex(20)) }]);
+        assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), read: LogIndex(8), below: Some(LogIndex(20)) }]);
         let a = c.handle(CoreEvent::Engine(FromEngine::Discover { dc: DcId(9), fresh: true }));
         assert_eq!(a, vec![Action::Discover { dc: DcId(9), fresh: true }]);
     }

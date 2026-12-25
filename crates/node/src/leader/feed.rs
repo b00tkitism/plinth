@@ -9,13 +9,17 @@
 //!   fetched from S3 by the read path (`Reads`), under the group that wrote
 //!   it: a restored group serves its old group's segments up to its
 //!   restore point.
-//! - The next segment after a closed one, or a group's first, is named by
-//!   the helper (`FromEngine::NextSegment`).
+//! - A reader that has read everything before the newest segment goes on
+//!   there, and one that has read everything is at the end: the state knows
+//!   (`feed_goes_on`), and no file or store is asked. Any other next
+//!   segment is named by the helper (`FromEngine::NextSegment`), from the
+//!   local disk without S3 if it can.
 //! - A segment that fails to read is looked up the same way, as the first
 //!   at or after it: if the helper names a later one, a power loss took it
 //!   whole (it held nothing of the history) and the reader goes on there;
 //!   if it names the segment itself, the fault passes and the reader
-//!   retries later.
+//!   retries later, as after any lookup that fails: it is told that it is at
+//!   the end only when it is known to be.
 //! - A segment missing from where the next one is looked up (S3 lost it) is
 //!   noticed by the segment after it, whose header names the last feed
 //!   record before it (`Stop::Gap`), and at the end by the state, which
@@ -209,13 +213,23 @@ impl<E: NodeEngine> Leader<E> {
             Some(s) => s,
             None => return Some(PartOut::NotLeader(None)),
         };
-        // A segment is named by its first index: one the old group opened
-        // past the restore point holds nothing of this history (and was
-        // perhaps never closed, so never uploaded).
-        if let (Some(hop), Some(below)) = (src.hop(pos), src.below()) {
-            if pos.seg >= below {
-                return Some(PartOut::Chunk(FeedChunk { group: pos.group, records: FeedRecords::new(), next: hop, at_end: false }));
+        if let Some((next, at_end)) = self.feed_goes_on(src, pos) {
+            if at_end {
+                self.stats.feed.waits += 1;
+                self.feed_watch(sink.now);
+            } else {
+                self.stats.feed.moved += 1;
             }
+            return Some(PartOut::Chunk(FeedChunk { group: pos.group, records: FeedRecords::new(), next, at_end }));
+        }
+        // A segment is named by its first index: one the old group opened
+        // past the restore point, or a lost window past the applied end,
+        // holds nothing of this history (and is perhaps in no store). The
+        // reader lacks a record before it.
+        if pos.seg >= src.below().unwrap_or(LogIndex(self.state.applied().0 + 1)) {
+            self.stats.feed.moved += 1;
+            let next = self.feed_newest(pos);
+            return Some(PartOut::Chunk(FeedChunk { group: pos.group, records: FeedRecords::new(), next, at_end: false }));
         }
         if self.feed.busy() >= FEED_JOBS_MAX {
             self.stats.refused.add(Refusal::ReadFeed);
@@ -228,10 +242,6 @@ impl<E: NodeEngine> Leader<E> {
         // Where reading starts: past bytes a read found no feed record in.
         let (at, trailer) = self.feed.quiet.read_from(src.owner, pos);
         let (asked, whole) = if src.owner == self.group {
-            if pos.seg > self.state.applied() {
-                self.stats.feed.waits += 1;
-                return Some(waits(pos));
-            }
             // Held by the writer, or open in the state: bounded by what is
             // written. Neither: closed, complete on disk or in S3.
             let open = self.state.open_segment().filter(|o| o.index == pos.seg).map(|o| o.len);
@@ -246,7 +256,7 @@ impl<E: NodeEngine> Leader<E> {
                     }
                     // At the segment's start only for a reader that lacks
                     // no segment before it: else the header is read.
-                    let linked = pos.offset > 0 || self.state.opened_after(pos.seg).is_some_and(|before| before.last.index <= pos.last.index);
+                    let linked = pos.offset > 0 || self.state.newest_opened().is_some_and(|(seg, before)| seg == pos.seg && pos.has_read(&before));
                     if let Some(out) = linked.then(|| self.feed_from_tail(part, pos, budget, end, sink)).flatten() {
                         return Some(out);
                     }
@@ -268,6 +278,34 @@ impl<E: NodeEngine> Leader<E> {
             return None;
         }
         self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None, left: None }, Round::First, env, sink)
+    }
+
+    /// The position after the last feed record of `group`'s part of the
+    /// history: its own, or an old group's up to its restore point.
+    fn feed_end(&self, group: GroupId) -> FeedPos {
+        self.state.feed_history().end_of(group).unwrap_or(self.state.last_fed())
+    }
+
+    /// Where a reader at `pos`, in the segments of `src`, goes on as far as
+    /// the state alone tells, and whether that is the end: in the next group
+    /// or at the end if it has read every record of this one, in the newest
+    /// segment if it has read every record before that. `None`: it has
+    /// something to read before. No file and no store is asked, so what the
+    /// newest segment holds is read whatever S3 does.
+    fn feed_goes_on(&self, src: FeedSource, pos: FeedPos) -> Option<(FeedPos, bool)> {
+        if pos.has_read(&self.feed_end(pos.group)) {
+            return Some(src.hop(pos).map_or((pos, true), |hop| (hop, false)));
+        }
+        let (seg, before) = self.state.newest_opened().filter(|(seg, _)| src.owner == self.group && *seg != pos.seg)?;
+        pos.has_read(&before).then_some((FeedPos { group: pos.group, seg, offset: 0, last: pos.last }, false))
+    }
+
+    /// Where a reader at `pos` that lacks a record of its group's part of
+    /// the history, and finds no segment to go on in, is sent: the segment
+    /// of the last one, whose header tells of any missing before it.
+    fn feed_newest(&self, pos: FeedPos) -> FeedPos {
+        let end = self.feed_end(pos.group);
+        self.whole_history(pos).unwrap_or(FeedPos { offset: 0, last: pos.last, ..end })
     }
 
     /// The window of a part's next read, from file offset `at` of segment
@@ -492,7 +530,11 @@ impl<E: NodeEngine> Leader<E> {
         match stop {
             // Read on in the segment after this one.
             Stop::Trailer | Stop::Stale => {
-                self.feed_lookup(Lookup { part: job.part, pos: next, ask: Ask::After, src: job.src, records, budget: job.budget, at: sink.now }, sink);
+                let l = Lookup { part: job.part, pos: next, ask: Ask::After, src: job.src, records, budget: job.budget, at: sink.now };
+                if let Some((next, at_end)) = self.feed_goes_on(l.src, l.pos) {
+                    return Some(self.feed_moved(l, next, at_end));
+                }
+                self.feed_lookup(l, sink);
                 None
             }
             Stop::Restore => match job.src.hop(next) {
@@ -513,70 +555,80 @@ impl<E: NodeEngine> Leader<E> {
             // A segment read is never of segment 0 (that is a lookup).
             Ask::From => LogIndex(lookup.pos.seg.0 - 1),
         };
-        let request = sink.next_segment(self.group, lookup.src.owner, after, lookup.src.below());
+        let request = sink.next_segment(self.group, lookup.src.owner, after, lookup.pos.last.index, lookup.src.below());
         self.feed.lookups.insert(request, lookup);
     }
 
     /// `ToEngine::NextSegment`. True if the request was ours.
     pub(crate) fn on_next_segment(&mut self, request: u64, result: Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         let Some(l) = self.feed.lookups.remove(&request) else { return false };
-        let group = l.pos.group;
-        // The segment whose read failed still exists, or may: the fault
-        // (disk, S3, the listing) passes, so retry later. Else it is gone:
-        // read on in the next one, as after its end.
-        if l.ask == Ask::From {
-            let may_exist = match &result {
-                Ok(next) => *next == Some(l.pos.seg),
-                Err(why) => {
-                    warn!(self.log, "failed feed segment not listed"; "group" => self.group.0, "of" => l.src.owner.0, "error" => why);
-                    true
-                }
-            };
-            if may_exist {
-                sink.feed_done.push(PartDone { of: l.part, out: PartOut::Busy });
-                return true;
+        let of = l.part;
+        if let Some(out) = self.feed_looked_up(l, result, env, sink) {
+            sink.feed_done.push(PartDone { of, out });
+        }
+        true
+    }
+
+    /// The answer of a lookup's part, or a read of the segment it named
+    /// first (`None`).
+    fn feed_looked_up(&mut self, l: Lookup, result: Result<Option<LogIndex>, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        let (group, owner) = (l.pos.group, l.src.owner);
+        // Written since the lookup was sent.
+        if let Some((next, at_end)) = self.feed_goes_on(l.src, l.pos) {
+            return Some(self.feed_moved(l, next, at_end));
+        }
+        let named = match result {
+            Ok(named) => named,
+            Err(why) => {
+                warn!(self.log, "next feed segment unknown"; "group" => self.group.0, "of" => owner.0, "after" => l.pos.seg.0, "error" => why);
+                return Some(self.feed_retry(l));
             }
+        };
+        // The segment whose read failed still exists, or the segment holds a
+        // record the reader lacks: the fault (disk, S3) passes, so retry
+        // later. Else read on in the next one.
+        if (l.ask == Ask::From && named == Some(l.pos.seg)) || self.feed_end(group).is_past(&l.pos) {
+            return Some(self.feed_retry(l));
         }
         // A name this history has not written yet (a stale local file a
         // lost window left), or not after the position: none.
-        let unwritten = |seg: LogIndex| seg <= l.pos.seg || (l.src.owner == self.group && seg > self.state.applied());
-        let start_of = |(group, seg)| FeedPos { group, seg, offset: 0, last: l.pos.last };
-        // Records written after the position, in this group (up to its
-        // restore point) or before it: the segment of the last one.
-        let last_fed = self.state.feed_history().end_of(group).unwrap_or(self.state.last_fed());
-        let unread = (last_fed.last.index > l.pos.last.index).then_some((last_fed.group, last_fed.seg));
-        if l.ask == Ask::From && last_fed.is_past(&l.pos) {
-            sink.feed_done.push(PartDone { of: l.part, out: PartOut::Busy });
-            return true;
-        }
-        let (next, at_end) = match result.map(|seg| seg.filter(|s| !unwritten(*s))) {
-            // The segment that is gone is another history's, or missing:
-            // the next one tells, before the reader leaves its position.
-            Ok(Some(seg)) if l.ask == Ask::From => {
-                if let Some(out) = self.feed_leave(&l, start_of((l.src.owner, seg)), env, sink) {
-                    sink.feed_done.push(PartDone { of: l.part, out });
+        let written = |seg: &LogIndex| *seg > l.pos.seg && (owner != self.group || *seg <= self.state.applied());
+        match named.filter(written) {
+            Some(seg) => {
+                let start = FeedPos { group: owner, seg, offset: 0, last: l.pos.last };
+                match l.ask {
+                    Ask::After => Some(self.feed_moved(l, start, false)),
+                    // The segment that is gone is another history's, or
+                    // missing: the next one tells, before the reader leaves
+                    // its position.
+                    Ask::From => self.feed_leave(&l, start, env, sink),
                 }
-                return true;
             }
-            Ok(Some(seg)) => (start_of((l.src.owner, seg)), false),
-            Ok(None) => match (unread, l.src.hop(l.pos)) {
-                // Not on disk yet, or missing.
-                (Some(prev), _) if prev != (l.pos.group, l.pos.seg) => (self.whole_history(l.pos).unwrap_or(start_of(prev)), false),
-                (None, Some(hop)) => (hop, false),
-                // Nothing after it yet.
-                _ => (l.pos, true),
-            },
-            Err(why) => {
-                warn!(self.log, "next feed segment unknown"; "group" => self.group.0, "of" => l.src.owner.0, "error" => why);
-                (l.pos, true)
+            // Not on disk yet, or missing.
+            None => {
+                let next = self.feed_newest(l.pos);
+                Some(self.feed_moved(l, next, false))
             }
-        };
+        }
+    }
+
+    /// A looked-up part's answer: the records read before, on from `next`.
+    fn feed_moved(&mut self, l: Lookup, next: FeedPos, at_end: bool) -> PartOut {
         if l.records.is_empty() && next != l.pos {
             self.stats.feed.moved += 1;
         }
-        let out = PartOut::Chunk(FeedChunk { group, records: l.records, next, at_end });
-        sink.feed_done.push(PartDone { of: l.part, out });
-        true
+        PartOut::Chunk(FeedChunk { group: l.pos.group, records: l.records, next, at_end })
+    }
+
+    /// Where a looked-up part goes on is not known now: the records read
+    /// before are answered, and the position after them is to be retried
+    /// later, as is a part without any.
+    fn feed_retry(&mut self, l: Lookup) -> PartOut {
+        if l.records.is_empty() {
+            self.stats.refused.add(Refusal::ReadFeed);
+            return PartOut::Busy;
+        }
+        PartOut::Chunk(FeedChunk { group: l.pos.group, records: l.records, next: l.pos, at_end: false })
     }
 
     /// True if IO token `seq` is a feed read's.

@@ -520,6 +520,8 @@ pub(crate) enum Event {
     FeedAsk { reader: usize, group: GroupId, ask: u64 },
     /// The feed reader's ask got no answer in time.
     FeedTimeout { reader: usize, group: GroupId, ask: u64 },
+    /// The feed reader starts over, from every group's start.
+    FeedOver,
     /// An S3 answer reaches the feed relay.
     RelayIn(Box<plinth_feedrelay::In>),
     /// The feed relay's clock ticks (its waits end).
@@ -1198,6 +1200,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             Event::FeedTimeout { reader, group, ask } => self.feed_timeout(reader, group, ask),
             Event::RelayIn(input) => self.relay_in(*input),
             Event::RelayTick => self.relay_tick(),
+            Event::FeedOver => self.feed_over(),
             Event::FeedDrain => self.feed_drain(),
             Event::Idle { node, inc } => self.idle(node, inc),
             Event::SyncFsIssued { node, inc, id } => {

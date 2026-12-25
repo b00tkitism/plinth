@@ -415,11 +415,12 @@ impl Wire for FromEngine {
                 admin.encode(out);
                 result.encode(out);
             }
-            FromEngine::NextSegment { request, group, after, below } => {
+            FromEngine::NextSegment { request, group, after, read, below } => {
                 put_tag(out, 7);
                 request.encode(out);
                 group.encode(out);
                 after.encode(out);
+                read.encode(out);
                 below.encode(out);
             }
             FromEngine::Discover { dc, fresh } => {
@@ -479,6 +480,7 @@ impl Wire for FromEngine {
                 request: r.u64()?,
                 group: GroupId::decode(r)?,
                 after: LogIndex::decode(r)?,
+                read: LogIndex::decode(r)?,
                 below: Option::<LogIndex>::decode(r)?,
             }),
             8 => Ok(FromEngine::Discover { dc: DcId::decode(r)?, fresh: r.bool()? }),
@@ -668,13 +670,13 @@ mod tests {
 
     #[test]
     fn next_segment_round_trip() {
-        round(FromEngine::NextSegment { request: 9, group: GroupId(3), after: LogIndex(0), below: None });
-        round(FromEngine::NextSegment { request: u64::MAX, group: GroupId(3), after: LogIndex(41), below: Some(LogIndex(100)) });
+        round(FromEngine::NextSegment { request: 9, group: GroupId(3), after: LogIndex(0), read: LogIndex(0), below: None });
+        round(FromEngine::NextSegment { request: u64::MAX, group: GroupId(3), after: LogIndex(41), read: LogIndex(57), below: Some(LogIndex(100)) });
         round(ToEngine::NextSegment { request: 9, result: Ok(Some(LogIndex(42))) });
         round(ToEngine::NextSegment { request: 9, result: Ok(None) });
         round(ToEngine::NextSegment { request: 9, result: Err("s3 down".into()) });
         // Cut anywhere, it does not decode.
-        let bytes = to_bytes(&FromEngine::NextSegment { request: 9, group: GroupId(3), after: LogIndex(41), below: Some(LogIndex(100)) });
+        let bytes = to_bytes(&FromEngine::NextSegment { request: 9, group: GroupId(3), after: LogIndex(41), read: LogIndex(57), below: Some(LogIndex(100)) });
         for cut in 0..bytes.len() {
             assert!(from_bytes::<FromEngine>(&bytes[..cut]).is_err(), "cut at {cut}");
         }
