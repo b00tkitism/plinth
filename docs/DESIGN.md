@@ -1045,7 +1045,10 @@ position of an ask is served, in this order:
   position, the position after one of its records, or its `next`). A
   consumer at the end waits there; the relay then keeps one parked ask
   per leader at the followed groups' ends (its *tail* connection), and
-  one leader answer wakes every consumer waiting there;
+  one leader answer wakes every consumer waiting there. Consumers may wait
+  at several positions of a group, before and after marks that follow its
+  last record: the furthest is followed, and the others ask the leader
+  once more when it moves;
 - **from S3**: the relay asks each group's leader once for its history
   (`CoreRequest::FeedInfo`: the terms and restores of `FeedHistory`, the
   applied end, and `stored`, the newest snapshot of this leadership
@@ -1061,25 +1064,44 @@ position of an ask is served, in this order:
   leader's disk, not uploaded yet, so the relay never lists past it. A
   segment is scanned by the leader's own scan (`plinth_node::scan`) with
   the history's terms, so a record a lost window wrote is never sent;
-  only closed segments are in S3, so only landed writes are;
+  only closed segments are in S3, so only landed writes are. A segment
+  without a feed record from the consumer's position on is answered with
+  the start of the next, as the leader does, so a long stretch written with
+  the feed off is crossed a segment an ask;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
   every consumer at that position.
 A group's info and RAM hold while its leader leads in the same term and
 the connection to it lives (a leader's applied entries are never lost
-while its process runs): `not_leader`, a rewind of the relay's own ask, a
+while its process runs): `not_leader`, a rewind the info does not
+explain (one of a position past the applied end is only the consumer's), a
 lost connection, a record of a newer term or info of another term drops
 both, and every position in flight starts again. The relay keeps a bounded
 number of asks (one per connection; past it "retry later"), downloads a
-segment from S3 once into a bounded file cache and reads its windows
-there. A group's info is asked again when a position needs more than its
-`stored` and the info is a second old, so `stored` follows the leader's
-uploads. An answer is cut as the leader cuts it (the parts' envelopes
-first, records to the consumer's cap). Asks to a node hold at most
-`SUBSCRIBE_GROUPS_MAX` groups (more followed ends: more tail
-connections). A failed upstream ask (no leader found, a lost node, a
-leader not serving yet, "retry later") makes the group's next ask wait,
-10 ms doubling to 1 s; an ask still held 30 s after its wait ends is
+segment from S3 once into a bounded file cache, emptied when the process
+starts, and reads its windows there. A group's info is asked again when a
+position needs more than its `stored` and the info is a second old, so
+`stored` follows the leader's uploads. An answer is cut as the leader cuts
+it (the parts' envelopes first, records to the consumer's cap).
+
+No group and no position of an ask holds up another. The ask is answered
+once one of them has something to say (or the wait is over) and the reads of
+the others had 50 ms to join in; a group whose last upstream ask failed is
+not waited for at all. One without an answer is sent back unmoved and not at
+its end, and the consumer's next ask finds what its read brought meanwhile: a
+position is read once for every consumer at it, and a result nobody waits for
+any more is kept in RAM. A position whose read failed (S3 did, or the leader
+said "retry later" or answered it unmoved and not at its end) is read again
+only after a wait of its own, 10 ms doubling to 1 s, and is then asked of the
+leader together with others like it only, so a slow read never delays the
+positions the leader can answer at once.
+"Retry later" is the consumer's answer only if no group has anything else to
+say.
+
+Asks to a node hold at most `SUBSCRIBE_GROUPS_MAX` groups (more followed
+ends: more tail connections). A failed upstream ask (no leader found, a lost
+node, a leader not serving yet) makes the group's next ask wait, 10 ms
+doubling to 1 s; an ask of which no group got any answer 30 s after its wait ends is
 answered "retry later". An upstream ask unanswered for as long means that the
 node hangs (its host still answers TCP), and the node counts as lost.
 

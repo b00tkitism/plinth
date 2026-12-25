@@ -44,9 +44,9 @@ pub enum Hit {
 
 /// A position as the index orders it: by group, segment and offset (the
 /// order of the records' positions in a span), then mark.
-type Key = (GroupId, LogIndex, u64, FeedMark);
+pub(crate) type Key = (GroupId, LogIndex, u64, FeedMark);
 
-fn key(p: &FeedPos) -> Key {
+pub(crate) fn key(p: &FeedPos) -> Key {
     (p.group, p.seg, p.offset, p.last)
 }
 

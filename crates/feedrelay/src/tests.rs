@@ -9,7 +9,7 @@
 //! segments read past the restore point, a segment only the leader has
 //! skipped, unlanded bytes read.
 
-use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, STUCK_MS};
+use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, SETTLE_MS, STUCK_MS};
 use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::Tune;
@@ -124,7 +124,7 @@ impl World {
         let mut pos = from.pos;
         match self.history.check(self.me, self.applied, &pos) {
             FeedCheck::Holds => {}
-            FeedCheck::Ahead => return Ok(end(pos.group, pos)),
+            // Its raft log ends at its applied end: nothing past it is held.
             _ => return Err(self.history.rewind_to(self.me, self.applied, from)),
         }
         let asked = pos.group;
@@ -172,7 +172,10 @@ impl World {
     fn run(&mut self, r: &mut Relay, out: Vec<Out>) -> Vec<(u64, Answer)> {
         let mut answers = Vec::new();
         let mut queue = out;
+        let mut rounds = 0;
         while !queue.is_empty() {
+            rounds += 1;
+            assert!(rounds < 10_000, "the relay asks without end: {queue:?}");
             let mut next = Vec::new();
             for o in queue {
                 let input = match o {
@@ -999,4 +1002,597 @@ fn an_engine_that_hangs_is_given_up() {
     assert_eq!(other, N2);
     let took = now - hung_at.expect("a tail ask");
     assert!((STUCK_MS..=2 * STUCK_MS).contains(&took), "after {took} ms");
+}
+
+// ----- no group and no position holds up another ---------------------------
+
+/// A position in segment 5 of `g`, after the record of entry `offset`.
+fn p(g: GroupId, offset: u64) -> FeedPos {
+    FeedPos { group: g, seg: LogIndex(5), offset, last: FeedMark { index: LogIndex(offset), term: 1 } }
+}
+
+/// Info of a leader of `g` in term 1, with nothing stored in S3.
+fn info_of(g: GroupId) -> FeedInfo {
+    FeedInfo { group: g, term: 1, applied: LogIndex(1_000), terms: vec![(LogIndex(1), 1)], ..FeedInfo::default() }
+}
+
+/// One record per position in `ends`, then `next`.
+fn records_to(g: GroupId, ends: &[u64], next: u64, at_end: bool) -> FeedChunk {
+    let buf = plinth_core::feed::FeedBytes::new(vec![7; ends.len()]);
+    let mut records = FeedRecords::new();
+    for (i, end) in ends.iter().enumerate() {
+        records.push(&buf, i..i + 1, p(g, *end));
+    }
+    FeedChunk { group: g, records, next: p(g, next), at_end }
+}
+
+/// "Not now" for one group: neither records, nor a move, nor its end.
+fn busy(pos: FeedPos) -> FeedChunk {
+    FeedChunk { at_end: false, ..end(pos.group, pos) }
+}
+
+/// Drive `r` at time `now` with what `node` answers (`None`: nothing yet)
+/// until it asks nothing more: the consumers' answers.
+fn drive(r: &mut Relay, now: u64, out: Vec<Out>, node: &mut dyn FnMut(&Out) -> Option<In>) -> Vec<(u64, Answer)> {
+    let mut queue = std::collections::VecDeque::from(out);
+    let (mut answers, mut inputs) = (Vec::new(), 0);
+    while let Some(o) = queue.pop_front() {
+        if let Out::Answer { conn, answer, .. } = o {
+            answers.push((conn, answer));
+        } else if let Some(input) = node(&o) {
+            inputs += 1;
+            assert!(inputs < 200, "the relay asks without end: {o:?}");
+            let mut out = Vec::new();
+            r.handle(input, now, &mut out);
+            queue.extend(out);
+        }
+    }
+    answers
+}
+
+fn asks(r: &mut Relay, now: u64, conn: u64, from: &[FeedPos], wait_ms: u32) -> Vec<Out> {
+    let mut out = Vec::new();
+    r.handle(In::Ask { conn, id: 1, from: from.iter().map(|p| at(*p)).collect(), wait_ms, max_bytes: 1 << 20 }, now, &mut out);
+    out
+}
+
+fn tick(r: &mut Relay, now: u64) -> Vec<Out> {
+    let mut out = Vec::new();
+    r.handle(In::Tick, now, &mut out);
+    out
+}
+
+fn chunks(a: &Answer) -> &[FeedChunk] {
+    let Answer::Feed((chunks, not_leader, rewound)) = a else { panic!("retry") };
+    assert!(not_leader.is_empty() && rewound.is_empty());
+    chunks
+}
+
+/// A group whose records end at each of `ends`, with marks written up to
+/// `written`: its leader's answers, the back asks it had, and the tail ask
+/// it holds.
+#[derive(Default)]
+struct Lead {
+    ends: Vec<u64>,
+    written: u64,
+    back: Vec<u64>,
+    tail: Option<(u64, FeedPos)>,
+}
+
+impl Lead {
+    fn chunk(&self, pos: FeedPos) -> FeedChunk {
+        let after: Vec<u64> = self.ends.iter().copied().filter(|e| *e > pos.offset).collect();
+        if after.is_empty() { end(pos.group, pos) } else { records_to(pos.group, &after, self.written, true) }
+    }
+
+    fn answer(&mut self, o: &Out) -> Option<In> {
+        match o {
+            Out::Info { ask, groups, .. } => Some(In::Info { ask: *ask, result: Ok((groups.iter().map(|g| info_of(*g)).collect(), vec![])) }),
+            Out::Read { ask, lane, from, .. } => {
+                let pos = from[0].pos;
+                let c = self.chunk(pos);
+                if *lane != Lane::Back && c.records.is_empty() {
+                    self.tail = Some((*ask, pos));
+                    return None;
+                }
+                if *lane == Lane::Back {
+                    self.back.push(pos.offset);
+                }
+                Some(In::Read { ask: *ask, result: Ok((vec![c], vec![], vec![])) })
+            }
+            _ => None,
+        }
+    }
+
+    /// A record up to `to` lands: the held tail ask's answer.
+    fn land(&mut self, to: u64) -> In {
+        self.ends.push(to);
+        self.written = to;
+        let (ask, pos) = self.tail.take().expect("a tail ask");
+        In::Read { ask, result: Ok((vec![self.chunk(pos)], vec![], vec![])) }
+    }
+}
+
+/// Marks follow the group's last record: one consumer waits before them,
+/// one after them. Both wait, the leader asked once or twice each, and
+/// both get the next record.
+#[test]
+fn consumers_at_both_ends_of_trailing_marks_wait_and_get_the_next_record() {
+    for through_the_marks in [false, true] {
+        let mut r = relay(&[(G1, None)]);
+        let mut l = Lead { ends: vec![10], written: 20, ..Lead::default() };
+        let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+        assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty(), "waits before the marks");
+        if through_the_marks {
+            let out = asks(&mut r, 0, 2, &[p(G1, 5)], 5_000);
+            let got = drive(&mut r, 0, out, &mut |o| l.answer(o));
+            let to = got.iter().find(|(c, _)| *c == 2).expect("answered");
+            assert_eq!(chunks(&to.1)[0].next, p(G1, 20));
+            // The first may be told of the marks: it asks on from there.
+            for (conn, a) in got.iter().filter(|(c, _)| *c == 1) {
+                let out = asks(&mut r, 0, *conn, &[chunks(a)[0].next], 5_000);
+                assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty());
+            }
+        }
+        let out = asks(&mut r, 0, 2, &[p(G1, 20)], 5_000);
+        assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty(), "waits after the marks");
+        assert!(l.back.iter().filter(|o| **o == 20).count() <= 2 && l.back.len() <= 5, "asked again and again: {:?}", l.back);
+        let landed = l.land(30);
+        let mut out = Vec::new();
+        r.handle(landed, 100, &mut out);
+        let got: BTreeMap<u64, Answer> = drive(&mut r, 100, out, &mut |o| l.answer(o)).into_iter().collect();
+        assert_eq!(got.len(), 2, "both get the record");
+        assert!(got.values().all(|a| chunks(a)[0].records.last_after() == Some(p(G1, 30))), "{got:?}");
+    }
+}
+
+/// The leader's "at the end" for an older position is overtaken by the
+/// record that landed after it: the consumer there does not wait for the
+/// record after that one.
+#[test]
+fn an_end_from_before_a_record_landed_is_asked_again() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 20, ..Lead::default() };
+    let out = asks(&mut r, 0, 2, &[p(G1, 20)], 5_000);
+    assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty());
+    let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+    let mut late = None;
+    assert!(drive(&mut r, 0, out, &mut |o| {
+        late = l.answer(o);
+        None
+    })
+    .is_empty());
+    assert!(matches!(late, Some(In::Read { .. })), "the leader answered the back ask: {late:?}");
+    let landed = l.land(30);
+    let mut out = Vec::new();
+    r.handle(landed, 1, &mut out);
+    assert_eq!(drive(&mut r, 1, out, &mut |o| l.answer(o)).len(), 1, "the one at the end");
+    let mut out = Vec::new();
+    r.handle(late.unwrap(), 1, &mut out);
+    let got = drive(&mut r, 1, out, &mut |o| l.answer(o));
+    assert_eq!(chunks(&got[0].1)[0].records.last_after(), Some(p(G1, 30)));
+}
+
+/// Consumers past the applied end of a history that lost their records:
+/// the leader's rewind is theirs, each to its own newest checkpoint, and
+/// what the relay holds of the group stays.
+#[test]
+fn positions_past_the_applied_end_of_another_history_are_rewound() {
+    let (mut a, b, _) = lost_window();
+    for _ in 0..4 {
+        a.step(1, 2, false);
+    }
+    assert!(a.s.applied() > b.s.applied(), "precondition: past B's end");
+    let mut w = world_after_loss(&a, &b);
+    let mut r = relay(&[(G1, None)]);
+    let leader = follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1));
+    let (seen, a_end) = direct(&World::of(&a, 0), FeedPos::start(G1));
+    let kept = FeedPos { group: G1, seg: LogIndex(0), offset: 0, last: seen[0].0 };
+    let backs = r.stats().back_positions;
+    let mut out = Vec::new();
+    for (conn, checkpoints) in [(2, vec![kept]), (3, vec![]), (4, vec![kept])] {
+        r.handle(In::Ask { conn, id: 1, from: vec![FeedFrom { pos: a_end, checkpoints }], wait_ms: 5_000, max_bytes: 1 << 20 }, 0, &mut out);
+    }
+    let got: BTreeMap<u64, Answer> = w.run(&mut r, out).into_iter().collect();
+    let to = |to| Answer::Feed((vec![], vec![], vec![FeedRewound { group: G1, to }]));
+    assert_eq!(got, BTreeMap::from([(2, to(kept)), (3, to(FeedPos::start(G1))), (4, to(kept))]));
+    assert_eq!((r.stats().back_positions - backs, r.stats().resets), (2, 0), "the leader asked once for each rewind");
+    assert_eq!(follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1)), leader);
+}
+
+/// The leader rewinds a position the info says is held: the info is of
+/// another history, so it goes, and the consumer is told once.
+#[test]
+fn a_rewind_the_info_does_not_know_of_drops_the_info() {
+    let mut r = relay(&[(G1, None)]);
+    let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+    let start = FeedPos::start(G1);
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Read { ask, .. } => Some(In::Read { ask: *ask, result: Ok((vec![], vec![], vec![FeedRewound { group: G1, to: start }])) }),
+        o => Lead::default().answer(o),
+    });
+    assert_eq!(got, vec![(1, Answer::Feed((vec![], vec![], vec![FeedRewound { group: G1, to: start }])))]);
+    assert_eq!(r.stats().resets, 1);
+}
+
+/// G1 is served by `l`; no voter knows a leader of G2.
+fn without_a_leader_of_g2(l: &mut Lead, o: &Out) -> Option<In> {
+    match o {
+        Out::Info { ask, groups, .. } => {
+            let (lost, led): (Vec<&GroupId>, Vec<&GroupId>) = groups.iter().partition(|g| **g == G2);
+            Some(In::Info { ask: *ask, result: Ok((led.into_iter().map(|g| info_of(*g)).collect(), lost.into_iter().map(|g| (*g, None)).collect())) })
+        }
+        o => l.answer(o),
+    }
+}
+
+/// A group without a leader: the other group of the same ask is answered
+/// as if it were alone, with what is there, with what lands while it
+/// waits, and when the wait is over.
+#[test]
+fn a_group_without_a_leader_holds_up_no_other() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let g2 = p(G2, 5);
+    let out = asks(&mut r, 0, 1, &[p(G1, 5), g2], 5_000);
+    let got = drive(&mut r, 0, out, &mut |o| without_a_leader_of_g2(&mut l, o));
+    assert_eq!(got.len(), 1, "answered at once: {got:?}");
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true), busy(g2)], "G2 stays, and is not at its end");
+    // G1's next record, while G2 is still without a leader.
+    let mut now = 0;
+    let out = asks(&mut r, now, 1, &[p(G1, 10), g2], 5_000);
+    assert!(drive(&mut r, now, out, &mut |o| without_a_leader_of_g2(&mut l, o)).is_empty());
+    while now < 2_000 {
+        now += 20;
+        let out = tick(&mut r, now);
+        assert!(drive(&mut r, now, out, &mut |o| without_a_leader_of_g2(&mut l, o)).is_empty(), "nothing new at {now}");
+    }
+    let landed = l.land(20);
+    let mut out = Vec::new();
+    r.handle(landed, now, &mut out);
+    let got = drive(&mut r, now, out, &mut |o| without_a_leader_of_g2(&mut l, o));
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[20], 20, true), busy(g2)]);
+    // Nothing new: the wait ends as G1's alone would.
+    let out = asks(&mut r, now, 1, &[p(G1, 20), g2], 100);
+    assert!(drive(&mut r, now, out, &mut |o| without_a_leader_of_g2(&mut l, o)).is_empty());
+    let out = tick(&mut r, now + 100);
+    let got = drive(&mut r, now + 100, out, &mut |o| without_a_leader_of_g2(&mut l, o));
+    assert_eq!(chunks(&got[0].1), [end(G1, p(G1, 20)), busy(g2)]);
+}
+
+/// A read that takes long (S3) holds the records of the other groups
+/// back for `SETTLE_MS` only; what it finds after the answer went is
+/// there for the consumer's next ask, without another read.
+#[test]
+fn a_slow_read_delays_the_others_a_moment_and_is_kept() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let start = FeedPos::start(G2);
+    let mut lists = Vec::new();
+    let mut s3_hangs = |o: &Out| match o {
+        Out::List { req, .. } => {
+            lists.push(*req);
+            None
+        }
+        o => l.answer(o),
+    };
+    let out = asks(&mut r, 0, 1, &[p(G1, 5), start], 5_000);
+    assert!(drive(&mut r, 0, out, &mut s3_hangs).is_empty(), "the read may end soon");
+    let out = tick(&mut r, SETTLE_MS - 1);
+    assert!(drive(&mut r, SETTLE_MS - 1, out, &mut s3_hangs).is_empty());
+    let out = tick(&mut r, SETTLE_MS);
+    let got = drive(&mut r, SETTLE_MS, out, &mut s3_hangs);
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true), busy(start)]);
+    // The next ask joins the read.
+    let out = asks(&mut r, SETTLE_MS, 1, &[p(G1, 5), start], 0);
+    assert!(drive(&mut r, SETTLE_MS, out, &mut s3_hangs).is_empty());
+    let out = tick(&mut r, 2 * SETTLE_MS);
+    assert_eq!(drive(&mut r, 2 * SETTLE_MS, out, &mut s3_hangs).len(), 1);
+    assert_eq!(lists.len(), 1, "one read for both asks");
+    // It ends with nobody waiting: S3 has the segment, one record in it.
+    let wr = three_closed();
+    let (seg, bytes) = wr.segs.iter().next().expect("a segment");
+    let mut fetches = 0;
+    let mut out = Vec::new();
+    r.handle(In::Listed { req: lists[0], result: Ok(Some(*seg)) }, 2 * SETTLE_MS, &mut out);
+    let mut s3 = |o: &Out| match o {
+        Out::Fetch { req, offset, len, .. } => {
+            fetches += 1;
+            let from = *offset as usize;
+            Some(In::Fetched { req: *req, result: Ok(Some(bytes[from..(from + *len as usize).min(bytes.len())].to_vec())) })
+        }
+        Out::List { .. } => panic!("listed again"),
+        _ => None,
+    };
+    assert!(drive(&mut r, 2 * SETTLE_MS, out, &mut s3).is_empty());
+    let out = asks(&mut r, 2 * SETTLE_MS, 1, &[start], 5_000);
+    let got = drive(&mut r, 2 * SETTLE_MS, out, &mut s3);
+    assert!(!chunks(&got[0].1)[0].records.is_empty(), "{got:?}");
+    assert_eq!(fetches, 1, "read once");
+}
+
+/// S3 fails for one group: the other's records are sent, and a consumer
+/// with nothing else to get hears "retry later". S3 is asked again only
+/// after a pause, however often the consumers ask.
+#[test]
+fn a_group_s3_fails_for_holds_up_no_other() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let start = FeedPos::start(G2);
+    let mut lists = 0;
+    let mut no_s3 = |o: &Out| match o {
+        Out::List { req, .. } => {
+            lists += 1;
+            Some(In::Listed { req: *req, result: Err("away".into()) })
+        }
+        o => l.answer(o),
+    };
+    for _ in 0..5 {
+        let out = asks(&mut r, 0, 1, &[p(G1, 5), start], 5_000);
+        let got = drive(&mut r, 0, out, &mut no_s3);
+        assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true), busy(start)]);
+    }
+    let out = asks(&mut r, 0, 1, &[p(G1, 10), start], 5_000);
+    assert_eq!(drive(&mut r, 0, out, &mut no_s3), vec![(1, Answer::Retry)]);
+    let out = asks(&mut r, BACKOFF_MIN_MS, 1, &[start], 5_000);
+    assert_eq!(drive(&mut r, BACKOFF_MIN_MS, out, &mut no_s3), vec![(1, Answer::Retry)]);
+    assert_eq!(lists, 2, "one ask, then one after the pause");
+}
+
+/// The leader cannot read G2's position now: the answers of the groups
+/// asked with it are taken, and the next asks for it hold no position the
+/// leader can answer at once.
+#[test]
+fn a_position_the_leader_refuses_holds_up_no_other() {
+    const G3: GroupId = GroupId(3);
+    let mut r = relay(&[(G1, None), (G2, None), (G3, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut back = Vec::new();
+    let mut now = 0;
+    for round in 0..4 {
+        let mut out = asks(&mut r, now, 1, &[p(G1, 10), p(G2, 5)], 5_000);
+        // Another consumer, of a group with old records.
+        out.extend(asks(&mut r, now, 2, &[p(G3, round)], 5_000));
+        let mut got = drive(&mut r, now, out, &mut |o| match o {
+            Out::Read { ask, lane: Lane::Back, from, .. } => {
+                back.push(from.iter().map(|f| f.pos.group).collect::<Vec<_>>());
+                // As a leader: "retry later" only with nothing else to say.
+                if back.last() == Some(&vec![G2]) {
+                    return Some(In::Read { ask: *ask, result: Err(Upstream::Retry) });
+                }
+                let answer = |f: &FeedFrom| if f.pos.group == G2 { busy(f.pos) } else { l.chunk(f.pos) };
+                Some(In::Read { ask: *ask, result: Ok((from.iter().map(answer).collect(), vec![], vec![])) })
+            }
+            o => l.answer(o),
+        });
+        got.sort_by_key(|(conn, _)| *conn);
+        assert_eq!(got[0], (1, Answer::Retry), "nothing new but G2 to retry");
+        assert_eq!(chunks(&got[1].1), [records_to(G3, &[10], 10, true)]);
+        now += BACKOFF_MAX_MS;
+    }
+    assert!(back[0].contains(&G2));
+    assert_eq!(back.iter().filter(|b| b.contains(&G2)).count(), 4, "{back:?}");
+    assert!(back.iter().skip(1).all(|b| !b.contains(&G2) || b.len() == 1), "alone after the first: {back:?}");
+    assert_eq!(back.iter().flatten().filter(|g| **g == G1).count(), 1, "G1 waits at its end: {back:?}");
+}
+
+/// The leader answers one position "not now" (neither records nor its
+/// end): that part is to be retried, after a pause, and is not taken for
+/// the group's end.
+#[test]
+fn a_position_the_leader_has_no_answer_for_yet_is_retried() {
+    let mut r = relay(&[(G1, None)]);
+    let mut reads = 0;
+    let mut not_now = |o: &Out| match o {
+        Out::Read { ask, lane, from, .. } => {
+            assert_eq!(*lane, Lane::Back, "no end to follow");
+            reads += 1;
+            Some(In::Read { ask: *ask, result: Ok((vec![busy(from[0].pos)], vec![], vec![])) })
+        }
+        o => Lead::default().answer(o),
+    };
+    for _ in 0..3 {
+        let out = asks(&mut r, 0, 1, &[p(G1, 5)], 5_000);
+        assert_eq!(drive(&mut r, 0, out, &mut not_now), vec![(1, Answer::Retry)]);
+    }
+    assert_eq!(reads, 1, "once, then a pause");
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, BACKOFF_MIN_MS, 1, &[p(G1, 5)], 5_000);
+    let got = drive(&mut r, BACKOFF_MIN_MS, out, &mut |o| l.answer(o));
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true)]);
+}
+
+/// Two consumers wait, at the ends of G1 and G2 (5): the tail ask.
+fn two_at_their_ends(r: &mut Relay, l: &mut Lead) -> u64 {
+    let mut tail = None;
+    let mut out = asks(r, 0, 1, &[p(G1, 10)], 10_000);
+    out.extend(asks(r, 0, 2, &[p(G2, 5)], 10_000));
+    let got = drive(r, 0, out, &mut |o| match o {
+        Out::Read { ask, lane: Lane::Tail(_), from, .. } => {
+            tail = Some((*ask, from.len()));
+            None
+        }
+        Out::Read { ask, from, .. } => Some(In::Read { ask: *ask, result: Ok((from.iter().map(|f| end(f.pos.group, f.pos)).collect(), vec![], vec![])) }),
+        o => l.answer(o),
+    });
+    assert!(got.is_empty(), "both wait");
+    let (ask, groups) = tail.expect("a tail ask");
+    assert_eq!(groups, 2, "one tail ask for both");
+    ask
+}
+
+/// One of the ends a tail ask follows cannot be read now: its consumer is
+/// to retry, and the other group is followed on without it.
+#[test]
+fn an_end_the_leader_refuses_leaves_the_tail_of_the_others() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let ask = two_at_their_ends(&mut r, &mut l);
+    let mut out = Vec::new();
+    r.handle(In::Read { ask, result: Ok((vec![end(G1, p(G1, 10)), busy(p(G2, 5))], vec![], vec![])) }, 0, &mut out);
+    let mut retries = 0;
+    let mut now = 0;
+    for _ in 0..20 {
+        let got = drive(&mut r, now, std::mem::take(&mut out), &mut |o| match o {
+            Out::Read { ask, from, lane, .. } if from.iter().any(|f| f.pos.group == G2) => {
+                assert_eq!((*lane, from.len()), (Lane::Back, 1));
+                Some(In::Read { ask: *ask, result: Err(Upstream::Retry) })
+            }
+            o => l.answer(o),
+        });
+        now += 100;
+        out = tick(&mut r, now);
+        for (conn, a) in got {
+            assert_eq!((conn, a), (2, Answer::Retry), "only G2's consumer hears of it");
+            retries += 1;
+            out.extend(asks(&mut r, now, conn, &[p(G2, 5)], 10_000));
+        }
+    }
+    assert!(retries > 10, "{retries}");
+    let landed = l.land(20);
+    r.handle(landed, now, &mut out);
+    let got = drive(&mut r, now, out, &mut |o| l.answer(o));
+    assert!(got.iter().any(|(conn, a)| *conn == 1 && *a != Answer::Retry), "G1's record: {got:?}");
+}
+
+/// A leader refuses a tail ask while it reads for the one before on the
+/// connection: it is sent again, and no consumer hears of it. Refused
+/// again, it is the positions: their consumers are to retry.
+#[test]
+fn a_tail_ask_refused_once_is_sent_again() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let ask = two_at_their_ends(&mut r, &mut l);
+    let mut out = Vec::new();
+    r.handle(In::Read { ask, result: Err(Upstream::Retry) }, 0, &mut out);
+    assert_eq!(out, vec![], "a pause first");
+    let out = tick(&mut r, BACKOFF_MIN_MS);
+    let [Out::Read { ask, lane: Lane::Tail(0), from, .. }] = &out[..] else { panic!("{out:?}") };
+    assert_eq!(from.len(), 2);
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: *ask, result: Err(Upstream::Retry) }, BACKOFF_MIN_MS, &mut out);
+    out.extend(tick(&mut r, 3 * BACKOFF_MIN_MS));
+    let got = drive(&mut r, 3 * BACKOFF_MIN_MS, out, &mut |o| match o {
+        Out::Read { ask, lane, .. } => {
+            assert_eq!(*lane, Lane::Back);
+            Some(In::Read { ask: *ask, result: Err(Upstream::Retry) })
+        }
+        o => l.answer(o),
+    });
+    assert_eq!(got.into_iter().collect::<BTreeMap<_, _>>(), BTreeMap::from([(1, Answer::Retry), (2, Answer::Retry)]));
+}
+
+/// Five closed S3 segments without feed records in a row (the feed was
+/// off): each ask moves the consumer on by one of them, so the stretch is
+/// crossed however long it is, and no segment is read twice.
+#[test]
+fn a_long_stretch_of_s3_without_feed_records_is_crossed_a_segment_an_ask() {
+    let mut wr = wide_writer(200);
+    let last = *wr.segs.keys().last().unwrap();
+    for _ in 0..8 {
+        wr.apply(1, &[]);
+    }
+    wr.step(1, 1, true);
+    wr.step(1, 1, true);
+    let after = *wr.segs.keys().last().unwrap();
+    let mut bytes = Vec::new();
+    for _ in 0..40 {
+        plinth_state::codec::put_record(&mut bytes, &[1; 100]);
+    }
+    let closed = &wr.segs[wr.segs.keys().next().unwrap()];
+    bytes.extend_from_slice(&closed[closed.len() - plinth_state::warm::TRAILER_BYTES..]);
+    let quiet: Vec<LogIndex> = (1..=5).map(|i| LogIndex(last.0 + i)).collect();
+    assert!(quiet[4] < after, "names between them: {:?}", wr.segs.keys());
+    for q in &quiet {
+        wr.segs.insert(*q, bytes.clone());
+    }
+    // The stretch begins the group's feed.
+    wr.segs.retain(|s, _| *s >= quiet[0]);
+    let mut w = World::of(&wr, after.0);
+    let mut r = relay(&[(G1, None)]);
+    let mut pos = FeedPos::start(G1);
+    for next in &quiet[1..] {
+        let Answer::Feed((chunks, _, _)) = ask_max(&mut w, &mut r, at(pos), 1 << 10) else { panic!("retry") };
+        let to = FeedPos { seg: *next, ..pos };
+        assert_eq!(chunks, [FeedChunk { group: G1, records: FeedRecords::new(), next: to, at_end: false }], "on by one segment");
+        assert!(!w.fetches.iter().any(|(_, s)| s == next), "the next is read by the next ask");
+        pos = to;
+    }
+    let starts = w.fetches.len();
+    assert!(starts <= 3 * 4, "a small window, then wide ones: {starts} reads");
+}
+
+/// Listing S3 takes longer than an info is fresh: the leader is asked all
+/// the same once the listing found nothing.
+#[test]
+fn a_listing_slower_than_the_info_is_fresh_ends() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut now = 0;
+    let mut out = asks(&mut r, now, 1, &[FeedPos::start(G1)], 10_000);
+    for round in 0.. {
+        assert!(round < 5, "listed again and again");
+        let mut listing = None;
+        let got = drive(&mut r, now, std::mem::take(&mut out), &mut |o| match o {
+            Out::List { req, .. } => {
+                listing = Some(*req);
+                None
+            }
+            o => l.answer(o),
+        });
+        if let Some((_, a)) = got.first() {
+            assert_eq!(chunks(a)[0].records.len(), 1);
+            break;
+        }
+        now += INFO_REFRESH_MS + 200;
+        r.handle(In::Listed { req: listing.expect("a listing"), result: Ok(None) }, now, &mut out);
+    }
+}
+
+/// S3's copy of a segment ends inside a feed record: the leader's copy is
+/// read, not the same bytes again and again.
+#[test]
+fn a_record_past_the_end_of_an_s3_segment_is_read_from_the_leader() {
+    let wr = three_closed();
+    let seg = *wr.segs.keys().next().unwrap();
+    let mut w = World::of(&wr, seg.0);
+    let (_, closing_at) = closing_mark(&wr.segs[&seg]);
+    w.s3.get_mut(&(G1, seg)).unwrap().truncate(closing_at as usize + 20);
+    let leader = direct(&w, FeedPos::start(G1));
+    let mut r = relay(&[(G1, None)]);
+    assert_eq!(follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1)), leader);
+}
+
+/// The group's info comes with a newer term: whoever waits, for S3 or at
+/// the end, starts again under it.
+#[test]
+fn parts_that_wait_start_again_when_the_info_is_of_a_newer_term() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let (mut term, mut lists) = (1, Vec::new());
+    let mut node = |term: u64, lists: &mut Vec<u64>, o: &Out| match o {
+        Out::List { req, .. } => {
+            lists.push(*req);
+            None
+        }
+        Out::Info { ask, .. } => Some(In::Info { ask: *ask, result: Ok((vec![FeedInfo { term, ..info_of(G1) }], vec![])) }),
+        o => l.answer(o),
+    };
+    let mut out = asks(&mut r, 0, 1, &[p(G1, 10)], 10_000);
+    out.extend(asks(&mut r, 0, 2, &[FeedPos::start(G1)], 10_000));
+    assert!(drive(&mut r, 0, out, &mut |o| node(term, &mut lists, o)).is_empty());
+    assert_eq!(lists.len(), 1);
+    // A third consumer's position needs the info again, a second later.
+    term = 2;
+    let now = INFO_REFRESH_MS;
+    let out = asks(&mut r, now, 3, &[p(G1, 5)], 10_000);
+    assert_eq!(drive(&mut r, now, out, &mut |o| node(term, &mut lists, o)).len(), 1);
+    assert_eq!(lists.len(), 2, "S3 is listed again");
+    let mut out = Vec::new();
+    r.handle(In::Listed { req: lists[0], result: Ok(None) }, now, &mut out);
+    assert!(out.is_empty(), "the old listing is nobody's");
+    r.handle(In::Listed { req: lists[1], result: Ok(None) }, now, &mut out);
+    let got = drive(&mut r, now, out, &mut |o| node(term, &mut lists, o));
+    assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [2], "{got:?}");
+    assert_eq!(l.back.iter().filter(|o| **o == 10).count(), 2, "the end asked again: {:?}", l.back);
 }
