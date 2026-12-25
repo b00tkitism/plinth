@@ -115,6 +115,8 @@ changed.
 
 Settings `apply` reads (the outbox caps, for one) come from the group's last
 `SetGroupTune` command, never from a node's config, so replicas agree.
+The leader proposes that command when its node's config differs. A node whose
+config has a zero among them does not start.
 
 ## The raft log
 

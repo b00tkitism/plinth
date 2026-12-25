@@ -117,7 +117,7 @@ use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::takeover::{SnapEnd, TakeOver, Taken, ALONE};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
-use plinth_core::config::{EngineConfig, Voters, MEMORY_MIB_MIN};
+use plinth_core::config::{EngineConfig, GroupTune, Voters, MEMORY_MIB_MIN};
 use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine, Uploaded};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
@@ -334,6 +334,9 @@ fn config_error(config: &EngineConfig) -> Option<String> {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
     } else if config.tune.batch_close_bytes > BATCH_CLOSE_MAX {
         Some(format!("batch_close_bytes = {} is above the most a peer frame has room for, {BATCH_CLOSE_MAX}", config.tune.batch_close_bytes))
+    } else if let Some(name) = GroupTune::of(&config.tune).zero() {
+        // Every group would go on with the settings it has.
+        Some(format!("{name} = 0 is no usable group setting: it must be above 0"))
     } else if config.voters == Voters::ONE && !config.sync_on_commit {
         // No other voter has the writes that one power loss would take.
         Some("voters = 1 needs sync_on_commit = true: periodic sync is for groups of 3 voters".into())
@@ -2916,6 +2919,26 @@ mod tests {
         assert!(why.contains("batch_close_bytes = 8388608"), "{why}");
         assert!(config_error(&with(BATCH_CLOSE_MAX + 1)).is_some());
         assert_eq!(config_error(&with(BATCH_CLOSE_MAX)), None);
+    }
+
+    /// No group would take any of the group settings with a zero among them.
+    #[test]
+    fn a_group_setting_of_zero_exits_at_start() {
+        let base = || config(1).tune;
+        assert_eq!(config_error(&config(1)), None);
+        for (name, tune) in [
+            ("dedup_window_ms", Tune { dedup_window_ms: 0, ..base() }),
+            ("outbox_ram_cap", Tune { outbox_ram_cap: 0, ..base() }),
+            ("outbox_disk_cap_per_dst", Tune { outbox_disk_cap_per_dst: 0, ..base() }),
+            ("slice_step_bytes", Tune { slice_step_bytes: 0, ..base() }),
+        ] {
+            let zero = EngineConfig { tune, ..config(1) };
+            let why = config_error(&zero).unwrap_or_else(|| panic!("{name} = 0 starts"));
+            assert!(why.contains(&format!("{name} = 0")), "{why}");
+            let mut n = Node::new(zero, 1);
+            run(&mut n, Input::Start);
+            assert!(n.should_exit());
+        }
     }
 
     #[test]
