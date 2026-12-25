@@ -990,15 +990,32 @@ impl<E: ShellEngine> State<E> {
         let mut room = outbox::requeue_max();
         let mut keys = Vec::new();
         let mut lost = BTreeSet::new();
+        // Drain `Src`, `Dst(VShard)` and `Dc` ahead of `Dst(Key)` so a
+        // repeatedly bouncing moved key cannot starve a mixed list that blocks
+        // its rehome.
+        let mut by_key = Vec::new();
         for (key, h, group) in self.held_ready(&group_of, drained) {
-            if keys.len() >= max || room == 0 {
-                break;
-            }
             if h.next_records().next().is_some() && (h.begun || h.from.is_none()) {
                 continue;
             }
+            if matches!(key, HeldKey::Dst(_, MoveUnit::Key(_))) {
+                if by_key.len() < max {
+                    by_key.push((key, h, group));
+                }
+                continue;
+            }
+            if keys.len() >= max || room == 0 {
+                break;
+            }
             if group.is_none() {
                 lost.extend(h.front().take(room).filter_map(no_group));
+            }
+            room = room.saturating_sub(h.front().take(room).count());
+            keys.push((key, group));
+        }
+        for (key, h, group) in by_key {
+            if keys.len() >= max || room == 0 {
+                break;
             }
             room = room.saturating_sub(h.front().take(room).count());
             keys.push((key, group));

@@ -220,6 +220,20 @@ impl OutboxTally {
         self.held_disk = self.held_disk.saturating_sub(1);
     }
 
+    /// Move `n` held disk entries from `from` to `to` (`Outbox::rehome`).
+    pub(crate) fn move_held_disk(&mut self, from: DcId, to: DcId, n: u64) {
+        if n == 0 || from == to {
+            return;
+        }
+        if let Some(c) = self.held.get_mut(&(from, UNKNOWN_GROUP)) {
+            *c = c.saturating_sub(n);
+            if *c == 0 {
+                self.held.remove(&(from, UNKNOWN_GROUP));
+            }
+        }
+        *self.held.entry((to, UNKNOWN_GROUP)).or_insert(0) += n;
+    }
+
     fn add_held_to(&mut self, dst: Dst, n: u64) {
         *self.held.entry(dst).or_insert(0) += n;
         self.held_total += n;
@@ -770,6 +784,16 @@ impl<I> Held<I> {
             .chain(std::iter::once(&self.disk))
     }
 
+    /// Mutable iterator over every disk section (`bounced_disk`, `mid` disk runs, and `disk`).
+    pub(crate) fn disks_mut(&mut self) -> impl Iterator<Item = &mut HeldDisk> {
+        std::iter::once(&mut self.bounced_disk)
+            .chain(self.mid.iter_mut().filter_map(|p| match p {
+                HeldMid::Disk(d) => Some(d),
+                HeldMid::Ram(_) => None,
+            }))
+            .chain(std::iter::once(&mut self.disk))
+    }
+
     /// True if any entry of this held key is on disk.
     pub(crate) fn has_disk(&self) -> bool {
         !self.bounced_disk.records.is_empty() || !self.mid.is_empty() || !self.disk.records.is_empty()
@@ -885,6 +909,68 @@ impl<I> Held<I> {
             *front = d;
         } else {
             self.mid.push_front(HeldMid::Disk(d));
+        }
+    }
+
+    /// Append `q` onto the back of `mid`, coalescing adjacent RAM runs.
+    fn push_mid_ram_back(&mut self, mut q: VecDeque<HeldEntry<I>>) {
+        if q.is_empty() {
+            return;
+        }
+        if let Some(HeldMid::Ram(back)) = self.mid.back_mut() {
+            back.append(&mut q);
+        } else {
+            self.mid.push_back(HeldMid::Ram(q));
+        }
+    }
+
+    /// Append `d` onto the back of `mid`, coalescing adjacent disk runs.
+    fn push_mid_disk_back(&mut self, mut d: HeldDisk) {
+        if d.records.is_empty() {
+            return;
+        }
+        if let Some(HeldMid::Disk(back)) = self.mid.back_mut() {
+            back.append(&mut d);
+        } else {
+            self.mid.push_back(HeldMid::Disk(d));
+        }
+    }
+
+    /// Append every entry of `newer` behind `self`, preserving FIFO order and
+    /// the `mid` invariant (`Outbox::rehome` when the target key already exists).
+    pub(crate) fn append_back(&mut self, mut newer: Held<I>) {
+        if newer.len() == 0 {
+            for (stream, last) in newer.wait {
+                self.wait_for(stream, last);
+            }
+            return;
+        }
+        if self.len() == 0 {
+            let wait = std::mem::take(&mut self.wait);
+            *self = newer;
+            for (stream, last) in wait {
+                self.wait_for(stream, last);
+            }
+            return;
+        }
+        let self_disk = std::mem::take(&mut self.disk);
+        let self_later = std::mem::take(&mut self.later);
+        self.push_mid_disk_back(self_disk);
+        self.push_mid_ram_back(self_later);
+        self.push_mid_disk_back(std::mem::take(&mut newer.bounced_disk));
+        self.push_mid_ram_back(std::mem::take(&mut newer.bounced));
+        self.push_mid_ram_back(std::mem::take(&mut newer.next));
+        for part in std::mem::take(&mut newer.mid) {
+            match part {
+                HeldMid::Ram(q) => self.push_mid_ram_back(q),
+                HeldMid::Disk(d) => self.push_mid_disk_back(d),
+            }
+        }
+        self.disk = std::mem::take(&mut newer.disk);
+        self.later = std::mem::take(&mut newer.later);
+        self.normalize_mid();
+        for (stream, last) in newer.wait {
+            self.wait_for(stream, last);
         }
     }
 
@@ -1229,11 +1315,13 @@ impl<I> Streams<I> {
             && (under(MoveUnit::Key(at.key)) || under(MoveUnit::VShard(at.key.vshard())) || self.held.contains_key(&HeldKey::Dc(at.dc)))
     }
 
-    /// True if every entry held for the key at `at` is in RAM, under the key
-    /// or its vshard.
+    /// True if every entry held for the key at `at` can move to another DC
+    /// without leaving any behind in a mixed list: none in `Dc(dc)`, and none
+    /// on disk under its vshard. Its own `Dst(dc, Key(k))` list holds only
+    /// entries for `k` and moves whole (RAM and disk together).
     pub(crate) fn held_apart(&self, at: KeyAt) -> bool {
-        let spilled = |u| self.held.get(&HeldKey::Dst(at.dc, u)).is_some_and(Held::has_disk);
-        !self.held.contains_key(&HeldKey::Dc(at.dc)) && !spilled(MoveUnit::Key(at.key)) && !spilled(MoveUnit::VShard(at.key.vshard()))
+        let vshard_spilled = self.held.get(&HeldKey::Dst(at.dc, MoveUnit::VShard(at.key.vshard()))).is_some_and(Held::has_disk);
+        !self.held.contains_key(&HeldKey::Dc(at.dc)) && !vshard_spilled
     }
 
     /// True if an entry held here is of `unit`, or may be, or if an unbegun

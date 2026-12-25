@@ -7,10 +7,9 @@
 //! `LeaderEngine`. Every call is static (`State<E>` is generic over its
 //! engine): no `dyn`, nothing boxed.
 
-use plinth_core::engine::{CoreAnswer, CoreError, CoreReply, Engine, Pace, TimerId};
-use plinth_core::cmd::RunRef;
+use plinth_core::engine::{CoreAnswer, CoreError, CoreReply, Engine, Item, Pace, StreamEntry, TimerId};
+use plinth_core::cmd::{CoreCmdRef, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, RunFile, RunRef, StreamEpoch};
 use plinth_core::config::{LoadConfig, Tune};
-use plinth_core::engine::StreamEntry;
 use plinth_core::{KeyAt, Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
@@ -217,8 +216,11 @@ pub trait LeaderEngine: ShellEngine {
     /// See `State::dest_keys`.
     fn dest_keys(state: &State<Self>, cmd: &mut Self::Cmd, f: impl FnMut(KeyAt, &mut Option<GroupId>));
     /// About how many bytes `cmd` adds to a batch (the leader closes a
-    /// batch by it), those of the records of a `Requeue` among them
-    /// (`Requeue::record_bytes`). O(1) in the command's bodies: no encoding.
+    /// batch by it): engines must include variable-sized shared commands via
+    /// [`core_cmd_bytes`] (`Requeue` records/keys/owners, `StreamEpoch::Adopt`,
+    /// `ForgetStreams`, etc.), [`delivery_ack_bytes`] (`DeliveryAck::bounced`
+    /// and `moved`), and [`index_merge_bytes`] (`IndexMerge::keys`, `replaces`,
+    /// `freed`, `carried`). No encoding or allocation.
     fn cmd_bytes(cmd: &Self::Cmd) -> usize;
     /// The destinations of write `request` (the leader checks their
     /// outboxes' room before `prepare`). O(1), no allocation.
@@ -320,4 +322,155 @@ pub trait LeaderEngine: ShellEngine {
     fn ram_bytes(state: &State<Self>) -> usize;
     /// See `State::ram_breakdown`.
     fn ram_breakdown(state: &State<Self>) -> Vec<(&'static str, usize)>;
+}
+
+/// Conservative wire-byte estimate for a shared [`CoreCmdRef`] (tag + fields),
+/// with no encoding or allocation. Engines should include this from
+/// [`LeaderEngine::cmd_bytes`].
+pub fn core_cmd_bytes(cmd: CoreCmdRef<'_>) -> usize {
+    match cmd {
+        CoreCmdRef::Slice(_) => 2,
+        CoreCmdRef::SetGroupTune(_) => 32,
+        CoreCmdRef::Move(m) => match m {
+            MoveCmd::Import { object, .. } => 28usize.saturating_add(object.key.len()),
+            MoveCmd::ImportDelta { object, .. } => 36usize.saturating_add(object.key.len()),
+            MoveCmd::Release { .. } => 22,
+            MoveCmd::Freeze { .. }
+            | MoveCmd::Activate { .. }
+            | MoveCmd::Unfreeze { .. }
+            | MoveCmd::DropImport { .. }
+            | MoveCmd::FreezeStray { .. } => 20,
+        },
+        CoreCmdRef::Cursor(c) => match c {
+            CursorCmd::Register { name } | CursorCmd::Remove { name } | CursorCmd::Invalidate { name } => 6usize.saturating_add(name.len()),
+            CursorCmd::Advance { name, .. } => 14usize.saturating_add(name.len()),
+        },
+        CoreCmdRef::Requeue(r) => 13usize
+            .saturating_add(r.keys.len().saturating_mul(24))
+            .saturating_add(r.records.len().saturating_mul(32))
+            .saturating_add(r.record_bytes())
+            .saturating_add(r.owners.len().saturating_mul(12)),
+        CoreCmdRef::ForgetStreams(f) => 5usize.saturating_add(f.groups.len().saturating_mul(10)),
+        CoreCmdRef::StreamEpoch(se) => match se {
+            StreamEpoch::Start { .. } => 10,
+            StreamEpoch::Rebase { .. } => 47,
+            StreamEpoch::Raise { .. } => 30,
+            StreamEpoch::Retarget { .. } => 18,
+            StreamEpoch::Skip { .. } => 46,
+            StreamEpoch::Adopt { bases, left, .. } => 18usize
+                .saturating_add(bases.len().saturating_mul(28))
+                .saturating_add(left.len().saturating_mul(19)),
+        },
+    }
+}
+
+/// Conservative wire-byte estimate for a [`DeliveryAck`] (tag + header +
+/// `bounced` entries + `moved` notes), with no encoding or allocation.
+pub fn delivery_ack_bytes<I: Item>(ack: &DeliveryAck<I>) -> usize {
+    let bounced: usize = ack
+        .bounced
+        .iter()
+        .fold(0usize, |acc, e| acc.saturating_add(24usize.saturating_add(e.item.queue_bytes())));
+    53usize
+        .saturating_add(bounced)
+        .saturating_add(ack.moved.len().saturating_mul(12))
+}
+
+/// Conservative wire-byte estimate for an [`IndexMerge`] (tag, merged object,
+/// and per-key `replaces`, `freed`, and `carried` lists), with no encoding or
+/// allocation.
+pub fn index_merge_bytes(merge: &IndexMerge) -> usize {
+    let mut bytes = 21usize.saturating_add(merge.merged.key.len());
+    for km in &merge.keys {
+        bytes = bytes.saturating_add(45);
+        for r in &km.replaces {
+            let run = match &r.file {
+                RunFile::Warm { .. } => 33,
+                RunFile::Merged(obj) => 33usize.saturating_add(obj.key.len()),
+                RunFile::Carried(c) => 61usize.saturating_add(c.file.key.len()),
+            };
+            bytes = bytes.saturating_add(run);
+        }
+        bytes = bytes
+            .saturating_add(km.freed.len().saturating_mul(36))
+            .saturating_add(km.carried.len().saturating_mul(12));
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::cmd::{CarriedFile, CarriedRun, KeyMerge, ObjectRef, PagesFreed, RecordAt};
+    use plinth_core::cold::FileId;
+    use plinth_core::peer::MovedUnit;
+    use plinth_core::{DirEpoch, LeftKey};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SizedItem(usize);
+
+    impl Item for SizedItem {
+        fn heap_bytes(&self) -> usize {
+            self.0
+        }
+        fn queue_bytes(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    fn delivery_ack_and_index_merge_bytes_account_for_large_payloads() {
+        let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
+        let ack = DeliveryAck {
+            stream,
+            applied: StreamSeq(64),
+            epoch: 1,
+            bounced: (1..=64)
+                .map(|i| StreamEntry { seq: StreamSeq(i), key: Key::new(0, i), item: SizedItem(64 << 10), unblocks: false })
+                .collect(),
+            moved: vec![MovedUnit { key: Key::new(0, 1), home: DcId(3) }; 16],
+        };
+        let ack_bytes = delivery_ack_bytes(&ack);
+        assert!(ack_bytes >= 64 * (64 << 10), "bounced payload must be accounted for: {ack_bytes}");
+
+        let merge = IndexMerge {
+            merged: ObjectRef { key: "runs/1/00000000000000000010.blk".into(), len: 100, crc: 7 },
+            keys: (0..1_024u64)
+                .map(|i| KeyMerge {
+                    key: Key::new(0, i),
+                    replaces: vec![
+                        RunRef { file: RunFile::Warm { group: GroupId(1), seg: LogIndex(1) }, offset: 0, len: 10 },
+                        RunRef {
+                            file: RunFile::Merged(ObjectRef { key: "runs/1/00000000000000000005.blk".into(), len: 50, crc: 3 }),
+                            offset: 0,
+                            len: 20,
+                        },
+                        RunRef {
+                            file: RunFile::Carried(Box::new(CarriedFile {
+                                file: ObjectRef { key: "runs/1/00000000000000000006.blk".into(), len: 60, crc: 4 },
+                                record: RecordAt { group: GroupId(1), seg: LogIndex(2), offset: 8, len: 12 },
+                            })),
+                            offset: 0,
+                            len: 30,
+                        },
+                    ],
+                    offset: 0,
+                    len: 40,
+                    sealed: 0,
+                    freed: vec![PagesFreed { file: FileId { group: GroupId(1), gen: LogIndex(5), crc: 3, len: 50 }, bytes: 4096 }],
+                    carried: vec![CarriedRun { offset: 0, record: 12 }],
+                })
+                .collect(),
+        };
+        let merge_bytes = index_merge_bytes(&merge);
+        assert!(merge_bytes >= 1_024 * 250, "IndexMerge keys/runs/freed/carried must be accounted for: {merge_bytes}");
+
+        let adopt = StreamEpoch::Adopt {
+            to: GroupId(5),
+            bases: vec![(stream, StreamSeq(10)); 100],
+            left: vec![LeftKey { key: Key::new(0, 1), dc: DcId(2), epoch: DirEpoch(1) }; 1_000],
+        };
+        let adopt_bytes = core_cmd_bytes(CoreCmdRef::StreamEpoch(&adopt));
+        assert!(adopt_bytes >= 100 * 28 + 1_000 * 19, "Adopt bases/left must be accounted for: {adopt_bytes}");
+    }
 }

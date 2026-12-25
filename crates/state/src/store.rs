@@ -28,7 +28,7 @@ use plinth_core::{Key, FastMap, FastSet, GroupId, LogIndex, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::cache::{span_records, Cache, Evict, Locate, Out, SnapFileId, SpanRead, NO_FILE};
-use crate::codec::{put_u8, Dec};
+use crate::codec::{put_u8, Dec, RecordStream};
 use crate::gc::BlockFiles;
 use crate::snapshot::{get_bkey, key_record, REC_KEY, REC_TOMB};
 
@@ -326,6 +326,14 @@ fn guard(cache: &mut Cache, k: BKey) {
     }
 }
 
+/// Progress of streaming one vshard's base span across bounded chunks
+/// (`Units::vshard_out` / `Units::load_span`).
+struct SpanProgress {
+    file: SnapFileId,
+    next: u64,
+    stream: RecordStream,
+}
+
 /// All units of a group.
 pub struct Units<U: Unit> {
     map: UnitMap<U>,
@@ -339,6 +347,8 @@ pub struct Units<U: Unit> {
     /// and none left RAM since (IndexOnly: only then is a vshard whole in
     /// RAM, the base keeping no entry per key).
     span_loaded: FastSet<VShardId>,
+    /// Per-vshard chunk progress for multi-chunk base-span loads.
+    span_progress: FastMap<VShardId, SpanProgress>,
     /// The group (only its own cold files are counted).
     home: GroupId,
     /// Liveness of this group's cold files.
@@ -373,6 +383,7 @@ impl<U: Unit> Units<U> {
             writing: None,
             whole: None,
             span_loaded: FastSet::default(),
+            span_progress: FastMap::default(),
             home,
             cold: BlockFiles::default(),
             marks,
@@ -710,6 +721,9 @@ impl<U: Unit> Units<U> {
             self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
             self.span_loaded.clear();
         }
+        if whole {
+            self.span_progress.clear();
+        }
     }
 
     /// A restored file: complete on disk (`whole`: the chain's start).
@@ -756,6 +770,7 @@ impl<U: Unit> Units<U> {
     pub(crate) fn restored_base(&mut self, slot: u32) {
         self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
         self.span_loaded.clear();
+        self.span_progress.clear();
     }
 
     /// A step reading `keys` waits for some of them: each stays in RAM
@@ -1000,34 +1015,88 @@ impl<U: Unit> Units<U> {
         if U::EVICT != Evict::IndexOnly || self.span_loaded.contains(&v) {
             return None;
         }
-        self.cache.base_vshard_span(v)
+        let from = self
+            .span_progress
+            .get(&v)
+            .and_then(|p| self.cache.base_vshard_extent(v).filter(|(f, ..)| *f == p.file).map(|_| p.next))
+            .unwrap_or(0);
+        self.cache.base_vshard_span(v, from)
     }
 
-    /// The bytes of `v`'s span of the base (`vshard_out`): every unit of
-    /// `v` whose newest bytes are there is back in RAM.
+    /// The bytes of a chunk of `v`'s span of the base (`vshard_out`): every
+    /// unit of `v` whose newest bytes are in this chunk is back in RAM; once
+    /// the final chunk ends, `v` is marked fully loaded (`span_loaded`).
     pub fn load_span(&mut self, v: VShardId, read: &SpanRead, bytes: &[u8]) -> Result<(), DecodeError> {
         let Some(slot) = self.cache.slot_of(read.file) else { return Ok(()) };
         if self.cache.base() != Some(slot) {
             // The base changed meanwhile: `vshard_out` again.
             return Ok(());
         }
-        for payload in span_records(bytes) {
-            let payload = payload?;
-            let mut d = Dec::new(payload);
-            if d.u8()? != REC_KEY {
-                continue;
-            }
-            let k = get_bkey(&mut d)?;
-            if k.0 != v || !matches!(self.place(k), Locate::Read(r) if r.file == read.file) {
-                continue;
-            }
-            let u = U::decode(&mut d)?;
-            if self.whole_active() {
-                self.whole_loaded(k, payload);
-            }
-            self.put_loaded(k, u, slot);
+        let Some((base_file, start, end)) = self.cache.base_vshard_extent(v) else {
+            self.span_progress.remove(&v);
+            self.span_loaded.insert(v);
+            return Ok(());
+        };
+        if base_file != read.file {
+            return Ok(());
         }
-        self.span_loaded.insert(v);
+        if bytes.len() != read.len as usize {
+            return Err(DecodeError::Invalid("span chunk length"));
+        }
+        let expected = self.span_progress.get(&v).filter(|p| p.file == read.file).map_or(start, |p| p.next);
+        if read.offset != expected {
+            // Stale chunk after a reset or concurrent request: `vshard_out` again.
+            return Ok(());
+        }
+        let next = read.offset.saturating_add(bytes.len() as u64);
+        if next > end {
+            return Err(DecodeError::Invalid("span chunk past end"));
+        }
+        // Fast path: the entire vshard span fit in one chunk — decode in place.
+        if read.offset == start && next == end {
+            for payload in span_records(bytes) {
+                let payload = payload?;
+                self.load_span_record(v, read.file, slot, payload)?;
+            }
+            self.span_progress.remove(&v);
+            self.span_loaded.insert(v);
+            return Ok(());
+        }
+        let mut progress = self
+            .span_progress
+            .remove(&v)
+            .filter(|p| p.file == read.file)
+            .unwrap_or_else(|| SpanProgress { file: read.file, next: start, stream: RecordStream::default() });
+        progress.stream.push(bytes);
+        while let Some(payload) = progress.stream.next()? {
+            self.load_span_record(v, read.file, slot, &payload)?;
+        }
+        progress.next = next;
+        if next < end {
+            self.span_progress.insert(v, progress);
+        } else {
+            if !progress.stream.is_empty() {
+                return Err(DecodeError::Invalid("span cut inside a record"));
+            }
+            self.span_loaded.insert(v);
+        }
+        Ok(())
+    }
+
+    fn load_span_record(&mut self, v: VShardId, file: SnapFileId, slot: u32, payload: &[u8]) -> Result<(), DecodeError> {
+        let mut d = Dec::new(payload);
+        if d.u8()? != REC_KEY {
+            return Ok(());
+        }
+        let k = get_bkey(&mut d)?;
+        if k.0 != v || !matches!(self.place(k), Locate::Read(r) if r.file == file) {
+            return Ok(());
+        }
+        let u = U::decode(&mut d)?;
+        if self.whole_active() {
+            self.whole_loaded(k, payload);
+        }
+        self.put_loaded(k, u, slot);
         Ok(())
     }
 
@@ -1110,6 +1179,7 @@ impl<U: Unit> Units<U> {
     fn evict_one(&mut self, k: BKey, file: u32) {
         // Its vshard's base span must be read again before a move.
         self.span_loaded.remove(&k.0);
+        self.span_progress.remove(&k.0);
         self.cache.gone_from_ram(k.1);
         self.drop_unit(k, file);
     }
@@ -1147,6 +1217,7 @@ impl<U: Unit> Units<U> {
         self.cache.set_index(slot, pages, filter);
         self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
         self.span_loaded.clear();
+        self.span_progress.clear();
         true
     }
 

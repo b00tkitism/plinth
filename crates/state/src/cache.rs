@@ -44,6 +44,11 @@ pub enum Evict {
 /// Bytes between two page index entries.
 pub const PAGE_BYTES: u64 = 4096;
 
+/// Most bytes read in one chunk of a vshard's base span (`Cache::base_vshard_span`).
+/// Kept well below `u32::MAX` and `IO_MAX` (1 GiB) so multi-GiB vshard spans
+/// stream cleanly without silent truncation, silent loss, or event-loop stalls.
+pub(crate) const BASE_SPAN_CHUNK: u64 = 4 << 20;
+
 /// A snapshot file on the leader's disk, as the node names it: the index it
 /// covers and whether it is a `.base` (else a `.snap`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -611,12 +616,24 @@ impl Cache {
         self.slot(self.alias(s)).map(|slot| slot.file)
     }
 
-    /// The read of vshard `v`'s records in the base, if it has any.
-    pub(crate) fn base_vshard_span(&self, v: VShardId) -> Option<SpanRead> {
+    /// The file and byte range `[start, end)` of vshard `v`'s records in the
+    /// base, if it has any.
+    pub(crate) fn base_vshard_extent(&self, v: VShardId) -> Option<(SnapFileId, u64, u64)> {
         let slot = self.slot(self.base?)?;
         let (start, end) = slot.pages.vshard_span(v);
-        let len = u32::try_from(end - start).ok()?;
-        (len > 0).then_some(SpanRead { file: slot.file, offset: start, len })
+        (end > start).then_some((slot.file, start, end))
+    }
+
+    /// The next chunk (at most `BASE_SPAN_CHUNK` bytes) of vshard `v`'s
+    /// records in the base from offset `from` onward, if any remain.
+    pub(crate) fn base_vshard_span(&self, v: VShardId, from: u64) -> Option<SpanRead> {
+        let (file, start, end) = self.base_vshard_extent(v)?;
+        let offset = from.max(start);
+        if offset >= end {
+            return None;
+        }
+        let len = (end - offset).min(BASE_SPAN_CHUNK) as u32;
+        Some(SpanRead { file, offset, len })
     }
 
     /// The base: its file, slot, and the span of its key records.

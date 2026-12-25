@@ -145,6 +145,10 @@ impl<I: Item> Outbox<I> {
                 return Some(by_dc);
             }
         }
+        let by_key = HeldKey::Dst(e.to.dc, MoveUnit::Key(e.to.key));
+        if matches!(from, Some(HeldKey::Dst(dc, MoveUnit::VShard(_))) if dc == e.to.dc) && held.contains_key(&by_key) {
+            return Some(by_key);
+        }
         let list = match from {
             Some(list @ HeldKey::Dst(dc, _)) if dc == e.to.dc => list,
             _ => self.dst_list(e.to),
@@ -159,16 +163,20 @@ impl<I: Item> Outbox<I> {
         self.streams.pending_on(self.me, e.to).filter(|(stream, _)| stream.dst_group != group)
     }
 
-    /// The list of destination `to`: its key's if there is one, else its
-    /// vshard's. A key's own begins only while none of its entries are in the
-    /// vshard's (`hold_bounced`, `rehome`), and takes all of them until it is
-    /// empty.
+    /// The list of destination `to`: its vshard's if that exists (so new
+    /// entries stay behind older entries for `to` waiting in the vshard list),
+    /// else its key's if there is one, else its vshard's. Entries move strictly
+    /// forward: `Src -> Dc -> Dst(VShard) -> Dst(Key) -> Stream`.
     fn dst_list(&self, to: KeyAt) -> HeldKey {
+        let by_vshard = HeldKey::Dst(to.dc, MoveUnit::VShard(to.key.vshard()));
+        if self.streams.held.contains_key(&by_vshard) {
+            return by_vshard;
+        }
         let by_key = HeldKey::Dst(to.dc, MoveUnit::Key(to.key));
         if self.streams.held.contains_key(&by_key) {
             by_key
         } else {
-            HeldKey::Dst(to.dc, MoveUnit::VShard(to.key.vshard()))
+            by_vshard
         }
     }
 
@@ -197,16 +205,17 @@ impl<I: Item> Outbox<I> {
     }
 
     /// Hold an entry the destination bounced on `stream`, in the list of its
-    /// destination, or a new one of its key. `last` is the stream's last
+    /// own key (`HeldKey::Dst(dc, Key(k))`). `last` is the stream's last
     /// sequence now: entries up to it for this key may still be on the way and
     /// bounce too, so the key waits for them (`Held::wait`).
     ///
     /// The held entries of a key are all for one DC, which its position names.
     /// The first entry that bounces after the key moved home (`e.to`) takes
-    /// those held for the old one along (`rehome`), unless some may be on disk:
-    /// then it stays for the old home too, in front of them, and bounces there
-    /// again until they are all back. If earlier ones went to another DC than
-    /// the stream's already, this one follows them, wherever the key lives now.
+    /// those held for the old one along (`rehome`) — including its own key's
+    /// spilled disk records — unless a mixed list (`Dc(old)` or a spilled
+    /// `Dst(old, VShard)`) still holds entries: then it stays under its own key
+    /// for the old home while the mixed list drains ahead of it, and rehomes
+    /// once the mixed list clears.
     fn hold_bounced(&mut self, mut e: HeldEntry<I>, stream: StreamKey, last: StreamSeq) {
         let (key, home, sent) = (e.to.key, e.to.dc, stream.dst_dc);
         e.to.dc = self.streams.pending.get(key).map_or(sent, |(dc, ..)| *dc);
@@ -214,8 +223,15 @@ impl<I: Item> Outbox<I> {
             self.rehome(key, sent, home);
             e.to.dc = home;
         }
-        let list = Some(self.dst_list(e.to)).filter(|k| self.streams.held.contains_key(k));
-        let list = list.unwrap_or(HeldKey::Dst(e.to.dc, MoveUnit::Key(key)));
+        let by_key = HeldKey::Dst(e.to.dc, MoveUnit::Key(key));
+        let by_vshard = HeldKey::Dst(e.to.dc, MoveUnit::VShard(key.vshard()));
+        let list = if self.streams.held.contains_key(&by_key) {
+            by_key
+        } else if self.streams.held.get(&by_vshard).is_some_and(|h| !h.has_disk() || !h.bounced.is_empty() || !h.bounced_disk.records.is_empty()) {
+            by_vshard
+        } else {
+            by_key
+        };
         // The key's place now, for its next entry (`unfinished_elsewhere`):
         // held for this DC, no more on `stream` (what still is, `wait`
         // covers). It was on a stream until its first entry bounced.
@@ -228,10 +244,12 @@ impl<I: Item> Outbox<I> {
     }
 
     /// Key `b` moved home from DC `from` to DC `to`: its entries held for
-    /// `from`, under its own key or its vshard, move under its key for `to`,
-    /// in order. The bounced ones are older than any entry of it bouncing
-    /// back now, so they stay in front of those; the later ones stay
-    /// behind. Their group is found again.
+    /// `from`, under its own key (RAM and spilled disk records alike) or in
+    /// RAM under its vshard, move under its key for `to`, in order. The
+    /// bounced ones are older than any entry of it bouncing back now, so they
+    /// stay in front of those; the vshard's entries are newer than the key's
+    /// own and stay behind. Their group is found again; disk entries rewrite
+    /// their DC on read-back in `requeue`.
     fn rehome(&mut self, b: Key, from: DcId, to: DcId) {
         let mut old = self.streams.held.remove(&HeldKey::Dst(from, MoveUnit::Key(b))).unwrap_or_default();
         let by_vshard = HeldKey::Dst(from, MoveUnit::VShard(b.vshard()));
@@ -241,10 +259,21 @@ impl<I: Item> Outbox<I> {
                 *q = rest;
                 mine
             };
-            old.bounced.extend(split(&mut h.bounced));
-            old.next.extend(split(&mut h.next));
-            old.later.extend(split(&mut h.later));
-            old.wait.extend(h.wait.iter().copied());
+            let vb = split(&mut h.bounced);
+            let vn = split(&mut h.next);
+            let vl = split(&mut h.later);
+            if old.len() == 0 {
+                old.bounced = vb;
+                old.next = vn;
+                old.later = vl;
+            } else {
+                old.later.extend(vb);
+                old.later.extend(vn);
+                old.later.extend(vl);
+            }
+            for &(stream, last) in &h.wait {
+                old.wait_for(stream, last);
+            }
             if h.len() == 0 {
                 self.streams.held.remove(&by_vshard);
             }
@@ -252,20 +281,30 @@ impl<I: Item> Outbox<I> {
         if old.len() == 0 {
             return;
         }
-        let moved = |tally: &mut OutboxTally, mut e: HeldEntry<I>| {
-            tally.sub_held(&e);
+        for e in old.iter_mut() {
+            self.tally.sub_held(e);
             e.to.dc = to;
             e.group = None;
-            tally.add_held(&e);
-            e
-        };
-        self.new_held += 1;
-        let h = self.streams.held.entry(HeldKey::Dst(to, MoveUnit::Key(b))).or_default();
-        for (from, to) in [(old.bounced, &mut h.bounced), (old.next, &mut h.next), (old.later, &mut h.later)] {
-            to.extend(from.into_iter().map(|e| moved(&mut self.tally, e)));
+            self.tally.add_held(e);
         }
-        for (stream, last) in old.wait {
-            h.wait_for(stream, last);
+        for d in old.disks_mut() {
+            let mut total = 0u64;
+            for (dc, n) in std::mem::take(&mut d.to) {
+                self.tally.move_held_disk(dc, to, n);
+                total += n;
+            }
+            if total > 0 {
+                d.to.insert(to, total);
+            }
+        }
+        self.new_held += 1;
+        match self.streams.held.entry(HeldKey::Dst(to, MoveUnit::Key(b))) {
+            Entry::Vacant(slot) => {
+                slot.insert(old);
+            }
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().append_back(old);
+            }
         }
     }
 
@@ -460,7 +499,12 @@ impl<I: Item> Outbox<I> {
             // place is one whatever group wrote it: a rescued group replays the
             // log of the old one, and wrote these records under its own name.
             let same = |a: &WarmRef, b: &WarmRef| (a.seg, a.offset, a.len) == (b.seg, b.offset, b.len);
-            while let Some((at, entries)) = records.next_if(|(at, _)| h.next_records().next().is_some_and(|r| same(&r.at, at))) {
+            while let Some((at, mut entries)) = records.next_if(|(at, _)| h.next_records().next().is_some_and(|r| same(&r.at, at))) {
+                if let HeldKey::Dst(dc, _) = *key {
+                    for e in &mut entries {
+                        e.to.dc = dc;
+                    }
+                }
                 self.take_record(&mut h, at, &entries);
                 first.extend(entries);
             }
