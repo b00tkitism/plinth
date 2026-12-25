@@ -414,7 +414,7 @@ struct Group {
     /// Bumped by every reset: work begun before it starts again.
     epoch: u64,
     cache: Option<Cache>,
-    /// Where the relay follows the group's end, and until when.
+    /// Where the relay follows the group's end, and until when (`tick`).
     tail: Option<FeedPos>,
     /// The answer to a tail ask said that nothing is written after `tail`,
     /// and it is asked there again since: what comes next is heard of.
@@ -1527,8 +1527,11 @@ impl Relay {
                     self.ready.insert(n);
                 }
             }
-            // Where the group's end should be followed, if anywhere.
-            let follow = leader.zip(grp.tail.filter(|_| grp.tail_until > now));
+            // Where the group's end should be followed, if anywhere. Only a
+            // tick ends it for want of consumers. What an ask heard that is
+            // held no more says nothing about an end.
+            let follow = leader.zip(grp.tail);
+            grp.tail_ends &= follow.is_some();
             let held = grp.tail_at.and_then(|n| Some((n, *self.tails.get(&n)?.get(&g)?)));
             if follow != held {
                 if let Some(old) = grp.tail_at.take() {

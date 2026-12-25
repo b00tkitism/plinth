@@ -1211,6 +1211,34 @@ fn an_end_nobody_follows_is_the_leaders_to_tell() {
     }
 }
 
+/// The end is followed no more once its consumers are gone, whatever comes
+/// in between the time that runs out and the next tick: the leader's last word
+/// about it is worth nothing to a consumer that comes long after.
+#[test]
+fn an_end_followed_no_more_is_asked_for_again() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+    assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty(), "waits at the end");
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 1 }, 1, &mut out);
+    // The time runs out, and the leader's answer comes before the tick.
+    let late = 3 * u64::from(plinth_core::feed::FEED_WAIT_MS_MAX);
+    r.handle(l.land(20), late, &mut out);
+    out.extend(tick(&mut r, late + 20));
+    drive(&mut r, late + 20, out, &mut |o| l.answer(o));
+    l.ends.push(30);
+    l.written = 30;
+    let much_later = late + 60_000;
+    let mut ask = |pos| {
+        let out = asks(&mut r, much_later, 2, &[pos], 0);
+        let got = drive(&mut r, much_later, out, &mut |o| l.answer(o));
+        chunks(&got[0].1).to_vec()
+    };
+    assert_eq!(ask(p(G1, 10)), [records_to(G1, &[20], 20, false)]);
+    assert_eq!(ask(p(G1, 20)), [records_to(G1, &[30], 30, true)]);
+}
+
 /// The leader's answer at the followed end was cut: there is more, so a
 /// consumer that has read it is not told that it is at the end, and gets
 /// the rest. Once the leader says that nothing more is there, consumers
