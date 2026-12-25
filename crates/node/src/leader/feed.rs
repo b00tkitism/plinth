@@ -541,8 +541,9 @@ impl<E: NodeEngine> Leader<E> {
         // lost window left), or not after the position: none.
         let unwritten = |seg: LogIndex| seg <= l.pos.seg || (l.src.owner == self.group && seg > self.state.applied());
         let start_of = |(group, seg)| FeedPos { group, seg, offset: 0, last: l.pos.last };
-        // Records written after the position: the segment of the last one.
-        let last_fed = self.state.last_fed();
+        // Records written after the position, in this group (up to its
+        // restore point) or before it: the segment of the last one.
+        let last_fed = self.state.feed_history().end_of(group).unwrap_or(self.state.last_fed());
         let unread = (last_fed.last.index > l.pos.last.index).then_some((last_fed.group, last_fed.seg));
         if l.ask == Ask::From && last_fed.is_past(&l.pos) {
             sink.feed_done.push(PartDone { of: l.part, out: PartOut::Busy });
@@ -558,10 +559,10 @@ impl<E: NodeEngine> Leader<E> {
                 return true;
             }
             Ok(Some(seg)) => (start_of((l.src.owner, seg)), false),
-            Ok(None) => match (l.src.hop(l.pos), unread) {
-                (Some(hop), _) => (hop, false),
+            Ok(None) => match (unread, l.src.hop(l.pos)) {
                 // Not on disk yet, or missing.
-                (None, Some(prev)) if prev != (l.pos.group, l.pos.seg) => (self.whole_history(l.pos).unwrap_or(start_of(prev)), false),
+                (Some(prev), _) if prev != (l.pos.group, l.pos.seg) => (self.whole_history(l.pos).unwrap_or(start_of(prev)), false),
+                (None, Some(hop)) => (hop, false),
                 // Nothing after it yet.
                 _ => (l.pos, true),
             },

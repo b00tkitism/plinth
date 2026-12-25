@@ -659,7 +659,7 @@ impl<E: ShellEngine> State<E> {
         if let Some(from) = self.sh.restore.side_from.filter(|g| *g != self.sh.group) {
             // A restored base: its history is the old group's up to here,
             // and its streams until `StreamEpoch::Adopt`.
-            self.sh.feed_history.restored_from(from, index);
+            self.sh.feed_history.restored_from(from, index, self.sh.last_fed);
             self.sh.outbox.me.1 = from;
         }
         self.eng.restored(&mut self.sh);

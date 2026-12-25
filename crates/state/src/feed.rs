@@ -30,7 +30,7 @@
 //! segment, or once per step for the readers at the group's end
 //! (`FeedTail`).
 
-use plinth_core::feed::{FeedBytes, FeedFrom, FeedMark, FeedPos};
+use plinth_core::feed::{FeedBytes, FeedFrom, FeedMark, FeedPos, RestoredFrom};
 use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_core::{GroupId, LogIndex};
 use plinth_wire::{DecodeError, Wire};
@@ -502,9 +502,8 @@ pub struct FeedHistory {
     /// ones): (first index, term), in index order. Grows by one entry per
     /// new term.
     terms: Vec<(LogIndex, u64)>,
-    /// The groups this one was restored from, oldest first, each with the
-    /// snapshot index it was restored at.
-    from: Vec<(GroupId, LogIndex)>,
+    /// The groups this one was restored from, oldest first.
+    from: Vec<RestoredFrom>,
 }
 
 /// Where a history's positions in one group are read (`FeedHistory::source_of`).
@@ -557,10 +556,12 @@ impl FeedHistory {
         }
     }
 
-    /// The group was restored from `group`'s snapshot at `index`.
-    pub(crate) fn restored_from(&mut self, group: GroupId, index: LogIndex) {
-        if !self.from.contains(&(group, index)) {
-            self.from.push((group, index));
+    /// The group was restored from `group`'s snapshot at `at`, whose last
+    /// feed record or mark ends at `end`.
+    pub(crate) fn restored_from(&mut self, group: GroupId, at: LogIndex, end: FeedPos) {
+        let from = RestoredFrom { group, at, end };
+        if !self.from.contains(&from) {
+            self.from.push(from);
         }
     }
 
@@ -571,7 +572,7 @@ impl FeedHistory {
     }
 
     /// The groups this one was restored from, oldest first.
-    pub fn restored(&self) -> &[(GroupId, LogIndex)] {
+    pub fn restored(&self) -> &[RestoredFrom] {
         &self.from
     }
 
@@ -582,7 +583,7 @@ impl FeedHistory {
 
     /// A history as a leader sent it (`plinth_core::feed::FeedInfo`).
     /// Terms and their first indexes must grow, as `decode` checks.
-    pub fn from_parts(terms: Vec<(LogIndex, u64)>, from: Vec<(GroupId, LogIndex)>) -> Result<Self, DecodeError> {
+    pub fn from_parts(terms: Vec<(LogIndex, u64)>, from: Vec<RestoredFrom>) -> Result<Self, DecodeError> {
         if terms.windows(2).any(|w| w[0].0 >= w[1].0) {
             return Err(DecodeError::Invalid("feed terms out of order"));
         }
@@ -598,9 +599,15 @@ impl FeedHistory {
         if group == me {
             return Some(FeedSource { owner: me, restore: None });
         }
-        let i = self.from.iter().position(|(g, _)| *g == group)?;
-        let next = self.from.get(i + 1).map_or(me, |(g, _)| *g);
-        Some(FeedSource { owner: group, restore: Some((self.from[i].1, next)) })
+        let i = self.from.iter().position(|r| r.group == group)?;
+        let next = self.from.get(i + 1).map_or(me, |r| r.group);
+        Some(FeedSource { owner: group, restore: Some((self.from[i].at, next)) })
+    }
+
+    /// The position after the last feed record or mark before the restore
+    /// point of `group`, if this group was restored from it.
+    pub fn end_of(&self, group: GroupId) -> Option<FeedPos> {
+        self.from.iter().find(|r| r.group == group).map(|r| r.end)
     }
 
     /// Whether `pos`, a position in group `me`'s feed (or in a group it
@@ -610,8 +617,8 @@ impl FeedHistory {
         let end = if pos.group == me {
             applied
         } else {
-            match self.from.iter().find(|(g, _)| *g == pos.group) {
-                Some(&(_, at)) => at,
+            match self.from.iter().find(|r| r.group == pos.group) {
+                Some(r) => r.at,
                 None => return FeedCheck::Foreign,
             }
         };
@@ -640,7 +647,7 @@ impl FeedHistory {
     /// The start of group `me`'s history: the start of the oldest group it
     /// was restored from, or its own.
     pub fn start(&self, me: GroupId) -> FeedPos {
-        FeedPos::start(self.from.first().map_or(me, |&(g, _)| g))
+        FeedPos::start(self.from.first().map_or(me, |r| r.group))
     }
 
     /// Append the history (the snapshot's global record).
@@ -651,9 +658,10 @@ impl FeedHistory {
             put_u64(out, term);
         }
         put_len(out, self.from.len());
-        for &(g, at) in &self.from {
-            put_u64(out, g.0);
-            put_u64(out, at.0);
+        for r in &self.from {
+            put_u64(out, r.group.0);
+            put_index(out, r.at);
+            put_feed_pos(out, &r.end);
         }
     }
 
@@ -668,10 +676,10 @@ impl FeedHistory {
             }
             terms.push(t);
         }
-        let n = d.len("feed restores", 16)?;
+        let n = d.len("feed restores", 56)?;
         let mut from = Vec::with_capacity(n);
         for _ in 0..n {
-            from.push((GroupId(d.u64()?), LogIndex(d.u64()?)));
+            from.push(RestoredFrom { group: GroupId(d.u64()?), at: get_index(d)?, end: get_feed_pos(d)? });
         }
         Ok(Self { terms, from })
     }
@@ -1007,9 +1015,10 @@ pub(crate) mod tests {
         let mut h = FeedHistory::default();
         h.note(LogIndex(1), 1);
         h.note(LogIndex(10), 3);
-        h.restored_from(GroupId(1), LogIndex(15));
-        h.restored_from(GroupId(1), LogIndex(15));
-        assert_eq!(h.restored(), &[(GroupId(1), LogIndex(15))], "loading again adds nothing");
+        h.restored_from(GroupId(1), LogIndex(15), at(1, 14, 3));
+        h.restored_from(GroupId(1), LogIndex(15), at(1, 14, 3));
+        assert_eq!(h.restored(), &[RestoredFrom { group: GroupId(1), at: LogIndex(15), end: at(1, 14, 3) }], "loading again adds nothing");
+        assert_eq!((h.end_of(GroupId(1)), h.end_of(GroupId(2))), (Some(at(1, 14, 3)), None));
         // The restored group's own batches: term 1 again, a new run.
         h.note(LogIndex(16), 1);
         let (me, applied) = (GroupId(2), LogIndex(30));
@@ -1028,14 +1037,14 @@ pub(crate) mod tests {
         assert_eq!(h.rewind_to(me, applied, &from), at(2, 12, 3));
         let none = FeedFrom { pos: at(2, 25, 5), checkpoints: vec![at(2, 5, 2)] };
         assert_eq!(h.rewind_to(me, applied, &none), FeedPos::start(me));
-        h.restored_from(GroupId(1), LogIndex(15));
+        h.restored_from(GroupId(1), LogIndex(15), at(1, 14, 3));
         assert_eq!(h.rewind_to(me, applied, &none), FeedPos::start(GroupId(1)), "the history starts in the old group");
     }
 
     #[test]
     fn a_history_round_trips_and_damage_is_refused() {
         let mut h = history();
-        h.restored_from(GroupId(1), LogIndex(15));
+        h.restored_from(GroupId(1), LogIndex(15), at(1, 14, 3));
         let mut out = Vec::new();
         h.encode(&mut out);
         let mut d = Dec::new(&out);
@@ -1052,8 +1061,9 @@ pub(crate) mod tests {
     #[test]
     fn a_history_from_its_parts_names_the_sources_of_each_group() {
         let (g1, g2, g3) = (GroupId(1), GroupId(2), GroupId(3));
+        let from = |group, at| RestoredFrom { group, at: LogIndex(at), end: FeedPos::start(group) };
         assert!(FeedHistory::from_parts(vec![(LogIndex(5), 1), (LogIndex(5), 2)], Vec::new()).is_err(), "first indexes must grow");
-        let h = FeedHistory::from_parts(vec![(LogIndex(1), 1), (LogIndex(9), 3)], vec![(g1, LogIndex(20)), (g2, LogIndex(40))]).unwrap();
+        let h = FeedHistory::from_parts(vec![(LogIndex(1), 1), (LogIndex(9), 3)], vec![from(g1, 20), from(g2, 40)]).unwrap();
         assert_eq!((h.terms(), h.term_at(LogIndex(10))), (&[(LogIndex(1), 1), (LogIndex(9), 3)][..], Some(3)));
         let own = h.source_of(g3, g3).unwrap();
         assert_eq!((own.owner, own.below(), own.hop(FeedPos::start(g3))), (g3, None, None));

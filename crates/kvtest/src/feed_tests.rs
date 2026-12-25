@@ -381,6 +381,7 @@ fn a_restored_group_keeps_its_old_groups_history() {
     h.apply_at(3, vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
     let (base, side) = snapshot(&mut h);
     let at = h.s.applied();
+    let from = plinth_core::feed::RestoredFrom { group: G, at, end: h.s.last_fed() };
     let mut moved = Vec::new();
     plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
     let mut s = State::new(NEW, DC, &Tune::default());
@@ -388,7 +389,7 @@ fn a_restored_group_keeps_its_old_groups_history() {
     s.restore_chunk(&side).unwrap();
     s.restore_finish(at).unwrap();
     let hist = &s.sh.feed_history;
-    assert_eq!(hist.restored(), &[(G, at)]);
+    assert_eq!(hist.restored(), &[from]);
     let old = |index: LogIndex, term| FeedPos { group: G, seg: LogIndex(1), offset: 0, last: FeedMark { index, term } };
     assert_eq!(hist.check(NEW, at, &old(at, 3)), FeedCheck::Holds);
     assert_eq!(hist.check(NEW, at, &old(LogIndex(at.0 + 1), 3)), FeedCheck::Lost);
@@ -402,7 +403,7 @@ fn a_restored_group_keeps_its_old_groups_history() {
     t.restore_chunk(&side2).unwrap();
     t.restore_finish(r.s.applied()).unwrap();
     assert_eq!(t.sh.feed_history, r.s.sh.feed_history);
-    assert_eq!(t.sh.feed_history.restored(), &[(G, at)]);
+    assert_eq!(t.sh.feed_history.restored(), &[from]);
 }
 
 /// What the header of segment `seg` of group `g` says of those before it.

@@ -671,6 +671,68 @@ fn a_reader_stays_in_a_missing_segment_until_the_next_one_can_be_read() {
     assert_eq!(past.entries, 1);
 }
 
+/// A restored group whose old group's segments S3 lost, all or any one of
+/// them: a reader is answered "retry later" within a few asks, wherever it
+/// starts, never sent round between the two groups, and has every record
+/// once they are back.
+#[test]
+fn a_reader_of_a_restored_group_waits_for_its_old_groups_missing_segments() {
+    let keys = [key(42)];
+    let (mut c, _) = lone_with_snapshot(&keys);
+    // A second segment of the old group.
+    assert!(matches!(c.ask(0, 10, send(keys[0], 4)), KvReply::Done { .. }));
+    let written = c.status(0, G1).applied.0;
+    for _ in 0..30 {
+        if c.newest_snapshot(G1).is_some_and(|s| s >= written) {
+            break;
+        }
+        c.run_until(1_000, |_, _| false);
+    }
+    let s = c.newest_snapshot(G1).filter(|s| *s >= written).expect("a snapshot after the write");
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
+    serve_restored(&mut c, 1, &keys);
+    // The new group's own segment.
+    assert!(matches!(c.ask(1, 1, send(keys[0], 9)), KvReply::Done { .. }));
+    c.run_until(1_000, |_, _| false);
+    let mut whole = Reader::default();
+    let end = follow(&mut c, 1, FeedPos::start(G1), &mut whole);
+    assert!(end.group == G3 && whole.afters.last().is_some_and(|a| a.group == G3), "{end:?}");
+    let mut segs: Vec<LogIndex> = whole.afters.iter().filter(|a| a.group == G1).map(|a| a.seg).collect();
+    segs.dedup();
+    assert!(segs.len() > 1, "{segs:?}");
+    let some: Vec<Vec<LogIndex>> = segs.iter().map(|s| vec![*s]).chain([segs.clone()]).collect();
+    for gone in some {
+        let away = take_away(&mut c, 1, G1, &gone);
+        let [(mut r, pos), _] = [FeedPos::start(G1), FeedPos::start(G3)].map(|from| {
+            let (mut r, mut pos) = (Reader::default(), from);
+            let mut asks = 0;
+            loop {
+                asks += 1;
+                assert!(asks < 20, "{gone:?} missing, from {from:?}: never told to retry, at {pos:?}");
+                match c.ask(1, 100 + asks, read_feed(vec![at(pos)], 0)) {
+                    KvReply::Feed { chunks, .. } => {
+                        r.take(&chunks[0]);
+                        assert!(!chunks[0].at_end, "{gone:?} missing, from {from:?}: told it is at the end");
+                        pos = chunks[0].next;
+                    }
+                    other => {
+                        assert!(retry_later(&other), "{other:?}");
+                        break;
+                    }
+                }
+            }
+            let before: Vec<FeedPos> = whole.afters.iter().filter(|a| a.group == G1 && a.seg < gone[0]).copied().collect();
+            assert_eq!(r.afters, before, "{gone:?} missing, from {from:?}: every record before it, none after");
+            (r, pos)
+        });
+        put_back(&mut c, away);
+        assert_eq!(follow(&mut c, 1, pos, &mut r), end);
+        assert_eq!(r.afters, whole.afters, "{gone:?} back");
+    }
+}
+
 /// True if `r` is the "retry later" a refused or failed feed read gets.
 fn retry_later(r: &KvReply) -> bool {
     matches!(r, KvReply::Err(CoreError::RetryLater { .. }))

@@ -263,6 +263,19 @@ pub struct FeedRewound {
     pub to: FeedPos,
 }
 
+/// A group whose history goes on in the one restored from its snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoredFrom {
+    /// The old group.
+    pub group: GroupId,
+    /// The restore point: the snapshot's index.
+    pub at: LogIndex,
+    /// The position after the last feed record or mark up to there
+    /// (segment 0: none): a reader that has not read it is not done with
+    /// the old group.
+    pub end: FeedPos,
+}
+
 /// What a group's leader tells a feed relay (`CoreRequest::FeedInfo`), so
 /// the relay serves positions from S3 under the same rules as the leader:
 /// the group's history (`plinth_state::feed::FeedHistory`), how far it is
@@ -284,9 +297,8 @@ pub struct FeedInfo {
     /// The raft term of each run of applied entries (batches and empty
     /// ones): (first index, term), in index order (`FeedHistory`).
     pub terms: Vec<(LogIndex, u64)>,
-    /// The groups this one was restored from, oldest first, each with its
-    /// restore point.
-    pub restored: Vec<(GroupId, LogIndex)>,
+    /// The groups this one was restored from, oldest first.
+    pub restored: Vec<RestoredFrom>,
 }
 
 #[cfg(test)]

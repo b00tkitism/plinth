@@ -772,7 +772,7 @@ fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams()
     let s = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
     assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(1, StreamSeq(3))]));
     assert_eq!(r.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(2));
-    assert_eq!(r.s.feed_history().restored(), &[(G, at)]);
+    assert_eq!(r.s.feed_history().restored().iter().map(|r| (r.group, r.at)).collect::<Vec<_>>(), [(G, at)]);
     // A second one, after a leader that lost its first one's answer.
     r.one(ack(sk(NEW, OTHER), 2, 1));
     let before = r.s.sh.outbox.streams.clone();

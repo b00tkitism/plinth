@@ -888,8 +888,8 @@ that stands between two of them.
 
 **Feed history.** Each group keeps, as replicated state carried in its
 snapshots, the term of each run of applied entries, empty ones too (one entry per new term)
-and the groups it was restored from, each with its restore point
-(`FeedHistory`). A reader's position names the `(index, term)` of the last
+and the groups it was restored from, each with its restore point and where
+its last feed record up to there ends (`FeedHistory`). A reader's position names the `(index, term)` of the last
 record it read. The position is still in the group's history if the term
 applied at that index is the same (raft's log matching: two histories that
 agree on an entry agree on everything before it). It is lost if not: after a
@@ -932,8 +932,11 @@ from the position, through the same bounded disk reads as everything else
   up, as S3 lost it. The reader goes back to the segment the header names
   once that can be read, and is answered "retry later" until then. With
   no next segment found, the leader compares the reader's last record with
-  the newest one of its own state, in the same way. A new reader of a
-  restored group is sent to the start of the oldest group's history;
+  the newest one of its own state, in the same way, and in an old group
+  with the last one up to its restore point (`RestoredFrom::end`, part of
+  the feed history): it sends no reader on to the next group before that
+  record is read. A new reader of a restored group is sent to the start of
+  the oldest group's history;
 - a restored group serves its old group's segments only up to the restore
   point S: listing stops below S + 1, a record past S ends the old group,
   and the reader goes on at the start of the next group of the history;

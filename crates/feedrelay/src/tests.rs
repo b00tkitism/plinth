@@ -13,7 +13,7 @@ use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, STUCK_MS};
 use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::Tune;
-use plinth_core::feed::{FeedChunk, FeedFrom, FeedInfo, FeedMark, FeedPos, FeedRecords, FeedRewound};
+use plinth_core::feed::{FeedChunk, FeedFrom, FeedInfo, FeedMark, FeedPos, FeedRecords, FeedRewound, RestoredFrom};
 use plinth_core::{DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId};
 use plinth_kvtest::{key, KvCmd, State};
 use plinth_node::{scan, Stop};
@@ -484,8 +484,8 @@ fn red_a_restored_groups_old_segments_are_read_only_up_to_the_restore_point() {
     let mut g2 = Writer::new(G2);
     g2.step(1, 2, true);
     let mut w = World::of(&g2, g2.segs.keys().last().unwrap().0);
-    w.history = FeedHistory::from_parts(w.info.terms.clone(), vec![(G1, s)]).unwrap();
-    w.info.restored = vec![(G1, s)];
+    w.info.restored = vec![RestoredFrom { group: G1, at: s, end: FeedPos::start(G1) }];
+    w.history = FeedHistory::from_parts(w.info.terms.clone(), w.info.restored.clone()).unwrap();
     for (seg, bytes) in &g1.segs {
         w.s3.insert((G1, *seg), bytes.clone());
         w.leader.insert((G1, *seg), bytes.clone());

@@ -145,13 +145,13 @@ impl Cache {
 
     /// The records after `pos`, at most `budget` bytes of them (the first
     /// always), walking from span to span. `None` if the cache does not
-    /// know the position.
+    /// know the position, or not where it leads.
     pub fn after(&self, pos: &FeedPos, budget: usize) -> Option<Hit> {
         let (mut s, mut i) = self.find(pos)?;
         let mut out = FeedRecords::new();
         let mut used = 0usize;
         let mut next = *pos;
-        loop {
+        for _ in 0..self.spans.len() {
             let span = &self.spans[s];
             out.reserve(span.records.len() - i);
             for (k, (bytes, after)) in span.records.with_after().enumerate().skip(i) {
@@ -172,6 +172,9 @@ impl Cache {
                 None => return Some(Hit::Records(out, next, span.at_end)),
             }
         }
+        // Every span passed and none ended the walk: answers of different
+        // times that lead in a circle. The leader tells where to go on.
+        (!out.is_empty()).then_some(Hit::Records(out, next, false))
     }
 }
 
@@ -250,6 +253,21 @@ mod tests {
         // An empty span that goes on elsewhere is walked through.
         c.insert(span(40, &[], 50, false));
         assert_eq!(afters(&c.after(&pos(0), 100).unwrap()), vec![60]);
+    }
+
+    #[test]
+    fn answers_that_lead_in_a_circle_end_the_walk() {
+        let mut c = Cache::new(1 << 20);
+        c.insert(span(0, &[], 10, false));
+        c.insert(span(10, &[], 20, false));
+        c.insert(span(20, &[], 0, false));
+        for at in [0, 10, 20] {
+            assert_eq!(c.after(&pos(at), 100), None, "nothing to say at {at}: the leader is asked again");
+        }
+        // Records on the way into it are served.
+        c.insert(span(50, &[2], 0, false));
+        let Some(Hit::Records(r, _, end)) = c.after(&pos(50), 100) else { panic!() };
+        assert_eq!((r.len(), end), (1, false));
     }
 
     #[test]
