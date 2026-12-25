@@ -163,10 +163,11 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         tokio::spawn(planner::settle_notes(planner));
     }
 
-    // One pool of upload slots per store, and one for reindex jobs: a
-    // store that fails or stalls holds only its own slots.
+    // A store that fails or stalls holds only its own slots. Reindex jobs
+    // have a pool too.
     let slots = cfg.upload.concurrency.max(1);
-    let upload_slots: Arc<Vec<Semaphore>> = Arc::new(stores.iter().map(|_| Semaphore::new(slots)).collect());
+    let per_store = |n| Arc::new(stores.iter().map(|_| Semaphore::new(n)).collect::<Vec<_>>());
+    let (upload_slots, store_slots, prune_slots) = (per_store(slots), per_store(STORE_JOBS_MAX), per_store(PRUNE_JOBS_MAX));
     let (status_tx, status_rx) = watch::channel(Vec::<GroupStatus>::new());
     let (kept, left) = (jobs::KeptLists::default(), jobs::LeftGroups::default());
     spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, kept.clone(), left.clone(), events_tx.clone());
@@ -187,8 +188,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         upload_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
-        store_slots: Arc::new(Semaphore::new(STORE_JOBS_MAX)),
-        prune_slots: Arc::new(Semaphore::new(PRUNE_JOBS_MAX)),
+        store_slots,
+        prune_slots,
         members,
         moves: (etcd.clone(), keys.clone()),
         files: PhantomData,
@@ -324,9 +325,10 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         });
     }
 
-    let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
+    // The other stores get what they lack from the comparisons.
+    let (data, home) = (cfg.data_dir.clone(), stores[..1].to_vec());
     tokio::spawn(async move {
-        let n = jobs::upload_sweep::<F, S>(&all, &data, backoff, &upload_slots).await;
+        let n = jobs::upload_sweep::<F, S>(&home, &data, backoff, &upload_slots).await;
         if n > 0 {
             eprintln!("plinth-helper: start-up sweep uploaded {n} files");
         }
@@ -338,11 +340,12 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let (gc_statuses, prune_statuses) = (statuses.clone(), statuses.clone());
     let keeper_events = events.clone();
     let keeper_window = Duration::from_millis(cfg.warm_window_ms);
+    // Read live just before a removal: the pass's list may be older.
+    let live = statuses.clone();
+    let leads: jobs::Leads = Arc::new(move |g| live.borrow().iter().any(|s| s.group == g && s.role == Role::Leader));
+    let mut keeper = jobs::Keeper::new(keeper_window).with_leads(leads);
+    let mut collector = jobs::Collector::new(kept).with_keeper(&keeper);
     tokio::spawn(async move {
-        // Read live just before a removal: the pass's list may be older.
-        let live = statuses.clone();
-        let leads: jobs::Leads = Arc::new(move |g| live.borrow().iter().any(|s| s.group == g && s.role == Role::Leader));
-        let mut keeper = jobs::Keeper::new(keeper_window).with_leads(leads);
         loop {
             tokio::time::sleep(every).await;
             // First: a group on a list read after this is there again.
@@ -367,7 +370,6 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let window = Duration::from_millis(cfg.warm_window_ms);
     let gc_events = events.clone();
     tokio::spawn(async move {
-        let mut collector = jobs::Collector::new(kept);
         loop {
             tokio::time::sleep(every).await;
             let list = gc_statuses.borrow().clone();
@@ -437,12 +439,12 @@ const PRUNE_EVERY: Duration = Duration::from_secs(60);
 /// Damaged files checked at once (each is read whole).
 const HEAL_JOBS_MAX: usize = 2;
 
-/// Groups whose files are stored again at once (each file is read whole). A
-/// job waits as long as a store refuses writes.
+/// Groups whose files are stored again in one store at once (each file is read
+/// whole). A job waits as long as the store refuses writes.
 const STORE_JOBS_MAX: usize = 2;
 
-/// Groups whose old snapshots are deleted from S3 at once (a busy one's hour
-/// is more than a hundred deletes, one after another).
+/// Groups whose old snapshots are deleted from one store at once (a busy one's
+/// hour is more than a hundred deletes, one after another).
 const PRUNE_JOBS_MAX: usize = 8;
 
 /// How uploads to a failing store are repeated.
@@ -476,10 +478,10 @@ struct Runtime<S, F> {
     reindex_slots: Arc<Semaphore>,
     /// Damaged files checked at once.
     heal_slots: Arc<Semaphore>,
-    /// Groups whose files are stored again at once.
-    store_slots: Arc<Semaphore>,
-    /// Groups whose old snapshots are deleted from S3 at once.
-    prune_slots: Arc<Semaphore>,
+    /// Per store, groups whose files are stored again at once.
+    store_slots: Arc<Vec<Semaphore>>,
+    /// Per store, groups whose old snapshots are deleted at once.
+    prune_slots: Arc<Vec<Semaphore>>,
     /// The other helpers of this DC.
     members: Arc<cluster::HelperCluster>,
     /// Where the moves of this DC are recorded.
@@ -529,23 +531,23 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let members = self.members.clone();
                 tokio::spawn(async move { members.store_again(gap).await });
             }
-            Action::StoreAgain(gap) => {
+            Action::StoreAgain { gap, store: at } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
-                let slots = if gap.damaged.is_some() { &self.heal_slots } else { &self.store_slots };
-                let (uploads, slots) = (self.upload_slots.clone(), slots.clone());
+                let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
                 tokio::spawn(async move {
-                    let Ok(_slot) = slots.acquire_owned().await else { return };
+                    let (Some(store), Some(uploads), Some(slots)) = (stores.get(at..=at), uploads.get(at..=at), slots.get(at)) else { return };
+                    let Ok(_slot) = slots.acquire().await else { return };
                     let group = gap.group;
                     let stored = match &gap.damaged {
-                        Some(key) => heal::replace_damaged::<F, S>(&stores, &cfg.data_dir, group, key, &uploads).await,
-                        None => heal::store_again::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await,
+                        Some(key) => heal::replace_damaged::<F, S>(store, &cfg.data_dir, group, key, uploads).await,
+                        None => heal::store_again::<F, S>(store, &cfg.data_dir, group, backoff(&cfg), uploads).await,
                     };
                     match stored {
                         Ok(0) => {}
                         Ok(n) => eprintln!("plinth-helper: ALARM: S3 lacked {n} files of group {}, or had them damaged; stored again", group.0),
                         Err(e) => eprintln!("plinth-helper: storing files of group {} again: {e}", group.0),
                     }
-                    let _ = events.send(CoreEvent::StoredAgain(gap)).await;
+                    let _ = events.send(CoreEvent::StoredAgain { gap, store: at }).await;
                 });
             }
             Action::StoreHistory { request, group } => {
@@ -554,11 +556,14 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 // now and count them as here when the group is back.
                 self.statuses.send_modify(|list| list.retain(|s| s.group != group));
                 store::lock(&self.left).insert(group);
-                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
-                let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
+                let parts: Vec<_> = (0..self.stores.len()).map(|at| tokio::spawn(self.store_history(group, at))).collect();
+                let events = self.events.clone();
                 tokio::spawn(async move {
-                    let Ok(_slot) = slots.acquire_owned().await else { return };
-                    let result = heal::store_history::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await;
+                    let mut result = Ok(0);
+                    for part in parts {
+                        let part = part.await.unwrap_or_else(|e| Err(format!("history task: {e}")));
+                        result = result.and_then(|n| part.map(|more| n + more));
+                    }
                     match &result {
                         Ok(0) => {}
                         Ok(n) => eprintln!("plinth-helper: ALARM: S3 lacked {n} files of group {}, stored before this engine's copies go", group.0),
@@ -649,6 +654,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 // Not known what the engine still reads: in an hour again.
                 let Some(floor) = self.statuses.borrow().iter().find(|s| s.group == group && !s.loading).map(|s| s.snap_floor) else { return };
                 tokio::spawn(async move {
+                    let Some(slots) = slots.get(store) else { return };
                     let Ok(_slot) = slots.acquire().await else { return };
                     if let Err(e) = jobs::prune_stored(s.as_ref(), group, (index, time), keep, floor).await {
                         eprintln!("plinth-helper: deleting old snapshots of group {} in store {store}: {e}", group.0);
@@ -710,6 +716,18 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::Log(line) => eprintln!("plinth-helper: {line}"),
+        }
+    }
+
+    /// [`heal::store_history`] of `group` in store `at`. Each store gets it on
+    /// its own: one that refuses it holds back only the removal here.
+    fn store_history(&self, group: plinth_core::GroupId, at: usize) -> impl std::future::Future<Output = Result<usize, String>> + Send + 'static {
+        let (cfg, stores) = (self.cfg.clone(), self.stores.clone());
+        let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
+        async move {
+            let (Some(store), Some(uploads), Some(slots)) = (stores.get(at..=at), uploads.get(at..=at), slots.get(at)) else { return Err("no such store".into()) };
+            let _slot = slots.acquire().await.map_err(|e| e.to_string())?;
+            heal::store_history::<F, S>(store, &cfg.data_dir, group, backoff(&cfg), uploads).await
         }
     }
 }
@@ -870,8 +888,8 @@ mod tests {
             left: jobs::LeftGroups::default(),
             reindex_slots: Arc::new(Semaphore::new(1)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
-            store_slots: Arc::new(Semaphore::new(STORE_JOBS_MAX)),
-            prune_slots: Arc::new(Semaphore::new(PRUNE_JOBS_MAX)),
+            store_slots: Arc::new((0..2).map(|_| Semaphore::new(STORE_JOBS_MAX)).collect()),
+            prune_slots: Arc::new((0..2).map(|_| Semaphore::new(PRUNE_JOBS_MAX)).collect()),
             members: Arc::new(cluster::HelperCluster::new(view, Duration::from_secs(1))),
             moves: (etcd, EtcdKeys::default()),
             files: PhantomData,
@@ -904,7 +922,7 @@ mod tests {
         stores[0].insert(&damaged, b"whole".to_vec());
         let (rt, mut reported) = runtime(&dir, stores.to_vec()).await;
         files::reset_tmp(&dir.to_string_lossy()).await.unwrap();
-        rt.execute(Action::StoreAgain(heal::Gap::lost(GroupId(1))));
+        rt.execute(Action::StoreAgain { gap: heal::Gap::lost(GroupId(1)), store: 1 });
         rt.execute(Action::StoreHistory { request: 1, group: GroupId(2) });
         while *store::lock(&stores[1].fail_puts) > u32::MAX - 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -914,13 +932,61 @@ mod tests {
         let now = std::fs::read(dir.join(&damaged)).unwrap();
         stores[0].damage(&damaged);
         let gap = heal::Gap { group: GroupId(3), damaged: Some(damaged.clone()) };
-        rt.execute(Action::StoreAgain(gap.clone()));
+        rt.execute(Action::StoreAgain { gap: gap.clone(), store: 0 });
         let mended = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(matches!(&mended, Ok(Some(CoreEvent::StoredAgain(done))) if *done == gap), "not mended in time");
+        assert!(matches!(&mended, Ok(Some(CoreEvent::StoredAgain { gap: done, store: 0 })) if *done == gap), "not mended in time");
         assert_eq!(stores[0].get(&damaged), Some(b"whole".to_vec()));
         assert!(matches!(&healed, Ok(Some(CoreEvent::HealDone { path, result: Ok(()) })) if *path == damaged), "not repaired in time");
         assert_eq!(now, b"whole");
+    }
+
+    /// Nor does it hold up what the home store lost, or lacks of a group that
+    /// leaves. That group's files stay here until each store has them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_refuses_writes_never_holds_up_the_home_store() {
+        use plinth_core::cold::FileId;
+        use plinth_core::{DcId, GroupId, LogIndex};
+        let dir = std::env::temp_dir().join(format!("plinth-home-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = [1, 2, 3, 4].map(|group| FileId::of(GroupId(group), LogIndex(3), b"whole").key());
+        for key in &keys {
+            let path = dir.join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"whole").unwrap();
+        }
+        let stores = [1, 2].map(|dc| Arc::new(store::MemStore::new(DcId(dc))));
+        *store::lock(&stores[1].fail_puts) = u32::MAX;
+        let (rt, mut reported) = runtime(&dir, stores.to_vec()).await;
+        for group in 1..=3 {
+            for store in [1, 0] {
+                rt.execute(Action::StoreAgain { gap: heal::Gap::lost(GroupId(group)), store });
+            }
+        }
+        rt.execute(Action::StoreHistory { request: 7, group: GroupId(4) });
+        let mut stored = Vec::new();
+        while stored.len() < 3 {
+            match tokio::time::timeout(Duration::from_secs(5), reported.recv()).await {
+                Ok(Some(CoreEvent::StoredAgain { gap, store: 0 })) => stored.push(gap.group.0),
+                _ => panic!("only {stored:?} in time"),
+            }
+        }
+        while stores[0].keys() != keys {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(reported.try_recv().is_err(), "the other store lacks them all");
+        *store::lock(&stores[1].fail_puts) = 0;
+        let left = async {
+            loop {
+                if let Some(CoreEvent::HistoryStored { request, stored, .. }) = reported.recv().await {
+                    return (request, stored);
+                }
+            }
+        };
+        let left = tokio::time::timeout(Duration::from_secs(60), left).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, Ok((7, true)));
+        assert!(stores[1].keys().contains(&keys[3]));
     }
 
     /// The engine's list of the block files to keep reaches the next GC pass,

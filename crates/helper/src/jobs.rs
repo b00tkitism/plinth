@@ -9,7 +9,7 @@ use crate::files::{
     resolve, side_index_prefix, sync_dir, tmp_path, Kind,
 };
 use crate::heal::Gap;
-use crate::store::{lock, unix_ms, verifies, Downloaded, ObjectMeta, ObjectStore, StoreError};
+use crate::store::{lock, unix_ms, verifies, Downloaded, ForPass, ObjectMeta, ObjectStore, StoreError};
 use plinth_core::cmd::{KeyMerge, ObjectRef, PagesFreed, RunFile, RunRef};
 use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
 use plinth_core::engine::{BlockDone, EngineFiles};
@@ -70,7 +70,7 @@ pub enum PutRule {
 pub fn put_rule(what: &UploadWhat) -> PutRule {
     match what {
         UploadWhat::Engine(Uploaded::Warm { .. }) => PutRule::Segment,
-        UploadWhat::Engine(Uploaded::Snapshot { .. } | Uploaded::Side { .. } | Uploaded::Export { .. }) | UploadWhat::Base(_) => PutRule::CreateOnly,
+        UploadWhat::Engine(Uploaded::Snapshot { .. } | Uploaded::Side { .. } | Uploaded::Export { .. }) | UploadWhat::Base(_) | UploadWhat::Block => PutRule::CreateOnly,
     }
 }
 
@@ -637,11 +637,11 @@ pub(crate) async fn stored_side<S: ObjectStore>(store: &S, group: GroupId, index
 }
 
 /// The side part of `group`'s snapshot at `index`, which the engine has on
-/// its disk, at `fetch/<request>`: from the first store that has it. With no
-/// part in any store it is an empty file if nothing in it counts any more at
-/// `now`; else the stores lost it (`FetchFailed::Missing`), and the entries
-/// in it would be lost too. Any store error is an error (the engine asks
-/// again).
+/// its disk, at `fetch/<request>`: from the first store that has it. If
+/// nothing in it counts any more at `now`, it is an empty file once the first
+/// store says that it has none. Else, with no part in any store, the stores
+/// lost it (`FetchFailed::Missing`), and the entries in it would be lost too.
+/// Any store error is an error (the engine asks again).
 pub async fn fetch_side<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -653,6 +653,12 @@ pub async fn fetch_side<S: ObjectStore>(
     let mut failed: Option<FetchFailed> = None;
     for store in stores {
         let e = match stored_side(store.as_ref(), group, index).await {
+            Ok(None) if failed.is_none() && tokio::task::block_in_place(|| local_side_is_over(data_dir, group, index, now)) => {
+                let tmp = tmp_path(data_dir, &rel);
+                tokio::fs::write(&tmp, b"").await.map_err(|e| format!("write {}: {e}", tmp.display()))?;
+                publish(&tmp, data_dir, &rel).await?;
+                return Ok(rel);
+            }
             Ok(None) => continue,
             Ok(Some(key)) => match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
                 Ok(true) => return Ok(rel),
@@ -663,16 +669,8 @@ pub async fn fetch_side<S: ObjectStore>(
         };
         failed = Some(failed.map_or(e.clone(), |f| f.or(e)));
     }
-    if let Some(e) = failed {
-        return Err(e);
-    }
-    if !tokio::task::block_in_place(|| local_side_is_over(data_dir, group, index, now)) {
-        return Err(FetchFailed::Missing(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", group.0, index.0)));
-    }
-    let tmp = tmp_path(data_dir, &rel);
-    tokio::fs::write(&tmp, b"").await.map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    publish(&tmp, data_dir, &rel).await?;
-    Ok(rel)
+    let lost = || FetchFailed::Missing(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", group.0, index.0));
+    Err(failed.unwrap_or_else(lost))
 }
 
 /// Delete from `store` what the side part of `group` at `index`, log time
@@ -1360,13 +1358,15 @@ pub(crate) async fn read_range(path: &Path, offset: u64, len: u64) -> std::io::R
     Ok(buf)
 }
 
-/// Upload the finished block file `bytes` (named by `id`) to every store
-/// and verify it, then publish it durably at its key under the data
-/// directory. The local file appears only after every store holds it, so
-/// the engine is told of it exactly then, and a crash in between leaves at
-/// most an object in S3 that no key refers to (a retry of the same job
-/// finds it identical; a later job has another `gen`, so another name).
-/// `slots` are the stores' upload slots (index as `stores`).
+/// Upload the finished block file `bytes` (named by `id`) to the home store
+/// (the first of `stores`) and verify it, then publish it durably at its key
+/// under the data directory. The local file appears only after that store
+/// holds it, so the engine is told of it exactly then, and a crash in between
+/// leaves at most an object in S3 that no key refers to (a retry of the same
+/// job finds it identical; a later job has another `gen`, so another name).
+/// The other stores get it from here afterwards (`UploadWhat::Block`): a job
+/// never waits for another DC. `slots` are the stores' upload slots (index as
+/// `stores`).
 pub async fn store_block<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -1386,13 +1386,9 @@ pub async fn store_block<S: ObjectStore>(
     .await;
     let result = async {
         written.map_err(|e| format!("write {key}: {e}"))?;
-        if slots.len() < stores.len() {
-            return Err(format!("{key}: no upload slots for every store"));
-        }
-        for (store, slots) in stores.iter().zip(slots) {
-            // The key names the CRC: an existing object is the same file.
-            upload_path(store.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
-        }
+        let (Some(home), Some(slots)) = (stores.first(), slots.first()) else { return Err(format!("{key}: no home store")) };
+        // The key names the CRC: an existing object is the same file.
+        upload_path(home.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
         publish(&tmp, data_dir, &key).await
     }
     .await;
@@ -1834,6 +1830,10 @@ impl KeptBlocks {
 /// Per group led here, the list to work on in the next GC pass.
 pub type KeptLists = Arc<Mutex<BTreeMap<GroupId, KeptBlocks>>>;
 
+/// Per group not led here, the local block files that its members do not
+/// keep, for the next GC pass.
+pub type Unkept = Arc<Mutex<BTreeMap<GroupId, Vec<FileId>>>>;
+
 /// The groups this engine left since the keeper last asked.
 pub type LeftGroups = Arc<Mutex<BTreeSet<GroupId>>>;
 
@@ -2012,6 +2012,21 @@ async fn drop_block<'a, S: ObjectStore + 'a>(stores: impl IntoIterator<Item = &'
     }
 }
 
+/// [`drop_block`] for each of `files`, as long as every store answers: none
+/// goes before each holds it. Returns those that are not here any more.
+async fn drop_blocks<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, files: Vec<FileId>, changed: &mut Vec<String>) -> Vec<FileId> {
+    let mut gone = Vec::new();
+    for id in files {
+        if stores.iter().any(|s| s.is_away()) {
+            break;
+        }
+        if drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, changed).await {
+            gone.push(id);
+        }
+    }
+    gone
+}
+
 /// The local block files of `group`, sorted: those its members keep and the
 /// others.
 fn split_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> (Vec<FileId>, Vec<FileId>) {
@@ -2025,7 +2040,8 @@ fn split_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> (Vec<FileI
 /// state lists as dead (`GroupStatus.dead_blocks`, sent every 30 s and at
 /// once by a new leader; `None` in the statuses between), then write the
 /// group's dead list and warm floor for its keepers; once an hour also what
-/// else its members do not keep ([`KeptBlocks`]).
+/// else its members do not keep ([`KeptBlocks`]). Of the other groups it
+/// removes what their keeper found ([`Unkept`]).
 /// Nothing is deleted from S3. What it did is kept in memory only, so after
 /// a restart it repeats the removals (missing files are fine).
 #[derive(Default)]
@@ -2033,6 +2049,8 @@ pub struct Collector {
     groups: BTreeMap<GroupId, Collected>,
     /// Lists of block files to keep that no pass has seen yet.
     kept: KeptLists,
+    /// What the keeper found to be removed.
+    unkept: Unkept,
     /// Files removed since the last `take_changed`.
     changed: Vec<String>,
 }
@@ -2059,15 +2077,22 @@ impl Collector {
         Self { kept, ..Self::default() }
     }
 
+    /// Remove what this keeper finds that the members of its groups do not
+    /// keep.
+    pub fn with_keeper(mut self, keeper: &Keeper) -> Self {
+        self.unkept = keeper.unkept.clone();
+        self
+    }
+
     /// Relative paths of the files removed since the last call (the engine
     /// must be told).
     pub fn take_changed(&mut self) -> Vec<String> {
         std::mem::take(&mut self.changed)
     }
 
-    /// One pass over the groups this node leads. Returns how many local
-    /// files were removed; a group's error does not stop the others (the
-    /// first is returned after the pass).
+    /// One pass over the groups. Returns how many local files were removed; a
+    /// group's error does not stop the others (the first is returned after the
+    /// pass).
     pub async fn pass<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
         let led: Vec<&GroupStatus> = statuses.iter().filter(|s| s.role == Role::Leader).collect();
         // A group led again later rewrites its objects.
@@ -2084,6 +2109,10 @@ impl Collector {
                 }
             }
         }
+        let mut unkept = std::mem::take(&mut *lock(&self.unkept));
+        for s in statuses.iter().filter(|s| s.role != Role::Leader) {
+            drop_blocks(stores, data_dir, unkept.remove(&s.group).unwrap_or_default(), &mut self.changed).await;
+        }
         first_err.map_or(Ok(self.changed.len() - before), Err)
     }
 
@@ -2098,9 +2127,7 @@ impl Collector {
             c.remove_dead(changed, stores, data_dir, s.group, list).await;
         }
         if let Some(keep) = keep {
-            for id in split_blocks(data_dir, s.group, keep).1 {
-                drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, changed).await;
-            }
+            drop_blocks(stores, data_dir, split_blocks(data_dir, s.group, keep).1, changed).await;
             // In use again.
             c.still_listed.retain(|id| keep.files.binary_search(id).is_err());
         }
@@ -2118,11 +2145,9 @@ impl Collected {
         let (removed, forgotten): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut self.removed).into_iter().partition(|k| dead.contains_key(k.as_str()));
         self.removed = removed;
         self.still_listed.extend(forgotten.iter().filter_map(|k| FileId::parse(k)));
-        for (key, id) in dead {
-            if !self.removed.contains(key) && drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, changed).await {
-                self.removed.insert(key.to_string());
-            }
-        }
+        let left = dead.into_iter().filter(|(key, _)| !self.removed.contains(*key)).map(|(_, id)| id).collect();
+        let gone = drop_blocks(stores, data_dir, left, changed).await;
+        self.removed.extend(gone.iter().map(FileId::key));
     }
 
     /// Write what the keepers read of the group to every store: what changed
@@ -2176,9 +2201,10 @@ async fn put_all<S: ObjectStore>(store: &S, data_dir: &str, objects: &[(String, 
 /// One GC pass of a helper, whatever its groups' roles (every
 /// `archive_scan_ms`): the leader side of block GC ([`Collector`]), then the
 /// warm archive by floor and window ([`archive`]; keepers' floors from the
-/// home store, `stores[0]`). Returns the files removed (the engine must be
-/// told) and the lines to log: one per led group ([`gc_lines`]) and any
-/// error.
+/// home store, `stores[0]`). Another DC's store that does not answer holds
+/// back the files it may lack, not the pass ([`ForPass`]). Returns the files
+/// removed (the engine must be told) and the lines to log: one per led group
+/// ([`gc_lines`]) and any error.
 pub async fn gc_pass<S: ObjectStore>(
     collector: &mut Collector,
     stores: &[Arc<S>],
@@ -2186,7 +2212,7 @@ pub async fn gc_pass<S: ObjectStore>(
     window: Duration,
     statuses: &[GroupStatus],
 ) -> (Vec<String>, Vec<String>) {
-    let mut lines = Vec::new();
+    let (stores, mut lines) = (&ForPass::of(stores), Vec::new());
     if let Err(e) = collector.pass(stores, data_dir, statuses).await {
         lines.push(format!("gc: blocks: {e}"));
     }
@@ -2199,6 +2225,8 @@ pub async fn gc_pass<S: ObjectStore>(
         Ok(segments) => removed.extend(segments),
         Err(e) => lines.push(format!("gc: archive: {e}")),
     }
+    let away = stores.iter().filter(|s| s.is_away());
+    lines.extend(away.map(|s| format!("gc: the store of DC {} does not answer: files that it may lack stay here", s.dc().0)));
     lines.extend(gc_lines(statuses, &removed));
     (removed, lines)
 }
@@ -2299,6 +2327,10 @@ pub struct Keeper {
     dead_lists: BTreeMap<GroupId, ObjectMeta>,
     /// Per group, the look at which block files it keeps.
     looks: BTreeMap<GroupId, KeptLook>,
+    /// The local files that the looks did not find on the lists. The GC pass
+    /// removes them, as each store must hold them first, and this one never
+    /// waits for another DC's.
+    unkept: Unkept,
     /// Per group, the floor object last read (its length and CRC) and its value.
     floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
     /// Files created, replaced or removed since the last `take_changed`.
@@ -2314,17 +2346,11 @@ pub struct Keeper {
 /// writes that as often).
 const KEPT_LOOK_EVERY: Duration = Duration::from_secs(3600);
 
-/// Block files of one group removed in one pass after such a look: with many
-/// files the other groups do not wait.
-const UNKEPT_PER_PASS: usize = 16;
-
 /// What a look at the [`KeptBlocks`] of a group left to do. It outlives a
 /// pass that S3 cuts short.
 struct KeptLook {
     /// When the next look is due.
     due: Instant,
-    /// Local files not on the list, still to be removed.
-    left: Vec<FileId>,
     /// Files on the list that are not here, still to be fetched, last first.
     missing: Vec<FileId>,
 }
@@ -2366,7 +2392,7 @@ impl BlockCursor {
 impl Keeper {
     /// A keeper with no cursors; `window` is the archive window.
     pub fn new(window: Duration) -> Self {
-        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), looks: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), gaps: BTreeSet::new(), leads: None }
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), looks: BTreeMap::new(), unkept: Unkept::default(), floors: BTreeMap::new(), changed: Vec::new(), gaps: BTreeSet::new(), leads: None }
     }
 
     /// Check the newest status with `leads` before removing a group's
@@ -2538,7 +2564,6 @@ impl Keeper {
     async fn sync_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         self.drop_dead(store, data_dir, group).await?;
         self.look(store, data_dir, group).await?;
-        self.drop_unkept(store, data_dir, group).await;
         Ok(self.fetch_kept(store, data_dir, group).await? + self.mirror_blocks(store, data_dir, group).await?)
     }
 
@@ -2565,8 +2590,7 @@ impl Keeper {
 
     /// Remove local copies of the block files the leader lists as dead
     /// (its dead list object), when that list changed since the last pass.
-    /// What it does not name any more goes with the next look
-    /// (`drop_unkept`).
+    /// What it does not name any more goes with the next look.
     async fn drop_dead<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
         let key = dead_list_key(group);
         let Some(meta) = store.head(&key).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(()) };
@@ -2599,21 +2623,24 @@ impl Keeper {
         let keep = match read_kept(store, data_dir, group).await {
             Ok(Some(keep)) => keep,
             Ok(None) => {
-                self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, left: Vec::new(), missing: Vec::new() });
+                self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, missing: Vec::new() });
                 return Ok(());
             }
             // What the last look left to do stays right.
             Err(FetchFailed::Damaged { .. }) if self.looks.contains_key(&group) => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
-        let (here, left) = split_blocks(data_dir, group, &keep);
+        let (here, unkept) = split_blocks(data_dir, group, &keep);
         let mut missing: Vec<FileId> = keep.files.iter().rev().filter(|id| here.binary_search(id).is_err()).copied().collect();
         if !missing.is_empty() {
             // They died since the leader wrote the list.
             let dead = read_dead(store, data_dir, group).await?;
             missing.retain(|id| !dead.contains(id));
         }
-        self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, left, missing });
+        self.looks.insert(group, KeptLook { due: now + KEPT_LOOK_EVERY, missing });
+        // Those that died while this member was away or cut off from S3, or its
+        // leader was, and those of jobs that never applied.
+        lock(&self.unkept).insert(group, unkept);
         let cursor = self.blocks.entry(group).or_default();
         if cursor.gen < keep.below {
             *cursor = BlockCursor { gen: keep.below, handled: BTreeSet::new() };
@@ -2641,16 +2668,6 @@ impl Keeper {
             }
         }
         Ok(n)
-    }
-
-    /// Remove local copies of the block files that the last look did not find
-    /// on the list: those that died while this member was away or cut off from S3,
-    /// or its leader was, and those of jobs that never applied.
-    async fn drop_unkept<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) {
-        let Some(look) = self.looks.get_mut(&group) else { return };
-        for id in look.left.split_off(look.left.len().saturating_sub(UNKEPT_PER_PASS)) {
-            drop_block([store], data_dir, &id, &mut self.changed).await;
-        }
     }
 
     /// Download the group's new block files: they hold its folded history, so
@@ -2870,9 +2887,11 @@ pub async fn archive<S: ObjectStore>(
             if !(rule.floor.covers(index) || aged.await) {
                 continue;
             }
+            // The file is read only once every store has one.
+            let Some(stored) = everywhere(stores, group, index).await else { continue };
             let path = f.path();
             let Ok((len, crc)) = file_crc(&path).await else { continue };
-            if everywhere(stores, group, index, len, crc).await && tokio::fs::remove_file(&path).await.is_ok() {
+            if stored.into_iter().all(|meta| verifies(Some(meta), len, crc)) && tokio::fs::remove_file(&path).await.is_ok() {
                 removed.push(local_path(group, Kind::Warm, index));
             }
         }
@@ -2880,15 +2899,17 @@ pub async fn archive<S: ObjectStore>(
     Ok(removed)
 }
 
-/// True if every store holds a verified copy under its key.
-async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, index: LogIndex, len: u64, crc: u32) -> bool {
-    for store in stores {
-        let held = matches!(store.head(&object_key(group, Kind::Warm, index)).await, Ok(meta) if verifies(meta, len, crc));
-        if !held {
-            return false;
-        }
+/// What every store says of its copy of the segment; `None` if one has none
+/// or does not say.
+async fn everywhere<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, index: LogIndex) -> Option<Vec<ObjectMeta>> {
+    if stores.iter().any(|s| s.is_away()) {
+        return None;
     }
-    true
+    let mut stored = Vec::new();
+    for store in stores {
+        stored.push(store.head(&object_key(group, Kind::Warm, index)).await.ok()??);
+    }
+    Some(stored)
 }
 
 #[cfg(test)]
@@ -3497,21 +3518,24 @@ mod tests {
         assert_eq!(tmp_files(&data), 0);
     }
 
+    /// The home store alone decides about a job's file: folding goes on
+    /// whatever another DC's store does.
     #[tokio::test]
-    async fn block_files_are_published_only_once_every_store_holds_them() {
+    async fn a_block_file_is_published_once_the_home_store_holds_it() {
         let (_d, data) = data("storeblock").await;
         let a = Arc::new(MemStore::new(DcId(1)));
         let b = Arc::new(MemStore::new(DcId(2)));
         let stores = vec![a.clone(), b.clone()];
+        *lock(&b.hangs) = true;
         let id = FileId::of(GroupId(1), LogIndex(9), b"abc");
-        let o = store_block(&stores, &data, &id, b"abc", B, &SLOTS).await.unwrap();
+        *lock(&a.fail_puts) = 2;
+        let o = tokio::time::timeout(Duration::from_secs(5), store_block(&stores, &data, &id, b"abc", B, &SLOTS)).await.expect("in time").unwrap();
         assert_eq!(o, ObjectRef { key: id.key(), len: 3, crc: crc32c::crc32c(b"abc") });
         assert_eq!(std::fs::read(Path::new(&data).join(id.key())).unwrap(), b"abc");
         assert_eq!(a.get(&id.key()).unwrap(), b"abc");
-        assert_eq!(b.get(&id.key()).unwrap(), b"abc");
-        // A store holding other bytes under the name: no local file.
+        // It holds other bytes under the name: no local file.
         let other = FileId::of(GroupId(1), LogIndex(10), b"abc");
-        b.insert(&other.key(), b"other".to_vec());
+        a.insert(&other.key(), b"other".to_vec());
         assert!(store_block(&stores, &data, &other, b"abc", B, &SLOTS).await.unwrap_err().contains("ALARM"));
         assert!(!Path::new(&data).join(other.key()).exists());
         assert_eq!(tmp_files(&data), 0);
@@ -3996,6 +4020,11 @@ mod tests {
         assert!(matches!(at(1, 6, 99).await, Err(FetchFailed::Missing(_))));
         assert_eq!(at(1, 4, 13).await, Ok("fetch/1".into()));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"");
+        // Nothing in it counts any more: nor does what the other store says.
+        *lock(&b.hangs) = true;
+        let alone = tokio::time::timeout(Duration::from_secs(5), at(3, 4, 13)).await;
+        assert_eq!(alone, Ok(Ok("fetch/3".into())), "the home store is enough");
+        *lock(&b.hangs) = false;
         // One store has it damaged: the members are asked, whatever the
         // other says.
         a.insert(&sec_key(4, 4 * DAY), b"part".to_vec());
@@ -4972,6 +5001,42 @@ mod tests {
         assert_eq!(tmp_files(&data), 0);
     }
 
+    /// Another DC's store that hangs holds back the files it may lack, and
+    /// nothing that the home store is to have. The pass ends all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_gc_pass_does_not_wait_for_another_dcs_store() {
+        let (_d, data) = data("gchangs").await;
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let dead = |group| FileId::of(GroupId(group), LogIndex(5), b"dead");
+        let segment = |group| (local_path(GroupId(group), Kind::Warm, LogIndex(3)), object_key(GroupId(group), Kind::Warm, LogIndex(3)));
+        let mut statuses = Vec::new();
+        for group in [1, 2] {
+            put(&data, &dead(group).key(), b"dead");
+            put(&data, &segment(group).0, b"w");
+            put(&data, &local_path(GroupId(group), Kind::Warm, LogIndex(9)), b"open");
+            for s in &stores {
+                s.insert(&dead(group).key(), b"dead".to_vec());
+                s.insert(&segment(group).1, b"w".to_vec());
+            }
+            statuses.push(GroupStatus { group: GroupId(group), warm_floor: Some(LogIndex(8)), ..leader_with_dead(&[&dead(group)]) });
+        }
+        *lock(&stores[1].hangs) = true;
+        let mut c = Collector::default();
+        let pass = gc_pass(&mut c, &stores, &data, HOUR, &statuses);
+        let (removed, lines) = tokio::time::timeout(Duration::from_secs(60), pass).await.expect("a minute is enough");
+        assert_eq!(removed, [""; 0]);
+        assert!(lines.contains(&"gc: the store of DC 2 does not answer: files that it may lack stay here".into()), "{lines:?}");
+        for group in [1, 2] {
+            assert_eq!(stores[0].get(&floor_key(GroupId(group))), Some(b"8".to_vec()));
+            assert_eq!(stores[0].get(&dead_list_key(GroupId(group))), Some(vec![]));
+        }
+        *lock(&stores[1].hangs) = false;
+        let (removed, lines) = gc_pass(&mut c, &stores, &data, HOUR, &statuses).await;
+        let all: BTreeSet<String> = [1, 2].into_iter().flat_map(|group| [dead(group).key(), segment(group).0]).collect();
+        assert_eq!((removed.into_iter().collect::<BTreeSet<_>>(), lines.len()), (all, 2));
+        assert_eq!(stores[1].get(&floor_key(GroupId(2))), Some(b"8".to_vec()));
+    }
+
     /// The whole chain on a helper with no keeper groups: engine statuses
     /// through the core (a dead list, then a status without one) into a GC
     /// pass, which removes the dead block file and the covered segment,
@@ -5141,9 +5206,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_keeper_drops_files_that_died_while_it_was_away() {
         let (_d, data) = data("keeperaway").await;
-        let s = MemStore::new(DcId(1));
+        let s = Arc::new(MemStore::new(DcId(1)));
         let held = |id: &FileId| Path::new(&data).join(id.key()).exists();
-        let files: Vec<FileId> = (1..=UNKEPT_PER_PASS as u64 + 4).map(|gen| FileId::of(GroupId(1), LogIndex(gen), b"block")).collect();
+        let files: Vec<FileId> = (1..=6).map(|gen| FileId::of(GroupId(1), LogIndex(gen), b"block")).collect();
         let [dead @ .., live, young] = files.as_slice() else { panic!() };
         for id in &files {
             put(&data, &id.key(), b"block");
@@ -5155,26 +5220,52 @@ mod tests {
         put(&data, &dead[1].key(), b"bl?ck");
         s.delete(&dead[1].key()).await.unwrap();
         let mut k = Keeper::new(HOUR);
-        for _ in 0..2 {
-            assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
-        }
+        let mut c = Collector::default().with_keeper(&k);
+        assert_eq!(member_pass(&mut k, &mut c, std::slice::from_ref(&s), &data).await, Ok(0));
         let left: Vec<&FileId> = files.iter().filter(|id| held(id)).collect();
         assert_eq!(left, vec![&dead[1], live, young], "the last one may be newer than the list");
-        assert_eq!(k.take_changed().len(), dead.len() - 1);
+        assert_eq!(c.take_changed().len(), dead.len() - 1);
         // One that dies while S3 cannot be reached goes with the next look,
         // which a damaged list only puts off.
         let soon = |k: &mut Keeper| k.looks.get_mut(&GroupId(1)).unwrap().due = Instant::now();
         s.insert(&kept_blocks_key(GroupId(1)), kept(young.gen.0 + 1, &[young]).encode());
-        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert_eq!(member_pass(&mut k, &mut c, std::slice::from_ref(&s), &data).await, Ok(0));
         assert!(held(live), "looked at once an hour");
         s.damage(&kept_blocks_key(GroupId(1)));
         soon(&mut k);
-        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert_eq!(member_pass(&mut k, &mut c, std::slice::from_ref(&s), &data).await, Ok(0));
         assert!(held(live) && held(young));
         s.insert(&kept_blocks_key(GroupId(1)), kept(young.gen.0 + 1, &[young]).encode());
         soon(&mut k);
-        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert_eq!(member_pass(&mut k, &mut c, std::slice::from_ref(&s), &data).await, Ok(0));
         assert!(!held(live) && held(young));
+    }
+
+    /// One pass of each of a member's loops: how many files it fetched. What
+    /// its group does not keep goes with the second.
+    async fn member_pass(k: &mut Keeper, c: &mut Collector, stores: &[Arc<MemStore>], data: &str) -> Result<usize, String> {
+        let fetched = k.sync(stores[0].as_ref(), data, &keeper_status()).await;
+        c.pass(stores, data, &keeper_status()).await.and(fetched)
+    }
+
+    /// A store that lacks a file nobody keeps gets it from the member before
+    /// its copy goes: it may be the last but the home store's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_keeps_a_dead_file_until_every_store_has_it() {
+        let (_d, data) = data("keepereverywhere").await;
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let [dead] = stored_blocks(&stores[0], [5]);
+        put(&data, &dead.key(), b"block");
+        stores[0].insert(&kept_blocks_key(GroupId(1)), kept(9, &[]).encode());
+        *lock(&stores[1].fail_puts) = 1;
+        let mut k = Keeper::new(HOUR);
+        let mut c = Collector::default().with_keeper(&k);
+        assert_eq!(member_pass(&mut k, &mut c, &stores, &data).await, Ok(0));
+        assert_eq!((local_gens(&data), stores[1].get(&dead.key())), (vec![5], None));
+        k.looks.get_mut(&GroupId(1)).unwrap().due = Instant::now();
+        assert_eq!(member_pass(&mut k, &mut c, &stores, &data).await, Ok(0));
+        assert_eq!((local_gens(&data), stores[1].get(&dead.key())), (vec![], Some(b"block".to_vec())));
+        assert_eq!(c.take_changed(), [dead.key()]);
     }
 
     /// The gens of the block files of group 1 in `data`, sorted.
@@ -5309,15 +5400,21 @@ mod tests {
         let stores = [s.clone()];
         let id = FileId::of(GroupId(1), LogIndex(5), b"block");
         let held = || Path::new(&data).join(id.key()).exists();
+        // A member that starts: a pass of each of its loops.
+        let member = async || {
+            let mut k = Keeper::new(HOUR);
+            let mut c = Collector::default().with_keeper(&k);
+            member_pass(&mut k, &mut c, &stores, &data).await
+        };
         store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
-        assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
+        assert_eq!(member().await, Ok(1));
         assert_eq!(remove_local(&leader, &id.key()).await, Ok(true));
         s.insert(&kept_blocks_key(GroupId(1)), kept(6, &[]).encode());
-        assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(0));
+        assert_eq!(member().await, Ok(0));
         assert!(!held());
         store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
         s.insert(&kept_blocks_key(GroupId(1)), kept(6, &[&id]).encode());
-        assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
+        assert_eq!(member().await, Ok(1));
         assert!(held());
     }
 
@@ -5400,7 +5497,8 @@ mod tests {
         assert_eq!(changed, [dead.key(), lost.key()]);
         assert_eq!(left(&leader), [4, 9]);
         assert_eq!(s.get(&dead.key()), Some(b"dead".to_vec()), "stored again before it went");
-        assert_eq!(k.sync(&*s, &data, &keeper_status()).await, Ok(0));
+        let mut member = Collector::default().with_keeper(&k);
+        assert_eq!(member_pass(&mut k, &mut member, &stores, &data).await, Ok(0));
         assert_eq!(left(&data), [4, 9]);
         assert_eq!((tmp_files(&leader), tmp_files(&data)), (0, 0));
     }

@@ -10,7 +10,7 @@ use plinth_core::DcId;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -69,6 +69,11 @@ pub trait ObjectStore: Send + Sync + 'static {
 
     /// Delete an object; a missing one is no error.
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Whether its requests fail without being sent ([`ForPass`]).
+    fn is_away(&self) -> bool {
+        false
+    }
 }
 
 /// Result of a download.
@@ -107,6 +112,75 @@ pub(crate) fn unix_ms() -> Option<u64> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
+/// How long the requests to another DC's store may fail in one pass.
+const PASS_PATIENCE: Duration = Duration::from_secs(30);
+
+/// A put may take longer: this much for each KiB of the file.
+const PUT_TIME_PER_KIB: Duration = Duration::from_millis(1);
+
+/// A store as one pass over the groups uses it. Requests to another DC's may
+/// fail for [`PASS_PATIENCE`] in all; then it is away, and the rest of the
+/// pass does not wait for it. The home store is always asked.
+pub struct ForPass<S> {
+    store: Arc<S>,
+    /// The time left; `None`: the home store.
+    patience: Option<Mutex<Duration>>,
+}
+
+impl<S: ObjectStore> ForPass<S> {
+    /// The stores for a new pass; the first is the home store.
+    pub fn of(stores: &[Arc<S>]) -> Vec<Arc<Self>> {
+        let patience = |i| (i > 0).then(|| Mutex::new(PASS_PATIENCE));
+        stores.iter().enumerate().map(|(i, store)| Arc::new(Self { store: store.clone(), patience: patience(i) })).collect()
+    }
+
+    /// The answer to `request`, which may take `extra` longer than others.
+    async fn ask<T>(&self, extra: Duration, request: impl Future<Output = Result<T, StoreError>>) -> Result<T, StoreError> {
+        let Some(patience) = &self.patience else { return request.await };
+        let left = *lock(patience);
+        if left.is_zero() {
+            return Err(StoreError(format!("the store of DC {} does not answer", self.dc().0)));
+        }
+        let began = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(left + extra, request).await.unwrap_or_else(|_| Err(StoreError("no answer in time".into())));
+        if answer.is_err() {
+            *lock(patience) = left.saturating_sub(began.elapsed());
+        }
+        answer
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for ForPass<S> {
+    fn dc(&self) -> DcId {
+        self.store.dc()
+    }
+
+    async fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> Result<(), StoreError> {
+        let extra = PUT_TIME_PER_KIB.saturating_mul(u32::try_from(len / 1024).unwrap_or(u32::MAX));
+        self.ask(extra, self.store.put_file(key, path, len, crc, create_only)).await
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.ask(Duration::ZERO, self.store.head(key)).await
+    }
+
+    async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+        self.ask(Duration::ZERO, self.store.get_to_file(key, path)).await
+    }
+
+    async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        self.ask(Duration::ZERO, self.store.list(prefix, start_after, max)).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.ask(Duration::ZERO, self.store.delete(key)).await
+    }
+
+    fn is_away(&self) -> bool {
+        self.patience.as_ref().is_some_and(|left| lock(left).is_zero())
+    }
+}
+
 /// An in-memory store (tests, and fault injection in them).
 pub struct MemStore {
     dc: DcId,
@@ -125,6 +199,8 @@ pub struct MemStore {
     pub lists: Mutex<u32>,
     /// Deletes that still succeed; `None`: all.
     pub deletes_left: Mutex<Option<u32>>,
+    /// Take every request and answer none.
+    pub hangs: Mutex<bool>,
 }
 
 impl MemStore {
@@ -140,6 +216,7 @@ impl MemStore {
             fail_lists: Mutex::new(0),
             lists: Mutex::new(0),
             deletes_left: Mutex::new(None),
+            hangs: Mutex::new(false),
         }
     }
 
@@ -177,6 +254,14 @@ impl MemStore {
     pub fn keys(&self) -> Vec<String> {
         lock(&self.objects).keys().cloned().collect()
     }
+
+    /// Ready unless the store hangs.
+    async fn answers(&self) {
+        let hangs = *lock(&self.hangs);
+        if hangs {
+            std::future::pending().await
+        }
+    }
 }
 
 /// Lock ignoring poison (the protected data stays consistent).
@@ -190,6 +275,7 @@ impl ObjectStore for MemStore {
     }
 
     async fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> Result<(), StoreError> {
+        self.answers().await;
         {
             let mut fails = lock(&self.fail_puts);
             if *fails > 0 {
@@ -213,10 +299,12 @@ impl ObjectStore for MemStore {
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.answers().await;
         Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, ..*m }))
     }
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+        self.answers().await;
         {
             let mut fails = lock(&self.fail_gets);
             if *fails > 0 {
@@ -237,6 +325,7 @@ impl ObjectStore for MemStore {
     }
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        self.answers().await;
         {
             let mut f = lock(&self.fail_lists);
             if *f > 0 {
@@ -255,6 +344,7 @@ impl ObjectStore for MemStore {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.answers().await;
         if let Some(left) = lock(&self.deletes_left).as_mut() {
             *left = left.checked_sub(1).ok_or_else(|| StoreError("injected delete failure".into()))?;
         }
@@ -446,6 +536,35 @@ mod tests {
         assert!(!verifies(m(4, Some(7)), 3, 7));
         assert!(!verifies(m(3, None), 3, 7));
         assert!(!verifies(None, 3, 7));
+    }
+
+    /// The time that another DC's store may fail in a pass is for all its
+    /// requests together. Failures that come fast use up little of it.
+    #[tokio::test(start_paused = true)]
+    async fn another_dcs_store_that_does_not_answer_is_away_for_the_rest_of_a_pass() {
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let [home, other] = ForPass::of(&stores).try_into().ok().expect("two stores");
+        *lock(&stores[1].fail_lists) = 100;
+        for _ in 0..100 {
+            assert!(other.list("", None, 1).await.is_err());
+        }
+        assert_eq!(other.list("", None, 1).await, Ok(vec![]));
+        assert!(!other.is_away());
+        *lock(&stores[1].hangs) = true;
+        let began = tokio::time::Instant::now();
+        assert!(other.head("k").await.unwrap_err().0.contains("no answer"));
+        assert!(other.is_away());
+        assert!(other.get_to_file("k", Path::new("/nowhere")).await.unwrap_err().0.contains("DC 2 does not answer"));
+        assert!(other.put_file("k", Path::new("/nowhere"), 1 << 20, 0, true).await.is_err());
+        assert!(other.delete("k").await.is_err());
+        assert_eq!(began.elapsed(), PASS_PATIENCE);
+        // A large file may take longer; the home store as long as it likes.
+        let [_, other] = ForPass::of(&stores).try_into().ok().expect("two stores");
+        assert!(other.put_file("k", Path::new("/nowhere"), 60 << 20, 0, true).await.is_err());
+        assert!(began.elapsed() > PASS_PATIENCE * 3);
+        *lock(&stores[0].hangs) = true;
+        assert!(tokio::time::timeout(PASS_PATIENCE * 100, home.head("k")).await.is_err());
+        assert!(!home.is_away());
     }
 
     #[test]

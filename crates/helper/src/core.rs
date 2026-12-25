@@ -60,7 +60,7 @@ fn carry_dead_lists(previous: &[GroupStatus], list: &mut [GroupStatus]) {
 /// What a reindex job built (`jobs::reindex`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reindexed {
-    /// The block file, verified in every store and published locally.
+    /// The block file, verified in the home store and published locally.
     pub merged: ObjectRef,
     /// The keys built (failed ones left out).
     pub keys: Vec<KeyMerge>,
@@ -102,7 +102,12 @@ pub enum CoreEvent {
     /// The keeper found these in the store.
     Gaps(BTreeSet<Gap>),
     /// `Action::StoreAgain` ended.
-    StoredAgain(Gap),
+    StoredAgain {
+        /// What was missing.
+        gap: Gap,
+        /// Index into the helper's store list.
+        store: usize,
+    },
     /// `Action::StoreHistory` ended; the engine asks again if not `stored`.
     HistoryStored {
         /// The engine's question.
@@ -119,7 +124,7 @@ pub enum CoreEvent {
         /// Result.
         result: Result<Option<LogIndex>, String>,
     },
-    /// A group's reindex job ended: the block file, verified in every store
+    /// A group's reindex job ended: the block file, verified in the home store
     /// and published locally, with the keys built (failed ones left out);
     /// or why none was.
     ReindexDone {
@@ -182,6 +187,8 @@ pub enum UploadWhat {
     Engine(Uploaded),
     /// A snapshot base the helper merged.
     Base(LogIndex),
+    /// The other stores' copy of a block file, which the home store has.
+    Block,
 }
 
 /// One file to one store.
@@ -286,10 +293,15 @@ pub enum Action {
     /// The store does not give a file of a group: ask the group's helpers,
     /// this one too, to store again what they hold.
     AskMembers(Gap),
-    /// Send the stores what they lack of the group's files here
-    /// (`heal::store_again`), or replace the damaged object
+    /// Send one store what it lacks of the group's files here
+    /// (`heal::store_again`), or replace the damaged object there
     /// (`heal::replace_damaged`).
-    StoreAgain(Gap),
+    StoreAgain {
+        /// What is missing.
+        gap: Gap,
+        /// Index into the helper's store list.
+        store: usize,
+    },
     /// Send every store what it lacks of the history files here of a group
     /// this engine left (`heal::store_history`).
     StoreHistory {
@@ -437,9 +449,9 @@ pub struct Core {
     /// Uploads waiting or running, per store (index as `store_dcs`): one
     /// store's backlog never refuses another store's uploads.
     uploads_in_flight: Vec<usize>,
-    /// Engine uploads waiting or running, by store and key: the engine
-    /// sends an unanswered upload again on a timer, and one still here is
-    /// not queued twice.
+    /// Uploads waiting or running, by store and key (not of merged bases):
+    /// the engine sends an unanswered upload again on a timer, and one still
+    /// here is not queued twice.
     uploading: BTreeSet<(usize, String)>,
     /// Fetches waiting or running, by request: one the engine asks again
     /// meanwhile is not run twice (both would write the same file). With
@@ -450,8 +462,9 @@ pub struct Core {
     /// What a group's helpers were asked to store again, and for how many
     /// more ticks they are not asked again.
     asked: BTreeMap<Gap, u32>,
-    /// What is being stored again (`Action::StoreAgain`).
-    storing: BTreeSet<Gap>,
+    /// What is being stored again (`Action::StoreAgain`), and in which store:
+    /// one that refuses it for days holds up no other.
+    storing: BTreeSet<(usize, Gap)>,
     /// Groups with an `Action::StoreHistory` under way.
     leaving: BTreeSet<GroupId>,
     merging: BTreeMap<GroupId, ()>,
@@ -548,8 +561,8 @@ impl Core {
                 }
             }
             CoreEvent::Gaps(gaps) => gaps.into_iter().filter_map(|gap| self.ask_members(gap)).collect(),
-            CoreEvent::StoredAgain(gap) => {
-                self.storing.remove(&gap);
+            CoreEvent::StoredAgain { gap, store } => {
+                self.storing.remove(&(store, gap));
                 vec![]
             }
             CoreEvent::HistoryStored { request, group, stored } => {
@@ -768,9 +781,26 @@ impl Core {
             out.push(Action::RemoveOrphan { group, key: merged.key });
             return out;
         }
+        let copies = self.copy_block(group, &merged);
         let admin = Admin::IndexMerge { group, merged, keys };
         self.pending.push_back((admin.clone(), Pending::Reindex(0)));
         out.push(Action::ToEngine(ToEngine::Admin(admin)));
+        out.extend(copies);
+        out
+    }
+
+    /// The other stores get a new block file from here, each in its own time.
+    /// One whose queue is full gets it with the hourly comparison.
+    fn copy_block(&mut self, group: GroupId, block: &ObjectRef) -> Vec<Action> {
+        let share = self.store_queue_max();
+        let mut out = Vec::new();
+        for (store, queued) in self.uploads_in_flight.iter_mut().enumerate().skip(1) {
+            if *queued < share && self.uploading.insert((store, block.key.clone())) {
+                *queued += 1;
+                let (path, key) = (block.key.clone(), block.key.clone());
+                out.push(Action::Upload(UploadJob { group, what: UploadWhat::Block, path, expect: Some((block.len, block.crc)), key, store }));
+            }
+        }
         out
     }
 
@@ -842,9 +872,7 @@ impl Core {
         if let Some(queued) = self.uploads_in_flight.get_mut(job.store) {
             *queued = queued.saturating_sub(1);
         }
-        if matches!(job.what, UploadWhat::Engine(_)) {
-            self.uploading.remove(&(job.store, job.key.clone()));
-        }
+        self.uploading.remove(&(job.store, job.key.clone()));
         if job.store == 0 {
             // Ended either way: a failed segment never comes, and a mover
             // that needs it fails on its copy and aborts (safe).
@@ -866,6 +894,9 @@ impl Core {
                 if matches!(job.what, UploadWhat::Engine(Uploaded::Warm { .. } | Uploaded::Snapshot { .. } | Uploaded::Side { .. })) {
                     out.extend(self.check_file(job.path));
                     out.extend(self.ask_members(Gap::lost(job.group)));
+                } else if job.what == UploadWhat::Block {
+                    // The home store has it whole; the comparison sends it.
+                    out.extend(self.check_file(job.path));
                 }
                 return out;
             }
@@ -911,6 +942,7 @@ impl Core {
                     vec![]
                 }
             }
+            UploadWhat::Block => vec![],
         }
     }
 
@@ -981,10 +1013,8 @@ impl Core {
             AdminRequest::Export { step, key } => self.export(step, key, reply),
             AdminRequest::StoreAgain(gap) => {
                 let _ = reply.send(AdminReply::Done(Ok(())));
-                match self.storing.insert(gap.clone()) {
-                    true => vec![Action::StoreAgain(gap)],
-                    false => vec![],
-                }
+                let idle = (0..self.store_dcs.len()).filter(|store| self.storing.insert((*store, gap.clone())));
+                idle.map(|store| Action::StoreAgain { gap: gap.clone(), store }).collect()
             }
             AdminRequest::FreeGroup(from) => {
                 self.free_waiters.push((from, reply));
@@ -2094,10 +2124,36 @@ mod tests {
         let keys = vec![key_merge(5, runs(2))];
         let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(keys.clone())), lost: BTreeSet::new() });
         let admin = Admin::IndexMerge { group: GroupId(1), merged: merged(BLK), keys };
-        assert_eq!(done, vec![changed(BLK), Action::ToEngine(ToEngine::Admin(admin.clone()))]);
+        assert_eq!(done[..2], [changed(BLK), Action::ToEngine(ToEngine::Admin(admin.clone()))]);
         assert!(c.handle(index_runs(1, &[5])).is_empty(), "still waiting for the engine");
         assert!(c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) })).is_empty());
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "free again once applied");
+    }
+
+    /// The home store has a job's block file when the job ends. The other
+    /// one gets it from here, once at a time and within its share of the queue.
+    #[test]
+    fn the_other_stores_get_a_new_block_file_after_the_job() {
+        let mut c = core();
+        let built_again = |c: &mut Core| {
+            c.handle(index_runs(1, &[5]));
+            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
+            let Action::ToEngine(ToEngine::Admin(admin)) = done[1].clone() else { panic!("{done:?}") };
+            c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) }));
+            done[2..].to_vec()
+        };
+        let job = UploadJob { group: GroupId(1), what: UploadWhat::Block, path: BLK.into(), expect: Some((9, 42)), key: BLK.into(), store: 1 };
+        assert_eq!(built_again(&mut c), vec![Action::Upload(job.clone())]);
+        assert_eq!(built_again(&mut c), vec![], "under way");
+        assert_eq!(c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((9, 42)) }), vec![]);
+        assert_eq!(c.uploads_in_flight(), 0);
+        // Damaged here before that store had it: healed from the home store.
+        assert_eq!(built_again(&mut c), vec![Action::Upload(job.clone())]);
+        let failed = c.handle(CoreEvent::UploadDone { job, result: Err("differs".into()) });
+        assert!(matches!(failed.as_slice(), [Action::Log(_), Action::Heal { path }] if path == BLK), "{failed:?}");
+        // The queue is full: the job ends all the same.
+        c.uploads_in_flight[1] = c.store_queue_max();
+        assert_eq!(built_again(&mut c), vec![]);
     }
 
     #[test]
@@ -2143,7 +2199,8 @@ mod tests {
         // No AdminDone ever comes (leader moved on): free after the wait.
         c.handle(CoreEvent::EngineUp);
         c.handle(index_runs(1, &[5]));
-        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), lost: BTreeSet::new() }).len(), 2);
+        let sent = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), lost: BTreeSet::new() });
+        assert!(matches!(sent[..], [_, Action::ToEngine(ToEngine::Admin(_)), Action::Upload(_)]), "{sent:?}");
         for _ in 0..REINDEX_WAIT_TICKS - 1 {
             c.handle(CoreEvent::Tick);
         }
@@ -2305,17 +2362,22 @@ mod tests {
         assert_eq!(out, vec![Action::AskMembers(Gap::lost(GroupId(5)))], "1 was asked a moment ago");
     }
 
+    /// One job a store: the one that refuses the files holds up no other.
     #[test]
-    fn a_groups_files_are_stored_again_by_one_job_at_a_time() {
+    fn a_groups_files_are_stored_again_by_one_job_at_a_time_in_each_store() {
         let mut c = core();
+        let gap = || Gap::lost(GroupId(1));
         let ask = |c: &mut Core| {
-            let (a, mut rx) = call(c, AdminRequest::StoreAgain(Gap::lost(GroupId(1))));
+            let (a, mut rx) = call(c, AdminRequest::StoreAgain(gap()));
             assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Ok(()))));
             a
         };
-        assert_eq!(ask(&mut c), vec![Action::StoreAgain(Gap::lost(GroupId(1)))]);
-        assert_eq!(ask(&mut c), vec![], "it runs");
-        c.handle(CoreEvent::StoredAgain(Gap::lost(GroupId(1))));
-        assert_eq!(ask(&mut c), vec![Action::StoreAgain(Gap::lost(GroupId(1)))]);
+        let again = |store| Action::StoreAgain { gap: gap(), store };
+        assert_eq!(ask(&mut c), vec![again(0), again(1)]);
+        assert_eq!(ask(&mut c), vec![], "they run");
+        c.handle(CoreEvent::StoredAgain { gap: gap(), store: 0 });
+        assert_eq!(ask(&mut c), vec![again(0)]);
+        c.handle(CoreEvent::StoredAgain { gap: gap(), store: 1 });
+        assert_eq!(ask(&mut c), vec![again(1)]);
     }
 }
