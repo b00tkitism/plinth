@@ -742,3 +742,77 @@ fn a_draining_files_keys_out_of_ram_are_found_and_the_file_dies() {
     run::<1>();
     run::<2>();
 }
+
+/// A key that is in the base and was removed after it, as a move away does.
+fn removed_since_the_base<const M: u8>() -> (Units<TinyOf<M>>, Disk, BKey) {
+    let (mut s, mut disk, k) = (units::<M>(), Disk::default(), bk(1));
+    s.edit(k, |u| u.n = 5);
+    s.edit(bk(2), |u| u.n = 6);
+    snapshot(&mut s, &mut disk, 10, true);
+    s.evict(64);
+    ready(&mut s, &disk, k);
+    s.remove(k);
+    (s, disk, k)
+}
+
+/// A key removed since the base stays removed while a whole snapshot is
+/// written: its old record in the base is not read back, and not copied.
+#[test]
+fn a_removed_key_stays_removed_while_a_whole_snapshot_runs() {
+    fn run<const M: u8>() {
+        let (mut s, mut disk, k) = removed_since_the_base::<M>();
+        s.mark_all_dirty();
+        assert_eq!(s.locate(k), Locate::Absent, "mode {M}: before it begins");
+        s.snapshot_start(LogIndex(20));
+        s.file_writing(SnapFileId { index: LogIndex(20), base: false }, true);
+        s.whole_begin();
+        assert_eq!(s.locate(k), Locate::Absent, "mode {M}: while it runs");
+        s.snapshot_abort();
+        assert_eq!(s.locate(k), Locate::Absent, "mode {M}: after it failed");
+        // The next one does not have it either, nor has the base it makes.
+        snapshot(&mut s, &mut disk, 30, true);
+        let file = records(&disk.0[&SnapFileId { index: LogIndex(30), base: false }]);
+        assert_eq!(file.keys().copied().collect::<Vec<_>>(), vec![bk(2)], "mode {M}");
+        s.evict(64);
+        assert_eq!(s.locate(k), Locate::Absent, "mode {M}: in the new base");
+        ready(&mut s, &disk, bk(2));
+        assert_eq!(s.get(&bk(2)).map(|u| u.n), Some(6), "mode {M}");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// The same for a snapshot that failed after it wrote the removed key's
+/// place, and for a key made again after its removal.
+#[test]
+fn a_whole_snapshot_that_failed_late_forgets_no_removal() {
+    fn run<const M: u8>() {
+        let (mut s, mut disk, k) = removed_since_the_base::<M>();
+        s.mark_all_dirty();
+        s.snapshot_start(LogIndex(20));
+        s.file_writing(SnapFileId { index: LogIndex(20), base: false }, true);
+        s.whole_begin();
+        loop {
+            match s.whole_take().unwrap() {
+                WholeStep::Record(key, _) => assert_ne!(key, k, "mode {M}"),
+                WholeStep::Read => {
+                    let r = s.whole_wants().unwrap();
+                    s.whole_feed(&r, disk.read(&r)).unwrap();
+                }
+                WholeStep::Done => break,
+            }
+        }
+        assert_eq!(s.locate(k), Locate::Absent, "mode {M}: written, not complete");
+        s.snapshot_abort();
+        assert_eq!(s.locate(k), Locate::Absent, "mode {M}: after it failed");
+        s.edit(k, |u| u.n = 9);
+        snapshot(&mut s, &mut disk, 30, true);
+        s.evict(64);
+        ready(&mut s, &disk, k);
+        assert_eq!(s.get(&k).map(|u| u.n), Some(9), "mode {M}: the new one");
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}

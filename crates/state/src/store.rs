@@ -311,8 +311,6 @@ pub struct Units<U: Unit> {
     writing: Option<(u32, bool)>,
     /// A whole snapshot being merged with the base (`U::EVICT`).
     whole: Option<whole::WholeRun>,
-    /// Keys removed since the last snapshot, when `mark_all_dirty` ran.
-    whole_removed: FastSet<Key>,
     /// Vshards whose units in the base were all read back (`load_span`)
     /// and none left RAM since (IndexOnly: only then is a vshard whole in
     /// RAM, the base keeping no entry per key).
@@ -350,7 +348,6 @@ impl<U: Unit> Units<U> {
             cache: Cache::default(),
             writing: None,
             whole: None,
-            whole_removed: FastSet::default(),
             span_loaded: FastSet::default(),
             home,
             cold: BlockFiles::default(),
@@ -632,19 +629,14 @@ impl<U: Unit> Units<U> {
         if self.snap.unmarked {
             return;
         }
-        if U::EVICT != Evict::Off {
-            // Units out of RAM join through the merge with the base
-            // (`whole_begin`); keys removed since the last file must not.
-            let map = &self.map;
-            let mut removed = FastSet::default();
-            for k in self.snap.dirty.by_vshard.values().flatten().chain(self.snap.snap_pending.by_vshard.values().flatten()) {
-                if !map.contains_key(k) {
-                    removed.insert(*k);
-                }
-            }
-            self.whole_removed = removed;
-        }
         let mut dirty = VShardKeys::default();
+        if U::EVICT == Evict::IndexOnly && self.cache.base().is_some() {
+            // Units out of RAM join through the merge with the base
+            // (`whole_begin`). A key removed since the last file keeps its
+            // mark: nothing else tells that the base's record of it is old.
+            let map = &self.map;
+            self.snap.dirty.iter().chain(self.snap.snap_pending.iter()).filter(|k| !map.contains_key(&k.1)).for_each(|k| dirty.insert(k));
+        }
         for b in self.map.keys() {
             dirty.insert(bkey(*b));
         }

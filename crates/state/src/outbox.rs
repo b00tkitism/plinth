@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use plinth_core::cmd::{ForgetStreams, HeldKey, Requeue};
 use plinth_core::engine::{Item, StreamEntry};
-use plinth_core::{KeyAt, Key, DcId, GroupId, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::{KeyAt, Key, DcId, FastSet, GroupId, MoveUnit, StreamKey, StreamSeq};
 
 use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
 
@@ -286,6 +286,7 @@ impl<I: Item> Outbox<I> {
         let spilled_before = out.spilled_len();
         let slack_before = out.queue_slack();
         out.applied = applied;
+        self.streams.consumed = self.streams.consumed.saturating_add(applied.0 - old.0);
         let mut dropped = 0usize;
         while out.entries.front().is_some_and(|e| e.entry.seq <= out.applied) {
             if let Some(e) = out.entries.pop_front() {
@@ -354,15 +355,12 @@ impl<I: Item> Outbox<I> {
             // `unblocks` (every earlier entry for it was consumed:
             // `Held::wait`). The rest pass only behind it: if it bounces
             // again, they bounce too and nothing swaps.
-            let mut first: Vec<Key> = Vec::new();
+            let mut first: FastSet<Key> = FastSet::default();
             let bounced: Vec<(HeldEntry<I>, bool)> = h
                 .bounced
                 .into_iter()
                 .map(|e| {
-                    let lead = !first.contains(&e.to.key);
-                    if lead {
-                        first.push(e.to.key);
-                    }
+                    let lead = first.insert(e.to.key);
                     (e, lead)
                 })
                 .collect();
@@ -449,6 +447,7 @@ mod tests {
     use super::*;
     use crate::codec::Dec;
     use crate::tiny::{Note, Notes};
+    use plinth_core::LogTime;
 
     #[test]
     fn an_outbox_of_any_item_sequences_acknowledges_and_round_trips() {
@@ -553,7 +552,7 @@ mod tests {
         let e1 = o.streams.out[&old].entries[0].entry.clone();
         let e2 = o.streams.out[&old].entries[1].entry.clone();
         o.ack(old, 0, StreamSeq(1), &[e1], |_| Some(DcId(2))).unwrap();
-        o.streams.prune(me);
+        o.streams.prune(me, 0, LogTime(0));
         let mut out = Vec::new();
         o.streams.encode::<Notes>(&mut out);
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
@@ -590,7 +589,7 @@ mod tests {
         let old = new[0].0;
         let e1 = o.streams.out[&old].entries[0].entry.clone();
         o.ack(old, 0, StreamSeq(1), &[e1], |_| None).unwrap();
-        o.streams.prune(me);
+        o.streams.prune(me, 0, LogTime(0));
         o.enqueue(src, at(2), Some(GroupId(9)), Note(2), &mut new);
         assert_eq!(sent(&o), vec![], "2 waits behind 1");
         let held = &o.streams.held[&HeldKey::Dst(DcId(1), MoveUnit::Key(k))];
@@ -612,7 +611,7 @@ mod tests {
         let at = |dc| KeyAt { key: k, dc: DcId(dc) };
         let mut new = Vec::new();
         o.enqueue(src, at(1), None, Note(1), &mut new);
-        o.streams.prune((DcId(1), GroupId(1)));
+        o.streams.prune((DcId(1), GroupId(1)), 0, LogTime(0));
         o.enqueue(src, at(2), Some(GroupId(9)), Note(2), &mut new);
         assert_eq!(order(&o, &new), vec![], "2 waits behind 1");
         let keys = vec![(HeldKey::Dst(DcId(1), MoveUnit::VShard(k.vshard())), Some(GroupId(2)))];

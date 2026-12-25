@@ -245,7 +245,7 @@ fn a_skip_consumes_its_sequences_without_the_engine() {
     assert_eq!(fx.applied, vec![(inbound(), StreamSeq(4))]);
     let s = &h.s.sh.outbox.streams.inbound[&inbound()];
     assert_eq!((s.applied, s.bounced.len()), (StreamSeq(4), 1), "nothing bounced");
-    assert!(s.blocked.contains(&key(3)), "a blocked key stays blocked");
+    assert!(s.blocked.contains_key(&key(3)), "a blocked key stays blocked");
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE), "no engine call");
     h.one(stamp(5, 2, 7));
     assert_eq!((applied(&h), h.get(2)), (5, value(1, 7, INITIAL_BALANCE)));
@@ -355,7 +355,7 @@ fn an_unresolved_delivery_bounces_and_blocks_its_key_until_the_requeue() {
     h.one(D { unresolved: true, ..d(1, 2, 5) }.cmd());
     let s = &h.s.sh.outbox.streams.inbound[&inbound()];
     assert_eq!((s.applied, s.bounced.len()), (StreamSeq(1), 1));
-    assert!(s.blocked.contains(&key(2)));
+    assert!(s.blocked.contains_key(&key(2)));
     // Later entries for the key bounce too, until the requeued one.
     h.one(credit(2, 2, 5));
     assert_eq!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.len(), 2);
@@ -583,6 +583,61 @@ fn whole_snapshot(h: &mut H) -> (Vec<u8>, Vec<u8>) {
     Kv::side_begin(&mut h.s);
     let side = Kv::side_next(&mut h.s, 1 << 20).unwrap();
     (file, side)
+}
+
+/// The records of a snapshot file.
+fn snapshot_records(mut file: &[u8]) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| plinth_state::codec::read_record_io(&mut file).unwrap()).collect()
+}
+
+/// While a destination is away its entries pile up in the outbox, which a
+/// snapshot holds outside its units: no record of the file grows with it (a
+/// reader refuses one too long), nor does a chunk. The file still merges and
+/// loads with every entry; one that lacks a piece of it does not.
+#[test]
+fn a_snapshot_with_a_long_outbox_has_no_long_record() {
+    const RECORD: usize = 2 << 20;
+    let mut h = H::new();
+    h.put(1, 7, None);
+    let item = KvItem::Credit { from: KeyAt { key: key(1), dc: DC }, amount: 1 };
+    for i in 0..90_000 {
+        h.s.sh.outbox.enqueue(key(1), KeyAt { key: key(1_000 + i), dc: DC }, Some(OTHER), item.clone(), &mut Vec::new());
+    }
+    h.s.snapshot_begin().unwrap();
+    let chunks: Vec<Vec<u8>> = std::iter::from_fn(|| h.s.snapshot_next(1 << 18)).collect();
+    assert!(chunks.iter().all(|c| c.len() < RECORD), "{:?}", chunks.iter().map(Vec::len).max());
+    let file = chunks.concat();
+    assert!(file.len() > 2 * RECORD, "{} bytes", file.len());
+    let records = snapshot_records(&file);
+    assert!(records.iter().all(|r| r.len() < RECORD), "{:?}", records.iter().map(Vec::len).max());
+
+    h.put(1, 8, None);
+    h.s.snapshot_begin().unwrap();
+    let delta: Vec<u8> = std::iter::from_fn(|| h.s.snapshot_next(1 << 18)).flatten().collect();
+    let mut merged = Vec::new();
+    plinth_state::snapfile::merge(&mut &file[..], &mut [&mut &delta[..] as &mut dyn std::io::Read], &mut merged).unwrap();
+    plinth_state::snapfile::verify(&mut &merged[..]).unwrap();
+    let load = |files: &[&[u8]]| {
+        let mut s = State::new(G, DC, &Tune::default());
+        files.iter().try_for_each(|f| s.restore_chunk(f)).map(|()| s)
+    };
+    for files in [&[&file[..], &delta[..]][..], &[&merged[..]][..]] {
+        let mut s = load(files).unwrap();
+        s.restore_finish(h.s.applied()).unwrap();
+        assert_eq!(s.sh.outbox.streams, h.s.sh.outbox.streams);
+        assert_eq!(read(&s, 1), value(2, 8, INITIAL_BALANCE));
+    }
+
+    // Record 0 is the header; the outbox's last piece is the one before the
+    // unit's record and the end.
+    let mut short = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        if i != records.len() - 3 {
+            put_record(&mut short, r);
+        }
+    }
+    assert!(load(&[&short]).is_err());
+    assert!(plinth_state::snapfile::verify(&mut &short[..]).is_err());
 }
 
 /// A restored base (`snapfile::regroup`) loads into the new group with the
@@ -1010,6 +1065,43 @@ fn a_delta_goes_on_the_base_of_its_own_move_only() {
     assert_eq!(own.get(1), has);
 }
 
+/// The mover repeats an import step whose answer it lost, also to a new
+/// leader, which has nothing staged: the unit is here, so the step is done.
+/// Another export of the unit is another move's: refused, as is a repeat
+/// that comes after the unit serves.
+#[test]
+fn a_repeated_import_is_done() {
+    let done = KvReply::Done { version: 0 };
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard())] {
+        let mut from = H::new();
+        from.put(1, 7, None);
+        let has = from.get(1);
+        let mut to = away_group(unit);
+        assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 2 })).0, done);
+        from.s.export_begin(unit, 2).unwrap();
+        let object = stage(&mut from, &mut to, unit);
+        let import = mv(MoveCmd::Import { unit, object: object.clone() });
+        assert!(!to.s.imported(unit, &object));
+        let twice = to.apply(vec![import.clone(), import.clone()]).results;
+        assert_eq!(twice, vec![done.clone(), done.clone()], "{unit:?}");
+        let (me, dc) = (to.s.sh.group, to.s.sh.dc);
+        let (file, side) = whole_snapshot(&mut to);
+        let mut s = State::new(me, dc, &Tune::default());
+        [file, side].iter().for_each(|f| s.restore_chunk(f).unwrap());
+        s.restore_finish(to.s.applied()).unwrap();
+        let mut to = H { s, index: to.index };
+        assert!(to.s.imported(unit, &object));
+        assert!(matches!(to.s.import_needs(std::slice::from_ref(&import))[..], [(_, plinth_state::ImportNeed::Ready)]), "{unit:?}: fetched again");
+        assert_eq!(to.one(import.clone()).0, done, "{unit:?}");
+        let other = MoveCmd::Import { unit, object: ObjectRef { crc: object.crc ^ 1, ..object.clone() } };
+        assert!(matches!(to.one(mv(other)).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: another move's");
+        assert_eq!(to.one(mv(MoveCmd::Activate { unit, epoch: 2 })).0, done);
+        assert_eq!(to.get(1), has, "{unit:?}");
+        assert!(!to.s.imported(unit, &object));
+        assert!(matches!(to.one(import).0, KvReply::Err(CoreError::Invalid(_))), "{unit:?}: it serves");
+    }
+}
+
 /// The last steps of a key's move may be among the writes a restored group
 /// lost. It serves the key it had frozen, at the epoch of that move. The key
 /// it had imported it serves once the old home let that go to its DC: until
@@ -1157,4 +1249,124 @@ fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
         assert_eq!(h.one(requeue).1.outbox.len(), 1, "{unit:?}: the credit goes");
         assert_eq!(h.one(freeze).0, KvReply::Done { version: 0 }, "{unit:?}");
     }
+}
+
+// ----- a key that left and came back --------------------------------------
+
+/// A group for `unit` to move to: one of another DC for a key, a new one of
+/// this DC for a vshard.
+fn away_group(unit: MoveUnit) -> H {
+    match unit {
+        MoveUnit::Key(_) => H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2)),
+        MoveUnit::VShard(_) => H { s: State::new(OTHER, DC, &Tune::default()), index: 0 },
+    }
+}
+
+/// Move `unit` from `from`, drained, to `to`, which serves it at `epoch`.
+fn move_over(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
+    move_in(from, to, unit, epoch);
+    let home = to.s.sh.dc;
+    assert_eq!(from.one(mv(MoveCmd::Release { unit, home, epoch })).0, KvReply::Done { version: 0 });
+    let requeue = to.s.requeue_due(|_, _| None, &[unit], 16).expect("the unit's own hold ends");
+    to.one(requeue);
+}
+
+fn slice() -> KvCmd {
+    KvCmd::Core(CoreCmd::Slice(Slice { close: true }))
+}
+
+/// An entry bounced while its key was away. The key is back before the
+/// source sent the next one, which it had put on the stream already: that
+/// one bounces too, whether the source has heard of the first bounce
+/// (`acked`) or not, until the first comes again.
+#[test]
+fn an_entry_does_not_overtake_one_that_bounced_while_its_key_was_away() {
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard())] {
+        for heard in [false, true] {
+            let mut h = H::new();
+            h.put(1, 7, None);
+            h.put(2, 7, None);
+            let mut other = away_group(unit);
+            move_over(&mut h, &mut other, unit, 2);
+            h.one(credit(1, 1, 5));
+            // An entry of another key carries what the source has heard.
+            let other_key = (2..=8).find(|id| key(*id).vshard() != key(1).vshard()).unwrap();
+            h.one(D { acked: u64::from(heard), ..d(2, other_key, 1) }.cmd());
+            h.one(slice());
+            // The block survives a snapshot as well.
+            let mut h = restored_as(&mut h, G);
+            move_over(&mut other, &mut h, unit, 3);
+            let had = h.get(1);
+            h.one(D { acked: u64::from(heard), ..d(3, 1, 10) }.cmd());
+            assert_eq!(h.get(1), had, "{unit:?}, heard {heard}: 3 overtook 1");
+            h.one(D { unblocks: true, acked: 3, ..d(4, 1, 5) }.cmd());
+            h.one(D { acked: 3, ..d(5, 1, 10) }.cmd());
+            assert_eq!(h.get(1), value(1, 7, INITIAL_BALANCE + 15), "{unit:?}: both in order");
+        }
+    }
+}
+
+/// A key that left for good does not stay blocked for ever: a week after
+/// its last bounce the block goes, unless the source has not heard of the
+/// bounce yet. A key served here stays blocked.
+#[test]
+fn a_key_that_left_is_not_blocked_for_ever() {
+    const WEEK_MS: u64 = 7 * 24 * 3_600 * 1_000;
+    let unit = MoveUnit::Key(key(1));
+    let mut h = H::new();
+    h.put(1, 7, None);
+    h.put(2, 7, None);
+    move_over(&mut h, &mut away_group(unit), unit, 2);
+    h.one(credit(1, 1, 5));
+    h.one(D { unresolved: true, ..d(2, 2, 5) }.cmd());
+    let slice_at = |h: &mut H, ms: u64| {
+        h.index += 1;
+        h.s.apply(LogIndex(h.index), 1, LogTime(ms), &[slice()], &mut Effects::default());
+        [1, 2].map(|id| h.s.sh.outbox.streams.is_blocked(&inbound(), key(id)))
+    };
+    assert_eq!(slice_at(&mut h, WEEK_MS / 2), [true, true]);
+    assert_eq!(slice_at(&mut h, 2 * WEEK_MS), [true, true], "the source has not heard of the bounces");
+    h.one(skip(3, 3, 2));
+    assert_eq!(slice_at(&mut h, 3 * WEEK_MS), [false, true]);
+}
+
+/// While a group is away the positions of the entries for it stay. A slice
+/// does not walk them all each time: the walks cost about what the entries
+/// consumed meanwhile did. What those leave goes all the same, at the same
+/// slice in a state loaded from a snapshot.
+#[test]
+fn slices_do_not_walk_a_backlog_over_and_over() {
+    use plinth_state::streams::POSITIONS_WALKED;
+    const BACKLOG: u64 = 50_000;
+    const STEPS: u64 = 200;
+    let mut h = H::new();
+    let send = |h: &mut H, to: u64, group: GroupId| {
+        let to = KeyAt { key: key(to), dc: DC };
+        h.s.sh.outbox.enqueue(key(1), to, Some(group), KvItem::Refund { amount: 1 }, &mut Vec::new());
+    };
+    let busy = GroupId(3);
+    (0..BACKLOG).for_each(|i| send(&mut h, 1_000 + i, OTHER));
+    // From a slice at 100 s on, each the next ms.
+    h.s.apply(LogIndex(100), 1, LogTime(100_000), &[slice()], &mut Effects::default());
+    h.index = 100;
+    let step = |h: &mut H, n: u64| {
+        send(h, 1_000_000 + n, busy);
+        h.one(ack(sk(G, busy), h.s.outbox_last(sk(G, busy)).0, 0));
+        h.s.sh.time = LogTime(100_000 + n);
+        h.one(slice());
+        h.s.sh.outbox.streams.pending.len() as u64
+    };
+    POSITIONS_WALKED.set(0);
+    (0..STEPS).for_each(|n| assert!(step(&mut h, n) <= BACKLOG + n + 1));
+    assert!(POSITIONS_WALKED.get() as u64 <= 4 * STEPS, "{} positions walked", POSITIONS_WALKED.get());
+    let mut loaded = restored_as(&mut h, G);
+    for h in [&mut h, &mut loaded] {
+        assert!(step(h, STEPS) > BACKLOG);
+        // A minute later the dead ones go, the live ones stay.
+        assert_eq!(step(h, 70_000 + STEPS), BACKLOG, "a minute later");
+        // The group is back.
+        h.one(ack(sk(G, OTHER), BACKLOG, 0));
+        assert_eq!(step(h, 70_001 + STEPS), 0);
+    }
+    assert_eq!(h.s.sh.outbox.streams, loaded.s.sh.outbox.streams);
 }

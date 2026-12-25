@@ -941,6 +941,29 @@ fn an_import_still_fetched_ends_when_its_move_aborts() {
     assert!(matches!(import, Some(Err(_))), "{import:?}");
 }
 
+/// The mover repeats an import step whose answer was lost: the leader says
+/// that it is done, without fetching the export again (S3 has it no more).
+#[test]
+fn a_repeated_import_step_is_answered_without_a_fetch() {
+    let (mut w, helpers, l, _client, key) = leased_cluster();
+    let (g2, unit) = (GroupId(2), MoveUnit::VShard(key.vshard()));
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let live = |base| Admin::ExportLive { group: GROUP, unit, epoch: 2, base };
+    let (r, base) = move_step(&mut w, &helpers, &mut s3, l, live(None));
+    assert_eq!(r, Ok(()));
+    let import = Admin::Import { group: g2, unit, object: base.clone().expect("the base") };
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, import.clone()).0, Ok(()));
+    assert_eq!(move_step(&mut w, &helpers, &mut BTreeMap::new(), l2, import).0, Ok(()), "the base again");
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l, Admin::Freeze { group: GROUP, unit, epoch: 2 }).0, Ok(()));
+    let (r, delta) = move_step(&mut w, &helpers, &mut s3, l, live(base));
+    assert_eq!(r, Ok(()));
+    let import = Admin::ImportDelta { group: g2, unit, object: delta.expect("the delta"), epoch: 2 };
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, import.clone()).0, Ok(()));
+    assert_eq!(move_step(&mut w, &helpers, &mut BTreeMap::new(), l2, import).0, Ok(()), "the delta again");
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, Admin::Activate { group: g2, unit, epoch: 2 }).0, Ok(()));
+}
+
 #[derive(Default)]
 pub(crate) struct MoveFrames {
     /// Files named as damaged (`serve_lone` only).
@@ -1397,6 +1420,61 @@ fn index_merge_is_proposed_by_the_leader_only() {
         lead.is_some() && follow.is_some()
     }), "index merge not answered: {}", w.describe());
     assert!(matches!(follow, Some(Err(_))));
+}
+
+/// Many keys with long run lists are due at once (an imported vshard; a
+/// helper that was away): each job and its answer, which repeats the runs,
+/// fits a frame, and the runs left out go with the next jobs, in order. A
+/// key whose block alone would fit waits: there is nothing to fold.
+#[test]
+fn a_reindex_job_fits_a_frame_whatever_is_due() {
+    use plinth_core::cmd::{CarriedRun, KeyMerge, ObjectRef, RunFile, RunRef};
+    use plinth_core::limits::CLIENT_FRAME_MAX;
+    type Jobs = Vec<(Key, Vec<RunRef>)>;
+    let (mut w, helpers, l) = serving_cluster();
+    let block = |k: u64| RunRef { file: RunFile::Merged(ObjectRef { key: format!("runs/1/{k:020}.blk"), len: 9, crc: 1 }), offset: 0, len: 9 };
+    let warm = |n: u64| RunRef { file: RunFile::Warm { group: GROUP, seg: LogIndex(0) }, offset: n * 10, len: 10 };
+    let due: Jobs = (0..1_024).map(|k| (key(k), std::iter::once(block(k)).chain((0..300).map(warm)).collect())).collect();
+    let cold = |w: &mut World, set: &mut dyn FnMut(&mut Jobs)| {
+        let leader = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("a leader");
+        set(&mut leader.state_mut().eng.cold);
+    };
+    cold(&mut w, &mut |c| c.clone_from(&due));
+    let mut sent: BTreeMap<Key, Vec<RunRef>> = BTreeMap::new();
+    let mut jobs_sent = 0;
+    while sent.values().map(Vec::len).sum::<usize>() < 1_024 * 301 {
+        let mut job = None;
+        assert!(w.run_until(5_000, |w| {
+            for f in w.take_frames(helpers[l]) {
+                if let Ok(FromEngine::IndexRuns { jobs, .. }) = from_bytes::<FromEngine>(&f) {
+                    assert!(f.len() < CLIENT_FRAME_MAX / 2, "a frame of {} bytes", f.len());
+                    job = Some(jobs);
+                }
+            }
+            job.is_some()
+        }), "no job after {jobs_sent}");
+        let jobs = job.unwrap_or_default();
+        jobs_sent += 1;
+        // What a job folds is no longer due.
+        cold(&mut w, &mut |c| {
+            for (k, runs) in &jobs {
+                assert!(!matches!(runs[..], [RunRef { file: RunFile::Merged(_), .. }]), "{k:?}: a block alone");
+                let left = &mut c.iter_mut().find(|(x, _)| x == k).expect("due").1;
+                assert!(left.starts_with(runs), "{k:?}: not the start of what is due");
+                left.drain(..runs.len());
+            }
+            c.retain(|(_, runs)| !runs.is_empty());
+        });
+        let keys = jobs.iter().map(|(k, runs)| KeyMerge { key: *k, replaces: runs.clone(), offset: 0, len: 0, sealed: 0, freed: vec![], carried: vec![CarriedRun { offset: 0, record: 0 }; runs.len()] });
+        let answer = ToEngine::Admin(Admin::IndexMerge { group: GROUP, merged: ObjectRef { key: "runs/1/x.blk".into(), len: 9, crc: 1 }, keys: keys.collect() });
+        assert!(to_bytes(&answer).len() < CLIENT_FRAME_MAX / 2);
+        w.control(helpers[l], &answer);
+        for (k, runs) in jobs {
+            sent.entry(k).or_default().extend(runs);
+        }
+    }
+    assert!(jobs_sent > 1);
+    assert!(sent.into_iter().eq(due), "every run once, in order");
 }
 
 /// GC parts of the status: only a loaded leader knows its warm floor

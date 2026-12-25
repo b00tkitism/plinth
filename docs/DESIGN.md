@@ -714,12 +714,13 @@ counts.
 A snapshot file is a sequence of records:
 
 ```
-header, global, (unit | tombstone)..., end
+header, global..., (unit | tombstone)..., end
 ```
 
 `global` holds everything outside the units (vshards with their streams and
 outbox, cursors, the newest batch time, the group settings) and is written
-whole each time. The unit records are the units changed since the previous
+whole each time, in records of 1 MiB: the outbox may be long, and a reader
+refuses a record above 1 GiB. The unit records are the units changed since the previous
 snapshot. The header names the index the file covers and the index its changes
 start after (0 for a full base). A chain restores only if it starts with a base
 and each file follows the one before; restore and merge refuse any other
@@ -1090,7 +1091,9 @@ still serves `v`:
 7. B commits `Activate(v, e+1)` and serves. A commits `Release` and drops `v`.
 
 An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
-`DropImport` on B, which also ends an import B still fetches. Every step
+`DropImport` on B, which also ends an import B still fetches. A step whose
+answer was lost is sent again and answers the same: B notes with the inactive
+unit which export it came from, and does not fetch that again. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
@@ -1175,7 +1178,10 @@ key is not served there, its unit is frozen, or the entry was prepared while
 the key was not served. Bounced sequences go back in every acknowledgement
 until the source has moved past them, so a lost ack loses nothing. The key is
 then blocked on that stream: every later entry for it bounces too, until one
-marked `unblocks` arrives. No entry overtakes one that bounced.
+marked `unblocks` arrives. No entry overtakes one that bounced. A key that
+left stays blocked too, for 7 days after its last bounce: it may come back
+while entries sent before the bounce was heard of are still on their way. The
+first entry to a key that came back sooner may thus bounce once more.
 
 A key may move to another DC while entries for it are on their way to its old
 home or held for it. The source knows where each key's latest entry is

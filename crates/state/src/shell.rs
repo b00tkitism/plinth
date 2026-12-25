@@ -8,7 +8,7 @@ use plinth_core::{KeyAt, Key, DcId, GroupId, LogTime, MoveUnit, VShardId};
 
 use crate::store::UnitStatus;
 use crate::store::{bkey, BKey};
-use crate::streams::{unit_has, Dst, UNKNOWN_GROUP};
+use crate::streams::{Dst, Streams, UNKNOWN_GROUP};
 use crate::store::Unit;
 use crate::hooks::ShellEngine;
 use crate::Shell;
@@ -34,27 +34,27 @@ impl<E: ShellEngine> Shell<E> {
 
     /// Drop stream state that no longer matters (`Streams::prune`), and
     /// the marks of units gone from here that have nothing left in flight
-    /// or held. Run by every `Slice`.
+    /// or held. Run by every `Slice`; what walks held entries or blocked
+    /// keys waits for the walk over the positions (`Streams::prune`).
     pub(crate) fn prune_streams(&mut self) {
-        self.outbox.streams.prune(self.me());
+        let held_total = self.outbox.tally.held_total();
+        let due = self.outbox.streams.prune(self.me(), held_total, self.time);
         let (vshards, keys, held) = (&self.vshards, &self.units, &self.outbox.streams.held);
+        let mut sources = None;
+        let mut waits = |unit: &MoveUnit| match due {
+            true => sources.get_or_insert_with(|| Streams::held_sources(held)).as_ref().is_none_or(|s| s.contains(unit)),
+            false => held_total > 0,
+        };
         self.outbox.streams.marks.retain(|unit, mark| {
             let here = match *unit {
                 MoveUnit::VShard(v) => vshards.contains_key(&v),
                 MoveUnit::Key(b) => keys.get(&bkey(b)).is_some(),
             };
-            let held = held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| unit_has(*unit, s)));
-            here || !mark.at.is_empty() || held
+            here || !mark.at.is_empty() || waits(unit)
         });
-        // A blocked key whose vshard is not here any more, or that moved
-        // to another DC, would bounce anyway: forget it (its requeued
-        // entries go to its new group or DC).
-        let gone = |b: &Key| keys.get(&bkey(*b)).is_none() && vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(b));
-        if self.outbox.streams.blocked_keys > 0 {
-            for s in self.outbox.streams.inbound.values_mut() {
-                s.blocked.retain(|b| !gone(b));
-            }
-            self.outbox.streams.recount_blocked();
+        let left = |b: Key| keys.get(&bkey(b)).is_none() && vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(&b));
+        if due {
+            self.outbox.streams.prune_blocked(self.time, left);
         }
     }
 

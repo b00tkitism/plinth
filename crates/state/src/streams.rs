@@ -26,11 +26,12 @@
 //! order when it drains. A stream is then: spilled ranges, then RAM
 //! entries, consecutive.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use plinth_core::cmd::HeldKey;
 use plinth_core::engine::{Item, StreamEntry};
-use plinth_core::{KeyAt, Key, DcId, FastMap, GroupId, LogIndex, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::limits::DAY_MS;
+use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 #[cfg(any(test, feature = "testkit"))]
 use plinth_core::VShardId;
 use plinth_wire::DecodeError;
@@ -361,18 +362,36 @@ pub struct InStream<I> {
     /// ascending: every ack carries them again, so a lost ack loses none.
     /// Dropped once a delivery says the source's `acked` covers them.
     pub bounced: Vec<StreamEntry<I>>,
-    /// Keys with an entry bounced on this stream: every later entry for
-    /// one bounces too, until an entry marked `unblocks` arrives (the
-    /// bounced one, requeued). So no entry overtakes one that bounced.
-    pub blocked: BTreeSet<Key>,
+    /// Keys with an entry bounced on this stream, and when the last one
+    /// did: every later entry for one bounces too, until an entry marked
+    /// `unblocks` arrives (the bounced one, requeued). So no entry
+    /// overtakes one that bounced.
+    pub blocked: BTreeMap<Key, LogTime>,
     /// The source epoch this stream rebased into (`StreamEpoch::Rebase`):
     /// entries of only this epoch are taken.
     pub epoch: u64,
 }
 
+/// How long a key that left stays blocked after its last bounce: entries
+/// its source had put on the stream before it heard of the bounce may still
+/// come, and the key may be back by then. The bounced entry itself went to
+/// the key's new home, so nothing here says when the last of them came.
+const BLOCK_KEEP_MS: u64 = 7 * DAY_MS;
+
+/// A prune over no more than this is done at every slice (`prune_due`).
+const PRUNE_FREE: u64 = 4_096;
+/// A prune is due after this long, however little was consumed.
+const PRUNE_EVERY_MS: u64 = 60_000;
+
+#[cfg(any(test, feature = "testkit"))]
+thread_local! {
+    /// Positions the prunes of this thread walked, for tests of their cost.
+    pub static POSITIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<I> Default for InStream<I> {
     fn default() -> Self {
-        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeSet::new(), epoch: 0 }
+        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeMap::new(), epoch: 0 }
     }
 }
 
@@ -405,6 +424,9 @@ pub struct Held<I> {
     /// For a `Src` key: the group the unit came from (asked whether it is
     /// drained). `None` for `Dst` keys.
     pub from: Option<GroupId>,
+    /// For a `Src` key: `(crc, len)` of the export imported last, the base
+    /// or its delta (`State::imported`).
+    pub object: Option<(u32, u64)>,
     /// Bounced entries, in stream order.
     pub bounced: VecDeque<HeldEntry<I>>,
     /// Entries held when made or requeued, in order.
@@ -419,7 +441,7 @@ pub struct Held<I> {
 
 impl<I> Default for Held<I> {
     fn default() -> Self {
-        Self { from: None, bounced: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
+        Self { from: None, object: None, bounced: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
     }
 }
 
@@ -476,6 +498,11 @@ pub struct Streams<I> {
     pub pending: FastMap<Key, (DcId, GroupId, StreamSeq)>,
     /// Per frozen unit: the freeze it stands under.
     pub marks: BTreeMap<MoveUnit, Mark>,
+    /// Entries destinations consumed since the last prune: each may have
+    /// left a dead position.
+    pub consumed: u64,
+    /// When the last prune was.
+    pub pruned_at: LogTime,
     /// Keys in every inbound stream's `blocked` (derived, for RAM).
     pub blocked_keys: usize,
     /// This group's source epoch (`StreamEpoch::Start`): frames carry it,
@@ -495,6 +522,8 @@ impl<I> Default for Streams<I> {
             held: BTreeMap::new(),
             pending: FastMap::default(),
             marks: BTreeMap::new(),
+            consumed: 0,
+            pruned_at: LogTime(0),
             blocked_keys: 0,
             epoch: 0,
             replaced: BTreeMap::new(),
@@ -541,24 +570,24 @@ impl<I> Streams<I> {
         h.wait.iter().any(|(k, seq)| self.live(k, *seq))
     }
 
-    /// Inbound stream `stream` bounced an entry for `b`: later ones for
-    /// `b` bounce too until one marked `unblocks` arrives.
-    pub fn block(&mut self, stream: StreamKey, b: Key) {
-        if self.inbound.entry(stream).or_default().blocked.insert(b) {
+    /// Inbound stream `stream` bounced an entry for `b` at `now`: later
+    /// ones for `b` bounce too until one marked `unblocks` arrives.
+    pub fn block(&mut self, stream: StreamKey, b: Key, now: LogTime) {
+        if self.inbound.entry(stream).or_default().blocked.insert(b, now).is_none() {
             self.blocked_keys += 1;
         }
     }
 
     /// `b` takes entries on inbound stream `stream` again.
     pub fn unblock(&mut self, stream: StreamKey, b: Key) {
-        if self.inbound.get_mut(&stream).is_some_and(|s| s.blocked.remove(&b)) {
+        if self.inbound.get_mut(&stream).is_some_and(|s| s.blocked.remove(&b).is_some()) {
             self.blocked_keys = self.blocked_keys.saturating_sub(1);
         }
     }
 
     /// True if inbound stream `stream` bounces every entry for `b`.
     pub fn is_blocked(&self, stream: &StreamKey, b: Key) -> bool {
-        self.inbound.get(stream).is_some_and(|s| !s.blocked.is_empty() && s.blocked.contains(&b))
+        self.inbound.get(stream).is_some_and(|s| !s.blocked.is_empty() && s.blocked.contains_key(&b))
     }
 
     /// True if a stream, held entry, pending position or mark names group
@@ -635,6 +664,20 @@ impl<I> Streams<I> {
         Ok(())
     }
 
+    /// Drop the blocks at `now` of keys that left (`left`) and did not
+    /// bounce for `BLOCK_KEEP_MS`, unless the source has not recorded their
+    /// bounce yet. O(blocked keys).
+    pub(crate) fn prune_blocked(&mut self, now: LogTime, left: impl Fn(Key) -> bool) {
+        if self.blocked_keys == 0 {
+            return;
+        }
+        let old = now.minus_ms(BLOCK_KEEP_MS);
+        for InStream { blocked, bounced, .. } in self.inbound.values_mut() {
+            blocked.retain(|k, at| *at > old || !left(*k) || bounced.iter().any(|e| e.key == *k));
+        }
+        self.recount_blocked();
+    }
+
     /// Recount `blocked_keys` after inbound streams were dropped or
     /// decoded. O(inbound streams).
     pub(crate) fn recount_blocked(&mut self) {
@@ -687,7 +730,7 @@ impl<I> Streams<I> {
         let pending = hash_entry_bytes(std::mem::size_of::<(Key, (DcId, GroupId, StreamSeq))>());
         let held = btree_entry_bytes(std::mem::size_of::<(HeldKey, Held<I>)>());
         let marks = btree_entry_bytes(std::mem::size_of::<(MoveUnit, Mark)>());
-        let blocked = btree_entry_bytes(std::mem::size_of::<Key>());
+        let blocked = btree_entry_bytes(std::mem::size_of::<(Key, LogTime)>());
         // One wait position per held key (a key rarely has more).
         let wait = std::mem::size_of::<(StreamKey, StreamSeq)>();
         self.out.len() * out
@@ -698,18 +741,48 @@ impl<I> Streams<I> {
             + self.marks.len() * marks
     }
 
-    /// Drop what no longer matters: consumed `pending` positions and
-    /// consumed marks. `me` is this group. O(entries of the two maps); run
-    /// by every `Slice`.
-    pub(crate) fn prune(&mut self, me: Dst) {
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.retain(|k, at| self.unfinished(me, *k, *at));
-        self.pending = pending;
+    /// Drop what no longer matters: consumed marks, and consumed `pending`
+    /// positions if a walk over them is due (`prune_due`; returned).
+    /// `me` is this group, `held` the held entries. Run by every `Slice`.
+    pub(crate) fn prune(&mut self, me: Dst, held: u64, now: LogTime) -> bool {
         let out = &self.out;
         let live = |k: &StreamKey, seq: StreamSeq| out.get(k).is_some_and(|s| s.applied < seq);
         for m in self.marks.values_mut() {
             m.at.retain(|(k, seq)| live(k, *seq));
         }
+        if !self.prune_due(held, now) {
+            return false;
+        }
+        self.consumed = 0;
+        self.pruned_at = now;
+        #[cfg(any(test, feature = "testkit"))]
+        POSITIONS_WALKED.set(POSITIONS_WALKED.get() + self.pending.len());
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain(|k, at| self.unfinished(me, *k, *at));
+        self.pending = pending;
+        true
+    }
+
+    /// True if walking every position, held entry and blocked key pays at
+    /// `now`: once about as many entries were consumed as it looks at.
+    /// While a destination is away all of them stay, and walking them at
+    /// each slice would cost more the longer it lasts. Decided by
+    /// replicated state alone: a dead position still counts until it goes.
+    fn prune_due(&self, held: u64, now: LogTime) -> bool {
+        let walk = (self.pending.len() as u64).saturating_add(self.blocked_keys as u64).saturating_add(held);
+        walk <= self.consumed.saturating_mul(2).saturating_add(PRUNE_FREE) || now >= self.pruned_at.plus_ms(PRUNE_EVERY_MS)
+    }
+
+    /// The units held entries may be of: `None` if one's source key is not
+    /// known (any unit). O(held entries).
+    pub(crate) fn held_sources(held: &BTreeMap<HeldKey, Held<I>>) -> Option<FastSet<MoveUnit>> {
+        let mut units = FastSet::default();
+        for e in held.values().flat_map(Held::iter) {
+            let src = e.src?;
+            units.insert(MoveUnit::Key(src));
+            units.insert(MoveUnit::VShard(src.vshard()));
+        }
+        Some(units)
     }
 
     /// Encoding (snapshots). Maps in key order.
@@ -730,8 +803,9 @@ impl<I> Streams<I> {
             put_u64(out, s.applied.0);
             put_vec(out, &s.bounced, put_entry::<C>);
             put_len(out, s.blocked.len());
-            for b in &s.blocked {
+            for (b, at) in &s.blocked {
                 put_key(out, *b);
+                put_time(out, *at);
             }
             put_u64(out, s.epoch);
         }
@@ -739,6 +813,10 @@ impl<I> Streams<I> {
         for (k, h) in &self.held {
             put_held_key(out, *k);
             put_option(out, &h.from, |o, g| put_u64(o, g.0));
+            put_option(out, &h.object, |o, (crc, len)| {
+                put_u32(o, *crc);
+                put_u64(o, *len);
+            });
             put_len(out, h.bounced.len());
             for e in &h.bounced {
                 put_held_entry::<C>(out, e);
@@ -772,6 +850,8 @@ impl<I> Streams<I> {
                 put_u64(o, seq.0);
             });
         }
+        put_u64(out, self.consumed);
+        put_time(out, self.pruned_at);
         put_u64(out, self.epoch);
         put_len(out, self.replaced.len());
         for (from, to) in &self.replaced {
@@ -795,19 +875,20 @@ impl<I> Streams<I> {
             let k = get_stream_key(d)?;
             let applied = StreamSeq(d.u64()?);
             let bounced = d.vec("bounced", ENTRY_SHELL_MIN + C::MIN_BYTES, get_entry::<C>)?;
-            let blocked = d.vec("blocked", 9, get_key)?.into_iter().collect();
+            let blocked = d.vec("blocked", 17, |d| Ok((get_key(d)?, get_time(d)?)))?.into_iter().collect();
             let epoch = d.u64()?;
             s.inbound.insert(k, InStream { applied, bounced, blocked, epoch });
         }
         s.recount_blocked();
-        let n = d.len("held", 14)?;
+        let n = d.len("held", 15)?;
         for _ in 0..n {
             let k = get_held_key(d)?;
             let from = d.option(|d| Ok(GroupId(d.u64()?)))?;
+            let object = d.option(|d| Ok((d.u32()?, d.u64()?)))?;
             let bounced = d.vec("held bounced", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
             let later = d.vec("held later", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
-            s.held.insert(k, Held { from, bounced, later, wait });
+            s.held.insert(k, Held { from, object, bounced, later, wait });
         }
         let n = d.len("pending", 27)?;
         for _ in 0..n {
@@ -821,6 +902,8 @@ impl<I> Streams<I> {
             let at = d.vec("mark list", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
             s.marks.insert(unit, Mark { epoch, at });
         }
+        s.consumed = d.u64()?;
+        s.pruned_at = get_time(d)?;
         s.epoch = d.u64()?;
         s.replaced = d.vec("replaced groups", 16, |d| Ok((GroupId(d.u64()?), GroupId(d.u64()?))))?.into_iter().collect();
         Ok(s)
@@ -971,9 +1054,11 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     h.bounced.push_back(held_entry(Some(1), Some(3)));
     h.later.push_back(held_entry(None, None));
     s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
-    s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), ..Held::default() });
+    s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), object: Some((7, 90)), ..Held::default() });
     s.pending.insert(Key::new(0, 6), (DcId(2), GroupId(2), StreamSeq(1)));
     s.marks.insert(MoveUnit::VShard(VShardId(8)), Mark { epoch: 4, at: vec![(key(3), StreamSeq(5))] });
+    s.consumed = 3;
+    s.pruned_at = LogTime(70);
     s.epoch = 8;
     s
 }
@@ -1046,12 +1131,12 @@ mod tests {
         assert_eq!(back.pending, s.pending, "the dead position too");
         // Prune: the dead position goes, the live one and the live mark
         // stay.
-        s.prune(ME);
+        s.prune(ME, 0, LogTime(0));
         assert_eq!(s.pending.len(), 1);
         assert_eq!(s.marks[&MoveUnit::VShard(VShardId(8))].at.len(), 1);
         // Once consumed, the mark list empties.
         s.out.get_mut(&key(3)).unwrap().applied = StreamSeq(5);
-        s.prune(ME);
+        s.prune(ME, 0, LogTime(0));
         assert!(s.marks[&MoveUnit::VShard(VShardId(8))].at.is_empty());
     }
 

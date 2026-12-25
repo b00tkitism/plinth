@@ -381,7 +381,25 @@ impl<E: ShellEngine> State<E> {
         marks
     }
 
+    /// True if `object` is the export the inactive import of `unit` here
+    /// came from (of a live move: its delta, once that is applied). Its step
+    /// is done then: a repeat has nothing to do.
+    pub(crate) fn imported_impl(&self, unit: MoveUnit, object: &ObjectRef) -> bool {
+        self.unit_inactive(unit)
+            && self.sh.outbox.streams.held.get(&HeldKey::Src(unit)).is_some_and(|h| h.object == Some((object.crc, object.len)))
+    }
+
+    fn unit_inactive(&self, unit: MoveUnit) -> bool {
+        match unit {
+            MoveUnit::VShard(v) => self.sh.vshards.get(&v).is_some_and(|vs| vs.status == UnitStatus::Inactive),
+            MoveUnit::Key(key) => self.sh.units.get(&bkey(key)).is_some_and(|b| b.status() == UnitStatus::Inactive),
+        }
+    }
+
     fn import(&mut self, unit: MoveUnit, object: &ObjectRef) -> CoreReply {
+        if self.imported_impl(unit, object) {
+            return self.imported_again(unit);
+        }
         let ready = self
             .sh.staged
             .as_ref()
@@ -430,7 +448,7 @@ impl<E: ShellEngine> State<E> {
         // A key's moved-to note stays until it activates: an
         // aborted move back keeps naming the key's real home.
         // The unit's new entries wait until its old group is drained.
-        self.sh.outbox.streams.held.insert(HeldKey::Src(unit), Held { from: Some(staged.from), ..Held::default() });
+        self.sh.outbox.streams.held.insert(HeldKey::Src(unit), Held { from: Some(staged.from), object: staged.ready, ..Held::default() });
         for (k, mut b) in staged.keys {
             if matches!(unit, MoveUnit::Key(_)) {
                 b.set_status(UnitStatus::Inactive);
@@ -441,12 +459,22 @@ impl<E: ShellEngine> State<E> {
         done0()
     }
 
+    /// A repeat of the import step applied last. A copy of the export staged
+    /// for it is not needed.
+    fn imported_again(&mut self, unit: MoveUnit) -> CoreReply {
+        self.sh.staged.take_if(|s| s.unit == unit);
+        done0()
+    }
+
     /// Apply a staged delta to the inactive vshard its base made (item 38).
     /// Refused unless the import here is the one this move's base made:
     /// the delta was exported at the import's epoch (bases and deltas of
     /// one move share the source's epoch; another move's are at another)
     /// from the import's source group, and the move's epoch is above it.
     fn import_delta(&mut self, unit: MoveUnit, object: &ObjectRef, epoch: u64) -> CoreReply {
+        if self.imported_impl(unit, object) {
+            return self.imported_again(unit);
+        }
         let ready = self
             .sh.staged
             .as_ref()
@@ -482,6 +510,9 @@ impl<E: ShellEngine> State<E> {
             vs.away = new.away;
             vs.lacks_delta = false;
             self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
+        }
+        if let Some(h) = self.sh.outbox.streams.held.get_mut(&HeldKey::Src(unit)) {
+            h.object = st.ready;
         }
         for k in st.tombs {
             self.unschedule(k);
@@ -899,10 +930,8 @@ impl<E: ShellEngine> State<E> {
         cmds.iter()
             .filter_map(|c| match c.core() {
                 Some(CoreCmdRef::Move(MoveCmd::Import { unit, object } | MoveCmd::ImportDelta { unit, object, .. })) => {
-                    let ready = self
-                        .sh.staged
-                        .as_ref()
-                        .is_some_and(|s| s.unit == *unit && s.ready == Some((object.crc, object.len)));
+                    let staged = self.sh.staged.as_ref().is_some_and(|s| s.unit == *unit && s.ready == Some((object.crc, object.len)));
+                    let ready = staged || self.imported_impl(*unit, object);
                     Some((*unit, if ready { ImportNeed::Ready } else { ImportNeed::Missing(object.clone()) }))
                 }
                 _ => None,
