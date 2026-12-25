@@ -1700,6 +1700,35 @@ fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
     assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
 }
 
+/// As above, with no descriptor free when the new process lists its
+/// segments and opens the first: that says nothing about them, so it asks
+/// again before it serves, and each is announced whole.
+#[test]
+fn a_restarted_leader_short_of_descriptors_still_announces_its_closed_segments() {
+    let mut c = Lone::new(1, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    let k = key(42);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.hold_warm = true;
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    let snapshot_here = |w: &TestWorld<Kv>| w.disks[0].files.keys().any(|p| p.starts_with("snap/1/") && p.ends_with(".snap"));
+    assert!(c.run_until(10_000, |w, _| snapshot_here(w)), "no local snapshot: {}", c.w.describe());
+    let held = local_segments(&c, 0, G1);
+    assert!(!held.is_empty() && c.newest_snapshot(G1).is_none(), "segments {held:?}, nothing in S3");
+
+    c.hold_warm = false;
+    c.w.disks[0].no_fds = Some(("warm/1".into(), 2));
+    c.restart(0, restore_tune(config(1)));
+    c.wait_serving(0, G1, 10_000);
+    assert!(c.run_until(30_000, |w, _| w.nodes[0].groups.get(&G1).is_some_and(|g| g.status().first_index.0 > held[0])), "no trim: {}", c.w.describe());
+    let lacking: Vec<u64> = held.into_iter().filter(|i| !c.s3.contains_key(&format!("warm/1/{i:020}"))).collect();
+    assert_eq!(lacking, Vec::<u64>::new(), "the log is trimmed past segments S3 lacks");
+    assert_eq!(c.w.disks[0].no_fds, Some(("warm/1".into(), 0)), "the listing and an open failed once");
+}
+
 /// As above, with the segment damaged meanwhile so that it looks like one
 /// left open: it was closed here, so it is not stale. It stays, and neither
 /// a trim nor a snapshot upload passes it before S3 has it.

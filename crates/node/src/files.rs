@@ -177,16 +177,16 @@ const EMFILE: i32 = 24;
 const ENFILE: i32 = 23;
 /// Ticks a job's opens are retried after `EMFILE`/`ENFILE` before the job
 /// is answered `Busy` (one retry per leader tick).
-const FD_RETRIES_MAX: u32 = 40;
+pub(crate) const FD_RETRIES_MAX: u32 = 40;
 
 /// True for `EMFILE`/`ENFILE`.
-fn out_of_fds(e: &IoError) -> bool {
+pub(crate) fn out_of_fds(e: &IoError) -> bool {
     matches!(e, IoError::Os(n) if *n == EMFILE || *n == ENFILE)
 }
 
 /// After an open failed for want of descriptors: close some idle cached
 /// handles (once per failed open, whatever the reads waiting on it).
-fn shed_if_out_of_fds(e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) {
+pub(crate) fn shed_if_out_of_fds(e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) {
     if out_of_fds(e) {
         disk.fds.shed(&mut sink.out);
     }

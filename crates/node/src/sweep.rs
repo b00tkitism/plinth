@@ -34,7 +34,7 @@ use plinth_state::segment::{trailer, TRAILER_BYTES};
 use std::ops::RangeInclusive;
 use std::collections::BTreeMap;
 
-use crate::files::warm_location;
+use crate::files::{out_of_fds, warm_location, FD_RETRIES_MAX};
 
 /// Files checked at once.
 const IN_FLIGHT_MAX: usize = 16;
@@ -42,6 +42,16 @@ const IN_FLIGHT_MAX: usize = 16;
 /// `warm/<group>`.
 pub(crate) fn warm_dir(group: GroupId) -> String {
     format!("warm/{}", group.0)
+}
+
+/// Where the directory's listing is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// Asked, with this token.
+    Asked(u64),
+    /// No descriptor was free: asked again at the next tick.
+    Again,
+    Done,
 }
 
 /// Where one file's check is.
@@ -57,10 +67,13 @@ enum Check {
 /// One run of the sweep.
 pub(crate) struct SegSweep {
     group: GroupId,
-    /// The listing's token, until it answers.
-    listing: Option<u64>,
+    listing: Listing,
     /// Paths not checked yet.
     todo: Vec<String>,
+    /// Paths whose open found no descriptor: opened again at the next tick.
+    again: Vec<String>,
+    /// Retries in a row that found no descriptor.
+    fd_retries: u32,
     /// Checks in flight, by token.
     checks: BTreeMap<u64, Check>,
     /// Stale files removed (for traces and tests).
@@ -85,9 +98,8 @@ impl SegSweep {
     /// Start: list the group's warm directory. Closed segments whose
     /// first index is in `announce` are kept in `closed`.
     pub fn start(group: GroupId, announce: Option<RangeInclusive<LogIndex>>, sink: &mut IoSink) -> Self {
-        let token = sink.token(tag::WARM, group);
-        sink.out.push(Output::List { token, path: warm_dir(group) });
-        Self { group, listing: Some(token.seq), todo: Vec::new(), checks: BTreeMap::new(), removed: Vec::new(), announce, closed: Vec::new() }
+        let listing = list(group, sink);
+        Self { group, listing, todo: Vec::new(), again: Vec::new(), fd_retries: 0, checks: BTreeMap::new(), removed: Vec::new(), announce, closed: Vec::new() }
     }
 
     /// The closed segments to announce, found so far.
@@ -97,7 +109,7 @@ impl SegSweep {
 
     /// True if the token is one of ours.
     pub fn owns(&self, seq: u64) -> bool {
-        self.listing == Some(seq) || self.checks.contains_key(&seq)
+        self.listing == Listing::Asked(seq) || self.checks.contains_key(&seq)
     }
 
     /// Stale files removed so far.
@@ -107,14 +119,28 @@ impl SegSweep {
 
     /// True once every file is checked.
     pub fn done(&self) -> bool {
-        self.listing.is_none() && self.todo.is_empty() && self.checks.is_empty()
+        self.listing == Listing::Done && self.todo.is_empty() && self.again.is_empty() && self.checks.is_empty()
     }
 
-    /// The listing answered. `busy`: paths the writer is writing.
+    /// The listing answered. `busy`: paths the writer is writing. A failed
+    /// one says nothing about the files, and S3 may lack a segment the
+    /// sweep missed for ever: the sweep is not done then.
     pub fn on_listed(&mut self, result: Result<Vec<String>, IoError>, busy: &dyn Fn(&str) -> bool, sink: &mut IoSink) {
-        self.listing = None;
-        // No directory: nothing was ever written here.
-        let names = result.unwrap_or_default();
+        let names = match result {
+            Ok(names) => names,
+            // No directory: nothing was ever written here.
+            Err(IoError::NotFound) => Vec::new(),
+            Err(e) if out_of_fds(&e) => {
+                self.listing = Listing::Again;
+                return;
+            }
+            Err(e) => {
+                sink.fail(format!("group {}: listing warm segments failed: {:?}", self.group.0, e));
+                return;
+            }
+        };
+        self.listing = Listing::Done;
+        self.fd_retries = 0;
         let dir = warm_dir(self.group);
         self.todo = names
             .into_iter()
@@ -122,6 +148,25 @@ impl SegSweep {
             .filter(|p| warm_location(p).is_some_and(|(g, _)| g == self.group))
             .collect();
         self.todo.reverse();
+        self.next(busy, sink);
+    }
+
+    /// Ask again for what found no descriptor free (every tick). A shortage
+    /// that lasts ends the process, as it does for the writer's opens: the
+    /// group needs a leader that serves, and a new process has none open.
+    pub fn retry(&mut self, busy: &dyn Fn(&str) -> bool, sink: &mut IoSink) {
+        if self.listing != Listing::Again && self.again.is_empty() {
+            return;
+        }
+        self.fd_retries += 1;
+        if self.fd_retries > FD_RETRIES_MAX {
+            sink.fail(format!("group {}: no descriptor free to check the warm segments", self.group.0));
+            return;
+        }
+        if self.listing == Listing::Again {
+            self.listing = list(self.group, sink);
+        }
+        self.todo.append(&mut self.again);
         self.next(busy, sink);
     }
 
@@ -141,6 +186,9 @@ impl SegSweep {
     /// `Opened` for one of our tokens.
     pub fn on_opened(&mut self, seq: u64, result: Result<(FileId, u64), IoError>, busy: &dyn Fn(&str) -> bool, sink: &mut IoSink) {
         let Some(Check::Open(path)) = self.checks.remove(&seq) else { return };
+        if result.is_ok() {
+            self.fd_retries = 0;
+        }
         match result {
             Ok((file, len)) if len < TRAILER_BYTES as u64 => {
                 sink.out.push(Output::CloseFile { file });
@@ -153,6 +201,7 @@ impl SegSweep {
                 self.checks.insert(token.seq, Check::Tail { path, file, len });
             }
             Err(IoError::NotFound) => {}
+            Err(e) if out_of_fds(&e) => self.again.push(path),
             Err(_) => self.unreadable(path),
         }
         self.next(busy, sink);
@@ -230,6 +279,13 @@ impl SegSweep {
             }
         }
     }
+}
+
+/// List `group`'s warm directory.
+fn list(group: GroupId, sink: &mut IoSink) -> Listing {
+    let token = sink.token(tag::WARM, group);
+    sink.out.push(Output::List { token, path: warm_dir(group) });
+    Listing::Asked(token.seq)
 }
 
 #[cfg(test)]
@@ -351,5 +407,70 @@ mod tests {
         assert_eq!(closed, vec![seg(2, None), seg(3, None), seg(4, None), seg(5, Some((len, crc32c::crc32c(&whole)))), seg(6, None)]);
         let removes: Vec<&str> = s.out.iter().filter_map(|o| if let Output::Remove { path, .. } = o { Some(path.as_str()) } else { None }).collect();
         assert_eq!(removes, vec!["warm/2/00000000000000000007.seg"], "stale: never closed here");
+    }
+
+    /// A closed segment's name, its length and its last bytes.
+    fn closed_segment() -> (Vec<String>, u64, Vec<u8>) {
+        use plinth_state::segment::{trailer_record, SegmentEnd};
+        let tail = trailer_record(&SegmentEnd { len: 10, records: 1, crc: 7 });
+        (vec!["00000000000000000005.seg".to_string()], 10 + TRAILER_BYTES as u64, tail)
+    }
+
+    const NO_FDS: IoError = IoError::Os(24);
+
+    /// A sweep that found no descriptor free has seen nothing: it lists, and
+    /// opens, again at the next tick, and then finds the closed segment
+    /// whole.
+    #[test]
+    fn what_found_no_descriptor_is_asked_again_at_the_next_tick() {
+        let none = |_: &str| false;
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let mut sw = SegSweep::start(G, Some(LogIndex(1)..=LogIndex(9)), &mut s);
+        s.out.clear();
+        sw.on_listed(Err(NO_FDS), &none, &mut s);
+        assert!(!sw.done(), "nothing is known of the files");
+        assert!(s.out.is_empty() && !sw.owns(1), "not before the tick");
+        sw.retry(&none, &mut s);
+        assert!(matches!(&s.out[..], [Output::List { path, .. }] if path == "warm/2"));
+        assert!(sw.owns(last_seq(&s)));
+        let (names, len, tail) = closed_segment();
+        sw.on_listed(Ok(names), &none, &mut s);
+        let open = last_seq(&s);
+        s.out.clear();
+        sw.on_opened(open, Err(NO_FDS), &none, &mut s);
+        assert!(!sw.done() && sw.closed().is_empty() && s.out.is_empty(), "not damaged, not checked");
+        sw.retry(&none, &mut s);
+        assert_eq!(opens(&s).len(), 1);
+        sw.on_opened(last_seq(&s), Ok((FileId(1), len)), &none, &mut s);
+        sw.on_read(last_seq(&s), Ok(tail), &none, &mut s);
+        assert!(sw.done());
+        assert!(matches!(sw.closed(), [ClosedSeg { path, sum: Some((l, _)), .. }] if path == A && *l == len), "{:?}", sw.closed());
+        s.out.clear();
+        sw.retry(&none, &mut s);
+        assert!(s.out.is_empty() && s.fatal.is_none(), "nothing left to ask");
+    }
+
+    /// A listing the disk refuses ends the process, as the one of the
+    /// snapshots does; so does a want of descriptors that lasts.
+    #[test]
+    fn a_listing_that_keeps_failing_ends_the_process() {
+        let none = |_: &str| false;
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let mut sw = SegSweep::start(G, None, &mut s);
+        sw.on_listed(Err(IoError::Os(5)), &none, &mut s);
+        assert!(!sw.done());
+        assert!(s.fatal.is_some_and(|why| why.contains("listing warm segments failed")));
+
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let mut sw = SegSweep::start(G, None, &mut s);
+        for _ in 0..FD_RETRIES_MAX {
+            sw.on_listed(Err(NO_FDS), &none, &mut s);
+            sw.retry(&none, &mut s);
+        }
+        assert!(s.fatal.is_none());
+        sw.on_listed(Err(NO_FDS), &none, &mut s);
+        sw.retry(&none, &mut s);
+        assert!(!sw.done());
+        assert!(s.fatal.is_some_and(|why| why.contains("no descriptor free")));
     }
 }

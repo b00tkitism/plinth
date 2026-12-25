@@ -1501,11 +1501,21 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Every tick: the sweep asks again for what found no descriptor.
+    fn retry_sweep(&mut self, sink: &mut Sink<E>) {
+        if let Some(sw) = self.sweep.as_mut() {
+            sw.retry(&|p| self.writer.holds(p), sink);
+        }
+    }
+
     /// The sweep of stale segments answered `input`; serve once it is done.
     fn on_sweep(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(sw) = self.sweep.as_mut() else { return };
         let writer = &self.writer;
         let busy = |p: &str| writer.holds(p);
+        if let Input::Listed { result: Err(e), .. } | Input::Opened { result: Err(e), .. } = &input {
+            files::shed_if_out_of_fds(e, env.disk, sink);
+        }
         match input {
             Input::Listed { result, .. } => sw.on_listed(result, &busy, sink),
             Input::Opened { token, result } => sw.on_opened(token.seq, result, &busy, sink),
@@ -2719,6 +2729,7 @@ impl<E: NodeEngine> Leader<E> {
     /// once per second.
     pub fn tick(&mut self, raw: &mut Raw, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.retry_fetches(sink);
+        self.retry_sweep(sink);
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);

@@ -1403,7 +1403,8 @@ serves, and tracks each for trims: replay rewrites only the segments after
 S, and an earlier process may have closed those below it unverified (its
 snapshots then not uploaded either). One of them found without a valid
 trailer is damaged, not left open: it is kept and announced too, and healed
-once S3 has another member's copy. Below the first index all were
+once S3 has another member's copy. While no descriptor is free to list or
+open them it asks again and does not serve. Below the first index all were
 verified before the trim; a snapshot fetched from S3 was uploaded only
 after the segments below it were. The helper's decisions are
 IO-free code, with etcd and S3 behind traits (`Coord`, `ObjectStore`), which
