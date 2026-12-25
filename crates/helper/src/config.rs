@@ -91,11 +91,29 @@ impl HelperConfig {
         if cfg.disk_low_pct < cfg.disk_stop_pct || cfg.disk_low_pct > DISK_PCT_MAX {
             return Err(format!("helper config: disk_low_pct = {}, disk_stop_pct = {}: the first at least the second, and at most {DISK_PCT_MAX}", cfg.disk_low_pct, cfg.disk_stop_pct));
         }
+        cfg.check_stores().map_err(|e| format!("helper config: {e}"))?;
         connectable(&cfg.engine_peer_addr).map_err(|e| format!("helper config: engine_peer_addr = {:?}: {e}", cfg.engine_peer_addr))?;
         if let Some(relay) = cfg.discovery.as_ref().and_then(|d| d.feed_relay.as_deref()) {
             reachable_addr(relay).map_err(|e| format!("helper config: [discovery] feed_relay = {relay:?}: {e}"))?;
         }
         Ok(cfg)
+    }
+
+    /// The engine is told per DC which stores have a file, and trims its log
+    /// by that: its own DC's has to be the home store, and only that one.
+    fn check_stores(&self) -> Result<(), String> {
+        let (home, dc) = (&self.home_s3, self.dc.0);
+        if home.dc != self.dc {
+            return Err(format!("[home_s3] dc = {}, but this helper is of dc = {dc}: name the store of this DC", home.dc.0));
+        }
+        let Some(backup) = &self.backup_s3 else { return Ok(()) };
+        if backup.dc == self.dc {
+            return Err(format!("[backup_s3] dc = {dc} is this helper's own DC: name another DC, whose store keeps the second copy"));
+        }
+        if (&backup.endpoint, &backup.bucket) == (&home.endpoint, &home.bucket) {
+            return Err("[backup_s3] is the same store as [home_s3] (endpoint and bucket): it keeps no second copy".into());
+        }
+        Ok(())
     }
 }
 
@@ -380,6 +398,9 @@ impl AdminConfig {
         for dc in std::iter::once(cfg.dc).chain(cfg.dcs.iter().map(|d| d.id)) {
             dc.check().map_err(|e| format!("admin config: {e}"))?;
         }
+        if let Some(d) = cfg.dcs.iter().find(|d| d.s3.dc != d.id) {
+            return Err(format!("admin config: the s3 of DC {} says dc = {}: name each DC's own store", d.id.0, d.s3.dc.0));
+        }
         Ok(cfg)
     }
 
@@ -431,6 +452,25 @@ mod tests {
         assert!(!c.home_s3.conditional_put);
         assert_eq!((c.home_s3.connect_timeout_ms, c.home_s3.read_timeout_ms), (10_000, 300_000));
         assert_eq!((c.disk_low_pct, c.disk_stop_pct), (10, 5));
+    }
+
+    /// The engine trims its log by which DC's store has a snapshot. A config
+    /// copied from another DC with a store's `dc` left as it was would never
+    /// let it trim, or count the backup's copy as the home one.
+    #[test]
+    fn each_store_is_of_the_dc_it_says() {
+        let of_dc = |n: u8| HELPER.replacen("dc = 1", &format!("dc = {n}"), 1);
+        let backup = |dc: u8, bucket: &str| format!("{HELPER}\n[backup_s3]\ndc = {dc}\nendpoint = \"http://rgw1:7480\"\nbucket = \"{bucket}\"\naccess_key_env = \"A\"\nsecret_key_env = \"B\"");
+        let e = HelperConfig::parse(&of_dc(2)).unwrap_err();
+        assert!(e.contains("[home_s3] dc = 1") && e.contains("dc = 2"), "{e}");
+        let e = HelperConfig::parse(&backup(1, "b")).unwrap_err();
+        assert!(e.contains("[backup_s3] dc = 1"), "{e}");
+        let e = HelperConfig::parse(&backup(2, "bucket-1")).unwrap_err();
+        assert!(e.contains("the same store"), "{e}");
+        assert!(HelperConfig::parse(&backup(2, "b")).is_ok());
+        let admin = |id: u8| format!("dc = 1\n[[dcs]]\nid = {id}\netcd = []\n[dcs.s3]\ndc = 1\nendpoint = \"e\"\nbucket = \"b\"\naccess_key_env = \"A\"\nsecret_key_env = \"B\"");
+        assert!(AdminConfig::parse(&admin(1)).is_ok());
+        assert!(AdminConfig::parse(&admin(2)).unwrap_err().contains("DC 2"));
     }
 
     #[test]
@@ -520,7 +560,7 @@ mod tests {
     /// DC id 0 names no DC and is refused; every other u16 is a DC.
     #[test]
     fn dc_id_zero_is_refused() {
-        let node_dc = |node: u64, dc: u64| HELPER.replace("node = 3\n        dc = 1", &format!("node = {node}\n        dc = {dc}"));
+        let node_dc = |node: u64, dc: u64| HELPER.replace("node = 3", &format!("node = {node}")).replace("dc = 1", &format!("dc = {dc}"));
         let e = HelperConfig::parse(&node_dc(3, 0)).unwrap_err();
         assert!(e.contains("DC id 0 is out of range"), "{e}");
         for dc in [256u64, 65535] {
