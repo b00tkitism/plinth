@@ -447,7 +447,8 @@ count in the planner):
 1. **Claim.** Create the record (the new group G2, its engine with the
    fewest voter slots, G's voter) and G2's etcd record with no members, in
    one transaction: the id is G2's alone, at the first one free in this
-   DC's range after the highest in its etcd, and
+   DC's range after the highest in its etcd and the last one with an object in
+   any store ("An older etcd"), and
    nothing else uses G2 yet. Restores of one round each count the groups
    placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
@@ -835,6 +836,15 @@ operator writes what is missing:
   `to=<G2>;node=N;gone=<old voter>;at=0;end=<snapshot>,0`, and
   `groups/<G2>` last. The planner then finishes that restore again: G2 runs, and
   gets every vshard the copy still gives G.
+
+An id is used once. The planner takes the next one by count from etcd, and
+etcd may have lost that count. Objects in S3 are named by group and log index,
+so a second group under an id would take the first one's snapshot for its own,
+and serve it after a restore. So for a new id (`create_groups`, a restore's G2)
+the helper of the new group's engine looks in every store, and the first id
+after the last one with an object is taken (`restore::free_group_id`). A helper
+whose disk has an id that etcd does not know logs an alarm at its start
+(`disk::claim`).
 
 Moves since the copy between groups that it knows are not noticed: the map names
 the old group, which answers `Moved`. So take a copy after every change of the

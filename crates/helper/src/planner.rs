@@ -733,7 +733,8 @@ fn pair_key(total: i64, a: &Move<'_>, b: &Move<'_>) -> (i64, GroupId, NodeId, Gr
 
 /// Create `count` groups of `voters` voters each, evenly placed (B2), and
 /// no learners; returns their ids. Group ids continue after the highest in
-/// the view, inside this DC's range (`next_group_id`).
+/// the view, inside this DC's range (`next_group_id`), and after the last one
+/// the stores have an object of (`restore::free_group_id`).
 pub async fn create_groups<C: Cluster, K: Coord>(
     mover: &Mover<C, K>,
     view: &ClusterView,
@@ -757,7 +758,10 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     for _ in 0..count {
         let n = voters.get();
         let chosen = place.place_group(n).ok_or_else(|| format!("fewer than {n} engines with helpers and room on their disk"))?;
-        let g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
+        let mut g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
+        if let (true, Some(node)) = (made.is_empty(), chosen.first()) {
+            g = mover.cluster.free_group_on(*node, g).await?;
+        }
         next = GroupId::in_dc(mover.dc, g.number() + 1);
         let m = GroupMembers { voters: chosen, learners: vec![], restored: None };
         if !mover.map.cas(&mover.keys.group_key(g), None, &group_value(&m)).await.map_err(|e| e.to_string())? {
@@ -2404,6 +2408,20 @@ pub(crate) mod tests {
         let mut full = view.clone();
         full.groups.insert(dc2(GroupId::IN_DC_MAX), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         assert_eq!(create_groups(&m, &full, 1, Voters::ONE, deadline).await, Err("DC 2's group ids are exhausted".into()));
+    }
+
+    /// The stores have objects of groups etcd does not know, from before it
+    /// lost its data: no new group gets an id of theirs.
+    #[tokio::test]
+    async fn create_groups_gives_out_no_id_with_objects_in_the_stores() {
+        let view = view_for(&FakeCluster::default());
+        let c = FakeCluster { last_stored: Some(dc1(40)), ..FakeCluster::default() };
+        let mut m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        assert_eq!(create_groups(&m, &view, 2, Voters::ONE, deadline_in(1)).await, Ok(vec![dc1(41), dc1(42)]));
+        // A store that cannot tell may have some.
+        m.cluster.gone = view.peers.keys().copied().collect();
+        assert!(create_groups(&m, &view, 1, Voters::ONE, deadline_in(1)).await.is_err());
+        assert_eq!(m.map.get_prefix(m.keys.groups_prefix()).await.unwrap().len(), 2);
     }
 
     /// An engine runs a group etcd does not know: etcd is older than the

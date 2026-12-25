@@ -57,7 +57,7 @@ use crate::proto::SnapEnd;
 use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
 use plinth_core::copies;
-use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
+use plinth_core::{DcId, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, EtcdKeys, GroupMembers, MoveIntent, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::{BTreeMap, BTreeSet};
@@ -277,8 +277,8 @@ const CLAIM_TRIES: usize = 64;
 /// reserved, and a new claim made, so the base is G's newest snapshot.
 ///
 /// A new claim creates the record and the new group's reserved record in
-/// one etcd transaction, at the first id free in etcd after the highest in
-/// `view` inside this DC's range, on the engine an operator named or the one
+/// one etcd transaction, at the first id free in etcd and in the stores after
+/// the highest in `view` inside this DC's range, on the engine an operator named or the one
 /// with the fewest voter slots.
 async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, now_ms: u64) -> Result<RestoreRecord, String> {
     let key = mover.keys.restore_key(from);
@@ -311,9 +311,11 @@ async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, fr
         release(mover, g).await?;
     }
     let node = pick()?;
-    let mut next = next_group_id(view, mover.dc)?;
+    let exhausted = || format!("DC {}'s group ids are exhausted: group {} is not restored", mover.dc.0, from.0);
+    let first = next_group_id(view, mover.dc)?.ok_or_else(exhausted)?;
+    let mut next = Some(mover.cluster.free_group_on(node, first).await?);
     for _ in 0..CLAIM_TRIES {
-        let to = next.ok_or_else(|| format!("DC {}'s group ids are exhausted: group {} is not restored", mover.dc.0, from.0))?;
+        let to = next.ok_or_else(exhausted)?;
         next = GroupId::in_dc(mover.dc, to.number() + 1);
         let rec = RestoreRecord { to, node, gone: lost.gone.clone(), at_ms: now_ms, end: None, done: false, replaces: old.as_ref().map(|r| r.to) };
         let reserved = (mover.keys.group_key(rec.to), group_value(&RESERVED));
@@ -535,6 +537,46 @@ const NO_DELTA: &str = "found an import without its delta";
 /// How [`store_base`] refuses a group without a snapshot.
 pub(crate) const NO_SNAPSHOT: &str = "has no snapshot: nothing to restore from";
 
+/// The first group id from `from` on without an object in any store, of it or
+/// of a later group of its DC. Etcd gives ids out by count, and may have lost
+/// its data, or have older data: a group under an id used before would take
+/// what is stored under it for its own. (Block files and move exports are named
+/// by their contents: old ones do no harm.) One listing of one key per store,
+/// and a few per store and power of two of ids in use.
+pub async fn free_group_id<S: ObjectStore>(stores: &[Arc<S>], from: GroupId) -> Result<GroupId, String> {
+    let dc = from.dc().ok_or_else(|| format!("{} is no group id", from.0))?;
+    let Some(last) = last_seen(stores, dc, from.number()).await? else { return Ok(from) };
+    // `used` has objects, and from `free` on nothing has.
+    let (mut used, mut step) = (last, 1);
+    while let Some(later) = last_seen(stores, dc, used + step).await? {
+        (used, step) = (later, step * 2);
+    }
+    let mut free = used + step;
+    while used + 1 < free {
+        let middle = used + (free - used) / 2;
+        match last_seen(stores, dc, middle).await? {
+            Some(later) => used = later,
+            None => free = middle,
+        }
+    }
+    GroupId::in_dc(dc, free).ok_or_else(|| format!("DC {}'s group ids are exhausted", dc.0))
+}
+
+/// The number of a group of `dc` from `number` on that has an object in a store:
+/// the first one of each store, and of those the last.
+async fn last_seen<S: ObjectStore>(stores: &[Arc<S>], dc: DcId, number: u64) -> Result<Option<u64>, String> {
+    let Some(group) = GroupId::in_dc(dc, number) else { return Ok(None) };
+    let prefix = format!("{}/", dc.0);
+    let mut seen = None;
+    for store in stores {
+        // The ids of a DC have the same length, so their keys sort by id.
+        let keys = store.list(&prefix, Some(&format!("{prefix}{}", group.0)), 1).await.map_err(|e| e.to_string())?;
+        let id = keys.first().and_then(|k| k.strip_prefix(&prefix)?.split_once('/')?.0.parse().ok()).map(GroupId);
+        seen = seen.max(id.filter(|g| g.is_in(dc)).map(GroupId::number));
+    }
+    Ok(seen)
+}
+
 /// Whose base it is: what the helper of engine `node` asks etcd before it
 /// takes back one that is stored.
 pub struct Claim<'a, K> {
@@ -708,7 +750,7 @@ mod tests {
     }
 
     use super::*;
-    use plinth_core::{DcId, MapEpoch, VShardId};
+    use plinth_core::{MapEpoch, VShardId};
     use plinth_core::control::{GroupStatus, Members, ToEngine};
     use plinth_directory::keys::{intent_value, parse_rescue_value, GroupMembers, MoveIntent, Rescue};
 
@@ -1834,6 +1876,51 @@ mod tests {
         let e = restore(&m, &full, G1, &gone(1), 99).await.unwrap_err();
         assert!(e.contains(&format!("DC 1's group ids are exhausted: group {} is not restored", G1.0)), "{e}");
         assert_eq!(record(&m, G1).await, None, "nothing claimed");
+    }
+
+    /// Nor one that the stores have objects of, which would be taken for the new
+    /// group's base.
+    #[tokio::test]
+    async fn a_claim_takes_no_id_with_objects_in_the_stores() {
+        let (mut m, v) = cluster().await;
+        m.cluster.last_stored = Some(dc1(8));
+        lock(&m.cluster.leader).insert(dc1(9), NodeId(3));
+        restore(&m, &v, G1, &gone(1), 99).await.unwrap();
+        assert_eq!(record(&m, G1).await.map(|r| r.to), Some(dc1(9)));
+    }
+
+    /// The first id after every one in use, in whichever store. Other DCs' and
+    /// what is no group's do not count.
+    #[tokio::test]
+    async fn a_free_group_id_has_no_objects_in_any_store() {
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let file = std::env::temp_dir().join(format!("plinth-free-id-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let put = async |store: usize, key: String| stores[store].put_file(&key, &file, 1, 0, true).await.unwrap();
+        let free = async |from: u64| free_group_id(&stores, dc1(from)).await.unwrap().number();
+        assert_eq!(free(1).await, 1);
+        put(0, object_key(GroupId::in_dc(DcId(2), 700).unwrap(), Kind::Base, LogIndex(4))).await;
+        put(0, "1/other/x".into()).await;
+        assert_eq!(free(1).await, 1);
+        put(0, object_key(dc1(1), Kind::Warm, LogIndex(4))).await;
+        assert_eq!((free(1).await, free(2).await), (2, 2));
+        for n in 2..=100 {
+            put(n as usize % 2, object_key(dc1(n), Kind::Snap, LogIndex(4))).await;
+        }
+        for (from, first) in [(1, 101), (100, 101), (101, 101), (150, 150)] {
+            assert_eq!(free(from).await, first, "from {from}");
+        }
+        // One far behind the others, in one store only.
+        put(1, side_key(dc1(5_000), LogIndex(4), LogTime(1))).await;
+        let before = *lock(&stores[0].lists);
+        assert_eq!(free(101).await, 5_001);
+        assert!(*lock(&stores[0].lists) - before < 10, "found by halves");
+        // A store that does not answer may have one.
+        *lock(&stores[1].fail_lists) = 1;
+        assert!(free_group_id(&stores, dc1(6_000)).await.is_err());
+        put(0, object_key(GroupId::in_dc(DcId(1), GroupId::IN_DC_MAX).unwrap(), Kind::Snap, LogIndex(4))).await;
+        assert!(free_group_id(&stores, dc1(1)).await.unwrap_err().contains("exhausted"));
+        let _ = std::fs::remove_file(&file);
     }
 
     /// Two DCs, each giving out group ids on its own: DC 2 creates three

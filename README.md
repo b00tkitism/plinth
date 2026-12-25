@@ -180,6 +180,10 @@ with: builds with it are repeatable, a new training run gives other bytes.
   lacks committed writes. The helper writes a random `disk-id` into the data
   directory at its first start, keeps it in etcd under `disks/<node>`, and
   does not start on another disk.
+- Back etcd up. It alone says which group has which vshard, and no engine can
+  tell. If its data is lost, put the newest copy back and see "An older etcd"
+  in [docs/DESIGN.md](docs/DESIGN.md). A cluster on an empty etcd starts with
+  empty disks and an empty bucket.
 - Connection tracking: engines talk over many short TCP sends, and netfilter's
   connection tracking costs a few percent of engine CPU wherever the
   `nf_conntrack` module is loaded (about 3 % on loopback in our benchmark).

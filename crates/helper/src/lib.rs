@@ -214,7 +214,9 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
     loop {
         let began = tokio::time::Instant::now();
         let attempt = async {
-            disk::claim(etcd, keys, cfg.node, &cfg.data_dir).await?;
+            if let Some(line) = disk::claim(etcd, keys, cfg.node, &cfg.data_dir).await? {
+                eprintln!("plinth-helper: {line}");
+            }
             Ok::<_, disk::ClaimError>(register(etcd, keys, cfg).await?)
         };
         // A step cut short is done over: both only write what is not there.
@@ -599,6 +601,13 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                         Err(e) => Err(format!("the keys that live in other DCs: {e}")),
                     };
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
+                });
+            }
+            Action::FreeGroup(from) => {
+                let (events, stores) = (self.events.clone(), self.stores.clone());
+                tokio::spawn(async move {
+                    let result = restore::free_group_id(&stores, from).await;
+                    let _ = events.send(CoreEvent::FreeGroupFound(from, result)).await;
                 });
             }
             Action::PruneStored { group, store, index, time } => {

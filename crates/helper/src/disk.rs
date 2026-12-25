@@ -32,22 +32,32 @@ impl From<CoordError> for ClaimError {
 
 /// Check that `data_dir` is the disk `node` started with, or record it as
 /// that. The file is durable before etcd names it, so a crash in between
-/// leaves nothing a restart does not finish.
-pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: &str) -> Result<(), ClaimError> {
+/// leaves nothing a restart does not finish. A line to log, if etcd does not
+/// know a disk that has an id.
+pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: &str) -> Result<Option<String>, ClaimError> {
     let mine = disk_id(data_dir).await.map_err(ClaimError::Disk)?;
     let key = node_key(keys.disks_prefix(), node);
     let held = etcd.get(&key).await?;
+    let unknown = (mine.is_some() && held.is_none()).then(|| forgotten(node));
     let id = match (mine, held) {
-        (Some(mine), Some(held)) if mine == held => return Ok(()),
+        (Some(mine), Some(held)) if mine == held => return Ok(None),
         (_, Some(_)) => return Err(ClaimError::Disk(other_disk(node, data_dir))),
         (Some(mine), None) => mine,
         (None, None) => new_disk_id(data_dir).await.map_err(ClaimError::Disk)?,
     };
     if etcd.cas(&key, None, &id).await? {
-        Ok(())
+        Ok(unknown)
     } else {
         Err(ClaimError::Disk(other_disk(node, data_dir)))
     }
+}
+
+/// A first start that was cut short looks the same.
+fn forgotten(node: NodeId) -> String {
+    format!(
+        "ALARM: etcd did not know the disk of node {}, which was used before: unless its first start was cut short, etcd lost its data or was put back from an older copy (docs/DESIGN.md, \"An older etcd\")",
+        node.0
+    )
 }
 
 fn other_disk(node: NodeId, data_dir: &str) -> String {
@@ -108,8 +118,8 @@ mod tests {
     async fn an_empty_disk_does_not_take_over_a_used_node_id() {
         let (c, keys) = (MemCoord::new(), EtcdKeys::default());
         let first = empty_disk("first").await;
-        claim(&c, &keys, node(4), &first).await.unwrap();
-        claim(&c, &keys, node(4), &first).await.expect("a restart on the same disk");
+        assert_eq!(claim(&c, &keys, node(4), &first).await.unwrap(), None);
+        assert_eq!(claim(&c, &keys, node(4), &first).await.expect("a restart on the same disk"), None);
 
         let swapped = empty_disk("swapped").await;
         let why = claim(&c, &keys, node(4), &swapped).await.unwrap_err();
@@ -133,7 +143,10 @@ mod tests {
         c.set_down(true);
         assert!(matches!(claim(&c, &keys, node(4), &dir).await, Err(ClaimError::Etcd(_))), "etcd is down");
         c.set_down(false);
-        claim(&c, &keys, node(4), &dir).await.unwrap();
+        // Etcd may as well have lost what it knew.
+        let line = claim(&c, &keys, node(4), &dir).await.unwrap();
+        assert!(line.is_some_and(|l| l.starts_with("ALARM") && l.contains("lost its data")));
+        assert_eq!(claim(&c, &keys, node(4), &dir).await.unwrap(), None, "said once");
         assert_eq!(disk_id(&dir).await, Ok(Some(id.clone())), "the disk keeps its id");
         assert_eq!(c.get(&node_key(keys.disks_prefix(), node(4))).await.unwrap(), Some(id));
         let _ = std::fs::remove_dir_all(dir);
