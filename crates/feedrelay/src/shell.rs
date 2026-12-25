@@ -12,7 +12,10 @@
 //!   `NodeLost`.
 //! - **S3**: a segment is downloaded whole into `cache_dir` once, and its
 //!   windows are read from that file; at most `files_max` are kept (the
-//!   oldest go). Closed segments never change, so a kept file stays good.
+//!   oldest go). Closed segments never change, so a kept file stays good
+//!   while the process runs. A new process starts with none: files of an
+//!   earlier one are removed (nothing counts them, and a power loss may
+//!   have damaged them).
 //!
 //! One task owns the `Relay`; the others send it events.
 
@@ -24,7 +27,7 @@ use plinth_helper::files::{object_key, object_prefix, parse_object_key, Kind};
 use plinth_helper::store::ObjectStore;
 use plinth_wire::{frame_into, from_bytes, to_bytes, ClientFrame, FeedAnswer, FeedInfoAnswer, FrameReader, Wire};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -115,7 +118,7 @@ enum Ev<C: FeedCodec> {
 /// Run the relay until its event channel closes or the view ends.
 pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch::Receiver<Arc<ClusterView>>, store: Arc<S>) -> Result<(), String> {
     let listener = TcpListener::bind(&cfg.listen).await.map_err(|e| format!("listen {}: {e}", cfg.listen))?;
-    std::fs::create_dir_all(&cfg.cache_dir).map_err(|e| format!("{}: {e}", cfg.cache_dir.display()))?;
+    empty_cache(&cfg.cache_dir).map_err(|e| format!("{}: {e}", cfg.cache_dir.display()))?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev<C>>();
     tokio::spawn(accept::<C>(listener, tx.clone()));
     let start = Instant::now();
@@ -170,7 +173,7 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                 Out::Fetch { req, owner, seg, offset, len } => {
                     let (store, tx, files, max) = (store.clone(), tx.clone(), files.clone(), cfg.files_max);
                     let key = object_key(owner, Kind::Warm, seg);
-                    let path = cfg.cache_dir.join(format!("{}-{:020}.seg", owner.0, seg.0));
+                    let path = segment_file(&cfg.cache_dir, owner, seg);
                     tokio::spawn(async move {
                         let result = fetch(store.as_ref(), &key, path, (offset, len), &files, max).await;
                         let _ = tx.send(Ev::Done(In::Fetched { req, result }));
@@ -345,6 +348,30 @@ fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &Cluste
     });
 }
 
+/// Where `owner`'s segment `seg` is kept.
+fn segment_file(dir: &Path, owner: GroupId, seg: LogIndex) -> PathBuf {
+    dir.join(format!("{}-{:020}.seg", owner.0, seg.0))
+}
+
+/// True if `name` is a `segment_file`'s, or its download's (`.part`).
+fn is_segment_file(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let stem = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".part"));
+    stem.and_then(|s| s.split_once('-')).is_some_and(|(owner, seg)| digits(owner) && seg.len() == 20 && digits(seg))
+}
+
+/// Make the cache directory, without the segments of an earlier process.
+fn empty_cache(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_segment_file) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// The downloaded segments: the copies kept, oldest first, and a lock per
 /// segment being downloaded.
 #[derive(Default)]
@@ -371,14 +398,20 @@ async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64
     result
 }
 
-async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &std::path::Path, (offset, len): (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
+async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &Path, (offset, len): (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
     let path = path.to_path_buf();
     if tokio::fs::metadata(&path).await.is_err() {
         let tmp = path.with_extension("part");
-        let Some(got) = store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(None) };
-        if got.meta_crc.is_some_and(|c| c != got.crc) {
+        let got = match store.get_to_file(key, &tmp).await {
+            Ok(Some(got)) if got.meta_crc.is_some_and(|c| c != got.crc) => Err("checksum mismatch".to_string()),
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => return Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = got {
+            // Perhaps partly written.
             let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("{key}: checksum mismatch"));
+            return Err(format!("{key}: {e}"));
         }
         tokio::fs::rename(&tmp, &path).await.map_err(|e| format!("{}: {e}", path.display()))?;
         let mut kept = files.lock().await;
@@ -409,7 +442,7 @@ async fn list<S: ObjectStore>(store: &S, owner: GroupId, after: LogIndex, below:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_helper::store::MemStore;
+    use plinth_helper::store::{Downloaded, MemStore, ObjectMeta, StoreError};
 
     #[tokio::test]
     async fn segments_are_listed_below_the_bound_and_read_in_windows_from_a_kept_copy() {
@@ -433,6 +466,79 @@ mod tests {
         assert_eq!(fetch(&s, &key(7), at(7), (0, 5), &files, 1).await, Ok(None), "no such object");
         assert_eq!(fetch(&s, &key(9), at(9), (0, 1), &files, 1).await, Ok(Some(vec![0])));
         assert!(!at(3).exists() && at(9).exists(), "the oldest copy goes past files_max");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What an earlier process downloaded is gone once the relay runs, a cut
+    /// download too; files that are not the relay's stay.
+    #[tokio::test]
+    async fn downloads_of_an_earlier_process_are_removed_at_start() {
+        let dir = std::env::temp_dir().join(format!("feedrelay-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = [segment_file(&dir, GroupId(4), LogIndex(3)), segment_file(&dir, GroupId(4), LogIndex(9)).with_extension("part")];
+        let others = [dir.join("notes.txt"), dir.join("other.seg")];
+        for f in old.iter().chain(&others) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let cfg = ShellConfig { listen: "127.0.0.1:0".into(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 1 };
+        let (_view, view) = watch::channel(Arc::default());
+        let relay = tokio::spawn(run::<KvCodec, _>(cfg, view, Arc::new(MemStore::new(DcId(1)))));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while old.iter().any(|f| f.exists()) {
+            assert!(Instant::now() < deadline, "old downloads are kept");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(others.iter().all(|f| f.exists()));
+        relay.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store whose downloads break off.
+    struct CutStore;
+
+    impl ObjectStore for CutStore {
+        fn dc(&self) -> DcId {
+            DcId(1)
+        }
+
+        async fn put_file(&self, _: &str, _: &Path, _: u64, _: u32, _: bool) -> Result<(), StoreError> {
+            unreachable!("only read from")
+        }
+
+        async fn head(&self, _: &str) -> Result<Option<ObjectMeta>, StoreError> {
+            unreachable!("only downloaded from")
+        }
+
+        async fn get_to_file(&self, _: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+            std::fs::write(path, b"part of it").unwrap();
+            Err(StoreError("cut".into()))
+        }
+
+        async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<String>, StoreError> {
+            unreachable!("only downloaded from")
+        }
+
+        async fn delete(&self, _: &str) -> Result<(), StoreError> {
+            unreachable!("only read from")
+        }
+    }
+
+    /// A download that fails, or whose bytes are not what was uploaded,
+    /// leaves nothing on the disk.
+    #[tokio::test]
+    async fn a_failed_download_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("feedrelay-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = segment_file(&dir, GroupId(4), LogIndex(3));
+        assert!(fetch(&CutStore, "k", path.clone(), (0, 5), &Kept::default(), 4).await.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "cut");
+        let s = MemStore::new(DcId(1));
+        let upload = dir.join("upload");
+        std::fs::write(&upload, b"bytes").unwrap();
+        s.put_file("k", &upload, 5, 0, false).await.unwrap();
+        std::fs::remove_file(&upload).unwrap();
+        assert!(fetch(&s, "k", path, (0, 5), &Kept::default(), 4).await.is_err(), "not the checksum uploaded");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
