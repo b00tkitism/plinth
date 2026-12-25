@@ -191,3 +191,30 @@ fn a_recorded_mark_is_named_only_once_a_quorum_holds_it_on_disk() {
     let (marks, _) = frames(&mut w);
     assert_eq!(marks.last(), Some(&1), "the mark was never named: {marks:?}");
 }
+
+/// Bounced entries go back with every acknowledgement until the source names
+/// a mark past them, also in a frame that brings nothing new: an
+/// acknowledgement holds only so many, and the source goes on with the rest.
+#[test]
+fn an_ack_leaves_out_the_bounced_entries_the_source_recorded() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: FAR, dst_dc: DcId(1), dst_group: GROUP };
+    let (mut w, _, l) = world(true);
+    let source = connect(&mut w, l);
+    // A frame with the entries from `first` to 3, for a key not served
+    // here: the last mark acknowledged, and the bounced entries with it.
+    let mut answer = |acked: u64, first: u64| -> Option<(u64, Vec<u64>)> {
+        let entry = |seq| StreamEntry { seq: StreamSeq(seq), key: there(), item: KvItem::Refund { amount: 1 }, unblocks: false };
+        let entries = (first..=3).map(entry).collect();
+        let frame = PeerMsg::Deliveries { stream, acked: StreamSeq(acked), epoch: 0, bases: vec![], entries, skipped: vec![], restores: vec![] };
+        w.send_test(source, &to_bytes(&frame));
+        w.run_until(1_000, |_| false);
+        let ack = |m| match m {
+            PeerMsg::Ack { applied, bounced, .. } => Some((applied.0, bounced.iter().map(|e| e.seq.0).collect())),
+            _ => None,
+        };
+        received(&mut w).into_iter().filter_map(ack).next_back()
+    };
+    assert_eq!(answer(0, 1), Some((3, vec![1, 2, 3])));
+    assert_eq!(answer(1, 2), Some((3, vec![2, 3])), "the source has the first");
+    assert_eq!(answer(3, 3), Some((3, vec![])), "and now all");
+}

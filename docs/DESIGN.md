@@ -1182,7 +1182,9 @@ key is not served there, its unit is frozen, or the entry was prepared while
 the key was not served. Bounced entries go back in every acknowledgement
 until a frame names a recorded mark past them, so a lost ack loses nothing,
 and neither does a source that loses the record with its sync window: it
-names a mark only once that cannot happen. The key is
+names a mark only once that cannot happen. One acknowledgement holds at most
+4 MiB of them; its mark then stops before the first one left out, and the next
+one, after the source named that mark, goes on from there. The key is
 then blocked on that stream: every later entry for it bounces too, until one
 marked `unblocks` arrives. No entry overtakes one that bounced.
 

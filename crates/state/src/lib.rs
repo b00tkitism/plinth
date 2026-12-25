@@ -956,16 +956,19 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// What to acknowledge on inbound stream `stream`: the consumed mark and
-    /// the bounced entries the source has not recorded. If those do not fit
-    /// in `max_bytes` (at least one is sent), the mark stops before the
-    /// first one left out, and the next ack carries the rest.
-    pub fn inbound_ack(&self, stream: StreamKey, max_bytes: usize) -> (StreamSeq, Vec<StreamEntry<<E as Engine>::Item>>) {
+    /// the bounced entries above `recorded`, the mark the source named last
+    /// (they leave the state only with the next delivery). If those do not
+    /// fit in `max_bytes` (at least one is sent), the mark stops before the
+    /// first one left out: the source records it, and the next ack carries
+    /// the rest.
+    pub fn inbound_ack(&self, stream: StreamKey, recorded: StreamSeq, max_bytes: usize) -> (StreamSeq, Vec<StreamEntry<<E as Engine>::Item>>) {
         let Some(s) = self.sh.outbox.streams.inbound.get(&stream) else {
             return (StreamSeq(0), Vec::new());
         };
         let mut bytes = 0usize;
         let mut out = Vec::new();
-        for e in &s.bounced {
+        let new = s.bounced.partition_point(|e| e.seq <= recorded);
+        for e in &s.bounced[new..] {
             bytes = bytes.saturating_add(streams::entry_ram(e));
             if !out.is_empty() && bytes > max_bytes {
                 return (StreamSeq(e.seq.0.saturating_sub(1)), out);

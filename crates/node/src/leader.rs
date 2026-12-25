@@ -2467,7 +2467,7 @@ impl<E: NodeEngine> Leader<E> {
     /// another group of this DC serves now, that group (`owners`): it holds
     /// no map of this DC. Empty (no allocation) for most acks.
     fn ack_msg(&self, stream: StreamKey, upto: Option<StreamSeq>, routing: &crate::routing::Routing) -> PeerMsg<<E as Engine>::Item> {
-        let (mut applied, mut bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
+        let (mut applied, mut bounced) = self.state.inbound_ack(stream, self.inbound.recorded(stream), ACK_BOUNCED_BYTES_MAX);
         if let Some(upto) = upto.filter(|u| *u < applied) {
             applied = upto;
             bounced.retain(|e| e.seq <= upto);

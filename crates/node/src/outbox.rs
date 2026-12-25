@@ -1276,6 +1276,12 @@ impl<I: Item> Inbound<I> {
         Self::drain(s, stream, applied, hold, &mut self.held, target, acts);
     }
 
+    /// The mark the source of `stream` recorded, as far as its frames said
+    /// (0: none came yet).
+    pub fn recorded(&self, stream: StreamKey) -> StreamSeq {
+        StreamSeq(self.index.get(&stream).and_then(|i| self.streams.get(*i)).map_or(0, |(_, s)| s.src_acked))
+    }
+
     /// Entries of `stream` applied up to `seq`: acknowledge them to the
     /// source, then propose what the queue holds next.
     pub fn on_applied<T: DeliveryTarget<Item = I>>(&mut self, stream: StreamKey, seq: StreamSeq, target: &T, acts: &mut Vec<InAction<T>>) {
