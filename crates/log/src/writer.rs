@@ -453,19 +453,18 @@ impl RaftLog {
         self.steps.len() > before
     }
 
-    /// Queue removal of obsolete segments no read or allocation is using.
+    /// Queue removal of obsolete segments no read or allocation is using,
+    /// the oldest first: a gap between two would be damage to a restart.
     fn queue_removals(&mut self) {
-        let ready: Vec<u64> = self
-            .segments
-            .iter()
-            .filter(|s| s.doom == Doom::Synced && s.reads == 0 && s.allocating.is_none())
-            .map(|s| s.name)
-            .collect();
-        for name in ready {
-            if let Some(s) = self.segment_mut(name) {
-                s.doom = Doom::Queued;
+        for s in &mut self.segments {
+            match s.doom {
+                Doom::Queued => {}
+                Doom::Synced if s.reads == 0 && s.allocating.is_none() => {
+                    s.doom = Doom::Queued;
+                    self.steps.push_back(Step::Remove { seg: s.name });
+                }
+                _ => return,
             }
-            self.steps.push_back(Step::Remove { seg: name });
         }
     }
 

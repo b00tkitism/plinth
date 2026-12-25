@@ -86,12 +86,6 @@ fn voted(trimmed: bool) -> FakeDisk {
     disk
 }
 
-/// Everything written is on disk.
-fn settle(disk: &mut FakeDisk) {
-    disk.durable = disk.files.clone();
-    disk.dir_durable = disk.files.keys().cloned().collect();
-}
-
 fn hard_state(log: &RaftLog) -> HardState {
     log.initial_state().unwrap().hard_state
 }
@@ -324,45 +318,98 @@ enum End {
     PowerLoss,
     /// All of it is but this write.
     LostWrite(usize),
+    /// All of it is but this sector of each write, or that sector alone.
+    LostSector(usize),
+    OneSector(usize),
 }
 
 /// A crash or power loss after any step of the repair finds the damage or
 /// the mark again, and the newest vote.
 #[test]
 fn a_crash_during_the_repair_loses_neither_the_mark_nor_the_vote() {
+    let before = held(&reopen(&mut voted(false)));
     for trimmed in [false, true] {
         let good = voted(trimmed);
-        let before = held(&reopen(&mut voted(false)));
         let names = good.segment_names();
         for (name, i) in [(&names[0], 5), (&names[0], 300), (&names[1], 5), (&names[1], 300), (names.last().unwrap(), 40)] {
-            for end in [End::Killed, End::PowerLoss, End::LostWrite(0), End::LostWrite(1), End::LostWrite(2)] {
-                for steps in 0.. {
-                    let mut disk = good.crashed_copy();
-                    disk.files.get_mut(name).unwrap()[i] ^= 0x10;
-                    settle(&mut disk);
-                    let mut log = RaftLog::new(GROUP, &tune(SEGMENT), true);
-                    log.set_boot(1);
-                    let mut out = Vec::new();
-                    log.start(Mono(1), &mut out);
-                    let done = drive_some(&mut log, &mut disk, out, steps);
-                    match end {
-                        End::Killed => {}
-                        End::PowerLoss => disk.crash(),
-                        End::LostWrite(n) => {
-                            disk.crash_without(n);
-                        }
-                    }
-                    let log = reopen(&mut disk);
-                    let at = format!("trimmed {trimmed}, {name} byte {i}, {steps} steps, {end:?}");
-                    assert!(log.is_cut(), "{at}");
-                    check_cut(log, &mut disk, &before, &at);
-                    if done {
-                        break;
-                    }
+            crash_at_each_step(&good, &before, name, i);
+        }
+    }
+    // Damage in a record longer than the mark that is written over it: with
+    // the zeros behind it alone it would look like a write cut short.
+    let mut good = voted(false);
+    let mut log = reopen(&mut good);
+    persist(&mut log, &mut good, 100, vec![entry(LAST + 1, TERM, 20_000)], None);
+    settle(&mut good);
+    let before = held(&reopen(&mut good));
+    let name = good.segment_names().pop().unwrap();
+    let at = last_record(&good.files[&name]) + record::HEADER_LEN + 40;
+    crash_at_each_step(&good, &before, &name, at);
+}
+
+/// Repair `good` with byte `i` of `name` damaged, cut short after each step.
+fn crash_at_each_step(good: &FakeDisk, before: &[(u64, u64)], name: &str, i: usize) {
+    let mut damaged = good.crashed_copy();
+    damaged.files.get_mut(name).unwrap()[i] ^= 0x10;
+    settle(&mut damaged);
+    let log = reopen(&mut damaged.crashed_copy());
+    let repaired = (held(&log), known(&log));
+    let ends = [End::Killed, End::PowerLoss, End::LostWrite(0), End::LostWrite(1), End::LostWrite(2)];
+    let torn = (0..3).flat_map(|s| [End::LostSector(s), End::OneSector(s)]);
+    for end in ends.into_iter().chain(torn) {
+        for steps in 0.. {
+            let mut disk = damaged.crashed_copy();
+            let mut log = RaftLog::new(GROUP, &tune(SEGMENT), true);
+            log.set_boot(1);
+            let mut out = Vec::new();
+            log.start(Mono(1), &mut out);
+            let done = drive_some(&mut log, &mut disk, out, steps);
+            match end {
+                End::Killed => {}
+                End::PowerLoss => disk.crash(),
+                End::LostWrite(n) => {
+                    disk.crash_without(n);
                 }
+                End::LostSector(s) => disk.crash_torn(|i| i != s),
+                End::OneSector(s) => disk.crash_torn(|i| i == s),
+            }
+            let log = reopen(&mut disk);
+            let at = format!("{} segments, {name} byte {i}, {steps} steps, {end:?}", good.segment_names().len());
+            assert!(log.is_cut(), "{at}");
+            assert_eq!((held(&log), known(&log)), repaired, "{at}");
+            check_cut(log, &mut disk, before, &at);
+            if done {
+                break;
             }
         }
     }
+}
+
+/// The newest record can end in zeros by its format, a few bytes into a
+/// sector. Damage in it is no write cut short.
+#[test]
+fn damage_in_a_newest_record_that_ends_just_behind_a_sector_is_seen() {
+    let mut seen = 0;
+    for size in 300..900 {
+        let mut good = voted(false);
+        let mut log = reopen(&mut good);
+        persist(&mut log, &mut good, 100, vec![entry(LAST + 1, TERM, size)], None);
+        settle(&mut good);
+        let name = good.segment_names().pop().unwrap();
+        let start = last_record(&good.files[&name]);
+        let total = record::HEADER_LEN + record::header(&good.files[&name][start..]).unwrap().len;
+        if !(1..=4).contains(&((start + total) % 512)) {
+            continue;
+        }
+        seen += 1;
+        for i in (start + record::HEADER_LEN..start + total).step_by(7) {
+            let mut disk = good.crashed_copy();
+            disk.files.get_mut(&name).unwrap()[i] ^= 0x10;
+            settle(&mut disk);
+            assert!(reopen(&mut disk).is_cut(), "size {size}, byte {i} of {start}..{}", start + total);
+        }
+    }
+    assert!(seen >= 4, "{seen}");
 }
 
 /// Nobody else holds what follows the damage: not cut, on no start.

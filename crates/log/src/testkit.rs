@@ -109,6 +109,25 @@ impl FakeDisk {
         lost < writes.len()
     }
 
+    /// A power loss after which the writes that were not synced are there
+    /// in part: of each only the sectors `lands` picks, counted from its
+    /// first.
+    pub fn crash_torn(&mut self, lands: impl Fn(usize) -> bool) {
+        let writes = std::mem::take(&mut self.unsynced);
+        let mut files: BTreeMap<String, Vec<u8>> = self.files.keys().map(|k| (k.clone(), self.durable.get(k).cloned().unwrap_or_default())).collect();
+        for (path, offset, data) in &writes {
+            let Some(f) = files.get_mut(path) else { continue };
+            f.resize(f.len().max(offset + data.len()), 0);
+            for (i, b) in data.iter().enumerate().filter(|(i, _)| lands((offset + i) / 512 - offset / 512)) {
+                f[offset + i] = *b;
+            }
+        }
+        self.dir_durable = files.keys().cloned().collect();
+        self.files = files.clone();
+        self.durable = files;
+        self.open.clear();
+    }
+
     /// Execute one output; returns the completion, if any.
     pub fn exec(&mut self, output: Output) -> Option<Input> {
         match output {
@@ -231,6 +250,12 @@ impl FakeDisk {
             _ => None,
         }
     }
+}
+
+/// Everything written is on disk.
+pub(crate) fn settle(disk: &mut FakeDisk) {
+    disk.durable = disk.files.clone();
+    disk.dir_durable = disk.files.keys().cloned().collect();
 }
 
 /// Run outputs to completion, feeding completions back into the log.

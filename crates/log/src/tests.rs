@@ -1046,15 +1046,31 @@ fn compaction_waits_for_reads_on_old_segments() {
     let mut out = Vec::new();
     log.compact(LogIndex(25), &mut out);
     drive(&mut log, &mut disk, out);
-    // The segment being read is still there.
-    assert!(disk.files.contains_key(&names[0]));
+    // The segment being read is still there, and so is every later one: a
+    // process that dies now finds a log without a gap.
+    assert!(names.len() > 3);
+    assert_eq!(disk.segment_names(), names);
+    for only_copy in [false, true] {
+        let mut killed = FakeDisk::default();
+        killed.files = disk.files.clone();
+        settle(&mut killed);
+        let mut log = RaftLog::new(GROUP, &tune(600), true);
+        if only_copy {
+            log.set_only_copy();
+        }
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        let events = drive(&mut log, &mut killed, out);
+        assert!(recovered(&events) && log.damage().is_none(), "{events:?} {:?}", log.damage());
+        assert_eq!((log.first_index(), log.last_index()), (Ok(25), Ok(30)));
+    }
     let input = disk.exec(read).unwrap();
     let mut out = Vec::new();
     let ev = log.on_input(Mono(1), input, &mut out);
     // Compacted meanwhile: the read reports nothing.
     assert!(ev.iter().any(|e| matches!(e, LogEvent::ReadDone { request: 1, entries } if entries.is_empty())), "{ev:?}");
     drive(&mut log, &mut disk, out);
-    assert!(!disk.files.contains_key(&names[0]));
+    assert!(!disk.files.contains_key(&names[0]) && disk.segment_names().len() < names.len() - 2);
 }
 
 #[test]
