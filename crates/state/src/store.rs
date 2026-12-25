@@ -400,6 +400,11 @@ impl<U: Unit> Units<U> {
         u
     }
 
+    /// A unit, only if it is in RAM now (never counts a cache violation).
+    pub(crate) fn get_in_ram(&self, k: &BKey) -> Option<&U> {
+        self.map.get(&k.1)
+    }
+
     /// Unit `k`, looked up once to read and then change (`UnitSlot`).
     pub fn slot(&mut self, k: BKey) -> UnitSlot<'_, U> {
         UnitSlot { k, home: self.home, entry: self.map.entry(k.1), marks: &mut self.marks, snap: &mut self.snap, cache: &mut self.cache }
@@ -703,6 +708,7 @@ impl<U: Unit> Units<U> {
         self.cache.complete(slot);
         if whole {
             self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
+            self.span_loaded.clear();
         }
     }
 
@@ -749,6 +755,7 @@ impl<U: Unit> Units<U> {
     /// The restore's chain starts with the whole file in `slot`.
     pub(crate) fn restored_base(&mut self, slot: u32) {
         self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
+        self.span_loaded.clear();
     }
 
     /// A step reading `keys` waits for some of them: each stays in RAM
@@ -1139,6 +1146,7 @@ impl<U: Unit> Units<U> {
         let slot = self.cache.open(file, true);
         self.cache.set_index(slot, pages, filter);
         self.cache.adopt(slot, U::EVICT == Evict::IndexOnly);
+        self.span_loaded.clear();
         true
     }
 

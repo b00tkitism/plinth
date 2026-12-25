@@ -47,12 +47,12 @@ impl<E: ShellEngine> Shell<E> {
         };
         self.outbox.streams.marks.retain(|unit, mark| {
             let here = match *unit {
-                MoveUnit::VShard(v) => vshards.contains_key(&v),
-                MoveUnit::Key(b) => keys.get(&bkey(b)).is_some(),
+                MoveUnit::VShard(v) => vshards.get(&v).is_some_and(|vs| vs.status == UnitStatus::Frozen),
+                MoveUnit::Key(b) => keys.status_of(bkey(b)) == Some(UnitStatus::Frozen),
             };
             here || !mark.at.is_empty() || waits(unit)
         });
-        let left = |b: Key| keys.get(&bkey(b)).is_none() && vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(&b));
+        let left = |b: Key| vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(&b)) && keys.status_of(bkey(b)) != Some(UnitStatus::Inactive);
         if due {
             self.outbox.streams.prune_blocked(self.time, left);
         }

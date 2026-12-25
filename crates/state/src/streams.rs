@@ -902,6 +902,19 @@ impl<I> Streams<I> {
     /// entries not consumed yet are added to `moved`.
     /// Nothing changes if a new stream name is taken already. O(state).
     pub(crate) fn rename(&mut self, from: GroupId, to: GroupId, moved: &mut Vec<(StreamKey, StreamSeq)>) -> Result<(), &'static str> {
+        if self.replaced.contains_key(&from) {
+            return Ok(());
+        }
+        let mut to = to;
+        for _ in 0..self.replaced.len() {
+            match self.replaced.get(&to) {
+                Some(&next) if next != to => to = next,
+                _ => break,
+            }
+        }
+        if from == to {
+            return Err("a group does not retarget itself");
+        }
         let out: Vec<StreamKey> = self.out.keys().filter(|k| names_group(k, from)).copied().collect();
         let inbound: Vec<StreamKey> = self.inbound.keys().filter(|k| names_group(k, from)).copied().collect();
         if out.iter().any(|k| self.out.contains_key(&renamed(*k, from, to))) || inbound.iter().any(|k| self.inbound.contains_key(&renamed(*k, from, to))) {

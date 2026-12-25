@@ -431,7 +431,7 @@ impl<E: ShellEngine> State<E> {
     fn unit_inactive(&self, unit: MoveUnit) -> bool {
         match unit {
             MoveUnit::VShard(v) => self.sh.vshards.get(&v).is_some_and(|vs| vs.status == UnitStatus::Inactive),
-            MoveUnit::Key(key) => self.sh.units.get(&bkey(key)).is_some_and(|b| b.status() == UnitStatus::Inactive),
+            MoveUnit::Key(key) => self.sh.units.status_of(bkey(key)) == Some(UnitStatus::Inactive),
         }
     }
 
@@ -443,6 +443,10 @@ impl<E: ShellEngine> State<E> {
     /// Whether this group takes an import of `unit` now, or why not. Its
     /// `Import` says the same before it looks at the export.
     pub fn import_allowed(&self, unit: MoveUnit) -> CoreReply {
+        self.import_allowed_check(unit, false)
+    }
+
+    fn import_allowed_check(&self, unit: MoveUnit, loaded: bool) -> CoreReply {
         match unit {
             MoveUnit::VShard(v) => {
                 if self.sh.vshards.contains_key(&v) {
@@ -453,7 +457,8 @@ impl<E: ShellEngine> State<E> {
                 if !self.key_unit_vshard_active(key) {
                     return Err(CoreError::Moved { epoch: self.sh.map_epoch });
                 }
-                if self.sh.units.get(&bkey(key)).is_some_and(|b| !b.is_blank()) {
+                let present = if loaded { self.sh.units.get(&bkey(key)) } else { self.sh.units.get_in_ram(&bkey(key)) };
+                if present.is_some_and(|b| !b.is_blank()) {
                     return invalid("key already present");
                 }
             }
@@ -471,7 +476,7 @@ impl<E: ShellEngine> State<E> {
         if self.imported_impl(unit, object, false) {
             return done0();
         }
-        self.import_allowed(unit)?;
+        self.import_allowed_check(unit, true)?;
         let Some(staged) = self.sh.staged.take_if(|s| s.is_of(unit, object)) else {
             return invalid("import not staged");
         };
@@ -846,7 +851,7 @@ impl<E: ShellEngine> State<E> {
                 self.sh.units.keys_of_vshard(v).into()
             }
             MoveUnit::Key(key) => {
-                if !self.sh.units.get(&bkey(key)).is_some_and(|b| b.status() == UnitStatus::Frozen) {
+                if self.sh.units.status_of(bkey(key)) != Some(UnitStatus::Frozen) {
                     return Err("only a frozen key is exported".into());
                 }
                 VecDeque::from([bkey(key)])
