@@ -58,8 +58,6 @@ struct World {
     groups: BTreeMap<(DcId, GroupId), State>,
     /// What each key got.
     arrived: BTreeMap<Key, Vec<u64>>,
-    /// The last held key records were read for.
-    last_read: Option<HeldKey>,
     bounced: usize,
 }
 
@@ -96,7 +94,6 @@ impl World {
             frozen: BTreeSet::new(),
             groups: groups.collect(),
             arrived: BTreeMap::new(),
-            last_read: None,
             bounced: 0,
         }
     }
@@ -205,12 +202,9 @@ impl World {
     fn requeue(&mut self, drained: &[MoveUnit]) {
         let max = 1 + self.rng.below(8);
         let due = self.h.s.requeue_due(self.group_of(), drained, max);
-        let read = self.h.read_back(self.last_read, self.group_of());
-        self.log.extend(due.map(Op::Cmd));
-        if let Some((last, cmd)) = read {
-            self.last_read = last;
-            self.log.push_back(Op::Cmd(cmd));
-        }
+        let known = &self.known;
+        let read = self.h.read_back(|dc, v| known.get(&(dc, v)).copied());
+        self.log.extend(due.into_iter().chain(read).map(Op::Cmd));
     }
 
     /// A vshard moves to the other group of a DC. The leader hears of it later

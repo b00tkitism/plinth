@@ -1493,7 +1493,10 @@ entries a slice. The count is replicated state, so every replica writes the same
 records. A stream's are read back in order as it drains. The records of held
 entries the leader reads once those entries may leave, and proposes them in the
 `Requeue` (at most 4,096 entries or about 1 MiB), as a replica's `apply` reads
-no disk; a record that is not the key's next any more is ignored. While the
+no disk; a record that is not the key's next any more is ignored. The lists take
+turns. If a record cannot be read (damaged, or its segment is not to be had), the
+lists of that read are each read for alone, one record a turn, until that works:
+it holds up its own list only. While the
 group is over its cap no more come back. The entries a bounce just brought back,
 and what a `Requeue` left, stay in RAM: they leave first. Of a held entry on
 disk only the source key's vshard is counted, so a unit that left the group is

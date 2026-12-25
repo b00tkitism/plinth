@@ -9,7 +9,7 @@ use plinth_core::engine::StreamEntry;
 use plinth_core::peer::MovedUnit;
 use plinth_core::{DcId, GroupId, KeyAt, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_state::streams::Mark;
-use plinth_state::{Effects, FileRead, OutboxNext};
+use plinth_state::{Effects, FileRead, HeldTurns, OutboxNext};
 
 use super::*;
 
@@ -27,11 +27,12 @@ struct H {
     index: u64,
     /// Every segment write so far, by path.
     files: BTreeMap<String, Vec<u8>>,
+    turns: HeldTurns,
 }
 
 impl H {
     fn new() -> Self {
-        H { s: State::new(G, DC, &Tune::default()), index: 0, files: BTreeMap::new() }
+        H { s: State::new(G, DC, &Tune::default()), index: 0, files: BTreeMap::new(), turns: HeldTurns::default() }
     }
 
     fn one(&mut self, cmd: KvCmd) -> Effects<Kv> {
@@ -72,33 +73,26 @@ impl H {
         self.files[&r.path][r.offset as usize..][..r.len as usize].to_vec()
     }
 
-    /// The `Requeue` that brings the next entries back from disk, if any do,
-    /// and the last key they were read for.
-    fn read_back(&self, last: Option<HeldKey>, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<(Option<HeldKey>, KvCmd)> {
-        let read = self.s.requeue_read(last, &group_of)?;
-        let last = read.last();
+    /// The `Requeue` that brings the next entries back from disk, if any do.
+    fn read_back(&mut self, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<KvCmd> {
+        let read = self.s.requeue_read(&mut self.turns, &group_of)?;
         let records = read.reads().iter().map(|r| self.read(r)).collect();
-        let cmd = self.s.requeue_records(read, records, group_of).expect("whole records");
-        Some((last, cmd))
+        Some(self.s.requeue_records(&mut self.turns, read, Some(records), group_of).expect("whole records"))
     }
 
     /// The DC is back: every group of it is known, and what is held goes on
     /// streams, with the slices that are due. `each`: after each command.
     fn let_go(&mut self, mut each: impl FnMut(&mut H)) {
         let group_of = |_, v: VShardId| Some(group_of(v));
-        let mut last = None;
         let mut steps = 0;
         while self.held() > 0 {
             steps += 1;
             assert!(steps < 5_000, "{} still held", self.held());
             let before = self.held();
             let due = self.s.requeue_due(group_of, &[], 1_024);
-            let read = self.read_back(last, group_of);
+            let read = self.read_back(group_of);
             assert!(due.is_some() || read.is_some() || self.s.due_slice(self.now()).is_some(), "stuck at {before}");
-            for cmd in due.into_iter().chain(read.map(|(key, cmd)| {
-                last = key;
-                cmd
-            })) {
+            for cmd in due.into_iter().chain(read) {
                 assert!(self.one(cmd).outbox.len() <= 4_096, "in one step");
                 each(self);
             }
@@ -166,7 +160,7 @@ impl H {
         s.restore_finish(self.s.applied()).unwrap();
         assert!(s.sh.outbox.streams == self.s.sh.outbox.streams);
         assert_eq!((&s.sh.outbox.tally, s.sh.outbox.bytes), (&self.s.sh.outbox.tally, self.s.sh.outbox.bytes));
-        H { s, index: self.index, files: self.files.clone() }
+        H { s, index: self.index, files: self.files.clone(), turns: HeldTurns::default() }
     }
 }
 
@@ -270,7 +264,7 @@ fn a_record_brought_back_twice_counts_once() {
     let all = |_, v: VShardId| Some(group_of(v));
     let due = h.s.requeue_due(all, &[], 1_024).expect("those under their vshards");
     h.one(due);
-    let (_, first) = h.read_back(None, all).expect("on disk");
+    let first = h.read_back(all).expect("on disk");
     h.one(first.clone());
     let (held, totals) = (h.held(), h.s.sh.outbox.tally.clone());
     h.one(first.clone());
@@ -289,12 +283,13 @@ fn a_damaged_record_is_read_again() {
     let all = |_, v: VShardId| Some(group_of(v));
     let due = h.s.requeue_due(all, &[], 1_024).unwrap();
     h.one(due);
-    let read = h.s.requeue_read(None, all).unwrap();
+    let mut turns = HeldTurns::default();
+    let read = h.s.requeue_read(&mut turns, all).unwrap();
     let mut records: Vec<Vec<u8>> = read.reads().iter().map(|r| h.read(r)).collect();
-    assert!(h.s.requeue_records(read.clone(), Vec::new(), all).is_none(), "one is missing");
-    let Some(KvCmd::Core(CoreCmd::Requeue(whole))) = h.s.requeue_records(read.clone(), records.clone(), all) else { panic!("whole") };
+    assert!(h.s.requeue_records(&mut turns, read.clone(), Some(Vec::new()), all).is_none(), "one is missing");
+    let Some(KvCmd::Core(CoreCmd::Requeue(whole))) = h.s.requeue_records(&mut turns, read.clone(), Some(records.clone()), all) else { panic!("whole") };
     *records[0].last_mut().unwrap() ^= 1;
-    assert!(h.s.requeue_records(read.clone(), records.clone(), all).is_none());
+    assert!(h.s.requeue_records(&mut turns, read.clone(), Some(records.clone()), all).is_none());
     let held = h.held();
     let mut bad: Requeue = whole;
     bad.records[0].bytes = records.remove(0);
@@ -323,14 +318,14 @@ fn each_dc_that_is_back_has_its_turn() {
     h.slices();
     let away = DcId(3);
     let back = |dc, v: VShardId| (dc != away).then(|| group_of(v));
-    let (mut last, mut turns) = (None, Vec::new());
+    let mut turns = Vec::new();
     for _ in 0..200 {
         if let Some(due) = h.s.requeue_due(back, &[], 1_024) {
             h.one(due);
         }
-        if let Some((key, cmd)) = h.read_back(last, back) {
-            last = key;
-            turns.extend(last);
+        if let Some(cmd) = h.read_back(back) {
+            let KvCmd::Core(CoreCmd::Requeue(r)) = &cmd else { panic!("{cmd:?}") };
+            turns.extend(r.keys.last().map(|(key, _)| *key));
             h.one(cmd);
         }
         h.slices();
@@ -339,6 +334,51 @@ fn each_dc_that_is_back_has_its_turn() {
     assert_eq!(h.held(), left, "all but those of the one away");
     assert!(turns.len() > 4 && turns[..4].windows(2).all(|t| t[0] != t[1]), "{turns:?}");
     assert!(!turns.contains(&HeldKey::Dc(away)));
+}
+
+/// Two DCs are back. A record of one is damaged, or its file cannot be read: the
+/// other's entries all come back, and so do those before it. The rest follows
+/// in order once it can be read.
+#[test]
+fn a_record_that_cannot_be_read_holds_up_its_own_key_only() {
+    const N: u64 = 400;
+    let to = |n: u64| KeyAt { key: key(1_000 + n % 2), dc: DcId(2 + (n % 2) as u16) };
+    let all = |_, v: VShardId| Some(group_of(v));
+    for damaged in [true, false] {
+        let mut h = H::new();
+        h.one(KvCmd::Core(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 16, ..GroupTune::default() })));
+        for n in 0..N {
+            h.s.sh.outbox.enqueue(key(1), to(n), None, KvItem::Refund { amount: n }, &mut Vec::new());
+            h.slices();
+        }
+        let queue = &h.s.sh.outbox.streams.held[&HeldKey::Dc(DcId(2))].disk.records;
+        assert!(queue.len() > 5);
+        let bad = queue[2].at;
+        let path = plinth_state::warm::segment_path(bad.group, bad.seg);
+        let before: u64 = queue.iter().take(2).map(|r| u64::from(r.entries)).sum();
+        let mut whole = h.files.clone();
+        h.files.get_mut(&path).expect("its file")[(bad.offset + u64::from(bad.len)) as usize - 1] ^= 1;
+        for _ in 0..100 {
+            h.slices();
+            let due = h.s.requeue_due(all, &[], 16);
+            due.map(|cmd| h.one(cmd));
+            let Some(read) = h.s.requeue_read(&mut h.turns, all) else { continue };
+            let is_bad = |r: &FileRead| r.path == path && r.offset == bad.offset;
+            let records = read.reads().iter().map(|r| (damaged || !is_bad(r)).then(|| h.read(r))).collect();
+            let cmd = h.s.requeue_records(&mut h.turns, read, records, all);
+            cmd.map(|cmd| h.one(cmd));
+        }
+        let sent = h.sent();
+        assert!(sent[&to(1).key].iter().copied().eq((1..N).step_by(2)), "damaged {damaged}: {:?}", sent.get(&to(1).key));
+        let first = &sent[&to(0).key];
+        assert!(first.len() as u64 > before && first.iter().copied().eq((0..N).step_by(2).take(first.len())), "{first:?}");
+        // The segments grew meanwhile.
+        for (path, bytes) in &mut whole {
+            h.files.get_mut(path).expect("still there")[..bytes.len()].copy_from_slice(bytes);
+        }
+        h.let_go(|_| ());
+        check_order(&h.sent(), N);
+    }
 }
 
 /// A key left this group while an entry it made waits on disk: its new group
@@ -390,7 +430,7 @@ fn entries_of_a_unit_that_moved_here_come_back_from_disk() {
     h.slices();
     h.restored();
     let all = |_, v: VShardId| Some(group_of(v));
-    assert!(h.s.requeue_due(all, &[], 16).is_none() && h.s.requeue_read(None, all).is_none(), "its old group did not answer");
+    assert!(h.s.requeue_due(all, &[], 16).is_none() && h.read_back(all).is_none(), "its old group did not answer");
     h.s.sh.vshards.insert(key(1).vshard(), plinth_state::streams::VShard::new(plinth_state::store::UnitStatus::Active, 1));
     let released = h.s.requeue_due(all, &[MoveUnit::VShard(key(1).vshard())], 16);
     assert!(released.is_none(), "another unit's answer");
@@ -422,7 +462,7 @@ fn a_stray_vshards_entries_all_come_back_from_disk() {
     }
     h.slices();
     let all = |_, v: VShardId| Some(group_of(v));
-    assert!(h.s.requeue_due(all, &[], 16).is_none() && h.s.requeue_read(None, all).is_none(), "the old groups did not answer");
+    assert!(h.s.requeue_due(all, &[], 16).is_none() && h.read_back(all).is_none(), "the old groups did not answer");
 
     let sent = h.one(KvCmd::Core(CoreCmd::Move(MoveCmd::FreezeStray { vshard: key(1).vshard(), epoch: 2 }))).outbox.len();
     assert!(sent <= 4_096, "{sent} in one step");
@@ -486,7 +526,7 @@ fn entries_behind_one_on_its_way_to_another_group_stay_on_disk() {
     let mut steps = 0;
     loop {
         h.slices();
-        let read = h.read_back(None, all).map(|(_, cmd)| cmd);
+        let read = h.read_back(all);
         let Some(cmd) = h.s.requeue_due(all, &[], 16).or(read) else { break };
         h.one(cmd);
         steps += 1;

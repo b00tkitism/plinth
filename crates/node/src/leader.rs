@@ -40,7 +40,7 @@ use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::gc::DeadAt;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
-use plinth_state::{Continuation, Effects, HeldRead, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
+use plinth_state::{Continuation, Effects, HeldRead, HeldTurns, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes, Wire};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
@@ -552,8 +552,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     spill_reads: Reads<SpillFor, ()>,
     /// The held entries on their way back from disk.
     held_back: HeldBack<E::Cmd>,
-    /// The held key the last of them were read for.
-    held_last: Option<HeldKey>,
+    /// Whose are read next.
+    held_turns: HeldTurns,
     /// Feed reads and segment lookups (`CoreRequest::ReadFeed`).
     feed: feed::FeedServe,
     reads: ReadQueue<Asked<E>>,
@@ -809,7 +809,7 @@ impl<E: NodeEngine> Leader<E> {
             writes: Reads::new(group, Lane::Writes),
             spill_reads: Reads::new(group, Lane::Spill),
             held_back: HeldBack::Idle,
-            held_last: None,
+            held_turns: HeldTurns::default(),
             feed: feed::FeedServe::new(group),
             reads: ReadQueue::new(),
             lease_until: Mono(0),
@@ -3025,6 +3025,8 @@ impl<E: NodeEngine> Leader<E> {
     /// keep held entries for the next `Requeue`.
     fn spill_done(&mut self, done: ReadDone<SpillFor, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let ReadDone { purpose, reads, result, .. } = done;
+        // Refused under load: that says nothing of the records.
+        let refused = matches!(result, Err(ReadFail::Busy | ReadFail::Expired));
         let data = match result {
             Ok(data) => Some(data),
             // Read again later either way.
@@ -3039,7 +3041,7 @@ impl<E: NodeEngine> Leader<E> {
             SpillFor::Stream(stream, from) => (stream, from),
             SpillFor::Held(read) => {
                 let group_of = |dc, v| dest_group(env.routing, &self.retargeting, dc, v);
-                let cmd = data.and_then(|records| self.state.requeue_records(read, records, group_of));
+                let cmd = if refused { None } else { self.state.requeue_records(&mut self.held_turns, read, data, group_of) };
                 env.disk.end_step(sink);
                 self.requeue_now |= cmd.is_some();
                 self.held_back = cmd.map_or(HeldBack::Idle, HeldBack::Read);
@@ -3165,12 +3167,11 @@ impl<E: NodeEngine> Leader<E> {
         let retargeting = &self.retargeting;
         let group_of = |dc, v| usable(retargeting, routing.dest_group(dc, v).or_else(|| located_group(routing, located, dc, v))?);
         let due = self.state.requeue_due(group_of, &drained, REQUEUE_KEYS_MAX);
-        let read = matches!(self.held_back, HeldBack::Idle).then(|| self.state.requeue_read(self.held_last, group_of)).flatten();
+        let read = matches!(self.held_back, HeldBack::Idle).then(|| self.state.requeue_read(&mut self.held_turns, group_of)).flatten();
         if let Some(cmd) = due {
             self.propose(cmd, Waiter::Requeue { records: false }, raw, env, sink);
         }
         if let Some(read) = read {
-            self.held_last = read.last();
             self.held_back = HeldBack::Out;
             if let Some(done) = self.spill_reads.start(read.reads(), (), SpillFor::Held(read), Round::First, &self.writer, env.disk, sink) {
                 self.spill_done(done, env, sink);
