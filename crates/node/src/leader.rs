@@ -298,19 +298,28 @@ enum Asked<E: NodeEngine> {
     Answered(E::Reply),
 }
 
-/// Another engine's question to the leader (`PeerMsg::ReadAsk`, or with
-/// `member` `PeerMsg::MemberAsk`).
+/// Another engine's question, which only the group's leader of now may
+/// answer: under its lease, or once a round confirmed that it still leads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ask {
     from: NodeId,
-    ctx: u64,
-    member: bool,
+    what: Question,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    /// `PeerMsg::ReadAsk`, by its `ctx`.
+    ReadIndex(u64),
+    /// `PeerMsg::MemberAsk`, by its `ctx`.
+    Member(u64),
+    /// `PeerMsg::DrainQuery` of group `asker`.
+    Drained { unit: MoveUnit, asker: GroupId },
 }
 
 /// `R`: what waits (`Asked`).
 struct RoundWait<R> {
     reqs: Vec<(ClientRef, R)>,
-    /// Asks (`PeerMsg::ReadAsk`, `PeerMsg::MemberAsk`) the round answers.
+    /// Asks the round answers.
     asks: Vec<Ask>,
     at: Mono,
 }
@@ -648,8 +657,7 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// how many the state was told of (`State::restore_open`).
     restore_files: Vec<plinth_state::cache::SnapFileId>,
     restore_opened: usize,
-    /// Leader: asks (`PeerMsg::ReadAsk`, `PeerMsg::MemberAsk`) for the next
-    /// round.
+    /// Leader: asks for the next round.
     asks: Vec<Ask>,
     /// Leader: the follower setting and quorum-durable index the voters
     /// were last told (`PeerMsg::Follow`), and when.
@@ -2402,10 +2410,7 @@ impl<E: NodeEngine> Leader<E> {
                     self.pump(env, sink);
                 }
             }
-            PeerMsg::DrainQuery { unit, asker, .. } => {
-                let (drained, let_go) = (self.state.drained(unit), self.state.let_go(unit, asker.dc()));
-                sink.peer.push((from, PeerMsg::Drained { asker, unit, drained, let_go }));
-            }
+            PeerMsg::DrainQuery { unit, asker, .. } => self.ask(Ask { from, what: Question::Drained { unit, asker } }, raw, sink),
             PeerMsg::Drained { unit, drained, let_go, .. } => {
                 // An old group of another DC answered from its leader: the
                 // next question goes there direct.
@@ -4480,7 +4485,7 @@ mod tests {
     #[test]
     fn a_round_hands_its_follower_asks_and_those_of_older_rounds_to_its_end() {
         let mut q = ReadQueue::new();
-        let ask = |from, ctx| Ask { from: NodeId(from), ctx, member: false };
+        let ask = |from, ctx| Ask { from: NodeId(from), what: Question::ReadIndex(ctx) };
         q.push_round(1, RoundWait { reqs: reqs(&[1]), asks: vec![ask(2, 11)], at: Mono(1) });
         q.push_round(2, RoundWait { reqs: Vec::new(), asks: vec![ask(3, 12), ask(2, 13)], at: Mono(2) });
         q.push_round(3, RoundWait { reqs: reqs(&[2]), asks: vec![ask(3, 14)], at: Mono(3) });

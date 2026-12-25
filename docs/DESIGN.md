@@ -1199,7 +1199,9 @@ or vshard, with later entries for that key behind them. Every second, and at
 once on a map change, the leader proposes `Requeue` for held keys whose group
 now serves them; the first per key goes out marked `unblocks`. In a move,
 entries already sequenced stay on the old group's stream, and the new group
-holds the unit's new entries until the old group answers `Drained`. Only a
+holds the unit's new entries until the old group answers `Drained`. Its leader
+answers as it does a read, under its lease or after a ReadIndex round: one
+replaced while it was paused may not know that the unit ever came. Only a
 group serving the unit requeues them, so it refuses to freeze the unit (or a
 vshard holding it) while they wait: the move aborts and is tried again later.
 Frozen then, the entries would wait for ever, and so would the unit's next
