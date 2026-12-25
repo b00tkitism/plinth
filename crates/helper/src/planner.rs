@@ -115,6 +115,9 @@ pub struct Snapshot {
     /// Read-only engines that did not answer for long: the read replicas
     /// there are made again on others.
     pub gone: BTreeSet<NodeId>,
+    /// Members that get no further though their engine answers
+    /// (`copies::Behind`): such a read replica is made again on another too.
+    pub stuck: BTreeMap<GroupId, BTreeSet<NodeId>>,
     /// Who refused a leadership or a replica lately.
     pub refused: Refused,
     /// Voters of a new group; `None`: there is to be none now, as the engines
@@ -192,6 +195,10 @@ const ALARM_EVERY_MS: u64 = 60_000;
 /// Wrong records of etcd named one by one each time.
 const WRONG_LISTED: usize = 10;
 
+/// A group without a leader for so long does not get one by itself: an election
+/// takes seconds, and the servers of a power cut some minutes to boot.
+const LEADERLESS_MS: u64 = 5 * 60_000;
+
 /// What may wait for an operator, for as long as he takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Waits {
@@ -205,6 +212,8 @@ enum Waits {
     Copies,
     /// Members that get no further.
     Stuck,
+    /// Groups without a leader.
+    Leaders,
     /// Read replicas.
     Replicas,
     /// Groups of one voter that lost it.
@@ -343,13 +352,15 @@ fn holders(view: &ClusterView) -> BTreeSet<NodeId> {
 }
 
 /// The read-only engines with replicas that are `gone`; if there are too many
-/// at once (`copies::too_many_gone`), only how many servers that is. One an operator
-/// empties is not a surprise, and not among them.
-fn gone_readers(view: &ClusterView, gone: impl Fn(NodeId) -> bool) -> Result<BTreeSet<NodeId>, usize> {
+/// at once (`copies::too_many_gone`), those with a `stuck` one among them, only
+/// how many servers that is. One an operator empties is not a surprise, and not
+/// among them.
+fn gone_readers(view: &ClusterView, gone: impl Fn(NodeId) -> bool, stuck: &BTreeMap<GroupId, BTreeSet<NodeId>>) -> Result<BTreeSet<NodeId>, usize> {
     let servers = servers_of(view, replica_holders(view));
     let gone: BTreeSet<NodeId> = servers.keys().copied().filter(|n| !view.drained(*n) && gone(*n)).collect();
+    let stuck: BTreeSet<NodeId> = stuck.values().flatten().copied().filter(|n| !view.drained(*n)).collect();
     let count = |nodes: &mut dyn Iterator<Item = &NodeId>| nodes.filter_map(|n| servers.get(n)).collect::<BTreeSet<_>>().len();
-    match (count(&mut gone.iter()), count(&mut servers.keys())) {
+    match (count(&mut gone.union(&stuck)), count(&mut servers.keys())) {
         (n, of) if !copies::too_many_gone(n, of) => Ok(gone),
         (n, _) => Err(n),
     }
@@ -377,6 +388,24 @@ impl Silent {
     /// Whether `n` did not answer for `after_ms` (0: never).
     fn gone(&self, n: NodeId, now_ms: u64, after_ms: u64) -> bool {
         after_ms > 0 && self.0.get(&n).is_some_and(|since| now_ms.saturating_sub(*since) >= after_ms)
+    }
+}
+
+/// Since when no engine says that it leads each group. One that lost most of its
+/// voters serves nothing until they are back, or an operator rescues it.
+#[derive(Default)]
+struct Leaderless(BTreeMap<GroupId, u64>);
+
+impl Leaderless {
+    /// What the engines say at `now_ms`; the groups without a leader for
+    /// `LEADERLESS_MS`.
+    fn look(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], now_ms: u64) -> Vec<GroupId> {
+        let led: BTreeSet<GroupId> = statuses.iter().flat_map(|(_, list)| list).filter(|s| s.role == Role::Leader).map(|s| s.group).collect();
+        // One that was restored as another is over, and a reserved one not made.
+        let without = view.groups.iter().filter(|(g, m)| !m.voters.is_empty() && m.restored.is_none() && !led.contains(g));
+        let before = std::mem::take(&mut self.0);
+        self.0 = without.map(|(g, _)| (*g, before.get(g).copied().unwrap_or(now_ms))).collect();
+        self.0.iter().filter(|(_, since)| now_ms.saturating_sub(**since) >= LEADERLESS_MS).map(|(g, _)| *g).collect()
     }
 }
 
@@ -425,13 +454,13 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
     }
     let (voting, reading) = live_engines(view);
     let closed = view.space.keys().chain(view.drains.keys()).copied().collect();
-    Snapshot { servers: servers_of(view, voting.into_keys()), readers: servers_of(view, reading.into_keys()), groups, moving, closed, drained: view.drains.keys().copied().collect(), gone: BTreeSet::new(), staying, refused: Refused::default(), voters: view.voters_per_group().ok().flatten() }
+    Snapshot { servers: servers_of(view, voting.into_keys()), readers: servers_of(view, reading.into_keys()), groups, moving, closed, drained: view.drains.keys().copied().collect(), gone: BTreeSet::new(), stuck: BTreeMap::new(), staying, refused: Refused::default(), voters: view.voters_per_group().ok().flatten() }
 }
 
 /// Read replica changes toward each led group's setting (at most one per
 /// group, `REPLICA_CHANGES_PER_ROUND` in all; none for `busy` groups).
-/// Replicas on engines that are emptied or gone do not count: each group gets
-/// others first, and those go once the others have the log (as of `lag_max`).
+/// Replicas on engines that are emptied or gone, or that get no further, do not
+/// count: each group gets others first, and those go once the others have the log (as of `lag_max`).
 /// With no engine left for another, one on an emptied engine goes all the
 /// same, and one on a silent engine stays. Those that every engine left refused
 /// lately come last.
@@ -443,7 +472,7 @@ pub fn replica_changes(s: &Snapshot, busy: &BTreeSet<GroupId>, lag_max: u64) -> 
             continue;
         }
         let want = usize::from(g.want_replicas);
-        let (leaving, staying): (Vec<NodeId>, Vec<NodeId>) = g.replicas.iter().partition(|n| s.drained.contains(n) || s.gone.contains(n));
+        let (leaving, staying): (Vec<NodeId>, Vec<NodeId>) = g.replicas.iter().partition(|n| s.drained.contains(n) || s.gone.contains(n) || s.stuck.get(id).is_some_and(|stuck| stuck.contains(n)));
         let next = (staying.len() < want).then(|| readers.place(s, *id, g, &staying)).flatten();
         let not_needed = match staying.len() > want {
             true => readers.fullest(&staying),
@@ -1253,6 +1282,7 @@ pub struct Driver<C, K> {
     detector: Detector,
     silent: Silent,
     behind: copies::Behind,
+    leaderless: Leaderless,
     refused: Refused,
     /// When a line about each thing that waits for an operator was last logged.
     alarmed_at: BTreeMap<Waits, u64>,
@@ -1274,7 +1304,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), behind: copies::Behind::default(), refused: Refused::default(), alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -1338,6 +1368,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             // Nobody looked for a while: what is missing now counts anew.
             self.silent = Silent::default();
             self.behind = copies::Behind::default();
+            self.leaderless = Leaderless::default();
             self.foreign.clear();
             self.detector = Detector::default();
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
@@ -1356,6 +1387,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             log.extend(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")));
             return Ok(());
         }
+        self.name_leaderless(&view, &statuses, now_ms, log);
         self.finish_moves(log).await?;
         let view = self.view.borrow().clone();
         if self.restore_due(&view, &statuses, now_ms, log).await? {
@@ -1403,7 +1435,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             log.push(format!("{step:?}: {}", r.map_or_else(|e| format!("not done: {e}"), |()| "done".into())));
         }
         let mut snap = snapshot(&view, &statuses, busy, of_keys.collect());
-        snap.gone = self.gone_readers(&view, now_ms, log);
+        (snap.gone, snap.stuck) = self.gone_readers(&view, now_ms, log);
         snap.refused = self.refused.clone();
         let (transfers, moves): (Vec<Decision>, Vec<Decision>) =
             self.planner.round(&snap, now_ms).into_iter().partition(|d| matches!(d, Decision::Transfer { .. }));
@@ -1507,11 +1539,24 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
         log.extend(engines.iter().take(WRONG_LISTED).map(|(node, groups)| {
             let addr = view.peers.get(node).map_or("?", String::as_str);
-            format!("ALARM: {} groups on engine {} get nothing new (group {} is one): do the other engines reach it at {addr}, and can it write to its disk?", groups.len(), node.0, groups[0].0)
+            format!("ALARM: {} groups on engine {} get nothing new (group {} is one): do the other engines reach it at {addr}, can it write to its disk, and does it run without ending?", groups.len(), node.0, groups[0].0)
         }));
         if let more @ 1.. = engines.len().saturating_sub(WRONG_LISTED) {
             log.push(format!("ALARM: so on {more} more engines"));
         }
+    }
+
+    /// Say how many groups serve nothing as nobody leads them, and the way out.
+    fn name_leaderless(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], now_ms: u64, log: &mut Vec<String>) {
+        let without = self.leaderless.look(view, statuses, now_ms);
+        let Some(first) = without.first().filter(|_| self.may_alarm(Waits::Leaders, now_ms)) else { return };
+        log.push(format!(
+            "ALARM: {} groups have no leader for long and serve nothing (group {} is one, with its voters on engines [{}]): get those engines to run again. \
+             If they are lost for good, stop their helpers: a group of one voter is then restored by itself, and one of more has to be rescued (docs/DESIGN.md, \"Restore\")",
+            without.len(),
+            first.0,
+            plinth_directory::keys::join_nodes(view.voters(*first))
+        ));
     }
 
     /// Say what is wrong in etcd: only an operator can put it right.
@@ -1538,17 +1583,19 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         due
     }
 
-    /// The read-only engines whose replicas are made again on others, after
-    /// `copy_steps` looked who answered.
-    fn gone_readers(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> BTreeSet<NodeId> {
-        match gone_readers(view, |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms)) {
-            Ok(gone) => return gone,
+    /// The read-only engines whose replicas are made again on others, and the
+    /// members that are because they get no further, after `copy_steps` looked
+    /// who answered.
+    fn gone_readers(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> (BTreeSet<NodeId>, BTreeMap<GroupId, BTreeSet<NodeId>>) {
+        let stuck = self.behind.stuck(now_ms, self.cfg.replace_after_ms);
+        match gone_readers(view, |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms), &stuck) {
+            Ok(gone) => return (gone, stuck),
             Err(n) if self.may_alarm(Waits::Replicas, now_ms) => {
-                log.push(format!("ALARM: {n} servers with read replicas are gone at once: their replicas are not made again by themselves; drain the engines that will not come back"));
+                log.push(format!("ALARM: {n} servers with read replicas are gone or cut off at once: their replicas are not made again by themselves; drain the engines that will not come back"));
             }
             Err(_) => {}
         }
-        BTreeSet::new()
+        Default::default()
     }
 
     /// Etcd's record of `group`, if it is still the one in `view`.
@@ -2148,7 +2195,7 @@ pub(crate) mod tests {
 
     fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
         let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
-        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new(), drained: BTreeSet::new(), gone: BTreeSet::new(), staying: BTreeSet::new(), refused: Refused::default(), voters: Some(Voters::THREE) }
+        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new(), drained: BTreeSet::new(), gone: BTreeSet::new(), stuck: BTreeMap::new(), staying: BTreeSet::new(), refused: Refused::default(), voters: Some(Voters::THREE) }
     }
 
     fn transfers(d: &[Decision]) -> Vec<(u64, u64)> {
@@ -2231,6 +2278,35 @@ pub(crate) mod tests {
         assert_eq!(next(&has(&[11], 1), &[], &[11], 1), vec![]);
         assert_eq!(next(&has(&[11], 1), &[], &[11, 12], 2), vec![], "nor is a silent one given any");
         assert_eq!(next(&has(&[11, 12], 2), &[11], &[], 2), vec![], "12 does not have the log yet");
+    }
+
+    /// A replica that gets nothing new, though its engine answers, is made on
+    /// another engine as if its engine were gone. That engine's other replicas
+    /// stay, and an emptied engine does not wait for it.
+    #[test]
+    fn a_replica_that_gets_no_further_is_made_elsewhere() {
+        let ids = |r: &[u64]| r.iter().map(|n| NodeId(*n)).collect::<Vec<_>>();
+        let has = |r: &[u64], want: u8| GroupView { replicas: ids(r), want_replicas: want, ..group(&[1, 2, 3], 1, 0, &[], 4) };
+        let mut s = with_readers(snap(vec![has(&[11], 1), has(&[11], 1)], 3), 2, 2);
+        for g in s.groups.values_mut() {
+            g.members.insert(NodeId(11), (LogIndex(4_000), false));
+        }
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![]);
+        s.stuck.insert(dc1(1), ids(&[11]).into_iter().collect());
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![(1, 12, true)], "group 2's is all right");
+        // 12 is stuck, and 11 is emptied: 13 takes over, then 11 goes.
+        let mut s = with_readers(snap(vec![has(&[11, 12], 2)], 3), 4, 4);
+        s.stuck.insert(dc1(1), ids(&[12]).into_iter().collect());
+        s.drained = ids(&[11]).into_iter().collect();
+        s.closed = s.drained.clone();
+        for new in [13, 14] {
+            assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![(1, new, true)]);
+            let g = s.groups.get_mut(&dc1(1)).unwrap();
+            g.replicas.push(NodeId(new));
+            g.members.insert(NodeId(new), (LogIndex(4_000), false));
+        }
+        let gone = replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000));
+        assert!(matches!(gone[..], [(1, 11 | 12, false)]), "{gone:?}");
     }
 
     #[test]
@@ -4663,7 +4739,10 @@ pub(crate) mod tests {
             view.readers.insert(e(n), String::new());
             view.groups.insert(dc1(n), GroupMembers { voters: vec![e(1), e(2), e(3)], learners: vec![e(n)], restored: None });
         }
-        let gone = |view: &ClusterView, n: u64| gone_readers(view, |r| (11..11 + n).contains(&r.number()));
+        let stuck = |n: u64| BTreeMap::from([(dc1(n), BTreeSet::from([e(n)]))]);
+        let gone = |view: &ClusterView, n: u64| gone_readers(view, |r| (11..11 + n).contains(&r.number()), &BTreeMap::new());
+        assert_eq!(gone_readers(&view, |r| r == e(11), &stuck(12)), Ok(BTreeSet::from([e(11)])));
+        assert_eq!(gone_readers(&view, |r| r == e(11) || r == e(12), &stuck(13)), Err(3), "one that gets nothing is cut off too");
         assert_eq!(gone(&view, 2), Ok(BTreeSet::from([e(11), e(12)])));
         assert_eq!(gone(&view, 3), Err(3));
         // Three engines on two servers, and one that is emptied anyway.
@@ -4711,6 +4790,36 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(said, [3, 3], "at 0, 60 and 120 s");
+    }
+
+    /// Two servers of a group's three are lost for good, or the engine of a
+    /// group of one voter is, though its helper runs: nobody serves the group,
+    /// and only an operator can change that. He is told once a minute.
+    #[tokio::test]
+    async fn groups_without_a_leader_are_an_alarm_each_minute() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let has = |voters: &[u64], restored| GroupMembers { voters: voters.iter().map(|n| e(*n)).collect(), learners: vec![], restored };
+        tx.send_modify(|v| Arc::make_mut(v).groups.extend([(dc1(2), has(&[4], None)), (dc1(3), has(&[4], Some(dc1(4)))), (dc1(5), has(&[], None))]));
+        let mut said = Vec::new();
+        let mut at = 1_000;
+        let mut round = async |d: &mut Driver<FakeCluster, MemCoord>, ms: u64| {
+            for _ in 0..ms / 10_000 {
+                at += 10_000;
+                said.extend(d.round(at).await.unwrap().into_iter().filter(|l| l.contains("have no leader")));
+            }
+            std::mem::take(&mut said)
+        };
+        // An election, and a leader again.
+        assert_eq!(round(&mut d, LEADERLESS_MS).await, Vec::<String>::new());
+        let leads = d.mover.cluster.statuses.insert(e(1), vec![]).unwrap();
+        let told = round(&mut d, 60_000).await;
+        assert!(told.len() == 1 && told[0].contains("1 groups") && told[0].contains(&format!("group {} is one", dc1(2).0)), "{told:?}");
+        d.mover.cluster.statuses.insert(e(1), leads);
+        round(&mut d, 60_000).await;
+        d.mover.cluster.statuses.retain(|n, _| *n == e(3));
+        assert!(round(&mut d, LEADERLESS_MS).await.iter().all(|l| l.contains("1 groups")), "group 1 had one until now");
+        let told = round(&mut d, 120_000).await;
+        assert!(told.len() == 2 && told.iter().all(|l| l.contains("ALARM: 2 groups")), "{told:?}");
     }
 
     /// The home move of a key of group 1 waits for the other DC, which may be

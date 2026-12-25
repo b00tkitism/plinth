@@ -406,9 +406,9 @@ pub fn last_known<'a>(told: &[(NodeId, &'a GroupStatus)], node: NodeId, recorded
     told.iter().all(|(_, s)| behind(s)).then_some(members)
 }
 
-/// The members that are behind their leader, each with its commit and since when
-/// that is the same. Their engines answer, so one that nothing reaches, or that
-/// cannot write, looks like one that catches up.
+/// The members that are behind their leader, each with the highest commit it told
+/// and since when it told no higher one. Their engines answer, so one that
+/// nothing reaches, or that cannot write, looks like one that catches up.
 #[derive(Clone, Debug, Default)]
 pub struct Behind(BTreeMap<(GroupId, NodeId), (LogIndex, u64)>);
 
@@ -419,11 +419,17 @@ impl Behind {
         for (group, members) in told {
             // One that left the group may still have its files, and say so.
             let Some((_, leads, has)) = leader(members) else { continue };
-            let is_member = |n: &NodeId| has.voters.contains(n) || has.learners.contains(n);
-            for (node, s) in members.iter().filter(|(n, s)| is_member(n) && s.commit < leads.commit) {
+            for node in has.voters.iter().chain(&has.learners) {
                 let at = (*group, *node);
-                let same = before.get(&at).filter(|(commit, _)| *commit == s.commit);
-                self.0.insert(at, same.copied().unwrap_or((s.commit, now_ms)));
+                let tells = members.iter().find(|(n, _)| n == node).map(|(_, s)| s.commit);
+                if tells >= Some(leads.commit) {
+                    continue;
+                }
+                // An engine that ends at every write is away now, and then reads
+                // its log: neither is a move. One that told nothing since it
+                // was not behind is only silent.
+                let same = before.get(&at).copied().filter(|(highest, _)| tells <= Some(*highest));
+                self.0.extend(same.or(tells.map(|c| (c, now_ms))).map(|since| (at, since)));
             }
         }
     }

@@ -445,6 +445,28 @@ fn a_member_that_catches_up_is_not_stuck() {
     assert!(!look(391, None, 30) && !look(392, Some(40), 30) && !look(491, Some(40), 30) && look(492, Some(40), 30), "or nobody led");
 }
 
+/// An engine that cannot write ends and is started again, over and over: it is
+/// away, reads its log (commit 0), has what it had, and is away again. It was
+/// neither silent nor behind for long at a time, and never replaced.
+#[test]
+fn a_member_whose_engine_ends_again_and_again_is_stuck() {
+    let copy = |commit, role| GroupStatus { commit: LogIndex(commit), role, members: Some(Members { voters: nodes(&[1, 2]), learners: vec![] }), ..told_status() };
+    let mut b = Behind::default();
+    let mut look = |now: u64, follows: Option<u64>| {
+        let mut list = vec![(n(1), copy(1_000 + now, Role::Leader))];
+        list.extend(follows.map(|c| (n(2), copy(c, Role::Keeper))));
+        b.look(&[(g(1), list.iter().map(|(n, s)| (*n, s)).collect())].into(), now);
+        !b.stuck(now, 100).is_empty()
+    };
+    let loops = [Some(7), None, Some(0), Some(7), None, None, Some(0), None, Some(7), None];
+    for (now, told) in (0..100).step_by(10).zip(loops) {
+        assert!(!look(now, told), "{now}");
+    }
+    assert!(look(100, None) && look(110, Some(0)) && look(120, Some(7)), "it had 7 all the time");
+    assert!(!look(130, Some(8)) && !look(229, None) && look(230, Some(8)), "more than it ever had");
+    assert!(!look(240, Some(2_000)) && !look(250, None) && !look(400, None), "it was not behind: whether it is silent is another count");
+}
+
 /// Whoever refused a group's copy is asked for it again only if no other is
 /// left, and after the groups that did not ask yet.
 #[test]

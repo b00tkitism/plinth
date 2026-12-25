@@ -292,6 +292,12 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
         return Ok(format!("group {} was restored as group {} already", from.0, rec.to.0));
     }
     if !fenced(view, from, &rec) {
+        // Its helper makes the base alone, but once fenced the group starts on
+        // this engine or on none: it has to run.
+        mover.cluster.status_of(rec.node).await.map_err(|e| {
+            refused.did_not_restore(rec.node);
+            format!("engine {}: {e}", rec.node.0)
+        })?;
         // Another engine is asked next, but for one an operator named, and one
         // that is still at it: the next round goes on waiting for that.
         base(mover, from, &mut rec).await.inspect_err(|e| {
@@ -1152,6 +1158,7 @@ mod tests {
         c.voters.insert(G2, vec![NodeId(2)]);
         c.voters.insert(G3, vec![NodeId(3)]);
         c.snapshots.insert(G1, LogIndex(40));
+        c.statuses.extend([2, 3].map(|n| (NodeId(n), vec![])));
         lock(&c.leader).insert(G3, NodeId(3));
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
         let mut v = view(&[(1, &[1]), (2, &[2])], &[2, 3]);
@@ -1620,9 +1627,9 @@ mod tests {
     #[tokio::test]
     async fn a_fenced_group_is_finished_with_restores_off() {
         let (mut d, tx) = restores_off().await;
-        for now in [100_000, 900_000] {
-            assert_eq!(alarms(&d.round(now).await.unwrap()).len(), 0);
-        }
+        assert_eq!(d.round(100_000).await.unwrap(), Vec::<String>::new());
+        let told = d.round(900_000).await.unwrap();
+        assert!(told.len() == 1 && told[0].contains("ALARM: 2 groups have no leader"), "only that: {told:?}");
         assert!(restored_groups(&d).await.is_empty());
         // Another planner stopped after the fence.
         lock(&d.mover.cluster.refuse).push(Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(40), term: 4 });
@@ -1784,6 +1791,7 @@ mod tests {
             v.helpers.insert(NodeId(n), format!("server{}:h{n}", n.div_ceil(engines)));
             v.fences.insert(NodeId(n), "10".into());
             c.snapshots.insert(dc1(n), LogIndex(40));
+            c.statuses.insert(NodeId(n), vec![]);
             lock(&c.leader).insert(dc1(5 * engines + n), NodeId(1));
         }
         let m = Mover { cluster: c, map, keys, dc: DcId(1), step_timeout: Duration::ZERO };
@@ -1827,19 +1835,23 @@ mod tests {
         assert_eq!((restored_groups(&d).await, d.restored), (vec![dc1(5)], 1));
     }
 
-    /// The engine with the fewest groups has no way to S3, which shows only now
-    /// that it is to restore the groups of a lost server. The next one does it,
-    /// also those after the first at once.
+    /// The engine with the fewest groups has no way to S3, or does not run beside
+    /// its helper, which shows only now that it is to restore the groups of a
+    /// lost server. The next one does it, also those after the first at once.
     #[tokio::test]
     async fn an_engine_that_cannot_restore_is_not_asked_for_ever() {
-        for free_id in [false, true] {
+        for wrong in ["no free id", "no base", "no engine"] {
             let (mut d, tx) = five_servers(1).await;
             // Server 6 is new: no group is there yet.
             tx.send_modify(|v| drop(Arc::make_mut(v).peers.insert(NodeId(6), "server6:6".into())));
             only_missing(&tx, &[5]);
-            match free_id {
-                true => d.mover.cluster.gone.push(NodeId(6)),
-                false => lock(&d.mover.cluster.no_base).push(NodeId(6)),
+            if wrong != "no engine" {
+                d.mover.cluster.statuses.insert(NodeId(6), vec![]);
+            }
+            match wrong {
+                "no free id" => d.mover.cluster.gone.push(NodeId(6)),
+                "no base" => lock(&d.mover.cluster.no_base).push(NodeId(6)),
+                _ => {}
             }
             d.round(100_000).await.unwrap();
             let lines = d.round(100_010).await.unwrap();
@@ -2582,6 +2594,7 @@ mod tests {
     /// S3 has a snapshot of each new group.
     async fn cluster_of_five() -> (Mover<FakeCluster, MemCoord>, ClusterView) {
         let (mut m, mut v) = cluster().await;
+        m.cluster.statuses.extend([4, 5].map(|n| (NodeId(n), vec![])));
         for n in [4, 5] {
             v.helpers.insert(NodeId(n), format!("h{n}:1"));
             v.peers.insert(NodeId(n), format!("server{n}:1"));

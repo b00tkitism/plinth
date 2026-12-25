@@ -189,7 +189,8 @@ Look at these before the first start:
   its helper and restart the helper first.
 - `[planner] replace_after_ms` (helper, default 10 minutes, for three voters): a
   server that is away for longer loses its copies to others. No write is lost.
-  So does one that the other servers do not reach for as long.
+  So does one that the other servers do not reach for as long, or whose engine
+  ends again and again.
 - `[planner] max_group_state_mib` (helper, default 512): a bigger group gives
   shards to others, or to new groups. 0 switches that off.
 - `[backup_s3]` (helper, default none): without it the S3 store of the DC has the

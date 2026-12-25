@@ -630,7 +630,9 @@ count in the planner):
    DC's range after the highest in its etcd and the last one with an object in
    S3 ("An older etcd"), and nothing else uses G2 yet. Restores of one round
    each count the groups placed before them.
-2. **Base.** That engine's helper merges G's chain in S3 up to its newest
+2. **Base.** That engine has to answer now, else another gets the restore: its
+   helper makes the base alone, and past the fence it is this engine or none.
+   The helper merges G's chain in S3 up to its newest
    snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
    the same records under a header naming G2 and G; it keeps the term of the
    entry at S, as every snapshot's does) and copies G's side part at S under
@@ -2114,8 +2116,11 @@ new one. Copies move for four reasons, in this order:
   but has no member of the group (its disk is new) gets the copy again. A
   member whose engine answers, but that was behind its leader and got no further
   for as long (`copies::Behind`), counts as gone: the other engines do not reach
-  it (a closed port, a wrong `engine_peer_addr`), or it cannot write. An alarm
-  names its engine, and its copy, also one on its way in, goes elsewhere.
+  it (a closed port, a wrong `engine_peer_addr`), or it cannot write. Only more
+  than it ever had counts as a move, and not the times it is away: an engine that
+  ends at its first write and is started again, over and over, is neither silent
+  nor behind for long at a time. An alarm names its engine, and its copy, also
+  one on its way in, goes elsewhere.
 - **An operator empties an engine** (`etcdctl put /plinth/drains/<node> ''`, and
   `etcdctl del` to take that back): it gives all its
   copies away and gets none. Refused for an engine that never registered, and
@@ -2135,7 +2140,13 @@ where it is until then, as it cannot be frozen.
 The read replicas of a group (`SetReplicas`) leave a read-only engine for the
 first two reasons too, a new one first (`replica_changes`). With no engine left
 for a new one, those on an emptied engine go all the same: the voters have the
-data. Those on a silent one stay, as it may come back.
+data. Those on a silent one, or that get no further, stay, as that may end.
+
+A group that no engine leads for 5 minutes serves nothing and does not heal by
+itself: most of its voters are gone, or the only one is while its helper runs on.
+An alarm says how many there are, names one with its voters, and the way out: get
+those engines to run, or stop their helpers and wait for the restore, or ask for a
+rescue ([Restore](#restore)).
 
 At most 8 copies are on their way at once, one per receiving engine. A copy
 goes to the engine with the fewest voters on a server without another copy of
