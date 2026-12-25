@@ -1171,10 +1171,12 @@ impl<E: NodeEngine> Node<E> {
             }
             // Load counts reset when taken: take them only to send them.
             // Not before every group on the disk is known: one that is
-            // missing in a status is not here.
+            // missing in a status is not here. So is a member that waits for
+            // its first step: the planner takes that step again only where
+            // no member is.
             if self.conns.control().is_some() && self.list_seq.is_none() {
                 let (now, wall_ms) = (sink.now, sink.wall_ms);
-                let status = self.groups.values_mut().map(|g| g.take_status(now, wall_ms)).collect();
+                let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms)).collect();
                 self.send_helper(FromEngine::Status(status), sink);
             }
         }
