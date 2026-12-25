@@ -9,7 +9,7 @@ use crate::cluster_tests::{history, history_len, send, ClientFrame, Request, Wor
 use crate::testkit::{client_replies, config, nid};
 use plinth_core::cmd::{CursorCmd, ObjectRef};
 use plinth_core::config::{EngineConfig, Tune, Voters};
-use plinth_core::control::{Admin, AdminError, GroupStatus, Role, ToEngine};
+use plinth_core::control::{Admin, AdminError, DiskSpace, GroupStatus, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::{Listener, Machine as _};
 use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
@@ -1321,6 +1321,24 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
     let dropped = c.run_until(5_000, |_, done| done.iter().any(|(_, a, r)| matches!(a, Admin::DropGroup { .. }) && r.is_ok()));
     assert!(dropped, "{}", c.w.describe());
     assert!(c.w.nodes[0].groups.get(&G1).is_none(), "never served again");
+}
+
+/// Only a keep-alive says that the helper's registration is alive: a helper
+/// cut off from etcd still stores objects and measures its disk, and what
+/// it says of those does not hold off the fence.
+#[test]
+fn other_helper_frames_do_not_hold_off_the_fence() {
+    let k = key(42);
+    let mut c = Lone::new(1, |cfg| EngineConfig { voters: Voters::ONE, ..cfg });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    for _ in 0..5 {
+        c.w.run_until(500, |_| false);
+        c.w.control(c.helpers[0], &ToEngine::DiskSpace(DiskSpace::Ok));
+    }
+    assert_eq!(ask_silent(&mut c, 0, 1, send(k, 1)), KvReply::Err(CoreError::NotReady), "not fenced past the bound");
 }
 
 /// The self-fence after a stall of the engine's own loop: a keep-alive that

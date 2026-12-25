@@ -506,11 +506,12 @@ its engine: a live engine whose helper died, hung or lost etcd would keep
 serving G on its old map while G2 is restored. So a 1-voter engine fences
 itself. Its helper's link sends `KeepAlive { silence_ms }` every second,
 but only while its registration was renewed within `restore_after_ms` / 4
-(R/4); `silence_ms` is R/2. An engine that heard nothing from its helper
-for more than `silence_ms` (checked every engine tick) serves nothing
-(`NotReady`, for every request), proposes nothing (no leader timers, no
-deliveries taken), uploads nothing (kept for later) and closes the
-helper's connection. Only a new connection's map ends the fence, and that
+(R/4); `silence_ms` is R/2. An engine that got no `KeepAlive` for more than
+`silence_ms` (checked every engine tick) serves nothing (`NotReady`, for
+every request), proposes nothing (no leader timers, no deliveries taken),
+uploads nothing (kept for later) and closes the helper's connection. The
+helper's other frames do not count: one that lost etcd still stores uploads
+and answers reads. Only a new connection's map ends the fence, and that
 connection drops restored groups first. The helper's watched view may be
 from before the restore, so to an engine with 1-voter groups it sends that
 map only after a fresh renewal of its registration and then a new read of
@@ -523,7 +524,7 @@ sees it missing from c at the earliest and restores from c + R. The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
 period and local delays. A keep-alive may also wait in the socket while
-the engine itself is stalled: so a helper frame counts only if the
+the engine itself is stalled: so it counts only if the
 engine's own loop gap (monotonic, from its last tick to now) is at most
 R/4, and not before the next normal tick after a larger gap. A stalled
 engine thus stays fenced, or fences, until a keep-alive arrives in a

@@ -278,10 +278,10 @@ pub struct Node<E: NodeEngine> {
     /// just built again): no given-up copy is built until every one is.
     copies_behind: bool,
     next_status: Mono,
-    /// Self-fence (1-voter engines): when the helper last sent anything,
-    /// the silence it allows (`ToEngine::KeepAlive`; 0 = no fence), and
-    /// whether the engine is fenced now.
-    helper_heard: Mono,
+    /// Self-fence (1-voter engines): when the helper's last keep-alive
+    /// came, how long the next may take (`ToEngine::KeepAlive`; 0 = no
+    /// fence), and whether the engine is fenced now.
+    kept_alive: Mono,
     helper_silence_ms: u64,
     fenced: bool,
     /// The loop is busy (`Input::Load`).
@@ -293,8 +293,8 @@ pub struct Node<E: NodeEngine> {
     /// `Clock::checked` at the last tick.
     clock_checked: bool,
     /// The engine's own periodic ticks, counted, and when the last ran: a
-    /// gap above half the allowed silence is a stall, and helper frames
-    /// read before the next tick after it do not count (`helper_frame_counts`).
+    /// gap above half the allowed silence is a stall, and keep-alives
+    /// read before the next tick after it do not count (`Node::keep_alive`).
     ticks: u64,
     last_tick: Option<Mono>,
     fresh_from_tick: u64,
@@ -397,7 +397,7 @@ impl<E: NodeEngine> Node<E> {
             spare_work: SpareQueues::default(),
             copies_behind: false,
             next_status: Mono(0),
-            helper_heard: Mono(0),
+            kept_alive: Mono(0),
             helper_silence_ms: 0,
             fenced: false,
             busy: false,
@@ -1111,8 +1111,8 @@ impl<E: NodeEngine> Node<E> {
 
     fn periodic(&mut self, sink: &mut Sink<E>) {
         self.peers.tick(sink);
-        // Frames read in this tick after a stall do not count: only from
-        // the next one.
+        // Keep-alives read in this tick after a stall do not count: only
+        // from the next one.
         let stalled = self.stalled(sink.now);
         self.ticks += 1;
         if stalled {
@@ -1807,9 +1807,6 @@ impl<E: NodeEngine> Node<E> {
 
     fn control_frame(&mut self, frame: &[u8], sink: &mut Sink<E>) -> bool {
         let Ok(msg) = from_bytes::<ToEngine>(frame) else { return false };
-        if self.helper_frame_counts(sink.now) {
-            self.helper_heard = sink.now;
-        }
         self.control(msg, sink);
         true
     }
@@ -1847,7 +1844,12 @@ impl<E: NodeEngine> Node<E> {
                     self.end_fence(sink);
                 }
             }
-            ToEngine::KeepAlive { silence_ms } => self.helper_silence_ms = silence_ms,
+            // The only frame that holds off the self-fence: a helper cut off
+            // from etcd goes on sending the others.
+            ToEngine::KeepAlive { silence_ms } => {
+                self.keep_alive(sink.now);
+                self.helper_silence_ms = silence_ms;
+            }
             ToEngine::MapChanges { dc, epoch, entries } => {
                 if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
                     warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
@@ -2048,19 +2050,19 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    /// The self-fence of a 1-voter engine: its helper sent nothing for more
-    /// than the silence its keep-alives allow. Then the helper may be gone
-    /// from etcd and this engine's groups restored elsewhere (the planner
+    /// The self-fence of a 1-voter engine: its helper sent no keep-alive for
+    /// longer than they allow. Then the helper may be gone from etcd and
+    /// this engine's groups restored elsewhere (the planner
     /// waits at least twice that long, see `docs/DESIGN.md`): it serves,
     /// proposes and uploads nothing, and closes the helper's connection, so
     /// only a new one (which drops restored groups before its map) ends
     /// the fence. Engines of 3-voter groups never fence.
     fn fence_if_silent(&mut self, sink: &mut Sink<E>) {
-        let silent_ms = sink.now.since(self.helper_heard) / 1_000_000;
+        let silent_ms = sink.now.since(self.kept_alive) / 1_000_000;
         if self.cfg.voters != Voters::ONE || self.fenced || self.helper_silence_ms == 0 || silent_ms <= self.helper_silence_ms {
             return;
         }
-        warn!(self.log, "helper silent: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
+        warn!(self.log, "no keep-alive from the helper: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
         self.fenced = true;
         if let Some(conn) = self.conns.control() {
             self.close(conn, sink);
@@ -2068,24 +2070,28 @@ impl<E: NodeEngine> Node<E> {
     }
 
     /// Whether the engine's loop stalled: more than half the allowed
-    /// silence (R/4) since its last tick. A helper frame read then may have
+    /// silence (R/4) since its last tick. A keep-alive read then may have
     /// waited in the socket all that time.
     fn stalled(&self, now: Mono) -> bool {
         let gap_ms = self.last_tick.map_or(0, |t| now.since(t) / 1_000_000);
         self.helper_silence_ms > 0 && gap_ms > self.helper_silence_ms / 2
     }
 
-    /// Whether a helper frame read now shows the helper alive for the
-    /// self-fence: not in a stalled wake-up, nor before the first normal
-    /// tick after one.
-    fn helper_frame_counts(&self, now: Mono) -> bool {
-        !self.stalled(now) && self.ticks >= self.fresh_from_tick
+    /// A keep-alive read now: it shows the helper alive for the self-fence,
+    /// but not in a stalled wake-up, nor before the first normal tick after
+    /// one.
+    fn keep_alive(&mut self, now: Mono) {
+        if !self.stalled(now) && self.ticks >= self.fresh_from_tick {
+            self.kept_alive = now;
+        }
     }
 
     /// A fresh map of this DC ended the fence: serve again, and announce
-    /// the files held back.
+    /// the files held back. The helper sends it only after a renewal of its
+    /// registration, so it is as good as a keep-alive.
     fn end_fence(&mut self, sink: &mut Sink<E>) {
         info!(self.log, "fence ended by a new map");
+        self.keep_alive(sink.now);
         self.fenced = false;
         self.dirty.insert_all();
         for m in self.uploads.resend(sink.now) {
