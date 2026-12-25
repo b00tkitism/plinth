@@ -673,9 +673,11 @@ impl<E: ShellEngine> State<E> {
                     // Bouncing to this DC would come back to this vshard.
                     return invalid("a key released here must move to another DC");
                 }
-                let away = self.sh.vshards.get(&key.vshard()).is_some_and(|vs| vs.away.contains_key(&key));
+                // A frozen key holds its vshard here: if that moved on, the key
+                // was released before.
+                let gone = self.sh.vshards.get(&key.vshard()).is_none_or(|vs| vs.away.contains_key(&key));
                 match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
-                    None if away => return done0(),
+                    None if gone => return done0(),
                     Some(UnitStatus::Frozen) if self.sh.vshards.contains_key(&key.vshard()) => {
                         self.remove_key(bkey(key));
                         self.note_away(key, home);

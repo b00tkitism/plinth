@@ -1560,6 +1560,26 @@ fn an_unfreeze_of_a_key_whose_vshard_left_is_done() {
     assert_eq!(h.one(unfreeze).0, KvReply::Done { version: 0 }, "the home move never ends");
 }
 
+/// A key was let go, then its vshard moved on. The `Release` comes again, from
+/// a mover that takes over a move whose record was left: the key is gone, so it
+/// is done, in the group it left and where its vshard is now.
+#[test]
+fn a_repeated_release_of_a_key_whose_vshard_left_since_is_done() {
+    let (unit, vshard) = (MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard()));
+    let done = KvReply::Done { version: 0 };
+    let release = mv(MoveCmd::Release { unit, home: DcId(2), epoch: 1 });
+    let (mut from, mut to) = (H::new(), away_group(vshard));
+    from.put(1, 7, None);
+    from.put(2, 7, None);
+    assert!(matches!(from.one(release.clone()).0, KvReply::Err(CoreError::Invalid(_))), "it is served here");
+    assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, done);
+    assert_eq!(from.one(release.clone()).0, done);
+    move_over(&mut from, &mut to, vshard, 2);
+    assert_eq!(from.one(release.clone()).0, done, "the home move never ends");
+    assert_eq!(to.one(release).0, done);
+    assert!(to.s.let_go(unit, Some(DcId(2))), "its new home is known here");
+}
+
 /// Sim seed 420: a unit's entries wait under its source hold until the
 /// group it came from is drained, and only a group serving the unit
 /// requeues them. A unit frozen to move on before that strands them: its
