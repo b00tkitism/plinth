@@ -295,11 +295,15 @@ cache. What can be lost is the newest few milliseconds of writes if two of the
 three replicas lose power within the same sync window. On a slow disk the
 window is about two sync durations rather than 10 ms. To keep that from
 becoming silent loss, a replica that restarts after a power cut does not help
-elect a leader until a member with the full log tail has caught it up. If that
-member does not come back within 10 minutes (configurable), the group goes on
-without it and the `tail_unguarded` metric records that the newest writes may
-be gone. Place the three replicas of a group on separate power feeds and this
-case needs a whole-site outage.
+elect a leader until a member with the full log tail has caught it up. It does
+not wait for that member for ever: if a second replica restarted after a power
+cut too, the group goes on without the third after 10 seconds
+(`lost_tail_grace_ms`), and if nobody else answers, after 10 minutes
+(`lost_tail_alone_ms`). Both are in the engine's `[tune]`; raise the first if
+your servers take minutes longer to boot than each other and the newest writes
+matter more than the time without a leader. The `tail_unguarded` metric records
+that a group went on and the newest writes may be gone. Place the three replicas
+of a group on separate power feeds and this case needs a whole-site outage.
 
 With `voters = 1` a group has no replicas: a crash loses nothing with
 `sync_on_commit = true`, a power loss may take the last sync window without

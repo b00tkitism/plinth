@@ -71,9 +71,12 @@ segment bytes.
   set by `SetGroupTune`. `sh.tune` is the node's config and must never change
   state, replies or segment bytes.
 - **Every unit change goes through the map**: `sh.units.slot(k)` then `edit`,
-  or `sh.units.edit`, `insert`, `remove`. That is what makes copy-on-write
-  snapshots, delta dirty marks and cold-file liveness correct. Never keep a
-  side copy of a unit.
+  or `sh.units.edit`, `edit_cold`, `insert`, `remove`. That is what makes
+  copy-on-write snapshots, delta dirty marks and cold-file liveness correct.
+  Never keep a side copy of a unit.
+- **A change of file references is an `edit_cold`.** `edit` does not count
+  what `Unit::cold_refs` reports, so a file that only an `edit` gave to a unit
+  is taken for dead and removed from every disk. A debug build panics there.
 - **A refusal should change nothing.** kvtest checks before it edits.
 
 ## The read path
@@ -236,6 +239,9 @@ Otherwise `slice_units` writes each waiting unit's records through the
 with `EngineFiles::build`. `Unit::cold_refs` reports the files a unit refers
 to, which drives garbage collection, and `warm_floor` tells the core which
 warm segments are still needed. The page format is entirely the engine's.
+The apply of an `IndexMerge` puts the new references into each unit with
+`sh.units.edit_cold` and calls `sh.units.cold.written(file)` for the job's file,
+so a file that no unit took is removed.
 
 ### The applied-change feed
 

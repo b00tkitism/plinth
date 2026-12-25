@@ -235,6 +235,7 @@ impl SnapMarks {
 /// lookup (`Units::slot`). Nothing is marked or created until `edit`.
 pub struct UnitSlot<'a, U: Unit> {
     k: BKey,
+    home: GroupId,
     entry: Entry<'a, Key, U>,
     marks: &'a mut U::Marks,
     snap: &'a mut SnapMarks,
@@ -250,9 +251,24 @@ impl<'a, U: Unit> UnitSlot<'a, U> {
         }
     }
 
-    /// Change the unit, creating it if missing (`Unit::created`).
+    /// Change the unit, creating it if missing (`Unit::created`). `f` must not
+    /// change its cold-file refs: that is `Units::edit_cold`'s (a debug build
+    /// checks it).
     pub fn edit<R>(self, f: impl FnOnce(&mut U) -> R) -> R {
-        let Self { k, entry, marks, snap, cache } = self;
+        if !cfg!(debug_assertions) {
+            return self.change(f);
+        }
+        let (k, home) = (self.k, self.home);
+        let before = self.get().map_or_else(Vec::new, |u| refs_of(u, home));
+        self.change(|u| {
+            let r = f(u);
+            assert_eq!(refs_of(u, home), before, "an edit changed the file refs of {k:?}: use edit_cold");
+            r
+        })
+    }
+
+    fn change<R>(self, f: impl FnOnce(&mut U) -> R) -> R {
+        let Self { k, entry, marks, snap, cache, .. } = self;
         // A unit created here was not counted yet: its "before" is nothing,
         // so its header (and anything `f` adds) enters the totals.
         let (u, before) = match entry {
@@ -279,6 +295,14 @@ impl<'a, U: Unit> UnitSlot<'a, U> {
         }
         r
     }
+}
+
+/// `u`'s cold-file refs, sorted.
+fn refs_of<U: Unit>(u: &U, home: GroupId) -> Vec<(FileId, u64)> {
+    let mut refs = Vec::new();
+    u.cold_refs(home, |file, n| refs.push((file, n)));
+    refs.sort_unstable();
+    refs
 }
 
 /// What `Units::load` made of a read.
@@ -378,7 +402,7 @@ impl<U: Unit> Units<U> {
 
     /// Unit `k`, looked up once to read and then change (`UnitSlot`).
     pub fn slot(&mut self, k: BKey) -> UnitSlot<'_, U> {
-        UnitSlot { k, entry: self.map.entry(k.1), marks: &mut self.marks, snap: &mut self.snap, cache: &mut self.cache }
+        UnitSlot { k, home: self.home, entry: self.map.entry(k.1), marks: &mut self.marks, snap: &mut self.snap, cache: &mut self.cache }
     }
 
     /// Keys of one vshard's units, in key order. A walk over every unit:
@@ -453,14 +477,14 @@ impl<U: Unit> Units<U> {
     pub fn edit_cold(&mut self, k: BKey, f: impl FnOnce(&mut U)) {
         let home = self.home;
         let cold = &mut self.cold;
-        let slot = UnitSlot { k, entry: self.map.entry(k.1), marks: &mut self.marks, snap: &mut self.snap, cache: &mut self.cache };
+        let slot = UnitSlot { k, home: self.home, entry: self.map.entry(k.1), marks: &mut self.marks, snap: &mut self.snap, cache: &mut self.cache };
         if let Some(u) = slot.get() {
             u.cold_refs(home, |file, n| {
                 cold.sub(file, n);
                 cold.unlink(file, k);
             });
         }
-        slot.edit(|u| {
+        slot.change(|u| {
             f(u);
             u.cold_refs(home, |file, n| {
                 cold.add(file, n);
@@ -1467,6 +1491,14 @@ mod tests {
         assert_eq!(s.snap.cow_bytes, 0);
         assert_eq!(s.snapshot_start(LogIndex(2)), 2, "both changed again");
     }
+    /// Outside `edit_cold` a change of file refs would go uncounted, and the
+    /// files be taken for dead.
+    #[test]
+    #[should_panic(expected = "use edit_cold")]
+    fn an_edit_that_changes_cold_refs_is_noticed() {
+        tiny_units().edit(bkey(Key::new(0, 1)), |u| u.files = vec![(file(1, 1), 1)]);
+    }
+
     #[test]
     fn cold_refs_follow_insert_edit_cold_and_remove() {
         let mut s = tiny_units();
