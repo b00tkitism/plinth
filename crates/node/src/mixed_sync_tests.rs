@@ -7,7 +7,7 @@ use crate::replica_tests::replicated_in;
 use crate::testkit::*;
 use plinth_core::config::{EngineConfig, Tune};
 use plinth_core::control::{Admin, FromEngine, Role, ToEngine};
-use plinth_core::io::Listener;
+use plinth_core::io::{tag, Input, Listener, Token};
 use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit};
 use plinth_kvtest::{key, KvReply, KvRequest};
 use plinth_wire::from_bytes;
@@ -160,6 +160,51 @@ fn restart_member(w: &mut World, i: usize, cfg: EngineConfig) {
     let commit = |w: &World, i: usize| w.nodes[i].group_status(GROUP).map(|s| s.commit);
     let target = commit(w, 0);
     assert!(w.run_until(1_000, |w| commit(w, i) >= target), "{}", w.describe());
+}
+
+/// A member lost writes in a power loss. The leader sends them again, and it
+/// is gone once more while they go to its log, of which any part may stay. If
+/// they are not in it, it must not say that it was whole: the member would
+/// vote in full without them.
+#[test]
+fn a_member_gone_before_its_lost_writes_are_in_its_log_is_guarded_again() {
+    const SECTOR: usize = 512;
+    // It syncs on commit now, and the machine fails; or its process ends.
+    for (sync, boot_id) in [(true, 3), (false, 2)] {
+        let (mut w, helpers) = led_by_node_1([false; 3]);
+        activate(&mut w, helpers[0], key(42));
+        let client = w.connect_test(0, Listener::Client);
+        w.run_until(1_000, |_| false);
+        let left = w.disks[1].files.clone();
+        for n in 1..=100 {
+            assert!(matches!(ask(&mut w, client, n, send(key(42), n)), KvReply::Done { .. }));
+        }
+        crate::cluster_tests::restart_member_with(&mut w, 1, EngineConfig { boot_id: 2, ..cfg(1, sync) });
+        w.disks[1].files = left;
+        let raft = |w: &World| w.nodes[1].groups.get(&GROUP).and_then(|g| g.raft()).map(|r| (r.lost_tail, r.raft_log.last_index()));
+        assert!(w.run_until(1_000, |w| raft(w).is_some_and(|(guarded, _)| guarded)), "{}", w.describe());
+        // A tick ends the turn that brings the writes.
+        assert!(w.run_until(1_000, |w| raft(w).is_some_and(|(guarded, _)| !guarded)), "{}", w.describe());
+        let (_, whole) = raft(&w).expect("it runs");
+        let token = Token { tag: tag::TIMER, group: 0, seq: w.nodes[1].tick_seq.expect("armed") };
+        w.queue.push_front((1, Input::Timer { token }));
+        let before = w.disks[1].files.clone();
+        w.run_until(100, |_| false);
+        let after = w.disks[1].files.clone();
+        let (path, log) = after.iter().find(|(p, _)| p.contains("log/1/")).expect("its log");
+        let mut old = before[path].clone();
+        old.resize(log.len(), 0);
+        let first = (0..log.len()).find(|i| old[*i] != log[*i]).expect("written");
+        w.cut = Some(1);
+        for end in (first..log.len()).step_by(SECTOR).map(|at| at.next_multiple_of(SECTOR).min(log.len())) {
+            w.restart(1, EngineConfig { boot_id, ..cfg(1, sync) });
+            w.disks[1].files = before.clone();
+            w.disks[1].files.insert(path.clone(), [&log[..end], &old[end..]].concat());
+            assert!(w.run_until(1_000, |w| raft(w).is_some()), "{}", w.describe());
+            let (guarded, last) = raft(&w).expect("it runs");
+            assert!(guarded || last >= whole, "synced {sync}, {end} of {}: {last} of {whole} entries and no guard", log.len());
+        }
+    }
 }
 
 /// The setting changes with the restart after a power loss. What the new

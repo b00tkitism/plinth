@@ -202,12 +202,15 @@ those of its own server.
   which of two clocks is right, so the `ALARM` of both servers says only that
   they differ.
 - An engine that never heard another server, as with one-voter groups, follows
-  its own clock. Its groups have that time, so after 10 s alone it goes on by
-  it, whatever a second server says. One that hears a second server earlier,
-  as after a restart, takes the clock that is nearer to the newest time in its
-  groups (`Clock::settle`). A group rescued from its last copy has one voter too, for a
-  while: it has no leader until its engine heard another server, or for 10 s
-  (`Clock::checked`).
+  its own clock. Its groups have that time, so once they were served for 10 s
+  alone it goes on by it, whatever a second server says. One that hears a second
+  server earlier, as after a restart, takes the clock that is nearest to the
+  newest batch its groups had as they were loaded (`Clock::choose`). What it
+  stamped itself since it started does not count, and as long as a group still
+  loads it looks again every second: a group that had no write for long says
+  little about the clocks. A group rescued from its last copy has one voter too,
+  for a while: it has no leader until its engine heard another server, or for
+  10 s (`Clock::checked`).
 
 If most clocks of a DC are wrong the same way, the time follows them. Keep the
 servers' clocks in sync from more than one source.
@@ -231,7 +234,14 @@ leaves the rest of its chunk in RAM: each chunk is read once.
 Raft snapshots between members carry only a marker; the state itself is a set
 of files the helpers move through S3. A log prefix is trimmed only below a
 snapshot that is verified in S3, with every warm segment up to it verified
-too, and only as far as learners and change-stream cursors allow.
+too, and only as far as the group's copies in other DCs (learners there) and
+change-stream cursors allow. None of them holds it back for ever: a cursor that
+does not move for `cursor_cap_ms` (7 days) ends, and such a copy that lacks
+entries and takes none for as long is let go with an `ALARM` that names it. The
+trims then need no copy of the files in another DC's store, and the learner gets
+a snapshot once it is back. If the disk of one of the voters is `Low` the log is
+kept for it for a minute only: the group's writes come first. A new leader
+counts from its start.
 
 A member that does not lead trims once its own helper has copied that snapshot
 and its side part (`ToEngine::FileChanged`): it can then take over from its own
@@ -304,7 +314,8 @@ to it or answered its question for 20 s ("Members that come, forget and go"):
 the voters left may not know that they are voters.
 
 The guard clears once the member's commit reaches the leader's through
-verified entries. If it cannot catch up (no quorum of intact members, and not
+verified entries. The log records this boot only behind those entries, so a
+crash before they are in it leaves the guard on. If it cannot catch up (no quorum of intact members, and not
 every member reachable), its vote counts in full again after
 `lost_tail_grace_ms` (10 s) when another member that also lost its tail
 answered it, or after `lost_tail_alone_ms` (10 min) when none did. The members
@@ -1698,7 +1709,11 @@ Two checks gate client writes:
   `admission_target_ms` (10 ms), there is a standing queue rather than a
   burst, and the engine refuses one more sixteenth of new client writes, up
   to 15/16, so some writes always pass and give fresh samples. Each interval
-  that ends at or under the target lowers the share by one sixteenth. Refused
+  that ends at or under the target lowers the share by one sixteenth. A batch
+  that waits a whole interval for the engine's own disk or loop raises it too,
+  unless other writes passed in less. What waits only for the other voters of
+  its group does not count: that group refuses its own writes, and the
+  engine's other groups go on. Refused
   writes are every k-th check, spread evenly by a counter, with no
   randomness. A target of 0 turns this off.
 
@@ -1734,6 +1749,17 @@ One full disk of three stops nothing: its member keeps taking the log until
 the disk is really full, and its engine then ends, as a server that died; it
 runs again once there is space. An engine without its helper keeps the last
 level it was told.
+
+**A slow disk.** A leader applies only what its own log holds on disk, so one
+whose disk hangs answers no write, also of those the other voters committed.
+Once a committed entry has waited two seconds for the leader's own disk, it
+hands the group to a caught-up voter, at most every ten seconds. An engine
+where any log write waits a second calls its disk slow (`ALARM`) and tells the
+others (`PeerMsg::Beat`); that lasts until a minute after the last such write.
+No leader hands over to a slow disk for this, nor when the planner evens the
+leaders out (`Admin::TransferLeader` is refused), so with every disk slow the
+groups stay where they are instead of going round. The waits are counted in
+ticks: a process that stood still did not wait for its disk.
 
 ## Members that come, forget and go
 
@@ -1883,9 +1909,9 @@ up to 2 min), as the helper refuses an upload while its
 queue is full, a failed job ends without an answer and an answer is dropped
 when the link's backlog is full; the helper skips one already queued or
 running for the same store and key. Either way at most 256 go out a tick: what
-piles up in a long outage of S3 is more than a connection may have unsent. A leader with learners keeps sending an
-upload verified in its DC until another DC verified it too, while its trims
-wait for that copy. Fetches and segment lookups are asked again the same
+piles up in a long outage of S3 is more than a connection may have unsent. A leader with learners in another DC keeps sending an
+upload verified in its DC until another DC verified it too, or until the log is
+trimmed past it. Fetches and segment lookups are asked again the same
 way; the helper runs one request at a time. Pending uploads live in
 RAM, so a leader that restored from its own snapshot S announces again
 every closed local segment from its log's first index up to S before it

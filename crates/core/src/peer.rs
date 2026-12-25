@@ -295,6 +295,9 @@ pub enum PeerMsg<I> {
     Beat {
         /// The room on the sender's disk.
         disk: DiskSpace,
+        /// Its log writes wait long for that disk: no leadership is handed
+        /// to it.
+        slow: bool,
         /// What its server's clock says, in ms since the Unix epoch. Also
         /// sent first thing on a new link.
         clock_ms: u64,

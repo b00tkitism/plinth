@@ -27,7 +27,7 @@ const ALARM_MS: u64 = 60_000;
 
 /// An engine that asked the others for this long and heard none goes on with
 /// its server's clock (`Clock::checked`), as does one whose groups went by it
-/// alone for this long (`Clock::settle`).
+/// alone for this long (`Clock::choose`).
 const UNHEARD_MS: u64 = 10_000;
 
 /// What another engine's server said its clock was.
@@ -38,6 +38,30 @@ struct Reading {
     at: Mono,
 }
 
+/// What the groups here tell of the time, if this engine leads them without
+/// having to hear another clock (`Clock::choose`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GroupTimes {
+    /// The newest batch that was there when a group was loaded, against the
+    /// steady clock then: none that this process stamped.
+    had: Option<i64>,
+    /// Since when one with a batch serves.
+    served_since: Option<Mono>,
+    /// One is not loaded yet, and may have a newer batch than the others.
+    pub loading: bool,
+}
+
+impl GroupTimes {
+    /// A group with a batch serves since `since`. Its leader began to load at
+    /// `began`, and found a newest batch of `had_ms` (0: none).
+    pub fn serves(&mut self, since: Mono, (had_ms, began): (u64, Mono)) {
+        self.served_since = Some(self.served_since.map_or(since, |s| s.min(since)));
+        if had_ms > 0 {
+            self.had = self.had.max(Some(offset(had_ms, began)));
+        }
+    }
+}
+
 /// See the module comment. Offsets are in ms, from the steady clock here.
 #[derive(Default)]
 pub(crate) struct Clock {
@@ -45,11 +69,12 @@ pub(crate) struct Clock {
     base: Option<i64>,
     /// Since when this engine asks the others for their clocks (`ask`).
     asking: Option<Mono>,
-    /// `base` was once what most clocks said, or the one the groups here go by
-    /// (`settle`): with no majority it goes on.
+    /// `base` was once what most clocks said, or was chosen for the groups
+    /// here (`choose`): with no majority it goes on.
     agreed: bool,
-    /// The first input.
-    started: Option<Mono>,
+    /// It was chosen while groups were still loading: they may tell of the
+    /// other clock yet.
+    open: bool,
     /// This server's clock at the last input.
     server_ms: u64,
     /// What the other engines said, those of this server too.
@@ -92,12 +117,17 @@ fn agree(a: i64, b: i64) -> bool {
     a.abs_diff(b) <= AGREE_MS
 }
 
+/// Of `clocks`, lowest first and at least one. The lower one of two middle
+/// ones: a time behind ends by itself, one ahead stays in the groups.
+fn middle(clocks: &[i64]) -> i64 {
+    clocks[(clocks.len() - 1) / 2]
+}
+
 impl Clock {
     /// This engine's time at `now`, when the server's clock says
     /// `server_ms`.
     pub fn time(&mut self, now: Mono, server_ms: u64) -> u64 {
         self.server_ms = server_ms;
-        self.started.get_or_insert(now);
         let base = *self.base.get_or_insert_with(|| offset(server_ms, now));
         u64::try_from(base + steady_ms(now)).unwrap_or(0)
     }
@@ -157,33 +187,29 @@ impl Clock {
     }
 
     /// Set the time again from the clocks known. `server` as in `others`.
-    /// `newest`: the newest time in the groups that this engine leads
-    /// without having to hear another clock, if they have any (`settle`).
-    pub fn correct<S: Ord>(&mut self, now: Mono, server: impl Fn(NodeId) -> Option<S>, newest: impl FnOnce() -> Option<u64>) -> ServerClock {
+    /// `groups`: asked for only if they have to tell which clock to use;
+    /// `None` if they have a leader only once another clock was heard.
+    pub fn correct<S: Ord>(&mut self, now: Mono, server: impl Fn(NodeId) -> Option<S>, groups: impl FnOnce() -> Option<GroupTimes>) -> ServerClock {
         self.readings.retain(|r| now.since(r.at) <= READING_MS * 1_000_000);
         let own = offset(self.server_ms, now);
         let mut all = self.others(server);
         let alone_before = !std::mem::replace(&mut self.heard_other, !all.is_empty());
         all.push(own);
         all.sort_unstable();
-        // The lower one of two middle ones: a time behind ends by itself,
-        // one ahead stays in the groups.
-        let middle = all[(all.len() - 1) / 2];
+        let middle = middle(&all);
         // One that hears no other is no majority.
         let most = all.len() > 1 && all.iter().filter(|c| agree(**c, middle)).count() * 2 > all.len();
         let apart = !most && self.heard_other;
-        let known_time = self.agreed;
-        let settled = if apart && !known_time { self.settle(now, (own, middle), alone_before, newest) } else { None };
-        let base = match (self.base, settled) {
-            // No clock has a majority, but this engine's time once had: it
-            // goes on, with the server's clock unless that jumped.
-            (Some(base), _) if !most && known_time => if agree(own, base) { own } else { base },
-            _ if agree(own, middle) => own,
-            (_, Some(base)) => base,
-            _ => middle,
-        };
+        let undecided = apart && (!self.agreed || self.open);
+        let chosen = if undecided { groups().and_then(|g| self.choose(now, own, &all, alone_before, g)) } else { None };
+        // With no majority the time goes on as it was, once it was right or
+        // chosen.
+        let before = self.base.filter(|_| !most && self.agreed);
+        let used = chosen.or(before).unwrap_or(middle);
+        let base = if agree(own, used) { own } else { used };
         self.base = Some(base);
-        self.agreed |= most || settled.is_some();
+        self.agreed |= most || chosen.is_some();
+        self.open &= !most;
         if base == own && !apart {
             return if self.alarmed.take().is_some() { ServerClock::RightAgain } else { ServerClock::Fine };
         }
@@ -199,16 +225,22 @@ impl Clock {
         }
     }
 
-    /// The clock to go by when too few agree to tell which is right, and this
-    /// engine's time was never what most said: its server's (`own`) or the
-    /// lower `other`. The groups of an engine that ran alone for a while went
-    /// by its own. After a start it is the one nearer to what they have.
-    /// `None` if they have no time yet: then a time that is behind does no
-    /// harm, and one ahead stays.
-    fn settle(&self, now: Mono, (own, other): (i64, i64), alone_before: bool, newest: impl FnOnce() -> Option<u64>) -> Option<i64> {
-        let stamped = offset(newest()?, now);
-        let ran_alone = alone_before && self.started.is_some_and(|since| now.since(since) >= UNHEARD_MS * 1_000_000);
-        Some(if ran_alone || stamped.abs_diff(own) < stamped.abs_diff(other) { own } else { other })
+    /// The one of the clocks `all` (lowest first) to go by when too few agree
+    /// to tell which is right, and this engine's time was never what most
+    /// said. The groups of an engine that served alone for a while went by its
+    /// server's (`own`). After a start it is the one nearest to the newest
+    /// batch that the process before left, looked for again until every group
+    /// is loaded, or the middle one if it left none. `None` if the groups have
+    /// no batch at all: then a time that is behind does no harm yet.
+    fn choose(&mut self, now: Mono, own: i64, all: &[i64], alone_before: bool, groups: GroupTimes) -> Option<i64> {
+        let since = groups.served_since?;
+        let served_alone = !self.agreed && alone_before && now.since(since) >= UNHEARD_MS * 1_000_000;
+        self.open = groups.loading && !served_alone;
+        if served_alone {
+            return Some(own);
+        }
+        let nearest = groups.had.and_then(|had| all.iter().copied().min_by_key(|c| c.abs_diff(had)));
+        Some(nearest.unwrap_or(middle(all)))
     }
 }
 
@@ -232,8 +264,16 @@ mod tests {
     }
 
     /// No group here is led without hearing another clock.
-    fn no_group() -> Option<u64> {
+    fn no_group() -> Option<GroupTimes> {
         None
+    }
+
+    /// A group that serves since `since`, and had a batch of `had_ms` as its
+    /// leader began to load at `began`.
+    fn a_group(since: Mono, had_ms: u64, began: Mono) -> GroupTimes {
+        let mut times = GroupTimes::default();
+        times.serves(since, (had_ms, began));
+        times
     }
 
     /// Engines whose servers' clocks are off by `off` ms, each telling the
@@ -476,48 +516,96 @@ mod tests {
     }
 
     /// The seconds `from..to`, server 2 heard in each if it says something.
-    /// The groups here have batches of the time used, or `newest`.
-    fn seconds(c: &mut Clock, (from, to): (u64, u64), own: i64, other: Option<i64>, newest: Option<u64>) -> Vec<ServerClock> {
-        let said = |off: i64, s: u64| (T0 + s * 1_000).checked_add_signed(off).unwrap();
+    /// The groups here tell `groups`.
+    fn seconds(c: &mut Clock, (from, to): (u64, u64), own: i64, other: Option<i64>, groups: GroupTimes) -> Vec<ServerClock> {
         (from..to).map(|s| {
-            let time = c.time(at(s * 1_000), said(own, s));
+            c.time(at(s * 1_000), said(own, s));
             if let Some(off) = other {
                 c.heard(NodeId(2), said(off, s), at(s * 1_000));
             }
-            c.correct(at(s * 1_000), apart, || newest.or(Some(time)))
+            c.correct(at(s * 1_000), apart, || Some(groups))
         }).filter(|told| *told != ServerClock::Fine).collect()
+    }
+
+    /// What a clock that is off by `off` says in second `s`.
+    fn said(off: i64, s: u64) -> u64 {
+        (T0 + s * 1_000).checked_add_signed(off).unwrap()
+    }
+
+    /// How far the time used in second `s` is from the true one.
+    fn off(c: &mut Clock, own: i64, s: u64) -> i64 {
+        c.time(at(s * 1_000), said(own, s)) as i64 - said(0, s) as i64
     }
 
     /// The groups went by this server's clock, and nobody can say whether it
     /// is right: a second one does not move them, though they had no write for
-    /// long, and the alarm calls neither right. Its word gone, the time goes on.
+    /// long, and the alarm calls neither right. Its word gone, the time goes
+    /// on. That one still loads does not matter then.
     #[test]
-    fn an_engine_that_ran_alone_keeps_its_time_when_a_second_server_comes() {
-        let had = Some(T0 - 3 * HOUR as u64);
-        for ahead in [HOUR, -HOUR] {
+    fn an_engine_that_served_alone_keeps_its_time_when_a_second_server_comes() {
+        for (ahead, loading) in [(HOUR, false), (-HOUR, false), (-HOUR, true)] {
+            let had = GroupTimes { loading, ..a_group(at(0), T0 - 3 * HOUR as u64, at(0)) };
             let mut c = Clock::default();
             assert_eq!(seconds(&mut c, (0, 60), 0, None, had), vec![]);
             assert_eq!(seconds(&mut c, (60, 170), 0, Some(ahead), had), vec![USED, USED]);
-            assert_eq!(c.time(at(170_000), T0 + 170_000), T0 + 170_000);
+            assert_eq!(off(&mut c, 0, 170), 0);
             assert_eq!(seconds(&mut c, (170, 200), 0, None, had), vec![ServerClock::RightAgain]);
-            assert_eq!(c.time(at(200_000), T0 + 200_000), T0 + 200_000);
+            assert_eq!(off(&mut c, 0, 200), 0);
         }
     }
 
-    /// Started again a moment ago, it goes by what its groups have: a clock
+    /// Started again a moment ago, it goes by what its groups had: a clock
     /// that is wrong since the start is not used, nor is the other one if it
     /// is behind them. It stays with that when the other server is gone.
     #[test]
-    fn after_a_start_the_clock_nearer_to_the_groups_time_is_used() {
-        let had = T0 - 60_000;
-        for (own, other, used) in [(HOUR, 0, 0), (0, -HOUR, 0), (0, HOUR, 0)] {
+    fn after_a_start_the_clock_nearest_to_the_groups_time_is_used() {
+        let had = a_group(at(0), T0 - 60_000, at(0));
+        for (own, other) in [(HOUR, 0), (-HOUR, 0), (0, -HOUR), (0, HOUR)] {
             let mut c = Clock::default();
-            seconds(&mut c, (0, 3), own, Some(other), Some(had));
+            seconds(&mut c, (0, 3), own, Some(other), had);
             for (from, to, other) in [(3, 30, Some(other)), (30, 60, None)] {
-                seconds(&mut c, (from, to), own, other, None);
-                let said = (T0 + to * 1_000).checked_add_signed(own).unwrap();
-                assert_eq!(c.time(at(to * 1_000), said) as i64 - (T0 + to * 1_000) as i64, used, "own {own}, other {other:?}");
+                seconds(&mut c, (from, to), own, other, had);
+                assert_eq!(off(&mut c, own, to), 0, "own {own}, other {other:?}");
             }
+        }
+    }
+
+    /// The state of a busy group takes long to load, and an idle one serves
+    /// before it. Its old batch does not decide for both, however long the
+    /// other one takes, and what was used until then goes on while the second
+    /// server is silent.
+    #[test]
+    fn the_clock_is_not_chosen_for_good_before_every_group_is_loaded() {
+        let idle = GroupTimes { loading: true, ..a_group(at(3_000), T0 - 5 * HOUR as u64, at(0)) };
+        for (own, other) in [(0, -HOUR), (-HOUR, 0)] {
+            let mut c = Clock::default();
+            seconds(&mut c, (0, 3), own, Some(other), GroupTimes { loading: true, ..GroupTimes::default() });
+            seconds(&mut c, (3, 100), own, Some(other), idle);
+            assert_eq!(off(&mut c, own, 100), -HOUR, "the one nearer to the idle group's");
+            seconds(&mut c, (100, 200), own, None, idle);
+            assert_eq!(off(&mut c, own, 200), -HOUR, "nothing new was told");
+            let mut both = GroupTimes { loading: false, ..idle };
+            both.serves(at(3_000_000), (T0 - 10_000, at(1_000)));
+            seconds(&mut c, (3_000, 3_001), own, Some(other), both);
+            assert_eq!(off(&mut c, own, 3_001), 0, "own {own}");
+            // For good: it goes on when this server's clock jumps.
+            seconds(&mut c, (3_001, 3_010), 5 * HOUR, Some(other), idle);
+            assert_eq!(off(&mut c, 5 * HOUR, 3_010), 0, "own {own}");
+        }
+    }
+
+    /// Batches this process stamped itself say nothing about its clock: the
+    /// lower one is used, as before there was any.
+    #[test]
+    fn groups_that_had_no_batch_at_the_start_go_by_the_lower_clock() {
+        for (own, other) in [(HOUR, 0), (0, HOUR)] {
+            let mut c = Clock::default();
+            seconds(&mut c, (0, 5), own, None, GroupTimes::default());
+            seconds(&mut c, (5, 20), own, Some(other), a_group(at(0), 0, at(0)));
+            assert_eq!(off(&mut c, own, 20), 0, "own {own}");
+            // It goes on when this server's clock jumps.
+            seconds(&mut c, (20, 30), 5 * HOUR, Some(other), a_group(at(0), 0, at(0)));
+            assert_eq!(off(&mut c, 5 * HOUR, 30), 0, "own {own}");
         }
     }
 

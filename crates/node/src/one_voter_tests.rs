@@ -11,7 +11,7 @@ use plinth_core::cmd::{CursorCmd, ObjectRef};
 use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, DiskSpace, GroupStatus, Role, ToEngine};
 use plinth_core::engine::CoreError;
-use plinth_core::io::{Listener, Machine as _};
+use plinth_core::io::{Input, Listener, Machine as _};
 use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvReply, KvRequest};
 use plinth_wire::to_bytes;
@@ -326,7 +326,6 @@ fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() 
 /// on: there is nothing to say that it was wrong until now.
 #[test]
 fn a_second_servers_clock_does_not_stop_the_time_of_groups_that_were_there() {
-    const HOUR: u64 = 3_600_000;
     let mut c = Lone::new(2, |cfg| cfg);
     c.w.wall_ahead_ms[0] = HOUR;
     assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
@@ -339,7 +338,7 @@ fn a_second_servers_clock_does_not_stop_the_time_of_groups_that_were_there() {
         let clock_ms = c.w.now.0 / 1_000_000;
         let peer = c.w.connect_test(0, Listener::Peer);
         c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
-        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms, periodic: false }));
+        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms, periodic: false }));
         c.run_until(10_000, |_, _| false);
         assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
         let late = (c.w.now.0 / 1_000_000 + HOUR).abs_diff(c.w.nodes[0].leader_state(G1).expect("it leads").last_time().0);
@@ -347,6 +346,93 @@ fn a_second_servers_clock_does_not_stop_the_time_of_groups_that_were_there() {
         c.restart(0, EngineConfig { voters: Voters::ONE, ..config(1) });
         c.wait_serving(0, G1, 5_000);
     }
+}
+
+const HOUR: u64 = 3_600_000;
+
+/// Group `g` on node 1, active for the vshard of `k`.
+fn create_for(c: &mut Lone, g: GroupId, k: plinth_core::Key) {
+    for e in c.map.iter_mut().filter(|e| e.0 == k.vshard()) {
+        e.1 = g;
+    }
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    assert_eq!(c.step(0, create(g, &[1], &[])), Ok(()));
+    c.wait_serving(0, g, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+}
+
+/// Node 2 says hello to node 1 and tells its server's clock, `ahead_ms` ahead
+/// of the true time. From then on both tell theirs.
+fn hear_second_server(c: &mut Lone, ahead_ms: u64) {
+    c.w.wall_ahead_ms[1] = ahead_ms;
+    let peer = c.w.connect_test(0, Listener::Peer);
+    let clock_ms = c.w.now.0 / 1_000_000 + ahead_ms;
+    c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
+    c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms, periodic: false }));
+}
+
+/// How far the time of the newest batch of `g` on node 1 is ahead of the true
+/// time, in ms.
+fn ahead(c: &Lone, g: GroupId) -> i64 {
+    c.w.nodes[0].leader_state(g).expect("it leads").last_time().0 as i64 - (c.w.now.0 / 1_000_000) as i64
+}
+
+/// Started again, an engine hears a second server whose clock is an hour
+/// behind. Its first group to serve had no write for five hours, which speaks
+/// for neither clock. A busy one, loaded later, tells that its own was right.
+#[test]
+fn a_group_loaded_later_tells_that_this_servers_clock_was_right() {
+    let mut c = Lone::new(2, |cfg| cfg);
+    let (idle, busy) = (key(42), key(43));
+    c.w.wall_ahead_ms[0] = HOUR;
+    create_for(&mut c, G1, idle);
+    // Five hours go by.
+    c.w.wall_ahead_ms[0] = 6 * HOUR;
+    c.run_until(2_000, |_, _| false);
+    create_for(&mut c, G2, busy);
+    c.restart(0, EngineConfig { voters: Voters::ONE, ..config(1) });
+    // Listing group 2's files takes long.
+    let mut late = Vec::new();
+    let mut hold = |c: &mut Lone, ms: u64| {
+        c.run_until(ms, |w, _| {
+            let listed = |x: &(usize, Input)| x.0 == 0 && matches!(&x.1, Input::Listed { token, .. } if token.group == G2.0);
+            late.extend(w.queue.iter().position(listed).and_then(|at| w.queue.remove(at)));
+            false
+        });
+    };
+    hold(&mut c, 2_000);
+    assert!(serves(&c.w, 0, G1), "{}", c.w.describe());
+    hear_second_server(&mut c, 5 * HOUR);
+    hold(&mut c, 3_000);
+    assert!(!serves(&c.w, 0, G2), "{}", c.w.describe());
+    c.w.queue.extend(late);
+    c.wait_serving(0, G2, 5_000);
+    c.run_until(2_000, |_, _| false);
+    for (n, g, k) in [(1, G2, busy), (2, G1, idle)] {
+        assert!(matches!(c.ask(0, n, send(k, 2)), KvReply::Done { .. }));
+        let off = ahead(&c, g) - 6 * HOUR as i64;
+        assert!(off.abs() < 1_000, "group {}: {off} ms off", g.0);
+    }
+}
+
+/// A server comes up with its clock an hour ahead, and its engine writes a
+/// batch before it hears the second server. That batch does not speak for the
+/// clock that stamped it: from then on the right one is used.
+#[test]
+fn a_batch_of_a_wrong_clock_does_not_confirm_that_clock() {
+    let mut c = Lone::new(2, |cfg| cfg);
+    let k = key(42);
+    create_for(&mut c, G1, k);
+    c.w.wall_ahead_ms[0] = HOUR;
+    c.restart(0, EngineConfig { voters: Voters::ONE, ..config(1) });
+    c.wait_serving(0, G1, 5_000);
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    assert!(ahead(&c, G1) > HOUR as i64 - 1_000, "stamped by the wrong clock");
+    hear_second_server(&mut c, 0);
+    c.run_until(5_000, |_, _| false);
+    create_for(&mut c, G2, key(43));
+    let off = ahead(&c, G2);
+    assert!(off.abs() < 1_000, "{off} ms off");
 }
 
 /// The log is trimmed behind its snapshots, but never past a registered

@@ -1985,6 +1985,96 @@ fn a_standing_write_queue_refuses_a_share_of_writes_but_not_reads() {
     assert!(lines[0].contains("gate share 1/16"), "{:?}", lines[0]);
 }
 
+/// `second_group`, led by node `to`.
+fn second_group_led_by(w: &mut World, helpers: &[u64], g: GroupId, to: usize) {
+    let at = second_group(w, helpers, g);
+    w.control(helpers[at], &ToEngine::Admin(Admin::TransferLeader { group: g, to: nid(to as u64 + 1) }));
+    assert!(w.run_until(5_000, |w| serves(w, to, g)), "{}", w.describe());
+}
+
+/// `leased_cluster`, whose leader also leads a second group with a key and a
+/// client: (world, leader, [(client, key); 2]).
+fn two_groups_led_by_one() -> (World, usize, [(u64, Key); 2]) {
+    let (mut w, helpers, l, client, one) = leased_cluster();
+    let two = (1..).map(key).find(|k| k.vshard() != one.vshard()).expect("a key of another vshard");
+    let g2 = GroupId(2);
+    second_group_led_by(&mut w, &helpers, g2, l);
+    for h in &helpers {
+        w.control(*h, &ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(2), entries: vec![(two.vshard(), g2, MapEpoch(2))] });
+    }
+    w.group = g2;
+    activate(&mut w, helpers[l], two);
+    w.group = GROUP;
+    let client_2 = w.connect_test(l, Listener::Client);
+    assert_eq!(ask(&mut w, client_2, 1, send(two, 1)), KvReply::Done { version: 1 });
+    (w, l, [(client, one), (client_2, two)])
+}
+
+/// The other voters of one group are slow to sync its log: that group's
+/// writes wait and are refused, those of the other group its leader's engine
+/// leads are not, though they are few.
+#[test]
+fn a_slow_quorum_of_one_group_refuses_no_other_groups_writes() {
+    let (mut w, l, [(slow, k1), (well, k2)]) = two_groups_led_by_one();
+    let (mut n, mut answers) = (1, Vec::new());
+    crate::lease_tests::run_slow_disks(&mut w, |i, group| if i != l && group == GROUP.0 { 120 } else { 0 }, 10_000, |w| {
+        n += 1;
+        w.send_test(slow, &to_bytes(&ClientFrame::Request { id: n, request: send(k1, n) }));
+        if n % 30 == 0 {
+            w.send_test(well, &to_bytes(&ClientFrame::Request { id: n, request: send(k2, n) }));
+        }
+        answers.extend(client_replies(w, well));
+    });
+    let own = client_replies(&mut w, slow);
+    assert!(own.iter().any(|(_, r)| matches!(r, KvReply::Done { .. })) && own.iter().any(|(_, r)| is_disk_refusal(r)), "{own:?}");
+    assert!(answers.len() > 10 && answers.iter().all(|(_, r)| matches!(r, KvReply::Done { .. })), "{answers:?}");
+}
+
+/// What the engine's own disk or its busy loop holds up concerns every group
+/// it leads: the gate closes.
+#[test]
+fn a_slow_engine_refuses_a_share_of_the_writes_of_all_its_groups() {
+    for busy in [false, true] {
+        let (mut w, l, [(client, k), _]) = two_groups_led_by_one();
+        w.queue.push_back((l, Input::Load { busy }));
+        let mut n = 1;
+        // A busy loop is late to handle the answers of the others.
+        crate::lease_tests::run_slow_disks(&mut w, |i, _| if (i == l) != busy { 150 } else { 0 }, 5_000, |w| {
+            n += 1;
+            w.send_test(client, &to_bytes(&ClientFrame::Request { id: n, request: send(k, n) }));
+        });
+        assert!(w.nodes[l].gate.share() > 8, "busy {busy}: {}/16", w.nodes[l].gate.share());
+    }
+}
+
+/// Node `i` ends, and nobody listens at its address until `restart_member`.
+fn stop(w: &mut World, i: usize) {
+    w.restart(i, config(i as u64 + 1));
+    w.dead.insert(i);
+    w.addrs[i] = "nobody".into();
+}
+
+/// A rolling restart: a member that was down for long is back for a moment
+/// when the leader goes. The others tried its address ever less often, yet
+/// talk to it at once, so the group has a leader again within an election.
+#[test]
+fn a_member_back_for_a_moment_helps_to_elect_the_next_leader() {
+    let (mut w, helpers, l, client, key) = leased_cluster();
+    let (back, stays) = others(l);
+    // Each of the others leads a group, so both keep trying.
+    second_group_led_by(&mut w, &helpers, GroupId(2), stays);
+    let addr = w.addrs[back].clone();
+    stop(&mut w, back);
+    assert!(matches!(ask(&mut w, client, 10, send(key, 2)), KvReply::Done { .. }));
+    pass(&mut w, 27_000);
+    w.dead.clear();
+    w.addrs[back] = addr;
+    restart_member(&mut w, back);
+    pass(&mut w, 700);
+    stop(&mut w, l);
+    assert!(w.run_until(1_500, |w| w.serving(back) || w.serving(stays)), "no leader: {}", w.describe());
+}
+
 /// The close time of the group commit tests: far above anything else a
 /// write waits for here (the network and disks are instant).
 const CLOSE_US: u64 = 400_000;

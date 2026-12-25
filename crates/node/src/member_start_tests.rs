@@ -7,8 +7,8 @@
 
 use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
-use plinth_core::config::EngineConfig;
-use plinth_core::control::{Admin, AdminError, FromEngine, GroupStatus, Role, ToEngine};
+use plinth_core::config::{EngineConfig, Tune};
+use plinth_core::control::{Admin, AdminError, DiskSpace, FromEngine, GroupStatus, Role, ToEngine};
 use plinth_core::io::{Input, Listener, Machine as _, Output};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvItem, KvReply};
@@ -278,16 +278,15 @@ fn standby() -> NodeId {
     NodeId::in_dc(DcId(2), ADDED as u64 + 1).expect("a DC 2 id")
 }
 
-/// The leader keeps its log until a standby (a learner in another DC) has
-/// it. One added to a group whose log was never trimmed must take that log
-/// from its first entry: else nothing is ever trimmed, and no voter can be
-/// replaced. Started as `change-members --learners` of the admin tool does.
-#[test]
-fn a_standby_added_to_a_young_group_lets_it_trim() {
-    const SPARE: usize = ADDED + 1;
-    let far = |c: EngineConfig| if c.node == nid(ADDED as u64 + 1) { EngineConfig { node: standby(), dc: DcId(2), ..c } } else { c };
-    let (mut w, helpers) = created_cluster_on(World::with_config(SPARE + 1, far));
-    let (l, _) = first_write(&mut w, &helpers, key(7));
+/// `n` nodes, node 4 of them in DC 2 and a standby of the group on nodes 1-3,
+/// which has one write. World, helpers, the leader's index, a client of it.
+fn with_standby(n: usize, tune: Tune) -> (World, Vec<u64>, usize, u64) {
+    let cfg = |c: EngineConfig| {
+        let c = EngineConfig { tune: tune.clone(), ..c };
+        if c.node == nid(ADDED as u64 + 1) { EngineConfig { node: standby(), dc: DcId(2), ..c } } else { c }
+    };
+    let (mut w, helpers) = created_cluster_on(World::with_config(n, cfg));
+    let (l, client) = first_write(&mut w, &helpers, key(7));
     // The nodes have a link: a delivery went between them.
     for i in 0..3 {
         let peer = w.connect_test(i, Listener::Peer);
@@ -297,8 +296,19 @@ fn a_standby_added_to_a_young_group_lets_it_trim() {
     let h = w.connect_test(ADDED, Listener::Control);
     let voters = ids(&[0, 1, 2]);
     done(&mut w, h, &Admin::CreateGroup { group: GROUP, voters: voters.clone(), learners: vec![standby()] });
-    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: voters.clone(), learners: vec![standby()] });
+    done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters, learners: vec![standby()] });
     catch_up(&mut w, ADDED, l);
+    (w, helpers, l, client)
+}
+
+/// The leader keeps its log until a standby (a learner in another DC) has
+/// it. One added to a group whose log was never trimmed must take that log
+/// from its first entry: else nothing is ever trimmed, and no voter can be
+/// replaced. Started as `change-members --learners` of the admin tool does.
+#[test]
+fn a_standby_added_to_a_young_group_lets_it_trim() {
+    const SPARE: usize = ADDED + 1;
+    let (mut w, helpers, l, _) = with_standby(SPARE + 1, Tune::default());
     // A voter is lost: a spare engine takes its place.
     let h = connect_helper(&mut w, SPARE);
     done(&mut w, h, &Admin::JoinGroup { group: GROUP });
@@ -310,6 +320,56 @@ fn a_standby_added_to_a_young_group_lets_it_trim() {
     members.sort_unstable();
     let settled = w.run_until(5_000, |w| [l, SPARE, ADDED].iter().all(|i| w.nodes[*i].group_members(GROUP) == members));
     assert!(settled, "the members are not {members:?}: {}", w.describe());
+}
+
+/// The DC of a standby goes dark, with its store. The group's log is kept for
+/// it as long as the setting says, then trimmed on; with little room left on
+/// a voter's disk, for a minute only. Back again, the standby takes a snapshot,
+/// and holds back trims as before.
+#[test]
+fn a_dark_standby_holds_back_the_log_for_a_while_only() {
+    const CAP_MS: u64 = 300_000;
+    let home = [DcId(1)];
+    let first = |w: &World, i: usize| w.nodes[i].group_status(GROUP).expect("member").first_index;
+    // The first entry a member that has all it committed still needs.
+    let needs = |w: &World, i: usize| LogIndex(committed(w, i).expect("member").0 + 1);
+    for (level, kept_ms) in [(DiskSpace::Ok, CAP_MS), (DiskSpace::Low, 60_000)] {
+        let tune = Tune { slice_ms: 200, snapshot_interval_ms: 2_000, cursor_cap_ms: CAP_MS, ..Tune::default() };
+        let (mut w, helpers, l, client) = with_standby(ADDED + 1, tune);
+        w.control(helpers[(l + 1) % 3], &ToEngine::DiskSpace(level));
+        w.cut = Some(ADDED);
+        let needed = needs(&w, ADDED);
+        let mut id = 1;
+        let mut write = |w: &mut World| {
+            id += 1;
+            assert!(matches!(ask(w, client, id, send(key(7), id)), KvReply::Done { .. }), "{}", w.describe());
+        };
+        write(&mut w);
+        let dark = w.now;
+        while w.now < dark.plus_ms(kept_ms - 5_000) {
+            write(&mut w);
+            run_storing_in(&home, &mut w, &helpers, 3_000, |_| false);
+            assert!(first(&w, l) <= needed, "trimmed after {} ms", w.now.since(dark) / 1_000_000);
+        }
+        for _ in 0..3 {
+            let before = first(&w, l);
+            write(&mut w);
+            let trimmed = run_storing_in(&home, &mut w, &helpers, 30_000, |w| first(w, l) > before.max(needed));
+            assert!(trimmed, "{level:?}: the log is not trimmed: {}", w.describe());
+        }
+        w.cut = None;
+        let target = committed(&w, l);
+        let caught_up = run_storing(&mut w, &helpers, 60_000, |w| committed(w, ADDED) >= target);
+        assert!(caught_up && first(&w, ADDED) > needed, "no snapshot taken: {}", w.describe());
+        // It counts again.
+        w.cut = Some(ADDED);
+        let needed = needs(&w, ADDED);
+        for _ in 0..5 {
+            write(&mut w);
+            run_storing(&mut w, &helpers, 5_000, |_| false);
+        }
+        assert!(first(&w, l) <= needed, "not kept for the standby: {}", w.describe());
+    }
 }
 
 /// A group has two or four voters while one is replaced. A learner starts
@@ -555,12 +615,17 @@ fn with_writes(sync_on_commit: bool, n: u64) -> (World, Vec<u64>, usize, u64, Ke
 }
 
 /// Run until `cond`, storing every upload the engines ask for meanwhile.
-fn run_storing(w: &mut World, helpers: &[u64], ms: u64, mut cond: impl FnMut(&mut World) -> bool) -> bool {
+fn run_storing(w: &mut World, helpers: &[u64], ms: u64, cond: impl FnMut(&mut World) -> bool) -> bool {
+    run_storing_in(&[DcId(1), DcId(2)], w, helpers, ms, cond)
+}
+
+/// `run_storing` while only the stores of `dcs` are there.
+fn run_storing_in(dcs: &[DcId], w: &mut World, helpers: &[u64], ms: u64, mut cond: impl FnMut(&mut World) -> bool) -> bool {
     w.run_until(ms, |w| {
         for h in helpers {
             for frame in w.take_frames(*h) {
                 if let Ok(FromEngine::Upload { group, object, .. }) = from_bytes::<FromEngine>(&frame) {
-                    for dc in [DcId(1), DcId(2)] {
+                    for dc in dcs.iter().copied() {
                         w.control(*h, &ToEngine::Verified { group, object: object.clone(), dc });
                     }
                 }
