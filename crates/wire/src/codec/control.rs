@@ -275,6 +275,12 @@ impl Wire for Admin {
                 unit.encode(out);
                 epoch.encode(out);
             }
+            Admin::FreezeStray { group, unit, epoch } => {
+                put_tag(out, 19);
+                group.encode(out);
+                unit.encode(out);
+                epoch.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -338,6 +344,7 @@ impl Wire for Admin {
             16 => Ok(Admin::SetFollowers { group: GroupId::decode(r)?, mode: FollowerApply::decode(r)? }),
             17 => Ok(Admin::SetReplicas { group: GroupId::decode(r)?, count: r.u8()? }),
             18 => Ok(Admin::Kept { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
+            19 => Ok(Admin::FreezeStray { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "Admin", tag }),
         }
     }
@@ -732,6 +739,7 @@ mod tests {
             Admin::DropGroup { group: GroupId(3), to: GroupId(7) },
             kept(MoveUnit::VShard(plinth_core::VShardId(9))),
             kept(MoveUnit::Key(Key { kind: 1, id: 5 })),
+            Admin::FreezeStray { group: GroupId(7), unit: MoveUnit::Key(Key { kind: 1, id: 5 }), epoch: 4 },
         ] {
             assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
             assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");

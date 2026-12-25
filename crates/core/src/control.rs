@@ -238,6 +238,17 @@ pub enum Admin {
         /// refused once the unit holds it or a later one.
         epoch: u64,
     },
+    /// Restore step: freeze a key that a recorded move takes to another DC. The
+    /// state this group was restored from may be from before that move, so
+    /// nothing in it refuses the freeze (`MoveCmd::FreezeStray`).
+    FreezeStray {
+        /// Group.
+        group: GroupId,
+        /// The key.
+        unit: MoveUnit,
+        /// The move's epoch, as in `Freeze`.
+        epoch: u64,
+    },
     /// Move step: export the frozen unit to a local file and report it.
     /// An export still being written for another epoch refuses it: that
     /// file may lack writes the unit took between the two moves.
@@ -426,6 +437,7 @@ impl Admin {
             | Admin::ChangeMembers { group, .. }
             | Admin::TransferLeader { group, .. }
             | Admin::Freeze { group, .. }
+            | Admin::FreezeStray { group, .. }
             | Admin::Export { group, .. }
             | Admin::Import { group, .. }
             | Admin::Activate { group, .. }

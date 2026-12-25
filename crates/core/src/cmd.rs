@@ -551,13 +551,14 @@ pub enum MoveCmd {
         /// here is at the epoch just before it.
         epoch: u64,
     },
-    /// Stop serving a vshard that went to another group after the state this
-    /// group was restored from. Its move is over, so nothing that a move waits
-    /// for refuses it, as it would a `Freeze`.
+    /// Stop serving a unit that left after the state this group was restored
+    /// from: a vshard that went to another group, or a key whose move to another
+    /// DC is recorded. Nothing that a move waits for refuses it, as it would a
+    /// `Freeze`: that is this older state's, and the old group was past it.
     FreezeStray {
-        /// The vshard.
-        vshard: VShardId,
-        /// Its epoch in the map.
+        /// The unit.
+        unit: MoveUnit,
+        /// The vshard's epoch in the map; of a key, its move's.
         epoch: u64,
     },
 }

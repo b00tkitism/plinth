@@ -213,7 +213,7 @@ impl Point {
             Admin::ChangeMembers { .. } => Point::ChangeMembers,
             Admin::TransferLeader { .. } => Point::TransferLeader,
             Admin::IndexMerge { .. } => Point::ReindexSwap,
-            Admin::Freeze { unit, .. } => pick(unit, Point::VShardFreeze, Point::KeyFreeze),
+            Admin::Freeze { unit, .. } | Admin::FreezeStray { unit, .. } => pick(unit, Point::VShardFreeze, Point::KeyFreeze),
             Admin::ExportLive { .. } => Point::VShardExportLive,
             Admin::Export { unit, .. } => pick(unit, Point::VShardExport, Point::KeyExport),
             Admin::Import { unit, .. } => pick(unit, Point::VShardImport, Point::KeyImport),

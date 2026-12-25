@@ -426,10 +426,10 @@ async fn cas_group<C: Cluster, K: Coord>(
 /// took in the new group would not go along. The mover ends that, as ever.
 async fn freeze_leaving_keys<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &RestoreRecord, deadline: Instant) -> Result<(), String> {
     // Not here any more, or not yet: nothing to freeze.
-    let no_need = [cluster::CAME, &["Moved {"]].concat();
+    let no_need = ["stale freeze", "WrongDc", "cannot be frozen", "Moved {"];
     for i in recorded_moves(mover).await? {
         if i.dcs.is_some_and(|(src, _)| src == mover.dc) && one_now(&mover.cluster, i.from, from) {
-            let freeze = Admin::Freeze { group: rec.to, unit: i.unit, epoch: i.epoch + 1 };
+            let freeze = Admin::FreezeStray { group: rec.to, unit: i.unit, epoch: i.epoch + 1 };
             cluster::ask(&mover.cluster, &[rec.node], &freeze, &no_need, deadline).await?;
         }
     }
@@ -1014,12 +1014,30 @@ mod tests {
                 let intent = MoveIntent { unit: key(id), from, to: GroupId(9), epoch: 6, dcs: Some((DcId(dcs.0), DcId(dcs.1))), dir: "app".into(), object: None };
                 m.map.put(&m.keys.move_key(key(id)), &intent_value(&intent)).await.unwrap();
             }
-            let freeze = Admin::Freeze { group: G3, unit: key(1), epoch: 7 };
+            let freeze = Admin::FreezeStray { group: G3, unit: key(1), epoch: 7 };
             m.cluster.says.extend(says.map(|s| (freeze.clone(), s.into())));
             restore(&m, &v, G1, &gone(1), 99).await.unwrap();
             let frozen = if says.is_none() { vec![freeze] } else { vec![] };
             assert_eq!(m.cluster.steps()[1..], [frozen, vec![unfreeze(1, 2), unfreeze(2, 5)]].concat(), "{says:?}");
         }
+    }
+
+    /// Refused for another reason, the key would be served there with its
+    /// vshard: the map stays as it is, and the next attempt asks again.
+    #[tokio::test]
+    async fn no_vshard_is_taken_while_a_key_that_is_leaving_is_not_frozen() {
+        let (mut m, v) = cluster().await;
+        let unit = MoveUnit::Key(plinth_core::Key::new(0, 1));
+        let intent = MoveIntent { unit, from: G1, to: GroupId(9), epoch: 6, dcs: Some((DcId(1), DcId(2))), dir: "app".into(), object: None };
+        m.map.put(&m.keys.move_key(unit), &intent_value(&intent)).await.unwrap();
+        let freeze = Admin::FreezeStray { group: G3, unit, epoch: 7 };
+        m.cluster.says.push((freeze.clone(), "Invalid(\"entries of the unit still wait for an earlier move\")".into()));
+        assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
+        assert_eq!(map_of(&m, 1).await.0, G1);
+        m.cluster.says.clear();
+        restore(&m, &v, G1, &gone(1), 99).await.unwrap();
+        assert!(m.cluster.steps().contains(&freeze));
+        assert_eq!(map_of(&m, 1).await, (G3, MapEpoch(2)));
     }
 
     /// The restore's steps on fake engines and etcd: a new group on the

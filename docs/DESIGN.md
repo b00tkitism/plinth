@@ -493,7 +493,14 @@ count in the planner):
    after the leader sent it a snapshot. The leader then fetches G2's base
    at S. A crash before that write landed leaves an empty log. A 1-voter
    member with an empty log waits for its create or restore step again.
-5. **Map.** Each vshard of G goes from `(G, e)` to `(G2, e+1)` by
+5. **Map.** First G2 freezes each key whose move from G to another DC is
+   recorded (`Admin::FreezeStray`): that DC may have it already, and what G2
+   took for it would be lost. S may be from before that move, so nothing in it
+   refuses this: not a freeze of the key's vshard for a move that was given up
+   since, nor entries of the key that wait until its last home is drained. Those
+   go once the move is over (G was rid of them before it let the key go), or, if
+   it is undone, as they would have. The key's mover ends the move.
+   Then each vshard of G goes from `(G, e)` to `(G2, e+1)` by
    compare-and-swap, the commit point a move uses. G2 then serves it from
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
