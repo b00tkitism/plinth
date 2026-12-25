@@ -614,10 +614,9 @@ impl From<FetchFailed> for String {
 }
 
 /// A fetched file is removed this long after its download. The engine
-/// opens it within a round (the side part of a takeover once the snapshots
-/// before it are read) and reads on through the open handle; one still not
-/// opened by then is fetched again. Every fetch has its own request id, so
-/// nothing refers to the file after its first open.
+/// opens it within a round, or renames it, and reads on through the open
+/// handle; one still not opened by then is fetched again. Every fetch has its
+/// own request id, so nothing refers to the file after its first open.
 const FETCHED_KEEP: Duration = Duration::from_secs(300);
 
 /// A file the engine began (`*.tmp`) goes this long after its last write. It
