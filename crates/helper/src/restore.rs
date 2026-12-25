@@ -52,10 +52,10 @@
 use crate::cluster::{self, Cluster};
 use crate::coord::Coord;
 use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_key, tmp_path, Kind};
-use crate::jobs::{list_all, merge_chain, put_and_verify, side_is_over, stored_side, Put, PutRule};
+use crate::jobs::{list_all, list_until, merge_chain, put_and_verify, side_is_over, stored_side, Backoff, Put, PutRule};
 use crate::mover::Mover;
 use crate::planner::{host_of, next_group_id, placement, servers_of};
-use crate::proto::SnapEnd;
+use crate::proto::{FreeId, SnapEnd};
 use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
 use plinth_core::copies;
@@ -65,6 +65,7 @@ use plinth_directory::ClusterView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// When each 1-voter group's voter was first seen missing.
@@ -335,7 +336,7 @@ async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, fr
     let node = pick()?;
     let exhausted = || format!("DC {}'s group ids are exhausted: group {} is not restored", mover.dc.0, from.0);
     let first = next_group_id(view, mover.dc)?.ok_or_else(exhausted)?;
-    let mut next = Some(mover.cluster.free_group_on(node, first).await?);
+    let mut next = Some(mover.cluster.free_group_on(node, FreeId { from: first, restored: true }).await?);
     for _ in 0..CLAIM_TRIES {
         let to = next.ok_or_else(exhausted)?;
         next = GroupId::in_dc(mover.dc, to.number() + 1);
@@ -584,6 +585,23 @@ pub async fn free_group_id<S: ObjectStore>(stores: &[Arc<S>], from: GroupId) -> 
     GroupId::in_dc(dc, free).ok_or_else(|| format!("DC {}'s group ids are exhausted", dc.0))
 }
 
+/// How long a restore waits for what the other DCs' stores say of its id.
+const OTHER_STORES_MAX: Duration = Duration::from_secs(3);
+
+/// [`free_group_id`] for a group that is restored: its keys are not served
+/// until then. The home store has to answer, as what the group will read is
+/// there. The others count if they answer soon.
+pub async fn free_restored_id<S: ObjectStore>(stores: &[Arc<S>], from: GroupId) -> Result<GroupId, String> {
+    let free = free_group_id(stores.get(..1).ok_or("no store")?, from).await?;
+    let why = match tokio::time::timeout(OTHER_STORES_MAX, free_group_id(stores, free)).await {
+        Ok(Ok(free)) => return Ok(free),
+        Ok(Err(e)) => e,
+        Err(_) => "no answer in time".into(),
+    };
+    eprintln!("plinth-helper: group id {} is free in the home store, and taken for a restore. The other stores were not asked: {why}", free.0);
+    Ok(free)
+}
+
 /// The number of a group of `dc` from `number` on that has an object in a store:
 /// the first one of each store, and of those the last.
 async fn last_seen<S: ObjectStore>(stores: &[Arc<S>], dc: DcId, number: u64) -> Result<Option<u64>, String> {
@@ -623,9 +641,10 @@ impl<K: Coord> Claim<'_, K> {
 /// On the new group's engine's helper: store the base of group `to`,
 /// restored from group `from`'s newest snapshot S (this DC's prefix of the
 /// first store; from another store if an object it is made of is damaged or
-/// lost there), in every store, with `from`'s side part at S; returns S and
-/// the term of `from`'s entry there. The base names the keys `left` that moved
-/// home to other DCs: S may be from before `from` let them go.
+/// lost there), in the home store, with `from`'s side part at S; returns S and
+/// the term of `from`'s entry there. The other stores get both afterwards
+/// ([`copy_to_others`]). The base names the keys `left` that moved home to
+/// other DCs: S may be from before `from` let them go.
 /// Repeatable while nothing runs from the base: the same S and `left` give the
 /// same bytes, and any other base of `to` goes first. It is of an attempt
 /// that stopped, and `from` lived on since. This one may be the late one, held
@@ -644,7 +663,7 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
 ) -> Result<SnapEnd, String> {
     let home = stores.first().ok_or("no store")?;
     if let Some(old) = replaces {
-        drop_group_objects(stores, old).await?;
+        drop_objects(home.as_ref(), old, LogIndex(u64::MAX)).await?;
     }
     let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0))?;
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
@@ -658,13 +677,14 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
                 if !claim.waits(from, to).await? {
                     return Err(format!("the restore of group {} as group {} went on without this base", from.0, to.0));
                 }
-                drop_group_objects(stores, to).await?;
+                drop_objects(home.as_ref(), to, LogIndex(u64::MAX)).await?;
             }
         }
-        put_everywhere(stores, &key, &base).await?;
-        match fetch_side_part(stores, (from, index), &side).await? {
-            Some(time) => put_everywhere(stores, &side_key(to, index, time), &side).await?,
-            None if tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0)))) => {}
+        put_whole(home.as_ref(), &key, &base, PutRule::CreateOnly).await?;
+        let over = tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0))));
+        match fetch_side_part(stores, (from, index), &side, over).await? {
+            Some(time) => put_whole(home.as_ref(), &side_key(to, index, time), &side, PutRule::CreateOnly).await?,
+            None if over => {}
             None => return Err(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0)),
         }
         Ok(end)
@@ -700,11 +720,17 @@ fn ends_at(path: &Path) -> std::io::Result<LogIndex> {
 
 /// The side part of `group`'s snapshot at `index` into `to`, from the first
 /// store that has it whole, and the log time in its name. `None`: no store
-/// has it.
-async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (GroupId, LogIndex), to: &Path) -> Result<Option<LogTime>, String> {
+/// has it. Of one that counts no more (`over`) the first store's word for that
+/// is enough.
+async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (GroupId, LogIndex), to: &Path, over: bool) -> Result<Option<LogTime>, String> {
     let mut failed = None;
     for store in stores {
-        let Some(key) = stored_side(store.as_ref(), group, index).await? else { continue };
+        let Some(key) = stored_side(store.as_ref(), group, index).await? else {
+            if over {
+                break;
+            }
+            continue;
+        };
         let Some((_, time)) = parse_side_key(&object_prefix(group, Kind::Sec), &key) else { return Err(format!("{key} is no side part's key")) };
         failed = Some(match store.get_to_file(&key, to).await.map_err(|e| format!("{key}: {e}"))? {
             Some(d) if d.intact() => return Ok(Some(time)),
@@ -715,14 +741,57 @@ async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (Gro
     failed.map_or(Ok(None), Err)
 }
 
-/// Delete every base and side part of `group` (a replaced claim's new
-/// group, which never ran: nothing else of it is in S3) from every store.
-async fn drop_group_objects<S: ObjectStore>(stores: &[Arc<S>], group: GroupId) -> Result<(), String> {
-    for store in stores {
-        for kind in [Kind::Base, Kind::Sec] {
-            for key in list_all(store.as_ref(), &object_prefix(group, kind), None).await? {
-                store.delete(&key).await.map_err(|e| format!("delete {key}: {e}"))?;
+/// How the copies to a store that fails are repeated: each attempt may read the
+/// base again.
+const COPY_BACKOFF: Backoff = Backoff { min: Duration::from_secs(1), max: Duration::from_secs(3600) };
+
+/// Give each of the stores but the first, on its own, what the home store has
+/// of group `to`, restored from a snapshot at `index` ([`store_base`]), until
+/// it has it. If this helper ends before, the store gets the group's next base.
+pub fn copy_to_others<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (to, index): (GroupId, LogIndex), replaces: Option<GroupId>) {
+    for store in stores.iter().skip(1) {
+        let (home, store, data) = (stores[0].clone(), store.clone(), data_dir.to_string());
+        tokio::spawn(async move {
+            let mut attempt = 0;
+            while let Err(e) = copy_base(home.as_ref(), store.as_ref(), &data, (to, index), replaces).await {
+                eprintln!("plinth-helper: base of restored group {} for the store of DC {}: {e}", to.0, store.dc().0);
+                tokio::time::sleep(COPY_BACKOFF.delay(attempt)).await;
+                attempt = attempt.saturating_add(1);
             }
+        });
+    }
+}
+
+/// Copy the base of `to` at `index` and its side part from the home store to
+/// `store`, which first loses what earlier attempts left there: all of the
+/// group `replaces`, which never ran, and what `to` has below `index`, where
+/// it began. Nothing if the home store has that base no more.
+async fn copy_base<S: ObjectStore>(home: &S, store: &S, data_dir: &str, (to, index): (GroupId, LogIndex), replaces: Option<GroupId>) -> Result<(), String> {
+    if let Some(old) = replaces {
+        drop_objects(store, old, LogIndex(u64::MAX)).await?;
+    }
+    drop_objects(store, to, index).await?;
+    let base = object_key(to, Kind::Base, index);
+    let side = stored_side(home, to, index).await?;
+    for key in side.into_iter().chain([base]) {
+        let tmp = tmp_path(data_dir, "restore-copy");
+        let copied = match home.get_to_file(&key, &tmp).await {
+            Ok(Some(d)) if d.intact() => put_whole(store, &key, &tmp, PutRule::Replace).await,
+            Ok(Some(_)) => Err(format!("{key} is damaged in the home store")),
+            Ok(None) => Ok(()),
+            Err(e) => Err(format!("{key}: {e}")),
+        };
+        let _ = tokio::fs::remove_file(&tmp).await;
+        copied?;
+    }
+    Ok(())
+}
+
+/// Delete from `store` the bases and side parts of `group` below `end`.
+async fn drop_objects<S: ObjectStore>(store: &S, group: GroupId, end: LogIndex) -> Result<(), String> {
+    for kind in [Kind::Base, Kind::Sec] {
+        for key in list_until(store, &object_prefix(group, kind), None, Some(&object_key(group, kind, end))).await? {
+            store.delete(&key).await.map_err(|e| format!("delete {key}: {e}"))?;
         }
     }
     Ok(())
@@ -750,18 +819,14 @@ fn regroup(merged: &Path, to: GroupId, left: &[LeftKey], out: &Path) -> std::io:
     Ok(end)
 }
 
-/// Create `key` from `path` in every store, once (an existing identical
-/// object is fine).
-async fn put_everywhere<S: ObjectStore>(stores: &[Arc<S>], key: &str, path: &Path) -> Result<(), String> {
+/// Store the file at `path` as `key` (an existing identical object is fine).
+async fn put_whole<S: ObjectStore>(store: &S, key: &str, path: &Path, rule: PutRule) -> Result<(), String> {
     let (len, crc) = file_crc(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
-    for store in stores {
-        match put_and_verify(store.as_ref(), key, path, len, crc, PutRule::CreateOnly).await.map_err(|e| format!("{key}: {e}"))? {
-            Put::Done => {}
-            Put::Differs(m) => return Err(format!("ALARM: {key} exists with other contents (len {} crc {:?})", m.len, m.crc)),
-            Put::NotVisible => return Err(format!("{key} not visible after the put")),
-        }
+    match put_and_verify(store, key, path, len, crc, rule).await.map_err(|e| format!("{key}: {e}"))? {
+        Put::Done => Ok(()),
+        Put::Differs(m) => Err(format!("ALARM: {key} exists with other contents (len {} crc {:?})", m.len, m.crc)),
+        Put::NotVisible => Err(format!("{key} not visible after the put")),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -887,7 +952,6 @@ mod tests {
     use crate::coord::MemCoord;
     use crate::store::{lock, MemStore};
     use plinth_directory::keys::{map_value, parse_map_value, EtcdKeys};
-    use std::time::Duration;
 
     const G1: GroupId = dc1(1);
     const G2: GroupId = dc1(2);
@@ -1730,11 +1794,10 @@ mod tests {
     }
 
     /// The new engine's helper's part: group 1's chain merged up to its
-    /// newest snapshot, under group 3's name, in every store, with group 1's
-    /// side part there. A repeat keeps the index even after group 1 wrote
+    /// newest snapshot, under group 3's name, with group 1's side part there. A repeat keeps the index even after group 1 wrote
     /// another snapshot; an object of other contents is an alarm.
     #[tokio::test(flavor = "multi_thread")]
-    async fn store_base_regroups_the_newest_chain_into_every_store() {
+    async fn store_base_regroups_the_newest_chain_and_the_other_stores_get_it() {
         let d = std::env::temp_dir().join(format!("plinth-restore-base-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let data = d.to_string_lossy().to_string();
@@ -1761,7 +1824,11 @@ mod tests {
         home.insert(&key(G1, Kind::Base, 4), base4.clone());
         home.insert(&key(G1, Kind::Snap, 5), delta5.clone());
         home.insert(&side_key(G1, LogIndex(5), plinth_core::LogTime(77)), b"side".to_vec());
+        // The other store gets what the home store has afterwards.
+        let copy = async |to, index, replaces| copy_base(home.as_ref(), backup.as_ref(), &data, (to, LogIndex(index)), replaces).await.unwrap();
         assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim(3)).await, Ok((LogIndex(5), 2)));
+        assert_eq!(backup.keys(), [""; 0]);
+        copy(G3, 5, None).await;
         let mut merged = Vec::new();
         plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut merged).unwrap();
         let mut want = Vec::new();
@@ -1774,6 +1841,7 @@ mod tests {
         // Another attempt, after a key was noted as gone from this DC.
         let left = [LeftKey { key: plinth_core::Key::new(0, 1), dc: DcId(2), epoch: plinth_core::DirEpoch(1) }];
         assert_eq!(store_base(&stores, &data, (G1, G3), None, &left, claim(3)).await, Ok((LogIndex(5), 2)));
+        copy(G3, 5, None).await;
         let mut want = Vec::new();
         plinth_state::snapfile::regroup(&mut &merged[..], G3, &left, &mut want).unwrap();
         for s in [&home, &backup] {
@@ -1782,6 +1850,9 @@ mod tests {
         // That attempt stopped there, and the group lived on for a while.
         home.insert(&key(G1, Kind::Snap, 6), whole(&mut st, 6));
         assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim(3)).await, Ok((LogIndex(6), 3)), "nothing written since is left out");
+        // The copy of the attempt before comes late: nothing is left of it.
+        copy(G3, 6, None).await;
+        copy(G3, 5, None).await;
         for s in [&home, &backup] {
             let bases: Vec<String> = s.keys().into_iter().filter(|k| k.starts_with(&object_prefix(G3, Kind::Base))).collect();
             assert_eq!(bases, vec![key(G3, Kind::Base, 6)]);
@@ -1804,13 +1875,17 @@ mod tests {
             assert!(store_base(&stores, &data, (G1, G3), None, &[], claim(3)).await.unwrap_err().contains("went on without this base"));
         }
         assert_eq!([stored(&home), stored(&backup)], before);
+        // Another attempt left its base in the other store only.
         backup.insert(&key(dc1(4), Kind::Base, 6), b"other".to_vec());
-        assert!(store_base(&stores, &data, (G1, dc1(4)), None, &[], claim(3)).await.unwrap_err().contains("ALARM"));
+        assert_eq!(store_base(&stores, &data, (G1, dc1(4)), None, &[], claim(3)).await, Ok((LogIndex(6), 3)));
+        copy(dc1(4), 6, None).await;
+        assert_eq!(backup.get(&key(dc1(4), Kind::Base, 6)), home.get(&key(dc1(4), Kind::Base, 6)));
         assert!(store_base(&stores, &data, (dc1(9), dc1(10)), None, &[], claim(3)).await.unwrap_err().contains("nothing to restore from"));
         home.insert(&key(dc1(8), Kind::Base, 7), base4.clone());
         assert!(store_base(&stores, &data, (dc1(8), dc1(10)), None, &[], claim(3)).await.is_err(), "not what its name says");
         // A claim replacing group 3's deletes its base and side part first.
         assert_eq!(store_base(&stores, &data, (G1, dc1(6)), Some(G3), &[], claim(3)).await, Ok((LogIndex(6), 3)));
+        copy(dc1(6), 6, Some(G3)).await;
         for s in [&home, &backup] {
             assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(G3, Kind::Base)) && !k.starts_with(&object_prefix(G3, Kind::Sec))), "{:?}", s.keys());
             assert!(s.get(&key(dc1(6), Kind::Base, 6)).is_some());
@@ -1827,7 +1902,57 @@ mod tests {
         backup.insert(&side_key(dc1(7), LogIndex(6), LogTime(now)), b"part".to_vec());
         assert_eq!(store_base(&stores, &data, (dc1(7), dc1(11)), None, &[], claim(3)).await, Ok((LogIndex(6), 1)));
         assert_eq!(home.get(&side_key(dc1(11), LogIndex(6), LogTime(now))), Some(b"part".to_vec()));
+        home.damage(&key(dc1(11), Kind::Base, 6));
+        let damaged = copy_base(home.as_ref(), backup.as_ref(), &data, (dc1(11), LogIndex(6)), None).await;
+        assert!(damaged.unwrap_err().contains("is damaged"));
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another DC's store that hangs holds up no restore: what the home store
+    /// has is enough, also without the side part once that counts no more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_base_is_stored_while_another_dcs_store_hangs() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        crate::files::reset_tmp(&d.to_string_lossy()).await.unwrap();
+        let data = d.to_string_lossy().to_string();
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(4), 1, LogTime(4), &[], &mut plinth_state::Effects::default());
+        st.snapshot_begin().unwrap();
+        stores[0].insert(&object_key(G1, Kind::Snap, LogIndex(4)), std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect());
+        *lock(&stores[1].hangs) = true;
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let part = |g| side_key(g, LogIndex(4), LogTime(4));
+        for (to, side) in [(G3, None), (dc1(4), Some(b"side".to_vec()))] {
+            side.iter().for_each(|side| stores[0].insert(&part(G1), side.clone()));
+            let claim = Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+            let base = store_base(&stores, &data, (G1, to), Some(dc1(9)), &[], claim);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), base).await, Ok(Ok((LogIndex(4), 1))));
+            assert!(stores[0].get(&object_key(to, Kind::Base, LogIndex(4))).is_some());
+            assert_eq!(stores[0].get(&part(to)), side);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The other store refuses at first what a restore made: it gets it later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_copy_of_a_restored_base_is_tried_again() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let files = [object_key(G3, Kind::Base, LogIndex(4)), side_key(G3, LogIndex(4), LogTime(4))];
+        files.iter().for_each(|key| stores[0].insert(key, key.clone().into_bytes()));
+        *lock(&stores[1].fail_puts) = 1;
+        copy_to_others(&stores, &data, (G3, LogIndex(4)), None);
+        let began = Instant::now();
+        while stores[1].keys() != files && began.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(files.each_ref().map(|key| stores[1].get(key)), files.each_ref().map(|key| stores[0].get(key)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2061,6 +2186,33 @@ mod tests {
         put(0, object_key(GroupId::in_dc(DcId(1), GroupId::IN_DC_MAX).unwrap(), Kind::Snap, LogIndex(4))).await;
         assert!(free_group_id(&stores, dc1(1)).await.unwrap_err().contains("exhausted"));
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// A restore's id is that of the home store if the other store does not
+    /// answer, as the group's keys are not served meanwhile. An answer counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_restores_group_id_does_not_wait_for_another_dcs_store() {
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        stores[0].insert(&object_key(dc1(3), Kind::Snap, LogIndex(4)), vec![1]);
+        stores[1].insert(&object_key(dc1(6), Kind::Snap, LogIndex(4)), vec![1]);
+        let free = async || free_restored_id(&stores, dc1(1)).await;
+        assert_eq!(free().await, Ok(dc1(7)));
+        *lock(&stores[1].fail_lists) = 1;
+        assert_eq!(free().await, Ok(dc1(4)));
+        *lock(&stores[1].hangs) = true;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), free()).await, Ok(Ok(dc1(4))));
+        *lock(&stores[0].fail_lists) = 1;
+        assert!(free().await.is_err(), "the home store may have one");
+    }
+
+    /// The other DC's store is away: a group is restored, and none is created.
+    #[tokio::test]
+    async fn a_group_is_restored_without_another_dcs_store() {
+        let (mut m, v) = cluster().await;
+        m.cluster.backup_away = true;
+        let created = crate::planner::create_groups(&m, &v, 1, plinth_core::config::Voters::ONE, Instant::now()).await;
+        assert!(created.unwrap_err().contains("does not answer"));
+        assert!(restore(&m, &v, G1, &gone(1), 99).await.unwrap().starts_with("ALARM"));
     }
 
     /// Two DCs, each giving out group ids on its own: DC 2 creates three

@@ -504,15 +504,16 @@ count in the planner):
    fewest voter slots, G's voter) and G2's etcd record with no members, in
    one transaction: the id is G2's alone, at the first one free in this
    DC's range after the highest in its etcd and the last one with an object in
-   any store ("An older etcd"), and
-   nothing else uses G2 yet. Restores of one round each count the groups
-   placed before them.
+   S3 ("An older etcd"), and nothing else uses G2 yet. Restores of one round
+   each count the groups placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
    snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
    the same records under a header naming G2 and G; it keeps the term of the
-   entry at S, as every snapshot's does) and copies G's side
-   part at S under G2. The restored base's header names G so G2 accepts
-   that side part; G2's own later files name only G2. A base that an attempt
+   entry at S, as every snapshot's does) and copies G's side part at S under
+   G2. All this needs the home store only. The backup store gets both files
+   afterwards, tried again until it has them; if the helper ends before, it
+   gets G2's next base. The restored base's header names G so G2 accepts that
+   side part; G2's own later files name only G2. A base that an attempt
    which stopped left under G2 goes first, but only while the claim waits for
    this engine's: a helper that was held up may come late, with G2 running
    elsewhere. With no snapshot in
@@ -924,7 +925,10 @@ etcd may have lost that count. Objects in S3 are named by group and log index,
 so a second group under an id would take the first one's snapshot for its own,
 and serve it after a restore. So for a new id (`create_groups`, a restore's G2)
 the helper of the new group's engine looks in every store, and the first id
-after the last one with an object is taken (`restore::free_group_id`). A helper
+after the last one with an object is taken (`restore::free_group_id`). A new
+group waits until every store answers. A restore, whose keys nobody serves,
+gives the backup store 3 s and then goes by the home store, where all that G2
+will read is; it logs that. A helper
 whose disk has an id that etcd does not know logs an alarm at its start
 (`disk::claim`).
 

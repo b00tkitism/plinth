@@ -10,7 +10,7 @@ use crate::heal;
 use crate::heal::Gap;
 use crate::jobs::{FetchFailed, KeptBlocks};
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
-use crate::proto::{AdminCall, AdminReply, AdminRequest, SnapEnd};
+use crate::proto::{AdminCall, AdminReply, AdminRequest, FreeId, SnapEnd};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Members, Role, ToEngine, Uploaded};
 use plinth_core::cold::FileId;
@@ -156,8 +156,8 @@ pub enum CoreEvent {
         /// Result.
         result: Result<SnapEnd, String>,
     },
-    /// The first free group id from this one on (`Action::FreeGroup`).
-    FreeGroupFound(GroupId, Result<GroupId, String>),
+    /// The free group id asked for (`Action::FreeGroup`).
+    FreeGroupFound(FreeId, Result<GroupId, String>),
     /// Background jobs created, replaced or removed these files under the
     /// engine's data directory (relative paths): the engine drops cached
     /// read handles of them.
@@ -324,9 +324,9 @@ pub enum Action {
         /// deleted first.
         replaces: Option<GroupId>,
     },
-    /// Look in the stores for the first free group id from this one on
-    /// (`restore::free_group_id`), then report `CoreEvent::FreeGroupFound`.
-    FreeGroup(GroupId),
+    /// Look in the stores for this free group id (`restore::free_group_id`),
+    /// then report `CoreEvent::FreeGroupFound`.
+    FreeGroup(FreeId),
     /// Delete the snapshots and side parts of `group` in store `store` that
     /// the part at `index` (log time `time`), just verified there, makes
     /// old (`jobs::prune_stored`).
@@ -479,7 +479,7 @@ pub struct Core {
     /// Restored bases being stored, (from, to), with who waits for each.
     restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
     /// Requests waiting for a free group id, by the id asked from.
-    free_waiters: Vec<(GroupId, oneshot::Sender<AdminReply>)>,
+    free_waiters: Vec<(FreeId, oneshot::Sender<AdminReply>)>,
     /// Groups whose `FromEngine::DrainKeys` scan runs.
     drain_scans: BTreeSet<GroupId>,
 }
@@ -602,8 +602,8 @@ impl Core {
                 }
                 vec![]
             }
-            CoreEvent::FreeGroupFound(from, result) => {
-                let (done, waiting) = std::mem::take(&mut self.free_waiters).into_iter().partition(|(asked, _)| *asked == from);
+            CoreEvent::FreeGroupFound(ask, result) => {
+                let (done, waiting) = std::mem::take(&mut self.free_waiters).into_iter().partition(|(asked, _)| *asked == ask);
                 self.free_waiters = waiting;
                 for (_, reply) in done {
                     let _ = reply.send(AdminReply::Free(result.clone()));
@@ -1016,9 +1016,9 @@ impl Core {
                 let idle = (0..self.store_dcs.len()).filter(|store| self.storing.insert((*store, gap.clone())));
                 idle.map(|store| Action::StoreAgain { gap: gap.clone(), store }).collect()
             }
-            AdminRequest::FreeGroup(from) => {
-                self.free_waiters.push((from, reply));
-                vec![Action::FreeGroup(from)]
+            AdminRequest::FreeGroup(ask) => {
+                self.free_waiters.push((ask, reply));
+                vec![Action::FreeGroup(ask)]
             }
             // One job per restore; a repeat while it runs waits for it.
             AdminRequest::RestoreBase { from, to, replaces } => {
@@ -1257,16 +1257,17 @@ mod tests {
     #[test]
     fn a_free_group_id_answers_who_asked() {
         let mut c = core();
-        let (a, mut first) = call(&mut c, AdminRequest::FreeGroup(GroupId(3)));
-        assert_eq!(a, vec![Action::FreeGroup(GroupId(3))]);
-        let (_, mut second) = call(&mut c, AdminRequest::FreeGroup(GroupId(3)));
-        let (_, mut other) = call(&mut c, AdminRequest::FreeGroup(GroupId(4)));
-        c.handle(CoreEvent::FreeGroupFound(GroupId(3), Ok(GroupId(7))));
+        let ask = |id| FreeId { from: GroupId(id), restored: false };
+        let (a, mut first) = call(&mut c, AdminRequest::FreeGroup(ask(3)));
+        assert_eq!(a, vec![Action::FreeGroup(ask(3))]);
+        let (_, mut second) = call(&mut c, AdminRequest::FreeGroup(ask(3)));
+        let (_, mut other) = call(&mut c, AdminRequest::FreeGroup(ask(4)));
+        c.handle(CoreEvent::FreeGroupFound(ask(3), Ok(GroupId(7))));
         assert_eq!(first.try_recv(), Ok(AdminReply::Free(Ok(GroupId(7)))));
         assert_eq!(second.try_recv(), Ok(AdminReply::Free(Ok(GroupId(7)))));
         assert!(other.try_recv().is_err());
-        c.handle(CoreEvent::FreeGroupFound(GroupId(3), Ok(GroupId(7))));
-        c.handle(CoreEvent::FreeGroupFound(GroupId(4), Err("no store".into())));
+        c.handle(CoreEvent::FreeGroupFound(ask(3), Ok(GroupId(7))));
+        c.handle(CoreEvent::FreeGroupFound(ask(4), Err("no store".into())));
         assert_eq!(other.try_recv(), Ok(AdminReply::Free(Err("no store".into()))));
     }
 

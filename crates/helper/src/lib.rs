@@ -638,14 +638,20 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                         }
                         Err(e) => Err(format!("the keys that live in other DCs: {e}")),
                     };
+                    if let Ok((index, _)) = result {
+                        restore::copy_to_others(&stores, &cfg.data_dir, (to, index), replaces);
+                    }
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
-            Action::FreeGroup(from) => {
+            Action::FreeGroup(ask) => {
                 let (events, stores) = (self.events.clone(), self.stores.clone());
                 tokio::spawn(async move {
-                    let result = restore::free_group_id(&stores, from).await;
-                    let _ = events.send(CoreEvent::FreeGroupFound(from, result)).await;
+                    let result = match ask.restored {
+                        true => restore::free_restored_id(&stores, ask.from).await,
+                        false => restore::free_group_id(&stores, ask.from).await,
+                    };
+                    let _ = events.send(CoreEvent::FreeGroupFound(ask, result)).await;
                 });
             }
             Action::PruneStored { group, store, index, time } => {

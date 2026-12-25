@@ -2,7 +2,7 @@
 //! protocol), behind a trait so movers and promotion are tested with fakes.
 
 use crate::heal::Gap;
-use crate::proto::{self, AdminReply, AdminRequest, SnapEnd};
+use crate::proto::{self, AdminReply, AdminRequest, FreeId, SnapEnd};
 use plinth_directory::keys::unit_name;
 use plinth_directory::ClusterView;
 use plinth_core::cmd::ObjectRef;
@@ -50,9 +50,9 @@ pub trait Cluster: Send + Sync {
     /// the new group `replaces` of a replaced claim, and return its index
     /// (`restore::store_base`).
     fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> impl Future<Output = Result<SnapEnd, String>> + Send;
-    /// On one node's helper: the first group id from `from` on that no store
-    /// has an object of, nor of a later one (`restore::free_group_id`).
-    fn free_group_on(&self, node: NodeId, from: GroupId) -> impl Future<Output = Result<GroupId, String>> + Send;
+    /// On one node's helper: the first group id from `ask.from` on that no
+    /// store has an object of, nor of a later one.
+    fn free_group_on(&self, node: NodeId, ask: FreeId) -> impl Future<Output = Result<GroupId, String>> + Send;
     /// One node's group status.
     fn status_of(&self, node: NodeId) -> impl Future<Output = Result<Vec<GroupStatus>, String>> + Send;
     /// Voters of a group per the DC's etcd.
@@ -122,8 +122,8 @@ impl Cluster for HelperCluster {
         }
     }
 
-    async fn free_group_on(&self, node: NodeId, from: GroupId) -> Result<GroupId, String> {
-        match proto::call(&self.addr(node)?, &AdminRequest::FreeGroup(from), self.timeout).await? {
+    async fn free_group_on(&self, node: NodeId, ask: FreeId) -> Result<GroupId, String> {
+        match proto::call(&self.addr(node)?, &AdminRequest::FreeGroup(ask), self.timeout).await? {
             AdminReply::Free(r) => r,
             AdminReply::Done(Err(e)) => Err(e),
             other => Err(format!("unexpected reply {other:?}")),
@@ -332,6 +332,8 @@ pub(crate) mod fake {
         pub snapshots: BTreeMap<GroupId, LogIndex>,
         /// The last group with anything in the fake S3.
         pub last_stored: Option<GroupId>,
+        /// The other DC's store does not answer.
+        pub backup_away: bool,
         pub bases: Mutex<Vec<(NodeId, GroupId, GroupId)>>,
         /// Engines asked for their status, in order.
         pub asked: Mutex<Vec<NodeId>>,
@@ -384,10 +386,11 @@ pub(crate) mod fake {
             Ok((index, 4))
         }
 
-        async fn free_group_on(&self, node: NodeId, from: GroupId) -> Result<GroupId, String> {
+        async fn free_group_on(&self, node: NodeId, ask: FreeId) -> Result<GroupId, String> {
             match self.gone.contains(&node) {
                 true => Err(format!("no helper registered for node {}", node.0)),
-                false => Ok(self.last_stored.map_or(from, |g| from.max(GroupId(g.0 + 1)))),
+                false if self.backup_away && !ask.restored => Err("the backup store does not answer".into()),
+                false => Ok(self.last_stored.map_or(ask.from, |g| ask.from.max(GroupId(g.0 + 1)))),
             }
         }
 

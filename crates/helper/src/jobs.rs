@@ -33,7 +33,7 @@ pub struct Backoff {
 }
 
 impl Backoff {
-    fn delay(&self, attempt: u32) -> Duration {
+    pub(crate) fn delay(&self, attempt: u32) -> Duration {
         self.min.saturating_mul(1u32 << attempt.min(16)).min(self.max)
     }
 }
@@ -2285,7 +2285,7 @@ pub(crate) const LIST_PAGE: usize = 1000;
 
 /// Every S3 key under `prefix` after `after` and below `end`, in order;
 /// listing stops at the first key at or past `end`.
-async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>, end: Option<&str>) -> Result<Vec<String>, String> {
+pub(crate) async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: Option<String>, end: Option<&str>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut after = after;
     loop {
