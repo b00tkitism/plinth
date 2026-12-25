@@ -402,6 +402,9 @@ pub(crate) mod fake {
         pub gone: Vec<NodeId>,
         /// Engines that do not answer: a call to one fails after a minute.
         pub silent: Vec<NodeId>,
+        /// Engines that still have files of an earlier member of a group: no
+        /// member of it starts there.
+        pub left: Vec<(NodeId, GroupId)>,
         /// What else happens while a base is stored.
         pub meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     }
@@ -429,6 +432,9 @@ pub(crate) mod fake {
             }
             let per_node = matches!(admin, Admin::CreateGroup { .. } | Admin::JoinGroup { .. } | Admin::RestoreGroup { .. } | Admin::DropGroup { .. });
             let g = admin.group();
+            if per_node && self.left.contains(&(node, g)) {
+                return Err("files of an earlier member may still be here; retry".into());
+            }
             if !per_node && lock(&self.leader).get(&g) != Some(&node) {
                 return Err("not leader".into());
             }

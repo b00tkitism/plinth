@@ -562,15 +562,13 @@ count in the planner):
    the base is G's newest snapshot. The new claim names the old one's G2:
    with its own base it deletes that G2's base and side part from S3 and
    releases its id (removes its member-less record).
-   After the fence the new group's engine stays the record's: if it is
-   gone, the restore stops with the alarm `restore of group G as group G2
-   is stuck` each round (two engines must never start G2). The operator
-   brings that engine back, and the restore goes on. If it is lost for
-   good: check that it never started G2 (no `RestoreGroup` answered in its
-   log, or its disk is gone), then set the engine in both records with
-   etcdctl, `restores/<G>` (`node=M`) and G2's group record (`voters=M`),
-   M an engine with a helper. The next round starts G2 on M from its base
-   in S3.
+   After the fence the new group's engine stays the record's, as two engines
+   must never start G2. If it is gone, the restore stops with the alarm
+   `restore of group G as group G2 is stuck` each round, and goes on once that
+   engine is back. If it does not come back, G2 is a group that lost its voter
+   like any other. With one voter per group it is restored in turn, as G3, from
+   its base in S3. Else, or to not wait, an operator asks for its rescue on an
+   engine M: `etcdctl put /plinth/rescues/<G2> 'node=<M>'`. See step 5.
 4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
    snapshot marker at S and a commit there, as a learner's log holds
    after the leader sent it a snapshot. The leader then fetches G2's base
@@ -602,6 +600,11 @@ count in the planner):
    and live moves"). Until then the planner moves that vshard nowhere: G2 takes
    no import of it, and `Kept` is asked anew after every move, also one that was
    undone.
+   If G2 was lost before this step is done and restored in turn, as G3 or
+   further, the last group of that chain takes G2's place here, once it runs: its
+   own restore is over. It gets each vshard that the map still gives G or a group
+   between. The record of G keeps naming G2. If G2 got other voters meanwhile, as
+   a rescued group does, the steps go to whichever of them leads.
 
 **Moves cut off.** A move whose source or target was lost ends at the group
 restored from it. Only the steps that end a move follow a group that way
@@ -892,7 +895,7 @@ entries G acknowledged after S are lost with G's writes after S.
 
 A group of three that lost two voters for good cannot go on: one copy is no
 majority, and no program can tell a server that is gone from one that is cut
-off. An operator can. The key `rescues/<G>` with the value `node=N` asks for
+off. An operator can: `etcdctl put /plinth/rescues/<G> 'node=<N>'` asks for
 the rescue of G on engine N, which has the last copy. The planner carries it
 out and deletes the key; while it cannot, it writes the reason behind the
 request (`waits=`).
@@ -954,7 +957,7 @@ serves at once, syncing every write. The planner then makes its other copies,
 one at a time, as for any group ([Copies](#copies)); it never goes back below
 two. The other groups with one copy on the gone servers are not touched by
 the rescue. If the planner leaves them alone because too many servers are
-gone, the operator empties those (`drains/<node>`).
+gone, the operator empties those (`etcdctl put /plinth/drains/<node> ''`).
 
 The first member of G2 may lose the end of its log when it is no longer alone:
 to damage, or, in periodic mode, to a power loss. What is left may still say
@@ -977,15 +980,24 @@ run`; `create_groups` refuses too. The planner goes on once every group that
 runs has its record.
 
 The best way out is a newer copy: the data of any etcd member. Without one an
-operator writes what is missing:
-- A group made since: `groups/<G2>` (`voters=N;learners=`) and the vshards that
-  moved there, `map/<v>` = `<G2>:<epoch>`, one above the epoch in the copy for
-  each move since.
+operator writes what is missing. The quotes belong to the commands: the shell
+ends a value without them at the first `;`.
+- A group G2 made since on engine N, and each vshard that moved there (in 5
+  digits), at an epoch one above that in the copy for each move since:
+  ```
+  etcdctl put /plinth/groups/<G2> 'voters=<N>;learners='
+  etcdctl put /plinth/map/<vshard> '<G2>:<epoch>'
+  ```
 - A group G restored since as G2 on engine N, which the planner's alarm of then
-  names: `groups/<G>` = `voters=;learners=;restored=<G2>`, `restores/<G>` =
-  `to=<G2>;node=N;gone=<old voter>;at=0;end=<snapshot>,0`, and
-  `groups/<G2>` last. The planner then finishes that restore again: G2 runs, and
-  gets every vshard the copy still gives G.
+  names, with the snapshot's index. The group record of G2 comes last:
+  ```
+  etcdctl put /plinth/groups/<G> 'voters=;learners=;restored=<G2>'
+  etcdctl put /plinth/restores/<G> 'to=<G2>;node=<N>;gone=<old voter>;at=0;end=<snapshot>,0'
+  etcdctl put /plinth/groups/<G2> 'voters=<N>;learners='
+  ```
+  The planner then finishes that restore again: G2 runs, and gets every vshard
+  the copy still gives G. If G2 was restored in turn as G3, that takes the same
+  three records.
 
 With any copy restart the helpers after that, one by one: each writes its
 addresses and its time without a helper (`fences/<node>`, "Self-fence") again.
@@ -1005,6 +1017,26 @@ whose disk has an id that etcd does not know logs an alarm at its start
 Moves since the copy between groups that it knows are not noticed: the map names
 the old group, which answers `Moved`. So take a copy after every change of the
 map that matters, and keep the log lines of the planner.
+
+### Records written by hand
+
+What a person writes in etcd may be wrong, and most of it only the planner acts
+on. Once a minute it says what nobody can act on, as an `ALARM` with the key,
+its value and what is wrong (`planner::wrong_records`):
+- A key or value under the root that cannot be read, with the form it should
+  have (`EtcdKeys::expected`; every view keeps these, `ClusterView::unreadable`).
+  A map entry stays as it was until then; of others nobody knows anything. A
+  group is restored as one with a higher id, as every new one gets. A record
+  that names itself or an earlier one is therefore not read either: whoever
+  followed it would go round in a circle.
+- A group that has vshards by the map but no voters, while no restore gives them
+  to another. So a value cut at its first `;` does not go unnoticed
+  (`voters=`), nor a missing restore record, one that says `done=1` too soon, or
+  one that names another group than the group's own record.
+- A `drains/<node>` for an engine that never registered.
+
+A rescue or restore that can be read but not be carried out says why in every
+round.
 
 ## The units map and snapshots
 
@@ -1919,7 +1951,8 @@ new one. Copies move for three reasons, in this order:
   a tenth of them are gone at once, none is replaced and an alarm is raised:
   that is a broken network rather than broken servers. An engine that answers
   but has no member of the group (its disk is new) gets the copy again.
-- **An operator empties an engine** (the key `drains/<node>`): it gives all its
+- **An operator empties an engine** (`etcdctl put /plinth/drains/<node> ''`, and
+  `etcdctl del` to take that back): it gives all its
   copies away and gets none. Refused for an engine that never registered, and
   with one voter per group for one that runs: no copy leaves it by itself.
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time
@@ -1947,13 +1980,21 @@ election timeouts, but for those that are still to join: the voters that leave
 would commit it, and nobody could commit anything after it. It refuses a
 transfer to a silent voter in the same way.
 
-Nothing is remembered between rounds. A learner on an engine that is not
+No step depends on what a planner remembers. A learner on an engine that is not
 read-only *is* a copy on its way, whoever added it. What a group's members are,
 its leader says (`GroupStatus::members`, absent while they change), and the
 group's key in etcd follows: a planner that ended between a change and its
 record leaves nothing the next one cannot go on with. A learner that nobody
 leaves for any more is removed (`Cancel`), and an engine finds out by itself
 that it is no member (above).
+
+An engine may refuse a step for long: a leadership while its disk is slow, a
+copy of a group while it has files of an earlier member. The planner remembers
+that for a while (`copies::Refused`: 6 rounds for leaderships, 60 for a copy of
+that group) and asks others first. If none is left for a group, it is asked
+again, but after the groups that others can take. To even out copies or leaders
+it is not asked at all meanwhile. A planner that takes over begins with an empty
+memory, which costs one more refusal.
 
 One damaged log and one engine gone for good at the same time leave a single
 good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the

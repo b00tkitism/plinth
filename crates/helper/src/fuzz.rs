@@ -47,6 +47,7 @@ pub fn objects(data: &[u8]) {
         let _ = parse_unit_name(line);
         if let Some((key, value)) = line.split_once('=') {
             let _ = keys.parse_intent(key, value);
+            let _ = keys.expected(key, value);
         }
     }
 }

@@ -44,6 +44,9 @@ pub struct ClusterView {
     pub restores: BTreeMap<GroupId, RestoreRecord>,
     /// Rescues an operator asked for, not done yet.
     pub rescues: BTreeMap<GroupId, Rescue>,
+    /// Keys that cannot be read ([`EtcdKeys::expected`]), with their values. The
+    /// planner raises an alarm for each: nobody else can act on one.
+    pub unreadable: BTreeMap<String, String>,
 }
 
 impl ClusterView {
@@ -104,7 +107,8 @@ impl ClusterView {
         self.filling(n) || self.drained(n)
     }
 
-    /// The group that is `g` now: `g`, or the last one of its restores.
+    /// The group that is `g` now: `g`, or the last one of its restores (each has a
+    /// higher id, [`EtcdKeys::parse_group`]).
     pub fn restored_as(&self, mut g: GroupId) -> GroupId {
         while let Some(to) = self.groups.get(&g).and_then(|m| m.restored) {
             g = to;
@@ -131,9 +135,19 @@ impl ClusterView {
     /// Apply one etcd key change (`None` = deleted). Returns true if the
     /// view changed. A map key changes only its own vshard's entry (one
     /// tree insert or remove), without decoding the rest of the map. Keys and values
-    /// that do not parse are ignored (a bad map value keeps the old entry):
+    /// that do not parse are only noted (a bad map value keeps the old entry):
     /// a bad entry written by hand must not take routing down.
     pub fn apply(&mut self, keys: &EtcdKeys, key: &str, value: Option<&str>) -> bool {
+        let bad = value.filter(|v| keys.expected(key, v).is_some());
+        let noted = match bad {
+            Some(text) => set(&mut self.unreadable, key.to_string(), Some(text.to_string())),
+            None => self.unreadable.remove(key).is_some(),
+        };
+        self.apply_read(keys, key, value) || noted
+    }
+
+    /// `apply` for the tables.
+    fn apply_read(&mut self, keys: &EtcdKeys, key: &str, value: Option<&str>) -> bool {
         if let Some(v) = keys.parse_map_key(key) {
             return match value {
                 None => self.map.remove(&v).is_some(),
@@ -144,10 +158,10 @@ impl ClusterView {
             };
         }
         if let Some(g) = keys.parse_group_key(key) {
-            return set(&mut self.groups, g, value.and_then(keys::parse_group_value));
+            return set(&mut self.groups, g, value.and_then(|v| Some(keys.parse_group(key, v)?.1)));
         }
         if let Some(g) = keys.parse_restore_key(key) {
-            return set(&mut self.restores, g, value.and_then(keys::parse_restore_value));
+            return set(&mut self.restores, g, value.and_then(|v| Some(keys.parse_restore(key, v)?.1)));
         }
         if let Some(g) = keys.parse_rescue_key(key) {
             return set(&mut self.rescues, g, value.and_then(keys::parse_rescue_value));
@@ -470,15 +484,54 @@ mod tests {
         assert_eq!(v.map.len(), 99);
     }
 
+    /// A person wrote that a group goes on as itself, or as an earlier one: that
+    /// leads nowhere, and whoever follows it comes to an end.
     #[test]
-    fn apply_ignores_garbage() {
+    fn a_circle_of_restores_ends() {
+        for records in [vec![(5, 5)], vec![(5, 7), (7, 5)]] {
+            let mut v = ClusterView::default();
+            for (g, to) in &records {
+                v.apply(&K, &K.group_key(GroupId(*g)), Some(&format!("voters=;learners=;restored={to}")));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let last = GroupId(records.last().unwrap().0);
+            std::thread::spawn(move || tx.send(v.restored_as(GroupId(5))));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(last), "{records:?}");
+        }
+    }
+
+    #[test]
+    fn apply_only_notes_garbage() {
         let mut v = ClusterView::default();
-        assert!(!v.apply(&K, &K.map_key(VShardId(3)), Some("junk")));
         assert!(!v.apply(&K, "/plinth/map", Some("1:4")), "the old single-value key is not a map key");
-        assert!(!v.apply(&K, "/plinth/map/3", Some("1:4")), "not the 5-digit form");
-        assert!(!v.apply(&K, "/plinth/map/16384", Some("1:4")), "out of range");
-        assert!(!v.apply(&K, "/plinth/other/1", Some("x")));
-        assert!(!v.apply(&K, "/plinth/groups/1", Some("nope")));
+        assert!(!v.apply(&K, "/plinth/other/1", Some("x")), "not one of these keys");
+        let bad = [
+            ("/plinth/map/00003", "junk"),
+            ("/plinth/map/3", "1:4"),
+            ("/plinth/map/16384", "1:4"),
+            ("/plinth/groups/1", "nope"),
+            ("/plinth/groups/2", "voters=;learners=;restored=2"),
+            ("/plinth/groups/x", "voters=1;learners="),
+            ("/plinth/restores/1", "to=2"),
+            ("/plinth/restores/2", "to=1;node=1;gone=2;at=0"),
+            ("/plinth/rescues/1", "3"),
+            ("/plinth/moves/v1", "from=1"),
+            ("/plinth/left/v1", "to=2;epoch=3"),
+            ("/plinth/drains/x", ""),
+            ("/plinth/disks/", "7"),
+        ];
+        for (key, value) in bad {
+            assert!(v.apply(&K, key, Some(value)), "{key}: news");
+            assert!(!v.apply(&K, key, Some(value)), "{key}: no news");
+            assert!(K.expected(key, value).is_some(), "{key}");
+        }
+        let noted = bad.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(v, ClusterView { unreadable: noted, ..ClusterView::default() }, "nothing else comes of it");
+        // Put right or deleted, it is noted no more.
+        assert!(v.apply(&K, "/plinth/groups/1", Some("voters=1;learners=")));
+        for (key, _) in bad {
+            assert!(v.apply(&K, key, None), "{key}");
+        }
         assert_eq!(v, ClusterView::default());
     }
 
@@ -489,10 +542,12 @@ mod tests {
         let mut v = ClusterView::default();
         put_entry(&mut v, 1, 2, 2);
         for bad in ["garbage", "3:0", "03:3", ""] {
-            assert!(!v.apply(&K, &K.map_key(VShardId(1)), Some(bad)), "{bad}");
+            assert!(v.apply(&K, &K.map_key(VShardId(1)), Some(bad)), "{bad}");
             assert_eq!(v.group_of(VShardId(1)), Some(GroupId(2)), "{bad}");
+            assert_eq!(v.unreadable[&K.map_key(VShardId(1))], bad);
         }
         assert!(put_entry(&mut v, 1, 3, 3));
         assert_eq!(v.group_of(VShardId(1)), Some(GroupId(3)));
+        assert!(v.unreadable.is_empty());
     }
 }
