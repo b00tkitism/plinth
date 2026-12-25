@@ -51,7 +51,8 @@ pub struct Extra {
     /// An engine's loop turns busy or quiet (`Input::Load`).
     pub load_flips: bool,
     /// Of the engines that crash, half come back with the other
-    /// `sync_on_commit`, so the members of a group differ in it.
+    /// `sync_on_commit`, so the members of a group differ in it. Not with one
+    /// voter, which must sync on commit.
     pub sync_changes: bool,
     /// The planner puts copies where they belong (`world/copies.rs`), in
     /// place of `SimConfig::members`: with `nodes` above 3.

@@ -1535,7 +1535,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             self.nodes[i].disk.process_crash();
         }
-        if self.cfg.extra.sync_changes && self.rng.gen_bool(0.5) {
+        if self.cfg.extra.sync_changes && self.cfg.voters != Voters::ONE && self.rng.gen_bool(0.5) {
             let sync = &mut self.nodes[i].config.sync_on_commit;
             *sync = !*sync;
             self.note(format!("node {} comes back with sync_on_commit={}", i + 1, self.nodes[i].config.sync_on_commit));
