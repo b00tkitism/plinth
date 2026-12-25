@@ -344,7 +344,7 @@ pub(crate) mod fake {
         }
 
         async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
-            let index = *self.snapshots.get(&from).ok_or("no snapshot")?;
+            let index = *self.snapshots.get(&from).ok_or_else(|| format!("group {} {}", from.0, crate::restore::NO_SNAPSHOT))?;
             lock(&self.replaced).extend(replaces);
             lock(&self.bases).push((node, from, to));
             Ok((index, 4))

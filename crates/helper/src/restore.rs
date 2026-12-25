@@ -12,7 +12,7 @@
 //!
 //! **Detector.** A group with one voter is due once that voter's helper has
 //! been missing from etcd (its registration lease ran out) for
-//! `restore_after_ms` without a break. The decision is a pure function of
+//! `restore_after_ms` without a break, whether it owns vshards or not. The decision is a pure function of
 //! the etcd view and a clock.
 //!
 //! **Restore** ([`restore`]), run by the planner, every step repeatable
@@ -58,7 +58,7 @@ use plinth_core::control::{Admin, Role};
 use plinth_core::{GroupId, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, GroupMembers, MoveIntent, RestoreRecord};
 use plinth_directory::ClusterView;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -67,33 +67,48 @@ use tokio::time::Instant;
 #[derive(Debug, Default)]
 pub struct Detector {
     missing_since: BTreeMap<GroupId, (NodeId, u64)>,
+    /// Those that own no vshard and never stored anything (`nothing_stored`).
+    empty: BTreeSet<GroupId>,
 }
 
 impl Detector {
     /// The 1-voter groups of `view` whose voter has been missing for at
     /// least `after_ms` at `now_ms`, with that voter. A voter seen again,
     /// a group that changed voter or left the view, starts over. A group
-    /// that owns no vshard is not due: nothing would be served.
+    /// that owns no vshard is due too: what those it had sent may still wait
+    /// in its queues, and until that is delivered their new groups hold back
+    /// all they send since (`Drained`).
     pub fn due(&mut self, view: &ClusterView, now_ms: u64, after_ms: u64) -> Vec<(GroupId, NodeId)> {
-        let serving: std::collections::BTreeSet<GroupId> = view.map.values().map(|(g, _)| *g).collect();
         let lone_missing: BTreeMap<GroupId, NodeId> = view
             .groups
             .iter()
             .filter_map(|(g, m)| match m.voters.as_slice() {
-                [v] if !view.helpers.contains_key(v) && serving.contains(g) => Some((*g, *v)),
+                [v] if !view.helpers.contains_key(v) => Some((*g, *v)),
                 _ => None,
             })
             .collect();
         self.missing_since.retain(|g, (v, _)| lone_missing.get(g) == Some(v));
+        self.empty.retain(|g| lone_missing.contains_key(g) && !owns_any(view, *g));
         let mut due = Vec::new();
         for (g, v) in lone_missing {
             let (_, since) = *self.missing_since.entry(g).or_insert((v, now_ms));
-            if now_ms.saturating_sub(since) >= after_ms {
+            if now_ms.saturating_sub(since) >= after_ms && !self.empty.contains(&g) {
                 due.push((g, v));
             }
         }
         due
     }
+
+    /// `group` owns no vshard and has nothing in S3 to start it from: it is not
+    /// due before its voter is back or it gets a vshard.
+    pub fn nothing_stored(&mut self, group: GroupId) {
+        self.empty.insert(group);
+    }
+}
+
+/// Whether the map gives `group` a vshard.
+pub(crate) fn owns_any(view: &ClusterView, group: GroupId) -> bool {
+    view.map.values().any(|(g, _)| *g == group)
 }
 
 
@@ -284,6 +299,17 @@ async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, fr
     Err(format!("no free group id for group {}'s restore in {CLAIM_TRIES} tries", from.0))
 }
 
+/// Take back the claim of `from`'s restore, which stored nothing. The record
+/// goes first: without it the new group's id is only never used.
+pub(crate) async fn unclaim<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId) -> Result<(), String> {
+    if let Some(rec) = read_record(mover, from).await?.filter(|r| r.end.is_none() && !r.done) {
+        if mover.map.delete_if(&mover.keys.restore_key(from), &restore_value(&rec)).await.map_err(|e| e.to_string())? {
+            release(mover, rec.to).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Release the id of a replaced claim's new group: its reserved record goes
 /// (its S3 objects went with the replacing claim's base).
 async fn release<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId) -> Result<(), String> {
@@ -461,6 +487,9 @@ const IMPORTED: &str = "found Some((Inactive";
 /// And of one that only got the base of its live move.
 const NO_DELTA: &str = "found an import without its delta";
 
+/// How [`store_base`] refuses a group without a snapshot.
+pub(crate) const NO_SNAPSHOT: &str = "has no snapshot: nothing to restore from";
+
 /// On the new group's engine's helper: store the base of group `to`,
 /// restored from group `from`'s newest snapshot S (this DC's prefix of the
 /// first store), in every store, with `from`'s side part at S; returns S and
@@ -475,7 +504,7 @@ pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from:
     if let Some(old) = replaces {
         drop_group_objects(stores, old).await?;
     }
-    let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
+    let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0))?;
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
         merge_chain(home.as_ref(), data_dir, from, index, &merged).await.map_err(|e| e.to_string())?;
@@ -638,17 +667,35 @@ mod tests {
     }
 
     #[test]
-    fn a_group_with_a_new_voter_or_no_vshard_starts_over_or_is_never_due() {
+    fn a_group_with_a_new_voter_starts_over() {
         let mut d = Detector::default();
         assert!(d.due(&view(&[(1, &[1])], &[]), 0, 10).is_empty());
         // Restored elsewhere meanwhile: a new voter, missing too, counts anew.
         assert!(d.due(&view(&[(1, &[4])], &[]), 20, 10).is_empty());
         assert_eq!(d.due(&view(&[(1, &[4])], &[]), 30, 10), vec![(dc1(1), NodeId(4))]);
-        // A group the map gives nothing.
-        let mut empty = view(&[(1, &[1])], &[]);
-        empty.map.clear();
-        assert!(d.due(&empty, 0, 0).is_empty());
+        assert!(d.due(&view(&[(1, &[4])], &[4]), 40, 10).is_empty());
         assert!(d.missing_since.is_empty(), "forgotten once not missing");
+    }
+
+    /// A group that gave all its vshards away may still have to deliver what
+    /// they sent. One that has nothing in S3 is left alone, until it owns a
+    /// vshard or its voter was back.
+    #[test]
+    fn a_group_without_vshards_is_due_unless_it_stored_nothing() {
+        let g1 = vec![(dc1(1), NodeId(1))];
+        let all = view(&[(1, &[1])], &[]);
+        let mut empty = all.clone();
+        empty.map.clear();
+        let mut d = Detector::default();
+        assert!(d.due(&empty, 0, 10).is_empty());
+        assert_eq!(d.due(&empty, 10, 10), g1);
+        d.nothing_stored(dc1(1));
+        assert!(d.due(&empty, 20, 10).is_empty());
+        assert_eq!(d.due(&all, 30, 10), g1, "it owns a vshard");
+        d.nothing_stored(dc1(1));
+        assert!(d.due(&view(&[(1, &[1])], &[1]), 40, 10).is_empty(), "back");
+        assert!(d.due(&empty, 50, 10).is_empty());
+        assert_eq!(d.due(&empty, 60, 10), g1);
     }
 
     use crate::cluster::fake::FakeCluster;
@@ -1161,6 +1208,47 @@ mod tests {
             lock(&d.mover.cluster.asked).clear();
         }
         assert_eq!(d.restored, 0);
+    }
+
+    /// Group 1 gave its vshards away before its engine died. It is restored all
+    /// the same. If nothing of it is in S3 there is nothing to restore: that is
+    /// said once, and it leaves no claim behind. It is tried again once the
+    /// map gives it a vshard.
+    #[tokio::test]
+    async fn a_group_without_vshards_is_restored_if_it_stored_anything() {
+        for stored in [true, false] {
+            let (mut m, mut v) = cluster().await;
+            for vs in [1, 2] {
+                m.map.put(&m.keys.map_key(VShardId(vs)), &map_value(G2, MapEpoch(9))).await.unwrap();
+                v.map.insert(VShardId(vs), (G2, MapEpoch(9)));
+            }
+            if !stored {
+                m.cluster.snapshots.clear();
+            }
+            let (tx, rx) = tokio::sync::watch::channel(Arc::new(v.clone()));
+            let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+            let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
+            d.clock = || 0;
+            d.wait_on_takeover = false;
+            d.round(1_000).await.unwrap();
+            let lines = d.round(1_010).await.unwrap();
+            if stored {
+                assert_eq!(d.restored, 1, "{lines:?}");
+                assert_eq!(d.mover.cluster.steps(), vec![Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(40), term: 4 }]);
+                continue;
+            }
+            assert!(lines.iter().any(|l| l.contains("owns no vshard and stored nothing")), "{lines:?}");
+            let claims = |m: &Mover<FakeCluster, MemCoord>| [m.keys.restore_key(G1), m.keys.group_key(G3)];
+            for key in claims(&d.mover) {
+                assert_eq!(d.mover.map.get(&key).await.unwrap(), None, "{key}");
+            }
+            let lines = d.round(1_020).await.unwrap();
+            assert!(!lines.iter().any(|l| l.contains("stored nothing") || l.starts_with("restore of")), "{lines:?}");
+            v.map.insert(VShardId(1), (G1, MapEpoch(10)));
+            tx.send(Arc::new(v)).unwrap();
+            let lines = d.round(1_030).await.unwrap();
+            assert!(lines.iter().any(|l| l.starts_with(&format!("restore of group {} failed", G1.0))), "{lines:?}");
+        }
     }
 
     /// The new engine's helper's part: group 1's chain merged up to its

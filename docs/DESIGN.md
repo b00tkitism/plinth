@@ -406,8 +406,10 @@ What can be lost, and to what:
 A 1-voter group whose engine is gone is restored on another engine as a
 new group, from its newest snapshot in S3. The planner's detector finds it
 due once its voter's helper has been missing from etcd for `[planner]
-restore_after_ms` (30 s; 0 turns restores off) and the map gives it a
-vshard. The restore of G runs these steps, each repeatable from its record
+restore_after_ms` (30 s; 0 turns restores off). So is a group that has given
+all its vshards away: it may still have to deliver what they sent, and until it
+says that it has (`Drained`), their new groups hold back what they send since.
+Only one with no vshard and nothing in S3 is left alone. The restore of G runs these steps, each repeatable from its record
 `restores/<G>` (the claim, and once done the alarm with a log line and a
 count in the planner):
 

@@ -1765,6 +1765,58 @@ fn a_restored_groups_streams_are_handed_over_and_every_item_lands_once() {
     }
 }
 
+/// Group 1 gave its only vshard to group 2 while a delivery of it still
+/// waited for group 4. What the vshard sends since is held at group 2 until
+/// group 1 has made that one. Its engine is lost. It is restored as group 3,
+/// which owns nothing, and delivers: then group 2's goes out too.
+#[test]
+fn a_restored_group_without_vshards_delivers_what_it_still_had() {
+    const G4: GroupId = GroupId(4);
+    let (a, b) = (key(42), key(7));
+    let mut c = Lone::new(4, restore_tune);
+    let mut entry = c.map[usize::from(b.vshard().0)];
+    entry.1 = G4;
+    c.map[usize::from(b.vshard().0)] = entry;
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    for (i, g) in [(0, G1), (1, G2), (3, G4)] {
+        members(&mut c, g, &[i as u64 + 1]);
+        assert_eq!(c.step(i, create(g, &[i as u64 + 1], &[])), Ok(()));
+        c.wait_serving(i, g, 5_000);
+    }
+    let unit = MoveUnit::VShard(a.vshard());
+    for (i, group, k) in [(0, G1, a), (3, G4, b)] {
+        assert_eq!(c.step(i, Admin::Activate { group, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+        assert!(matches!(c.ask(i, 1, send(k, 1)), KvReply::Done { .. }));
+    }
+    c.w.cut = Some(3);
+    assert!(matches!(c.ask(0, 2, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+    let written = c.status(0, G1).applied.0;
+    let stored = (0..30).any(|_| c.newest_snapshot(G1).is_some_and(|s| s >= written) || c.run_until(1_000, |_, _| false));
+    assert!(stored, "no snapshot: {}", c.w.describe());
+    let s = c.newest_snapshot(G1).unwrap_or(0);
+    move_live(&mut c, a.vshard(), 2);
+    assert_eq!(c.step(0, Admin::Release { group: G1, unit, home: DcId(1), epoch: 2 }), Ok(()));
+    assert!(matches!(c.ask(1, 3, transfer(a, b)), KvReply::Done { .. }), "{}", c.w.describe());
+
+    c.w.frozen = Some(0);
+    c.w.cut = None;
+    c.run_until(5_000, |_, _| false);
+    let start = plinth_kvtest::INITIAL_BALANCE;
+    assert_eq!(balance(&mut c, 3, 4, b), start, "group 2 waits for group 1");
+    let restore = store_restored_base(&mut c.s3, G1, G3, s);
+    members(&mut c, G1, &[]);
+    for i in [1, 2, 3] {
+        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+    }
+    members(&mut c, G3, &[3]);
+    assert_eq!(c.step(2, restore), Ok(()));
+    c.wait_serving(2, G3, 10_000);
+    let arrived = (5..25).any(|id| balance(&mut c, 3, id, b) == start + 2 || c.run_until(1_000, |_, _| false));
+    assert!(arrived, "{}", c.w.describe());
+}
+
 /// After the handover nothing of the old group is taken: a late frame
 /// from it (here from a peer standing in for its old engine) opens no
 /// stream and applies nothing, and a frame still addressed to it is

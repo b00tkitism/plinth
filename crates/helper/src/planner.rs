@@ -1257,6 +1257,11 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                     log.push(line);
                     self.take_moves_of(g).await?;
                 }
+                Err(e) if lost.on.is_none() && e.contains(restore::NO_SNAPSHOT) && !restore::owns_any(view, g) => {
+                    restore::unclaim(&self.mover, g).await?;
+                    self.detector.nothing_stored(g);
+                    log.push(format!("group {} is not restored: it owns no vshard and stored nothing", g.0));
+                }
                 Err(e) => log.push(format!("restore of group {} failed (retried next round): {e}", g.0)),
             }
             let key = self.mover.keys.restore_key(g);
