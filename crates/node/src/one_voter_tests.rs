@@ -1018,7 +1018,7 @@ fn store_restored_base(s3: &mut BTreeMap<String, Vec<u8>>, from: GroupId, to: Gr
     use plinth_core::control::Uploaded;
     let merged = crate::testkit::merged_base(&chain(s3, from), index).expect("a chain up to the index");
     let mut base = Vec::new();
-    plinth_state::snapfile::regroup(&mut &merged[..], to, &mut base).expect("a whole state");
+    plinth_state::snapfile::regroup(&mut &merged[..], to, &[], &mut base).expect("a whole state");
     s3.insert(s3_key(to, &Uploaded::Snapshot { index: LogIndex(index) }), base);
     let side = |g| s3_key(g, &Uploaded::Side { index: LogIndex(index), time: plinth_core::LogTime(0) });
     if let Some(part) = s3.get(&side(from)).cloned() {

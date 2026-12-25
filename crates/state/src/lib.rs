@@ -56,7 +56,7 @@ use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::{
-    KeyAt, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
+    KeyAt, DcId, FastMap, FastSet, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
     VShardId,
 };
 
@@ -310,6 +310,10 @@ pub struct Shell<E: ShellEngine> {
     /// Delivery streams of the group, held entries and their totals
     ///.
     pub outbox: outbox::Outbox<<E as Engine>::Item>,
+    /// A restored group, until it takes over (`State::adopt`): keys the old
+    /// one may have let go after the snapshot. Not encoded: no snapshot is
+    /// taken before, and the base restored names them.
+    pub(crate) left: Vec<LeftKey>,
     /// Every vshard this log ever had state for (guards bootstrap `Activate`).
     pub(crate) seen: BTreeSet<VShardId>,
     /// The engine's units, with their marks and cold files.
@@ -388,6 +392,7 @@ impl<E: ShellEngine> State<E> {
             owned: FastSet::default(),
             vshards: FastMap::default(),
             outbox: outbox::Outbox::new((dc, group)),
+            left: Vec::new(),
             seen: BTreeSet::new(),
             units: E::new_units(group, tune),
             cursors: BTreeMap::new(),
@@ -1391,8 +1396,11 @@ pub mod snapfile {
     /// group restored from that group's chain (`Admin::RestoreGroup`). Its
     /// header also names the group whose side part goes with it; a delta
     /// is refused.
-    pub fn regroup(base: &mut dyn Read, to: plinth_core::GroupId, out: &mut dyn Write) -> std::io::Result<()> {
-        crate::snapshot::regroup_file(base, to, out)
+    ///
+    /// `left`: keys that moved home to another DC. The snapshot may be from
+    /// before the old group let them go; the new one does before it serves.
+    pub fn regroup(base: &mut dyn Read, to: plinth_core::GroupId, left: &[plinth_core::LeftKey], out: &mut dyn Write) -> std::io::Result<()> {
+        crate::snapshot::regroup_file(base, to, left, out)
     }
 
     /// The index a snapshot file covers the log up to, and the term of the

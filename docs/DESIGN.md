@@ -487,14 +487,25 @@ nowhere to go back to, and ends with the same alarm.
 The step that ended a key's home move may be among the lost writes too, and
 then nobody sends it again.
 
-- *G was the source.* G2 keeps a key frozen that G had frozen for such a move:
-  the move may be committed, and a write G2 took would be thrown away with its
-  copy. The mover ends the move at G2 as it would have at G. For a move that is
-  over, the leader's helper does it: the engine tells it which keys are frozen
-  (`GroupStatus::frozen`), and one whose move has no record in `moves/` any
-  more is served again (`Action::FindMove`). The record is there from before
-  the freeze until after the last step, and a step that comes late is refused
-  by its epoch.
+- *G was the source, and the key left.* What still comes for it (a delivery on
+  its way since before the move, one a timer sends to its old home) has to
+  bounce to its new home, which G2 does not know. So the mover notes it before
+  it sends G the `Release`: `left/<key>` in the DC's etcd, with the new home and
+  the move's epoch. The base G2 starts from names those keys
+  (`snapfile::regroup`), and G2 lets each go before it takes its first delivery
+  (`StreamEpoch::Adopt`), unless it is gone from there already or is back at a
+  later epoch. The note stays until a stored snapshot has the `Release`: the
+  planner asks the group that has the key's vshard to let the key go (it did,
+  unless a restore gave it an older copy), and deletes the note once the
+  leader's log begins after that (`Driver::settle_left`).
+- *G was the source, and the move may be undone.* G2 keeps a key frozen that G
+  had frozen: a write G2 took would be thrown away with its copy if the move is
+  committed. The mover ends the move at G2 as it would have at G. For a move
+  that is over, the leader's helper does it: the engine tells it which keys are
+  frozen (`GroupStatus::frozen`), and one with neither a record in `moves/` nor
+  a note that it left is served again (`Action::FindMove`). The record is there
+  from before the freeze until after the last step, and a step that comes late
+  is refused by its epoch.
 - *G was the target.* An import stays one: the move may still be undone. G2
   asks the key's old group once a second whether it is drained, as every new
   home does. The answer also says whether that group let the key go to G2's DC,
@@ -544,15 +555,12 @@ group's own helper deletes its objects, and uploads never replace one.
 
 What is lost: G's writes after S, and the outbox items they made. Items
 G acknowledged after S are lost with them (G applied them after S).
-Everything else on G's streams is handed to G2, below. Three things follow
+Everything else on G's streams is handed to G2, below. Two things follow
 from losing the end of the log:
 
 - An entry G *held* at S (its destination was not known yet) and sent after
   S goes out again: that it was sent is among the lost writes. It is applied
   twice, never lost.
-- A key whose home moved to another DC after S is still held by G2. No
-  request for it comes there, but its timers run: one that was set at S fires
-  in both DCs. The copy stays until the key moves back.
 - A change-stream cursor behind S starts again from a snapshot: G2's log
   begins at S.
 

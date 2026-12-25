@@ -544,8 +544,12 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::RestoreBase { from, to, replaces } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (etcd, keys) = self.moves.clone();
                 tokio::spawn(async move {
-                    let result = restore::store_base(&stores, &cfg.data_dir, from, to, replaces).await;
+                    let result = match homemove::left_keys(&etcd, &keys).await {
+                        Ok(left) => restore::store_base(&stores, &cfg.data_dir, from, to, replaces, &left).await,
+                        Err(e) => Err(format!("the keys that left this DC: {e}")),
+                    };
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
@@ -589,9 +593,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let ((etcd, keys), events) = (self.moves.clone(), self.events.clone());
                 tokio::spawn(async move {
                     // On an error the next status asks again.
-                    let found = tokio::time::timeout(FIND_MOVE_MAX, etcd.get(&keys.move_key(unit))).await;
-                    if let Ok(Ok(None)) = found {
-                        let _ = events.send(CoreEvent::MoveOver { group, unit, epoch }).await;
+                    let undone = tokio::time::timeout(FIND_MOVE_MAX, homemove::was_undone(&etcd, &keys, unit)).await;
+                    if let Ok(Ok(true)) = undone {
+                        let _ = events.send(CoreEvent::MoveUndone { group, unit, epoch }).await;
                     }
                 });
             }

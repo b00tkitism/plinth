@@ -4,7 +4,7 @@
 use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, Slice, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
-use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_state::hooks::LeaderEngine;
 use plinth_state::{Effects, Prepared, PreparedDelivery, Queried};
 use plinth_wire::Wire;
@@ -598,7 +598,7 @@ fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
     let (base, side) = whole_snapshot(&mut h);
     let index = h.s.applied();
     let mut moved = Vec::new();
-    plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
+    plinth_state::snapfile::regroup(&mut &base[..], NEW, &[], &mut moved).unwrap();
     plinth_state::snapfile::verify(&mut &moved[..]).unwrap();
     let load = |group: GroupId, files: &[&[u8]], at: LogIndex| -> Result<State, String> {
         let mut s = State::new(group, DC, &Tune::default());
@@ -614,7 +614,7 @@ fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
     assert!(load(NEW, &[&base], index).is_err(), "the old group's own file is still refused");
     // Restoring a restored group again names the first side part's group.
     let mut again = Vec::new();
-    plinth_state::snapfile::regroup(&mut &moved[..], GroupId(10), &mut again).unwrap();
+    plinth_state::snapfile::regroup(&mut &moved[..], GroupId(10), &[], &mut again).unwrap();
     assert!(load(GroupId(10), &[&again, &side], index).is_ok());
     // The new group's next file is a delta of its own; merged, the base no longer names the old group (its side part
     // is the new group's).
@@ -633,7 +633,7 @@ fn a_regrouped_base_restores_under_the_new_group_with_the_old_side_part() {
     let mut alone = Vec::new();
     plinth_state::snapfile::merge(&mut &moved[..], &mut [], &mut alone).unwrap();
     assert!(load(NEW, &[&alone, &side], index).is_ok());
-    assert!(plinth_state::snapfile::regroup(&mut &delta[..], GroupId(10), &mut Vec::new()).is_err(), "a delta is refused");
+    assert!(plinth_state::snapfile::regroup(&mut &delta[..], GroupId(10), &[], &mut Vec::new()).is_err(), "a delta is refused");
 }
 
 /// The widest ids survive the state's own encodings: a group of DC 65,535
@@ -719,10 +719,15 @@ fn adopt(to: GroupId) -> KvCmd {
 /// old group's side part), with the old
 /// group's streams still.
 fn loaded_as(h: &mut H, to: GroupId) -> H {
+    loaded_without(h, to, &[])
+}
+
+/// `loaded_as`, with `left` noted as moved to other DCs.
+fn loaded_without(h: &mut H, to: GroupId, left: &[LeftKey]) -> H {
     let (base, side) = whole_snapshot(h);
     let index = h.s.applied();
     let mut moved = Vec::new();
-    plinth_state::snapfile::regroup(&mut &base[..], to, &mut moved).unwrap();
+    plinth_state::snapfile::regroup(&mut &base[..], to, left, &mut moved).unwrap();
     let mut s = State::new(to, DC, &Tune::default());
     s.restore_chunk(&moved).unwrap();
     s.restore_chunk(&side).unwrap();
@@ -778,6 +783,77 @@ fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams()
     let before = r.s.sh.outbox.streams.clone();
     r.one(adopt(NEW));
     assert_eq!(r.s.sh.outbox.streams, before);
+}
+
+/// The move steps of `unit` one after another.
+fn steps(h: &mut H, moves: &[MoveCmd]) {
+    for m in moves {
+        let r = h.one(KvCmd::Core(CoreCmd::Move(m.clone()))).0;
+        assert!(!matches!(r, KvReply::Err(_)), "{m:?}: {r:?}");
+    }
+}
+
+/// Keys that moved home to another DC after the snapshot are let go by the
+/// restored group too, before it takes anything: whatever still comes for one
+/// goes to its new home, and that home hears that nothing of it waits here.
+/// One that came back since stays, and so does what the old group's log says.
+#[test]
+fn a_restored_group_lets_the_keys_go_that_left_after_the_snapshot() {
+    const NEW: GroupId = GroupId(9);
+    let away = DcId(2);
+    let unit = |id| MoveUnit::Key(key(id));
+    let left = |id, epoch| LeftKey { key: key(id), dc: away, epoch: DirEpoch(epoch) };
+    let mut h = H::new();
+    for id in 1..=5 {
+        h.put(id, id, None);
+    }
+    h.one(debit(2, OTHER));
+    // 2 is frozen at the snapshot; 3 came back at epoch 2.
+    steps(&mut h, &[MoveCmd::Freeze { unit: unit(2), epoch: 1 }, MoveCmd::Freeze { unit: unit(3), epoch: 2 }, MoveCmd::Unfreeze { unit: unit(3), epoch: 2 }]);
+    let far = LeftKey { key: h.far(), dc: away, epoch: DirEpoch(1) };
+    let mut r = loaded_without(&mut h, NEW, &[left(1, 1), left(2, 1), left(3, 1), left(4, 1), left(7, 1), far]);
+    // The replayed log let 4 go.
+    steps(&mut r, &[MoveCmd::Freeze { unit: unit(4), epoch: 1 }, MoveCmd::Release { unit: unit(4), home: away, epoch: 1 }]);
+    r.put(1, 6, None);
+
+    r.one(adopt(NEW));
+    assert_eq!(r.s.stream_group(), NEW);
+    let refused = KvReply::Err(CoreError::Moved { epoch: MapEpoch(0) });
+    for id in [1, 2, 4, 7] {
+        assert_eq!((r.get(id), r.s.sh.moved_to(key(id))), (refused.clone(), Some(away)), "key {id}");
+    }
+    assert_eq!((read(&r.s, 3), read(&r.s, 5)), (value(1, 3, 100), value(1, 5, 100)));
+    assert_eq!(r.s.sh.moved_to(far.key), None, "its vshard is another group's");
+    assert!(r.s.frozen_keys().is_empty());
+    // The transfer of key 1 is still on its way: not before it lands.
+    assert!(!r.s.drained(unit(1)) && r.s.drained(unit(7)));
+    r.one(ack(sk(NEW, OTHER), 1, 1));
+    assert!(r.s.drained(unit(1)));
+    // A credit sent to the old home goes on to the new one.
+    let from_other = |seq, to| D { stream: sk(OTHER, NEW), ..d(seq, to, 1) }.cmd();
+    r.apply(vec![from_other(1, 1), from_other(2, 5)]);
+    let s = &r.s.sh.outbox.streams.inbound[&sk(OTHER, NEW)];
+    assert_eq!((s.applied, s.bounced.iter().map(|e| e.key).collect::<Vec<_>>()), (StreamSeq(2), vec![key(1)]));
+    // Its own snapshots say so from now on.
+    let again = restored_as(&mut r, GroupId(10));
+    assert_eq!(again.s.sh.moved_to(key(1)), Some(away));
+}
+
+/// A key's last writes go to a closed segment before it is let go. If the
+/// batch cannot write one, the takeover waits for the next `Adopt`.
+#[test]
+fn a_takeover_that_cannot_let_a_key_go_yet_is_tried_again() {
+    const NEW: GroupId = GroupId(9);
+    let mut h = H::new();
+    h.put(1, 1, None);
+    let mut r = loaded_without(&mut h, NEW, &[LeftKey { key: key(1), dc: DcId(2), epoch: DirEpoch(1) }]);
+    let put = |value| KvCmd::Put { key: key(1), value, if_version: None };
+    let close = KvCmd::Core(CoreCmd::Slice(Slice { close: true }));
+    let fx = r.apply(vec![put(2), close, put(3), adopt(NEW)]);
+    assert!(matches!(fx.results.last(), Some(KvReply::Err(CoreError::RetryLater { .. }))), "{:?}", fx.results);
+    assert_eq!((r.s.stream_group(), read(&r.s, 1)), (G, value(3, 3, 100)));
+    r.one(adopt(NEW));
+    assert_eq!((r.s.stream_group(), r.s.sh.moved_to(key(1))), (NEW, Some(DcId(2))));
 }
 
 /// A group restored from another's snapshot takes that group's streams as

@@ -286,7 +286,7 @@ impl<E: ShellEngine> State<E> {
     /// active here or the step is stale; a repeat freeze answers Ok and only
     /// notes a later move's epoch. A closing slice runs first (see the module
     /// docs), then the unit's stream positions are noted (`drained`).
-    fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+    pub(crate) fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
         }
@@ -618,7 +618,7 @@ impl<E: ShellEngine> State<E> {
     /// deliveries that still arrive for it bounce back to their source,
     /// whose ack names `home`. A vshard moves within
     /// this DC, so `home` is not needed.
-    fn release(&mut self, unit: MoveUnit, home: DcId, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+    pub(crate) fn release(&mut self, unit: MoveUnit, home: DcId, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
             return invalid("stale release: the unit has the move's epoch already");
         }

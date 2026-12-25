@@ -14,6 +14,7 @@
 //! - `<root>disks/<node>` -> random id of the data directory the node started with
 //! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`
 //! - `<root>moves/<unit>` -> move intent (see [`MoveIntent`])
+//! - `<root>left/<unit>` -> a key whose home left the DC (see [`left_value`])
 //! - `<root>planner` -> the placement planner's lock
 //!
 //! Node ids and group ids hold their DC (`NodeId::in_dc`,
@@ -21,7 +22,7 @@
 //! DC.
 
 use plinth_core::cmd::ObjectRef;
-use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
+use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
 
 pub use plinth_core::DEFAULT_ETCD_ROOT as DEFAULT_ROOT;
 
@@ -43,6 +44,7 @@ pub struct EtcdKeys {
     disks: String,
     groups: String,
     moves: String,
+    left: String,
     restores: String,
     rescues: String,
     planner_lock: String,
@@ -71,6 +73,7 @@ impl EtcdKeys {
             disks: under("disks/"),
             groups: under("groups/"),
             moves: under("moves/"),
+            left: under("left/"),
             restores: under("restores/"),
             rescues: under("rescues/"),
             planner_lock: under("planner"),
@@ -202,6 +205,24 @@ impl EtcdKeys {
     /// Parse a move intent stored under `key`.
     pub fn parse_intent(&self, key: &str, value: &str) -> Option<MoveIntent> {
         parse_intent_value(parse_unit_name(key.strip_prefix(self.moves.as_str())?)?, value)
+    }
+
+    /// Keys whose home left this DC: each is noted before its group lets it
+    /// go, until no snapshot from before that can be restored any more.
+    pub fn left_prefix(&self) -> &str {
+        &self.left
+    }
+
+    /// Key of the note that `key` left.
+    pub fn left_key(&self, key: Key) -> String {
+        format!("{}{}", self.left, unit_name(MoveUnit::Key(key)))
+    }
+
+    /// Parse the note stored under `key`.
+    pub fn parse_left(&self, key: &str, value: &str) -> Option<LeftKey> {
+        let MoveUnit::Key(key) = parse_unit_name(key.strip_prefix(self.left.as_str())?)? else { return None };
+        let (dc, epoch) = value.strip_prefix("to=")?.split_once(";epoch=")?;
+        Some(LeftKey { key, dc: DcId(dc.parse().ok()?), epoch: DirEpoch(epoch.parse().ok()?) })
     }
 }
 
@@ -441,6 +462,11 @@ pub fn intent_value(i: &MoveIntent) -> String {
     s
 }
 
+/// Value of the note that a key left: `to=2;epoch=8`.
+pub fn left_value(l: &LeftKey) -> String {
+    format!("to={};epoch={}", l.dc.0, l.epoch.0)
+}
+
 /// Parse the value of `unit`'s move intent.
 fn parse_intent_value(unit: MoveUnit, value: &str) -> Option<MoveIntent> {
     let (mut from, mut to, mut epoch) = (None, None, None);
@@ -601,6 +627,19 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_left_round_trips() {
+        let l = LeftKey { key: Key::new(1, 9), dc: DcId(2), epoch: DirEpoch(8) };
+        let k = keys().left_key(l.key);
+        assert_eq!((k.as_str(), left_value(&l).as_str()), ("/plinth/left/c9", "to=2;epoch=8"));
+        assert_eq!(keys().parse_left(&k, &left_value(&l)), Some(l));
+        for bad in ["", "to=2", "epoch=8", "to=x;epoch=8", "to=2;epoch=", "to=2;epoch=8;more=1"] {
+            assert_eq!(keys().parse_left(&k, bad), None, "{bad}");
+        }
+        assert_eq!(keys().parse_left("/plinth/left/v3", "to=2;epoch=8"), None, "a vshard has no home of its own");
+        assert_eq!(keys().parse_left(&keys().move_key(MoveUnit::Key(l.key)), "to=2;epoch=8"), None);
+    }
+
+    #[test]
     fn every_key_sits_under_the_root() {
         let k = EtcdKeys::new("/engine/");
         assert_eq!(k.root(), "/engine/");
@@ -609,7 +648,7 @@ mod tests {
         assert_eq!(k.group_key(GroupId(2)), "/engine/groups/2");
         assert_eq!(k.move_key(MoveUnit::VShard(VShardId(3))), "/engine/moves/v3");
         assert_eq!(k.planner_lock(), "/engine/planner");
-        for p in [k.peers_prefix(), k.clients_prefix(), k.helpers_prefix(), k.map_prefix(), k.groups_prefix(), k.moves_prefix()] {
+        for p in [k.peers_prefix(), k.clients_prefix(), k.helpers_prefix(), k.map_prefix(), k.groups_prefix(), k.moves_prefix(), k.left_prefix()] {
             assert!(p.starts_with("/engine/") && p.ends_with('/'), "{p}");
         }
         assert_eq!(EtcdKeys::default().root(), "/plinth/");

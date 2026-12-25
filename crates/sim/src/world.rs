@@ -11,7 +11,7 @@ use plinth_core::engine::EngineFiles;
 use plinth_core::control::{DiskSpace, ToEngine};
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters, MEMORY_MIB_MIN};
 use plinth_core::io::{ConnId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, VShardId};
 use plinth_core::request::CoreRequest;
 use plinth_wire::{FeedAnswer, Wire};
 use std::fmt::Debug;
@@ -738,6 +738,8 @@ pub struct World<M, E: SimEngine> {
     pub(crate) group_dc: BTreeMap<GroupId, DcId>,
     /// The directory: each key's home DC and entry epoch.
     pub homes: BTreeMap<Key, (DcId, DirEpoch)>,
+    /// Each DC's etcd: the keys noted as gone to another DC.
+    pub(crate) left: BTreeMap<(DcId, Key), LeftKey>,
     /// This seed's `sync_on_commit` (drawn or pinned).
     pub(crate) sync_on_commit: bool,
     /// The engines' memory budget in MiB.
@@ -916,6 +918,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             relay: None,
             group_dc,
             homes: BTreeMap::new(),
+            left: BTreeMap::new(),
             sync_on_commit,
             memory_mib,
             clients,

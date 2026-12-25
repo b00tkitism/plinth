@@ -22,7 +22,8 @@
 //!    G2's alone, and nothing uses G2 yet.
 //! 2. On G2's engine's helper: G's newest snapshot S in S3, merged and
 //!    regrouped, stored as G2's base at S with G's side part there
-//!    ([`store_base`]); S goes into the record. With no snapshot the
+//!    ([`store_base`]); S goes into the record. The base also names the keys
+//!    whose home left the DC (`left/`): S may be from before G let one go. With no snapshot the
 //!    restore stops here, and G is untouched.
 //! 3. Fence the old member: G's record loses its members and names G2,
 //!    and G2's record gets its engine as voter. An old voter's helper, if
@@ -52,9 +53,9 @@ use crate::jobs::{list_all, merge_chain, put_and_verify, Put, PutRule};
 use crate::mover::Mover;
 use crate::planner::{next_group_id, placement, servers_of};
 use crate::proto::SnapEnd;
-use crate::store::ObjectStore;
+use crate::store::{verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
-use plinth_core::{GroupId, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
+use plinth_core::{GroupId, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, GroupMembers, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::BTreeMap;
@@ -427,28 +428,33 @@ const NO_DELTA: &str = "found an import without its delta";
 /// On the new group's engine's helper: store the base of group `to`,
 /// restored from group `from`'s newest snapshot S (this DC's prefix of the
 /// first store), in every store, with `from`'s side part at S; returns S and
-/// the term of `from`'s entry there.
-/// Repeatable while nothing runs from the base: the same S gives the same
-/// bytes, and a base of `to` at another S goes first. It is of an attempt
-/// that stopped, and `from` lived on since and has a newer snapshot. A group
+/// the term of `from`'s entry there. The base names the keys `left` that moved
+/// home to other DCs: S may be from before `from` let them go.
+/// Repeatable while nothing runs from the base: the same S and `left` give the
+/// same bytes, and any other base of `to` goes first. It is of an attempt
+/// that stopped, and `from` lived on since. A group
 /// with no snapshot is refused: there is nothing to restore from.
-pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
+pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from: GroupId, to: GroupId, replaces: Option<GroupId>, left: &[LeftKey]) -> Result<SnapEnd, String> {
     let home = stores.first().ok_or("no store")?;
     if let Some(old) = replaces {
         drop_group_objects(stores, old).await?;
     }
     let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
-    if newest(home.as_ref(), to, &[Kind::Base]).await?.is_some_and(|i| i != index) {
-        drop_group_objects(stores, to).await?;
-    }
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
         merge_chain(home.as_ref(), data_dir, from, index, &merged).await.map_err(|e| e.to_string())?;
-        let end = tokio::task::block_in_place(|| regroup(&merged, to, &base)).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
+        let end = tokio::task::block_in_place(|| regroup(&merged, to, left, &base)).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
         if end.0 != index {
             return Err(format!("group {}'s snapshot at {} says it ends at {}", from.0, index.0, end.0 .0));
         }
-        put_everywhere(stores, &object_key(to, Kind::Base, index), &base).await?;
+        let key = object_key(to, Kind::Base, index);
+        if let Some(stored) = newest(home.as_ref(), to, &[Kind::Base]).await? {
+            let (len, crc) = file_crc(&base).await.map_err(|e| format!("{}: {e}", base.display()))?;
+            if stored != index || !verifies(home.head(&key).await.map_err(|e| format!("{key}: {e}"))?, len, crc) {
+                drop_group_objects(stores, to).await?;
+            }
+        }
+        put_everywhere(stores, &key, &base).await?;
         let prefix = side_index_prefix(from, index);
         let part = home.list(&prefix, None, 1).await.map_err(|e| format!("list {prefix}: {e}"))?.into_iter().next();
         if let Some((key, (_, time))) = part.and_then(|k| parse_side_key(&object_prefix(from, Kind::Sec), &k).map(|p| (k, p))) {
@@ -494,11 +500,11 @@ async fn newest<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Re
 
 /// `merged` (a whole state) as group `to`'s base at `out`, synced; returns
 /// where it ends. Blocking.
-fn regroup(merged: &Path, to: GroupId, out: &Path) -> std::io::Result<SnapEnd> {
+fn regroup(merged: &Path, to: GroupId, left: &[LeftKey], out: &Path) -> std::io::Result<SnapEnd> {
     use std::io::{BufReader, BufWriter};
     let end = plinth_state::snapfile::end(&mut BufReader::new(std::fs::File::open(merged)?))?;
     let mut w = BufWriter::new(std::fs::File::create(out)?);
-    plinth_state::snapfile::regroup(&mut BufReader::new(std::fs::File::open(merged)?), to, &mut w)?;
+    plinth_state::snapfile::regroup(&mut BufReader::new(std::fs::File::open(merged)?), to, left, &mut w)?;
     w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(end)
 }
@@ -1065,31 +1071,39 @@ mod tests {
         home.insert(&key(G1, Kind::Base, 4), base4.clone());
         home.insert(&key(G1, Kind::Snap, 5), delta5.clone());
         home.insert(&side_key(G1, LogIndex(5), plinth_core::LogTime(77)), b"side".to_vec());
-        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok((LogIndex(5), 2)));
+        assert_eq!(store_base(&stores, &data, G1, G3, None, &[]).await, Ok((LogIndex(5), 2)));
         let mut merged = Vec::new();
         plinth_state::snapfile::merge(&mut &base4[..], &mut [&mut &delta5[..] as &mut dyn std::io::Read], &mut merged).unwrap();
         let mut want = Vec::new();
-        plinth_state::snapfile::regroup(&mut &merged[..], G3, &mut want).unwrap();
+        plinth_state::snapfile::regroup(&mut &merged[..], G3, &[], &mut want).unwrap();
         for s in [&home, &backup] {
             assert_eq!(s.get(&key(G3, Kind::Base, 5)), Some(want.clone()));
             assert_eq!(s.get(&side_key(G3, LogIndex(5), plinth_core::LogTime(77))), Some(b"side".to_vec()));
         }
-        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok((LogIndex(5), 2)), "repeated");
+        assert_eq!(store_base(&stores, &data, G1, G3, None, &[]).await, Ok((LogIndex(5), 2)), "repeated");
+        // Another attempt, after a key was noted as gone from this DC.
+        let left = [LeftKey { key: plinth_core::Key::new(0, 1), dc: DcId(2), epoch: plinth_core::DirEpoch(1) }];
+        assert_eq!(store_base(&stores, &data, G1, G3, None, &left).await, Ok((LogIndex(5), 2)));
+        let mut want = Vec::new();
+        plinth_state::snapfile::regroup(&mut &merged[..], G3, &left, &mut want).unwrap();
+        for s in [&home, &backup] {
+            assert_eq!(s.get(&key(G3, Kind::Base, 5)), Some(want.clone()));
+        }
         // That attempt stopped there, and the group lived on for a while.
         home.insert(&key(G1, Kind::Snap, 6), whole(&mut st, 6));
-        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok((LogIndex(6), 3)), "nothing written since is left out");
+        assert_eq!(store_base(&stores, &data, G1, G3, None, &[]).await, Ok((LogIndex(6), 3)), "nothing written since is left out");
         for s in [&home, &backup] {
             let bases: Vec<String> = s.keys().into_iter().filter(|k| k.starts_with(&object_prefix(G3, Kind::Base))).collect();
             assert_eq!(bases, vec![key(G3, Kind::Base, 6)]);
             assert_eq!(s.get(&side_key(G3, LogIndex(5), plinth_core::LogTime(77))), None);
         }
         backup.insert(&key(dc1(4), Kind::Base, 6), b"other".to_vec());
-        assert!(store_base(&stores, &data, G1, dc1(4), None).await.unwrap_err().contains("ALARM"));
-        assert!(store_base(&stores, &data, dc1(9), dc1(10), None).await.unwrap_err().contains("nothing to restore from"));
+        assert!(store_base(&stores, &data, G1, dc1(4), None, &[]).await.unwrap_err().contains("ALARM"));
+        assert!(store_base(&stores, &data, dc1(9), dc1(10), None, &[]).await.unwrap_err().contains("nothing to restore from"));
         home.insert(&key(dc1(8), Kind::Base, 7), base4.clone());
-        assert!(store_base(&stores, &data, dc1(8), dc1(10), None).await.is_err(), "not what its name says");
+        assert!(store_base(&stores, &data, dc1(8), dc1(10), None, &[]).await.is_err(), "not what its name says");
         // A claim replacing group 3's deletes its base and side part first.
-        assert_eq!(store_base(&stores, &data, G1, dc1(6), Some(G3)).await, Ok((LogIndex(6), 3)));
+        assert_eq!(store_base(&stores, &data, G1, dc1(6), Some(G3), &[]).await, Ok((LogIndex(6), 3)));
         for s in [&home, &backup] {
             assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(G3, Kind::Base)) && !k.starts_with(&object_prefix(G3, Kind::Sec))), "{:?}", s.keys());
             assert!(s.get(&key(dc1(6), Kind::Base, 6)).is_some());
