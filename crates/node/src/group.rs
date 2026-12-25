@@ -2300,6 +2300,7 @@ impl<E: NodeEngine> Group<E> {
             replicas: self.leader.as_ref().map_or(0, |l| l.replicas_setting()),
             members: self.told_members(),
             frozen: vec![],
+            strays: vec![],
         }
     }
 
@@ -2334,6 +2335,7 @@ impl<E: NodeEngine> Group<E> {
             (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
             st.snap_floor = l.snap_floor();
             st.frozen = l.frozen_keys();
+            st.strays = l.strays();
         }
         st
     }

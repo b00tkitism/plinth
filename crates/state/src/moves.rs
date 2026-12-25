@@ -269,7 +269,7 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The unit's epoch here (a key never written: 0), if known.
-    fn unit_epoch(&self, unit: MoveUnit) -> Option<u64> {
+    pub fn unit_epoch(&self, unit: MoveUnit) -> Option<u64> {
         match unit {
             MoveUnit::VShard(v) => self.sh.vshards.get(&v).map(|vs| vs.epoch),
             MoveUnit::Key(key) => Some(self.sh.units.get(&bkey(key)).map_or(0, |b| b.epoch())),

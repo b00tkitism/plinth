@@ -285,7 +285,7 @@ impl<E: NodeEngine> Leader<E> {
         vs.into_iter().find(|v| !self.move_ready(MoveUnit::VShard(*v), disk, sink))
     }
 
-    /// A unit of vshard `v` (or its span) is in RAM: a release or export
+    /// A unit of vshard `v` (or its span) is in RAM: a release or a move's step
     /// waiting for all of `v` goes on once nothing of it is being read.
     fn move_loads_in(&mut self, v: VShardId, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if self.loads.vshard_busy(v) {
@@ -295,8 +295,8 @@ impl<E: NodeEngine> Leader<E> {
             self.apply_wait_vshard = None;
             self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
         }
-        let waits = |a: &Admin| matches!(a, Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } if unit_vshard(*unit) == v);
-        if let Some(admin) = self.export_wait.take_if(|a| waits(a)) {
+        let waits = |a: &Admin| matches!(a, Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } | Admin::Kept { unit, .. } if unit_vshard(*unit) == v);
+        if let Some(admin) = self.units_wait.take_if(|a| waits(a)) {
             // Checks again; asks for what left RAM meanwhile.
             self.admin(admin, raw, env, sink);
         }
@@ -559,7 +559,7 @@ impl<E: NodeEngine> Leader<E> {
         self.job_waits.clear();
         self.apply_wait = None;
         self.state.sh.units.unpin_all();
-        if let Some(admin) = self.export_wait.take() {
+        if let Some(admin) = self.units_wait.take() {
             sink.admin_done(admin, Err(format!("{err:?}")));
         }
         parked

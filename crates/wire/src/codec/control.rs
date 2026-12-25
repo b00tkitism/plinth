@@ -269,6 +269,12 @@ impl Wire for Admin {
                 group.encode(out);
                 count.encode(out);
             }
+            Admin::Kept { group, unit, epoch } => {
+                put_tag(out, 18);
+                group.encode(out);
+                unit.encode(out);
+                epoch.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -331,6 +337,7 @@ impl Wire for Admin {
             15 => Ok(Admin::DropGroup { group: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             16 => Ok(Admin::SetFollowers { group: GroupId::decode(r)?, mode: FollowerApply::decode(r)? }),
             17 => Ok(Admin::SetReplicas { group: GroupId::decode(r)?, count: r.u8()? }),
+            18 => Ok(Admin::Kept { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "Admin", tag }),
         }
     }
@@ -543,6 +550,7 @@ impl Wire for GroupStatus {
         self.replicas.encode(out);
         self.members.encode(out);
         put_slice(out, &self.frozen);
+        put_slice(out, &self.strays);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupStatus {
@@ -569,6 +577,7 @@ impl Wire for GroupStatus {
             replicas: r.u8()?,
             members: Option::<Members>::decode(r)?,
             frozen: r.vec("GroupStatus.frozen", usize::MAX)?,
+            strays: r.vec("GroupStatus.strays", usize::MAX)?,
         })
     }
 }
@@ -689,7 +698,13 @@ mod tests {
 
     #[test]
     fn the_restore_admin_steps_round_trip() {
-        for admin in [Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40), term: 6 }, Admin::DropGroup { group: GroupId(3), to: GroupId(7) }] {
+        let kept = |unit| Admin::Kept { group: GroupId(7), unit, epoch: 4 };
+        for admin in [
+            Admin::RestoreGroup { group: GroupId(7), from: GroupId(3), index: LogIndex(40), term: 6 },
+            Admin::DropGroup { group: GroupId(3), to: GroupId(7) },
+            kept(MoveUnit::VShard(plinth_core::VShardId(9))),
+            kept(MoveUnit::Key(Key { kind: 1, id: 5 })),
+        ] {
             assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
             assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
         }

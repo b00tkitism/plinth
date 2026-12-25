@@ -77,6 +77,7 @@ fn the_last_copy_knows_the_members() {
         replicas: 0,
         members: Some(Members { voters: nodes(voters), learners: vec![] }),
         frozen: vec![],
+        strays: vec![],
     };
     let last = copy(Role::NoLeader, 56, &[2, 4, 5]);
     let left = copy(Role::NoLeader, 55, &[2, 3, 4]);

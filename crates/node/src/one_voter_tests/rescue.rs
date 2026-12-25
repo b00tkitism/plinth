@@ -647,11 +647,12 @@ fn a_committed_transfer_is_not_applied_again_after_a_rescue() {
 }
 
 /// Vshards that left the old group after the state the new one starts from
-/// go once the map is known: the map gives them to another group at a later
-/// epoch. One the map gives to a group that was itself restored stays,
-/// frozen: that group may lack it.
+/// are frozen once the map is known: it gives them to another group at a later
+/// epoch. That group may have lost its copy, known here (group 8, restored as
+/// 9) or not, so the leader keeps each and says so until it is told to let it
+/// go.
 #[test]
-fn a_rescued_group_lets_go_of_vshards_that_moved_away() {
+fn a_rescued_group_keeps_vshards_that_moved_away_until_it_is_told() {
     let mut c = three(true);
     let moved = [K1, K2];
     for k in moved {
@@ -669,15 +670,45 @@ fn a_rescued_group_lets_go_of_vshards_that_moved_away() {
     c.w.control(c.helpers[LAST], &ToEngine::Admin(Admin::DropGroup { group: GroupId(8), to: GroupId(9) }));
     assert_eq!(c.step(LAST, start), Ok(()));
     serve_restored(&mut c, LAST, &[K]);
-    let held = |c: &Lone| {
+    let held = |c: &mut Lone| {
+        let _ = c.run_until(3_000, |_, _| false);
         let mut v: Vec<_> = c.w.nodes[LAST].leader_state(G3).expect("leads").vshards().collect();
+        v.sort_by_key(|x| x.0);
+        let now = c.w.now;
+        let mut strays = c.w.nodes[LAST].groups.get_mut(&G3).expect("a member").take_status(now, 0).strays;
+        strays.sort_unstable();
+        (v, strays)
+    };
+    let sorted = |mut v: Vec<(VShardId, UnitStatus, u64)>| {
         v.sort_by_key(|x| x.0);
         v
     };
-    let mut left = vec![(K.vshard(), UnitStatus::Active, 2), (K2.vshard(), UnitStatus::Frozen, 1)];
-    left.sort_by_key(|x| x.0);
-    let _ = c.run_until(3_000, |_, _| false);
-    assert_eq!(held(&c), left);
+    let mut both = moved.map(|k| k.vshard()).to_vec();
+    both.sort_unstable();
+    let frozen = |k: Key| (k.vshard(), UnitStatus::Frozen, 1);
+    let served = (K.vshard(), UnitStatus::Active, 2);
+    assert_eq!(held(&mut c), (sorted(vec![served, frozen(K1), frozen(K2)]), both));
+    let unit = MoveUnit::VShard(K1.vshard());
+    assert_eq!(c.step(LAST, Admin::Release { group: G3, unit, home: DcId(1), epoch: 2 }), Ok(()));
+    assert_eq!(held(&mut c), (sorted(vec![served, frozen(K2)]), vec![K2.vshard()]));
+}
+
+/// The new owner of a vshard has it for good once that is committed, if the
+/// group has several voters. Back from its last copy it has one for a while,
+/// and answers as a group of one.
+#[test]
+fn a_group_of_three_has_a_vshard_for_good_until_it_is_down_to_one() {
+    let mut c = three(true);
+    write(&mut c, 0, 1..=3);
+    let kept = |group, epoch| Admin::Kept { group, unit: MoveUnit::VShard(K.vshard()), epoch };
+    assert_eq!(c.step(0, kept(G1, 1)), Ok(()));
+    assert!(refused(&c.step(0, kept(G1, 2)), "not here at epoch 2"));
+    snapshot_of_all(&mut c, 0);
+    lose_two(&mut c);
+    let start = rescue(&mut c);
+    assert_eq!(c.step(LAST, start), Ok(()));
+    serve_restored(&mut c, LAST, &[K]);
+    wait_kept(&mut c, LAST, &kept(G3, 2), 10_000);
 }
 
 /// `RestoreGroup` before the old member stopped here is refused: it may

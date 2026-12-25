@@ -2957,6 +2957,7 @@ mod tests {
             replicas: 0,
             members: None,
             frozen: vec![],
+            strays: vec![],
             state_bytes: 0,
         };
         let statuses = vec![st(1, Role::Keeper), st(2, Role::Leader)];
@@ -3264,6 +3265,7 @@ mod tests {
             replicas: 0,
             members: None,
             frozen: vec![],
+            strays: vec![],
             state_bytes: 0,
         }]
     }

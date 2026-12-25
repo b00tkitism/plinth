@@ -5,7 +5,7 @@
 //! point. Before the first step the mover writes an intent (`<root>moves/v<v>`), so a new
 //! mover can resolve a crashed one by reading the map:
 //! - still `(A, e)`: abort with the swap `(A, e) -> (A, e+1)`;
-//! - `(B, e+1)`: finish (B activates, A releases);
+//! - `(B, e+1)`: finish (B activates, and once B has `v` for good A releases);
 //! - `(A, e+1)`: the abort committed; finish the cleanup.
 //!
 //! Exactly one swap from `(A, e)` can succeed, so `v` is never active in two
@@ -196,25 +196,37 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         }
     }
 
-    /// Serve the vshard of a committed move in the group its target was
-    /// restored as, if the last copy had all of it. If not, the source has,
-    /// until it lets the vshard go. After that the base of a live move is all
-    /// there is, or nothing.
-    async fn serve_restored(&self, at: (GroupId, VShardId, MapEpoch), source: GroupId) -> Result<Restored, String> {
+    /// Serve the vshard of a committed move, which started from epoch `began`,
+    /// in the group its target was restored as, if the last copy had got all
+    /// of it with that move. If not, the source has it, until it lets the
+    /// vshard go. After that what the new group has is all there is.
+    async fn serve_restored(&self, at: (GroupId, VShardId, MapEpoch), began: u64, source: GroupId) -> Result<Restored, String> {
         let nodes = self.cluster.voters(at.0);
-        let has = restore::serve(&self.cluster, &nodes, at, self.deadline()).await?;
-        if has == Has::Served {
+        let unit = MoveUnit::VShard(at.1);
+        let came = cluster::came(&self.cluster, &nodes, at.0, unit, began, self.deadline()).await?;
+        if came && restore::serve(&self.cluster, &nodes, at, self.deadline()).await? == Has::Served {
             return Ok(Restored::Served);
         }
         // The source froze it for the move already: this only asks.
-        let freeze = Admin::Freeze { group: source, unit: MoveUnit::VShard(at.1), epoch: at.2 .0 };
+        let freeze = Admin::Freeze { group: source, unit, epoch: at.2 .0 };
         if cluster::ask(&self.cluster, &self.cluster.voters(source), &freeze, &[LET_GO], self.deadline()).await?.is_none() {
             return Ok(Restored::GoesBack);
         }
-        if has == Has::Nothing {
-            return Ok(Restored::Gone);
+        match restore::serve(&self.cluster, &nodes, at, self.deadline()).await? {
+            Has::Served => Ok(Restored::Served),
+            Has::Nothing => Ok(Restored::Gone),
+            Has::Base => restore::activate(&self.cluster, &nodes, at, self.deadline()).await.map(|()| Restored::Served),
         }
-        restore::activate(&self.cluster, &nodes, at, self.deadline()).await.map(|()| Restored::Served)
+    }
+
+    /// `group` serves the vshard of a committed move at `epoch`. The source,
+    /// which has it frozen, lets it go once that group cannot lose it with one
+    /// engine; until then the move stays recorded and is tried again.
+    async fn hand_over(&self, intent: &MoveIntent, group: GroupId, epoch: MapEpoch) -> Result<Outcome, String> {
+        let (from, unit) = (intent.from, intent.unit);
+        cluster::kept(&self.cluster, group, unit, epoch.0, self.deadline()).await?;
+        cluster::step(&self.cluster, from, &Admin::Release { group: from, unit, home: self.dc, epoch: epoch.0 }, self.deadline()).await?;
+        Ok(Outcome::Moved(epoch))
     }
 
     /// Finish or abort a recorded move according to the map. Idempotent.
@@ -240,26 +252,22 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         let outcome = match now {
             Some((g, ep)) if g == to && ep == next => {
                 cluster::step(&self.cluster, to, &Admin::Activate { group: to, unit, epoch: next.0 }, self.deadline()).await?;
-                cluster::step(&self.cluster, from, &Admin::Release { group: from, unit, home: self.dc, epoch: next.0 }, self.deadline()).await?;
-                Outcome::Moved(next)
+                self.hand_over(intent, to, next).await?
             }
-            // Undone; at a later epoch than the move's, its source was restored.
-            Some((g, ep)) if (g == from && ep == next) || (g == source && ep > next && (source != from || heir != to)) => {
-                self.undone(intent, source, ep).await?
+            // Undone; if by a restore of a group of it, maybe at a later epoch.
+            Some((g, ep)) if (g == from && ep == next) || (g == source && ep >= next && (source != from || heir != to)) => {
+                self.undone(intent, source, heir, ep).await?
             }
             // Its target was.
             Some((g, ep)) if g == heir && heir != to => {
-                match self.serve_restored((g, v, ep), source).await? {
-                    Restored::Served => {
-                        cluster::step(&self.cluster, from, &Admin::Release { group: from, unit, home: self.dc, epoch: ep.0 }, self.deadline()).await?;
-                        Outcome::Moved(ep)
-                    }
+                match self.serve_restored((g, v, ep), e, source).await? {
+                    Restored::Served => self.hand_over(intent, g, ep).await?,
                     Restored::GoesBack => {
                         let back = MapEpoch(ep.0 + 1);
                         if !self.swap(v, (g, ep), (source, back)).await? {
                             return Err(format!("vshard {} changed while its move was resolved", v.0));
                         }
-                        self.undone(intent, source, back).await?
+                        self.undone(intent, source, heir, back).await?
                     }
                     Restored::Gone => return Err(self.in_no_group(intent).await),
                 }
@@ -290,12 +298,13 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     }
 
     /// `source`, the move's or the group restored from it, serves the vshard of
-    /// an undone move again, at `epoch`. A restored one may never have had it.
-    async fn undone(&self, intent: &MoveIntent, source: GroupId, epoch: MapEpoch) -> Result<Outcome, String> {
+    /// an undone move again, at `epoch`, and the target, `heir` now, drops what
+    /// it has. A restored source may never have had it.
+    async fn undone(&self, intent: &MoveIntent, source: GroupId, heir: GroupId, epoch: MapEpoch) -> Result<Outcome, String> {
         let unit = intent.unit;
         let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
         let lost = cluster::ask(&self.cluster, &self.cluster.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
-        cluster::drop_import(&self.cluster, intent.to, unit, self.dc, epoch.0, self.deadline()).await?;
+        cluster::drop_import(&self.cluster, intent.to, heir, unit, self.dc, epoch.0, self.deadline()).await?;
         if lost {
             return Err(self.in_no_group(intent).await);
         }
@@ -514,6 +523,7 @@ mod tests {
                 Admin::ExportLive { group: A, unit: U, epoch: 6, base: Some(base) },
                 Admin::ImportDelta { group: B, unit: U, object: delta, epoch: 6 },
                 Admin::Activate { group: B, unit: U, epoch: 6 },
+                kept(B, 6),
                 Admin::Release { group: A, unit: U, home: DcId(1), epoch: 6 },
             ]
         );
@@ -597,7 +607,7 @@ mod tests {
         let m = mover();
         crashed_at(&m, (2, 6)).await;
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
-        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: B, unit: U, epoch: 6 }, Admin::Release { group: A, unit: U, home: DcId(1), epoch: 6 }]);
+        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: B, unit: U, epoch: 6 }, kept(B, 6), release(A, 6)]);
         assert!(m.recover().await.is_empty(), "intent gone");
     }
 
@@ -624,16 +634,19 @@ mod tests {
     /// map says, its steps sent to the new group.
     #[tokio::test]
     async fn a_move_ends_after_its_source_was_restored() {
-        // Not committed: the new group serves the vshard at a later epoch.
-        let m = restored(A);
-        crashed_at(&m, (3, 7)).await;
-        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(7))))]);
-        assert_eq!(m.cluster.steps(), vec![unfreeze(C, 7), Admin::DropImport { group: B, unit: U, epoch: 7 }]);
+        // Not committed: the new group serves the vshard, from the epoch the
+        // restore gave it (before or after the mover's own swap back).
+        for epoch in [6, 7] {
+            let m = restored(A);
+            crashed_at(&m, (3, epoch)).await;
+            assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(epoch))))]);
+            assert_eq!(m.cluster.steps(), vec![unfreeze(C, epoch), Admin::DropImport { group: B, unit: U, epoch }]);
+        }
         // Committed: the new group releases its copy.
         let m = restored(A);
         crashed_at(&m, (2, 6)).await;
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
-        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: B, unit: U, epoch: 6 }, release(C, 6)]);
+        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: B, unit: U, epoch: 6 }, kept(B, 6), release(C, 6)]);
     }
 
     /// The source was restored from a copy without the vshard, just now or
@@ -653,6 +666,23 @@ mod tests {
         }
     }
 
+    /// The target's engines were lost before the move was committed. The
+    /// source serves the vshard, and the move ends without the target: its
+    /// record would keep the vshard, and its group, from moving for ever. While
+    /// one voter of the target is there, it has to answer.
+    #[tokio::test]
+    async fn an_undone_move_does_not_wait_for_a_target_that_is_gone() {
+        for (gone, ends) in [(vec![NodeId(3), NodeId(4)], true), (vec![NodeId(3)], false)] {
+            let mut m = mover();
+            m.cluster.gone = gone;
+            crashed_at(&m, (1, 6)).await;
+            let ended = m.recover().await.remove(0).1;
+            assert_eq!(ended.is_ok(), ends, "{ended:?}");
+            assert_eq!(m.cluster.steps(), vec![unfreeze(A, 6)], "served first");
+            assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_none(), ends);
+        }
+    }
+
     #[tokio::test]
     async fn a_move_ends_after_its_target_was_restored() {
         // Not committed: the import goes from the new group.
@@ -663,12 +693,44 @@ mod tests {
         // Committed, to the lost group: the new one takes the vshard over
         // (its state holds the import), then the source releases it.
         let mut m = restored(B);
-        m.cluster.says.push((unfreeze(C, 7), "a frozen or active unit at a lower epoch; found Some((Inactive, 5))".into()));
+        m.cluster.says.extend([came(), (unfreeze(C, 7), "a frozen or active unit at a lower epoch; found Some((Inactive, 5))".into())]);
         crashed_at(&m, (2, 6)).await;
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(7))))]);
         assert_eq!(map_of(&m).await, Some((C, MapEpoch(7))));
-        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 7 }, release(A, 7)]);
+        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 7 }, kept(C, 7), release(A, 7)]);
         assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    /// The target serves the vshard, and could still lose it with its one
+    /// engine: the source keeps its copy and the move its record, until the
+    /// target has the vshard for good.
+    #[tokio::test]
+    async fn the_source_keeps_the_vshard_until_the_target_cannot_lose_it() {
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        lock(&m.cluster.refuse).push(kept(B, 6));
+        let why = m.move_vshard(V, B).await.unwrap_err();
+        assert!(why.contains("group 2 has v7 and could still lose it"), "{why}");
+        assert_eq!(map_of(&m).await, entry(B, 6), "it is served there");
+        assert!(!m.cluster.steps().iter().any(|s| matches!(s, Admin::Release { .. })));
+        assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some());
+        lock(&m.cluster.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
+        assert_eq!(m.cluster.steps().last(), Some(&release(A, 6)));
+    }
+
+    /// The target was restored from before the move, and from before it gave
+    /// the vshard away once: what it has is old. The source, which has all of
+    /// it, serves it again, and the old copy goes.
+    #[tokio::test]
+    async fn a_restored_target_with_an_older_copy_gives_the_vshard_back() {
+        let mut m = restored(B);
+        m.cluster.says.push((Admin::DropImport { group: C, unit: U, epoch: 8 }, "Invalid(\"only an inactive import is dropped\")".into()));
+        crashed_at(&m, (2, 6)).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(8))))]);
+        assert_eq!(map_of(&m).await, entry(A, 8));
+        let freeze = |group, epoch| Admin::Freeze { group, unit: U, epoch };
+        assert_eq!(m.cluster.steps(), vec![freeze(C, 5), freeze(A, 7), unfreeze(A, 8), freeze(C, 8), release(C, 8)]);
     }
 
     /// From the lost group to the one restored from it: no move, the restore
@@ -690,7 +752,7 @@ mod tests {
     async fn a_move_to_a_lost_group_without_its_import_goes_back() {
         let asks = Admin::Freeze { group: A, unit: U, epoch: 7 };
         let mut m = restored(B);
-        m.cluster.says.push((unfreeze(C, 7), "unfreeze needs a frozen or active unit at a lower epoch; found None".into()));
+        m.cluster.says.push(never_came());
         lock(&m.cluster.refuse).push(unfreeze(A, 8));
         crashed_at(&m, (2, 6)).await;
         assert!(m.recover().await[0].1.is_err());
@@ -702,7 +764,7 @@ mod tests {
         assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
         // The source let it go: nobody has it. The move ends, and says so.
         let mut m = restored(B);
-        m.cluster.says.push((unfreeze(C, 7), "unfreeze needs a frozen or active unit at a lower epoch; found None".into()));
+        m.cluster.says.extend([never_came(), (unfreeze(C, 7), "unfreeze needs a frozen or active unit at a lower epoch; found None".into())]);
         m.cluster.says.push((asks, "Invalid(\"unknown vshard\")".into()));
         crashed_at(&m, (2, 6)).await;
         let why = m.recover().await.remove(0).1.unwrap_err();
@@ -718,19 +780,18 @@ mod tests {
     async fn a_move_to_a_lost_group_without_its_delta_goes_back() {
         let mut m = restored(B);
         let asks = Admin::Freeze { group: A, unit: U, epoch: 7 };
-        m.cluster.says.push((unfreeze(C, 7), "Invalid(\"unfreeze found an import without its delta\")".into()));
+        m.cluster.says.extend([came(), (unfreeze(C, 7), "Invalid(\"unfreeze found an import without its delta\")".into())]);
         crashed_at(&m, (2, 6)).await;
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(8))))]);
         assert_eq!(map_of(&m).await, Some((A, MapEpoch(8))));
         assert_eq!(m.cluster.steps(), vec![asks.clone(), unfreeze(A, 8), Admin::DropImport { group: C, unit: U, epoch: 8 }]);
         // The source let it go: the base is all there is.
         let mut m = restored(B);
-        m.cluster.says.push((unfreeze(C, 7), "Invalid(\"unfreeze found an import without its delta\")".into()));
+        m.cluster.says.extend([came(), (unfreeze(C, 7), "Invalid(\"unfreeze found an import without its delta\")".into())]);
         m.cluster.says.push((asks, "Invalid(\"unknown vshard\")".into()));
         crashed_at(&m, (2, 6)).await;
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(7))))]);
-        let release = Admin::Release { group: A, unit: U, home: DcId(1), epoch: 7 };
-        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 7 }, release]);
+        assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 7 }, kept(C, 7), release(A, 7)]);
     }
 
     /// A mover whose view of the cluster is behind (its helper just started,
@@ -752,8 +813,9 @@ mod tests {
             assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "kept; known {known:?}");
             assert_eq!((m.cluster.steps(), map_of(&m).await), (vec![], entry(C, 8)));
             m.cluster = restored(B).cluster;
+            m.cluster.says.push(came());
             assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(8))))]);
-            assert_eq!(m.cluster.steps(), vec![unfreeze(C, 8), release(A, 8)]);
+            assert_eq!(m.cluster.steps(), vec![unfreeze(C, 8), kept(C, 8), release(A, 8)]);
         }
     }
 
@@ -787,6 +849,20 @@ mod tests {
 
     fn unfreeze(group: GroupId, epoch: u64) -> Admin {
         Admin::Unfreeze { group, unit: U, epoch }
+    }
+
+    fn kept(group: GroupId, epoch: u64) -> Admin {
+        Admin::Kept { group, unit: U, epoch }
+    }
+
+    /// `C`, asked for what the move from epoch 5 brought: it has that.
+    fn came() -> (Admin, String) {
+        (Admin::Freeze { group: C, unit: U, epoch: 5 }, "Invalid(\"stale freeze: the unit has the move's epoch already\")".into())
+    }
+
+    /// It has nothing.
+    fn never_came() -> (Admin, String) {
+        (Admin::Freeze { group: C, unit: U, epoch: 5 }, "Invalid(\"unknown vshard\")".into())
     }
 
     fn release(group: GroupId, epoch: u64) -> Admin {

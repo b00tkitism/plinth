@@ -294,7 +294,9 @@ pub struct PlannerConfig {
     pub dedicate_load: u32,
     /// Another planner takes the lock over once it was not renewed for this
     /// long (it is before each action of a round), so it must outlast one
-    /// move; at once if the holder's helper is not registered any more.
+    /// move; at once if the holder's helper is not registered any more. The
+    /// planner also ends a vshard move of others that got no further for this
+    /// long: its mover is gone.
     pub lock_ttl_ms: u64,
     /// Longest wait for one admin step of the planner.
     pub step_timeout_ms: u64,

@@ -45,7 +45,7 @@ use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use crate::raft_id::to_raft;
 use slog::{error, info, warn, Logger};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 
 pub(crate) mod feed;
@@ -608,8 +608,17 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// with a restored group (`retargets`).
     restored_seen: u64,
     /// This leader looked for vshards its group lost to others before it
-    /// was restored (`drop_strays`).
+    /// was restored (`freeze_strays`).
     strays_seen: bool,
+    /// Those it found last (`GroupStatus::strays`).
+    strays: Vec<VShardId>,
+    /// The map names the group this one was restored from, not this one yet:
+    /// it takes no delivery (`delivery_waits`).
+    map_behind: bool,
+    /// Units asked after by `Admin::Kept` and not stored yet, each at its
+    /// epoch with the log index a stored snapshot must cover: one per move
+    /// that waits for its end.
+    kept_past: BTreeMap<(MoveUnit, u64), u64>,
     /// Restored groups whose `StreamEpoch::Retarget` this leader proposed
     /// and that the state still names, with the group each was restored
     /// as. Until it applies, new entries for either group are held (their
@@ -635,8 +644,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     apply_limit: u64,
     /// Apply waits for every unit of this vshard to be in RAM (a release).
     apply_wait_vshard: Option<VShardId>,
-    /// An export waiting for every unit of its unit to be in RAM.
-    export_wait: Option<Admin>,
+    /// A move's step (an export, `Kept`) that waits for every unit it needs to
+    /// be in RAM.
+    units_wait: Option<Admin>,
     /// Requests and steps waiting for a unit to be read back.
     unit_waiters: Vec<(units::Pinned, UnitWaiter<E>)>,
     /// Leader jobs (timers, repairs, cold jobs) waiting for a unit.
@@ -759,6 +769,9 @@ impl<E: NodeEngine> Leader<E> {
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
             strays_seen: false,
+            strays: Vec::new(),
+            map_behind: false,
+            kept_past: BTreeMap::new(),
             retargeting: Vec::new(),
             stats: GroupStats::default(),
             idle_closed_unstepped: false,
@@ -768,7 +781,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_wait: None,
             apply_limit: 0,
             apply_wait_vshard: None,
-            export_wait: None,
+            units_wait: None,
             unit_waiters: Vec::new(),
             job_waits: Vec::new(),
             drain_ask: None,
@@ -930,6 +943,11 @@ impl<E: NodeEngine> Leader<E> {
     /// `GroupStatus::frozen`.
     pub fn frozen_keys(&self) -> Vec<(MoveUnit, u64)> {
         self.state.frozen_keys()
+    }
+
+    /// `GroupStatus::strays`.
+    pub fn strays(&self) -> Vec<VShardId> {
+        self.strays.clone()
     }
 
     /// Whether the state holds `v` in any status, once it is loaded.
@@ -2565,31 +2583,31 @@ impl<E: NodeEngine> Leader<E> {
     /// A restored group may hold vshards that the old one gave to others
     /// after the state it was restored from: the map names another group at
     /// an epoch above the one here. Their moves are over, so no step comes
-    /// for them any more: this leader freezes them (no timer of the old copy
-    /// runs) and releases them. One the map gives to a group that was itself
-    /// restored stays, frozen: that group may have lost its copy. Tried
-    /// again every second; the map may be from before a move.
-    fn drop_strays(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// for them any more: this leader freezes them, so that no timer of the
+    /// old copy runs. It lets none go by itself: the new group may have lost
+    /// its copy, and this is the last one then (`GroupStatus::strays`). Looked
+    /// for again every second; the map may be from before a move, or from
+    /// before the restore gave this group its vshards (`map_behind`).
+    fn freeze_strays(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.strays_seen = true;
-        if self.state.feed_history().restored().is_empty() {
+        self.strays.clear();
+        let old = self.state.feed_history().restored();
+        if old.is_empty() {
             return;
         }
-        let routing = &env.routing;
-        let home = routing.my_dc();
+        let (mut ours, mut olds) = (false, false);
         let mut steps = Vec::new();
         for (v, status, here) in self.state.vshards() {
-            let Some(o) = routing.owner_entry(v).filter(|o| o.group != self.group && o.epoch.0 > here) else { continue };
-            let (unit, epoch) = (MoveUnit::VShard(v), o.epoch.0);
-            let lost = routing.restored_into(o.group).next().is_some();
-            match status {
-                UnitStatus::Active => steps.push(MoveCmd::Freeze { unit, epoch }),
-                UnitStatus::Inactive if !lost => steps.push(MoveCmd::DropImport { unit, epoch }),
-                UnitStatus::Frozen | UnitStatus::Inactive => {}
-            }
-            if status != UnitStatus::Inactive && !lost {
-                steps.push(MoveCmd::Release { unit, home, epoch });
+            let named = env.routing.group_of(v);
+            ours |= named == Some(self.group);
+            olds |= old.iter().any(|r| Some(r.group) == named);
+            let Some(o) = env.routing.owner_entry(v).filter(|o| o.group != self.group && o.epoch.0 > here) else { continue };
+            self.strays.push(v);
+            if status == UnitStatus::Active {
+                steps.push(MoveCmd::Freeze { unit: MoveUnit::VShard(v), epoch: o.epoch.0 });
             }
         }
+        self.map_behind = olds && !ours;
         for step in steps {
             self.propose(E::Cmd::from(CoreCmd::Move(step)), Waiter::Nobody, raw, env, sink);
         }
@@ -2618,8 +2636,14 @@ impl<E: NodeEngine> Leader<E> {
     /// whose voters are not known yet or that was restored from one this
     /// group's state still takes for alive (its `Retarget` has not applied:
     /// the frame would open the stream at 0 and apply again what the old
-    /// stream applied). The source sends again after its timeout.
+    /// stream applied). A restored group waits with all until the map gives
+    /// it its vshards: before that the restore freezes the keys on their way
+    /// to another DC, and what such a one took would not go along. The source
+    /// sends again after its timeout.
     fn delivery_waits(&self, stream: StreamKey, env: &Env<'_, E>) -> bool {
+        if self.map_behind || (!self.strays_seen && !self.state.feed_history().restored().is_empty()) {
+            return true;
+        }
         let (routing, src) = (&env.routing, stream.src_group);
         let restores = routing.any_restored();
         if restores && routing.is_restored(src) {
@@ -2816,8 +2840,8 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.expire_rounds(raw, env, sink);
         self.retarget_tick(trim_due, raw, env, sink);
-        if trim_due || !self.strays_seen {
-            self.drop_strays(raw, env, sink);
+        if trim_due || !self.strays_seen || self.map_behind {
+            self.freeze_strays(raw, env, sink);
         }
         for (stream, to) in self.outbox.tick(sink.now, &self.state) {
             let Some(to) = to else { continue };
@@ -3387,6 +3411,36 @@ impl<E: NodeEngine> Leader<E> {
         self.snapshot_past = Some(self.snapshot_past.map_or(past, |p| p.max(past)));
     }
 
+    /// `Admin::Kept`: whether the loss of one engine leaves `unit` in this
+    /// group, as it is at `epoch` or later. What is applied is committed, so
+    /// other voters have it. A lone voter's log is on one disk: its restore
+    /// knows only what a stored snapshot holds, and one is taken at once.
+    fn kept(&mut self, unit: MoveUnit, epoch: u64, raw: &Raw, env: &Env<'_, E>) -> Result<(), String> {
+        if self.state.unit_epoch(unit).is_none_or(|e| e < epoch) {
+            return Err(format!("not here at epoch {epoch}"));
+        }
+        if raw.raft.prs().conf().voters().ids().iter().count() > 1 {
+            return Ok(());
+        }
+        let backup = crate::group::learner_match(raw, self.group, env.cfg.node.dc()).is_some();
+        let stored = self.trim.safe_snapshot(env.cfg.dc, backup).map_or(0, |i| i.0);
+        let asked = (unit, epoch);
+        let past = match self.kept_past.get(&asked).copied() {
+            Some(past) if stored >= past => {
+                self.kept_past.remove(&asked);
+                return Ok(());
+            }
+            Some(past) => past,
+            None => {
+                let past = self.state.applied().0;
+                self.kept_past.insert(asked, past);
+                self.snapshot_soon(past);
+                past
+            }
+        };
+        Err(format!("no stored snapshot covers entry {past} yet; ask again"))
+    }
+
     /// A snapshot is taken at the last applied batch, so one asked to
     /// cover an index past it (a member change, an empty entry) needs a
     /// batch there: with none in flight, an empty one is proposed. So does
@@ -3777,6 +3831,12 @@ impl<E: NodeEngine> Leader<E> {
                 // The snapshot queued after it goes too: a snapshot file
                 // never exists without its part.
                 WriteKind::Snapshot | WriteKind::Side(_) => {
+                    // It reads the units out of RAM from the files before it.
+                    // With a bad one no snapshot would ever end: a new start
+                    // fetches that file again.
+                    if let Some(why) = self.state.snapshot_failed() {
+                        return sink.fail(format!("group {}: a snapshot file on this disk does not decode: {why}", self.group.0));
+                    }
                     self.writer.drop_queued_snapshot();
                     self.state.snapshot_abort();
                     let wait = self.snapshot_retry.map_or(SNAPSHOT_RETRY_MS, |(_, w)| w.saturating_mul(2)).min(SNAPSHOT_RETRY_MAX_MS);
@@ -4006,11 +4066,7 @@ impl<E: NodeEngine> Leader<E> {
                 } else if Self::evicting() && !self.move_ready(*unit, env.disk, sink) {
                     // Every unit it exports must be in RAM: it starts once
                     // they are (`move_loads_in`).
-                    if let Some(old) = self.export_wait.replace(admin.clone()) {
-                        if old != admin {
-                            sink.admin_done(old, Err("another export came first".into()));
-                        }
-                    }
+                    self.wait_for_units(admin.clone(), sink);
                 } else {
                     match self.begin_export(&admin, *unit, sink.now) {
                         Ok(()) => {
@@ -4077,6 +4133,16 @@ impl<E: NodeEngine> Leader<E> {
                     Some(E::Cmd::from(CoreCmd::SetGroupTune(tune)))
                 }
             }
+            // The epoch of a key out of RAM is not known.
+            Admin::Kept { unit, .. } if Self::evicting() && matches!(unit, MoveUnit::Key(_)) && !self.move_ready(*unit, env.disk, sink) => {
+                self.wait_for_units(admin.clone(), sink);
+                None
+            }
+            Admin::Kept { unit, epoch, .. } => {
+                let kept = self.kept(*unit, *epoch, raw, env);
+                sink.admin_done(admin.clone(), kept);
+                None
+            }
             _ => {
                 sink.admin_done(admin.clone(), Err("not a leader step".into()));
                 None
@@ -4084,6 +4150,14 @@ impl<E: NodeEngine> Leader<E> {
         };
         if let Some(cmd) = cmd {
             self.propose(cmd, Waiter::Admin(admin), raw, env, sink);
+        }
+    }
+
+    /// `admin` starts again once the units it needs are in RAM
+    /// (`move_loads_in`).
+    fn wait_for_units(&mut self, admin: Admin, sink: &mut Sink<E>) {
+        if let Some(old) = self.units_wait.replace(admin.clone()).filter(|old| *old != admin) {
+            sink.admin_done(old, Err("another move's step came first".into()));
         }
     }
 
