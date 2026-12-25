@@ -2395,7 +2395,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// one whose move there is not over.
     fn keys_elsewhere(&self, dc: DcId) -> Vec<LeftKey> {
         let mut away: BTreeMap<Key, LeftKey> = self.left.iter().filter(|((d, _), _)| *d == dc).map(|((_, key), l)| (*key, *l)).collect();
-        if let Some(m) = self.moving.as_ref().filter(|m| m.dst_dc == dc && m.stage != Stage::Release) {
+        if let Some(m) = self.moving.as_ref().filter(|m| m.dst_dc == dc) {
             if let MoveUnit::Key(key) = m.unit {
                 away.insert(key, LeftKey { key, dc: m.src_dc, epoch: DirEpoch(m.began) });
             }

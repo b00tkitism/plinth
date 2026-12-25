@@ -16,7 +16,7 @@
 //! The source DC's record is the one a new mover finishes the move from: it
 //! comes first and goes last. The target DC's tells a group restored there
 //! that the key is still the source's (`keys_elsewhere`), and that no new move
-//! may begin there before this one is over.
+//! may begin there before this one is over: it goes after the `Release`.
 //!
 //! The invoker (the application or an operator) keeps the key quiet
 //! around this.
@@ -417,14 +417,15 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
 
     /// The target DC has the key for good, by a move from epoch `began`. What
     /// was noted there of the key's leaving before that is over: a group
-    /// restored there would let the key go by it. So is this move, for that DC.
+    /// restored there would let the key go by it. The move's record stays: the
+    /// source has the key too, and until it let it go the key may not move on.
     async fn arrived(&self, key: Key, began: DirEpoch) -> Result<(), String> {
         let name = self.keys.left_key(key);
         let old = self.arrivals.get(&name).await.map_err(|e| e.to_string())?;
         if let Some(note) = old.filter(|n| self.keys.parse_left(&name, n).is_some_and(|l| l.epoch <= began)) {
             self.arrivals.delete_if(&name, &note).await.map_err(|e| e.to_string())?;
         }
-        forget_intent(&self.arrivals, &self.keys, MoveUnit::Key(key), began.0).await.map_err(|e| e.to_string())
+        Ok(())
     }
 
     /// The move from epoch `began` is over in both DCs. A new mover finds it by
@@ -871,6 +872,36 @@ mod tests {
         assert!(m.prepare(&mut intent, KEY).await.unwrap_err().contains("meanwhile"));
         m.forget(U, DirEpoch(3)).await.unwrap();
         assert_eq!(m.arrivals.get(&m.keys.move_key(U)).await.unwrap().as_deref(), Some(last));
+    }
+
+    /// The key arrived for good, and its old group did not let it go yet. It
+    /// does not go on to a third DC before that: the first move would find the
+    /// directory changed, and nobody would tell the old group.
+    #[tokio::test]
+    async fn a_key_goes_on_to_a_third_dc_only_after_its_old_group_let_it_go() {
+        const D: GroupId = GroupId(12);
+        let mut m = mover("third-1");
+        let release = Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 };
+        lock(&m.src.refuse).push(release.clone());
+        crashed(&m, 2, 4).await;
+        assert!(m.recover().await[0].1.is_err(), "the source does not answer");
+
+        // The two moves share the directory, and DC 2's etcd.
+        let mut on = HomeMover { src: fake(B, 2), dst: fake(D, 3), src_dc: DcId(2), dst_dc: DcId(3), ..mover("third-2") };
+        on.dst_store.insert(&export_key(D, U, 5), EXPORT_BYTES.to_vec());
+        let shared = |m: &mut HomeMover<_, _, _, _>, on: &mut HomeMover<_, _, _, _>| {
+            std::mem::swap(&mut m.dir, &mut on.dir);
+            std::mem::swap(&mut m.arrivals, &mut on.intents);
+        };
+        shared(&mut m, &mut on);
+        let why = on.move_key(KEY, B, D).await.unwrap_err();
+        assert!(why.contains("already recorded"), "{why}");
+        shared(&mut m, &mut on);
+        lock(&m.src.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(m.src.steps(), vec![release]);
+        shared(&mut m, &mut on);
+        assert_eq!(on.move_key(KEY, B, D).await, Ok(Outcome::Moved(DirEpoch(5))));
     }
 
     /// The key's vshard went on to another group of the target DC before the

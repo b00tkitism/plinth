@@ -566,10 +566,12 @@ then nobody sends it again.
   serves the key. If S is from before the import, G2 must not serve a new, empty
   key in its place, nor what G had of the key before it left the DC once. So the
   move is recorded in the target DC's etcd too, from before the import until
-  G has the key for good, and G2's base names the key as the old home's
-  (`homemove::keys_elsewhere`), like one that left. With that record the note
-  that the key left the DC once goes as well (`HomeMover::arrived`). No move of
-  the key starts while one of its last is recorded in either DC.
+  the source let the key go, and G2's base names the key as the old home's
+  (`homemove::keys_elsewhere`), like one that left; a key that G served at the
+  move's epoch stays. The note that the key left the DC once goes as soon as G
+  has the key for good (`HomeMover::arrived`). No move of the key starts while
+  its last one is recorded in either DC: gone on to a third DC, the key would
+  leave a copy in the first that nobody lets go.
 
 **Self-fence.** The detector sees a helper's registration missing, not
 its engine: a live engine whose helper died, hung or lost etcd would keep
