@@ -493,9 +493,11 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Periodic sync: the last log index a landed syncfs covered, and its
     /// entry's term (`durable_landed`).
     durable: (u64, u64),
-    /// Since this member started, no leader was told how far its log is on
-    /// disk (`tell_durable`).
-    untold: bool,
+    /// The last `(leader, term)` told how far this member's log is on disk
+    /// (`tell_durable`). Resetting on leader or term change ensures a
+    /// `sync_on_commit` follower (which never runs periodic `syncfs`) still
+    /// reports `u64::MAX` to a new leader even on an already-open peer link.
+    told_durable: Option<(NodeId, u64)>,
     engine: PhantomData<fn() -> E>,
 }
 
@@ -557,7 +559,7 @@ impl<E: NodeEngine> Group<E> {
             tail_unguarded: 0,
             sync_noted: false,
             durable: (0, 0),
-            untold: true,
+            told_durable: None,
             engine: PhantomData,
         }
     }
@@ -2311,16 +2313,18 @@ impl<E: NodeEngine> Group<E> {
         known.then_some(DurableMark { group: self.id, index, term })
     }
 
-    /// Tell the first leader after a start how far this member's log is on
-    /// disk. The engine may sync otherwise than before (`Leader::sync_changed`)
-    /// or have ended before a report, and an idle group writes nothing that
-    /// would bring one.
+    /// Tell each leader and term how far this member's log is on disk. The
+    /// engine may sync otherwise than before (`Leader::sync_changed`) or
+    /// have ended before a report, and an idle group or `sync_on_commit`
+    /// follower writes nothing that would bring a periodic syncfs report.
     fn tell_durable(&mut self, env: &Env<'_, E>, sink: &mut Sink<E>) {
-        if !self.untold {
+        let Store::Running(raw) = &self.store else { return };
+        let (Some(leader), Some(mark)) = (self.report_to(), self.durable_mark(env.cfg.sync_on_commit)) else { return };
+        let target = (leader, raw.raft.term);
+        if self.told_durable == Some(target) {
             return;
         }
-        let (Some(leader), Some(mark)) = (self.report_to(), self.durable_mark(env.cfg.sync_on_commit)) else { return };
-        self.untold = false;
+        self.told_durable = Some(target);
         sink.peer.push((leader, PeerMsg::Durable { marks: vec![mark] }));
     }
 
@@ -3652,5 +3656,51 @@ mod tests {
         }
         let g = w.nodes[f].groups.get(&GROUP).expect("group");
         assert!(!(g.copy_to_end.is_some() && g.follower.is_some()), "copy_to_end and a new follower copy must never coexist");
+    }
+
+    /// A `sync_on_commit` follower that already told one `(leader, term)`
+    /// reports `u64::MAX` again when the leader or term changes, so a new
+    /// leader whose `sync_changed` cleared `by_member` on an already-open
+    /// peer link does not wait forever.
+    #[test]
+    fn tell_durable_reports_again_when_leader_or_term_changes() {
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::Tune;
+        use plinth_core::peer::PeerMsg;
+        use plinth_kvtest::Kv;
+
+        let (mut w, _, l) = serving_cluster_with::<Kv>(Tune::default());
+        let f = (l + 1) % 3;
+        assert!(w.run_until(2_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.told_durable.is_some())), "follower did not tell initial leader");
+        let g = w.nodes[f].groups.get(&GROUP).expect("follower group");
+        let first = g.told_durable.expect("initial leader was told");
+        let leader_node = w.nodes[l].cfg.node;
+        assert_eq!(first.0, leader_node);
+
+        // Simulate advancing to a new term while still following a leader on
+        // an already-open link: tell_durable must emit a fresh Durable mark.
+        let new_term = first.1 + 1;
+        {
+            let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+            let Store::Running(raw) = &mut g.store else { panic!("not running") };
+            raw.raft.term = new_term;
+        }
+        let mut s = crate::sink::Sink::new(Mono(0), 0, 1);
+        {
+            let (env, groups) = w.nodes[f].env();
+            groups.get_mut(&GROUP).expect("follower group").tell_durable(&env, &mut s);
+        }
+        assert!(
+            s.peer.iter().any(|(to, m)| *to == leader_node && matches!(m, PeerMsg::Durable { marks } if marks.iter().any(|d| d.group == GROUP && d.index == u64::MAX && d.term == new_term))),
+            "expected Durable(u64::MAX, term {new_term}) to {leader_node:?}, got {:?}",
+            s.peer
+        );
+        // Calling again in the same (leader, term) emits nothing.
+        s.peer.clear();
+        {
+            let (env, groups) = w.nodes[f].env();
+            groups.get_mut(&GROUP).expect("follower group").tell_durable(&env, &mut s);
+        }
+        assert!(s.peer.is_empty(), "same (leader, term) should not re-emit");
     }
 }

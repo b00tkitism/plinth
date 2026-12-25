@@ -2,7 +2,7 @@
 
 use plinth_core::io::ConnId;
 use plinth_core::limits::{CLIENT_FRAME_MAX, PEER_FRAME_MAX};
-use plinth_core::NodeId;
+use plinth_core::{FastMap, NodeId};
 
 /// What a connection is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +51,9 @@ pub(crate) struct Conns<R> {
     slots: Vec<Option<(ConnId, Conn<R>)>>,
     /// The helper's connection (one at a time: a new one replaces the old).
     control: Option<ConnId>,
+    /// Each peer's latest incoming connection after `Hello` (one at a time:
+    /// a new `Hello` replaces any earlier connection from the same peer).
+    peer_in: FastMap<NodeId, ConnId>,
     /// Connections whose `replies` became non-empty in this call, in that
     /// order: a connection is listed when its first reply is queued, so
     /// only once until `take_replies`.
@@ -60,7 +63,7 @@ pub(crate) struct Conns<R> {
 impl<R> Conns<R> {
     /// No connections.
     pub fn new() -> Self {
-        Self { slots: Vec::new(), control: None, replied: Vec::new() }
+        Self { slots: Vec::new(), control: None, peer_in: FastMap::default(), replied: Vec::new() }
     }
 
     /// Track a new connection.
@@ -90,7 +93,21 @@ impl<R> Conns<R> {
         if !slot.as_ref().is_some_and(|(id, _)| *id == conn) {
             return None;
         }
-        slot.take().map(|(_, c)| c)
+        let removed = slot.take().map(|(_, c)| c);
+        if let Some(Conn { kind: Kind::PeerIn { from: Some(node) }, .. }) = &removed {
+            if self.peer_in.get(node) == Some(&conn) {
+                self.peer_in.remove(node);
+            }
+        }
+        removed
+    }
+
+    /// Tag an accepted peer connection with `node` and return any older
+    /// incoming connection from `node` that this `Hello` supersedes.
+    pub fn set_peer_in(&mut self, conn: ConnId, node: NodeId) -> Option<ConnId> {
+        let c = find_mut(&mut self.slots, conn)?;
+        c.kind = Kind::PeerIn { from: Some(node) };
+        self.peer_in.insert(node, conn).filter(|&old| old != conn)
     }
 
     /// The connection, if open.
@@ -294,5 +311,22 @@ mod tests {
         rooms.clear();
         c.take_replies(|conn, _, room| rooms.push((conn.0, room)));
         assert_eq!(rooms, vec![(1, 5)]);
+    }
+
+    #[test]
+    fn set_peer_in_replaces_earlier_connection_from_same_peer() {
+        let mut c = Conns::new();
+        c.add(ConnId(1), Kind::PeerIn { from: None });
+        c.add(ConnId(2), Kind::PeerIn { from: None });
+        assert_eq!(c.set_peer_in(ConnId(1), NodeId(5)), None);
+        assert_eq!(c.set_peer_in(ConnId(2), NodeId(5)), Some(ConnId(1)));
+        // Removing the replaced old connection keeps the newer mapping.
+        c.remove(ConnId(1));
+        c.add(ConnId(3), Kind::PeerIn { from: None });
+        assert_eq!(c.set_peer_in(ConnId(3), NodeId(5)), Some(ConnId(2)));
+        // Removing the current connection clears the mapping.
+        c.remove(ConnId(3));
+        c.add(ConnId(4), Kind::PeerIn { from: None });
+        assert_eq!(c.set_peer_in(ConnId(4), NodeId(5)), None);
     }
 }

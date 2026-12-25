@@ -1626,8 +1626,12 @@ impl<E: NodeEngine> Node<E> {
         let Ok(msg) = from_bytes::<PeerFrame<E>>(frame) else { return false };
         match (from, msg) {
             (None, PeerMsg::Hello { node, addr }) => {
-                if let Some(c) = self.conns.get_mut(conn) {
-                    c.kind = Kind::PeerIn { from: Some(node) };
+                // One incoming link per peer: a new Hello replaces any older
+                // connection from `node` so delayed frames from an earlier
+                // process (such as a stale Beat carrying its old sync mode)
+                // cannot arrive after the new link's Beat and overwrite it.
+                if let Some(old) = self.conns.set_peer_in(conn, node) {
+                    self.close(old, sink);
                 }
                 // A node of another DC is answered at the address it gave.
                 self.peers.learn_addr(node, &addr, sink);
@@ -3795,6 +3799,38 @@ mod tests {
         n.report_durable(&mut s);
         n.report_durable_again(nid(2), &mut s);
         assert!(s.peer.is_empty() && n.syncfs_covers.is_empty());
+    }
+
+    /// A restarted peer opens a new incoming link with `Hello` and `Beat`
+    /// carrying its new sync mode. Any older incoming connection from that
+    /// peer is closed on the new `Hello` so a delayed `Beat` from the earlier
+    /// process cannot flip `periodic` back and cause the new process's
+    /// `u64::MAX` durable mark to be dropped as stale.
+    #[test]
+    fn a_new_peer_hello_closes_the_older_connection_so_a_stale_beat_is_ignored() {
+        let mut s = sink();
+        let mut n = node_with_peer(&mut s);
+        run(&mut n, Input::Accepted { conn: ConnId(8), listener: Listener::Peer });
+        let beat = |periodic| PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, unfit: false, clock_ms: 1, periodic };
+
+        let mut old_open = Vec::new();
+        frame_into(&to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }), &mut old_open);
+        frame_into(&to_bytes(&beat(true)), &mut old_open);
+        n.received(ConnId(7), &old_open, &mut s);
+        assert!(n.periodic.contains(nid(2)));
+
+        let mut new_open = Vec::new();
+        frame_into(&to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }), &mut new_open);
+        frame_into(&to_bytes(&beat(false)), &mut new_open);
+        n.received(ConnId(8), &new_open, &mut s);
+        assert!(s.out.contains(&Output::Close { conn: ConnId(7) }), "the superseded link is closed");
+        assert!(!n.periodic.contains(nid(2)), "the new process's sync mode took effect");
+
+        // A delayed Beat from the dead process's link arrives after the new Hello.
+        let mut stale_beat = Vec::new();
+        frame_into(&to_bytes(&beat(true)), &mut stale_beat);
+        n.received(ConnId(7), &stale_beat, &mut s);
+        assert!(!n.periodic.contains(nid(2)), "stale Beat on the closed old link must not poison periodic");
     }
 
     #[test]
