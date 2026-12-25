@@ -647,7 +647,8 @@ mod tests {
     fn an_engine_that_keeps_dying_fails_the_run() {
         let run = |dies: bool| {
             // Short: hardly a file gets damaged, which excuses one death each.
-            let cfg = SimConfig { duration_ms: 5_000, ..SimConfig::default() };
+            // No member is taken out: of the two left, the other cannot serve alone.
+            let cfg = SimConfig { duration_ms: 5_000, members: false, ..SimConfig::default() };
             // The faults have ended by then, and the last restart after them.
             let from = crate::world::WALL_BASE_MS + 2_000 + cfg.duration_ms + 4_000;
             crate::run::<_, KvSim>(cfg, move |c, seed| {

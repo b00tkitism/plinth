@@ -284,7 +284,9 @@ fn held_at_the_snapshot() {
 /// since before the restore.
 #[test]
 fn a_restored_group_takes_nothing_for_a_key_that_left_it() {
-    let mut s = Script::new();
+    // Long enough for a few moves between two snapshots.
+    let every = 4 * SNAPSHOT_MS;
+    let mut s = Script::with_tune(Tune { snapshot_interval_ms: every, ..SimConfig::default().tune });
     let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
     let new = 1 - old;
     assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
@@ -297,7 +299,7 @@ fn a_restored_group_takes_nothing_for_a_key_that_left_it() {
     s.done(to_old_home.clone());
     s.run_ms(2_000);
     let at = applied(&s.w, old);
-    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot S");
+    assert!(s.until(2 * every, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot S");
     let snap = s.w.newest_snapshot(G).unwrap();
 
     // The mover gives some moves up on purpose.
@@ -561,9 +563,9 @@ fn front_door_failures_discovery_outages_and_evictions_lose_nothing() {
         (3, 3, 1, Voters::THREE),
         (3, 3, 2, Voters::ONE),
         (3, 3, 3, Voters::THREE),
-        // A bounce that teaches an owner is rare (a few in 1,000 seeds of
+        // A bounce that teaches an owner is rare (one or two in 1,000 seeds of
         // three voters).
-        (3, 3, 1335, Voters::THREE),
+        (3, 3, 1613, Voters::THREE),
         (3, 1, 1, Voters::ONE),
         (3, 1, 2, Voters::THREE),
         (8, 1, 1, Voters::THREE),
