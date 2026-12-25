@@ -1189,7 +1189,8 @@ impl<E: NodeEngine> Node<E> {
             // no member is.
             if self.conns.control().is_some() && self.list_seq.is_none() {
                 let (now, wall_ms) = (sink.now, sink.wall_ms);
-                let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms)).collect();
+                let mut dead_room = leader::DEAD_NAMES_MAX;
+                let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms, &mut dead_room)).collect();
                 self.send_helper(FromEngine::Status(status), sink);
             }
         }

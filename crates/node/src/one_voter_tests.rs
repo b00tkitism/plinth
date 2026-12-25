@@ -603,6 +603,49 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
 }
 
+/// Very many dead block files, in one group and in all together: each status
+/// still fits in a frame, every group's list goes out within some statuses,
+/// and one that is cut names the oldest files, the others once those are
+/// forgotten.
+#[test]
+fn a_status_fits_a_frame_however_many_files_are_dead() {
+    use crate::leader::DEAD_NAMES_MAX;
+    use plinth_core::{cold::FileId, control::FromEngine, limits::CLIENT_FRAME_MAX};
+    // By group: more than a frame holds, then some that fill half of one together.
+    let dead = [150_000, 16_000, 16_000, 16_000, 16_000];
+    let mut c = many_written(dead.len() as u64, |cfg| EngineConfig { tune: Tune { gc_grace_ms: 1_000, ..Tune::default() }, ..cfg });
+    let file = |g: GroupId, n: u64| FileId { group: g, gen: LogIndex(n), crc: u32::MAX, len: 1 << 40 };
+    let group = |n: usize| GroupId(n as u64 + 1);
+    // In two halves, one dead before the other.
+    for half in 0..2 {
+        for (i, n) in dead.into_iter().enumerate() {
+            let leader = c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads");
+            // The later one has the lower names.
+            (0..n / 2).for_each(|k| leader.state_mut().sh.units.cold.written(file(group(i), (1 - half) * n / 2 + k)));
+            assert!(matches!(c.ask(0, 1_000 + half, send(key(i as u64 + 1), 1)), KvReply::Done { .. }));
+        }
+        c.run_until(2_000, |_, _| false);
+    }
+    for i in 0..dead.len() {
+        c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads").list_dead_soon();
+    }
+    let mut lists = BTreeMap::new();
+    for _ in 0..4 {
+        c.w.run_until(1_000, |_| false);
+        for frame in c.w.take_frames(c.helpers[0]) {
+            assert!(frame.len() < CLIENT_FRAME_MAX / 3, "a frame of {} bytes", frame.len());
+            if let Ok(FromEngine::Status(groups)) = plinth_wire::from_bytes(&frame) {
+                lists.extend(groups.into_iter().filter_map(|s| Some((s.group, s.dead_blocks?))));
+            }
+        }
+    }
+    for (i, n) in dead.into_iter().enumerate() {
+        let list = lists.remove(&group(i)).unwrap_or_else(|| panic!("no list of group {i}"));
+        let oldest: Vec<String> = (n / 2..n).chain(0..n / 2).take(DEAD_NAMES_MAX).map(|k| file(group(i), k).key()).collect();
+        assert!(list == oldest, "group {i}: {} files, from {:?}", list.len(), list.first());
+    }
+}
+
 /// Counts the records that say `what`.
 struct CountLines {
     what: &'static str,

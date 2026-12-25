@@ -1129,8 +1129,9 @@ change. A file nothing refers to is dead and is listed for deletion
 half live is draining: the next job of each unit still in it rewrites those
 pages into its new file. The count is rebuilt on restore, and the dead list
 travels in the snapshot. A dead file stays listed for an hour of the group's
-running time; a stop of the whole group counts as 10 minutes of it. The leader's
-helper also leaves a small marker in S3 for each dead file, and for the file of a
+running time; a stop of the whole group counts as 10 minutes of it. A list names
+the 16,384 oldest at most, and the lists of many groups go out over several
+statuses, so a status always fits in a frame. The leader's helper also leaves a small marker in S3 for each dead file, and for the file of a
 job that never applied. The other members' helpers look for the marker of every
 block file they hold, after a start and once a day, so a member that was away for
 longer than the list reaches back still drops its copies.

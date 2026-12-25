@@ -1481,7 +1481,7 @@ fn a_dead_block_file_is_still_listed_after_a_long_stop() {
     let at = |h: &mut H, time: u64| {
         h.index += 1;
         h.s.apply(LogIndex(h.index), 1, LogTime(time), &[], &mut Effects::default());
-        h.s.block_files_dead(LogTime(time))
+        h.s.block_files_dead(LogTime(time), usize::MAX)
     };
     let start = 100 * MIN;
     at(&mut h, start - 1);

@@ -121,6 +121,11 @@ const PRECOPY_HOLD_MS: u64 = 120_000;
 /// up to an hour of deaths (thousands of keys), and a deleted file stays
 /// listed, so a slow cadence loses nothing.
 const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
+/// Most dead block files one list names (about 1 MiB), and as many in a
+/// status are enough: the other groups' lists go with the next ones, so a
+/// status fits in a frame. A list cut here names the oldest files: each
+/// stays on it until it is forgotten, and the next ones follow.
+pub(crate) const DEAD_NAMES_MAX: usize = 1 << 14;
 
 #[cfg(test)]
 thread_local! {
@@ -866,13 +871,24 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// The GC parts of a status (`GroupStatus.warm_floor`, `.dead_blocks`):
-    /// the floor every time; the full list of dead block files (up to an
-    /// hour of deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`,
-    /// `None` (not sent) between.
-    pub fn gc_status(&mut self, now: Mono, wall_ms: u64) -> (Option<LogIndex>, Option<Vec<String>>) {
+    /// the floor every time; the list of dead block files (up to an hour of
+    /// deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`, `None`
+    /// (not sent) between. `room`: how many files the lists of this status
+    /// may still name; with none left, this one goes with the next status.
+    pub fn gc_status(&mut self, now: Mono, wall_ms: u64, room: &mut usize) -> (Option<LogIndex>, Option<Vec<String>>) {
         let floor = self.state.warm_floor();
-        let dead = self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS).then(|| self.state.block_files_dead(self.batcher.stamp(wall_ms)));
-        (floor, dead)
+        if *room == 0 || !self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS) {
+            return (floor, None);
+        }
+        let dead = self.state.block_files_dead(self.batcher.stamp(wall_ms), DEAD_NAMES_MAX);
+        *room = room.saturating_sub(dead.len());
+        (floor, Some(dead))
+    }
+
+    /// List the dead block files with the next status (tests).
+    #[cfg(test)]
+    pub fn list_dead_soon(&mut self) {
+        self.dead_blocks = Cadence::default();
     }
 
     /// Approximate RAM of the leader: every part `ram_parts` reports (

@@ -2326,15 +2326,16 @@ impl<E: NodeEngine> Group<E> {
     /// `status` for the helper, once per status interval: on the leader
     /// also the load since the last call (which resets it), the hottest
     /// vshards, the warm segments the local archive must keep and the GC
-    /// parts (warm floor; dead block files at a slower cadence).
-    pub fn take_status(&mut self, now: Mono, wall_ms: u64) -> GroupStatus {
+    /// parts (warm floor; dead block files at a slower cadence, and while
+    /// there is `dead_room`: `Leader::gc_status`).
+    pub fn take_status(&mut self, now: Mono, wall_ms: u64, dead_room: &mut usize) -> GroupStatus {
         let mut st = self.status();
         if let Some(l) = self.leader.as_mut() {
             let (load, hot) = l.take_load();
             st.load = load;
             st.hot = hot;
             st.keep_warm = l.keep_warm();
-            (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
+            (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms, dead_room);
             st.snap_floor = l.snap_floor();
             st.frozen = l.frozen_keys();
         }

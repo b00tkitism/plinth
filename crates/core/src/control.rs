@@ -666,8 +666,9 @@ pub struct GroupStatus {
     /// file a unit read may still need. Pruning keeps every file at or
     /// above it. `None`: no cache, or not a leader (prune as before).
     pub snap_floor: Option<LogIndex>,
-    /// Leader, at a slow cadence: the full current list of local block
-    /// files of this group no block is in any more, past their grace
+    /// Leader, at a slow cadence: the current list of local block files of
+    /// this group no block is in any more, past their grace; if there are
+    /// very many, the oldest of them
     /// (`State::block_files_dead`, paths under the data directory; possibly
     /// empty). `None`: not sent in this status (no change). Deleting is
     /// idempotent.

@@ -1486,11 +1486,11 @@ fn only_the_leader_reports_a_warm_floor_and_dead_list() {
     let (mut w, _, l) = serving_cluster();
     for i in 0..3 {
         let Some(g) = w.nodes[i].groups.get_mut(&GROUP) else { panic!("no group on node {}", i) };
-        let st = g.take_status(Mono(1), 0);
+        let st = g.take_status(Mono(1), 0, &mut 1);
         assert_eq!(st.warm_floor.is_some(), i == l, "node {}: {:?}", i, st.warm_floor);
         let want = (i == l).then(Vec::new);
         assert_eq!(st.dead_blocks, want, "node {}", i);
-        assert_eq!(g.take_status(Mono(2), 0).dead_blocks, None, "node {}: not sent again yet", i);
+        assert_eq!(g.take_status(Mono(2), 0, &mut 1).dead_blocks, None, "node {}: not sent again yet", i);
     }
 }
 

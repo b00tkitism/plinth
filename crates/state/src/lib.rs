@@ -698,9 +698,10 @@ impl<E: ShellEngine> State<E> {
     /// Leader: keys (= local paths) of this group's block files no block
     /// refers to (no head region, no page), for at least
     /// `tune.gc_grace_ms` before `now`, oldest first. A file stays listed
-    /// until an hour after it died: deleting it again is a no-op.
-    pub fn block_files_dead(&self, now: LogTime) -> Vec<String> {
-        self.sh.units.cold.dead_by(now.minus_ms(self.sh.tune.gc_grace_ms)).map(|f| f.key()).collect()
+    /// until an hour after it died: deleting it again is a no-op. At most
+    /// `max` of them.
+    pub fn block_files_dead(&self, now: LogTime, max: usize) -> Vec<String> {
+        self.sh.units.cold.dead_by(now.minus_ms(self.sh.tune.gc_grace_ms)).take(max).map(|f| f.key()).collect()
     }
 
     // ----- outbox (source side) ---------------------------------------
