@@ -88,6 +88,13 @@ const MADE_DIRS_MAX: usize = 65_536;
 /// up for ~15 minutes of retransmits while every frame on it is lost. The
 /// node sees `Closed` and reconnects (`peers.rs`).
 const PEER_USER_TIMEOUT_MS: libc::c_uint = 10_000;
+/// Every connection: the kernel asks the other side whether it is there after
+/// this many quiet seconds, then that often, and closes the connection once
+/// so many questions stay unanswered. With nothing to send, nothing else
+/// notices a host that lost power or was cut off.
+const KEEPALIVE_IDLE_S: libc::c_int = 60;
+const KEEPALIVE_EVERY_S: libc::c_int = 10;
+const KEEPALIVE_PROBES: libc::c_int = 3;
 
 // ----- clocks, seed, affinity -------------------------------------------
 
@@ -299,6 +306,25 @@ fn set_nodelay(fd: RawFd) {
             (&one as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+    }
+}
+
+/// Find out when the other side is gone though nothing is sent
+/// (`KEEPALIVE_IDLE_S`).
+fn set_keepalive(fd: RawFd) {
+    let options = [
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE_S),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_EVERY_S),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_PROBES),
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    ];
+    for (level, name, value) in options {
+        // SAFETY: `fd` is an open socket owned by the caller; the option
+        // value points at a live c_int of the stated size. A failure only
+        // leaves a dead connection open, so the result is ignored.
+        unsafe {
+            libc::setsockopt(fd, level, name, (&value as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
     }
 }
 
@@ -1829,6 +1855,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// A new connection; `client`: accepted on the client listener.
     fn add_conn(&mut self, fd: OwnedFd, client: bool) -> io::Result<ConnId> {
         set_nodelay(fd.as_raw_fd());
+        set_keepalive(fd.as_raw_fd());
         let conn = Conn {
             fd,
             sending: false,
@@ -3892,6 +3919,29 @@ mod tests {
         let client = std::net::TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
         let (server, _) = l.accept().expect("accept");
         (server.into(), client)
+    }
+
+    /// A host that lost power says nothing: the kernel has to find out, or
+    /// an idle connection from it stays open for good.
+    #[test]
+    fn a_connection_is_probed_while_idle() {
+        let (mut exec, dir) = idle_executor("keepalive", RecvRingSize { buffers: 2, buffer_bytes: 1 << 10 });
+        let (fd, _client) = socket_pair();
+        let conn = exec.add_conn(fd, true).expect("conn");
+        let fd = exec.conns.get(conn.0).expect("open").fd.as_raw_fd();
+        let get = |level, name| {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `fd` is open; `v` and `len` are live and sized as stated.
+            let r = unsafe { libc::getsockopt(fd, level, name, (&mut v as *mut libc::c_int).cast(), &mut len) };
+            assert_eq!(r, 0);
+            v
+        };
+        assert_eq!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        let found_s = get(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE) + get(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL) * get(libc::IPPROTO_TCP, libc::TCP_KEEPCNT);
+        assert_eq!(found_s, 90, "seconds until a dead peer is found");
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Several connections armed multishot receives before the kernel's
