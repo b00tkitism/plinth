@@ -1247,18 +1247,32 @@ the lists of many groups, go out over several statuses.
 A dead file can miss that hour: S3 did not answer, or a member was away. The
 file of a job that never applied is never listed at all. So the leader also
 tells its helper which block files its state keeps (`FromEngine::KeptBlocks`),
-when it begins to lead and once an hour, at most 16,384 names a second. The
-helper writes that list to S3 (`runs/<group>/kept`), and every member's helper
-removes the local files that are older than the list and not on it, each once S3
-holds it. The other members' helpers read the list after a start and once an
-hour. A file's name starts with the last log entry its leader had applied when
-it handed out the job, so the file of a job that still runs counts as newer than
-the list. A job goes on over a restart of the engine, and the next leader does
-not know of it: the helper that runs it takes a list that comes before the job's
-merge is settled for one from before the job.
-That entry is past the empty entry that every leadership begins with.
-So a job of an earlier leader, whose helper may end it late and remove its file,
-never has the name of a later leader's file.
+when it begins to lead and once an hour, at most 16,384 names a second. These
+rules hold for that list:
+
+- **It is true for every file from before it.** A file's name starts with the
+  last log entry its leader had applied when it handed out the job. A file from
+  the entry on at which the list began may be one the list knows nothing of, so
+  it is kept. A job that ran as the list began lowers that entry to its own: a
+  job of this leadership in the engine, and in the helper one that goes on over
+  a restart of the engine and that the next leader does not know of. That holds
+  until the job's merge is settled. What the list says of older files stays
+  right however old it is, but for a file in use again since a key came back;
+  the next list has it. A list that S3 or a broken link cut short is dropped,
+  as the next is a whole one.
+- **The leader's helper** takes the newest list at its next GC pass, removes the
+  local files that are not on it, each once every store holds it, and then
+  writes the list to S3 (`runs/<group>/kept`).
+- **Every member's helper**, the leader's too, reads it from there after a start
+  and once an hour. It fetches the files on it that are not here (not one on
+  the dead list, which died since), and members that do not lead remove those
+  not on it. Newer files they find by listing S3 from the list's entry on. What
+  a failure of S3 left to do goes on in the next pass. A member that finds no
+  list yet (the group is new) lists all there is.
+
+The entry in a file's name is past the empty entry that every leadership begins
+with. So a job of an earlier leader, whose helper may end it late and remove its
+file, never has the name of a later leader's file.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are
