@@ -1580,6 +1580,7 @@ impl<E: NodeEngine> Node<E> {
                 }
                 // A node of another DC is answered at the address it gave.
                 self.peers.learn_addr(node, &addr, sink);
+                self.peers.runs(node, sink);
                 true
             }
             // Everything else needs a `Hello` first.

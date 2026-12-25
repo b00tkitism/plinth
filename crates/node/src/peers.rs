@@ -318,6 +318,23 @@ impl Peers {
         }
     }
 
+    /// `node` said `Hello`: its process runs. The link to it waits no longer
+    /// for its next try (tries failed for as long as it was down), nor for
+    /// one that may still hang from then.
+    pub fn runs(&mut self, node: NodeId, sink: &mut IoSink) {
+        let Some(link) = self.links.get_mut(&node) else { return };
+        link.backoff_ms = BACKOFF_MIN_MS;
+        link.retry_at = sink.now;
+        let tries_now = match link.state {
+            State::Up(_) => false,
+            State::Idle => link.has_pending(),
+            State::Connecting(seq) => self.by_token.remove(&seq).is_some(),
+        };
+        if tries_now {
+            self.connect(node, sink);
+        }
+    }
+
     /// The node flushed what it produced: the replies to nodes heard from
     /// went out, so their links may be evicted again. O(links learned
     /// since the last flush).
@@ -1084,6 +1101,53 @@ mod tests {
         assert!(s.out.is_empty(), "still backing off at 10 ms");
         let mut s = IoSink::new(Mono(60_000_000), 0, 20);
         p.tick(&mut s);
+        connect_token(&s.out);
+    }
+
+    /// A peer that was down for long is back and says `Hello`: the link to it
+    /// is tried at once, and again soon if that fails.
+    #[test]
+    fn a_peers_hello_ends_the_wait_of_the_link_to_it() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        let (peer, mut now) = (NodeId(2), 0);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(peer, "a:1".into(), &mut s);
+        p.send(peer, &hello(), &mut s);
+        for i in 1..=10 {
+            p.on_connect_failed(connect_token(&s.out).seq, Mono(now));
+            now += BACKOFF_MAX_MS * 1_000_000;
+            s = IoSink::new(Mono(now), 0, i * 10);
+            p.tick(&mut s);
+        }
+        let hung = connect_token(&s.out);
+        p.on_connect_failed(hung.seq, Mono(now));
+        let at = |ms: u64, ids: u64| IoSink::new(Mono(now + ms * 1_000_000), 0, ids);
+        let mut s = at(1_000, 200);
+        p.tick(&mut s);
+        assert!(s.out.is_empty(), "it waits longer by now");
+        p.runs(peer, &mut s);
+        let first = connect_token(&s.out);
+        // That one hangs, and the peer says so again.
+        let mut s = at(2_000, 300);
+        p.runs(peer, &mut s);
+        let second = connect_token(&s.out);
+        let mut s = at(2_000, 400);
+        assert_eq!(p.on_connected(first.seq, ConnId(4), &beat(), &mut s), None);
+        assert!(matches!(s.out[..], [Output::Close { conn: ConnId(4) }]), "{:?}", s.out);
+        p.on_connect_failed(second.seq, at(2_000, 0).now);
+        let mut s = at(2_100, 500);
+        p.tick(&mut s);
+        let third = connect_token(&s.out);
+        assert_eq!(p.on_connected(third.seq, ConnId(5), &beat(), &mut s), Some(peer));
+        let mut s = at(3_000, 600);
+        p.runs(peer, &mut s);
+        assert!(s.out.is_empty() && p.is_up(peer), "an open link stays: {:?}", s.out);
+        // With nothing to send, the next frame opens it.
+        p.on_closed(ConnId(5), s.now);
+        p.runs(peer, &mut s);
+        p.runs(NodeId(3), &mut s);
+        assert!(s.out.is_empty(), "{:?}", s.out);
+        p.send(peer, &hello(), &mut s);
         connect_token(&s.out);
     }
 
