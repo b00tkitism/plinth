@@ -1628,7 +1628,7 @@ new one. Copies move for three reasons, in this order:
   but has no member of the group (its disk is new) gets the copy again.
 - **An operator empties an engine** (the key `drains/<node>`): it gives all its
   copies away and gets none. Refused for an engine that never registered, and
-  with one voter per group, where no copy leaves by itself.
+  with one voter per group for one that runs: no copy leaves it by itself.
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time
   goes from the fullest engine to one with at least two fewer, such as a new
   server.

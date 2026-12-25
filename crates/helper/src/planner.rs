@@ -1515,17 +1515,19 @@ fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
 
 /// Empty engine `node`, or no longer: the planner gives its copies to others,
 /// and nothing new goes there. It may be switched off once it holds none.
-/// Refused where nobody would do that: with one voter per group (`voters`, as
-/// configured), and for an engine this DC never had.
+/// Refused where nobody would do that: for an engine this DC never had, and
+/// with one voter per group (`voters`, as configured) for one that runs. Of one
+/// that is gone the mark says that it will not come back.
 pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drained: bool, voters: Voters) -> Result<(), String> {
     let key = node_key(keys.drains_prefix(), node);
     if !drained {
         return map.delete(&key).await.map_err(|e| e.to_string());
     }
-    if voters == Voters::ONE {
+    let registered = async |prefix: &str| map.get(&node_key(prefix, node)).await.map(|v| v.is_some()).map_err(|e| e.to_string());
+    if voters == Voters::ONE && registered(keys.helpers_prefix()).await? {
         return Err(format!("with one voter per group nothing leaves engine {} by itself: its groups' vshards go to groups on other engines only if you move them by hand", node.0));
     }
-    if map.get(&node_key(keys.peers_prefix(), node)).await.map_err(|e| e.to_string())?.is_none() {
+    if !registered(keys.peers_prefix()).await? {
         return Err(format!("no engine {} ever registered in this DC", node.0));
     }
     map.put(&key, "").await.map_err(|e| e.to_string())
@@ -3283,10 +3285,16 @@ pub(crate) mod tests {
         let why = set_drained(&map, &keys, e(4), true, Voters::THREE).await.unwrap_err();
         assert!(why.contains("no engine"), "{why}");
         map.seed(&node_key(keys.peers_prefix(), e(4)), "h4:1");
+        map.seed(&node_key(keys.helpers_prefix(), e(4)), "h4:2");
         let why = set_drained(&map, &keys, e(4), true, Voters::ONE).await.unwrap_err();
         assert!(why.contains("move them by hand"), "{why}");
         assert_eq!(map.get(&key).await.unwrap(), None);
         set_drained(&map, &keys, e(4), true, Voters::THREE).await.unwrap();
+        assert_eq!(map.get(&key).await.unwrap(), Some(String::new()));
+        set_drained(&map, &keys, e(4), false, Voters::THREE).await.unwrap();
+        // Of an engine that is gone it is the operator's word that it stays so.
+        map.delete(&node_key(keys.helpers_prefix(), e(4))).await.unwrap();
+        set_drained(&map, &keys, e(4), true, Voters::ONE).await.unwrap();
         assert_eq!(map.get(&key).await.unwrap(), Some(String::new()));
         // A mark goes whatever it names.
         map.delete(&node_key(keys.peers_prefix(), e(4))).await.unwrap();
