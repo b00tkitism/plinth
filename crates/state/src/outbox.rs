@@ -1760,6 +1760,12 @@ mod tests {
                 if let Some(due) = state.requeue_due(group_of, &[], 64) {
                     apply_one(&mut state, &mut files, &mut index, due);
                 }
+                if steps == 2 {
+                    assert!(
+                        !state.sh.outbox.streams.held.contains_key(&HeldKey::Dc(DcId(1))),
+                        "Dst(Key) must not starve HeldKey::Dc",
+                    );
+                }
                 if let Some(read) = state.requeue_read(&mut turns, group_of).map(|r| {
                     let bytes: Vec<Vec<u8>> =
                         r.reads().iter().map(|f| files[&f.path][f.offset as usize..f.offset as usize + f.len as usize].to_vec()).collect();

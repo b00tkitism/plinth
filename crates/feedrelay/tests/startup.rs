@@ -30,11 +30,12 @@ fn empty_etcd_exits_nonzero_without_wiping_cache_dir() {
         .expect("spawn plinth-feedrelay");
     let kept = seg.exists();
     let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
-        "empty etcd must exit non-zero, stdout={}, stderr={}",
+        "empty etcd must exit non-zero, stdout={}, stderr={stderr}",
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
     );
+    assert!(stderr.contains("at least one endpoint"), "empty etcd must fail config validation before starting etcd view, got: {stderr}");
     assert!(kept, "cache_dir must not be wiped when startup config is rejected");
 }
