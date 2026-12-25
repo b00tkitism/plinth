@@ -1950,6 +1950,50 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
     assert_eq!(since_of(&w, announced[2]), 0, "past the wait: whole");
 }
 
+/// The stores are away for hours, so no snapshot is verified. A whole one
+/// over an unverified one is written ever more rarely, not once a minute (the
+/// disk filled with them), and the helper hears which files it makes useless.
+/// With the stores back the next one is a delta at once.
+#[test]
+fn hours_without_the_stores_write_few_whole_snapshots() {
+    use plinth_core::control::Uploaded;
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 10_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(60);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let mut n = 0;
+    let mut write_for = |w: &mut World, minutes: u64| -> BTreeSet<u64> {
+        let mut announced = BTreeSet::new();
+        for _ in 0..minutes {
+            n += 1;
+            assert!(matches!(ask(w, client, n, send(key, n)), KvReply::Done { .. }));
+            w.run_until(60_000, |w| {
+                announced.extend(verify_warm_only(w, helpers[l]));
+                false
+            });
+        }
+        announced
+    };
+    let whole = |w: &World| w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).and_then(|l| l.whole_snapshot());
+    let announced = write_for(&mut w, 100);
+    assert!((5..=9).contains(&announced.len()), "{} whole snapshots in 100 minutes", announced.len());
+    let newest = LogIndex(*announced.last().expect("a snapshot"));
+    assert_eq!(whole(&w), Some(newest));
+    // The older ones are of no use, and are not sent again.
+    w.run_until(120_000, |_| false);
+    let again: BTreeSet<u64> = verify_warm_only(&mut w, helpers[l]).into_iter().collect();
+    assert_eq!(again, BTreeSet::from([newest.0]));
+    // The stores are back.
+    w.control(helpers[l], &ToEngine::Verified { group: GROUP, object: Uploaded::Snapshot { index: newest }, dc: DcId(1) });
+    let delta = write_for(&mut w, 1);
+    assert_eq!(delta.len(), 1, "the next snapshot does not wait");
+    assert_eq!(whole(&w), Some(newest), "and is a delta");
+    // And the first wait is short again.
+    assert_eq!(write_for(&mut w, 3).len(), 2, "the unverified delta again, and a whole one");
+    assert!(whole(&w) > Some(newest));
+}
+
 /// The gap behind sim seeds 4400026 and 4401792: a leader's delta started
 /// after its own previous snapshot even when that file never reached the
 /// stores (written, then leadership moved before it was uploaded), so the

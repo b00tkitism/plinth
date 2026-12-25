@@ -759,6 +759,16 @@ snapshot is written in slices between batches, and copy-on-write makes it
 exactly the state at the moment it began. An engine may add a side part to
 each snapshot; the core frames it and checks its place in the chain.
 
+A delta follows only a snapshot of this leadership that the stores verified, so
+a stored chain has no gap. A due one waits for that, 60 s at most, then it is
+written whole. While the stores are away the wait doubles with each whole one,
+up to an hour. A RAM cache full of changed units waits only the 60 s, as they
+leave RAM with a snapshot. Every minute the helper removes the local files below
+the newest snapshot a restore can start at: one the log is trimmed past, or the
+newest whole one the leader wrote (`GroupStatus::snap_whole`), stored or not. So
+in a long outage the disk holds two whole states at most, beside the log and the
+files that wait for their upload.
+
 The helper uploads and verifies each file. A snapshot's upload waits until
 every warm segment at or below its index is verified, so no loadable snapshot
 points at a segment that lived only on a dead leader's disk. The helper merges

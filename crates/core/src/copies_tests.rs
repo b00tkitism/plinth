@@ -68,6 +68,7 @@ fn the_last_copy_knows_the_members() {
         keep_warm: vec![],
         warm_floor: None,
         snap_floor: None,
+        snap_whole: None,
         dead_blocks: None,
         trim_stopped: false,
         state_bytes: 0,

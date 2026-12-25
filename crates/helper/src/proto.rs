@@ -313,6 +313,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,

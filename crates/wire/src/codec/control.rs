@@ -534,6 +534,7 @@ impl Wire for GroupStatus {
         put_slice(out, &self.keep_warm);
         self.warm_floor.encode(out);
         self.snap_floor.encode(out);
+        self.snap_whole.encode(out);
         self.dead_blocks.encode(out);
         self.trim_stopped.encode(out);
         self.state_bytes.encode(out);
@@ -560,6 +561,7 @@ impl Wire for GroupStatus {
             keep_warm: r.vec("GroupStatus.keep_warm", usize::MAX)?,
             warm_floor: Option::<LogIndex>::decode(r)?,
             snap_floor: Option::<LogIndex>::decode(r)?,
+            snap_whole: Option::<LogIndex>::decode(r)?,
             dead_blocks: Option::<Vec<String>>::decode(r)?,
             trim_stopped: r.bool()?,
             state_bytes: r.u64()?,

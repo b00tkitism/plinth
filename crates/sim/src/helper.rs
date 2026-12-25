@@ -812,12 +812,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// As the real helper's `jobs::prune_snapshots`: remove node `i`'s
     /// snapshot files of `s.group` below the newest base or whole delta
-    /// the log is trimmed past (S3 keeps them), and their side parts.
+    /// the log is trimmed past (S3 keeps them), or below the leader's newest
+    /// whole one, and their side parts.
     /// Side parts first, then deltas newest first, then bases, so what is
     /// left at any point still restores. Not while the engine loads (it
     /// reads its chain). Returns how many went.
     pub(crate) fn prune_snapshots(&mut self, i: usize, s: &GroupStatus) -> usize {
-        let Some(limit) = s.first_index.0.checked_sub(1) else { return 0 };
+        let limit = s.first_index.0.saturating_sub(1).max(s.snap_whole.map_or(0, |w| w.0));
         if s.loading {
             return 0;
         }
@@ -845,7 +846,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             at.is_some_and(|x| x < start)
         });
         let sides: Vec<String> = sides.map(|name| format!("{dir}/{name}")).collect();
-        let below = |base: bool| files.iter().rev().filter(move |(x, b, _)| *x < start && *b == base).map(|(.., p)| p.clone());
+        // A RAM cache still reads those from its floor on.
+        let end = s.snap_floor.map_or(start, |floor| floor.min(start));
+        let below = |base: bool| files.iter().rev().filter(move |(x, b, _)| *x < end && *b == base).map(|(.., p)| p.clone());
         let dead: Vec<String> = sides.into_iter().chain(below(false)).chain(below(true)).collect();
         let mut removed = 0;
         for path in &dead {
@@ -2345,6 +2348,7 @@ mod tests {
             keep_warm: vec![LogIndex(2)],
             warm_floor: Some(LogIndex(4)),
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: Some(vec![blk(1, 5), blk(1, 7), blk(2, 5)]),
             trim_stopped: false,
             tail_guard: false,
@@ -2453,6 +2457,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,

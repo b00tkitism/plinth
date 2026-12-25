@@ -1442,10 +1442,10 @@ fn is_whole(path: &Path) -> bool {
 }
 
 /// Remove the local snapshot files of `group` that a restore never reads
-/// again: those below the newest base or whole delta that the log is
-/// trimmed past (`first_index`, the log's first entry; S3 keeps every
-/// file). Without this, between merges a node keeps every delta and every
-/// earlier whole file (one per group per snapshot interval). Blocking.
+/// again: those below the newest base or whole delta before `replays`, the
+/// first log entry it needs to replay ([`replays_from`]). Without this,
+/// between merges a node keeps every delta and every earlier whole file
+/// (one per group per snapshot interval). Blocking.
 /// Returns the removed files' relative paths (the engine must be told).
 ///
 /// Deltas go newest first, then bases: stopped part way (a crash), what
@@ -1454,8 +1454,8 @@ fn is_whole(path: &Path) -> bool {
 /// makes the node refuse its chain and fetch a base.
 ///
 /// No snapshot file at or above `floor` goes (`GroupStatus::snap_floor`).
-pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex, floor: Option<LogIndex>) -> Result<Vec<String>, String> {
-    let Some(limit) = first_index.0.checked_sub(1) else { return Ok(vec![]) };
+pub fn prune_snapshots(data_dir: &str, group: GroupId, replays: LogIndex, floor: Option<LogIndex>) -> Result<Vec<String>, String> {
+    let Some(limit) = replays.0.checked_sub(1) else { return Ok(vec![]) };
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     let Some(start) = chain_start(&dir, &bases, &deltas, LogIndex(limit)) else { return Ok(vec![]) };
@@ -1478,6 +1478,33 @@ pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex, fl
         std::fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(|e| format!("sync {}: {e}", dir.display()))?;
     }
     Ok(removed)
+}
+
+/// The first log entry a restore of `s`'s group here needs to replay: the
+/// log's first (S3 has a snapshot of all before it), or the one after the
+/// newest whole snapshot this leader wrote.
+fn replays_from(s: &GroupStatus) -> LogIndex {
+    let after_whole = s.snap_whole.map_or(0, |w| w.0 + 1);
+    LogIndex(after_whole.max(s.first_index.0))
+}
+
+/// Prune the snapshot files of every group ([`prune_snapshots`]), but none
+/// of a loading one: its engine is reading them, and its first index is not
+/// final yet. Local files only, so it goes on while the stores are away.
+/// Blocking. Returns the files removed (the engine must be told) and the
+/// lines to log.
+pub fn prune_pass(data_dir: &str, statuses: &[GroupStatus]) -> (Vec<String>, Vec<String>) {
+    let (mut removed, mut lines) = (Vec::new(), Vec::new());
+    for s in statuses.iter().filter(|s| !s.loading) {
+        match prune_snapshots(data_dir, s.group, replays_from(s), s.snap_floor) {
+            Ok(files) => removed.extend(files),
+            Err(e) => lines.push(format!("prune: snapshots of group {}: {e}", s.group.0)),
+        }
+    }
+    if !removed.is_empty() {
+        lines.push(format!("prune: removed {} snapshot files", removed.len()));
+    }
+    (removed, lines)
 }
 
 /// Where a keeper without a cursor starts (inclusive) on a group's warm
@@ -1918,14 +1945,6 @@ pub async fn gc_pass<S: ObjectStore>(
         Ok(segments) => removed.extend(segments),
         Err(e) => lines.push(format!("gc: archive: {e}")),
     }
-    // A loading engine is reading its chain, and its first index is not
-    // final yet.
-    for s in statuses.iter().filter(|s| !s.loading) {
-        match tokio::task::block_in_place(|| prune_snapshots(data_dir, s.group, s.first_index, s.snap_floor)) {
-            Ok(snaps) => removed.extend(snaps),
-            Err(e) => lines.push(format!("gc: snapshots of group {}: {e}", s.group.0)),
-        }
-    }
     lines.extend(gc_lines(statuses, &removed));
     (removed, lines)
 }
@@ -1937,15 +1956,12 @@ pub async fn gc_pass<S: ObjectStore>(
 pub fn gc_lines(statuses: &[GroupStatus], removed: &[String]) -> Vec<String> {
     let mut blocks: BTreeMap<GroupId, usize> = BTreeMap::new();
     let mut segments: BTreeMap<GroupId, usize> = BTreeMap::new();
-    let mut snaps: BTreeMap<GroupId, usize> = BTreeMap::new();
     let group_under = |prefix: &str, path: &str| path.strip_prefix(prefix).and_then(|p| p.split_once('/')).and_then(|(g, _)| g.parse().ok()).map(GroupId);
     for path in removed {
         if let Some(id) = FileId::parse(path) {
             *blocks.entry(id.group).or_default() += 1;
         } else if let Some(group) = group_under("warm/", path) {
             *segments.entry(group).or_default() += 1;
-        } else if let Some(group) = group_under("snap/", path) {
-            *snaps.entry(group).or_default() += 1;
         }
     }
     let mut lines = Vec::new();
@@ -1956,13 +1972,13 @@ pub fn gc_lines(statuses: &[GroupStatus], removed: &[String]) -> Vec<String> {
             Floor::All => "all".to_string(),
             Floor::Below(f) => f.0.to_string(),
         };
-        let (b, sg, sn) = (blocks.remove(&s.group).unwrap_or(0), segments.remove(&s.group).unwrap_or(0), snaps.remove(&s.group).unwrap_or(0));
-        lines.push(format!("gc: group {} dead names {dead}, removed {b} blocks, {sg} segments, {sn} snapshots, floor {floor}", s.group.0));
+        let (b, sg) = (blocks.remove(&s.group).unwrap_or(0), segments.remove(&s.group).unwrap_or(0));
+        lines.push(format!("gc: group {} dead names {dead}, removed {b} blocks, {sg} segments, floor {floor}", s.group.0));
     }
     if lines.is_empty() {
         lines.push(format!("gc: no group led here ({} statuses)", statuses.len()));
     }
-    let others = blocks.values().chain(segments.values()).chain(snaps.values()).sum::<usize>();
+    let others = blocks.values().chain(segments.values()).sum::<usize>();
     if others > 0 {
         lines.push(format!("gc: removed {others} copies of groups not led here"));
     }
@@ -2949,6 +2965,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -3256,6 +3273,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -3979,21 +3997,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn gc_prunes_snapshots_of_every_group_not_loading() {
+    async fn snapshots_of_every_group_not_loading_are_pruned() {
         let (_d, data) = data("gcprune").await;
-        let stores = vec![Arc::new(MemStore::new(DcId(1)))];
         let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
         let whole = empty_snapshot(&mut st);
         let old = local_path(GroupId(1), Kind::Snap, LogIndex(3));
         put(&data, &old, b"d3");
         put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &whole);
         let status = |loading| GroupStatus { first_index: LogIndex(9), loading, ..keeper_status().remove(0) };
-        let mut collector = Collector::default();
-        let (removed, _) = gc_pass(&mut collector, &stores, &data, HOUR, &[status(true)]).await;
-        assert!(removed.is_empty() && Path::new(&data).join(&old).exists(), "a loading engine reads its chain");
-        let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &[status(false)]).await;
-        assert_eq!(removed, vec![old.clone()]);
-        assert_eq!(lines, vec!["gc: no group led here (1 statuses)".to_string(), "gc: removed 1 copies of groups not led here".into()]);
+        let nothing = (vec![], vec![]);
+        assert_eq!(prune_pass(&data, &[status(true)]), nothing, "a loading engine reads its chain");
+        assert!(Path::new(&data).join(&old).exists());
+        assert_eq!(prune_pass(&data, &[status(false)]), (vec![old], vec!["prune: removed 1 snapshot files".into()]));
+        assert_eq!(prune_pass(&data, &[status(false)]), nothing);
+    }
+
+    /// The stores are away: no snapshot is verified, so the leader's log is
+    /// not trimmed and its snapshots are whole ones. Only the newest stays,
+    /// with what a RAM cache still reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn older_files_go_below_the_leaders_newest_whole_snapshot() {
+        let (_d, data) = data("prunewhole").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let path = |kind, i| local_path(GroupId(1), kind, LogIndex(i));
+        put(&data, &path(Kind::Base, 2), b"b2");
+        for i in [5, 6, 7] {
+            put(&data, &path(Kind::Sec, i), b"part");
+            put(&data, &path(Kind::Snap, i), &whole);
+        }
+        // Snapshot 7 may still be one the engine did not finish with.
+        let status = |snap_floor| GroupStatus { role: Role::Leader, first_index: LogIndex(1), snap_whole: Some(LogIndex(6)), snap_floor, ..keeper_status().remove(0) };
+        let (removed, _) = prune_pass(&data, &[status(Some(LogIndex(5)))]);
+        assert_eq!(removed, vec![path(Kind::Sec, 5), path(Kind::Base, 2)], "a RAM cache reads 5");
+        assert_eq!(prune_pass(&data, &[status(None)]).0, vec![path(Kind::Snap, 5)]);
+        let left = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(left, (vec![], vec![LogIndex(6), LogIndex(7)]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4284,11 +4323,11 @@ mod tests {
         assert!(local(&live.key()).exists() && local(&seg(8)).exists() && local(&seg(9)).exists());
         assert_eq!(s.get(&dead_marker(&dead)), Some(vec![]));
         assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"8".to_vec()));
-        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, 0 snapshots, floor 8".to_string()]);
+        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, floor 8".to_string()]);
         // The next pass has nothing to do and says so.
         let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &list).await;
         assert!(removed.is_empty());
-        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 0 blocks, 0 segments, 0 snapshots, floor 8".to_string()]);
+        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 0 blocks, 0 segments, floor 8".to_string()]);
         assert_eq!(tmp_files(&data), 0);
     }
 
@@ -4302,15 +4341,13 @@ mod tests {
             local_path(GroupId(1), Kind::Warm, LogIndex(3)),
             FileId::of(GroupId(2), LogIndex(5), b"b").key(),
             local_path(GroupId(2), Kind::Warm, LogIndex(2)),
-            "snap/1/x".to_string(),
-            "snap/2/y".to_string(),
         ];
         assert_eq!(
             gc_lines(&[led, loading, keeper_status().remove(0)], &removed),
             vec![
-                "gc: group 1 dead names none, removed 1 blocks, 2 segments, 1 snapshots, floor all".to_string(),
-                "gc: group 3 dead names none, removed 0 blocks, 0 segments, 0 snapshots, floor unknown".into(),
-                "gc: removed 3 copies of groups not led here".into(),
+                "gc: group 1 dead names none, removed 1 blocks, 2 segments, floor all".to_string(),
+                "gc: group 3 dead names none, removed 0 blocks, 0 segments, floor unknown".into(),
+                "gc: removed 2 copies of groups not led here".into(),
             ]
         );
         assert_eq!(gc_lines(&keeper_status(), &[]), vec!["gc: no group led here (1 statuses)".to_string()]);

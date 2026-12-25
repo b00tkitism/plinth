@@ -666,6 +666,11 @@ pub struct GroupStatus {
     /// file a unit read may still need. Pruning keeps every file at or
     /// above it. `None`: no cache, or not a leader (prune as before).
     pub snap_floor: Option<LogIndex>,
+    /// Leader: the newest whole snapshot this leadership wrote here (`None`:
+    /// none yet). This member restores from it, so the older snapshot files
+    /// go, even while the stores have not verified it and the log still
+    /// reaches back before them.
+    pub snap_whole: Option<LogIndex>,
     /// Leader, at a slow cadence: the full current list of local block
     /// files of this group no block is in any more, past their grace
     /// (`State::block_files_dead`, paths under the data directory; possibly

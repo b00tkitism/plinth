@@ -307,7 +307,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let data = cfg.data_dir.clone();
     let home = stores[0].clone();
     let every = Duration::from_millis(cfg.upload.keeper_sync_ms.max(100));
-    let gc_statuses = statuses.clone();
+    let (gc_statuses, prune_statuses) = (statuses.clone(), statuses.clone());
     let keeper_events = events.clone();
     let keeper_window = Duration::from_millis(cfg.warm_window_ms);
     tokio::spawn(async move {
@@ -345,6 +345,22 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         }
     });
 
+    // On its own too: the other loops wait for the stores, which may be
+    // away or hang, and the disk must not fill meanwhile.
+    let data = cfg.data_dir.clone();
+    let prune_events = events.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(PRUNE_EVERY).await;
+            let list = prune_statuses.borrow().clone();
+            let (removed, lines) = tokio::task::block_in_place(|| jobs::prune_pass(&data, &list));
+            for line in lines {
+                eprintln!("plinth-helper: {line}");
+            }
+            tell_changed(&prune_events, removed).await;
+        }
+    });
+
     let data = cfg.data_dir.clone();
     tokio::spawn(async move {
         loop {
@@ -377,6 +393,9 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 
 /// Opens the client of another DC's store from its entry's config.
 type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
+
+/// How often snapshot files no restore reads any more are removed.
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
 /// Damaged files checked at once (each is read whole).
 const HEAL_JOBS_MAX: usize = 2;

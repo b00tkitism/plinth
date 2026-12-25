@@ -639,13 +639,15 @@ impl<E: NodeEngine> Group<E> {
 
     /// True if nobody needs `object`, a file made here, in the stores:
     /// - a snapshot, or its side part, below the one this member's log is
-    ///   trimmed past (the stores hold that one);
+    ///   trimmed past (the stores hold that one), or below a whole one this
+    ///   leader wrote (no chain needs it, and its file goes);
     /// - an export of a move that ended, or of a leadership that did (the
     ///   mover asks the next leader for its own).
     pub fn unwanted(&self, object: &Uploaded, now: Mono) -> bool {
         match object {
             Uploaded::Snapshot { index } | Uploaded::Side { index, .. } => {
-                self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+                let whole = self.leader.as_ref().and_then(|l| l.whole_snapshot());
+                whole.is_some_and(|w| *index < w) || self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
             }
             Uploaded::Export { unit } => !self.leader.as_ref().is_some_and(|l| l.export_wanted(*unit, now)),
             Uploaded::Warm { .. } => false,
@@ -2291,6 +2293,7 @@ impl<E: NodeEngine> Group<E> {
             keep_warm: Vec::new(),
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
             state_bytes: self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.state_bytes()),
@@ -2333,6 +2336,7 @@ impl<E: NodeEngine> Group<E> {
             st.keep_warm = l.keep_warm();
             (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
             st.snap_floor = l.snap_floor();
+            st.snap_whole = l.whole_snapshot();
             st.frozen = l.frozen_keys();
         }
         st
