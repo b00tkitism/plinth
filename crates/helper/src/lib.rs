@@ -653,7 +653,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let mut unread = jobs::Unread::default();
                     let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut unread).await;
                     tell_changed(&events, unread.replaced).await;
-                    let _ = events.send(CoreEvent::ReindexDone { group, result, lost: unread.lost }).await;
+                    let _ = events.send(CoreEvent::ReindexDone { group, result, failed: unread.failed, lost: unread.lost }).await;
                 });
             }
             Action::RemoveOrphan { group, key } => {

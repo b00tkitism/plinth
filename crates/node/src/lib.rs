@@ -2002,6 +2002,11 @@ impl<E: NodeEngine> Node<E> {
                     l.drain_keys_found(keys, sink.now);
                 }
             }
+            ToEngine::IndexRunsFailed { group, keys, over } => {
+                if let Some(l) = self.groups.get_mut(&group).and_then(|g| g.leader_mut()) {
+                    l.index_runs_failed(keys, over, sink.now);
+                }
+            }
             // The helper replaced or removed it: never read the old file.
             ToEngine::FileChanged { path } => {
                 self.disk.invalidate(&path, &mut sink.out);

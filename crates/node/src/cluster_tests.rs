@@ -1562,6 +1562,32 @@ fn the_next_leader_never_names_its_reindex_file_as_the_last_one() {
     assert!(second > first, "{second:?} after {first:?}");
 }
 
+/// A key whose block cannot be built is left out of the next job, which goes
+/// out at once: the other keys of the group are folded without a wait.
+#[test]
+fn a_key_that_cannot_be_folded_does_not_stop_the_folds_of_its_group() {
+    use plinth_core::cmd::{RunFile, RunRef};
+    let (mut w, helpers, l) = serving_cluster();
+    let run = |n: u64| RunRef { file: RunFile::Warm { group: GROUP, seg: LogIndex(0) }, offset: n * 10, len: 10 };
+    let leader = w.nodes[l].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("a leader");
+    leader.state_mut().eng.cold = [1, 2].map(|k| (key(k), vec![run(0), run(1)])).into();
+    let job = |w: &mut World| {
+        let mut keys = Vec::new();
+        w.run_until(5_000, |w| {
+            for f in w.take_frames(helpers[l]) {
+                if let Ok(FromEngine::IndexRuns { jobs, .. }) = from_bytes::<FromEngine>(&f) {
+                    keys = jobs.into_iter().map(|(k, _)| k).collect();
+                }
+            }
+            !keys.is_empty()
+        });
+        keys
+    };
+    assert_eq!(job(&mut w), [key(1), key(2)]);
+    w.control(helpers[l], &ToEngine::IndexRunsFailed { group: GROUP, keys: vec![key(1)], over: true });
+    assert_eq!(job(&mut w), [key(2)]);
+}
+
 /// GC parts of the status: only a loaded leader knows its warm floor
 /// (others say unknown: delete nothing). The leader sends its full dead
 /// list (empty: no block file is dead yet) at once, then not until the

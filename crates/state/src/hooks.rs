@@ -212,8 +212,8 @@ pub trait LeaderEngine: ShellEngine {
     fn cont_touches(_cont: &Self::Cont, _f: impl FnMut(Key)) {}
     /// The keys `due(state, pace, nth, now, ..)` and its steps read.
     fn due_touches(_state: &State<Self>, _pace: Pace, _nth: usize, _now: LogTime, _f: impl FnMut(Key)) {}
-    /// The keys `cold_jobs_due(state, max, now, ..)` reads.
-    fn cold_touches(_state: &State<Self>, _max: usize, _now: LogTime, _f: impl FnMut(Key)) {}
+    /// The keys `cold_jobs_due(state, max, now, skip, ..)` reads.
+    fn cold_touches(_state: &State<Self>, _max: usize, _now: LogTime, _skip: impl Fn(Key) -> bool, _f: impl FnMut(Key)) {}
     /// See `State::dest_keys`.
     fn dest_keys(state: &State<Self>, cmd: &mut Self::Cmd, f: impl FnMut(KeyAt, &mut Option<GroupId>));
     /// About how many bytes `cmd` adds to a batch (the leader closes a
@@ -291,7 +291,7 @@ pub trait LeaderEngine: ShellEngine {
     /// carry it, and the load generator counts its first word.
     fn reply_error(reply: &Self::Reply) -> Option<String>;
     /// See `State::cold_jobs_due`.
-    fn cold_jobs_due(state: &State<Self>, max: usize, now: LogTime, cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs;
+    fn cold_jobs_due(state: &State<Self>, max: usize, now: LogTime, skip: impl Fn(Key) -> bool, cut: impl FnMut(&mut Vec<RunRef>) -> bool) -> ColdJobs;
     /// See `State::warm_floor`.
     fn warm_floor(state: &State<Self>) -> Option<LogIndex>;
     /// See `State::outbox_check`.

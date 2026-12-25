@@ -103,6 +103,12 @@ impl Wire for ToEngine {
                 group.encode(out);
                 put_slice(out, keys);
             }
+            ToEngine::IndexRunsFailed { group, keys, over } => {
+                put_tag(out, 16);
+                group.encode(out);
+                put_slice(out, keys);
+                over.encode(out);
+            }
             ToEngine::Dc { dc, doors } => {
                 put_tag(out, 12);
                 dc.encode(out);
@@ -155,6 +161,8 @@ impl Wire for ToEngine {
             13 => Ok(ToEngine::DiskSpace(DiskSpace::decode(r)?)),
             14 => Ok(ToEngine::NotHealed { path: String::decode(r)?, why: String::decode(r)? }),
             15 => Ok(ToEngine::Stored { request: r.u64()? }),
+            // Keys of one job: bounded by the frame.
+            16 => Ok(ToEngine::IndexRunsFailed { group: GroupId::decode(r)?, keys: r.vec("ToEngine.keys", usize::MAX)?, over: bool::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "ToEngine", tag }),
         }
     }
@@ -701,6 +709,8 @@ mod tests {
         round(FromEngine::DrainKeys { group: GroupId(3), files: vec![], max: 0, after: Some(Key::new(1, 9)) });
         round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![Key::new(1, 2), Key::new(1, 5)] });
         round(ToEngine::DrainKeys { group: GroupId(3), keys: vec![] });
+        round(ToEngine::IndexRunsFailed { group: GroupId(3), keys: vec![Key::new(1, 2)], over: false });
+        round(ToEngine::IndexRunsFailed { group: GroupId(3), keys: vec![], over: true });
     }
 
     #[test]

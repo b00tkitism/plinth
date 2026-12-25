@@ -208,7 +208,10 @@ impl<E: NodeEngine> Leader<E> {
 
     /// True if `cold_jobs_due(now)` reads a unit out of RAM (as `due_wait`).
     pub(super) fn cold_wait(&mut self, now: LogTime, disk: &mut DiskReads, sink: &mut Sink<E>) -> bool {
-        let wait = self.ask_touched(|st, f| E::cold_touches(st, MERGE_JOB_KEYS, now, f), Asker::Admitted, disk, sink).wait();
+        let merges = std::mem::take(&mut self.merges);
+        let at = sink.now;
+        let wait = self.ask_touched(|st, f| E::cold_touches(st, MERGE_JOB_KEYS, now, |k| merges.holds(k, at), f), Asker::Admitted, disk, sink).wait();
+        self.merges = merges;
         wait.map(|p| self.wait_job(p, Job::ColdJobs)).is_some()
     }
 
