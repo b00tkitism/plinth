@@ -1367,8 +1367,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     false => task.done = gone || e.contains("stale freeze") || NOT_FROZEN.iter().any(|r| e.contains(r)),
                 }
             }
-            if e.contains("only an inactive import is dropped") {
-                old_copy = true;
+            if let (Admin::DropImport { unit, .. }, true) = (&task.admin, e.contains("only an inactive import is dropped")) {
+                // As the two movers: a vshard's older copy is a stray
+                // (`drive_strays`). A key's goes now, if the source has the key.
+                old_copy = matches!(unit, MoveUnit::Key(_)) && !self.history.unserved.contains(unit);
+                task.done = !old_copy;
             }
             if e.contains("activate needs an imported key") {
                 task.done = true;
@@ -1973,7 +1976,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::DropImport if self.moving.as_ref().is_some_and(|m| m.old_copy) => {
-                // As `cluster::drop_import`.
+                // As `cluster::let_go`.
                 let heir = self.restored_as(to);
                 if !self.moving.as_ref().is_some_and(|m| m.refrozen) {
                     if self.move_step(Admin::Freeze { group: heir, unit, epoch: epoch + 1 }, heir) {
@@ -2442,7 +2445,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// one whose move there is not over.
     fn keys_elsewhere(&self, dc: DcId) -> Vec<LeftKey> {
         let mut away: BTreeMap<Key, LeftKey> = self.left.iter().filter(|((d, _), _)| *d == dc).map(|((_, key), l)| (*key, *l)).collect();
-        if let Some(m) = self.moving.as_ref().filter(|m| m.dst_dc == dc && m.stage != Stage::Release) {
+        if let Some(m) = self.moving.as_ref().filter(|m| m.dst_dc == dc) {
             if let MoveUnit::Key(key) = m.unit {
                 away.insert(key, LeftKey { key, dc: m.src_dc, epoch: DirEpoch(m.began) });
             }

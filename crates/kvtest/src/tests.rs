@@ -1560,6 +1560,26 @@ fn an_unfreeze_of_a_key_whose_vshard_left_is_done() {
     assert_eq!(h.one(unfreeze).0, KvReply::Done { version: 0 }, "the home move never ends");
 }
 
+/// A key was let go, then its vshard moved on. The `Release` comes again, from
+/// a mover that takes over a move whose record was left: the key is gone, so it
+/// is done, in the group it left and where its vshard is now.
+#[test]
+fn a_repeated_release_of_a_key_whose_vshard_left_since_is_done() {
+    let (unit, vshard) = (MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard()));
+    let done = KvReply::Done { version: 0 };
+    let release = mv(MoveCmd::Release { unit, home: DcId(2), epoch: 1 });
+    let (mut from, mut to) = (H::new(), away_group(vshard));
+    from.put(1, 7, None);
+    from.put(2, 7, None);
+    assert!(matches!(from.one(release.clone()).0, KvReply::Err(CoreError::Invalid(_))), "it is served here");
+    assert_eq!(from.one(mv(MoveCmd::Freeze { unit, epoch: 1 })).0, done);
+    assert_eq!(from.one(release.clone()).0, done);
+    move_over(&mut from, &mut to, vshard, 2);
+    assert_eq!(from.one(release.clone()).0, done, "the home move never ends");
+    assert_eq!(to.one(release).0, done);
+    assert!(to.s.let_go(unit, Some(DcId(2))), "its new home is known here");
+}
+
 /// Sim seed 420: a unit's entries wait under its source hold until the
 /// group it came from is drained, and only a group serving the unit
 /// requeues them. A unit frozen to move on before that strands them: its
@@ -1591,6 +1611,61 @@ fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
         let requeue = h.s.requeue_due(|_, _| Some(OTHER), &drained, 16).expect("a requeue");
         assert_eq!(h.one(requeue).1.outbox.len(), 1, "{unit:?}: the credit goes");
         assert_eq!(h.one(freeze).0, KvReply::Done { version: 0 }, "{unit:?}");
+    }
+}
+
+/// A group restored from a state in which entries of a vshard waited for its
+/// last move, those of a key of it for the key's too, and another key was on
+/// its way to another DC. The vshard went to another group since, so all that is
+/// over: the old copy is frozen, and the entries go, in order.
+#[test]
+fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() {
+    const NEW: GroupId = GroupId(9);
+    let done = KvReply::Done { version: 0 };
+    let (vshard, moved) = (MoveUnit::VShard(key(1).vshard()), MoveUnit::Key(key(1)));
+    let leaving = (2..).map(key).find(|k| k.vshard() == key(1).vshard()).unwrap();
+    let debit = |amount| KvCmd::Debit { from: key(1), to: KeyAt { key: key(2), dc: DC }, group: Some(OTHER), amount };
+    let (mut old, mut far) = (H::of(OTHER, DC), away_group(moved));
+    old.put(1, 1, None);
+    let mut h = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+    h.s.set_map(MapEpoch(2), &[key(1).vshard()]);
+    move_in(&mut old, &mut h, vshard, 2);
+    h.one(debit(1));
+    move_over(&mut h, &mut far, moved, 2);
+    move_in(&mut far, &mut h, moved, 3);
+    h.one(debit(2));
+    assert_eq!(h.one(mv(MoveCmd::Freeze { unit: MoveUnit::Key(leaving), epoch: 1 })).0, done);
+
+    let mut r = restored_as(&mut h, NEW);
+    let freeze = |epoch| mv(MoveCmd::FreezeStray { vshard: key(1).vshard(), epoch });
+    assert!(matches!(r.one(freeze(2)).0, KvReply::Err(CoreError::Invalid(_))), "served here since that move");
+    assert!(r.s.sh.key_served(key(1)));
+    assert_eq!(r.one(freeze(3)).0, done);
+    assert!(r.s.frozen(vshard));
+    let out = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
+    let amounts: Vec<u64> = out.entries.iter().map(|e| match e.entry.item { KvItem::Credit { amount, .. } => amount, _ => 0 }).collect();
+    assert_eq!(amounts, [1, 2]);
+    assert!(!r.s.drained(vshard), "they are on their way");
+    r.one(ack(sk(NEW, OTHER), out.last.0, restored_epoch(NEW)));
+    assert!(r.s.drained(vshard), "its new group waits for ever");
+    // The leader may propose it twice.
+    assert_eq!(r.one(freeze(3)).0, done);
+    assert_eq!(r.one(mv(MoveCmd::Release { unit: vshard, home: DC, epoch: 3 })).0, done);
+    assert!(r.s.frozen_keys().is_empty() && !r.s.sh.vshards.contains_key(&key(1).vshard()));
+    assert!(matches!(r.one(freeze(3)).0, KvReply::Err(CoreError::Invalid(_))), "gone");
+}
+
+/// A group is asked by a `Freeze` whether it has what a move brought. An import
+/// of a move before that one is still there, and no freeze will ever get it: the
+/// answer says so, not that something waits, which passes.
+#[test]
+fn the_freeze_of_an_older_import_says_what_it_is() {
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard())] {
+        let (mut from, mut to) = (H::new(), away_group(unit));
+        from.put(1, 7, None);
+        import_in(&mut from, &mut to, unit, 2);
+        let KvReply::Err(CoreError::Invalid(why)) = to.one(mv(MoveCmd::Freeze { unit, epoch: 9 })).0 else { panic!("an import was frozen") };
+        assert!(why.contains("cannot be frozen"), "{why}");
     }
 }
 

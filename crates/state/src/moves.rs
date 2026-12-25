@@ -43,7 +43,7 @@
 
 use std::collections::VecDeque;
 
-use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef};
+use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef, Requeue};
 use plinth_core::{DcId, GroupId, Key, LeftKey, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
@@ -243,7 +243,7 @@ impl<E: ShellEngine> State<E> {
 
     pub(crate) fn apply_move(&mut self, ctx: Ctx, m: &MoveCmd, fx: &mut Effects<E>) -> CoreReply {
         match m {
-            MoveCmd::Freeze { unit, epoch } => self.freeze(ctx, *unit, *epoch, fx),
+            MoveCmd::Freeze { unit, epoch } => self.freeze(ctx, *unit, *epoch, false, fx),
             MoveCmd::Import { unit, object } => {
                 let r = self.import(*unit, object);
                 // Index lookups in flight do not know the new keys.
@@ -260,6 +260,7 @@ impl<E: ShellEngine> State<E> {
             MoveCmd::Release { unit, home, epoch } => self.release(*unit, *home, *epoch, fx),
             MoveCmd::Unfreeze { unit, epoch } => self.unfreeze(*unit, *epoch, fx),
             MoveCmd::DropImport { unit, epoch } => self.drop_import(*unit, *epoch, fx),
+            MoveCmd::FreezeStray { vshard, epoch } => self.freeze(ctx, MoveUnit::VShard(*vshard), *epoch, true, fx),
         }
     }
 
@@ -286,30 +287,36 @@ impl<E: ShellEngine> State<E> {
     /// active here or the step is stale; a repeat freeze answers Ok and only
     /// notes a later move's epoch. A closing slice runs first (see the module
     /// docs), then the unit's stream positions are noted (`drained`).
-    fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+    /// `gone`: a vshard that went to another group after the state this group was
+    /// restored from. What a move has to wait for was over when the old group let
+    /// it go, so it refuses nothing here: a key frozen in that state goes with the
+    /// vshard, and entries held in it go on.
+    fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, gone: bool, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
         }
-        if self.waits_for_last_move(unit) {
-            return invalid("entries of the unit still wait for an earlier move");
-        }
+        let waits = || invalid("entries of the unit still wait for an earlier move");
         match unit {
             MoveUnit::VShard(v) => {
                 match self.sh.vshards.get(&v).map(|vs| vs.status) {
                     None => return invalid("unknown vshard"),
                     Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported vshard cannot be frozen"),
+                    Some(UnitStatus::Active) if !gone && self.waits_for_last_move(unit) => return waits(),
                     Some(UnitStatus::Active) => {}
                 }
                 // A key frozen for its home move: the steps that end that
                 // move come to this group, so the key's vshard stays until
                 // then. The vshard's move aborts and is tried again.
                 let frozen = |k: Key| k.vshard() == v && self.sh.units.status_of(bkey(k)) == Some(UnitStatus::Frozen);
-                if self.sh.outbox.streams.marks.keys().any(|u| matches!(*u, MoveUnit::Key(k) if frozen(k))) {
+                if !gone && self.sh.outbox.streams.marks.keys().any(|u| matches!(*u, MoveUnit::Key(k) if frozen(k))) {
                     return invalid("a key of the vshard is moving to another DC");
                 }
                 if !self.slice_now(ctx, true, fx) {
                     return Err(CoreError::RetryLater { ms: 1 });
+                }
+                if gone {
+                    self.end_waits(v, fx);
                 }
                 if let Some(vs) = self.sh.vshards.get_mut(&v) {
                     vs.status = UnitStatus::Frozen;
@@ -325,6 +332,7 @@ impl<E: ShellEngine> State<E> {
                 match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
                     Some(UnitStatus::Frozen) => return self.frozen_again(unit, epoch),
                     Some(UnitStatus::Inactive) => return invalid("an imported key cannot be frozen"),
+                    _ if self.waits_for_last_move(unit) => return waits(),
                     // A key never written is frozen too: its export is an empty key.
                     Some(UnitStatus::Active) | None => {
                         if !self.slice_now(ctx, true, fx) {
@@ -338,6 +346,15 @@ impl<E: ShellEngine> State<E> {
         self.mark_unit(unit, epoch);
         fx.moves.push(MoveEvent::Frozen(unit));
         done0()
+    }
+
+    /// The entries that wait in `v` for the group it, or a key of it, came from
+    /// go on. The vshard's last: a key's held under it are older than those of
+    /// the key's own hold, and stay in front of them that way.
+    fn end_waits(&mut self, v: VShardId, fx: &mut Effects<E>) {
+        let of_keys = self.sh.outbox.streams.held.keys().filter(|k| matches!(**k, HeldKey::Src(MoveUnit::Key(b)) if b.vshard() == v));
+        let keys = of_keys.copied().chain([HeldKey::Src(MoveUnit::VShard(v))]).map(|k| (k, None)).collect();
+        self.sh.outbox.requeue(&Requeue { keys }, &mut fx.outbox);
     }
 
     /// Note what `unit`, gone or going with the move to `epoch`, has in flight.
@@ -673,9 +690,11 @@ impl<E: ShellEngine> State<E> {
                     // Bouncing to this DC would come back to this vshard.
                     return invalid("a key released here must move to another DC");
                 }
-                let away = self.sh.vshards.get(&key.vshard()).is_some_and(|vs| vs.away.contains_key(&key));
+                // A frozen key holds its vshard here: if that moved on, the key
+                // was released before.
+                let gone = self.sh.vshards.get(&key.vshard()).is_none_or(|vs| vs.away.contains_key(&key));
                 match self.sh.units.get(&bkey(key)).map(|b| b.status()) {
-                    None if away => return done0(),
+                    None if gone => return done0(),
                     Some(UnitStatus::Frozen) if self.sh.vshards.contains_key(&key.vshard()) => {
                         self.remove_key(bkey(key));
                         self.note_away(key, home);
@@ -769,6 +788,7 @@ impl<E: ShellEngine> State<E> {
             | MoveCmd::Unfreeze { unit, .. }
             | MoveCmd::DropImport { unit, .. }
             | MoveCmd::ImportDelta { unit, .. } => *unit,
+            MoveCmd::FreezeStray { vshard, .. } => MoveUnit::VShard(*vshard),
         };
         match unit {
             MoveUnit::Key(k) => f(bkey(k)),

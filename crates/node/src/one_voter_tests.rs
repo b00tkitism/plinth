@@ -2083,6 +2083,127 @@ fn a_restored_group_without_vshards_delivers_what_it_still_had() {
     assert!(arrived, "{}", c.w.describe());
 }
 
+/// Group 1 gave key `a`'s vshard to group 2 after the snapshot it is restored
+/// from. In that one, another key of the vshard is frozen for a move to another
+/// DC, which was undone since: no step comes for it any more. The old copy is
+/// frozen all the same and takes nothing: what group 2 had on its way to group 1
+/// for `a` arrives where `a` is now, once.
+#[test]
+fn a_restored_group_takes_nothing_for_a_vshard_it_gave_away() {
+    let o = Ho { lag: false, restart: false, spill: false };
+    let (a, b) = (key(42), key(7));
+    let other = (0..).map(key).find(|k| k.vshard() == a.vshard() && *k != a).expect("a key of the vshard");
+    let (mut c, _, from_1, from_2) = handover_world(a, b, o);
+    let (moving, unit) = (MoveUnit::Key(other), MoveUnit::VShard(a.vshard()));
+    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit: moving, epoch: 1 }), Ok(()));
+    let frozen = c.status(0, G1).applied.0;
+    assert!((0..30).any(|_| c.newest_snapshot(G1).is_some_and(|s| s >= frozen) || c.run_until(1_000, |_, _| false)), "no snapshot");
+    let s = c.newest_snapshot(G1).unwrap_or(0);
+    assert_eq!(c.step(0, Admin::Unfreeze { group: G1, unit: moving, epoch: 1 }), Ok(()));
+    move_live(&mut c, a.vshard(), 2);
+
+    c.w.frozen = Some(0);
+    c.w.cut = None;
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    members(&mut c, G1, &[]);
+    for i in [1, 2] {
+        assert_eq!(c.step(i, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+    }
+    members(&mut c, G3, &[3]);
+    assert_eq!(c.step(2, start), Ok(()));
+    serve_restored(&mut c, 2, &[quiet_key()]);
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    assert!(c.run_until(20_000, |w, _| drained(w, 1, G2) && drained(w, 2, G3)), "queues not drained: {}", c.w.describe());
+    c.run_until(5_000, |_, _| false);
+    let start = plinth_kvtest::INITIAL_BALANCE;
+    assert_eq!(balance(&mut c, 1, 60, a), start - from_1 + from_2, "every credit from group 2 once: {}", c.w.describe());
+    assert_eq!(balance(&mut c, 1, 61, b), start - from_2 + from_1, "every credit from group 1 once");
+    let copy = c.w.nodes[2].leader_state(G3).and_then(|s| s.vshards().find(|v| v.0 == a.vshard()));
+    assert_eq!(copy.map(|v| v.1), Some(plinth_state::store::UnitStatus::Frozen), "kept, and not served");
+    // Nobody ended the other key's move here: the copy goes nevertheless.
+    assert_eq!(c.step(2, Admin::Release { group: G3, unit, home: DcId(1), epoch: 2 }), Ok(()));
+}
+
+/// A restored group serves a vshard as soon as the map gives it that one. Its
+/// timers wait until the map names the old group for none any more: one of them
+/// may go to another group still, with a move that is just being committed. They
+/// wait in a new process too, until it has a map.
+#[test]
+fn a_restored_group_fires_no_timer_before_it_knows_which_vshards_it_has() {
+    type Timed = plinth_kvtest::KvProbe<true, { plinth_kvtest::DUE }>;
+    let (k, other) = (key(42), key(7));
+    let (mut c, s) = lone_with_snapshot_of::<Timed>(&[k, other]);
+    c.w.disks[1].files.insert(plinth_kvtest::PROBE_PATH.into(), vec![0]);
+    let fired = |c: &mut LoneOf<Timed>| {
+        c.run_until(1_000, |_, _| false);
+        c.w.nodes[1].leader_timers(G3).expect("leads").1
+    };
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
+    serve_restored(&mut c, 1, &[k]);
+    assert!(matches!(c.ask(1, 4, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
+    assert_eq!(fired(&mut c), 0, "the other vshard may still go");
+    c.epoch = MapEpoch(3);
+    c.map[usize::from(other.vshard().0)] = (other.vshard(), G3, MapEpoch(2));
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    assert!(fired(&mut c) > 0, "{}", c.w.describe());
+
+    assert!(matches!(c.ask(1, 5, send(k, 5)), KvReply::Done { .. }), "{}", c.w.describe());
+    c.w.restart(1, restore_tune(config(2)));
+    c.helpers[1] = c.w.connect_test(1, Listener::Control);
+    c.wait_serving(1, G3, 10_000);
+    assert_eq!(fired(&mut c), 0, "it knows no map");
+    c.helpers[1] = c.connect_helper(1);
+    assert!(fired(&mut c) > 0, "{}", c.w.describe());
+}
+
+/// Group 2 is restored from a state in which entries of a vshard wait until
+/// group 1, which had it before, is drained. The map is one epoch on: a move of
+/// the vshard was given up. Nothing is changed in it, or its entries could
+/// overtake those of group 1. With an open move that brought the vshard back
+/// since it is asked for that, and it is an old copy: frozen, whatever waits.
+#[test]
+fn a_restored_group_tells_an_undone_move_from_one_that_took_the_vshard() {
+    let (a, to) = (key(42), key(7));
+    let (v, unit) = (a.vshard(), MoveUnit::VShard(a.vshard()));
+    let mut c = Lone::new(3, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit, epoch: 1 }), Ok(()));
+    // Nobody knows the group of `to`: group 1 is not drained.
+    c.map[usize::from(to.vshard().0)] = (to.vshard(), GroupId(9), MapEpoch(1));
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(2), entries: c.map.clone() });
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, transfer(a, to)), KvReply::Done { .. }));
+    move_live(&mut c, v, 3);
+    assert!(matches!(c.ask(1, 3, transfer(a, to)), KvReply::Done { .. }));
+    let written = c.status(1, G2).applied.0;
+    assert!((0..30).any(|_| c.newest_snapshot(G2).is_some_and(|s| s >= written) || c.run_until(1_000, |_, _| false)), "no snapshot");
+
+    c.w.frozen = Some(1);
+    let s = c.newest_snapshot(G2).unwrap_or(0);
+    let start = store_restored_base(&mut c.s3, G2, G3, s);
+    let map = |c: &mut Lone, epoch: u64| {
+        c.map[usize::from(v.0)] = (v, G2, MapEpoch(epoch));
+        c.w.control(c.helpers[2], &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(epoch), entries: c.map.clone() });
+    };
+    map(&mut c, 4);
+    assert_eq!(c.step(2, start), Ok(()));
+    c.wait_serving(2, G3, 10_000);
+    c.run_until(3_000, |_, _| false);
+    let now = |c: &Lone| {
+        let state = c.w.nodes[2].leader_state(G3).expect("leads");
+        (state.frozen(unit), state.has_held())
+    };
+    assert_eq!(now(&c), (false, true));
+    map(&mut c, 6);
+    assert_eq!(c.step(2, Admin::Freeze { group: G3, unit, epoch: 5 }), Ok(()));
+    assert_eq!(now(&c), (true, false));
+}
+
 /// After the handover nothing of the old group is taken: a late frame
 /// from it (here from a peer standing in for its old engine) opens no
 /// stream and applies nothing, and a frame still addressed to it is

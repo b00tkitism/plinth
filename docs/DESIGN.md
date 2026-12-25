@@ -359,10 +359,11 @@ again. Engines of one cluster run one version.
 A lost sync window loses whatever its entries did, core commands included,
 but never an admin step the helper was told is done: in this mode a leader
 answers an applied step (and a member change) only once the quorum-durable
-index (above) reached its entry, so a quorum holds it on disk: its own
-`syncfs` is not enough, as a window both followers lose takes the step back
-with the next leader. That is up to one sync period later. Otherwise a lost step would
-stay lost after the helper went on with the next one; a home move would end
+index (above) reached its entry, so a quorum holds it on disk. A step it
+answers from the state it has (a repeated import, `Kept`) waits for everything
+applied so far. Its own `syncfs` is not enough, as a window both followers lose
+takes the step back with the next leader. That is up to one sync period later.
+Otherwise a lost step would stay lost after the helper went on with the next one; a home move would end
 with the key still frozen at its source, refused as moved forever. A
 leadership that ends first answers it as of unknown outcome, and the helper
 repeats it (every step is idempotent).
@@ -481,11 +482,15 @@ count in the planner):
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
    alarm. (Its move is over, so a snapshot of G had it once; one whose move
-   is still open is left to that move, below.) G2 takes no delivery before the
-   map names it for the first of them.
+   is still open is left to that move, below.)
    One that left G after S is still in G2: the map names its new
    group at a higher epoch, so G2 gets no request for it, and G2's leader
-   freezes it before any timer runs. It lets it go only when told to: it names
+   freezes it (`MoveCmd::FreezeStray`). Nothing refuses that: whatever a move's
+   `Freeze` waits for (a key on its way to another DC, entries held for the
+   vshard's last move) was over when G let the vshard go. G2 takes no delivery
+   and fires no timer before that applied, nor while the map still names G for
+   a vshard it serves: a move out of G may just be committed. What the old copy
+   took would be lost with it. It lets it go only when told to: it names
    it to its helper (`GroupStatus::strays`), and the planner has it released
    once the new group has the vshard for good (`Admin::Kept`, "The vshard map
    and live moves").
@@ -499,7 +504,8 @@ that group's, and a key's home move is finished there. If the import came
 after S, the vshard or key goes back to the source, which holds it frozen
 until the move ends. G2 may then hold the unit all the same, as it was when G
 gave it away long before: what the move brought is told from that by its epoch
-(`cluster::came`), and an older copy is never served. A vshard goes back too of which only the base of a live move
+(`cluster::came`), and an older copy is never served. G2 is asked before the map
+names it, which freezes that copy whatever waits in it. A vshard goes back too of which only the base of a live move
 came before S and the delta after it (`VShard::lacks_delta`), unless the
 source let it go already: then the base is all there is, and G2 serves it. No
 move starts between a lost group and the one restored from it.
@@ -517,12 +523,21 @@ snapshot had. The mover ends the move with an alarm that names what was moved
 in S3. Nothing imports it from there by itself.
 
 A restored group may still hold a unit that the old one gave away after S. A
-move that brings it back finds that copy in place of an import: the import is
-refused, the move is undone, and with it goes the old copy
-(`cluster::drop_import`). The next try then works.
+move that brings it back finds that copy in place of an import, whether the
+group was restored since the move began or long before: the import is refused
+and the move is undone. It ends there (`cluster::drop_import`): the old copy is
+none of its business. A vshard's is a stray like any other, which the planner
+has released once the vshard's group has it for good. A key's goes at once,
+unless the source turns out to have none. The next try then works.
 
 If the source was restored from a copy without the unit, an undone move has
 nowhere to go back to, and ends with the same alarm.
+
+A key whose home move was undone is served in its own DC before the mover asks
+anything of the target DC, which may be cut off: only the rest waits for that DC
+(`HomeMover::undone`), the target's `DropImport` and the end of the records.
+Until then the key serves, but cannot move again. If the target DC is gone for
+good, an operator deletes the record, `moves/u<key>` in the source DC's etcd.
 
 The step that ended a key's home move may be among the lost writes too, and
 then nobody sends it again.
@@ -558,10 +573,12 @@ then nobody sends it again.
   serves the key. If S is from before the import, G2 must not serve a new, empty
   key in its place, nor what G had of the key before it left the DC once. So the
   move is recorded in the target DC's etcd too, from before the import until
-  G has the key for good, and G2's base names the key as the old home's
-  (`homemove::keys_elsewhere`), like one that left. With that record the note
-  that the key left the DC once goes as well (`HomeMover::arrived`). No move of
-  the key starts while one of its last is recorded in either DC.
+  the source let the key go, and G2's base names the key as the old home's
+  (`homemove::keys_elsewhere`), like one that left; a key that G served at the
+  move's epoch stays. The note that the key left the DC once goes as soon as G
+  has the key for good (`HomeMover::arrived`). No move of the key starts while
+  its last one is recorded in either DC: gone on to a third DC, the key would
+  leave a copy in the first that nobody lets go.
 
 **Self-fence.** The detector sees a helper's registration missing, not
 its engine: a live engine whose helper died, hung or lost etcd would keep

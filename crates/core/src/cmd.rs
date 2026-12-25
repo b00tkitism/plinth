@@ -11,7 +11,7 @@
 use crate::config::GroupTune;
 use crate::engine::StreamEntry;
 use crate::peer::MovedUnit;
-use crate::{Key, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq};
+use crate::{Key, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use serde::{Deserialize, Serialize};
 
 /// The log commands every engine shares. An
@@ -515,6 +515,15 @@ pub enum MoveCmd {
         object: ObjectRef,
         /// The move's epoch (its `Activate`'s): refused unless the import
         /// here is at the epoch just before it.
+        epoch: u64,
+    },
+    /// Stop serving a vshard that went to another group after the state this
+    /// group was restored from. Its move is over, so nothing that a move waits
+    /// for refuses it, as it would a `Freeze`.
+    FreezeStray {
+        /// The vshard.
+        vshard: VShardId,
+        /// Its epoch in the map.
         epoch: u64,
     },
 }

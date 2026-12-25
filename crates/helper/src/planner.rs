@@ -2699,6 +2699,34 @@ pub(crate) mod tests {
         assert_eq!(d.mover.cluster.steps().len(), 3);
     }
 
+    /// A move brings such a vshard back to the restored group, which still has
+    /// the old copy and takes no import. The move ends first, then the copy goes.
+    #[tokio::test]
+    async fn a_move_into_a_group_with_a_stray_ends_and_the_stray_goes() {
+        const V: VShardId = VShardId(4);
+        let unit = MoveUnit::VShard(V);
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(2), NodeId(2));
+        c.statuses.insert(NodeId(1), vec![GroupStatus { strays: vec![V], ..status(1, Role::Leader, 1, 100) }]);
+        c.says.push((Admin::DropImport { group: dc1(1), unit, epoch: 8 }, "Invalid(\"only an inactive import is dropped\")".into()));
+        let (_tx, rx) = plinth_directory::static_view(view_for(&c));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(4) };
+        put_map(&m, &[(V.0, 2, 7)]).await;
+        let open = MoveIntent { unit, from: dc1(2), to: dc1(1), epoch: 7, dcs: None, dir: String::new(), object: None };
+        m.map.put(&m.keys.move_key(unit), &intent_value(&open)).await.unwrap();
+        let mut d = Driver { clock: || 1_000, ..Driver::new(m, rx, NodeId(7), cfg()) };
+        let log = d.round(1_000).await.unwrap();
+        assert_eq!(d.mover.map.get(&d.mover.keys.move_key(unit)).await.unwrap(), None, "{log:?}");
+        let steps = [
+            Admin::Unfreeze { group: dc1(2), unit, epoch: 8 },
+            Admin::Kept { group: dc1(2), unit, epoch: 8 },
+            Admin::Freeze { group: dc1(1), unit, epoch: 8 },
+            Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 8 },
+        ];
+        assert_eq!(d.mover.cluster.steps(), steps, "{log:?}");
+    }
+
     /// Without its leader's word nobody knows where a group's log ends or
     /// begins.
     #[test]

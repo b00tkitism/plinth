@@ -212,3 +212,26 @@ fn a_restored_group_lets_go_what_it_gave_away_once_that_is_stored() {
     assert_eq!((s.owner(v), s.value(key)), (H, 2));
     s.finish();
 }
+
+/// The vshard is sent back to G at once, while G still has the copy from
+/// before. G takes no import of it: that move ends, and the next one works.
+#[test]
+fn a_vshard_comes_back_to_a_restored_group_that_still_has_its_old_copy() {
+    let mut s = Script::new();
+    let key = key_of_g(&s);
+    let v = key.vshard();
+    s.put(key, 1);
+    s.store(G);
+    s.moved(v, H);
+    s.put(key, 2);
+    let on = spare(&s);
+    let g2 = s.lose(G, on);
+    assert!(has(&s.w, g2, v), "its snapshot is from before the move");
+    s.move_vshard(v, g2);
+    assert!(s.until(180_000, |w| w.moving.is_none()), "the move did not end\n{}", s.notes());
+    assert_eq!((s.owner(v), s.value(key)), (H, 2));
+    assert!(s.until(30_000, |w| !has(w, g2, v)), "the old copy is kept for ever\n{}", s.notes());
+    s.moved(v, g2);
+    assert_eq!((s.owner(v), s.value(key)), (g2, 2));
+    s.finish();
+}

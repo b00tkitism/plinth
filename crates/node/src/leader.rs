@@ -671,9 +671,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     strays_seen: bool,
     /// Those it found last (`GroupStatus::strays`).
     strays: Vec<VShardId>,
-    /// The map names the group this one was restored from, not this one yet:
-    /// it takes no delivery (`delivery_waits`).
+    /// The map still gives a vshard served here to a group this one was
+    /// restored from, or is not known yet (`unsettled`).
     map_behind: bool,
+    /// One of the strays is not frozen yet.
+    stray_served: bool,
     /// Units asked after by `Admin::Kept` and not stored yet, each at its
     /// epoch with the log index a stored snapshot must cover: one per move
     /// that waits for its end.
@@ -840,6 +842,7 @@ impl<E: NodeEngine> Leader<E> {
             strays_seen: false,
             strays: Vec::new(),
             map_behind: false,
+            stray_served: false,
             kept_past: BTreeMap::new(),
             retargeting: Vec::new(),
             stats: GroupStats::default(),
@@ -2755,32 +2758,35 @@ impl<E: NodeEngine> Leader<E> {
     /// A restored group may hold vshards that the old one gave to others
     /// after the state it was restored from: the map names another group at
     /// an epoch above the one here. Their moves are over, so no step comes
-    /// for them any more: this leader freezes them, so that no timer of the
-    /// old copy runs. It lets none go by itself: the new group may have lost
-    /// its copy, and this is the last one then (`GroupStatus::strays`). Looked
-    /// for again every second; the map may be from before a move, or from
-    /// before the restore gave this group its vshards (`map_behind`).
-    fn freeze_strays(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+    /// for them any more: this leader freezes them, and nothing reaches the old
+    /// copies before that applied (`unsettled`). It lets none go by itself: the
+    /// new group may have lost its copy, and this is the last one then
+    /// (`GroupStatus::strays`). Looked for again every second (`again`): the map
+    /// may be from before a move, and raft may drop a freeze.
+    fn freeze_strays(&mut self, again: bool, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let propose = again || !self.strays_seen || self.map_behind;
         self.strays_seen = true;
         self.strays.clear();
         let old = self.state.feed_history().restored();
         if old.is_empty() {
             return;
         }
-        let (mut ours, mut olds) = (false, false);
+        self.map_behind = !env.routing.known();
         let mut steps = Vec::new();
         for (v, status, here) in self.state.vshards() {
-            let named = env.routing.group_of(v);
-            ours |= named == Some(self.group);
-            olds |= old.iter().any(|r| Some(r.group) == named);
+            let (served, named) = (status == UnitStatus::Active, env.routing.group_of(v));
+            if old.iter().any(|r| Some(r.group) == named) {
+                self.map_behind |= served;
+                continue;
+            }
             let Some(o) = env.routing.owner_entry(v).filter(|o| o.group != self.group && o.epoch.0 > here) else { continue };
             self.strays.push(v);
-            if status == UnitStatus::Active {
-                steps.push(MoveCmd::Freeze { unit: MoveUnit::VShard(v), epoch: o.epoch.0 });
+            if served {
+                steps.push(MoveCmd::FreezeStray { vshard: v, epoch: o.epoch.0 });
             }
         }
-        self.map_behind = olds && !ours;
-        for step in steps {
+        self.stray_served = !steps.is_empty();
+        for step in steps.into_iter().filter(|_| propose) {
             self.propose(E::Cmd::from(CoreCmd::Move(step)), Waiter::Nobody, raw, env, sink);
         }
     }
@@ -2802,18 +2808,26 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Whether this group, restored from an older copy, may still serve what
+    /// another one has by now. What a delivery or a timer did to that would go
+    /// with it, so all of them wait: for the map to give this group the old
+    /// one's vshards (before that the restore freezes the keys on their way to
+    /// another DC, and a move from the old group may still be committed), then
+    /// for the freeze of the strays (`freeze_strays`).
+    fn unsettled(&self) -> bool {
+        self.map_behind || self.stray_served || (!self.strays_seen && !self.state.feed_history().restored().is_empty())
+    }
+
     /// Whether a delivery on `stream` must wait: from a group restored as
     /// another (it sends nothing any more: a late frame would open its
     /// stream again from 0), or on a stream not known here from a group
     /// whose voters are not known yet or that was restored from one this
     /// group's state still takes for alive (its `Retarget` has not applied:
     /// the frame would open the stream at 0 and apply again what the old
-    /// stream applied). A restored group waits with all until the map gives
-    /// it its vshards: before that the restore freezes the keys on their way
-    /// to another DC, and what such a one took would not go along. The source
-    /// sends again after its timeout.
+    /// stream applied). A restored group waits with all while it is
+    /// `unsettled`. The source sends again after its timeout.
     fn delivery_waits(&self, stream: StreamKey, env: &Env<'_, E>) -> bool {
-        if self.map_behind || (!self.strays_seen && !self.state.feed_history().restored().is_empty()) {
+        if self.unsettled() {
             return true;
         }
         let (routing, src) = (&env.routing, stream.src_group);
@@ -3014,8 +3028,8 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.expire_rounds(raw, env, sink);
         self.retarget_tick(trim_due, raw, env, sink);
-        if trim_due || !self.strays_seen || self.map_behind {
-            self.freeze_strays(raw, env, sink);
+        if trim_due || !self.strays_seen || self.unsettled() {
+            self.freeze_strays(trim_due, raw, env, sink);
         }
         for (stream, to) in self.outbox.tick(sink.now, &self.state) {
             let Some(to) = to else { continue };
@@ -3319,9 +3333,13 @@ impl<E: NodeEngine> Leader<E> {
     /// per timer at a time (`timers`). A step whose reads would not start
     /// at once is left for the next tick. Nothing is prepared while the
     /// pipeline or memory is at its limit, checked before each kind:
-    /// one kind's proposals may fill the pipeline. Apply fires a timer
-    /// once, so a repeat (a new leader) is a no-op.
+    /// one kind's proposals may fill the pipeline; none while the group is
+    /// `unsettled`. Apply fires a timer once, so a repeat (a new leader) is a
+    /// no-op.
     pub(super) fn fire_timers(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.unsettled() {
+            return;
+        }
         let now = self.batcher.stamp(sink.wall_ms);
         for nth in 0.. {
             if admission::hold_background(&self.load(env)) {
@@ -3621,7 +3639,8 @@ impl<E: NodeEngine> Leader<E> {
 
     /// `Admin::Kept`: whether the loss of one engine leaves `unit` in this
     /// group, as it is at `epoch` or later. What is applied is committed, so
-    /// other voters have it. A lone voter's log is on one disk: its restore
+    /// other voters have it, on their disks once this is answered
+    /// (`answer_admin`). A lone voter's log is on one disk: its restore
     /// knows only what a stored snapshot holds, and one is taken at once.
     fn kept(&mut self, unit: MoveUnit, epoch: u64, raw: &Raw, env: &Env<'_, E>) -> Result<(), String> {
         if self.state.unit_epoch(unit).is_none_or(|e| e < epoch) {
@@ -3908,7 +3927,8 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Answer "done" to `admin`, applied at log index `index`: at once
+    /// Answer "done" to `admin`, applied at log index `index` or answered from
+    /// the state as of it: at once
     /// when the log syncs on commit; in periodic mode once a quorum holds
     /// the entry on disk, as a power loss would take back the step with its
     /// sync window after the helper went on with the next one
@@ -4260,6 +4280,12 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mv = |cmd: MoveCmd| Some(E::Cmd::from(CoreCmd::Move(cmd)));
         let cmd = match &admin {
+            // The map is past the epoch it names: a mover asks a group restored
+            // from an older copy for what a move brought (`cluster::came` of the
+            // helper). A copy from before that move went since, too.
+            Admin::Freeze { unit: MoveUnit::VShard(v), epoch, .. } if env.routing.owner_entry(*v).is_some_and(|o| o.epoch.0 > *epoch) => {
+                mv(MoveCmd::FreezeStray { vshard: *v, epoch: *epoch })
+            }
             Admin::Freeze { unit, epoch, .. } => mv(MoveCmd::Freeze { unit: *unit, epoch: *epoch }),
             Admin::Activate { unit, epoch, .. } => mv(MoveCmd::Activate { unit: *unit, epoch: *epoch }),
             Admin::Release { unit, home, epoch, .. } => mv(MoveCmd::Release { unit: *unit, home: *home, epoch: *epoch }),
@@ -4306,8 +4332,9 @@ impl<E: NodeEngine> Leader<E> {
             Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. }
                 if self.state.imported(*unit, object, matches!(admin, Admin::ImportDelta { .. })) =>
             {
-                // Its first answer was lost.
-                sink.admin_done(admin.clone(), Ok(()));
+                // Its first answer was lost, or waits for a quorum's disks as
+                // this one does.
+                self.answer_admin(admin.clone(), self.state.applied().0, sink);
                 None
             }
             Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } => {
@@ -4364,8 +4391,10 @@ impl<E: NodeEngine> Leader<E> {
                 None
             }
             Admin::Kept { unit, epoch, .. } => {
-                let kept = self.kept(*unit, *epoch, raw, env);
-                sink.admin_done(admin.clone(), kept);
+                match self.kept(*unit, *epoch, raw, env) {
+                    Ok(()) => self.answer_admin(admin.clone(), self.state.applied().0, sink),
+                    Err(why) => sink.admin_done(admin.clone(), Err(why)),
+                }
                 None
             }
             _ => {
