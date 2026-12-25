@@ -364,7 +364,7 @@ impl<E: ShellEngine> State<E> {
         self.sh.outbox.streams.held.keys().any(|k| match *k {
             HeldKey::Src(MoveUnit::Key(b)) => unit_has(unit, b),
             HeldKey::Src(held) => held == unit,
-            HeldKey::Dst(..) => false,
+            HeldKey::Dst(..) | HeldKey::Dc(_) => false,
         })
     }
 

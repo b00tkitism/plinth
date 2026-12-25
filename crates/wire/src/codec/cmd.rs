@@ -1,8 +1,8 @@
 //! Log command parts every engine shares (`plinth_core::cmd`), and the
 //! batch and entry around an engine's commands.
 
-use super::{put_slice, put_tag, DecodeError, Reader, Wire};
-use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, StreamEpoch, HeldKey, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
+use super::{put_bytes, put_slice, put_tag, DecodeError, Reader, Wire};
+use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, EntryData, ForgetStreams, StreamEpoch, HeldKey, HeldRecord, IndexMerge, MoveCmd, ObjectRef, PagesFreed, RecordAt, Requeue, RunFile, RunRef, Slice};
 use plinth_core::config::{FollowerApply, GroupTune};
 use plinth_core::engine::StreamEntry;
 use plinth_core::limits::CURSOR_NAME_MAX;
@@ -70,12 +70,17 @@ impl Wire for HeldKey {
                 dc.encode(out);
                 unit.encode(out);
             }
+            HeldKey::Dc(dc) => {
+                put_tag(out, 2);
+                dc.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
             0 => Ok(HeldKey::Src(MoveUnit::decode(r)?)),
             1 => Ok(HeldKey::Dst(DcId::decode(r)?, MoveUnit::decode(r)?)),
+            2 => Ok(HeldKey::Dc(DcId::decode(r)?)),
             tag => Err(DecodeError::BadTag { what: "HeldKey", tag }),
         }
     }
@@ -84,10 +89,26 @@ impl Wire for HeldKey {
 impl Wire for Requeue {
     fn encode(&self, out: &mut Vec<u8>) {
         put_slice(out, &self.keys);
+        put_slice(out, &self.records);
+        put_slice(out, &self.owners);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         // One leader tick's keys: bounded by the entry.
-        Ok(Requeue { keys: r.vec("Requeue.keys", usize::MAX)? })
+        Ok(Requeue {
+            keys: r.vec("Requeue.keys", usize::MAX)?,
+            records: r.vec("Requeue.records", usize::MAX)?,
+            owners: r.vec("Requeue.owners", usize::MAX)?,
+        })
+    }
+}
+
+impl Wire for HeldRecord {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.at.encode(out);
+        put_bytes(out, &self.bytes);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(HeldRecord { at: RecordAt::decode(r)?, bytes: r.bytes("HeldRecord.bytes", usize::MAX)? })
     }
 }
 
@@ -163,7 +184,7 @@ impl Wire for StreamEpoch {
 impl Wire for GroupTune {
     fn encode(&self, out: &mut Vec<u8>) {
         self.dedup_window_ms.encode(out);
-        self.outbox_cap_per_dst.encode(out);
+        self.outbox_ram_cap.encode(out);
         self.outbox_disk_cap_per_dst.encode(out);
         self.feed.encode(out);
         self.slice_step_bytes.encode(out);
@@ -173,7 +194,7 @@ impl Wire for GroupTune {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(GroupTune {
             dedup_window_ms: u64::decode(r)?,
-            outbox_cap_per_dst: u32::decode(r)?,
+            outbox_ram_cap: u32::decode(r)?,
             outbox_disk_cap_per_dst: u64::decode(r)?,
             feed: bool::decode(r)?,
             slice_step_bytes: u32::decode(r)?,
@@ -508,7 +529,7 @@ impl<C: Wire> Wire for Batch<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_core::{DirEpoch, LeftKey};
+    use plinth_core::{DirEpoch, LeftKey, VShardId};
 
     fn every_core_cmd() -> Vec<CoreCmd> {
         vec![
@@ -516,7 +537,11 @@ mod tests {
             CoreCmd::Move(MoveCmd::Unfreeze { unit: MoveUnit::Key(Key::new(0, 7)), epoch: 3 }),
             CoreCmd::Cursor(CursorCmd::Remove { name: "c".to_string() }),
             CoreCmd::SetGroupTune(GroupTune::default()),
-            CoreCmd::Requeue(Requeue { keys: vec![(HeldKey::Src(MoveUnit::Key(Key::new(0, 1))), Some(GroupId(2)))] }),
+            CoreCmd::Requeue(Requeue {
+                keys: vec![(HeldKey::Src(MoveUnit::Key(Key::new(0, 1))), Some(GroupId(2))), (HeldKey::Dc(DcId(3)), None)],
+                records: vec![HeldRecord { at: RecordAt { group: GroupId(1), seg: LogIndex(2), offset: 3, len: 4 }, bytes: vec![5; 4] }],
+                owners: vec![(DcId(3), VShardId(6), GroupId(7))],
+            }),
             CoreCmd::ForgetStreams(ForgetStreams { groups: vec![(DcId(1), GroupId(4))] }),
             CoreCmd::StreamEpoch(StreamEpoch::Start { term: 9 }),
         ]

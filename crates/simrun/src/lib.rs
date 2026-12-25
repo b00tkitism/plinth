@@ -67,6 +67,10 @@ pub struct Args {
     /// Most bytes one slice writes (small ones make every pass take many).
     #[arg(long)]
     pub slice_step_bytes: Option<u32>,
+    /// Outbox entries a group keeps in RAM; the others go to disk (a quarter
+    /// of the seeds: 2).
+    #[arg(long)]
+    pub outbox_ram_cap: Option<u32>,
     /// Run without vshard moves and home moves.
     #[arg(long)]
     pub no_moves: bool,
@@ -283,6 +287,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
         tune: Tune {
             learned_cap: args.learned_cap.unwrap_or(base.tune.learned_cap),
             slice_step_bytes: args.slice_step_bytes.unwrap_or(base.tune.slice_step_bytes),
+            outbox_ram_cap: args.outbox_ram_cap.unwrap_or(if seed % 4 == 0 { 2 } else { base.tune.outbox_ram_cap }),
             read_lease: !args.no_read_lease,
             // A quarter of the seeds: members keep so few entries in RAM
             // that a new leader replays from disk, chunk by chunk.
@@ -504,6 +509,9 @@ mod tests {
         assert_eq!(cfg.tune, Tune { learned_cap: 3, ..SimConfig::default().tune });
         let args = Args::try_parse_from(["plinth-sim", "--slice-step-bytes", "64"]).expect("parses");
         assert_eq!(config(&args, 1).tune, Tune { slice_step_bytes: 64, ..SimConfig::default().tune });
+        assert_eq!(config(&args, 4).tune.outbox_ram_cap, 2);
+        let args = Args::try_parse_from(["plinth-sim", "--outbox-ram-cap", "9"]).expect("parses");
+        assert_eq!(config(&args, 4).tune.outbox_ram_cap, 9);
         let args = Args::try_parse_from(["plinth-sim", "--no-read-lease"]).expect("parses");
         assert_eq!(config(&args, 1).tune, Tune { read_lease: false, ..SimConfig::default().tune });
         let args = Args::try_parse_from(["plinth-sim", "--feed"]).expect("parses");

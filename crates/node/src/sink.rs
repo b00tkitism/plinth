@@ -85,7 +85,8 @@ pub(crate) enum Waiter {
         snapshot: bool,
     },
     /// A `Requeue`: the next part of the held entries follows it.
-    Requeue,
+    /// `records`: it carries some read back from disk.
+    Requeue { records: bool },
     /// A cursor invalidation proposed by the trim check.
     Invalidate(String),
     /// A `StreamEpoch::Rebase` of an inbound stream (`Inbound::rebased`).

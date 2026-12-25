@@ -617,6 +617,21 @@ fn eight_dcs_with_room_for_one_entry_land_every_transfer() {
     }
 }
 
+/// Groups that keep two outbox entries in RAM: those held for a DC no owner
+/// is known of go to disk, in its queue too, and come back in order through
+/// crashes, partitions and moves.
+#[test]
+fn held_entries_on_disk_land_in_order_through_faults() {
+    use plinth_state::streams::RECORDS_BACK;
+    RECORDS_BACK.set(0);
+    for (seed, dcs, voters) in [(1, 3, Voters::ONE), (2, 3, Voters::THREE), (3, 8, Voters::ONE), (4, 8, Voters::THREE)] {
+        let tune = Tune { learned_cap: 1, outbox_ram_cap: 2, ..SimConfig::default().tune };
+        let r = crate::kv::run(SimConfig { seed, dcs, voters, door_faults: true, discovery_outages: true, tune, ..SimConfig::default() });
+        assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
+    }
+    assert!(RECORDS_BACK.get() > 0, "none came back from disk");
+}
+
 /// A chain of restores named in one frame, with room for one pair (every
 /// learned table at 1 entry, `Tune::learned_cap`). D streams to G, which
 /// is restored as G2 on DC 1's other engine, then G2 as G3 back on the

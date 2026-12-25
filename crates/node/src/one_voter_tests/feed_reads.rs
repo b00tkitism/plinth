@@ -1615,7 +1615,7 @@ fn answers_to_many_readers_at_the_end_go_out_over_bounded_turns() {
 /// that are not the feed's.
 fn feed_tune(cfg: EngineConfig, feed: bool, snapshot_ms: u64) -> EngineConfig {
     let cfg = restore_tune(cfg);
-    EngineConfig { tune: Tune { feed, snapshot_interval_ms: snapshot_ms, outbox_cap_per_dst: 1, ..cfg.tune }, ..cfg }
+    EngineConfig { tune: Tune { feed, snapshot_interval_ms: snapshot_ms, outbox_ram_cap: 1, ..cfg.tune }, ..cfg }
 }
 
 /// Restart node 1 with the feed switch `feed` and wait until its leader

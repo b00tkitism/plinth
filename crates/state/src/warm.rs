@@ -25,12 +25,12 @@
 //! partial (a crashed leader's): never upload or serve it as closed
 //! (`crate::segment`). The node uploads closed segments.
 //!
-//! Outbox records: each slice also moves the RAM outbox entries
-//! of destinations over the group's `outbox_cap_per_dst` into the segment (see
+//! Outbox records: with more than the group's `outbox_ram_cap` outbox entries
+//! in RAM, a slice also moves the longest lists of them into the segment (see
 //! `streams`). Each slice also prunes the dedup entries of keys whose
 //! oldest entry left the dedup window.
 
-use plinth_core::cmd::{CoreCmd, RunFile, RunRef, Slice};
+use plinth_core::cmd::{CoreCmd, HeldKey, RecordAt, RunFile, RunRef, Slice};
 use plinth_core::engine::{CoreReply, Engine, StreamEntry};
 use plinth_core::feed::{FeedMark, FeedPos};
 use plinth_core::{GroupId, LogIndex, LogTime, StreamKey};
@@ -41,22 +41,30 @@ use crate::core_apply::Ctx;
 use crate::codec::*;
 use crate::feed::{get_feed_pos, put_feed_pos, FeedBuf, FeedError, FeedTail};
 use crate::hooks::ShellEngine;
-use crate::streams::{entry_ram, SpillRef};
-use crate::{Effects, FileWrite, State};
+use crate::outbox::Run;
+use crate::streams::{entry_ram, fit_queue, get_held_entry, held_ram, put_held_entry, HeldEntry, HeldSpill, SpillRef, HELD_SHELL_MIN};
+use crate::{Effects, FileRead, FileWrite, State};
 
 /// The open segment closes after the slice that takes it past this size.
 pub(crate) const SEGMENT_CLOSE_BYTES: u64 = 256 << 20;
-/// One slice moves at most this many bytes of outbox entries.
-pub(crate) const SLICE_SPILL_BYTES: usize = 64 << 20;
+/// One slice moves about this many outbox entries, or this many bytes of
+/// them: a few milliseconds. The next one goes on.
+const SLICE_SPILL_ENTRIES: usize = 8_192;
+const SLICE_SPILL_BYTES: usize = 4 << 20;
 
 /// Most outbox entries in one outbox record.
 const SPILL_RECORD_ENTRIES: usize = 4096;
 /// An outbox record stops growing past this many bytes of entries.
 const SPILL_RECORD_BYTES: usize = 4 << 20;
+/// The same for a record of held entries, which goes through the log when it
+/// is read back.
+const HELD_RECORD_BYTES: usize = 512 << 10;
 
 pub(crate) const REC_SEG_HEADER: u8 = 20;
 const REC_SEG_OUTBOX: u8 = 22;
 pub(crate) const REC_SEG_TRAILER: u8 = 23;
+// 24 is `feed::REC_FEED`.
+const REC_SEG_HELD: u8 = 25;
 const SEG_MAGIC: &[u8; 4] = b"MSWS";
 const TRAILER_MAGIC: &[u8; 4] = b"MSWE";
 const SEG_VERSION: u8 = 8;
@@ -181,6 +189,17 @@ pub fn outbox_from_frame<C: ItemCodec>(bytes: &[u8]) -> Result<OutboxFrame<C::It
     Ok((stream, entries))
 }
 
+/// Decode a record of held entries read at a `HeldSpill`.
+pub(crate) fn held_from_frame<C: ItemCodec>(bytes: &[u8]) -> Result<Vec<HeldEntry<C::Item>>, DecodeError> {
+    let mut d = Dec::new(one_record(bytes)?);
+    if d.u8()? != REC_SEG_HELD {
+        return Err(DecodeError::Invalid("not a record of held entries"));
+    }
+    let entries = d.vec("held", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?;
+    d.finish()?;
+    Ok(entries)
+}
+
 /// Position of one record in a warm segment file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WarmRef {
@@ -214,6 +233,16 @@ impl WarmRef {
     /// The record a carried run names (`cmd::CarriedFile::record`).
     pub fn of(r: &plinth_core::cmd::RecordAt) -> Self {
         WarmRef { group: r.group, seg: r.seg, offset: r.offset, len: r.len }
+    }
+
+    /// The read of the record.
+    pub(crate) fn read(&self) -> FileRead {
+        FileRead { path: segment_path(self.group, self.seg), offset: self.offset, len: self.len, keep: false }
+    }
+
+    /// The same location for a command.
+    pub(crate) fn record_at(&self) -> RecordAt {
+        RecordAt { group: self.group, seg: self.seg, offset: self.offset, len: self.len }
     }
 }
 
@@ -558,14 +587,14 @@ impl<E: ShellEngine> State<E> {
     /// The `Slice` to propose at leader time `now`, if one is due: something
     /// waits in RAM and `tune.slice_ms` passed since the last slice (or
     /// `tune.slice_bytes` wait, or the last slice stopped at its budget),
-    /// or a destination's outbox is over its RAM cap, or a key's dedup
-    /// entries expired.
+    /// or the outbox is over its RAM cap (a slice then moves thousands of
+    /// entries, so this is not often), or a key's dedup entries expired.
     pub(crate) fn due_slice_impl(&self, now: LogTime) -> Option<E::Cmd> {
         let interval = now >= self.sh.slice_at.plus_ms(self.sh.tune.slice_ms);
         let pending = self.eng.slice_pending(&self.sh).0;
         // A pass under way always gets its next slice, which may find
         // nothing left (the units moved away) and end it.
-        let due = self.sh.slice_more || (pending && (interval || self.slice_big())) || (interval && (self.spill_due() || self.eng.slice_timers_due(&self.sh, now)));
+        let due = self.slice_more() || self.spill_due() || (pending && (interval || self.slice_big())) || (interval && self.eng.slice_timers_due(&self.sh, now));
         due.then(|| CoreCmd::Slice(Slice { close: false }).into())
     }
 
@@ -574,10 +603,10 @@ impl<E: ShellEngine> State<E> {
         self.eng.slice_pending(&self.sh).1 as u64 >= self.sh.tune.slice_bytes
     }
 
-    /// True if some destination group has more RAM outbox entries than
-    /// its cap. O(1): streams are group state, so a slice may always spill.
+    /// True if the group has more outbox entries in RAM than its cap. O(1):
+    /// streams are group state, so a slice may always spill.
     pub(crate) fn spill_due(&self) -> bool {
-        self.sh.outbox.tally.any_over()
+        self.sh.outbox.tally.over_cap()
     }
 
     pub(crate) fn apply_slice(&mut self, ctx: Ctx, s: &Slice, fx: &mut Effects<E>) -> CoreReply {
@@ -691,59 +720,99 @@ impl<E: ShellEngine> State<E> {
         true
     }
 
-    /// Move the RAM outbox entries of every destination over its RAM cap
-    /// into `seg`. Stops at `SLICE_SPILL_BYTES`; the rest moves
-    /// at the next slice (`spill_due` keeps one coming). A spilled entry
-    /// keeps no source key (`OutEntry::src`): a unit frozen later counts
-    /// the spilled part of every stream as its own (`unit_marks`).
+    /// With more outbox entries in RAM than the group's cap, move the longest
+    /// lists of them into `seg` until half the cap is left. Stops after
+    /// `SLICE_SPILL_ENTRIES`; the rest moves at the next slice, which is due
+    /// at once (`spill_more`).
     fn spill_outbox(&mut self, seg: &mut SegmentWriter) {
-        if !self.sh.outbox.tally.any_over() {
+        self.sh.spill_more = false;
+        if !self.sh.outbox.tally.over_cap() {
             return;
         }
-        // In key order: every replica writes the same segment bytes.
-        let mut over: Vec<StreamKey> =
-            self.sh.outbox.streams.out.keys().filter(|k| self.sh.outbox.tally.is_over((k.dst_dc, k.dst_group))).copied().collect();
-        over.sort_unstable();
-        for key in over {
-            let Some(st) = self.sh.outbox.streams.out.get_mut(&key) else { continue };
-            let dst = (key.dst_dc, key.dst_group);
-            let slack_before = st.queue_slack();
-            let mut full = false;
-            while !st.entries.is_empty() {
-                if seg.written() >= SLICE_SPILL_BYTES {
-                    full = true;
-                    break;
-                }
-                let mut n = 0;
-                let mut bytes = 0;
-                for e in st.entries.iter().take(SPILL_RECORD_ENTRIES) {
-                    n += 1;
-                    bytes += entry_ram(&e.entry);
-                    if bytes >= SPILL_RECORD_BYTES {
-                        break;
-                    }
-                }
-                let chunk: Vec<StreamEntry<<E as Engine>::Item>> = st.entries.drain(..n).map(|e| e.entry).collect();
-                let (Some(first), Some(last)) = (chunk.first().map(|e| e.seq), chunk.last().map(|e| e.seq)) else {
-                    break;
-                };
-                let at = seg.add_payload(&outbox_payload::<E>(key, &chunk));
-                let r = SpillRef { first, last, at };
-                st.spilled.push_back(r);
-                let ram: usize = chunk.iter().map(entry_ram).sum();
-                self.sh.outbox.bytes = self.sh.outbox.bytes.saturating_sub(ram);
-                self.sh.outbox.tally.sub_ram(dst, chunk.len());
-                self.sh.outbox.tally.add_disk(dst, chunk.len() as u64);
-                self.sh.outbox.tally.add_seg(&r);
-            }
-            if !full {
-                st.fit();
-            }
-            self.sh.outbox.slack = self.sh.outbox.slack.saturating_sub(slack_before).saturating_add(st.queue_slack());
-            if full {
+        let start = seg.written();
+        let mut moved = 0;
+        for run in self.sh.outbox.runs() {
+            if self.sh.outbox.tally.spilled_enough() {
                 return;
             }
+            loop {
+                if moved >= SLICE_SPILL_ENTRIES || seg.written() - start >= SLICE_SPILL_BYTES {
+                    self.sh.spill_more = self.sh.outbox.tally.over_cap();
+                    return;
+                }
+                let n = match run {
+                    Run::Stream(key) => self.spill_stream(key, seg),
+                    Run::Held(key) => self.spill_held(key, seg),
+                };
+                if n == 0 {
+                    break;
+                }
+                moved += n;
+            }
         }
+    }
+
+    /// Move the first RAM entries of stream `key` into one record; returns
+    /// how many. A spilled entry keeps no source key (`OutEntry::src`): a unit
+    /// frozen later counts the spilled part of every stream as its own
+    /// (`unit_marks`).
+    fn spill_stream(&mut self, key: StreamKey, seg: &mut SegmentWriter) -> usize {
+        let outbox = &mut self.sh.outbox;
+        let Some(st) = outbox.streams.out.get_mut(&key) else { return 0 };
+        let slack_before = st.queue_slack();
+        let mut bytes = 0;
+        let fits = |e: &&crate::streams::OutEntry<_>| {
+            let before = bytes;
+            bytes += entry_ram(&e.entry);
+            before < SPILL_RECORD_BYTES
+        };
+        let n = st.entries.iter().take(SPILL_RECORD_ENTRIES).take_while(fits).count();
+        let chunk: Vec<StreamEntry<<E as Engine>::Item>> = st.entries.drain(..n).map(|e| e.entry).collect();
+        let (Some(first), Some(last)) = (chunk.first().map(|e| e.seq), chunk.last().map(|e| e.seq)) else { return 0 };
+        let at = seg.add_payload(&outbox_payload::<E>(key, &chunk));
+        st.spilled.push_back(SpillRef { first, last, at });
+        st.fit();
+        outbox.slack = outbox.slack.saturating_sub(slack_before).saturating_add(st.queue_slack());
+        outbox.bytes = outbox.bytes.saturating_sub(chunk.iter().map(entry_ram).sum());
+        let dst = (key.dst_dc, key.dst_group);
+        outbox.tally.sub_ram(dst, n);
+        outbox.tally.add_disk(dst, n as u64);
+        outbox.tally.add_seg(&at);
+        n
+    }
+
+    /// Move the first entries that wait last under held key `key`
+    /// (`Held::later`) into one record; returns how many. They lose their
+    /// group: it may be another one when they come back.
+    fn spill_held(&mut self, key: HeldKey, seg: &mut SegmentWriter) -> usize {
+        let outbox = &mut self.sh.outbox;
+        let Some(h) = outbox.streams.held.get_mut(&key) else { return 0 };
+        let mut entries = Vec::new();
+        let mut n = 0;
+        while n < SPILL_RECORD_ENTRIES && entries.len() < HELD_RECORD_BYTES {
+            let Some(mut e) = h.later.pop_front() else { break };
+            outbox.bytes = outbox.bytes.saturating_sub(held_ram(&e));
+            outbox.tally.sub_held(&e);
+            outbox.tally.add_held_disk(e.to.dc, 1);
+            h.disk.add(&e);
+            e.group = None;
+            put_held_entry::<E>(&mut entries, &e);
+            n += 1;
+        }
+        if n == 0 {
+            return 0;
+        }
+        fit_queue(&mut h.later);
+        let at = seg.add_with(|out| {
+            put_u8(out, REC_SEG_HELD);
+            put_len(out, n);
+            out.extend_from_slice(&entries);
+        });
+        h.disk.records.push_back(HeldSpill { at, entries: n as u32 });
+        outbox.slack = outbox.slack.saturating_add(std::mem::size_of::<HeldSpill>());
+        outbox.tally.add_seg(&at);
+        outbox.tally.sub_spillable(n);
+        n
     }
 }
 

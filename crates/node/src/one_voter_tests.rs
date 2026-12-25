@@ -843,28 +843,119 @@ fn units_held_for_a_dc_that_is_away_are_not_walked_for_every_batch() {
     }
 }
 
+/// Two DCs (`two_dcs`), the second away, and `n` credits of 1 for its `b` held
+/// in the first DC's group.
+fn held_for_one(a: Key, b: Key, n: u64) -> (Lone, GroupId) {
+    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(9), "dead:9".into())]);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let leader = c.w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).expect("leads");
+    for _ in 0..n {
+        let to = KeyAt { key: b, dc: DcId(2) };
+        leader.state_mut().sh.outbox.enqueue(a, to, None, plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
+    }
+    (c, ga)
+}
+
+/// The entries held in group `ga` of node 1, and those of them in RAM.
+fn held_entries(w: &TestWorld<Kv>, ga: GroupId) -> (u64, usize) {
+    w.nodes[0].leader_state(ga).map_or((0, 0), |s| {
+        let streams = &s.sh.outbox.streams;
+        (s.sh.outbox.tally.held_total(), streams.held.values().map(|h| h.iter().count()).sum())
+    })
+}
+
 /// Many credits held for one vshard of a DC that is back: they go in parts,
 /// one right after the other and not one each second.
 #[test]
 fn a_long_list_of_held_entries_goes_part_after_part() {
     const HELD: u64 = 40_000;
     let (a, b) = (key(42), key(43));
-    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(9), "dead:9".into())]);
-    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
-    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
-    let held = |w: &mut TestWorld<Kv>| w.nodes[0].leader_state(ga).map_or(0, |s| s.sh.outbox.tally.held_total());
-    let leader = c.w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).expect("leads");
-    for _ in 0..HELD {
-        let to = KeyAt { key: b, dc: DcId(2) };
-        leader.state_mut().sh.outbox.enqueue(a, to, None, plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
-    }
+    let (mut c, ga) = held_for_one(a, b, HELD);
     let door = c.w.addrs[1].clone();
     c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), door)] });
-    assert!(c.run_until(10_000, |w, _| held(w) < HELD), "not located: {}", c.w.describe());
+    assert!(c.run_until(10_000, |w, _| held_entries(w, ga).0 < HELD), "not located: {}", c.w.describe());
     let at = c.w.now;
-    assert!(c.run_until(20_000, |w, _| held(w) == 0), "still held: {}", held(&mut c.w));
+    assert!(c.run_until(20_000, |w, _| held_entries(w, ga).0 == 0), "still held: {:?}", held_entries(&c.w, ga));
     let took = c.w.now.since(at) / 1_000_000;
     assert!(took < 1_500, "all were let go after {took} ms");
+}
+
+/// A snapshot is wanted while many entries are still to move to disk: they do
+/// first, as it writes those in RAM in one step.
+#[test]
+fn a_snapshot_begins_once_the_outbox_is_on_disk() {
+    use plinth_state::streams::ENTRIES_ENCODED;
+    let (mut c, ga) = held_for_one(key(42), key(43), 40_000);
+    let applied = c.w.nodes[0].leader_state(ga).expect("leads").applied();
+    assert!(c.w.nodes[0].snapshot_soon(ga, applied.0 - 1));
+    ENTRIES_ENCODED.set(0);
+    let snapshot = |w: &TestWorld<Kv>| w.disks[0].files.keys().any(|p| p.starts_with(&format!("snap/{}/", ga.0)));
+    assert!(c.run_until(20_000, |w, _| snapshot(w)), "{}", c.w.describe());
+    assert!((1..=16_384).contains(&ENTRIES_ENCODED.get()), "{} entries in one step", ENTRIES_ENCODED.get());
+}
+
+/// `two_dcs` settings for few entries: 64 of them in RAM, the rest on disk.
+fn spill_tune(cfg: EngineConfig) -> EngineConfig {
+    let cfg = restore_tune(cfg);
+    EngineConfig { tune: Tune { outbox_ram_cap: 64, ..cfg.tune }, ..cfg }
+}
+
+/// While a DC is away the credits for it are on disk, and the snapshots go
+/// on. A leader started meanwhile reads them back once the DC is there; what
+/// it cannot read, or reads damaged (it names the file), it reads again. Each
+/// credit arrives once.
+#[test]
+fn held_entries_come_back_from_disk() {
+    const HELD: u64 = 1_500;
+    let b = key(43);
+    let keys: Vec<Key> = std::iter::once(b).chain((100..130).map(key)).collect();
+    let (mut c, ga, _) = two_dcs(&keys, vec![(far(9), "dead:9".into())]);
+    let restart = |c: &mut Lone| {
+        c.restart(0, spill_tune(config(1)));
+        c.w.control(c.helpers[0], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+        c.wait_serving(0, ga, 10_000);
+    };
+    restart(&mut c);
+    assert!(matches!(c.ask(1, 8_000, send(b, 1)), KvReply::Done { .. }));
+    for n in 0..HELD {
+        let from = key(100 + n / 50);
+        if n % 50 == 0 {
+            assert!(matches!(c.ask(0, 5_000 + n, send(from, 1)), KvReply::Done { .. }));
+        }
+        let r = c.ask(0, 1 + n, KvRequest::Transfer { from, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+        assert!(matches!(r, KvReply::Done { .. }), "{r:?}");
+    }
+    c.run_until(5_000, |_, _| false);
+    let (held, in_ram) = held_entries(&c.w, ga);
+    assert!(held == HELD && in_ram <= 64, "{held} held, {in_ram} of them in RAM");
+    let snapshots = |w: &TestWorld<Kv>| w.disks[0].files.keys().filter(|p| p.starts_with(&format!("snap/{}/", ga.0))).count();
+    assert!(snapshots(&c.w) > 0, "{}", c.w.describe());
+    restart(&mut c);
+    assert_eq!(held_entries(&c.w, ga).0, HELD);
+
+    // A record of the queue is damaged, then none can be read.
+    let state = c.w.nodes[0].leader_state(ga).unwrap();
+    let at = state.sh.outbox.streams.held.values().flat_map(|h| &h.disk.records).max_by_key(|r| r.entries).unwrap().at;
+    let path = plinth_state::warm::segment_path(at.group, at.seg);
+    let byte = (at.offset + u64::from(at.len)) as usize - 1;
+    c.w.disks[0].files.get_mut(&path).unwrap()[byte] ^= 1;
+    let door = c.w.addrs[1].clone();
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), door)] });
+    c.run_until(5_000, |_, _| false);
+    assert!(held_entries(&c.w, ga).0 > 0, "one is damaged");
+    assert!(c.damaged.contains(&path), "{:?}", c.damaged);
+    c.w.disks[0].bad_under = Some(path.clone());
+    c.w.disks[0].files.get_mut(&path).unwrap()[byte] ^= 1;
+    c.run_until(3_000, |_, _| false);
+    assert!(held_entries(&c.w, ga).0 > 0, "nor can it be read");
+    c.w.disks[0].bad_under = None;
+
+    assert!(c.run_until(10_000, |w, _| held_entries(w, ga).0 == 0 && drained(w, 0, ga)), "{:?}", held_entries(&c.w, ga));
+    c.run_until(1_000, |_, _| false);
+    let r = c.ask(1, 9_000, history(b));
+    let KvReply::Value { balance, .. } = r else { panic!("{r:?}") };
+    assert_eq!(balance, plinth_kvtest::INITIAL_BALANCE + HELD);
 }
 
 /// Credits held behind those still on their way to the vshard's old group in
@@ -1862,7 +1953,7 @@ struct Ho {
 impl Ho {
     fn config(self, cfg: EngineConfig) -> EngineConfig {
         let cfg = restore_tune(cfg);
-        let tune = Tune { outbox_cap_per_dst: if self.spill { 1 } else { cfg.tune.outbox_cap_per_dst }, ..cfg.tune.clone() };
+        let tune = Tune { outbox_ram_cap: if self.spill { 1 } else { cfg.tune.outbox_ram_cap }, ..cfg.tune.clone() };
         EngineConfig { tune, ..cfg }
     }
 }

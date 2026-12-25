@@ -217,7 +217,8 @@ pub trait LeaderEngine: ShellEngine {
     /// See `State::dest_keys`.
     fn dest_keys(state: &State<Self>, cmd: &mut Self::Cmd, f: impl FnMut(KeyAt, &mut Option<GroupId>));
     /// About how many bytes `cmd` adds to a batch (the leader closes a
-    /// batch by it). O(1) in the command's bodies: no encoding.
+    /// batch by it), those of the records of a `Requeue` among them
+    /// (`Requeue::record_bytes`). O(1) in the command's bodies: no encoding.
     fn cmd_bytes(cmd: &Self::Cmd) -> usize;
     /// The destinations of write `request` (the leader checks their
     /// outboxes' room before `prepare`). O(1), no allocation.

@@ -816,7 +816,8 @@ exactly the state at the moment it began. That holds for the units and for the
 outbox's positions: there is one for each key with an entry on its way, so
 millions while another DC is away, and `Positions` keeps the old one of a key
 that changes before it is written. The rest outside the units is encoded in the
-step the snapshot begins in, the outbox entries in RAM among it. An engine may
+step the snapshot begins in, the outbox entries in RAM among it: at most about
+`outbox_ram_cap`, as the slices move the others to disk first. An engine may
 add a side part to each snapshot; the core frames it and checks its place in the
 chain.
 
@@ -914,11 +915,12 @@ outbox spill below). A slice stops adding units once it wrote
 `slice_step_bytes` (256 KiB, a group setting) and leaves the rest for the next
 one, so no apply holds the loop for long. The leader proposes that one at its
 next tick (25 ms), so no write waits behind several in a row; while
-`slice_bytes` or more wait, or an outbox is over its RAM cap, it proposes it as
+`slice_bytes` or more wait, or the outbox is over its RAM cap, it proposes it as
 soon as the last one applied. These slices are one pass: its units are taken when it starts, so a
 unit written meanwhile waits for the next pass instead of getting a short run
-in every slice (more runs are more merges). A closing slice writes everything
-and ends the pass; no snapshot begins inside one. When several groups' slices
+in every slice (more runs are more merges). A closing slice writes every unit
+and ends the pass; no snapshot begins inside one, nor before the outbox is under
+its RAM cap. When several groups' slices
 commit in one input, a node applies the first and leaves the others for the next
 wake; a member that is behind applies the log in chunks, without these waits.
 Applying a slice is deterministic, so a new leader that replays the log writes the
@@ -1403,9 +1405,18 @@ once on a map change, the leader proposes `Requeue` for held keys whose group
 now serves them; the first per key goes out marked `unblocks`. One `Requeue`
 moves at most 4,096 entries, so a data centre that comes back after hours
 stops no loop: what it leaves keeps its place, behind an entry that bounces
-again and before new ones, and the next one follows once it applied. In a move,
-entries already sequenced stay on the old group's stream, and the new group
-holds the unit's new entries until the old group answers `Drained`. Its leader
+again and before new ones, and the next one follows once it applied.
+
+The table of other DCs' groups is in process memory, so while a DC is away no
+group is known for an entry to it. The first 1,024 (a sixteenth of the RAM cap
+below) wait under their vshards, so that the leader asks for the owners of
+those; all after them wait in one queue for the DC, which can then leave RAM in
+long records. Once the owners of the first are known the queue follows, each
+entry to the group the leader finds for its vshard. New entries for the DC go
+behind the queue until it is empty.
+
+In a move, entries already sequenced stay on the old group's stream, and the new
+group holds the unit's new entries until the old group answers `Drained`. Its leader
 answers as it does a read, under its lease or after a ReadIndex round: one
 replaced while it was paused may not know that the unit ever came. Only a
 group serving the unit requeues them, so it refuses to freeze the unit (or a
@@ -1413,9 +1424,19 @@ vshard holding it) while they wait: the move aborts and is tried again later.
 Frozen then, the entries would wait for ever, and so would the unit's next
 group, for this one to be drained.
 
-**Spill and limits.** Past `outbox_cap_per_dst` (100,000) entries in RAM for
-one destination, the next `Slice` moves older ones into the warm segment, read
-back in order as the stream drains. Past `outbox_disk_cap_per_dst` (10
+**Spill and limits.** A group keeps `outbox_ram_cap` (16,384) outbox entries in
+RAM, whatever their destinations, sequenced and held ones together: a DC that is
+away for a day fills the disk and not the memory. Past it the next `Slice` moves
+the longest lists into the warm segment until half the cap is left, about 8,192
+entries a slice. The count is replicated state, so every replica writes the same
+records. A stream's are read back in order as it drains. The records of held
+entries the leader reads once those entries may leave, and proposes them in the
+`Requeue` (at most 4,096 entries or about 1 MiB), as a replica's `apply` reads
+no disk; a record that is not the key's next any more is ignored. While the
+group is over its cap no more come back. The entries a bounce just brought back,
+and what a `Requeue` left, stay in RAM: they leave first. Of a held entry on
+disk only the source key's vshard is counted, so a unit that left the group is
+drained once no such entry of its vshard waits. Past `outbox_disk_cap_per_dst` (10
 million in all), writes that would send there get `RetryLater`. An overloaded
 destination answers `Paused` and the source resends later; a slow one holds
 back only its own streams. Marks of a group absent from every map for 7 days

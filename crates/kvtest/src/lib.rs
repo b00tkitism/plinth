@@ -614,8 +614,12 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
         }
     }
 
-    fn cmd_bytes(_cmd: &KvCmd) -> usize {
-        std::mem::size_of::<KvCmd>()
+    fn cmd_bytes(cmd: &KvCmd) -> usize {
+        let records = match cmd {
+            KvCmd::Core(CoreCmd::Requeue(r)) => r.record_bytes(),
+            _ => 0,
+        };
+        std::mem::size_of::<KvCmd>() + records
     }
 
     fn frees_disk(request: &KvRequest) -> bool {
@@ -805,6 +809,9 @@ impl<M: KvMode> KvOf<M> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod backlog_tests;
 
 #[cfg(test)]
 mod cache_tests;
