@@ -90,6 +90,9 @@ const MERGE_JOB_BYTES: usize = CLIENT_FRAME_MAX / 4;
 /// A reindex job with no answer for this long is handed out again (the
 /// helper drops a job on error and says nothing).
 const MERGE_RETRY_MS: u64 = 600_000;
+/// Time between two log lines of a leader about writes refused because a
+/// destination's outbox is full: the log is written on the loop.
+const CAP_LINE_EVERY_MS: u64 = 10_000;
 /// How often the units held for another DC are looked at again for one with
 /// no owner known while no new one is held (a learned owner may be evicted).
 const LOCATE_LOOK_MS: u64 = 1_000;
@@ -528,6 +531,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// unanswered at the next round, the node is likely not the group's
     /// leader: the target moves on (`Routing::rotate_from`).
     drain_asked: Vec<(MoveUnit, GroupId, NodeId)>,
+    /// When the log may say again that a destination's outbox is full.
+    next_cap_line: Mono,
     /// `locate`'s buffer of vshards to ask about, kept between calls.
     locate_wanted: Vec<VShardId>,
     /// DCs whose held units all had an owner when they were looked at last:
@@ -739,6 +744,7 @@ impl<E: NodeEngine> Leader<E> {
             acks_due: Vec::new(),
             drained: Vec::new(),
             drain_asked: Vec::new(),
+            next_cap_line: Mono(0),
             locate_wanted: Vec::new(),
             located: BTreeMap::new(),
             requeue_now: true,
@@ -1922,7 +1928,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// `Ok`, or why the write is refused and the reply.
-    fn admit_write(&self, req: &E::Request, env: &mut Env<'_, E>, now: Mono) -> Result<(), (Refusal, CoreError)> {
+    fn admit_write(&mut self, req: &E::Request, env: &mut Env<'_, E>, now: Mono) -> Result<(), (Refusal, CoreError)> {
         if self.phase != Phase::Serving {
             return Err((Refusal::NotReady, CoreError::NotReady));
         }
@@ -1941,7 +1947,7 @@ impl<E: NodeEngine> Leader<E> {
         for d in E::write_dests(req) {
             let Some(g) = dest_group(env.routing, &self.retargeting, d.dc, d.key.vshard()) else { continue };
             if self.state.outbox_full(d.dc, g) {
-                warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => d.dc.0, "dst_group" => g.0);
+                self.warn_outbox_full(d.dc, g, now);
                 return Err((Refusal::OutboxCap, admission::retry(t.admission_budget_ms)));
             }
         }
@@ -1951,6 +1957,16 @@ impl<E: NodeEngine> Leader<E> {
             return Err((Refusal::Queue, admission::retry(t.admission_interval_ms)));
         }
         Ok(())
+    }
+
+    /// A write to group `dst` of `dc` was refused at the outbox cap. Not
+    /// every one makes a line, as clients try again all the time: how many
+    /// there are is counted (`Refusal::OutboxCap`).
+    fn warn_outbox_full(&mut self, dc: DcId, dst: GroupId, now: Mono) {
+        if now >= self.next_cap_line {
+            self.next_cap_line = now.plus_ms(CAP_LINE_EVERY_MS);
+            warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => dc.0, "dst_group" => dst.0);
+        }
     }
 
     /// `round`: whether `p` continues a prepare that read before.

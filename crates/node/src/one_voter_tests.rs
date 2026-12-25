@@ -603,6 +603,58 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
 }
 
+/// Counts the records that say `what`.
+struct CountLines {
+    what: &'static str,
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl slog::Drain for CountLines {
+    type Ok = ();
+    type Err = slog::Never;
+
+    fn log(&self, record: &slog::Record<'_>, _: &slog::OwnedKVList) -> Result<(), slog::Never> {
+        if record.msg().to_string() == self.what {
+            self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Writes refused because their destination's outbox is full are counted
+/// one by one, but logged once in a while only: clients repeat them, and a
+/// log line holds up the loop.
+#[test]
+fn writes_refused_at_the_outbox_cap_do_not_each_make_a_log_line() {
+    let (a, b) = (key(42), key(43));
+    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(2), String::new())]);
+    let seen = std::sync::Arc::default();
+    let tune = Tune { outbox_disk_cap_per_dst: 1, ..Tune::default() };
+    c.restart(0, EngineConfig { voters: Voters::ONE, tune, ..config(1) });
+    c.w.nodes[0].log = slog::Logger::root(CountLines { what: "outbox cap reached", seen: std::sync::Arc::clone(&seen) }, slog::o!());
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), c.w.addrs[1].clone())] });
+    c.wait_serving(0, ga, 5_000);
+    let transfer = || KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, transfer()), KvReply::Done { .. }));
+    c.run_until(2_000, |_, _| false);
+    // The other DC is away: the next credit fills the outbox to it.
+    c.w.frozen = Some(1);
+    assert!(matches!(c.ask(0, 3, transfer()), KvReply::Done { .. }));
+    let refuse = |c: &mut Lone, id| {
+        let r = c.ask(0, id, transfer());
+        assert!(matches!(r, KvReply::Err(CoreError::RetryLater { .. })), "{r:?}");
+    };
+    (0..200).for_each(|i| refuse(&mut c, 100 + i));
+    let lines = || seen.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(lines(), 1, "log lines for 200 refusals");
+    let refused = c.w.nodes[0].groups.get_mut(&ga).map(|g| g.take_stats().refused.describe());
+    assert_eq!(refused.as_deref(), Some("outbox_cap=200"));
+    c.run_until(10_000, |_, _| false);
+    refuse(&mut c, 400);
+    assert_eq!(lines(), 2, "it still goes on");
+}
+
 /// Credits held for many vshards of a DC that does not answer: the units are
 /// looked at when it may be asked again, not after each batch and at each
 /// tick. One held meanwhile is asked for with the others, and all go once a
