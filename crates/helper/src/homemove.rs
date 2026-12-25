@@ -853,6 +853,21 @@ mod tests {
         assert_eq!(m.dst.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 4 }, kept(C)]);
     }
 
+    /// The target's engines are gone, and the move was undone: it ends without
+    /// them, in both DCs.
+    #[tokio::test]
+    async fn an_undone_move_does_not_wait_for_a_target_that_is_gone() {
+        let mut m = mover("gone-target");
+        m.dst.gone = m.dst.nodes();
+        crashed(&m, 1, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(4))))]);
+        assert_eq!((m.src.steps(), m.dst.steps()), (vec![Admin::Unfreeze { group: A, unit: U, epoch: 4 }], vec![]));
+        assert!(!m.dir.home(KEY).await.unwrap().moving);
+        for etcd in [&m.intents, &m.arrivals] {
+            assert_eq!(etcd.get(&m.keys.move_key(U)).await.unwrap(), None);
+        }
+    }
+
     /// The source was restored from a copy that had let the key go once: it
     /// cannot serve it again. The move ends, and says so.
     #[tokio::test]

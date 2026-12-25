@@ -666,6 +666,23 @@ mod tests {
         }
     }
 
+    /// The target's engines were lost before the move was committed. The
+    /// source serves the vshard, and the move ends without the target: its
+    /// record would keep the vshard, and its group, from moving for ever. While
+    /// one voter of the target is there, it has to answer.
+    #[tokio::test]
+    async fn an_undone_move_does_not_wait_for_a_target_that_is_gone() {
+        for (gone, ends) in [(vec![NodeId(3), NodeId(4)], true), (vec![NodeId(3)], false)] {
+            let mut m = mover();
+            m.cluster.gone = gone;
+            crashed_at(&m, (1, 6)).await;
+            let ended = m.recover().await.remove(0).1;
+            assert_eq!(ended.is_ok(), ends, "{ended:?}");
+            assert_eq!(m.cluster.steps(), vec![unfreeze(A, 6)], "served first");
+            assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_none(), ends);
+        }
+    }
+
     #[tokio::test]
     async fn a_move_ends_after_its_target_was_restored() {
         // Not committed: the import goes from the new group.

@@ -213,10 +213,27 @@ const NO_IMPORT: &str = "only an inactive import is dropped";
 /// The target `to` of a move that was undone, `group` by now, lets the unit
 /// go: the source serves it, in DC `home` and at `epoch`.
 pub(crate) async fn drop_import<C: Cluster>(c: &C, to: GroupId, group: GroupId, unit: MoveUnit, home: DcId, epoch: u64, deadline: Instant) -> Result<(), String> {
-    if group == to {
-        return step(c, to, &Admin::DropImport { group: to, unit, epoch }, deadline).await;
+    let dropped = if group == to {
+        step(c, to, &Admin::DropImport { group: to, unit, epoch }, deadline).await
+    } else {
+        let_go(c, group, unit, home, epoch, deadline).await
+    };
+    match dropped {
+        // Its engines may be gone for good, and the unit may not move while
+        // this move is recorded. Nobody serves an import that comes back with
+        // one of them, and the next move there drops it.
+        Err(e) if no_helper(c, group) => {
+            eprintln!("admin: the end of a move of {} goes on without group {}: {e}", unit_name(unit), group.0);
+            Ok(())
+        }
+        dropped => dropped,
     }
-    let_go(c, group, unit, home, epoch, deadline).await
+}
+
+/// Whether no voter of `group` has a registered helper.
+fn no_helper<C: Cluster>(c: &C, group: GroupId) -> bool {
+    let (voters, nodes) = (c.voters(group), c.nodes());
+    !voters.is_empty() && !voters.iter().any(|v| nodes.contains(v))
 }
 
 /// `group`, restored from an older copy, lets go what it has of a unit that
@@ -312,6 +329,8 @@ pub(crate) mod fake {
         pub restored: BTreeMap<GroupId, GroupId>,
         /// Steps that fail with this text while listed.
         pub says: Vec<(Admin, String)>,
+        /// Engines without a helper: every step on one fails.
+        pub gone: Vec<NodeId>,
     }
 
     impl FakeCluster {
@@ -322,6 +341,9 @@ pub(crate) mod fake {
 
     impl Cluster for FakeCluster {
         async fn step_on(&self, node: NodeId, admin: Admin) -> Result<(), String> {
+            if self.gone.contains(&node) {
+                return Err(format!("no helper registered for node {}", node.0));
+            }
             if lock(&self.refuse).contains(&admin) {
                 return Err("refused".into());
             }
@@ -365,6 +387,7 @@ pub(crate) mod fake {
 
         fn nodes(&self) -> Vec<NodeId> {
             let mut n: Vec<NodeId> = self.voters.values().flatten().copied().chain(self.statuses.keys().copied()).collect();
+            n.retain(|n| !self.gone.contains(n));
             n.sort();
             n.dedup();
             n
@@ -419,6 +442,20 @@ mod tests {
         lock(&c.refuse).push(a.clone());
         assert!(step(&c, GroupId(1), &a, Instant::now()).await.is_err());
         assert!(step(&c, GroupId(9), &a, Instant::now()).await.unwrap_err().contains("not done"));
+    }
+
+    /// The target of an undone move is not waited for once none of its voters
+    /// has a helper. One whose voters are not known may be there.
+    #[tokio::test]
+    async fn a_target_that_is_gone_drops_nothing() {
+        let (g, new, unit) = (GroupId(1), GroupId(9), MoveUnit::VShard(VShardId(3)));
+        for (to, voters, ok) in [(g, vec![NodeId(5)], true), (new, vec![NodeId(5)], true), (g, vec![], false), (new, vec![], false), (g, vec![NodeId(5), NodeId(6)], false)] {
+            let mut c = FakeCluster::default();
+            c.voters.insert(to, voters.clone());
+            c.gone = vec![NodeId(5)];
+            let dropped = drop_import(&c, g, to, unit, DcId(1), 4, Instant::now()).await;
+            assert_eq!(dropped.is_ok(), ok, "{to:?} {voters:?}: {dropped:?}");
+        }
     }
 
     /// The target of an undone move is a group restored from before it gave

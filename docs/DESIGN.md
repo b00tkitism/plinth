@@ -1220,7 +1220,9 @@ a member that starts there replays the import. A new mover resolves a crashed on
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
 means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
 is never active in two groups. The planner does the same every round with a
-move of its own that failed, until its groups answer.
+move of its own that failed, until its groups answer. An undone move does not
+wait for a target of which no voter has a helper any more: nobody serves the
+import that such an engine may come back with, and the next move there drops it.
 
 A vshard is first assigned by creating its key as `(G, 1)` only if absent,
 then `Activate(v, 1)` on G with no import, which only works for a vshard its
