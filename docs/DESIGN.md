@@ -562,8 +562,10 @@ not restored by themselves, and the planner says so once a minute (`ALARM: the
 engines [N] have groups of one voter and lost their helpers`). So it is with an
 engine that was alone in its DC until it was lost and a new one came. An
 operator who knows that it is gone for good says so with its record: he sets
-`fences/<N>` to `1` with etcdctl, and its groups are due, also one whose next
-copy was on its way. A group that has
+`fences/<N>` to `1` with etcdctl, and its groups are due after
+`restore_after_ms`, also one whose next copy was on its way. (No engine has a
+time below 20 s, so a lower one shortens no wait: if the engine is back after
+all, its next reboot is none of a gone one.) A group that has
 given all its vshards away is due too: it may still have to deliver what they
 sent, and until it says that it has (`Drained`), their new groups hold back what
 they send since. Only one with no vshard and nothing in S3 is left alone.
@@ -645,7 +647,9 @@ count in the planner):
    its base in S3. Else, or to not wait, an operator asks for its rescue on an
    engine M: `etcdctl put /plinth/rescues/<G2> 'node=<M>'`. See step 5.
    Before the fence nothing holds the restore to its engine: one that failed at
-   the base is asked last for the next 6 rounds.
+   the base is asked last for the next 6 rounds. One that has not answered in
+   `step_timeout_ms` has not failed: the base of a large group takes minutes. It
+   is asked again at once, five times in a round, and so gets to answer.
 4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
    snapshot marker at S and a commit there, as a learner's log holds
    after the leader sent it a snapshot. The leader then fetches G2's base
@@ -976,7 +980,10 @@ majority, and no program can tell a server that is gone from one that is cut
 off. An operator can: `etcdctl put /plinth/rescues/<G> 'node=<N>'` asks for
 the rescue of G on engine N, which has the last copy. The planner carries it
 out and deletes the key; while it cannot, it writes the reason behind the
-request (`waits=`).
+request (`waits=`). If the servers come back first and the group works again,
+with a leader and most of its voters, the planner deletes the request and says
+so (`ALARM: group G works`): it would else be carried out when the group next
+has no leader, after a power cut for one, and give up what the others have.
 
 It is a restore with one difference, the steps above: G2 starts from S *and*
 from the last copy's log. That engine takes over `log/<G>`
@@ -1093,11 +1100,28 @@ will read is; it logs that. A helper
 whose disk has an id that etcd does not know logs an alarm at its start
 (`disk::claim`).
 
-Moves since the copy between groups that it knows are not noticed: the map names
-the old group, which answers `Moved`. So take a copy after every change of the
-map that matters, and keep the log lines of the planner.
+Moves since the copy between groups that it knows heal by themselves. The epoch
+of a map entry only rises, and no entry is ever deleted, so of two for one
+vshard the one with the higher epoch is the newer. An engine goes by that one
+(`Routing::set_map`, `apply_changes`): entries it holds that are newer than those
+from etcd stay, while the others change with etcd as ever. It names them to its
+helper (`FromEngine::NewerMap`), which raises etcd's to them by compare-and-swap
+(`mover::raise_map`) and logs `ALARM: etcd's map was older than the engine's`.
+Every engine holds the map of its whole DC, so one that ran since the last move is
+enough. If all were stopped at the same time as etcd was lost, nobody holds the
+moves since the copy: the map names the old group, which answers `Moved`. So take
+a copy after every change of the map that matters, and keep the log lines of the
+planner.
 
 ### Records written by hand
+
+The etcdctl commands in this file are for a DC under the root `/plinth/`. An
+engine built on this core may have a root of its own (`EngineFiles::ETCD_ROOT`):
+put that in its place. Groups and engines are named by their whole ids, as the
+logs name them: engine 3 of DC 1 is `1 << 48 | 3`, 281474976710659, and so for
+`<G>`, `<N>`, `<node>` and every `node=`, `gone=` and `voters=`. An admin tool
+that asks for a drain or a rescue by `planner::set_drained` and `set_rescue` hears at
+once if it cannot be carried out; etcdctl puts it there whatever it is.
 
 What a person writes in etcd may be wrong, and most of it only the planner acts
 on. Once a minute it says what nobody can act on, as an `ALARM` with the key,
@@ -1112,10 +1136,16 @@ its value and what is wrong (`planner::wrong_records`):
   to another. So a value cut at its first `;` does not go unnoticed
   (`voters=`), nor a missing restore record, one that says `done=1` too soon, or
   one that names another group than the group's own record.
-- A `drains/<node>` for an engine that never registered.
+- A `drains/<node>` for an engine that never registered, or for one that runs
+  with one voter per group: no copy leaves that one by itself.
 
 A rescue or restore that can be read but not be carried out says why in every
 round.
+
+Each helper registers its `admin_addr`, where the others reach it. If two have
+the same one (`127.0.0.1` on every server), what is meant for one engine may
+reach another. The planner then takes no step and says so once a minute, and no
+group is created.
 
 ## The units map and snapshots
 

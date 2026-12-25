@@ -10,6 +10,9 @@ use crate::learned::{Caps, Learned};
 use plinth_core::peer::{Owner, Restore};
 use plinth_core::{DcId, FastMap, FastSet, GroupId, MapEpoch, NodeId, VShardId, VSHARDS};
 
+/// An entry of the map: the vshard, its group and the entry's epoch.
+type Entry = (VShardId, GroupId, MapEpoch);
+
 /// One DC's map.
 struct DcMap {
     /// The map's version: its highest entry epoch.
@@ -238,45 +241,53 @@ impl Routing {
 
     /// Install this DC's full map. Entries with a vshard out of range are
     /// rejected as a whole (the helper sent garbage; keep the old map), and
-    /// so is a map older than the one held or of another DC.
-    pub fn set_map(&mut self, dc: DcId, epoch: MapEpoch, entries: &[(VShardId, GroupId, MapEpoch)]) -> Result<(), String> {
+    /// so is a map of another DC. An entry's epoch only rises, and none is ever
+    /// taken away: one held at a higher epoch than `entries` has it, or that they
+    /// lack, stays, and is returned.
+    pub fn set_map(&mut self, dc: DcId, epoch: MapEpoch, entries: &[Entry]) -> Result<Vec<Entry>, String> {
         self.own(dc)?;
         if let Some((v, _, _)) = entries.iter().find(|(v, _, _)| u32::from(v.0) >= VSHARDS) {
             return Err(format!("map entry for vshard {} out of range", v.0));
-        }
-        if let Some(old) = &self.map {
-            if epoch < old.epoch {
-                return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, old.epoch.0));
-            }
         }
         let mut owner = vec![None; VSHARDS as usize];
         for (v, g, e) in entries {
             owner[usize::from(v.0)] = Some((*g, *e));
         }
-        self.map = Some(DcMap::new(epoch, owner));
-        Ok(())
+        let mut newer = Vec::new();
+        let held = self.map.take();
+        for (v, held) in held.iter().flat_map(|m| m.owner.iter().enumerate()) {
+            if let Some((g, e)) = held.filter(|(_, e)| owner[v].is_none_or(|(_, new)| new < *e)) {
+                owner[v] = Some((g, e));
+                // The index is below VSHARDS, which fits in u16.
+                newer.push((VShardId(v as u16), g, e));
+            }
+        }
+        self.map = Some(DcMap::new(held.map_or(epoch, |m| m.epoch.max(epoch)), owner));
+        Ok(newer)
     }
 
     /// Apply changed entries to `dc`'s map (`ToEngine::MapChanges`). Refused
-    /// as a whole, keeping the map, if `dc` has no map yet, an entry is out
-    /// of range, or `epoch` is older than the map's.
-    pub fn apply_changes(&mut self, dc: DcId, epoch: MapEpoch, entries: &[(VShardId, GroupId, MapEpoch)]) -> Result<(), String> {
+    /// as a whole, keeping the map, if `dc` has no map yet or an entry is out
+    /// of range. Returns those held at a higher epoch, which stay (`set_map`).
+    pub fn apply_changes(&mut self, dc: DcId, epoch: MapEpoch, entries: &[Entry]) -> Result<Vec<Entry>, String> {
         self.own(dc)?;
         if let Some((v, _, _)) = entries.iter().find(|(v, _, _)| u32::from(v.0) >= VSHARDS) {
             return Err(format!("map entry for vshard {} out of range", v.0));
         }
         let Some(map) = self.map.as_mut() else { return Err(format!("map changes of dc {} before its map", dc.0)) };
-        if epoch < map.epoch {
-            return Err(format!("map epoch {} of dc {} older than {}", epoch.0, dc.0, map.epoch.0));
-        }
+        let mut newer = Vec::new();
         for (v, g, e) in entries {
-            map.owner[usize::from(v.0)] = Some((*g, *e));
+            let held = &mut map.owner[usize::from(v.0)];
+            match *held {
+                Some((g, held)) if held > *e => newer.push((*v, g, held)),
+                _ => *held = Some((*g, *e)),
+            }
         }
-        map.epoch = epoch;
+        map.epoch = map.epoch.max(epoch);
         if !entries.is_empty() {
             map.list_groups();
         }
-        Ok(())
+        Ok(newer)
     }
 
     /// Every group's vshards in this DC's map, ascending: one pass over the
@@ -434,10 +445,12 @@ mod tests {
         // Changes update the list: group 4's only vshard goes to group 5.
         r.apply_changes(DcId(2), MapEpoch(2), &[(VShardId(2), GroupId(5), MapEpoch(2))]).expect("valid");
         assert_eq!(listed(&r), vec![GroupId(5), GroupId(9)]);
-        // A refused change keeps it; a whole new map replaces it.
-        assert!(r.apply_changes(DcId(2), MapEpoch(1), &[(VShardId(0), GroupId(6), MapEpoch(1))]).is_err());
+        // A refused change keeps it; so does an older one, but for its own
+        // entry. A whole new map lists its groups anew.
+        assert!(r.apply_changes(DcId(2), MapEpoch(3), &[(VShardId(u16::MAX), GroupId(6), MapEpoch(3))]).is_err());
         assert_eq!(listed(&r), vec![GroupId(5), GroupId(9)]);
-        r.set_map(DcId(2), MapEpoch(3), &[(VShardId(0), GroupId(7), MapEpoch(3))]).expect("valid");
+        let all = [0, 1, 2].map(|v| (VShardId(v), GroupId(7), MapEpoch(3)));
+        assert_eq!(r.set_map(DcId(2), MapEpoch(3), &all), Ok(vec![]));
         assert_eq!(listed(&r), vec![GroupId(7)]);
     }
 
@@ -462,8 +475,26 @@ mod tests {
         let mut r = routing(1);
         r.set_map(DcId(1), MapEpoch(2), &[(VShardId(0), GroupId(1), MapEpoch(2))]).expect("valid");
         assert!(r.set_map(DcId(1), MapEpoch(3), &[(VShardId(u16::MAX), GroupId(1), MapEpoch(3))]).is_err());
-        assert!(r.set_map(DcId(1), MapEpoch(1), &[]).is_err());
         assert_eq!(r.group_of(VShardId(0)), Some(GroupId(1)));
+    }
+
+    /// Etcd was put back from a copy of before vshards 0 and 2 moved. What
+    /// moves afterwards, at a lower epoch than theirs, counts all the same.
+    #[test]
+    fn an_older_map_takes_no_entry_back_and_holds_up_no_later_one() {
+        let at = |v, g, e| (VShardId(v), GroupId(g), MapEpoch(e));
+        let mut r = routing(1);
+        assert_eq!(r.set_map(DcId(1), MapEpoch(4), &[at(0, 2, 4), at(1, 1, 1), at(2, 2, 2), at(3, 2, 1)]), Ok(vec![]));
+        // Whole, as after a restart of the helper; vshard 3 had no group then.
+        let older = [at(0, 1, 3), at(1, 1, 1), at(2, 1, 1)];
+        let newer = vec![at(0, 2, 4), at(2, 2, 2), at(3, 2, 1)];
+        assert_eq!(r.set_map(DcId(1), MapEpoch(3), &older), Ok(newer));
+        // Or only what changed.
+        assert_eq!(r.apply_changes(DcId(1), MapEpoch(3), &older), Ok(vec![at(0, 2, 4), at(2, 2, 2)]));
+        // Vshard 1 moves since, below the highest epoch held.
+        assert_eq!(r.apply_changes(DcId(1), MapEpoch(3), &[at(1, 2, 2)]), Ok(vec![]));
+        assert_eq!([0, 1, 2, 3].map(|v| r.group_of(VShardId(v))), [Some(GroupId(2)); 4]);
+        assert_eq!(r.epoch(), MapEpoch(4), "clients take only a higher one");
     }
 
     #[test]
@@ -478,9 +509,8 @@ mod tests {
         assert_eq!(r.epoch(), MapEpoch(4));
         assert_eq!(r.group_of(VShardId(5)), Some(GroupId(2)));
         assert_eq!(r.group_of(VShardId(0)), Some(GroupId(1)), "others kept");
-        // Out of range or older: refused, map kept.
+        // Out of range: refused, map kept.
         assert!(r.apply_changes(DcId(1), MapEpoch(5), &[(VShardId(u16::MAX), GroupId(3), MapEpoch(5))]).is_err());
-        assert!(r.apply_changes(DcId(1), MapEpoch(3), &[(VShardId(0), GroupId(3), MapEpoch(3))]).is_err());
         assert_eq!((r.epoch(), r.group_of(VShardId(0))), (MapEpoch(4), Some(GroupId(1))));
     }
 

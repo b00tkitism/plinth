@@ -197,6 +197,8 @@ enum Waits {
     Records,
     /// The planner, for the records an older etcd lacks.
     Etcd,
+    /// The planner, for helpers that registered one address.
+    Addresses,
     /// Copies of groups of several voters.
     Copies,
     /// Read replicas.
@@ -850,6 +852,9 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     deadline: Instant,
 ) -> Result<Vec<GroupId>, String> {
     let voters = view.voters_per_group()?.ok_or("no engine has told its helper yet how many voters a group has")?;
+    if let Some(why) = one_address(view) {
+        return Err(why);
+    }
     if let Some((g, m)) = view.groups.iter().find(|(_, m)| voters == Voters::ONE && m.voters.len() > 1) {
         return Err(format!("group {} has {} voters, and the engines run voters = 1: set voters = 3 again on every engine", g.0, m.voters.len()));
     }
@@ -888,6 +893,16 @@ async fn statuses_of<C: Cluster>(cluster: &C) -> Vec<(NodeId, Vec<GroupStatus>)>
     let nodes = cluster.nodes();
     let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| cluster.status_of(*n))).await;
     nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect()
+}
+
+/// Whether `group` works: one of its voters leads it, and most of them have
+/// just said that they lead or follow. (A leader whose followers were switched
+/// off says so for a moment longer.)
+fn works(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], group: GroupId) -> bool {
+    let voters = view.voters(group);
+    let of = |v: &NodeId| statuses.iter().find(|(n, _)| n == v)?.1.iter().find(|s| s.group == group).map(|s| s.role);
+    let roles: Vec<Role> = voters.iter().filter_map(of).filter(|r| matches!(r, Role::Leader | Role::Keeper)).collect();
+    roles.contains(&Role::Leader) && roles.len() * 2 > voters.len()
 }
 
 /// The groups that run, each with an engine that has it.
@@ -931,7 +946,21 @@ fn wrong_records(view: &ClusterView, keys: &EtcdKeys) -> Vec<String> {
     let never_here = view.drains.keys().filter(|n| !view.peers.contains_key(n)).map(|n| {
         format!("{} is to empty an engine that this DC never had", node_key(keys.drains_prefix(), *n))
     });
-    unreadable.chain(unserved).chain(never_here).collect()
+    let alone = view.drains.keys().filter(|n| view.runs_with.get(n) == Some(&Voters::ONE) && view.helpers.contains_key(n)).map(|n| {
+        format!("{} is to empty an engine that runs voters = 1 and is up: nothing leaves it by itself (docs/DESIGN.md, \"Copies\")", node_key(keys.drains_prefix(), *n))
+    });
+    unreadable.chain(unserved).chain(never_here).chain(alone).collect()
+}
+
+/// Two helpers that registered one address, if there are any: whoever calls one
+/// of them may reach the other. An `admin_addr` such as `127.0.0.1` is one's own
+/// on every server.
+fn one_address(view: &ClusterView) -> Option<String> {
+    let mut of: BTreeMap<&str, NodeId> = BTreeMap::new();
+    view.helpers.iter().find_map(|(n, addr)| {
+        let other = of.insert(addr, *n)?;
+        Some(format!("the helpers of engines {} and {} have the same admin_addr, {addr:?}: give each the address where the others reach it", other.0, n.0))
+    })
 }
 
 /// `key` with its value, as `view` has it.
@@ -1182,6 +1211,12 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let statuses = statuses_of(&self.mover.cluster).await;
         let view = self.view.borrow().clone();
         self.name_wrong_records(&view, now_ms, &mut log);
+        if let Some(why) = one_address(&view) {
+            if self.may_alarm(Waits::Addresses, now_ms) {
+                log.push(format!("ALARM: {why}; the planner does nothing until then"));
+            }
+            return Ok(log);
+        }
         if !self.etcd_is_current(&view, &statuses).await? {
             let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(Waits::Etcd, now_ms));
             log.extend(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")));
@@ -1189,7 +1224,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
         self.finish_moves(&mut log).await?;
         let view = self.view.borrow().clone();
-        if self.restore_due(&view, now_ms, &mut log).await? {
+        if self.restore_due(&view, &statuses, now_ms, &mut log).await? {
             // The view is stale now: plan from the next one.
             return Ok(log);
         }
@@ -1533,7 +1568,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// groups the detector finds due (none with `restore_after_ms` = 0), those
     /// an operator asked to rescue, and those a restore record claims but does
     /// not mark done (a planner stopped in the middle). True if any finished.
-    async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
+    /// A request for the rescue of a group that works is taken back: it would
+    /// else be carried out at the next power cut, when nobody thinks of it.
+    async fn restore_due(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
         let by_itself = self.cfg.restore_after_ms > 0;
         if !by_itself && view.rescues.is_empty() && view.restores.is_empty() {
             return Ok(false);
@@ -1555,6 +1592,12 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let mut asked: BTreeMap<GroupId, String> = BTreeMap::new();
         for (key, value) in map.get_prefix(keys.rescues_prefix()).await.map_err(|e| e.to_string())? {
             if let Some((g, r)) = keys.parse_rescue(&key, &value) {
+                if works(view, statuses, g) {
+                    if map.delete_if(&key, &value).await.map_err(|e| e.to_string())? {
+                        log.push(format!("ALARM: group {} works, so the request for its rescue is taken back: ask again if it is lost", g.0));
+                    }
+                    continue;
+                }
                 asked.insert(g, value);
                 // The operator's word counts, also for a group that is due.
                 due.insert(g, Lost::asked(view, g, r.node));
@@ -3758,6 +3801,48 @@ pub(crate) mod tests {
                     assert!(lines.iter().any(|l| l.contains(part)), "{group}, {restore:?}: no {part} in {lines:?}");
                 }
             }
+        }
+    }
+
+    /// Two helpers registered one address: a step meant for one may reach the
+    /// other, so the planner takes none, creates no group, and names both.
+    #[tokio::test]
+    async fn no_step_is_taken_while_two_helpers_have_one_address() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.drains.insert(e(3), String::new());
+            v.helpers.insert(e(4), "h2:2".into());
+        });
+        let lines = d.round(100_000).await.unwrap();
+        let says = |l: &str| l.starts_with("ALARM") && ["h2:2", &e(2).0.to_string(), &e(4).0.to_string()].iter().all(|p| l.contains(p));
+        assert!(matches!(&lines[..], [l] if says(l)), "{lines:?}");
+        assert_eq!(d.mover.cluster.steps(), vec![]);
+        assert_eq!(d.round(100_010).await.unwrap(), Vec::<String>::new(), "said already");
+        let view = d.view.borrow().clone();
+        let made = create_groups(&d.mover, &view, 1, Instant::now()).await;
+        assert!(made.as_ref().is_err_and(|why| why.contains("h2:2")), "{made:?}");
+        tx.send_modify(|v| _ = Arc::make_mut(v).helpers.insert(e(4), "h4:2".into()));
+        for now in [100_020, 100_030] {
+            d.round(now).await.unwrap();
+        }
+        assert_ne!(d.mover.cluster.steps(), vec![], "engine 3 is to be emptied");
+    }
+
+    /// A drain that etcdctl wrote for an engine that runs voters = 1: nothing
+    /// leaves it. Once it is gone the drain says that it will not come back.
+    #[test]
+    fn a_drain_of_a_running_engine_with_one_voter_per_group_is_named() {
+        let keys = EtcdKeys::default();
+        for (voters, up, named) in [(Voters::ONE, true, true), (Voters::ONE, false, false), (Voters::THREE, true, false)] {
+            let mut v = view_of_four();
+            runs(&mut v, voters);
+            v.drains.insert(e(4), String::new());
+            if !up {
+                v.helpers.remove(&e(4));
+            }
+            let wrong = wrong_records(&v, &keys);
+            assert_eq!(wrong.iter().any(|w| w.contains(&node_key(keys.drains_prefix(), e(4)))), named, "{voters:?}, up: {up}: {wrong:?}");
         }
     }
 

@@ -18,7 +18,8 @@ pub struct HelperConfig {
     pub data_dir: String,
     /// The engine's control listener (loopback).
     pub engine_control_addr: String,
-    /// The engine's client listener, registered in etcd for clients.
+    /// The engine's client listener as clients reach it, registered in etcd for
+    /// them.
     pub engine_client_addr: String,
     /// The engine's peer listener as every other engine reaches it, in other
     /// DCs too: a literal `ip:port`. Registered in etcd.
@@ -27,7 +28,9 @@ pub struct HelperConfig {
     /// registered so placement puts only read replicas on it.
     #[serde(default)]
     pub engine_read_only: bool,
-    /// Where this helper listens for the admin CLI.
+    /// Where this helper listens for the planner and the admin CLI. Registered
+    /// in etcd: every other helper of the DC connects to it, so with more than one
+    /// server it is an address of this one, not `127.0.0.1`.
     pub admin_addr: String,
     /// This DC's etcd endpoints.
     pub dc_etcd: Vec<String>,
@@ -87,11 +90,18 @@ impl HelperConfig {
         if r != 0 && r < RESTORE_AFTER_MIN_MS {
             return Err(format!("helper config: [planner] restore_after_ms = {r}: 0 (off) or at least {RESTORE_AFTER_MIN_MS}, so a quarter of it covers a registration renewal (link::Fence)"));
         }
+        let p = &cfg.planner;
+        if p.lock_ttl_ms <= p.interval_ms.max(1_000) {
+            return Err(format!("helper config: [planner] lock_ttl_ms = {}: more than interval_ms ({}), or two planners take the lock from each other every round", p.lock_ttl_ms, p.interval_ms));
+        }
         if cfg.disk_low_pct < cfg.disk_stop_pct || cfg.disk_low_pct > DISK_PCT_MAX {
             return Err(format!("helper config: disk_low_pct = {}, disk_stop_pct = {}: the first at least the second, and at most {DISK_PCT_MAX}", cfg.disk_low_pct, cfg.disk_stop_pct));
         }
         cfg.check_stores().map_err(|e| format!("helper config: {e}"))?;
         connectable(&cfg.engine_peer_addr).map_err(|e| format!("helper config: engine_peer_addr = {:?}: {e}", cfg.engine_peer_addr))?;
+        for (name, addr) in [("engine_client_addr", &cfg.engine_client_addr), ("admin_addr", &cfg.admin_addr)] {
+            reachable_addr(addr).map_err(|e| format!("helper config: {name} = {addr:?}: {e}"))?;
+        }
         if let Some(relay) = cfg.discovery.as_ref().and_then(|d| d.feed_relay.as_deref()) {
             reachable_addr(relay).map_err(|e| format!("helper config: [discovery] feed_relay = {relay:?}: {e}"))?;
         }
@@ -160,7 +170,10 @@ pub struct DiscoveryConfig {
     #[serde(default = "default_memory_mib")]
     pub memory_mib: u64,
     /// This DC's feed relay, published in its entry: an address consumers
-    /// in other DCs can connect to (not the relay's `listen` wildcard).
+    /// in other DCs can connect to (not the relay's `listen` wildcard). One per
+    /// DC, the same on every helper; one without it leaves the entry's as it is.
+    /// To take a relay out, take it out of every config and delete the entry: the
+    /// helpers write it again.
     #[serde(default)]
     pub feed_relay: Option<String>,
 }
@@ -179,7 +192,9 @@ fn default_memory_mib() -> u64 {
 pub struct S3Config {
     /// The DC this store belongs to (reported in `Verified`).
     pub dc: DcId,
-    /// Endpoint URL, e.g. `http://rgw.dc1:7480`.
+    /// Endpoint URL, e.g. `http://rgw.dc1:7480`. That of `home_s3` is published
+    /// to the other DCs, whose helpers read from it: the same on every helper of
+    /// the DC, and not `127.0.0.1`.
     pub endpoint: String,
     /// Region name (RGW ignores it, the SDK needs one).
     #[serde(default = "default_region")]
@@ -482,6 +497,30 @@ mod tests {
         assert!(with(50, 50).is_ok() && with(3, 1).is_ok() && with(0, 0).is_ok());
         assert!(with(4, 5).unwrap_err().contains("disk_low_pct"));
         assert!(with(51, 5).is_err());
+    }
+
+    /// The addresses that a helper registers are ones that others can connect to.
+    #[test]
+    fn registered_addresses_are_no_listen_addresses() {
+        let parsed: HelperConfig = toml::from_str(HELPER).unwrap();
+        for (name, addr) in [("admin_addr", &parsed.admin_addr), ("engine_client_addr", &parsed.engine_client_addr)] {
+            let line = format!("{name} = \"{addr}\"");
+            assert!(HELPER.contains(&line), "{line}");
+            for bad in ["0.0.0.0:7002", "[::]:7002", ":7002", "h1:0", "h1"] {
+                let e = HelperConfig::parse(&HELPER.replace(&line, &format!("{name} = \"{bad}\""))).unwrap_err();
+                assert!(e.contains(name), "{bad}: {e}");
+            }
+            assert!(HelperConfig::parse(&HELPER.replace(&line, &format!("{name} = \"h1:7\""))).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_planners_lock_outlasts_its_rounds() {
+        let with = |ttl: u64, every: u64| HelperConfig::parse(&format!("{HELPER}\n[planner]\nlock_ttl_ms = {ttl}\ninterval_ms = {every}\n"));
+        assert!(with(5_001, 5_000).is_ok());
+        for (ttl, every) in [(5_000, 5_000), (0, 0), (1_000, 10)] {
+            assert!(with(ttl, every).unwrap_err().contains("lock_ttl_ms"), "{ttl} {every}");
+        }
     }
 
     /// `restore_after_ms` is 0 (off) or long enough for the self-fence.

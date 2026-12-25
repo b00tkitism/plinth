@@ -407,6 +407,9 @@ pub(crate) mod fake {
         pub left: Vec<(NodeId, GroupId)>,
         /// Engines that cannot store a base: they have no way to S3.
         pub no_base: Mutex<Vec<NodeId>>,
+        /// Engines whose base takes longer than one ask waits, and how many
+        /// asks more.
+        pub slow: Mutex<BTreeMap<NodeId, u32>>,
         /// What else happens while a base is stored.
         pub meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     }
@@ -453,6 +456,10 @@ pub(crate) mod fake {
         async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
             if lock(&self.no_base).contains(&node) {
                 return Err("the store does not answer".into());
+            }
+            if let Some(more) = lock(&self.slow).get_mut(&node).filter(|more| **more > 0) {
+                *more -= 1;
+                return Err(format!("h:1: {} 60s", crate::proto::NO_ANSWER));
             }
             let index = *self.snapshots.get(&from).ok_or_else(|| format!("group {} {}", from.0, crate::restore::NO_SNAPSHOT))?;
             lock(&self.replaced).extend(replaces);

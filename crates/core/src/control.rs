@@ -45,7 +45,9 @@ pub enum ToEngine {
     // CONTRACT: added (a map change sends only what changed).
     /// Entries of one DC's map that changed since the last `Map` or
     /// `MapChanges` of that DC on this connection (an entry that went away
-    /// is sent as a whole `Map`). Refused without an earlier `Map`.
+    /// is sent as a whole `Map`). Refused without an earlier `Map`. Of each
+    /// vshard's entries the engine goes by the one with the highest epoch, here
+    /// as in `Map` (`FromEngine::NewerMap`).
     MapChanges {
         /// Which DC's map.
         dc: DcId,
@@ -524,6 +526,14 @@ pub enum FromEngine {
     KeptAlive {
         /// From the keep-alive.
         silence_ms: u64,
+    },
+    /// Entries of this DC's map that the engine holds at a higher epoch than
+    /// `ToEngine::Map` or `ToEngine::MapChanges` named, and goes by: an entry's
+    /// epoch only rises, so etcd was put back from an older copy (or the
+    /// helper's view lags behind). Please see that etcd has them.
+    NewerMap {
+        /// As in `ToEngine::Map`.
+        entries: Vec<(VShardId, GroupId, MapEpoch)>,
     },
     /// A closed file is ready to upload.
     Upload {

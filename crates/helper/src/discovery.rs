@@ -63,23 +63,38 @@ pub enum Published {
     Raced,
     /// Another claim holds the id: never overwritten.
     Claimed(String),
+    /// Another helper of the DC has another store or feed relay: its are kept.
+    /// What differs.
+    Differs(String),
 }
 
-/// Publish `entry` at `key` by compare-and-swap.
-pub async fn publish<C: Coord>(coord: &C, key: &str, entry: &DcEntry) -> Result<Published, CoordError> {
-    let new = toml::to_string(entry).map_err(|e| CoordError(format!("discovery entry: {e}")))?;
+/// Publish `entry` at `key` by compare-and-swap. A helper without a feed relay
+/// keeps the one there. One that has `settled` its settings there before keeps
+/// the store and the relay another helper wrote since: two with different
+/// ones would else replace each other's for ever.
+pub async fn publish<C: Coord>(coord: &C, key: &str, mut entry: DcEntry, settled: bool) -> Result<Published, CoordError> {
     let old = coord.get(key).await?;
-    if let Some(text) = &old {
-        if let Ok(held) = toml::from_str::<DcEntry>(text) {
-            if held.claim != entry.claim {
-                return Ok(Published::Claimed(held.claim));
-            }
-            if &held == entry {
-                return Ok(Published::Same);
-            }
+    let mut differs = None;
+    if let Some(held) = old.as_deref().and_then(|text| toml::from_str::<DcEntry>(text).ok()) {
+        if held.claim != entry.claim {
+            return Ok(Published::Claimed(held.claim));
+        }
+        entry.feed_relay = entry.feed_relay.or_else(|| held.feed_relay.clone());
+        let of = |e: &DcEntry| (e.s3.clone(), e.feed_relay.clone());
+        if settled && of(&held) != of(&entry) {
+            let shown = |e: &DcEntry| format!("{} and feed_relay {:?}", e.s3.as_ref().map_or("no store".into(), |s| format!("home_s3 {} {:?}", s.endpoint, s.bucket)), e.feed_relay);
+            differs = Some(format!("another helper published {} for this DC, and this one has {}", shown(&held), shown(&entry)));
+            (entry.s3, entry.feed_relay) = of(&held);
+        }
+        if held == entry {
+            return Ok(differs.map_or(Published::Same, Published::Differs));
         }
     }
-    Ok(if coord.cas(key, old.as_deref(), &new).await? { Published::Written } else { Published::Raced })
+    let new = toml::to_string(&entry).map_err(|e| CoordError(format!("discovery entry: {e}")))?;
+    if !coord.cas(key, old.as_deref(), &new).await? {
+        return Ok(Published::Raced);
+    }
+    Ok(differs.map_or(Published::Written, Published::Differs))
 }
 
 /// Entries kept per MiB of `memory_mib`: an entry with its doors is
@@ -168,15 +183,41 @@ mod tests {
         DcEntry { claim: claim.into(), doors: vec![(door, format!("h{door}:7000"))], s3: None, feed_relay: Some("relay:1".into()) }
     }
 
+    /// The helpers of a DC have to have one feed relay and one store. If one has
+    /// no relay the entry keeps the others'. If two differ, the one that was started
+    /// last has its own there, and the other says so instead of taking turns with it.
+    #[tokio::test]
+    async fn helpers_with_other_settings_do_not_take_turns() {
+        let c = MemCoord::default();
+        let key = dc_key("root", DcId(1));
+        let with = |door, relay: Option<&str>| DcEntry { feed_relay: relay.map(String::from), ..entry("a", door) };
+        let held = || async { toml::from_str::<DcEntry>(&c.get(&key).await.unwrap().unwrap()).unwrap() };
+        assert_eq!(publish(&c, &key, with(1, Some("old:1")), false).await, Ok(Published::Written));
+        for settled in [false, true] {
+            assert_eq!(publish(&c, &key, with(1, None), settled).await, Ok(Published::Same));
+        }
+        // A new address, given to one helper after the other.
+        assert_eq!(publish(&c, &key, with(1, Some("new:1")), false).await, Ok(Published::Written));
+        for _ in 0..2 {
+            let other = publish(&c, &key, with(1, Some("old:1")), true).await;
+            assert!(matches!(&other, Ok(Published::Differs(what)) if what.contains("old:1") && what.contains("new:1")), "{other:?}");
+            assert_eq!(held().await, with(1, Some("new:1")));
+        }
+        // Its doors count all the same.
+        assert!(matches!(publish(&c, &key, with(2, Some("old:1")), true).await, Ok(Published::Differs(_))));
+        assert_eq!(held().await, with(2, Some("new:1")));
+        assert_eq!(publish(&c, &key, with(2, Some("new:1")), true).await, Ok(Published::Same));
+    }
+
     #[tokio::test]
     async fn an_entry_is_created_then_replaced_only_under_its_own_claim() {
         let c = MemCoord::default();
         let key = dc_key("root", DcId(7));
         assert_eq!(key, "root/dc/7");
-        assert_eq!(publish(&c, &key, &entry("a", 1)).await, Ok(Published::Written));
-        assert_eq!(publish(&c, &key, &entry("a", 1)).await, Ok(Published::Same));
-        assert_eq!(publish(&c, &key, &entry("a", 2)).await, Ok(Published::Written));
-        assert_eq!(publish(&c, &key, &entry("b", 3)).await, Ok(Published::Claimed("a".into())), "two DCs never claim one id");
+        assert_eq!(publish(&c, &key, entry("a", 1), false).await, Ok(Published::Written));
+        assert_eq!(publish(&c, &key, entry("a", 1), false).await, Ok(Published::Same));
+        assert_eq!(publish(&c, &key, entry("a", 2), false).await, Ok(Published::Written));
+        assert_eq!(publish(&c, &key, entry("b", 3), false).await, Ok(Published::Claimed("a".into())), "two DCs never claim one id");
         let held: DcEntry = toml::from_str(&c.get(&key).await.unwrap().unwrap()).unwrap();
         assert_eq!(held, entry("a", 2));
         assert_eq!(held.door_ids(DcId(65_535)), vec![(NodeId(65_535 << 48 | 2), "h2:7000".to_string())], "an id past 2^63 from its number");
@@ -199,9 +240,9 @@ mod tests {
         let c = std::sync::Arc::new(MemCoord::default());
         let d = Discovery::new(c.clone(), "root".into(), 1);
         assert_eq!(d.lookup(DcId(2), false).await, None, "no entry");
-        publish(c.as_ref(), &dc_key("root", DcId(2)), &entry("a", 1)).await.unwrap();
+        publish(c.as_ref(), &dc_key("root", DcId(2)), entry("a", 1), false).await.unwrap();
         assert_eq!(d.lookup(DcId(2), false).await, Some(entry("a", 1)));
-        publish(c.as_ref(), &dc_key("root", DcId(2)), &entry("a", 2)).await.unwrap();
+        publish(c.as_ref(), &dc_key("root", DcId(2)), entry("a", 2), false).await.unwrap();
         assert_eq!(d.lookup(DcId(2), false).await, Some(entry("a", 1)), "cached");
         assert_eq!(d.lookup(DcId(2), true).await, Some(entry("a", 2)), "fresh");
         c.delete(&dc_key("root", DcId(2))).await.unwrap();
@@ -214,9 +255,9 @@ mod tests {
     async fn an_entry_without_doors_is_read_again() {
         let d = Discovery::new(MemCoord::default(), "root".into(), 1);
         let (key, none) = (dc_key("root", DcId(2)), DcEntry { doors: vec![], ..entry("a", 1) });
-        publish(&d.coord, &key, &none).await.unwrap();
+        publish(&d.coord, &key, none.clone(), false).await.unwrap();
         assert_eq!(d.lookup(DcId(2), false).await, Some(none.clone()));
-        publish(&d.coord, &key, &entry("a", 1)).await.unwrap();
+        publish(&d.coord, &key, entry("a", 1), false).await.unwrap();
         d.coord.set_down(true);
         assert_eq!(d.lookup(DcId(2), false).await, Some(none), "discovery is down: what is known");
         d.coord.set_down(false);

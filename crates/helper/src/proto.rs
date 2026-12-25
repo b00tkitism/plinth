@@ -222,17 +222,24 @@ impl Wire for AdminReply {
     }
 }
 
+/// What [`call`] says of a helper that got the request and has not answered it in
+/// time: it may still be at it.
+pub const NO_ANSWER: &str = "no answer within";
+
 /// Send one request to the helper at `addr` and wait for the answer.
 pub async fn call(addr: &str, request: &AdminRequest, timeout: Duration) -> Result<AdminReply, String> {
-    let work = async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let send = async {
         let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
         let mut out = Vec::new();
         frame_into(&plinth_wire::to_bytes(request), &mut out);
         s.write_all(&out).await.map_err(|e| format!("send to {addr}: {e}"))?;
-        let payload = read_frame(&mut s).await?.ok_or_else(|| format!("{addr} closed the connection"))?;
-        plinth_wire::from_bytes::<AdminReply>(&payload).map_err(|e| format!("bad reply from {addr}: {e:?}"))
+        Ok::<_, String>(s)
     };
-    tokio::time::timeout(timeout, work).await.map_err(|_| format!("{addr}: no answer within {timeout:?}"))?
+    let mut s = tokio::time::timeout_at(deadline, send).await.map_err(|_| format!("connect {addr}: not within {timeout:?}"))??;
+    let payload = tokio::time::timeout_at(deadline, read_frame(&mut s)).await.map_err(|_| format!("{addr}: {NO_ANSWER} {timeout:?}"))??;
+    let payload = payload.ok_or_else(|| format!("{addr} closed the connection"))?;
+    plinth_wire::from_bytes::<AdminReply>(&payload).map_err(|e| format!("bad reply from {addr}: {e:?}"))
 }
 
 async fn read_frame(s: &mut TcpStream) -> Result<Option<Vec<u8>>, String> {
@@ -405,5 +412,18 @@ mod tests {
         let e = AdminRequest::Engine(Admin::JoinGroup { group: GroupId(1) });
         assert_eq!(call(&addr, &e, t).await, Ok(AdminReply::Done(Err("nope".into()))));
         assert!(call("127.0.0.1:1", &AdminRequest::Status, t).await.is_err());
+    }
+
+    /// Only a helper that got the request may still be at it.
+    #[tokio::test]
+    async fn no_answer_is_told_from_no_helper() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap().to_string();
+        let t = Duration::from_millis(50);
+        let e = call(&addr, &AdminRequest::Status, t).await.unwrap_err();
+        assert!(e.contains(NO_ANSWER), "{e}");
+        drop(silent);
+        let e = call(&addr, &AdminRequest::Status, t).await.unwrap_err();
+        assert!(!e.contains(NO_ANSWER), "{e}");
     }
 }

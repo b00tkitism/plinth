@@ -76,7 +76,7 @@ use plinth_core::control::{GroupStatus, Role, ToEngine};
 use plinth_core::engine::EngineFiles;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Semaphore};
 
 /// Events waiting for the core at most (engine messages, job results).
@@ -95,21 +95,35 @@ const ENROLL_LOG_EVERY: u32 = 30;
 
 /// How often a helper checks its DC's discovery entry.
 const PUBLISH_EVERY: Duration = Duration::from_secs(10);
+/// How often it says that another helper of the DC has other settings.
+const DIFFERS_EVERY: Duration = Duration::from_secs(60);
 
 /// Keep this DC's discovery entry current: its front doors from its own
 /// view, its S3 and feed relay. Every helper of the DC does it, by
 /// compare-and-swap, so a lost race is simply retried next round. A view not
 /// read from etcd yet does not name this helper, and would show no door.
+/// The S3 and the relay are settings, the same on every helper of the DC. If
+/// they are not, the helper that was started last has its own in the entry
+/// (`discovery::publish`), and the others say so.
 async fn publish_entry<C: Coord>(found: Arc<discovery::Discovery<C>>, cfg: HelperConfig, mut view: watch::Receiver<Arc<plinth_directory::ClusterView>>) {
     let Some(d) = cfg.discovery.clone() else { return };
     let key = discovery::dc_key(&found.root, cfg.dc);
+    let mut settled = false;
+    let mut alarmed: Option<Instant> = None;
     loop {
         let v = view.borrow_and_update().clone();
         if v.helpers.contains_key(&cfg.node) {
             let entry = discovery::DcEntry { claim: d.claim.clone(), doors: discovery::doors_of(&v.peers, &v.helpers), s3: Some(cfg.home_s3.clone()), feed_relay: d.feed_relay.clone() };
-            match discovery::publish(&found.coord, &key, &entry).await {
+            match discovery::publish(&found.coord, &key, entry, settled).await {
                 Ok(discovery::Published::Claimed(other)) => eprintln!("plinth-helper: DC {} is claimed by {other:?} in discovery: not published", cfg.dc.0),
-                Ok(_) => {}
+                Ok(discovery::Published::Raced) => {}
+                Ok(discovery::Published::Differs(what)) => {
+                    if alarmed.is_none_or(|at| at.elapsed() >= DIFFERS_EVERY) {
+                        eprintln!("plinth-helper: ALARM: {what}: give every helper of DC {} the same setting", cfg.dc.0);
+                        alarmed = Some(Instant::now());
+                    }
+                }
+                Ok(discovery::Published::Written | discovery::Published::Same) => settled = true,
                 Err(e) => eprintln!("plinth-helper: discovery publish: {e}"),
             }
         }
@@ -764,6 +778,10 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     }
                 });
             }
+            Action::RaiseMap(entries) => {
+                let (etcd, keys) = self.moves.clone();
+                tokio::spawn(async move { mover::raise_map(&etcd, &keys, &entries).await });
+            }
             Action::Statuses(list) => {
                 self.statuses.send_replace(list);
             }
@@ -1147,7 +1165,7 @@ mod tests {
         cfg.discovery = Some(config::DiscoveryConfig { etcd: vec![], root: "root".into(), claim: "a".into(), memory_mib: 1, feed_relay: None });
         let found = Arc::new(discovery::Discovery::new(MemCoord::new(), "root".into(), 1));
         let held = discovery::DcEntry { claim: "a".into(), doors: vec![(9, "p:9".into())], s3: Some(cfg.home_s3.clone()), feed_relay: None };
-        discovery::publish(&found.coord, &discovery::dc_key("root", cfg.dc), &held).await.unwrap();
+        discovery::publish(&found.coord, &discovery::dc_key("root", cfg.dc), held.clone(), false).await.unwrap();
         let (view, own) = watch::channel(Arc::new(plinth_directory::ClusterView::default()));
         tokio::spawn(publish_entry(found.clone(), cfg.clone(), own));
         tokio::time::sleep(Duration::from_millis(50)).await;

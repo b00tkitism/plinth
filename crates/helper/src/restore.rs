@@ -54,12 +54,13 @@
 //! (`docs/DESIGN.md`, "Stream handover").
 
 use crate::cluster::{self, Cluster};
+use crate::config::RESTORE_AFTER_MIN_MS;
 use crate::coord::Coord;
 use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_key, tmp_path, Kind};
 use crate::jobs::{list_all, list_until, merge_chain, put_and_verify, side_is_over, stored_side, Backoff, Put, PutRule};
 use crate::mover::Mover;
 use crate::planner::{host_of, next_group_id, placement, servers_of};
-use crate::proto::{FreeId, SnapEnd};
+use crate::proto::{FreeId, SnapEnd, NO_ANSWER};
 use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
 use plinth_core::copies::{self, Refused};
@@ -150,7 +151,9 @@ impl Detector {
         for (g, v) in lone_missing {
             let new = || Missing { voter: v, lease: view.leases.get(&v).cloned(), since: now, stored_nothing: false };
             let missing = self.missing.entry(g).or_insert_with(new);
-            let fenced_after = view.fenced_after(v);
+            // A shorter time than an engine may have is the word of an operator
+            // that this one is gone. If it is not, its groups wait as any do.
+            let fenced_after = view.fenced_after(v).map(|ms| if ms < RESTORE_AFTER_MIN_MS { after_ms.max(ms) } else { ms });
             let nothing_to_do = missing.stored_nothing && !owners.contains(&g);
             if now - missing.since < fenced_after.unwrap_or(after_ms) || nothing_to_do {
                 continue;
@@ -284,20 +287,21 @@ struct Heir {
 /// another engine or on that of its last copy (the module doc's steps).
 /// Resumes from the restore record. Returns the alarm line once done.
 pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, refused: &mut Refused, now_ms: u64) -> Result<String, String> {
-    let deadline = Instant::now() + mover.step_timeout;
     let mut rec = claim(mover, view, from, lost, refused, now_ms).await?;
     if rec.done {
         return Ok(format!("group {} was restored as group {} already", from.0, rec.to.0));
     }
     if !fenced(view, from, &rec) {
-        // Another engine is asked next, but for one an operator named.
+        // Another engine is asked next, but for one an operator named, and one
+        // that is still at it: the next round goes on waiting for that.
         base(mover, from, &mut rec).await.inspect_err(|e| {
-            if !e.contains(NO_SNAPSHOT) {
+            if !e.contains(NO_SNAPSHOT) && !e.contains(NO_ANSWER) {
                 refused.did_not_restore(rec.node);
             }
         })?;
         fence(mover, view, from, lost, &rec).await?;
     }
+    let deadline = Instant::now() + mover.step_timeout;
     let heir = match restored_in_turn(mover, view, from, &rec).await? {
         Some(heir) => heir,
         None => start(mover, view, from, &mut rec, deadline).await?,
@@ -322,13 +326,24 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
     ))
 }
 
+/// How many times `step_timeout` one round waits for a base: a large group's
+/// download may take minutes. Together below `lock_ttl_ms`.
+const BASE_WAITS: u32 = 5;
+
 /// Where the snapshot ends that the new group starts from. Its base is stored
-/// now if it is not yet.
+/// now if it is not yet. The engine's helper is asked again at once if it does not
+/// answer in time, as its job goes on, and an answer nobody waits for is lost.
 async fn base<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &mut RestoreRecord) -> Result<SnapEnd, String> {
     if let Some(end) = rec.end {
         return Ok(end);
     }
-    let end = mover.cluster.restore_base_on(rec.node, from, rec.to, rec.replaces).await.map_err(|e| format!("engine {}: {e}", rec.node.0))?;
+    let mut waits = 1..BASE_WAITS;
+    let end = loop {
+        let asked = mover.cluster.restore_base_on(rec.node, from, rec.to, rec.replaces).await;
+        if !asked.as_ref().is_err_and(|e| e.contains(NO_ANSWER) && waits.next().is_some()) {
+            break asked.map_err(|e| format!("engine {}: {e}", rec.node.0))?;
+        }
+    };
     rec.end = Some(end);
     put_record(mover, from, rec).await?;
     Ok(end)
@@ -1032,6 +1047,19 @@ mod tests {
         assert_eq!(d.due(&gone, 63_000, 30_000), vec![(dc1(1), NodeId(1))]);
     }
 
+    /// An operator wrote that an engine is gone, and it came back. When its server
+    /// boots the next time its groups wait as long as any.
+    #[test]
+    fn the_word_that_an_engine_is_gone_does_not_shorten_the_wait() {
+        let gone = |ms| fenced_after(view(&[(1, &[1])], &[2]), ms);
+        for (told, wait) in [(1, 60_000), (RESTORE_AFTER_MIN_MS - 1, 60_000), (RESTORE_AFTER_MIN_MS, RESTORE_AFTER_MIN_MS), (90_000, 90_000)] {
+            let mut d = Detector::default();
+            assert!(d.due(&gone(told), 0, 60_000).is_empty());
+            assert!(d.due(&gone(told), wait - 1, 60_000).is_empty(), "{told} is recorded");
+            assert_eq!(d.due(&gone(told), wait, 60_000), vec![(dc1(1), NodeId(1))], "{told} is recorded");
+        }
+    }
+
     /// No group is due before its old engine is fenced. The last keep-alive
     /// goes at most `fresh_ms` after the last renewal began (time 0 here),
     /// the engine fences `silence_ms` and one engine tick (well under the
@@ -1540,6 +1568,33 @@ mod tests {
         assert_eq!(asked(&d.mover).await, None);
     }
 
+    /// The servers of a group came back before the rescue an operator asked for.
+    /// The request does not wait for the next power cut.
+    #[tokio::test]
+    async fn the_request_to_rescue_a_group_that_works_is_taken_back() {
+        for (followers, taken) in [(1, true), (0, false)] {
+            let (mut m, mut v) = lost_two().await;
+            last_copy(&mut m, Some(Role::Leader));
+            let of_three = v.voters(G1).to_vec();
+            let back = of_three.iter().filter(|n| **n != NodeId(3)).take(followers);
+            for n in back {
+                m.cluster.statuses.insert(*n, vec![crate::planner::tests::status(G1.0, Role::Keeper, 5, 50)]);
+                v.helpers.insert(*n, format!("h{}:2", n.0));
+            }
+            crate::planner::tests::works_on(&m.map, &m.keys, NodeId(4));
+            crate::planner::set_rescue(&m.map, &m.keys, G1, Some(NodeId(3))).await.unwrap();
+            v.rescues.insert(G1, Rescue { node: NodeId(3), waits: None });
+            let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
+            let mut d = crate::planner::Driver::new(m, rx, NodeId(4), crate::config::PlannerConfig::default());
+            d.clock = || 0;
+            d.wait_on_takeover = false;
+            let lines = d.round(1_000).await.unwrap();
+            assert_eq!(asked(&d.mover).await.is_none(), taken, "{followers} followers: {lines:?}");
+            assert_eq!(lines.iter().any(|l| l.contains("the request for its rescue is taken back")), taken, "{lines:?}");
+            assert_eq!(d.restored, 0);
+        }
+    }
+
     /// A planner of groups of one voter with restores off, beside `cluster`'s
     /// lost group.
     async fn restores_off() -> (crate::planner::Driver<FakeCluster, MemCoord>, tokio::sync::watch::Sender<Arc<ClusterView>>) {
@@ -1785,6 +1840,27 @@ mod tests {
             assert_eq!(d.restored, 1, "engine 6 is asked again and again");
             let rec = record(&d.mover, dc1(5)).await.unwrap();
             assert!(rec.done && rec.node != NodeId(6));
+        }
+    }
+
+    /// The base of a large group takes longer than an ask waits, on every engine.
+    /// The one that is at it is asked on, in this round and the next: no other
+    /// starts anew.
+    #[tokio::test]
+    async fn a_base_that_takes_long_is_waited_for() {
+        for more in [BASE_WAITS - 1, BASE_WAITS + 1] {
+            let (mut d, tx) = five_servers(1).await;
+            only_missing(&tx, &[5]);
+            lock(&d.mover.cluster.slow).extend((1..=4).map(|n| (NodeId(n), more)));
+            d.round(100_000).await.unwrap();
+            d.round(100_010).await.unwrap();
+            assert_eq!(d.restored, u64::from(more < BASE_WAITS), "{more} asks more");
+            if more >= BASE_WAITS {
+                d.round(100_020).await.unwrap();
+            }
+            assert_eq!(d.restored, 1, "{more} asks more");
+            let used = lock(&d.mover.cluster.slow).values().filter(|left| **left < more).count();
+            assert_eq!(used, 1, "{more} asks more: engines that began");
         }
     }
 

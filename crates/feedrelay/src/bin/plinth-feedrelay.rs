@@ -6,7 +6,7 @@
 //! ```toml
 //! listen = "0.0.0.0:7600"
 //! cache_dir = "/var/lib/plinth/feedrelay"
-//! files_max = 256          # segments kept downloaded
+//! files_max = 256          # segments kept downloaded: more than the groups times the readers far behind
 //! cache_bytes = 8388608    # record bytes cached per group
 //! etcd = ["http://etcd1:2379"]
 //! etcd_root = "/plinth/dc1"

@@ -73,6 +73,46 @@ pub(crate) async fn record_of<K: Coord>(map: &K, keys: &EtcdKeys, g: GroupId) ->
     }
 }
 
+/// Pause between tries of [`raise_map`].
+const RAISE_PAUSE: Duration = Duration::from_secs(1);
+
+/// An engine holds `newer` map entries at higher epochs than etcd's map said:
+/// etcd was put back from a copy of before those moves (docs/DESIGN.md, "An
+/// older etcd"). An entry is swapped in etcd before an engine hears of it, so
+/// the higher epoch is what etcd had: it gets it again, unless it has it by now,
+/// or a higher one. What an operator wrote and nobody can read stays. Tried
+/// until etcd answers.
+pub async fn raise_map<K: Coord>(map: &K, keys: &EtcdKeys, newer: &[(VShardId, GroupId, MapEpoch)]) {
+    let mut raised = 0;
+    for (v, g, epoch) in newer {
+        let key = keys.map_key(*v);
+        loop {
+            let done = async {
+                let held = map.get(&key).await?;
+                match held.as_deref().map(parse_map_value) {
+                    Some(None) => return Ok(Some(false)),
+                    Some(Some((_, e))) if e >= *epoch => return Ok(Some(false)),
+                    _ => {}
+                }
+                // Lost a race: look again.
+                let won = map.cas(&key, held.as_deref(), &map_value(*g, *epoch)).await?;
+                Ok::<_, CoordError>(won.then_some(true))
+            };
+            match done.await {
+                Ok(Some(written)) => {
+                    raised += usize::from(written);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => tokio::time::sleep(RAISE_PAUSE).await,
+            }
+        }
+    }
+    if raised > 0 {
+        eprintln!("plinth-helper: ALARM: etcd's map was older than the engine's, as if put back from a copy: {raised} entries written again (docs/DESIGN.md, \"An older etcd\")");
+    }
+}
+
 impl<C: Cluster, K: Coord> Mover<C, K> {
     fn deadline(&self) -> Instant {
         Instant::now() + self.step_timeout
@@ -414,6 +454,32 @@ mod tests {
     use plinth_core::cmd::ObjectRef;
     use plinth_core::NodeId;
     use plinth_directory::keys::group_value;
+    use std::sync::Arc;
+
+    /// Etcd's map gets the higher epochs that an engine holds, once etcd answers,
+    /// and keeps what is as new, newer, or unreadable.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_map_in_etcd_is_raised_to_the_engines() {
+        let (map, keys) = (Arc::new(MemCoord::new()), EtcdKeys::default());
+        let at = |v, g, e| (VShardId(v), GroupId(g), MapEpoch(e));
+        let held = [(0, map_value(GroupId(1), MapEpoch(3))), (2, map_value(GroupId(3), MapEpoch(4))), (3, map_value(GroupId(3), MapEpoch(5))), (4, "typed".into())];
+        for (v, value) in &held {
+            map.seed(&keys.map_key(VShardId(*v)), value);
+        }
+        map.set_down(true);
+        let raise = tokio::spawn({
+            let (map, keys) = (map.clone(), keys.clone());
+            async move { raise_map(&map, &keys, &[0, 1, 2, 3, 4].map(|v| at(v, 2, 4))).await }
+        });
+        tokio::time::sleep(RAISE_PAUSE * 3).await;
+        map.set_down(false);
+        map.fail_next_cas(1);
+        raise.await.unwrap();
+        let ours = map_value(GroupId(2), MapEpoch(4));
+        for (v, value) in [(0, &ours), (1, &ours), (2, &held[1].1), (3, &held[2].1), (4, &held[3].1)] {
+            assert_eq!(map.get(&keys.map_key(VShardId(v))).await.unwrap().as_ref(), Some(value), "vshard {v}");
+        }
+    }
 
     const V: VShardId = VShardId(7);
     const U: MoveUnit = MoveUnit::VShard(V);

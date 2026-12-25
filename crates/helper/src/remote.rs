@@ -154,8 +154,8 @@ mod tests {
         use crate::discovery::{dc_key, publish, DcEntry};
         let c = Arc::new(MemCoord::default());
         let entry = |dc: u16| DcEntry { claim: format!("dc{dc}"), doors: Vec::new(), s3: s3(dc), feed_relay: None };
-        publish(c.as_ref(), &dc_key("r", DcId(2)), &entry(2)).await.unwrap();
-        publish(c.as_ref(), &dc_key("r", DcId(4)), &DcEntry { s3: None, ..entry(4) }).await.unwrap();
+        publish(c.as_ref(), &dc_key("r", DcId(2)), entry(2), false).await.unwrap();
+        publish(c.as_ref(), &dc_key("r", DcId(4)), DcEntry { s3: None, ..entry(4) }, false).await.unwrap();
         let d = Discovery::new(c.clone(), "r".into(), 1);
         let held: RemoteStores<MemStore> = RemoteStores::new(4);
         let open = |c: S3Config| async move { Ok::<_, String>(MemStore::new(c.dc)) };
@@ -183,7 +183,7 @@ mod tests {
             let text = format!("dc = 2\nendpoint = \"{endpoint}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n");
             DcEntry { claim: "dc2".into(), doors: Vec::new(), s3: Some(toml::from_str(&text).unwrap()), feed_relay: None }
         };
-        publish(c.as_ref(), &dc_key("r", DcId(2)), &at("http://old")).await.unwrap();
+        publish(c.as_ref(), &dc_key("r", DcId(2)), at("http://old"), false).await.unwrap();
         let d = Discovery::new(c.clone(), "r".into(), 1);
         let held: RemoteStores<String> = RemoteStores::new(4);
         let opened = Mutex::new(Vec::new());
@@ -195,7 +195,7 @@ mod tests {
         let endpoints = |v: Vec<Arc<String>>| v.iter().map(|s| s.as_str().to_string()).collect::<Vec<_>>();
         assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://old"]);
         assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://old"], "same entry: held");
-        publish(c.as_ref(), &dc_key("r", DcId(2)), &at("http://new")).await.unwrap();
+        publish(c.as_ref(), &dc_key("r", DcId(2)), at("http://new"), false).await.unwrap();
         assert_eq!(endpoints(stores_for(&keys, DcId(1), &held, Some(&d), open).await), ["http://new"], "the entry changed");
         assert_eq!((held.held_count(), crate::store::lock(&opened).clone()), (1, vec!["http://old".to_string(), "http://new".to_string()]));
         // Discovery down (the entry gone): the cached entry still names

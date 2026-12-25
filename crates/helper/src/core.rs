@@ -14,7 +14,7 @@ use crate::proto::{AdminCall, AdminReply, AdminRequest, FreeId, SnapEnd};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
 use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStatus, Members, Role, ToEngine, Uploaded};
 use plinth_core::cold::FileId;
-use plinth_core::{DcId, GroupId, Key, LogIndex, LogTime, MoveUnit, NodeId};
+use plinth_core::{DcId, GroupId, Key, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::unit_name;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio::sync::oneshot;
@@ -253,6 +253,9 @@ pub enum Action {
         /// The move's epoch.
         epoch: u64,
     },
+    /// See that etcd's map has these entries, which the engine holds at a
+    /// higher epoch than etcd said (`mover::raise_map`).
+    RaiseMap(Vec<(VShardId, GroupId, MapEpoch)>),
     /// Look up `dc`'s discovery entry and answer `ToEngine::Dc`
     /// (`discovery::Discovery::lookup`).
     Discover {
@@ -704,6 +707,7 @@ impl Core {
                 vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, read, below }]
             }
             FromEngine::Discover { dc, fresh } => vec![Action::Discover { dc, fresh }],
+            FromEngine::NewerMap { entries } => vec![Action::RaiseMap(entries)],
             FromEngine::Status(mut list) => {
                 carry_dead_lists(&self.statuses, &mut list);
                 let mut out = Vec::new();
@@ -1859,6 +1863,12 @@ mod tests {
         assert_eq!(out, vec![Action::FindMove { group: status.group, unit, epoch: 3 }, Action::Statuses(vec![status])]);
         let out = c.handle(CoreEvent::MoveUndone { group, unit, epoch: 3 });
         assert_eq!(out.last(), Some(&Action::ToEngine(ToEngine::Admin(Admin::Unfreeze { group, unit, epoch: 3 }))));
+    }
+
+    #[test]
+    fn newer_entries_of_the_engine_are_raised_in_etcd() {
+        let newer = vec![(VShardId(1), GroupId(2), MapEpoch(4))];
+        assert_eq!(core().handle(CoreEvent::Engine(FromEngine::NewerMap { entries: newer.clone() })), vec![Action::RaiseMap(newer)]);
     }
 
     fn keeper_status() -> GroupStatus {

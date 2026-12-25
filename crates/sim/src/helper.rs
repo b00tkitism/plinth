@@ -415,6 +415,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         match msg {
             // It answers keep-alives, which are not simulated.
             FromEngine::KeptAlive { .. } => {}
+            // This etcd is never put back from an older copy.
+            FromEngine::NewerMap { .. } => {}
             FromEngine::Hello { .. } => {
                 self.helpers[i].ready = true;
                 // Its own DC only, as the real helper: no other DC's map,

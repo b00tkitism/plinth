@@ -195,6 +195,11 @@ Look at these before the first start:
   only copy of old snapshots, and of values that left the local disks. Its
   objects must survive the loss of a disk by the store's own means, or name the
   store of another DC here.
+- `admin_addr`, `engine_client_addr` and `engine_peer_addr` (helper): where the
+  other servers and the clients reach this one, not where it listens. With more
+  than one server none is `127.0.0.1`.
+- The same on every helper of a DC: `[home_s3]`, `[discovery] claim` and
+  `feed_relay`.
 - The same on both sides: `node`, `dc` and `data_dir`; `read_only` of the engine
   and `engine_read_only` of its helper; `warm_window_ms` in the engine's `[tune]`
   and in the helper's file, if you change it.
@@ -226,10 +231,13 @@ peer and admin ports, and etcd, on a network where only your own servers are.
   after 10 (`restore_after_ms` in the helper's config). An engine that is the
   only one of its datacenter serves on. See "Self-fence" in
   [docs/DESIGN.md](docs/DESIGN.md).
-- Back etcd up. It alone says which group has which vshard, and no engine can
-  tell. If its data is lost, put the newest copy back and see "An older etcd"
-  in [docs/DESIGN.md](docs/DESIGN.md). A cluster on an empty etcd starts with
-  empty disks and an empty bucket.
+- Back etcd up. It says which groups there are and which has which vshard. If its
+  data is lost, put the newest copy back and see "An older etcd" in
+  [docs/DESIGN.md](docs/DESIGN.md). A cluster on an empty etcd starts with empty
+  disks and an empty bucket.
+- Start etcd with `--auto-compaction-mode=periodic --auto-compaction-retention=1h`.
+  By default it keeps every old value for ever, and stops taking writes once
+  they fill its quota (2 GiB).
 - Connection tracking: engines talk over many short TCP sends, and netfilter's
   connection tracking costs a few percent of engine CPU wherever the
   `nf_conntrack` module is loaded (about 3 % on loopback in our benchmark).

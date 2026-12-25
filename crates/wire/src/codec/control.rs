@@ -468,6 +468,10 @@ impl Wire for FromEngine {
                 put_slice(out, files);
                 more.encode(out);
             }
+            FromEngine::NewerMap { entries } => {
+                put_tag(out, 13);
+                put_slice(out, entries);
+            }
             FromEngine::KeptAlive { silence_ms } => {
                 put_tag(out, 12);
                 silence_ms.encode(out);
@@ -530,6 +534,7 @@ impl Wire for FromEngine {
                 more: r.bool()?,
             }),
             12 => Ok(FromEngine::KeptAlive { silence_ms: r.u64()? }),
+            13 => Ok(FromEngine::NewerMap { entries: Vec::decode(r)? }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
     }
@@ -682,6 +687,7 @@ impl Wire for BlockLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_core::VShardId;
     use crate::{from_bytes, to_bytes};
 
     fn round<T: Wire + PartialEq + std::fmt::Debug>(v: T) {
@@ -707,6 +713,7 @@ mod tests {
     #[test]
     fn leaving_round_trip() {
         round(FromEngine::Leaving { request: u64::MAX, group: GroupId(3) });
+        round(FromEngine::NewerMap { entries: vec![(VShardId(7), GroupId(3), MapEpoch(9))] });
         round(ToEngine::Stored { request: 7 });
     }
 

@@ -12,10 +12,11 @@
 //!   `NodeLost`.
 //! - **S3**: a segment is downloaded whole into `cache_dir` once, and its
 //!   windows are read from that file, whether S3 answers or not; at most
-//!   `files_max` are kept (the oldest go). Closed segments never change, so a kept file stays good
-//!   while the process runs. A new process starts with none: files of an
-//!   earlier one are removed (nothing counts them, and a power loss may
-//!   have damaged them).
+//!   `files_max` are kept (those read to their end go first, then the
+//!   oldest). Closed segments never change, so a kept file stays good while
+//!   the process runs. A new process starts with none: files of an earlier
+//!   one are removed (nothing counts them, and a power loss may have damaged
+//!   them).
 //!
 //! One task owns the `Relay`; the others send it events.
 
@@ -372,11 +373,11 @@ fn empty_cache(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The downloaded segments: the copies kept, oldest first, and a lock per
-/// segment being downloaded.
+/// The downloaded segments: the copies kept, oldest first, each with whether it
+/// was read to its end, and a lock per segment being downloaded.
 #[derive(Default)]
 struct Kept {
-    files: Mutex<VecDeque<PathBuf>>,
+    files: Mutex<VecDeque<(PathBuf, bool)>>,
     loading: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
@@ -387,15 +388,15 @@ struct Kept {
 /// copy.
 async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64, u32), ask: bool, kept: &Kept, max: usize) -> (bool, Result<Option<Vec<u8>>, String>) {
     // A kept copy is read whatever S3 does.
-    match read_copy(&path, window).await {
+    match kept.read(&path, window).await {
         Ok(None) if ask => {}
         got => return (false, got),
     }
     let gate = kept.loading.lock().await.entry(path.clone()).or_default().clone();
     let result = {
         let _one = gate.lock().await;
-        match read_copy(&path, window).await {
-            Ok(None) => (true, download(store, key, &path, window, &kept.files, max).await),
+        match kept.read(&path, window).await {
+            Ok(None) => (true, download(store, key, &path, window, kept, max).await),
             // The one before downloaded it.
             got => (false, got),
         }
@@ -409,7 +410,7 @@ async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64
 }
 
 /// Download a segment to `path` and read `window` of it.
-async fn download<S: ObjectStore>(store: &S, key: &str, path: &Path, window: (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
+async fn download<S: ObjectStore>(store: &S, key: &str, path: &Path, window: (u64, u32), kept: &Kept, max: usize) -> Result<Option<Vec<u8>>, String> {
     let tmp = path.with_extension("part");
     let got = match store.get_to_file(key, &tmp).await {
         Ok(Some(got)) if got.meta_crc.is_some_and(|c| c != got.crc) => Err("checksum mismatch".to_string()),
@@ -423,20 +424,41 @@ async fn download<S: ObjectStore>(store: &S, key: &str, path: &Path, window: (u6
         return Err(format!("{key}: {e}"));
     }
     tokio::fs::rename(&tmp, path).await.map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut kept = files.lock().await;
-    kept.push_back(path.to_path_buf());
-    while kept.len() > max {
-        if let Some(old) = kept.pop_front() {
-            let _ = tokio::fs::remove_file(old).await;
-        }
-    }
-    drop(kept);
-    read_copy(path, window).await
+    kept.add(path, max).await;
+    kept.read(path, window).await
 }
 
-/// `len` bytes at `offset` of the copy at `path` (fewer at its end), or
-/// `None` if none is kept. (A copy has its name only once it is whole.)
-async fn read_copy(path: &Path, (offset, len): (u64, u32)) -> Result<Option<Vec<u8>>, String> {
+impl Kept {
+    /// Keep the copy at `path`, and at most `max` of them. One that was read to
+    /// its end goes first: the large segment of a busy group takes many reads,
+    /// while those of quiet groups come and go beside it.
+    async fn add(&self, path: &Path, max: usize) {
+        let mut files = self.files.lock().await;
+        while files.len() >= max.max(1) {
+            let at = files.iter().position(|(_, read)| *read).unwrap_or(0);
+            if let Some((old, _)) = files.remove(at) {
+                let _ = tokio::fs::remove_file(old).await;
+            }
+        }
+        files.push_back((path.to_path_buf(), false));
+    }
+
+    /// [`read_copy`], and a note if that was the end of it.
+    async fn read(&self, path: &Path, window: (u64, u32)) -> Result<Option<Vec<u8>>, String> {
+        let Some((bytes, to_end)) = read_copy(path, window).await? else { return Ok(None) };
+        if to_end {
+            for (_, read) in self.files.lock().await.iter_mut().filter(|(p, _)| p == path) {
+                *read = true;
+            }
+        }
+        Ok(Some(bytes))
+    }
+}
+
+/// `len` bytes at `offset` of the copy at `path` (fewer at its end), and whether
+/// its end is among them, or `None` if none is kept. (A copy has its name only
+/// once it is whole.)
+async fn read_copy(path: &Path, (offset, len): (u64, u32)) -> Result<Option<(Vec<u8>, bool)>, String> {
     let mut f = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -447,7 +469,8 @@ async fn read_copy(path: &Path, (offset, len): (u64, u32)) -> Result<Option<Vec<
     let mut out = vec![0u8; u64::from(len).min(size - from) as usize];
     f.seek(std::io::SeekFrom::Start(from)).await.map_err(|e| e.to_string())?;
     f.read_exact(&mut out).await.map_err(|e| e.to_string())?;
-    Ok(Some(out))
+    let to_end = from + out.len() as u64 == size;
+    Ok(Some((out, to_end)))
 }
 
 /// The first warm segment of `owner` in S3 after `after` and below `below`.
@@ -490,6 +513,31 @@ mod tests {
         assert_eq!(read(&s, &key(7), at(7), (0, 5), &files, 1).await, Ok(None), "no such object");
         assert_eq!(read(&s, &key(9), at(9), (0, 1), &files, 1).await, Ok(Some(vec![0])));
         assert!(!at(3).exists() && at(9).exists(), "the oldest copy goes past files_max");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The large segment of a busy group is read window by window while those of
+    /// quiet groups come and go: it is not downloaded again for each.
+    #[tokio::test]
+    async fn a_copy_still_being_read_outlasts_those_read_to_their_end() {
+        let s = MemStore::new(DcId(1));
+        let dir = std::env::temp_dir().join(format!("feedrelay-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = |i| object_key(GroupId(4), Kind::Warm, LogIndex(i));
+        let at = |i: u64| dir.join(format!("{i}.seg"));
+        for i in 1..=5 {
+            s.insert(&key(i), vec![7; 100]);
+        }
+        let kept = Kept::default();
+        read(&s, &key(1), at(1), (0, 10), &kept, 2).await.unwrap();
+        for i in [2, 3, 4] {
+            read(&s, &key(i), at(i), (0, 100), &kept, 2).await.unwrap();
+            assert!(at(1).exists() && at(i).exists() && !at(i - 1).exists() | (i == 2), "segment {i}");
+        }
+        // Once it is read to its end too, the oldest goes.
+        read(&s, &key(1), at(1), (90, 10), &kept, 2).await.unwrap();
+        read(&s, &key(5), at(5), (0, 10), &kept, 2).await.unwrap();
+        assert!(!at(1).exists() && at(4).exists() && at(5).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

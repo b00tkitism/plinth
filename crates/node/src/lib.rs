@@ -1954,9 +1954,17 @@ impl<E: NodeEngine> Node<E> {
         true
     }
 
+    /// The helper sees to it that etcd has the entries `newer`, too.
+    fn tell_newer(&self, newer: Vec<(VShardId, GroupId, MapEpoch)>, sink: &mut Sink<E>) {
+        if !newer.is_empty() {
+            warn!(self.log, "the map from etcd is older than the one here"; "entries" => newer.len());
+            sink.helper.push(FromEngine::NewerMap { entries: newer });
+        }
+    }
+
     /// `dc`'s map changed: this DC's map gives every leader its vshards and
     /// the new epoch (one pass over the map for all groups).
-    fn map_changed(&mut self, dc: DcId, epoch: MapEpoch) {
+    fn map_changed(&mut self, dc: DcId) {
         if dc != self.cfg.dc {
             // Another DC's map only routes delivery streams: held entries
             // may have a group now.
@@ -1967,6 +1975,7 @@ impl<E: NodeEngine> Node<E> {
             }
             return;
         }
+        let epoch = self.routing.epoch();
         let mut owned = self.routing.owned_all();
         for (id, g) in self.groups.iter_mut() {
             if let Some(l) = g.leader_mut() {
@@ -1978,11 +1987,14 @@ impl<E: NodeEngine> Node<E> {
     fn control(&mut self, msg: ToEngine, sink: &mut Sink<E>) {
         match msg {
             ToEngine::Map { dc, epoch, entries } => {
-                if let Err(e) = self.routing.set_map(dc, epoch, &entries) {
-                    warn!(self.log, "map rejected"; "dc" => dc.0, "error" => e);
-                    return;
+                match self.routing.set_map(dc, epoch, &entries) {
+                    Ok(newer) => self.tell_newer(newer, sink),
+                    Err(e) => {
+                        warn!(self.log, "map rejected"; "dc" => dc.0, "error" => e);
+                        return;
+                    }
                 }
-                self.map_changed(dc, epoch);
+                self.map_changed(dc);
                 if dc == self.cfg.dc && self.fenced {
                     self.end_fence(sink);
                 }
@@ -1997,11 +2009,14 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
             ToEngine::MapChanges { dc, epoch, entries } => {
-                if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
-                    warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
-                    return;
+                match self.routing.apply_changes(dc, epoch, &entries) {
+                    Ok(newer) => self.tell_newer(newer, sink),
+                    Err(e) => {
+                        warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
+                        return;
+                    }
                 }
-                self.map_changed(dc, epoch);
+                self.map_changed(dc);
             }
             // The helper names this DC's nodes only; node ids hold their
             // DC, so one of another DC is a broken helper and is ignored.
@@ -4170,6 +4185,25 @@ mod tests {
             n.fence_if_silent(&mut at(1_000_000));
             assert!(!n.fenced, "{voters:?}: without restores");
         }
+    }
+
+    /// Etcd was put back from an older copy while the engine was fenced: it serves
+    /// again, by the newer entries it holds, and names them to its helper.
+    #[test]
+    fn an_older_map_ends_the_fence_and_the_helper_hears_of_the_newer_entries() {
+        let mut n = Node::new(EngineConfig { voters: Voters::ONE, ..config(1) }, 1);
+        run(&mut n, Input::Start);
+        let at = |v, g, e| (VShardId(v), GroupId(g), MapEpoch(e));
+        let map = |epoch, entries| ToEngine::Map { dc: DcId(1), epoch: MapEpoch(epoch), entries };
+        let mut s = sink();
+        n.control(map(4, vec![at(1, 2, 4), at(2, 2, 1)]), &mut s);
+        assert_eq!(s.helper, vec![], "all of it is new");
+        n.fenced = true;
+        n.control(map(3, vec![at(1, 1, 3), at(2, 2, 1)]), &mut s);
+        assert_eq!((n.fenced, &s.helper), (false, &vec![FromEngine::NewerMap { entries: vec![at(1, 2, 4)] }]));
+        n.control(ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(3), entries: vec![at(1, 1, 3), at(2, 3, 2)] }, &mut s);
+        assert_eq!(s.helper.len(), 2);
+        assert_eq!([1, 2].map(|v| n.routing.group_of(VShardId(v))), [Some(GroupId(2)), Some(GroupId(3))]);
     }
 
     /// A destination answers the origin of a forwarded frame at the address
