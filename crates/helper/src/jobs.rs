@@ -830,11 +830,11 @@ pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &s
 }
 
 /// Most bytes a reindex job holds at once: the block file so far plus one
-/// key's inputs (runs, records, pages). A key past it is left out of this
-/// job, and the keys after it still get their turn. (The engine lists at
-/// most `MERGE_MAX_BYTES`, 256 MiB, of runs per key; their records can be a
-/// few times more, so only an extreme key can pass it.)
+/// key's inputs (runs, records, pages). A key past it with a single slice
+/// run is left out of this job, and the keys after it still get their turn.
 pub const REINDEX_BYTES_MAX: u64 = 768 << 20;
+/// Most input bytes of one key with several slice runs (`fold_key`).
+const KEY_BYTES_MAX: u64 = 128 << 20;
 
 /// One reindex job (`FromEngine::IndexRuns`).
 #[derive(Clone, Copy, Debug)]
@@ -888,13 +888,8 @@ pub async fn reindex<F: EngineFiles, S: ObjectStore>(
     let mut suspects = BTreeSet::new();
     for (key, runs) in job.jobs {
         let at = out.len();
-        files.budget = REINDEX_BYTES_MAX.saturating_sub(at as u64);
         files.paths.clear();
-        let done = if job.carry.binary_search(key).is_ok() {
-            carry_key::<F, S>(&mut files, *key, runs, &mut out).await
-        } else {
-            build_key::<F, S>(&mut files, job, *key, runs, &mut out).await
-        };
+        let done = fold_key::<F, S>(&mut files, job, *key, runs, &mut out).await;
         match done {
             Ok(merge) => keys.push(merge),
             Err(e) => {
@@ -926,6 +921,27 @@ pub async fn reindex<F: EngineFiles, S: ObjectStore>(
     let id = FileId { group: job.group, gen: job.gen, crc, len };
     let merged = store_block(stores, data_dir, &id, &out, backoff, slots).await?;
     Ok(Reindexed { merged, keys })
+}
+
+/// Build one key's block, or carry its slice runs, into `out`. If its inputs
+/// pass `KEY_BYTES_MAX`, only its first runs are taken, half as many at each
+/// try: the swap replaces what was taken, and the engine lists the others
+/// for its next job. (The reads are counted before they start, so a try that
+/// passes the bound is cheap.)
+async fn fold_key<F: EngineFiles, S: ObjectStore>(files: &mut Inputs<'_, S>, job: &Reindex<'_>, key: Key, mut runs: &[RunRef], out: &mut Vec<u8>) -> Result<KeyMerge, String> {
+    let room = REINDEX_BYTES_MAX.saturating_sub(out.len() as u64);
+    let carry = job.carry.binary_search(&key).is_ok();
+    // Its block and one slice run.
+    let least = usize::from(split_runs(runs)?.0.is_some()) + 1;
+    loop {
+        let more = runs.len() > least;
+        files.budget = if more { room.min(KEY_BYTES_MAX) } else { room };
+        let done = if carry { carry_key::<F, S>(files, key, runs, out).await } else { build_key::<F, S>(files, job, key, runs, out).await };
+        match done {
+            Err(e) if more && e == PAST_BUDGET => runs = runs.get(..least.max(runs.len() / 2)).unwrap_or(runs),
+            done => return done,
+        }
+    }
 }
 
 /// Carry one key's slice runs into `out`: read
