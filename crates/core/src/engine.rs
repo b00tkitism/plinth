@@ -240,7 +240,10 @@ pub enum CoreAnswer<C> {
     },
     /// `ReadFeed`: per group, its records, a redirect or a rewind.
     Feed {
-        /// Groups led here with their records (possibly none).
+        /// Groups led here with their records (possibly none). A chunk that
+        /// neither moves the reader nor is at the end cannot be read now:
+        /// ask that group again later. A group in no list had no room in
+        /// the answer: ask it again.
         chunks: Vec<crate::feed::FeedChunk>,
         /// Groups not led here, with a likely leader.
         not_leader: Vec<(GroupId, Option<NodeId>)>,

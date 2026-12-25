@@ -580,19 +580,28 @@ fn unknown_groups_moved_leaders_and_busy_leaders_are_answered_as_a_leader_would(
     r.handle(In::Info { ask, result: Err(Upstream::Retry) }, 0, &mut out);
     assert_eq!(out, vec![Out::Answer { conn: 2, id: 1, answer: Answer::Retry }], "not ready: retry later");
     // A busy leader on the back lane: retry later too (once the group's
-    // backoff after the "retry later" passed).
-    let mut out = Vec::new();
-    r.handle(start(3), BACKOFF_MAX_MS, &mut out);
-    let Some(Out::Info { ask, .. }) = out.pop() else { panic!("{out:?}") };
-    let mut out = Vec::new();
-    r.handle(In::Info { ask, result: Ok((vec![w.info.clone()], vec![])) }, 0, &mut out);
-    let Some(Out::List { req, .. }) = out.pop() else { panic!("{out:?}") };
-    let mut out = Vec::new();
-    r.handle(In::Listed { req, result: Ok(None) }, 0, &mut out);
-    let Some(Out::Read { ask, lane: Lane::Back, .. }) = out.pop() else { panic!("{out:?}") };
-    let mut out = Vec::new();
-    r.handle(In::Read { ask, result: Err(Upstream::Retry) }, 0, &mut out);
-    assert_eq!(out, vec![Out::Answer { conn: 3, id: 1, answer: Answer::Retry }]);
+    // backoff after the "retry later" passed), whether it refuses the ask
+    // or answers the position alone as not to be read now.
+    let not_now = |pos| Ok((vec![FeedChunk { at_end: false, ..end(G1, pos) }], vec![], vec![]));
+    for (conn, whole) in [(3, true), (4, false)] {
+        let now = conn * BACKOFF_MAX_MS;
+        let mut out = Vec::new();
+        r.handle(start(conn), now, &mut out);
+        // What the first of the two asks learns serves the second.
+        while !matches!(out.last(), Some(Out::Read { .. })) {
+            let answer = match out.pop() {
+                Some(Out::Info { ask, .. }) => In::Info { ask, result: Ok((vec![w.info.clone()], vec![])) },
+                Some(Out::List { req, .. }) => In::Listed { req, result: Ok(None) },
+                other => panic!("{other:?}"),
+            };
+            r.handle(answer, now, &mut out);
+        }
+        let Some(Out::Read { ask, lane: Lane::Back, from, .. }) = out.pop() else { panic!("{out:?}") };
+        let mut out = Vec::new();
+        let result = if whole { Err(Upstream::Retry) } else { not_now(from[0].pos) };
+        r.handle(In::Read { ask, result }, now, &mut out);
+        assert_eq!(out, vec![Out::Answer { conn, id: 1, answer: Answer::Retry }], "whole {whole}");
+    }
 }
 
 #[test]
