@@ -990,7 +990,10 @@ position of an ask is served, in this order:
   position, the position after one of its records, or its `next`). A
   consumer at the end waits there; the relay then keeps one parked ask
   per leader at the followed groups' ends (its *tail* connection), and
-  one leader answer wakes every consumer waiting there;
+  one leader answer wakes every consumer waiting there. Consumers may wait
+  at several positions of a group, before and after marks that follow its
+  last record: the furthest is followed, and the others ask the leader
+  once more when it moves;
 - **from S3**: the relay asks each group's leader once for its history
   (`CoreRequest::FeedInfo`: the terms and restores of `FeedHistory`, the
   applied end, and `stored`, the newest snapshot of this leadership
