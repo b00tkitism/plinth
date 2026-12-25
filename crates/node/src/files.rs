@@ -354,9 +354,9 @@ impl<P, C> Reads<P, C> {
     /// Start reading, or queue until the reads fit. Returns the result at
     /// once if there is nothing to read, or `Busy` if the engine's read
     /// queue is full (or, for a new request, past capacity). A later round
-    /// goes ahead of new requests. A file `writer` has queued or is writing
-    /// is opened after that write ([`Reads::on_file_written`],
-    /// [`Reads::on_file_failed`]).
+    /// goes ahead of new requests. Bytes `writer` has queued or is writing
+    /// are read after that write ([`Reads::on_landed`],
+    /// [`Reads::on_file_written`], [`Reads::on_file_failed`]).
     // The arguments are the job (reads, continuation, purpose, round) and
     // the leader's and engine's parts it uses; a struct would only rename them.
     #[allow(clippy::too_many_arguments)]
@@ -444,9 +444,24 @@ impl<P, C> Reads<P, C> {
             if self.jobs.get(&job).is_some_and(|j| !j.data[idx].is_empty()) {
                 continue;
             }
-            let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { return };
-            if !self.feed && writer.writing(path) {
-                self.parked.entry(path.clone()).or_default().push((job, idx));
+            let Some(r) = self.jobs.get(&job).map(|j| &j.reads[idx]) else { return };
+            if !self.feed && writer.lacks(r) {
+                self.parked.entry(r.path.clone()).or_default().push((job, idx));
+            } else {
+                self.open(job, idx, disk, sink);
+            }
+        }
+    }
+
+    /// Our writer wrote more of the segment `path` and is not done with it
+    /// (more appends, or the syncs of its end): open the reads that waited only
+    /// for those bytes.
+    pub fn on_landed(&mut self, path: &str, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) {
+        for (job, idx) in self.parked.remove(path).unwrap_or_default() {
+            // One of a job gone meanwhile is dropped.
+            let Some(r) = self.jobs.get(&job).map(|j| &j.reads[idx]) else { continue };
+            if writer.lacks(r) {
+                self.parked.entry(path.to_string()).or_default().push((job, idx));
             } else {
                 self.open(job, idx, disk, sink);
             }
@@ -588,9 +603,9 @@ impl<P, C> Reads<P, C> {
     /// by the reads in flight.
     pub fn retry_opens(&mut self, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) {
         for (job, idx) in std::mem::take(&mut self.retry) {
-            let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { continue };
-            if !self.feed && writer.writing(path) {
-                self.parked.entry(path.clone()).or_default().push((job, idx));
+            let Some(r) = self.jobs.get(&job).map(|j| &j.reads[idx]) else { continue };
+            if !self.feed && writer.lacks(r) {
+                self.parked.entry(r.path.clone()).or_default().push((job, idx));
             } else {
                 self.open(job, idx, disk, sink);
             }
@@ -1147,8 +1162,20 @@ impl Writer {
         self.export_unit().is_some()
     }
 
-    /// True if `path` is being written, or has a queued write (a read of
-    /// it waits: it may want bytes not written yet).
+    /// True if `r` is to wait for a write of its file. Bytes of a segment that
+    /// are written stay as they are, whatever is appended after them and
+    /// however long the syncs of its end take: a read of those goes on.
+    fn lacks(&self, r: &FileRead) -> bool {
+        let written = || warm_location(&r.path).and_then(|(_, seg)| self.warm_written(seg));
+        self.writing(&r.path) && written().is_none_or(|w| r.offset.saturating_add(r.len.into()) > w)
+    }
+
+    /// Path of the segment being appended to, if any.
+    pub fn append_path(&self) -> Option<&str> {
+        self.append.as_ref().map(|j| j.path.as_str())
+    }
+
+    /// True if `path` is being written, or has a queued write.
     pub fn writing(&self, path: &str) -> bool {
         self.append.iter().chain(&self.active).any(|j| j.path == path) || self.appends.iter().any(|(w, _)| w.path == path)
     }
@@ -2185,6 +2212,48 @@ mod tests {
         assert_eq!((d.downloads.counts(), d.slots.in_flight(), d.fds.pinned()), ((0, 0), 0, 0));
     }
 
+    /// The handle of a copy stayed open for as long as fewer than 4,096 other
+    /// files were read, and the disk kept the room of the file, which the helper
+    /// had removed long before.
+    #[test]
+    fn the_handle_of_an_old_copy_is_closed() {
+        const KEEP_MS: u64 = 240_000;
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        start_away(&mut r, &[AWAY], 1, &mut d, &mut s);
+        let request = fetches(&s)[0];
+        came(&mut r, request, Ok("fetch/9"), &mut d, &mut s);
+        r.on_opened(last_token(&s), Ok((FileId(9), 100)), &mut d, &mut s);
+        assert!(r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).is_some());
+        let read_again = |r: &mut Reads<u8, ()>, d: &mut DiskReads, s: &mut IoSink| {
+            s.out.clear();
+            assert!(r.start(vec![read(AWAY)], (), 1, Round::First, &idle(), d, s).is_none());
+            assert!(matches!(s.out[..], [Output::Read { file: FileId(9), .. }]), "on the open handle: {:?}", s.out);
+            assert!(r.on_read(last_token(s), Ok(b"12345678".to_vec()), d, s).is_some());
+            s.out.clear();
+        };
+        read_again(&mut r, &mut d, &mut s);
+        // Somebody reads it: as long again, though the file has no name now.
+        s.now = s.now.plus_ms(KEEP_MS);
+        d.drop_old_copies(s.now, &mut s.out);
+        assert_eq!(d.fds.open_fds(), 1);
+        read_again(&mut r, &mut d, &mut s);
+        s.now = s.now.plus_ms(KEEP_MS);
+        d.drop_old_copies(s.now, &mut s.out);
+        assert_eq!(d.fds.open_fds(), 1, "read since the last look");
+        s.now = s.now.plus_ms(KEEP_MS - 1);
+        d.drop_old_copies(s.now, &mut s.out);
+        assert!(s.out.is_empty(), "not yet");
+        s.now = s.now.plus_ms(1);
+        d.drop_old_copies(s.now, &mut s.out);
+        assert!(matches!(s.out[..], [Output::CloseFile { file: FileId(9) }]), "{:?}", s.out);
+        assert_eq!(d.fds.open_fds(), 0);
+        // It is downloaded again for the next reader.
+        s.helper.clear();
+        start_away(&mut r, &[AWAY], 2, &mut d, &mut s);
+        assert_eq!(fetches(&s).len(), 1);
+    }
+
     /// Reads waiting for S3 used up the places of every group's local reads.
     #[test]
     fn a_read_waiting_for_a_download_holds_no_place_on_the_disk() {
@@ -2440,6 +2509,45 @@ mod tests {
         assert!(s.helper.is_empty());
     }
 
+    fn opens_seg(s: &IoSink) -> bool {
+        s.out.iter().any(|o| matches!(o, Output::Open { path, create: false, .. } if path == SEG))
+    }
+
+    /// A read of a segment that is being closed waited for the syncs of the
+    /// whole segment and its folder, also for bytes written long before, and
+    /// kept its place among the engine's disk reads.
+    #[test]
+    fn a_read_of_written_bytes_does_not_wait_for_the_syncs_of_a_closing_segment() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        let mut src = Chunks { snap: vec![] };
+        let mut w = Writer::new(GroupId(1));
+        w.push_append(append(0, b"ab", false), LogIndex(0));
+        w.kick(&mut src, &mut s);
+        w.on_opened(w.seq(), Ok((FileId(3), 0)), &mut src, &mut s);
+        w.on_written(w.seq(), Ok(()), &mut src, &mut s).expect("done").expect("ok");
+        w.push_append(append(2, b"cd", true), LogIndex(0));
+        s.out.clear();
+        // Queued, and then being written: the first two bytes are there.
+        let part = |offset, len| FileRead { offset, len, ..read(SEG) };
+        assert!(r.start(vec![part(0, 2)], (), 1, Round::First, &w, &mut d, &mut s).is_none());
+        assert!(opens_seg(&s), "bytes that are written wait for nothing");
+        w.kick(&mut src, &mut s);
+        s.out.clear();
+        assert!(r.start(vec![part(1, 3)], (), 2, Round::First, &w, &mut d, &mut s).is_none());
+        r.on_landed(SEG, &w, &mut d, &mut s);
+        assert_eq!((opens_seg(&s), r.parked_paths()), (false, vec![SEG.to_string()]), "its last bytes are on their way");
+        let written = w.seq();
+        assert!(w.on_written(written, Ok(()), &mut src, &mut s).is_none(), "now its syncs");
+        assert!(matches!(s.out.last(), Some(Output::Sync { .. })), "{:?}", s.out);
+        r.on_landed(SEG, &w, &mut d, &mut s);
+        assert!(r.parked_paths().is_empty(), "written, so read while the syncs run");
+        // Both read once the one open ends.
+        let open = opens(&s).first().copied();
+        assert_eq!(open, None, "the first read's open is still on its way");
+        assert!(w.writing(SEG));
+    }
+
     #[test]
     fn read_during_queued_write_waits_then_succeeds() {
         let (mut r, mut d) = reads();
@@ -2449,15 +2557,19 @@ mod tests {
         let mut src = Chunks { snap: vec![] };
         w.kick(&mut src, &mut s);
         w.on_opened(w.seq(), Ok((FileId(1), 0)), &mut src, &mut s);
+        r.on_landed(SEG, &w, &mut d, &mut s);
+        assert!(!opens_seg(&s), "nothing is written yet");
+        // The read asks for more bytes than this write has.
         w.on_written(w.seq(), Ok(()), &mut src, &mut s);
+        r.on_landed(SEG, &w, &mut d, &mut s);
         w.on_synced(w.seq(), Ok(()), &mut s);
         assert!(w.writing(SEG), "still syncing the directory");
         let written = w.on_done(w.seq(), Ok(()), &mut s).expect("done").expect("ok");
         assert!(written.closed);
         assert!(!w.writing(SEG));
-        assert!(!s.out.iter().any(|o| matches!(o, Output::Open { path, create: false, .. } if path == SEG)), "the read opened nothing yet");
+        assert!(!opens_seg(&s), "the read opened nothing yet");
         r.on_file_written(&written.path, &mut d, &mut s);
-        assert!(matches!(s.out.last(), Some(Output::Open { path, create: false, .. }) if path == SEG));
+        assert!(opens_seg(&s));
         let open = last_token(&s);
         assert!(r.on_opened(open, Ok((FileId(2), 100)), &mut d, &mut s).is_empty());
         // The full 8 bytes asked for (a shorter answer means a partial file).

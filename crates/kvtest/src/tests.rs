@@ -1074,7 +1074,7 @@ fn a_restored_group_lets_the_keys_go_that_left_after_the_snapshot() {
     }
     assert_eq!((read(&r.s, 3), read(&r.s, 5)), (value(1, 3, 100), value(1, 5, 100)));
     assert_eq!(r.s.sh.moved_to(far.key), None, "its vshard is another group's");
-    assert!(r.s.frozen_keys().is_empty());
+    assert!(r.s.frozen_units().is_empty());
     // The transfer of key 1 is still on its way: not before it lands.
     assert!(!r.s.drained(unit(1)) && r.s.drained(unit(7)));
     r.one(ack(sk(NEW, OTHER), 1, restored_epoch(NEW)));
@@ -1099,7 +1099,7 @@ fn restored_without_key_1(h: &mut H) -> H {
     assert_eq!(r.one(takeover(&r)).0, KvReply::Done { version: 0 });
     assert_eq!((r.s.stream_group(), r.s.sh.moved_to(key(1))), (NEW, Some(away)));
     assert_eq!(r.get(1), KvReply::Err(CoreError::Moved { epoch: MapEpoch(0) }));
-    assert!(r.s.frozen_keys().is_empty() && r.s.end_import(MoveUnit::Key(key(1))).is_none());
+    assert!(!r.s.frozen_units().iter().any(|(unit, _)| *unit == MoveUnit::Key(key(1))) && r.s.end_import(MoveUnit::Key(key(1))).is_none());
     let from = sk(GroupId(5), NEW);
     r.one(D { stream: from, ..d(1, 1, 5) }.cmd());
     assert_eq!(r.s.inbound_ack(from, StreamSeq(0), usize::MAX).1.len(), 1);
@@ -1497,6 +1497,20 @@ fn a_repeated_import_is_done() {
     }
 }
 
+/// A vshard frozen for a move whose record etcd lost was served by nobody, and
+/// no status named it.
+#[test]
+fn a_status_names_the_vshards_frozen_for_a_move() {
+    let mut r = H::of(OTHER, DC);
+    let unit = MoveUnit::VShard(key(1).vshard());
+    let done = KvReply::Done { version: 0 };
+    r.put(1, 7, None);
+    assert_eq!(r.one(mv(MoveCmd::Freeze { unit, epoch: 4 })).0, done);
+    assert_eq!(r.s.frozen_units(), [(unit, 4)]);
+    assert_eq!(r.one(mv(MoveCmd::Unfreeze { unit, epoch: 4 })).0, done);
+    assert!(r.s.frozen_units().is_empty());
+}
+
 /// The last steps of a key's move may be among the writes a restored group
 /// lost. It serves the key it had frozen, at the epoch of that move. The key
 /// it had imported it serves once the old home let that go to its DC: until
@@ -1509,9 +1523,9 @@ fn keys_cut_off_in_a_move_are_served_again() {
     let mut to = H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2));
     from.put(1, 7, None);
     let has = from.get(1);
-    assert!(from.s.frozen_keys().is_empty() && to.s.end_import(unit).is_none());
+    assert!(from.s.frozen_units().is_empty() && to.s.end_import(unit).is_none());
     import_in(&mut from, &mut to, unit, 1);
-    assert_eq!(from.s.frozen_keys(), vec![(unit, 1)]);
+    assert_eq!(from.s.frozen_units(), vec![(unit, 1)]);
     let step = MoveCmd::Activate { unit, epoch: 1 };
     assert_eq!(to.s.end_import(unit), Some(step.clone()));
     assert!(!from.s.let_go(unit, Some(DcId(2))), "frozen: the move may be undone");
@@ -1703,7 +1717,7 @@ fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() 
     // The leader may propose it twice.
     assert_eq!(r.one(freeze(3)).0, done);
     assert_eq!(r.one(mv(MoveCmd::Release { unit: vshard, home: DC, epoch: 3 })).0, done);
-    assert!(r.s.frozen_keys().is_empty() && !r.s.sh.vshards.contains_key(&key(1).vshard()));
+    assert!(r.s.frozen_units().is_empty() && !r.s.sh.vshards.contains_key(&key(1).vshard()));
     assert!(matches!(r.one(freeze(3)).0, KvReply::Err(CoreError::Invalid(_))), "gone");
 }
 
@@ -1722,7 +1736,7 @@ fn a_key_that_is_leaving_is_frozen_in_a_frozen_vshard_of_a_restored_group() {
     assert_eq!(r.one(mv(MoveCmd::FreezeStray { unit, epoch: 1 })).0, done);
     assert_eq!(r.one(mv(MoveCmd::Unfreeze { unit: vshard, epoch: 2 })).0, done);
     assert!(r.s.frozen(unit) && !r.s.sh.key_served(key(1)));
-    assert_eq!(r.s.frozen_keys(), [(unit, 1)], "so that its move is looked for");
+    assert_eq!(r.s.frozen_units(), [(unit, 1)], "so that its move is looked for");
     let gone = MoveUnit::Key(key(2));
     r.one(mv(MoveCmd::Freeze { unit: MoveUnit::VShard(key(2).vshard()), epoch: 2 }));
     assert_eq!(r.one(mv(MoveCmd::Release { unit: MoveUnit::VShard(key(2).vshard()), home: DC, epoch: 2 })).0, done);

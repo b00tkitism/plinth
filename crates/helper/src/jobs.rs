@@ -447,7 +447,7 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
         eprintln!("plinth-helper: ALARM: {rel} is damaged, not uploaded");
         return Swept::Failed;
     }
-    let job = UploadJob { group, what, path: rel.clone(), expect: Some((len, crc)), key, store: i };
+    let job = UploadJob { group, what, path: rel.clone(), expect: Some((len, crc)), key, store: i, of_move: false };
     match upload(store, data_dir, &job, backoff, slots).await {
         Ok(_) => Swept::Uploaded,
         Err(e) => {
@@ -1858,8 +1858,26 @@ pub type Unkept = Arc<Mutex<BTreeMap<GroupId, Vec<FileId>>>>;
 /// length and CRC, and the files on it that no GC pass has removed yet.
 pub type DeadLists = Arc<Mutex<BTreeMap<GroupId, (ObjectMeta, BTreeSet<FileId>)>>>;
 
-/// The groups this engine left since the keeper last asked.
-pub type LeftGroups = Arc<Mutex<BTreeSet<GroupId>>>;
+/// The groups this engine left since each keeper last asked.
+#[derive(Clone)]
+pub struct LeftGroups(Arc<Vec<Mutex<BTreeSet<GroupId>>>>);
+
+impl LeftGroups {
+    /// For this many keepers.
+    pub fn new(keepers: usize) -> Self {
+        Self(Arc::new((0..keepers).map(|_| Mutex::default()).collect()))
+    }
+
+    /// This engine left `group`.
+    pub fn add(&self, group: GroupId) {
+        self.0.iter().for_each(|of| _ = lock(of).insert(group));
+    }
+
+    /// Those that keeper number `keeper` did not hear of yet.
+    pub fn take(&self, keeper: usize) -> BTreeSet<GroupId> {
+        self.0.get(keeper).map(|of| std::mem::take(&mut *lock(of))).unwrap_or_default()
+    }
+}
 
 /// S3 key of a group's warm floor ([`Floor`]), which the leader writes for
 /// its keepers.
@@ -2326,7 +2344,9 @@ pub(crate) async fn list_until<S: ObjectStore>(store: &S, prefix: &str, after: O
 
 /// Keepers, learners and candidates keep local copies of their groups'
 /// objects, so a takeover reads local files: the newest base,
-/// every delta after it, every warm segment and every block file. A node
+/// every delta after it (`sync_snapshots`), every warm segment and every block
+/// file (`sync_history`, whose downloads may take hours: another keeper does
+/// that, so that no snapshot waits for them). A node
 /// that becomes keeper of an existing group back-fills all of that on its
 /// first pass; later passes list only keys after a per-(group, DC, kind)
 /// cursor (per group for block files). Cursors are in memory: after a
@@ -2462,19 +2482,22 @@ impl Keeper {
         self.floors.retain(|group, _| stay(*group));
     }
 
-    /// One pass over the groups; what it knew of any other is forgotten.
-    /// Returns how many files were downloaded; a group's error does not stop
-    /// the others (the first is returned after the pass).
-    pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
+    /// A pass over these groups begins: what it knew of any other is forgotten.
+    pub fn begin(&mut self, statuses: &[GroupStatus]) {
         let here: BTreeSet<GroupId> = statuses.iter().map(|s| s.group).collect();
         self.retain(|group| here.contains(&group));
+    }
+
+    /// One pass over both, for tests: how many files were downloaded, or the
+    /// first error.
+    #[cfg(test)]
+    pub async fn sync<S: ObjectStore>(&mut self, store: &S, data_dir: &str, statuses: &[GroupStatus]) -> Result<usize, String> {
+        self.begin(statuses);
         let (mut n, mut first_err) = (0, None);
         for s in statuses {
-            let synced = match s.role {
-                Role::Leader => self.sync_led(store, data_dir, s.group).await,
-                _ => self.sync_group(store, data_dir, s.group, s.applies).await,
-            };
-            match synced {
+            let snapshots = self.sync_snapshots(store, data_dir, s).await;
+            let history = if snapshots.is_ok() { self.sync_history(store, data_dir, s).await } else { Ok(0) };
+            match snapshots.and_then(|k| Ok(k + history?)) {
                 Ok(k) => n += k,
                 Err(e) => {
                     first_err.get_or_insert(format!("group {}: {e}", s.group.0));
@@ -2484,10 +2507,13 @@ impl Keeper {
         first_err.map_or(Ok(n), Err)
     }
 
-    /// `applies`: the member writes its own warm segments (a follower with
-    /// its own copy of the state): none is downloaded, or one could
-    /// replace a file its writer has open.
-    async fn sync_group<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId, applies: bool) -> Result<usize, String> {
+    /// The snapshots of a group led elsewhere. Returns how many files were
+    /// downloaded.
+    pub async fn sync_snapshots<S: ObjectStore>(&mut self, store: &S, data_dir: &str, s: &GroupStatus) -> Result<usize, String> {
+        let group = s.group;
+        if s.role == Role::Leader {
+            return Ok(0);
+        }
         let snap_dir = resolve(data_dir, &format!("snap/{}", group.0))?;
         // The newest local base or whole delta: nothing older is needed (a
         // pruned delta is never fetched again).
@@ -2530,10 +2556,22 @@ impl Keeper {
         let start = object_key(group, Kind::Snap, floor);
         let after = self.cursors.get(&(group, Kind::Snap)).filter(|c| **c > start).cloned().unwrap_or(start);
         n += self.fetch_missing(store, data_dir, (group, Kind::Snap), after, |i| deltas.contains(&i)).await?;
-        n += self.newest_side(store, data_dir, group).await?;
+        Ok(n + self.newest_side(store, data_dir, group).await?)
+    }
 
-        if applies {
-            return Ok(n + self.sync_blocks(store, data_dir, group).await?);
+    /// The group's segments and block files; of one led here, the block files
+    /// it is to have and has not. A member that applies (a follower with its own
+    /// copy of the state) writes its own segments: none is downloaded, or one
+    /// could replace a file its writer has open. Returns how many files were
+    /// downloaded.
+    pub async fn sync_history<S: ObjectStore>(&mut self, store: &S, data_dir: &str, s: &GroupStatus) -> Result<usize, String> {
+        let group = s.group;
+        if s.role == Role::Leader {
+            self.look(store, data_dir, group).await?;
+            return self.fetch_kept(store, data_dir, group).await;
+        }
+        if s.applies {
+            return self.sync_blocks(store, data_dir, group).await;
         }
         // Every warm segment that is not local and not covered by the
         // leader's floor (a new keeper back-fills the rest; covered ones
@@ -2561,7 +2599,7 @@ impl Keeper {
         };
         // Only a `Below` floor: a stale `All` would cover a segment
         // written since, and the cursor would pass it for good.
-        n += self.fetch_missing(store, data_dir, (group, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
+        let n = self.fetch_missing(store, data_dir, (group, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
         Ok(n + self.sync_blocks(store, data_dir, group).await?)
     }
 
@@ -2585,12 +2623,6 @@ impl Keeper {
         self.read_dead_list(store, data_dir, group).await?;
         self.look(store, data_dir, group).await?;
         Ok(self.fetch_kept(store, data_dir, group).await? + self.mirror_blocks(store, data_dir, group).await?)
-    }
-
-    /// The block files that a group led here is to have and has not.
-    async fn sync_led<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
-        self.look(store, data_dir, group).await?;
-        self.fetch_kept(store, data_dir, group).await
     }
 
     /// The group's floor as its leader last wrote it, read again only when
@@ -2990,6 +3022,7 @@ mod tests {
             expect,
             key: "1/1/warm/00000000000000000001".into(),
             store: 0,
+            of_move: false,
         }
     }
 
@@ -3026,6 +3059,7 @@ mod tests {
             expect: None,
             key: key.into(),
             store: 0,
+            of_move: false,
         };
         let a = {
             let (s, data, slots, job) = (s.clone(), data.clone(), slots.clone(), snap("snap/1/a.snap", "a"));

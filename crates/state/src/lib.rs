@@ -490,11 +490,10 @@ impl<E: ShellEngine> State<E> {
         self.sh.vshards.iter().map(|(v, vs)| (*v, vs.status, vs.epoch))
     }
 
-    /// The keys frozen here for a move to another DC, each with the epoch of
-    /// that move.
-    pub fn frozen_keys(&self) -> Vec<(MoveUnit, u64)> {
-        let frozen = |unit: &MoveUnit| matches!(unit, MoveUnit::Key(k) if self.sh.units.status_of(store::bkey(*k)) == Some(UnitStatus::Frozen));
-        self.sh.outbox.streams.marks.iter().filter(|(unit, _)| frozen(unit)).map(|(unit, m)| (*unit, m.epoch)).collect()
+    /// The vshards frozen here for a move to another group, and the keys for one
+    /// to another DC, each with the epoch of that move.
+    pub fn frozen_units(&self) -> Vec<(MoveUnit, u64)> {
+        self.sh.outbox.streams.marks.iter().filter(|(unit, _)| self.frozen(**unit)).map(|(unit, m)| (*unit, m.epoch)).collect()
     }
 
     /// The step that serves `unit`, a key imported here whose old home let it

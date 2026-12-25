@@ -233,12 +233,16 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         let key = export_key(to, unit, epoch);
         let export = |base| Admin::ExportLive { group: from, unit, epoch, base };
         let base = cluster::export(&self.cluster, from, &export(None), &format!("{key}b"), self.deadline()).await?;
+        cluster::step(&self.cluster, to, &Admin::Import { group: to, unit, object: base.clone() }, self.deadline()).await?;
+        // From the freeze to the swap nobody serves the vshard: not begun with
+        // an etcd that is away, or that does not have the move's record any
+        // more (an older copy was put back) and so would never end it.
         let before = intent_value(intent);
         intent.object = Some(base.clone());
-        // Recorded so a recovering mover could re-import; losing this write
-        // is harmless (recovery decides from the map alone).
-        let _ = self.map.cas(&self.keys.move_key(unit), Some(before.as_str()), &intent_value(intent)).await;
-        cluster::step(&self.cluster, to, &Admin::Import { group: to, unit, object: base.clone() }, self.deadline()).await?;
+        let written = self.map.cas(&self.keys.move_key(unit), Some(before.as_str()), &intent_value(intent)).await;
+        if !written.map_err(|e| format!("etcd did not take the move's record: {e}"))? {
+            return Err("the move's record is gone or was changed".into());
+        }
         cluster::step(&self.cluster, from, &Admin::Freeze { group: from, unit, epoch }, self.deadline()).await?;
         // Refused if `from`'s leader changed since the base or held it past
         // its bound: the move then aborts, nothing is lost.
@@ -751,6 +755,26 @@ mod tests {
             assert!(m.move_vshard(V, B).await.unwrap_err().contains(why));
             assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
         }
+    }
+
+    /// A move went on to the freeze though its last write to etcd had failed.
+    /// Nobody served the vshard while etcd was away, and nobody ever did if an
+    /// older copy without the move's record was put back then.
+    #[tokio::test]
+    async fn no_vshard_is_frozen_without_an_etcd_that_knows_its_move() {
+        let frozen = |m: &Mover<FakeCluster, MemCoord>| m.cluster.steps().iter().any(|s| matches!(s, Admin::Freeze { .. }));
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        // The record is made; the next write fails.
+        m.map.fail_cas_after(1);
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
+        assert!(!frozen(&m), "{:?}", m.cluster.steps());
+
+        let m = mover();
+        put_entry(&m, V, 1, 5).await;
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, dir: String::new(), object: None };
+        assert!(m.prepare(&mut intent).await.unwrap_err().contains("record"), "etcd has none");
+        assert!(!frozen(&m), "{:?}", m.cluster.steps());
     }
 
     #[tokio::test]

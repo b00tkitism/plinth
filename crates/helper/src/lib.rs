@@ -108,13 +108,13 @@ const DIFFERS_EVERY: Duration = Duration::from_secs(60);
 async fn publish_entry<C: Coord>(found: Arc<discovery::Discovery<C>>, cfg: HelperConfig, mut view: watch::Receiver<Arc<plinth_directory::ClusterView>>) {
     let Some(d) = cfg.discovery.clone() else { return };
     let key = discovery::dc_key(&found.root, cfg.dc);
-    let mut settled = false;
+    let started = store::unix_ms().unwrap_or(0);
     let mut alarmed: Option<Instant> = None;
     loop {
         let v = view.borrow_and_update().clone();
         if v.helpers.contains_key(&cfg.node) {
-            let entry = discovery::DcEntry { claim: d.claim.clone(), doors: discovery::doors_of(&v.peers, &v.helpers), s3: Some(cfg.home_s3.clone()), feed_relay: d.feed_relay.clone() };
-            match discovery::publish(&found.coord, &key, entry, settled).await {
+            let entry = discovery::DcEntry { claim: d.claim.clone(), doors: discovery::doors_of(&v.peers, &v.helpers), set_by: started, s3: Some(cfg.home_s3.clone()), feed_relay: d.feed_relay.clone() };
+            match discovery::publish(&found.coord, &key, entry, store::unix_ms().unwrap_or(0)).await {
                 Ok(discovery::Published::Claimed(other)) => eprintln!("plinth-helper: DC {} is claimed by {other:?} in discovery: not published", cfg.dc.0),
                 Ok(discovery::Published::Raced) => {}
                 Ok(discovery::Published::Differs(what)) => {
@@ -123,7 +123,7 @@ async fn publish_entry<C: Coord>(found: Arc<discovery::Discovery<C>>, cfg: Helpe
                         alarmed = Some(Instant::now());
                     }
                 }
-                Ok(discovery::Published::Written | discovery::Published::Same) => settled = true,
+                Ok(discovery::Published::Written | discovery::Published::Same) => {}
                 Err(e) => eprintln!("plinth-helper: discovery publish: {e}"),
             }
         }
@@ -185,8 +185,9 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let slots = cfg.upload.concurrency.max(1);
     let per_store = |n| Arc::new(stores.iter().map(|_| Semaphore::new(n)).collect::<Vec<_>>());
     let (upload_slots, store_slots, prune_slots) = (per_store(slots), per_store(STORE_JOBS_MAX), per_store(PRUNE_JOBS_MAX));
+    let move_slots = per_store(MOVE_UPLOADS_MAX);
     let (status_tx, status_rx) = watch::channel(Vec::<GroupStatus>::new());
-    let (kept, left) = (jobs::KeptLists::default(), jobs::LeftGroups::default());
+    let (kept, left) = (jobs::KeptLists::default(), jobs::LeftGroups::new(KEEPERS));
     spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, kept.clone(), left.clone(), events_tx.clone());
 
     let store_dcs = stores.iter().map(|s| s.dc()).collect();
@@ -203,6 +204,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         kept,
         left,
         upload_slots,
+        move_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
         store_slots,
@@ -386,6 +388,55 @@ impl<K: Coord> Registration<K> {
     }
 }
 
+/// The keepers: each of the first ones has the snapshots of its share of the
+/// groups, the last one the history of all. A follower trims its log once it has
+/// the leader's snapshot, or after a minute without, and one keeper takes many
+/// minutes for a thousand groups where S3 is slow. So several look for them, and
+/// none waits for the segments of a new member.
+const KEEPERS: usize = 17;
+const HISTORY_KEEPER: usize = KEEPERS - 1;
+
+/// The passes of keeper `number` over its groups. The engine hears of the files
+/// of each group at once.
+async fn keep<S: ObjectStore>(
+    number: usize,
+    mut keeper: jobs::Keeper,
+    cfg: HelperConfig,
+    home: Arc<S>,
+    statuses: watch::Receiver<Vec<GroupStatus>>,
+    left: jobs::LeftGroups,
+    events: mpsc::Sender<CoreEvent>,
+) {
+    let (history, data) = (number == HISTORY_KEEPER, cfg.data_dir.as_str());
+    let mine = |s: &&GroupStatus| history || s.group.0 % HISTORY_KEEPER as u64 == number as u64;
+    loop {
+        tokio::time::sleep(Duration::from_millis(cfg.upload.keeper_sync_ms.max(100))).await;
+        // First: a group on a list read after this is there again.
+        keeper.forget(&left.take(number));
+        let list: Vec<GroupStatus> = statuses.borrow().iter().filter(mine).cloned().collect();
+        keeper.begin(&list);
+        let mut first_err = None;
+        for s in &list {
+            let synced = match history {
+                true => keeper.sync_history(home.as_ref(), data, s).await,
+                false => keeper.sync_snapshots(home.as_ref(), data, s).await,
+            };
+            if let Err(e) = synced {
+                first_err.get_or_insert(format!("group {}: {e}", s.group.0));
+            }
+            // Also after an error: files written before it count.
+            tell_changed(&events, keeper.take_changed()).await;
+            let gaps = keeper.take_gaps();
+            if !gaps.is_empty() {
+                let _ = events.send(CoreEvent::Gaps(gaps)).await;
+            }
+        }
+        if let Some(e) = first_err {
+            eprintln!("plinth-helper: keeper sync: {e}");
+        }
+    }
+}
+
 /// The start-up upload sweep, the hourly comparison with the stores, keeper
 /// downloads, GC (dead block files and the warm archive), the removal of
 /// fetched files and the core's tick.
@@ -421,34 +472,15 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         }
     });
 
-    let data = cfg.data_dir.clone();
-    let home = stores[0].clone();
-    let every = Duration::from_millis(cfg.upload.keeper_sync_ms.max(100));
     let (gc_statuses, prune_statuses) = (statuses.clone(), statuses.clone());
-    let keeper_events = events.clone();
-    let keeper_window = Duration::from_millis(cfg.warm_window_ms);
     // Read live just before a removal: the pass's list may be older.
     let live = statuses.clone();
     let leads: jobs::Leads = Arc::new(move |g| live.borrow().iter().any(|s| s.group == g && s.role == Role::Leader));
-    let mut keeper = jobs::Keeper::new(keeper_window).with_leads(leads);
-    let mut collector = jobs::Collector::new(kept).with_keeper(&keeper);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(every).await;
-            // First: a group on a list read after this is there again.
-            keeper.forget(&std::mem::take(&mut *store::lock(&left)));
-            let list = statuses.borrow().clone();
-            if let Err(e) = keeper.sync(home.as_ref(), &data, &list).await {
-                eprintln!("plinth-helper: keeper sync: {e}");
-            }
-            // Also after an error: files written before it count.
-            tell_changed(&keeper_events, keeper.take_changed()).await;
-            let gaps = keeper.take_gaps();
-            if !gaps.is_empty() {
-                let _ = keeper_events.send(CoreEvent::Gaps(gaps)).await;
-            }
-        }
-    });
+    let keepers: Vec<_> = (0..KEEPERS).map(|_| jobs::Keeper::new(Duration::from_millis(cfg.warm_window_ms)).with_leads(leads.clone())).collect();
+    let mut collector = jobs::Collector::new(kept).with_keeper(&keepers[HISTORY_KEEPER]);
+    for (number, keeper) in keepers.into_iter().enumerate() {
+        tokio::spawn(keep(number, keeper, cfg.clone(), stores[0].clone(), statuses.clone(), left.clone(), events.clone()));
+    }
 
     // GC runs on every helper in its own loop: keeper downloads (which
     // may take long) never delay it.
@@ -534,6 +566,11 @@ const STORE_JOBS_MAX: usize = 2;
 /// hour is more than a hundred deletes, one after another).
 const PRUNE_JOBS_MAX: usize = 8;
 
+/// Uploads to one store at once that a move waits for, besides the others:
+/// nobody serves what it has frozen, and the snapshots of all groups may be
+/// waiting for a slot.
+const MOVE_UPLOADS_MAX: usize = 2;
+
 /// How uploads to a failing store are repeated.
 fn backoff(cfg: &HelperConfig) -> Backoff {
     Backoff { min: Duration::from_millis(cfg.upload.retry_min_ms), max: Duration::from_millis(cfg.upload.retry_max_ms) }
@@ -555,11 +592,13 @@ struct Runtime<S, F> {
     statuses: watch::Sender<Vec<GroupStatus>>,
     /// For the next GC pass: which block files the groups led here keep.
     kept: jobs::KeptLists,
-    /// For the keeper's next pass: the groups this engine left.
+    /// For each keeper's next pass: the groups this engine left.
     left: jobs::LeftGroups,
     /// Upload slots per store (index as `stores`); an upload holds one
     /// while it reads and sends, never while it waits to retry.
     upload_slots: Arc<Vec<Semaphore>>,
+    /// Per store, the slots of what a move waits for (`UploadJob::of_move`).
+    move_slots: Arc<Vec<Semaphore>>,
     /// Reindex jobs running at once (each holds up to
     /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
     reindex_slots: Arc<Semaphore>,
@@ -590,7 +629,8 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::Upload(job) => {
                 let Some(store) = self.stores.get(job.store).cloned() else { return };
-                let (cfg, events, slots) = (self.cfg.clone(), self.events.clone(), self.upload_slots.clone());
+                let slots = if job.of_move { &self.move_slots } else { &self.upload_slots };
+                let (cfg, events, slots) = (self.cfg.clone(), self.events.clone(), slots.clone());
                 tokio::spawn(async move {
                     let Some(slots) = slots.get(job.store) else { return };
                     let result = jobs::upload(store.as_ref(), &cfg.data_dir, &job, backoff(&cfg), slots).await;
@@ -642,7 +682,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 // none from before it left, or it would fetch files that go
                 // now and count them as here when the group is back.
                 self.statuses.send_modify(|list| list.retain(|s| s.group != group));
-                store::lock(&self.left).insert(group);
+                self.left.add(group);
                 let parts: Vec<_> = (0..self.stores.len()).map(|at| tokio::spawn(self.store_history(group, at))).collect();
                 let events = self.events.clone();
                 tokio::spawn(async move {
@@ -769,12 +809,12 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::FindMove { group, unit, epoch } => {
-                let ((etcd, keys), events) = (self.moves.clone(), self.events.clone());
+                let ((etcd, keys), events, view) = (self.moves.clone(), self.events.clone(), self.members.view());
                 tokio::spawn(async move {
                     // On an error the next status asks again.
-                    let undone = tokio::time::timeout(FIND_MOVE_MAX, homemove::was_undone(&etcd, &keys, unit)).await;
-                    if let Ok(Ok(true)) = undone {
-                        let _ = events.send(CoreEvent::MoveUndone { group, unit, epoch }).await;
+                    let found = tokio::time::timeout(FIND_MOVE_MAX, homemove::frozen_for(&etcd, &keys, &view, group, unit)).await;
+                    if let Ok(Ok(found)) = found {
+                        let _ = events.send(CoreEvent::MoveFound { group, unit, epoch, found }).await;
                     }
                 });
             }
@@ -907,7 +947,7 @@ mod tests {
         let slots = Arc::new(vec![Semaphore::new(1)]);
         let (_statuses, statuses) = watch::channel(Vec::new());
         let (events, _core) = mpsc::channel(16);
-        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, jobs::KeptLists::default(), jobs::LeftGroups::default(), events);
+        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, jobs::KeptLists::default(), jobs::LeftGroups::new(KEEPERS), events);
         let left = |files: &[(&'static str, Duration)]| files.iter().map(|(name, _)| *name).filter(|name| dir.join(name).exists()).collect::<Vec<_>>();
         let began = std::time::Instant::now();
         while !left(&old).is_empty() && began.elapsed() < Duration::from_secs(5) {
@@ -976,6 +1016,7 @@ mod tests {
         let rt = Runtime {
             cfg: Arc::new(cfg),
             upload_slots: Arc::new(stores.iter().map(|_| Semaphore::new(4)).collect()),
+            move_slots: Arc::new(stores.iter().map(|_| Semaphore::new(MOVE_UPLOADS_MAX)).collect()),
             stores: Arc::new(stores),
             remote: Arc::new(remote::RemoteStores::new(1)),
             open_remote: |_| Box::pin(async { Err("no other DC".into()) }),
@@ -984,7 +1025,7 @@ mod tests {
             out: mpsc::channel(16).0,
             statuses: watch::channel(Vec::new()).0,
             kept: jobs::KeptLists::default(),
-            left: jobs::LeftGroups::default(),
+            left: jobs::LeftGroups::new(KEEPERS),
             reindex_slots: Arc::new(Semaphore::new(1)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
             store_slots: Arc::new((0..2).map(|_| Semaphore::new(STORE_JOBS_MAX)).collect()),
@@ -994,6 +1035,72 @@ mod tests {
             files: PhantomData,
         };
         (rt, reported)
+    }
+
+    /// One keeper went from group to group and told the engine at the end. The
+    /// long history of one kept the snapshots of all others away, and their
+    /// followers trimmed their logs without them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_snapshot_of_a_group_does_not_wait_for_the_history_of_another() {
+        use crate::files::{object_key, Kind};
+        let dir = std::env::temp_dir().join(format!("plinth-keepers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = test_config();
+        cfg.data_dir = dir.to_string_lossy().into_owned();
+        cfg.upload.keeper_sync_ms = 100;
+        files::reset_tmp(&cfg.data_dir).await.unwrap();
+        let store = store::MemStore::new(plinth_core::DcId(1));
+        // Of one share: the first one's segment never comes.
+        let (first, second) = (plinth_core::GroupId(1), plinth_core::GroupId(1 + HISTORY_KEEPER as u64));
+        let segment = object_key(first, Kind::Warm, plinth_core::LogIndex(3));
+        store.insert(&segment, b"never read".to_vec());
+        *store::lock(&store.hang_get_of) = Some(segment);
+        for g in [first, second] {
+            store.insert(&object_key(g, Kind::Snap, plinth_core::LogIndex(4)), b"s4".to_vec());
+        }
+        let follows = |group: plinth_core::GroupId| GroupStatus { group, ..planner::tests::status(1, Role::Keeper, 1, 9) };
+        let (_statuses, statuses) = watch::channel(vec![follows(first), follows(second)]);
+        let (events, mut core) = mpsc::channel(16);
+        let slots = Arc::new(vec![Semaphore::new(1)]);
+        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &[Arc::new(store)], slots, statuses, jobs::KeptLists::default(), jobs::LeftGroups::new(KEEPERS), events);
+        let mut waits: std::collections::BTreeSet<String> = [first, second].map(|g| format!("snap/{}/00000000000000000004.snap", g.0)).into();
+        let told = tokio::time::timeout(Duration::from_secs(5), async {
+            while !waits.is_empty() {
+                if let Some(CoreEvent::FilesChanged(paths)) = core.recv().await {
+                    paths.iter().for_each(|p| _ = waits.remove(p));
+                }
+            }
+        })
+        .await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(told.is_ok(), "the engine heard nothing of {waits:?}");
+    }
+
+    /// The slots of the store are taken by other uploads.
+    #[tokio::test]
+    async fn an_upload_that_a_move_waits_for_has_a_slot_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("plinth-moveslot-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("move")).unwrap();
+        std::fs::write(dir.join("move/v4.exp"), b"changes").unwrap();
+        let store = Arc::new(store::MemStore::new(plinth_core::DcId(1)));
+        let (rt, mut reported) = runtime(&dir, vec![store.clone()]).await;
+        let _others = rt.upload_slots[0].acquire_many(4).await.unwrap();
+        let unit = plinth_core::MoveUnit::VShard(plinth_core::VShardId(4));
+        let job = |of_move| core::UploadJob {
+            group: plinth_core::GroupId(1),
+            what: core::UploadWhat::Engine(plinth_core::control::Uploaded::Export { unit }),
+            path: "move/v4.exp".into(),
+            expect: None,
+            key: format!("move/v4/{of_move}"),
+            store: 0,
+            of_move,
+        };
+        rt.execute(Action::Upload(job(false)));
+        rt.execute(Action::Upload(job(true)));
+        let done = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(&done, Ok(Some(CoreEvent::UploadDone { job, result: Ok(_) })) if job.of_move), "it waits with the others");
+        assert_eq!(store.keys(), ["move/v4/true"]);
     }
 
     /// A file named after another DC that this DC's store has is fetched
@@ -1154,7 +1261,7 @@ mod tests {
         rt.execute(Action::Statuses(statuses.to_vec()));
         rt.execute(Action::StoreHistory { request: 1, group: gone });
         assert_eq!(rt.statuses.borrow().iter().map(|s| s.group).collect::<Vec<_>>(), [stays]);
-        assert_eq!(*store::lock(&rt.left), [gone].into());
+        assert!((0..KEEPERS).all(|keeper| rt.left.take(keeper) == [gone].into()), "every keeper is told");
     }
 
     /// A helper that starts has not read its DC's view yet: the entry the
@@ -1164,8 +1271,8 @@ mod tests {
         let mut cfg = test_config();
         cfg.discovery = Some(config::DiscoveryConfig { etcd: vec![], root: "root".into(), claim: "a".into(), memory_mib: 1, feed_relay: None });
         let found = Arc::new(discovery::Discovery::new(MemCoord::new(), "root".into(), 1));
-        let held = discovery::DcEntry { claim: "a".into(), doors: vec![(9, "p:9".into())], s3: Some(cfg.home_s3.clone()), feed_relay: None };
-        discovery::publish(&found.coord, &discovery::dc_key("root", cfg.dc), held.clone(), false).await.unwrap();
+        let held = discovery::DcEntry { claim: "a".into(), doors: vec![(9, "p:9".into())], set_by: 1, s3: Some(cfg.home_s3.clone()), feed_relay: None };
+        discovery::publish(&found.coord, &discovery::dc_key("root", cfg.dc), held.clone(), 9).await.unwrap();
         let (view, own) = watch::channel(Arc::new(plinth_directory::ClusterView::default()));
         tokio::spawn(publish_entry(found.clone(), cfg.clone(), own));
         tokio::time::sleep(Duration::from_millis(50)).await;

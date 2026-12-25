@@ -695,8 +695,77 @@ pub(crate) fn restart_damaged(w: &mut World, helpers: &mut [u64], i: usize, sync
     let log = w.disks[i].files.iter_mut().filter(|(p, _)| p.starts_with(&dir)).last().expect("a log").1;
     let end = log.iter().rposition(|b| *b != 0).expect("records");
     log[5 + (end as f64 * part) as usize] ^= 0x10;
+    let voters = voters_known(w, i);
     w.restart(i, EngineConfig { sync_on_commit, ..config(i as u64 + 1) });
     helpers[i] = connect_helper(w, i);
+    w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters });
+}
+
+/// The voters as node `i` knows them.
+fn voters_known(w: &World, i: usize) -> Vec<NodeId> {
+    let raft = w.nodes[i].groups.get(&GROUP).and_then(|g| g.raft()).expect("runs");
+    let voters = raft.prs().conf().to_conf_state().voters;
+    voters.into_iter().map(|id| crate::raft_id::from_raft(GROUP, id)).collect()
+}
+
+/// Sim seed 731605751: a group of two voters got two others and lost one of
+/// the first two, which was away. The logs of both were then damaged in front
+/// of all that: by them, these two were the voters still, and with both their
+/// votes one led a second time, beside the voters there are now, without the
+/// writes those had acknowledged.
+#[test]
+fn members_cut_back_to_the_old_voters_do_not_lead_beside_the_new_ones() {
+    for sync_on_commit in MODES {
+        let cfg = |i: usize| EngineConfig { sync_on_commit, ..config(i as u64 + 1) };
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(5, |c| EngineConfig { sync_on_commit, ..c }));
+        helpers.extend([3, 4].map(|i| connect_helper(&mut w, i)));
+        let key = key(7);
+        let (l, client) = first_write(&mut w, &helpers, key);
+        let gone = (l + 1) % 3;
+        let change = |w: &mut World, voters: &[usize]| done(w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: vec![] });
+        change(&mut w, &[l.min(gone), l.max(gone)]);
+        for i in 2..=100 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, gone, l);
+        // Where each of the two logs ends now.
+        let ends = [l, gone].map(|i| {
+            let dir = format!("log/{}/", GROUP.0);
+            w.disks[i].files.iter().rfind(|(p, _)| p.starts_with(&dir)).map(|(p, b)| (i, p.clone(), b.iter().rposition(|b| *b != 0).unwrap_or(0))).expect("a log")
+        });
+        for i in [3, 4] {
+            done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
+        }
+        change(&mut w, &[l.min(gone), l.max(gone), 3]);
+        w.cut = Some(gone);
+        let now = [l, 3, 4];
+        change(&mut w, &now);
+        for i in 101..=120 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [3, 4] {
+            catch_up(&mut w, i, l);
+        }
+        let acked = committed(&w, l);
+        // The two new ones are out of reach for a while.
+        (w.cut, w.frozen) = (Some(3), Some(4));
+        for (i, path, end) in ends {
+            w.disks[i].files.get_mut(&path).expect("the log")[end + 9] ^= 0x10;
+            w.restart(i, cfg(i));
+            helpers[i] = connect_helper(&mut w, i);
+        }
+        w.run_until(1_000, |_| false);
+        for i in [l, gone] {
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&now) });
+        }
+        let leads = |w: &World, i: usize| role(w, i) == Some(Role::Leader);
+        assert!(!w.run_until(60_000, |w| leads(w, l) || leads(w, gone)), "sync {sync_on_commit}: a second leader: {}", w.describe());
+        w.thaw();
+        (w.cut, w.frozen) = (None, None);
+        // (It has yet to load its state, which nobody fetches for it here.)
+        let leads_on = |w: &mut World| [3, 4].into_iter().any(|i| leads(w, i) && committed(w, i) > acked);
+        assert!(run_storing(&mut w, &helpers, 60_000, leads_on), "sync {sync_on_commit}: {}", w.describe());
+    }
 }
 
 /// Nodes 1-3 with `n` writes on every one of them: the leader, a client of

@@ -469,11 +469,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 for s in &list {
                     self.prune_snapshots(i, s);
                 }
-                // As `Action::FindMove`.
+                // As `homemove::frozen_for`: only a group that another was
+                // restored as can have lost the step that ends a move.
                 for (group, (unit, epoch)) in list.iter().flat_map(|s| s.frozen.iter().map(move |f| (s.group, *f))) {
-                    let dc = self.node_dc(i);
-                    let left = matches!(unit, MoveUnit::Key(key) if self.left.contains_key(&(dc, key)));
-                    if !left && self.moving.as_ref().is_none_or(|m| m.unit != unit) {
+                    let (dc, MoveUnit::Key(key)) = (self.node_dc(i), unit) else { continue };
+                    let restored = self.restored.values().any(|to| *to == group);
+                    if restored && !self.left.contains_key(&(dc, key)) && self.moving.as_ref().is_none_or(|m| m.unit != unit) {
                         self.note(format!("{unit:?} is frozen in group {} for a move that was undone: served again", group.0));
                         self.helper_send(i, &ToEngine::Admin(Admin::Unfreeze { group, unit, epoch }));
                     }

@@ -156,7 +156,8 @@ impl Pages {
     }
 }
 
-/// Bits per key and probes of the key filter (about 1 % false positives).
+/// Bits per key and probes of the key filter: about 1 % false positives in each
+/// of its parts, so more of them the more parts it has.
 const FILTER_BITS_PER_KEY: usize = 10;
 const FILTER_PROBES: u64 = 7;
 /// Keys the first part of a filter takes; each next part takes twice the last.

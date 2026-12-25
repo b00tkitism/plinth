@@ -267,8 +267,9 @@ pub struct Tune {
     pub cursor_cap_ms: u64,
     /// Admission budget (predicted queue wait).
     pub admission_budget_ms: u64,
-    /// While even the fastest client write of an interval waits longer
-    /// than this from decode to apply, a growing share of client writes is
+    /// While even the fastest client write of an interval takes this much
+    /// longer from decode to apply than the fastest of the last 100 intervals
+    /// (what a write takes with no queue), a growing share of client writes is
     /// refused; 0 turns that check off.
     pub admission_target_ms: u64,
     /// The interval of that check.

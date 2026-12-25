@@ -541,16 +541,16 @@ impl RaftLog {
     /// called `RawNode::apply_conf_change`). Kept with its index so snapshot
     /// metadata can report the configuration at any snapshot index.
     ///
-    /// Durable with the next `LogEvent::Persisted` (or any later sync, such
-    /// as a compaction's); a crash before that may lose it. Records reach
-    /// disk in call order and recovery keeps only a prefix, so whatever
-    /// survives is consistent.
+    /// Synced at once, in every mode, and with it the commit index set before:
+    /// a member that lost both in a power loss would count votes by the voters
+    /// before the change until a leader told it better, and the voters there
+    /// are now may not be able to elect one then (sim seed 721706176).
     ///
-    /// The end of a group of one voter is synced before anything after it:
+    /// The end of a group of one voter is so synced before anything after it:
     /// on a log that still names one voter, that one needs no other's word.
     pub fn set_conf_state(&mut self, index: LogIndex, conf: ConfState, out: &mut Vec<Output>) {
         if self.usable("set_conf_state") {
-            self.need_sync |= self.is_alone();
+            self.need_sync = true;
             self.append(&Record::Conf { index: index.0, conf: conf.clone() });
             self.state.apply_conf(index.0, conf);
         }
@@ -558,7 +558,8 @@ impl RaftLog {
     }
 
     /// Persist only a new commit index (from `LightReady`). A lost commit
-    /// index is safe: raft learns it again from the leader.
+    /// index is safe: raft learns it again from the leader. (Not that of a
+    /// configuration change: `set_conf_state` syncs it.)
     ///
     /// Durable with the next `LogEvent::Persisted` (or any later sync, such
     /// as a compaction's); a crash before that may lose it. Records reach

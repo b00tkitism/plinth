@@ -1216,6 +1216,50 @@ fn held_entries_come_back_from_disk() {
     assert_eq!(balance, plinth_kvtest::INITIAL_BALANCE + HELD);
 }
 
+/// Every leader looked at all groups it ever had a delivery from once a second,
+/// all in one turn of the engine's loop, for marks to forget after 7 days. It
+/// looks once an hour, and a group that no map names is still forgotten.
+#[test]
+fn source_groups_are_looked_at_once_an_hour_and_forgotten_after_seven_days() {
+    use crate::leader::SOURCES_WALKED;
+    let (a, b) = (key(42), key(43));
+    let mut c = Lone::new(1, |cfg| cfg);
+    let owned = |epoch: u64, of_b: GroupId, rest: GroupId| ToEngine::Map {
+        dc: DcId(1),
+        epoch: MapEpoch(epoch),
+        entries: (0..VSHARDS as u16).map(|v| (VShardId(v), if VShardId(v) == b.vshard() { of_b } else { rest }, MapEpoch(epoch))).collect(),
+    };
+    c.w.control(c.helpers[0], &owned(2, G2, G1));
+    for (g, k) in [(G1, a), (G2, b)] {
+        assert_eq!(c.step(0, create(g, &[1], &[])), Ok(()));
+        c.wait_serving(0, g, 5_000);
+        assert_eq!(c.step(0, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+    }
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, send(b, 1)), KvReply::Done { .. }));
+    for g in [G1, G2] {
+        members(&mut c, g, &[1]);
+    }
+    let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(1) }, amount: 1 };
+    assert!(matches!(c.ask(0, 3, transfer), KvReply::Done { .. }));
+    let sources = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&G2).and_then(|g| g.leader_mut()).map_or(0, |l| l.state().inbound_groups().len());
+    assert!(c.run_until(5_000, |w, _| sources(w) == 1), "G1 is a source of G2");
+    let walked = SOURCES_WALKED.get();
+    c.run_until(60_000, |_, _| false);
+    assert!(SOURCES_WALKED.get() - walked <= 1, "{} looks in a minute", SOURCES_WALKED.get() - walked);
+    // No map names G1 any more. Hours pass, then days.
+    c.w.control(c.helpers[0], &owned(3, G2, GroupId(77)));
+    let hours = |c: &mut Lone, n: u64| {
+        c.w.now = c.w.now.plus_ms(n * 3_600_000);
+        c.run_until(5_000, |_, _| false);
+    };
+    hours(&mut c, 1);
+    hours(&mut c, 7 * 24 - 1);
+    assert_eq!(sources(&mut c.w), 1, "absent for less than 7 days");
+    hours(&mut c, 1);
+    assert_eq!(sources(&mut c.w), 0, "a mark nobody needs");
+}
+
 /// Credits held behind those still on their way to the vshard's old group in
 /// a DC that is away: each has an owner, so nothing is asked, and they are
 /// looked at once a second. One whose owner is not known any more is asked

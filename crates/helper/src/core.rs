@@ -8,6 +8,7 @@
 
 use crate::heal;
 use crate::heal::Gap;
+use crate::homemove::FrozenFor;
 use crate::jobs::{FetchFailed, KeptBlocks};
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
 use crate::proto::{AdminCall, AdminReply, AdminRequest, FreeId, SnapEnd};
@@ -22,8 +23,8 @@ use tokio::sync::oneshot;
 /// Most admin requests waiting for the engine at once.
 pub const PENDING_MAX: usize = 1_024;
 /// Most groups with a reindex job running or waiting for the engine's
-/// answer at once (one job per group). The engine repeats `IndexRuns`
-/// until a reindex applies, so a request refused here is only delayed.
+/// answer at once (one job per group). The engine is told of one refused, and
+/// asks for that group again after a pause.
 pub const REINDEX_JOBS_MAX: usize = 64;
 /// Ticks (seconds) a reindex waits for the engine's `AdminDone` before the
 /// group is free again (e.g. the leader moved on). Its file is then kept:
@@ -145,14 +146,17 @@ pub enum CoreEvent {
         /// The files it lacked that S3 does not give (`jobs::Unread`).
         lost: BTreeSet<Gap>,
     },
-    /// The move `epoch` a key is frozen for was undone (`Action::FindMove`).
-    MoveUndone {
+    /// What is known of the move `epoch` that `unit` is frozen for
+    /// (`Action::FindMove`).
+    MoveFound {
         /// Group.
         group: GroupId,
-        /// The key.
+        /// The key or vshard.
         unit: MoveUnit,
         /// The move's epoch.
         epoch: u64,
+        /// What etcd has.
+        found: FrozenFor,
     },
     /// An orphaned job file of this group is removed (`Action::RemoveOrphan`).
     OrphanRemoved(GroupId),
@@ -216,6 +220,9 @@ pub struct UploadJob {
     pub key: String,
     /// Index into the helper's store list.
     pub store: usize,
+    /// A move waits for it with its unit frozen, or will: it has slots of its
+    /// own.
+    pub of_move: bool,
 }
 
 /// One download for the engine.
@@ -242,13 +249,13 @@ pub struct FetchJob {
 pub enum Action {
     /// Send to the engine.
     ToEngine(ToEngine),
-    /// Look whether the move a key is frozen for was undone: then
-    /// `CoreEvent::MoveUndone` (`homemove::was_undone`). A move is recorded
-    /// before it freezes the key, and until its last step is done.
+    /// Look for the move that a key or a vshard is frozen for
+    /// (`homemove::frozen_for`), then `CoreEvent::MoveFound`. A move is recorded
+    /// before it freezes anything, and until its last step is done.
     FindMove {
         /// Group.
         group: GroupId,
-        /// The key.
+        /// The key or vshard.
         unit: MoveUnit,
         /// The move's epoch.
         epoch: u64,
@@ -434,6 +441,10 @@ const ASK_AGAIN_TICKS: u32 = 30;
 /// it counts as one that does not answer.
 const STATUS_AGE_MAX: u32 = 10;
 
+/// A unit that is frozen for no known move is told of once per this many
+/// statuses: a minute.
+const UNKNOWN_MOVE_EVERY: u32 = 60;
+
 /// The helper core.
 pub struct Core {
     /// DC of each configured store, by index.
@@ -446,6 +457,9 @@ pub struct Core {
     /// upload follows. This and the three below are kept until the move ends
     /// (`move_ended`), or the engine leads the group no longer (`exports_led`).
     export_steps: BTreeMap<(GroupId, MoveUnit), (String, u64)>,
+    /// The units that moves under way take from groups here: true once frozen.
+    /// Kept as long as `export_steps`.
+    moving: BTreeMap<(GroupId, MoveUnit), bool>,
     exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
     export_waiters: Vec<((GroupId, MoveUnit), oneshot::Sender<AdminReply>)>,
     /// Warm segments (group, index) whose home-store upload runs.
@@ -457,6 +471,9 @@ pub struct Core {
     /// Exports verified in the home store, waiting for `export_waits`.
     held_exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
     statuses: Vec<GroupStatus>,
+    /// What is frozen for a move that etcd does not know, and how often that was
+    /// found so (`CoreEvent::MoveFound`).
+    unknown_moves: BTreeMap<(GroupId, MoveUnit, u64), u32>,
     /// Ticks since then; none since the engine connected: `None`.
     status_age: Option<u32>,
     /// Uploads waiting or running, per store (index as `store_dcs`): one
@@ -516,9 +533,11 @@ impl Core {
             exports: BTreeMap::new(),
             export_waiters: Vec::new(),
             home_warm: BTreeSet::new(),
+            moving: BTreeMap::new(),
             export_waits: BTreeMap::new(),
             held_exports: BTreeMap::new(),
             statuses: Vec::new(),
+            unknown_moves: BTreeMap::new(),
             status_age: None,
             uploads_in_flight: vec![0; stores],
             uploading: BTreeSet::new(),
@@ -596,13 +615,27 @@ impl Core {
             // The step that ended the move is among the writes a restore
             // lost. One of a later move freezes at a later epoch, and refuses
             // this one.
-            CoreEvent::MoveUndone { group, unit, epoch } => {
+            CoreEvent::MoveFound { group, unit, epoch, found: FrozenFor::Undone } => {
                 let unfreeze = Admin::Unfreeze { group, unit, epoch };
                 vec![
                     Action::Log(format!("ALARM: {} was frozen in group {} for a move that was undone; served again", unit_name(unit), group.0)),
                     Action::ToEngine(ToEngine::Admin(unfreeze)),
                 ]
             }
+            CoreEvent::MoveFound { group, unit, epoch, found: FrozenFor::Unknown } => {
+                let looks = self.unknown_moves.entry((group, unit, epoch)).or_default();
+                *looks += 1;
+                // There is a look for each status, once a second. The first
+                // status may be from just before the move ended.
+                if *looks % UNKNOWN_MOVE_EVERY != 2 {
+                    return vec![];
+                }
+                vec![Action::Log(format!(
+                    "ALARM: {} is frozen in group {} for a move from epoch {} on that etcd does not know: nobody serves it here (docs/DESIGN.md, \"An older etcd\")",
+                    unit_name(unit), group.0, epoch.saturating_sub(1)
+                ))]
+            }
+            CoreEvent::MoveFound { found: FrozenFor::Move, .. } => vec![],
             CoreEvent::OrphanRemoved(group) => {
                 self.reindexing.remove(&group);
                 vec![]
@@ -714,6 +747,7 @@ impl Core {
                 self.statuses = list.clone();
                 self.status_age = Some(0);
                 self.exports_led(&list);
+                self.unknown_moves.retain(|(group, unit, epoch), _| list.iter().any(|s| s.group == *group && s.frozen.contains(&(*unit, *epoch))));
                 for s in &list {
                     out.extend(s.frozen.iter().map(|(unit, epoch)| Action::FindMove { group: s.group, unit: *unit, epoch: *epoch }));
                 }
@@ -772,8 +806,11 @@ impl Core {
         jobs: Vec<(Key, Vec<RunRef>)>,
         carry: Vec<Key>,
     ) -> Vec<Action> {
-        if jobs.is_empty() || self.reindexing.contains_key(&group) || self.reindexing.len() >= REINDEX_JOBS_MAX {
+        if jobs.is_empty() || self.reindexing.contains_key(&group) {
             return vec![];
+        }
+        if self.reindexing.len() >= REINDEX_JOBS_MAX {
+            return vec![Action::ToEngine(ToEngine::IndexRunsFailed { group, keys: vec![], over: true })];
         }
         self.reindexing.insert(group, gen);
         vec![Action::Reindex { group, gen, limits, drain, jobs, carry }]
@@ -817,7 +854,7 @@ impl Core {
             if *queued < share && self.uploading.insert((store, block.key.clone())) {
                 *queued += 1;
                 let (path, key) = (block.key.clone(), block.key.clone());
-                out.push(Action::Upload(UploadJob { group, what: UploadWhat::Block, path, expect: Some((block.len, block.crc)), key, store }));
+                out.push(Action::Upload(UploadJob { group, what: UploadWhat::Block, path, expect: Some((block.len, block.crc)), key, store, of_move: false }));
             }
         }
         out
@@ -846,6 +883,13 @@ impl Core {
             return vec![Action::Log(format!("engine asked to upload unsafe path {path:?}"))];
         }
         let key = self.upload_key(group, &object, sum.unwrap_or_default());
+        // An export of a frozen unit, and the segments it waits for
+        // (`export_waits`).
+        let of_move = match &object {
+            Uploaded::Export { unit } => self.moving.get(&(group, *unit)) == Some(&true),
+            Uploaded::Warm { .. } => self.moving.keys().any(|(g, _)| *g == group),
+            _ => false,
+        };
         let share = self.store_queue_max();
         let (mut out, mut refused) = (Vec::new(), Vec::new());
         for (store, queued) in self.uploads_in_flight.iter_mut().enumerate() {
@@ -859,7 +903,7 @@ impl Core {
             *queued += 1;
             self.uploading.insert((store, key.clone()));
             let what = UploadWhat::Engine(object.clone());
-            out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store }));
+            out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store, of_move }));
         }
         if !refused.is_empty() {
             // The engine sends it again on its timer.
@@ -979,7 +1023,7 @@ impl Core {
                 // The merge wrote a new base file.
                 let mut out = vec![file_changed(path.clone())];
                 out.extend((0..jobs).map(|store| {
-                    Action::Upload(UploadJob { group, what: UploadWhat::Base(index), path: path.clone(), expect: None, key: key.clone(), store })
+                    Action::Upload(UploadJob { group, what: UploadWhat::Base(index), path: path.clone(), expect: None, key: key.clone(), store, of_move: false })
                 }));
                 out
             }
@@ -1026,6 +1070,9 @@ impl Core {
                     let _ = reply.send(AdminReply::Done(Err(e)));
                     return vec![];
                 }
+                if let Admin::Freeze { group, unit, .. } = &admin {
+                    self.moving.insert((*group, *unit), true);
+                }
                 self.pending.push_back((admin.clone(), Pending::Done(reply)));
                 vec![Action::ToEngine(ToEngine::Admin(admin))]
             }
@@ -1071,6 +1118,7 @@ impl Core {
             let _ = reply.send(AdminReply::Exported(Err(e)));
             return vec![];
         }
+        self.moving.entry((group, unit)).or_insert(false);
         self.exports.remove(&(group, unit));
         self.held_exports.remove(&(group, unit));
         self.pending.push_back((admin.clone(), Pending::ThenExport((group, unit), key, reply)));
@@ -1170,7 +1218,7 @@ impl Core {
     /// kept for groups this engine does not lead goes, unless a mover still
     /// waits for the upload.
     fn exports_led(&mut self, list: &[GroupStatus]) {
-        if self.export_steps.is_empty() && self.export_waits.is_empty() {
+        if self.export_steps.is_empty() && self.export_waits.is_empty() && self.moving.is_empty() {
             return;
         }
         let led: BTreeSet<GroupId> = list.iter().filter(|s| s.role == Role::Leader).map(|s| s.group).collect();
@@ -1180,6 +1228,7 @@ impl Core {
 
     fn forget_exports(&mut self, over: impl Fn(&(GroupId, MoveUnit)) -> bool) {
         self.export_steps.retain(|u, _| !over(u));
+        self.moving.retain(|u, _| !over(u));
         self.exports.retain(|u, _| !over(u));
         self.held_exports.retain(|u, _| !over(u));
         self.export_waits.retain(|u, _| !over(u));
@@ -1405,6 +1454,7 @@ mod tests {
             expect: Some((1, 1)),
             key: "k".into(),
             store: 0,
+            of_move: false,
         };
         let a = c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((1, 1)) });
         assert!(a.contains(&Action::Merge(GroupId(3), LogIndex(8))));
@@ -1523,6 +1573,7 @@ mod tests {
             expect: Some((10, 11)),
             key: format!("{key}-10-11"),
             store: 0,
+            of_move: false,
         };
         c.handle(CoreEvent::UploadDone { job, result: Ok((10, 11)) })
     }
@@ -1684,6 +1735,46 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
     }
 
+    /// The changes of a frozen vshard waited in one queue with the snapshots of
+    /// all groups and the merged bases, and nobody served it meanwhile.
+    #[test]
+    fn what_a_frozen_unit_waits_for_does_not_queue_with_the_other_uploads() {
+        const G: GroupId = GroupId(1);
+        let mut c = core();
+        let upload = |c: &mut Core, group, object| -> bool {
+            let path = match &object {
+                Uploaded::Warm { index } => local_path(group, Kind::Warm, *index),
+                _ => "move/v4.exp".to_string(),
+            };
+            let out = c.handle(CoreEvent::Engine(FromEngine::Upload { group, object, path, sum: Some((10, 11)) }));
+            let own: Vec<bool> = out.iter().filter_map(|a| if let Action::Upload(j) = a { Some(j.of_move) } else { None }).collect();
+            assert!(own.len() == 2 && own[0] == own[1], "to both stores: {own:?}");
+            for a in out {
+                let Action::Upload(job) = a else { continue };
+                c.handle(CoreEvent::UploadDone { job, result: Ok((10, 11)) });
+            }
+            own[0]
+        };
+        let warm = |i| Uploaded::Warm { index: LogIndex(i) };
+        let done = |c: &mut Core, admin: Admin| c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) }));
+        assert!(!upload(&mut c, G, warm(1)));
+        // The base: the vshard is still served, so it queues. A segment closed
+        // from here on is one that the changes wait for.
+        let base = Admin::ExportLive { group: G, unit: V, epoch: 4, base: None };
+        let (_, _base) = call(&mut c, AdminRequest::Export { step: base.clone(), key: "move/v4/4b".into() });
+        done(&mut c, base);
+        assert!(!upload(&mut c, G, Uploaded::Export { unit: V }));
+        assert!(upload(&mut c, G, warm(2)));
+        assert!(!upload(&mut c, GroupId(2), warm(2)), "of another group");
+        let freeze = Admin::Freeze { group: G, unit: V, epoch: 4 };
+        let (_, _frozen) = call(&mut c, AdminRequest::Engine(freeze.clone()));
+        done(&mut c, freeze);
+        assert!(upload(&mut c, G, warm(3)));
+        assert!(upload(&mut c, G, Uploaded::Export { unit: V }));
+        done(&mut c, Admin::Release { group: G, unit: V, home: DcId(1), epoch: 4 });
+        assert!(!upload(&mut c, G, warm(4)), "over");
+    }
+
     /// Exports of many units, each stored and handed out: nothing of them is
     /// kept once their moves ended (either way), or their group is led
     /// elsewhere. Until then a repeat gets the same object, also after a late
@@ -1705,7 +1796,7 @@ mod tests {
             }
             assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
         };
-        let kept = |c: &Core| [c.export_steps.len(), c.exports.len(), c.held_exports.len(), c.export_waits.len()];
+        let kept = |c: &Core| [c.export_steps.len().max(c.moving.len()), c.exports.len(), c.held_exports.len(), c.export_waits.len()];
         let release = |i, epoch| Admin::Release { group: G, unit: unit(i), home: DcId(2), epoch };
         let mut c = core();
         for i in 0..1_000 {
@@ -1861,8 +1952,28 @@ mod tests {
         let status = GroupStatus { role: Role::Leader, frozen: vec![(unit, 3)], ..keeper_status() };
         let out = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status.clone()])));
         assert_eq!(out, vec![Action::FindMove { group: status.group, unit, epoch: 3 }, Action::Statuses(vec![status])]);
-        let out = c.handle(CoreEvent::MoveUndone { group, unit, epoch: 3 });
+        let out = c.handle(CoreEvent::MoveFound { group, unit, epoch: 3, found: FrozenFor::Undone });
         assert_eq!(out.last(), Some(&Action::ToEngine(ToEngine::Admin(Admin::Unfreeze { group, unit, epoch: 3 }))));
+        assert_eq!(c.handle(CoreEvent::MoveFound { group, unit, epoch: 3, found: FrozenFor::Move }), vec![]);
+    }
+
+    #[test]
+    fn what_is_frozen_for_a_move_that_etcd_does_not_know_stays_so_with_an_alarm_a_minute() {
+        let mut c = core();
+        let (group, unit) = (GroupId(1), MoveUnit::Key(Key::new(0, 7)));
+        let status = |frozen| CoreEvent::Engine(FromEngine::Status(vec![GroupStatus { role: Role::Leader, frozen, ..keeper_status() }]));
+        let looked = |c: &mut Core| {
+            c.handle(status(vec![(unit, 3)]));
+            c.handle(CoreEvent::MoveFound { group, unit, epoch: 3, found: FrozenFor::Unknown })
+        };
+        assert_eq!(looked(&mut c), vec![], "that status may be from before the move's end");
+        let out = looked(&mut c);
+        assert!(matches!(&out[..], [Action::Log(l)] if l.starts_with("ALARM") && l.contains("in group 1") && l.contains("epoch 2")), "{out:?}");
+        let told: usize = (0..120).map(|_| looked(&mut c).len()).sum();
+        assert_eq!(told, 2, "once a minute");
+        // It ended: a later one begins anew.
+        c.handle(status(vec![]));
+        assert_eq!(looked(&mut c), vec![]);
     }
 
     #[test]
@@ -2192,7 +2303,7 @@ mod tests {
             c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) }));
             done[2..].to_vec()
         };
-        let job = UploadJob { group: GroupId(1), what: UploadWhat::Block, path: BLK.into(), expect: Some((9, 42)), key: BLK.into(), store: 1 };
+        let job = UploadJob { group: GroupId(1), what: UploadWhat::Block, path: BLK.into(), expect: Some((9, 42)), key: BLK.into(), store: 1, of_move: false };
         assert_eq!(built_again(&mut c), vec![Action::Upload(job.clone())]);
         assert_eq!(built_again(&mut c), vec![], "under way");
         assert_eq!(c.handle(CoreEvent::UploadDone { job: job.clone(), result: Ok((9, 42)) }), vec![]);
@@ -2305,13 +2416,17 @@ mod tests {
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
     }
 
+    /// The engine heard nothing of a job past the bound, and took ten minutes to
+    /// ask again: after a restart most of a thousand groups waited for hours.
     #[test]
     fn reindex_jobs_are_bounded() {
         let mut c = core();
         for g in 1..=REINDEX_JOBS_MAX as u64 {
-            assert_eq!(c.handle(index_runs(g, &[1])).len(), 1);
+            assert!(matches!(c.handle(index_runs(g, &[1]))[..], [Action::Reindex { .. }]));
         }
-        assert!(c.handle(index_runs(9_999, &[1])).is_empty(), "the engine asks again later");
+        let refused = ToEngine::IndexRunsFailed { group: GroupId(9_999), keys: vec![], over: true };
+        assert_eq!(c.handle(index_runs(9_999, &[1])), vec![Action::ToEngine(refused)]);
+        assert_eq!(c.handle(index_runs(1, &[1])), vec![], "its job goes on");
     }
 
     #[test]

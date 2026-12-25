@@ -1440,7 +1440,7 @@ impl<E: NodeEngine> Group<E> {
         if msg.get_msg_type() == MessageType::MsgTimeoutNow && matches!(&self.store, Store::Running(raw) if behind(raw)) {
             // The leader does not know yet that this member lost a part of
             // its log, which may even say that it is the only voter
-            // (`maybe_not_alone`). The leader gives the hand-over up.
+            // (`may_lack_voters`). The leader gives the hand-over up.
             return;
         }
         if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() && !self.learn_first_members(&msg, sink) {
@@ -1597,7 +1597,7 @@ impl<E: NodeEngine> Group<E> {
             raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
         }
         if !snapshot_waits(&self.waiting) {
-            if campaigns && (lacks(raw, self.past) || maybe_not_alone(raw) || waits_for_clock) {
+            if campaigns && (lacks(raw, self.past) || may_lack_voters(raw, self.id, env.routing.members(self.id)) || waits_for_clock) {
                 // It does not campaign, but time goes on: past raft's lease
                 // it votes for another, and no longer counts as led.
                 raw.raft.election_elapsed += 1;
@@ -2548,7 +2548,7 @@ impl<E: NodeEngine> Group<E> {
             l.gc_status(now, wall_ms, dead_room, &mut st);
             st.snap_floor = l.snap_floor();
             st.snap_whole = l.whole_snapshot();
-            st.frozen = l.frozen_keys();
+            st.frozen = l.frozen_units();
             st.strays = l.strays();
         }
         st
@@ -3028,14 +3028,21 @@ fn added_voters(entries: &[Entry]) -> impl Iterator<Item = u64> + '_ {
     changes.filter(|c| c.get_change_type() == ConfChangeType::AddNode).map(|c| c.node_id)
 }
 
-/// The log says that this member is the only voter (a rescued group), but it
-/// was cut at damage, and what it lost may have added others. It does not
-/// elect itself while the lost-tail guard waits for them, nor while it
-/// defers to a longer log.
-fn maybe_not_alone(raw: &Raw) -> bool {
+/// The log was cut at damage, and what it lost may have added voters: it says
+/// that this member is the only one (a rescued group), or `named`, the voters
+/// in etcd, has one that it does not know, or is not here yet. With the votes
+/// of all that the log names, others that forgot as much, this member would
+/// lead beside the voters there are now (sim seed 731605751). It does not
+/// campaign while the lost-tail guard waits for them, nor while it defers to a
+/// longer log.
+fn may_lack_voters(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
     let (r, log) = (&raw.raft, &raw.raft.raft_log);
     let waits = !r.lost_tail_may_vote || (log.last_term(), log.last_index()) < r.lost_tail_longer;
-    r.lost_tail && waits && raw.store().is_cut() && raw.store().is_alone()
+    if !(r.lost_tail && waits && raw.store().is_cut()) {
+        return false;
+    }
+    let known = r.prs().conf().voters();
+    raw.store().is_alone() || named.is_empty() || named.iter().any(|n| !known.contains(to_raft(group, *n)))
 }
 
 /// The next tick makes this member campaign, if raft lets it.

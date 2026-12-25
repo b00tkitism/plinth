@@ -1272,14 +1272,22 @@ fn a_member_back_with_a_lost_membership_change_goes_back_before_it() {
     assert_eq!(all.len(), 3);
     let same = |a: &[NodeId], b: &[NodeId]| a.len() == b.len() && a.iter().all(|n| b.contains(n));
     s.hold = followers.iter().copied().collect();
-    let change = s.w.add_task(Admin::ChangeMembers { group: SRC, voters: kept.clone(), learners: vec![] }, voters.clone(), false, false);
-    assert!(s.until(5_000, |w| same(&members(w, old), &kept)), "the change was not applied");
     for value in 10..20 {
         put(&mut s, value);
     }
+    // A follower that applied it would have it on its disk: they never hear
+    // that it is committed.
+    let raft = |w: &KvWorld| w.nodes[old].machine.as_ref().and_then(|m| m.debug_raft().into_iter().find(|(g, _)| *g == SRC)).map(|(_, v)| (v.commit, v.last_index));
     s.run_ms(1_000);
-    assert!(!s.w.task_done(change), "answered done while only the leader held it");
+    let before = raft(&s.w).expect("the leader's log");
+    assert_eq!(before.0, before.1, "a quiet group");
+    let change = s.w.add_task(Admin::ChangeMembers { group: SRC, voters: kept.clone(), learners: vec![] }, voters.clone(), false, false);
+    assert!(s.until(5_000, |w| raft(w).is_some_and(|r| r.0 > before.0)), "the change was not committed");
     s.isolate(old);
+    s.run_ms(100);
+    assert!(same(&members(&s.w, old), &kept), "the change was not applied");
+    assert!(followers.iter().all(|i| members(&s.w, *i).len() == 3), "a follower applied it too");
+    assert!(!s.w.task_done(change), "answered done while only the leader held it");
     s.w.crash(old, false);
     for i in &followers {
         s.power_cut(*i);
@@ -1410,6 +1418,62 @@ fn a_removed_member_gone_for_good_does_not_hold_up_an_election_after_a_handover(
 #[test]
 fn a_removed_member_gone_for_good_does_not_hold_up_the_voter_holding_the_tail() {
     removed_member_gone_for_good(false, true);
+}
+
+/// Sim seed 721706176: a group of two voters gets a third, nothing is written
+/// after that, and all three lose power; the leader is gone for good. The other
+/// two know that there are three voters, not only that a change to that is in
+/// their logs: a change is on the disk as soon as it is applied. Else the old
+/// voter needs the vote of the one that is gone, the new one waits to be made a
+/// voter, and no leader ever comes.
+#[test]
+fn voters_that_lose_power_after_a_change_know_who_the_voters_are() {
+    use plinth_core::control::Admin;
+    for sync_on_commit in [true, false] {
+        let cfg = SimConfig { nodes: 4, ..Script::config(sync_on_commit, 8, false, 600_000) };
+        let mut s = Script::start(cfg);
+        assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some()), "no cluster");
+        let k = *s.w.keys().iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+        assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+        let l = Script::leader(&s.w, SRC).expect("a leader");
+        let three = s.w.groups[&SRC].clone();
+        let leaves = *three.iter().find(|m| **m != l).expect("a follower");
+        let two: Vec<usize> = three.iter().copied().filter(|m| *m != leaves).collect();
+        let comes = (0..4).find(|i| !three.contains(i)).expect("a server without a copy");
+        let new = [two[0], two[1], comes];
+        let ids = |s: &Script, of: &[usize]| -> Vec<NodeId> { of.iter().map(|i| s.w.nodes[*i].config.node).collect() };
+        let steps = [
+            (Admin::ChangeMembers { group: SRC, voters: ids(&s, &two), learners: vec![] }, two.clone()),
+            (Admin::CreateGroup { group: SRC, voters: ids(&s, &two), learners: ids(&s, &[comes]) }, vec![comes]),
+            (Admin::ChangeMembers { group: SRC, voters: ids(&s, &two), learners: ids(&s, &[comes]) }, two.clone()),
+            (Admin::ChangeMembers { group: SRC, voters: ids(&s, &new), learners: vec![] }, two.clone()),
+        ];
+        for (n, (step, at)) in steps.into_iter().enumerate() {
+            if n == 3 {
+                // Its log has no sync left to do for a new member.
+                s.w.crash(comes, false);
+                s.run_ms(5_000);
+            }
+            let t = s.w.add_task(step, at, false, false);
+            assert!(s.until(10_000, |w| w.task_done(t)), "step {n} was not done");
+            if n < 3 {
+                // Room for the empty batch, the snapshot and the trim after a
+                // removal, and for the new copy, which is no new one any more.
+                s.run_ms(5_000);
+                assert!(matches!(s.ask(KvRequest::Put { key: k, value: 2, if_version: None }), Some(KvReply::Done { .. })));
+            }
+            // The followers hear that it is committed.
+            s.run_ms(500);
+        }
+        s.w.groups.insert(SRC, new.to_vec());
+        let l = Script::leader(&s.w, SRC).expect("a leader");
+        for i in new {
+            s.power_cut(i);
+        }
+        s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == l));
+        assert!(s.until(40_000, |w| Script::leader(w, SRC).is_some()), "no leader with two of three voters there (sync_on_commit={sync_on_commit})");
+        assert!(matches!(s.ask(KvRequest::Put { key: k, value: 3, if_version: None }), Some(KvReply::Done { .. })));
+    }
 }
 
 /// Periodic sync, followers that apply. A leader is cut off with a window

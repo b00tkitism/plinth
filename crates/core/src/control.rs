@@ -794,8 +794,9 @@ pub struct GroupStatus {
     /// decides who they are, and etcd's record follows. A copy that hears no
     /// leader: the members it knows. `None` elsewhere.
     pub members: Option<Members>,
-    /// Leader: the keys frozen for a move to another DC, each with the epoch
-    /// of that move. One whose move is over is served again.
+    /// Leader: what is frozen for a move, a key to another DC or a vshard to
+    /// another group, each with the epoch of that move. A key whose move was
+    /// undone is served again.
     pub frozen: Vec<(MoveUnit, u64)>,
     /// Leader of a restored group: vshards it still has, from before the old
     /// group gave them away. It serves none. The planner has each let go once

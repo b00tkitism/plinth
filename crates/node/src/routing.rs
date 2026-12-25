@@ -20,7 +20,7 @@ struct DcMap {
     /// Owner group per vshard (index = vshard), with that entry's epoch.
     owner: Vec<Option<(GroupId, MapEpoch)>>,
     /// Every group `owner` names: derived, rebuilt when the map changes
-    /// (the leaders' once-a-second `ForgetStreams` check reads it).
+    /// (the leaders' `ForgetStreams` check reads it).
     groups: FastSet<GroupId>,
 }
 

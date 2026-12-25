@@ -545,6 +545,14 @@ pub struct Planner {
     hot_streak: BTreeMap<GroupId, u32>,
     alone_streak: BTreeMap<GroupId, u32>,
     cooldown_until: BTreeMap<GroupId, u64>,
+    /// Vshards found far larger, when they were moved, than the average they
+    /// were taken for: the group each went to, and its state bytes.
+    large: BTreeMap<VShardId, (GroupId, u64)>,
+    /// The last round's move, until its outcome is seen: the vshard, the size
+    /// it was taken for, its target and that one's state bytes then.
+    sized: Option<(VShardId, u64, GroupId, u64)>,
+    /// The last move was one for size.
+    size_last: bool,
 }
 
 impl Planner {
@@ -557,11 +565,15 @@ impl Planner {
             hot_streak: BTreeMap::new(),
             alone_streak: BTreeMap::new(),
             cooldown_until: BTreeMap::new(),
+            large: BTreeMap::new(),
+            sized: None,
+            size_last: false,
         }
     }
 
-    /// One round: at most one move (B5, then the state limit, then B3),
-    /// then leadership transfers, never for a group in a move.
+    /// One round: at most one move (B5, then the state limit and B3, in turns
+    /// if both have one), then leadership transfers, never for a group in a
+    /// move.
     pub fn round(&mut self, s: &Snapshot, now_ms: u64) -> Vec<Decision> {
         self.last_transfer.retain(|g, _| s.groups.contains_key(g));
         self.hot_streak.retain(|g, _| s.groups.contains_key(g));
@@ -627,20 +639,34 @@ impl Planner {
         }
         // No cooldown after a size move: an oversized group gives one
         // vshard per round until it fits (statuses show each move's effect
-        // by the next round), and a move never makes a group oversized.
-        if let Some(d) = self.size_move(s, &led, &free) {
-            return Some(d);
-        }
-
+        // by the next round). That may take hundreds: a hot group has its turn
+        // in between.
+        self.learn_size(s);
         let mut hot: Vec<(GroupId, &GroupView)> = led.iter().filter(|(id, g)| g.vshards >= 2 && ready(&self.hot_streak, id)).copied().collect();
         hot.sort_by_key(|(id, g)| (Reverse(g.load), *id));
-        for (from, g) in hot {
+        if std::mem::take(&mut self.size_last) {
+            if let Some(d) = self.load_move(s, &led, &free, &hot, now) {
+                return Some(d);
+            }
+        }
+        if let Some(d) = self.size_move(s, &led, &free) {
+            self.size_last = true;
+            return Some(d);
+        }
+        self.load_move(s, &led, &free, &hot, now)
+    }
+
+    /// B3: the hottest vshard of one of the `hot` groups goes to the group with
+    /// the least load.
+    fn load_move(&mut self, s: &Snapshot, led: &[(GroupId, &GroupView)], free: &BTreeSet<GroupId>, hot: &[(GroupId, &GroupView)], now: u64) -> Option<Decision> {
+        for &(from, g) in hot {
             let Some((vshard, v_load)) = s.hottest(g).filter(|(_, l)| *l > 0) else { continue };
             // A group with one vshard is dedicated (or left empty for a
             // dedicated vshard): never a target.
             // Never past the state limit (it would only move back).
             let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
-            let share = g.state_bytes / g.vshards as u64;
+            let average = g.state_bytes / g.vshards as u64;
+            let share = self.large.get(&vshard).map_or(average, |(_, bytes)| *bytes);
             let room = |tg: &GroupView| limit == 0 || tg.state_bytes.saturating_add(share) <= limit;
             let target = led.iter().filter(|(t, tg)| *t != from && tg.vshards >= 2 && free.contains(t) && room(tg) && s.has_room(tg)).min_by_key(|(t, tg)| (tg.load, *t));
             let Some(&(to, tg)) = target else { continue };
@@ -650,6 +676,7 @@ impl Planner {
                 continue;
             }
             self.settle(&[from, to], now);
+            self.sized = Some((vshard, share, to, tg.state_bytes));
             return Some(Decision::Move { vshard, from, to });
         }
         None
@@ -661,7 +688,10 @@ impl Planner {
     /// least state that stays under the limit with it; with none, to a new
     /// group (`Split`). Groups dedicated to a hot vshard (B5) take none, and
     /// a group with one vshard cannot split (a vshard over the limit stays).
-    fn size_move(&self, s: &Snapshot, led: &[(GroupId, &GroupView)], free: &BTreeSet<GroupId>) -> Option<Decision> {
+    /// Nobody tells the size of one vshard: it is taken for an average one of its
+    /// group. One found to be far larger (`learn_size`) goes first the next time,
+    /// and only where there is room for it.
+    fn size_move(&mut self, s: &Snapshot, led: &[(GroupId, &GroupView)], free: &BTreeSet<GroupId>) -> Option<Decision> {
         let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
         if limit == 0 {
             return None;
@@ -672,16 +702,34 @@ impl Planner {
             .filter(|(id, g)| free.contains(id) && g.state_bytes > limit && g.vshards >= 2 && !g.owned.is_empty())
             .max_by_key(|(id, g)| (g.state_bytes, Reverse(*id)))?;
         let hot: BTreeSet<VShardId> = g.hot.iter().map(|h| h.0).collect();
-        let vshard = g.owned.iter().find(|v| !hot.contains(v)).or(g.owned.first()).copied()?;
         let share = g.state_bytes / g.vshards as u64;
+        let large = self.large.iter().filter(|(v, (at, _))| at == from && !hot.contains(v) && !s.staying.contains(v)).map(|(v, (_, bytes))| (*bytes, *v)).max();
+        let (share, vshard) = match large {
+            Some(large) => large,
+            None => (share, g.owned.iter().find(|v| !hot.contains(v)).or(g.owned.first()).copied()?),
+        };
+        self.large.remove(&vshard);
         let target = led
             .iter()
             .filter(|(t, tg)| t != from && free.contains(t) && !dedicated(tg) && !s.moving.contains(t) && s.has_room(tg))
             .filter(|(_, tg)| tg.state_bytes.saturating_add(share) <= limit)
             .min_by_key(|(t, tg)| (tg.state_bytes, *t));
         match target {
-            Some((to, _)) => Some(Decision::Move { vshard, from: *from, to: *to }),
+            Some((to, tg)) => {
+                self.sized = Some((vshard, share, *to, tg.state_bytes));
+                Some(Decision::Move { vshard, from: *from, to: *to })
+            }
             None => s.fits_a_group().then_some(Decision::Split { vshard, from: *from }),
+        }
+    }
+
+    /// Whether the last move brought far more than its vshard was taken for.
+    fn learn_size(&mut self, s: &Snapshot) {
+        let Some((vshard, share, to, before)) = self.sized.take() else { return };
+        let Some(g) = s.groups.get(&to).filter(|g| g.leader.is_some()) else { return };
+        let grew = g.state_bytes.saturating_sub(before);
+        if grew > share.saturating_mul(2) {
+            self.large.insert(vshard, (to, grew));
         }
     }
 
@@ -2610,6 +2658,61 @@ pub(crate) mod tests {
         let mut busy = s.clone();
         busy.moving.insert(dc1(3));
         assert_eq!(Planner::new(c, 0).round(&busy, 1_000), vec![Decision::Split { vshard: VShardId(1), from: dc1(1) }]);
+    }
+
+    /// Plays rounds on groups given as the state MiB of each of their vshards,
+    /// with vshard `hot` of group 1 taking all load, until nothing moves:
+    /// every vshard moved, in order.
+    fn play(p: &mut Planner, groups: &mut Vec<BTreeMap<u16, u64>>, hot: Option<u16>, rounds: u64) -> Vec<u16> {
+        let mut moved = Vec::new();
+        for round in 0..rounds {
+            let views = groups.iter().map(|g| {
+                let load = if hot.is_some_and(|v| g.contains_key(&v)) { 900 } else { 10 };
+                let hot: Vec<(u16, u32)> = hot.filter(|v| g.contains_key(v)).map(|v| (v, 300)).into_iter().collect();
+                let owned = g.keys().take(OWNED_LISTED).map(|v| VShardId(*v)).collect();
+                GroupView { load, owned, ..sized(&[1, 2, 3], 1, &hot, g.len(), g.values().sum()) }
+            });
+            let s = snap(views.collect(), 3);
+            let Some(d) = p.round(&s, 1_000 + round * 100).into_iter().next() else { break };
+            let (vshard, from, to) = match d {
+                Decision::Move { vshard, from, to } => (vshard.0, from, to.number() as usize - 1),
+                Decision::Split { vshard, from } => {
+                    groups.push(BTreeMap::new());
+                    (vshard.0, from, groups.len() - 1)
+                }
+                other => panic!("{other:?}"),
+            };
+            let mib = groups[from.number() as usize - 1].remove(&vshard).expect("the source has it");
+            groups[to].insert(vshard, mib);
+            moved.push(vshard);
+        }
+        moved
+    }
+
+    /// A vshard above the limit was taken for an average one: it went from group
+    /// to group, each of which gave it away again with others of its own.
+    #[test]
+    fn a_vshard_above_the_limit_ends_alone_after_two_moves() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, ..cfg() };
+        // Vshard 7,000 has 600 MiB; the others a few each.
+        let small = |from: u16, n: u16| (from..from + n).map(|v| (v, 4));
+        let mut groups: Vec<BTreeMap<u16, u64>> = vec![small(7_001, 40).chain([(7_000, 600)]).collect(), small(100, 25).collect(), small(200, 25).collect()];
+        let moved = play(&mut Planner::new(c, 0), &mut groups, None, 500);
+        assert_eq!(moved, [7_000, 7_000]);
+        assert_eq!(groups.last().map(BTreeMap::len), Some(1), "alone in a new group: {groups:?}");
+        assert!(groups[..3].iter().all(|g| g.values().sum::<u64>() <= 512));
+    }
+
+    /// A group far above the limit gives a vshard a round, for hundreds of
+    /// rounds. A hot one waited for all of them.
+    #[test]
+    fn a_hot_vshard_does_not_wait_for_a_group_to_shrink() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, hot_pct: 150, cooldown_ms: 0, ..cfg() };
+        let all = |from: u16, n: u16| (from..from + n).map(|v| (v, 4)).collect::<BTreeMap<u16, u64>>();
+        let mut groups = vec![all(0, 10), all(100, 300), all(1_000, 20)];
+        let moved = play(&mut Planner::new(c, 0), &mut groups, Some(3), 8);
+        assert!(moved.contains(&3), "{moved:?}");
+        assert!(moved.iter().filter(|v| **v >= 100).count() >= 4, "and the other goes on: {moved:?}");
     }
 
     /// With no group that has room, the vshard goes to a new group.

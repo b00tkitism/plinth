@@ -28,7 +28,7 @@ use crate::mover::forget_intent;
 use crate::restore::NOT_HELD;
 use crate::store::{verifies, ObjectStore};
 use plinth_directory::keys::{intent_value, left_value, parse_map_value, unit_name, EtcdKeys, MoveIntent};
-use plinth_directory::Directory;
+use plinth_directory::{ClusterView, Directory};
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::Admin;
 use plinth_core::{Key, DcId, DirEpoch, GroupId, LeftKey, LogIndex, MoveUnit};
@@ -108,12 +108,40 @@ pub async fn left_keys<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<Vec<LeftKey
     Ok(notes.iter().filter_map(|(k, v)| keys.parse_left(k, v)).collect())
 }
 
-/// Whether the move that froze `unit` was undone: it is not recorded any more,
-/// and nothing says that the key left. (The record goes only after that note
-/// is written: it is looked for first.)
-pub async fn was_undone<K: Coord>(map: &K, keys: &EtcdKeys, unit: MoveUnit) -> Result<bool, CoordError> {
-    let MoveUnit::Key(key) = unit else { return Ok(false) };
-    Ok(map.get(&keys.move_key(unit)).await?.is_none() && map.get(&keys.left_key(key)).await?.is_none())
+/// What etcd knows of the move that a unit is frozen for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrozenFor {
+    /// It goes on, or is over and the unit has left.
+    Move,
+    /// The key's move was undone.
+    Undone,
+    /// Nothing.
+    Unknown,
+}
+
+/// What `unit` is frozen for in `group`. (A record goes only after the note
+/// that the key left, or the map's new entry, is written: it is looked for
+/// first.) It also goes only once the group did the last step of the move. So
+/// where nothing is recorded, either the group lost that step, which only one
+/// can that others were restored or rescued as; or etcd lost the record, and
+/// the move may be committed: a group that served the unit again would be the
+/// second one.
+pub async fn frozen_for<K: Coord>(map: &K, keys: &EtcdKeys, view: &ClusterView, group: GroupId, unit: MoveUnit) -> Result<FrozenFor, CoordError> {
+    if map.get(&keys.move_key(unit)).await?.is_some() {
+        return Ok(FrozenFor::Move);
+    }
+    let left = match unit {
+        MoveUnit::Key(key) => map.get(&keys.left_key(key)).await?.is_some(),
+        MoveUnit::VShard(v) => view.map.get(&v).is_none_or(|(owner, _)| *owner != group),
+    };
+    let restored = || matches!(unit, MoveUnit::Key(_)) && view.groups.values().any(|m| m.restored == Some(group));
+    Ok(if left {
+        FrozenFor::Move
+    } else if restored() {
+        FrozenFor::Undone
+    } else {
+        FrozenFor::Unknown
+    })
 }
 
 /// The S3 object of a block file, as its name states it.
@@ -805,7 +833,8 @@ mod tests {
         lock(&m.src.refuse).clear();
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
         assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![gone]));
-        assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(false), "over, but not undone");
+        let mut view = ClusterView::default();
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, A, U).await, Ok(FrozenFor::Move), "over, but not undone");
 
         // The mover stopped after the note, and the target was lost then.
         let mut m = mover("noted-back");
@@ -815,12 +844,45 @@ mod tests {
         m.dst.says.push((CAME, "WrongDc".into()));
         crashed(&m, 2, 4).await;
         m.intents.put(&m.keys.left_key(KEY), &left_value(&gone)).await.unwrap();
-        assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(false), "still recorded");
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, A, U).await, Ok(FrozenFor::Move), "still recorded");
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))]);
         assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![]));
-        assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(true));
+        // A group that never was restored did the last step of every move.
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, A, U).await, Ok(FrozenFor::Unknown));
+        view.apply(&m.keys, &m.keys.group_key(GroupId(7)), Some(&format!("voters=;learners=;restored={}", C.0)));
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, A, U).await, Ok(FrozenFor::Unknown), "another group was");
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Undone));
         m.intents.set_down(true);
-        assert!(was_undone(&m.intents, &m.keys, U).await.is_err(), "not known");
+        assert!(frozen_for(&m.intents, &m.keys, &view, C, U).await.is_err(), "not known");
+    }
+
+    /// The source DC's etcd was put back from a copy without the record of an
+    /// open move. The helper took the move for undone, also if it was committed,
+    /// and two DCs served the key. It stays frozen, and an operator puts the
+    /// record back, which the target DC's etcd has too.
+    #[tokio::test]
+    async fn a_key_whose_moves_record_is_lost_stays_frozen_until_the_record_is_back() {
+        let m = mover("older");
+        crashed(&m, 2, 4).await;
+        let record = m.keys.move_key(U);
+        m.intents.delete(&record).await.unwrap();
+        assert_eq!(frozen_for(&m.intents, &m.keys, &ClusterView::default(), A, U).await, Ok(FrozenFor::Unknown));
+        assert_eq!(m.recover().await, vec![]);
+        let copy = m.arrivals.get(&record).await.unwrap().unwrap();
+        m.intents.put(&record, &copy).await.unwrap();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(frozen_for(&m.intents, &m.keys, &ClusterView::default(), A, U).await, Ok(FrozenFor::Move));
+    }
+
+    #[tokio::test]
+    async fn a_vshard_frozen_for_no_known_move_is_told_of_where_the_map_names_its_group() {
+        let (etcd, keys, unit) = (MemCoord::new(), EtcdKeys::default(), MoveUnit::VShard(KEY.vshard()));
+        let mut view = ClusterView::default();
+        view.map.insert(KEY.vshard(), (A, MapEpoch(5)));
+        assert_eq!(frozen_for(&etcd, &keys, &view, A, unit).await, Ok(FrozenFor::Unknown));
+        assert_eq!(frozen_for(&etcd, &keys, &view, B, unit).await, Ok(FrozenFor::Move), "another group has it");
+        etcd.put(&keys.move_key(unit), "from=1;to=2;epoch=5").await.unwrap();
+        assert_eq!(frozen_for(&etcd, &keys, &view, A, unit).await, Ok(FrozenFor::Move));
     }
 
     /// The key is served in its new DC, whose group could still lose it with its

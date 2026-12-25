@@ -1202,6 +1202,7 @@ impl<E: NodeEngine> Node<E> {
         let second = sink.now >= self.next_status;
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
+            self.disk.drop_old_copies(sink.now, &mut sink.out);
             self.peers.close_idle(sink);
             self.send_beats(sink);
             self.ask_for_clocks(sink);

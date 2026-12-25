@@ -104,7 +104,9 @@ configuration changes and trim records, reading just the tag byte of other
 entries. They hold no unit state in RAM, so a group costs RAM on one member
 only. The helper keeps local copies of the group's newest snapshot files and
 closed warm segments on each follower's disk, so a takeover reads local files
-rather than S3.
+rather than S3. The snapshots of many groups are looked for at once, and what
+takes long, the segments and block files of a new member, by a task of its own:
+a follower waits only a minute for a snapshot before it trims without it.
 
 A new leader loads the latest snapshot and replays the log since it, answering
 `NotReady` until done; `snapshot_interval_ms` bounds the replay.
@@ -300,7 +302,13 @@ of a group may differ in it, so it can be changed one server after the other
 | Acknowledged once | on disk on 2 of 3 members | in RAM (page cache) on 2 of 3 members |
 | Syncing | per log | one `syncfs` per engine, `periodic_sync_ms` (10 ms) after a log write |
 
-In both modes a term or vote change is synced before raft acts on it.
+In both modes a term or vote change is synced before raft acts on it, and a
+configuration change, with the commit index behind it, as soon as a member
+applies it. Raft counts votes by the configuration that a member knows to be
+committed. A commit index is else written without a sync, as the leader tells it
+again: if the members lost it with their power and the leader did not come back,
+one would wait for the vote of a member that had left, and the one in its place
+would not know that it has a vote.
 
 **Periodic sync.** The loop asks the sync thread through an eventfd and gets
 the answer as an ordinary io_uring completion on a second one, so it never
@@ -333,6 +341,13 @@ writes). Until it has caught up with a leader:
   yet compacted; an idle group gets an empty batch past the change, as a
   snapshot is taken at the last applied batch), and the trim after the
   upload compacts past it;
+- if its log was cut at damage, it does not campaign while the log says that
+  it is the only voter, or while the voters etcd names (`ToEngine::Members`)
+  include one that the log does not, or are not here yet. What it lost may
+  have changed the voters, and every voter it still knows may have forgotten
+  as much, or have been removed since: their votes would make it a second
+  leader beside the voters there are now, without what those acknowledged. It
+  still votes, so one that knows the voters is elected;
 - it commits only entries that an append of the current term verified, and
   asks the leader to probe it again from its commit.
 
@@ -757,7 +772,9 @@ then nobody sends it again.
   frozen (`GroupStatus::frozen`), and one with neither a record in `moves/` nor
   a note that it left is served again (`Action::FindMove`). The record is there
   from before the freeze until after the last step, and a step that comes late
-  is refused by its epoch.
+  is refused by its epoch. Only a group that was restored or rescued can lack
+  that step. In any other a missing record is one that etcd lost ("An older
+  etcd").
 - *G was the target.* An import stays one: the move may still be undone. G2
   asks the key's old group once a second whether it is drained, as every new
   home does. The answer also says whether that group let the key go to G2's DC,
@@ -1087,6 +1104,10 @@ ends a value without them at the first `;`.
 
 With any copy restart the helpers after that, one by one: each writes its
 addresses and its time without a helper (`fences/<node>`, "Self-fence") again.
+Then the feed relays and the clients that read this etcd: a connected one sees that
+etcd is older only by its lower revision, and new writes may have raised that.
+Before that look for old orders in the copy: a key under `drains/`, `rescues/` or
+`restores/` that was gone since is there again, and is carried out.
 
 An id is used once. The planner takes the next one by count from etcd, and
 etcd may have lost that count. Objects in S3 are named by group and log index,
@@ -1112,6 +1133,19 @@ enough. If all were stopped at the same time as etcd was lost, nobody holds the
 moves since the copy: the map names the old group, which answers `Moved`. So take
 a copy after every change of the map that matters, and keep the log lines of the
 planner.
+
+A move under way when etcd was lost has its vshard or key frozen, and the copy may
+lack its record. No mover freezes a vshard before etcd took the move's record
+once more, so none does while etcd is away. Whether a move that had come further
+was committed, no engine can tell. What is frozen stays so, and the helper of
+the leader says once a minute `ALARM: <unit> is frozen in group <G> for a move
+from epoch <e> on that etcd does not know`.
+- A vshard: move it to any other group. The old group cannot export what it has
+  frozen, so that move is undone, and with it the vshard is served again.
+- A key on its way to another DC: the target DC's etcd has the same record,
+  `moves/<key>`. Put it into this one and run the mover's `recover`, which ends
+  the move the way the directory says. If the target DC has none, nothing came
+  there: move the key again.
 
 ### Records written by hand
 
@@ -1237,7 +1271,8 @@ etcd: uploads, fetches, block jobs, restores, the start-up sweep and files that
 are stored again. The backup gets each file on its own schedule and in its own
 upload slots, from the ordinary uploads and the hourly comparison ("Damaged
 files"). So its newest snapshot may come before its side part, segments or
-block files. The trim of a
+block files. What a move waits for while its unit is frozen, the export and the
+segments before it, has upload slots of its own too. The trim of a
 group with a standby waits until both stores have the first two, though not for
 ever ("The raft log"); it does not
 wait for block files, which the members keep until both have them. A recovery
@@ -1279,7 +1314,8 @@ The two levels differ only in what RAM keeps for a unit that left:
 - `IndexOnly`: nothing for a key whose bytes are in the adopted base file,
   only for keys changed (or removed) after it. A key in neither RAM nor
   that set is in the base or absent: the base's key filter (a bloom filter,
-  about 1 % false positives) and then one read of its page tell which.
+  wrong for about 1 % of the absent keys in a small base, 3 % in one of 100,000
+  keys and 6 % in one of a million) and then one read of its page tell which.
 
 Every snapshot file has a page index: the first key at or after each 4 KiB
 boundary, with its offset. Files are sorted by key, so a key's record is
@@ -1325,7 +1361,8 @@ trailer is never uploaded or served as closed. A file found longer than
 the segment at its close holds bytes of a history a power loss took
 (unsynced appends the file system kept, periodic sync): it is removed and
 the engine stops once, and its next start replays the segment into a new
-file.
+file. No segment is begun in a log entry that closed one: what would begin it (a
+`Freeze`, an import) is asked again a millisecond later.
 
 **Feed records.** While a slice step writes (a `Slice`, a `Freeze`, the
 closing slice before a snapshot), the engine may also call
@@ -1387,7 +1424,8 @@ first segment, one of its old group), its offset there and its `(index, term)`
 (`fed_before`, group state carried in the snapshots). A reader that comes to a
 segment without having read that record lacks a segment between the two. The
 records of one step all carry one `(index, term)`: the offset tells a reader
-that stands between two of them.
+that stands between two of them. No two segments hold records of one entry, as
+the header would then name both alike.
 
 **Feed history.** Each group keeps, as replicated state carried in its
 snapshots, the term of each run of applied entries, empty ones too (one entry per new term)
@@ -1906,7 +1944,7 @@ drained once no such entry of its vshard waits. Past `outbox_disk_cap_per_dst` (
 million in all), writes that would send there get `RetryLater`. An overloaded
 destination answers `Paused` and the source resends later; a slow one holds
 back only its own streams. Marks of a group absent from every map for 7 days
-are dropped with `ForgetStreams`.
+are dropped with `ForgetStreams`; a leader looks for them once an hour.
 
 **Merged sends.** An engine may give items a merge key (`Item::merge_key`)
 when a newer item with the same key replaces an older one's whole effect.
@@ -1942,11 +1980,13 @@ Two checks gate client writes:
   complete, so a burst does not latch the gate shut.
 - **Per engine, standing queue.** For each `admission_interval_ms` (100 ms)
   the engine keeps the shortest decode-to-applied time of the client writes
-  completed in it. If even the fastest one waited more than
-  `admission_target_ms` (10 ms), there is a standing queue rather than a
+  completed in it. The least of the last 100 intervals is what a write takes
+  with no queue, on these disks and between these members. If even the fastest
+  one of an interval took more than `admission_target_ms` (10 ms) longer than
+  that, there is a standing queue rather than a
   burst, and the engine refuses one more sixteenth of new client writes, up
-  to 15/16, so some writes always pass and give fresh samples. Each interval
-  that ends at or under the target lowers the share by one sixteenth. A batch
+  to 15/16, so some writes always pass and give fresh samples. Any other interval
+  lowers the share by one sixteenth. A batch
   that waits a whole interval for the engine's own disk or loop raises it too,
   unless other writes passed in less. What waits only for the other voters of
   its group does not count: that group refuses its own writes, and the
@@ -2072,7 +2112,8 @@ new one. Copies move for four reasons, in this order:
   goes from the fullest engine to one with at least two fewer, such as a new
   server.
 
-While a vshard moves between groups, the last two leave its groups alone. The home
+While a vshard moves between groups, the last three leave its groups alone (the
+second one not if the engine to be emptied does not answer). The home
 move of a key does not count: it may wait for another DC for as long as that is
 cut off, and its steps go to whoever leads the group. Only the key's vshard stays
 where it is until then, as it cannot be frozen.

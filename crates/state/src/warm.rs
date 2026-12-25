@@ -616,11 +616,15 @@ impl<E: ShellEngine> State<E> {
         Ok(())
     }
 
-    /// True if a slice in the batch at `index` would have to open a second
-    /// segment under the name `index` (one was opened and closed earlier in
-    /// the same batch) to write what waits.
+    /// True if a slice in the batch at `index`, to write what waits, would
+    /// have to open a segment although an earlier step of the same batch closed
+    /// one: under the name `index` a second time, or with records of the log
+    /// entry that the closed one ends with. A feed reader that lacks a segment
+    /// learns that from the one after it, which names the last log entry with a
+    /// record before it: no two segments may hold records of one entry.
     fn slice_blocked(&self, index: LogIndex) -> bool {
-        self.sh.seg.is_none() && self.sh.opened_at == index && (self.eng.slice_pending(&self.sh).0 || self.spill_due())
+        let closed_now = self.sh.opened_at == index || self.sh.last_fed.last.index == index;
+        self.sh.seg.is_none() && closed_now && (self.eng.slice_pending(&self.sh).0 || self.spill_due())
     }
 
     /// Write one slice: active keys with data in RAM move it to the open
@@ -632,8 +636,8 @@ impl<E: ShellEngine> State<E> {
     /// writes each key once. Closes the segment if `close` or if it grew
     /// past `SEGMENT_CLOSE_BYTES`.
     ///
-    /// Returns false, changing nothing, if it would need to open a second
-    /// segment in this batch (`slice_blocked`): segments are named by batch
+    /// Returns false, changing nothing, if it would need to open a segment in
+    /// a batch that closed one (`slice_blocked`): segments are named by batch
     /// index, and a name must never get a second content.
     pub(crate) fn slice_now(&mut self, ctx: Ctx, close: bool, fx: &mut Effects<E>) -> bool {
         if self.slice_blocked(ctx.index) {

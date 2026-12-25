@@ -58,6 +58,8 @@ struct Slot {
     /// Still cached under `path`. A handle invalidated (or opened while
     /// its path was invalidated) is closed when its last read ends.
     live: bool,
+    /// Asked for since `FdCache::was_used` last looked.
+    used: bool,
     prev: u32,
     next: u32,
 }
@@ -143,13 +145,21 @@ impl FdCache {
             Some(&i) => {
                 self.counts.hits += 1;
                 self.pin_slot(i);
-                Some(self.slots[i as usize].file)
+                let s = &mut self.slots[i as usize];
+                s.used = true;
+                Some(s.file)
             }
             None => {
                 self.counts.misses += 1;
                 None
             }
         }
+    }
+
+    /// True if the cached handle of `path` was asked for since the last call.
+    pub fn was_used(&mut self, path: &str) -> bool {
+        let slot = self.by_path.get(path).and_then(|&i| self.slots.get_mut(i as usize));
+        slot.is_some_and(|s| std::mem::take(&mut s.used))
     }
 
     /// Pin a handle [`FdCache::opened`] or [`FdCache::get`] returned once
@@ -291,7 +301,7 @@ impl FdCache {
     }
 
     fn alloc(&mut self, path: String, file: FileId, live: bool) -> u32 {
-        let slot = Slot { path, file, pins: 0, live, prev: NIL, next: NIL };
+        let slot = Slot { path, file, pins: 0, live, used: false, prev: NIL, next: NIL };
         let i = match self.free.pop() {
             Some(i) => {
                 self.slots[i as usize] = slot;
@@ -716,6 +726,20 @@ impl DiskReads {
             reads.iter().for_each(|r| self.damaged(&r.path, sink));
         }
         reads
+    }
+
+    /// Let go of the copies the helper is about to remove, once a second. The
+    /// disk has the room of a removed file back only once nobody has it open, so
+    /// its handle is closed too; one read since the last look stays for as long
+    /// again, for whoever is reading the file.
+    pub fn drop_old_copies(&mut self, now: Mono, out: &mut Vec<Output>) {
+        while let Some((path, aged)) = self.downloads.next_old(now) {
+            if aged && self.fds.was_used(&path) {
+                self.downloads.keep_open(path, now);
+            } else {
+                self.fds.invalidate(&path, out);
+            }
+        }
     }
 
     /// `path` was removed, replaced or is being rewritten: drop its read

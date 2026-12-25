@@ -1635,7 +1635,7 @@ fn marker_round_trip_and_errors() {
 }
 
 
-/// `set_commit`, `set_applied`, `set_conf_state` and `owe_trim`
+/// `set_commit`, `set_applied` and `owe_trim`
 /// promise durability only with the next `Persisted` (see their docs): a
 /// crash before it may lose them, and the log stays consistent.
 #[test]
@@ -1645,7 +1645,6 @@ fn unnumbered_records_may_be_lost_before_next_persist() {
     persist(&mut log, &mut disk, 1, entries(1, 5, 1, 10), Some(hard(1, 0, 2)));
     let mut out = Vec::new();
     log.set_commit(5, &mut out);
-    log.set_conf_state(LogIndex(3), voters(&[1, 2]), &mut out);
     drive(&mut log, &mut disk, out);
     log.owe_trim(LogIndex(4), SnapshotMarker { index: LogIndex(4), term: 1 });
     log.set_applied(LogIndex(4));
@@ -1656,6 +1655,31 @@ fn unnumbered_records_may_be_lost_before_next_persist() {
     assert!([LogIndex(0), LogIndex(4)].contains(&log.applied()));
     assert!(log.applied() == LogIndex(0) || log.owed_trim() == Some(LogIndex(4)), "written before the floor");
     assert_eq!(log.last_index().unwrap(), 5);
+}
+
+/// Sim seed 721706176: a configuration is synced as soon as it is set, with
+/// the commit index before it, in both sync modes and without a write after it.
+/// Voters that all lose power then know who may vote; the leader that knew
+/// what was committed may be the one that never comes back.
+#[test]
+fn a_configuration_is_synced_at_once_with_the_commit_before_it() {
+    for sync_on_commit in [true, false] {
+        let mut disk = FakeDisk::default();
+        let (mut log, _) = open(&mut disk, 1 << 20, sync_on_commit);
+        let mut out = Vec::new();
+        log.bootstrap(1, voters(&[1, 2]), &mut out);
+        drive(&mut log, &mut disk, out);
+        persist(&mut log, &mut disk, 2, entries(1, 5, 1, 10), Some(hard(1, 1, 2)));
+        sync_now(&mut disk);
+        let mut out = Vec::new();
+        log.set_commit(5, &mut out);
+        log.set_conf_state(LogIndex(5), voters(&[1, 2, 3]), &mut out);
+        assert!(out.iter().any(is_write), "{out:?}");
+        drive(&mut log, &mut disk, out);
+        let log = reopen(&mut disk, 1 << 20);
+        assert_eq!(log.initial_state().unwrap().conf_state, voters(&[1, 2, 3]), "sync_on_commit={sync_on_commit}");
+        assert_eq!(log.initial_state().unwrap().hard_state.commit, 5);
+    }
 }
 
 /// The commit index and applied floor cost no write of their own;
@@ -1669,7 +1693,6 @@ fn commit_and_applied_ride_with_the_next_persist() {
     let mut out = Vec::new();
     log.set_commit(5, &mut out);
     log.set_applied(LogIndex(4));
-    log.set_conf_state(LogIndex(3), voters(&[1, 2]), &mut out);
     log.tick(Mono(1), &mut out);
     assert!(!out.iter().any(is_write), "{out:?}");
     drive(&mut log, &mut disk, out);
@@ -1679,7 +1702,6 @@ fn commit_and_applied_ride_with_the_next_persist() {
     let log = reopen(&mut disk, 1 << 20);
     assert_eq!(log.initial_state().unwrap().hard_state.commit, 5);
     assert_eq!(log.applied(), LogIndex(4));
-    assert_eq!(log.initial_state().unwrap().conf_state, voters(&[1, 2]));
 }
 
 /// On an idle log they are written once they are

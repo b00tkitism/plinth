@@ -333,6 +333,8 @@ fn log_files(w: &TestWorld<Kv>) -> BTreeMap<String, Vec<u8>> {
 fn comes_back_whole(c: &mut Lone, cfg: EngineConfig, n: usize) {
     c.w.dead.insert(3);
     c.restart(LAST, cfg);
+    // Etcd does not name node 4 yet.
+    c.w.control(c.helpers[LAST], &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![nid(3)] });
     let raft = |w: &TestWorld<Kv>| w.nodes[LAST].groups.get(&G3).and_then(|g| g.raft()).map(|r| (r.id, r.term));
     assert!(c.run_until(1_000, |w, _| raft(w).is_some()), "{}", c.w.describe());
     // The leader handed over to it before it knew what this member lost.
@@ -394,6 +396,7 @@ fn a_lone_rescued_member_with_a_damaged_log_goes_on_in_the_end() {
     c.w.disks[LAST].files.get_mut(path).unwrap()[end + 5] ^= 0x10;
     let cfg = cfg_of_last(&c);
     c.restart(LAST, cfg);
+    c.w.control(c.helpers[LAST], &ToEngine::Members { dc: DcId(1), group: G3, voters: vec![nid(3)] });
     assert!(!c.run_until(4_000, |w, _| serves(w, LAST, G3)), "not at once");
     assert!(c.run_until(10_000, |w, _| serves(w, LAST, G3)), "{}", c.w.describe());
     assert_eq!(history_len(&c.ask(LAST, 900, history(K))), 5);

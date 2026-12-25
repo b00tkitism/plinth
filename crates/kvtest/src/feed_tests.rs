@@ -149,6 +149,47 @@ fn the_feed_holds_every_change_and_ends_at_the_applied_state() {
     assert!(!h.s.eng.slice_pending(&h.s.sh).0, "the slice took every state");
 }
 
+/// Sim seed 721706905: a batch closed the open segment, and a later command of
+/// it closed the next one, with a change made between the two. Both segments
+/// ended with a record of the same log entry, so when a store lost the second
+/// nothing told a reader of the first: the segment after it names the entry
+/// before it, which the reader had read. The second close waits for the next
+/// batch instead, as a segment under a name used before does.
+#[test]
+fn no_two_segments_hold_records_of_one_log_entry() {
+    let mut h = H::new();
+    h.put(1, 10);
+    h.slice(false);
+    h.put(2, 20);
+    let freeze = |id: u64| KvCmd::Core(CoreCmd::Move(MoveCmd::Freeze { unit: MoveUnit::VShard(key(id).vshard()), epoch: 2 }));
+    assert_ne!(key(1).vshard(), key(2).vshard());
+    let put = KvCmd::Put { key: key(2), value: 21, if_version: None };
+    let got = h.apply(vec![freeze(1), put, freeze(2)]);
+    assert!(matches!(got[..], [KvReply::Done { .. }, KvReply::Done { .. }, KvReply::Err(CoreError::RetryLater { .. })]), "{got:?}");
+    let got = h.apply(vec![freeze(2)]);
+    assert!(matches!(got[..], [KvReply::Done { .. }]), "{got:?}");
+    let marks: Vec<Vec<u64>> = h.files.values().map(|f| feed(&BTreeMap::from([(String::new(), f.clone())])).iter().map(|(head, _)| head.index.0).collect()).collect();
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    assert!(marks[0].last() < marks[1].first(), "a reader of the first segment misses the second by its record's entry: {marks:?}");
+    assert_eq!(newest(&feed(&h.files)), h.applied());
+}
+
+/// With the feed off a segment may still be opened, for the outbox, and is
+/// named after its batch: one opened and closed in a batch, the next one waits
+/// for the batch after it, or both would have one name.
+#[test]
+fn a_batch_opens_one_segment_with_the_feed_off_too() {
+    let mut h = H::new();
+    h.put(1, 10);
+    h.apply(vec![KvCmd::Core(CoreCmd::SetGroupTune(GroupTune { feed: false, outbox_ram_cap: 1, ..GroupTune::default() }))]);
+    let close = || KvCmd::Core(CoreCmd::Slice(Slice { close: true }));
+    let send = || KvCmd::Debit { from: key(1), to: KeyAt { key: key(900), dc: DcId(2) }, group: None, amount: 1 };
+    h.apply(vec![send(), send(), close(), send(), send(), close()]);
+    assert_eq!((h.files.len(), h.s.sh.outbox.tally.over_cap()), (1, true), "the second two wait");
+    h.apply(vec![close()]);
+    assert_eq!((h.files.len(), h.s.sh.outbox.tally.over_cap()), (2, false));
+}
+
 /// A group whose slices stop after one byte of units (a group setting:
 /// every replica cuts at the same place).
 fn one_byte_steps() -> H {

@@ -110,6 +110,10 @@ const REQUEUE_KEYS_MAX: usize = 1_024;
 /// Inbound marks of a source group absent from every map this long are
 /// forgotten (`ForgetStreams`).
 const FORGET_STREAMS_AFTER_MS: u64 = 7 * 24 * 3_600 * 1_000;
+/// How often a leader looks at its source groups for that. There may be as many
+/// as the DC has groups, and an engine leads hundreds: each group has a second
+/// of its own (`Cadence::due_at`).
+const FORGET_STREAMS_EVERY_MS: u64 = 3_600_000;
 /// Most bytes of bounced entries one `Ack` carries (a frame of the bulk
 /// link holds far more); the rest goes with the next ack.
 const ACK_BOUNCED_BYTES_MAX: usize = 4 << 20;
@@ -161,6 +165,8 @@ pub(crate) const KEPT_BLOCKS_MAX: usize = 1 << 14;
 thread_local! {
     /// Held units `Leader::locate_dc` looked at.
     pub(crate) static HELD_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Source groups `Leader::forget_streams` looked at.
+    pub(crate) static SOURCES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Why a disk read was started; `T`: what a query's answer still does
@@ -617,6 +623,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Source groups this group keeps inbound marks for that no map lists,
     /// and since when (`ForgetStreams` after `FORGET_STREAMS_AFTER_MS`).
     absent: FastMap<(DcId, GroupId), Mono>,
+    /// When it next looks for some (`forget_streams`).
+    absent_look: Cadence,
     /// Spare `Effects` for applying batches: its lists keep their buffers
     /// from batch to batch (`clear_effects`); empty between uses.
     fx: Effects<E>,
@@ -856,6 +864,7 @@ impl<E: NodeEngine> Leader<E> {
             located: BTreeMap::new(),
             requeue_now: true,
             absent: FastMap::default(),
+            absent_look: Cadence::default(),
             fx: Effects::default(),
             writer: files::Writer::with_sync(group, !env.cfg.sync_on_commit),
             syncfs_after: [None, None],
@@ -1134,8 +1143,8 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// `GroupStatus::frozen`.
-    pub fn frozen_keys(&self) -> Vec<(MoveUnit, u64)> {
-        self.state.frozen_keys()
+    pub fn frozen_units(&self) -> Vec<(MoveUnit, u64)> {
+        self.state.frozen_units()
     }
 
     /// `GroupStatus::strays`.
@@ -3378,7 +3387,13 @@ impl<E: NodeEngine> Leader<E> {
     /// leader: a new leader starts the wait again (only later, never
     /// sooner). A DC whose map is not known forgets nothing.
     fn forget_streams(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let turn = (self.group.0 % (FORGET_STREAMS_EVERY_MS / 1_000)) * 1_000;
+        if !self.absent_look.due_at(sink.now, turn, FORGET_STREAMS_EVERY_MS) {
+            return;
+        }
         let sources = self.state.inbound_groups();
+        #[cfg(test)]
+        SOURCES_WALKED.set(SOURCES_WALKED.get() + sources.len());
         let mut gone = Vec::new();
         let now = sink.now;
         for (dc, g) in &sources {
@@ -3449,7 +3464,11 @@ impl<E: NodeEngine> Leader<E> {
     /// The helper could not build `keys` of the reindex job
     /// (`ToEngine::IndexRunsFailed`).
     pub fn index_runs_failed(&mut self, keys: Vec<Key>, over: bool, now: Mono) {
-        self.merges.failed(now, keys, over);
+        // Most groups of an engine ask in the same second after its helper
+        // came back, and the helper takes some: the others come back one after
+        // another.
+        let pause_ms = MERGE_PAUSE_MS / 2 + self.group.0 % (MERGE_PAUSE_MS / 1_000) * 1_000;
+        self.merges.failed(now, keys, over, pause_ms);
     }
 
     fn retry_fetches(&mut self, sink: &mut Sink<E>) {
@@ -4066,6 +4085,11 @@ impl<E: NodeEngine> Leader<E> {
             if let Some(res) = res {
                 self.write_result(res, raw, env, sink);
                 self.kick_writer(raw, env, sink);
+            } else if let Some(path) = self.writer.append_path() {
+                // A closing segment's bytes are written before its syncs end.
+                self.prepares.on_landed(path, &self.writer, env.disk, sink);
+                self.writes.on_landed(path, &self.writer, env.disk, sink);
+                self.spill_reads.on_landed(path, &self.writer, env.disk, sink);
             }
             self.whole_reads(env.disk, sink);
             return true;
@@ -4220,12 +4244,15 @@ impl<E: NodeEngine> Leader<E> {
         self.whole_reads(env.disk, sink);
     }
 
-    /// A write finished: reads parked behind its file open now (once no
-    /// other write to it is queued), or fail with it.
+    /// A write finished: reads parked behind its bytes open now, or fail
+    /// with it.
     fn write_result(&mut self, res: Result<Written, WriteFailed>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let (failed, spill_failed) = match &res {
             Ok(w) if self.writer.writing(&w.path) => {
                 self.feed_written(w, sink);
+                self.prepares.on_landed(&w.path, &self.writer, env.disk, sink);
+                self.writes.on_landed(&w.path, &self.writer, env.disk, sink);
+                self.spill_reads.on_landed(&w.path, &self.writer, env.disk, sink);
                 (Vec::new(), Vec::new())
             }
             Ok(w) => {
@@ -4816,8 +4843,8 @@ impl MergeJob {
 
     /// The job could not build `keys`, and is `over` if none was built. The
     /// next one goes out at once if these keys were the reason and all of them
-    /// are left out of it.
-    fn failed(&mut self, now: Mono, keys: Vec<Key>, over: bool) {
+    /// are left out of it, else after `pause_ms`.
+    fn failed(&mut self, now: Mono, keys: Vec<Key>, over: bool, pause_ms: u64) {
         self.held.retain(|_, until| now < *until);
         let room = MERGE_HELD_MAX.saturating_sub(self.held.len());
         let without_them = !keys.is_empty() && keys.len() <= room;
@@ -4825,7 +4852,7 @@ impl MergeJob {
         if over {
             self.answered();
             if !without_them {
-                self.paused = now.plus_ms(MERGE_PAUSE_MS);
+                self.paused = now.plus_ms(pause_ms);
             }
         }
     }
@@ -4858,6 +4885,15 @@ impl Cadence {
         }
         self.next = now.plus_ms(every_ms);
         true
+    }
+
+    /// As `due`, but first due `turn_ms` after the first call: many that begin
+    /// at once then do not all come due together.
+    fn due_at(&mut self, now: Mono, turn_ms: u64, every_ms: u64) -> bool {
+        if self.next == Mono::default() {
+            self.next = now.plus_ms(turn_ms);
+        }
+        self.due(now, every_ms)
     }
 }
 
@@ -5278,27 +5314,27 @@ mod tests {
         let (t0, k) = (Mono(1), |id| Key::new(1, id));
         // Some keys of the job failed: its `IndexMerge` still comes.
         m.sent(t0, 3, LogIndex(7));
-        m.failed(t0, vec![k(1)], false);
+        m.failed(t0, vec![k(1)], false, MERGE_PAUSE_MS);
         assert!(!m.free(t0) && m.holds(k(1), t0) && !m.holds(k(2), t0));
         m.answered();
         assert!(m.free(t0) && m.holds(k(1), t0), "an answer for the others changes nothing for it");
         // None was built: the next job goes out at once, without them.
         m.sent(t0, 1, LogIndex(8));
-        m.failed(t0, vec![k(2)], true);
+        m.failed(t0, vec![k(2)], true, MERGE_PAUSE_MS);
         assert!(m.free(t0) && m.holds(k(2), t0));
         assert_eq!((m.keys, m.gen), (0, None));
         let later = t0.plus_ms(MERGE_RETRY_MS);
         assert!(!m.holds(k(1), later) && !m.holds(k(2), later), "listed again after a while");
         // No key's fault: a short wait for the whole group.
         m.sent(later, 1, LogIndex(9));
-        m.failed(later, vec![], true);
+        m.failed(later, vec![], true, MERGE_PAUSE_MS);
         assert!(!m.free(later) && m.free(later.plus_ms(MERGE_PAUSE_MS)));
         assert!(m.held.is_empty(), "keys listed again are forgotten");
         // So many keys fail that it cannot be theirs: the same wait, and no
         // more are kept than `MERGE_HELD_MAX`.
         let many = later.plus_ms(MERGE_PAUSE_MS);
         m.sent(many, 1, LogIndex(10));
-        m.failed(many, (0..MERGE_HELD_MAX as u64 + 1).map(k).collect(), true);
+        m.failed(many, (0..MERGE_HELD_MAX as u64 + 1).map(k).collect(), true, MERGE_PAUSE_MS);
         assert!(!m.free(many) && m.free(many.plus_ms(MERGE_PAUSE_MS)));
         assert_eq!(m.held.len(), MERGE_HELD_MAX);
     }

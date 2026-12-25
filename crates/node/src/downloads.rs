@@ -23,7 +23,8 @@ pub(crate) const DOWNLOAD_WAIT_MS: u64 = 500;
 /// 256 MiB), and more would only share the same link and fill the disk.
 const DOWNLOADS_MAX: usize = 64;
 /// The helper removes a copy 5 minutes after its download; no read opens it
-/// any more a while before that.
+/// any more a while before that, and its handle is closed then
+/// (`DiskReads::drop_old_copies`).
 const COPY_KEEP_MS: u64 = 240_000;
 /// Copies remembered at most, oldest forgotten first.
 const COPIES_MAX: usize = 4_096;
@@ -59,7 +60,8 @@ pub(crate) struct Downloads {
     waiting_max: usize,
     /// Path -> its copy.
     copies: FastMap<String, String>,
-    /// When each copy came, oldest first.
+    /// The file of each copy, once, and since when it was not looked at: its
+    /// handle may be open longer than the copy has a name. Oldest first.
     came: VecDeque<(Mono, String)>,
 }
 
@@ -71,7 +73,6 @@ impl Downloads {
 
     /// A read of `group` needs `path`, which is not on the local disk.
     pub fn want(&mut self, path: &str, group: GroupId, sink: &mut IoSink) -> Wanted {
-        self.forget_old(sink.now);
         if let Some(at) = self.copies.get(path) {
             return Wanted::Here(at.clone());
         }
@@ -104,7 +105,7 @@ impl Downloads {
         let Running { path, groups, .. } = self.running.swap_remove(i);
         if let Ok(at) = result {
             self.copies.insert(path.clone(), at.clone());
-            self.came.push_back((now, path.clone()));
+            self.keep_open(path.clone(), now);
         }
         Some((path, groups))
     }
@@ -114,14 +115,22 @@ impl Downloads {
         self.copies.remove(path);
     }
 
-    /// Forget the copies the helper is about to remove, and the oldest past
-    /// the bound.
-    fn forget_old(&mut self, now: Mono) {
-        while self.came.front().is_some_and(|(at, _)| now >= at.plus_ms(COPY_KEEP_MS)) || self.came.len() > COPIES_MAX {
-            if let Some((_, path)) = self.came.pop_front() {
-                self.copies.remove(&path);
-            }
+    /// The file of a copy to let go of: one the helper is about to remove
+    /// (true), or the oldest past the bound (false). No read opens it any more.
+    pub fn next_old(&mut self, now: Mono) -> Option<(String, bool)> {
+        let aged = self.came.front().is_some_and(|(at, _)| now >= at.plus_ms(COPY_KEEP_MS));
+        if !aged && self.came.len() <= COPIES_MAX {
+            return None;
         }
+        let (_, path) = self.came.pop_front()?;
+        self.copies.remove(&path);
+        Some((path, aged))
+    }
+
+    /// `next_old` is to name `path` again, as if its copy had come at `now`.
+    pub fn keep_open(&mut self, path: String, now: Mono) {
+        self.came.retain(|(_, p)| *p != path);
+        self.came.push_back((now, path));
     }
 
     /// Reads waiting, and downloads running.
@@ -206,6 +215,8 @@ mod tests {
             s.now = s.now.plus_ms(1_000);
         }
         s.now = Mono(0).plus_ms(COPY_KEEP_MS);
+        assert_eq!(d.next_old(s.now), Some((seg(1), true)));
+        assert_eq!(d.next_old(s.now), None);
         assert_eq!(d.want(&seg(2), G, &mut s), Wanted::Here("fetch/2".into()));
         assert_eq!(d.want(&seg(1), G, &mut s), Wanted::Coming, "too old");
         d.forget(&seg(2));
@@ -231,6 +242,9 @@ mod tests {
             assert_eq!(d.want(&seg(i), G, &mut s), Wanted::Coming);
             d.end_waits(1);
             d.ended(requests(&s)[0], &Ok("fetch/1".into()), s.now);
+            while let Some((_, aged)) = d.next_old(s.now) {
+                assert!(!aged, "not old, only one too many");
+            }
         }
         assert_eq!(d.want(&seg(0), G, &mut sink()), Wanted::Coming, "the oldest went");
         assert!(d.copies.len() <= COPIES_MAX && d.came.len() <= COPIES_MAX);

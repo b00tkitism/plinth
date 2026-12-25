@@ -37,6 +37,10 @@ simulator):
 
 - A DC's entry is created and changed by compare-and-swap: create if
   absent, or replace only the value just read. Two DCs never claim one id.
+  The entry says when the helper was started whose S3 store and feed relay it
+  names. If helpers of one DC have different ones, those of the helper started
+  last stay, and the others log an alarm; so an entry from an older copy of the
+  global etcd is replaced by any helper started since.
 - The engine asks its helper for a DC's entry the first time it needs that
   DC (`FromEngine::Discover`), and again when every front door in it
   failed. The helper answers from its cache (`ToEngine::Dc`) or reads the
