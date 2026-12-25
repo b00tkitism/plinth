@@ -455,8 +455,12 @@ fn a_segment_tells_of_the_one_before_it() {
         h.slice(true);
         let second = h.s.applied();
         assert_eq!(before(h, G, second), end);
-        assert_eq!(h.s.opened_after(second), Some(end));
-        assert_eq!(h.s.opened_after(first), None, "not the newest");
+        assert_eq!(h.s.newest_opened(), Some((second, end)));
+        let file = &h.files[&plinth_state::warm::segment_path(G, second)];
+        use plinth_state::warm::{follows, SEG_HEAD_BYTES};
+        let head = &file[..SEG_HEAD_BYTES.min(file.len())];
+        assert!(follows(head, end.last.index) && !follows(head, LogIndex(end.last.index.0 - 1)), "nothing between, a record between");
+        assert!(!follows(&head[..20], end.last.index) && !follows(&[0; 64], end.last.index), "cut or not written: not known");
     }
     assert_eq!(h.s.last_fed(), again.s.last_fed());
     let last = h.s.last_fed();

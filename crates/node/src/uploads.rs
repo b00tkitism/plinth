@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn an_unanswered_fetch_is_asked_again_until_fetched() {
         let mut u = Uploads::new(DC);
-        let f = FromEngine::NextSegment { request: 3, group: G, after: LogIndex(1), below: None };
+        let f = FromEngine::NextSegment { request: 3, group: G, after: LogIndex(1), read: LogIndex(1), below: None };
         u.outgoing(f.clone(), T0);
         assert_eq!(u.due(at_ms(RETRY_MIN_MS), |_, _| false, never), vec![f]);
         assert_eq!(u.fetched(3), Some(G));

@@ -1016,7 +1016,8 @@ group's own, or the group restored from it (whose history lists it). The
 leader checks the position against its history first (`FeedHistory::check`);
 a position past the applied end waits if the raft log holds its index under
 its term, and is lost otherwise. A lost position is answered `rewound`; a
-group not led here, `not_leader`. Then the leader reads its warm segments
+group not led here, `not_leader`; one of a leader that still loads its state
+is to be retried later. Then the leader reads its warm segments
 from the position, through the same bounded disk reads as everything else
 (their own lane; past the cap the position is to be retried later,
 `Refusal::ReadFeed`):
@@ -1025,13 +1026,21 @@ from the position, through the same bounded disk reads as everything else
 - a closed segment in windows of the reply's share; a short read that ends
   at the segment's trailer is its end, and a segment gone from the local
   disk is fetched from S3 under the group that wrote it;
-- at a trailer, or at segment 0, the helper names the next segment
-  (`FromEngine::NextSegment`): the lower of the local folder's and S3's
-  first after it, since either may lack one (a segment another leader
-  closed, one not uploaded yet);
+- the leader's own state names the end and the newest segment without a
+  file or a store: a reader that has read the group's last feed record is at
+  the end (in an old group: goes on at the start of the next), and one that
+  has read all before the newest segment, as that one's header says, goes on
+  there. What the leader writes so reaches its readers whatever S3 does, and
+  a stretch written with the feed off is not read for one before it;
+- at any other trailer, or at segment 0, the helper names the next segment
+  (`FromEngine::NextSegment`): the local folder's first after it if its
+  header says that no record the reader lacks lies before it, without asking
+  S3. Else the lower of it and S3's first, since either may lack one (a
+  segment another leader closed, one not uploaded yet);
 - a segment that fails to read is looked up the same way, as the first
-  at or after it. The segment itself, or a listing that fails: the fault
-  passes, and the position is to be retried later. A later one, or none:
+  at or after it. The segment itself: the fault
+  passes, and the position is to be retried later, as after a lookup that
+  fails (never "at the end": nobody knows). A later one, or none:
   the segment is gone for good (a power loss took it whole, so it held
   nothing of the history), and the reader goes on as after its end. If
   the later one's header (or, with none, the leader's own state) names a
@@ -1041,7 +1050,8 @@ from the position, through the same bounded disk reads as everything else
   is not read on: one before it is missing where the next one was looked
   up, as S3 lost it. The reader goes back to the segment the header names
   once that can be read, and retries later until then. With
-  no next segment found, the leader compares the reader's last record with
+  no next segment found, or at a segment outside the history (a lost
+  window's, past the applied end), the leader compares the reader's last record with
   the newest one of its own state, in the same way, and in an old group
   with the last one up to its restore point (`RestoredFrom::end`, part of
   the feed history): it sends no reader on to the next group before that
@@ -1138,7 +1148,10 @@ position of an ask is served, in this order:
   only closed segments are in S3, so only landed writes are. A segment
   without a feed record from the consumer's position on is answered with
   the start of the next, as the leader does, so a long stretch written with
-  the feed off is crossed a segment an ask;
+  the feed off is crossed a segment an ask. While S3 fails, or leaves a
+  request unanswered for 5 s, the positions go to the leader instead, but
+  for one read at a time, after 10 ms doubling to 1 s, that tries whether S3
+  answers again;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
   every consumer at that position.
@@ -1161,7 +1174,7 @@ the others had 50 ms to join in; a group whose last upstream ask failed is
 not waited for at all. One without an answer is sent back unmoved and not at
 its end, and the consumer's next ask finds what its read brought meanwhile: a
 position is read once for every consumer at it, and a result nobody waits for
-any more is kept in RAM. A position whose read failed (S3 did, or the leader
+any more is kept in RAM. A position whose leader could not read it (it
 said "retry later" or answered it unmoved and not at its end) is read again
 only after a wait of its own, 10 ms doubling to 1 s, and is then asked of the
 leader together with others like it only, so a slow read never delays the
@@ -1271,7 +1284,9 @@ unit which export it came from, and does not fetch that again. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
-unit took between the two. An export stays in S3 as long as a kept snapshot of
+unit took between the two. The source's helper answers a repeated export step
+with the object it stored until the move ends there or its engine leads the
+group no longer; then it forgets it. An export stays in S3 as long as a kept snapshot of
 the importing group may be older than its import (see the snapshots' deletion):
 a member that starts there replays the import. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`

@@ -255,7 +255,7 @@ pub enum Action {
         /// Only keys after this one.
         after: Option<Key>,
     },
-    /// Name the group's first warm segment after `after` and below `below`
+    /// Name the group's warm segment where a feed reader goes on
     /// (`jobs::next_segment`), from the local folder and the S3 listing
     /// under `prefix`, and answer `ToEngine::NextSegment`.
     NextSegment {
@@ -267,6 +267,8 @@ pub enum Action {
         prefix: String,
         /// Only after this index.
         after: LogIndex,
+        /// The reader's last feed record.
+        read: LogIndex,
         /// Only below this index.
         below: Option<LogIndex>,
     },
@@ -405,9 +407,11 @@ pub struct Core {
     queue_max: usize,
     engine_up: bool,
     pending: VecDeque<(Admin, Pending)>,
-    /// The name of each unit's last export step the engine finished. The
-    /// step's file replaced any earlier one's then, and its upload follows.
-    export_keys: BTreeMap<(GroupId, MoveUnit), String>,
+    /// Each unit's last export step the engine finished, by its name and its
+    /// move's epoch. The step's file replaced any earlier one's then, and its
+    /// upload follows. This and the three below are kept until the move ends
+    /// (`move_ended`), or the engine leads the group no longer (`exports_led`).
+    export_steps: BTreeMap<(GroupId, MoveUnit), (String, u64)>,
     exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
     export_waiters: Vec<((GroupId, MoveUnit), oneshot::Sender<AdminReply>)>,
     /// Warm segments (group, index) whose home-store upload runs.
@@ -469,7 +473,7 @@ impl Core {
             queue_max,
             engine_up: false,
             pending: VecDeque::new(),
-            export_keys: BTreeMap::new(),
+            export_steps: BTreeMap::new(),
             exports: BTreeMap::new(),
             export_waiters: Vec::new(),
             home_warm: BTreeSet::new(),
@@ -648,8 +652,8 @@ impl Core {
             FromEngine::Leaving { request, group } => {
                 self.leaving.insert(group).then_some(Action::StoreHistory { request, group }).into_iter().collect()
             }
-            FromEngine::NextSegment { request, group, after, below } => {
-                vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, below }]
+            FromEngine::NextSegment { request, group, after, read, below } => {
+                vec![Action::NextSegment { request, group, prefix: object_prefix(group, Kind::Warm), after, read, below }]
             }
             FromEngine::Discover { dc, fresh } => vec![Action::Discover { dc, fresh }],
             FromEngine::Status(mut list) => {
@@ -657,13 +661,19 @@ impl Core {
                 let mut out = Vec::new();
                 self.statuses = list.clone();
                 self.status_age = Some(0);
+                self.exports_led(&list);
                 for s in &list {
                     out.extend(s.frozen.iter().map(|(unit, epoch)| Action::FindMove { group: s.group, unit: *unit, epoch: *epoch }));
                 }
                 out.push(Action::Statuses(list));
                 out
             }
-            FromEngine::AdminDone { admin, result } => self.on_admin_done(&admin, result),
+            FromEngine::AdminDone { admin, result } => {
+                if let (Admin::Release { group, unit, epoch, .. } | Admin::Unfreeze { group, unit, epoch }, Ok(())) = (&admin, &result) {
+                    self.move_ended((*group, *unit), *epoch);
+                }
+                self.on_admin_done(&admin, result)
+            }
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(group, gen, limits, drain, jobs, carry),
             // One scan per group at a time; an ask meanwhile is dropped
             // (the engine asks again).
@@ -725,7 +735,7 @@ impl Core {
             // end the key: leaders asked in turn for one step never write
             // each other's object.
             Uploaded::Export { unit } => {
-                let step = self.export_keys.get(&(group, *unit)).cloned().unwrap_or_else(|| format!("{}{}/x", export_prefix(group), unit_name(*unit)));
+                let step = self.export_steps.get(&(group, *unit)).map(|(step, _)| step.clone()).unwrap_or_else(|| format!("{}{}/x", export_prefix(group), unit_name(*unit)));
                 format!("{step}-{len}-{crc}")
             }
         }
@@ -821,7 +831,7 @@ impl Core {
                 match object {
                     // The export of an earlier move that ends late answers
                     // nobody: its unit has taken writes since.
-                    Uploaded::Export { unit } if home && self.export_keys.get(&(job.group, unit)).is_some_and(|step| is_of_step(&job.key, step)) => {
+                    Uploaded::Export { unit } if home && self.export_steps.get(&(job.group, unit)).is_some_and(|(step, _)| is_of_step(&job.key, step)) => {
                         self.held_exports.insert((job.group, unit), ObjectRef { key: job.key, len, crc });
                         self.release_exports(job.group);
                     }
@@ -1031,12 +1041,42 @@ impl Core {
                     // An earlier step's export still held answers nobody: its
                     // unit has taken writes since.
                     self.held_exports.retain(|u, o| *u != unit || is_of_step(&o.key, &key));
-                    self.export_keys.insert(unit, key);
+                    if let Admin::Export { epoch, .. } | Admin::ExportLive { epoch, .. } = admin {
+                        self.export_steps.insert(unit, (key, *epoch));
+                    }
                     self.export_waiters.push((unit, r));
                 }
             },
         }
         vec![]
+    }
+
+    /// The move of `unit` at `epoch` is over: its exports answer nobody any
+    /// more (the engine refuses a late repeat of a step). A late repeat of an
+    /// earlier move's end leaves those of the move under way.
+    fn move_ended(&mut self, unit: (GroupId, MoveUnit), epoch: u64) {
+        if self.export_steps.get(&unit).is_none_or(|(_, of)| *of <= epoch) {
+            self.forget_exports(|u| *u == unit);
+        }
+    }
+
+    /// The moves of a group go on at its leader, which exports anew: what is
+    /// kept for groups this engine does not lead goes, unless a mover still
+    /// waits for the upload.
+    fn exports_led(&mut self, list: &[GroupStatus]) {
+        if self.export_steps.is_empty() && self.export_waits.is_empty() {
+            return;
+        }
+        let led: BTreeSet<GroupId> = list.iter().filter(|s| s.role == Role::Leader).map(|s| s.group).collect();
+        let waited: BTreeSet<(GroupId, MoveUnit)> = self.export_waiters.iter().map(|(u, _)| *u).collect();
+        self.forget_exports(|u| !led.contains(&u.0) && !waited.contains(u));
+    }
+
+    fn forget_exports(&mut self, over: impl Fn(&(GroupId, MoveUnit)) -> bool) {
+        self.export_steps.retain(|u, _| !over(u));
+        self.exports.retain(|u, _| !over(u));
+        self.held_exports.retain(|u, _| !over(u));
+        self.export_waits.retain(|u, _| !over(u));
     }
 
     /// A home warm upload of `group` ended: exports waiting only for it go out.
@@ -1276,9 +1316,9 @@ mod tests {
     #[test]
     fn a_segment_lookup_lists_the_groups_warm_prefix() {
         let mut c = core();
-        let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), below: Some(LogIndex(20)) }));
+        let a = c.handle(CoreEvent::Engine(FromEngine::NextSegment { request: 4, group: GroupId(2), after: LogIndex(9), read: LogIndex(8), below: Some(LogIndex(20)) }));
         let prefix = object_prefix(GroupId(2), Kind::Warm);
-        assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), below: Some(LogIndex(20)) }]);
+        assert_eq!(a, vec![Action::NextSegment { request: 4, group: GroupId(2), prefix, after: LogIndex(9), read: LogIndex(8), below: Some(LogIndex(20)) }]);
         let a = c.handle(CoreEvent::Engine(FromEngine::Discover { dc: DcId(9), fresh: true }));
         assert_eq!(a, vec![Action::Discover { dc: DcId(9), fresh: true }]);
     }
@@ -1518,6 +1558,53 @@ mod tests {
         assert!(rx.try_recv().is_err());
         c.handle(CoreEvent::UploadDone { job: home7, result: Err("gone".into()) });
         assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+    }
+
+    /// Exports of many units, each stored and handed out: nothing of them is
+    /// kept once their moves ended (either way), or their group is led
+    /// elsewhere. Until then a repeat gets the same object, also after a late
+    /// repeat of the end of an earlier move.
+    #[test]
+    fn the_exports_of_a_move_are_forgotten_when_it_ends() {
+        const G: GroupId = GroupId(1);
+        let unit = |i: u64| MoveUnit::Key(Key::new(0, i));
+        let step = |i| Admin::Export { group: G, unit: unit(i), epoch: 4 };
+        let ask = |c: &mut Core, i: u64| call(c, AdminRequest::Export { step: step(i), key: format!("move/u{i}/4") });
+        let done = |c: &mut Core, admin: Admin, result| c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result }));
+        let export = |c: &mut Core, i: u64| {
+            let (_, mut rx) = ask(c, i);
+            done(c, step(i), Ok(()));
+            let up = c.handle(CoreEvent::Engine(FromEngine::Upload { group: G, object: Uploaded::Export { unit: unit(i) }, path: format!("move/{i}.exp"), sum: Some((10, 11)) }));
+            for a in up {
+                let Action::Upload(job) = a else { panic!("{a:?}") };
+                c.handle(CoreEvent::UploadDone { job, result: Ok((10, 11)) });
+            }
+            assert!(matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))));
+        };
+        let kept = |c: &Core| [c.export_steps.len(), c.exports.len(), c.held_exports.len(), c.export_waits.len()];
+        let release = |i, epoch| Admin::Release { group: G, unit: unit(i), home: DcId(2), epoch };
+        let mut c = core();
+        for i in 0..1_000 {
+            export(&mut c, i);
+            done(&mut c, release(i, 3), Ok(()));
+            done(&mut c, release(i, 4), Err(AdminError::Refused("not frozen".into())));
+            c.handle(CoreEvent::Engine(FromEngine::Status(vec![group_status(1, Role::Leader, 50, 10)])));
+            let (a, mut rx) = ask(&mut c, i);
+            assert!(a.is_empty() && matches!(rx.try_recv(), Ok(AdminReply::Exported(Ok(_)))), "its move goes on");
+            done(&mut c, if i % 2 == 0 { release(i, 4) } else { Admin::Unfreeze { group: G, unit: unit(i), epoch: 4 } }, Ok(()));
+            assert_eq!(kept(&c), [0; 4], "export {i}");
+        }
+        // Led elsewhere; one is still uploading for a mover that waits.
+        export(&mut c, 1);
+        let (_, mut rx) = ask(&mut c, 2);
+        done(&mut c, step(2), Ok(()));
+        let follows = |c: &mut Core| c.handle(CoreEvent::Engine(FromEngine::Status(vec![keeper_status()])));
+        follows(&mut c);
+        assert_eq!(kept(&c), [1, 0, 0, 0], "the mover's");
+        rx.close();
+        c.handle(CoreEvent::Tick);
+        follows(&mut c);
+        assert_eq!(kept(&c), [0; 4]);
     }
 
     /// A given-up move's export is stored while the engine still writes the

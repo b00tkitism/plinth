@@ -657,10 +657,10 @@ impl<E: ShellEngine> State<E> {
         self.sh.last_fed
     }
 
-    /// What segment `seg`, if this replica opened it and none since, says
-    /// of those before it.
-    pub fn opened_after(&self, seg: LogIndex) -> Option<FeedPos> {
-        self.sh.opened.filter(|(s, _)| *s == seg).map(|(_, before)| before)
+    /// The newest segment this replica opened, if any, and what it says of
+    /// those before it: the position after the last feed record in them.
+    pub fn newest_opened(&self) -> Option<(LogIndex, FeedPos)> {
+        self.sh.opened
     }
 
     /// The terms applied and the groups restored from: tells a feed

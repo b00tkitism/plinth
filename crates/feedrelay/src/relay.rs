@@ -26,7 +26,9 @@
 //!    end of a segment without one the part is answered the start of the
 //!    next, so a long stretch is crossed a segment an ask. A position is
 //!    read once for every part at it; what a read finds after its asks were
-//!    answered is kept in the cache for the next.
+//!    answered is kept in the cache for the next. While S3 fails, or does
+//!    not answer within `S3_WAIT_MS`, the leader is asked instead (`S3`),
+//!    whose disk holds the segments of the last days.
 //! 5. **Leader.** Anything else is asked of the group's leader, at most
 //!    one position per group at a time (`Lane::Back`), and its answer is
 //!    kept for every part at that position.
@@ -76,11 +78,16 @@ pub const INFO_REFRESH_MS: u64 = 1_000;
 /// After a failed upstream ask (no leader found, a lost node, a leader
 /// not serving yet), a group's next ask waits this long, doubling with each
 /// failure in a row up to `BACKOFF_MAX_MS`; so does the next read of a
-/// position after S3 failed or the leader said "retry later".
+/// position after the leader said "retry later", and the next of S3 after
+/// one failed.
 pub const BACKOFF_MIN_MS: u64 = 10;
-/// The longest wait between a group's failed upstream asks, or a
-/// position's failed reads.
+/// The longest wait between a group's failed upstream asks, a position's
+/// failed reads, or failed reads of S3.
 pub const BACKOFF_MAX_MS: u64 = 1_000;
+/// A listing or read of S3 without an answer for this long has failed: the
+/// parts waiting for it are asked of the leader. (A download that is only
+/// slow goes on, and serves the next read of its segment.)
+pub const S3_WAIT_MS: u64 = 5_000;
 /// An ask still held this long after its wait ended (no leader of any of
 /// its groups answers) is answered "retry later", as a leader does.
 pub const STUCK_MS: u64 = 30_000;
@@ -319,8 +326,36 @@ struct Info {
 /// generation on it and its index.
 type PartId = (u64, u64, usize);
 
-/// A position whose last read failed (S3 did, or the leader said "retry
-/// later").
+/// Whether S3 answers. After a failure it is left alone for a while
+/// (`backoff`), then one read tries it: it is used again once one succeeds.
+#[derive(Default)]
+struct S3 {
+    /// Failures since a read last succeeded.
+    fails: u32,
+    /// Until then the leaders are asked in its place.
+    until: u64,
+}
+
+impl S3 {
+    /// True if a read may go to S3 now. If it failed before, the read is the
+    /// one that tries it, and the others are the leaders' until that ends.
+    fn usable(&mut self, now: u64) -> bool {
+        if self.fails > 0 {
+            if now < self.until {
+                return false;
+            }
+            self.until = now + S3_WAIT_MS;
+        }
+        true
+    }
+
+    fn failed(&mut self, now: u64) {
+        self.until = now + backoff(self.fails);
+        self.fails = self.fails.saturating_add(1);
+    }
+}
+
+/// A position whose last read failed: the leader said "retry later".
 #[derive(Default)]
 struct Refused {
     /// How often in a row.
@@ -349,8 +384,8 @@ struct Group {
     reading: BTreeMap<Key, Vec<PartId>>,
     /// The node whose back queue this group is in (`Relay::back_q`).
     back_at: Option<NodeId>,
-    /// Positions whose read failed: one that does again and again (a
-    /// segment S3 lost) must not take the others' answers with it.
+    /// Positions the leader could not read: one that fails again and again
+    /// (a segment S3 lost) must not take the others' answers with it.
     refused: BTreeMap<Key, Refused>,
     /// Parts waiting for the info.
     want_info: Vec<PartId>,
@@ -481,6 +516,8 @@ struct Job {
     /// The group's epoch and the time when it began.
     epoch: u64,
     began: u64,
+    /// The S3 request in flight has failed if it is not answered by then.
+    until: u64,
     /// The position the parts asked at.
     asked: FeedPos,
     /// Where the read is.
@@ -579,6 +616,7 @@ pub struct Relay {
     /// is fetched from the span's end. S3's segments never change, so a
     /// span holds across leaders and resets.
     quiet: QuietSpans,
+    s3: S3,
     stats: Stats,
 }
 
@@ -604,6 +642,7 @@ impl Relay {
             tails_changed: BTreeSet::new(),
             cooling: BTreeSet::new(),
             quiet: QuietSpans::new(QUIET_SEGMENTS_MAX),
+            s3: S3::default(),
             stats: Stats::default(),
         }
     }
@@ -651,8 +690,8 @@ impl Relay {
 
     // ----- consumers ------------------------------------------------------
 
-    /// Time passed: waits end, stuck asks are answered "retry later", and
-    /// the ends nobody waits at any more are no longer followed.
+    /// Time passed: waits end, S3 reads that hang are given up, stuck asks
+    /// are answered "retry later", and the ends nobody waits at any more are no longer followed.
     fn tick(&mut self, out: &mut Vec<Out>) {
         let now = self.now;
         // An engine that hangs keeps its connection: the kernel answers for
@@ -660,6 +699,13 @@ impl Relay {
         let hung: BTreeSet<NodeId> = self.upstream.values().filter(|u| u.until <= now).map(|u| u.node).collect();
         for node in hung {
             self.node_lost(node, out);
+        }
+        let mut late: Vec<u64> = self.jobs.iter().filter(|(_, j)| j.until <= now).map(|(req, _)| *req).collect();
+        late.sort_unstable();
+        for job in late.into_iter().filter_map(|req| self.jobs.remove(&req)).collect::<Vec<_>>() {
+            if self.job_valid(&job) {
+                self.job_failed(job);
+            }
         }
         let mut stuck: Vec<u64> = self.asks.iter().filter(|(_, a)| a.wait_until + STUCK_MS <= now).map(|(c, _)| *c).collect();
         stuck.sort_unstable();
@@ -780,8 +826,10 @@ impl Relay {
                 self.stats.cache += 1;
                 return self.done(p, PartOut::Chunk(FeedChunk { group: pos.group, records, next, at_end }));
             }
-            // Followed from here on: the tail ask gets what came since.
-            Some(Hit::AtEnd) if grp.tail.is_none() => grp.tail = Some(pos),
+            // Followed from here on: the tail ask gets what came since. Not
+            // if the leader could not read it last: it is no end then, and
+            // is asked alone until the leader says what it is.
+            Some(Hit::AtEnd) if grp.tail.is_none() && !grp.refused.contains_key(&key(&pos)) => grp.tail = Some(pos),
             _ => {}
         }
         if grp.tail == Some(pos) {
@@ -825,13 +873,16 @@ impl Relay {
         if pos.seg != LogIndex(0) && pos.seg >= below {
             return self.back(sg, from, p, now);
         }
+        if !self.s3.usable(now) {
+            return self.back(sg, from, p, 0);
+        }
         if let Some(parts) = grp.reading.get_mut(&key(&pos)) {
             wait_in(parts, p, &self.asks);
             return self.settle(p, PartState::Pending);
         }
         grp.reading.insert(key(&pos), vec![p]);
         let (at, trailer) = self.quiet.read_from(src.owner, pos);
-        let job = Job { group: sg, epoch: grp.epoch, began: now, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
+        let job = Job { group: sg, epoch: grp.epoch, began: now, until: now, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
         self.settle(p, PartState::Pending);
         // The start, or nothing more in the segment: the next one.
         if pos.seg == LogIndex(0) || trailer {
@@ -844,7 +895,7 @@ impl Relay {
     /// Ask the leader for `from` (deduplicated by position), unless the
     /// group's info was old already at `since`, when the part began to be
     /// resolved: S3 may hold more by now, so the part waits for the info
-    /// first and is resolved again.
+    /// first and is resolved again (`since` 0: not if it does).
     fn back(&mut self, sg: GroupId, from: FeedFrom, p: PartId, since: u64) {
         self.mark(sg);
         let grp = self.groups.get_mut(&sg).expect("serving");
@@ -879,8 +930,9 @@ impl Relay {
         self.next_req
     }
 
-    fn list(&mut self, job: Job, out: &mut Vec<Out>) {
+    fn list(&mut self, mut job: Job, out: &mut Vec<Out>) {
         let req = self.req();
+        job.until = self.now + S3_WAIT_MS;
         out.push(Out::List { req, owner: job.src.owner, after: job.pos.seg, below: job.below });
         self.jobs.insert(req, job);
     }
@@ -889,6 +941,7 @@ impl Relay {
     fn fetch(&mut self, mut job: Job, window: usize, out: &mut Vec<Out>) {
         let req = self.req();
         job.window = window.min(REPLY_MAX);
+        job.until = self.now + S3_WAIT_MS;
         let (offset, len) = match &job.step {
             Step::Holes(s) => (s.span.0, (s.span.1 - s.span.0) as u32),
             _ => (job.at, job.window as u32),
@@ -908,10 +961,12 @@ impl Relay {
         self.groups.get_mut(&job.group).and_then(|g| g.reading.remove(&key(&job.asked))).unwrap_or_default()
     }
 
-    /// S3 failed: the job's parts are to be retried.
-    fn job_failed(&mut self, job: &Job) {
-        let parts = self.take_readers(job);
-        self.refuse(job.group, &job.asked, parts);
+    /// S3 failed, or did not answer in time: the leader serves the job's
+    /// parts.
+    fn job_failed(&mut self, job: Job) {
+        self.s3.failed(self.now);
+        self.stats.failures += 1;
+        self.back_job(Job { began: 0, ..job });
     }
 
     /// The job is over: `chunk` answers its parts. With none left (their
@@ -939,11 +994,14 @@ impl Relay {
 
     fn listed(&mut self, req: u64, result: Result<Option<LogIndex>, String>, out: &mut Vec<Out>) {
         let Some(mut job) = self.jobs.remove(&req) else { return };
+        if result.is_ok() {
+            self.s3 = S3::default();
+        }
         if !self.job_valid(&job) {
             return;
         }
         match result {
-            Err(_) => self.job_failed(&job),
+            Err(_) => self.job_failed(job),
             Ok(Some(seg)) => {
                 // As after a segment's end: its records (if any) were read.
                 let passed = job.pos.seg != LogIndex(0);
@@ -980,11 +1038,14 @@ impl Relay {
 
     fn fetched(&mut self, req: u64, result: Result<Option<Vec<u8>>, String>, out: &mut Vec<Out>) {
         let Some(mut job) = self.jobs.remove(&req) else { return };
+        if result.is_ok() {
+            self.s3 = S3::default();
+        }
         if !self.job_valid(&job) {
             return;
         }
         let bytes = match result {
-            Err(_) => return self.job_failed(&job),
+            Err(_) => return self.job_failed(job),
             // The leader has its own copy, or tells what is left of it.
             Ok(None) => return self.back_job(job),
             Ok(Some(bytes)) => bytes,
@@ -1220,7 +1281,7 @@ impl Relay {
     /// The leader cannot read the position `asked` now, or refused the
     /// `whole` ask it was in. The parts waiting for its answer are to be
     /// retried. A followed end that cannot be read is followed no longer:
-    /// the parts there ask for themselves again.
+    /// the parts there are to be retried too, and ask for themselves then.
     fn refused(&mut self, asked: Asked, lane: Option<Lane>, whole: bool, out: &mut Vec<Out>) {
         let Some(grp) = self.groups.get_mut(&asked.group).filter(|grp| grp.epoch == asked.epoch) else { return };
         if lane == Some(Lane::Back) {
@@ -1235,6 +1296,7 @@ impl Relay {
         let passes = whole && grp.fails == 0;
         grp.failed(self.now, &mut self.stats);
         if !passes {
+            grp.refuse(&asked.pos, self.now, &mut self.stats);
             grp.tail = None;
             let again = std::mem::take(&mut grp.parked);
             self.resolve_all(again, out);

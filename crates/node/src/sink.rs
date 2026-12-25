@@ -403,12 +403,12 @@ impl IoSink {
         request
     }
 
-    /// Ask the helper for `owner`'s first warm segment after `after`
-    /// (`FromEngine::NextSegment`) on behalf of `requester`, which gets the
-    /// answer.
-    pub fn next_segment(&mut self, requester: GroupId, owner: GroupId, after: LogIndex, below: Option<LogIndex>) -> u64 {
+    /// Ask the helper for `owner`'s first warm segment after `after`, for a
+    /// reader whose last record is at `read` (`FromEngine::NextSegment`), on
+    /// behalf of `requester`, which gets the answer.
+    pub fn next_segment(&mut self, requester: GroupId, owner: GroupId, after: LogIndex, read: LogIndex, below: Option<LogIndex>) -> u64 {
         let request = self.next_id();
-        self.helper.push(FromEngine::NextSegment { request, group: owner, after, below });
+        self.helper.push(FromEngine::NextSegment { request, group: owner, after, read, below });
         if requester != owner {
             self.fetch_requesters.push((request, requester));
         }

@@ -238,7 +238,7 @@ fn restore_with_reader(at: At, arm: Option<(Point, bool)>) -> Outcome {
                 let before = reading(&s.w).pos;
                 s.run_ms(1_500);
                 let pos = reading(&s.w).pos;
-                at_end = pos == before && snapshot(&s.w) >= all && pos.seg.0 > 0 && s.w.next_segment(OLD, G, pos.seg, None).is_none();
+                at_end = pos == before && snapshot(&s.w) >= all && pos.seg.0 > 0 && s.w.next_segment(OLD, G, pos.seg, pos.last.index, None).is_none();
                 if at_end {
                     break;
                 }

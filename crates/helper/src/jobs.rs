@@ -15,7 +15,9 @@ use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
 use plinth_core::engine::{BlockDone, EngineFiles};
 use plinth_core::{Key, GroupId, LogIndex, LogTime};
 use plinth_core::cold::FileId;
+use plinth_state::warm::{follows, segment_path, SEG_HEAD_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -1613,14 +1615,25 @@ fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime)
 }
 
 /// The first warm segment of `group` named after `after` and below
-/// `below` (both exclusive), for a feed reader (`FromEngine::NextSegment`):
-/// the lower of the local folder's first and the S3 listing's first under
-/// `prefix`. Both are asked: the local folder lacks segments another
+/// `below` (both exclusive), for a feed reader whose last record is at
+/// `read` (`FromEngine::NextSegment`): the local folder's first, if its
+/// header says that no record between lies in another one, so what is on
+/// this disk is read whatever S3 does. Else the lower of it and the S3
+/// listing's first under `prefix`: the local folder lacks segments another
 /// leader closed while this node did not lead, and S3 lacks segments not
 /// uploaded yet.
-pub async fn next_segment<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, prefix: &str, after: LogIndex, below: Option<LogIndex>) -> Result<Option<LogIndex>, String> {
+pub async fn next_segment<S: ObjectStore>(
+    store: &S,
+    data_dir: &str,
+    group: GroupId,
+    prefix: &str,
+    (after, read, below): (LogIndex, LogIndex, Option<LogIndex>),
+) -> Result<Option<LogIndex>, String> {
     let counts = |i: &LogIndex| *i > after && below.is_none_or(|b| *i < b);
     let local = first_local_segment(data_dir, group, counts)?;
+    if local.is_some_and(|seg| segment_follows(data_dir, group, seg, read)) {
+        return Ok(local);
+    }
     let start = format!("{prefix}{:020}", after.0);
     let listed = store.list(prefix, Some(&start), 1).await.map_err(|e| format!("listing {prefix}: {e}"))?;
     let stored = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts);
@@ -1628,6 +1641,16 @@ pub async fn next_segment<S: ObjectStore>(store: &S, data_dir: &str, group: Grou
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     })
+}
+
+/// True if the header of local segment `seg` says that no feed record after
+/// the one at `read` lies before it (`warm::follows`). A file that cannot be
+/// read says nothing.
+fn segment_follows(data_dir: &str, group: GroupId, seg: LogIndex, read: LogIndex) -> bool {
+    let path = Path::new(data_dir).join(segment_path(group, seg));
+    let mut head = Vec::with_capacity(SEG_HEAD_BYTES);
+    let got = std::fs::File::open(path).and_then(|f| f.take(SEG_HEAD_BYTES as u64).read_to_end(&mut head));
+    got.is_ok() && follows(&head, read)
 }
 
 /// The first local warm segment of `group` that `counts`. No folder means
@@ -4057,7 +4080,8 @@ mod tests {
             s.insert(&object_key(g, Kind::Warm, LogIndex(i)), b"x".to_vec());
         }
         s.insert(&object_key(GroupId(2), Kind::Warm, LogIndex(7)), b"other group".to_vec());
-        let next = |after: u64, below: Option<u64>| next_segment(&s, &data, g, &prefix, LogIndex(after), below.map(LogIndex));
+        // (Files without a header: nothing tells what lies before them.)
+        let next = |after: u64, below: Option<u64>| next_segment(&s, &data, g, &prefix, (LogIndex(after), LogIndex(after), below.map(LogIndex)));
         assert_eq!(next(0, None).await, Ok(Some(LogIndex(5))), "the first, local");
         assert_eq!(next(5, None).await, Ok(Some(LogIndex(10))), "a segment only S3 has: another leader closed it");
         assert_eq!(next(10, None).await, Ok(Some(LogIndex(20))), "a segment only the disk has: not uploaded yet");
@@ -4066,10 +4090,46 @@ mod tests {
         assert_eq!(next(10, Some(20)).await, Ok(None), "below is exclusive");
         assert_eq!(next(10, Some(21)).await, Ok(Some(LogIndex(20))));
         assert_eq!(next(0, Some(5)).await, Ok(None));
-        let none = next_segment(&s, &data, GroupId(3), &object_prefix(GroupId(3), Kind::Warm), LogIndex(0), None).await;
+        let none = next_segment(&s, &data, GroupId(3), &object_prefix(GroupId(3), Kind::Warm), (LogIndex(0), LogIndex(0), None)).await;
         assert_eq!(none, Ok(None), "no folder, no objects");
         *lock(&s.fail_lists) = 1;
         assert!(next(0, None).await.unwrap_err().contains("injected"), "the local folder alone may skip segments");
+    }
+
+    /// A segment on the disk whose header says that the reader has read
+    /// all before it is named without S3: a store that fails or hangs holds
+    /// up no reader of what is on the disk. If a record lies between, only
+    /// S3 can tell where.
+    #[tokio::test]
+    async fn next_segment_names_a_local_one_that_follows_the_readers_record_without_s3() {
+        use plinth_core::feed::{FeedMark, FeedPos};
+        let (_d, data) = data("next-seg-local").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        let prefix = object_prefix(g, Kind::Warm);
+        std::fs::create_dir_all(Path::new(&data).join("warm/1")).unwrap();
+        // The segment at `seg`, after one whose last record is at `last`.
+        let write = |seg: u64, last: u64| {
+            let before = FeedPos { group: g, seg: LogIndex(1), offset: 90, last: FeedMark { index: LogIndex(last), term: 1 } };
+            let w = plinth_state::warm::SegmentWriter::after(g, LogIndex(seg), LogTime(1), before);
+            let open = w.open_seg();
+            let mut bytes = w.finish(open).bytes;
+            bytes.extend_from_slice(&[7; 2 * SEG_HEAD_BYTES]);
+            std::fs::write(Path::new(&data).join(segment_path(g, LogIndex(seg))), bytes).unwrap();
+        };
+        write(20, 15);
+        write(40, 35);
+        s.insert(&object_key(g, Kind::Warm, LogIndex(30)), b"x".to_vec());
+        *lock(&s.fail_lists) = u32::MAX;
+        let next = |after: u64, read: u64| next_segment(&s, &data, g, &prefix, (LogIndex(after), LogIndex(read), None));
+        assert_eq!(next(10, 15).await, Ok(Some(LogIndex(20))));
+        assert_eq!(next(10, 17).await, Ok(Some(LogIndex(20))));
+        assert!(next(10, 14).await.is_err(), "a record at 15 lies before it");
+        assert!(next(20, 25).await.is_err(), "a record at 35 lies before the next one");
+        assert!(next(40, 45).await.is_err(), "nothing local after it");
+        *lock(&s.fail_lists) = 0;
+        assert_eq!(next(20, 25).await, Ok(Some(LogIndex(30))), "where S3 has it");
+        assert_eq!(*lock(&s.lists), 1);
     }
 
     /// A local folder that cannot be listed is an error, not "no local
@@ -4085,7 +4145,7 @@ mod tests {
         // whoever runs the test (root reads any folder).
         std::fs::create_dir_all(Path::new(&data).join("warm")).unwrap();
         std::fs::write(Path::new(&data).join("warm/4"), b"not a folder").unwrap();
-        let got = next_segment(&s, &data, g, &prefix, LogIndex(0), None).await;
+        let got = next_segment(&s, &data, g, &prefix, (LogIndex(0), LogIndex(0), None)).await;
         assert!(got.as_ref().is_err_and(|e| e.contains("warm/4")), "{got:?}");
     }
 

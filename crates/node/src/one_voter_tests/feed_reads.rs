@@ -634,7 +634,9 @@ fn a_reader_inside_a_step_of_a_missing_segment_never_loses_the_rest_of_it() {
 
 /// As above, while the segment after the missing one cannot tell yet: its
 /// read fails, or its first write has not landed. Never answered as if the
-/// reader were at the end or in the next segment.
+/// reader were at the end or in the next segment. One that has read the
+/// missing segment to its end goes on in the next one: the leader itself
+/// knows that nothing lies between.
 #[test]
 fn a_reader_stays_in_a_missing_segment_until_the_next_one_can_be_read() {
     let (mut c, _, _) = burst_step(3);
@@ -653,19 +655,33 @@ fn a_reader_stays_in_a_missing_segment_until_the_next_one_can_be_read() {
     }
     let seg = next(&c).expect("the next segment");
     let landing = std::mem::take(&mut c.w.queue);
-    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(end)], 0) }));
-    let mut got = None;
-    c.run_until(1_000, |w, _| {
-        got = client_replies(w, client).into_iter().next().map(|(_, r)| r);
-        got.is_some()
-    });
-    assert!(got.as_ref().is_some_and(retry_later), "its first write has not landed: {got:?}");
+    let unread = FeedPos { seg: end.seg, ..FeedPos::start(G1) };
+    let ask_now = |c: &mut Lone, id, pos| {
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id, request: read_feed(vec![at(pos)], 0) }));
+        let mut got = None;
+        c.run_until(1_000, |w, _| {
+            got = client_replies(w, client).into_iter().next().map(|(_, r)| r);
+            got.is_some()
+        });
+        got.expect("an answer")
+    };
+    let r = ask_now(&mut c, 1, unread);
+    assert!(retry_later(&r), "its first write has not landed: {r:?}");
+    let next = FeedPos { seg, offset: 0, ..end };
+    let moved = one_chunk(ask_now(&mut c, 2, end));
+    assert_eq!((moved.records.len(), moved.next, moved.at_end), (0, next, false), "nothing left in the missing one");
+    let waits = one_chunk(ask_now(&mut c, 3, next));
+    assert_eq!((waits.records.len(), waits.next, waits.at_end), (0, next, true), "nothing of the next one landed");
     c.w.queue.extend(landing);
     c.run_until(1_000, |_, _| false);
     c.w.disks[0].bad_under = Some(plinth_state::warm::segment_path(G1, seg));
-    let r = c.ask(0, 2, read_feed(vec![at(end)], 0));
-    assert!(retry_later(&r), "it cannot be read: {r:?}");
+    for (id, pos) in [(2, unread), (3, next)] {
+        let r = c.ask(0, id, read_feed(vec![at(pos)], 0));
+        assert!(retry_later(&r), "it cannot be read, from {pos:?}: {r:?}");
+    }
     c.w.disks[0].bad_under = None;
+    let r = c.ask(0, 4, read_feed(vec![at(unread)], 0));
+    assert!(retry_later(&r), "it tells of the missing one: {r:?}");
     let mut past = Reader::default();
     follow(&mut c, 0, end, &mut past);
     assert_eq!(past.entries, 1);
@@ -974,25 +990,17 @@ fn a_feed_read_the_read_queue_has_no_room_for_is_answered_retry_later() {
     c.w.nodes[0].release_read_slots(1);
 }
 
-/// The helper cannot name the segment after a closed one (its listing
-/// failed): the reader gets the records read up to the trailer, stays
-/// after the last of them, at the end for now, and reads on to the same
-/// end once the helper answers again.
-#[test]
-fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
-    let (mut c, _) = lone_with_snapshot(&[key(42)]);
-    let mut r = Reader::default();
-    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
-    let p0 = first_segment(&mut c);
-    let in_first: Vec<FeedPos> = r.afters.iter().filter(|a| a.seg == p0.seg).copied().collect();
-    let last = *in_first.last().expect("records in the first segment");
-    let client = send_on_new(&mut c, 0, 1, read_feed(vec![at(p0)], 0));
+/// The next segment lookup after `after` that `pos`'s reader waits for is
+/// answered with an error: the reader's answer, which comes soon whatever
+/// its wait (`wait_ms`).
+fn answer_with_a_failed_lookup(c: &mut Lone, id: u64, pos: FeedPos, wait_ms: u32) -> KvReply {
+    let client = send_on_new(c, 0, id, read_feed(vec![at(pos)], wait_ms));
     // Run without the helper stand-ins: the lookup at the trailer waits.
     let h = c.helpers[0];
     let mut request = None;
     let asked = c.w.run_until(5_000, |w| {
         let found = w.take_frames(h).iter().find_map(|f| match plinth_wire::from_bytes::<FromEngine>(f) {
-            Ok(FromEngine::NextSegment { request: id, group, after, .. }) if group == G1 && after == p0.seg => Some(id),
+            Ok(FromEngine::NextSegment { request: id, group, after, .. }) if group == G1 && after == pos.seg => Some(id),
             _ => None,
         });
         request = request.or(found);
@@ -1007,14 +1015,125 @@ fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
         got.is_some()
     });
     assert!(answered, "not answered: {}", c.w.describe());
-    let chunk = one_chunk(got.unwrap_or(KvReply::Err(CoreError::NotReady)));
+    got.unwrap_or(KvReply::Err(CoreError::NotReady))
+}
+
+/// The helper cannot name the segment after a closed one (its listing
+/// failed): the reader gets the records read up to the trailer and stays
+/// after the last of them, never told that it is at the end, which nobody
+/// knows. An ask from there is answered "retry later" soon, not kept for
+/// its whole wait, and it reads on to the same end once the helper answers.
+#[test]
+fn a_next_segment_lookup_that_fails_keeps_the_reader_after_its_last_record() {
+    let (mut c, _, segs) = closed_segments(3);
+    let mut r = Reader::default();
+    let end = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let p0 = first_segment(&mut c);
+    let in_first: Vec<FeedPos> = r.afters.iter().filter(|a| a.seg == segs[0]).copied().collect();
+    let last = *in_first.last().expect("records in the first segment");
+    let chunk = one_chunk(answer_with_a_failed_lookup(&mut c, 1, p0, 0));
     assert_eq!(chunk.records.with_after().map(|x| x.1).collect::<Vec<_>>(), in_first, "the records up to the trailer");
-    assert!(chunk.at_end, "at the end for now");
+    assert!(!chunk.at_end, "told it is at the end, two segments before it");
     // At the trailer, after the closing step's mark.
     let file = &c.w.disks[0].files[&plinth_state::warm::segment_path(G1, p0.seg)];
     assert!(chunk.next.seg == p0.seg && chunk.next.offset >= last.offset && chunk.next.last == closing_mark(file), "after the last record read: {:?}", chunk.next);
+    let r = answer_with_a_failed_lookup(&mut c, 2, chunk.next, 10_000);
+    assert!(retry_later(&r), "{r:?}");
     let mut again = Reader::default();
     assert_eq!(follow(&mut c, 0, chunk.next, &mut again), end, "read on once the helper answers");
+    assert_eq!(again.entries, 2);
+}
+
+/// The helper answers nothing (S3 hangs, and it with it): a reader that
+/// follows the group is still sent each record soon after it is written,
+/// over closed segments too, and waits at the end between them.
+#[test]
+fn a_reader_follows_the_group_over_its_segments_without_the_helper() {
+    let (mut c, k, segs) = closed_segments(2);
+    let mut r = Reader::default();
+    let mut pos = follow(&mut c, 0, FeedPos::start(G1), &mut r);
+    let (feed, writer) = (c.w.connect_test(0, Listener::Client), c.w.connect_test(0, Listener::Client));
+    // Its last segment is gone from the disk too: nothing is read of it.
+    let away = take_away(&mut c, 0, G1, &segs[1..]);
+    c.w.send_test(feed, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(pos)], 10_000) }));
+    c.w.run_until(500, |_| false);
+    assert!(client_replies(&mut c.w, feed).is_empty(), "at the end: parked");
+    c.w.send_test(writer, &to_bytes(&ClientFrame::Request { id: 1, request: send(k, 9) }));
+    for id in 2..6 {
+        let mut got = None;
+        c.w.run_until(2_000, |w| {
+            got = client_replies(w, feed).into_iter().next().map(|(_, r)| r);
+            got.is_some()
+        });
+        let chunk = one_chunk(got.unwrap_or_else(|| panic!("no answer at {pos:?}: {}", c.w.describe())));
+        r.take(&chunk);
+        pos = chunk.next;
+        if r.entries == 3 {
+            break;
+        }
+        c.w.send_test(feed, &to_bytes(&ClientFrame::Request { id, request: read_feed(vec![at(pos)], 10_000) }));
+    }
+    assert_eq!((r.entries, r.states[&k].value), (3, 9), "the record on the leader's own disk");
+    put_back(&mut c, away);
+}
+
+/// A position in a segment that is not in the history (a lost window named
+/// it, past the applied end of a leader started since; or the old group of
+/// a restored one opened it past the restore point), whose reader lacks
+/// records before it: the reader is sent back to them, not told that it is
+/// at the end, nor on to the next group.
+#[test]
+fn a_reader_at_a_segment_outside_the_history_gets_the_records_it_lacks() {
+    let (mut c, k, segs) = closed_segments(3);
+    let mut whole = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut whole);
+    // As from the end of the first segment.
+    let last = closing_mark(&c.w.disks[0].files[&plinth_state::warm::segment_path(G1, segs[0])]);
+    let outside = |c: &Lone| FeedPos { group: G1, seg: LogIndex(c.status(0, G1).applied.0 + 50), offset: 0, last };
+    c.restart(0, restore_tune(crate::testkit::config(1)));
+    c.wait_serving(0, G1, 5_000);
+    let pos = outside(&c);
+    let mut rest = Reader::default();
+    follow(&mut c, 0, pos, &mut rest);
+    assert_eq!(rest.afters, whole.afters[1..], "of its own group");
+    let s = c.newest_snapshot(G1).expect("a snapshot");
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
+    serve_restored(&mut c, 1, &[k]);
+    let mut rest = Reader::default();
+    let end = follow(&mut c, 1, pos, &mut rest);
+    assert_eq!((&rest.afters[..], end.group), (&whole.afters[1..], G3), "of the old group");
+}
+
+/// A reader that asks a leader still loading its state (a lone voter's
+/// process started again), with a long wait, is told to retry, never that
+/// it is at the end, and has the records it lacks soon after the leader
+/// serves, though nothing is written any more.
+#[test]
+fn a_reader_of_a_leader_that_still_loads_is_not_told_that_it_is_at_the_end() {
+    let (mut c, _, _) = closed_segments(2);
+    let mut whole = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut whole);
+    c.restart(0, restore_tune(crate::testkit::config(1)));
+    let client = c.w.connect_test(0, Listener::Client);
+    let loads = |w: &World| w.nodes[0].leader_state(G1).is_some() && w.nodes[0].group_status(G1).is_some_and(|st| st.loading);
+    assert!(c.run_until(5_000, |w, _| loads(w)), "never seen loading: {}", c.w.describe());
+    let from = whole.afters[0];
+    let mut data = Vec::new();
+    plinth_wire::frame_into(&to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(from)], 10_000) }), &mut data);
+    c.w.queue.push_front((0, Input::Received { conn: ConnId(client - 1), data }));
+    assert!(c.w.step() && loads(&c.w), "asked while it loads");
+    let mut got = None;
+    c.run_until(500, |w, _| {
+        got = client_replies(w, client).into_iter().next().map(|(_, r)| r);
+        got.is_some()
+    });
+    assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
+    c.wait_serving(0, G1, 5_000);
+    let mut rest = Reader::default();
+    follow(&mut c, 0, from, &mut rest);
+    assert_eq!(rest.afters, whole.afters[1..]);
 }
 
 /// A position whose last record is past the applied end, at an index the
@@ -1084,6 +1203,18 @@ fn a_feed_read_in_flight_when_the_leadership_moves_is_redirected_to_the_new_lead
     let (mut w, helpers, l) = crate::testkit::serving_cluster::<Kv>();
     let g = crate::testkit::GROUP;
     let client = w.connect_test(l, Listener::Client);
+    // Two segments, each closed by the freeze of the key it holds: which is
+    // the first is for the helper to say.
+    for k in [key(42), key(7)] {
+        let unit = MoveUnit::VShard(k.vshard());
+        w.control(helpers[l], &ToEngine::Admin(Admin::Activate { group: g, unit, epoch: 1 }));
+        w.run_until(500, |_| false);
+        w.send_test(client, &to_bytes(&ClientFrame::Request { id: 9, request: send(k, 1) }));
+        w.run_until(500, |_| false);
+        w.control(helpers[l], &ToEngine::Admin(Admin::Freeze { group: g, unit, epoch: 2 }));
+        w.run_until(500, |_| false);
+    }
+    assert!(client_replies(&mut w, client).iter().all(|(_, r)| matches!(r, KvReply::Done { .. })));
     w.send_test(client, &to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(FeedPos::start(g))], 0) }));
     let mut asked = false;
     let looked_up = w.run_until(2_000, |w| {
@@ -1561,7 +1692,8 @@ fn fed_group() -> (Lone, (Key, Key), FeedPos) {
 /// A closed segment written with the feed off is scanned once per
 /// leader: a reader at a position before it reads on to the next record
 /// once; the same walk again goes from segment to segment unread and
-/// reads only the segment holding that record.
+/// reads only the segment holding that record. Not even once if that is
+/// the newest segment: the leader knows that nothing lies between.
 #[test]
 fn a_closed_stretch_without_feed_records_is_read_once() {
     let (mut c, kb, before) = fed_group();
@@ -1569,8 +1701,13 @@ fn a_closed_stretch_without_feed_records_is_read_once() {
     let closed = local_segments(&c, 0, G1).len();
     sends(&mut c, kb, 100, 40);
     wait_closed(&mut c, closed);
-    restart_feed(&mut c, true, 600_000);
+    restart_feed(&mut c, true, 2_000);
     sends(&mut c, kb, 200, 1);
+    let (_, unread, _) = walk_cost(&mut c, 900, before);
+    assert_eq!(unread, 1, "only the segment with the record");
+    let closed = c.run_until(10_000, |w, _| w.nodes[0].leader_state(G1).is_some_and(|s| !s.segment_open()));
+    assert!(closed, "never closed: {}", c.w.describe());
+    sends(&mut c, kb, 300, 1);
     let (first, reads, bytes) = walk_cost(&mut c, 1_000, before);
     eprintln!("closed stretch, first walk: {reads} reads, {bytes} bytes");
     assert!(!first.records.is_empty(), "the record after the stretch: {first:?}");
@@ -1582,10 +1719,10 @@ fn a_closed_stretch_without_feed_records_is_read_once() {
 
 /// The open segment of a new leader of a group with the feed off (its
 /// snapshot taken with the switch off, so no feed record landed in its
-/// term) is read from a reader's position once: the next ask there reads
-/// nothing, and once written on, only the new bytes.
+/// term) is not read for a reader before it: the leader knows that it holds
+/// no feed record.
 #[test]
-fn an_open_stretch_without_feed_records_is_read_once() {
+fn an_open_stretch_without_feed_records_is_not_read() {
     let (mut c, kb, end) = fed_group();
     restart_feed(&mut c, false, 2_000);
     let closed = local_segments(&c, 0, G1).len();
@@ -1593,19 +1730,13 @@ fn an_open_stretch_without_feed_records_is_read_once() {
     wait_closed(&mut c, closed);
     sends(&mut c, kb, 200, 40);
     restart_feed(&mut c, false, 600_000);
-    let (first, reads, bytes) = walk_cost(&mut c, 1_000, end);
-    eprintln!("open stretch, first walk: {reads} reads, {bytes} bytes, at {:?} from {end:?}", first.next);
-    assert!(first.at_end && first.records.is_empty(), "at the end: {first:?}");
-    assert!(bytes > 1_000, "the stretch was read: {reads} reads, {bytes} bytes");
-    let (again, reads2, bytes2) = walk_cost(&mut c, 2_000, end);
-    eprintln!("open stretch, second walk: {reads2} reads, {bytes2} bytes");
-    assert_eq!(again, first);
-    assert_eq!((reads2, bytes2), (0, 0), "read again");
-    // Written on: only the new bytes are read.
-    sends(&mut c, kb, 300, 5);
-    let (_, reads3, more) = walk_cost(&mut c, 3_000, end);
-    eprintln!("open stretch, after more writes: {reads3} reads, {more} bytes");
-    assert!(reads3 >= 1 && more < bytes, "only what was written since: {reads3} reads, {more} bytes");
+    for n in 0..2 {
+        let (chunk, reads, bytes) = walk_cost(&mut c, 1_000 * (n + 1), end);
+        assert!(chunk.at_end && chunk.records.is_empty(), "at the end: {chunk:?}");
+        assert_eq!((reads, bytes), (0, 0));
+        // Written on: the same.
+        sends(&mut c, kb, 300 + 100 * n, 5);
+    }
 }
 
 /// A lone voter whose slices take one state each (`slice_step_bytes` of

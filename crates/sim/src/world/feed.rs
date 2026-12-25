@@ -10,6 +10,8 @@
 //! which state is newer and the `(group, index)` of the record that wrote
 //! it. A group restored as another is asked of that group with the same
 //! position, and read on there past the restore point (`restored_as`).
+//! Halfway through the run it starts over (`feed_over`): what a reader at
+//! the end needs no longer, closed segments, is read too.
 //!
 //! A `rewound` answer means records the reader saw were lost (design
 //! §3.3): the reader notes the lost range of indexes, lets any later
@@ -58,6 +60,8 @@ struct Follow {
     asking: Option<(u64, u64)>,
     /// Asks sent, to tell a late timeout from the current ask's.
     asks: u64,
+    /// The next ask starts over from the group's start (`feed_over`).
+    over: bool,
 }
 
 /// A unit's newest state as the feed told it.
@@ -102,7 +106,7 @@ impl<F> FeedReader<F> {
     /// reader draws from its own rng; reader 0's is the one reader's of a
     /// run without the relay).
     pub(crate) fn new(seed: u64, index: u64, groups: impl Iterator<Item = GroupId>) -> Self {
-        let follow = |g| Follow { from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() }, leader: None, asking: None, asks: 0 };
+        let follow = |g| Follow { from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() }, leader: None, asking: None, asks: 0, over: false };
         FeedReader {
             rng: ChaCha8Rng::seed_from_u64(seed ^ 0xfeed_feed_feed_feed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             groups: groups.map(|g| (g, follow(g))).collect(),
@@ -190,6 +194,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.feeds = (0..readers).map(|i| FeedReader::new(self.cfg.seed, i as u64, groups.iter().copied())).collect();
         if self.cfg.relay {
             self.relay_start();
+        } else {
+            self.schedule_in((2_000 + self.cfg.duration_ms / 2) * MS, Event::FeedOver);
         }
         for reader in 0..readers {
             // Through the relay, the last reader starts halfway through the
@@ -199,6 +205,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.schedule_in((2_000 + late) * MS, Event::FeedAsk { reader, group: g, ask: 0 });
             }
         }
+    }
+
+    /// The reader of a run without the relay starts over with its next asks,
+    /// from every group's start. What it held stays: a record read again
+    /// changes no document.
+    pub(crate) fn feed_over(&mut self) {
+        let follows = self.feeds.first_mut().into_iter().flat_map(|r| r.groups.values_mut());
+        follows.for_each(|f| f.over = true);
     }
 
     /// Reader `reader` asks for group `g`'s next records (`ask`: the asks
@@ -221,6 +235,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let Some(f) = r.groups.get_mut(&g) else { return };
         f.asks += 1;
+        if std::mem::take(&mut f.over) {
+            f.from = FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() };
+        }
         let next = f.asks;
         let relay = self.cfg.relay;
         let node = match f.leader {

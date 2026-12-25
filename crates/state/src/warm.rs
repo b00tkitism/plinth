@@ -131,6 +131,18 @@ pub fn fed_before(payload: &[u8]) -> Option<FeedPos> {
     get_feed_pos(&mut d).ok()
 }
 
+/// Bytes at a segment file's start that hold its header record whole.
+pub const SEG_HEAD_BYTES: usize = 512;
+
+/// True if `file`, a segment file's first bytes (`SEG_HEAD_BYTES`), says
+/// that no feed record lies before the segment after the one at `read` (0:
+/// none at all): a reader that read that one goes on here. False if one
+/// does, and if the header is damaged or not all there: nothing is known.
+pub fn follows(file: &[u8], read: LogIndex) -> bool {
+    let header = crate::feed::next_frame(file, 0).and_then(Result::ok);
+    header.and_then(|h| fed_before(h.payload)).is_some_and(|before| before.last.index <= read)
+}
+
 /// The segment slices append to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenSeg {

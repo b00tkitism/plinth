@@ -10,7 +10,8 @@
 //!   relay is told `NodeLost`; so is an ask to a node that is down, a few
 //!   ms later (a refused connect).
 //! - **S3**: `Fetch` and `List` are answered from the world's S3 a few ms
-//!   later, under the keys the helpers upload to.
+//!   later, under the keys the helpers upload to; now and then with an
+//!   error, or never.
 //! - **Cluster view**: the groups, their voters and restores, sent again
 //!   whenever they change (checked at every tick).
 //!
@@ -199,15 +200,26 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     Out::Fetch { req, owner, seg, offset, len } => {
                         let key = self.relay_key(owner, seg);
                         let cut = |b: &Vec<u8>| b[(offset as usize).min(b.len())..(offset as usize).saturating_add(len as usize).min(b.len())].to_vec();
-                        let result = Ok(self.s3.get(&key).map(cut));
-                        self.relay_later(In::Fetched { req, result });
+                        let found = self.s3.get(&key).map(cut);
+                        self.relay_s3(found, |result| In::Fetched { req, result });
                     }
                     Out::List { req, owner, after, below } => {
-                        let result = Ok(self.relay_list(owner, after, below));
-                        self.relay_later(In::Listed { req, result });
+                        let found = self.relay_list(owner, after, below);
+                        self.relay_s3(found, |result| In::Listed { req, result });
                     }
                 }
             }
+        }
+    }
+
+    /// S3's answer to the relay: what it `found`, now and then an error, and
+    /// now and then none at all.
+    fn relay_s3<T>(&mut self, found: T, input: impl FnOnce(Result<T, String>) -> In) {
+        let Some(sr) = self.relay.as_mut() else { return };
+        match sr.rng.gen_range(0..100) {
+            0..=4 => self.relay_later(input(Err("away".into()))),
+            5..=6 => {}
+            _ => self.relay_later(input(Ok(found))),
         }
     }
 

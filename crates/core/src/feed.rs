@@ -54,6 +54,13 @@ impl FeedPos {
     pub fn is_past(&self, pos: &FeedPos) -> bool {
         (self.group, self.seg) == (pos.group, pos.seg) && self.offset > pos.offset
     }
+
+    /// True if a reader at this position has read every record up to `end`,
+    /// the position after one of its history (or the history's start): that
+    /// one's step, and all of it.
+    pub fn has_read(&self, end: &FeedPos) -> bool {
+        self.last.index >= end.last.index && !end.is_past(self)
+    }
 }
 
 /// One group's place in a `ReadFeed`.
@@ -338,6 +345,14 @@ mod tests {
         assert!(!pos(20).is_past(&pos(20)) && !pos(10).is_past(&pos(20)));
         assert!(!pos(20).is_past(&FeedPos { seg: LogIndex(1), ..pos(10) }), "another segment");
         assert!(!pos(20).is_past(&FeedPos { group: GroupId(2), ..pos(10) }), "another group");
+        // Read up to a position: its step's record, and no other of the
+        // step further on in the segment.
+        let at = |seg, offset, last| FeedPos { seg: LogIndex(seg), last: FeedMark { index: LogIndex(last), term: 1 }, ..pos(offset) };
+        assert!(at(5, 20, 7).has_read(&at(5, 20, 7)) && at(5, 30, 8).has_read(&at(5, 20, 7)));
+        assert!(at(9, 0, 7).has_read(&at(5, 20, 7)), "moved on to a later segment");
+        assert!(!at(5, 10, 7).has_read(&at(5, 20, 7)), "between two records of the step");
+        assert!(!at(5, 20, 6).has_read(&at(7, 10, 7)) && !at(9, 0, 6).has_read(&at(7, 10, 7)));
+        assert!(at(0, 0, 0).has_read(&FeedPos::default()), "a history without a record");
     }
 
     #[test]
