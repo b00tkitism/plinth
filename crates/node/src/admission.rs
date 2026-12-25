@@ -591,4 +591,15 @@ mod tests {
         assert_eq!(retry(6), CoreError::RetryLater { ms: 6 });
         assert_eq!(retry(u64::MAX), CoreError::RetryLater { ms: 1_000 });
     }
+
+    #[test]
+    fn zero_interval_does_not_silently_disable_write_gate() {
+        let mut g = WriteGate::new(10, 0);
+        assert!(!refuses(&mut g, 1_000));
+        done(&mut g, 1_000, 1);
+        refuses(&mut g, 1_001);
+        done(&mut g, 1_001, 50);
+        refuses(&mut g, 1_002);
+        assert!(g.share() > 0, "zero interval must not silently disable standing-queue control");
+    }
 }

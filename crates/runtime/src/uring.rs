@@ -4723,4 +4723,60 @@ mod tests {
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Global client queued-send + `put_off` bytes must be bounded across all
+    /// client connections: exceeding the global cap closes the largest slow
+    /// client(s) while leaving fast small-buffer clients open.
+    #[test]
+    fn global_client_buffer_cap_closes_largest_slow_client_and_keeps_fast_client() {
+        let (mut exec, dir) = idle_executor("client-buf-cap", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
+        let cap = 2 * CLIENT_SEND_MAX;
+        let total_client_bytes = |exec: &Executor<Spinner>| -> usize {
+            exec.conns
+                .values()
+                .filter(|c| c.client)
+                .map(|c| c.queue.plain_bytes.saturating_add(c.put_off_bytes))
+                .sum()
+        };
+
+        let (fd_fast, _c_fast) = socket_pair();
+        let (fd1, _c1) = socket_pair();
+        let (fd2, _c2) = socket_pair();
+        let (fd3, _c3) = socket_pair();
+        let fast = exec.add_conn(fd_fast, true).expect("fast");
+        let s1 = exec.add_conn(fd1, true).expect("s1");
+        let s2 = exec.add_conn(fd2, true).expect("s2");
+        let s3 = exec.add_conn(fd3, true).expect("s3");
+
+        // Each slow client stays well below per-client `CLIENT_SEND_MAX` (64 MiB),
+        // but together s1 (56) + s2 (48) + s3 (40) = 144 MiB > 128 MiB global cap.
+        exec.send(fast, vec![7; 1024], false).expect("fast send");
+        exec.send(s1, vec![1; 56 << 20], false).expect("s1 send");
+        exec.send(s2, vec![2; 48 << 20], false).expect("s2 send");
+        exec.send(s3, vec![3; 40 << 20], false).expect("s3 send");
+
+        assert!(exec.conns.contains(fast.0), "fast client must stay open");
+        assert!(!exec.conns.contains(s1.0), "largest slow client must be closed on global cap overrun");
+        assert!(total_client_bytes(&exec) <= cap, "client buffers {} exceed global cap {}", total_client_bytes(&exec), cap);
+        assert!(matches!(exec.next_input(), Some(Input::Closed { conn }) if conn == s1), "s1 close must be delivered");
+        assert!(exec.next_input().is_none());
+
+        // `put_off` bytes on paused clients also count toward the global cap.
+        let (fd4, _c4) = socket_pair();
+        let s4 = exec.add_conn(fd4, true).expect("s4");
+        exec.send(s4, vec![4; 39 << 20], false).expect("s4 send");
+        assert!(exec.conns.contains(s2.0), "still under global cap before put_off");
+        exec.awake_at = 10;
+        exec.queue_received(s3, vec![5; 4 << 20]);
+        let ev = exec.next_input();
+        assert!(matches!(ev, Some(Input::Closed { conn }) if conn == s2), "put_off overflow must close largest slow client s2: {ev:?}");
+        assert!(exec.next_input().is_none(), "paused client input must stay put off");
+
+        assert!(exec.conns.contains(fast.0), "fast client must stay open after put_off shedding");
+        assert!(!exec.conns.contains(s2.0), "next largest slow client must be closed when put_off overflows global cap");
+        assert!(total_client_bytes(&exec) <= cap, "client buffers {} exceed global cap {} after put_off", total_client_bytes(&exec), cap);
+
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

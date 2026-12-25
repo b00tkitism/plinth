@@ -3270,3 +3270,101 @@ fn joint_changes_with_learners_keep_the_members_numbers() {
     let client = w.connect_test(l, Listener::Client);
     assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }), "{}", w.describe());
 }
+
+/// Two distinct `Admin::Import` commands finishing staging within one batching
+/// window while a prior batch is in flight must never share one Raft `Batch`
+/// (which would livelock apply/replay forever on `Shell::staged`'s single slot).
+#[test]
+fn two_concurrent_imports_do_not_share_a_batch_and_livelock() {
+    let (mut w, helpers, l, _client, first) = leased_cluster();
+    let second = key(7);
+    assert_ne!(first.vshard(), second.vshard());
+    activate(&mut w, helpers[l], second);
+    let g2 = GroupId(2);
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    let [first, second] = [first, second].map(|k| {
+        let unit = MoveUnit::VShard(k.vshard());
+        let (r, base) = move_step(&mut w, &helpers, &mut s3, l, Admin::ExportLive { group: GROUP, unit, epoch: 2, base: None });
+        assert_eq!(r, Ok(()));
+        w.control(helpers[l], &ToEngine::Admin(Admin::Unfreeze { group: GROUP, unit, epoch: 2 }));
+        (unit, base.expect("the base"))
+    });
+    let import = |(unit, object): &(MoveUnit, plinth_core::cmd::ObjectRef)| Admin::Import { group: g2, unit: *unit, object: object.clone() };
+
+    // Put an uncommitted batch into `g2`'s `pending` so subsequent proposals
+    // collect in the open batcher instead of closing on idle.
+    w.cut = Some(l2);
+    w.control(helpers[l2], &ToEngine::Admin(Admin::SetFollowers { group: g2, mode: plinth_core::config::FollowerApply::Spare }));
+    assert!(w.quiesce());
+
+    // Stage and propose both distinct imports at the exact same virtual time
+    // (before `batch_close_us` fires).
+    w.control(helpers[l2], &ToEngine::Admin(import(&first)));
+    for _ in 0..8 {
+        assert!(w.quiesce());
+        serve_move(&mut w, &helpers, &mut s3);
+    }
+    w.control(helpers[l2], &ToEngine::Admin(import(&second)));
+    for _ in 0..8 {
+        assert!(w.quiesce());
+        serve_move(&mut w, &helpers, &mut s3);
+    }
+
+    // Reconnect the leader: both imports must commit and apply cleanly.
+    w.cut = None;
+    let mut done = Vec::new();
+    assert!(w.run_until(5_000, |w| {
+        done.extend(serve_move(w, &helpers, &mut s3).done);
+        done.iter().any(|(_, a, _)| *a == import(&first)) && done.iter().any(|(_, a, _)| *a == import(&second))
+    }), "concurrent imports livelocked apply: done={done:?}, {}", w.describe());
+    let answer = |a: Admin| done.iter().find(|(_, x, _)| *x == a).map(|(_, _, r)| r.clone());
+    assert_eq!(answer(import(&first)), Some(Ok(())));
+    assert_eq!(answer(import(&second)), Some(Ok(())));
+}
+
+/// Large commands (e.g. `IndexMerge` with large `carried` lists, even at
+/// `batch_close_bytes = BATCH_CLOSE_MAX`) must never coalesce into a single
+/// Raft entry exceeding `PEER_FRAME_MAX` and permanently stalling replication.
+#[test]
+fn large_commands_never_propose_a_raft_entry_over_peer_frame_max() {
+    use plinth_core::cmd::{CarriedRun, KeyMerge, ObjectRef};
+    use plinth_core::limits::BATCH_CLOSE_MAX;
+
+    let (mut w, helpers, l) = serving_cluster_with(Tune { batch_close_bytes: BATCH_CLOSE_MAX, ..Tune::default() });
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+
+    // Hold a batch in `pending` so subsequent proposals enter the open batcher.
+    w.cut = Some(l);
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 2, request: send(key, 2) }));
+    assert!(w.quiesce());
+
+    // Three ~4.08 MiB `IndexMerge` commands in one turn: each fits below
+    // `BATCH_CLOSE_MAX`, but coalesced together they exceed `PEER_FRAME_MAX`.
+    let carried = vec![CarriedRun { offset: 0, record: 0 }; 340_000];
+    for n in 0..3u64 {
+        let admin = Admin::IndexMerge {
+            group: GROUP,
+            merged: ObjectRef { key: format!("runs/1/{n}.blk"), len: 1, crc: n as u32 + 1 },
+            keys: vec![KeyMerge {
+                key,
+                replaces: Vec::new(),
+                offset: 0,
+                len: 0,
+                sealed: 0,
+                freed: Vec::new(),
+                carried: carried.clone(),
+            }],
+        };
+        w.control(helpers[l], &ToEngine::Admin(admin));
+    }
+    assert!(w.quiesce());
+
+    // Reconnect: followers must accept every Raft `MsgAppend` without `TooLarge`
+    // and commit subsequent client writes cleanly.
+    w.cut = None;
+    assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }), "replication stalled on oversized Raft entry");
+}

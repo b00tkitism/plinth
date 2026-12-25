@@ -3141,6 +3141,32 @@ mod tests {
     }
 
     #[test]
+    fn admission_interval_zero_with_target_nonzero_exits_at_start() {
+        let base = || config(1).tune;
+        let bad = EngineConfig { tune: Tune { admission_target_ms: 10, admission_interval_ms: 0, ..base() }, ..config(1) };
+        let why = config_error(&bad).expect("admission_interval_ms = 0 with admission_target_ms > 0 must be refused");
+        assert!(why.contains("admission_interval_ms = 0"), "{why}");
+        let mut n = Node::new(bad, 1);
+        run(&mut n, Input::Start);
+        assert!(n.should_exit());
+        let off = EngineConfig { tune: Tune { admission_target_ms: 0, admission_interval_ms: 0, ..base() }, ..config(1) };
+        assert_eq!(config_error(&off), None, "zero interval is allowed when write gate is disabled");
+    }
+
+    #[test]
+    fn periodic_memory_accounting_includes_peer_pending_queues() {
+        let mut n = Node::new(EngineConfig { memory_mib: 1, ..config(1) }, 1);
+        let mut s = sink();
+        n.peers.set_addr(nid(2), "127.0.0.1:7102".into(), &mut s);
+        let big = PeerMsg::Hello { node: nid(1), addr: "x".repeat(1 << 20) };
+        assert!(n.peers.send(nid(2), &big, &mut s));
+        assert!(n.peers.pending_bytes() >= 1 << 20);
+        s.now = n.next_status;
+        n.periodic(&mut s);
+        assert_eq!(n.memory, MemoryLevel::Refuse, "pending peer queues must count toward memory pressure");
+    }
+
+    #[test]
     fn one_voter_with_periodic_sync_exits_at_start() {
         let mut lone = config(1);
         lone.voters = Voters::ONE;

@@ -3385,4 +3385,104 @@ mod tests {
         assert_eq!(proposed(&acts), vec![4]);
         assert!(matches!(&acts[1], InAction::Propose { cmd: KvCmd::Deliver { item: KvItem::Stamp { value: 4 }, .. }, .. }));
     }
+
+    /// Outbox `pump`, `on_spill_read`, and `from_tail` must cap each
+    /// `Deliveries` frame's bytes well below `PEER_FRAME_MAX` (at most half),
+    /// while still making progress on a single item larger than that cap.
+    #[test]
+    fn pump_and_spill_cap_frame_bytes_below_peer_frame_max() {
+        use plinth_core::limits::PEER_FRAME_MAX;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct BigItem(usize);
+        impl Item for BigItem {
+            fn heap_bytes(&self) -> usize {
+                self.0
+            }
+            fn queue_bytes(&self) -> usize {
+                self.0
+            }
+        }
+
+        struct BigSrc {
+            disk: u64,
+            last: u64,
+            item_bytes: usize,
+        }
+        impl BigSrc {
+            fn entry(&self, seq: u64) -> StreamEntry<BigItem> {
+                StreamEntry { seq: StreamSeq(seq), key: key(9), item: BigItem(self.item_bytes), unblocks: false }
+            }
+        }
+        impl OutboxSource for BigSrc {
+            type Item = BigItem;
+            fn next(&self, _: StreamKey, from: StreamSeq, max: usize) -> OutboxNext<BigItem> {
+                if from.0 <= self.disk {
+                    return OutboxNext::Read(FileRead { path: "warm/1/00000000000000000003.seg".into(), offset: 0, len: 64, keep: false });
+                }
+                OutboxNext::Entries((from.0..=self.last).take(max).map(|s| self.entry(s)).collect())
+            }
+            fn retained(&self, _: StreamKey) -> bool {
+                self.last > 0
+            }
+            fn spilled(&self, _: StreamKey, from: StreamSeq, max: usize, bytes: &[u8]) -> Option<Vec<StreamEntry<BigItem>>> {
+                (bytes == b"big").then(|| (from.0.max(1)..=self.disk).take(max).map(|s| self.entry(s)).collect())
+            }
+        }
+
+        // 1. RAM `pump`: 64 entries x 200 KiB = 12.8 MiB > PEER_FRAME_MAX.
+        let cap = PEER_FRAME_MAX / 2;
+        let ram = BigSrc { disk: 0, last: FRAME_ENTRIES_MAX as u64, item_bytes: 200 << 10 };
+        let mut o: Outbox<BigItem> = Outbox::new();
+        o.track(SK);
+        let mut sent = Vec::new();
+        let mut frame_count = 0usize;
+        while o.has_ready() {
+            for (_, entries) in o.pump(&ram, Mono(0)) {
+                let bytes: usize = entries.iter().map(|e| e.item.queue_bytes()).sum();
+                assert!(bytes <= cap, "RAM Deliveries frame {bytes} exceeds cap {cap}");
+                sent.extend(entries.iter().map(|e| e.seq.0));
+                frame_count += 1;
+            }
+        }
+        assert!(frame_count > 1, "expected multiple frames");
+        assert_eq!(sent, (1..=FRAME_ENTRIES_MAX as u64).collect::<Vec<_>>());
+
+        // 2. Spilled record (`on_spill_read` + `from_tail`): 64 entries x 200 KiB.
+        let spill = BigSrc { disk: FRAME_ENTRIES_MAX as u64, last: FRAME_ENTRIES_MAX as u64, item_bytes: 200 << 10 };
+        let mut o: Outbox<BigItem> = Outbox::new();
+        o.track(SK);
+        assert!(o.pump(&spill, Mono(0)).is_empty());
+        let reads = o.take_reads();
+        assert_eq!(reads.len(), 1);
+        let first = o.on_spill_read(SK, reads[0].1, Some(b"big"), &spill, Mono(0)).expect("first spill frame");
+        let first_bytes: usize = first.iter().map(|e| e.item.queue_bytes()).sum();
+        assert!(first_bytes <= cap, "spill Deliveries frame {first_bytes} exceeds cap {cap}");
+        let mut sent: Vec<u64> = first.iter().map(|e| e.seq.0).collect();
+        while sent.len() < FRAME_ENTRIES_MAX {
+            for (_, entries) in o.pump(&spill, Mono(0)) {
+                let bytes: usize = entries.iter().map(|e| e.item.queue_bytes()).sum();
+                assert!(bytes <= cap, "tail Deliveries frame {bytes} exceeds cap {cap}");
+                sent.extend(entries.iter().map(|e| e.seq.0));
+            }
+            for (stream, from, _) in o.take_reads() {
+                let more = o.on_spill_read(stream, from, Some(b"big"), &spill, Mono(0)).expect("next spill frame");
+                let bytes: usize = more.iter().map(|e| e.item.queue_bytes()).sum();
+                assert!(bytes <= cap, "re-read spill Deliveries frame {bytes} exceeds cap {cap}");
+                sent.extend(more.iter().map(|e| e.seq.0));
+            }
+        }
+        assert_eq!(sent, (1..=FRAME_ENTRIES_MAX as u64).collect::<Vec<_>>());
+
+        // 3. Single item larger than the byte cap still makes progress (1 per frame).
+        let huge = BigSrc { disk: 0, last: 2, item_bytes: cap + 1024 };
+        let mut o: Outbox<BigItem> = Outbox::new();
+        o.track(SK);
+        let f1 = o.pump(&huge, Mono(0));
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), vec![1]);
+        let f2 = o.pump(&huge, Mono(0));
+        assert_eq!(f2.len(), 1);
+        assert_eq!(f2[0].1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), vec![2]);
+    }
 }

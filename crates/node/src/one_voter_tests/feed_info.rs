@@ -17,9 +17,10 @@ fn a_leader_tells_its_history_applied_end_and_stored_segments() {
 }
 
 /// Across many led groups with long `FeedHistory::terms`, a `FeedInfo` reply
-/// frame must stay within `CLIENT_FRAME_MAX`, returning overflow groups in
-/// `not_leader` with this engine as hint so the relay fetches them in the
-/// next round; and even a single group with > `FEED_INFO_ENTRIES_MAX` terms
+/// frame must stay within `CLIENT_FRAME_MAX`, omitting overflow led groups
+/// from both `infos` and `not_leader` (so the relay re-asks without resetting
+/// healthy groups), while still reporting genuinely non-led groups in
+/// `not_leader`; and even a single group with > `FEED_INFO_ENTRIES_MAX` terms
 /// must stay decodable within `CLIENT_FRAME_MAX`.
 #[test]
 fn feed_info_reply_never_exceeds_client_frame_max() {
@@ -54,13 +55,15 @@ fn feed_info_reply_never_exceeds_client_frame_max() {
     };
 
     let all: Vec<GroupId> = (1..=GROUPS).map(GroupId).collect();
-    let (len1, (infos1, rest1)) = ask_raw(&mut c, 1, all);
+    let mut with_missing = all.clone();
+    with_missing.push(GroupId(99));
+    let (len1, (infos1, rest1)) = ask_raw(&mut c, 1, with_missing);
     assert!(len1 <= CLIENT_FRAME_MAX, "FeedInfo frame {len1} exceeds CLIENT_FRAME_MAX ({CLIENT_FRAME_MAX})");
-    assert!(!infos1.is_empty() && !rest1.is_empty(), "expected partial batch: infos={}, rest={}", infos1.len(), rest1.len());
-    assert_eq!(infos1.len() + rest1.len(), GROUPS as usize);
-    assert!(rest1.iter().all(|(_, hint)| *hint == Some(nid(1))), "overflow groups must hint this leader: {rest1:?}");
+    assert!(!infos1.is_empty() && infos1.len() < GROUPS as usize, "expected partial batch: infos={}, rest={}", infos1.len(), rest1.len());
+    assert_eq!(rest1, vec![(GroupId(99), None)], "healthy led overflow groups must be omitted from not_leader, leaving only truly non-led groups: {rest1:?}");
 
-    let remaining: Vec<GroupId> = rest1.into_iter().map(|(g, _)| g).collect();
+    let got: std::collections::BTreeSet<GroupId> = infos1.iter().map(|i| i.group).collect();
+    let remaining: Vec<GroupId> = all.into_iter().filter(|g| !got.contains(g)).collect();
     let (len2, (infos2, rest2)) = ask_raw(&mut c, 2, remaining);
     assert!(len2 <= CLIENT_FRAME_MAX, "second FeedInfo frame {len2} exceeds CLIENT_FRAME_MAX ({CLIENT_FRAME_MAX})");
     assert!(rest2.is_empty(), "remaining groups must fit in round 2: {rest2:?}");
