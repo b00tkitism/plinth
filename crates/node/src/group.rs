@@ -1606,7 +1606,12 @@ impl<E: NodeEngine> Group<E> {
             // write it acknowledged. A flag check once it is recorded.
             self.tail_guard_until = None;
             self.unsure = None;
-            raw.mut_store().boot_whole(&mut sink.out);
+            // Behind the entries that made it whole: a crash that takes some
+            // of them then takes the record too, or leaves damage.
+            let unwritten = &raw.raft.raft_log.unstable;
+            if unwritten.entries.is_empty() && unwritten.snapshot.is_none() {
+                raw.mut_store().boot_whole(&mut sink.out);
+            }
         } else {
             if self.tail_guard_until == Some(NEVER) && raw.raft.promotable() {
                 // Its log has the change that made it a voter, and the

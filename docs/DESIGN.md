@@ -314,7 +314,8 @@ to it or answered its question for 20 s ("Members that come, forget and go"):
 the voters left may not know that they are voters.
 
 The guard clears once the member's commit reaches the leader's through
-verified entries. If it cannot catch up (no quorum of intact members, and not
+verified entries. The log records this boot only behind those entries, so a
+crash before they are in it leaves the guard on. If it cannot catch up (no quorum of intact members, and not
 every member reachable), its vote counts in full again after
 `lost_tail_grace_ms` (10 s) when another member that also lost its tail
 answered it, or after `lost_tail_alone_ms` (10 min) when none did. The members
