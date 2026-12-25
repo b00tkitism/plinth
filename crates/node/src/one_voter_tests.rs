@@ -745,6 +745,45 @@ fn a_status_fits_a_frame_however_many_files_are_dead() {
     }
 }
 
+/// A leader tells its helper which block files the members keep as it begins
+/// to serve: the live ones and those that died just now, a long list in parts
+/// that each fit in a frame.
+#[test]
+fn a_leader_tells_every_block_file_the_members_keep() {
+    use plinth_core::{cold::FileId, control::FromEngine, limits::CLIENT_FRAME_MAX};
+    let live = [40_000, 3];
+    let mut c = many_written(live.len() as u64, |cfg| cfg);
+    let group = |n: usize| GroupId(n as u64 + 1);
+    let file = |g: usize, n: u64| FileId { group: group(g), gen: LogIndex(n), crc: u32::MAX, len: 1 << 40 };
+    let mut applied = Vec::new();
+    for (i, n) in live.into_iter().enumerate() {
+        let leader = c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads");
+        let cold = &mut leader.state_mut().sh.units.cold;
+        (0..n).for_each(|k| cold.add(file(i, k), 1));
+        cold.written(file(i, n));
+        assert!(matches!(c.ask(0, 1_000, send(key(i as u64 + 1), 1)), KvReply::Done { .. }));
+        let leader = c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads");
+        leader.list_dead_soon();
+        applied.push(leader.state_mut().applied());
+    }
+    c.w.take_frames(c.helpers[0]);
+    let mut lists: BTreeMap<GroupId, (Vec<FileId>, bool)> = BTreeMap::new();
+    c.w.run_until(10_000, |_| false);
+    for frame in c.w.take_frames(c.helpers[0]) {
+        assert!(frame.len() < CLIENT_FRAME_MAX / 3, "a frame of {} bytes", frame.len());
+        let Ok(FromEngine::KeptBlocks { group: g, below, after, files, more }) = plinth_wire::from_bytes(&frame) else { continue };
+        assert!(below >= applied[g.0 as usize - 1], "group {g:?}: {below:?}");
+        let (list, open) = lists.entry(g).or_insert((Vec::new(), true));
+        assert_eq!((list.last(), *open), (after.as_ref(), true), "group {g:?}: goes on where it stopped");
+        list.extend(files);
+        *open = more;
+    }
+    for (i, n) in live.into_iter().enumerate() {
+        let (list, open) = lists.remove(&group(i)).unwrap_or_else(|| panic!("no list of group {i}"));
+        assert!(!open && list == (0..=n).map(|k| file(i, k)).collect::<Vec<_>>(), "group {i}: {} files", list.len());
+    }
+}
+
 /// Counts the records that say `what`.
 struct CountLines {
     what: &'static str,

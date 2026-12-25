@@ -8,7 +8,7 @@
 
 use crate::heal;
 use crate::heal::Gap;
-use crate::jobs::FetchFailed;
+use crate::jobs::{FetchFailed, KeptBlocks};
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
 use crate::proto::{AdminCall, AdminReply, AdminRequest, SnapEnd};
 use plinth_core::cmd::{KeyMerge, ObjectRef, RunRef};
@@ -332,6 +332,9 @@ pub enum Action {
     },
     /// Publish the engine's latest status to the keeper task.
     Statuses(Vec<GroupStatus>),
+    /// Remove the block files of a group led here that its members do not
+    /// keep, and tell the other members.
+    KeptBlocks(GroupId, KeptBlocks),
     /// Build a group's reindex job into one block file, store it and
     /// verify it (`jobs::reindex`).
     Reindex {
@@ -351,9 +354,10 @@ pub enum Action {
     },
     /// Remove a local block file whose `IndexMerge` never applied (not
     /// sent, or refused): no state refers to it or ever lists it dead. S3
-    /// keeps its copy, marked as dead for the members that mirrored it. The
-    /// group runs no new job until `OrphanRemoved`, so the removal never
-    /// meets a new file of the same name.
+    /// keeps its copy; the members that mirrored it drop theirs as no list
+    /// says to keep it (`KeptBlocks`). The group runs no new job until
+    /// `OrphanRemoved`, so the removal never meets a new file of the same
+    /// name.
     RemoveOrphan {
         /// Group.
         group: GroupId,
@@ -452,6 +456,8 @@ pub struct Core {
     /// Groups with a reindex job running, or its merge waiting for the
     /// engine, or its unused file being removed.
     reindexing: BTreeSet<GroupId>,
+    /// Lists of block files to keep whose parts are still coming.
+    kept: BTreeMap<GroupId, KeptBlocks>,
     /// Restored bases being stored, (from, to), with who waits for each.
     restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
     /// Groups whose `FromEngine::DrainKeys` scan runs.
@@ -492,6 +498,7 @@ impl Core {
             base_verified: BTreeMap::new(),
             pruned: BTreeMap::new(),
             reindexing: BTreeSet::new(),
+            kept: BTreeMap::new(),
             restore_waiters: Vec::new(),
             drain_scans: BTreeSet::new(),
         }
@@ -618,6 +625,7 @@ impl Core {
         // The next engine numbers its requests afresh: a running fetch
         // never stands for one of them.
         self.fetching.clear();
+        self.kept.clear();
         for (admin, p) in self.pending.drain(..) {
             // Its answer never comes. A job that still runs keeps its group:
             // a second one would build the same file.
@@ -675,6 +683,7 @@ impl Core {
                 self.on_admin_done(&admin, result)
             }
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(group, gen, limits, drain, jobs, carry),
+            FromEngine::KeptBlocks { group, below, after, files, more } => self.on_kept_blocks(group, below, after, files, more),
             // One scan per group at a time; an ask meanwhile is dropped
             // (the engine asks again).
             FromEngine::DrainKeys { group, files, max, after } => match self.drain_scans.insert(group) {
@@ -682,6 +691,26 @@ impl Core {
                 false => vec![],
             },
         }
+    }
+
+    /// A part of the list of a group's block files to keep. One that does not
+    /// go on where the part before ended is of a list that began while the
+    /// link was down: the next list is a whole one.
+    fn on_kept_blocks(&mut self, group: GroupId, below: LogIndex, after: Option<FileId>, files: Vec<FileId>, more: bool) -> Vec<Action> {
+        let before = self.kept.remove(&group);
+        let mut kept = match after {
+            None => KeptBlocks { below, files: Vec::new() },
+            Some(last) => match before.filter(|k| k.files.last() == Some(&last)) {
+                Some(kept) => kept,
+                None => return vec![],
+            },
+        };
+        kept.files.extend(files);
+        if more {
+            self.kept.insert(group, kept);
+            return vec![];
+        }
+        vec![Action::KeptBlocks(group, kept)]
     }
 
     /// One job per group at a time; repeats while it runs are ignored.
@@ -1007,7 +1036,8 @@ impl Core {
             // A refused merge never applies, so its file is no state's. One
             // proposed before the leadership was lost may still commit
             // through the next leader: kept (then the state lists it dead if
-            // no key took it).
+            // no key took it). If it never does, no list says to keep it
+            // (`KeptBlocks`).
             (Pending::Reindex(_), Err(AdminError::Unknown(e))) => {
                 return vec![Action::Log(format!("reindex outcome not known (kept): {e}"))];
             }
@@ -1913,6 +1943,30 @@ mod tests {
 
     fn changed(path: &str) -> Action {
         Action::ToEngine(ToEngine::FileChanged { path: path.into() })
+    }
+
+    /// The parts of a list of kept block files make one list. One of a list
+    /// whose first part is not there says nothing.
+    #[test]
+    fn the_parts_of_a_list_of_kept_blocks_are_put_together() {
+        let mut c = core();
+        let file = |gen| FileId { group: GroupId(1), gen: LogIndex(gen), crc: 1, len: 4 };
+        let part = |after: Option<u64>, gens: &[u64], more| {
+            let files = gens.iter().map(|gen| file(*gen)).collect();
+            CoreEvent::Engine(FromEngine::KeptBlocks { group: GroupId(1), below: LogIndex(100), after: after.map(file), files, more })
+        };
+        let list = |below, gens: &[u64]| vec![Action::KeptBlocks(GroupId(1), KeptBlocks { below: LogIndex(below), files: gens.iter().map(|gen| file(*gen)).collect() })];
+        assert_eq!(c.handle(part(None, &[1, 2], true)), vec![]);
+        assert_eq!(c.handle(part(Some(2), &[5], true)), vec![]);
+        assert_eq!(c.handle(part(Some(5), &[8], false)), list(100, &[1, 2, 5, 8]));
+        // The start of this one is another's; this one lost its start with the link.
+        assert_eq!(c.handle(part(None, &[1], true)), vec![]);
+        assert_eq!(c.handle(part(Some(2), &[3], false)), vec![]);
+        assert_eq!(c.handle(part(None, &[1], true)), vec![]);
+        c.handle(CoreEvent::EngineDown);
+        c.handle(CoreEvent::EngineUp);
+        assert_eq!(c.handle(part(Some(1), &[3], false)), vec![]);
+        assert_eq!(c.handle(part(None, &[], false)), list(100, &[]), "a group without files");
     }
 
     #[test]

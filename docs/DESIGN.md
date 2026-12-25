@@ -1210,13 +1210,20 @@ pages into its new file. The count is rebuilt on restore, and the dead list
 travels in the snapshot. A dead file stays listed for an hour of the group's
 running time; a stop of the whole group counts as 10 minutes of it. A status
 names 16,384 dead files at most, so that it fits in a frame: a longer list, and
-the lists of many groups, go out over several statuses. The leader's helper also leaves a small marker in S3 for each dead file, and for the file of a
-job that never applied. The other members' helpers look for the marker of every
-block file they hold, after a start and once a day, so a member that was away for
-longer than the list reaches back still drops its copies. A file's name starts
-with the last log entry its leader had applied, which is past the empty entry
-that every leadership begins with. So a job of an earlier leader, whose helper
-may end it late and mark its file, never has the name of a later leader's file.
+the lists of many groups, go out over several statuses.
+
+A dead file can miss that hour: S3 did not answer, or a member was away. The
+file of a job that never applied is never listed at all. So the leader also
+tells its helper which block files its state keeps (`FromEngine::KeptBlocks`),
+when it begins to lead and once an hour, at most 16,384 names a second. The
+helper writes that list to S3 (`runs/<group>/kept`), and every member's helper
+removes the local files that are older than the list and not on it, each once S3
+holds it. The other members' helpers read the list after a start and once an
+hour. A file's name starts with the last log entry its leader had applied when
+it handed out the job, so the file of a job that still runs counts as newer than
+the list. That entry is past the empty entry that every leadership begins with.
+So a job of an earlier leader, whose helper may end it late and remove its file,
+never has the name of a later leader's file.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are

@@ -9,7 +9,7 @@ use crate::files::{
     resolve, side_index_prefix, sync_dir, tmp_path, Kind,
 };
 use crate::heal::Gap;
-use crate::store::{unix_ms, verifies, Downloaded, ObjectMeta, ObjectStore, StoreError};
+use crate::store::{lock, unix_ms, verifies, Downloaded, ObjectMeta, ObjectStore, StoreError};
 use plinth_core::cmd::{KeyMerge, ObjectRef, PagesFreed, RunFile, RunRef};
 use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
 use plinth_core::engine::{BlockDone, EngineFiles};
@@ -19,7 +19,7 @@ use plinth_state::warm::{follows, segment_path, SEG_HEAD_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Semaphore;
 
@@ -1362,9 +1362,6 @@ pub(crate) async fn read_range(path: &Path, offset: u64, len: u64) -> std::io::R
 /// the engine is told of it exactly then, and a crash in between leaves at
 /// most an object in S3 that no key refers to (a retry of the same job
 /// finds it identical; a later job has another `gen`, so another name).
-/// An earlier job of the same name that never applied left a dead marker
-/// (`remove_orphan`): it goes first, so that keepers keep this file. If it
-/// cannot, they only read the file from S3 when they need it.
 /// `slots` are the stores' upload slots (index as `stores`).
 pub async fn store_block<S: ObjectStore>(
     stores: &[Arc<S>],
@@ -1389,9 +1386,6 @@ pub async fn store_block<S: ObjectStore>(
             return Err(format!("{key}: no upload slots for every store"));
         }
         for (store, slots) in stores.iter().zip(slots) {
-            if let Err(e) = store.delete(&dead_marker(id)).await {
-                eprintln!("plinth-helper: {key} may stay marked as dead: {e}");
-            }
             // The key names the CRC: an existing object is the same file.
             upload_path(store.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
         }
@@ -1776,24 +1770,58 @@ async fn download_block<S: ObjectStore>(store: &S, data_dir: &str, id: &FileId) 
     result
 }
 
-/// S3 key of the marker that says block file `id` is dead:
-/// `runs/<group>/dead/<name>`. Keepers never download a marked
-/// file and drop their copy of it. Markers stay (one goes only if a job
-/// writes a file of that name again, `store_block`).
-pub fn dead_marker(id: &FileId) -> String {
-    let dir = format!("runs/{}/", id.group.0);
-    id.key().replacen(&dir, &format!("{dir}dead/"), 1)
-}
-
 /// S3 key of a group's dead list: the block files the leader's state lists
 /// as dead (at most the last hour's), one key per line. The leader rewrites
-/// it as it changes; running keepers delete their copies from it, and find
-/// what it no longer lists by the markers (`Keeper::drop_marked`). A name
-/// cursor over the markers would miss files that die out of `gen` order (a
-/// quiet key keeps an old file alive long after newer ones died).
+/// it as it changes, and running keepers delete their copies from it. What
+/// is on no such list any more goes by [`KeptBlocks`].
 pub fn dead_list_key(group: GroupId) -> String {
     format!("runs/{}/dead-list", group.0)
 }
+
+/// S3 key of the [`KeptBlocks`] of a group, which the leader writes for its
+/// keepers.
+pub fn kept_blocks_key(group: GroupId) -> String {
+    format!("runs/{}/kept", group.0)
+}
+
+/// Which block files the members of a group keep, as its leader's state
+/// tells (`FromEngine::KeptBlocks`). It says so of every file, so one that
+/// this member did not hear was dead goes too, whatever kept it from that.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptBlocks {
+    /// A file with a `gen` from here on may be newer than the list: kept.
+    pub below: LogIndex,
+    /// The files kept, sorted.
+    pub files: Vec<FileId>,
+}
+
+impl KeptBlocks {
+    /// Whether the members keep a copy of block file `id` of this group.
+    pub fn keeps(&self, id: &FileId) -> bool {
+        id.gen >= self.below || self.files.binary_search(id).is_ok()
+    }
+
+    /// The object's bytes: `below`, then the files' keys, one per line.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = format!("{}\n", self.below.0);
+        for id in &self.files {
+            out.push_str(&id.key());
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    /// The list of `group` in an object's bytes; `None` for anything else.
+    fn decode(group: GroupId, bytes: &[u8]) -> Option<Self> {
+        let mut lines = std::str::from_utf8(bytes).ok()?.lines();
+        let below = LogIndex(lines.next()?.parse().ok()?);
+        let files: Vec<FileId> = lines.map(|key| FileId::parse(key).filter(|id| id.group == group)).collect::<Option<_>>()?;
+        files.is_sorted().then_some(Self { below, files })
+    }
+}
+
+/// Per group led here, the list to work on in the next GC pass.
+pub type KeptLists = Arc<Mutex<BTreeMap<GroupId, KeptBlocks>>>;
 
 /// S3 key of a group's warm floor ([`Floor`]), which the leader writes for
 /// its keepers.
@@ -1871,29 +1899,37 @@ pub async fn read_floor<S: ObjectStore>(store: &S, data_dir: &str, group: GroupI
 }
 
 /// A small object's bytes (`None` if there is none), through a temp file.
-async fn get_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
+async fn get_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str) -> Result<Option<Vec<u8>>, FetchFailed> {
     let tmp = tmp_path(data_dir, key);
     let result = match store.get_to_file(key, &tmp).await {
         Ok(None) => Ok(None),
-        Ok(Some(d)) if d.intact() => tokio::fs::read(&tmp).await.map(Some).map_err(|e| format!("read {key}: {e}")),
-        Ok(Some(d)) => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
-        Err(e) => Err(format!("{key}: {e}")),
+        Ok(Some(d)) if d.intact() => tokio::fs::read(&tmp).await.map(Some).map_err(|e| format!("read {key}: {e}").into()),
+        Ok(Some(d)) => Err(FetchFailed::damaged(key, &d)),
+        Err(e) => Err(format!("{key}: {e}").into()),
     };
     let _ = tokio::fs::remove_file(&tmp).await;
     result
 }
 
-/// Put a small object once (no retry loop: the caller's next pass tries
-/// again), through a temp file.
-async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8], rule: PutRule) -> Result<(), String> {
+/// The [`KeptBlocks`] of `group` as its leader last wrote them. `None` if
+/// there are none, or damaged ones: the leader writes them again.
+async fn read_kept<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) -> Result<Option<KeptBlocks>, String> {
+    match get_small(store, data_dir, &kept_blocks_key(group)).await {
+        Err(FetchFailed::Damaged { .. }) => Ok(None),
+        bytes => Ok(bytes?.and_then(|b| KeptBlocks::decode(group, &b))),
+    }
+}
+
+/// Put a small object once, over one with other contents (no retry loop:
+/// the caller's next pass tries again), through a temp file.
+async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8]) -> Result<(), String> {
     let tmp = tmp_path(data_dir, key);
     let result = async {
         tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("write {key}: {e}"))?;
         let crc = crc32c::crc32c(bytes);
-        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, rule).await.map_err(|e| format!("{key}: {e}"))? {
+        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, PutRule::Replace).await.map_err(|e| format!("{key}: {e}"))? {
             Put::Done => Ok(()),
-            Put::Differs(m) => Err(format!("ALARM: {key} exists with other contents (len {} crc {:?})", m.len, m.crc)),
-            Put::NotVisible => Err(format!("{key} not visible after the put")),
+            Put::Differs(_) | Put::NotVisible => Err(format!("{key} not visible after the put")),
         }
     }
     .await;
@@ -1943,41 +1979,41 @@ async fn remove_dead_file<'a, S: ObjectStore + 'a>(stores: impl IntoIterator<Ite
     remove_local(data_dir, &key).await
 }
 
-/// Mark block file `id` as dead in every store.
-async fn mark_dead<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, id: &FileId) -> Result<(), String> {
-    for store in stores {
-        put_small(store.as_ref(), data_dir, &dead_marker(id), b"", PutRule::CreateOnly).await?;
-    }
-    Ok(())
-}
-
-/// Remove the local copy of block file `key`, written by a job that never
-/// applied, and mark it as dead, so that the members that mirrored it drop
-/// theirs. No other leader's job writes a file of this name (`FileId::gen`),
-/// and one of the same leader comes later (`Action::RemoveOrphan`) and removes
-/// the mark. S3 keeps the file. `Ok(false)` if there is none here.
-pub async fn remove_orphan<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, key: &str) -> Result<bool, String> {
-    let removed = remove_local(data_dir, key).await?;
-    if let Some(id) = FileId::parse(key) {
-        if let Err(e) = mark_dead(stores, data_dir, &id).await {
-            eprintln!("plinth-helper: other members may keep {key}: {e}");
+/// [`remove_dead_file`], adding its path to `changed` if it was here. A
+/// failure is logged; false: the file may still be here.
+async fn drop_block<'a, S: ObjectStore + 'a>(stores: impl IntoIterator<Item = &'a S>, data_dir: &str, id: &FileId, changed: &mut Vec<String>) -> bool {
+    match remove_dead_file(stores, data_dir, id).await {
+        Ok(removed) => {
+            changed.extend(removed.then(|| id.key()));
+            true
+        }
+        Err(e) => {
+            eprintln!("plinth-helper: gc: {e}");
+            false
         }
     }
-    Ok(removed)
+}
+
+/// The local block files of `group` that its members do not keep.
+fn unkept_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> Vec<FileId> {
+    let mut files = tokio::task::block_in_place(|| local_blocks(data_dir, group));
+    files.retain(|id| !keep.keeps(id));
+    files
 }
 
 /// The leader side of GC, one pass per GC pass
 /// ([`gc_pass`]) over the groups this node leads: remove the block files the
 /// state lists as dead (`GroupStatus.dead_blocks`, sent every 30 s and at
-/// once by a new leader; `None` in the statuses between) and mark each in
-/// every store, then write the group's dead list and warm floor for its
-/// keepers.
+/// once by a new leader; `None` in the statuses between), then write the
+/// group's dead list and warm floor for its keepers; once an hour also what
+/// else its members do not keep ([`KeptBlocks`]).
 /// Nothing is deleted from S3. What it did is kept in memory only, so after
-/// a restart it repeats the removals (missing files are fine) and finds the
-/// markers already there.
+/// a restart it repeats the removals (missing files are fine).
 #[derive(Default)]
 pub struct Collector {
     groups: BTreeMap<GroupId, Collected>,
+    /// Lists of block files to keep that no pass has seen yet.
+    kept: KeptLists,
     /// Files removed since the last `take_changed`.
     changed: Vec<String>,
 }
@@ -1985,9 +2021,9 @@ pub struct Collector {
 /// What a [`Collector`] did for one led group.
 #[derive(Default)]
 struct Collected {
-    /// Dead block files removed here and marked in every store (pruned to
-    /// the state's current list).
-    marked: BTreeSet<String>,
+    /// Dead block files removed here, each in every store (pruned to the
+    /// state's current list).
+    removed: BTreeSet<String>,
     /// The dead list object last written to every store.
     list: Option<Vec<u8>>,
     /// The floor object last written to every store.
@@ -1995,6 +2031,11 @@ struct Collected {
 }
 
 impl Collector {
+    /// A collector that takes the lists of block files to keep from `kept`.
+    pub fn new(kept: KeptLists) -> Self {
+        Self { kept, ..Self::default() }
+    }
+
     /// Relative paths of the files removed since the last call (the engine
     /// must be told).
     pub fn take_changed(&mut self) -> Vec<String> {
@@ -2008,20 +2049,42 @@ impl Collector {
         let led: Vec<&GroupStatus> = statuses.iter().filter(|s| s.role == Role::Leader).collect();
         // A group led again later rewrites its objects.
         self.groups.retain(|g, _| led.iter().any(|s| s.group == *g));
+        let mut kept = std::mem::take(&mut *lock(&self.kept));
         let (mut n, mut first_err) = (0, None);
         for s in led {
-            match self.collect_group(stores, data_dir, s).await {
-                Ok(k) => n += k,
-                Err(e) => {
-                    first_err.get_or_insert(format!("group {}: {e}", s.group.0));
+            let mut results = vec![self.collect_group(stores, data_dir, s).await];
+            if let Some(kept) = kept.remove(&s.group) {
+                results.push(self.drop_unkept(stores, data_dir, s.group, &kept).await);
+            }
+            for result in results {
+                match result {
+                    Ok(k) => n += k,
+                    Err(e) => {
+                        first_err.get_or_insert(format!("group {}: {e}", s.group.0));
+                    }
                 }
             }
         }
         first_err.map_or(Ok(n), Err)
     }
 
+    /// Remove the block files of `group` that are not in `keep`, each once
+    /// every store holds it, and give the keepers the list. What fails waits
+    /// for the next one. Returns how many local files were removed.
+    async fn drop_unkept<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, group: GroupId, keep: &KeptBlocks) -> Result<usize, String> {
+        let before = self.changed.len();
+        for id in unkept_blocks(data_dir, group, keep) {
+            drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, &mut self.changed).await;
+        }
+        let bytes = keep.encode();
+        for store in stores {
+            put_small(store.as_ref(), data_dir, &kept_blocks_key(group), &bytes).await?;
+        }
+        Ok(self.changed.len() - before)
+    }
+
     async fn collect_group<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, s: &GroupStatus) -> Result<usize, String> {
-        let Self { groups, changed } = self;
+        let Self { groups, changed, .. } = self;
         let c = groups.entry(s.group).or_default();
         let n = match &s.dead_blocks {
             Some(list) => Self::remove_dead(c, changed, stores, data_dir, s.group, list).await?,
@@ -2030,17 +2093,16 @@ impl Collector {
         let floor = Floor::for_keepers(s).encode();
         if let Some(bytes) = floor.filter(|b| c.floor.as_ref() != Some(b)) {
             for store in stores {
-                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes, PutRule::Replace).await?;
+                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes).await?;
             }
             c.floor = Some(bytes);
         }
         Ok(n)
     }
 
-    /// Remove and mark the files of the state's full dead `list`, then
-    /// rewrite the group's dead list object if it changed. A file that could
-    /// not be removed yet is not marked. Returns how many local files were
-    /// removed.
+    /// Remove the files of the state's full dead `list`, then rewrite the
+    /// group's dead list object if it changed. A file that could not be
+    /// removed yet is not on it. Returns how many local files were removed.
     async fn remove_dead<S: ObjectStore>(
         c: &mut Collected,
         changed: &mut Vec<String>,
@@ -2052,40 +2114,26 @@ impl Collector {
         // Only this group's block files (the state names only those).
         let dead: BTreeMap<&str, FileId> =
             list.iter().filter_map(|k| FileId::parse(k).filter(|id| id.group == group).map(|id| (k.as_str(), id))).collect();
-        c.marked.retain(|k| dead.contains_key(k.as_str()));
-        let mut n = 0;
+        c.removed.retain(|k| dead.contains_key(k.as_str()));
+        let before = changed.len();
         for (key, id) in dead {
-            if c.marked.contains(key) {
-                continue;
+            if !c.removed.contains(key) && drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, changed).await {
+                c.removed.insert(key.to_string());
             }
-            match remove_dead_file(stores.iter().map(Arc::as_ref), data_dir, &id).await {
-                Ok(true) => {
-                    n += 1;
-                    changed.push(key.to_string());
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("plinth-helper: gc: {e}");
-                    continue;
-                }
-            }
-            mark_dead(stores, data_dir, &id).await?;
-            c.marked.insert(key.to_string());
         }
-        // Only marked files are listed: a keeper never meets a listed file
-        // without its marker.
+        // Only the files every store holds are listed.
         let mut bytes = Vec::new();
-        for k in &c.marked {
+        for k in &c.removed {
             bytes.extend_from_slice(k.as_bytes());
             bytes.push(b'\n');
         }
         if c.list.as_ref() != Some(&bytes) {
             for store in stores {
-                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes, PutRule::Replace).await?;
+                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes).await?;
             }
             c.list = Some(bytes);
         }
-        Ok(n)
+        Ok(changed.len() - before)
     }
 }
 
@@ -2155,12 +2203,6 @@ pub fn gc_lines(statuses: &[GroupStatus], removed: &[String]) -> Vec<String> {
     lines
 }
 
-/// True if block file `id` has a dead marker: a keeper never downloads it.
-async fn is_dead<S: ObjectStore>(store: &S, id: &FileId) -> Result<bool, String> {
-    let key = dead_marker(id);
-    Ok(store.head(&key).await.map_err(|e| format!("{key}: {e}"))?.is_some())
-}
-
 /// Local warm segment indexes of a group (tests: the keeper never reads
 /// the directory, see `sync_group`).
 #[cfg(test)]
@@ -2215,8 +2257,8 @@ pub struct Keeper {
     blocks: BTreeMap<GroupId, BlockCursor>,
     /// Per group, the dead list last applied (its length and CRC).
     dead_lists: BTreeMap<GroupId, ObjectMeta>,
-    /// Per group, the look at its files' dead markers.
-    marks: BTreeMap<GroupId, MarkCheck>,
+    /// Per group, the look at which block files it keeps.
+    looks: BTreeMap<GroupId, KeptLook>,
     /// Per group, the floor object last read (its length and CRC) and its value.
     floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
     /// Files created, replaced or removed since the last `take_changed`.
@@ -2228,18 +2270,19 @@ pub struct Keeper {
     leads: Option<Leads>,
 }
 
-/// How often a keeper looks at the dead marker of every block file it holds.
-const MARKS_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How often a keeper reads which block files a group keeps (its leader
+/// writes that as often).
+const KEPT_LOOK_EVERY: Duration = Duration::from_secs(3600);
 
-/// Block files of one group looked at in one pass: with many files the
-/// other groups do not wait.
-const MARKS_PER_PASS: usize = 16;
+/// Block files of one group removed in one pass after such a look: with many
+/// files the other groups do not wait.
+const UNKEPT_PER_PASS: usize = 16;
 
-/// A keeper's look at the dead markers of a group's block files.
-struct MarkCheck {
-    /// When the next look starts.
+/// A keeper's look at the [`KeptBlocks`] of a group.
+struct KeptLook {
+    /// When the next look is due.
     due: Instant,
-    /// Files of the running look that are still to be asked for.
+    /// Local files the last one found that are still to be removed.
     left: Vec<FileId>,
 }
 
@@ -2280,7 +2323,7 @@ impl BlockCursor {
 impl Keeper {
     /// A keeper with no cursors; `window` is the archive window.
     pub fn new(window: Duration) -> Self {
-        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), marks: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), gaps: BTreeSet::new(), leads: None }
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), looks: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), gaps: BTreeSet::new(), leads: None }
     }
 
     /// Check the newest status with `leads` before removing a group's
@@ -2430,9 +2473,8 @@ impl Keeper {
     /// The group's block files: drop the dead ones, download the new ones.
     async fn sync_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
         self.drop_dead(store, data_dir, group).await?;
-        let n = self.mirror_blocks(store, data_dir, group).await?;
-        self.drop_marked(store, data_dir, group).await?;
-        Ok(n)
+        let kept = self.drop_unkept(store, data_dir, group).await?;
+        self.mirror_blocks(store, data_dir, group, kept.as_ref()).await
     }
 
     /// The group's floor as its leader last wrote it, read again only when
@@ -2452,7 +2494,8 @@ impl Keeper {
 
     /// Remove local copies of the block files the leader lists as dead
     /// (its dead list object), when that list changed since the last pass.
-    /// What the list no longer names goes by its marker (`drop_marked`).
+    /// What it does not name any more goes with the next look
+    /// (`drop_unkept`).
     async fn drop_dead<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
         let key = dead_list_key(group);
         let Some(meta) = store.head(&key).await.map_err(|e| format!("{key}: {e}"))? else { return Ok(()) };
@@ -2463,14 +2506,7 @@ impl Keeper {
         let list = String::from_utf8_lossy(&bytes);
         let mut all = true;
         for id in list.lines().filter_map(FileId::parse).filter(|id| id.group == group) {
-            match remove_dead_file([store], data_dir, &id).await {
-                Ok(true) => self.changed.push(id.key()),
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("plinth-helper: gc: {e}");
-                    all = false;
-                }
-            }
+            all &= drop_block([store], data_dir, &id, &mut self.changed).await;
         }
         if !all {
             return Ok(());
@@ -2481,30 +2517,24 @@ impl Keeper {
         Ok(())
     }
 
-    /// Remove local copies of block files with a dead marker, whatever the
-    /// dead list names: files that died while this keeper was away or cut off
-    /// from S3, and files of jobs that never applied. Every local file is
-    /// looked at after a start and then once per `MARKS_EVERY`,
-    /// `MARKS_PER_PASS` in one pass.
-    async fn drop_marked<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<(), String> {
+    /// Remove local copies of the block files that the group's members do not
+    /// keep: those that died while this member was away or cut off from S3,
+    /// or its leader was, and those of jobs that never applied. Looked at
+    /// after a start and then once per `KEPT_LOOK_EVERY`; returns the list
+    /// if this pass read it.
+    async fn drop_unkept<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<Option<KeptBlocks>, String> {
         let now = Instant::now();
-        let check = self.marks.entry(group).or_insert(MarkCheck { due: now, left: Vec::new() });
-        if check.due <= now {
-            check.left = tokio::task::block_in_place(|| local_blocks(data_dir, group));
-            check.due = now + MARKS_EVERY;
+        let look = self.looks.entry(group).or_insert(KeptLook { due: now, left: Vec::new() });
+        let mut kept = None;
+        if look.due <= now {
+            kept = read_kept(store, data_dir, group).await?;
+            look.left = kept.as_ref().map_or(Vec::new(), |keep| unkept_blocks(data_dir, group, keep));
+            look.due = now + KEPT_LOOK_EVERY;
         }
-        for _ in 0..MARKS_PER_PASS {
-            let Some(id) = check.left.last() else { break };
-            if is_dead(store, id).await? {
-                match remove_dead_file([store], data_dir, id).await {
-                    Ok(true) => self.changed.push(id.key()),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("plinth-helper: gc: {e}"),
-                }
-            }
-            check.left.pop();
+        for id in look.left.split_off(look.left.len().saturating_sub(UNKEPT_PER_PASS)) {
+            drop_block([store], data_dir, &id, &mut self.changed).await;
         }
-        Ok(())
+        Ok(kept)
     }
 
     /// Download the group's block files that are not local: they hold its
@@ -2513,9 +2543,10 @@ impl Keeper {
     /// listing restarts at the cursor's gen ([`BlockCursor`]). A file that
     /// shows up at a lower `gen` is from a deposed leader's job, which never
     /// applies: not needed (a read that wants it anyway fetches it). After a
-    /// restart the cursor starts at the newest local block file. A file with
-    /// a dead marker is never downloaded.
-    async fn mirror_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId) -> Result<usize, String> {
+    /// restart the cursor starts at the newest local block file. A file that
+    /// the members do not keep is not downloaded: `kept` is the list, in a
+    /// pass that read it; between two, only new files are met here.
+    async fn mirror_blocks<S: ObjectStore>(&mut self, store: &S, data_dir: &str, group: GroupId, kept: Option<&KeptBlocks>) -> Result<usize, String> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.blocks.entry(group) {
             // No cursor (first pass or a restart): one directory scan,
             // kept even if S3 has nothing newer, so no rescan next pass.
@@ -2529,8 +2560,8 @@ impl Keeper {
         let after = self.blocks.get(&group).map(|c| format!("{dir}{:020}", c.gen.0));
         let mut n = 0;
         // Block names start with their 20-digit gen and ':' sorts right
-        // after '9': the listing ends before the GC objects (`dead/`,
-        // `dead-list`), whose markers grow with every dead file.
+        // after '9': the listing ends before the GC objects (`dead-list`,
+        // `kept`).
         for key in list_until(store, &dir, after, Some(&format!("{dir}:"))).await? {
             // Other names under `runs/` are not block files: skipped, and the
             // cursor stays.
@@ -2539,7 +2570,7 @@ impl Keeper {
                 continue;
             }
             let missing = tokio::fs::metadata(resolve(data_dir, &key)?).await.is_err();
-            if missing && !is_dead(store, &id).await? {
+            if missing && kept.is_none_or(|k| k.keeps(&id)) {
                 let result = download_block(store, data_dir, &id).await;
                 if self.got(group, result)? {
                     n += 1;
@@ -4228,7 +4259,7 @@ mod tests {
         let s = MemStore::new(DcId(1));
         let status = |g, role| GroupStatus { group: GroupId(g), role, ..keeper_status().remove(0) };
         let leader = GroupStatus { warm_floor: Some(LogIndex(30)), keep_warm: vec![LogIndex(20)], ..status(1, Role::Leader) };
-        put_small(&s, &data, &floor_key(GroupId(2)), b"all", PutRule::Replace).await.unwrap();
+        put_small(&s, &data, &floor_key(GroupId(2)), b"all").await.unwrap();
         let rules = warm_rules(&s, &data, &[leader, status(2, Role::Keeper), status(3, Role::Learner)]).await;
         assert_eq!(rules[&GroupId(1)], WarmRule { floor: Floor::Below(LogIndex(30)), keep: BTreeSet::from([LogIndex(20)]) });
         assert_eq!(rules[&GroupId(2)], WarmRule { floor: Floor::All, keep: BTreeSet::new() });
@@ -4237,7 +4268,7 @@ mod tests {
         *lock(&s.fail_gets) = 1;
         assert!(read_floor(&s, &data, GroupId(2)).await.unwrap_err().contains("injected"));
         *lock(&s.corrupt_next) = true;
-        put_small(&s, &data, &floor_key(GroupId(4)), b"5", PutRule::Replace).await.unwrap();
+        put_small(&s, &data, &floor_key(GroupId(4)), b"5").await.unwrap();
         assert!(read_floor(&s, &data, GroupId(4)).await.unwrap_err().contains("CRC"));
         assert_eq!(warm_rules(&s, &data, &[status(4, Role::Keeper)]).await[&GroupId(4)], WarmRule::default());
         assert_eq!(tmp_files(&data), 0);
@@ -4619,7 +4650,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_removes_repeat_and_markers_are_create_only() {
+    async fn local_removes_repeat_and_small_objects_are_written_over() {
         let (_d, data) = data("remove").await;
         put(&data, "runs/1/a", b"x");
         assert_eq!(remove_local(&data, "runs/1/a").await, Ok(true));
@@ -4628,12 +4659,21 @@ mod tests {
         assert!(remove_local(&data, "runs/1/dir").await.unwrap_err().contains("remove"));
         assert!(remove_local(&data, "../x").await.is_err());
         let s = MemStore::new(DcId(1));
-        s.insert("m", b"junk".to_vec());
-        assert!(put_small(&s, &data, "m", b"", PutRule::CreateOnly).await.unwrap_err().contains("ALARM"));
         *lock(&s.fail_puts) = 1;
-        assert!(put_small(&s, &data, "n", b"", PutRule::CreateOnly).await.unwrap_err().contains("injected"));
+        assert!(put_small(&s, &data, "n", b"").await.unwrap_err().contains("injected"));
         assert_eq!(get_small(&s, &data, "n").await, Ok(None));
+        for bytes in [&b"one"[..], b"other"] {
+            put_small(&s, &data, "n", bytes).await.unwrap();
+            assert_eq!(get_small(&s, &data, "n").await, Ok(Some(bytes.to_vec())), "written over");
+        }
+        s.damage("n");
+        assert!(matches!(get_small(&s, &data, "n").await, Err(FetchFailed::Damaged { .. })));
         assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// The list of a leader whose state refers to `files`, taken at `below`.
+    fn kept(below: u64, files: &[&FileId]) -> KeptBlocks {
+        KeptBlocks { below: LogIndex(below), files: files.iter().map(|id| **id).collect() }
     }
 
     /// Group 1's leader status with these dead block files.
@@ -4643,7 +4683,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_collector_removes_dead_blocks_marks_them_and_tells_keepers() {
+    async fn the_collector_removes_dead_blocks_and_tells_keepers() {
         let (_d, data) = data("collect").await;
         let a = Arc::new(MemStore::new(DcId(1)));
         let b = Arc::new(MemStore::new(DcId(2)));
@@ -4665,16 +4705,13 @@ mod tests {
         assert_eq!(c.take_changed(), vec![d1.key()]);
         assert!(!local(&d1.key()).exists() && local(&live.key()).exists());
         assert!(local(&foreign.key()).exists(), "another group's file is not ours to delete");
-        assert_eq!(dead_marker(&d1), format!("runs/1/dead/{}", &d1.key()["runs/1/".len()..]));
         let list = format!("{}\n{}\n", d1.key(), d2.key()).into_bytes();
         for s in [&a, &b] {
-            assert_eq!((s.get(&dead_marker(&d1)), s.get(&dead_marker(&d2))), (Some(vec![]), Some(vec![])));
-            assert_eq!(s.get(&dead_marker(&foreign)), None);
             assert_eq!(s.get(&dead_list_key(GroupId(1))), Some(list.clone()));
             assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"20".to_vec()), "lowered to keep_warm for keepers");
         }
         // Nothing new: nothing written (a put would fail). Statuses between
-        // two dead lists carry none (`None`): what was marked stays, the
+        // two dead lists carry none (`None`): what went stays noted, the
         // keepers' list is not rewritten.
         *lock(&a.fail_puts) = 1;
         assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
@@ -4682,12 +4719,12 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(c.pass(&stores, &data, std::slice::from_ref(&between)).await, Ok(0));
         }
-        assert_eq!(c.groups[&GroupId(1)].marked.len(), 2);
+        assert_eq!(c.groups[&GroupId(1)].removed.len(), 2);
         assert_eq!(a.get(&dead_list_key(GroupId(1))), Some(list.clone()));
         assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
         assert_eq!(*lock(&a.fail_puts), 1, "no put");
         // A restart forgets what was done: the removals repeat (nothing is
-        // there), the markers and objects are found as they are.
+        // there), the objects are found as they are.
         let mut c = Collector::default();
         assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
         assert!(c.take_changed().is_empty());
@@ -4701,7 +4738,7 @@ mod tests {
         assert_eq!(c.pass(&stores, &data, &[st.clone()]).await, Ok(0));
         assert_eq!(a.get(&dead_list_key(GroupId(1))), Some(format!("{}\n", d2.key()).into_bytes()));
         assert_eq!(a.get(&floor_key(GroupId(1))), Some(b"all".to_vec()));
-        assert!(a.get(&dead_marker(&d1)).is_some(), "markers stay: nothing is deleted from S3");
+        assert!(a.get(&d1.key()).is_some(), "nothing is deleted from S3");
         // Not the leader any more: the group is forgotten.
         st.role = Role::Keeper;
         assert_eq!(c.pass(&stores, &data, &[st]).await, Ok(0));
@@ -4712,7 +4749,7 @@ mod tests {
     /// The whole chain on a helper with no keeper groups: engine statuses
     /// through the core (a dead list, then a status without one) into a GC
     /// pass, which removes the dead block file and the covered segment,
-    /// marks the file and writes the floor, and logs what it did.
+    /// and writes the floor, and logs what it did.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_leader_status_drives_gc_on_a_helper_without_keepers() {
         use crate::core::{Action, Core, CoreEvent};
@@ -4746,7 +4783,7 @@ mod tests {
         assert_eq!(removed, vec![dead.key(), seg(3)]);
         assert!(!local(&dead.key()).exists() && !local(&seg(3)).exists());
         assert!(local(&live.key()).exists() && local(&seg(8)).exists() && local(&seg(9)).exists());
-        assert_eq!(s.get(&dead_marker(&dead)), Some(vec![]));
+        assert_eq!(s.get(&dead_list_key(GroupId(1))), Some(format!("{}\n", dead.key()).into_bytes()));
         assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"8".to_vec()));
         assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, floor 8".to_string()]);
         // The next pass has nothing to do and says so.
@@ -4808,7 +4845,7 @@ mod tests {
             }
             assert_eq!((s.get(&lost.key()), s.get(&hurt.key()), s.get(&other.key())), (Some(b"lost".to_vec()), None, Some(b"other".to_vec())));
             if leader {
-                assert_eq!(c.groups[&GroupId(1)].marked, [lost.key(), other.key()].into_iter().collect());
+                assert_eq!(c.groups[&GroupId(1)].removed, [lost.key(), other.key()].into_iter().collect());
             }
         }
     }
@@ -4825,9 +4862,7 @@ mod tests {
         for (f, bytes) in [(&old, &b"old"[..]), (&dead, b"dead"), (&live, b"live")] {
             s.insert(&f.key(), bytes.to_vec());
         }
-        for f in [&old, &dead] {
-            s.insert(&dead_marker(f), vec![]);
-        }
+        s.insert(&kept_blocks_key(GroupId(1)), kept(8, &[&live]).encode());
         s.insert(&dead_list_key(GroupId(1)), format!("{}\n{}\n", old.key(), dead.key()).into_bytes());
         // Segment 3 is covered by blocks: not fetched; segment 8 (the floor's) is.
         let (w3, w8) = (local_path(GroupId(1), Kind::Warm, LogIndex(3)), local_path(GroupId(1), Kind::Warm, LogIndex(8)));
@@ -4876,22 +4911,20 @@ mod tests {
     }
 
     /// A member that was away while files died finds the dead list without
-    /// them: it asks S3 for the marker of every block file it holds.
+    /// them: it drops what its leader's list does not keep.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_keeper_drops_files_that_died_while_it_was_away() {
         let (_d, data) = data("keeperaway").await;
         let s = MemStore::new(DcId(1));
         let held = |id: &FileId| Path::new(&data).join(id.key()).exists();
-        let files: Vec<FileId> = (1..=MARKS_PER_PASS as u64 + 3).map(|gen| FileId::of(GroupId(1), LogIndex(gen), b"block")).collect();
-        let (live, dead) = files.split_last().unwrap();
+        let files: Vec<FileId> = (1..=UNKEPT_PER_PASS as u64 + 4).map(|gen| FileId::of(GroupId(1), LogIndex(gen), b"block")).collect();
+        let [dead @ .., live, young] = files.as_slice() else { panic!() };
         for id in &files {
             put(&data, &id.key(), b"block");
             s.insert(&id.key(), b"block".to_vec());
         }
-        for id in dead {
-            s.insert(&dead_marker(id), vec![]);
-        }
         s.insert(&dead_list_key(GroupId(1)), Vec::new());
+        s.insert(&kept_blocks_key(GroupId(1)), kept(young.gen.0, &[live]).encode());
         // One is damaged here and S3 lost it: kept, and the others still go.
         put(&data, &dead[1].key(), b"bl?ck");
         s.delete(&dead[1].key()).await.unwrap();
@@ -4900,15 +4933,22 @@ mod tests {
             assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
         }
         let left: Vec<&FileId> = files.iter().filter(|id| held(id)).collect();
-        assert_eq!(left, vec![&dead[1], live]);
+        assert_eq!(left, vec![&dead[1], live, young], "the last one may be newer than the list");
         assert_eq!(k.take_changed().len(), dead.len() - 1);
-        // One that dies while S3 cannot be reached goes with the next check.
-        s.insert(&dead_marker(live), vec![]);
+        // One that dies while S3 cannot be reached goes with the next look,
+        // which a damaged list only puts off.
+        let soon = |k: &mut Keeper| k.looks.get_mut(&GroupId(1)).unwrap().due = Instant::now();
+        s.insert(&kept_blocks_key(GroupId(1)), kept(young.gen.0 + 1, &[young]).encode());
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
-        assert!(held(live), "looked at once a day");
-        k.marks.get_mut(&GroupId(1)).unwrap().due = Instant::now();
+        assert!(held(live), "looked at once an hour");
+        s.damage(&kept_blocks_key(GroupId(1)));
+        soon(&mut k);
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
-        assert!(!held(live));
+        assert!(held(live) && held(young));
+        s.insert(&kept_blocks_key(GroupId(1)), kept(young.gen.0 + 1, &[young]).encode());
+        soon(&mut k);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert!(!held(live) && held(young));
     }
 
     /// The file of a job that never applied leaves the members that mirrored
@@ -4923,19 +4963,84 @@ mod tests {
         let held = || Path::new(&data).join(id.key()).exists();
         store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
         assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
-        assert_eq!(remove_orphan(&stores, &leader, &id.key()).await, Ok(true));
+        assert_eq!(remove_local(&leader, &id.key()).await, Ok(true));
+        s.insert(&kept_blocks_key(GroupId(1)), kept(6, &[]).encode());
         assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(0));
         assert!(!held());
         store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
+        s.insert(&kept_blocks_key(GroupId(1)), kept(6, &[&id]).encode());
         assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
         assert!(held());
-        // A store that refuses the marker, or to delete it, stops neither
-        // the removal here nor the next job.
+    }
+
+    /// S3 is away for longer than the state lists a dead file. Afterwards it
+    /// is on no list, and its leader and the members still drop it: the
+    /// engine tells which files they keep. So does the file of a job that
+    /// ended while its outcome was not known, but not that of a later one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_died_while_s3_was_away_go_once_it_is_back() {
+        use crate::core::{Action, Core, CoreEvent};
+        use plinth_core::control::FromEngine;
+        let (_l, leader) = data("awayleader").await;
+        let (_d, data) = data("awaykeeper").await;
+        let g = GroupId(1);
+        let id = |gen, bytes: &[u8]| FileId::of(g, LogIndex(gen), bytes);
+        let (dead, live, lost, young) = (id(3, b"dead"), id(4, b"live"), id(5, b"lost"), id(9, b"young"));
+        let s = Arc::new(MemStore::new(DcId(1)));
+        for (f, bytes) in [(&dead, &b"dead"[..]), (&live, b"live"), (&lost, b"lost"), (&young, b"young")] {
+            put(&leader, &f.key(), bytes);
+            put(&data, &f.key(), bytes);
+            s.insert(&f.key(), bytes.to_vec());
+        }
+        let left = |dir: &str| {
+            let mut gens: Vec<u64> = local_blocks(dir, g).iter().map(|id| id.gen.0).collect();
+            gens.sort_unstable();
+            gens
+        };
+        let stores = [s.clone()];
+        let lists = KeptLists::default();
+        let (mut core, mut c, mut k) = (Core::new(vec![DcId(1)], 10), Collector::new(lists.clone()), Keeper::new(HOUR));
+        core.handle(CoreEvent::EngineUp);
+        // S3 is away while the state lists the dead file.
+        s.delete(&dead.key()).await.unwrap();
         *lock(&s.fail_puts) = 1;
-        assert_eq!(remove_orphan(&stores, &leader, &id.key()).await, Ok(true));
-        assert_eq!(s.get(&dead_marker(&id)), None);
-        *lock(&s.deletes_left) = Some(0);
-        store_block(&stores, &leader, &id, b"block", B, &SLOTS).await.unwrap();
+        assert_eq!(c.pass(&stores, &leader, &[leader_with_dead(&[&dead])]).await, Ok(0));
+        // It is back; the state has forgotten the file.
+        let mut tell = |after: Option<&FileId>, files: &[&FileId], more| {
+            let files = files.iter().map(|id| **id).collect();
+            for a in core.handle(CoreEvent::Engine(FromEngine::KeptBlocks { group: g, below: young.gen, after: after.copied(), files, more })) {
+                let Action::KeptBlocks(group, kept) = a else { panic!("{a:?}") };
+                lock(&lists).insert(group, kept);
+            }
+        };
+        let forgotten = || [leader_with_dead(&[])];
+        tell(None, &[&live], true);
+        assert_eq!(c.pass(&stores, &leader, &forgotten()).await, Ok(0), "its second part follows");
+        tell(Some(&live), &[], false);
+        assert_eq!(c.pass(&stores, &leader, &forgotten()).await, Ok(2));
+        let mut changed = c.take_changed();
+        changed.sort();
+        assert_eq!(changed, [dead.key(), lost.key()]);
+        assert_eq!(left(&leader), [4, 9]);
+        assert_eq!(s.get(&dead.key()), Some(b"dead".to_vec()), "stored again before it went");
+        assert_eq!(k.sync(&*s, &data, &keeper_status()).await, Ok(0));
+        assert_eq!(left(&data), [4, 9]);
+        assert_eq!((tmp_files(&leader), tmp_files(&data)), (0, 0));
+    }
+
+    #[test]
+    fn a_list_of_kept_blocks_reads_back_and_nothing_else_does() {
+        let id = |g, gen| FileId::of(GroupId(g), LogIndex(gen), b"block");
+        for list in [kept(0, &[]), kept(9, &[&id(1, 2), &id(1, 7)])] {
+            assert_eq!(KeptBlocks::decode(GroupId(1), &list.encode()), Some(list));
+        }
+        for bad in ["", "x\n", "9\nruns/1/x.blk\n"] {
+            assert_eq!(KeptBlocks::decode(GroupId(1), bad.as_bytes()), None, "{bad:?}");
+        }
+        for bad in [kept(9, &[&id(2, 2)]), kept(9, &[&id(1, 7), &id(1, 2)])] {
+            assert_eq!(KeptBlocks::decode(GroupId(1), &bad.encode()), None, "{bad:?}");
+        }
+        assert_eq!(KeptBlocks::decode(GroupId(1), &[0xff]), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -711,6 +711,13 @@ impl<E: ShellEngine> State<E> {
         (files, last.filter(|_| more))
     }
 
+    /// Leader: this group's block files that every member keeps a copy of,
+    /// in order from the one after `after` on, at most `max`: all but those
+    /// `block_files_dead` lists, or listed once.
+    pub fn block_files_kept(&self, now: LogTime, after: Option<plinth_core::cold::FileId>, max: usize) -> Vec<plinth_core::cold::FileId> {
+        self.sh.units.cold.kept(now.minus_ms(self.sh.tune.gc_grace_ms), after, max)
+    }
+
     // ----- outbox (source side) ---------------------------------------
 
     /// Streams with entries not yet consumed by their destination.

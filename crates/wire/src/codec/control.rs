@@ -444,6 +444,14 @@ impl Wire for FromEngine {
                 put_tag(out, 9);
                 path.encode(out);
             }
+            FromEngine::KeptBlocks { group, below, after, files, more } => {
+                put_tag(out, 11);
+                group.encode(out);
+                below.encode(out);
+                after.encode(out);
+                put_slice(out, files);
+                more.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -493,6 +501,14 @@ impl Wire for FromEngine {
             8 => Ok(FromEngine::Discover { dc: DcId::decode(r)?, fresh: r.bool()? }),
             9 => Ok(FromEngine::Damaged { path: String::decode(r)? }),
             10 => Ok(FromEngine::Leaving { request: r.u64()?, group: GroupId::decode(r)? }),
+            11 => Ok(FromEngine::KeptBlocks {
+                group: GroupId::decode(r)?,
+                below: LogIndex::decode(r)?,
+                after: Option::<FileId>::decode(r)?,
+                // In parts from the local engine: bounded by the frame.
+                files: r.vec("FromEngine.kept", usize::MAX)?,
+                more: r.bool()?,
+            }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
     }
@@ -671,6 +687,12 @@ mod tests {
     fn leaving_round_trip() {
         round(FromEngine::Leaving { request: u64::MAX, group: GroupId(3) });
         round(ToEngine::Stored { request: 7 });
+    }
+
+    #[test]
+    fn kept_blocks_round_trip() {
+        round(FromEngine::KeptBlocks { group: GroupId(3), below: LogIndex(8), after: None, files: vec![file(1), file(2)], more: true });
+        round(FromEngine::KeptBlocks { group: GroupId(3), below: LogIndex(u64::MAX), after: Some(file(2)), files: vec![], more: false });
     }
 
     #[test]

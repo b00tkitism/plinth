@@ -485,14 +485,11 @@ mod tests {
         d.put(&local_path(G, Kind::Snap, LogIndex(8)), &flipped(&files[2].2));
         d.put(&local_path(GroupId(2), Kind::Snap, LogIndex(4)), &files[2].2);
         let stores = stores();
-        for s in &stores {
-            s.insert(&jobs::dead_marker(&dead), Vec::new());
-        }
         // The second store still has the block.
         stores[1].insert(&files[0].1, files[0].2.clone());
         assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(9));
         for s in &stores {
-            let mut want: Vec<String> = files.iter().map(|(_, key, _)| key.clone()).chain([dead.key(), jobs::dead_marker(&dead)]).collect();
+            let mut want: Vec<String> = files.iter().map(|(_, key, _)| key.clone()).chain([dead.key()]).collect();
             want.sort();
             let mut got = s.keys();
             got.sort();

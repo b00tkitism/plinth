@@ -162,7 +162,8 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let slots = cfg.upload.concurrency.max(1);
     let upload_slots: Arc<Vec<Semaphore>> = Arc::new(stores.iter().map(|_| Semaphore::new(slots)).collect());
     let (status_tx, status_rx) = watch::channel(Vec::<GroupStatus>::new());
-    spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, events_tx.clone());
+    let kept = jobs::KeptLists::default();
+    spawn_background::<F, _>(&cfg, &stores, upload_slots.clone(), status_rx, kept.clone(), events_tx.clone());
 
     let store_dcs = stores.iter().map(|s| s.dc()).collect();
     let mut core = Core::new(store_dcs, cfg.upload.queue_max);
@@ -175,6 +176,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         events: events_tx,
         out: out_tx,
         statuses: status_tx,
+        kept,
         upload_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
@@ -293,6 +295,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     stores: &[Arc<S>],
     upload_slots: Arc<Vec<Semaphore>>,
     statuses: watch::Receiver<Vec<GroupStatus>>,
+    kept: jobs::KeptLists,
     events: mpsc::Sender<CoreEvent>,
 ) {
     let (data, all) = (cfg.data_dir.clone(), stores.to_vec());
@@ -337,7 +340,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let window = Duration::from_millis(cfg.warm_window_ms);
     let gc_events = events.clone();
     tokio::spawn(async move {
-        let mut collector = jobs::Collector::default();
+        let mut collector = jobs::Collector::new(kept);
         loop {
             tokio::time::sleep(every).await;
             let list = gc_statuses.borrow().clone();
@@ -431,6 +434,8 @@ struct Runtime<S, F> {
     events: mpsc::Sender<CoreEvent>,
     out: mpsc::Sender<ToEngine>,
     statuses: watch::Sender<Vec<GroupStatus>>,
+    /// For the next GC pass: which block files the groups led here keep.
+    kept: jobs::KeptLists,
     /// Upload slots per store (index as `stores`); an upload holds one
     /// while it reads and sends, never while it waits to retry.
     upload_slots: Arc<Vec<Semaphore>>,
@@ -633,6 +638,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             Action::Statuses(list) => {
                 self.statuses.send_replace(list);
             }
+            Action::KeptBlocks(group, list) => {
+                store::lock(&self.kept).insert(group, list);
+            }
             Action::Reindex { group, gen, limits, drain, jobs: work, carry } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 let (permits, slots) = (self.reindex_slots.clone(), self.upload_slots.clone());
@@ -647,9 +655,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::RemoveOrphan { group, key } => {
-                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (cfg, events) = (self.cfg.clone(), self.events.clone());
                 tokio::spawn(async move {
-                    match jobs::remove_orphan(&stores, &cfg.data_dir, &key).await {
+                    match jobs::remove_local(&cfg.data_dir, &key).await {
                         Ok(true) => tell_changed(&events, vec![key]).await,
                         Ok(false) => {}
                         Err(e) => eprintln!("plinth-helper: orphaned job file {key}: {e}"),
@@ -738,7 +746,7 @@ mod tests {
         let slots = Arc::new(vec![Semaphore::new(1)]);
         let (_statuses, statuses) = watch::channel(Vec::new());
         let (events, _core) = mpsc::channel(16);
-        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, events);
+        spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, jobs::KeptLists::default(), events);
         let left = |files: &[(&'static str, Duration)]| files.iter().map(|(name, _)| *name).filter(|name| dir.join(name).exists()).collect::<Vec<_>>();
         let began = std::time::Instant::now();
         while !left(&old).is_empty() && began.elapsed() < Duration::from_secs(5) {
@@ -814,6 +822,7 @@ mod tests {
             events,
             out: mpsc::channel(16).0,
             statuses: watch::channel(Vec::new()).0,
+            kept: jobs::KeptLists::default(),
             reindex_slots: Arc::new(Semaphore::new(1)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
             store_slots: Arc::new(Semaphore::new(STORE_JOBS_MAX)),
@@ -867,6 +876,39 @@ mod tests {
         assert_eq!(stores[0].get(&damaged), Some(b"whole".to_vec()));
         assert!(matches!(&healed, Ok(Some(CoreEvent::HealDone { path, result: Ok(()) })) if *path == damaged), "not repaired in time");
         assert_eq!(now, b"whole");
+    }
+
+    /// The engine's list of the block files to keep reaches the next GC pass,
+    /// and no other: of two in between, the later one counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_of_kept_blocks_is_for_the_next_gc_pass() {
+        use plinth_core::cold::FileId;
+        use plinth_core::{control::Role, DcId, LogIndex};
+        let led = [planner::tests::status(1, Role::Leader, 1, 1)];
+        let group = led[0].group;
+        let dir = std::env::temp_dir().join(format!("plinth-kept-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(store::MemStore::new(DcId(1)));
+        let files = [1, 2].map(|gen| FileId::of(group, LogIndex(gen), b"block"));
+        for key in files.map(|id| id.key()) {
+            std::fs::create_dir_all(dir.join(&key).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(&key), b"block").unwrap();
+            store.insert(&key, b"block".to_vec());
+        }
+        let data = dir.to_string_lossy().into_owned();
+        files::reset_tmp(&data).await.unwrap();
+        let (rt, _reported) = runtime(&dir, vec![store.clone()]).await;
+        let mut collector = jobs::Collector::new(rt.kept.clone());
+        let mut passes = Vec::new();
+        for lists in [vec![vec![], files.to_vec()], vec![], vec![files[1..].to_vec()]] {
+            for files in lists {
+                rt.execute(Action::KeptBlocks(group, jobs::KeptBlocks { below: LogIndex(9), files }));
+            }
+            passes.push(collector.pass(std::slice::from_ref(&store), &data, &led).await);
+        }
+        let left = files.map(|id| dir.join(id.key()).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((passes, left), (vec![Ok(0), Ok(0), Ok(1)], [false, true]));
     }
 
     /// A helper that starts has not read its DC's view yet: the entry the

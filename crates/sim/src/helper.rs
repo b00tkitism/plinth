@@ -59,6 +59,9 @@ pub(crate) struct HelperState {
     pub status: BTreeMap<GroupId, GroupStatus>,
     /// When it came on `conn`.
     pub status_at: Option<u64>,
+    /// Per group, the files so far of a `FromEngine::KeptBlocks` whose other
+    /// parts are still coming.
+    kept: BTreeMap<GroupId, Vec<FileId>>,
 }
 
 impl Default for HelperState {
@@ -70,6 +73,7 @@ impl Default for HelperState {
             roles: BTreeMap::new(),
             status: BTreeMap::new(),
             status_at: None,
+            kept: BTreeMap::new(),
         }
     }
 }
@@ -358,6 +362,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         state.frames = FrameReader::new(CLIENT_FRAME_MAX);
         state.ready = false;
         state.status_at = None;
+        state.kept.clear();
     }
 
     pub(crate) fn helper_net(&mut self, i: usize, conn: u64, data: Option<Vec<u8>>) {
@@ -510,6 +515,19 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                     self.copy_step_answered(i, &admin, false);
                 }
             },
+            FromEngine::KeptBlocks { group, below, after, files, more } => {
+                let list = &mut self.helpers[i].kept;
+                if after.is_none() {
+                    list.insert(group, Vec::new());
+                }
+                // A list that began on another connection says nothing.
+                let Some(kept) = list.get_mut(&group) else { return };
+                kept.extend(files);
+                if !more {
+                    let kept = list.remove(&group).unwrap_or_default();
+                    self.drop_unkept(i, group, below, &kept);
+                }
+            }
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(i, group, gen, limits, &drain, jobs, &carry),
             FromEngine::Leaving { request, group } => {
                 self.store_again_from(i, group);
@@ -779,22 +797,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 paths.push(path);
             }
         }
-        let mut holders = self.groups.get(&s.group).cloned().unwrap_or_default();
-        holders.push(i);
-        holders.sort_unstable();
-        holders.dedup();
-        for path in &dead {
-            let mut removed = false;
-            for &j in &holders {
-                let gone = self.stored_before_drop(j, path) && self.drop_file(j, path);
-                removed |= gone;
-                if gone && self.reach(j, Point::GcDelete) {
-                    return;
-                }
-            }
-            if removed {
-                self.blocks.freed += 1;
-            }
+        let holders = self.holders(i, s.group);
+        if !self.drop_blocks(&holders, &dead) {
+            return;
         }
         for path in &paths {
             for &j in &holders {
@@ -803,6 +808,51 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
         }
+    }
+
+    /// The nodes with files of `group`: node `i`, which leads it, and its
+    /// voters.
+    fn holders(&self, i: usize, group: GroupId) -> Vec<usize> {
+        let mut holders = self.groups.get(&group).cloned().unwrap_or_default();
+        holders.push(i);
+        holders.sort_unstable();
+        holders.dedup();
+        holders
+    }
+
+    /// Remove the block files `paths` from the `holders`. False if one of
+    /// them crashed over it.
+    fn drop_blocks(&mut self, holders: &[usize], paths: &[String]) -> bool {
+        for path in paths {
+            let mut removed = false;
+            for &j in holders {
+                let gone = self.stored_before_drop(j, path) && self.drop_file(j, path);
+                removed |= gone;
+                if gone && self.reach(j, Point::GcDelete) {
+                    return false;
+                }
+            }
+            if removed {
+                self.blocks.freed += 1;
+            }
+        }
+        true
+    }
+
+    /// As the real helper with a whole `FromEngine::KeptBlocks`, on the
+    /// leader `i` and the keepers at once: block files of `group` from before
+    /// `below` that are not in `kept` go.
+    fn drop_unkept(&mut self, i: usize, group: GroupId, below: LogIndex, kept: &[FileId]) {
+        let holders = self.holders(i, group);
+        let dir = format!("runs/{}", group.0);
+        let mut unkept = BTreeSet::new();
+        for &j in &holders {
+            let names = self.nodes[j].disk.list(&dir).unwrap_or_default();
+            let ids = names.iter().filter_map(|name| FileId::parse(&format!("{dir}/{name}")));
+            unkept.extend(ids.filter(|id| id.gen < below && kept.binary_search(id).is_err()));
+        }
+        let paths: Vec<String> = unkept.iter().map(FileId::key).collect();
+        self.drop_blocks(&holders, &paths);
     }
 
     /// As the real helper's `jobs::remove_dead_file`: whether S3 holds the
@@ -2559,6 +2609,34 @@ mod tests {
         let loading = GroupStatus { loading: true, dead_blocks: None, keep_warm: vec![], ..st };
         w.collect(0, &loading);
         assert_eq!(has(&w, &seg(2)), holders.len());
+    }
+
+    /// The list of the block files to keep, in two parts: what is older and
+    /// not on it goes on every voter. Not by a part whose start is lost.
+    #[test]
+    fn block_files_nobody_keeps_go_on_every_voter() {
+        let mut w = crate::kv::two_dc_world();
+        let holders = w.holders(0, g1());
+        let blk = |gen| FileId { group: g1(), gen: LogIndex(gen), crc: 1, len: 3 };
+        for gen in 5..=9 {
+            w.s3.insert(blk(gen).key(), b"blk".to_vec());
+            for &j in &holders {
+                w.nodes[j].disk.put_durable(&blk(gen).key(), b"blk".to_vec());
+            }
+        }
+        let has = |w: &crate::kv::KvWorld| -> Vec<Vec<u64>> {
+            holders.iter().map(|j| (5..=9).filter(|gen| w.nodes[*j].disk.read_path(&blk(*gen).key()).is_some()).collect()).collect()
+        };
+        let part = |after: Option<u64>, gens: &[u64], more| {
+            let files = gens.iter().map(|gen| blk(*gen)).collect();
+            FromEngine::KeptBlocks { group: g1(), below: LogIndex(9), after: after.map(blk), files, more }
+        };
+        w.on_from_engine(0, part(Some(6), &[], false));
+        w.on_from_engine(0, part(None, &[6], true));
+        assert_eq!(has(&w), vec![vec![5, 6, 7, 8, 9]; holders.len()]);
+        w.on_from_engine(0, part(Some(6), &[8], false));
+        assert_eq!(has(&w), vec![vec![6, 8, 9]; holders.len()]);
+        assert_eq!((w.blocks.freed, w.s3.contains_key(&blk(5).key())), (2, true));
     }
 
     #[test]
