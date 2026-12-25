@@ -3605,7 +3605,8 @@ impl<E: NodeEngine> Leader<E> {
 
     /// `Admin::Kept`: whether the loss of one engine leaves `unit` in this
     /// group, as it is at `epoch` or later. What is applied is committed, so
-    /// other voters have it. A lone voter's log is on one disk: its restore
+    /// other voters have it, on their disks once this is answered
+    /// (`answer_admin`). A lone voter's log is on one disk: its restore
     /// knows only what a stored snapshot holds, and one is taken at once.
     fn kept(&mut self, unit: MoveUnit, epoch: u64, raw: &Raw, env: &Env<'_, E>) -> Result<(), String> {
         if self.state.unit_epoch(unit).is_none_or(|e| e < epoch) {
@@ -3892,7 +3893,8 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Answer "done" to `admin`, applied at log index `index`: at once
+    /// Answer "done" to `admin`, applied at log index `index` or answered from
+    /// the state as of it: at once
     /// when the log syncs on commit; in periodic mode once a quorum holds
     /// the entry on disk, as a power loss would take back the step with its
     /// sync window after the helper went on with the next one
@@ -4290,8 +4292,9 @@ impl<E: NodeEngine> Leader<E> {
             Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. }
                 if self.state.imported(*unit, object, matches!(admin, Admin::ImportDelta { .. })) =>
             {
-                // Its first answer was lost.
-                sink.admin_done(admin.clone(), Ok(()));
+                // Its first answer was lost, or waits for a quorum's disks as
+                // this one does.
+                self.answer_admin(admin.clone(), self.state.applied().0, sink);
                 None
             }
             Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } => {
@@ -4348,8 +4351,10 @@ impl<E: NodeEngine> Leader<E> {
                 None
             }
             Admin::Kept { unit, epoch, .. } => {
-                let kept = self.kept(*unit, *epoch, raw, env);
-                sink.admin_done(admin.clone(), kept);
+                match self.kept(*unit, *epoch, raw, env) {
+                    Ok(()) => self.answer_admin(admin.clone(), self.state.applied().0, sink),
+                    Err(why) => sink.admin_done(admin.clone(), Err(why)),
+                }
                 None
             }
             _ => {

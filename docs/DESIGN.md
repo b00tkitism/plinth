@@ -359,7 +359,9 @@ again. Engines of one cluster run one version.
 A lost sync window loses whatever its entries did, core commands included,
 but never an admin step the helper was told is done: in this mode a leader
 answers an applied step (and a member change) only once the quorum-durable
-index (above) reached its entry, so a quorum holds it on disk: its own
+index (above) reached its entry, so a quorum holds it on disk. The same holds
+for a step it answers from the state it has (a repeated import, `Kept`): that
+waits for everything applied so far. Its own
 `syncfs` is not enough, as a window both followers lose takes the step back
 with the next leader. That is up to one sync period later. Otherwise a lost step would
 stay lost after the helper went on with the next one; a home move would end

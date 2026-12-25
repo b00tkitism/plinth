@@ -964,6 +964,60 @@ fn a_repeated_import_step_is_answered_without_a_fetch() {
     assert_eq!(move_step(&mut w, &helpers, &mut s3, l2, Admin::Activate { group: g2, unit, epoch: 2 }).0, Ok(()));
 }
 
+/// With periodic sync a step that is applied may still be lost with the sync
+/// window of a quorum. Its repeat, answered from what is applied, says no more
+/// than its first answer would: nothing before a quorum has it on disk. Nor does
+/// a group say so of a vshard it was just given (`Admin::Kept`).
+#[test]
+fn a_step_answered_from_what_is_applied_waits_for_a_quorum_too() {
+    let w = World::with_config(3, |c| EngineConfig { sync_on_commit: false, ..c });
+    let (mut w, helpers) = created_cluster_on::<Kv>(w);
+    assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "{}", w.describe());
+    let l = w.leader().expect("a leader");
+    let (g2, unit) = (GroupId(2), MoveUnit::VShard(key(42).vshard()));
+    activate(&mut w, helpers[l], key(42));
+    let l2 = second_group(&mut w, &helpers, g2);
+    let mut s3 = BTreeMap::new();
+    // `step` is applied and on no disk when `asked` comes: how many of the two
+    // are answered as done before a quorum has it, and after that.
+    let answered = |w: &mut World, s3: &mut BTreeMap<String, Vec<u8>>, step: &Admin, applied: &dyn Fn(&plinth_state::State<Kv>) -> bool, asked: &Admin| {
+        w.hold_syncfs = vec![0, 1, 2];
+        let mut done = |w: &mut World| {
+            let answers = serve_move(w, &helpers, s3).done.into_iter();
+            answers.filter(|(i, a, r)| *i == l2 && (a == step || a == asked) && r.is_ok()).count()
+        };
+        w.control(helpers[l2], &ToEngine::Admin(step.clone()));
+        let mut early = 0;
+        assert!(w.run_until(5_000, |w| {
+            early += done(w);
+            w.nodes[l2].leader_state(g2).is_some_and(applied)
+        }), "{step:?} never applied");
+        w.control(helpers[l2], &ToEngine::Admin(asked.clone()));
+        w.run_until(1_000, |w| {
+            early += done(w);
+            false
+        });
+        w.land_held_syncfs();
+        let mut late = 0;
+        w.run_until(1_000, |w| {
+            late += done(w);
+            false
+        });
+        (early, late)
+    };
+    let live = |base| Admin::ExportLive { group: GROUP, unit, epoch: 2, base };
+    let base = move_step(&mut w, &helpers, &mut s3, l, live(None)).1.expect("the base");
+    let import = Admin::Import { group: g2, unit, object: base.clone() };
+    assert_eq!(answered(&mut w, &mut s3, &import, &|s| s.imported(unit, &base, false), &import), (0, 2));
+    assert_eq!(move_step(&mut w, &helpers, &mut s3, l, Admin::Freeze { group: GROUP, unit, epoch: 2 }).0, Ok(()));
+    let delta = move_step(&mut w, &helpers, &mut s3, l, live(Some(base))).1.expect("the delta");
+    let import = Admin::ImportDelta { group: g2, unit, object: delta.clone(), epoch: 2 };
+    assert_eq!(answered(&mut w, &mut s3, &import, &|s| s.imported(unit, &delta, true), &import), (0, 2));
+    let activate = Admin::Activate { group: g2, unit, epoch: 2 };
+    let kept = Admin::Kept { group: g2, unit, epoch: 2 };
+    assert_eq!(answered(&mut w, &mut s3, &activate, &|s| s.unit_epoch(unit) == Some(2), &kept), (0, 2));
+}
+
 #[derive(Default)]
 pub(crate) struct MoveFrames {
     /// Files named as damaged (`serve_lone` only).
