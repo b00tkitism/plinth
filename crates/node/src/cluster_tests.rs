@@ -440,6 +440,87 @@ fn a_member_change_must_keep_the_leader_a_voter() {
     assert_eq!(w.leader(), Some(l));
 }
 
+/// What the leader `l` says to `admin`.
+fn told(w: &mut World, helper: u64, admin: &Admin) -> Result<(), AdminError> {
+    w.control(helper, &ToEngine::Admin(admin.clone()));
+    let mut r = None;
+    assert!(w.run_until(5_000, |w| {
+        r = r.take().or(admin_results(w, helper).into_iter().find(|(a, _)| a == admin).map(|(_, r)| r));
+        r.is_some()
+    }), "{admin:?} not answered: {}", w.describe());
+    r.expect("answered")
+}
+
+/// One voter is dead. The change that takes out the live one instead of it
+/// would leave the group without a quorum for good: it is refused, whether
+/// this leader ever heard the dead one or not, and the group goes on. So is
+/// a transfer to the dead one, which would only hold up the writes.
+#[test]
+fn a_member_change_that_leaves_too_few_live_voters_is_refused() {
+    for new_leader in [false, true] {
+        let (mut w, helpers, mut l) = serving_cluster();
+        let dead = (l + 1) % 3;
+        let mut live = (l + 2) % 3;
+        w.dead.insert(dead);
+        w.run_until(5_000, |_| false);
+        let id = |i: usize| nid(i as u64 + 1);
+        if new_leader {
+            assert_eq!(told(&mut w, helpers[l], &Admin::TransferLeader { group: GROUP, to: id(live) }), Ok(()));
+            (l, live) = (live, l);
+            assert!(w.run_until(5_000, |w| w.leader() == Some(l) && w.serving(l)), "{}", w.describe());
+            w.run_until(2_000, |_| false);
+        }
+        let change = |voters: &[usize], learners: &[usize]| Admin::ChangeMembers { group: GROUP, voters: voters.iter().map(|i| id(*i)).collect(), learners: learners.iter().map(|i| id(*i)).collect() };
+        let refused = |r: Result<(), AdminError>, text: &str| matches!(r, Err(AdminError::Refused(why)) if why.contains(text));
+        let nobody = format!("no answer from node {}", id(dead).0);
+        // At any time between two of raft's own quorum checks.
+        for _ in 0..20 {
+            for learners in [&[][..], &[live][..]] {
+                assert!(refused(told(&mut w, helpers[l], &change(&[l, dead], learners)), &nobody), "new leader: {new_leader}");
+            }
+            assert!(refused(told(&mut w, helpers[l], &Admin::TransferLeader { group: GROUP, to: id(dead) }), &nobody));
+            w.run_until(17, |_| false);
+        }
+        let key = key(70);
+        activate(&mut w, helpers[l], key);
+        let client = w.connect_test(l, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }), "{}", w.describe());
+        assert_eq!(w.leader(), Some(l));
+        assert_eq!(told(&mut w, helpers[l], &change(&[l, live], &[])), Ok(()), "the dead one goes");
+        assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }), "{}", w.describe());
+    }
+}
+
+/// raft forgets who answered at each of its quorum checks. A change that comes
+/// right after one is taken all the same: every voter is up.
+#[test]
+fn a_member_change_right_after_a_quorum_check_is_taken() {
+    let (mut w, helpers, l) = serving_cluster();
+    let id = |i: usize| nid(i as u64 + 1);
+    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let since_check = |w: &World| w.nodes[l].groups.get(&GROUP).and_then(|g| g.raft()).map(|r| r.election_elapsed);
+    for (voters, learners) in [(vec![id(l), id(a)], vec![id(b)]), (vec![id(l), id(a), id(b)], vec![])] {
+        assert!(w.run_until(1_000, |w| since_check(w) > Some(0)) && w.run_until(1_000, |w| since_check(w) == Some(0)));
+        assert_eq!(told(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters, learners }), Ok(()));
+    }
+}
+
+/// A node named twice would count as two voters: `1,1` as a change of a group
+/// of three would leave it one.
+#[test]
+fn a_member_named_twice_is_refused() {
+    let (mut w, helpers, l) = serving_cluster();
+    let id = |i: usize| nid(i as u64 + 1);
+    let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+    let twice = |r: Result<(), AdminError>| matches!(r, Err(AdminError::Refused(why)) if why.contains("named twice"));
+    for (voters, learners) in [(vec![id(l), id(l)], vec![]), (vec![id(l), id(a), id(b)], vec![id(b)])] {
+        assert!(twice(told(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters, learners })));
+    }
+    let create = Admin::CreateGroup { group: GroupId(GROUP.0 + 7), voters: vec![id(l), id(a), id(a)], learners: vec![] };
+    assert!(twice(told(&mut w, helpers[l], &create)));
+    assert_eq!(w.nodes[l].group_members(GROUP).len(), 3);
+}
+
 /// Sim seeds 5000000, 5000128 and 20 more (members=true): a voter removed
 /// for a while is added back after the log was trimmed behind it, so it
 /// can only catch up from the snapshot marker. The configuration at the

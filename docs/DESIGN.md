@@ -400,7 +400,7 @@ voter is its own quorum:
   check-quorum never steps the voter down, and no other member can be
   elected, as there is none.
 - The voter cannot be replaced by a member change (it leads and must stay a
-  voter). To take data off an engine, move its vshards to a group on another
+  voter), and no other engine joins its group. To take data off an engine, move its vshards to a group on another
   one; moves between 1-voter groups work as with three.
 - There are no learners: a learner could hold entries the voter lost to a
   power loss, and raft cannot take back entries a member has committed.
@@ -1636,6 +1636,12 @@ At most 8 copies are on their way at once, one per receiving engine. A copy
 goes to the engine with the fewest voters on a server without another copy of
 the group, and with room on its disk; among equals to one that shares groups
 with the others already.
+
+An operator may change a group's members by hand too. The leader refuses a
+change if most of the voters it names did not answer it within the last two
+election timeouts, but for those that are still to join: the voters that leave
+would commit it, and nobody could commit anything after it. It refuses a
+transfer to a silent voter in the same way.
 
 Nothing is remembered between rounds. A learner on an engine that is not
 read-only *is* a copy on its way, whoever added it. What a group's members are,

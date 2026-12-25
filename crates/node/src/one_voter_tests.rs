@@ -308,7 +308,10 @@ fn a_lone_voter_leads_commits_and_holds_its_lease_and_other_sizes_are_refused() 
     let change = |voters: Vec<NodeId>, learners: Vec<NodeId>| Admin::ChangeMembers { group: G1, voters, learners };
     assert!(refused(&c.step(0, change(vec![nid(1), nid(2)], vec![])), "voters = 1"), "a second voter");
     assert!(refused(&c.step(0, change(vec![nid(1)], vec![nid(2)])), "no learners"), "a learner");
-    assert!(refused(&c.step(0, change(vec![nid(2)], vec![])), "transfer leadership first"), "replacing the voter");
+    assert!(refused(&c.step(0, change(vec![nid(2)], vec![])), "move the group's vshards"), "replacing the voter");
+    let joined = GroupId(G1.0 + 7);
+    assert!(refused(&c.step(0, Admin::JoinGroup { group: joined }), "voters = 1"), "a second voter's start");
+    assert!(!c.w.nodes[0].groups.contains_key(&joined), "nothing started");
     assert_eq!(c.step(0, change(vec![nid(1)], vec![])), Ok(()), "no change");
     // Nor read replicas, which are learners.
     assert!(refused(&c.step(0, Admin::SetReplicas { group: G1, count: 1 }), "no read replicas"), "replicas");

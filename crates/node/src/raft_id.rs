@@ -15,6 +15,7 @@
 
 use plinth_core::{GroupId, NodeId};
 use raft::eraftpb::ConfState;
+use std::collections::BTreeSet;
 
 /// `node`'s raft id in `group`.
 pub(crate) fn to_raft(group: GroupId, node: NodeId) -> u64 {
@@ -32,12 +33,17 @@ pub(crate) fn from_raft(group: GroupId, id: u64) -> NodeId {
     }
 }
 
-/// Refuse members that `to_raft` cannot tell apart in `group`: a node id
-/// outside every DC in a group that has one, or 0.
-pub(crate) fn valid_members(group: GroupId, members: &[NodeId]) -> Result<(), String> {
-    for n in members {
+/// Refuse members that `to_raft` cannot tell apart in `group` (a node id
+/// outside every DC in a group that has one, or 0), and one named twice, which
+/// would count as two.
+pub(crate) fn valid_members(group: GroupId, voters: &[NodeId], learners: &[NodeId]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for n in voters.iter().chain(learners) {
         if n.0 == 0 || (group.dc().is_some() && n.dc().is_none()) {
             return Err(format!("node id {} is in no DC's range: node ids are dc << 48 | n, n from 1 (NodeId::in_dc)", n.0));
+        }
+        if !seen.insert(n) {
+            return Err(format!("node {} is named twice", n.0));
         }
     }
     Ok(())
@@ -127,11 +133,15 @@ mod tests {
     #[test]
     fn a_node_in_no_dc_cannot_join_a_group_that_has_one() {
         let g = group(1, 1);
-        assert!(valid_members(g, &[node(1, 1), node(2, 9)]).is_ok());
-        let e = valid_members(g, &[node(1, 1), NodeId(2)]).unwrap_err();
+        assert!(valid_members(g, &[node(1, 1), node(2, 9)], &[]).is_ok());
+        let e = valid_members(g, &[node(1, 1), NodeId(2)], &[]).unwrap_err();
         assert!(e.contains("node id 2 is in no DC's range"), "{e}");
-        assert!(valid_members(g, &[NodeId(0)]).is_err());
-        assert!(valid_members(GroupId(1), &[NodeId(2)]).is_ok());
+        assert!(valid_members(g, &[NodeId(0)], &[]).is_err());
+        assert!(valid_members(GroupId(1), &[NodeId(2)], &[]).is_ok());
+        assert!(valid_members(g, &[node(1, 1)], &[NodeId(2)]).is_err(), "nor as a learner");
+        for (voters, learners) in [(vec![node(1, 1); 2], vec![]), (vec![node(1, 1)], vec![node(1, 1)])] {
+            assert!(valid_members(g, &voters, &learners).unwrap_err().contains("named twice"));
+        }
     }
 
     #[test]

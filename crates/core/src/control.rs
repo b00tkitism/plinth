@@ -212,7 +212,9 @@ pub enum Admin {
     },
     /// Raft membership change, proposed by the leader. A new voter that does
     /// not hold the log is added as a learner first, and the change refused
-    /// until it caught up: repeat it until it is done.
+    /// until it caught up: repeat it until it is done. A change is refused
+    /// too if most of the voters it names did not answer the leader lately:
+    /// the group could not go on.
     ChangeMembers {
         /// Group.
         group: GroupId,

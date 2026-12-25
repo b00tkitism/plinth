@@ -798,6 +798,9 @@ async fn start_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &
 /// (joins and a change already in effect answer done).
 pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
     let old = mover.record_of(g).await?.1.voters;
+    if old.len() == 1 && !m.voters.contains(&old[0]) {
+        return Err(format!("node {} is group {}'s one voter and has to stay: move the group's vshards to a group on another engine, or, where groups have three voters, add others first", old[0].0, g.0));
+    }
     let added: Vec<NodeId> = m.voters.iter().copied().filter(|n| !old.contains(n)).collect();
     // A read replica starts with the new members as its configuration. As a
     // learner it never votes on it. A start of a member that has the group
@@ -2363,6 +2366,15 @@ pub(crate) mod tests {
         }
         assert_eq!(d.mover.cluster.steps(), vec![]);
         assert_eq!(d.mover.read_map(V).await, Ok(Some((dc1(3), MapEpoch(2)))));
+    }
+
+    #[tokio::test]
+    async fn the_one_voter_of_a_group_is_not_replaced() {
+        let (m, members, _) = three_to_change();
+        m.map.seed(&m.keys.group_key(dc1(1)), "voters=3;learners=");
+        let e = change_members(&m, dc1(1), &members, deadline_in(1)).await.unwrap_err();
+        assert!(e.contains("move the group's vshards"), "{e}");
+        assert_eq!(m.cluster.steps(), vec![], "no other engine joins");
     }
 
     /// A round lasts as long as its moves: an operator may have changed a
