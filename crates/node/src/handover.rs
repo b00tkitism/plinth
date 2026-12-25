@@ -53,15 +53,11 @@ impl OwnFiles {
         self.loads_alone(group, &names, needed).then_some(by)
     }
 
-    /// As `Leader::on_listed` decides: the local chain reaches the log's
-    /// start and has its side part, or the whole log is here.
+    /// As `Leader::on_listed` decides: the whole log is here, or the local
+    /// chain reaches the log's start and has its side part.
     fn loads_alone(&self, group: GroupId, names: &[String], needed: LogIndex) -> bool {
-        let (chain, index) = files::restore_chain(group, names);
-        if chain.is_empty() {
-            return needed == LogIndex(0);
-        }
-        let taken = needed == LogIndex(0) || index > self.refused;
-        index >= needed && taken && files::local_side(group, names, index).is_some()
+        let (_, index) = files::restore_chain(group, names);
+        needed == LogIndex(0) || (index >= needed && index > self.refused && files::local_side(group, names, index).is_some())
     }
 }
 

@@ -164,3 +164,58 @@ fn members_that_cannot_load_keep_the_leadership_where_it_is() {
     let client = w.connect_test(has, Listener::Client);
     assert_eq!(history_len(&ask(&mut w, client, 1, history(key))) as u64, WRITES);
 }
+
+/// The snapshots of node `from` on the disk of node `to`, without their side
+/// parts.
+fn copy_snapshots(w: &mut World, from: usize, to: usize) {
+    for (index, bytes) in snapshots_of(w, from) {
+        let path = format!("snap/{}/{index:020}.snap", GROUP.0);
+        w.disks[to].make_parents(&path);
+        w.disks[to].files.insert(path, bytes);
+    }
+}
+
+/// The store is away, and the side part of the newest snapshot here is not:
+/// the log, still whole, makes up for it.
+#[test]
+fn a_member_with_its_whole_log_loads_without_a_side_part() {
+    let (mut w, helpers, l, key, _) = trimmed_leader();
+    let o = (l + 1) % 3;
+    assert_eq!(first_index(&w, o), 1);
+    copy_snapshots(&mut w, l, o);
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(o as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| {
+        fail_fetches(w, helpers[o]);
+        w.serving(o)
+    }), "no takeover: {}", w.describe());
+    let client = w.connect_test(o, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, client, 1, history(key))) as u64, WRITES);
+}
+
+/// The store lost the side part of the snapshot a new leader has, and no
+/// member has it any more. A newer snapshot is there, with its own.
+#[test]
+fn a_leader_whose_side_part_is_lost_takes_a_newer_snapshot() {
+    let (mut w, helpers, l, key, first) = trimmed_leader();
+    let o = (l + 1) % 3;
+    w.control(helpers[o], &ToEngine::DiskSpace(DiskSpace::Low));
+    assert!(w.run_until(1_000, |w| first_index(w, o) >= first), "no trim: {}", w.describe());
+    copy_snapshots(&mut w, l, o);
+    let newest = |w: &World| snapshots_of(w, l).into_keys().max().expect("a snapshot");
+    let lost = newest(&w);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, WRITES + 1, send(key, WRITES + 1)), KvReply::Done { .. }));
+    assert!(w.run_until(30_000, |w| {
+        serve(w, l, helpers[l], true, &BTreeMap::new(), l);
+        newest(w) > lost
+    }), "no newer snapshot: {}", w.describe());
+    w.disks[l].files.remove(&format!("snap/{}/{lost:020}.sec", GROUP.0)).expect("the part");
+    let stored = snapshots_of(&w, l);
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(o as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| {
+        serve(w, o, helpers[o], false, &stored, l);
+        w.serving(o)
+    }), "no takeover: {}", w.describe());
+    let client = w.connect_test(o, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, client, 1, history(key))) as u64, WRITES + 1);
+}

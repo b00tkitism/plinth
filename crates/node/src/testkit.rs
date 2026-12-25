@@ -825,9 +825,8 @@ pub fn serve<E: NodeEngine>(w: &mut World<E>, i: usize, helper: u64, verify: boo
                     },
                     Uploaded::Warm { index } => (w.disks[src].files.get(&format!("warm/{}/{:020}.seg", group.0, index.0)).cloned(), None),
                     Uploaded::Export { .. } => (None, None),
-                    // The part from node `src`'s disk (its upload), or an
-                    // empty file when it has none, as the helper answers.
-                    Uploaded::Side { index, .. } => (Some(w.disks[src].files.get(&format!("snap/{}/{:020}.sec", group.0, index.0)).cloned().unwrap_or_default()), None),
+                    // The part from node `src`'s disk (its upload).
+                    Uploaded::Side { index, .. } => (w.disks[src].files.get(&format!("snap/{}/{:020}.sec", group.0, index.0)).cloned(), None),
                 };
                 let result = match bytes {
                     Some(b) => {

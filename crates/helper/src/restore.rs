@@ -48,14 +48,14 @@
 
 use crate::cluster::{self, Cluster};
 use crate::coord::Coord;
-use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_index_prefix, side_key, tmp_path, Kind};
-use crate::jobs::{list_all, merge_chain, put_and_verify, Put, PutRule};
+use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_key, tmp_path, Kind};
+use crate::jobs::{list_all, merge_chain, put_and_verify, side_is_over, stored_side, Put, PutRule};
 use crate::mover::Mover;
 use crate::planner::{next_group_id, placement, servers_of};
 use crate::proto::SnapEnd;
-use crate::store::{verifies, ObjectStore};
+use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
-use plinth_core::{GroupId, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
+use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, GroupMembers, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::BTreeMap;
@@ -435,7 +435,9 @@ const NO_DELTA: &str = "found an import without its delta";
 /// Repeatable while nothing runs from the base: the same S and `left` give the
 /// same bytes, and any other base of `to` goes first. It is of an attempt
 /// that stopped, and `from` lived on since. A group
-/// with no snapshot is refused: there is nothing to restore from.
+/// with no snapshot is refused: there is nothing to restore from. So is one
+/// whose newest side part every store lost while its entries count: an
+/// operator decides (docs/DESIGN.md, "Damaged files").
 pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from: GroupId, to: GroupId, replaces: Option<GroupId>, left: &[LeftKey]) -> Result<SnapEnd, String> {
     let home = stores.first().ok_or("no store")?;
     if let Some(old) = replaces {
@@ -457,15 +459,10 @@ pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from:
             }
         }
         put_everywhere(stores, &key, &base).await?;
-        let prefix = side_index_prefix(from, index);
-        let part = home.list(&prefix, None, 1).await.map_err(|e| format!("list {prefix}: {e}"))?.into_iter().next();
-        if let Some((key, (_, time))) = part.and_then(|k| parse_side_key(&object_prefix(from, Kind::Sec), &k).map(|p| (k, p))) {
-            match home.get_to_file(&key, &side).await.map_err(|e| format!("{key}: {e}"))? {
-                Some(d) if d.intact() => {}
-                Some(d) => return Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
-                None => return Err(format!("{key} vanished")),
-            }
-            put_everywhere(stores, &side_key(to, index, time), &side).await?;
+        match fetch_side_part(stores, (from, index), &side).await? {
+            Some(time) => put_everywhere(stores, &side_key(to, index, time), &side).await?,
+            None if tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0)))) => {}
+            None => return Err(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0)),
         }
         Ok(end)
     }
@@ -474,6 +471,21 @@ pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from:
         let _ = tokio::fs::remove_file(tmp).await;
     }
     result
+}
+
+/// The side part of `group`'s snapshot at `index` into `to`, from the first
+/// store that has it, and the log time in its name. `None`: no store has it.
+async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (GroupId, LogIndex), to: &Path) -> Result<Option<LogTime>, String> {
+    for store in stores {
+        let Some(key) = stored_side(store.as_ref(), group, index).await? else { continue };
+        let Some((_, time)) = parse_side_key(&object_prefix(group, Kind::Sec), &key) else { return Err(format!("{key} is no side part's key")) };
+        return match store.get_to_file(&key, to).await.map_err(|e| format!("{key}: {e}"))? {
+            Some(d) if d.intact() => Ok(Some(time)),
+            Some(d) => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
+            None => Err(format!("{key} vanished")),
+        };
+    }
+    Ok(None)
 }
 
 /// Delete every base and side part of `group` (a replaced claim's new
@@ -1112,6 +1124,18 @@ mod tests {
             assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(G3, Kind::Base)) && !k.starts_with(&object_prefix(G3, Kind::Sec))), "{:?}", s.keys());
             assert!(s.get(&key(dc1(6), Kind::Base, 6)).is_some());
         }
+        // Snapshot 6's side part is lost from every store. While its entries
+        // count no base is made without it; one that a store has is enough.
+        let now = unix_ms().unwrap();
+        let mut recent = plinth_state::State::<plinth_kvtest::Kv>::new(dc1(7), DcId(1), &plinth_core::config::Tune::default());
+        recent.apply(LogIndex(6), 1, LogTime(now), &[], &mut plinth_state::Effects::default());
+        recent.snapshot_begin().unwrap();
+        home.insert(&key(dc1(7), Kind::Snap, 6), std::iter::from_fn(|| recent.snapshot_next(1 << 20)).flatten().collect());
+        assert!(store_base(&stores, &data, dc1(7), dc1(11), None, &[]).await.unwrap_err().contains("side part"));
+        assert!(home.keys().iter().all(|k| !k.starts_with(&object_prefix(dc1(11), Kind::Sec))));
+        backup.insert(&side_key(dc1(7), LogIndex(6), LogTime(now)), b"part".to_vec());
+        assert_eq!(store_base(&stores, &data, dc1(7), dc1(11), None, &[]).await, Ok((LogIndex(6), 1)));
+        assert_eq!(home.get(&side_key(dc1(11), LogIndex(6), LogTime(now))), Some(b"part".to_vec()));
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }

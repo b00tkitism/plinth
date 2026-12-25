@@ -1124,14 +1124,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         if let Uploaded::Side { index, .. } = object {
-            // As the real helper: the part at exactly `index`, or an empty
-            // file when none is stored (deleted: older than 8 days).
+            // As the real helper: the part at exactly `index`. (None is ever
+            // old enough here for an empty file in its place.)
             let prefix = side_prefix(group, *index);
             let bytes = self.s3.range(prefix.clone()..).next().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v.clone());
             self.note(format!("helper {}: fetch {request} of {group:?} side part {index:?}: {}", i + 1, if bytes.is_some() { "ok" } else { "none" }));
-            let path = format!("fetch/{request}");
-            self.nodes[i].disk.put_durable(&path, bytes.unwrap_or_default());
-            self.helper_send(i, &ToEngine::Fetched { request, result: Ok(path), covers: None });
+            let result = bytes.ok_or("no side part in S3".to_string()).map(|bytes| {
+                let path = format!("fetch/{request}");
+                self.nodes[i].disk.put_durable(&path, bytes);
+                path
+            });
+            self.helper_send(i, &ToEngine::Fetched { request, result, covers: None });
             return;
         }
         let asked = match (&exact, object) {

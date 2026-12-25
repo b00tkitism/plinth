@@ -103,7 +103,7 @@ fn parse_meta(len: Option<i64>, crc: Option<&String>, modified_ms: Option<i64>) 
 }
 
 /// Now, in ms since 1970.
-fn unix_ms() -> Option<u64> {
+pub(crate) fn unix_ms() -> Option<u64> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 

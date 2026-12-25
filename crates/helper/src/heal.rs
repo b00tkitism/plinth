@@ -251,7 +251,7 @@ mod tests {
     use crate::store::MemStore;
     use plinth_core::cmd::{RunFile, RunRef};
     use plinth_core::DcId;
-    use plinth_core::Key;
+    use plinth_core::{Key, LogTime};
     use std::time::Duration;
 
     type Files = plinth_kvtest::Kv;
@@ -428,6 +428,27 @@ mod tests {
             assert!(files.iter().all(|(_, key, bytes)| s.get(key).as_ref() == Some(bytes)));
         }
         assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(0), "nothing is missing now");
+    }
+
+    /// The stores lost a snapshot and its side part, and only the snapshot
+    /// is here: without the part it does not go, or a restore would find it
+    /// and no part. With the part in the store it does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_whose_side_part_is_lost_is_not_stored_again() {
+        let d = Dir::new("lostside").await;
+        let mut st = plinth_kvtest::State::new(G, DcId(1), &plinth_core::config::Tune::default());
+        let now = LogTime(crate::store::unix_ms().unwrap());
+        st.apply(LogIndex(8), 1, now, &[], &mut plinth_state::Effects::default());
+        st.snapshot_begin().unwrap();
+        d.put(&local_path(G, Kind::Snap, LogIndex(8)), &std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>());
+        let stores = stores();
+        let part = crate::files::side_key(G, LogIndex(8), now);
+        stores[1].insert(&part, b"part".to_vec());
+        assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(1));
+        assert_eq!(stores[0].keys(), Vec::<String>::new());
+        let mut got = stores[1].keys();
+        got.sort();
+        assert_eq!(got, [part, object_key(G, Kind::Snap, LogIndex(8))]);
     }
 
     /// The engine left a group: what a store lost of its history and is

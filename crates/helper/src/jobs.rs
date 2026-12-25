@@ -8,7 +8,7 @@ use crate::files::{
     closed_segment, export_prefix, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
     resolve, side_index_prefix, sync_dir, tmp_path, Kind,
 };
-use crate::store::{verifies, ObjectMeta, ObjectStore, StoreError};
+use crate::store::{unix_ms, verifies, ObjectMeta, ObjectStore, StoreError};
 use plinth_core::cmd::{KeyMerge, ObjectRef, PagesFreed, RunFile, RunRef};
 use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
 use plinth_core::engine::{BlockDone, EngineFiles};
@@ -275,7 +275,9 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 ///   has every local segment below I (a snapshot never points
 ///   at a segment S3 lacks).
 /// - nor do the snapshot files below a store's first base: it deleted them
-///   (`prune_stored`), and that base serves whoever asks for one.
+///   (`prune_stored`), and that base serves whoever asks for one;
+/// - nor does one whose side part is lost, while that still counts
+///   ([`side_is_over`]): a restore would find it, and no part.
 ///
 /// No `Verified` is sent: the engine re-announces unverified files after
 /// `Hello` and those uploads find the object already there. Returns how
@@ -312,12 +314,14 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
         }
     }
     // A snapshot's side part goes first, and a snapshot whose local part
-    // did not reach a store is not swept there (S3 never holds
-    // a snapshot without its part).
+    // did not reach a store is not swept there, nor one whose part is
+    // neither here nor there (S3 never holds a snapshot without its part).
     let mut snaps: Vec<(GroupId, LogIndex, bool, Kind)> =
         files.iter().filter(|(_, k, _)| *k != Kind::Warm).map(|&(g, k, i)| (g, i, k != Kind::Sec, k)).collect();
     snaps.sort();
     let mut parts_failed: BTreeSet<(usize, GroupId, LogIndex)> = BTreeSet::new();
+    let parts: BTreeSet<(GroupId, LogIndex)> = files.iter().filter(|(_, k, _)| *k == Kind::Sec).map(|&(g, _, i)| (g, i)).collect();
+    let now = LogTime(unix_ms().unwrap_or(0));
     // Per store: its first base of the group at hand (an error: none).
     let (mut at_hand, mut first_base) = (None, vec![None; stores.len()]);
     for (group, index, _, kind) in snaps {
@@ -342,6 +346,10 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is not there", index.0, group.0);
                 continue;
             }
+            if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is lost", index.0, group.0);
+                continue;
+            }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
                 Swept::Uploaded => n += 1,
                 Swept::Held => {}
@@ -353,6 +361,16 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
         }
     }
     n
+}
+
+/// Whether `store` has the side part of `group`'s snapshot at `index`, or
+/// needs none at `now`.
+async fn side_stored<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
+    match stored_side(store, group, index).await {
+        Ok(Some(_)) => true,
+        Ok(None) => tokio::task::block_in_place(|| local_side_is_over(data_dir, group, index, now)),
+        Err(_) => false,
+    }
 }
 
 /// What [`sweep_one`] did.
@@ -452,7 +470,8 @@ pub async fn fetch<S: ObjectStore>(
         return Ok((rel, Some(covers)));
     }
     if let Some((group, index)) = job.side {
-        return Ok((fetch_side(stores, data_dir, job.request, group, index).await?, None));
+        let now = LogTime(unix_ms().unwrap_or(0));
+        return Ok((fetch_side(stores, data_dir, job.request, (group, index), now).await?, None));
     }
     let keys = &job.keys;
     let rel = format!("fetch/{}", job.request);
@@ -522,31 +541,51 @@ pub fn clean_fetched(data_dir: &str, keep: Duration, now: SystemTime) -> std::io
 /// in it is acknowledged or dropped by the 7-day rule.
 pub const SIDE_PART_KEEP_MS: u64 = 8 * plinth_core::limits::DAY_MS;
 
-/// The side part of `group`'s snapshot at `index` for the engine, at
-/// `fetch/<request>`: from the first store and DC prefix holding one, else
-/// (every store answered, none holds one) an empty file. A part is missing
-/// only once deleted (`prune_stored`): restoring without it and replaying
-/// the log gives the same queues. Any store error is an error (the engine
-/// asks again), never "none".
+/// Whether nothing in the side part of the snapshot file `snapshot` counts
+/// any more at `now`: that is `SIDE_PART_KEEP_MS` after the snapshot. Only
+/// then a part is deleted (`prune_stored`, or a rule of the bucket), and a
+/// restore without it gives the same queues. No for a file that does not read.
+pub(crate) fn side_is_over(snapshot: &Path, now: LogTime) -> bool {
+    let time = std::fs::File::open(snapshot).and_then(|f| plinth_state::snapfile::time(&mut std::io::BufReader::new(f)));
+    time.is_ok_and(|t| t.0.saturating_add(SIDE_PART_KEEP_MS) < now.0)
+}
+
+/// [`side_is_over`] for the part of `group`'s snapshot at `index`, here.
+fn local_side_is_over(data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
+    [Kind::Snap, Kind::Base].iter().any(|kind| side_is_over(&Path::new(data_dir).join(local_path(group, *kind, index)), now))
+}
+
+/// The key of the side part of `group`'s snapshot at `index` in `store`.
+pub(crate) async fn stored_side<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> Result<Option<String>, String> {
+    let prefix = side_index_prefix(group, index);
+    let keys = store.list(&prefix, None, 1).await.map_err(|e| format!("list {prefix}: {e}"))?;
+    Ok(keys.into_iter().next())
+}
+
+/// The side part of `group`'s snapshot at `index`, which the engine has on
+/// its disk, at `fetch/<request>`: from the first store that has it. With no
+/// part in any store it is an empty file if nothing in it counts any more at
+/// `now`; else the stores lost it (`FetchFailed::Missing`), and the entries
+/// in it would be lost too. Any store error is an error (the engine asks
+/// again).
 pub async fn fetch_side<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
     request: u64,
-    group: GroupId,
-    index: LogIndex,
-) -> Result<String, String> {
+    (group, index): (GroupId, LogIndex),
+    now: LogTime,
+) -> Result<String, FetchFailed> {
     let rel = format!("fetch/{request}");
     let mut failed = None;
     for store in stores {
-        let prefix = side_index_prefix(group, index);
-        let key = match store.list(&prefix, None, 1).await {
-            Ok(keys) => keys.into_iter().next(),
+        let key = match stored_side(store.as_ref(), group, index).await {
+            Ok(Some(key)) => key,
+            Ok(None) => continue,
             Err(e) => {
-                failed = Some(format!("list {prefix}: {e}"));
+                failed = Some(e);
                 continue;
             }
         };
-        let Some(key) = key else { continue };
         match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
             Ok(true) => return Ok(rel),
             Ok(false) => failed = Some(format!("{key} vanished")),
@@ -554,7 +593,10 @@ pub async fn fetch_side<S: ObjectStore>(
         }
     }
     if let Some(e) = failed {
-        return Err(e);
+        return Err(FetchFailed::Failed(e));
+    }
+    if !tokio::task::block_in_place(|| local_side_is_over(data_dir, group, index, now)) {
+        return Err(FetchFailed::Missing(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", group.0, index.0)));
     }
     let tmp = tmp_path(data_dir, &rel);
     tokio::fs::write(&tmp, b"").await.map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -3529,8 +3571,15 @@ mod tests {
         crate::files::side_key(GroupId(1), LogIndex(index), LogTime(time))
     }
 
-    #[tokio::test]
-    async fn a_side_part_fetch_takes_that_index_or_an_empty_file_when_none_is_stored() {
+    /// Group 1's snapshot file at `index`, taken at log time `time`.
+    fn snapshot_at(index: u64, time: LogTime) -> Vec<u8> {
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(index), 1, time, &[], &mut plinth_state::Effects::default());
+        empty_snapshot(&mut st)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_side_part_fetch_takes_that_index_or_an_empty_file_when_an_old_one_is_deleted() {
         let (_d, data) = data("fetch-side").await;
         let a = Arc::new(MemStore::new(DcId(1)));
         let b = Arc::new(MemStore::new(DcId(2)));
@@ -3541,6 +3590,7 @@ mod tests {
         assert_eq!(fetch(&stores, &[], &data, &job(1, 5)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"part5");
         // None stored (deleted: old): an empty file.
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(4)), &snapshot_at(4, LogTime(40)));
         assert_eq!(fetch(&stores, &[], &data, &job(2, 4)).await, Ok(("fetch/2".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/2")).unwrap(), b"");
         // A store error is an error, never "none".
@@ -3548,6 +3598,32 @@ mod tests {
         assert!(fetch(&stores, &[], &data, &job(3, 6)).await.is_err());
         assert_eq!(fetch(&stores, &[], &data, &job(3, 6)).await, Ok(("fetch/3".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"part6");
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// The stores lost a part: no empty file stands for it while what it
+    /// holds counts, 8 days from its snapshot. The members may have it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_side_part_the_stores_lost_is_missing() {
+        let (_d, data) = data("lost-side").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        for i in [3, 5] {
+            a.insert(&sec_key(i, i * DAY), b"part".to_vec());
+        }
+        let stores = vec![a.clone(), b.clone()];
+        let at = |request, index, day| fetch_side(&stores, &data, request, (GroupId(1), LogIndex(index)), LogTime(day * DAY));
+        put(&data, &local_path(GroupId(1), Kind::Base, LogIndex(4)), &snapshot_at(4, LogTime(4 * DAY)));
+        assert!(matches!(at(1, 4, 12).await, Err(FetchFailed::Missing(why)) if why.contains("side part")));
+        *lock(&b.fail_lists) = 1;
+        assert!(matches!(at(1, 4, 12).await, Err(FetchFailed::Failed(_))), "b may have it");
+        // Which snapshot it is of cannot be told: no reason to go on without.
+        assert!(matches!(at(1, 6, 99).await, Err(FetchFailed::Missing(_))));
+        assert_eq!(at(1, 4, 13).await, Ok("fetch/1".into()));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"");
+        // An operator gives it up: an empty part.
+        b.insert(&sec_key(4, 4 * DAY), Vec::new());
+        assert_eq!(at(2, 4, 12).await, Ok("fetch/2".into()));
         assert_eq!(tmp_files(&data), 0);
     }
 

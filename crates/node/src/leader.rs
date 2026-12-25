@@ -1087,10 +1087,10 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Ask the helper for the side part of the snapshot at `index` (the
     /// chain `files` ends there), then restore. The helper answers an
-    /// empty file when no store has one: a part is deleted only once a
-    /// newer one is 8 days of log time younger, so the log replayed after
-    /// it brings the queues to the same state (every entry in it is swept
-    /// by then). A group with no snapshot needs none.
+    /// empty file for a snapshot older than 8 days that has none in the
+    /// stores: the log replayed after it brings the queues to the same state
+    /// (every entry in it is swept by then). A group with no snapshot needs
+    /// none.
     fn fetch_side(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if files.is_empty() {
             self.start_feed(files, index, chain, env, sink);
@@ -1099,6 +1099,18 @@ impl<E: NodeEngine> Leader<E> {
         self.stores_late_at.get_or_insert(sink.now.plus_ms(STORES_LATE_MS));
         let request = sink.fetch(self.group, Uploaded::Side { index, time: LogTime(0) }, None);
         self.load = LoadStep::FetchingSide { request, files, index, chain };
+    }
+
+    /// The side part of the snapshot at `index` did not come. The whole log
+    /// makes up for it, and a newer snapshot in the stores has its own part.
+    fn side_failed(&mut self, index: LogIndex, chain: Chain, why: String, sink: &mut Sink<E>) {
+        warn!(self.log, "side part fetch failed, looking for a newer snapshot"; "group" => self.group.0, "index" => index.0, "error" => why);
+        self.stores_late_at = Some(sink.now);
+        if chain == (Chain::Local { needed: LogIndex(0) }) {
+            self.restored(LogIndex(0), sink);
+        } else {
+            self.fetch_base(LogIndex(index.0 + 1), sink);
+        }
     }
 
     /// Ask the helper for a whole state covering at least `needed` (the
@@ -3886,10 +3898,7 @@ impl<E: NodeEngine> Leader<E> {
                     files.push(part);
                     self.start_feed(files, index, chain, env, sink);
                 }
-                Err(e) => {
-                    warn!(self.log, "side part fetch failed, retrying"; "group" => self.group.0, "index" => index.0, "error" => e);
-                    self.load_again(sink);
-                }
+                Err(e) => self.side_failed(index, chain, e, sink),
             }
             return true;
         }

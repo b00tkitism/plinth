@@ -1569,16 +1569,26 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   stores its copy again if it is not there: a unit that moved to another group
   may still refer to the file. An engine that left a group does the same with
   every segment and block file it held.
+- A side part is needed for 8 days: all that was queued by then is taken or has
+  expired. A restore whose snapshot is older takes a missing part as empty. Of
+  a younger one the part was lost: the members are asked for it, and a leader
+  takes a newer snapshot if there is one, or its log from the start if it has
+  all of it. A snapshot whose part is lost is not stored again.
 - If no member has it either, it is gone. A read that needs it, and a feed
   reader that comes to it, are answered "retry later" and the `ALARM` repeats:
   no one is told that the data does not exist.
 
 Damage in a snapshot that the RAM cache reads units from ends the engine, as the
 unit is part of the state: its next start refuses the damaged chain and takes
-the base from S3. One case is left to the operator: a group of one voter whose
-file is damaged before S3 has it. Its writes go on, its log is not trimmed
+the base from S3. Two cases are left to the operator. One is a group of one
+voter whose file is damaged before S3 has it. Its writes go on, its log is not trimmed
 meanwhile and the `ALARM` repeats. Stop the engine, remove `snap/<group>` and
 start it: the state comes from S3 and the log, which writes the file again.
+The other is a side part that S3 and every member lost within its 8 days: the
+group is not loaded, or restored, without what was queued in it, and the
+`ALARM` repeats. To give the queue up, store an empty object as
+`<dc>/<group>/sec/<index>-<log time in ms>` (20 digits each) with the metadata
+`plinth-len=0` and `plinth-crc32c=0`.
 
 ## Testing
 
