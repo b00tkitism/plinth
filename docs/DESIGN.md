@@ -1326,6 +1326,13 @@ every pending stream from its oldest kept entry, and a destination that sees
 a gap asks the source to resume from its mark. Each stream is therefore
 delivered in order and applied once across crashes, leader changes and moves.
 
+A destination that refused two tries in a row, or did not answer them, gets no
+entries until it takes some again: every second (after a refusal every 50 ms) a
+frame without entries asks it. Its leader answers with its mark, unless entries
+of the stream still wait there or its load holds deliveries back, and then the
+whole window goes out. So a DC that is away costs a small frame per stream and
+second, and no disk read.
+
 **Epochs.** A source that lost its last sync window (periodic sync) numbers
 its next entries again from the end of its shorter log. Entries go out only
 once durable (above), so no destination's mark counts a lost entry; a
