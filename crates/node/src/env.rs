@@ -47,6 +47,8 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     pub clock_checked: bool,
     /// The loop is busy (`Input::Load`).
     pub busy: bool,
+    /// The peer address others reach this engine at.
+    pub my_addr: &'a str,
     /// What this engine knew of groups it left.
     pub leaves: &'a crate::leave::Leaves,
 }

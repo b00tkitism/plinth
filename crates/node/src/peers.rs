@@ -230,7 +230,9 @@ impl Peers {
 /// All outgoing peer links.
 pub(crate) struct Peers {
     me: NodeId,
-    /// This process's peer address, sent in every `Hello`.
+    /// The peer address others reach this process at, sent in every `Hello`:
+    /// as the helper names it (`set_addr`). Until then the one it listens
+    /// at, which may be a wildcard.
     my_addr: String,
     links: FastMap<NodeId, Link>,
     by_conn: FastMap<ConnId, NodeId>,
@@ -344,6 +346,11 @@ impl Peers {
         true
     }
 
+    /// The peer address others reach this process at.
+    pub fn my_addr(&self) -> &str {
+        &self.my_addr
+    }
+
     /// Whether `node` is of another DC than this process.
     fn other_dc(&self, node: NodeId) -> bool {
         node.dc() != self.me.dc()
@@ -371,10 +378,12 @@ impl Peers {
             + (self.by_conn.capacity() + self.by_token.capacity()) * (size_of::<(u64, NodeId)>() + 1)
     }
 
-    /// Record a peer's address. A changed address takes effect on the next
-    /// connect; an open link is closed so that happens soon.
+    /// Record a peer's address, or this process's own (`my_addr`). A changed
+    /// address takes effect on the next connect; an open link is closed so
+    /// that happens soon.
     pub fn set_addr(&mut self, node: NodeId, addr: String, sink: &mut IoSink) {
         if node == self.me {
+            self.my_addr = addr;
             return;
         }
         let link = self.links.entry(node).or_insert_with(Link::new);

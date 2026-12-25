@@ -664,6 +664,7 @@ impl<E: NodeEngine> Node<E> {
             fenced: self.fenced,
             clock_checked: self.clock_checked,
             busy: self.busy,
+            my_addr: self.peers.my_addr(),
             leaves: &self.leaves,
         };
         (env, &mut self.groups)
@@ -3585,6 +3586,27 @@ mod tests {
         // A peer that left the view loses its link.
         n.control(ToEngine::PeerGone { node: nid(2) }, &mut s);
         assert!(n.peers.describe().is_empty());
+    }
+
+    /// The peer listener may listen on every address of the server: others
+    /// are told the address the helper names for this engine.
+    #[test]
+    fn other_engines_are_told_the_address_the_helper_names() {
+        let mut n = Node::new(EngineConfig { peer_addr: "0.0.0.0:7101".into(), ..config(1) }, 1);
+        let (dc, door) = (DcId(7), far(DcId(7), 71));
+        let mut s = sink();
+        n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.5:7101".into() }, &mut s);
+        n.control(ToEngine::Dc { dc, doors: vec![(door, "10.7.0.71:7101".into())] }, &mut s);
+        s.peer.clear();
+        leader::ask_for_leader(GroupId::in_dc(dc, 9).unwrap(), dc, 0, &mut n.env().0, &mut s);
+        let [(to, PeerMsg::Forward { origin, addr, .. })] = &s.peer[..] else { panic!("{:?}", s.peer) };
+        assert_eq!((*to, *origin, addr.as_str()), (door, nid(1), "10.0.0.5:7101"));
+        n.flush(&mut s);
+        let Some(token) = s.out.iter().find_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None }) else { panic!("no connect") };
+        let out = run(&mut n, Input::Connected { token, conn: ConnId(5) });
+        let Some(Output::Send { data, .. }) = out.first() else { panic!("no hello: {out:?}") };
+        let hello = PeerMsg::Hello { node: nid(1), addr: "10.0.0.5:7101".into() };
+        assert_eq!(from_bytes::<PeerFrame<Kv>>(&raw_frames(data)[0]), Ok(hello));
     }
 
     #[test]

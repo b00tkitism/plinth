@@ -54,7 +54,8 @@ pub enum ToEngine {
         /// (vshard, owning group, epoch of that entry), changed ones only.
         entries: Vec<(VShardId, GroupId, MapEpoch)>,
     },
-    /// Address of a peer engine process.
+    /// Address of a peer engine process. The engine's own too: it tells
+    /// other DCs' engines where to answer it.
     PeerAddr {
         /// Process.
         node: NodeId,

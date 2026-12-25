@@ -24,7 +24,8 @@ pub struct EngineConfig {
     pub core: Option<usize>,
     /// Client listener "host:port".
     pub client_addr: String,
-    /// Peer listener "host:port".
+    /// Peer listener "host:port". Others connect to the address its helper
+    /// names (`engine_peer_addr` there), so this one may be a wildcard.
     pub peer_addr: String,
     /// Control listener for the local helper, must be loopback.
     pub control_addr: String,

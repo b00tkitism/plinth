@@ -21,7 +21,8 @@ pub struct HelperConfig {
     pub engine_control_addr: String,
     /// The engine's client listener, registered in etcd for clients.
     pub engine_client_addr: String,
-    /// The engine's peer listener, registered in etcd for other engines.
+    /// The engine's peer listener as every other engine reaches it, in other
+    /// DCs too: a literal `ip:port`. Registered in etcd.
     pub engine_peer_addr: String,
     /// The engine is read-only (`EngineConfig::read_only`, the same value):
     /// registered so placement puts only read replicas on it.
@@ -90,11 +91,19 @@ impl HelperConfig {
         if cfg.disk_low_pct < cfg.disk_stop_pct || cfg.disk_low_pct > DISK_PCT_MAX {
             return Err(format!("helper config: disk_low_pct = {}, disk_stop_pct = {}: the first at least the second, and at most {DISK_PCT_MAX}", cfg.disk_low_pct, cfg.disk_stop_pct));
         }
+        connectable(&cfg.engine_peer_addr).map_err(|e| format!("helper config: engine_peer_addr = {:?}: {e}", cfg.engine_peer_addr))?;
         if let Some(relay) = cfg.discovery.as_ref().and_then(|d| d.feed_relay.as_deref()) {
             reachable_addr(relay).map_err(|e| format!("helper config: [discovery] feed_relay = {relay:?}: {e}"))?;
         }
         Ok(cfg)
     }
+}
+
+/// Whether `addr` is one another engine can connect to: `ip:port`, as an
+/// engine resolves no names, and reachable.
+fn connectable(addr: &str) -> Result<(), String> {
+    addr.parse::<std::net::SocketAddr>().map_err(|_| "not ip:port, and engines resolve no names")?;
+    reachable_addr(addr)
 }
 
 /// Whether `addr` is one a process in another DC can connect to:
@@ -112,7 +121,7 @@ fn reachable_addr(addr: &str) -> Result<(), String> {
         Err(_) => host.is_empty(),
     };
     if wildcard {
-        return Err("a listen address: consumers in other DCs cannot connect to it".into());
+        return Err("a listen address: nobody else can connect to it".into());
     }
     Ok(())
 }
@@ -478,6 +487,19 @@ mod tests {
         assert_eq!((d.root.as_str(), d.claim.as_str(), d.memory_mib, d.feed_relay), ("plinth", "dc1", 1024, None));
         assert!(HelperConfig::parse(&format!("{HELPER}\n[discovery]\netcd = []\n")).is_err(), "a claim is needed");
         assert!(HelperConfig::parse(&format!("{HELPER}\n[[other_dcs]]\nid = 2\netcd = []\n")).is_err(), "no list of other DCs");
+    }
+
+    /// Engines connect to it as it is: they resolve no names.
+    #[test]
+    fn the_engines_peer_address_is_one_other_engines_can_connect_to() {
+        let with = |addr: &str| HelperConfig::parse(&HELPER.replace("engine_peer_addr = \"127.0.0.1:8003\"", &format!("engine_peer_addr = \"{addr}\"")));
+        for good in ["10.0.0.5:7101", "[fd00::5]:7101", "127.0.0.1:8003"] {
+            assert_eq!(with(good).unwrap().engine_peer_addr, good);
+        }
+        for bad in ["0.0.0.0:7101", "[::]:7101", "10.0.0.5:0", "engine-1:7101", "10.0.0.5"] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains("engine_peer_addr"), "{bad}: {e}");
+        }
     }
 
     /// The published feed relay is an address consumers elsewhere reach.
