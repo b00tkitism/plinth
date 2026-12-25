@@ -3475,3 +3475,178 @@ fn a_long_outages_keep_warm_never_overflows_the_status_frame() {
         }
     }
 }
+
+/// After `Admin::DropGroup` retires a 1-voter group and a back-to-back
+/// `ToEngine::Map` ends the fence before the next tick closes the group,
+/// neither an in-flight disk `ReadLog` nor a new `ReadLog` may return
+/// `Ok(CoreAnswer::Log)` from the dropped group.
+#[test]
+fn a_dropped_lone_voter_refuses_new_and_in_flight_log_reads_after_map_ends_fence() {
+    let k = key(42);
+    let mut c = Lone::new(2, |cfg| EngineConfig {
+        voters: Voters::ONE,
+        tune: Tune { log_ram_bytes: 1, snapshot_interval_ms: HOUR, ..cfg.tune },
+        ..cfg
+    });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    for n in 1..=5 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }));
+    }
+    c.run_until(500, |_, _| false);
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    c.run_until(500, |_, _| false);
+
+    let client = c.w.connect_test(0, Listener::Client);
+    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, after: Default::default(), max_bytes: 1 << 20 });
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 10, request: read_log.clone() }));
+    let is_log_io = |item: &(usize, Input)| {
+        item.0 == 0 && matches!(&item.1, Input::Opened { token, .. } | Input::Read { token, .. } if token.tag == plinth_core::io::tag::LOG)
+    };
+    assert!((0..5_000).any(|_| { c.w.step(); c.w.queue.iter().any(is_log_io) }), "ReadLog never issued disk IO: {}", c.w.describe());
+    assert!(client_replies(&mut c.w, client).is_empty(), "ReadLog answered before IO");
+
+    // Hold the in-flight log IO across fencing and the helper's reconnect
+    // burst (`DropGroup` + `KeepAlive` + `Map`), which un-fences before the
+    // next tick closes `G1`.
+    let mut held_log = Vec::new();
+    let old = std::mem::take(&mut c.w.queue);
+    for item in old {
+        if is_log_io(&item) {
+            held_log.push(item);
+        } else {
+            c.w.queue.push_back(item);
+        }
+    }
+    // Let normal ticks advance past `silence_ms` without jumping the clock
+    // (a clock jump trips `stalled` and keeps `keep_alive` from updating
+    // `kept_alive` when `Map` ends the fence).
+    assert!(c.w.run_until(3_000, |w| w.nodes[0].fenced), "engine must fence");
+    let h = c.w.connect_test(0, Listener::Control);
+    c.helpers[0] = h;
+    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
+    c.w.control(h, &ToEngine::KeepAlive { silence_ms: 2_000 });
+    c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    while !c.w.queue.is_empty() {
+        c.w.step();
+    }
+    assert!(!c.w.nodes[0].fenced, "Map must have ended the fence");
+    assert!(c.w.nodes[0].groups.get(&G1).is_some_and(|g| g.leaving()), "G1 must still be awaiting close");
+
+    // Send a new ReadLog and release the in-flight log IO while G1 is
+    // leaving and the node is un-fenced.
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 11, request: read_log }));
+    for item in held_log {
+        c.w.queue.push_back(item);
+    }
+    while !c.w.queue.is_empty() {
+        c.w.step();
+    }
+    assert!(!c.w.nodes[0].fenced, "engine must stay un-fenced across ReadLog handling");
+    let replies: BTreeMap<u64, KvReply> = client_replies(&mut c.w, client).into_iter().collect();
+    assert!(matches!(replies.get(&10), Some(KvReply::Err(CoreError::Moved { .. }))), "in-flight ReadLog served dropped group: {:?}", replies.get(&10));
+    assert!(matches!(replies.get(&11), Some(KvReply::Err(CoreError::Moved { .. }))), "new ReadLog served dropped group: {:?}", replies.get(&11));
+}
+
+/// A late `PeerMsg::Drained` reply from an earlier move of the same key
+/// between the same two groups must neither prematurely activate a later
+/// move's `Inactive` import (`let_go: true`, causing split-brain on abort)
+/// nor prematurely release `HeldKey::Src` (`drained: true`).
+#[test]
+fn a_late_drained_reply_from_an_earlier_move_neither_activates_nor_releases_held() {
+    use plinth_core::limits::PEER_FRAME_MAX;
+    use plinth_core::peer::PeerMsg;
+    use plinth_kvtest::KvItem;
+    use plinth_wire::{frame_into, from_bytes, FrameReader};
+
+    let k = key(42);
+    let (mut c, ga, gb) = two_dcs(&[k], vec![(far(2), String::new())]);
+    // Give DC 2 DC 1's front door so Move 2 (ga -> gb) drains cleanly too.
+    c.w.control(c.helpers[1], &ToEngine::Dc { dc: DcId(1), doors: vec![(nid(1), c.w.addrs[0].clone())] });
+    let unit = MoveUnit::Key(k);
+    assert!(matches!(c.ask(1, 1, send(k, 1)), KvReply::Done { .. }));
+
+    // Move 1: gb -> ga (epoch 1). Capture the live wire `Drained` frame.
+    c.exports.clear();
+    assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Export { group: gb, unit, epoch: 1 }), Ok(()));
+    c.run_until(1_000, |_, _| false);
+    let obj1 = c.exports.last().cloned().expect("move 1 export");
+    assert_eq!(c.step(0, Admin::Import { group: ga, unit, object: obj1 }), Ok(()));
+    assert_eq!(c.step(0, Admin::Activate { group: ga, unit, epoch: 1 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: DcId(1), epoch: 1 }), Ok(()));
+
+    let held_ga = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map(|l| l.held_keys());
+    let held_gb = |w: &mut TestWorld<Kv>| w.nodes[1].groups.get_mut(&gb).and_then(|g| g.leader_mut()).map(|l| l.held_keys());
+    let mut saved: Option<(plinth_core::io::ConnId, Vec<u8>)> = None;
+    let done1 = c.run_until(5_000, |w, _| {
+        if saved.is_none() {
+            for (to, inp) in &w.queue {
+                if *to == 0 {
+                    if let Input::Received { conn, data } = inp {
+                        let mut r = FrameReader::new(PEER_FRAME_MAX);
+                        r.push(data);
+                        while let Ok(Some(frame)) = r.next_frame() {
+                            if matches!(from_bytes::<PeerMsg<KvItem>>(&frame), Ok(PeerMsg::Drained { drained: true, let_go: true, .. })) {
+                                let mut raw = Vec::new();
+                                frame_into(&frame, &mut raw);
+                                saved = Some((*conn, raw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        held_ga(w).is_some_and(|h| h.is_empty())
+    });
+    assert!(done1, "move 1 never drained: {}", c.w.describe());
+    let (conn, late_drained) = saved.expect("move 1 Drained frame not captured");
+
+    // Move 2: ga -> gb (epoch 2).
+    c.exports.clear();
+    assert_eq!(c.step(0, Admin::Freeze { group: ga, unit, epoch: 2 }), Ok(()));
+    assert_eq!(c.step(0, Admin::Export { group: ga, unit, epoch: 2 }), Ok(()));
+    c.run_until(1_000, |_, _| false);
+    let obj2 = c.exports.last().cloned().expect("move 2 export");
+    assert_eq!(c.step(1, Admin::Import { group: gb, unit, object: obj2 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Activate { group: gb, unit, epoch: 2 }), Ok(()));
+    assert_eq!(c.step(0, Admin::Release { group: ga, unit, home: DcId(2), epoch: 2 }), Ok(()));
+    assert!(c.run_until(5_000, |w, _| held_gb(w).is_some_and(|h| h.is_empty())), "move 2 never drained: {}", c.w.describe());
+
+    // Move 3: gb -> ga (epoch 3), imported Inactive BEFORE directory CAS / Release.
+    c.exports.clear();
+    assert_eq!(c.step(1, Admin::Freeze { group: gb, unit, epoch: 3 }), Ok(()));
+    assert_eq!(c.step(1, Admin::Export { group: gb, unit, epoch: 3 }), Ok(()));
+    c.run_until(1_000, |_, _| false);
+    let obj3 = c.exports.last().cloned().expect("move 3 export");
+    assert_eq!(c.step(0, Admin::Import { group: ga, unit, object: obj3.clone() }), Ok(()));
+
+    // Scenario A: deliver Move 1's late Drained both before and after Move 3's
+    // own DrainQuery tick; `ga` must keep `k` Inactive so abort DropImport works.
+    c.w.queue.push_back((0, Input::Received { conn, data: late_drained.clone() }));
+    c.run_until(2_000, |_, _| false);
+    c.w.queue.push_back((0, Input::Received { conn, data: late_drained.clone() }));
+    c.run_until(1_000, |_, _| false);
+    assert!(
+        c.w.nodes[0].leader_state(ga).is_some_and(|s| s.end_import(unit).is_some()),
+        "late Drained from move 1 prematurely activated move 3 import"
+    );
+    assert_eq!(c.step(0, Admin::DropImport { group: ga, unit, epoch: 3 }), Ok(()));
+
+    // Scenario B: re-import and Activate Move 3 while `gb` is frozen (cannot
+    // answer Move 3's DrainQuery); Move 1's late Drained must not release HeldKey::Src.
+    assert_eq!(c.step(0, Admin::Import { group: ga, unit, object: obj3 }), Ok(()));
+    assert_eq!(c.step(0, Admin::Activate { group: ga, unit, epoch: 3 }), Ok(()));
+    c.w.frozen = Some(1);
+    c.w.queue.push_back((0, Input::Received { conn, data: late_drained.clone() }));
+    c.run_until(2_000, |_, _| false);
+    c.w.queue.push_back((0, Input::Received { conn, data: late_drained }));
+    c.run_until(1_000, |_, _| false);
+    assert!(held_ga(&mut c.w).is_some_and(|h| !h.is_empty()), "late Drained from move 1 prematurely released HeldKey::Src");
+
+    // Once `gb` unfreezes and releases Move 3, Move 3's real Drained releases it.
+    c.w.frozen = None;
+    assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: DcId(1), epoch: 3 }), Ok(()));
+    assert!(c.run_until(5_000, |w, _| held_ga(w).is_some_and(|h| h.is_empty())), "move 3 real Drained never released HeldKey::Src");
+}

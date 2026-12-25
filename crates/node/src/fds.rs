@@ -1071,4 +1071,23 @@ mod tests {
         s.release(3);
         assert_eq!(s.next_waiter(), Some((GroupId(1), Lane::Prepares)));
     }
+
+    #[test]
+    fn cancel_zero_does_not_wipe_other_waiters_of_the_same_group() {
+        let mut s = ReadSlots::new(1, 8);
+        assert!(s.take(1));
+        assert!(s.enqueue(GroupId(1), Lane::Prepares, 1, Mono(0)));
+        assert_eq!(s.queued(), 1);
+        // A stale copy with 0 waiting jobs abandoning must not delete the new
+        // copy's queued waiter for the same (group, lane) or leave `queued`
+        // permanently inflated.
+        s.cancel(GroupId(1), Lane::Prepares, 0);
+        assert_eq!(s.queued(), 1);
+        s.release(1);
+        assert_eq!(s.next_waiter(), Some((GroupId(1), Lane::Prepares)));
+        s.dequeued(1);
+        s.release(1);
+        assert_eq!(s.queued(), 0);
+        assert!(s.free_now(1));
+    }
 }

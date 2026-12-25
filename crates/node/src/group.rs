@@ -3575,4 +3575,47 @@ mod tests {
     fn mix_spreads() {
         assert_ne!(mix(1), mix(2));
     }
+
+    /// A deferred `copy_to_end` abandon must never coexist with a newly built
+    /// follower copy, or its later tick abandon wipes the new copy's queued
+    /// `ReadSlots` entries and leaks `ReadSlots.queued`.
+    #[test]
+    fn deferred_copy_to_end_does_not_coexist_with_new_follower() {
+        use crate::cluster_tests::{activate, ask, send};
+        use crate::follower_tests::set_followers_of;
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::{FollowerApply, Tune};
+        use plinth_core::io::Listener;
+        use plinth_core::peer::PeerMsg;
+        use plinth_kvtest::{key, Kv, KvItem, KvReply};
+        use plinth_wire::to_bytes;
+
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(Tune::default());
+        let k = key(7);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(k, 1)), KvReply::Done { .. }));
+        assert_eq!(set_followers_of(&mut w, helpers[l], GROUP, FollowerApply::Full), Ok(()));
+        let f = (l + 1) % 3;
+        assert!(w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.follower.is_some())));
+        let Store::Running(raw) = &w.nodes[l].groups.get(&GROUP).expect("leader").store else { panic!("leader not running") };
+        let term = raw.raft.term;
+        let leader_node = w.nodes[l].cfg.node;
+        let peer = w.connect_test(f, Listener::Peer);
+        w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Hello { node: leader_node, addr: w.addrs[l].clone() }));
+        while !w.queue.is_empty() {
+            w.step();
+        }
+        {
+            let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+            g.copy_to_end = g.follower.take();
+            assert!(g.copy_to_end.is_some() && g.follower.is_none());
+        }
+        w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Follow { group: GROUP, term, mode: FollowerApply::Full, durable: 0 }));
+        while !w.queue.is_empty() {
+            w.step();
+        }
+        let g = w.nodes[f].groups.get(&GROUP).expect("group");
+        assert!(!(g.copy_to_end.is_some() && g.follower.is_some()), "copy_to_end and a new follower copy must never coexist");
+    }
 }

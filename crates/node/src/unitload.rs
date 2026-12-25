@@ -569,4 +569,50 @@ mod tests {
         assert!(l2.unit(bk(2), r, Asker::Client, &mut d, &mut s), "closed unit load poisoned ReadSlots::enqueue");
         assert_eq!(d.slots.queued(), 1);
     }
+
+    /// Snapshot handles opened by `UnitLoads` must share `FdCache`'s bound so
+    /// 300-1,000 led groups cannot accumulate unbounded snapshot FDs past
+    /// `RLIMIT_NOFILE`.
+    #[test]
+    fn snapshot_handles_stay_bounded_by_fd_cache() {
+        let mut l = UnitLoads::new(GroupId(3));
+        let mut s = sink();
+        let mut d = DiskReads::with_bounds(2, 8);
+        for i in 1..=4u64 {
+            let r = SpanRead { file: file(i), offset: 0, len: 2 };
+            assert!(l.unit(bk(i), r, Asker::Admitted, &mut d, &mut s));
+            let open = s.out.iter().rev().find_map(|o| matches!(o, Output::Open { .. }).then(|| token_of(o))).expect("open");
+            assert!(l.on_input(open.seq, Input::Opened { token: open, result: Ok((FileId(10 + i), 8)) }, &mut d, &mut s).is_empty());
+            let read = s.out.iter().rev().find_map(|o| matches!(o, Output::Read { .. }).then(|| token_of(o))).expect("read");
+            let done = l.on_input(read.seq, Input::Read { token: read, result: Ok(vec![1, 2]) }, &mut d, &mut s);
+            assert!(matches!(done[..], [Loaded::Done(..)]));
+        }
+        let closed = s.out.iter().filter(|o| matches!(o, Output::CloseFile { .. })).count();
+        assert!(closed >= 2, "expected FdCache eviction of idle snapshot handles, got {closed} closes");
+        assert!(d.fds.open_fds() <= 2, "open FDs {} exceeded FdCache bound 2", d.fds.open_fds());
+    }
+
+    /// `EMFILE`/`ENFILE` opening a snapshot file is a transient FD shortage:
+    /// `UnitLoads` must shed idle `FdCache` handles and retry instead of
+    /// returning `Loaded::Failed` (which terminates the engine).
+    #[test]
+    fn emfile_on_unit_open_sheds_fd_cache_instead_of_failing() {
+        let mut l = UnitLoads::new(GroupId(3));
+        let mut s = sink();
+        let mut d = DiskReads::with_bounds(4, 8);
+        // Put one idle handle into FdCache so `shed` can close it.
+        d.fds.begin_open("snap/3/idle");
+        let idle = d.fds.opened("snap/3/idle", FileId(1), false, &mut s.out);
+        d.fds.unpin(idle, &mut s.out);
+        s.out.clear();
+
+        let r = SpanRead { file: file(9), offset: 0, len: 4 };
+        assert!(l.unit(bk(2), r, Asker::Admitted, &mut d, &mut s));
+        let open = token_of(&s.out[0]);
+        s.out.clear();
+        let done = l.on_input(open.seq, Input::Opened { token: open, result: Err(IoError::Os(24)) }, &mut d, &mut s);
+        assert!(done.is_empty(), "EMFILE must not return Loaded::Failed: {done:?}");
+        assert_eq!(d.fds.take_counts().fd_limit, 1, "FdCache::shed must be called on EMFILE");
+        assert!(l.loading(bk(2).1), "unit load must remain pending for retry");
+    }
 }

@@ -623,4 +623,62 @@ mod tests {
         assert!(!r.learn_restores(DcId(9), &[Restore { from: g(1, 5), to: g(1, 6) }]), "never a pair of another DC than the sender's");
         assert!(!r.learn_restores(DcId(1), &[Restore { from: g(1, 5), to: g(1, 6) }]), "never of this DC");
     }
+
+    #[test]
+    fn restores_into_and_restored_into_follow_chains_and_trims() {
+        let g = |dc: u16, n: u64| GroupId::in_dc(DcId(dc), n).unwrap();
+        let mut r = Routing::new(DcId(1), Caps::of(1024).at_most(1));
+        // Chain added forward: 1 -> 2, then 2 -> 3.
+        r.set_restored(g(1, 1), g(1, 2));
+        r.set_restored(g(1, 2), g(1, 3));
+        // Chain added reverse: 5 -> 6, then 4 -> 5.
+        r.set_restored(g(1, 5), g(1, 6));
+        r.set_restored(g(1, 4), g(1, 5));
+        // Remote DC restore: visible in restored_into, excluded from restores_into.
+        assert!(r.learn_restores(DcId(2), &[Restore { from: g(2, 1), to: g(2, 2) }, Restore { from: g(2, 2), to: g(2, 3) }]));
+
+        let mut into3: Vec<GroupId> = r.restored_into(g(1, 3)).collect();
+        into3.sort();
+        assert_eq!(into3, vec![g(1, 1), g(1, 2)]);
+        assert_eq!(r.restored_into(g(1, 2)).count(), 0);
+        assert_eq!(
+            r.restores_into(&[g(1, 3), g(1, 6), g(1, 3), g(2, 3)]),
+            vec![
+                Restore { from: g(1, 1), to: g(1, 3) },
+                Restore { from: g(1, 2), to: g(1, 3) },
+                Restore { from: g(1, 4), to: g(1, 6) },
+                Restore { from: g(1, 5), to: g(1, 6) },
+            ]
+        );
+        assert_eq!(r.restores_into(&[g(1, 3)]), vec![Restore { from: g(1, 1), to: g(1, 3) }, Restore { from: g(1, 2), to: g(1, 3) }]);
+        assert_eq!(r.restores_into(&[g(1, 99)]), Vec::new());
+
+        let mut remote3: Vec<GroupId> = r.restored_into(g(2, 3)).collect();
+        remote3.sort();
+        assert_eq!(remote3, vec![g(2, 1), g(2, 2)]);
+        r.trim_restores();
+        assert_eq!(r.restored_into(g(2, 3)).collect::<Vec<_>>(), vec![g(2, 2)]);
+    }
+
+    #[test]
+    fn restores_into_does_not_scale_linearly_with_unrelated_restores() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let g = |n: u64| GroupId::in_dc(DcId(1), n).unwrap();
+        let groups: Vec<GroupId> = (0..4_096).map(|i| g(200_000 + (i % 16))).collect();
+        let measure = |n: u64| {
+            let mut r = routing(1);
+            for i in 1..=n {
+                r.set_restored(g(i), g(100_000 + i));
+            }
+            let at = Instant::now();
+            for _ in 0..10 {
+                assert!(black_box(r.restores_into(black_box(&groups))).is_empty());
+            }
+            at.elapsed()
+        };
+        let small = measure(20);
+        let big = measure(6_000);
+        assert!(big <= small * 15 + Duration::from_millis(5), "restores_into scaled with |restored|: small={small:?}, big={big:?}");
+    }
 }
