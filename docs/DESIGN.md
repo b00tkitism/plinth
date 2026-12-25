@@ -2187,6 +2187,10 @@ holder's helper is not registered any more, or once it saw the same value for
 `lock_ttl_ms`. A planner measures time with its monotonic clock only, and
 counts every silence anew when it takes over.
 
+A round logs its lines, one a step, when it ends, also if it ends early because
+etcd does not answer. No later round comes back to a step that is done: that a
+group was restored without its last writes is told once.
+
 ## The helper
 
 Each engine process has a helper process on the same machine, linked over a

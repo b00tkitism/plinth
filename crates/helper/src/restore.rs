@@ -308,14 +308,12 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
     };
     freeze_leaving_keys(mover, from, &heir, deadline).await?;
     let unserved = take_vshards(mover, from, &heir, deadline).await?;
-    rec.done = true;
-    put_record(mover, from, &rec).await?;
     let missing = match lost.on {
         None => "its writes after it are lost",
         Some(_) => "and that engine's log, if it had one: writes that copy had not got are lost (the engine logged from when on)",
     };
     let in_turn = if heir.group == rec.to { String::new() } else { format!("; group {} was lost in turn: its vshards go on in group {}", rec.to.0, heir.group.0) };
-    Ok(format!(
+    let alarm = format!(
         "ALARM: group {} (voters gone: {}) restored as group {} on engine {} from its snapshot at {}: {missing}{in_turn}{}",
         from.0,
         join_nodes(&rec.gone),
@@ -323,7 +321,12 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
         rec.node.0,
         rec.end.map_or(0, |(index, _)| index.0),
         if unserved.is_empty() { String::new() } else { format!("; vshards not in that state, left unserved: {unserved:?}") }
-    ))
+    );
+    rec.done = true;
+    // Etcd may have that, though its answer is lost: then nobody comes back here
+    // to say this.
+    put_record(mover, from, &rec).await.map_err(|e| format!("{alarm}; etcd did not confirm that this is done: {e}"))?;
+    Ok(alarm)
 }
 
 /// How many times `step_timeout` one round waits for a base: a large group's
@@ -1569,10 +1572,11 @@ mod tests {
     }
 
     /// The servers of a group came back before the rescue an operator asked for.
-    /// The request does not wait for the next power cut.
+    /// The request does not wait for the next power cut. That is told, also if
+    /// etcd's answer is lost.
     #[tokio::test]
     async fn the_request_to_rescue_a_group_that_works_is_taken_back() {
-        for (followers, taken) in [(1, true), (0, false)] {
+        for (followers, taken, answered) in [(1, true, true), (1, true, false), (0, false, true)] {
             let (mut m, mut v) = lost_two().await;
             last_copy(&mut m, Some(Role::Leader));
             let of_three = v.voters(G1).to_vec();
@@ -1588,9 +1592,13 @@ mod tests {
             let mut d = crate::planner::Driver::new(m, rx, NodeId(4), crate::config::PlannerConfig::default());
             d.clock = || 0;
             d.wait_on_takeover = false;
-            let lines = d.round(1_000).await.unwrap();
+            if !answered {
+                d.mover.map.lose_answers(&d.mover.keys.rescue_key(G1), "");
+            }
+            let lines = crate::planner::told(d.round(1_000).await);
             assert_eq!(asked(&d.mover).await.is_none(), taken, "{followers} followers: {lines:?}");
-            assert_eq!(lines.iter().any(|l| l.contains("the request for its rescue is taken back")), taken, "{lines:?}");
+            let told = if answered { "the request for its rescue is taken back" } else { "the request for its rescue may be taken back" };
+            assert_eq!(lines.iter().any(|l| l.contains(told)), taken, "{lines:?}");
             assert_eq!(d.restored, 0);
         }
     }
@@ -2016,6 +2024,69 @@ mod tests {
             d.round(now).await.unwrap();
             assert_eq!(d.restored, restored, "at {now}");
         }
+    }
+
+    /// Two engines of a server are gone, and etcd with them while the group of
+    /// the second one is restored. The operator hears all the same, once, that
+    /// the first group lost writes.
+    #[tokio::test]
+    async fn a_round_that_fails_tells_what_it_restored() {
+        let (d, tx) = five_servers(2).await;
+        let map = Arc::new(d.mover.map);
+        let m = Mover { cluster: d.mover.cluster, map: map.clone(), keys: d.mover.keys, dc: d.mover.dc, step_timeout: d.mover.step_timeout };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
+        let mut d = crate::planner::Driver::new(m, d.view, NodeId(1), cfg);
+        d.clock = || 0;
+        d.wait_on_takeover = false;
+        only_missing(&tx, &[9, 10]);
+        d.round(100_000).await.unwrap();
+        let (etcd, bases) = (map.clone(), std::sync::atomic::AtomicU32::new(0));
+        d.mover.cluster.meanwhile = Some(Box::new(move || etcd.set_down(bases.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1)));
+        let lines = crate::planner::told(d.round(100_010).await);
+        let starts = [format!("ALARM: group {} (voters gone: 9) restored", dc1(9).0), format!("restore of group {} failed", dc1(10).0), "round failed: ".into()];
+        assert!(lines.len() == 3 && lines.iter().zip(&starts).all(|(line, start)| line.starts_with(start)), "{lines:#?}");
+        assert!(lines[0].contains("its writes after it are lost"));
+        d.mover.cluster.meanwhile = None;
+        map.set_down(false);
+        let lines = crate::planner::told(d.round(100_020).await);
+        assert!(matches!(alarms(&lines)[..], [line] if line.starts_with(&format!("ALARM: group {} ", dc1(10).0))), "{lines:#?}");
+    }
+
+    /// Etcd does what a step asks, and its answer is lost: the record of a
+    /// restore is done, or the operator's request gone. No later round comes back
+    /// to it, so this one tells.
+    #[tokio::test]
+    async fn what_etcd_did_without_an_answer_is_told() {
+        let restored = format!("ALARM: group {} (voters gone: 5) restored", dc1(5).0);
+        // What is written to the record of the restore, and to the request.
+        for (asked, restore, rescue) in [(false, ";done=1", None), (true, ";done=1", None), (true, ";none", Some("")), (true, ";done=1", Some(";waits="))] {
+            let (mut d, tx) = five_servers(1).await;
+            d.mover.cluster.statuses.insert(NodeId(3), vec![]);
+            crate::planner::tests::works_on(&d.mover.map, &d.mover.keys, NodeId(1));
+            if asked {
+                crate::planner::set_rescue(&d.mover.map, &d.mover.keys, dc1(5), Some(NodeId(3))).await.unwrap();
+            }
+            only_missing(&tx, &[5]);
+            d.mover.map.lose_answers(&d.mover.keys.restore_key(dc1(5)), restore);
+            rescue.iter().for_each(|part| d.mover.map.lose_answers(&d.mover.keys.rescue_key(dc1(5)), part));
+            let first = crate::planner::told(d.round(100_000).await);
+            let lines = [first, crate::planner::told(d.round(100_010).await)].concat();
+            assert!(record(&d.mover, dc1(5)).await.is_some_and(|r| r.done), "{restore} {rescue:?}: {lines:#?}");
+            assert_eq!(lines.iter().filter(|l| l.contains(&restored)).count(), 1, "{restore} {rescue:?}: {lines:#?}");
+        }
+    }
+
+    /// Nor does one come back to a group that has nothing to restore.
+    #[tokio::test]
+    async fn a_group_with_nothing_to_restore_is_told_though_its_claim_stays() {
+        let (mut d, tx) = five_servers(1).await;
+        d.mover.cluster.snapshots.remove(&dc1(5));
+        tx.send_modify(|v| Arc::make_mut(v).map.retain(|_, (g, _)| *g != dc1(5)));
+        only_missing(&tx, &[5]);
+        d.round(100_000).await.unwrap();
+        d.mover.map.lose_answers(&d.mover.keys.group_key(dc1(6)), "");
+        let lines = crate::planner::told(d.round(100_010).await);
+        assert!(matches!(&lines[..], [told, end] if told.contains("stored nothing") && end.starts_with("round failed")), "{lines:#?}");
     }
 
     /// The operator names a server that will not come back: its group is

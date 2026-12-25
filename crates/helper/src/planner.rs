@@ -1199,6 +1199,15 @@ struct Left {
     by: Option<LogIndex>,
 }
 
+/// A round that a step ended before its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundFailed {
+    /// A line per action taken before that: nobody else tells of those.
+    pub lines: Vec<String>,
+    /// Why it ended.
+    pub why: String,
+}
+
 /// Reads the cluster, plans and acts; one per DC holds the lock.
 pub struct Driver<C, K> {
     /// The DC's engines and etcd.
@@ -1283,13 +1292,20 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
 
     /// One round at `now_ms` ([`steady_ms`]). Returns a line per action taken;
     /// nothing when another planner holds the lock.
-    pub async fn round(&mut self, now_ms: u64) -> Result<Vec<String>, String> {
-        let mut log = Vec::new();
+    pub async fn round(&mut self, now_ms: u64) -> Result<Vec<String>, RoundFailed> {
+        let mut lines = Vec::new();
+        match self.steps_of_round(now_ms, &mut lines).await {
+            Ok(()) => Ok(lines),
+            Err(why) => Err(RoundFailed { lines, why }),
+        }
+    }
+
+    async fn steps_of_round(&mut self, now_ms: u64, log: &mut Vec<String>) -> Result<(), String> {
         self.detector.round_begins();
         // Etcd's view is not read yet (this node is in it once it is): nothing
         // is known of the groups, nor which were restored as others.
         if self.view.borrow().helpers.is_empty() || !self.hold_lock(now_ms).await? {
-            return Ok(log);
+            return Ok(());
         }
         if !self.held {
             // Taking over: finish or abort what a previous planner left
@@ -1304,33 +1320,33 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
         let statuses = statuses_of(&self.mover.cluster).await;
         let view = self.view.borrow().clone();
-        self.name_wrong_records(&view, now_ms, &mut log);
+        self.name_wrong_records(&view, now_ms, log);
         if let Some(why) = one_address(&view) {
             if self.may_alarm(Waits::Addresses, now_ms) {
                 log.push(format!("ALARM: {why}; the planner does nothing until then"));
             }
-            return Ok(log);
+            return Ok(());
         }
         if !self.etcd_is_current(&view, &statuses).await? {
             let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(Waits::Etcd, now_ms));
             log.extend(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")));
-            return Ok(log);
+            return Ok(());
         }
-        self.finish_moves(&mut log).await?;
+        self.finish_moves(log).await?;
         let view = self.view.borrow().clone();
-        if self.restore_due(&view, &statuses, now_ms, &mut log).await? {
+        if self.restore_due(&view, &statuses, now_ms, log).await? {
             // The view is stale now: plan from the next one.
-            return Ok(log);
+            return Ok(());
         }
-        if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
+        if let Err(e) = self.settle_left(&view, &statuses, log).await {
             log.push(format!("the keys that left this DC: {e}"));
         }
-        if let Err(e) = self.settle_strays(&statuses, &mut log).await {
+        if let Err(e) = self.settle_strays(&statuses, log).await {
             log.push(format!("the vshards that restored groups have too much: {e}"));
         }
         self.refused.next_round();
         let open = self.intents().await?;
-        self.take_abandoned(&open, &view, now_ms, &mut log);
+        self.take_abandoned(&open, &view, now_ms, log);
         // The home move of a key may wait for another DC for long. Its steps go
         // to whoever leads the group, which may change meanwhile.
         let mut busy: BTreeSet<GroupId> = open.iter().filter(|i| vshard_of(i).is_some()).flat_map(|i| [i.from, i.to]).collect();
@@ -1349,27 +1365,27 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             };
             log.push(format!("group {} has other members than etcd recorded: {}", group.0, r.map_or_else(|e| format!("not recorded: {e}"), |()| "recorded".into())));
         }
-        let (mut steps, copies) = self.copy_steps(&view, &statuses, &busy, now_ms, &mut log);
+        let (mut steps, copies) = self.copy_steps(&view, &statuses, &busy, now_ms, log);
         // What is recorded only now, the next round goes on from.
         steps.retain(|s| !unrecorded.contains_key(&s.group()));
         busy.extend(unrecorded.keys());
         // Beside a change of its members a group stays as it is.
         busy.extend(copies.groups.iter().filter(|(_, g)| !g.incoming.is_empty()).map(|(id, _)| *id).chain(steps.iter().map(CopyStep::group)));
         for step in &steps {
-            if !self.renewed(&mut log).await {
-                return Ok(log);
+            if !self.renewed(log).await {
+                return Ok(());
             }
             let r = self.copy_step(step, &copies, &view).await;
             log.push(format!("{step:?}: {}", r.map_or_else(|e| format!("not done: {e}"), |()| "done".into())));
         }
         let mut snap = snapshot(&view, &statuses, busy, of_keys.collect());
-        snap.gone = self.gone_readers(&view, now_ms, &mut log);
+        snap.gone = self.gone_readers(&view, now_ms, log);
         snap.refused = self.refused.clone();
         let (transfers, moves): (Vec<Decision>, Vec<Decision>) =
             self.planner.round(&snap, now_ms).into_iter().partition(|d| matches!(d, Decision::Transfer { .. }));
         // Transfers first: quick, and none touches a group of the move.
         for d in transfers.into_iter().chain(moves) {
-            if !self.renewed(&mut log).await {
+            if !self.renewed(log).await {
                 break;
             }
             let r = self.carry_out(&d, &view).await;
@@ -1378,7 +1394,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
         }
-        Ok(log)
+        Ok(())
     }
 
     /// Whether etcd knows every group that runs. If it is older than that, all
@@ -1409,7 +1425,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         self.lock_seen = lock.map(|v| (v, now_ms));
         if idle && !left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty() {
             let statuses = statuses_of(&self.mover.cluster).await;
-            self.settle_left(&view, &statuses, &mut log).await?;
+            if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
+                log.push(format!("the keys that left this DC: {e}"));
+            }
         }
         Ok(log)
     }
@@ -1690,7 +1708,8 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         for (key, value) in map.get_prefix(keys.rescues_prefix()).await.map_err(|e| e.to_string())? {
             if let Some((g, r)) = keys.parse_rescue(&key, &value) {
                 if works(view, statuses, g) {
-                    if map.delete_if(&key, &value).await.map_err(|e| e.to_string())? {
+                    let taken_back = map.delete_if(&key, &value).await;
+                    if taken_back.map_err(|e| format!("group {} works, and the request for its rescue may be taken back or not: {e}", g.0))? {
                         log.push(format!("ALARM: group {} works, so the request for its rescue is taken back: ask again if it is lost", g.0));
                     }
                     continue;
@@ -1730,14 +1749,12 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             let mut placing = ClusterView::clone(&view);
             placing.groups.extend(claimed.clone());
             let done = restore::restore(&self.mover, &placing, g, lost, &mut self.refused, wall_ms()).await;
-            if let Some(text) = asked.get(&g) {
-                self.answer_rescue(g, text, done.as_ref().err()).await?;
-            }
-            match done {
+            // What came of it is told before another step can fail.
+            match &done {
                 Ok(line) => {
                     self.restored += 1;
                     any = true;
-                    log.push(line);
+                    log.push(line.clone());
                     self.take_moves_of(g).await?;
                 }
                 Err(e) => {
@@ -1746,12 +1763,15 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                         self.detector.nothing_stored(g);
                     }
                     if stored_nothing && !restore::owns_any(&view, g) {
-                        restore::unclaim(&self.mover, g).await?;
                         log.push(format!("group {} is not restored: it owns no vshard and stored nothing", g.0));
+                        restore::unclaim(&self.mover, g).await?;
                     } else {
                         log.push(format!("restore of group {} failed (retried next round): {e}", g.0));
                     }
                 }
+            }
+            if let Some(text) = asked.get(&g) {
+                self.answer_rescue(g, text, done.as_ref().err()).await?;
             }
             let key = self.mover.keys.restore_key(g);
             let rec = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| self.mover.keys.parse_restore(&key, &t));
@@ -1976,21 +1996,22 @@ const NOTES_EVERY: Duration = Duration::from_secs(60);
 pub async fn settle_notes<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
     eprintln!("planner: this helper runs none ([planner] enabled = false); if no other of this DC does, no lost server is replaced and no group restored");
     loop {
-        report(driver.release_lock().await.map(|()| Vec::new()));
+        let nothing_done = |why| RoundFailed { lines: vec![], why };
+        report(driver.release_lock().await.map(|()| vec![]).map_err(nothing_done));
         tokio::time::sleep(NOTES_EVERY).await;
-        report(driver.notes_round(steady_ms()).await);
+        report(driver.notes_round(steady_ms()).await.map_err(nothing_done));
     }
 }
 
-fn report(round: Result<Vec<String>, String>) {
-    match round {
-        Ok(lines) => {
-            for l in lines {
-                eprintln!("planner: {l}");
-            }
-        }
-        Err(e) => eprintln!("planner: round failed: {e}"),
+fn report(round: Result<Vec<String>, RoundFailed>) {
+    for l in told(round) {
+        eprintln!("planner: {l}");
     }
+}
+
+/// What a round has to tell, in order, however it ended.
+pub(crate) fn told(round: Result<Vec<String>, RoundFailed>) -> Vec<String> {
+    round.unwrap_or_else(|failed| failed.lines.into_iter().chain([format!("round failed: {}", failed.why)]).collect())
 }
 
 #[cfg(test)]
@@ -3710,6 +3731,26 @@ pub(crate) mod tests {
         d.notes_round(1_000).await.unwrap();
         assert!(d.left.is_empty());
         assert!(noted(&d).await);
+    }
+
+    /// The round of a helper without a planner fails after it let a key go: that
+    /// is told all the same.
+    #[tokio::test]
+    async fn a_round_for_the_notes_tells_what_it_did_before_it_failed() {
+        let (tx, mut d) = with_a_key_gone(fake()).await;
+        d.me = NodeId(1);
+        let log_from = |first, end| vec![GroupStatus { first_index: LogIndex(first), ..status(1, Role::Leader, 1, end) }];
+        d.mover.cluster.statuses.insert(NodeId(1), log_from(1, 100));
+        d.notes_round(1_000).await.unwrap();
+        d.notes_round(1_000).await.unwrap();
+        // The note of the first key can go now, and there is one of another.
+        let other = LeftKey { key: Key::new(0, 41), ..GONE };
+        tx.send_modify(|v| Arc::make_mut(v).map.extend([(other.key.vshard(), (dc1(1), MapEpoch(1)))]));
+        d.mover.map.put(&d.mover.keys.left_key(other.key), &left_value(&other)).await.unwrap();
+        d.mover.cluster.statuses.insert(NodeId(1), log_from(101, 130));
+        d.mover.map.lose_answers(&d.mover.keys.left_key(GONE.key), "");
+        let lines = d.notes_round(1_000).await.unwrap();
+        assert!(matches!(&lines[..], [did, failed] if did.starts_with("u41 left for DC 2") && failed.contains("answer lost")), "{lines:?}");
     }
 
     /// A key its group let go already gets no second `Release`, one that came

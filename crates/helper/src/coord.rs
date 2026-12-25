@@ -211,6 +211,9 @@ struct MemInner {
     /// Written just before the next `cas` or `create_all` (another writer
     /// that wins the race between its read and its write).
     race: Option<(String, String)>,
+    /// Keys, with a part of the value of the writes to each whose answer is
+    /// lost.
+    unanswered: Vec<(String, String)>,
     /// Number of keys of each `create_all` call, in order.
     created: Vec<usize>,
     /// Live leases and the key of each, while it has it.
@@ -265,6 +268,14 @@ impl MemCoord {
         crate::store::lock(&self.inner).fail_after = Some(ok);
     }
 
+    /// From now on each `put` or `cas` of `key` to a value with `part` in it is
+    /// done, and fails all the same: its answer is lost. So does each `delete_if`
+    /// of such a value.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn lose_answers(&self, key: &str, part: &str) {
+        crate::store::lock(&self.inner).unanswered.push((key.to_string(), part.to_string()));
+    }
+
     /// Another writer sets `key` to `value` just before the next `cas` or
     /// `create_all`.
     #[cfg(any(test, feature = "testkit"))]
@@ -313,6 +324,14 @@ impl MemInner {
         self.leases.values_mut().for_each(|held| *held = held.take().filter(|k| k != key));
         self.kv.insert(key.to_string(), value);
     }
+
+    /// The answer to a write of `key` that is done (`lose_answers`).
+    fn answer(&self, key: &str, value: &str) -> Result<(), CoordError> {
+        match self.unanswered.iter().any(|(k, part)| k == key && value.contains(part)) {
+            true => Err(CoordError("answer lost".into())),
+            false => Ok(()),
+        }
+    }
 }
 
 /// A text value (as `EtcdCoord` reads one: non-UTF-8 values are skipped).
@@ -331,8 +350,9 @@ impl Coord for MemCoord {
     }
 
     async fn put(&self, key: &str, value: &str) -> Result<(), CoordError> {
-        self.check()?.set(key, value.as_bytes().to_vec());
-        Ok(())
+        let mut g = self.check()?;
+        g.set(key, value.as_bytes().to_vec());
+        g.answer(key, value)
     }
 
     async fn cas_if(&self, key: &str, expected: Option<&str>, new: &str, also: &[(String, Option<String>)]) -> Result<bool, CoordError> {
@@ -343,7 +363,7 @@ impl Coord for MemCoord {
             return Ok(false);
         }
         g.set(key, new.as_bytes().to_vec());
-        Ok(true)
+        g.answer(key, new).map(|()| true)
     }
 
     async fn create_all(&self, entries: &[(String, String)]) -> Result<bool, CoordError> {
@@ -371,7 +391,7 @@ impl Coord for MemCoord {
             return Ok(false);
         }
         g.kv.remove(key);
-        Ok(true)
+        g.answer(key, expected).map(|()| true)
     }
 
     async fn put_leased(&self, key: &str, value: &str, lease_key: &str, _ttl_secs: i64) -> Result<i64, CoordError> {
@@ -473,6 +493,19 @@ mod tests {
         assert!(!c.delete_if("k", "b").await.unwrap(), "another value");
         assert_eq!(c.get("k").await.unwrap().as_deref(), Some("a"));
         assert!(c.delete_if("k", "a").await.unwrap());
+        assert_eq!(c.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mem_lost_answers_semantics() {
+        let c = MemCoord::new();
+        c.lose_answers("k", "b");
+        c.put("k", "a").await.unwrap();
+        c.put("l", "b").await.unwrap();
+        assert!(c.put("k", "ab").await.is_err() && c.cas("k", Some("ab"), "abc").await.is_err());
+        assert_eq!(c.get("k").await.unwrap().as_deref(), Some("abc"), "it is written");
+        assert!(!c.delete_if("k", "b").await.unwrap(), "another value");
+        assert!(c.delete_if("k", "abc").await.is_err());
         assert_eq!(c.get("k").await.unwrap(), None);
     }
 
