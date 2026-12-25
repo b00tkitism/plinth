@@ -67,8 +67,7 @@ pub struct GroupView {
     pub vshards: usize,
     /// Leader's state bytes (`GroupStatus::state_bytes`).
     pub state_bytes: u64,
-    /// The lowest vshards the map gives this group that may move (at most
-    /// `OWNED_LISTED`): candidates for a size split.
+    /// The vshards the map gives this group that may move, in order.
     pub owned: Vec<VShardId>,
     /// Read replicas per etcd: learners in this DC.
     pub replicas: Vec<NodeId>,
@@ -83,10 +82,13 @@ impl GroupView {
         let lead = self.leader.and_then(|l| self.members.get(&l));
         lead.zip(self.members.get(&n)).is_some_and(|((lead, _), (commit, loading))| !loading && commit.0.saturating_add(lag_max) >= lead.0)
     }
-}
 
-/// Vshards of a group a snapshot lists (`GroupView::owned`).
-const OWNED_LISTED: usize = 16;
+    /// Whether the group has a leader that knows its load and its state: one that
+    /// still loads says 0 of both.
+    fn measured(&self) -> bool {
+        self.leader.and_then(|l| self.members.get(&l)).is_some_and(|(_, loading)| !loading)
+    }
+}
 
 /// The cluster for one planning round.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -387,7 +389,7 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
     let strays = statuses.iter().flat_map(|(_, list)| list).flat_map(|s| s.strays.iter().copied());
     let staying: BTreeSet<VShardId> = strays.chain(of_keys).collect();
     for (v, (g, _)) in view.map.iter().filter(|(v, _)| !staying.contains(v)) {
-        if let Some(gv) = groups.get_mut(g).filter(|gv| gv.owned.len() < OWNED_LISTED) {
+        if let Some(gv) = groups.get_mut(g) {
             gv.owned.push(*v);
         }
     }
@@ -545,14 +547,23 @@ pub struct Planner {
     hot_streak: BTreeMap<GroupId, u32>,
     alone_streak: BTreeMap<GroupId, u32>,
     cooldown_until: BTreeMap<GroupId, u64>,
-    /// Vshards found far larger, when they were moved, than the average they
-    /// were taken for: the group each went to, and its state bytes.
-    large: BTreeMap<VShardId, (GroupId, u64)>,
-    /// The last round's move, until its outcome is seen: the vshard, the size
-    /// it was taken for, its target and that one's state bytes then.
-    sized: Option<(VShardId, u64, GroupId, u64)>,
+    /// State bytes of the vshards this planner moved, each as of its last move
+    /// (at most `VSHARDS`). Nobody tells the size of one.
+    sizes: BTreeMap<VShardId, u64>,
+    /// The last move for size or load, until its outcome is seen.
+    last: Option<LastMove>,
+    /// The vshard whose move just failed ([`Self::did_not_go`]).
+    failed: Option<VShardId>,
     /// The last move was one for size.
     size_last: bool,
+}
+
+/// A move that was decided.
+struct LastMove {
+    vshard: VShardId,
+    from: GroupId,
+    /// The target and its state bytes then; `None`: a group of its own.
+    to: Option<(GroupId, u64)>,
 }
 
 impl Planner {
@@ -565,8 +576,9 @@ impl Planner {
             hot_streak: BTreeMap::new(),
             alone_streak: BTreeMap::new(),
             cooldown_until: BTreeMap::new(),
-            large: BTreeMap::new(),
-            sized: None,
+            sizes: BTreeMap::new(),
+            last: None,
+            failed: None,
             size_last: false,
         }
     }
@@ -614,7 +626,8 @@ impl Planner {
     /// load above `hot_pct` of the average (B3) or its hottest vshard at
     /// `dedicate_load` or more (B5).
     fn hot_move(&mut self, s: &Snapshot, now: u64) -> Option<Decision> {
-        let led: Vec<(GroupId, &GroupView)> = s.groups.iter().filter(|(_, g)| g.leader.is_some() && g.vshards > 0).map(|(id, g)| (*id, g)).collect();
+        self.see_last_move(s);
+        let led: Vec<(GroupId, &GroupView)> = s.groups.iter().filter(|(_, g)| g.measured() && g.vshards > 0).map(|(id, g)| (*id, g)).collect();
         let (count, sum) = (led.len() as u128, led.iter().map(|(_, g)| u128::from(g.load)).sum::<u128>());
         for (id, g) in &led {
             let above = sum > 0 && u128::from(g.load) * 100 * count > u128::from(self.cfg.hot_pct) * sum;
@@ -641,7 +654,6 @@ impl Planner {
         // vshard per round until it fits (statuses show each move's effect
         // by the next round). That may take hundreds: a hot group has its turn
         // in between.
-        self.learn_size(s);
         let mut hot: Vec<(GroupId, &GroupView)> = led.iter().filter(|(id, g)| g.vshards >= 2 && ready(&self.hot_streak, id)).copied().collect();
         hot.sort_by_key(|(id, g)| (Reverse(g.load), *id));
         if std::mem::take(&mut self.size_last) {
@@ -665,9 +677,9 @@ impl Planner {
             // dedicated vshard): never a target.
             // Never past the state limit (it would only move back).
             let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
-            let average = g.state_bytes / g.vshards as u64;
-            let share = self.large.get(&vshard).map_or(average, |(_, bytes)| *bytes);
-            let room = |tg: &GroupView| limit == 0 || tg.state_bytes.saturating_add(share) <= limit;
+            let (large, average) = self.sizes_in(g);
+            let bytes = large.iter().find(|(_, v)| *v == vshard).map_or(average, |(bytes, _)| *bytes);
+            let room = |tg: &GroupView| limit == 0 || tg.state_bytes.saturating_add(bytes) <= limit;
             let target = led.iter().filter(|(t, tg)| *t != from && tg.vshards >= 2 && free.contains(t) && room(tg) && s.has_room(tg)).min_by_key(|(t, tg)| (tg.load, *t));
             let Some(&(to, tg)) = target else { continue };
             // Only if the target stays below what the source keeps, or the
@@ -676,60 +688,94 @@ impl Planner {
                 continue;
             }
             self.settle(&[from, to], now);
-            self.sized = Some((vshard, share, to, tg.state_bytes));
+            self.last = Some(LastMove { vshard, from, to: Some((to, tg.state_bytes)) });
             return Some(Decision::Move { vshard, from, to });
         }
         None
     }
 
-    /// The state limit: the largest group over
-    /// `max_group_state_mib` gives one vshard (its lowest that is not among
-    /// its hottest, so the move's delta stays small) to the group with the
-    /// least state that stays under the limit with it; with none, to a new
-    /// group (`Split`). Groups dedicated to a hot vshard (B5) take none, and
-    /// a group with one vshard cannot split (a vshard over the limit stays).
-    /// Nobody tells the size of one vshard: it is taken for an average one of its
-    /// group. One found to be far larger (`learn_size`) goes first the next time,
-    /// and only where there is room for it.
+    /// The state limit: the largest group over `max_group_state_mib` gives one
+    /// vshard (`to_give`) to the group with the least state, if that stays under
+    /// the limit with it, else to a new group (`Split`). Groups dedicated to a
+    /// hot vshard (B5) take none, and a group with one vshard has none to give (a
+    /// vshard over the limit stays). While no new group can be made, the
+    /// next vshard or group that has a target gets its turn.
     fn size_move(&mut self, s: &Snapshot, led: &[(GroupId, &GroupView)], free: &BTreeSet<GroupId>) -> Option<Decision> {
         let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
         if limit == 0 {
             return None;
         }
+        // What failed is tried again in the next round, as is a new group (none
+        // can be made while a store is away): this one is for the others.
+        let failed = self.failed.take();
+        let may_split = failed.is_none() && s.fits_a_group();
         let dedicated = |g: &GroupView| self.cfg.dedicate_load > 0 && g.hot.first().is_some_and(|h| h.1 >= self.cfg.dedicate_load);
-        let (from, g) = led
-            .iter()
-            .filter(|(id, g)| free.contains(id) && g.state_bytes > limit && g.vshards >= 2 && !g.owned.is_empty())
-            .max_by_key(|(id, g)| (g.state_bytes, Reverse(*id)))?;
-        let hot: BTreeSet<VShardId> = g.hot.iter().map(|h| h.0).collect();
-        let share = g.state_bytes / g.vshards as u64;
-        let large = self.large.iter().filter(|(v, (at, _))| at == from && !hot.contains(v) && !s.staying.contains(v)).map(|(v, (_, bytes))| (*bytes, *v)).max();
-        let (share, vshard) = match large {
-            Some(large) => large,
-            None => (share, g.owned.iter().find(|v| !hot.contains(v)).or(g.owned.first()).copied()?),
-        };
-        self.large.remove(&vshard);
-        let target = led
-            .iter()
-            .filter(|(t, tg)| t != from && free.contains(t) && !dedicated(tg) && !s.moving.contains(t) && s.has_room(tg))
-            .filter(|(_, tg)| tg.state_bytes.saturating_add(share) <= limit)
-            .min_by_key(|(t, tg)| (tg.state_bytes, *t));
-        match target {
-            Some((to, tg)) => {
-                self.sized = Some((vshard, share, *to, tg.state_bytes));
-                Some(Decision::Move { vshard, from: *from, to: *to })
-            }
-            None => s.fits_a_group().then_some(Decision::Split { vshard, from: *from }),
-        }
+        let emptiest = led.iter().filter(|(t, tg)| free.contains(t) && !dedicated(tg) && s.has_room(tg)).min_by_key(|(t, tg)| (tg.state_bytes, *t));
+        let target = |bytes: u64| emptiest.filter(|(_, tg)| tg.state_bytes.saturating_add(bytes) <= limit);
+        let mut over: Vec<&(GroupId, &GroupView)> = led.iter().filter(|(id, g)| free.contains(id) && g.state_bytes > limit && g.vshards >= 2).collect();
+        over.sort_by_key(|(id, g)| (Reverse(g.state_bytes), *id));
+        let (from, vshard, to) = over.into_iter().find_map(|(from, g)| {
+            let given = self.to_give(g, limit).into_iter().filter(|(_, v)| Some(*v) != failed);
+            given.map(|(bytes, v)| (*from, v, target(bytes))).find(|(_, _, to)| to.is_some() || may_split)
+        })?;
+        self.last = Some(LastMove { vshard, from, to: to.map(|(to, tg)| (*to, tg.state_bytes)) });
+        Some(match to {
+            Some((to, _)) => Decision::Move { vshard, from, to: *to },
+            None => Decision::Split { vshard, from },
+        })
     }
 
-    /// Whether the last move brought far more than its vshard was taken for.
-    fn learn_size(&mut self, s: &Snapshot) {
-        let Some((vshard, share, to, before)) = self.sized.take() else { return };
-        let Some(g) = s.groups.get(&to).filter(|g| g.leader.is_some()) else { return };
-        let grew = g.state_bytes.saturating_sub(before);
-        if grew > share.saturating_mul(2) {
-            self.large.insert(vshard, (to, grew));
+    /// What `g`, which is over the limit, may give, with its bytes, best first:
+    /// each of its large vshards, and of the others the lowest that is not among
+    /// its hottest (so the move's delta stays small). The largest goes first if
+    /// all its bytes have to go, or if it is over the limit itself and is to be
+    /// alone, hot or not; else the smallest, as that is enough.
+    fn to_give(&self, g: &GroupView, limit: u64) -> Vec<(u64, VShardId)> {
+        let (large, average) = self.sizes_in(g);
+        let hot: BTreeSet<VShardId> = g.hot.iter().map(|h| h.0).collect();
+        let mut others = g.owned.iter().filter(|v| large.binary_search_by_key(*v, |l| l.1).is_err()).peekable();
+        let lowest = others.peek().copied();
+        let other = others.find(|v| !hot.contains(v)).or(lowest).map(|v| (average, *v));
+        let too_much = g.state_bytes.saturating_sub(limit);
+        let (mut first, mut then): (Vec<_>, Vec<_>) = large.into_iter().chain(other).partition(|(bytes, _)| *bytes <= too_much || *bytes > limit);
+        first.sort_unstable_by_key(|given| Reverse(*given));
+        then.sort_unstable();
+        first.extend(then);
+        first
+    }
+
+    /// The vshards of `g` known to have more than twice the state of its others on
+    /// average, with their bytes, in order, and the average of those others.
+    fn sizes_in(&self, g: &GroupView) -> (Vec<(u64, VShardId)>, u64) {
+        let average = |bytes: u64, of: usize| g.state_bytes.saturating_sub(bytes) / g.vshards.saturating_sub(of).max(1) as u64;
+        let known = g.owned.iter().filter_map(|v| Some((*self.sizes.get(v)?, *v)));
+        let large: Vec<(u64, VShardId)> = known.filter(|(bytes, _)| *bytes > average(*bytes, 1).saturating_mul(2)).collect();
+        let average = average(large.iter().map(|l| l.0).sum(), large.len());
+        (large, average)
+    }
+
+    /// What became of the last move, once the vshard's group is in no move and
+    /// its leader has loaded: a new one grew by the vshard's size.
+    fn see_last_move(&mut self, s: &Snapshot) {
+        let Some(last) = self.last.take() else { return };
+        let Some((at, g)) = s.groups.iter().find(|(_, g)| g.owned.binary_search(&last.vshard).is_ok()) else { return };
+        if s.moving.contains(at) || !g.measured() {
+            self.last = Some(last);
+            return;
+        }
+        let before = match last.to {
+            Some((to, before)) if to == *at => before,
+            None if last.from != *at => 0,
+            _ => return,
+        };
+        self.sizes.insert(last.vshard, g.state_bytes.saturating_sub(before));
+    }
+
+    /// `d` was not carried out: its vshard waits for one round, or the others
+    /// would wait for as long as it fails.
+    fn did_not_go(&mut self, d: &Decision) {
+        if let Decision::Move { vshard, .. } | Decision::Split { vshard, .. } = d {
+            self.failed = Some(*vshard);
         }
     }
 
@@ -1327,6 +1373,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 break;
             }
             let r = self.carry_out(&d, &view).await;
+            if r.is_err() {
+                self.planner.did_not_go(&d);
+            }
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
         }
         Ok(log)
@@ -1767,7 +1816,13 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 let led = cluster::step(&self.mover.cluster, *group, &Admin::TransferLeader { group: *group, to: *to }, Instant::now()).await;
                 led.inspect_err(|_| self.refused.did_not_lead(*to)).map(|()| "done".into())
             }
-            Decision::Move { vshard, to, .. } => self.mover.move_vshard(*vshard, *to).await.map(|o| format!("{o:?}")),
+            Decision::Move { vshard, to, .. } => {
+                let end = self.mover.move_vshard(*vshard, *to).await?;
+                if matches!(end, Outcome::Aborted(_)) {
+                    self.planner.did_not_go(d);
+                }
+                Ok(format!("{end:?}"))
+            }
             Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("now alone in group {}", g.0)),
             // An empty group, or a new one, as for B5; it then has room.
             Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("moved to group {}", g.0)),
@@ -2012,7 +2067,7 @@ pub(crate) mod tests {
             hot: hot.iter().map(|(v, l)| (VShardId(*v), *l)).collect(),
             vshards,
             state_bytes: 0,
-            owned: (0..vshards.min(OWNED_LISTED) as u16).map(VShardId).collect(),
+            owned: (0..vshards as u16).map(VShardId).collect(),
             replicas: Vec::new(),
             want_replicas: 0,
         }
@@ -2669,7 +2724,7 @@ pub(crate) mod tests {
             let views = groups.iter().map(|g| {
                 let load = if hot.is_some_and(|v| g.contains_key(&v)) { 900 } else { 10 };
                 let hot: Vec<(u16, u32)> = hot.filter(|v| g.contains_key(v)).map(|v| (v, 300)).into_iter().collect();
-                let owned = g.keys().take(OWNED_LISTED).map(|v| VShardId(*v)).collect();
+                let owned = g.keys().map(|v| VShardId(*v)).collect();
                 GroupView { load, owned, ..sized(&[1, 2, 3], 1, &hot, g.len(), g.values().sum()) }
             });
             let s = snap(views.collect(), 3);
@@ -2701,6 +2756,201 @@ pub(crate) mod tests {
         assert_eq!(moved, [7_000, 7_000]);
         assert_eq!(groups.last().map(BTreeMap::len), Some(1), "alone in a new group: {groups:?}");
         assert!(groups[..3].iter().all(|g| g.values().sum::<u64>() <= 512));
+    }
+
+    /// Whether a new group can be made in a round.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum NewGroup {
+        /// Yes.
+        Made,
+        /// The planner may ask for one, and that fails: a store does not answer.
+        Fails,
+        /// The engines differ in the voters of one: the planner sees that.
+        NotNow,
+    }
+
+    /// A DC over many rounds: the state MiB of each vshard of each group, and
+    /// the load of the hot ones.
+    struct Played {
+        groups: Vec<BTreeMap<u16, u64>>,
+        load: BTreeMap<u16, u32>,
+        /// Vshards moved, with the round of each.
+        moved: Vec<(u64, u16)>,
+    }
+
+    impl Played {
+        fn snapshot(&self) -> Snapshot {
+            let views = self.groups.iter().map(|g| {
+                let mut hot: Vec<(u16, u32)> = g.keys().filter_map(|v| Some((*v, *self.load.get(v)?))).collect();
+                hot.sort_by_key(|(v, load)| (Reverse(*load), *v));
+                let load = 10 + hot.iter().map(|h| h.1).sum::<u32>();
+                hot.truncate(8);
+                let owned = g.keys().map(|v| VShardId(*v)).collect();
+                GroupView { load, owned, ..sized(&[1, 2, 3], 1, &hot, g.len(), g.values().sum()) }
+            });
+            snap(views.collect(), 3)
+        }
+
+        /// 300 rounds, each carried out.
+        fn play(&mut self, p: &mut Planner, new_group: impl Fn(u64) -> NewGroup) {
+            for round in 0..300 {
+                let mut s = self.snapshot();
+                if new_group(round) == NewGroup::NotNow {
+                    s.voters = None;
+                }
+                for d in p.round(&s, 1_000 + round * 100) {
+                    let (vshard, from, to) = match d {
+                        Decision::Move { vshard, from, to } => (vshard.0, from, to.number() as usize - 1),
+                        Decision::Split { .. } if new_group(round) == NewGroup::Fails => {
+                            p.did_not_go(&d);
+                            continue;
+                        }
+                        Decision::Split { vshard, from } => {
+                            self.groups.push(BTreeMap::new());
+                            (vshard.0, from, self.groups.len() - 1)
+                        }
+                        other => panic!("{other:?}"),
+                    };
+                    let mib = self.groups[from.number() as usize - 1].remove(&vshard).expect("the source has it");
+                    self.groups[to].insert(vshard, mib);
+                    self.moved.push((round, vshard));
+                }
+            }
+        }
+
+        fn moves_of(&self, v: u16) -> usize {
+            self.moved.iter().filter(|m| m.1 == v).count()
+        }
+
+        fn group_of(&self, v: u16) -> &BTreeMap<u16, u64> {
+            self.groups.iter().find(|g| g.contains_key(&v)).expect("a group has it")
+        }
+
+        /// Whether every group is within the limit of 512 MiB, but for a vshard
+        /// that is alone.
+        fn fits(&self) -> bool {
+            self.groups.iter().all(|g| g.len() == 1 || g.values().sum::<u64>() <= 512)
+        }
+    }
+
+    /// `n` vshards of 4 MiB.
+    fn small(from: u16, n: u16) -> impl Iterator<Item = (u16, u64)> {
+        (from..from + n).map(|v| (v, 4))
+    }
+
+    fn cfg_512() -> PlannerConfig {
+        PlannerConfig { transfer_gap_ms: u64::MAX, max_group_state_mib: 512, hot_pct: 150, ..cfg() }
+    }
+
+    /// A vshard above the limit that is among the hottest of its group counted
+    /// for an average one: it went from group to group for ever. So did one that
+    /// is not hot while no new group could be made. It comes to rest alone.
+    #[test]
+    fn a_vshard_above_the_limit_comes_to_rest_alone() {
+        const AWAY: u64 = 100;
+        for (id, hot) in [(500, true), (1_014, true), (1_500, true), (500, false), (1_500, false)] {
+            for before in [NewGroup::Made, NewGroup::Fails, NewGroup::NotNow] {
+                for after in [NewGroup::Made, before] {
+                    // Nine hot ones in each group: more than its leader names.
+                    let groups = vec![small(1_000, 40).chain([(id, 600)]).collect(), small(2_000, 25).collect(), small(3_000, 25).collect()];
+                    let load = [1_010, 2_005, 3_005].into_iter().flat_map(|from| from..from + 9).chain(hot.then_some(id)).map(|v| (v, 20)).collect();
+                    let mut dc = Played { groups, load, moved: vec![] };
+                    dc.play(&mut Planner::new(cfg_512(), 0), |round| if round < AWAY { before } else { after });
+                    let case = format!("vshard {id}, hot {hot}, a new group: {before:?}, then {after:?}: {:?}", dc.moved);
+                    assert_eq!(dc.group_of(id).len(), 1, "{case}");
+                    assert!(dc.moves_of(id) <= 2 && dc.fits(), "{case}");
+                    assert!(dc.moved.len() <= 90 && dc.moved.iter().all(|(round, _)| *round < 2 * AWAY), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The hot vshards beside a large one go to other groups as they would
+    /// without it.
+    #[test]
+    fn hot_vshards_beside_a_large_one_are_spread() {
+        for (id, new_group) in [500, 1_014, 1_500].into_iter().flat_map(|id| [NewGroup::Made, NewGroup::Fails, NewGroup::NotNow].map(|n| (id, n))) {
+            for mib in [4, 600] {
+                let groups = vec![small(1_000, 40).chain([(id, mib)]).collect(), small(2_000, 25).collect(), small(3_000, 25).collect()];
+                let load = (1_010..1_022).map(|v| (v, 60)).chain([(id, 5)]).collect();
+                let mut dc = Played { groups, load, moved: vec![] };
+                dc.play(&mut Planner::new(cfg_512(), 0), |_| new_group);
+                let hot = |g: &BTreeMap<u16, u64>| g.keys().filter(|v| **v != id && dc.load.contains_key(v)).count();
+                let hot: Vec<usize> = dc.groups.iter().filter(|g| g.len() > 1).map(hot).collect();
+                assert!(hot.iter().max().unwrap() - hot.iter().min().unwrap() <= 3, "vshard {id} of {mib} MiB, {new_group:?}: {hot:?}");
+            }
+        }
+    }
+
+    /// A large vshard that fits a group stays where it is while its group grows
+    /// past the limit by less than its size: less has to move without it.
+    #[test]
+    fn a_large_vshard_moves_only_if_all_its_bytes_have_to_go() {
+        for (more, moves) in [(100, 0), (200, 1)] {
+            let mut dc = Played { groups: vec![small(1_000, 100).chain([(500, 200)]).collect(), small(2_000, 1).collect()], load: BTreeMap::new(), moved: vec![] };
+            let mut p = Planner::new(cfg_512(), 0);
+            dc.play(&mut p, |_| NewGroup::Made);
+            assert_eq!(dc.moved, [(0, 500)], "it counts for an average one, and is known from then on");
+            dc.groups[1].extend(small(4_000, more));
+            dc.play(&mut p, |_| NewGroup::Made);
+            assert!(dc.moves_of(500) == 1 + moves && dc.fits(), "{more} more: {:?}", dc.moved);
+        }
+    }
+
+    /// A group that can give nothing away, as no new group can be made, does not
+    /// hold up a smaller one that can.
+    #[test]
+    fn a_group_that_waits_for_a_new_one_does_not_hold_up_the_others() {
+        for new_group in [NewGroup::Fails, NewGroup::NotNow] {
+            let groups = vec![[(1, 900), (2, 900)].into(), small(1_000, 150).collect(), small(2_000, 1).collect()];
+            let mut dc = Played { groups, load: BTreeMap::new(), moved: vec![] };
+            dc.play(&mut Planner::new(cfg_512(), 0), |_| new_group);
+            assert_eq!(dc.groups.iter().map(BTreeMap::len).collect::<Vec<_>>(), [2, 128, 23], "{new_group:?}: {:?}", dc.moved);
+        }
+    }
+
+    /// Where a vshard is, the map says: an operator may have moved a large one.
+    /// Its size is as of the planner's last move: it may have shrunk since.
+    #[test]
+    fn what_is_known_of_a_large_vshard_holds_wherever_it_went() {
+        let groups = vec![small(4_000, 40).chain([(2_500, 600)]).collect(), small(5_000, 25).collect(), small(6_000, 25).collect()];
+        let mut dc = Played { groups, load: BTreeMap::new(), moved: vec![] };
+        let mut p = Planner::new(cfg_512(), 0);
+        dc.play(&mut p, |_| NewGroup::Made);
+        assert_eq!((dc.moves_of(2_500), dc.group_of(2_500).len()), (2, 1), "{:?}", dc.moved);
+        // By hand to group 2, with `more` small ones: what the planner moves then.
+        let mut to_group_2 = |mib: u64, more: std::ops::Range<u16>| {
+            for g in &mut dc.groups {
+                g.remove(&2_500);
+            }
+            dc.groups[1].extend(more.map(|v| (v, 4)).chain([(2_500, mib)]));
+            dc.moved.clear();
+            dc.play(&mut p, |_| NewGroup::Made);
+            assert!(dc.fits(), "{:?}", dc.moved);
+            dc.moved.iter().map(|m| m.1).collect::<Vec<_>>()
+        };
+        assert_eq!(to_group_2(600, 0..0), [2_500], "straight to a group of its own");
+        // It has shrunk, which its next move shows: from then on it counts for a
+        // small one.
+        assert_eq!(to_group_2(4, 0..150).iter().filter(|v| **v == 2_500).count(), 1);
+        assert_ne!(to_group_2(4, 200..350)[0], 2_500);
+    }
+
+    /// A leader that still loads says it has no state: nothing goes there for
+    /// that, and no vshard's size is read from it.
+    #[test]
+    fn a_leader_that_still_loads_tells_no_sizes() {
+        let loads = |g: GroupView| GroupView { state_bytes: 0, members: g.members.keys().map(|n| (*n, (LogIndex(5_000), true))).collect(), ..g };
+        let of = |from: u16, n: u16, mib| GroupView { owned: (from..from + n).map(VShardId).collect(), ..sized(&[1, 2, 3], 1, &[], n.into(), mib) };
+        let mut p = Planner::new(cfg_512(), 0);
+        let s = snap(vec![of(0, 41, 760), loads(of(100, 10, 500)), of(200, 10, 100)], 3);
+        assert_eq!(p.round(&s, 1_000), vec![Decision::Move { vshard: VShardId(0), from: dc1(1), to: dc1(3) }]);
+        // It was the large one, and group 3 has another leader since.
+        let moved = GroupView { owned: [VShardId(0)].into_iter().chain((200..210).map(VShardId)).collect(), ..sized(&[1, 2, 3], 1, &[], 11, 700) };
+        let mut s = snap(vec![of(1, 40, 160), of(100, 10, 500), loads(moved.clone())], 3);
+        assert_eq!(p.round(&s, 1_100), vec![]);
+        s.groups.insert(dc1(3), moved);
+        assert_eq!(p.round(&s, 1_200), vec![Decision::Split { vshard: VShardId(0), from: dc1(3) }]);
     }
 
     /// A group far above the limit gives a vshard a round, for hundreds of
@@ -3245,6 +3495,43 @@ pub(crate) mod tests {
         assert!(steps.ends_with(&[activate, Admin::Kept { group: dc1(2), unit, epoch: 2 }, Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 2 }]), "vshard 1 is served by nobody: {steps:?}");
         assert_eq!(d.mover.map.get(&ours).await.unwrap(), None, "finished");
         assert_eq!(d.mover.read_map(VShardId(9)).await, Ok(Some((dc1(1), MapEpoch(1)))), "the operator's move goes on");
+    }
+
+    /// A store is away, so no new group can be made, or a vshard cannot be
+    /// exported. The next round is for the others: such a thing may last.
+    #[tokio::test]
+    async fn a_move_that_fails_gives_the_others_a_turn() {
+        let kib = |g: u64, kib: u64| GroupStatus { state_bytes: kib << 10, ..status(g, Role::Leader, 1, 100) };
+        let export = Admin::ExportLive { group: dc1(1), unit: MoveUnit::VShard(VShardId(1)), epoch: 2, base: None };
+        for (backup_away, first) in [(true, "Split"), (false, "Move")] {
+            let mut c = FakeCluster { backup_away, ..fake() };
+            for g in 2..=3 {
+                c.voters.insert(dc1(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+                lock(&c.leader).insert(dc1(g), NodeId(1));
+            }
+            // Group 1 has two vshards, for which there is room nowhere, or
+            // for one of them in group 3; group 2 has small ones.
+            let one = if backup_away { 4_000 } else { 1_400 };
+            c.statuses.insert(NodeId(1), vec![kib(1, one), kib(2, 1_100), kib(3, 100)]);
+            lock(&c.refuse).push(export.clone());
+            let mut view = view_for(&c);
+            view.map.extend((10..20).map(|v| (VShardId(v), (dc1(2), MapEpoch(1)))).chain([(VShardId(30), (dc1(3), MapEpoch(1)))]));
+            let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+            record_groups(&m, &view);
+            for (v, (g, e)) in &view.map {
+                m.map.put(&m.keys.map_key(*v), &map_value(*g, *e)).await.unwrap();
+            }
+            let (_tx, rx) = plinth_directory::static_view(view);
+            let cfg = PlannerConfig { max_group_state_mib: 1, transfers_per_round: 0, ..cfg() };
+            let mut d = Driver { wait_on_takeover: false, clock: || 100_000, ..Driver::new(m, rx, NodeId(7), cfg) };
+            let mut log = Vec::new();
+            for now in [100_000, 110_000, 120_000] {
+                log.extend(d.round(now).await.unwrap());
+            }
+            let of_one = |l: &String| l.starts_with(&format!("{first} {{ vshard: VShardId(1)"));
+            assert!(log.len() == 3 && of_one(&log[0]) && !log[0].contains("Moved"), "{log:#?}");
+            assert!(log[1].starts_with("Move { vshard: VShardId(10)") && log[1].contains("Moved") && of_one(&log[2]), "{log:#?}");
+        }
     }
 
     /// An operator's tool was stopped in the middle of a move: nobody serves
