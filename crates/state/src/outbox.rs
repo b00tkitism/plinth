@@ -7,13 +7,14 @@
 //! drop consumed entries and hold the bounced
 //! ones again; `Requeue` puts held entries back on streams, in order.
 
+use std::collections::btree_map::Entry;
 use std::collections::VecDeque;
 
 use plinth_core::cmd::{ForgetStreams, HeldKey, Requeue};
 use plinth_core::engine::{Item, StreamEntry};
 use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, MoveUnit, restored_epoch, SourceEpoch, StreamKey, StreamSeq};
 
-use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
+use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, Held, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
 
 /// The source epoch of a leader of `term` in a group at epoch `now`.
 pub(crate) fn epoch_in_term(now: SourceEpoch, term: u64) -> SourceEpoch {
@@ -44,12 +45,15 @@ pub struct Outbox<I> {
     pub bytes: usize,
     /// Estimated RAM of the unused part of the outbox queue buffers.
     pub slack: usize,
+    /// How many times entries became held under a key that held none, since
+    /// this state was built.
+    pub new_held: u64,
 }
 
 impl<I: Item> Outbox<I> {
     /// No streams, for group `me`.
     pub fn new(me: Dst) -> Self {
-        Self { me, streams: Streams::default(), tally: OutboxTally::default(), bytes: 0, slack: 0 }
+        Self { me, streams: Streams::default(), tally: OutboxTally::default(), bytes: 0, slack: 0, new_held: 0 }
     }
 
     /// Route one new outbox entry for key `to`, made by a command on key
@@ -114,7 +118,13 @@ impl<I: Item> Outbox<I> {
     fn hold(&mut self, key: HeldKey, e: HeldEntry<I>, bounced: bool) {
         self.tally.add_held(&e);
         self.bytes += held_ram(&e);
-        let h = self.streams.held.entry(key).or_default();
+        let h = match self.streams.held.entry(key) {
+            Entry::Occupied(h) => h.into_mut(),
+            Entry::Vacant(none) => {
+                self.new_held += 1;
+                none.insert(Held::default())
+            }
+        };
         if bounced {
             h.bounced.push_back(e);
         } else {
@@ -178,6 +188,7 @@ impl<I: Item> Outbox<I> {
             tally.add_held(&e);
             e
         };
+        self.new_held += 1;
         let h = self.streams.held.entry(HeldKey::Dst(to, MoveUnit::Key(b))).or_default();
         for e in old.bounced {
             h.bounced.push_back(moved(&mut self.tally, e));

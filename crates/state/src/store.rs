@@ -1487,7 +1487,7 @@ mod tests {
         s.edit(k, add);
         assert_eq!(s.cold.live_of(&f2), 35);
         s.cold.settle(LogTime(9));
-        assert_eq!(s.cold.dead_by(LogTime(9)).collect::<Vec<_>>(), vec![f1], "no unit refers to f1");
+        assert_eq!(s.cold.dead_by(LogTime(9), None).map(|(_, f)| f).collect::<Vec<_>>(), vec![f1], "no unit refers to f1");
         // `edit_cold` of a missing key makes the unit, then counts its refs.
         let k3 = bkey(Key::new(0, 3));
         s.edit_cold(k3, |u| u.files = vec![(f2, 1)]);

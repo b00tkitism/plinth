@@ -1227,6 +1227,9 @@ impl<E: NodeEngine> Group<E> {
             self.update_follower(env, sink);
         }
         let Store::Running(raw) = &mut self.store else { return };
+        if let Some(l) = self.leader.as_mut().or(self.follower.as_deref_mut()) {
+            l.go_on_loading(env, sink);
+        }
         if let Some(leader) = self.leader.as_mut() {
             leader.apply(raw, self.raft_applied, APPLY_SLICE_BYTES, env, sink);
         }
@@ -2344,6 +2347,7 @@ impl<E: NodeEngine> Group<E> {
             snap_floor: None,
             snap_whole: None,
             dead_blocks: None,
+            dead_goes_on: false,
             trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
             state_bytes: self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.state_bytes()),
             tail_guard: self.tail_guard_until.is_some(),
@@ -2376,15 +2380,16 @@ impl<E: NodeEngine> Group<E> {
     /// `status` for the helper, once per status interval: on the leader
     /// also the load since the last call (which resets it), the hottest
     /// vshards, the warm segments the local archive must keep and the GC
-    /// parts (warm floor; dead block files at a slower cadence).
-    pub fn take_status(&mut self, now: Mono, wall_ms: u64) -> GroupStatus {
+    /// parts (warm floor; dead block files at a slower cadence, and while
+    /// there is `dead_room`: `Leader::gc_status`).
+    pub fn take_status(&mut self, now: Mono, wall_ms: u64, dead_room: &mut usize) -> GroupStatus {
         let mut st = self.status();
         if let Some(l) = self.leader.as_mut() {
             let (load, hot) = l.take_load();
             st.load = load;
             st.hot = hot;
             st.keep_warm = l.keep_warm();
-            (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
+            l.gc_status(now, wall_ms, dead_room, &mut st);
             st.snap_floor = l.snap_floor();
             st.snap_whole = l.whole_snapshot();
             st.frozen = l.frozen_keys();

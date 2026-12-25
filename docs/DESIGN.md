@@ -24,6 +24,14 @@ receive and send, log appends and syncs, file reads and timers. Inside the loop
 there are no locks and no shared state. Data is plain owned values, so the
 request path never waits on another thread.
 
+A turn of the loop has to stay far shorter than an election timeout, whatever
+came at once: the ticks and heartbeats of every group here go out between turns.
+So the loop stops working off inputs after 10 ms, unless 1,024 or more are left,
+and goes on after the timers, the sends and the completions. And the groups that
+restore snapshots or replay their logs, many at once after another machine died,
+share 1 MiB per step of the engine and take turns; the rest of a chunk waits in
+RAM.
+
 Besides the loop there is one `syncfs` thread in the periodic sync mode
 (io_uring has no opcode for it) and the kernel's io-wq workers for file work
 io_uring cannot finish inline, capped by `iowq_bounded_workers` (32).
@@ -1184,8 +1192,9 @@ change. A file nothing refers to is dead and is listed for deletion
 half live is draining: the next job of each unit still in it rewrites those
 pages into its new file. The count is rebuilt on restore, and the dead list
 travels in the snapshot. A dead file stays listed for an hour of the group's
-running time; a stop of the whole group counts as 10 minutes of it. The leader's
-helper also leaves a small marker in S3 for each dead file, and for the file of a
+running time; a stop of the whole group counts as 10 minutes of it. A status
+names 16,384 dead files at most, so that it fits in a frame: a longer list, and
+the lists of many groups, go out over several statuses. The leader's helper also leaves a small marker in S3 for each dead file, and for the file of a
 job that never applied. The other members' helpers look for the marker of every
 block file they hold, after a start and once a day, so a member that was away for
 longer than the list reaches back still drops its copies. A file's name starts

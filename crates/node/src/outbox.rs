@@ -735,6 +735,10 @@ impl<I: Item> Outbox<I> {
             let in_flight = s.next > s.acked + 1;
             if in_flight && now.since(s.sent_at) >= RESEND_AFTER_MS * 1_000_000 {
                 rewind(s, &mut self.tail_bytes);
+                // Raft may have dropped the `DeliveryAck` too, and a cut
+                // acknowledgement is cut at the same mark again: the next
+                // one is proposed whatever its mark.
+                s.recorded = 0;
                 s.counts.timeouts = s.counts.timeouts.saturating_add(1);
                 timed_out.push((key, s.sent_to));
                 mark_ready(&mut self.ready, s, key);
@@ -777,9 +781,10 @@ impl<I: Item> Outbox<I> {
     /// The destination acknowledged, with the entries it bounced up to
     /// `applied` and the keys of those that moved home to another DC.
     /// Returns the `DeliveryAck` to propose, as the engine's command `C`,
-    /// if the mark advanced past what was last proposed (an ack with the
-    /// same mark carries the same bounced entries: the destination keeps
-    /// them until our recorded mark covers them).
+    /// if the mark advanced past what was last proposed, or it is the first
+    /// ack after a resend, as raft may have dropped that proposal (an ack
+    /// with the same mark carries the same bounced entries: the destination
+    /// keeps them until our recorded mark covers them).
     ///
     /// An ack of another epoch than ours (`current`) changes nothing: the
     /// destination has not rebased into it, so its mark may count entries
@@ -2192,6 +2197,27 @@ mod tests {
         assert!(o.tick(quiet, &src(1..=5)).is_empty(), "no timeout: the target stays");
         assert_eq!(seqs(&o.pump(&src(1..=5), quiet)), vec![1, 2, 3, 4, 5]);
         assert!(o.on_ack::<Command>(SK, 0, 0, StreamSeq(5), vec![credit(2)], vec![]).is_some(), "recorded this time");
+    }
+
+    /// An acknowledgement cut at its size limit leaves the stream in flight.
+    /// If raft drops its `DeliveryAck`, the destination cuts at the same
+    /// mark again, since the source still names the old one: the resend must
+    /// lead to a new proposal, and a mark that is recorded to no more than one.
+    #[test]
+    fn a_dropped_delivery_ack_of_a_cut_acknowledgement_is_proposed_again() {
+        let mut o = Outbox::new();
+        o.track(SK);
+        o.pump(&src(1..=9), Mono(0));
+        let cut = |o: &mut Outbox<KvItem>| o.on_ack::<Command>(SK, 0, 0, StreamSeq(4), vec![credit(2)], vec![]);
+        assert!(cut(&mut o).is_some(), "raft drops this one");
+        assert!(cut(&mut o).is_none(), "once per try");
+        for i in 1..=2 {
+            let at = Mono(0).plus_ms(i * RESEND_AFTER_MS);
+            assert_eq!(o.tick(at, &src(1..=9)).len(), 1, "timed out");
+            assert_eq!(seqs(&o.pump(&src(1..=9), at)), vec![5, 6, 7, 8, 9]);
+            assert!(cut(&mut o).is_some(), "proposed again after resend {i}");
+            assert!(cut(&mut o).is_none(), "once per try");
+        }
     }
 
     /// A `Resume` alone records nothing: the ack before it may be lost

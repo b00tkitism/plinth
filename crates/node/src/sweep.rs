@@ -450,6 +450,21 @@ mod tests {
         assert!(s.out.is_empty() && s.fatal.is_none(), "nothing left to ask");
     }
 
+    /// The writer started on the last file left before the retry: nothing
+    /// is asked, so no answer comes, and the retry itself ends the sweep.
+    #[test]
+    fn a_retry_that_finds_only_files_of_the_writer_ends_the_sweep() {
+        let none = |_: &str| false;
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        let mut sw = SegSweep::start(G, None, &mut s);
+        sw.on_listed(Ok(vec!["00000000000000000005.seg".into()]), &none, &mut s);
+        sw.on_opened(last_seq(&s), Err(NO_FDS), &none, &mut s);
+        assert!(!sw.done());
+        s.out.clear();
+        sw.retry(&|p| p == A, &mut s);
+        assert!(s.out.is_empty() && sw.done());
+    }
+
     /// A listing the disk refuses ends the process, as the one of the
     /// snapshots does; so does a want of descriptors that lasts.
     #[test]

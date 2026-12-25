@@ -696,6 +696,187 @@ fn a_first_transfer_to_another_dc_locates_its_group_at_once() {
     assert_eq!(balance(&mut c, 5), before + 1, "{}", c.w.describe());
 }
 
+/// Very many dead block files, in one group and in all together: each status
+/// still fits in a frame, and every group's whole list goes out, over
+/// several statuses, however many files died at the same time.
+#[test]
+fn a_status_fits_a_frame_however_many_files_are_dead() {
+    use plinth_core::{cold::FileId, control::FromEngine, limits::CLIENT_FRAME_MAX};
+    // By group: more than a frame holds, then some that fill half of one together.
+    let dead = [150_000, 16_000, 16_000, 16_000, 16_000];
+    let mut c = many_written(dead.len() as u64, |cfg| EngineConfig { tune: Tune { gc_grace_ms: 1_000, ..Tune::default() }, ..cfg });
+    let file = |g: GroupId, n: u64| FileId { group: g, gen: LogIndex(n), crc: u32::MAX, len: 1 << 40 };
+    let group = |n: usize| GroupId(n as u64 + 1);
+    // In two halves, one dead before the other.
+    for half in 0..2 {
+        for (i, n) in dead.into_iter().enumerate() {
+            let leader = c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads");
+            // The later one has the lower names.
+            (0..n / 2).for_each(|k| leader.state_mut().sh.units.cold.written(file(group(i), (1 - half) * n / 2 + k)));
+            assert!(matches!(c.ask(0, 1_000 + half, send(key(i as u64 + 1), 1)), KvReply::Done { .. }));
+        }
+        c.run_until(2_000, |_, _| false);
+    }
+    for i in 0..dead.len() {
+        c.w.nodes[0].groups.get_mut(&group(i)).and_then(|g| g.leader_mut()).expect("leads").list_dead_soon();
+    }
+    let mut lists: BTreeMap<GroupId, Vec<String>> = BTreeMap::new();
+    for _ in 0..16 {
+        c.w.run_until(1_000, |_| false);
+        for frame in c.w.take_frames(c.helpers[0]) {
+            assert!(frame.len() < CLIENT_FRAME_MAX / 3, "a frame of {} bytes", frame.len());
+            if let Ok(FromEngine::Status(groups)) = plinth_wire::from_bytes(&frame) {
+                for s in groups {
+                    let Some(part) = s.dead_blocks else { continue };
+                    let list = lists.entry(s.group).or_default();
+                    assert!(s.dead_goes_on != list.is_empty(), "group {:?}: a new list or the next part", s.group);
+                    list.extend(part);
+                }
+            }
+        }
+    }
+    for (i, n) in dead.into_iter().enumerate() {
+        let list = lists.remove(&group(i)).unwrap_or_else(|| panic!("no list of group {i}"));
+        let all: Vec<String> = (n / 2..n).chain(0..n / 2).map(|k| file(group(i), k).key()).collect();
+        assert!(list == all, "group {i}: {} files, from {:?}", list.len(), list.first());
+    }
+}
+
+/// Counts the records that say `what`.
+struct CountLines {
+    what: &'static str,
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl slog::Drain for CountLines {
+    type Ok = ();
+    type Err = slog::Never;
+
+    fn log(&self, record: &slog::Record<'_>, _: &slog::OwnedKVList) -> Result<(), slog::Never> {
+        if record.msg().to_string() == self.what {
+            self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Writes refused because their destination's outbox is full are counted
+/// one by one, but logged once in a while only: clients repeat them, and a
+/// log line holds up the loop.
+#[test]
+fn writes_refused_at_the_outbox_cap_do_not_each_make_a_log_line() {
+    let (a, b) = (key(42), key(43));
+    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(2), String::new())]);
+    let seen = std::sync::Arc::default();
+    let tune = Tune { outbox_disk_cap_per_dst: 1, ..Tune::default() };
+    c.restart(0, EngineConfig { voters: Voters::ONE, tune, ..config(1) });
+    c.w.nodes[0].log = slog::Logger::root(CountLines { what: "outbox cap reached", seen: std::sync::Arc::clone(&seen) }, slog::o!());
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), c.w.addrs[1].clone())] });
+    c.wait_serving(0, ga, 5_000);
+    let transfer = || KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, transfer()), KvReply::Done { .. }));
+    c.run_until(2_000, |_, _| false);
+    // The other DC is away: the next credit fills the outbox to it.
+    c.w.frozen = Some(1);
+    assert!(matches!(c.ask(0, 3, transfer()), KvReply::Done { .. }));
+    let refuse = |c: &mut Lone, id| {
+        let r = c.ask(0, id, transfer());
+        assert!(matches!(r, KvReply::Err(CoreError::RetryLater { .. })), "{r:?}");
+    };
+    (0..200).for_each(|i| refuse(&mut c, 100 + i));
+    let lines = || seen.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(lines(), 1, "log lines for 200 refusals");
+    let refused = c.w.nodes[0].groups.get_mut(&ga).map(|g| g.take_stats().refused.describe());
+    assert_eq!(refused.as_deref(), Some("outbox_cap=200"));
+    c.run_until(10_000, |_, _| false);
+    refuse(&mut c, 400);
+    assert_eq!(lines(), 2, "it still goes on");
+}
+
+/// Credits held for many vshards of a DC that does not answer: the units are
+/// looked at when it may be asked again, not after each batch and at each
+/// tick. One held meanwhile is asked for with the others, and all go once a
+/// door answers.
+#[test]
+fn units_held_for_a_dc_that_is_away_are_not_walked_for_every_batch() {
+    use crate::leader::HELD_WALKED;
+    const HELD: u64 = 50;
+    let a = key(42);
+    let bs: Vec<Key> = (1_000..1_000 + HELD + 1).map(key).collect();
+    let keys: Vec<Key> = std::iter::once(a).chain(bs.iter().copied()).collect();
+    let (mut c, ga, _) = two_dcs(&keys, vec![(far(9), "dead:9".into())]);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    for (id, b) in (400..).zip(&bs) {
+        assert!(matches!(c.ask(1, id, send(*b, 1)), KvReply::Done { .. }));
+    }
+    let credit = |c: &mut Lone, id, b: Key| {
+        let transfer = KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 };
+        assert!(matches!(c.ask(0, id, transfer), KvReply::Done { .. }));
+    };
+    for (id, b) in (2..).zip(&bs[..HELD as usize]) {
+        credit(&mut c, id, *b);
+    }
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len() as u64);
+    assert_eq!(held(&mut c.w), HELD);
+    let walked = HELD_WALKED.get();
+    for id in 100..200 {
+        assert!(matches!(c.ask(0, id, send(a, id)), KvReply::Done { .. }));
+    }
+    credit(&mut c, 200, bs[HELD as usize]);
+    c.run_until(1_000, |_, _| false);
+    // It is asked after 200, 400 and 800 ms.
+    let walks = (HELD_WALKED.get() - walked) as u64 / HELD;
+    assert!((1..=4).contains(&walks), "{walks} walks");
+
+    let door = c.w.addrs[1].clone();
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), door)] });
+    assert!(c.run_until(10_000, |w, _| held(w) == 0), "still held: {}", c.w.describe());
+    c.run_until(1_000, |_, _| false);
+    for (id, b) in (300..).zip(&bs) {
+        let r = c.ask(1, id, history(*b));
+        let KvReply::Value { balance, .. } = r else { panic!("{r:?}") };
+        assert_eq!(balance, plinth_kvtest::INITIAL_BALANCE + 1, "a credit is missing");
+    }
+}
+
+/// Credits held behind those still on their way to the vshard's old group in
+/// a DC that is away: each has an owner, so nothing is asked, and they are
+/// looked at once a second. One whose owner is not known any more is asked
+/// for then.
+#[test]
+fn held_units_with_a_known_owner_are_looked_at_once_a_second() {
+    use crate::leader::HELD_WALKED;
+    let (a, b) = (key(42), key(43));
+    let dc2 = DcId(2);
+    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(2), String::new())]);
+    let transfer = || KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: dc2 }, amount: 1 };
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(0, 2, transfer()), KvReply::Done { .. }));
+    c.run_until(1_000, |_, _| false);
+    // The DC is away with the next credit; the vshard has another group by now.
+    c.w.frozen = Some(1);
+    assert!(matches!(c.ask(0, 3, transfer()), KvReply::Done { .. }));
+    let other = plinth_core::peer::Owner { vshard: b.vshard(), group: GroupId::in_dc(dc2, 2).unwrap(), epoch: MapEpoch(9) };
+    assert!(c.w.nodes[0].routing.learned.learn(dc2, &[other]));
+    assert!(matches!(c.ask(0, 4, transfer()), KvReply::Done { .. }));
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).map_or(0, |l| l.held_keys().len());
+    assert_eq!(held(&mut c.w), 1, "behind the one on its way");
+    let walked = HELD_WALKED.get();
+    for id in 100..200 {
+        assert!(matches!(c.ask(0, id, send(a, id)), KvReply::Done { .. }));
+    }
+    c.run_until(3_000, |_, _| false);
+    let walks = HELD_WALKED.get() - walked;
+    assert!((2..=5).contains(&walks), "{walks} walks in 3 s");
+    assert!(!c.w.nodes[0].routing.learned.locating(dc2), "nothing to ask");
+
+    // The learned table lost it.
+    c.w.nodes[0].routing.learned = crate::learned::Learned::new(crate::learned::Caps::of(64));
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: dc2, doors: vec![(far(9), "dead:9".into())] });
+    assert!(c.run_until(1_500, |w, _| w.nodes[0].routing.learned.locating(dc2)), "not asked for");
+}
+
 /// A front door that finds no leader for the group (nobody told node 3 its
 /// members, and an old member may know only old ones) refuses every frame:
 /// the next one goes through the next door.
@@ -1896,6 +2077,88 @@ fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
     assert_eq!(lacking(&c, trimmed), Vec::<u64>::new(), "the log is trimmed below {trimmed} past segments S3 lacks");
     let stored = c.newest_snapshot(G1).expect("a snapshot in S3");
     assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
+}
+
+/// `n` groups on one engine, each with 100 writes of its own key.
+fn many_written(n: u64, tune: impl Fn(EngineConfig) -> EngineConfig) -> Lone {
+    let mut c = Lone::new(1, tune);
+    c.epoch = MapEpoch(2);
+    for g in 1..=n {
+        assert_eq!(c.step(0, create(GroupId(g), &[1], &[])), Ok(()));
+        c.wait_serving(0, GroupId(g), 5_000);
+        c.map[usize::from(key(g).vshard().0)] = (key(g).vshard(), GroupId(g), c.epoch);
+    }
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    for g in 1..=n {
+        assert_eq!(c.step(0, Admin::Activate { group: GroupId(g), unit: MoveUnit::VShard(key(g).vshard()), epoch: 2 }), Ok(()));
+        for v in 1..=100 {
+            assert!(matches!(c.ask(0, v, send(key(g), v)), KvReply::Done { .. }), "{}", c.w.describe());
+        }
+    }
+    c
+}
+
+/// Many groups that replay their logs at once share what the engine takes in
+/// per turn, so that the ticks of its other groups are not late, and take
+/// turns. So do groups that restore snapshots, a slice at a time.
+#[test]
+fn groups_that_start_together_share_the_bytes_of_a_turn() {
+    use crate::sink::CAUGHT_UP;
+    const GROUPS: u64 = 12;
+    // The largest entry and the largest snapshot here are smaller than that.
+    const PIECE: usize = 1 << 9;
+    // Few election timeouts to choose from: several groups lead at once.
+    let quick = |cfg: EngineConfig, tune: Tune| EngineConfig { voters: Voters::ONE, tune: Tune { election_ms: 75, ..tune }, ..cfg };
+    let from_ram = |cfg| quick(cfg, Tune::default());
+    let from_disk = |cfg| quick(cfg, Tune { log_ram_bytes: 1 << 12, ..Tune::default() });
+    let restored = |cfg| quick(cfg, Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() });
+    type Tuned<'a> = &'a dyn Fn(EngineConfig) -> EngineConfig;
+    let cases: [(&str, usize, Tuned); 3] = [("log in RAM", 1 << 10, &from_ram), ("log on disk", 1 << 10, &from_disk), ("snapshots", 1, &restored)];
+    for (what, budget, tune) in cases {
+        let mut c = many_written(GROUPS, tune);
+        if what == "snapshots" {
+            let here = |w: &TestWorld<Kv>, g| w.disks[0].files.keys().any(|p| p.starts_with(&format!("snap/{g}/")) && p.ends_with(".snap"));
+            assert!(c.run_until(20_000, |w, _| (1..=GROUPS).all(|g| here(w, g))), "no snapshots");
+        }
+        c.restart(0, tune(config(1)));
+        c.w.nodes[0].catch_up_bytes = budget;
+        let start = CAUGHT_UP.get();
+        let (mut settles, mut at, mut most) = (0, start, 0);
+        // What each leader had applied at the last settles.
+        let mut seen: Vec<BTreeMap<u64, u64>> = Vec::new();
+        assert!(c.run_until(30_000, |w, _| {
+            let node = &w.nodes[0];
+            most = most.max(CAUGHT_UP.get() - at);
+            if node.stats.settles != settles {
+                (settles, at) = (node.stats.settles, CAUGHT_UP.get());
+                seen.push(node.groups.values().map(|g| g.status()).filter(|s| s.role == Role::Leader).map(|s| (s.group.0, s.applied.0)).collect());
+            }
+            (1..=GROUPS).all(|g| serves(w, 0, GroupId(g)))
+        }), "{what}: not all serve: {}", c.w.describe());
+        let all = CAUGHT_UP.get() - start;
+        // In a settle, and before it what the one before had left.
+        let limit = 2 * (budget + PIECE);
+        assert!(all > 4 * limit, "{what}: only {all} bytes in all");
+        assert!(most <= limit, "{what}: {most} of {all} bytes in one turn");
+        if what != "snapshots" {
+            assert!(took_turns(&seen, 2 + 100), "{what}: {seen:?}");
+        }
+    }
+}
+
+/// Whether the leaders that had not applied entry `end` yet took turns: some
+/// were behind at once, and none went on for four settles while another one
+/// stood still. `seen`: what each had applied at every settle.
+fn took_turns(seen: &[BTreeMap<u64, u64>], end: u64) -> bool {
+    let mut together = false;
+    let fair = seen.windows(5).all(|w| {
+        let behind: Vec<u64> = w[0].iter().filter(|(g, a)| **a < end && w[4][*g] < end).map(|(g, _)| *g).collect();
+        together |= behind.len() > 1;
+        let went = |g: &&u64| w.windows(2).all(|p| p[1][*g] > p[0][*g]);
+        let stood = |g: &&u64| w[0][*g] == w[4][*g];
+        behind.iter().filter(went).count() == 0 || behind.iter().filter(stood).count() == 0
+    });
+    together && fair
 }
 
 /// As above, with no descriptor free when the new process lists its

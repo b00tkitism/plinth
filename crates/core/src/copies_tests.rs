@@ -70,6 +70,7 @@ fn the_last_copy_knows_the_members() {
         snap_floor: None,
         snap_whole: None,
         dead_blocks: None,
+        dead_goes_on: false,
         trim_stopped: false,
         state_bytes: 0,
         tail_guard: false,

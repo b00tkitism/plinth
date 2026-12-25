@@ -44,12 +44,15 @@ fn admin_error_text(e: AdminError) -> String {
 /// A leader sends its dead block list only every 30 s (`None` in the
 /// statuses between), and the GC pass reads the newest status at its own
 /// pace: a leader status without a list keeps the last one of the same
-/// leader term, so GC never misses a list.
+/// leader term, so GC never misses a list, and one that brings the next part
+/// of a long list adds it.
 fn carry_dead_lists(previous: &[GroupStatus], list: &mut [GroupStatus]) {
     let last: BTreeMap<GroupId, &GroupStatus> = previous.iter().filter(|p| p.role == Role::Leader && p.dead_blocks.is_some()).map(|p| (p.group, p)).collect();
-    for s in list.iter_mut().filter(|s| s.role == Role::Leader && s.dead_blocks.is_none()) {
+    for s in list.iter_mut().filter(|s| s.role == Role::Leader && (s.dead_blocks.is_none() || s.dead_goes_on)) {
         if let Some(p) = last.get(&s.group).filter(|p| p.term == s.term) {
+            let part = s.dead_blocks.take().unwrap_or_default();
             s.dead_blocks = p.dead_blocks.clone();
+            s.dead_blocks.get_or_insert_default().extend(part);
         }
     }
 }
@@ -1563,6 +1566,7 @@ mod tests {
             snap_floor: None,
             snap_whole: None,
             dead_blocks: None,
+            dead_goes_on: false,
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
@@ -1667,6 +1671,7 @@ mod tests {
             snap_floor: None,
             snap_whole: None,
             dead_blocks: None,
+            dead_goes_on: false,
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
@@ -1740,6 +1745,7 @@ mod tests {
             snap_floor: None,
             snap_whole: None,
             dead_blocks: dead,
+            dead_goes_on: false,
             trim_stopped: false,
             tail_guard: false,
             tail_unguarded: 0,
@@ -1764,6 +1770,17 @@ mod tests {
         assert_eq!(published(empty), vec![Some(vec![])]);
         let after = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, None)])));
         assert_eq!(published(after), vec![Some(vec![])]);
+        // A long list comes in parts; the next list replaces all of them.
+        let names = |n: &[&str]| Some(n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let mut part = |files, dead_goes_on| {
+            let st = GroupStatus { dead_goes_on, ..status(1, Role::Leader, 3, files) };
+            published(c.handle(CoreEvent::Engine(FromEngine::Status(vec![st]))))
+        };
+        part(names(&["a", "b"]), false);
+        assert_eq!(part(names(&["c"]), true), vec![names(&["a", "b", "c"])]);
+        assert_eq!(part(None, false), vec![names(&["a", "b", "c"])]);
+        assert_eq!(part(names(&["d"]), true), vec![names(&["a", "b", "c", "d"])]);
+        assert_eq!(part(names(&["b"]), false), vec![names(&["b"])]);
         // Another term (a new leader sends its own at once), or not leading: nothing carried.
         c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 3, list.clone())])));
         let new_term = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 4, None)])));

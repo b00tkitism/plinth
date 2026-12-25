@@ -59,6 +59,11 @@ const TIMER_PASSES: usize = 2;
 /// answer in the same turn, so a chain of reads could otherwise keep the
 /// loop from submitting and reaping; the rest waits for the next turn.
 const INPUTS_PER_DRAIN: usize = 1024;
+/// A drain also ends once it took this long, so that due timers (the node's
+/// tick), sends and completions never wait for many slow inputs. Unless
+/// `INPUTS_PER_DRAIN` or more are left: reaping only adds to them, and what
+/// waits here must stay bounded.
+const DRAIN_NS: u64 = 10_000_000;
 /// `IORING_ENTER_GETEVENTS`: an enter that also takes completions. Without
 /// it, deferred task work (`setup_defer_taskrun`) does not run, so no
 /// completion would be posted.
@@ -1358,20 +1363,33 @@ impl<M: Machine + StatsSource> Executor<M> {
         }
     }
 
-    /// Handle the queued inputs, at most `INPUTS_PER_DRAIN`. True if the
-    /// machine wants to exit.
+    /// Handle the queued inputs, at most `INPUTS_PER_DRAIN` and for about
+    /// `DRAIN_NS`. True if the machine wants to exit.
     fn drain_inputs(&mut self) -> io::Result<bool> {
+        let mut began = None;
         for _ in 0..INPUTS_PER_DRAIN {
             let Some(input) = self.inputs.pop_front() else { break };
-            self.handle(input)?;
+            let now = self.handle(input)?;
             if self.machine.should_exit() {
                 return Ok(true);
+            }
+            let began = *began.get_or_insert(self.handle_at);
+            if now.saturating_sub(began) >= DRAIN_NS && self.may_wait() {
+                break;
             }
         }
         Ok(false)
     }
 
-    fn handle(&mut self, input: Input) -> io::Result<()> {
+    /// Whether the inputs left may wait for the next drain: timers may not,
+    /// or slow ones would take the time of the inputs behind them turn after
+    /// turn; nor may a long queue.
+    fn may_wait(&self) -> bool {
+        self.inputs.len() < INPUTS_PER_DRAIN && !matches!(self.inputs.front(), Some(Input::Timer { .. }))
+    }
+
+    /// Handle one input; the time when it was done (monotonic nanoseconds).
+    fn handle(&mut self, input: Input) -> io::Result<u64> {
         let key = InputKey::of(&input);
         let start = mono_now();
         self.handle_at = start.0;
@@ -1387,8 +1405,9 @@ impl<M: Machine + StatsSource> Executor<M> {
             self.exec(o)?;
         }
         self.out = out;
-        self.stats.handled(key, mono_now().0.saturating_sub(start.0));
-        Ok(())
+        let done = mono_now().0;
+        self.stats.handled(key, done.saturating_sub(start.0));
+        Ok(done)
     }
 
     /// One slice of the machine's spare-time work (`Machine::idle`), paid
@@ -4022,6 +4041,106 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![1, 2, 0], "due timers first, in order; the later one stays");
         assert_eq!(exec.inputs.len(), 2 * INPUTS_PER_DRAIN + 2);
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Takes `slow_us` for a closed connection and `slow_timer_us` for a
+    /// timer. Timer 1 is due again at once each time, timer 2 every 20 ms.
+    #[derive(Default)]
+    struct Slow {
+        slow_us: u64,
+        slow_timer_us: u64,
+        closed: u32,
+        /// Connections closed when timer 2 first came.
+        before_timer: Option<u32>,
+        wakes: u32,
+        exit_after: u32,
+    }
+
+    impl Machine for Slow {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            let us = match input {
+                Input::Closed { .. } => {
+                    self.closed += 1;
+                    self.slow_us
+                }
+                Input::Timer { token } => {
+                    let at = if token.seq == 1 { Mono(0) } else { now.plus_ms(20) };
+                    out.push(Output::SetTimer { token, at });
+                    if token.seq == 1 {
+                        self.wakes += 1;
+                    } else {
+                        self.before_timer.get_or_insert(self.closed);
+                    }
+                    self.slow_timer_us
+                }
+                _ => 0,
+            };
+            while mono_now().since(now) < us * 1_000 {}
+        }
+
+        fn should_exit(&self) -> bool {
+            self.closed >= self.exit_after || self.wakes >= 1_000
+        }
+    }
+
+    impl StatsSource for Slow {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// An executor of `machine` with `inputs` closed connections queued.
+    fn slow_executor(name: &str, machine: Slow, inputs: usize) -> (Executor<Slow>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-{}-{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut exec = Executor::new(machine, &dir, &[], [0, 0], RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 }, 0, usize::MAX).expect("executor");
+        exec.inputs.extend((0..inputs).map(|_| Input::Closed { conn: ConnId(1) }));
+        (exec, dir)
+    }
+
+    const TICK: Token = Token { tag: 6, group: 0, seq: 2 };
+
+    /// Many slow inputs that came at once: a timer that comes due is handled
+    /// after a drain's time, not after all of them.
+    #[test]
+    fn a_timer_does_not_wait_for_all_slow_inputs() {
+        let (mut exec, dir) = slow_executor("slow-inputs", Slow { slow_us: 3_000, exit_after: 100, ..Slow::default() }, 100);
+        exec.add_timer(mono_now().plus_ms(12), Timer::Machine(TICK));
+        exec.run().expect("run");
+        // Due within 4 of them, and a drain takes 4.
+        assert!(exec.machine.before_timer.is_some_and(|n| n <= 9), "{:?} inputs first", exec.machine.before_timer);
+        assert_eq!(exec.machine.closed, 100, "the others follow");
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Timers that alone take longer than a drain, turn after turn, leave
+    /// the inputs their time.
+    #[test]
+    fn slow_timers_do_not_starve_the_inputs() {
+        let (mut exec, dir) = slow_executor("slow-timers", Slow { slow_us: 3_000, slow_timer_us: 11_000, exit_after: 10, ..Slow::default() }, 10);
+        exec.add_timer(Mono(1), Timer::Machine(Token { tag: 6, group: 0, seq: 1 }));
+        exec.add_timer(Mono(2), Timer::Machine(TICK));
+        exec.run().expect("run");
+        assert_eq!(exec.machine.closed, 10);
+        // At least one input goes in each turn, usually four.
+        assert!(exec.machine.wakes <= 30, "{} wakes for 10 inputs", exec.machine.wakes);
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The time bound leaves no more waiting than the count does: a longer
+    /// queue is worked off first.
+    #[test]
+    fn a_long_queue_is_worked_off_whatever_it_takes() {
+        let (mut exec, dir) = slow_executor("long-queue", Slow { slow_us: 50, exit_after: u32::MAX, ..Slow::default() }, INPUTS_PER_DRAIN + 500);
+        exec.drain_inputs().expect("drain");
+        let left = exec.inputs.len();
+        assert!(left < INPUTS_PER_DRAIN && left > 500, "{left} left: down to the bound, then for its time only");
+        exec.drain_inputs().expect("drain");
+        assert!(!exec.inputs.is_empty(), "its time only");
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -691,6 +691,9 @@ pub struct GroupStatus {
     /// empty). `None`: not sent in this status (no change). Deleting is
     /// idempotent.
     pub dead_blocks: Option<Vec<String>>,
+    /// `dead_blocks` goes on from the list in the statuses before: a long
+    /// one comes in parts, each in its own status.
+    pub dead_goes_on: bool,
     /// Leader: its trim tracker is full (the helper has not verified its
     /// uploads for a long time) and log trimming stopped. Operator action:
     /// fix the uploads, then transfer the group's leadership.

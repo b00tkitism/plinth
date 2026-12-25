@@ -10,7 +10,7 @@ use plinth_core::config::{FollowerApply, Tune};
 use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
 use plinth_core::engine::CoreError;
 use plinth_core::io::Listener;
-use plinth_core::{DcId, GroupId, Key, MapEpoch, VShardId, VSHARDS};
+use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvReply};
 use plinth_wire::from_bytes;
 
@@ -176,6 +176,33 @@ fn a_full_follower_answers_a_read_after_a_write_acked_by_the_leader() {
         assert_eq!(history_len(&ask(&mut w, at_f, 1, history(key))), version as usize, "follower {f}");
         assert_eq!(follower_reads(&mut w, f), 1);
     }
+}
+
+/// A restarted copy that finds no descriptor for the last file its sweep
+/// checks, while its own writer starts on that file: it serves all the same.
+#[test]
+fn a_copy_whose_writer_takes_the_last_unchecked_segment_serves() {
+    let (mut w, helpers, l, client, key) = written(Tune { slice_ms: 200, snapshot_interval_ms: 500, ..Tune::default() });
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    let f = followers(l)[0];
+    assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
+    w.run_until(3_000, |_| false); // the first write's segment is closed
+    // The next write, then its slice, which opens a segment of its index:
+    // an earlier run left a part of it.
+    let next = w.nodes[l].group_status(GROUP).expect("leads").commit.0 + 2;
+    let path = plinth_state::warm::segment_path(GROUP, LogIndex(next));
+    w.disks[f].files.insert(path.clone(), b"part".to_vec());
+    w.disks[f].no_fds = Some((path.clone(), u32::MAX));
+    restart_member(&mut w, f);
+    let tried = |w: &World| w.disks[f].no_fds.as_ref().is_some_and(|(_, left)| *left < u32::MAX);
+    assert!(w.run_until(5_000, |w| tried(w)), "not swept: {}", w.describe());
+    assert!(matches!(ask(&mut w, client, 2, send(key, 2)), KvReply::Done { .. }));
+    assert!(w.run_until(5_000, |w| w.nodes[f].group_status(GROUP).is_some_and(|s| s.applied.0 >= next)), "no slice: {}", w.describe());
+    w.disks[f].no_fds = None;
+
+    assert!(w.run_until(5_000, |w| w.disks[f].files[&path].len() > 4), "the slice went elsewhere: {}", w.describe());
+    let at_f = w.connect_test(f, Listener::Client);
+    assert_eq!(history_len(&ask(&mut w, at_f, 1, history(key))), 2);
 }
 
 #[test]
@@ -450,7 +477,7 @@ fn modes_switch_both_ways_at_runtime() {
 
 #[test]
 fn a_restarted_follower_builds_its_copy_again_once_the_leader_tells_it() {
-    let (mut w, helpers, l, client, key) = written(Tune::default());
+    let (mut w, helpers, l, client, key) = written(Tune { slice_ms: 200, snapshot_interval_ms: 500, ..Tune::default() });
     assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
     let f = followers(l)[0];
     assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
@@ -554,7 +581,7 @@ fn read_on_follower_saw_round(w: &mut World, l: usize, at_f: u64, id: u64, key: 
 /// read index is the commit index, at or past the follower's).
 #[test]
 fn a_lease_read_on_the_leader_sees_what_a_follower_read_saw() {
-    let (mut w, helpers, l, client, key) = written(Tune::default());
+    let (mut w, helpers, l, client, key) = written(Tune { slice_ms: 200, snapshot_interval_ms: 500, ..Tune::default() });
     assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
     let f = followers(l)[0];
     assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
@@ -571,7 +598,7 @@ fn a_lease_read_on_the_leader_sees_what_a_follower_read_saw() {
 
 #[test]
 fn a_follower_read_inside_the_leaders_lease_takes_no_round_and_one_after_it_does() {
-    let (mut w, helpers, l, client, key) = written(Tune::default());
+    let (mut w, helpers, l, client, key) = written(Tune { slice_ms: 200, snapshot_interval_ms: 500, ..Tune::default() });
     assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
     let f = followers(l)[0];
     assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());

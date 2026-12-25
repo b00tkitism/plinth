@@ -28,7 +28,7 @@ use crate::sweep::SegSweep;
 use crate::trim::{trim_point, TrimTracker};
 use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
-use plinth_core::control::{Admin, FromEngine, Uploaded};
+use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
 use crate::{error_reply, NodeEngine};
 use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
 use plinth_core::io::{tag, Input, IoError, Output};
@@ -37,6 +37,7 @@ use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
 use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
+use plinth_state::gc::DeadAt;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
 use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
@@ -90,6 +91,12 @@ const MERGE_JOB_BYTES: usize = CLIENT_FRAME_MAX / 4;
 /// A reindex job with no answer for this long is handed out again (the
 /// helper drops a job on error and says nothing).
 const MERGE_RETRY_MS: u64 = 600_000;
+/// Time between two log lines of a leader about writes refused because a
+/// destination's outbox is full: the log is written on the loop.
+const CAP_LINE_EVERY_MS: u64 = 10_000;
+/// How often the units held for another DC are looked at again for one with
+/// no owner known while no new one is held (a learned owner may be evicted).
+const LOCATE_LOOK_MS: u64 = 1_000;
 /// Most held keys one `Requeue` names; the rest go next time.
 const REQUEUE_KEYS_MAX: usize = 1_024;
 /// Inbound marks of a source group absent from every map this long are
@@ -124,6 +131,16 @@ const PRECOPY_HOLD_MS: u64 = 120_000;
 /// up to an hour of deaths (thousands of keys), and a deleted file stays
 /// listed, so a slow cadence loses nothing.
 const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
+/// Most dead block files a status names (about 1 MiB), so that it fits in a
+/// frame. The rest of a group's list, and the other groups' lists, go with
+/// the next statuses.
+pub(crate) const DEAD_NAMES_MAX: usize = 1 << 14;
+
+#[cfg(test)]
+thread_local! {
+    /// Held units `Leader::locate_dc` looked at.
+    pub(crate) static HELD_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Why a disk read was started; `T`: what a query's answer still does
 /// (the engine's `LeaderEngine::Then`).
@@ -489,6 +506,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// What is left of the chunk being applied, from the entry that waits
     /// (`apply_chunk`).
     chunk_rest: VecDeque<Entry>,
+    /// A slice of the snapshot being loaded that came when enough was taken
+    /// in for one turn (`IoSink::catch_up_left`): its read's token and bytes.
+    load_rest: Option<(u64, Vec<u8>)>,
     staging: Option<Staging>,
     map: Option<(MapEpoch, Vec<VShardId>)>,
     batcher: Batcher<E>,
@@ -530,8 +550,13 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// unanswered at the next round, the node is likely not the group's
     /// leader: the target moves on (`Routing::rotate_from`).
     drain_asked: Vec<(MoveUnit, GroupId, NodeId)>,
-    /// `locate`'s buffer of (DC, vshard) to ask about, kept between calls.
-    locate_wanted: Vec<(DcId, VShardId)>,
+    /// When the log may say again that a destination's outbox is full.
+    next_cap_line: Mono,
+    /// `locate`'s buffer of vshards to ask about, kept between calls.
+    locate_wanted: Vec<VShardId>,
+    /// DCs whose held units all had an owner when they were looked at last:
+    /// when, and `State::new_held` then.
+    located: BTreeMap<DcId, (Mono, u64)>,
     /// A map or a unit changed: look for held keys to requeue at the next
     /// tick, not only at the once-a-second one.
     requeue_now: bool,
@@ -601,6 +626,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     merges: MergeJob,
     /// When a status next lists the dead block files (`gc_status`).
     dead_blocks: Cadence,
+    /// The last file listed, while the rest of the list is still to go.
+    dead_listed: Option<DeadAt>,
     /// The stale-segment sweep run once before serving.
     sweep: Option<SegSweep>,
     /// First indexes of the closed local segments the sweep announces
@@ -734,6 +761,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_read: None,
             ahead: None,
             chunk_rest: VecDeque::new(),
+            load_rest: None,
             staging: None,
             map: None,
             batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
@@ -754,7 +782,9 @@ impl<E: NodeEngine> Leader<E> {
             acks_due: Vec::new(),
             drained: Vec::new(),
             drain_asked: Vec::new(),
+            next_cap_line: Mono(0),
             locate_wanted: Vec::new(),
+            located: BTreeMap::new(),
             requeue_now: true,
             absent: FastMap::default(),
             fx: Effects::default(),
@@ -784,6 +814,7 @@ impl<E: NodeEngine> Leader<E> {
             invalidating: BTreeSet::new(),
             merges: MergeJob::default(),
             dead_blocks: Cadence::default(),
+            dead_listed: None,
             sweep: None,
             announce: None,
             old_commit: 0,
@@ -881,11 +912,24 @@ impl<E: NodeEngine> Leader<E> {
     /// The GC parts of a status (`GroupStatus.warm_floor`, `.dead_blocks`):
     /// the floor every time; the full list of dead block files (up to an
     /// hour of deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`,
-    /// `None` (not sent) between.
-    pub fn gc_status(&mut self, now: Mono, wall_ms: u64) -> (Option<LogIndex>, Option<Vec<String>>) {
-        let floor = self.state.warm_floor();
-        let dead = self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS).then(|| self.state.block_files_dead(self.batcher.stamp(wall_ms)));
-        (floor, dead)
+    /// `None` (not sent) between. `room`: how many files this status may
+    /// still name; the rest of the list goes with the next ones.
+    pub fn gc_status(&mut self, now: Mono, wall_ms: u64, room: &mut usize, st: &mut GroupStatus) {
+        st.warm_floor = self.state.warm_floor();
+        let goes_on = self.dead_listed.is_some();
+        if *room == 0 || !(goes_on || self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS)) {
+            return;
+        }
+        let (files, last) = self.state.block_files_dead(self.batcher.stamp(wall_ms), self.dead_listed, *room);
+        *room -= files.len();
+        self.dead_listed = last;
+        (st.dead_blocks, st.dead_goes_on) = (Some(files), goes_on);
+    }
+
+    /// List the dead block files with the next status (tests).
+    #[cfg(test)]
+    pub fn list_dead_soon(&mut self) {
+        self.dead_blocks = Cadence::default();
     }
 
     /// Approximate RAM of the leader: every part `ram_parts` reports (
@@ -1208,11 +1252,29 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Restore the slice of the snapshot that waits, if any (every step).
+    pub fn go_on_loading(&mut self, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if self.load_rest.is_none() {
+            return;
+        }
+        if sink.catch_up_left == 0 {
+            sink.wake = true;
+            return;
+        }
+        let (Some((seq, bytes)), LoadStep::Feeding(feed, ..)) = (self.load_rest.take(), &mut self.load) else { return };
+        // The read of a load given up since is not this feed's.
+        let ev = feed.owns(seq).then(|| feed.on_read(Ok(bytes), sink)).flatten();
+        if let Some(ev) = ev {
+            self.on_feed_event(ev, env, sink);
+        }
+    }
+
     fn on_feed_event(&mut self, mut ev: FeedEvent, env: &Env<'_, E>, sink: &mut Sink<E>) {
         loop {
             let LoadStep::Feeding(feed, index, chain) = &mut self.load else { return };
             let (index, chain) = (*index, *chain);
-            if let FeedEvent::Chunk(_) = &ev {
+            if let FeedEvent::Chunk(bytes) = &ev {
+                sink.catch_up(bytes.len());
                 // A RAM cache's restore learns where each file starts.
                 let opened = feed.opened().min(self.restore_files.len());
                 for f in self.restore_files.get(self.restore_opened..opened).unwrap_or(&[]) {
@@ -1329,6 +1391,9 @@ impl<E: NodeEngine> Leader<E> {
             if self.spare_gives_up_on_log() {
                 return;
             }
+            if sink.catch_up_left == 0 {
+                break;
+            }
             let entries = match self.take_ahead() {
                 Some(Ahead { request, entries, .. }) if entries.is_empty() => {
                     self.apply_read = Some(request);
@@ -1431,17 +1496,22 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Apply a chunk of the log, its slices without waiting: this member is
-    /// behind. False if apply waits for something else: the rest of the
-    /// chunk is kept, and `apply` goes on with it.
+    /// behind. False if apply waits for something else, or enough was taken
+    /// in this turn: the rest of the chunk is kept, and `apply` goes on with
+    /// it.
     fn apply_chunk(&mut self, mut entries: VecDeque<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         let earlier = sink.slice_applied;
         while let Some(e) = entries.pop_front() {
             sink.slice_applied = false;
-            if !self.apply_entry(&e, raw, env, sink) {
-                entries.push_front(e);
-                self.chunk_rest = entries;
-                return false;
+            if sink.catch_up_left == 0 {
+                sink.wake = true;
+            } else if self.apply_entry(&e, raw, env, sink) {
+                sink.catch_up(e.data.len());
+                continue;
             }
+            entries.push_front(e);
+            self.chunk_rest = entries;
+            return false;
         }
         sink.slice_applied |= earlier;
         true
@@ -1633,14 +1703,16 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Every tick: the sweep asks again for what found no descriptor.
-    fn retry_sweep(&mut self, sink: &mut Sink<E>) {
+    /// Every tick: the sweep asks again for what found no descriptor. If
+    /// the writer holds all of that by now, the sweep ends here.
+    fn retry_sweep(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if let Some(sw) = self.sweep.as_mut() {
             sw.retry(&|p| self.writer.holds(p), sink);
+            self.end_sweep(env, sink);
         }
     }
 
-    /// The sweep of stale segments answered `input`; serve once it is done.
+    /// The sweep of stale segments answered `input`.
     fn on_sweep(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(sw) = self.sweep.as_mut() else { return };
         let writer = &self.writer;
@@ -1655,9 +1727,12 @@ impl<E: NodeEngine> Leader<E> {
             Input::Done { token, .. } => sw.on_done(token.seq, &busy, sink),
             _ => {}
         }
-        if !sw.done() || self.phase == Phase::Serving {
-            return;
-        }
+        self.end_sweep(env, sink);
+    }
+
+    /// Serve once the sweep is done.
+    fn end_sweep(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Some(sw) = self.sweep.as_ref().filter(|sw| self.phase != Phase::Serving && sw.done()) else { return };
         if !sw.removed().is_empty() {
             warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
         }
@@ -1946,7 +2021,7 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// `Ok`, or why the write is refused and the reply.
-    fn admit_write(&self, req: &E::Request, env: &mut Env<'_, E>, now: Mono) -> Result<(), (Refusal, CoreError)> {
+    fn admit_write(&mut self, req: &E::Request, env: &mut Env<'_, E>, now: Mono) -> Result<(), (Refusal, CoreError)> {
         if self.phase != Phase::Serving {
             return Err((Refusal::NotReady, CoreError::NotReady));
         }
@@ -1965,7 +2040,7 @@ impl<E: NodeEngine> Leader<E> {
         for d in E::write_dests(req) {
             let Some(g) = dest_group(env.routing, &self.retargeting, d.dc, d.key.vshard()) else { continue };
             if self.state.outbox_full(d.dc, g) {
-                warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => d.dc.0, "dst_group" => g.0);
+                self.warn_outbox_full(d.dc, g, now);
                 return Err((Refusal::OutboxCap, admission::retry(t.admission_budget_ms)));
             }
         }
@@ -1975,6 +2050,16 @@ impl<E: NodeEngine> Leader<E> {
             return Err((Refusal::Queue, admission::retry(t.admission_interval_ms)));
         }
         Ok(())
+    }
+
+    /// A write to group `dst` of `dc` was refused at the outbox cap. Not
+    /// every one makes a line, as clients try again all the time: how many
+    /// there are is counted (`Refusal::OutboxCap`).
+    fn warn_outbox_full(&mut self, dc: DcId, dst: GroupId, now: Mono) {
+        if now >= self.next_cap_line {
+            self.next_cap_line = now.plus_ms(CAP_LINE_EVERY_MS);
+            warn!(self.log, "outbox cap reached"; "group" => self.group.0, "dst_dc" => dc.0, "dst_group" => dst.0);
+        }
     }
 
     /// `round`: whether `p` continues a prepare that read before.
@@ -2879,7 +2964,7 @@ impl<E: NodeEngine> Leader<E> {
     /// once per second.
     pub fn tick(&mut self, raw: &mut Raw, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.retry_fetches(sink);
-        self.retry_sweep(sink);
+        self.retry_sweep(env, sink);
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
@@ -3031,34 +3116,64 @@ impl<E: NodeEngine> Leader<E> {
         if !self.state.has_held() {
             return;
         }
-        let me = env.routing.my_dc();
+        if let Some(dc) = only {
+            self.locate_dc(dc, env, sink);
+            return;
+        }
+        let mut next = self.state.next_held_dc(DcId(0));
+        while let Some(dc) = next {
+            self.locate_dc(dc, env, sink);
+            next = dc.0.checked_add(1).and_then(|n| self.state.next_held_dc(DcId(n)));
+        }
+    }
+
+    /// `locate`, for `dc`. The units held for it are looked at only when
+    /// something may come of it, as there may be thousands: not while the
+    /// DC has yet to answer, nor right after each of them had an owner.
+    fn locate_dc(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if dc == env.routing.my_dc() || env.routing.learned.locate_waits(dc, sink.now) {
+            return;
+        }
+        let held = self.state.new_held();
+        if self.located.get(&dc).is_some_and(|(at, seen)| *seen == held && sink.now.since(*at) < LOCATE_LOOK_MS * 1_000_000) {
+            return;
+        }
         let mut wanted = std::mem::take(&mut self.locate_wanted);
         wanted.clear();
-        for (dc, unit) in self.state.held_dsts() {
+        for unit in self.state.held_dsts(dc) {
+            #[cfg(test)]
+            HELD_WALKED.set(HELD_WALKED.get() + 1);
             let v = match unit {
                 MoveUnit::VShard(v) => v,
                 MoveUnit::Key(k) => k.vshard(),
             };
-            if dc != me && only.is_none_or(|o| o == dc) && env.routing.dest_group(dc, v).is_none() {
-                wanted.push((dc, v));
+            if env.routing.dest_group(dc, v).is_none() {
+                wanted.push(v);
             }
         }
         wanted.sort_unstable();
         wanted.dedup();
-        for run in wanted.chunk_by(|a, b| a.0 == b.0) {
-            let dc = run[0].0;
-            match env.routing.learned.locate(dc, sink.now) {
-                LocateNow::Ask { door, rediscover } => {
-                    if rediscover {
-                        discover(dc, true, env, sink);
-                    }
-                    sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: run.iter().map(|(_, v)| *v).collect() }));
-                }
-                LocateNow::Wait => {}
-                LocateNow::Discover => discover(dc, false, env, sink),
-            }
+        if wanted.is_empty() {
+            self.located.insert(dc, (sink.now, held));
+        } else {
+            self.located.remove(&dc);
+            self.ask_located(dc, &wanted, env, sink);
         }
         self.locate_wanted = wanted;
+    }
+
+    /// Ask `dc` for the owners of `wanted`, if its turn has come.
+    fn ask_located(&mut self, dc: DcId, wanted: &[VShardId], env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match env.routing.learned.locate(dc, sink.now) {
+            LocateNow::Ask { door, rediscover } => {
+                if rediscover {
+                    discover(dc, true, env, sink);
+                }
+                sink.peer.push((door, PeerMsg::Locate { asker: self.group, vshards: wanted.to_vec() }));
+            }
+            LocateNow::Wait => {}
+            LocateNow::Discover => discover(dc, false, env, sink),
+        }
     }
 
     /// Forget the inbound marks of source groups no map has listed for
@@ -3581,6 +3696,10 @@ impl<E: NodeEngine> Leader<E> {
             if feed.owns(seq) {
                 let ev = match input {
                     Input::Opened { result, .. } => feed.on_opened(result, sink),
+                    Input::Read { result: Ok(bytes), .. } if sink.catch_up_left == 0 => {
+                        self.load_rest = Some((seq, bytes));
+                        None
+                    }
                     Input::Read { result, .. } => feed.on_read(result, sink),
                     _ => None,
                 };

@@ -700,9 +700,15 @@ impl<E: ShellEngine> State<E> {
     /// Leader: keys (= local paths) of this group's block files no block
     /// refers to (no head region, no page), for at least
     /// `tune.gc_grace_ms` before `now`, oldest first. A file stays listed
-    /// until an hour after it died: deleting it again is a no-op.
-    pub fn block_files_dead(&self, now: LogTime) -> Vec<String> {
-        self.sh.units.cold.dead_by(now.minus_ms(self.sh.tune.gc_grace_ms)).map(|f| f.key()).collect()
+    /// until an hour after it died: deleting it again is a no-op. At most
+    /// `max` of them, from the one after `after` on; also the last one, if
+    /// there may be more.
+    pub fn block_files_dead(&self, now: LogTime, after: Option<gc::DeadAt>, max: usize) -> (Vec<String>, Option<gc::DeadAt>) {
+        let cutoff = now.minus_ms(self.sh.tune.gc_grace_ms);
+        let mut last = None;
+        let files: Vec<String> = self.sh.units.cold.dead_by(cutoff, after).take(max).inspect(|f| last = Some(*f)).map(|(_, f)| f.key()).collect();
+        let more = files.len() == max;
+        (files, last.filter(|_| more))
     }
 
     // ----- outbox (source side) ---------------------------------------
@@ -885,9 +891,25 @@ impl<E: ShellEngine> State<E> {
         !self.sh.outbox.streams.held.is_empty()
     }
 
-    /// The destination of every `Dst` key held, without allocating.
-    pub fn held_dsts(&self) -> impl Iterator<Item = (DcId, MoveUnit)> + '_ {
-        self.sh.outbox.streams.held.keys().filter_map(|k| match *k {
+    /// Goes up whenever entries become held under a key that held none.
+    pub fn new_held(&self) -> u64 {
+        self.sh.outbox.new_held
+    }
+
+    /// The first DC from `from` on that entries are held for (`Dst` keys).
+    pub fn next_held_dc(&self, from: DcId) -> Option<DcId> {
+        self.held_from(from).next().map(|(dc, _)| dc)
+    }
+
+    /// The destination of every `Dst` key held for `dc`.
+    pub fn held_dsts(&self, dc: DcId) -> impl Iterator<Item = MoveUnit> + '_ {
+        self.held_from(dc).take_while(move |(d, _)| *d == dc).map(|(_, unit)| unit)
+    }
+
+    /// The `Dst` keys held for `from` and the DCs after it.
+    fn held_from(&self, from: DcId) -> impl Iterator<Item = (DcId, MoveUnit)> + '_ {
+        let first = HeldKey::Dst(from, MoveUnit::VShard(VShardId(0)));
+        self.sh.outbox.streams.held.range(first..).filter_map(|(k, _)| match *k {
             HeldKey::Dst(dc, unit) => Some((dc, unit)),
             HeldKey::Src(_) => None,
         })

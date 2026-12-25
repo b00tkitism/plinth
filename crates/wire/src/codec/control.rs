@@ -543,6 +543,7 @@ impl Wire for GroupStatus {
         self.snap_floor.encode(out);
         self.snap_whole.encode(out);
         self.dead_blocks.encode(out);
+        self.dead_goes_on.encode(out);
         self.trim_stopped.encode(out);
         self.state_bytes.encode(out);
         self.tail_guard.encode(out);
@@ -571,6 +572,7 @@ impl Wire for GroupStatus {
             snap_floor: Option::<LogIndex>::decode(r)?,
             snap_whole: Option::<LogIndex>::decode(r)?,
             dead_blocks: Option::<Vec<String>>::decode(r)?,
+            dead_goes_on: r.bool()?,
             trim_stopped: r.bool()?,
             state_bytes: r.u64()?,
             tail_guard: r.bool()?,

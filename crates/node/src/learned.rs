@@ -273,6 +273,16 @@ impl Learned {
         LocateNow::Ask { door, rediscover }
     }
 
+    /// Whether there is nothing to do yet about vshards of `dc` with no
+    /// owner known: its `Locate` is on its way, or the DC was looked up and
+    /// no door came yet.
+    pub fn locate_waits(&self, dc: DcId, now: Mono) -> bool {
+        match self.locating.get(&dc).copied().flatten() {
+            Some(a) if now < a.again => true,
+            _ => self.door(dc).is_none() && !self.discover_due(dc, now),
+        }
+    }
+
     /// `dc` answered a `Locate`: the next one goes at once, and its doors
     /// count failures again from none.
     pub fn located(&mut self, dc: DcId, door: NodeId) {
@@ -290,11 +300,15 @@ impl Learned {
     /// True (and noted) if `dc`'s discovery entry may be asked for now: at
     /// most once per `DISCOVER_EVERY_MS` for the whole process.
     pub fn may_discover(&mut self, dc: DcId, now: Mono) -> bool {
-        if self.asked.get(&dc).is_some_and(|at| now.since(*at) < DISCOVER_EVERY_MS * 1_000_000) {
-            return false;
+        let due = self.discover_due(dc, now);
+        if due {
+            self.asked.insert(dc, now);
         }
-        self.asked.insert(dc, now);
-        true
+        due
+    }
+
+    fn discover_due(&self, dc: DcId, now: Mono) -> bool {
+        self.asked.get(&dc).is_none_or(|at| now.since(*at) >= DISCOVER_EVERY_MS * 1_000_000)
     }
 
     /// The group serving `vshard` of `dc`, if learned.

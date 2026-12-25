@@ -10,7 +10,7 @@ use plinth_core::control::{Admin, AdminError, FromEngine, Uploaded};
 use plinth_core::io::{ConnId, Output, Token};
 use plinth_core::peer::PeerMsg;
 use plinth_core::engine::{Engine, TimerId};
-use plinth_core::{GroupId, LogIndex, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId, StreamKey, StreamSeq};
 use crate::stats::DiskBytes;
 use raft::eraftpb::Message as RaftMessage;
 
@@ -27,7 +27,7 @@ pub(crate) struct ClientRef {
 /// engines one connection carries everything: control frames go out
 /// before bulk frames the runtime has not handed to the kernel yet, so a
 /// heartbeat or a vote never waits behind megabytes of appends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Class {
     /// `Output::Send`: client replies, helper frames, small peer frames.
     Control,
@@ -41,6 +41,16 @@ pub(crate) enum Class {
 /// holds up to `SEND_QUEUE_MAX` of queued bytes (up to twice that between
 /// engines: control bytes on top of full bulk), and capacity counts too.
 const SEND_START_BYTES: usize = 256;
+
+/// Sends of one call searched one after another: faster than a map while they
+/// are few, as nearly always. A call that answers more connections (a new
+/// leader's subscribers, one settle's replies) uses the map.
+const SENDS_SCANNED: usize = 16;
+
+/// Snapshot and log bytes taken in per settle by groups that load or are
+/// behind (`IoSink::catch_up_left`): some milliseconds of work, so that the
+/// ticks and heartbeats of the engine's other groups go out in between.
+pub(crate) const CATCH_UP_BYTES: usize = 1 << 20;
 
 /// A bulk send this large takes no more frames: the next one starts another.
 /// The runtime drops a bulk buffer whole at its cap (`SEND_QUEUE_MAX`), so the
@@ -136,6 +146,14 @@ impl<E: Engine> std::ops::DerefMut for Sink<E> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes taken in from snapshots and the log (`IoSink::catch_up`).
+    pub(crate) static CAUGHT_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Sends looked at in searches (`IoSink::scan_sends`).
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The IO, Raft and helper outputs of one `handle` call.
 pub(crate) struct IoSink {
     /// Monotonic time of the input.
@@ -164,12 +182,18 @@ pub(crate) struct IoSink {
     /// A `Slice` was applied in this call: another group's waits for the
     /// next wake (`Leader::apply_entry`).
     pub slice_applied: bool,
+    /// Bytes of snapshots and log the groups that load or are behind may
+    /// still take in before the next settle (`CATCH_UP_BYTES`, for all of
+    /// them together): with many at once, a turn stays short.
+    pub catch_up_left: usize,
     seq: u64,
     /// Per connection and class, the index in `out` of its latest `Send`
     /// (or `SendBulk`), which later frames to it join (one buffer per
     /// connection and class per call, not one per frame). Kept up to date
-    /// by `send_class_with`, `send_class_vec` and `close`.
+    /// by `send_class_with`, `send_class_vec` and `close`. Searched from the
+    /// start; past `SENDS_SCANNED` of them all are in `sends_map` instead.
     sends: Vec<(ConnId, Class, usize)>,
+    sends_map: FastMap<(ConnId, Class), usize>,
     /// Bytes of file writes this call issued, by stage (the node adds
     /// them up and the log's own writes; `DiskBytes`).
     pub disk: DiskBytes,
@@ -190,10 +214,20 @@ impl IoSink {
             wake: false,
             fatal: None,
             slice_applied: false,
+            catch_up_left: CATCH_UP_BYTES,
             seq,
             sends: Vec::new(),
+            sends_map: FastMap::default(),
             disk: DiskBytes::default(),
         }
+    }
+
+    /// Take `bytes` in from a snapshot or the log. A chunk may go past what
+    /// is left: the next one then waits.
+    pub fn catch_up(&mut self, bytes: usize) {
+        self.catch_up_left = self.catch_up_left.saturating_sub(bytes.max(1));
+        #[cfg(test)]
+        CAUGHT_UP.set(CAUGHT_UP.get() + bytes);
     }
 
     /// Reuse this sink for the next call (its emptied vectors keep their
@@ -212,6 +246,7 @@ impl IoSink {
         self.feed_done.clear();
         self.feed_landed.clear();
         self.sends.clear();
+        self.sends_map.clear();
     }
 
     /// Bytes of the reusable vectors (capacities), for the RAM report.
@@ -244,7 +279,7 @@ impl IoSink {
 
     /// `send_class_with`, with `room` bytes made free first (`send_room_with`).
     pub(crate) fn send_class_room_with(&mut self, conn: ConnId, class: Class, room: usize, f: impl FnOnce(&mut Vec<u8>)) {
-        if let Some(&(_, _, i)) = self.sends.iter().find(|(c, k, _)| *c == conn && *k == class) {
+        if let Some(i) = self.latest_send(conn, class) {
             let joins = |data: &&mut Vec<u8>| class == Class::Control || data.len() < BULK_JOIN_MAX;
             if let Some(data) = self.out.get_mut(i).and_then(|o| send_data(o, conn, class)).filter(joins) {
                 data.reserve(room);
@@ -271,16 +306,45 @@ impl IoSink {
             Class::Control => Output::Send { conn, data },
             Class::Bulk => Output::SendBulk { conn, data },
         });
-        let i = self.out.len() - 1;
-        match self.sends.iter_mut().find(|(c, k, _)| *c == conn && *k == class) {
-            Some(e) => e.2 = i,
+        self.note_send(conn, class, self.out.len() - 1);
+    }
+
+    /// The index in `out` of `conn`'s latest send of `class`.
+    fn latest_send(&self, conn: ConnId, class: Class) -> Option<usize> {
+        if self.sends_map.is_empty() {
+            self.scan_sends(conn, class).map(|at| self.sends[at].2)
+        } else {
+            self.sends_map.get(&(conn, class)).copied()
+        }
+    }
+
+    /// The latest send of `class` to `conn` is `out[i]`.
+    fn note_send(&mut self, conn: ConnId, class: Class, i: usize) {
+        if !self.sends_map.is_empty() {
+            self.sends_map.insert((conn, class), i);
+            return;
+        }
+        match self.scan_sends(conn, class) {
+            Some(at) => self.sends[at].2 = i,
             None => self.sends.push((conn, class, i)),
         }
+        if self.sends.len() > SENDS_SCANNED {
+            self.sends_map.extend(self.sends.drain(..).map(|(c, k, i)| ((c, k), i)));
+        }
+    }
+
+    fn scan_sends(&self, conn: ConnId, class: Class) -> Option<usize> {
+        #[cfg(test)]
+        SCANNED.set(SCANNED.get() + self.sends.len());
+        self.sends.iter().position(|(c, k, _)| *c == conn && *k == class)
     }
 
     /// Close `conn`; later sends to it in this call start a new `Send`.
     pub fn close(&mut self, conn: ConnId) {
         self.sends.retain(|(c, _, _)| *c != conn);
+        for class in [Class::Control, Class::Bulk] {
+            self.sends_map.remove(&(conn, class));
+        }
         self.out.push(Output::Close { conn });
     }
 
@@ -390,6 +454,34 @@ mod tests {
 
     fn sends(s: &IoSink) -> Vec<(u64, Vec<u8>)> {
         s.out.iter().filter_map(|o| if let Output::Send { conn, data } = o { Some((conn.0, data.clone())) } else { None }).collect()
+    }
+
+    /// One call that writes to very many connections: each has one send per
+    /// class, its frames in order, and a frame does not search all the
+    /// others. A closed connection starts a new send, as with few.
+    #[test]
+    fn a_call_that_writes_to_very_many_connections_does_not_search_them_all() {
+        const CONNS: u64 = 20_000;
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        SCANNED.set(0);
+        for frame in [1u8, 2] {
+            for conn in 0..CONNS {
+                s.send_with(ConnId(conn), |d| d.push(frame));
+                s.send_class_with(ConnId(conn), Class::Bulk, |d| d.push(10 + frame));
+            }
+        }
+        assert!(SCANNED.get() <= 1_000, "{} sends looked at", SCANNED.get());
+        assert_eq!(sends(&s), (0..CONNS).map(|c| (c, vec![1, 2])).collect::<Vec<_>>());
+        assert_eq!(s.out.len() as u64, 2 * CONNS, "one bulk send each too");
+        s.close(ConnId(7));
+        s.send_with(ConnId(7), |d| d.push(3));
+        s.send_class_with(ConnId(7), Class::Bulk, |d| d.push(13));
+        let last = &s.out[s.out.len() - 3..];
+        assert!(matches!(last, [Output::Close { .. }, Output::Send { data: a, .. }, Output::SendBulk { data: b, .. }] if *a == [3] && *b == [13]), "{last:?}");
+        // The next call starts from nothing.
+        s.reset(Mono(0), 0, 0);
+        s.send_with(ConnId(8), |d| d.push(4));
+        assert_eq!(sends(&s), vec![(8, vec![4])]);
     }
 
     #[test]
