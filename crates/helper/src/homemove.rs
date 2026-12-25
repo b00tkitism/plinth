@@ -1,16 +1,22 @@
 //! Moving one key's home DC: the vshard move's steps for a single key,
 //! with the directory entry as the commit point.
 //!
-//! 1. intent in the source DC's etcd, directory `moving`, `Freeze(key)`;
+//! 1. intent in the etcd of both DCs, directory `moving`, `Freeze(key)`;
 //! 2. export from the source group to its DC's S3, copied to the target DC's S3
 //!    with the files its key reads (live block files, warm segments);
 //! 3. `Import` in the target group;
 //! 4. directory CAS `(dc1, e) -> (dc2, e+1)` (abort: `(dc1, e) -> (dc1, e+1)`);
-//! 5. target: `Activate`; source: `Release` (its log records the new home:
+//! 5. target: `Activate`, and once it has the key for good (`Admin::Kept`)
+//!    source: `Release` (its log records the new home:
 //!    deliveries that still reach the source bounce back naming it, and
 //!    requests get `WrongDc`, on every voter and after restarts). Before the
 //!    `Release`, `left/<key>` notes in the source DC's etcd that the key left:
 //!    a group restored from before that step lets it go too.
+//!
+//! The source DC's record is the one a new mover finishes the move from: it
+//! comes first and goes last. The target DC's tells a group restored there
+//! that the key is still the source's (`keys_elsewhere`), and that no new move
+//! may begin there before this one is over.
 //!
 //! The invoker (the application or an operator) keeps the key quiet
 //! around this.
@@ -21,14 +27,14 @@ use crate::files::{closed_segment, export_key, export_prefix, object_key, tmp_pa
 use crate::mover::forget_intent;
 use crate::restore::NOT_HELD;
 use crate::store::{verifies, ObjectStore};
-use plinth_directory::keys::{intent_value, left_value, unit_name, EtcdKeys, MoveIntent};
+use plinth_directory::keys::{intent_value, left_value, parse_map_value, unit_name, EtcdKeys, MoveIntent};
 use plinth_directory::Directory;
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::Admin;
 use plinth_core::{Key, DcId, DirEpoch, GroupId, LeftKey, LogIndex, MoveUnit};
 use plinth_core::cold::FileId;
 use plinth_core::engine::{EngineFiles, UnitFiles};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,6 +79,23 @@ pub(crate) const LET_GO: &str = "WrongDc";
 const STILL_HERE: &[&str] = &[SERVED_AGAIN, "Moved {"];
 pub(crate) const SERVED_AGAIN: &str = "stale freeze";
 
+/// The keys a group of DC `dc`, whose etcd `map` is, must not serve from an
+/// older snapshot: those noted as gone, and those whose move here is not over,
+/// which their old home still has. What a key came with, or anything later,
+/// is at that epoch already and stays.
+pub async fn keys_elsewhere<K: Coord>(map: &K, keys: &EtcdKeys, dc: DcId) -> Result<Vec<LeftKey>, CoordError> {
+    let mut away: BTreeMap<Key, LeftKey> = left_keys(map, keys).await?.into_iter().map(|l| (l.key, l)).collect();
+    let moves = map.get_prefix(keys.moves_prefix()).await?;
+    for i in moves.iter().filter_map(|(k, v)| keys.parse_intent(k, v)) {
+        if let (MoveUnit::Key(key), Some((from, to))) = (i.unit, i.dcs) {
+            if to == dc {
+                away.insert(key, LeftKey { key, dc: from, epoch: DirEpoch(i.epoch) });
+            }
+        }
+    }
+    Ok(away.into_values().collect())
+}
+
 /// The keys noted as gone from the DC `map` is of ([`HomeMover::resolve`]).
 pub async fn left_keys<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<Vec<LeftKey>, CoordError> {
     let notes = map.get_prefix(keys.left_prefix()).await?;
@@ -104,7 +127,9 @@ pub struct HomeMover<C, K, D, S> {
     pub dst_dc: DcId,
     /// Source DC's etcd (holds the intent).
     pub intents: K,
-    /// Its keys.
+    /// Target DC's etcd (told of the move too, and what groups it has).
+    pub arrivals: K,
+    /// The keys of both.
     pub keys: EtcdKeys,
     /// The directory.
     pub dir: D,
@@ -132,6 +157,11 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             return Err(format!("key is homed in DC {}, not {}", home.dc.0, self.src_dc.0));
         }
         let unit = MoveUnit::Key(key);
+        // The move that took the key away from there once may not be over:
+        // then that DC's group still has it.
+        if self.arrivals.get(&self.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
+            return Err("the last move of this key is still recorded in the target DC; run recover there first".into());
+        }
         let mut intent = MoveIntent { unit, from, to, epoch: home.epoch.0, dcs: Some((self.src_dc, self.dst_dc)), object: None };
         let created = self.intents.cas(&self.keys.move_key(unit), None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
         if !created {
@@ -154,6 +184,9 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
 
     async fn prepare(&self, intent: &mut MoveIntent, key: Key) -> Result<(), String> {
         let unit = intent.unit;
+        if !self.arrivals.cas(&self.keys.move_key(unit), None, &intent_value(intent)).await.map_err(|e| e.to_string())? {
+            return Err("a move of this key was recorded in the target DC meanwhile".into());
+        }
         self.dir.set_moving(key, true).await.map_err(|e| e.to_string())?;
         // Every step of this move carries its epoch.
         let epoch = intent.epoch + 1;
@@ -280,26 +313,30 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             self.dir.cas_home(key, (self.src_dc, e), (self.src_dc, next)).await.map_err(|err| format!("abort swap: {err}"))?;
             home = self.dir.home(key).await.map_err(|e| e.to_string())?;
         }
+        let (heir, back) = (self.target_now(key, to).await?, DirEpoch(next.0 + 1));
+        let committed = (home.dc, home.epoch) == (self.dst_dc, next);
         // The target was lost with the move committed to it, and restored as
-        // `heir`, maybe from before the import: then the source, which still
-        // has the key, serves it again.
-        let (heir, back) = (self.dst.restored_as(to), DirEpoch(next.0 + 1));
-        let moved = (home.dc, home.epoch) == (self.dst_dc, next) && {
-            let refusals: &[&str] = if heir == to { &[] } else { &[NOT_IMPORTED] };
-            let activate = Admin::Activate { group: heir, unit, epoch: next.0 };
-            cluster::ask(&self.dst, &self.dst.voters(heir), &activate, refusals, self.deadline()).await?.is_none()
-        };
-        if !moved && home.dc == self.dst_dc && home.epoch == next {
+        // `heir` from before the import: then the source, which still has the
+        // key, serves it again.
+        let mut moved = committed && self.came(heir, to, unit, e).await? && self.serve(heir, to, unit, next).await?;
+        if committed && !moved {
             if self.let_go(from, unit, next).await? {
-                self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
-                return Err(self.in_no_group(intent).await);
+                // An older import is all there is, if any.
+                moved = self.serve(heir, to, unit, next).await?;
+                if !moved {
+                    self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
+                    return Err(self.in_no_group(intent).await);
+                }
+            } else {
+                self.forget_left(key, next).await?;
+                self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))?;
+                home = self.dir.home(key).await.map_err(|e| e.to_string())?;
             }
-            self.forget_left(key, next).await?;
-            self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))?;
-            home = self.dir.home(key).await.map_err(|e| e.to_string())?;
         }
         let undone = home.dc == self.src_dc && (home.epoch == next || (heir != to && home.epoch == back));
         let outcome = if moved {
+            cluster::kept(&self.dst, heir, unit, next.0, self.deadline()).await?;
+            self.arrived(key, e).await?;
             self.note_left(key, next).await?;
             self.release(from, unit, next).await?;
             Outcome::Moved(next)
@@ -307,18 +344,63 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             let source = self.src.restored_as(from);
             let unfreeze = Admin::Unfreeze { group: source, unit, epoch: home.epoch.0 };
             let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
-            cluster::drop_import(&self.dst, to, unit, self.src_dc, home.epoch.0, self.deadline()).await?;
+            cluster::drop_import(&self.dst, to, heir, unit, self.src_dc, home.epoch.0, self.deadline()).await?;
             self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
             if lost {
                 return Err(self.in_no_group(intent).await);
             }
             Outcome::Aborted(home.epoch)
         } else {
-            let _ = forget_intent(&self.intents, &self.keys, unit, e.0).await;
+            let _ = self.forget(unit, e).await;
             return Err(format!("intent (epoch {}) is stale, directory is DC {} epoch {}; removed", e.0, home.dc.0, home.epoch.0));
         };
-        forget_intent(&self.intents, &self.keys, unit, e.0).await.map_err(|e| e.to_string())?;
+        self.forget(unit, e).await?;
         Ok(outcome)
+    }
+
+    /// The group of the target DC that has the key now, if the key came: the
+    /// move's, unless that was lost and restored or the key's vshard went on
+    /// to another with the key.
+    async fn target_now(&self, key: Key, to: GroupId) -> Result<GroupId, String> {
+        let entry = self.arrivals.get(&self.keys.map_key(key.vshard())).await.map_err(|e| e.to_string())?;
+        let owner = entry.as_deref().and_then(parse_map_value).map_or(to, |(g, _)| g);
+        Ok(self.dst.restored_as(owner))
+    }
+
+    /// Whether `heir`, which has the key's vshard now, can have what the move
+    /// from epoch `began` brought. Its target `to` got the import before the
+    /// move was committed; one restored since may be from before that.
+    async fn came(&self, heir: GroupId, to: GroupId, unit: MoveUnit, began: DirEpoch) -> Result<bool, String> {
+        Ok(heir == to || cluster::came(&self.dst, &self.dst.voters(heir), heir, unit, began.0, self.deadline()).await?)
+    }
+
+    /// `heir` serves the key it imported from `epoch` on; false if it, not the
+    /// move's target `to`, has no import of it.
+    async fn serve(&self, heir: GroupId, to: GroupId, unit: MoveUnit, epoch: DirEpoch) -> Result<bool, String> {
+        let refusals: &[&str] = if heir == to { &[] } else { &[NOT_IMPORTED] };
+        let activate = Admin::Activate { group: heir, unit, epoch: epoch.0 };
+        Ok(cluster::ask(&self.dst, &self.dst.voters(heir), &activate, refusals, self.deadline()).await?.is_none())
+    }
+
+    /// The target DC has the key for good, by a move from epoch `began`. What
+    /// was noted there of the key's leaving before that is over: a group
+    /// restored there would let the key go by it. So is this move, for that DC.
+    async fn arrived(&self, key: Key, began: DirEpoch) -> Result<(), String> {
+        let name = self.keys.left_key(key);
+        let old = self.arrivals.get(&name).await.map_err(|e| e.to_string())?;
+        if let Some(note) = old.filter(|n| self.keys.parse_left(&name, n).is_some_and(|l| l.epoch <= began)) {
+            self.arrivals.delete_if(&name, &note).await.map_err(|e| e.to_string())?;
+        }
+        forget_intent(&self.arrivals, &self.keys, MoveUnit::Key(key), began.0).await.map_err(|e| e.to_string())
+    }
+
+    /// The move from epoch `began` is over in both DCs. A new mover finds it by
+    /// the source's record, which goes last.
+    async fn forget(&self, unit: MoveUnit, began: DirEpoch) -> Result<(), String> {
+        for etcd in [&self.arrivals, &self.intents] {
+            forget_intent(etcd, &self.keys, unit, began.0).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Note that the key left at the move's `epoch`, before its group hears
@@ -339,7 +421,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
 
     /// The move ends without a group that has the key.
     async fn in_no_group(&self, intent: &MoveIntent) -> String {
-        let _ = forget_intent(&self.intents, &self.keys, intent.unit, intent.epoch).await;
+        let _ = self.forget(intent.unit, DirEpoch(intent.epoch)).await;
         let export = intent.object.as_ref().map_or("not recorded", |o| &o.key);
         format!(
             "ALARM: {} is in no group: neither {} nor {} has it, one was restored from an older copy; what was moved is in S3: {export}",
@@ -405,6 +487,19 @@ mod tests {
     const B: GroupId = GroupId(9);
     const FREEZE: Admin = Admin::Freeze { group: A, unit: U, epoch: 4 };
     const EXPORT: Admin = Admin::Export { group: A, unit: U, epoch: 4 };
+    /// The group restored in place of the source's or the target's.
+    const C: GroupId = GroupId(11);
+
+    fn kept(group: GroupId) -> Admin {
+        Admin::Kept { group, unit: U, epoch: 4 }
+    }
+
+    /// The question whether `C` has what the move brought, from epoch 3.
+    const CAME: Admin = Admin::Freeze { group: C, unit: U, epoch: 3 };
+
+    fn stale() -> String {
+        "Invalid(\"stale freeze: the unit has the move's epoch already\")".into()
+    }
 
     fn fake(g: GroupId, n: u64) -> FakeCluster {
         let mut c = FakeCluster::default();
@@ -421,6 +516,7 @@ mod tests {
             src_dc: DcId(1),
             dst_dc: DcId(2),
             intents: MemCoord::new(),
+            arrivals: MemCoord::new(),
             keys: EtcdKeys::default(),
             dir: MemDirectory::new(DcId(1)),
             src_store: Arc::new(MemStore::new(DcId(1))),
@@ -532,14 +628,22 @@ mod tests {
         assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Moved(DirEpoch(4))));
         let h = m.dir.home(KEY).await.unwrap();
         assert_eq!((h.dc, h.epoch), (DcId(2), DirEpoch(4)));
-        assert_eq!(m.dst.steps(), vec![Admin::Import { group: B, unit: U, object: o }, Admin::Activate { group: B, unit: U, epoch: 4 }]);
+        assert_eq!(m.dst.steps(), vec![Admin::Import { group: B, unit: U, object: o }, Admin::Activate { group: B, unit: U, epoch: 4 }, kept(B)]);
         assert_eq!(m.src.steps(), vec![FREEZE, EXPORT, Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 }]);
         assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
     }
 
     async fn crashed(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, dc: u16, epoch: u64) {
         m.dir.set(KEY, Home { dc: DcId(dc), epoch: DirEpoch(epoch), moving: true });
-        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").await.unwrap();
+        for etcd in [&m.intents, &m.arrivals] {
+            etcd.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").await.unwrap();
+        }
+    }
+
+    /// Whether the move is recorded in the source DC's etcd and in the target's.
+    async fn recorded(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>) -> [bool; 2] {
+        let key = m.keys.move_key(U);
+        [m.intents.get(&key).await.unwrap().is_some(), m.arrivals.get(&key).await.unwrap().is_some()]
     }
 
     #[tokio::test]
@@ -569,7 +673,6 @@ mod tests {
     /// that let it go has nothing to go back to: the move ends, and says so.
     #[tokio::test]
     async fn a_move_to_a_lost_group_ends() {
-        const C: GroupId = GroupId(11);
         let restored = |name: &str| {
             let mut m = mover(name);
             m.dst.restored.insert(B, C);
@@ -579,12 +682,28 @@ mod tests {
             m
         };
         let activate = Admin::Activate { group: C, unit: U, epoch: 4 };
-        let m = restored("heir1");
+        let mut m = restored("heir1");
+        m.dst.says.push((CAME, stale()));
         crashed(&m, 2, 4).await;
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
-        assert_eq!(m.dst.steps(), vec![activate.clone()]);
+        assert_eq!(m.dst.steps(), vec![activate.clone(), kept(C)]);
 
+        // It has the key as it was before it left there once, or an import of
+        // a move that was undone: neither is what this move brought.
+        for (name, says) in [("older1", None), ("older2", Some("Invalid(\"an imported key cannot be frozen\")"))] {
+            let mut m = restored(name);
+            m.dst.says.extend(says.map(|s| (CAME, s.into())));
+            m.dst.says.push((Admin::DropImport { group: C, unit: U, epoch: 5 }, "Invalid(\"only an inactive import is dropped\")".into()));
+            crashed(&m, 2, 4).await;
+            assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))], "{name}");
+            let mut steps = vec![CAME, Admin::Freeze { group: C, unit: U, epoch: 5 }, Admin::Release { group: C, unit: U, home: DcId(1), epoch: 5 }];
+            steps.drain(..usize::from(says.is_some()));
+            assert_eq!(m.dst.steps(), steps, "{name}: its copy goes");
+        }
+
+        // Nothing is known of a key's first move there: every key is at epoch 0.
         let mut m = restored("heir2");
+        m.dst.says.push((CAME, stale()));
         m.dst.says.push((activate.clone(), "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
         let unfreeze = Admin::Unfreeze { group: A, unit: U, epoch: 5 };
         lock(&m.src.refuse).push(unfreeze.clone());
@@ -592,22 +711,23 @@ mod tests {
         assert!(m.recover().await[0].1.is_err());
         let h = m.dir.home(KEY).await.unwrap();
         assert_eq!((h.dc, h.epoch), (DcId(1), DirEpoch(5)));
-        assert!(m.intents.get(&m.keys.move_key(U)).await.unwrap().is_some(), "intent kept");
+        assert_eq!(recorded(&m).await, [true, true], "still open");
         lock(&m.src.refuse).clear();
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))]);
         assert_eq!((m.src.steps(), m.dst.steps()), (vec![FREEZE, unfreeze], vec![Admin::DropImport { group: C, unit: U, epoch: 5 }]));
-        assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
+        assert_eq!(recorded(&m).await, [false, false]);
 
         // The source has it, however it says so.
         for (name, says) in [("heir3", "Invalid(\"stale freeze: the unit has the move's epoch already\")"), ("heir4", "Moved { epoch: MapEpoch(7) }")] {
             let mut m = restored(name);
-            m.dst.says.push((activate.clone(), "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
+            m.dst.says.push((CAME, "WrongDc".into()));
             m.src.says.push((FREEZE, says.into()));
             crashed(&m, 2, 4).await;
             assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))], "{says}");
         }
 
         let mut m = restored("heir5");
+        m.dst.says.push((CAME, "WrongDc".into()));
         m.dst.says.push((activate, "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
         m.src.says.push((FREEZE, "WrongDc".into()));
         m.dir.set(KEY, Home { dc: DcId(2), epoch: DirEpoch(4), moving: true });
@@ -641,12 +761,11 @@ mod tests {
         assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(false), "over, but not undone");
 
         // The mover stopped after the note, and the target was lost then.
-        const C: GroupId = GroupId(11);
         let mut m = mover("noted-back");
         m.dst.restored.insert(B, C);
         m.dst.voters.insert(C, vec![NodeId(5)]);
         lock(&m.dst.leader).insert(C, NodeId(5));
-        m.dst.says.push((Admin::Activate { group: C, unit: U, epoch: 4 }, "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
+        m.dst.says.push((CAME, "WrongDc".into()));
         crashed(&m, 2, 4).await;
         m.intents.put(&m.keys.left_key(KEY), &left_value(&gone)).await.unwrap();
         assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(false), "still recorded");
@@ -655,6 +774,83 @@ mod tests {
         assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(true));
         m.intents.set_down(true);
         assert!(was_undone(&m.intents, &m.keys, U).await.is_err(), "not known");
+    }
+
+    /// The key is served in its new DC, whose group could still lose it with its
+    /// one engine: the source keeps its copy, frozen and not noted as gone, and
+    /// both DCs keep the record. Only then does each step of the end follow.
+    #[tokio::test]
+    async fn the_source_keeps_the_key_until_the_target_cannot_lose_it() {
+        let m = mover("kept");
+        let release = Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 };
+        lock(&m.dst.refuse).push(kept(B));
+        crashed(&m, 2, 4).await;
+        let why = m.recover().await.remove(0).1.unwrap_err();
+        assert!(why.contains("group 9 has u42 and could still lose it"), "{why}");
+        assert_eq!((m.src.steps(), recorded(&m).await), (vec![], [true, true]));
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![]), "a group restored there is not to drop it");
+        lock(&m.dst.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!((m.src.steps(), recorded(&m).await), (vec![release], [false, false]));
+    }
+
+    /// The key left DC 2 once, which noted it, and comes back. While the move
+    /// is open a group restored there must not serve what it had of the key;
+    /// once it is over the note goes: a group restored later has the key, or
+    /// it is nowhere.
+    #[tokio::test]
+    async fn a_key_that_comes_back_is_no_longer_noted_as_gone() {
+        let m = mover("back");
+        let left = LeftKey { key: KEY, dc: DcId(1), epoch: DirEpoch(3) };
+        m.arrivals.put(&m.keys.left_key(KEY), &left_value(&left)).await.unwrap();
+        lock(&m.dst.refuse).push(kept(B));
+        crashed(&m, 2, 4).await;
+        assert!(m.recover().await[0].1.is_err());
+        assert_eq!(keys_elsewhere(&m.arrivals, &m.keys, DcId(2)).await, Ok(vec![left]));
+        m.arrivals.delete_if(&m.keys.left_key(KEY), &left_value(&left)).await.unwrap();
+        assert_eq!(keys_elsewhere(&m.arrivals, &m.keys, DcId(2)).await, Ok(vec![left]), "a first move here too");
+        assert_eq!(keys_elsewhere(&m.intents, &m.keys, DcId(1)).await, Ok(vec![]), "the source's group has it");
+        m.arrivals.put(&m.keys.left_key(KEY), &left_value(&left)).await.unwrap();
+        lock(&m.dst.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(keys_elsewhere(&m.arrivals, &m.keys, DcId(2)).await, Ok(vec![]));
+
+        // A mover that comes late finds the note of a newer move: that stays.
+        let newer = LeftKey { epoch: DirEpoch(5), ..left };
+        m.arrivals.put(&m.keys.left_key(KEY), &left_value(&newer)).await.unwrap();
+        m.arrived(KEY, DirEpoch(3)).await.unwrap();
+        assert_eq!(left_keys(&m.arrivals, &m.keys).await, Ok(vec![newer]));
+    }
+
+    /// A move begins only when the last one is over in both DCs: until then the
+    /// group the key goes to has a copy of it from before.
+    #[tokio::test]
+    async fn a_key_moves_on_only_when_its_last_move_is_over() {
+        let m = mover("open");
+        let last = "from=9;to=1;epoch=2;fromdc=2;todc=1";
+        m.arrivals.put(&m.keys.move_key(U), last).await.unwrap();
+        let why = m.move_key(KEY, A, B).await.unwrap_err();
+        assert!(why.contains("run recover there first"), "{why}");
+        assert_eq!((m.src.steps(), m.dst.steps(), recorded(&m).await), (vec![], vec![], [false, true]));
+        // Recorded there only now: this one is undone, and leaves it.
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), object: None };
+        assert!(m.prepare(&mut intent, KEY).await.unwrap_err().contains("meanwhile"));
+        m.forget(U, DirEpoch(3)).await.unwrap();
+        assert_eq!(m.arrivals.get(&m.keys.move_key(U)).await.unwrap().as_deref(), Some(last));
+    }
+
+    /// The key's vshard went on to another group of the target DC before the
+    /// mover came back: that group has the key.
+    #[tokio::test]
+    async fn a_move_ends_in_the_group_that_has_the_keys_vshard_now() {
+        let mut m = mover("went-on");
+        m.dst.voters.insert(C, vec![NodeId(5)]);
+        lock(&m.dst.leader).insert(C, NodeId(5));
+        m.dst.says.push((CAME, stale()));
+        m.arrivals.put(&m.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(C, MapEpoch(9))).await.unwrap();
+        crashed(&m, 2, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(m.dst.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 4 }, kept(C)]);
     }
 
     /// The source was restored from a copy that had let the key go once: it
@@ -678,7 +874,6 @@ mod tests {
     /// already is done.
     #[tokio::test]
     async fn a_move_from_a_lost_group_ends() {
-        const C: GroupId = GroupId(11);
         let freeze = Admin::Freeze { group: C, unit: U, epoch: 4 };
         let release = Admin::Release { group: C, unit: U, home: DcId(2), epoch: 4 };
         for (name, refusal, steps) in [

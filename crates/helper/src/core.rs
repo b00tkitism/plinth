@@ -1562,6 +1562,7 @@ mod tests {
             replicas: 0,
             members: None,
             frozen: vec![],
+            strays: vec![],
             state_bytes: 0,
         }
     }
@@ -1664,6 +1665,7 @@ mod tests {
             replicas: 0,
             members: None,
             frozen: vec![],
+            strays: vec![],
             state_bytes: 0,
         }
     }
@@ -1735,6 +1737,7 @@ mod tests {
             replicas: 0,
             members: None,
             frozen: vec![],
+            strays: vec![],
             state_bytes: 0,
         };
         let list = Some(vec!["runs/1/a.blk".to_string()]);

@@ -321,6 +321,7 @@ mod tests {
             replicas: 0,
             members: Some(plinth_core::control::Members { voters: vec![plinth_core::NodeId(1)], learners: vec![plinth_core::NodeId(9)] }),
             frozen: vec![(plinth_core::MoveUnit::Key(plinth_core::Key::new(0, 7)), 3)],
+            strays: vec![VShardId(4)],
             state_bytes: 0,
         }]));
     }

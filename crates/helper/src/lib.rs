@@ -555,9 +555,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 let (etcd, keys) = self.moves.clone();
                 tokio::spawn(async move {
-                    let result = match homemove::left_keys(&etcd, &keys).await {
+                    let result = match homemove::keys_elsewhere(&etcd, &keys, cfg.dc).await {
                         Ok(left) => restore::store_base(&stores, &cfg.data_dir, from, to, replaces, &left).await,
-                        Err(e) => Err(format!("the keys that left this DC: {e}")),
+                        Err(e) => Err(format!("the keys that live in other DCs: {e}")),
                     };
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });

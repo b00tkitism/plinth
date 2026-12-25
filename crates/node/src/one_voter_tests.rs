@@ -381,25 +381,98 @@ fn a_lone_voter_restarts_from_its_log_and_snapshot_and_its_vshard_moves() {
     assert!(matches!(c.ask(0, 8, send(k, 8)), KvReply::Done { .. }));
 
     // A live move to group 2: base, freeze, delta, swap, activate, release.
-    assert_eq!(c.step(0, Admin::ExportLive { group: G1, unit, epoch: 2, base: None }), Ok(()));
-    let base = c.exports.last().cloned().expect("a base uploaded");
-    assert_eq!(c.step(1, Admin::Import { group: G2, unit, object: base.clone() }), Ok(()));
-    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit, epoch: 2 }), Ok(()));
-    assert_eq!(c.step(0, Admin::ExportLive { group: G1, unit, epoch: 2, base: Some(base) }), Ok(()));
-    let delta = c.exports.last().cloned().expect("a delta uploaded");
-    assert_eq!(c.step(1, Admin::ImportDelta { group: G2, unit, object: delta, epoch: 2 }), Ok(()));
-    c.epoch = MapEpoch(2);
-    for e in c.map.iter_mut().filter(|e| e.0 == k.vshard()) {
-        *e = (k.vshard(), G2, MapEpoch(2));
-    }
-    for h in c.helpers.clone() {
-        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    }
-    assert_eq!(c.step(1, Admin::Activate { group: G2, unit, epoch: 2 }), Ok(()));
+    move_live(&mut c, k.vshard(), 2);
     assert_eq!(c.step(0, Admin::Release { group: G1, unit, home: DcId(1), epoch: 2 }), Ok(()));
     assert_eq!(history_len(&c.ask(1, 9, history(k))), 7, "every write moved: {}", c.w.describe());
     assert!(matches!(c.ask(1, 10, send(k, 10)), KvReply::Done { .. }));
     assert_eq!(history_len(&c.ask(1, 11, history(k))), 8);
+}
+
+/// Move `v` live from group 1 on node 1 to group 2 on node 2, up to its
+/// `Activate` at `epoch`: base, freeze, delta, swap, activate.
+fn move_live(c: &mut Lone, v: VShardId, epoch: u64) {
+    let unit = MoveUnit::VShard(v);
+    let export = |base| Admin::ExportLive { group: G1, unit, epoch, base };
+    assert_eq!(c.step(0, export(None)), Ok(()));
+    let base = c.exports.last().cloned().expect("a base uploaded");
+    assert_eq!(c.step(1, Admin::Import { group: G2, unit, object: base.clone() }), Ok(()));
+    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit, epoch }), Ok(()));
+    assert_eq!(c.step(0, export(Some(base))), Ok(()));
+    let delta = c.exports.last().cloned().expect("a delta uploaded");
+    assert_eq!(c.step(1, Admin::ImportDelta { group: G2, unit, object: delta, epoch }), Ok(()));
+    c.epoch = MapEpoch(epoch);
+    for e in c.map.iter_mut().filter(|e| e.0 == v) {
+        *e = (v, G2, MapEpoch(epoch));
+    }
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    assert_eq!(c.step(1, Admin::Activate { group: G2, unit, epoch }), Ok(()));
+}
+
+/// Ask node `at` for `Admin::Kept` until it is done, for at most `ms`. It is
+/// refused at first.
+fn wait_kept<E: LoneEngine>(c: &mut LoneOf<E>, at: usize, kept: &Admin, ms: u64) {
+    assert!(refused(&c.step(at, kept.clone()), "no stored snapshot"));
+    let done = (0..ms / 100).any(|_| c.step(at, kept.clone()).is_ok() || c.run_until(100, |_, _| false));
+    assert!(done, "{kept:?} not done: {}", c.w.describe());
+}
+
+/// A vshard that just moved to a 1-voter group is on one disk only. The group
+/// says that it has the vshard for good once a stored snapshot holds it, and
+/// takes that snapshot at once, also after a restart with nothing written
+/// since. Its engine lost, a restore has every write.
+#[test]
+fn a_lone_voter_has_a_moved_vshard_for_good_once_a_stored_snapshot_holds_it() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 600_000, ..Tune::default() };
+    let with_tune = |cfg: EngineConfig| EngineConfig { voters: Voters::ONE, tune: tune.clone(), ..cfg };
+    let mut c = Lone::new(3, with_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    let k = key(42);
+    let unit = MoveUnit::VShard(k.vshard());
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit, epoch: 1 }), Ok(()));
+    for n in 1..=3 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+    }
+    move_live(&mut c, k.vshard(), 2);
+    let kept = |epoch| Admin::Kept { group: G2, unit, epoch };
+    assert!(refused(&c.step(1, kept(3)), "not here at epoch 3"));
+    wait_kept(&mut c, 1, &kept(2), 5_000);
+    c.restart(1, with_tune(config(2)));
+    c.wait_serving(1, G2, 10_000);
+    wait_kept(&mut c, 1, &kept(2), 5_000);
+
+    c.w.frozen = Some(1);
+    let s = c.newest_snapshot(G2).expect("a stored snapshot");
+    let start = store_restored_base(&mut c.s3, G2, G3, s);
+    assert_eq!(c.step(2, start), Ok(()));
+    serve_restored(&mut c, 2, &[k]);
+    assert_eq!(history_len(&c.ask(2, 9, history(k))), 3, "every write moved: {}", c.w.describe());
+}
+
+/// A key out of RAM is read back before the group says that it has it.
+#[test]
+fn a_key_out_of_ram_is_kept_too() {
+    let k = key(42);
+    let (mut c, _) = lone_with_snapshot_of::<plinth_kvtest::KvIndexed>(&[k]);
+    let unit = MoveUnit::Key(k);
+    assert_eq!(c.step(0, Admin::Unfreeze { group: G1, unit, epoch: 5 }), Ok(()));
+    let kept = |epoch| Admin::Kept { group: G1, unit, epoch };
+    wait_kept(&mut c, 0, &kept(5), 10_000);
+    out_of_ram(&mut c, k);
+    assert!(refused(&c.step(0, kept(6)), "not here at epoch 6"), "answered once it is read back");
+}
+
+/// Wait until key `k` of group 1 on node 1 left RAM.
+fn out_of_ram(c: &mut LoneOf<plinth_kvtest::KvIndexed>, k: Key) {
+    let out = c.run_until(10_000, |w, _| {
+        w.nodes[0].debug_evict();
+        w.nodes[0].leader_state(G1).is_some_and(|st| st.sh.units.out_of_ram(plinth_state::store::bkey(k)))
+    });
+    assert!(out, "the key never left RAM: {}", c.w.describe());
 }
 
 /// Two 1-voter engines, node 1 in DC 1 and node 2 in DC 2, each DC's

@@ -5,7 +5,7 @@
 //! determines a run. Only ordered maps are iterated.
 
 use crate::disk::{SimDisk, EOPNOTSUPP};
-use crate::helper::{HelperState, MemberChange, SimMove, SimRestore};
+use crate::helper::{HelperState, MemberChange, SimMove, SimRestore, SimStray};
 use crate::history::{ActiveSample, AllowedLoss, History, Violation};
 use plinth_core::engine::EngineFiles;
 use plinth_core::control::{DiskSpace, ToEngine};
@@ -763,6 +763,9 @@ pub struct World<M, E: SimEngine> {
     /// The restore of a 1-voter group in progress (the scripted tests
     /// start it).
     pub(crate) restoring: Option<SimRestore>,
+    /// The steps that take vshards from restored groups that no longer own
+    /// them.
+    pub(crate) letting_go: BTreeMap<(GroupId, VShardId), SimStray>,
     /// 1-voter groups restored, each with the group it was restored as.
     pub(crate) restored: BTreeMap<GroupId, GroupId>,
     /// Keys whose home move ended, with the time their quiet window ends
@@ -931,6 +934,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             moving: None,
             export_epochs: BTreeMap::new(),
             restoring: None,
+            letting_go: BTreeMap::new(),
             restored: BTreeMap::new(),
             quiet_until: BTreeMap::new(),
             moves_done: 0,
@@ -2269,6 +2273,9 @@ mod restore_tests;
 
 #[cfg(test)]
 mod cross_dc_restore_tests;
+
+#[cfg(test)]
+mod one_voter_move_tests;
 
 #[cfg(test)]
 mod feed_crash_tests;

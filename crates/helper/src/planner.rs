@@ -976,6 +976,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
             log.push(format!("the keys that left this DC: {e}"));
         }
+        if let Err(e) = self.settle_strays(&statuses, &mut log).await {
+            log.push(format!("the vshards that restored groups have too much: {e}"));
+        }
         let mut busy = self.moving().await?;
         if self.cfg.voters == Voters::THREE {
             let unrecorded = unrecorded(&view, &statuses);
@@ -1175,6 +1178,33 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
     }
 
+    /// See to the vshards that restored groups still have from before the old
+    /// ones gave them away (`GroupStatus::strays`). Such a copy goes once the
+    /// group the map names cannot lose the vshard with one engine.
+    async fn settle_strays(&self, statuses: &[(NodeId, Vec<GroupStatus>)], log: &mut Vec<String>) -> Result<(), String> {
+        let strays: BTreeSet<(GroupId, VShardId)> = statuses.iter().flat_map(|(_, s)| s).flat_map(|s| s.strays.iter().map(|v| (s.group, *v))).collect();
+        if strays.is_empty() {
+            return Ok(());
+        }
+        // Whoever moves one now ends that first.
+        let moving: BTreeSet<MoveUnit> = self.intents().await?.iter().map(|i| i.unit).collect();
+        for (group, v) in strays {
+            let unit = MoveUnit::VShard(v);
+            // The map as it is now: a move may be over since.
+            let Some((owner, epoch)) = self.mover.read_map(v).await?.filter(|(g, _)| *g != group && !moving.contains(&unit)) else { continue };
+            let (c, now) = (&self.mover.cluster, Instant::now());
+            let gone = match cluster::kept(c, owner, unit, epoch.0, now).await {
+                Ok(()) => cluster::let_go(c, group, unit, self.mover.dc, epoch.0, now).await,
+                Err(e) => Err(e),
+            };
+            log.push(match gone {
+                Ok(()) => format!("group {} let {} go, which it had from before that went to group {}", group.0, unit_name(unit), owner.0),
+                Err(e) => format!("group {} keeps {} for now, which went to group {}: {e}", group.0, unit_name(unit), owner.0),
+            });
+        }
+        Ok(())
+    }
+
     /// Start the groups again whose voters are gone (`restore`): 1-voter
     /// groups the detector finds due, those an operator asked to rescue, and
     /// those a restore record claims but does not mark done (a planner
@@ -1225,6 +1255,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                     self.restored += 1;
                     any = true;
                     log.push(line);
+                    self.take_moves_of(g).await?;
                 }
                 Err(e) => log.push(format!("restore of group {} failed (retried next round): {e}", g.0)),
             }
@@ -1236,6 +1267,16 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         // A restore that fails (no snapshot yet, say) does not hold up the
         // rest of the round; one that succeeded made the view stale.
         Ok(any)
+    }
+
+    /// `group` was restored, and left its recorded moves to their movers, who
+    /// may be gone, or know nothing of that: this planner ends them next round.
+    async fn take_moves_of(&mut self, group: GroupId) -> Result<(), String> {
+        let c = &self.mover.cluster;
+        let its = |i: &&MoveIntent| restore::one_now(c, i.from, group) || restore::one_now(c, i.to, group);
+        let found: Vec<VShardId> = self.intents().await?.iter().filter(its).filter_map(vshard_of).collect();
+        self.unfinished.extend(found);
+        Ok(())
     }
 
     /// Tell the operator who asked for the rescue of `group` (`text`, as
@@ -1415,6 +1456,7 @@ pub(crate) mod tests {
             replicas: 0,
             members: None,
             frozen: vec![],
+            strays: vec![],
             state_bytes: 0,
         }
     }
@@ -2327,7 +2369,7 @@ pub(crate) mod tests {
         lock(&d.mover.cluster.refuse).clear();
         d.round(120_000).await.unwrap();
         let steps = d.mover.cluster.steps();
-        assert!(steps.ends_with(&[activate, Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 2 }]), "vshard 1 is served by nobody: {steps:?}");
+        assert!(steps.ends_with(&[activate, Admin::Kept { group: dc1(2), unit, epoch: 2 }, Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 2 }]), "vshard 1 is served by nobody: {steps:?}");
         assert_eq!(d.mover.map.get(&ours).await.unwrap(), None, "finished");
         assert_eq!(d.mover.read_map(VShardId(9)).await, Ok(Some((dc1(1), MapEpoch(1)))), "the operator's move goes on");
     }
@@ -2449,6 +2491,52 @@ pub(crate) mod tests {
             round_at(&mut d, 1, 1, 100).await;
             assert_eq!(d.mover.cluster.steps(), if retried { let_go(1) } else { vec![] }, "{says}");
         }
+    }
+
+    /// A group restored from an older copy has a vshard that went to another
+    /// group since. That copy is the last one if the other group loses its
+    /// engine: it stays until that group has the vshard for good.
+    #[tokio::test]
+    async fn a_restored_group_lets_a_vshard_go_once_its_new_group_cannot_lose_it() {
+        const V: VShardId = VShardId(4);
+        let unit = MoveUnit::VShard(V);
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(2), NodeId(2));
+        let has_it = |g: u64| GroupStatus { strays: vec![V], ..status(g, Role::Leader, 1, 100) };
+        c.statuses.insert(NodeId(1), vec![has_it(1)]);
+        let kept = Admin::Kept { group: dc1(2), unit, epoch: 7 };
+        let steps = [
+            Admin::DropImport { group: dc1(1), unit, epoch: 7 },
+            Admin::Freeze { group: dc1(1), unit, epoch: 7 },
+            Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 7 },
+        ];
+        c.says.push((steps[0].clone(), "Invalid(\"only an inactive import is dropped\")".into()));
+        lock(&c.refuse).push(kept.clone());
+        let (_tx, rx) = plinth_directory::static_view(view_for(&c));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(4) };
+        put_map(&m, &[(V.0, 2, 7)]).await;
+        let mut d = Driver { clock: || 1_000, ..Driver::new(m, rx, NodeId(7), cfg()) };
+        let log = d.round(1_000).await.unwrap();
+        assert!(d.mover.cluster.steps().is_empty(), "its only sure copy");
+        assert!(log.iter().any(|l| l.contains("keeps v4 for now")), "{log:?}");
+        lock(&d.mover.cluster.refuse).clear();
+
+        // A move of it is recorded: its mover ends that first.
+        let open = MoveIntent { unit, from: dc1(2), to: dc1(1), epoch: 7, dcs: None, object: None };
+        d.unfinished.clear();
+        d.mover.map.put(&d.mover.keys.move_key(unit), &intent_value(&open)).await.unwrap();
+        d.round(1_000).await.unwrap();
+        assert!(d.mover.cluster.steps().is_empty());
+        d.mover.map.delete(&d.mover.keys.move_key(unit)).await.unwrap();
+
+        let log = d.round(1_000).await.unwrap();
+        assert_eq!(d.mover.cluster.steps(), [std::slice::from_ref(&kept), &steps[1..]].concat());
+        assert!(log.iter().any(|l| l.contains("let v4 go")), "{log:?}");
+        // The group asked is the one the map names now: it has none too many.
+        put_map(&d.mover, &[(V.0, 1, 8)]).await;
+        d.round(1_000).await.unwrap();
+        assert_eq!(d.mover.cluster.steps().len(), 3);
     }
 
     /// Without its leader's word nobody knows where a group's log ends or

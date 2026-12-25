@@ -400,6 +400,19 @@ pub enum Admin {
         /// Read replicas wanted (0: none).
         count: u8,
     },
+    /// Move step: has the group `unit` at `epoch` or later, where the loss of
+    /// one engine cannot take it? A group of several voters has once that is
+    /// committed; one of a single voter once a stored snapshot holds the unit.
+    /// The first ask has it take one at once. Refused until then: ask again.
+    /// The group that had the unit before keeps its copy until this is done.
+    Kept {
+        /// Group.
+        group: GroupId,
+        /// Unit.
+        unit: MoveUnit,
+        /// The epoch of the map or directory that names the group.
+        epoch: u64,
+    },
 }
 
 impl Admin {
@@ -423,7 +436,8 @@ impl Admin {
             | Admin::ImportDelta { group, .. }
             | Admin::IndexMerge { group, .. }
             | Admin::SetFollowers { group, .. }
-            | Admin::SetReplicas { group, .. } => *group,
+            | Admin::SetReplicas { group, .. }
+            | Admin::Kept { group, .. } => *group,
         }
     }
 
@@ -706,6 +720,10 @@ pub struct GroupStatus {
     /// Leader: the keys frozen for a move to another DC, each with the epoch
     /// of that move. One whose move is over is served again.
     pub frozen: Vec<(MoveUnit, u64)>,
+    /// Leader of a restored group: vshards it still has, from before the old
+    /// group gave them away. It serves none. The planner has each let go once
+    /// the group the map names has it for good (`Admin::Kept`).
+    pub strays: Vec<VShardId>,
 }
 
 /// The members of a group, each list sorted.

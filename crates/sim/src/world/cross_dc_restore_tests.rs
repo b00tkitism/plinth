@@ -17,6 +17,7 @@
 //! No double apply and no loss: the balance is kept.
 
 use super::*;
+use crate::helper::Stage;
 use crate::kv::{check_kv, KvWorld};
 use plinth_kvtest::{KvReply, KvRequest};
 use plinth_core::KeyAt;
@@ -97,6 +98,17 @@ impl Script {
         match self.ask(KvRequest::Get { key }) {
             Some(KvReply::Value { balance, .. }) => balance,
             other => panic!("get of {key:?}: {other:?}"),
+        }
+    }
+
+    /// Move `key` home to `dc`, again if the mover gives a move up on purpose,
+    /// up to the first moment at stage `at`, or to its end.
+    fn key_moves(&mut self, key: Key, dc: DcId, at: Option<Stage>) {
+        while self.w.moving.is_none() && self.w.home_of(key) != dc {
+            let (from, epoch) = self.w.homes[&key];
+            let groups = if dc == DcId(1) { (D, G) } else { (G, D) };
+            self.w.begin_move(MoveUnit::Key(key), (from, dc), groups, epoch.0, false);
+            assert!(self.until(60_000, |w| w.moving.as_ref().is_none_or(|m| Some(m.stage()) == at)), "the move did not end");
         }
     }
 
@@ -269,7 +281,7 @@ fn a_restored_group_takes_nothing_for_a_key_that_left_it() {
     while s.w.home_of(a) == DcId(1) {
         let epoch = s.w.homes[&a].1 .0;
         s.w.begin_move(MoveUnit::Key(a), (DcId(1), DcId(2)), (G, D), epoch, false);
-        assert!(s.until(6_000, |w| w.moving.is_none()), "the move did not end");
+        assert!(s.until(7_500, |w| w.moving.is_none()), "the move did not end");
     }
     assert_eq!(s.balance(a), 101, "at its new home");
     assert_eq!(s.w.newest_snapshot(G), Some(snap), "a newer snapshot landed: S would know that the key left");
@@ -281,6 +293,68 @@ fn a_restored_group_takes_nothing_for_a_key_that_left_it() {
     s.done(to_old_home);
     s.run_ms(15_000);
     assert_eq!(s.balance(a), 103, "both transfers went on to the key's home");
+}
+
+/// Key `a` was G's when it stored its snapshot S, went to D and comes back
+/// with more in it. G is lost at a step of that, or when it is over: what G2
+/// has of `a` from S is old, and D has all of it until G stored it too.
+#[test]
+fn a_key_on_its_way_back_survives_the_loss_of_its_new_group() {
+    for at in [Some(Stage::Activate), Some(Stage::Kept), Some(Stage::Release), None] {
+        let mut s = Script::new();
+        let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+        assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+        let keys = s.w.keys();
+        let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+        let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+        for key in [a, b] {
+            s.done(KvRequest::Put { key, value: 1, if_version: None });
+        }
+        let covers = applied(&s.w, old);
+        assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= covers)), "no snapshot S");
+        s.key_moves(a, DcId(2), None);
+        s.done(KvRequest::Transfer { from: b, to: KeyAt { key: a, dc: DcId(2) }, amount: 1 });
+        s.run_ms(2_000);
+        s.key_moves(a, DcId(1), at);
+        s.w.crash(old, false);
+        s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == old));
+        let g2 = s.w.restore_group(G, 1 - old).expect("no other restore");
+        assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, 1 - old, g2)), "the restore did not end");
+        assert!(s.until(60_000, |w| w.moving.is_none()), "the move did not end");
+        // G had stored the key by then, or it went back.
+        let home = if matches!(at, None | Some(Stage::Release)) { DcId(1) } else { DcId(2) };
+        assert_eq!((s.w.home_of(a), s.balance(a)), (home, 101), "lost at {at:?}");
+        s.done(KvRequest::Transfer { from: b, to: KeyAt { key: a, dc: home }, amount: 1 });
+        s.run_ms(15_000);
+        assert_eq!(s.balance(a), 102, "lost at {at:?}");
+    }
+}
+
+/// Key `a` is on its way from G to D and served there already, when G is lost.
+/// G2 has a copy of it from before, which must take nothing: a transfer that
+/// still comes to the old home reaches the key where it lives.
+#[test]
+fn a_key_that_is_leaving_takes_nothing_in_its_old_groups_place() {
+    let mut s = Script::new();
+    let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    for key in [a, b] {
+        s.done(KvRequest::Put { key, value: 1, if_version: None });
+    }
+    let covers = applied(&s.w, old);
+    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= covers)), "no snapshot S");
+    s.key_moves(a, DcId(2), Some(Stage::Kept));
+    s.w.crash(old, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == old));
+    s.done(KvRequest::Transfer { from: b, to: KeyAt { key: a, dc: DcId(1) }, amount: 1 });
+    let g2 = s.w.restore_group(G, 1 - old).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, 1 - old, g2)), "the restore did not end");
+    assert!(s.until(60_000, |w| w.moving.is_none()), "the move did not end");
+    s.run_ms(15_000);
+    assert_eq!((s.w.home_of(a), s.balance(a)), (DcId(2), 101), "the transfer is lost");
 }
 
 /// G opens its first stream to D after its snapshot S, and D applies three

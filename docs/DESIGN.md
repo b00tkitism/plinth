@@ -460,10 +460,15 @@ count in the planner):
    compare-and-swap, the commit point a move uses. G2 then serves it from
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
-   alarm. One that left G after S is still in G2: the map names its new
+   alarm. (Its move is over, so a snapshot of G had it once; one whose move
+   is still open is left to that move, below.) G2 takes no delivery before the
+   map names it for the first of them.
+   One that left G after S is still in G2: the map names its new
    group at a higher epoch, so G2 gets no request for it, and G2's leader
-   freezes it before any timer runs, then releases it. (It keeps it frozen
-   if that new group was itself lost and restored: it may be the last copy.)
+   freezes it before any timer runs. It lets it go only when told to: it names
+   it to its helper (`GroupStatus::strays`), and the planner has it released
+   once the new group has the vshard for good (`Admin::Kept`, "The vshard map
+   and live moves").
 
 **Moves cut off.** A move whose source or target was lost ends at the group
 restored from it. Only the steps that end a move follow a group that way
@@ -472,19 +477,23 @@ of a lost group is refused, and the move is undone. A vshard whose move was
 committed to a group that was then lost goes to the new one like the rest of
 that group's, and a key's home move is finished there. If the import came
 after S, the vshard or key goes back to the source, which holds it frozen
-until the move ends. So does a vshard of which only the base of a live move
+until the move ends. G2 may then hold the unit all the same, as it was when G
+gave it away long before: what the move brought is told from that by its epoch
+(`cluster::came`), and an older copy is never served. A vshard goes back too of which only the base of a live move
 came before S and the delta after it (`VShard::lacks_delta`), unless the
 source let it go already: then the base is all there is, and G2 serves it. No
 move starts between a lost group and the one restored from it.
 
 The move's own mover settles this, not the restore: the source may be a lost
 group too, and two restores that asked each other would wait for ever. While
-the mover's record (`moves/`) is there, a restore leaves a base without its
-delta alone.
+the mover's record (`moves/`) is there, a restore serves only a vshard that
+came whole with that move. The planner takes up the recorded vshard moves of a
+group it restored in its next round, whoever began them.
 
-If the source let the unit go and G2 has nothing of it, no group has it: two
-engines died in the moments between the end of the move and the last copy's
-hearing of it. The mover ends the move with an alarm that names what was moved
+The source lets a unit go only once the loss of one engine cannot take it from
+the target. So if G2 has nothing of a unit that its source let go, no group has
+it: a majority of a group of several voters was lost, and with it what no
+snapshot had. The mover ends the move with an alarm that names what was moved
 in S3. Nothing imports it from there by itself.
 
 A restored group may still hold a unit that the old one gave away after S. A
@@ -511,7 +520,8 @@ then nobody sends it again.
   leader's log begins after that (`Driver::settle_left`).
 - *G was the source, and the move may be undone.* G2 keeps a key frozen that G
   had frozen: a write G2 took would be thrown away with its copy if the move is
-  committed. The mover ends the move at G2 as it would have at G. For a move
+  committed. S may be from before the freeze: the restore freezes every key
+  whose move out of the DC is recorded, before the map names G2. The mover ends the move at G2 as it would have at G. For a move
   that is over, the leader's helper does it: the engine tells it which keys are
   frozen (`GroupStatus::frozen`), and one with neither a record in `moves/` nor
   a note that it left is served again (`Action::FindMove`). The record is there
@@ -521,7 +531,13 @@ then nobody sends it again.
   asks the key's old group once a second whether it is drained, as every new
   home does. The answer also says whether that group let the key go to G2's DC,
   which it does only after the commit (`PeerMsg::Drained::let_go`); then G2
-  serves the key.
+  serves the key. If S is from before the import, G2 must not serve a new, empty
+  key in its place, nor what G had of the key before it left the DC once. So the
+  move is recorded in the target DC's etcd too, from before the import until
+  G has the key for good, and G2's base names the key as the old home's
+  (`homemove::keys_elsewhere`), like one that left. With that record the note
+  that the key left the DC once goes as well (`HomeMover::arrived`). No move of
+  the key starts while one of its last is recorded in either DC.
 
 **Self-fence.** The detector sees a helper's registration missing, not
 its engine: a live engine whose helper died, hung or lost etcd would keep
@@ -1175,7 +1191,19 @@ still serves `v`:
 6. The mover does an etcd compare-and-swap of `v`'s key from `(A, e)` to
    `(B, e+1)`. **This is the commit point.** The compare is on that key alone,
    so moves of other vshards never conflict.
-7. B commits `Activate(v, e+1)` and serves. A commits `Release` and drops `v`.
+7. B commits `Activate(v, e+1)` and serves.
+8. Once B has `v` for good, A commits `Release` and drops `v`. Until then A keeps
+   its copy, frozen, and the move its record.
+
+**For good** (`Admin::Kept`) means: the loss of one engine cannot take it. A
+group of several voters has a unit for good as soon as it is committed there.
+One of a single voter has it once a stored snapshot covers it: a restore starts
+from the newest of those, and the log after it is lost with the engine. Asked
+for the first time, its leader takes a snapshot at once, so a move into such a
+group ends some seconds after the unit is served there. One rule holds for all:
+a group lets its copy of a unit go only when the group that has it now has it
+for good. A key's home move ends the same way, and so does the old copy in a
+restored group.
 
 An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
 `DropImport` on B, which also ends an import B still fetches. A step whose
