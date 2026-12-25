@@ -1106,6 +1106,36 @@ fn a_reader_at_a_segment_outside_the_history_gets_the_records_it_lacks() {
     assert_eq!((&rest.afters[..], end.group), (&whole.afters[1..], G3), "of the old group");
 }
 
+/// A reader that asks a leader still loading its state (a lone voter's
+/// process started again), with a long wait, is told to retry, never that
+/// it is at the end, and has the records it lacks soon after the leader
+/// serves, though nothing is written any more.
+#[test]
+fn a_reader_of_a_leader_that_still_loads_is_not_told_that_it_is_at_the_end() {
+    let (mut c, _, _) = closed_segments(2);
+    let mut whole = Reader::default();
+    follow(&mut c, 0, FeedPos::start(G1), &mut whole);
+    c.restart(0, restore_tune(crate::testkit::config(1)));
+    let client = c.w.connect_test(0, Listener::Client);
+    let loads = |w: &World| w.nodes[0].leader_state(G1).is_some() && w.nodes[0].group_status(G1).is_some_and(|st| st.loading);
+    assert!(c.run_until(5_000, |w, _| loads(w)), "never seen loading: {}", c.w.describe());
+    let from = whole.afters[0];
+    let mut data = Vec::new();
+    plinth_wire::frame_into(&to_bytes(&ClientFrame::Request { id: 1, request: read_feed(vec![at(from)], 10_000) }), &mut data);
+    c.w.queue.push_front((0, Input::Received { conn: ConnId(client - 1), data }));
+    assert!(c.w.step() && loads(&c.w), "asked while it loads");
+    let mut got = None;
+    c.run_until(500, |w, _| {
+        got = client_replies(w, client).into_iter().next().map(|(_, r)| r);
+        got.is_some()
+    });
+    assert!(got.as_ref().is_some_and(retry_later), "{got:?}");
+    c.wait_serving(0, G1, 5_000);
+    let mut rest = Reader::default();
+    follow(&mut c, 0, from, &mut rest);
+    assert_eq!(rest.afters, whole.afters[1..]);
+}
+
 /// A position whose last record is past the applied end, at an index the
 /// raft log holds under the same term (a record a new leader will write
 /// again once it applies it), waits: it is neither answered nor rewound

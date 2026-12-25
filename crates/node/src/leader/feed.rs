@@ -184,9 +184,11 @@ impl<E: NodeEngine> Leader<E> {
     pub(crate) fn feed_ask(&mut self, part: PartOf, from: &FeedFrom, budget: usize, term_at: impl Fn(LogIndex) -> Option<u64>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let pos = from.pos;
         self.stats.feed.parts += 1;
-        // Loading or replaying: the history is not all here yet.
+        // Loading or replaying: the history is not all here yet, and nothing
+        // tells what lies after the position.
         if self.phase != Phase::Serving {
-            return Some(waits(pos));
+            self.stats.refused.add(Refusal::ReadFeed);
+            return Some(PartOut::Busy);
         }
         let (me, applied) = (self.group, self.state.applied());
         let history = self.state.feed_history();

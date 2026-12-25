@@ -945,7 +945,8 @@ group's own, or the group restored from it (whose history lists it). The
 leader checks the position against its history first (`FeedHistory::check`);
 a position past the applied end waits if the raft log holds its index under
 its term, and is lost otherwise. A lost position is answered `rewound`; a
-group not led here, `not_leader`. Then the leader reads its warm segments
+group not led here, `not_leader`; one of a leader that still loads its state
+is to be retried later. Then the leader reads its warm segments
 from the position, through the same bounded disk reads as everything else
 (their own lane; past the cap the position is to be retried later,
 `Refusal::ReadFeed`):
