@@ -30,6 +30,8 @@
 //! `streams`). Each slice also prunes the dedup entries of keys whose
 //! oldest entry left the dedup window.
 
+use std::collections::VecDeque;
+
 use plinth_core::cmd::{CoreCmd, HeldKey, RecordAt, RunFile, RunRef, Slice};
 use plinth_core::engine::{CoreReply, Engine, StreamEntry};
 use plinth_core::feed::{FeedMark, FeedPos};
@@ -42,7 +44,7 @@ use crate::codec::*;
 use crate::feed::{get_feed_pos, put_feed_pos, FeedBuf, FeedError, FeedTail};
 use crate::hooks::ShellEngine;
 use crate::outbox::Run;
-use crate::streams::{entry_ram, fit_queue, get_held_entry, held_ram, put_held_entry, HeldEntry, HeldSpill, SpillRef, HELD_SHELL_MIN};
+use crate::streams::{entry_ram, fit_queue, get_held_entry, held_ram, put_held_entry, HeldDisk, HeldEntry, HeldMid, HeldSpill, OutboxTally, SpillRef, HELD_SHELL_MIN};
 use crate::{Effects, FileRead, FileWrite, State};
 
 /// The open segment closes after the slice that takes it past this size.
@@ -735,6 +737,17 @@ impl<E: ShellEngine> State<E> {
             if self.sh.outbox.tally.spilled_enough() {
                 return;
             }
+            if let Run::HeldNext(key) = run {
+                moved += self.spill_held_next(key, seg, start, moved);
+                if self.sh.outbox.tally.spilled_enough() {
+                    return;
+                }
+                if moved >= SLICE_SPILL_ENTRIES || seg.written() - start >= SLICE_SPILL_BYTES {
+                    self.sh.spill_more = self.sh.outbox.tally.over_cap();
+                    return;
+                }
+                continue;
+            }
             loop {
                 if moved >= SLICE_SPILL_ENTRIES || seg.written() - start >= SLICE_SPILL_BYTES {
                     self.sh.spill_more = self.sh.outbox.tally.over_cap();
@@ -743,6 +756,9 @@ impl<E: ShellEngine> State<E> {
                 let n = match run {
                     Run::Stream(key) => self.spill_stream(key, seg),
                     Run::Held(key) => self.spill_held(key, seg),
+                    Run::HeldBounced(key) => self.spill_held_bounced(key, seg),
+                    Run::HeldMid(key) => self.spill_held_mid(key, seg),
+                    Run::HeldNext(_) => 0,
                 };
                 if n == 0 {
                     break;
@@ -750,6 +766,7 @@ impl<E: ShellEngine> State<E> {
                 moved += n;
             }
         }
+        self.sh.spill_more = self.sh.outbox.tally.over_cap();
     }
 
     /// Move the first RAM entries of stream `key` into one record; returns
@@ -787,33 +804,131 @@ impl<E: ShellEngine> State<E> {
     fn spill_held(&mut self, key: HeldKey, seg: &mut SegmentWriter) -> usize {
         let outbox = &mut self.sh.outbox;
         let Some(h) = outbox.streams.held.get_mut(&key) else { return 0 };
-        let mut entries = Vec::new();
-        let mut n = 0;
-        while n < SPILL_RECORD_ENTRIES && entries.len() < HELD_RECORD_BYTES {
-            let Some(mut e) = h.later.pop_front() else { break };
-            outbox.bytes = outbox.bytes.saturating_sub(held_ram(&e));
-            outbox.tally.sub_held(&e);
-            outbox.tally.add_held_disk(e.to.dc, 1);
-            h.disk.add(&e);
-            e.group = None;
-            put_held_entry::<E>(&mut entries, &e);
-            n += 1;
+        spill_held_queue::<E>(&mut h.later, &mut h.disk, &mut outbox.bytes, &mut outbox.slack, &mut outbox.tally, seg)
+    }
+
+    /// Move the oldest bounced RAM entries under held key `key`
+    /// (`Held::bounced`) into one record appended to `Held::bounced_disk`.
+    fn spill_held_bounced(&mut self, key: HeldKey, seg: &mut SegmentWriter) -> usize {
+        let outbox = &mut self.sh.outbox;
+        let Some(h) = outbox.streams.held.get_mut(&key) else { return 0 };
+        spill_held_queue::<E>(&mut h.bounced, &mut h.bounced_disk, &mut outbox.bytes, &mut outbox.slack, &mut outbox.tally, seg)
+    }
+
+    /// Move front RAM entries of `Held::next` into `mid` disk records (up to
+    /// the slice's spill budget), keeping remaining `next` entries behind them.
+    fn spill_held_next(&mut self, key: HeldKey, seg: &mut SegmentWriter, start: usize, already_moved: usize) -> usize {
+        let outbox = &mut self.sh.outbox;
+        let Some(h) = outbox.streams.held.get_mut(&key) else { return 0 };
+        let mut d = HeldDisk::default();
+        let mut moved = 0;
+        while !outbox.tally.spilled_enough()
+            && already_moved + moved < SLICE_SPILL_ENTRIES
+            && seg.written() - start < SLICE_SPILL_BYTES
+        {
+            let n = spill_held_queue::<E>(&mut h.next, &mut d, &mut outbox.bytes, &mut outbox.slack, &mut outbox.tally, seg);
+            if n == 0 {
+                break;
+            }
+            moved += n;
         }
+        if moved > 0 {
+            let rest = std::mem::take(&mut h.next);
+            h.push_mid_ram_front(rest);
+            h.push_mid_disk_front(d);
+            h.normalize_mid();
+        }
+        moved
+    }
+
+    /// Move entries from the longest RAM run in `Held::mid` into its preceding
+    /// `HeldMid::Disk` run.
+    fn spill_held_mid(&mut self, key: HeldKey, seg: &mut SegmentWriter) -> usize {
+        let outbox = &mut self.sh.outbox;
+        let Some(h) = outbox.streams.held.get_mut(&key) else { return 0 };
+        let Some((idx, _)) = h
+            .mid
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                HeldMid::Ram(q) if !q.is_empty() => Some((i, q.len())),
+                _ => None,
+            })
+            .max_by_key(|&(i, len)| (len, std::cmp::Reverse(i)))
+        else {
+            return 0;
+        };
+        let mut d = HeldDisk::default();
+        let n = match &mut h.mid[idx] {
+            HeldMid::Ram(q) => spill_held_queue::<E>(q, &mut d, &mut outbox.bytes, &mut outbox.slack, &mut outbox.tally, seg),
+            HeldMid::Disk(_) => return 0,
+        };
         if n == 0 {
             return 0;
         }
-        fit_queue(&mut h.later);
-        let at = seg.add_with(|out| {
-            put_u8(out, REC_SEG_HELD);
-            put_len(out, n);
-            out.extend_from_slice(&entries);
-        });
-        h.disk.records.push_back(HeldSpill { at, entries: n as u32 });
-        outbox.slack = outbox.slack.saturating_add(std::mem::size_of::<HeldSpill>());
-        outbox.tally.add_seg(&at);
-        outbox.tally.sub_spillable(n);
+        let empty = matches!(&h.mid[idx], HeldMid::Ram(q) if q.is_empty());
+        if let Some(HeldMid::Disk(prev)) = idx.checked_sub(1).and_then(|i| h.mid.get_mut(i)) {
+            prev.append(&mut d);
+            if empty {
+                h.mid.remove(idx);
+                if matches!((h.mid.get(idx - 1), h.mid.get(idx)), (Some(HeldMid::Disk(_)), Some(HeldMid::Disk(_)))) {
+                    if let Some(HeldMid::Disk(mut next_d)) = h.mid.remove(idx) {
+                        if let Some(HeldMid::Disk(prev)) = h.mid.get_mut(idx - 1) {
+                            prev.append(&mut next_d);
+                        }
+                    }
+                }
+                h.normalize_mid();
+            }
+        } else {
+            if empty {
+                h.mid[idx] = HeldMid::Disk(d);
+            } else {
+                h.mid.insert(idx, HeldMid::Disk(d));
+            }
+            h.normalize_mid();
+        }
         n
     }
+}
+
+/// Move up to `SPILL_RECORD_ENTRIES` / `HELD_RECORD_BYTES` from the front of
+/// `q` into one `REC_SEG_HELD` record in `seg`, appending its `HeldSpill` onto
+/// `disk`.
+fn spill_held_queue<E: ShellEngine>(
+    q: &mut VecDeque<HeldEntry<<E as Engine>::Item>>,
+    disk: &mut HeldDisk,
+    bytes: &mut usize,
+    slack: &mut usize,
+    tally: &mut OutboxTally,
+    seg: &mut SegmentWriter,
+) -> usize {
+    let mut entries = Vec::new();
+    let mut n = 0;
+    while n < SPILL_RECORD_ENTRIES && entries.len() < HELD_RECORD_BYTES {
+        let Some(mut e) = q.pop_front() else { break };
+        *bytes = bytes.saturating_sub(held_ram(&e));
+        tally.sub_held(&e);
+        tally.add_held_disk(e.to.dc, 1);
+        disk.add(&e);
+        e.group = None;
+        put_held_entry::<E>(&mut entries, &e);
+        n += 1;
+    }
+    if n == 0 {
+        return 0;
+    }
+    fit_queue(q);
+    let at = seg.add_with(|out| {
+        put_u8(out, REC_SEG_HELD);
+        put_len(out, n);
+        out.extend_from_slice(&entries);
+    });
+    disk.records.push_back(HeldSpill { at, entries: n as u32 });
+    *slack = slack.saturating_add(std::mem::size_of::<HeldSpill>());
+    tally.add_seg(&at);
+    tally.sub_spillable(n);
+    n
 }
 
 #[cfg(test)]

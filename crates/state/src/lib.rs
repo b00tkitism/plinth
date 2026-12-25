@@ -605,7 +605,7 @@ impl<E: ShellEngine> State<E> {
     /// from there, as a batch's does, so a record a lost window wrote at
     /// that index under an older term no longer holds (`FeedHistory::check`).
     pub fn note_entry(&mut self, index: LogIndex, term: u64) {
-        self.sh.feed_history.note(index, term);
+        self.sh.feed_history.note_since(index, term, self.sh.applied);
     }
 
     /// The group this end of its streams is: in a restored group the old

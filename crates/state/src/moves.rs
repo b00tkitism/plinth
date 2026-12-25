@@ -332,8 +332,8 @@ impl<E: ShellEngine> State<E> {
             }
             MoveUnit::Key(key) => {
                 // That state may be from inside a move of the vshard that was
-                // given up since.
-                let here = self.key_unit_vshard_active(key) || gone && self.frozen(MoveUnit::VShard(key.vshard()));
+                // given up since, or an incoming move not yet activated.
+                let here = self.key_unit_vshard_active(key) || gone && self.sh.vshards.contains_key(&key.vshard());
                 if !here {
                     return Err(CoreError::Moved { epoch: self.sh.map_epoch });
                 }

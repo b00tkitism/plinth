@@ -49,8 +49,9 @@ impl<E: ShellEngine> State<E> {
             }
             return;
         }
+        let prev_applied = self.sh.applied;
         self.sh.applied = index;
-        self.sh.feed_history.note(index, term);
+        self.sh.feed_history.note_since(index, term, prev_applied);
         // Batch times never decrease; clamp anyway so one bad
         // stamp cannot move a time rule backwards.
         let time = self.sh.time.max(time);

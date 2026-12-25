@@ -94,8 +94,8 @@ pub struct OutboxTally {
     /// Spilled records per segment (any group's: an earlier leader's). A
     /// B-tree: listed by group (`segments_of`).
     segs: BTreeMap<(GroupId, LogIndex), usize>,
-    /// The entries in RAM that a slice can move to disk: all but the few
-    /// held ones that leave first (`Held::bounced`, `Held::next`).
+    /// The entries in RAM that a slice can move to disk: streams and all held
+    /// RAM queues (`bounced`, `next`, `mid`, `later`).
     spillable: usize,
     /// The group's `outbox_ram_cap`.
     cap: usize,
@@ -263,9 +263,11 @@ impl OutboxTally {
         }
         for h in s.held.values() {
             h.iter().for_each(|e| self.add_held(e));
-            self.add_spillable(h.later.len());
-            h.disk.to.iter().for_each(|(dc, n)| self.add_held_disk(*dc, *n));
-            h.disk.records.iter().for_each(|r| self.add_seg(&r.at));
+            self.add_spillable(h.ram_len());
+            for d in h.disks() {
+                d.to.iter().for_each(|(dc, n)| self.add_held_disk(*dc, *n));
+                d.records.iter().for_each(|r| self.add_seg(&r.at));
+            }
         }
     }
 
@@ -572,6 +574,18 @@ impl HeldDisk {
         count_down(&mut self.made_by, e.src.map(|k| k.vshard()));
     }
 
+    /// Append all records and totals of `other` onto the back of `self`,
+    /// leaving `other` empty.
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        self.records.append(&mut other.records);
+        for (dc, n) in std::mem::take(&mut other.to) {
+            *self.to.entry(dc).or_insert(0) += n;
+        }
+        for (v, n) in std::mem::take(&mut other.made_by) {
+            *self.made_by.entry(v).or_insert(0) += n;
+        }
+    }
+
     /// True if entries of `unit` may be among them; `key` holds them. By
     /// vshard: which key of it made one is known only once it is back, but
     /// for the entries of one key alone.
@@ -625,11 +639,23 @@ fn count_down<K: Ord>(counts: &mut BTreeMap<K, u64>, k: K) {
     }
 }
 
+/// An intermediate run of held entries between `Held::next` and `Held::disk`,
+/// kept when a spilled bounce wave starts requeuing while RAM entries follow it
+/// and older spilled records wait in `Held::disk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldMid<I> {
+    /// Entries in RAM (spillable).
+    Ram(VecDeque<HeldEntry<I>>),
+    /// Spilled records on disk, with their own `to`/`made_by` totals.
+    Disk(HeldDisk),
+}
+
 /// The held entries of one key, in the order they must leave: first the
-/// ones that bounced (in stream order), then what a `Requeue` left of them,
-/// then those on disk, then the ones held last when they were made or
-/// requeued. A bounced entry is always older than every entry held behind its
-/// key, so it goes in front of them (order).
+/// ones that bounced (in stream order, spilled `bounced_disk` then `bounced`),
+/// then what a `Requeue` left of them (`next` and any intermediate `mid` runs),
+/// then those on disk (`disk`), then the ones held last when they were made or
+/// requeued (`later`). A bounced entry is always older than every entry held
+/// behind its key, so it goes in front of them (order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held<I> {
     /// For a `Src` key: the group the unit came from (asked whether it is
@@ -641,13 +667,19 @@ pub struct Held<I> {
     /// A `Requeue` moved the first entries. Of a `Src` key the rest goes
     /// too: its old group is drained.
     pub begun: bool,
-    /// Bounced entries, in stream order.
+    /// Spilled entries of the current bounce wave, oldest first (before `bounced`).
+    pub bounced_disk: HeldDisk,
+    /// Bounced entries in RAM, in stream order.
     pub bounced: VecDeque<HeldEntry<I>>,
     /// What the last `Requeue` had no room for, or had to hold again.
     /// Entries it moved may bounce again: those go into `bounced`, before
     /// these.
     pub next: VecDeque<HeldEntry<I>>,
-    /// Entries on disk, after `next`.
+    /// Intermediate runs between `next` and `disk` (always normalized:
+    /// alternating non-empty `Disk`, `Ram`, starting with `Disk` and ending
+    /// with `Ram`, empty whenever `disk` is empty).
+    pub mid: VecDeque<HeldMid<I>>,
+    /// Entries on disk, after `next` and `mid`.
     pub disk: HeldDisk,
     /// Entries held when made or requeued, in order.
     pub later: VecDeque<HeldEntry<I>>,
@@ -666,8 +698,10 @@ impl<I> Default for Held<I> {
             from: None,
             object: None,
             begun: false,
+            bounced_disk: HeldDisk::default(),
             bounced: VecDeque::new(),
             next: VecDeque::new(),
+            mid: VecDeque::new(),
             disk: HeldDisk::default(),
             later: VecDeque::new(),
             wait: Vec::new(),
@@ -678,19 +712,126 @@ impl<I> Default for Held<I> {
 impl<I> Held<I> {
     /// The entries in RAM, in the order they leave.
     pub fn iter(&self) -> impl Iterator<Item = &HeldEntry<I>> {
-        self.bounced.iter().chain(&self.next).chain(&self.later)
+        self.bounced
+            .iter()
+            .chain(&self.next)
+            .chain(
+                self.mid
+                    .iter()
+                    .filter_map(|p| match p {
+                        HeldMid::Ram(q) => Some(q.iter()),
+                        HeldMid::Disk(_) => None,
+                    })
+                    .flatten(),
+            )
+            .chain(&self.later)
+    }
+
+    /// Mutable iterator over every entry in RAM, in the order they leave.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut HeldEntry<I>> {
+        self.bounced
+            .iter_mut()
+            .chain(&mut self.next)
+            .chain(
+                self.mid
+                    .iter_mut()
+                    .filter_map(|p| match p {
+                        HeldMid::Ram(q) => Some(q.iter_mut()),
+                        HeldMid::Disk(_) => None,
+                    })
+                    .flatten(),
+            )
+            .chain(&mut self.later)
+    }
+
+    /// Entries in RAM inside `mid`.
+    pub(crate) fn mid_ram_len(&self) -> usize {
+        self.mid
+            .iter()
+            .map(|p| match p {
+                HeldMid::Ram(q) => q.len(),
+                HeldMid::Disk(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Every entry held in RAM.
+    pub(crate) fn ram_len(&self) -> usize {
+        self.bounced.len() + self.next.len() + self.mid_ram_len() + self.later.len()
+    }
+
+    /// Every disk section (`bounced_disk`, `mid` disk runs, and `disk`).
+    pub(crate) fn disks(&self) -> impl Iterator<Item = &HeldDisk> {
+        std::iter::once(&self.bounced_disk)
+            .chain(self.mid.iter().filter_map(|p| match p {
+                HeldMid::Disk(d) => Some(d),
+                HeldMid::Ram(_) => None,
+            }))
+            .chain(std::iter::once(&self.disk))
+    }
+
+    /// True if any entry of this held key is on disk.
+    pub(crate) fn has_disk(&self) -> bool {
+        !self.bounced_disk.records.is_empty() || !self.mid.is_empty() || !self.disk.records.is_empty()
+    }
+
+    /// Entries on disk across all disk sections.
+    pub(crate) fn disk_len(&self) -> u64 {
+        self.disks().map(HeldDisk::len).sum()
+    }
+
+    /// Total spilled records across all disk sections.
+    pub(crate) fn disk_records_count(&self) -> usize {
+        self.disks().map(|d| d.records.len()).sum()
+    }
+
+    /// True if any spilled record on disk may hold entries of `unit`.
+    pub(crate) fn disk_may_have(&self, key: &HeldKey, unit: MoveUnit) -> bool {
+        self.disks().any(|d| d.may_have(key, unit))
     }
 
     /// Those that leave before any on disk.
     pub(crate) fn front(&self) -> impl Iterator<Item = &HeldEntry<I>> {
-        let later = if self.disk.records.is_empty() { self.later.len() } else { 0 };
-        self.bounced.iter().chain(&self.next).chain(self.later.iter().take(later))
+        let ram_first = self.bounced_disk.records.is_empty();
+        let no_disk = ram_first && self.mid.is_empty() && self.disk.records.is_empty();
+        let bounced = if ram_first { self.bounced.len() } else { 0 };
+        let next = if ram_first { self.next.len() } else { 0 };
+        let later = if no_disk { self.later.len() } else { 0 };
+        self.bounced.iter().take(bounced).chain(self.next.iter().take(next)).chain(self.later.iter().take(later))
     }
 
     /// The records that come next, if no entry in RAM does.
     pub(crate) fn next_records(&self) -> impl Iterator<Item = &HeldSpill> {
-        let next = if self.bounced.is_empty() && self.next.is_empty() { self.disk.records.len() } else { 0 };
-        self.disk.records.iter().take(next)
+        let (records, n) = if !self.bounced_disk.records.is_empty() {
+            (&self.bounced_disk.records, self.bounced_disk.records.len())
+        } else if !self.bounced.is_empty() || !self.next.is_empty() {
+            (&self.disk.records, 0)
+        } else if let Some(HeldMid::Disk(d)) = self.mid.front() {
+            (&d.records, d.records.len())
+        } else {
+            (&self.disk.records, self.disk.records.len())
+        };
+        records.iter().take(n)
+    }
+
+    /// Remove the first record returned by `next_records` and its `entries`
+    /// from its `HeldDisk`, normalizing `mid` if a disk run emptied.
+    pub(crate) fn pop_next_record(&mut self, entries: &[HeldEntry<I>]) {
+        let d = if !self.bounced_disk.records.is_empty() {
+            &mut self.bounced_disk
+        } else if let Some(HeldMid::Disk(d)) = self.mid.front_mut() {
+            d
+        } else {
+            &mut self.disk
+        };
+        d.records.pop_front();
+        for e in entries {
+            d.remove(e);
+        }
+        if matches!(self.mid.front(), Some(HeldMid::Disk(d)) if d.records.is_empty()) {
+            self.mid.pop_front();
+            self.normalize_mid();
+        }
     }
 
     /// Nothing leaves before `stream` is consumed up to `seq` (`wait`).
@@ -703,13 +844,16 @@ impl<I> Held<I> {
 
     /// Number of entries, in RAM and on disk.
     pub(crate) fn len(&self) -> u64 {
-        (self.bounced.len() + self.next.len() + self.later.len()) as u64 + self.disk.len()
+        self.ram_len() as u64 + self.disk_len()
     }
 
     /// Take the first `max` entries out, but none past one on disk.
     pub(crate) fn take(&mut self, max: usize) -> Vec<HeldEntry<I>> {
         let mut out = Vec::new();
-        let all_in_ram = self.disk.records.is_empty();
+        if !self.bounced_disk.records.is_empty() {
+            return out;
+        }
+        let all_in_ram = self.mid.is_empty() && self.disk.records.is_empty();
         for q in [Some(&mut self.bounced), Some(&mut self.next), all_in_ram.then_some(&mut self.later)].into_iter().flatten() {
             let n = q.len().min(max - out.len());
             out.extend(q.drain(..n));
@@ -718,20 +862,86 @@ impl<I> Held<I> {
         out
     }
 
-    /// After a `Requeue` took entries out: `again` had to be held again, in
-    /// front of what is left. O(`again`), unless a second long run bounced
-    /// since the last `Requeue`.
-    pub(crate) fn put_back(&mut self, again: VecDeque<HeldEntry<I>>) {
-        let mut front = std::mem::take(&mut self.bounced);
-        if front.is_empty() {
-            front = std::mem::take(&mut self.next);
+    /// Prepend `q` onto the front of `mid`, coalescing adjacent RAM runs.
+    pub(crate) fn push_mid_ram_front(&mut self, mut q: VecDeque<HeldEntry<I>>) {
+        if q.is_empty() {
+            return;
+        }
+        if let Some(HeldMid::Ram(front)) = self.mid.front_mut() {
+            q.append(front);
+            *front = q;
         } else {
-            front.append(&mut self.next);
+            self.mid.push_front(HeldMid::Ram(q));
         }
-        for e in again.into_iter().rev() {
-            front.push_front(e);
+    }
+
+    /// Prepend `d` onto the front of `mid`, coalescing adjacent disk runs.
+    pub(crate) fn push_mid_disk_front(&mut self, mut d: HeldDisk) {
+        if d.records.is_empty() {
+            return;
         }
-        self.next = front;
+        if let Some(HeldMid::Disk(front)) = self.mid.front_mut() {
+            d.append(front);
+            *front = d;
+        } else {
+            self.mid.push_front(HeldMid::Disk(d));
+        }
+    }
+
+    /// Restore the `mid` invariant: starts with `Disk` (front `Ram` folds into
+    /// `next`), ends with `Ram` while `disk` is non-empty (back `Disk` folds
+    /// into `disk`, back `Ram` folds into `later` when `disk` is empty).
+    pub(crate) fn normalize_mid(&mut self) {
+        loop {
+            if matches!(self.mid.front(), Some(HeldMid::Ram(_))) {
+                if let Some(HeldMid::Ram(mut q)) = self.mid.pop_front() {
+                    self.next.append(&mut q);
+                }
+                continue;
+            }
+            if matches!(self.mid.back(), Some(HeldMid::Disk(_))) {
+                if let Some(HeldMid::Disk(mut d)) = self.mid.pop_back() {
+                    d.append(&mut self.disk);
+                    self.disk = d;
+                }
+                continue;
+            }
+            if self.disk.records.is_empty() && matches!(self.mid.back(), Some(HeldMid::Ram(_))) {
+                if let Some(HeldMid::Ram(mut q)) = self.mid.pop_back() {
+                    q.append(&mut self.later);
+                    self.later = q;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// After a `Requeue` took entries out: `again` had to be held again, in
+    /// front of what is left. Moves any remaining `bounced_disk`/`bounced`
+    /// behind `bounced` so a subsequent re-bounce lands ahead of them.
+    pub(crate) fn put_back(&mut self, again: VecDeque<HeldEntry<I>>) {
+        if self.bounced_disk.records.is_empty() {
+            let mut front = std::mem::take(&mut self.bounced);
+            if front.is_empty() {
+                front = std::mem::take(&mut self.next);
+            } else {
+                front.append(&mut self.next);
+            }
+            for e in again.into_iter().rev() {
+                front.push_front(e);
+            }
+            self.next = front;
+            return;
+        }
+        let old_next = std::mem::take(&mut self.next);
+        let old_bounced = std::mem::take(&mut self.bounced);
+        let old_bounced_disk = std::mem::take(&mut self.bounced_disk);
+        self.push_mid_ram_front(old_next);
+        self.push_mid_ram_front(old_bounced);
+        self.push_mid_disk_front(old_bounced_disk);
+        self.next = again;
+        self.normalize_mid();
     }
 }
 
@@ -949,7 +1159,7 @@ impl<I> Streams<I> {
             for (k, _) in &mut h.wait {
                 *k = renamed(*k, from, to);
             }
-            for e in h.bounced.iter_mut().chain(&mut h.next).chain(&mut h.later) {
+            for e in h.iter_mut() {
                 if e.group == Some(from) {
                     e.group = Some(to);
                 }
@@ -1022,13 +1232,21 @@ impl<I> Streams<I> {
     /// True if every entry held for the key at `at` is in RAM, under the key
     /// or its vshard.
     pub(crate) fn held_apart(&self, at: KeyAt) -> bool {
-        let spilled = |u| self.held.get(&HeldKey::Dst(at.dc, u)).is_some_and(|h| !h.disk.records.is_empty());
+        let spilled = |u| self.held.get(&HeldKey::Dst(at.dc, u)).is_some_and(Held::has_disk);
         !self.held.contains_key(&HeldKey::Dc(at.dc)) && !spilled(MoveUnit::Key(at.key)) && !spilled(MoveUnit::VShard(at.key.vshard()))
     }
 
-    /// True if an entry held here is of `unit`, or may be.
+    /// True if an entry held here is of `unit`, or may be, or if an unbegun
+    /// source hold covering `unit` still waits for its previous group to drain.
     pub(crate) fn holds_of(&self, unit: MoveUnit) -> bool {
-        self.held.iter().any(|(k, h)| h.disk.may_have(k, unit) || h.iter().any(|e| e.src.is_none_or(|s| unit_has(unit, s))))
+        self.held.iter().any(|(k, h)| {
+            let waits_src = match *k {
+                HeldKey::Src(MoveUnit::Key(b)) => !h.begun && unit_has(unit, b),
+                HeldKey::Src(MoveUnit::VShard(v)) => !h.begun && unit_vshard(unit) == v,
+                HeldKey::Dst(..) | HeldKey::Dc(_) => false,
+            };
+            waits_src || h.disk_may_have(k, unit) || h.iter().any(|e| e.src.is_none_or(|s| unit_has(unit, s)))
+        })
     }
 
     /// True if the position of `key` still matters.
@@ -1091,13 +1309,27 @@ impl<I> Streams<I> {
     /// known (any unit). O(held entries in RAM).
     pub(crate) fn held_sources(held: &BTreeMap<HeldKey, Held<I>>) -> Option<HeldSources> {
         let mut sources = HeldSources::default();
-        for e in held.values().flat_map(Held::iter) {
-            let src = e.src?;
-            sources.units.insert(MoveUnit::Key(src));
-            sources.units.insert(MoveUnit::VShard(src.vshard()));
-        }
-        for v in held.values().flat_map(|h| h.disk.made_by.keys()) {
-            sources.on_disk.insert((*v)?);
+        for (k, h) in held {
+            if !h.begun {
+                match *k {
+                    HeldKey::Src(MoveUnit::Key(b)) => {
+                        sources.units.insert(MoveUnit::Key(b));
+                        sources.units.insert(MoveUnit::VShard(b.vshard()));
+                    }
+                    HeldKey::Src(MoveUnit::VShard(v)) => {
+                        sources.on_disk.insert(v);
+                    }
+                    HeldKey::Dst(..) | HeldKey::Dc(_) => {}
+                }
+            }
+            for e in h.iter() {
+                let src = e.src?;
+                sources.units.insert(MoveUnit::Key(src));
+                sources.units.insert(MoveUnit::VShard(src.vshard()));
+            }
+            for v in h.disks().flat_map(|d| d.made_by.keys()) {
+                sources.on_disk.insert((*v)?);
+            }
         }
         Some(sources)
     }
@@ -1144,7 +1376,24 @@ impl<I> Streams<I> {
                 put_u64(o, *len);
             });
             put_bool(out, h.begun);
+            h.bounced_disk.encode(out);
             h.disk.encode(out);
+            put_len(out, h.mid.len());
+            for part in &h.mid {
+                match part {
+                    HeldMid::Ram(q) => {
+                        put_u8(out, 0);
+                        put_len(out, q.len());
+                        for e in q {
+                            put_held_entry::<C>(out, e);
+                        }
+                    }
+                    HeldMid::Disk(d) => {
+                        put_u8(out, 1);
+                        d.encode(out);
+                    }
+                }
+            }
             for q in [&h.bounced, &h.next, &h.later] {
                 put_len(out, q.len());
                 for e in q {
@@ -1196,17 +1445,43 @@ impl<I> Streams<I> {
             s.inbound.insert(k, InStream { applied, bounced, drop_at, blocked, epoch });
         }
         s.recount_blocked();
-        // Key 3, two options and a bool 1, seven counts 4.
-        let n = d.len("held", 34)?;
+        // Key 3, two options and a bool 1, eleven counts 4.
+        let n = d.len("held", 50)?;
         for _ in 0..n {
             let k = get_held_key(d)?;
             let from = d.option(|d| Ok(GroupId(d.u64()?)))?;
             let object = d.option(|d| Ok((d.u32()?, d.u64()?)))?;
-            let (begun, disk) = (d.bool()?, HeldDisk::decode(d)?);
+            let (begun, bounced_disk, disk) = (d.bool()?, HeldDisk::decode(d)?, HeldDisk::decode(d)?);
+            let mid: VecDeque<HeldMid<I>> = d
+                .vec("held mid", 5, |d| match d.u8()? {
+                    0 => {
+                        let q: VecDeque<_> = d.vec("held mid ram", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
+                        if q.is_empty() {
+                            return Err(DecodeError::Invalid("empty held mid ram"));
+                        }
+                        Ok(HeldMid::Ram(q))
+                    }
+                    1 => {
+                        let md = HeldDisk::decode(d)?;
+                        if md.records.is_empty() {
+                            return Err(DecodeError::Invalid("empty held mid disk"));
+                        }
+                        Ok(HeldMid::Disk(md))
+                    }
+                    tag => Err(DecodeError::BadTag { what: "HeldMid", tag }),
+                })?
+                .into();
             let mut entries = |what| Ok(d.vec(what, HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into());
             let (bounced, next, later) = (entries("held bounced")?, entries("held next")?, entries("held later")?);
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
-            s.held.insert(k, Held { from, object, begun, bounced, next, disk, later, wait });
+            let valid_mid = mid.is_empty()
+                || (!disk.records.is_empty()
+                    && mid.len() % 2 == 0
+                    && mid.iter().enumerate().all(|(i, p)| matches!((i % 2, p), (0, HeldMid::Disk(_)) | (1, HeldMid::Ram(_)))));
+            if !valid_mid {
+                return Err(DecodeError::Invalid("held mid order"));
+            }
+            s.held.insert(k, Held { from, object, begun, bounced_disk, bounced, next, mid, disk, later, wait });
         }
         let n = d.len("marks", 15)?;
         for _ in 0..n {
@@ -1475,6 +1750,48 @@ mod tests {
         assert!(decodes(&good));
         assert!(!decodes(&HeldDisk { to: BTreeMap::from([(DcId(3), 1)]), ..good.clone() }));
         assert!(!decodes(&HeldDisk { made_by: BTreeMap::from([(None, u64::MAX), (Some(VShardId(1)), 3)]), ..good }));
+    }
+
+    #[test]
+    fn held_bounced_disk_and_mid_round_trip_and_reject_bad_mid() {
+        let at = |offset| WarmRef { group: GroupId(1), seg: LogIndex(9), offset, len: 30 };
+        let disk_of = |offset, dc: u16| HeldDisk {
+            records: vec![HeldSpill { at: at(offset), entries: 1 }].into(),
+            to: BTreeMap::from([(DcId(dc), 1)]),
+            made_by: BTreeMap::from([(Some(VShardId(4)), 1)]),
+        };
+        let mut s = Streams::<Note>::default();
+        let h = Held {
+            bounced_disk: disk_of(10, 2),
+            bounced: vec![held_entry(Some(1), Some(3))].into(),
+            next: vec![held_entry(Some(2), None)].into(),
+            mid: vec![HeldMid::Disk(disk_of(40, 2)), HeldMid::Ram(vec![held_entry(Some(3), None)].into())].into(),
+            disk: disk_of(70, 2),
+            later: vec![held_entry(Some(4), None)].into(),
+            ..Held::default()
+        };
+        s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
+        let mut out = Vec::new();
+        s.encode::<Notes>(&mut out);
+        let back = Streams::<Note>::decode::<Notes>(&mut Dec::new(&out)).unwrap();
+        assert_eq!(back, s);
+        let mut t = OutboxTally::default();
+        t.count(&back);
+        assert_eq!((t.held_total(), t.held_in_ram()), (7, 4));
+
+        // Non-alternating mid is rejected on decode.
+        let mut bad = Streams::<Note>::default();
+        bad.held.insert(
+            HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))),
+            Held {
+                mid: vec![HeldMid::Ram(vec![held_entry(Some(3), None)].into())].into(),
+                disk: disk_of(70, 2),
+                ..Held::default()
+            },
+        );
+        let mut enc = Vec::new();
+        bad.encode::<Notes>(&mut enc);
+        assert_eq!(Streams::<Note>::decode::<Notes>(&mut Dec::new(&enc)), Err(DecodeError::Invalid("held mid order")));
     }
 
     #[test]

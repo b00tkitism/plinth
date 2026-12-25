@@ -546,14 +546,32 @@ impl FeedHistory {
     /// An entry at `index` under `term` applied (a batch or an empty one).
     /// A run that starts at or past `index` under another term is gone: a
     /// lost tail wrote that index again under a newer term. O(1) amortized.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn note(&mut self, index: LogIndex, term: u64) {
+        self.note_since(index, term, index);
+    }
+
+    /// As `note`, given the last applied batch index `applied` before this
+    /// entry: a trailing run that began strictly after `applied` holds only
+    /// empty entries (no batch, feed record, or snapshot can reference its
+    /// term), so a newer term updates it in place instead of growing `terms`
+    /// unboundedly on idle groups. O(1) amortized.
+    #[inline]
+    pub(crate) fn note_since(&mut self, index: LogIndex, term: u64, applied: LogIndex) {
         while self.terms.last().is_some_and(|&(first, t)| first >= index && t != term) {
             self.terms.pop();
         }
-        if self.terms.last().is_none_or(|&(_, t)| t != term) {
-            self.terms.push((index, term));
+        if let Some((first, last_term)) = self.terms.last_mut() {
+            if *last_term == term {
+                return;
+            }
+            if *first > applied {
+                *last_term = term;
+                return;
+            }
         }
+        self.terms.push((index, term));
     }
 
     /// The group was restored from `group`'s snapshot at `at`, whose last

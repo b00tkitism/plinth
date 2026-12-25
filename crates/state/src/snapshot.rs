@@ -56,7 +56,7 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 24;
+const SNAP_VERSION: u8 = 25;
 /// Bytes of the global part in one record.
 const GLOBAL_PART: usize = 1 << 20;
 /// The parts of the global part, as the last byte of its records says: all but

@@ -52,8 +52,14 @@ fn epoch_start(epoch: SourceEpoch) -> Vec<(SourceEpoch, StreamSeq)> {
 pub(crate) enum Run {
     /// Of a stream.
     Stream(StreamKey),
-    /// Those a held key was given last.
+    /// Those a held key was given last (`Held::later`).
     Held(HeldKey),
+    /// Bounced entries of a held key (`Held::bounced`).
+    HeldBounced(HeldKey),
+    /// Front RAM entries of a held key (`Held::next`).
+    HeldNext(HeldKey),
+    /// Intermediate RAM entries of a held key (`Held::mid`).
+    HeldMid(HeldKey),
 }
 
 /// The outbox of one group.
@@ -186,8 +192,8 @@ impl<I: Item> Outbox<I> {
             h.bounced.push_back(e);
         } else {
             h.later.push_back(e);
-            self.tally.add_spillable(1);
         }
+        self.tally.add_spillable(1);
     }
 
     /// Hold an entry the destination bounced on `stream`, in the list of its
@@ -239,11 +245,11 @@ impl<I: Item> Outbox<I> {
             old.next.extend(split(&mut h.next));
             old.later.extend(split(&mut h.later));
             old.wait.extend(h.wait.iter().copied());
-            if h.iter().next().is_none() {
+            if h.len() == 0 {
                 self.streams.held.remove(&by_vshard);
             }
         }
-        if old.iter().next().is_none() {
+        if old.len() == 0 {
             return;
         }
         let moved = |tally: &mut OutboxTally, mut e: HeldEntry<I>| {
@@ -444,9 +450,8 @@ impl<I: Item> Outbox<I> {
             }
             // Out of the map meanwhile: none of them waits behind the rest.
             let Some(mut h) = self.streams.held.remove(key) else { continue };
-            let later = h.later.len();
             let mut first = h.take(room);
-            self.tally.sub_spillable(later - h.later.len());
+            self.tally.sub_spillable(first.len());
             for e in &first {
                 self.tally.sub_held(e);
                 self.bytes = self.bytes.saturating_sub(held_ram(e));
@@ -469,7 +474,6 @@ impl<I: Item> Outbox<I> {
             }
             if h.len() > 0 {
                 let again = self.streams.held.remove(key).unwrap_or_default();
-                self.tally.sub_spillable(again.later.len());
                 h.put_back(again.later);
                 self.streams.held.insert(*key, Held { begun: true, wait: again.wait, ..h });
             }
@@ -492,11 +496,10 @@ impl<I: Item> Outbox<I> {
     fn take_record(&mut self, h: &mut Held<I>, at: WarmRef, entries: &[HeldEntry<I>]) {
         #[cfg(any(test, feature = "testkit"))]
         crate::streams::RECORDS_BACK.set(crate::streams::RECORDS_BACK.get() + 1);
-        h.disk.records.pop_front();
+        h.pop_next_record(entries);
         self.tally.sub_seg(&at);
         self.slack = self.slack.saturating_sub(std::mem::size_of::<HeldSpill>());
         for e in entries {
-            h.disk.remove(e);
             self.tally.sub_held_disk(e.to.dc);
         }
     }
@@ -505,7 +508,14 @@ impl<I: Item> Outbox<I> {
     /// every replica. O(streams + held keys).
     pub(crate) fn runs(&self) -> Vec<Run> {
         let streams = self.streams.out.iter().map(|(k, s)| (s.entries.len(), Run::Stream(*k)));
-        let held = self.streams.held.iter().map(|(k, h)| (h.later.len(), Run::Held(*k)));
+        let held = self.streams.held.iter().flat_map(|(k, h)| {
+            [
+                (h.later.len(), Run::Held(*k)),
+                (h.bounced.len(), Run::HeldBounced(*k)),
+                (h.next.len(), Run::HeldNext(*k)),
+                (h.mid_ram_len(), Run::HeldMid(*k)),
+            ]
+        });
         let mut runs: Vec<_> = streams.chain(held).filter(|(len, _)| *len > 0).collect();
         runs.sort_unstable_by_key(|(len, run)| (std::cmp::Reverse(*len), *run));
         runs.into_iter().map(|(_, run)| run).collect()
@@ -602,7 +612,7 @@ impl<I: Item> Outbox<I> {
         let entries = self.streams.out.values().flat_map(|s| s.entries.iter()).map(|e| entry_ram(&e.entry));
         let held = self.streams.held.values().flat_map(|h| h.iter()).map(held_ram);
         self.bytes = entries.sum::<usize>() + held.sum::<usize>();
-        let records: usize = self.streams.held.values().map(|h| h.disk.records.len()).sum();
+        let records: usize = self.streams.held.values().map(Held::disk_records_count).sum();
         self.slack = self.streams.out.values().map(|s| s.queue_slack()).sum::<usize>() + records * std::mem::size_of::<HeldSpill>();
     }
 }
